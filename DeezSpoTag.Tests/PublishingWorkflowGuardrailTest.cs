@@ -316,6 +316,18 @@ public sealed class PublishingWorkflowGuardrailTest
         }
     }
 
+    [Fact]
+    public async Task PlexManualScanController_SelectsScopedScanRegressions()
+    {
+        using var fixture = await GuardrailFixture.CreateAsync();
+        fixture.WriteFile("DeezSpoTag.Tests/PlexDestinationScanTest.cs", "public class PlexDestinationScanTest { }");
+        await fixture.CommitFileAsync("DeezSpoTag.Web/Controllers/Api/MediaServerScanApiController.cs", "// scoped scan changed");
+        var result = await fixture.RunAsync();
+        Assert.Equal(0, result.ExitCode);
+        Assert.Contains("FullyQualifiedName~DeezSpoTag.Tests.PlexDestinationScanTest.", fixture.Calls[1]);
+        Assert.Contains("FullyQualifiedName~DeezSpoTag.Tests.LibraryScanTriggerGuardrailTest.", fixture.Calls[1]);
+    }
+
     [Theory]
     [InlineData("DeezSpoTag.Services/DeezSpoTag.Services.csproj")]
     [InlineData("DeezSpoTag.Services/Utils/SqliteSchemaUtils.cs")]

@@ -164,7 +164,13 @@ public sealed class MediaServerRefreshOutboxService : BackgroundService
 
     private async Task QueueMissingFolderIdentitiesAsync(CancellationToken cancellationToken)
     {
-        var services = await _refreshService.GetConfiguredServicesAsync();
+        // Missing Plex IDs are not evidence that files were moved or changed. Creating scan
+        // jobs here reopens completed/failed work on idle polls and repeatedly scans the same
+        // folders. Delivered/enriched files enqueue their own jobs after local ingestion;
+        // the separate identity reconciliation above still imports IDs without scanning.
+        var services = (await _refreshService.GetConfiguredServicesAsync())
+            .Where(service => !string.Equals(service, MediaServerTargetServices.Plex, StringComparison.OrdinalIgnoreCase))
+            .ToList();
         if (services.Count == 0)
         {
             return;
@@ -257,6 +263,76 @@ public sealed class MediaServerRefreshOutboxService : BackgroundService
 
             job = await _repository.GetMediaServerRefreshOutboxAsync(job.Id, cancellationToken) ?? job;
             var now = DateTimeOffset.UtcNow;
+            if (job.ScanSubmittedUtc is null && !_refreshService.IsAutomaticScanEnabled(job.TargetService))
+            {
+                await _repository.ClearMediaServerRefreshDeadlineAsync(job.Id, cancellationToken);
+                await RetryAsync(
+                    job with { DeadlineUtc = null },
+                    $"{job.TargetService} automatic library scans are disabled; destination scope retained.",
+                    job.ChangedFilePaths,
+                    job.RequestedTrackIds,
+                    cancellationToken: cancellationToken);
+                return;
+            }
+
+            var mustSubmitScan = job.ScanSubmittedUtc is null
+                || (DeezSpoTag.Web.Services.MediaServerLibraryRefreshService.IsScopeTrackedService(job.TargetService)
+                    && await HasVersionUncoveredPathsAsync(job, cancellationToken));
+            if (mustSubmitScan)
+            {
+                DeezSpoTag.Web.Services.MediaServerLibraryRefreshService.DestinationRefreshSubmission submission;
+                _logger.LogInformation(
+                    "Media-server refresh job {JobId} submitting scoped {Service} scan for folder {FolderId} with {PathCount} changed path(s).",
+                    job.Id, job.TargetService, job.DestinationFolderId, job.ChangedFilePaths.Count);
+                try
+                {
+                    submission = await _refreshService.RequestDestinationLibraryRefreshAsync(
+                        job.TargetService,
+                        job.DestinationFolderId,
+                        job.ChangedFilePaths,
+                        cancellationToken,
+                        job.SubmittedScopePaths);
+                }
+                catch (InvalidOperationException ex)
+                {
+                    await RetryAsync(
+                        job,
+                        ex.Message,
+                        job.ChangedFilePaths,
+                        job.RequestedTrackIds,
+                        cancellationToken: cancellationToken);
+                    return;
+                }
+                if (!submission.AllSucceeded)
+                {
+                    await RetryAsync(
+                        job,
+                        $"{job.TargetService} accepted only part of the destination scope; rejected directories remain pending.",
+                        submission.FailedPaths,
+                        job.RequestedTrackIds,
+                        submittedScanScopes: submission.SubmittedScopes,
+                        submittedScopePaths: submission.SubmittedPaths,
+                        cancellationToken: cancellationToken);
+                    return;
+                }
+
+                await _repository.MarkMediaServerRefreshScanSubmittedAsync(
+                    job.Id,
+                    _leaseOwner,
+                    now,
+                    now.Add(IdentityImportDeadline),
+                    cancellationToken);
+                await RetryAsync(
+                    job,
+                    $"{job.TargetService} scan submitted; waiting for the server to finish indexing.",
+                    job.ChangedFilePaths,
+                    job.RequestedTrackIds,
+                    submittedScanScopes: submission.SubmittedScopes,
+                    submittedScopePaths: submission.SubmittedPaths,
+                    cancellationToken: cancellationToken);
+                return;
+            }
+
             var deadlineUtc = job.DeadlineUtc ?? now.Add(IdentityImportDeadline);
             if (now >= deadlineUtc)
             {
@@ -268,34 +344,6 @@ public sealed class MediaServerRefreshOutboxService : BackgroundService
                 return;
             }
 
-            if (job.ScanSubmittedUtc is null)
-            {
-                var submitted = await _refreshService.RequestLibraryRefreshAsync(
-                    job.TargetService,
-                    cancellationToken);
-                if (!submitted)
-                {
-                    await RetryScanSubmissionAsync(
-                        job,
-                        $"{job.TargetService} rejected the library refresh request.",
-                        cancellationToken);
-                    return;
-                }
-
-                await _repository.MarkMediaServerRefreshScanSubmittedAsync(
-                    job.Id,
-                    _leaseOwner,
-                    now,
-                    cancellationToken);
-                await RetryAsync(
-                    job,
-                    $"{job.TargetService} scan submitted; waiting for the server to finish indexing.",
-                    job.ChangedFilePaths,
-                    job.RequestedTrackIds,
-                    cancellationToken);
-                return;
-            }
-
             if (await _refreshService.IsLibraryScanRunningAsync(job.TargetService, cancellationToken))
             {
                 await RetryAsync(
@@ -303,7 +351,7 @@ public sealed class MediaServerRefreshOutboxService : BackgroundService
                     $"Waiting for the {job.TargetService} scan to finish indexing.",
                     job.ChangedFilePaths,
                     job.RequestedTrackIds,
-                    cancellationToken);
+                    cancellationToken: cancellationToken);
                 return;
             }
 
@@ -332,7 +380,7 @@ public sealed class MediaServerRefreshOutboxService : BackgroundService
                 verification.Error,
                 verification.RemainingPaths,
                 verification.RemainingTrackIds,
-                cancellationToken);
+                cancellationToken: cancellationToken);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -347,7 +395,7 @@ public sealed class MediaServerRefreshOutboxService : BackgroundService
                     "Interrupted; will resume waiting for the server index.",
                     job.ChangedFilePaths,
                     job.RequestedTrackIds,
-                    CancellationToken.None);
+                    cancellationToken: CancellationToken.None);
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
@@ -374,9 +422,33 @@ public sealed class MediaServerRefreshOutboxService : BackgroundService
                     ex.Message,
                     job.ChangedFilePaths,
                     job.RequestedTrackIds,
-                    cancellationToken);
+                    cancellationToken: cancellationToken);
             }
         }
+    }
+
+    /// <summary>
+    /// True when a scan has already been accepted but a queued file's current version is not
+    /// settled across every responsible scope. In-place enrichment rewrites existing files and a
+    /// partially rejected rescan leaves a responsible scope stale, so identity polling must resume
+    /// submission for those changed generations instead of verifying stale acknowledgements;
+    /// unchanged duplicate deliveries stay settled and are not rescanned.
+    /// </summary>
+    private async Task<bool> HasVersionUncoveredPathsAsync(
+        MediaServerRefreshOutboxDto job,
+        CancellationToken cancellationToken)
+    {
+        if (job.ChangedFilePaths.Count == 0)
+        {
+            return false;
+        }
+        var currentVersions = await _repository.GetAudioFileVersionsByPathsAsync(
+            job.ChangedFilePaths, cancellationToken);
+        return job.ChangedFilePaths.Any(path =>
+            !DeezSpoTag.Web.Services.MediaServerLibraryRefreshService.IsPathVersionSettledForIdentityWait(
+                job.SubmittedScopePaths,
+                path,
+                currentVersions.TryGetValue(path, out var version) ? version : string.Empty));
     }
 
     private async Task<IdentityVerificationResult> RefreshAndVerifyRequestedIdentitiesAsync(
@@ -487,11 +559,15 @@ public sealed class MediaServerRefreshOutboxService : BackgroundService
         string error,
         IReadOnlyCollection<string> remainingPaths,
         IReadOnlyCollection<long> remainingTrackIds,
-        CancellationToken cancellationToken)
+        IReadOnlyCollection<string>? submittedScanScopes = null,
+        IReadOnlyDictionary<string, IReadOnlyDictionary<string, string>>? submittedScopePaths = null,
+        CancellationToken cancellationToken = default)
     {
         var attempt = job.AttemptCount + 1;
         var nextAttemptUtc = DateTimeOffset.UtcNow.Add(ResolveIdentityImportRetryDelay(attempt));
-        if (job.DeadlineUtc is { } deadline && nextAttemptUtc > deadline)
+        // Never schedule in the past for an already-expired window: that would hot-loop
+        // the outbox while the scan is disabled or its scope cannot be resolved.
+        if (job.DeadlineUtc is { } deadline && deadline > DateTimeOffset.UtcNow && nextAttemptUtc > deadline)
         {
             nextAttemptUtc = deadline;
         }
@@ -506,7 +582,9 @@ public sealed class MediaServerRefreshOutboxService : BackgroundService
             remainingTrackIds,
             cancellationToken,
             job.ChangedFilePaths,
-            job.RequestedTrackIds);
+            job.RequestedTrackIds,
+            submittedScanScopes,
+            submittedScopePaths);
     }
 
     private async Task RetryScanSubmissionAsync(

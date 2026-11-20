@@ -1190,7 +1190,9 @@ public sealed record MediaServerRefreshOutboxDto(
     string? LastError,
     DateTimeOffset UpdatedAt,
     DateTimeOffset? DeadlineUtc = null,
-    DateTimeOffset? ScanSubmittedUtc = null);
+    DateTimeOffset? ScanSubmittedUtc = null,
+    IReadOnlyList<string> SubmittedScanScopes = null!,
+    IReadOnlyDictionary<string, IReadOnlyDictionary<string, string>> SubmittedScopePaths = null!);
 
 public sealed record MediaServerIdentityRefreshFile(
     long TrackId,

@@ -195,6 +195,8 @@ if [[ "$MODE" == "changed" ]]; then
         add_tests_matching '^(Jellyfin|PlaylistSyncReadiness|NavidromeIdentityReconciliation|LibraryScanTriggerGuardrail)' ;;
       DeezSpoTag.Integrations/Navidrome/NavidromeApiClient.cs)
         add_tests_matching '^(Navidrome|PlaylistSyncReadiness|LibraryScanTriggerGuardrail)' ;;
+      DeezSpoTag.Web/Controllers/Api/MediaServerScanApiController.cs)
+        add_tests_matching '^(PlexDestinationScan|LibraryScanTriggerGuardrail)Test$' ;;
       DeezSpoTag.Web/Services/MediaServerLibraryRefreshService.cs|DeezSpoTag.Web/Services/MediaServerRefreshOutboxService.cs)
         add_tests_matching '^(NavidromeIdentityReconciliation|LibraryScanTriggerGuardrail|LibraryRepositoryCoverage|PlaylistSyncReadiness)Test$' ;;
       DeezSpoTag.Web/wwwroot/js/library-apple-extras.js)

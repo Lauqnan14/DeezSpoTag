@@ -149,7 +149,6 @@ public partial class AutoTagService
         var autoMove = await RunFinalAutoMoveAsync(job, path, configPath, fileOutcomes, CancellationToken.None);
         if (autoMove.Completed)
         {
-            await TriggerPlexScanAfterMoveAsync(job, CancellationToken.None);
             await IngestKnownFilesAfterAutoMoveAsync(
                 job,
                 autoMove.Summary,

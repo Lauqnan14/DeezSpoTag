@@ -874,6 +874,8 @@ CREATE TABLE IF NOT EXISTS media_server_refresh_outbox (
     last_error TEXT,
     deadline_utc TEXT,
     scan_submitted_utc TEXT,
+    submitted_scan_scopes_json TEXT NOT NULL DEFAULT '[]',
+    submitted_scope_paths_json TEXT NOT NULL DEFAULT '{}',
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     UNIQUE (destination_folder_id, target_service)
@@ -881,6 +883,8 @@ CREATE TABLE IF NOT EXISTS media_server_refresh_outbox (
         await EnsureColumnAsync(connection, MediaServerRefreshOutboxTable, "requested_track_ids_json", "TEXT NOT NULL DEFAULT '[]'", cancellationToken);
         await EnsureColumnAsync(connection, MediaServerRefreshOutboxTable, "deadline_utc", TextType, cancellationToken);
         await EnsureColumnAsync(connection, MediaServerRefreshOutboxTable, "scan_submitted_utc", TextType, cancellationToken);
+        await EnsureColumnAsync(connection, MediaServerRefreshOutboxTable, "submitted_scan_scopes_json", "TEXT NOT NULL DEFAULT '[]'", cancellationToken);
+        await EnsureColumnAsync(connection, MediaServerRefreshOutboxTable, "submitted_scope_paths_json", "TEXT NOT NULL DEFAULT '{}'", cancellationToken);
         await EnsureIndexAsync(connection, "idx_media_server_refresh_outbox_due", MediaServerRefreshOutboxTable, "status, next_attempt_utc, lease_until_utc, id", unique: false, cancellationToken);
         await MigrateWeeklyRecommendationFolderScopeAsync(connection, cancellationToken);
         await RepairWeeklyRecommendationFolderProvenanceAsync(connection, cancellationToken);

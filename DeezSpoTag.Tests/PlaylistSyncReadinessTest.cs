@@ -290,6 +290,67 @@ public sealed class PlaylistSyncReadinessTest : IAsyncLifetime
             TrackCount: 1,
             CreatedAt: DateTimeOffset.UtcNow);
 
+    [Theory]
+    [InlineData("plex", false)]
+    [InlineData("jellyfin", true)]
+    [InlineData("navidrome", true)]
+    public async Task MissingTargetIdentity_DoesNotRequestPlexScanWithoutFileDelivery(
+        string targetService, bool expectsRefresh)
+    {
+        await using (var connection = new Microsoft.Data.Sqlite.SqliteConnection(
+            $"Data Source={Path.Join(_tempRoot, "library.db")}"))
+        {
+            await connection.OpenAsync();
+            await using var command = connection.CreateCommand();
+            command.CommandText = """
+                INSERT INTO folder(id,root_path,display_name,enabled) VALUES(7,'/music','Music',1);
+                INSERT INTO artist(id,name) VALUES(1,'Artist');
+                INSERT INTO album(id,artist_id,title) VALUES(1,1,'Album');
+                INSERT INTO track(id,album_id,title,duration_ms) VALUES(1,1,'Song',120000);
+                INSERT INTO audio_file(id,path,relative_path,folder_id,size,duration_ms)
+                    VALUES(1,'/music/Song.flac','Song.flac',7,1000,120000);
+                INSERT INTO track_local(track_id,audio_file_id) VALUES(1,1);
+                """;
+            await command.ExecuteNonQueryAsync();
+        }
+
+        var load = typeof(PlaylistSyncService).GetMethod(
+            "LoadTracksForSyncAsync", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        var loadTask = (Task)load.Invoke(_syncService, new object[]
+        {
+            CreatePlaylist(), new List<PlaylistTrackCandidate> { CreateCandidate() }, CancellationToken.None
+        })!;
+        await loadTask;
+        var loaded = loadTask.GetType().GetProperty("Result")!.GetValue(loadTask)!;
+        var tracks = loaded.GetType().GetField("Item1")!.GetValue(loaded)!;
+        var resolve = typeof(PlaylistSyncService).GetMethod(
+            "ResolveSharedTargetIdentitiesAsync", BindingFlags.Instance | BindingFlags.NonPublic)!;
+
+        for (var attempt = 0; attempt < 2; attempt++)
+        {
+            var pending = await (Task<IReadOnlyList<SharedIdentityResolveResult>>)resolve.Invoke(
+                _syncService, new object[] { targetService, tracks, new long[] { 1 }, CancellationToken.None })!;
+            Assert.Null(Assert.Single(pending).TargetItemId);
+        }
+
+        var refreshes = await _repository.GetMediaServerRefreshOutboxSummariesAsync();
+        if (expectsRefresh)
+        {
+            Assert.Equal(targetService, Assert.Single(refreshes).Service);
+        }
+        else
+        {
+            Assert.Empty(refreshes);
+        }
+
+        await _repository.UpsertMediaServerTrackMetadataAsync([
+            new MediaServerTrackMetadataUpsertDto(1, targetService, "stored-id", "/music/Song.flac", DateTimeOffset.UtcNow)
+        ]);
+        var resolved = await (Task<IReadOnlyList<SharedIdentityResolveResult>>)resolve.Invoke(
+            _syncService, new object[] { targetService, tracks, new long[] { 1 }, CancellationToken.None })!;
+        Assert.Equal("stored-id", Assert.Single(resolved).TargetItemId);
+    }
+
     [Fact]
     public async Task VerifiedSyncTrackIdentities_PreserveOrderAndDuplicatesWithoutRematchingLocalMetadata()
     {

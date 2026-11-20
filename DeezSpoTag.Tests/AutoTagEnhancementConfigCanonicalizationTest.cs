@@ -433,7 +433,8 @@ public sealed class AutoTagEnhancementConfigCanonicalizationTest
         Assert.Contains("gap-fill will use the selected folder.", prepareRunBody, StringComparison.Ordinal);
         Assert.Contains("if (missingTargets.Count > 0)", prepareRunBody, StringComparison.Ordinal);
         Assert.Contains("File.Exists", prepareRunBody, StringComparison.Ordinal);
-        Assert.Contains("RefreshConfiguredServersAsync", autoTagServiceSource, StringComparison.Ordinal);
+        Assert.Contains("RefreshAsync(service, refreshTimeout.Token)", autoTagServiceSource, StringComparison.Ordinal);
+        Assert.DoesNotContain("RefreshConfiguredServersAsync", autoTagServiceSource, StringComparison.Ordinal);
     }
 
     [Fact]

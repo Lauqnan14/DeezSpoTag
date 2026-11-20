@@ -269,6 +269,52 @@ public class PlexApiClient
         }
     }
 
+    /// <summary>Refreshes one music section for a single validated container directory.</summary>
+    public async Task<bool> RefreshLibrarySectionAsync(
+        string serverUrl,
+        string token,
+        string sectionKey,
+        string directoryPath,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(serverUrl) || string.IsNullOrWhiteSpace(token)
+            || string.IsNullOrWhiteSpace(sectionKey) || !IsValidPlexDirectory(directoryPath))
+        {
+            _logger.LogWarning("Skipping scoped Plex refresh: invalid section or directory.");
+            return false;
+        }
+
+        try
+        {
+            var encodedSection = Uri.EscapeDataString(sectionKey.Trim());
+            var encodedPath = Uri.EscapeDataString(directoryPath.Trim());
+            var encodedToken = Uri.EscapeDataString(token);
+            var url = $"{serverUrl.TrimEnd('/')}/library/sections/{encodedSection}/refresh"
+                + $"?force=1&path={encodedPath}&X-Plex-Token={encodedToken}";
+            var response = await _httpClient.GetAsync(url, cancellationToken);
+            if (!response.IsSuccessStatusCode)
+            {
+                _logger.LogWarning("Scoped Plex refresh failed for section {Section}: {Status}", sectionKey, (int)response.StatusCode);
+                return false;
+            }
+            return true;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogWarning(ex, "Scoped Plex refresh failed for section {Section}.", sectionKey);
+            return false;
+        }
+    }
+
+    private static bool IsValidPlexDirectory(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return false;
+        var trimmed = path.Trim();
+        var rooted = trimmed.StartsWith('/') || (trimmed.Length > 2 && trimmed[1] == ':');
+        if (!rooted || trimmed.Length <= 1) return false;
+        return trimmed.Split('/', '\\').All(segment => segment.Length == 0 || (segment != "." && segment != ".."));
+    }
+
     public async Task<bool> RefreshMetadataAsync(string serverUrl, string token, string ratingKey, CancellationToken cancellationToken = default)
     {
         try
@@ -1385,13 +1431,19 @@ public class PlexApiClient
                 }
 
                 var refreshing = directory.Attribute("refreshing")?.Value;
+                var locations = directory.Elements("Location")
+                    .Select(location => location.Attribute("path")?.Value ?? string.Empty)
+                    .Where(path => !string.IsNullOrWhiteSpace(path))
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .ToList();
                 sections.Add(new PlexLibrarySection
                 {
                     Key = key,
                     Title = directory.Attribute(TitleAttributeName)?.Value ?? string.Empty,
                     Type = directory.Attribute("type")?.Value ?? string.Empty,
                     Refreshing = string.Equals(refreshing, "1", StringComparison.Ordinal)
-                                 || string.Equals(refreshing, "true", StringComparison.OrdinalIgnoreCase)
+                                 || string.Equals(refreshing, "true", StringComparison.OrdinalIgnoreCase),
+                    Locations = locations
                 });
             }
 
@@ -3278,6 +3330,7 @@ public sealed record PlexPlaylistItemsResult(
 
 public class PlexLibrarySection
 {
+    public IReadOnlyList<string> Locations { get; set; } = Array.Empty<string>();
     public string Key { get; set; } = "";
     public string Title { get; set; } = "";
     public string Type { get; set; } = "";

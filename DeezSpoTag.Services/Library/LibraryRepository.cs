@@ -4928,6 +4928,42 @@ ON CONFLICT(track_id) DO UPDATE SET
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
+    /// <summary>
+    /// Returns a cheap audio-file version fingerprint (size|mtime) per exact path, used to bind
+    /// scan acknowledgements to the file generation they actually covered.
+    /// </summary>
+    public async Task<IReadOnlyDictionary<string, string>> GetAudioFileVersionsByPathsAsync(
+        IReadOnlyCollection<string> filePaths,
+        CancellationToken cancellationToken = default)
+    {
+        var requestedPaths = filePaths
+            .Select(static path => (path ?? string.Empty).Trim())
+            .Where(static path => !string.IsNullOrWhiteSpace(path))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        var result = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        if (requestedPaths.Count == 0)
+        {
+            return result;
+        }
+
+        await using var connection = await OpenConnectionAsync(cancellationToken);
+        var parameterNames = string.Join(", ", requestedPaths.Select(static (_, index) => $"@path{index}"));
+        await using var command = new SqliteCommand(
+            $"SELECT path, CAST(COALESCE(size, -1) AS TEXT) || '|' || COALESCE(mtime, '') FROM audio_file WHERE path IN ({parameterNames});",
+            connection);
+        for (var index = 0; index < requestedPaths.Count; index++)
+        {
+            command.Parameters.AddWithValue($"@path{index}", requestedPaths[index]);
+        }
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            result[reader.GetString(0)] = reader.GetString(1);
+        }
+        return result;
+    }
+
     public async Task<IReadOnlyDictionary<string, long>> GetTrackIdsByFilePathsAsync(
         IReadOnlyCollection<string> filePaths,
         CancellationToken cancellationToken = default)
@@ -16019,6 +16055,8 @@ ON CONFLICT(destination_folder_id,target_service) DO UPDATE SET
     next_attempt_utc=excluded.next_attempt_utc,
     deadline_utc=excluded.deadline_utc,
     scan_submitted_utc=excluded.scan_submitted_utc,
+    submitted_scan_scopes_json=CASE WHEN @restartJob THEN '[]' ELSE media_server_refresh_outbox.submitted_scan_scopes_json END,
+    submitted_scope_paths_json=CASE WHEN @restartJob THEN '{}' ELSE media_server_refresh_outbox.submitted_scope_paths_json END,
     lease_owner=CASE WHEN excluded.status='processing' THEN media_server_refresh_outbox.lease_owner ELSE NULL END,
     lease_until_utc=CASE WHEN excluded.status='processing' THEN media_server_refresh_outbox.lease_until_utc ELSE NULL END,
     last_error=CASE WHEN excluded.attempt_count=0 THEN NULL ELSE media_server_refresh_outbox.last_error END,
@@ -16032,6 +16070,7 @@ ON CONFLICT(destination_folder_id,target_service) DO UPDATE SET
         command.Parameters.AddWithValue("nextAttemptUtc", nextAttemptUtc.ToString("O"));
         command.Parameters.AddWithValue("deadlineUtc", deadlineUtc.ToString("O"));
         command.Parameters.AddWithValue("scanSubmittedUtc", (object?)scanSubmittedUtc?.ToString("O") ?? DBNull.Value);
+        command.Parameters.AddWithValue("restartJob", restartJob);
         await command.ExecuteNonQueryAsync(cancellationToken);
         await transaction.CommitAsync(cancellationToken);
     }
@@ -16048,7 +16087,7 @@ ON CONFLICT(destination_folder_id,target_service) DO UPDATE SET
         await using var connection = await OpenConnectionAsync(cancellationToken);
         await using var command = new SqliteCommand(@"
 SELECT id,destination_folder_id,target_service,changed_file_paths_json,requested_track_ids_json,status,attempt_count,
-       next_attempt_utc,lease_owner,lease_until_utc,last_error,updated_at,deadline_utc,scan_submitted_utc
+       next_attempt_utc,lease_owner,lease_until_utc,last_error,updated_at,deadline_utc,scan_submitted_utc,submitted_scan_scopes_json,submitted_scope_paths_json
 FROM media_server_refresh_outbox
 WHERE id=@id;", connection);
         command.Parameters.AddWithValue("id", id);
@@ -16061,21 +16100,73 @@ WHERE id=@id;", connection);
         return ReadMediaServerRefreshOutbox(reader);
     }
 
+    /// <summary>Releases an expired identity window while automatic scans are disabled.</summary>
+    public async Task<bool> ClearMediaServerRefreshDeadlineAsync(
+        long id,
+        CancellationToken cancellationToken = default)
+    {
+        await using var connection = await OpenConnectionAsync(cancellationToken);
+        await using var command = new SqliteCommand(
+            "UPDATE media_server_refresh_outbox SET deadline_utc=NULL WHERE id=@id;", connection);
+        command.Parameters.AddWithValue("id", id);
+        return await command.ExecuteNonQueryAsync(cancellationToken) > 0;
+    }
+
     public async Task<bool> MarkMediaServerRefreshScanSubmittedAsync(
         long id,
         string leaseOwner,
         DateTimeOffset submittedUtc,
+        DateTimeOffset? deadlineUtc = null,
         CancellationToken cancellationToken = default)
     {
         await using var connection = await OpenConnectionAsync(cancellationToken);
         await using var command = new SqliteCommand(@"
 UPDATE media_server_refresh_outbox
-SET scan_submitted_utc=@submittedUtc,updated_at=CURRENT_TIMESTAMP
+SET scan_submitted_utc=@submittedUtc,
+    deadline_utc=CASE WHEN @deadlineUtc IS NULL THEN deadline_utc ELSE @deadlineUtc END,
+    updated_at=CURRENT_TIMESTAMP
 WHERE id=@id AND lease_owner=@leaseOwner;", connection);
         command.Parameters.AddWithValue("id", id);
         command.Parameters.AddWithValue("leaseOwner", leaseOwner);
         command.Parameters.AddWithValue("submittedUtc", submittedUtc.ToString("O"));
+        command.Parameters.AddWithValue("deadlineUtc", deadlineUtc is null ? DBNull.Value : ((DateTimeOffset)deadlineUtc).ToString("O"));
         return await command.ExecuteNonQueryAsync(cancellationToken) > 0;
+    }
+
+    /// <summary>
+    /// Per-scope acknowledgement coverage: scope key to a map of changed path to the audio-file
+    /// version (size|mtime) its accepted scan covered. Legacy snapshots without per-path version
+    /// binding carry no usable acknowledgements and yield conservative rescans.
+    /// </summary>
+    private static IReadOnlyDictionary<string, IReadOnlyDictionary<string, string>> ParseSubmittedScopeCoverage(string json)
+    {
+        var result = new Dictionary<string, IReadOnlyDictionary<string, string>>(StringComparer.OrdinalIgnoreCase);
+        if (string.IsNullOrWhiteSpace(json))
+        {
+            return result;
+        }
+        using var document = JsonDocument.Parse(json);
+        if (document.RootElement.ValueKind != JsonValueKind.Object)
+        {
+            return result;
+        }
+        foreach (var scopeProperty in document.RootElement.EnumerateObject())
+        {
+            if (scopeProperty.Value.ValueKind != JsonValueKind.Object)
+            {
+                continue;
+            }
+            var pathVersions = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var pathProperty in scopeProperty.Value.EnumerateObject())
+            {
+                if (pathProperty.Value.ValueKind == JsonValueKind.String)
+                {
+                    pathVersions[pathProperty.Name] = pathProperty.Value.GetString() ?? string.Empty;
+                }
+            }
+            result[scopeProperty.Name] = pathVersions;
+        }
+        return result;
     }
 
     private static MediaServerRefreshOutboxDto ReadMediaServerRefreshOutbox(SqliteDataReader reader)
@@ -16093,7 +16184,13 @@ WHERE id=@id AND lease_owner=@leaseOwner;", connection);
             reader.IsDBNull(10) ? null : reader.GetString(10),
             ParseDateTimeOffsetInvariant(reader.GetString(11)),
             reader.FieldCount > 12 && !reader.IsDBNull(12) ? ParseDateTimeOffsetInvariant(reader.GetString(12)) : null,
-            reader.FieldCount > 13 && !reader.IsDBNull(13) ? ParseDateTimeOffsetInvariant(reader.GetString(13)) : null);
+            reader.FieldCount > 13 && !reader.IsDBNull(13) ? ParseDateTimeOffsetInvariant(reader.GetString(13)) : null,
+            reader.FieldCount > 14 && !reader.IsDBNull(14)
+                ? JsonSerializer.Deserialize<List<string>>(reader.GetString(14)) ?? []
+                : [],
+            reader.FieldCount > 15 && !reader.IsDBNull(15)
+                ? ParseSubmittedScopeCoverage(reader.GetString(15))
+                : new Dictionary<string, IReadOnlyDictionary<string, string>>());
 
     public async Task<IReadOnlyList<MediaServerRefreshOutboxDto>> ClaimDueMediaServerRefreshesAsync(
         int limit,
@@ -16114,7 +16211,7 @@ WHERE id IN (
     ORDER BY next_attempt_utc,id LIMIT @limit
 )
 RETURNING id,destination_folder_id,target_service,changed_file_paths_json,requested_track_ids_json,status,attempt_count,
-          next_attempt_utc,lease_owner,lease_until_utc,last_error,updated_at,deadline_utc,scan_submitted_utc;", connection, transaction);
+          next_attempt_utc,lease_owner,lease_until_utc,last_error,updated_at,deadline_utc,scan_submitted_utc,submitted_scan_scopes_json,submitted_scope_paths_json;", connection, transaction);
         command.Parameters.AddWithValue("leaseOwner", leaseOwner.Trim());
         command.Parameters.AddWithValue("leaseUntilUtc", (DateTimeOffset.UtcNow + lease).ToString("O"));
         command.Parameters.AddWithValue("limit", Math.Clamp(limit, 1, 25));
@@ -16190,12 +16287,16 @@ FROM remaining r WHERE media_server_refresh_outbox.id=r.id;", connection);
         IReadOnlyCollection<long>? requestedTrackIds,
         CancellationToken cancellationToken = default,
         IReadOnlyCollection<string>? processedPaths = null,
-        IReadOnlyCollection<long>? processedTrackIds = null)
+        IReadOnlyCollection<long>? processedTrackIds = null,
+        IReadOnlyCollection<string>? submittedScanScopes = null,
+        IReadOnlyDictionary<string, IReadOnlyDictionary<string, string>>? submittedScopePaths = null)
     {
         await using var connection = await OpenConnectionAsync(cancellationToken);
         await using var command = new SqliteCommand(@"
 UPDATE media_server_refresh_outbox
 SET status='retry',attempt_count=@attemptCount,next_attempt_utc=@nextAttemptUtc,
+    submitted_scan_scopes_json=CASE WHEN @scopes IS NULL THEN submitted_scan_scopes_json ELSE @scopes END,
+    submitted_scope_paths_json=CASE WHEN @scopePaths IS NULL THEN submitted_scope_paths_json ELSE @scopePaths END,
     scan_submitted_utc=CASE WHEN
       (@processedPaths IS NOT NULL AND EXISTS(SELECT 1 FROM json_each(changed_file_paths_json) WHERE lower(value) NOT IN (SELECT lower(value) FROM json_each(@processedPaths))))
       OR (@processedTrackIds IS NOT NULL AND EXISTS(SELECT 1 FROM json_each(requested_track_ids_json) WHERE value NOT IN (SELECT value FROM json_each(@processedTrackIds))))
@@ -16230,6 +16331,8 @@ WHERE id=@id AND lease_owner=@leaseOwner;", connection);
                 : JsonSerializer.Serialize(requestedTrackIds.Where(static trackId => trackId > 0).Distinct()));
         command.Parameters.AddWithValue("processedPaths", processedPaths is null ? DBNull.Value : JsonSerializer.Serialize(processedPaths));
         command.Parameters.AddWithValue("processedTrackIds", processedTrackIds is null ? DBNull.Value : JsonSerializer.Serialize(processedTrackIds));
+        command.Parameters.AddWithValue("scopes", submittedScanScopes is null ? DBNull.Value : JsonSerializer.Serialize(submittedScanScopes));
+        command.Parameters.AddWithValue("scopePaths", submittedScopePaths is null ? DBNull.Value : JsonSerializer.Serialize(submittedScopePaths));
         return await command.ExecuteNonQueryAsync(cancellationToken) > 0;
     }
     public async Task<bool> FailMediaServerRefreshAsync(

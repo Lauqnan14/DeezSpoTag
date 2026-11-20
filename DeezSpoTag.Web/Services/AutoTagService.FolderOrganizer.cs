@@ -172,6 +172,50 @@ public partial class AutoTagService
         AppendLog(job, $"post auto-move direct library ingestion skipped (no changed file paths; folders={string.Join(", ", changedFolderIds)}, moved={autoMoveSummary.MovedCount}, skipped={autoMoveSummary.SkippedCount}, failed={autoMoveSummary.FailedCount})");
     }
 
+    /// <summary>
+    /// In-place enrichment changes files without an auto-move. Those files still need local
+    /// ingestion and one destination-scoped outbox job; failed or non-library files are skipped.
+    /// </summary>
+    private async Task IngestInPlaceEnhancedFilesAsync(AutoTagJob job, CancellationToken cancellationToken)
+    {
+        var enhancedPaths = job.EnhancedFilePaths
+            .Where(path => !string.IsNullOrWhiteSpace(path) && File.Exists(path))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        if (enhancedPaths.Count == 0)
+        {
+            return;
+        }
+
+        var folders = await _libraryRepository.GetFoldersAsync(cancellationToken);
+        var byFolder = new Dictionary<long, List<string>>();
+        foreach (var path in enhancedPaths)
+        {
+            var normalized = Path.GetFullPath(path);
+            foreach (var folder in folders.Where(folder => folder.Id > 0 && !string.IsNullOrWhiteSpace(folder.RootPath)))
+            {
+                var root = Path.GetFullPath(folder.RootPath);
+                if (normalized.StartsWith(root.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
+                        + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+                {
+                    if (!byFolder.TryGetValue(folder.Id, out var list)) byFolder[folder.Id] = list = [];
+                    list.Add(normalized);
+                    break;
+                }
+            }
+        }
+        if (byFolder.Count == 0)
+        {
+            return;
+        }
+
+        var ingestion = await _knownFileIngestionService.IngestAndVerifyAsync(byFolder, cancellationToken);
+        if (ingestion.IngestedFilePaths.Count == 0)
+        {
+            AppendLog(job, "in-place enhancement ingestion reported no verified library paths.");
+        }
+    }
+
     private static void AddMatchingLibraryFolders(
         string destinationRoot,
         IReadOnlyCollection<FolderDto> folders,

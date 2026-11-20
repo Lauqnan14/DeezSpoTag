@@ -1,6 +1,7 @@
 using System;
 using System.Net;
 using System.Net.Http;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using DeezSpoTag.Integrations.Plex;
@@ -131,6 +132,67 @@ public sealed class PlexApiClientTimeoutHandlingTest
             cancellationToken.ThrowIfCancellationRequested();
             return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK));
         }
+    }
+
+    [Fact]
+    public async Task RefreshLibrarySectionAsync_SendsEncodedPathWithinSelectedSection()
+    {
+        using var handler = new CaptureRequestHandler();
+        using var httpClient = new HttpClient(handler);
+        var client = new PlexApiClient(NullLogger<PlexApiClient>.Instance, httpClient);
+
+        var refreshed = await client.RefreshLibrarySectionAsync(
+            "http://plex.local:32400", "tok en", "7", "/music/Artist's Album", CancellationToken.None);
+
+        Assert.True(refreshed);
+        var url = handler.LastRequest!.RequestUri!.ToString();
+        Assert.Contains("/library/sections/7/refresh", url, StringComparison.Ordinal);
+        Assert.Contains("force=1", url, StringComparison.Ordinal);
+        var query = new Uri(url).Query.TrimStart('?').Split('&')
+            .Select(pair => pair.Split('=', 2))
+            .ToDictionary(pair => pair[0], pair => pair.Length > 1 ? pair[1] : string.Empty);
+        Assert.Equal("/music/Artist's Album", Uri.UnescapeDataString(query["path"]));
+        Assert.Equal("tok en", Uri.UnescapeDataString(query["X-Plex-Token"]));
+        Assert.DoesNotContain("/all", url, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("music/Artist")]
+    [InlineData("/music/../private")]
+    [InlineData("/")]
+    public async Task RefreshLibrarySectionAsync_RejectsInvalidDirectory(string path)
+    {
+        using var handler = new CaptureRequestHandler();
+        using var httpClient = new HttpClient(handler);
+        var client = new PlexApiClient(NullLogger<PlexApiClient>.Instance, httpClient);
+
+        Assert.False(await client.RefreshLibrarySectionAsync(
+            "http://plex.local:32400", "token", "7", path, CancellationToken.None));
+        Assert.Null(handler.LastRequest);
+    }
+
+    [Fact]
+    public async Task GetLibrarySectionsAsync_RetainsDistinctLocationRoots()
+    {
+        const string xml = """
+            <MediaContainer size="2">
+              <Directory key="7" type="artist" title="Music" refreshing="0">
+                <Location path="/music"/>
+                <Location path="/music2"/>
+                <Location path="/music"/>
+              </Directory>
+              <Directory key="8" type="movie" title="Films"/>
+            </MediaContainer>
+            """;
+        using var httpClient = new HttpClient(new XmlHandler(xml));
+        var client = new PlexApiClient(NullLogger<PlexApiClient>.Instance, httpClient);
+
+        var sections = await client.GetLibrarySectionsAsync("http://plex.local:32400", "token", CancellationToken.None);
+
+        var music = Assert.Single(sections, section => section.Key == "7");
+        Assert.Equal(new[] { "/music", "/music2" }, music.Locations);
+        Assert.Empty(sections.Single(section => section.Key == "8").Locations);
     }
 
     private sealed class CaptureRequestHandler : HttpMessageHandler

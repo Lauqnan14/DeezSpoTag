@@ -1787,6 +1787,11 @@
             </div>
             <div class="settings-content">
 	                <div class="switch-row">
+	                    <div class="checkbox-group">
+                            <div class="checkbox-item"><input type="checkbox" id="plexAutomaticLibraryScanEnabled">
+                            <label for="plexAutomaticLibraryScanEnabled">Enable automatic destination-scoped Plex library scans</label></div>
+                        </div>
+                        <div class="warning-text" data-tooltip-target="plexAutomaticLibraryScanEnabled">When off, moved files are still ingested locally and Plex track IDs already imported remain available; automatic Plex scan requests stop, including pending/replayed jobs.</div>
 	                    <label class="switch-label" for="watchEnabled">Enable Watchlist</label>
 	                    <span class="switch">
 	                        <input type="checkbox" id="watchEnabled">
@@ -5015,6 +5020,7 @@ function loadSettings(settings) {
     setFieldValue('videoTitleTemplate', video.titleTemplate || '%title%');
     initLibraryFolderDestinationDropdowns();
 
+    setCheckboxValue('plexAutomaticLibraryScanEnabled', settings.plexAutomaticLibraryScanEnabled !== false);
     setCheckboxValue('watchEnabled', settings.watchEnabled);
     setFieldValue('watchPollIntervalSeconds', settings.watchPollIntervalSeconds);
     setFieldValue('watchMaxItemsPerRun', settings.watchMaxItemsPerRun);
@@ -5412,6 +5418,7 @@ function collectFormData() {
         },
         mvFileFormat: getValue('mvFileFormat', baseSettings.mvFileFormat || '{ArtistName} - {VideoName} [{ReleaseYear}]'),
 
+        plexAutomaticLibraryScanEnabled: getChecked('plexAutomaticLibraryScanEnabled', baseSettings.plexAutomaticLibraryScanEnabled !== false),
         watchEnabled: getChecked('watchEnabled', baseSettings.watchEnabled ?? false),
         watchPollIntervalSeconds: getNumber('watchPollIntervalSeconds', baseSettings.watchPollIntervalSeconds ?? 21600),
         watchMaxItemsPerRun: getNumber('watchMaxItemsPerRun', baseSettings.watchMaxItemsPerRun ?? 50),

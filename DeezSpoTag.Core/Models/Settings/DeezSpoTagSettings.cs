@@ -279,6 +279,9 @@ public class DeezSpoTagSettings
     public string ApiToken { get; set; } = string.Empty;
 
     // Watchlist settings
+    // Automatic Plex discovery scans are destination-scoped and default on to preserve existing behaviour.
+    public bool PlexAutomaticLibraryScanEnabled { get; set; } = true;
+
     public bool WatchEnabled { get; set; } = false;
     public const int MinimumWatchPollIntervalSeconds = 6 * 60 * 60;
 

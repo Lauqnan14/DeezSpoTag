@@ -1942,7 +1942,8 @@ public sealed class PlaylistSyncService
 
         if (force)
         {
-            foreach (var service in services)
+            foreach (var service in services.Where(service =>
+                         !string.Equals(service, PlexService, StringComparison.OrdinalIgnoreCase)))
             {
                 await _mediaServerRefreshService.RefreshAsync(service, cancellationToken);
             }
@@ -2015,7 +2016,8 @@ public sealed class PlaylistSyncService
 
         if (force)
         {
-            foreach (var service in services)
+            foreach (var service in services.Where(service =>
+                         !string.Equals(service, PlexService, StringComparison.OrdinalIgnoreCase)))
             {
                 await _mediaServerRefreshService.RefreshAsync(service, cancellationToken);
             }
@@ -5602,7 +5604,10 @@ public sealed class PlaylistSyncService
             .Where(static item => string.IsNullOrWhiteSpace(item.TargetItemId))
             .Select(static item => item.LocalTrackId)
             .ToList();
-        if (pendingIds.Count > 0)
+        // Plex scans are requested by verified file delivery/enrichment, not by playlist
+        // polling for missing IDs. Keep the identity pending and reuse it once imported.
+        if (pendingIds.Count > 0
+            && !string.Equals(targetService, PlexService, StringComparison.OrdinalIgnoreCase))
         {
             var refreshFiles = await _libraryRepository.GetMediaServerIdentityRefreshFilesAsync(
                 pendingIds,

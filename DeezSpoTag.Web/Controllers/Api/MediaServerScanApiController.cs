@@ -16,17 +16,20 @@ public class MediaServerScanApiController : ControllerBase
     private readonly PlexApiClient _plexApiClient;
     private readonly JellyfinApiClient _jellyfinApiClient;
     private readonly PlaylistSyncService _playlistSyncService;
+    private readonly MediaServerLibraryRefreshService? _refreshService;
 
     public MediaServerScanApiController(
         PlatformAuthService authService,
         PlexApiClient plexApiClient,
         JellyfinApiClient jellyfinApiClient,
-        PlaylistSyncService playlistSyncService)
+        PlaylistSyncService playlistSyncService,
+        MediaServerLibraryRefreshService? refreshService = null)
     {
         _authService = authService;
         _plexApiClient = plexApiClient;
         _jellyfinApiClient = jellyfinApiClient;
         _playlistSyncService = playlistSyncService;
+        _refreshService = refreshService;
     }
 
     /// <summary>
@@ -46,9 +49,39 @@ public class MediaServerScanApiController : ControllerBase
             .Select(target => new { value = target, label = MediaServerTargetServices.Label(target) }));
     }
 
+    public sealed record MediaServerScanRequest(
+        string? Destination,
+        long? DestinationFolderId = null,
+        IReadOnlyList<string>? ChangedPaths = null);
+
     [HttpPost("scan")]
-    public async Task<IActionResult> Scan(CancellationToken cancellationToken)
+    public async Task<IActionResult> Scan(
+        [FromBody] MediaServerScanRequest? request,
+        CancellationToken cancellationToken)
     {
+        var destination = (request?.Destination ?? string.Empty).Trim();
+        if (string.IsNullOrWhiteSpace(destination))
+        {
+            return BadRequest("A destination is required. Automatic scans are destination-scoped.");
+        }
+
+        if (string.Equals(destination, "plex", StringComparison.OrdinalIgnoreCase))
+        {
+            if (request!.DestinationFolderId is not > 0 || request.ChangedPaths is not { Count: > 0 })
+            {
+                return BadRequest("A Plex scan requires a destination folder and changed paths.");
+            }
+            var submission = _refreshService is null
+                ? null
+                : await _refreshService.RequestDestinationLibraryRefreshAsync(
+                    "plex", request.DestinationFolderId.Value, request.ChangedPaths, cancellationToken);
+            if (submission is null || !submission.AllSucceeded)
+            {
+                return BadRequest("No destination-scoped Plex library matched the changed paths.");
+            }
+            return Ok(new { success = true, destination = "plex", refreshed = 1 });
+        }
+
         var state = await _authService.LoadAsync();
         var plex = state.Plex;
         var jellyfin = state.Jellyfin;
@@ -59,19 +92,8 @@ public class MediaServerScanApiController : ControllerBase
 
         var refreshed = 0;
         var messages = new List<string>();
-        if (HasConfiguredServer(plex?.Url, plex?.Token))
-        {
-            var plexUrl = plex!.Url!;
-            var plexToken = plex.Token!;
-            var plexResult = await RefreshPlexAsync(plexUrl, plexToken, cancellationToken);
-            refreshed += plexResult.Refreshed;
-            if (!string.IsNullOrWhiteSpace(plexResult.Message))
-            {
-                messages.Add(plexResult.Message);
-            }
-        }
-
-        if (HasConfiguredServer(jellyfin?.Url, jellyfin?.ApiKey))
+        if (string.Equals(destination, "jellyfin", StringComparison.OrdinalIgnoreCase)
+            && HasConfiguredServer(jellyfin?.Url, jellyfin?.ApiKey))
         {
             var jellyfinUrl = jellyfin!.Url!;
             var jellyfinApiKey = jellyfin.ApiKey!;

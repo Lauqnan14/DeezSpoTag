@@ -287,17 +287,6 @@ public partial class AutoTagService
         };
     }
 
-    private async Task<bool> TriggerPlexScanAfterMoveAsync(AutoTagJob job, CancellationToken cancellationToken)
-    {
-        var plex = await LoadConfiguredPlexForScanAsync(job);
-        if (plex == null)
-        {
-            return false;
-        }
-
-        return await TriggerPlexScanAsync(job, plex, "after auto-move", cancellationToken);
-    }
-
     private async Task<bool> TriggerPlexScanAsync(
         AutoTagJob job,
         PlexAuth plex,

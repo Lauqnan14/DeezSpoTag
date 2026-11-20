@@ -399,14 +399,25 @@ public sealed class LibraryScanTriggerGuardrailTest
 
         Assert.Contains("public List<string> EnhancedFilePaths", source, StringComparison.Ordinal);
         Assert.Contains("TrackEnhancedFilePath(job, stageName, status)", source, StringComparison.Ordinal);
-        Assert.Contains("RefreshConfiguredServersAsync", source, StringComparison.Ordinal);
-        Assert.Contains("updateTrackIndex: false", source, StringComparison.Ordinal);
+        Assert.Contains("GetConfiguredServicesAsync()", source, StringComparison.Ordinal);
+        Assert.Contains("RefreshAsync(service, refreshTimeout.Token)", source, StringComparison.Ordinal);
+        Assert.DoesNotContain("RefreshConfiguredServersAsync", source, StringComparison.Ordinal);
         Assert.Contains("not waiting for a full library reindex", source, StringComparison.Ordinal);
         Assert.DoesNotContain("RefreshEnhancementLibraryIndexAsync", source, StringComparison.Ordinal);
         Assert.DoesNotContain("final-library-reindex", workflowSource, StringComparison.Ordinal);
         Assert.DoesNotContain("library-index-refresh", workflowSource, StringComparison.Ordinal);
         Assert.DoesNotContain("RunFolderScanAndWaitAsync", workflowSource, StringComparison.Ordinal);
         Assert.DoesNotContain("QueueEnhancementPlexRefreshBatchIfDue", source, StringComparison.Ordinal);
+        Assert.Contains("IngestInPlaceEnhancedFilesAsync", source, StringComparison.Ordinal);
+        Assert.DoesNotContain("TriggerPlexScanAfterMoveAsync", source, StringComparison.Ordinal);
+        var organizerSource = ReadSource("DeezSpoTag.Web", "Services", "AutoTagService.FolderOrganizer.cs");
+        Assert.Contains("IngestAndVerifyAsync", organizerSource, StringComparison.Ordinal);
+        Assert.DoesNotContain("EnqueueTargetAsync", organizerSource, StringComparison.Ordinal);
+        var syncSource = ReadSource("DeezSpoTag.Web", "Services", "PlaylistSyncService.cs");
+        Assert.Contains("if (force)", syncSource, StringComparison.Ordinal);
+        Assert.Contains("!string.Equals(service, PlexService, StringComparison.OrdinalIgnoreCase)", syncSource, StringComparison.Ordinal);
+        Assert.Contains("RefreshAsync(service, cancellationToken)", syncSource, StringComparison.Ordinal);
+
         Assert.DoesNotContain("TriggerTargetedPlexRefreshForEnhancedFilesAsync", source, StringComparison.Ordinal);
         Assert.DoesNotContain("LastPlexRefreshEnhancedFileCount", source, StringComparison.Ordinal);
         Assert.Contains("_jobCancellationSources", source, StringComparison.Ordinal);

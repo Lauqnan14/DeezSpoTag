@@ -329,10 +329,6 @@ public partial class AutoTagService
         var hasEnhancementWork = context.IncludesEnhancementStage
             || context.IncludesEnhancementWorkflows
             || isExternalFileEnrichment;
-        if (autoMove.Completed && !isExternalFileEnrichment)
-        {
-            await TriggerPlexScanAfterMoveAsync(job, cancellationToken);
-        }
         if (!isExternalFileEnrichment)
         {
             // External-file enrichment already ingested the moved paths before its sidecar
@@ -346,6 +342,10 @@ public partial class AutoTagService
             job,
             hasEnhancementWork,
             cancellationToken);
+        if (hasEnhancementWork)
+        {
+            await IngestInPlaceEnhancedFilesAsync(job, cancellationToken);
+        }
     }
 
     private static bool IsTerminalRunStatus(string? status)

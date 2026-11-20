@@ -323,12 +323,16 @@ public partial class AutoTagService
             AppendLog(job, "media server metadata refresh starting after enhancement (request only; not waiting for a full library reindex).");
             using var refreshTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             refreshTimeout.CancelAfter(TimeSpan.FromSeconds(45));
-            var refresh = await _mediaServerRefreshService.RefreshConfiguredServersAsync(
-                refreshTimeout.Token,
-                updateTrackIndex: false);
+            var services = (await _mediaServerRefreshService.GetConfiguredServicesAsync())
+                .Where(service => !string.Equals(service, "plex", StringComparison.OrdinalIgnoreCase))
+                .ToList();
+            foreach (var service in services)
+            {
+                await _mediaServerRefreshService.RefreshAsync(service, refreshTimeout.Token);
+            }
             AppendLog(
                 job,
-                $"media server metadata refresh requested after enhancement: configured={refresh.ConfiguredServerCount}, refreshed={refresh.RefreshedServerCount}, failed=[{string.Join(", ", refresh.FailedServers)}]");
+                $"media server metadata refresh requested after enhancement for non-Plex destinations: [{string.Join(", ", services)}]");
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
@@ -342,26 +346,6 @@ public partial class AutoTagService
         {
             _logger.LogWarning(ex, "AutoTag job {JobId}: configured media server refresh after enhancement failed.", job.Id);
             AppendLog(job, $"media server metadata refresh after enhancement failed: {ex.Message}");
-        }
-    }
-
-    private async Task<PlexAuth?> LoadConfiguredPlexForScanAsync(AutoTagJob job)
-    {
-        try
-        {
-            var authState = await _platformAuthService.LoadAsync();
-            var plex = authState.Plex;
-            if (!IsPlexAuthenticated(plex))
-            {
-                return null;
-            }
-
-            return plex;
-        }
-        catch (Exception ex) when (ex is not OperationCanceledException)
-        {
-            _logger.LogWarning(ex, "AutoTag job {JobId}: failed loading Plex auth state for scan.", job.Id);
-            return null;
         }
     }
 
