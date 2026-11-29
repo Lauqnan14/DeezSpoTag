@@ -1,18 +1,22 @@
-using System.Text;
 using System.Text.Json;
-using System.Threading.Channels;
 using DeezSpoTag.Services.Download.Shared.Models;
 using DeezSpoTag.Web.Services;
 
 namespace DeezSpoTag.Web.Services.Notifications;
 
+/// <summary>
+/// Hosted notification dispatcher. Raise/resolve work is persisted as a durable job before it is
+/// signalled to the in-process pump; webhook attempts are persisted as delivery rows and processed
+/// by a separate loop. Both survive a restart, and neither can block the other.
+/// </summary>
 public sealed class NotificationService : BackgroundService, INotificationSink
 {
-    void INotificationSink.Resolve(string dedupeKey, bool manuallyResolved, string? recoveryTitle, string? recoveryBody)
+    public ValueTask ResolveAsync(string dedupeKey, bool manuallyResolved, string? recoveryTitle = null,
+        string? recoveryBody = null, CancellationToken cancellationToken = default)
     {
         if (string.IsNullOrWhiteSpace(dedupeKey))
         {
-            return;
+            return ValueTask.CompletedTask;
         }
 
         var recovery = string.IsNullOrWhiteSpace(recoveryTitle)
@@ -23,138 +27,139 @@ public sealed class NotificationService : BackgroundService, INotificationSink
                 recoveryBody ?? string.Empty,
                 NotificationSeverity.Info,
                 $"{dedupeKey}:recovered");
-        Enqueue(new NotificationWork(null, dedupeKey.Trim(), manuallyResolved, recovery));
+        return EnqueueAsync(new NotificationWork(null, dedupeKey.Trim(), manuallyResolved, recovery), cancellationToken);
     }
 
-    void INotificationSink.Raise(
-        string kind,
-        string title,
-        string body,
-        string severity,
-        string? dedupeKey,
-        string? entityType,
-        string? entityId,
-        string? link)
-        => Raise(new NotificationRequest(
-            kind,
-            title,
-            body,
-            Enum.TryParse<NotificationSeverity>(severity, ignoreCase: true, out var parsed)
+    ValueTask INotificationSink.RaiseAsync(NotificationRaiseContext context, CancellationToken cancellationToken)
+        => RaiseAsync(new NotificationRequest(
+            context.Kind,
+            context.Title,
+            context.Body,
+            Enum.TryParse<NotificationSeverity>(context.Severity, ignoreCase: true, out var parsed)
                 ? parsed
                 : NotificationSeverity.Info,
-            dedupeKey,
-            entityType,
-            entityId,
-            link));
+            context.DedupeKey,
+            context.EntityType,
+            context.EntityId,
+            context.Link), cancellationToken);
 
-    private static readonly TimeSpan[] WebhookRetryDelays = [
-        TimeSpan.FromSeconds(2),
-        TimeSpan.FromSeconds(10),
+    private static readonly TimeSpan WebhookRetryWindow = TimeSpan.FromHours(24);
+    private static readonly TimeSpan MaximumRetryInterval = TimeSpan.FromMinutes(5);
+
+    private static readonly TimeSpan[] JobRetryDelays = [
+        TimeSpan.FromSeconds(1),
+        TimeSpan.FromSeconds(5),
         TimeSpan.FromSeconds(30)
     ];
 
-    /// <summary>
-    /// The named HttpClient used for outbound notification webhooks. It disables redirects and
-    /// re-validates the destination at connection time so a permitted endpoint cannot bounce the
-    /// request at an address the outbound URL guard rejected.
-    /// </summary>
+    /// <summary>The named HttpClient used for outbound notification webhooks.</summary>
     public const string WebhookHttpClientName = "NotificationWebhook";
 
-    private sealed record NotificationWork(
+    internal sealed record NotificationWork(
         NotificationRequest? Raise,
         string? ResolveKey,
         bool ManuallyResolved,
         NotificationRequest? Recovery);
 
-    private readonly Channel<NotificationWork> _queue =
-        Channel.CreateBounded<NotificationWork>(new BoundedChannelOptions(500)
-        {
-            FullMode = BoundedChannelFullMode.Wait
-        });
+    private readonly JsonSerializerOptions _jsonOptions = new()
+    {
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase
+    };
 
-    private readonly object _enqueueGate = new();
-    private Task _enqueueTail = Task.CompletedTask;
-    private bool _accepting = true;
+    private readonly SemaphoreSlim _acceptanceGate = new(1, 1);
+    private volatile bool _accepting = true;
+    private readonly SemaphoreSlim _jobWake = new(0, 1);
     private readonly SemaphoreSlim _webhookWake = new(0, 1);
+    private readonly string _leaseOwner = $"{Environment.MachineName}:{Environment.ProcessId}:{Guid.NewGuid():N}";
     private readonly NotificationStore _store;
-    private readonly IHttpClientFactory _httpClientFactory;
+    private readonly NotificationWebhookSender _sender;
     private readonly IDeezSpoTagListener _events;
     private readonly ILogger<NotificationService> _logger;
+    private readonly TimeProvider _clock;
+    private readonly object _summaryGate = new();
+    private readonly Dictionary<string, PendingSummary> _pendingSummaries = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, string> _currentBatchKeys = new(StringComparer.Ordinal);
+    private static readonly TimeSpan PublicApiWindow = TimeSpan.FromSeconds(5);
+
+    private sealed class PendingSummary
+    {
+        public required string Key { get; init; }
+        public DateTimeOffset Due { get; init; }
+        public Dictionary<string, string> Items { get; } = new(StringComparer.OrdinalIgnoreCase);
+    }
 
     public NotificationService(
         NotificationStore store,
         IHttpClientFactory httpClientFactory,
         IDeezSpoTagListener events,
-        ILogger<NotificationService> logger)
+        ILogger<NotificationService> logger,
+        TimeProvider? clock = null)
     {
         _store = store;
-        _httpClientFactory = httpClientFactory;
+        _sender = new NotificationWebhookSender(httpClientFactory, logger);
         _events = events;
         _logger = logger;
+        _clock = clock ?? TimeProvider.System;
     }
 
     public void NotifyChanged() => _events.Send("notificationsChanged", new { });
 
-    public void Raise(NotificationRequest request)
+    /// <summary>Wakes the delivery loop after a manual retry from the settings page.</summary>
+    public void WakeDelivery() => Release(_webhookWake);
+
+    public ValueTask RaiseAsync(NotificationRequest request, CancellationToken cancellationToken = default)
     {
         if (!NotificationKinds.IsKnown(request.Kind))
         {
-            return;
+            return ValueTask.CompletedTask;
         }
 
-        Enqueue(new NotificationWork(request, null, false, null));
+        return EnqueueAsync(new NotificationWork(request, null, false, null), cancellationToken);
     }
 
-    private void Enqueue(NotificationWork work)
+    private async ValueTask EnqueueAsync(NotificationWork work, CancellationToken cancellationToken)
     {
-        lock (_enqueueGate)
-        {
-            if (!_accepting)
-            {
-                _logger.LogWarning("Notification service is stopped; work was not accepted.");
-                return;
-            }
-            if (_enqueueTail.IsCompleted && _queue.Writer.TryWrite(work)) return;
-            // The sink is synchronous. Own deferred writes, preserve their order and drain
-            // them at shutdown without blocking a request thread or dropping older work.
-            _enqueueTail = EnqueueAfterAsync(_enqueueTail, work);
-        }
-    }
-
-    private async Task EnqueueAfterAsync(Task previous, NotificationWork work)
-    {
+        await _acceptanceGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            await previous.ConfigureAwait(false);
-            await _queue.Writer.WriteAsync(work).ConfigureAwait(false);
+            if (!_accepting)
+                throw new NotificationPersistenceException();
+            var payload = JsonSerializer.Serialize(work, _jsonOptions);
+            await _store.EnqueueJobAsync(
+                work.Raise?.Kind ?? "resolve", payload, cancellationToken).ConfigureAwait(false);
+            Release(_jobWake);
         }
-        catch (ChannelClosedException)
+        catch (Exception ex) when (ex is not (OperationCanceledException or NotificationPersistenceException))
         {
-            _logger.LogWarning("Notification service stopped before pending work could be accepted.");
+            _logger.LogWarning("Could not persist notification work ({ErrorType}).", ex.GetType().Name);
+            throw new NotificationPersistenceException();
+        }
+        finally
+        {
+            _acceptanceGate.Release();
+        }
+    }
+
+    private static void Release(SemaphoreSlim semaphore)
+    {
+        if (semaphore.CurrentCount == 0)
+        {
+            try { semaphore.Release(); }
+            catch (SemaphoreFullException) { /* Another producer already signalled. */ }
         }
     }
 
     public override async Task StopAsync(CancellationToken cancellationToken)
     {
-        Task pending;
-        lock (_enqueueGate) { _accepting = false; pending = _enqueueTail; }
+        _accepting = false;
         try
         {
-            if (ExecuteTask is not null) await pending.WaitAsync(cancellationToken).ConfigureAwait(false);
+            await _acceptanceGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            _acceptanceGate.Release();
         }
         finally
         {
-            _queue.Writer.TryComplete();
             await base.StopAsync(cancellationToken).ConfigureAwait(false);
-        }
-    }
-
-    private void WakeWebhookDelivery()
-    {
-        if (_webhookWake.CurrentCount == 0)
-        {
-            try { _webhookWake.Release(); }
-            catch (SemaphoreFullException) { /* Another producer already signalled. */ }
         }
     }
 
@@ -167,16 +172,8 @@ public sealed class NotificationService : BackgroundService, INotificationSink
         bool manuallyResolved,
         NotificationRequest? recovery = null)
     {
-        var result = await _store.ResolveIncidentAsync(dedupeKey, manuallyResolved);
-        if (!result.HadOpenIncident || manuallyResolved || recovery is null)
-        {
-            return;
-        }
-
-        await DispatchAsync(recovery with
-        {
-            DedupeKey = $"{recovery.DedupeKey}:{result.IncidentId}"
-        }, CancellationToken.None).ConfigureAwait(false);
+        var result = await _store.ApplyWorkAsync(new(null, dedupeKey, manuallyResolved, recovery)).ConfigureAwait(false);
+        PublishCommitted(result);
     }
 
     public Task<bool> SendWebhookTestAsync(string url, CancellationToken cancellationToken)
@@ -186,6 +183,10 @@ public sealed class NotificationService : BackgroundService, INotificationSink
         string url,
         CancellationToken cancellationToken,
         NotificationPreferences? preferences)
+        => (await SendProviderTestAsync(url, preferences, cancellationToken).ConfigureAwait(false)).Accepted;
+
+    public async Task<NotificationSendResult> SendProviderTestAsync(
+        string url, NotificationPreferences? preferences, CancellationToken cancellationToken)
     {
         var probe = new NotificationEntry
         {
@@ -195,33 +196,138 @@ public sealed class NotificationService : BackgroundService, INotificationSink
             Title = "DeezSpoTag test notification",
             Body = "If you can read this, the webhook is configured correctly."
         };
-        return await PostWebhookAsync(url, probe, cancellationToken, preferences);
+        var transport = preferences ?? await _store.LoadPreferencesAsync().ConfigureAwait(false);
+        var key = transport.ResolvedProvider == NotificationTransportProvider.OpenWa
+            ? TryReadOpenWaKey(transport.ProtectedOpenWaApiKey) : null;
+        if (transport.ResolvedProvider == NotificationTransportProvider.OpenWa
+            && (key is null || string.IsNullOrWhiteSpace(transport.OpenWaChatId)))
+            return new(NotificationSendOutcome.PermanentFailure, Reason: "Configure an OpenWA API key and chat destination first.");
+        if (await _store.QueueTestIfQuietAsync(probe, transport, url, cancellationToken).ConfigureAwait(false) is { } resume)
+        {
+            WakeDelivery();
+            return new(NotificationSendOutcome.Accepted, QueuedUntilUtc: resume);
+        }
+        if (transport.ResolvedProvider != NotificationTransportProvider.OpenWa)
+            return await _sender.PostEntryAsync(url, probe, transport, cancellationToken).ConfigureAwait(false);
+        var payload = NotificationTransportAdapter.BuildOpenWaPayloads(probe, transport.OpenWaChatId).Single();
+        return await _sender.PostAsync(url, payload, probe.Id, cancellationToken, key).ConfigureAwait(false);
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        using var shutdownRegistration = stoppingToken.Register(() => _queue.Writer.TryComplete());
         try
         {
-            await Task.WhenAll(ProcessNotificationsAsync(stoppingToken), DeliverWebhooksAsync(stoppingToken)).ConfigureAwait(false);
+            await Task.WhenAll(
+                ProcessNotificationsAsync(stoppingToken),
+                DeliverWebhooksAsync(stoppingToken),
+                MaintainIncidentsAsync(stoppingToken),
+                FlushSummariesAsync(stoppingToken)).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { }
-        finally { _queue.Writer.TryComplete(); }
+    }
+
+    private async Task FlushSummariesAsync(CancellationToken stoppingToken)
+    {
+        while (!stoppingToken.IsCancellationRequested)
+        {
+            DateTimeOffset? due;
+            lock (_summaryGate)
+            {
+                due = _pendingSummaries.Values.Count == 0
+                    ? null
+                    : _pendingSummaries.Values.Min(entry => entry.Due);
+            }
+
+            try { await Task.Delay(TimeSpan.FromMilliseconds(100), stoppingToken).ConfigureAwait(false); }
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }
+
+            if (due is null) continue;
+
+            foreach (var key in TakeDueSummaryKeys())
+            {
+                PublishSummary(key);
+            }
+        }
+    }
+
+    private string[] TakeDueSummaryKeys()
+    {
+        lock (_summaryGate)
+        {
+            var now = _clock.GetUtcNow();
+            return _pendingSummaries
+                .Where(entry => entry.Value.Due <= now)
+                .Select(entry => entry.Key)
+                .ToArray();
+        }
+    }
+
+    private void PublishSummary(string key)
+        => PublishSummary(key, null);
+
+    private void PublishSummary(string key, PendingSummary? expired)
+    {
+        PendingSummary? summary = expired;
+        if (summary is null)
+        {
+            lock (_summaryGate)
+            {
+                if (!_pendingSummaries.Remove(key, out summary)) return;
+                foreach (var pair in _currentBatchKeys.Where(pair => pair.Value == key).ToList())
+                    _currentBatchKeys.Remove(pair.Key);
+            }
+        }
+        else
+        {
+            lock (_summaryGate)
+            {
+                if (_currentBatchKeys.TryGetValue(key, out var currentKey) && currentKey == summary.Key)
+                    _currentBatchKeys.Remove(key);
+            }
+        }
+
+        var items = summary.Items
+            .OrderBy(pair => pair.Value, StringComparer.OrdinalIgnoreCase)
+            .Select(pair => new { label = pair.Key, detail = pair.Value, href = string.Empty })
+            .ToArray();
+        var problems = summary.Key.StartsWith("public-api-problems", StringComparison.Ordinal);
+        var title = problems
+            ? $"{items.Length} public API provider{(items.Length == 1 ? string.Empty : "s")} need attention"
+            : $"{items.Length} public API provider{(items.Length == 1 ? string.Empty : "s")} recovered";
+        try
+        {
+            _events.Send("summaryToast", new
+            {
+                message = title,
+                type = problems ? "warning" : "success",
+                summary = new
+                {
+                    id = summary.Key,
+                    items
+                }
+            });
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Failed pushing a grouped public API toast.");
+        }
     }
 
     private async Task ProcessNotificationsAsync(CancellationToken stoppingToken)
     {
-        await foreach (var work in _queue.Reader.ReadAllAsync().ConfigureAwait(false))
+        while (!stoppingToken.IsCancellationRequested)
         {
             try
             {
-                if (work.ResolveKey is not null)
+                var jobs = await _store.ClaimJobsAsync(1, NotificationStore.JobLease, _leaseOwner, stoppingToken).ConfigureAwait(false);
+                foreach (var job in jobs)
                 {
-                    await ResolveIncidentAsync(work.ResolveKey, work.ManuallyResolved, work.Recovery);
+                    await ProcessJobAsync(job, stoppingToken).ConfigureAwait(false);
                 }
-                else if (work.Raise is not null)
+
+                if (jobs.Count == 0)
                 {
-                    await DispatchAsync(work.Raise, stoppingToken);
+                    await _jobWake.WaitAsync(TimeSpan.FromSeconds(2), stoppingToken).ConfigureAwait(false);
                 }
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
@@ -230,25 +336,68 @@ public sealed class NotificationService : BackgroundService, INotificationSink
             }
             catch (Exception ex) when (ex is not OperationCanceledException || !stoppingToken.IsCancellationRequested)
             {
-                _logger.LogWarning(ex, "Failed dispatching {Kind} notification.", work.Raise?.Kind ?? "resolve");
+                _logger.LogWarning(ex, "Notification dispatch cycle failed; pending work is retained.");
+                try { await Task.Delay(TimeSpan.FromSeconds(1), stoppingToken).ConfigureAwait(false); }
+                catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }
             }
         }
     }
 
-    private async Task DispatchAsync(NotificationRequest request, CancellationToken cancellationToken)
+    private async Task ProcessJobAsync(NotificationStore.JobRow job, CancellationToken cancellationToken)
     {
-        var preferences = await _store.LoadPreferencesAsync();
-        var channels = preferences.Resolve(request.Kind);
-        if (!channels.InApp && !channels.Webhook)
+        try
         {
-            return;
+            var work = JsonSerializer.Deserialize<NotificationWork>(job.PayloadJson, _jsonOptions)
+                ?? throw new JsonException("Missing notification work.");
+            var result = await _store.ApplyJobAsync(job, _leaseOwner, work, cancellationToken).ConfigureAwait(false);
+            if (result is not null && result.InApp)
+            {
+                CollectPublicApiSummary(work.Recovery ?? work.Raise, result.Added.Entry);
+            }
+            PublishCommitted(result);
         }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            // Leave the job claimed; recovery returns it to the pending set on restart.
+            throw;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+        {
+            _logger.LogWarning("Notification dispatch failed ({ErrorType}); the job was retained.", ex.GetType().Name);
+            var attempts = job.Attempts + 1;
+            var delay = ex is JsonException ? (TimeSpan?)null : JobRetryDelays[Math.Min(attempts, JobRetryDelays.Length) - 1];
+            await _store.FailJobAsync(job.Id, _leaseOwner, attempts, delay, "Notification dispatch failed.").ConfigureAwait(false);
+        }
+    }
 
-        var added = await _store.AddOrCoalesceAsync(request, preferences.RetentionDays,
-            channels.Webhook && !string.IsNullOrWhiteSpace(preferences.WebhookUrl)).ConfigureAwait(false);
+    private async Task MaintainIncidentsAsync(CancellationToken stoppingToken)
+    {
+        while (!stoppingToken.IsCancellationRequested)
+        {
+            try
+            {
+                await _store.CloseStaleIncidentsAsync().ConfigureAwait(false);
+                await _store.PruneFinishedDeliveriesAsync().ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException || !stoppingToken.IsCancellationRequested)
+            {
+                _logger.LogDebug(ex, "Stale incident sweep failed; it will be retried.");
+            }
+
+            try { await Task.Delay(TimeSpan.FromMinutes(1), stoppingToken).ConfigureAwait(false); }
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }
+        }
+    }
+
+    private void PublishCommitted(NotificationStore.DispatchResult? result)
+    {
+        if (result is null)
+            return;
+
+        var added = result.Added;
         var entry = added.Entry;
 
-        if (channels.InApp)
+        if (result.InApp)
         {
             try
             {
@@ -261,97 +410,181 @@ public sealed class NotificationService : BackgroundService, INotificationSink
                     entry.Body,
                     entry.Link,
                     entry.OccurrenceCount,
-                    unreadCount = await _store.GetUnreadCountAsync()
+                    unreadCount = added.UnreadCount
                 });
             }
-            catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+            catch (Exception ex)
             {
                 _logger.LogDebug(ex, "Failed pushing in-app notification.");
             }
         }
 
-        if (entry.WebhookPending) WakeWebhookDelivery();
+        if (entry.WebhookPending) Release(_webhookWake);
+    }
+
+    private void CollectPublicApiSummary(NotificationRequest? request, NotificationEntry entry)
+    {
+        if (request?.Kind is not (NotificationKinds.VerificationRequired or NotificationKinds.ProviderUnhealthy
+            or NotificationKinds.ProviderRecovered))
+        {
+            return;
+        }
+
+        var problems = request.Kind is NotificationKinds.VerificationRequired or NotificationKinds.ProviderUnhealthy;
+        var key = problems ? "public-api-problems" : "public-api-recovered";
+        var label = string.IsNullOrWhiteSpace(request.EntityType)
+            ? entry.Title
+            : $"{request.EntityType}:{request.EntityId}";
+        PendingSummary? expired = null;
+        var batchKey = key;
+        lock (_summaryGate)
+        {
+            PendingSummary? pending = null;
+            if (_currentBatchKeys.TryGetValue(key, out var currentKey)
+                && _pendingSummaries.TryGetValue(currentKey, out pending)
+                && _clock.GetUtcNow() >= pending.Due)
+            {
+                // Seal the expired batch under its own identity so publishing it can never pick up
+                // the next batch's items. The new event starts a fresh, separately keyed window.
+                expired = pending;
+                _pendingSummaries.Remove(currentKey);
+                pending = null;
+            }
+            if (pending is null)
+            {
+                var started = _clock.GetUtcNow();
+                batchKey = $"{key}:{started:O}";
+                pending = new PendingSummary { Key = batchKey, Due = started + PublicApiWindow };
+                _pendingSummaries[batchKey] = pending;
+                _currentBatchKeys[key] = batchKey;
+            }
+            else
+            {
+                batchKey = pending.Key;
+            }
+
+            pending.Items[label] = entry.Body;
+        }
+        if (expired is not null) PublishSummary(batchKey, expired);
     }
 
     private async Task DeliverWebhooksAsync(CancellationToken stoppingToken)
     {
         while (!stoppingToken.IsCancellationRequested)
         {
-            var wait = TimeSpan.FromSeconds(30);
             try
             {
-                var pending = await _store.GetPendingWebhooksAsync().ConfigureAwait(false);
-                var now = DateTimeOffset.UtcNow;
-                var entry = pending.OrderBy(item => item.WebhookNextAttemptUtc ?? DateTimeOffset.MinValue).FirstOrDefault();
-                if (entry is not null)
+                var pending = await _store.ClaimDeliveriesAsync(1, NotificationStore.DeliveryLease, _leaseOwner, stoppingToken).ConfigureAwait(false);
+                foreach (var row in pending)
                 {
-                    var due = entry.WebhookNextAttemptUtc ?? now;
-                    if (due <= now)
-                    {
-                        var preferences = await _store.LoadPreferencesAsync().ConfigureAwait(false);
-                        if (!preferences.Resolve(entry.Kind).Webhook || string.IsNullOrWhiteSpace(preferences.WebhookUrl))
-                        {
-                            await _store.RecordWebhookAttemptAsync(entry.Id, false, null).ConfigureAwait(false);
-                        }
-                        else
-                        {
-                            var delivered = await PostWebhookAsync(preferences.WebhookUrl, entry,
-                                stoppingToken, preferences).ConfigureAwait(false);
-                            var delay = !delivered && entry.WebhookAttempts < WebhookRetryDelays.Length
-                                ? (TimeSpan?)WebhookRetryDelays[entry.WebhookAttempts] : null;
-                            await _store.RecordWebhookAttemptAsync(entry.Id, delivered, delay).ConfigureAwait(false);
-                        }
-                        continue;
-                    }
-                    wait = due - now < wait ? due - now : wait;
+                    await ProcessDeliveryAsync(row, stoppingToken).ConfigureAwait(false);
                 }
+                if (pending.Count > 0)
+                    continue;
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }
             catch (Exception ex) when (ex is not OperationCanceledException || !stoppingToken.IsCancellationRequested)
             {
-                _logger.LogWarning(ex, "Notification webhook delivery could not complete; pending work is retained.");
-                wait = TimeSpan.FromSeconds(2);
+                _logger.LogWarning("Notification outbound delivery could not complete ({ErrorType}); pending work is retained.",
+                    ex.GetType().Name);
             }
-            await _webhookWake.WaitAsync(wait, stoppingToken).ConfigureAwait(false);
+
+            try
+            {
+                var due = await _store.GetNextDeliveryDueAsync(stoppingToken).ConfigureAwait(false);
+                var delay = due is { } next
+                    ? TimeSpan.FromSeconds(Math.Clamp((next - _clock.GetUtcNow()).TotalSeconds, 0.1, 30))
+                    : TimeSpan.FromSeconds(30);
+                using var timer = new CancellationTokenSource(delay, _clock);
+                using var wakeOrDue = CancellationTokenSource.CreateLinkedTokenSource(timer.Token, stoppingToken);
+                try { await _webhookWake.WaitAsync(wakeOrDue.Token).ConfigureAwait(false); }
+                catch (OperationCanceledException) when (timer.IsCancellationRequested && !stoppingToken.IsCancellationRequested) { }
+            }
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }
+            catch (Exception ex)
+            {
+                _logger.LogWarning("Could not read the next notification delivery time ({ErrorType}).", ex.GetType().Name);
+                await Task.Delay(TimeSpan.FromSeconds(2), _clock, stoppingToken).ConfigureAwait(false);
+            }
         }
     }
 
-    private async Task<bool> PostWebhookAsync(
-        string url,
-        NotificationEntry entry,
-        CancellationToken cancellationToken,
-        NotificationPreferences? preferences = null)
+    private async Task ProcessDeliveryAsync(NotificationStore.DeliveryRow row, CancellationToken cancellationToken)
     {
-        cancellationToken.ThrowIfCancellationRequested();
-        if (!Uri.TryCreate(url, UriKind.Absolute, out var webhookUri)
-            || !await OutboundUrlGuard.IsAllowedRemoteUriAsync(
-                webhookUri,
-                _logger,
-                cancellationToken,
-                allowPrivateLan: true))
+        if (!await _store.RecordSendStartedAsync(row.Id, _leaseOwner, _clock.GetUtcNow(), markStarted: false).ConfigureAwait(false))
+            return;
+        var destination = _store.ReadDeliveryDestination(row);
+        var isOpenWa = destination?.Provider == NotificationTransportProvider.OpenWa;
+        var key = isOpenWa ? TryReadOpenWaKey(destination?.ProtectedApiKey) : null;
+        if (destination is null || (isOpenWa && key is null))
         {
-            _logger.LogWarning("Rejected notification webhook URL by remote host policy.");
-            return false;
+            await _store.RecordWebhookAttemptAsync(row.Id, false, null, _leaseOwner,
+                "Original destination or credential is unavailable. Review the delivery configuration.",
+                duplicateRisk: row.DuplicateRisk).ConfigureAwait(false);
+            return;
         }
 
-        var transport = preferences ?? NotificationPreferences.CreateDefault();
-        var payload = JsonSerializer.Serialize(NotificationTransportAdapter.BuildPayload(entry, transport));
+        var now = _clock.GetUtcNow();
+        var retryStart = row.FirstAttemptUtc ?? (row.DuplicateRisk ? row.CreatedUtc : now);
+        if (now >= retryStart + WebhookRetryWindow)
+        {
+            await _store.RecordWebhookAttemptAsync(row.Id, false, null, _leaseOwner,
+                "The 24-hour retry window expired. Review before retrying.", clock: _clock,
+                duplicateRisk: row.DuplicateRisk).ConfigureAwait(false);
+            return;
+        }
 
+        var parts = isOpenWa ? JsonSerializer.Deserialize<string[]>(row.PayloadJson) : [row.PayloadJson];
+        if (parts is null || row.AcceptedParts >= parts.Length)
+        {
+            await _store.RecordWebhookAttemptAsync(row.Id, false, null, _leaseOwner,
+                "Stored delivery payload is invalid.", duplicateRisk: row.DuplicateRisk).ConfigureAwait(false);
+            return;
+        }
+
+        if (!await _store.RecordSendStartedAsync(row.Id, _leaseOwner, now).ConfigureAwait(false))
+            return;
+        var requestKey = isOpenWa ? $"{row.Id}-{row.AcceptedParts + 1}" : row.Id;
+        var result = await _sender.PostAsync(destination.Url, parts[row.AcceptedParts], requestKey, cancellationToken, key)
+            .ConfigureAwait(false);
+        now = _clock.GetUtcNow();
+        var delay = ResolveRetryDelay(row.Attempts, retryStart, now, result, Random.Shared.NextDouble());
+        var risk = !result.Accepted && (row.DuplicateRisk
+            || result.Outcome == NotificationSendOutcome.Uncertain
+            || result.Outcome == NotificationSendOutcome.TransientFailure && result.HttpStatus != 429);
+        var reason = !result.Hold && delay is null
+            && result.Outcome is NotificationSendOutcome.TransientFailure or NotificationSendOutcome.Uncertain
+            ? $"{result.Reason} No further retry fits in the 24-hour window."
+            : result.Reason;
+        await _store.RecordWebhookAttemptAsync(row.Id, result.Accepted && row.AcceptedParts + 1 == parts.Length,
+            delay, _leaseOwner, reason, _clock, risk,
+            partAccepted: isOpenWa && result.Accepted, acceptanceId: result.AcceptanceId, httpStatus: result.HttpStatus)
+            .ConfigureAwait(false);
+    }
+
+    private string? TryReadOpenWaKey(string? protectedKey)
+    {
         try
         {
-            using var content = new StringContent(payload, Encoding.UTF8, "application/json");
-            using var client = _httpClientFactory.CreateClient(WebhookHttpClientName);
-            using var response = await client.PostAsync(url, content, cancellationToken).ConfigureAwait(false);
-            if (response.IsSuccessStatusCode) return true;
-
-            _logger.LogWarning("Notification webhook returned HTTP {Status} for {Kind}.",
-                (int)response.StatusCode, entry.Kind);
+            return protectedKey is null ? null : _store.ReadOpenWaApiKey(protectedKey);
         }
-        catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+        catch (System.Security.Cryptography.CryptographicException)
         {
-            _logger.LogWarning(ex, "Notification webhook post failed for {Kind}.", entry.Kind);
+            return null;
         }
+    }
 
-        return false;
+    internal static TimeSpan? ResolveRetryDelay(
+        int previousAttempts, DateTimeOffset created, DateTimeOffset now, NotificationSendResult result, double jitter)
+    {
+        if (result.Hold || result.Outcome is not (NotificationSendOutcome.TransientFailure or NotificationSendOutcome.Uncertain))
+            return null;
+
+        var seconds = Math.Min(MaximumRetryInterval.TotalSeconds,
+            5 * Math.Pow(2, Math.Clamp(previousAttempts, 0, 10)) * (1 + 0.2 * jitter));
+        var delay = TimeSpan.FromSeconds(seconds);
+        if (result.RetryAfter is { } retryAfter && retryAfter > delay)
+            delay = retryAfter;
+        return delay < created + WebhookRetryWindow - now ? delay : null;
     }
 }

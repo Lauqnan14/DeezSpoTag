@@ -1,232 +1,274 @@
+using System.Globalization;
 using System.Text.Json;
+using Microsoft.AspNetCore.DataProtection;
 using Microsoft.AspNetCore.Hosting;
+using Microsoft.Data.Sqlite;
 
 namespace DeezSpoTag.Web.Services.Notifications;
 
-public sealed class NotificationStore
+/// <summary>
+/// Durable notification persistence. Entries, preferences, dispatch jobs and webhook deliveries
+/// live in one SQLite database so read-modify-write sequences are transactional and survive a
+/// process restart. Legacy JSON files are imported once and kept as .bak copies.
+/// </summary>
+public sealed partial class NotificationStore
 {
     private const string NotificationsFolderName = "notifications";
     private const string EntriesFileName = "entries.json";
     private const string PreferencesFileName = "preferences.json";
+    private const string DatabaseFileName = "notifications.db";
     private const int MaxEntries = 500;
 
+    internal static readonly TimeSpan JobLease = TimeSpan.FromMinutes(2);
+    internal static readonly TimeSpan DeliveryLease = TimeSpan.FromMinutes(2);
+
     private readonly SemaphoreSlim _gate = new(1, 1);
-    private readonly string _entriesPath;
-    private readonly string _preferencesPath;
+    private readonly string _dbConnectionString;
+    private readonly string _legacyEntriesPath;
+    private readonly string _legacyPreferencesPath;
     private readonly ILogger<NotificationStore> _logger;
+    private readonly IDataProtector _destinations;
+    private readonly TimeProvider _clock;
     private readonly JsonSerializerOptions _jsonOptions = new()
     {
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
         WriteIndented = true
     };
 
-    public NotificationStore(IWebHostEnvironment env, ILogger<NotificationStore> logger)
+    internal DateTimeOffset UtcNow => _clock.GetUtcNow();
+    private bool _initialized;
+
+    public NotificationStore(IWebHostEnvironment env, ILogger<NotificationStore> logger,
+        IDataProtectionProvider? protection = null, TimeProvider? clock = null)
     {
         _logger = logger;
+        _clock = clock ?? TimeProvider.System;
         var dataDir = Path.Join(AppDataPaths.GetDataRoot(env), NotificationsFolderName);
         Directory.CreateDirectory(dataDir);
-        _entriesPath = Path.Join(dataDir, EntriesFileName);
-        _preferencesPath = Path.Join(dataDir, PreferencesFileName);
+        _destinations = (protection ?? DataProtectionProvider.Create(new DirectoryInfo(Path.Join(dataDir, "keys"))))
+            .CreateProtector("DeezSpoTag.NotificationDestination.v1");
+        _legacyEntriesPath = Path.Join(dataDir, EntriesFileName);
+        _legacyPreferencesPath = Path.Join(dataDir, PreferencesFileName);
+        var connectionBuilder = new SqliteConnectionStringBuilder
+        {
+            DataSource = Path.Join(dataDir, DatabaseFileName),
+            Mode = SqliteOpenMode.ReadWriteCreate,
+            Cache = SqliteCacheMode.Shared
+        };
+        _dbConnectionString = connectionBuilder.ToString();
     }
 
-    public async Task<NotificationPreferences> LoadPreferencesAsync()
+    public sealed record AddResult(NotificationEntry Entry, bool IsNewIncident, int UnreadCount = 0, bool Suppressed = false);
+
+    public sealed record ResolveResult(bool HadOpenIncident, bool ManuallyResolved, string? IncidentId = null,
+        bool SuppressRecoveryOutbound = false);
+
+    public sealed record DeliveryRow(
+        string Id,
+        string EntryId,
+        string Kind,
+        string PayloadJson,
+        string Status,
+        int Attempts,
+        DateTimeOffset NextAttemptUtc,
+        string? LastError,
+        DateTimeOffset? DeliveredUtc,
+        string? ProtectedDestination,
+        DateTimeOffset CreatedUtc,
+        int AcceptedParts,
+        bool DuplicateRisk,
+        DateTimeOffset? FirstAttemptUtc,
+        DateTimeOffset? LastAttemptUtc,
+        int? LastHttpStatus);
+
+    public sealed record JobRow(string Id, string Kind, string PayloadJson, int Attempts);
+
+    public sealed record DeliveryStatus(
+        int Pending,
+        int Processing,
+        int Failed,
+        int Dead,
+        int Delivered,
+        int Cancelled,
+        IReadOnlyList<DeliveryRow> Items);
+
+    internal static string Format(DateTimeOffset value) => value.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture);
+
+    internal static string? FormatNullable(DateTimeOffset? value) => value is { } moment ? Format(moment) : null;
+
+    internal static DateTimeOffset? ParseNullable(object? value)
     {
-        await _gate.WaitAsync().ConfigureAwait(false);
+        if (value is null or DBNull)
+        {
+            return null;
+        }
+
+        return DateTimeOffset.TryParse(
+            Convert.ToString(value, CultureInfo.InvariantCulture),
+            CultureInfo.InvariantCulture,
+            DateTimeStyles.RoundtripKind,
+            out var parsed)
+            ? parsed
+            : null;
+    }
+
+    internal static DateTimeOffset Parse(object? value)
+        => ParseNullable(value) ?? DateTimeOffset.MinValue;
+
+    private async Task<SqliteConnection> OpenAsync(CancellationToken cancellationToken)
+    {
+        var connection = new SqliteConnection(_dbConnectionString);
         try
         {
-            var preferences = ReadPreferences();
-            preferences.EnsureDefaults();
-            return preferences;
+            await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
+            await using var command = connection.CreateCommand();
+            command.CommandText = "PRAGMA busy_timeout = 5000;";
+            await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            return connection;
         }
-        finally
+        catch
         {
-            _gate.Release();
-        }
-    }
-
-    public async Task<NotificationPreferences> SavePreferencesAsync(NotificationPreferences preferences)
-    {
-        await _gate.WaitAsync().ConfigureAwait(false);
-        try
-        {
-            preferences.EnsureDefaults();
-            await WriteJsonAtomicallyAsync(_preferencesPath, preferences).ConfigureAwait(false);
-            return preferences;
-        }
-        finally
-        {
-            _gate.Release();
+            await connection.DisposeAsync().ConfigureAwait(false);
+            throw;
         }
     }
 
-    /// <summary>
-    /// Applies a change inside the same critical section that reads and writes the file, so two
-    /// concurrent requests cannot each load the same saved version and let the second write lose
-    /// the first request's change.
-    /// </summary>
-    public async Task<NotificationPreferences> PatchPreferencesAsync(Func<NotificationPreferences, NotificationPreferences> patch)
+    private async Task EnsureInitializedAsync(SqliteConnection connection, CancellationToken cancellationToken)
     {
-        await _gate.WaitAsync().ConfigureAwait(false);
-        try
+        if (_initialized)
         {
-            var preferences = ReadPreferences();
-            preferences.EnsureDefaults();
-            var updated = patch(preferences);
-            updated.EnsureDefaults();
-            await WriteJsonAtomicallyAsync(_preferencesPath, updated).ConfigureAwait(false);
-            return updated;
+            return;
         }
-        finally
+
+        await using (var command = connection.CreateCommand())
         {
-            _gate.Release();
+            command.CommandText = "PRAGMA journal_mode = WAL;";
+            await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false);
         }
-    }
 
-    public async Task<IReadOnlyList<NotificationEntry>> GetAsync(bool unreadOnly = false, int limit = 100)
-    {
-        await _gate.WaitAsync().ConfigureAwait(false);
-        try
+        await using (var command = connection.CreateCommand())
         {
-            return ReadInAppVisibleEntries()
-                .Where(entry => !unreadOnly || !entry.IsRead)
-                .OrderByDescending(entry => entry.LastSeenUtc)
-                .Take(Math.Clamp(limit, 1, MaxEntries))
-                .ToList();
+            command.CommandText = """
+                CREATE TABLE IF NOT EXISTS notification_entries (
+                    id TEXT NOT NULL PRIMARY KEY,
+                    kind TEXT NOT NULL,
+                    dedupe_key TEXT NOT NULL,
+                    severity INTEGER NOT NULL,
+                    title TEXT NOT NULL,
+                    body TEXT NOT NULL,
+                    entity_type TEXT,
+                    entity_id TEXT,
+                    link TEXT,
+                    occurrence_count INTEGER NOT NULL,
+                    created_utc TEXT NOT NULL,
+                    last_seen_utc TEXT NOT NULL,
+                    read_utc TEXT,
+                    dismissed_utc TEXT,
+                    resolved_utc TEXT,
+                    manually_resolved INTEGER NOT NULL,
+                    webhook_pending INTEGER NOT NULL,
+                    webhook_attempts INTEGER NOT NULL,
+                    webhook_next_attempt_utc TEXT,
+                    webhook_delivered_utc TEXT
+                );
+                CREATE INDEX IF NOT EXISTS ix_notification_entries_dedupe ON notification_entries(dedupe_key);
+                CREATE INDEX IF NOT EXISTS ix_notification_entries_last_seen ON notification_entries(last_seen_utc DESC);
+
+                CREATE TABLE IF NOT EXISTS notification_preferences (
+                    id INTEGER NOT NULL PRIMARY KEY CHECK (id = 1),
+                    payload_json TEXT NOT NULL,
+                    version INTEGER NOT NULL,
+                    updated_utc TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS notification_jobs (
+                    id TEXT NOT NULL PRIMARY KEY,
+                    kind TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    attempts INTEGER NOT NULL,
+                    next_attempt_utc TEXT NOT NULL,
+                    lease_owner TEXT,
+                    lease_until_utc TEXT,
+                    last_error TEXT,
+                    created_utc TEXT NOT NULL,
+                    updated_utc TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS ix_notification_jobs_claim ON notification_jobs(status, next_attempt_utc);
+
+                CREATE TABLE IF NOT EXISTS notification_deliveries (
+                    id TEXT NOT NULL PRIMARY KEY,
+                    entry_id TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    attempts INTEGER NOT NULL,
+                    next_attempt_utc TEXT NOT NULL,
+                    lease_owner TEXT,
+                    lease_until_utc TEXT,
+                    last_error TEXT,
+                    delivered_utc TEXT,
+                    created_utc TEXT NOT NULL,
+                    updated_utc TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS ix_notification_deliveries_claim ON notification_deliveries(status, next_attempt_utc);
+                CREATE TABLE IF NOT EXISTS notification_migrations (
+                    name TEXT NOT NULL PRIMARY KEY
+                );
+                CREATE TABLE IF NOT EXISTS notification_announcement_times (
+                    kind TEXT NOT NULL PRIMARY KEY COLLATE NOCASE,
+                    announced_utc TEXT NOT NULL
+                );
+                """;
+            await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
         }
-        finally
+
+        await EnsureDeliverySchemaAsync(connection, cancellationToken).ConfigureAwait(false);
+        await MigrateLegacyJsonAsync(connection, cancellationToken).ConfigureAwait(false);
+        await RepairOrphanedDeliveriesAsync(connection, cancellationToken).ConfigureAwait(false);
+
+        // Import an existing update's last announcement before the inbox can be cleared.
+        await using (var seed = connection.CreateCommand())
         {
-            _gate.Release();
+            seed.CommandText = """
+                INSERT OR IGNORE INTO notification_announcement_times(kind, announced_utc)
+                SELECT @kind, MAX(last_seen_utc) FROM notification_entries WHERE kind = @kind
+                HAVING COUNT(*) > 0;
+                """;
+            seed.Parameters.AddWithValue("@kind", NotificationKinds.AppUpdateAvailable);
+            await seed.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
         }
-    }
 
-    public async Task<int> GetUnreadCountAsync()
-    {
-        await _gate.WaitAsync().ConfigureAwait(false);
-        try
+        // Repair counts inflated by older builds that repeated a one-time or sticky announcement.
+        var onceOnlyKinds = NotificationEventCatalog.All
+            .Where(descriptor => descriptor.AnnouncementInterval.HasValue || descriptor.Sticky)
+            .Select(descriptor => descriptor.Kind)
+            .ToList();
+        if (onceOnlyKinds.Count > 0)
         {
-            return ReadInAppVisibleEntries().Count(entry => !entry.IsRead);
-        }
-        finally
-        {
-            _gate.Release();
-        }
-    }
-
-    /// <summary>
-    /// Entries persist regardless of channel preference so webhook delivery keeps its dedupe
-    /// history, but a kind with the "in-app" channel turned off must never surface here: the
-    /// toggle otherwise only silences the live push, and the stored entry would still show up the
-    /// next time the panel is opened.
-    /// </summary>
-    private IEnumerable<NotificationEntry> ReadInAppVisibleEntries()
-    {
-        var preferences = ReadPreferences();
-        preferences.EnsureDefaults();
-        return ReadEntries().Where(entry => !entry.DismissedUtc.HasValue && preferences.Resolve(entry.Kind).InApp);
-    }
-
-    public sealed record AddResult(NotificationEntry Entry, bool IsNewIncident);
-
-    public sealed record ResolveResult(bool HadOpenIncident, bool ManuallyResolved, string? IncidentId = null);
-
-    /// <summary>
-    /// Closes any open incident for the key. Manual resolution records that the user acted, so a
-    /// later recovery is not announced back to them.
-    /// </summary>
-    public async Task<ResolveResult> ResolveIncidentAsync(string dedupeKey, bool manuallyResolved)
-    {
-        await _gate.WaitAsync().ConfigureAwait(false);
-        try
-        {
-            var entries = ReadEntries();
-            var now = DateTimeOffset.UtcNow;
-            var closed = 0;
-            string? incidentId = null;
-            for (var index = 0; index < entries.Count; index++)
+            var placeholders = onceOnlyKinds.Select((_, index) => $"@kind{index}").ToList();
+            await using var repair = connection.CreateCommand();
+            repair.CommandText =
+                $"UPDATE notification_entries SET occurrence_count = 1 WHERE occurrence_count > 1 AND kind IN ({string.Join(", ", placeholders)});";
+            for (var index = 0; index < onceOnlyKinds.Count; index++)
             {
-                var entry = entries[index];
-                if (!entry.IsOpen || !string.Equals(entry.DedupeKey, dedupeKey, StringComparison.OrdinalIgnoreCase))
-                {
-                    continue;
-                }
-
-                entries[index] = entry with { ResolvedUtc = now, ManuallyResolved = manuallyResolved };
-                incidentId = entry.Id;
-                closed++;
+                repair.Parameters.AddWithValue(placeholders[index], onceOnlyKinds[index]);
             }
 
-            if (closed > 0)
-            {
-                await WriteEntriesAsync(entries).ConfigureAwait(false);
-            }
+            await repair.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        }
 
-            return new ResolveResult(closed > 0, manuallyResolved, incidentId);
-        }
-        finally
-        {
-            _gate.Release();
-        }
+        _initialized = true;
     }
 
-    public async Task<AddResult> AddOrCoalesceAsync(NotificationRequest request, int retentionDays, bool webhookRequested = false)
+    private async Task<T> WithConnectionAsync<T>(Func<SqliteConnection, Task<T>> action, CancellationToken cancellationToken = default)
     {
-        await _gate.WaitAsync().ConfigureAwait(false);
+        await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            var entries = ReadEntries();
-            var dedupeKey = string.IsNullOrWhiteSpace(request.DedupeKey)
-                ? $"{request.Kind}:{request.EntityType}:{request.EntityId}"
-                : request.DedupeKey.Trim();
-            var now = DateTimeOffset.UtcNow;
-
-            // Coalesce against the open incident, not the unread flag: a condition that keeps
-            // failing must not re-announce itself just because the user cleared the last alert.
-            var existing = entries.FirstOrDefault(entry =>
-                string.Equals(entry.DedupeKey, dedupeKey, StringComparison.OrdinalIgnoreCase)
-                && entry.IsOpen);
-
-            NotificationEntry result;
-            var isNewIncident = existing is null;
-            if (existing is not null)
-            {
-                result = existing with
-                {
-                    Title = request.Title,
-                    Body = request.Body,
-                    Severity = request.Severity,
-                    OccurrenceCount = request.Kind == NotificationKinds.VerificationRequired ? 1 : existing.OccurrenceCount + 1,
-                    LastSeenUtc = now,
-                    WebhookPending = existing.WebhookPending || (webhookRequested && !existing.WebhookDeliveredUtc.HasValue),
-                    WebhookAttempts = webhookRequested && !existing.WebhookPending && !existing.WebhookDeliveredUtc.HasValue
-                        ? 0 : existing.WebhookAttempts,
-                    WebhookNextAttemptUtc = webhookRequested && !existing.WebhookPending && !existing.WebhookDeliveredUtc.HasValue
-                        ? now : existing.WebhookNextAttemptUtc
-                };
-                entries[entries.IndexOf(existing)] = result;
-            }
-            else
-            {
-                result = new NotificationEntry
-                {
-                    Id = Guid.NewGuid().ToString("N"),
-                    Kind = request.Kind,
-                    DedupeKey = dedupeKey,
-                    Severity = request.Severity,
-                    Title = request.Title,
-                    Body = request.Body,
-                    EntityType = request.EntityType,
-                    EntityId = request.EntityId,
-                    Link = request.Link,
-                    CreatedUtc = now,
-                    LastSeenUtc = now,
-                    WebhookPending = webhookRequested,
-                    WebhookNextAttemptUtc = webhookRequested ? now : null
-                };
-                entries.Add(result);
-            }
-
-            await WriteEntriesAsync(Prune(entries, retentionDays)).ConfigureAwait(false);
-            return new AddResult(result, isNewIncident);
+            await using var connection = await OpenAsync(cancellationToken).ConfigureAwait(false);
+            await EnsureInitializedAsync(connection, cancellationToken).ConfigureAwait(false);
+            return await action(connection).ConfigureAwait(false);
         }
         finally
         {
@@ -234,247 +276,43 @@ public sealed class NotificationStore
         }
     }
 
-    public async Task<int> MarkReadAsync(IReadOnlyCollection<string> ids)
-    {
-        await _gate.WaitAsync().ConfigureAwait(false);
-        try
+    private Task<T> WithTransactionAsync<T>(
+        Func<SqliteConnection, SqliteTransaction, Task<T>> action, CancellationToken cancellationToken = default)
+        => WithConnectionAsync(async connection =>
         {
-            var entries = ReadEntries();
-            var now = DateTimeOffset.UtcNow;
-            var changed = 0;
-            for (var index = 0; index < entries.Count; index++)
-            {
-                var entry = entries[index];
-                if (entry.IsRead || !ids.Contains(entry.Id, StringComparer.OrdinalIgnoreCase))
-                {
-                    continue;
-                }
+            await using var transaction = connection.BeginTransaction();
+            var result = await action(connection, transaction).ConfigureAwait(false);
+            await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+            return result;
+        }, cancellationToken);
 
-                entries[index] = entry with
-                {
-                    ReadUtc = now,
-                    ResolvedUtc = entry.Kind == NotificationKinds.VerificationRequired ? entry.ResolvedUtc : entry.ResolvedUtc ?? now,
-                    ManuallyResolved = entry.ManuallyResolved
-                };
-                changed++;
-            }
-
-            if (changed > 0)
-            {
-                await WriteEntriesAsync(entries).ConfigureAwait(false);
-            }
-
-            return changed;
-        }
-        finally
+    private Task WithConnectionAsync(Func<SqliteConnection, Task> action, CancellationToken cancellationToken = default)
+        => WithConnectionAsync(async connection =>
         {
-            _gate.Release();
-        }
-    }
+            await action(connection).ConfigureAwait(false);
+            return true;
+        }, cancellationToken);
 
-    public async Task<int> RemoveAsync(IReadOnlyCollection<string> ids)
-    {
-        await _gate.WaitAsync().ConfigureAwait(false);
-        try
-        {
-            var entries = ReadEntries();
-            var removed = DismissEntries(entries, entry => ids.Contains(entry.Id, StringComparer.OrdinalIgnoreCase));
-            if (removed > 0)
-            {
-                await WriteEntriesAsync(entries).ConfigureAwait(false);
-            }
-
-            return removed;
-        }
-        finally
-        {
-            _gate.Release();
-        }
-    }
-
-    public async Task<int> ClearAsync()
-    {
-        await _gate.WaitAsync().ConfigureAwait(false);
-        try
-        {
-            var entries = ReadEntries();
-            var removed = DismissEntries(entries, _ => true);
-            if (removed > 0)
-            {
-                await WriteEntriesAsync(entries).ConfigureAwait(false);
-            }
-
-            return removed;
-        }
-        finally
-        {
-            _gate.Release();
-        }
-    }
-
-    public async Task<int> MarkAllReadAsync()
-    {
-        await _gate.WaitAsync().ConfigureAwait(false);
-        try
-        {
-            var entries = ReadEntries();
-            var now = DateTimeOffset.UtcNow;
-            var changed = 0;
-            for (var index = 0; index < entries.Count; index++)
-            {
-                if (entries[index].IsRead)
-                {
-                    continue;
-                }
-
-                entries[index] = entries[index] with
-                {
-                    ReadUtc = now,
-                    ResolvedUtc = entries[index].Kind == NotificationKinds.VerificationRequired
-                        ? entries[index].ResolvedUtc : entries[index].ResolvedUtc ?? now
-                };
-                changed++;
-            }
-
-            if (changed > 0)
-            {
-                await WriteEntriesAsync(entries).ConfigureAwait(false);
-            }
-
-            return changed;
-        }
-        finally
-        {
-            _gate.Release();
-        }
-    }
-
-    internal static List<NotificationEntry> Prune(List<NotificationEntry> entries, int retentionDays)
+    internal static List<NotificationEntry> Prune(List<NotificationEntry> entries, int retentionDays,
+        HashSet<string>? owedIds = null)
     {
         var cutoff = DateTimeOffset.UtcNow.AddDays(-Math.Max(1, retentionDays));
-        // An unresolved verification remains deduplicated even after dismissal or retention expiry.
-        var pendingVerification = entries.Where(entry => IsPendingVerification(entry) || entry.WebhookPending).ToList();
-        return pendingVerification.Concat(entries
-            .Where(entry => !IsPendingVerification(entry) && !entry.WebhookPending)
+        // Open sticky incidents remain deduplicated through dismissal and retention expiry.
+        var stickyIncidents = entries.Where(IsOpenStickyIncident).ToList();
+        var pendingDelivery = entries.Where(entry => entry.WebhookPending || owedIds?.Contains(entry.Id) == true).ToList();
+        var protectedEntries = stickyIncidents
+            .Concat(pendingDelivery)
+            .DistinctBy(entry => entry.Id, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        var protectedIds = protectedEntries.Select(entry => entry.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        return protectedEntries.Concat(entries
+            .Where(entry => !protectedIds.Contains(entry.Id))
             .Where(entry => !entry.IsRead || entry.LastSeenUtc >= cutoff)
             .OrderByDescending(entry => entry.LastSeenUtc)
-            .Take(Math.Max(0, MaxEntries - pendingVerification.Count)))
+            .Take(Math.Max(0, MaxEntries - protectedEntries.Count)))
             .ToList();
     }
 
-    private static bool IsPendingVerification(NotificationEntry entry)
-        => entry.Kind == NotificationKinds.VerificationRequired && entry.IsOpen;
-
-    private static int DismissEntries(List<NotificationEntry> entries, Func<NotificationEntry, bool> matches)
-    {
-        var count = entries.Count(entry => !entry.DismissedUtc.HasValue && matches(entry));
-        var now = DateTimeOffset.UtcNow;
-        for (var index = 0; index < entries.Count; index++)
-        {
-            var entry = entries[index];
-            if (!matches(entry))
-            {
-                continue;
-            }
-
-            // Unresolved verifications stay deduplicated across clears, so they are kept but
-            // retired from the visible panel; the same applies to a still-pending external
-            // delivery, which must survive until it is delivered or exhausts retries.
-            if (IsPendingVerification(entry) || entry.WebhookPending)
-            {
-                entries[index] = entry with { DismissedUtc = entry.DismissedUtc ?? now, ReadUtc = entry.ReadUtc ?? now };
-                continue;
-            }
-
-            entries.RemoveAt(index);
-            index--;
-        }
-
-        return count;
-    }
-
-    private NotificationPreferences ReadPreferences()
-    {
-        try
-        {
-            if (!File.Exists(_preferencesPath))
-            {
-                return NotificationPreferences.CreateDefault();
-            }
-
-            var json = File.ReadAllText(_preferencesPath);
-            return JsonSerializer.Deserialize<NotificationPreferences>(json, _jsonOptions)
-                ?? throw new JsonException("Notification preferences cannot be null.");
-        }
-        catch (Exception ex) when (ex is JsonException or IOException)
-        {
-            _logger.LogError(ex, "Cannot read notification preferences; preserving the saved file.");
-            throw;
-        }
-    }
-
-    private List<NotificationEntry> ReadEntries()
-    {
-        try
-        {
-            if (!File.Exists(_entriesPath))
-            {
-                return [];
-            }
-
-            var json = File.ReadAllText(_entriesPath);
-            return JsonSerializer.Deserialize<List<NotificationEntry>>(json, _jsonOptions)
-                ?? throw new JsonException("Notification entries cannot be null.");
-        }
-        catch (Exception ex) when (ex is JsonException or IOException)
-        {
-            _logger.LogError(ex, "Cannot read notifications; preserving the saved file.");
-            throw;
-        }
-    }
-
-    public async Task<IReadOnlyList<NotificationEntry>> GetPendingWebhooksAsync()
-    {
-        await _gate.WaitAsync().ConfigureAwait(false);
-        try { return ReadEntries().Where(entry => entry.WebhookPending).ToList(); }
-        finally { _gate.Release(); }
-    }
-
-    public async Task RecordWebhookAttemptAsync(string id, bool delivered, TimeSpan? retryDelay)
-    {
-        await _gate.WaitAsync().ConfigureAwait(false);
-        try
-        {
-            var entries = ReadEntries();
-            var index = entries.FindIndex(entry => entry.Id == id);
-            if (index < 0) return;
-            var now = DateTimeOffset.UtcNow;
-            entries[index] = entries[index] with
-            {
-                WebhookAttempts = entries[index].WebhookAttempts + 1,
-                WebhookPending = !delivered && retryDelay.HasValue,
-                WebhookNextAttemptUtc = !delivered && retryDelay.HasValue ? now + retryDelay.Value : null,
-                WebhookDeliveredUtc = delivered ? now : entries[index].WebhookDeliveredUtc
-            };
-            await WriteEntriesAsync(entries).ConfigureAwait(false);
-        }
-        finally { _gate.Release(); }
-    }
-
-    private Task WriteEntriesAsync(List<NotificationEntry> entries)
-        => WriteJsonAtomicallyAsync(_entriesPath, entries);
-
-    private async Task WriteJsonAtomicallyAsync<T>(string path, T value)
-    {
-        var temporaryPath = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
-        try
-        {
-            await File.WriteAllTextAsync(temporaryPath, JsonSerializer.Serialize(value, _jsonOptions)).ConfigureAwait(false);
-            File.Move(temporaryPath, path, overwrite: true);
-        }
-        finally
-        {
-            if (File.Exists(temporaryPath)) File.Delete(temporaryPath);
-        }
-    }
+    private static bool IsOpenStickyIncident(NotificationEntry entry)
+        => entry.IsOpen && NotificationEventCatalog.Find(entry.Kind) is { Sticky: true };
 }

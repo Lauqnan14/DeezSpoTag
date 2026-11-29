@@ -472,6 +472,38 @@ ORDER BY (queue_order IS NULL), queue_order ASC, created_at;";
         return items;
     }
 
+    /// <summary>
+    /// Final failed items created or last updated after <paramref name="sinceUtc"/>. Terminal failure
+    /// statuses only: cancelled, unavailable, retry-waiting and successful rows are excluded.
+    /// </summary>
+    public async Task<IReadOnlyList<DownloadQueueItem>> GetFinalFailuresSinceAsync(
+        DateTimeOffset sinceUtc,
+        DateTimeOffset untilUtc,
+        CancellationToken cancellationToken = default)
+    {
+        await EnsureSchemaAsync(cancellationToken);
+        await using var connection = await OpenConnectionAsync(cancellationToken);
+        const string sql = @"
+SELECT id, queue_uuid, engine, artist_name, track_title, isrc, deezer_track_id, deezer_album_id, deezer_artist_id,
+       spotify_track_id, spotify_album_id, spotify_artist_id, apple_track_id, apple_album_id, apple_artist_id,
+       duration_ms, destination_folder_id, quality_rank, queue_order, content_type, move_status, enrichment_status,
+       status, payload, progress, downloaded, failed, error, created_at, updated_at, final_destinations_json,
+       qobuz_track_id, qobuz_album_id, qobuz_artist_id, tidal_track_id, tidal_album_id, tidal_artist_id, amazon_track_id, amazon_album_id, amazon_artist_id
+FROM download_task
+WHERE lower(status) IN ('failed', 'error') AND updated_at >= @since AND updated_at <= @until";
+        await using var command = new SqliteCommand(sql, connection);
+        command.Parameters.AddWithValue("@since", sinceUtc.UtcDateTime.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture));
+        command.Parameters.AddWithValue("@until", untilUtc.UtcDateTime.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture));
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        var items = new List<DownloadQueueItem>();
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            items.Add(ReadItem(reader));
+        }
+
+        return items;
+    }
+
     public async Task<IReadOnlyList<DownloadQueueItem>> GetCompletedTasksAsync(CancellationToken cancellationToken = default)
     {
         await EnsureSchemaAsync(cancellationToken);
@@ -625,21 +657,58 @@ SET status = 'retry_waiting',
     retry_next_at = strftime(
         '%Y-%m-%dT%H:%M:%fZ',
         'now',
-        '+' || MAX(MIN(300, 15 * (1 << MIN(retry_attempt_count, 5))), @minimumDelaySeconds) || ' seconds'),
+        '+' || MAX(
+            (@retryDelaySeconds + @retryDelayIncrease * retry_attempt_count),
+            @minimumDelaySeconds) || ' seconds'),
     retry_attempt_count = retry_attempt_count + 1,
     retry_reason = @reason,
     retry_engine = @engine,
     error = @reason,
     updated_at = CURRENT_TIMESTAMP
 WHERE queue_uuid = @queueUuid
-  AND (retry_attempt_count < @maxAttempts OR (@continueProviderRecovery = 1 AND @maxAttempts > 0))
+  AND retry_attempt_count < @maxAttempts
   AND lower(status) NOT IN ('completed', 'complete', 'canceled', 'cancelled');";
         await using var command = new SqliteCommand(sql, connection);
-        command.Parameters.AddWithValue("continueProviderRecovery", continueProviderRecovery ? 1 : 0);
-        command.Parameters.AddWithValue("minimumDelaySeconds", Math.Max(0L, (long)Math.Ceiling(minimumDelay?.TotalSeconds ?? 0)));
-        command.Parameters.AddWithValue("maxAttempts", Math.Max(0, maxAttempts));
+        command.Parameters.AddWithValue("minimumDelaySeconds", Math.Max(0L, (long)Math.Ceiling(request.MinimumDelay?.TotalSeconds ?? 0)));
+        command.Parameters.AddWithValue("retryDelaySeconds", Math.Max(0, request.RetryDelaySeconds));
+        command.Parameters.AddWithValue("retryDelayIncrease", Math.Max(0, request.RetryDelayIncrease));
+        command.Parameters.AddWithValue("maxAttempts", Math.Max(0, request.MaxAttempts));
+        command.Parameters.AddWithValue("reason", request.Reason ?? string.Empty);
+        command.Parameters.AddWithValue("engine", request.Engine ?? string.Empty);
+        command.Parameters.AddWithValue("queueUuid", request.QueueUuid);
+        var affected = await command.ExecuteNonQueryAsync(cancellationToken);
+        if (affected > 0)
+        {
+            PublishQueueStateChanged(request.QueueUuid, "retry_waiting");
+        }
+        return affected > 0;
+    }
+
+    /// <summary>
+    /// Extends a scheduled retry to a provider cooldown instant WITHOUT consuming a retry
+    /// attempt. Used only when the provider deferred before any HTTP request was dispatched.
+    /// An already-later due time is preserved so a shorter cooldown cannot pull work forward.
+    /// </summary>
+    public async Task<bool> DeferRetryAsync(
+        string queueUuid, string reason, DateTimeOffset until, CancellationToken cancellationToken = default)
+    {
+        await EnsureSchemaAsync(cancellationToken);
+        await using var connection = await OpenConnectionAsync(cancellationToken);
+        const string sql = @"
+UPDATE download_task
+SET status = 'retry_waiting',
+    retry_next_at = CASE
+        WHEN retry_next_at IS NULL OR @until > retry_next_at THEN @until
+        ELSE retry_next_at END,
+    retry_reason = @reason,
+    error = @reason,
+    updated_at = CURRENT_TIMESTAMP
+WHERE queue_uuid = @queueUuid
+  AND " + DeferralEligibleStatusSqlCondition + ";";
+        await using var command = new SqliteCommand(sql, connection);
+        command.Parameters.AddWithValue("until",
+            until.UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ss.fff'Z'", System.Globalization.CultureInfo.InvariantCulture));
         command.Parameters.AddWithValue("reason", reason ?? string.Empty);
-        command.Parameters.AddWithValue("engine", engine ?? string.Empty);
         command.Parameters.AddWithValue("queueUuid", queueUuid);
         var affected = await command.ExecuteNonQueryAsync(cancellationToken);
         if (affected > 0)

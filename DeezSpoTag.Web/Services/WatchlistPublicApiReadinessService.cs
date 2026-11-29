@@ -168,31 +168,29 @@ public sealed class WatchlistPublicApiReadinessService
 
     private readonly DeezSpoTag.Services.Download.Shared.Models.INotificationSink _notifications;
 
-    private void NotifyVerificationRequired(string platform, string slug, bool anyRequiresVerification, bool sessionValid)
+    private async ValueTask NotifyVerificationRequired(string platform, string slug, bool anyRequiresVerification, bool sessionValid)
     {
         var key = $"verification_required:{slug}";
         if (!anyRequiresVerification || sessionValid)
         {
             if (sessionValid)
             {
-                _notifications.Resolve(
-                    key,
-                    manuallyResolved: false,
-                    $"{platform} public API verified",
-                    "Downloads can use it again. No action was needed.");
+                await PublicApiVerificationRetry.ResolveVerificationNotificationAsync(_notifications, _logger, slug, platform);
             }
 
             return;
         }
 
-        _notifications.Raise(
+        await _notifications.TryRaiseAsync(new NotificationRaiseContext(
             "verification_required",
             $"{platform} public API needs verification",
-            $"Downloads and watchlist runs using the {platform} public API are blocked until the session is verified in Settings.",
-            "ActionRequired",
-            key,
-            "platform",
-            slug);
+            $"Downloads and watchlist runs using the {platform} public API are blocked until the session is verified in Settings.")
+        {
+            Severity = "ActionRequired",
+            DedupeKey = key,
+            EntityType = "platform",
+            EntityId = slug
+        }, _logger);
     }
 
     internal static bool IsProviderUsable(

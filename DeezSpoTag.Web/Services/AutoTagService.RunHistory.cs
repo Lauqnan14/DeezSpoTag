@@ -180,7 +180,7 @@ public partial class AutoTagService
         return IsEnhancementRunIntent(runIntent) ? "Enhancement" : "AutoTag";
     }
 
-    private void NotifyRunStopped(AutoTagJob job, string stopStatus, string stopReason)
+    private async ValueTask NotifyRunStopped(AutoTagJob job, string stopStatus, string stopReason)
     {
         if (!string.Equals(stopStatus, AutoTagLiterals.PausedStatus, StringComparison.OrdinalIgnoreCase)
             && !string.Equals(stopStatus, AutoTagLiterals.InterruptedStatus, StringComparison.OrdinalIgnoreCase))
@@ -188,17 +188,19 @@ public partial class AutoTagService
             return;
         }
 
-        _notifications.Raise(
+        await _notifications.TryRaiseAsync(new NotificationRaiseContext(
             "run_paused",
             $"{DescribeRunForNotification(job.RunIntent)} run {stopStatus}",
-            job.Error ?? BuildStopError(job, stopReason),
-            "Warning",
-            $"run_paused:{job.Id}",
-            "job",
-            job.Id);
+            job.Error ?? BuildStopError(job, stopReason))
+        {
+            Severity = "Warning",
+            DedupeKey = $"run_paused:{job.Id}",
+            EntityType = "job",
+            EntityId = job.Id
+        }, _logger);
     }
 
-    private void NotifyRunFinished(AutoTagJob job)
+    private async ValueTask NotifyRunFinished(AutoTagJob job)
     {
         var status = job.Status?.Trim() ?? string.Empty;
         if (!string.Equals(status, AutoTagLiterals.CompletedStatus, StringComparison.OrdinalIgnoreCase)
@@ -209,30 +211,34 @@ public partial class AutoTagService
 
         var label = DescribeRunForNotification(job.RunIntent);
         var succeeded = string.Equals(status, AutoTagLiterals.CompletedStatus, StringComparison.OrdinalIgnoreCase);
-        _notifications.Raise(
+        await _notifications.TryRaiseAsync(new NotificationRaiseContext(
             "run_completed",
             $"{label} run {status}",
             job.Error
-                ?? $"{label} finished with {job.OkCount} ok, {job.ErrorCount} error, {job.SkippedCount} skipped.",
-            succeeded ? "Info" : "Warning",
-            $"run_completed:{job.Id}",
-            "job",
-            job.Id);
+                ?? $"{label} finished with {job.OkCount} ok, {job.ErrorCount} error, {job.SkippedCount} skipped.")
+        {
+            Severity = succeeded ? "Info" : "Warning",
+            DedupeKey = $"run_completed:{job.Id}",
+            EntityType = "job",
+            EntityId = job.Id
+        }, _logger);
     }
 
-    private void NotifyRunResumed(AutoTagJob job, string successorJobId)
+    private async ValueTask NotifyRunResumed(AutoTagJob job, string successorJobId)
     {
         var label = DescribeRunForNotification(job.RunIntent);
-        _notifications.Raise(
+        await _notifications.TryRaiseAsync(new NotificationRaiseContext(
             "run_resumed",
             $"{label} run resumed",
             string.Equals(job.Id, successorJobId, StringComparison.OrdinalIgnoreCase)
                 ? $"{label} continued from its last checkpoint."
-                : $"{label} continued as job {successorJobId}.",
-            "Info",
-            $"run_resumed:{successorJobId}",
-            "job",
-            successorJobId);
+                : $"{label} continued as job {successorJobId}.")
+        {
+            Severity = "Info",
+            DedupeKey = $"run_resumed:{successorJobId}",
+            EntityType = "job",
+            EntityId = successorJobId
+        }, _logger);
     }
 
     private void TrySaveLastJobId(string jobId)

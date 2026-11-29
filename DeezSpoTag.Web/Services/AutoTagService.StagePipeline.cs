@@ -76,7 +76,7 @@ public partial class AutoTagService
         return false;
     }
 
-    private void FinalizeStageExecution(AutoTagJob job, bool success)
+    private async ValueTask FinalizeStageExecution(AutoTagJob job, bool success)
     {
         if (!IsTerminalStopStatus(job.Status))
         {
@@ -108,7 +108,7 @@ public partial class AutoTagService
         }
     }
 
-    private bool TryMarkNoStagesConfigured(
+    private async ValueTask<bool> TryMarkNoStagesConfigured(
         AutoTagJob job,
         IReadOnlyCollection<AutoTagStageConfig> stages,
         bool includesEnhancementWorkflows)

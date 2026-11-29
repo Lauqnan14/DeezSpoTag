@@ -162,7 +162,6 @@
 .settings-page .settings-content .login-tab-control-item,
 .settings-page .settings-content .server-library-card,
 .settings-page .settings-content .notification-event-card,
-.settings-page .settings-content .notification-option-card,
 .settings-page .settings-content .settings-section--toggle-style .switch-row {
     background: var(--bg-tertiary);
 }
@@ -204,8 +203,7 @@
     align-items: end;
 }
 
-.notification-event-card,
-.notification-option-card {
+.notification-event-card {
     display: flex;
     min-height: 46px;
     padding: 10px 12px;
@@ -220,49 +218,7 @@
     gap: 10px;
 }
 
-.notification-option-card {
-    align-items: center;
-    gap: 8px;
-    cursor: pointer;
-}
-
-.notification-option-card:has(input:checked) {
-    border-color: var(--primary-color);
-    box-shadow: 0 0 0 1px color-mix(in srgb, var(--primary-color) 70%, transparent);
-}
-
-.notification-option-card input[type="radio"],
-.notification-channel-option input[type="checkbox"] {
-    appearance: none;
-    display: inline-grid;
-    place-content: center;
-    width: auto;
-    inline-size: 14px;
-    block-size: 14px;
-    margin: 0;
-    border: 1px solid var(--primary-color);
-    border-radius: 3px;
-    background: var(--bg-primary);
-    flex: 0 0 auto;
-}
-
-.notification-option-card input[type="radio"]:checked,
-.notification-channel-option input[type="checkbox"]:checked {
-    background: var(--primary-color);
-}
-
-.notification-option-card input[type="radio"]:checked::before,
-.notification-channel-option input[type="checkbox"]:checked::before {
-    content: "✓";
-    color: var(--bg-primary);
-    font-size: 11px;
-    font-weight: 800;
-    line-height: 1;
-}
-
-.notification-option-card span,
-.notification-event-title,
-.notification-channel-option span {
+.notification-event-title {
     min-width: 0;
     color: var(--text-primary);
     font-size: 14px;
@@ -280,23 +236,6 @@
     gap: 10px;
 }
 
-.notification-channel-option {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    min-height: 34px;
-    padding: 8px 10px;
-    border: 1px solid var(--border-secondary);
-    border-radius: 10px;
-    background: var(--bg-tertiary);
-}
-
-.notification-channel-option span {
-    color: var(--text-secondary);
-    font-size: 13px;
-    font-weight: 600;
-}
-
 .notification-field {
     margin-bottom: 0;
 }
@@ -304,13 +243,6 @@
 .notification-field label {
     display: block;
     margin-bottom: 6px;
-}
-
-.notification-actions {
-    display: flex;
-    justify-content: flex-end;
-    gap: 10px;
-    margin-top: 4px;
 }
 
 .form-group input[type="range"] {
@@ -1160,6 +1092,12 @@
 .drag-handle {
     color: var(--text-muted);
     font-size: 16px;
+}
+
+@@media (min-width: 1024px) {
+    .notification-event-list {
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+    }
 }
 
 @@media (max-width: 768px) {
@@ -2213,38 +2151,39 @@
                 Notifications
             </div>
             <div class="settings-content">
-                <p class="secondary-text">
-                    Choose where each event is delivered. In-app notifications appear in the sidebar. Outbound delivery can go to Apprise or to a generic webhook. Title and body stay separate inside DeezSpoTag; the selected provider decides how they are sent.
-                </p>
-                <div id="notificationEventRows" class="notification-event-list">Loading notification preferences...</div>
+                @await Html.PartialAsync("_NotificationEventRows", DeezSpoTag.Web.Services.Notifications.NotificationEventCatalog.All)
                 <div class="form-group">
                     <div class="notification-section-label">Notification provider</div>
                     <div class="notification-settings-grid" role="radiogroup" aria-label="Notification provider">
-                        <label class="notification-option-card" for="notificationProviderApprise">
+                        <label class="checkbox-item" for="notificationProviderApprise">
                             <input type="radio" name="notificationProvider" id="notificationProviderApprise" value="apprise" checked>
-                            <span>Apprise</span>
+                            <span class="checkbox-label">Apprise</span>
                         </label>
-                        <label class="notification-option-card" for="notificationProviderGeneric">
+                        <label class="checkbox-item" for="notificationProviderGeneric">
                             <input type="radio" name="notificationProvider" id="notificationProviderGeneric" value="genericWebhook">
-                            <span>Generic webhook</span>
+                            <span class="checkbox-label">Generic webhook</span>
+                        </label>
+                        <label class="checkbox-item" for="notificationProviderOpenWa">
+                            <input type="radio" name="notificationProvider" id="notificationProviderOpenWa" value="openwa">
+                            <span class="checkbox-label">OpenWA</span>
                         </label>
                     </div>
                 </div>
                 <div id="notificationAppriseModeRow" class="form-group">
                     <div class="notification-section-label">Payload mode</div>
                     <div class="notification-settings-grid" role="radiogroup" aria-label="Apprise payload mode">
-                        <label class="notification-option-card" for="notificationAppriseModeUniversal">
+                        <label class="checkbox-item" for="notificationAppriseModeUniversal">
                             <input type="radio" name="notificationAppriseMode" id="notificationAppriseModeUniversal" value="universalCompatibility" checked>
-                            <span>Universal compatibility</span>
+                            <span class="checkbox-label">Universal compatibility</span>
                         </label>
-                        <label class="notification-option-card" for="notificationAppriseModeNative">
+                        <label class="checkbox-item" for="notificationAppriseModeNative">
                             <input type="radio" name="notificationAppriseMode" id="notificationAppriseModeNative" value="nativeTitleBody">
-                            <span>Native title/body</span>
+                            <span class="checkbox-label">Native title/body</span>
                         </label>
                     </div>
                 </div>
                 <div class="notification-settings-grid notification-settings-grid--endpoint">
-                    <div class="form-group notification-field">
+                    <div class="form-group notification-field" id="notificationWebhookField">
                         <label for="notificationWebhookUrl" id="notificationWebhookUrlLabel">Endpoint</label>
                         <input type="password" id="notificationWebhookUrl" placeholder="http://host:8180/notify/deezspotag" autocomplete="off">
                     </div>
@@ -2257,13 +2196,36 @@
                         <span>Test</span>
                     </button>
                 </div>
-                <div class="notification-actions">
-                    <button type="button" class="action-btn action-btn-sm" id="saveNotificationPreferencesBtn">
-                        <span class="material-icons">save</span>
-                        <span>Save Notification Settings</span>
-                    </button>
+                <div id="notificationOpenWaFields" hidden>
+                    <div class="notification-settings-grid">
+                        <div class="form-group notification-field">
+                            <label for="notificationOpenWaBaseUrl">OpenWA base URL</label>
+                            <input type="url" id="notificationOpenWaBaseUrl" placeholder="http://host:2785">
+                        </div>
+                        <div class="form-group notification-field">
+                            <label for="notificationOpenWaSessionId">Session ID</label>
+                            <div class="server-library-pin-controls">
+                                <input type="password" id="notificationOpenWaSessionId" autocomplete="off">
+                                <button type="button" class="action-btn action-btn-sm" id="notificationToggleOpenWaSessionId" aria-controls="notificationOpenWaSessionId" aria-label="Show Session ID" aria-pressed="false">Show</button>
+                            </div>
+                        </div>
+                        <div class="form-group notification-field">
+                            <label for="notificationOpenWaChatId">Chat ID</label>
+                            <input type="password" id="notificationOpenWaChatId" autocomplete="off">
+                        </div>
+                        <div class="form-group notification-field">
+                            <label for="notificationOpenWaApiKey">API key</label>
+                            <input type="password" id="notificationOpenWaApiKey" autocomplete="off">
+                        </div>
+                    </div>
+                    <button type="button" class="action-btn action-btn-sm" id="notificationRemoveOpenWaKey">Remove saved API key</button>
                 </div>
-                <div id="notificationPreferencesStatus" class="server-library-pin-status"></div>
+                <div class="notification-section-label">Quiet hours<span class="settings-tooltip-icon" title="In-app alerts remain active. Outbound messages wait until quiet hours end. Session warnings clear automatically after successful verification." aria-label="In-app alerts remain active. Outbound messages wait until quiet hours end. Session warnings clear automatically after successful verification." tabindex="0"><i class="fas fa-question-circle" aria-hidden="true"></i></span></div>
+                <label class="checkbox-group"><input type="checkbox" id="notificationQuietEnabled"><span>Hold outbound notifications during quiet hours</span></label>
+                <div class="form-row">
+                    <div class="form-group notification-field"><label for="notificationQuietStart">Start</label><input type="time" id="notificationQuietStart"></div>
+                    <div class="form-group notification-field"><label for="notificationQuietEnd">End</label><input type="time" id="notificationQuietEnd"></div>
+                </div>
             </div>
         </div>
 
@@ -2337,6 +2299,7 @@ let settingsReady = false;
 let settingsSaveInFlight = false;
 let settingsSaveQueued = false;
 let settingsSaveQueuedToast = false;
+let notificationPreferencesReady;
 let mediaServerLibraryConfig = null;
 let mediaServerLibraryAdvancedUnlocked = false;
 let mediaServerLibraryPinConfigured = false;
@@ -2374,7 +2337,7 @@ document.addEventListener('DOMContentLoaded', function() {
     bindMediaServerLibraryPinActions();
     bindMediaServerLibraryActions();
     bindApiTokenActions();
-    void initNotificationPreferences();
+    notificationPreferencesReady = initNotificationPreferences();
 });
 
 function createSettingsTooltipIcon(message) {
@@ -4412,42 +4375,20 @@ function setApiTokenMasked(input, button) {
     button.querySelector('span:last-child').textContent = 'Reveal';
 }
 
-const NOTIFICATION_EVENT_LABELS = {
-    verification_required: 'Public API requires verification',
-    artist_new_release: 'Monitored artist has a new release',
-    playlist_updated: 'Monitored playlist changed',
-    download_failed: 'Download failed after all sources',
-    download_blocked: 'Download parked (staging missing)',
-    provider_unhealthy: 'Public API provider unhealthy',
-    provider_recovered: 'Public API provider recovered',
-    run_paused: 'Run paused or interrupted',
-    run_resumed: 'Run resumed',
-    run_completed: 'Run completed',
-    app_update_available: 'A new DeezSpoTag version was released'
-};
-
-function renderNotificationEventRows(events) {
-    const container = document.getElementById('notificationEventRows');
-    if (!container) {
-        return;
-    }
-
-    container.innerHTML = Object.keys(NOTIFICATION_EVENT_LABELS).map((kind) => {
-        const value = events?.[kind] || { inApp: true, webhook: false };
-        return `<div class="notification-event-card notification-event-item" data-kind="${kind}">
-            <span class="notification-event-title">${NOTIFICATION_EVENT_LABELS[kind]}</span>
-            <div class="notification-channel-grid">
-                <label class="notification-channel-option" for="notify-${kind}-in-app">
-                <input type="checkbox" id="notify-${kind}-in-app" data-channel="inApp" ${value.inApp ? 'checked' : ''}>
-                    <span>In-app</span>
-                </label>
-                <label class="notification-channel-option" for="notify-${kind}-webhook">
-                    <input type="checkbox" id="notify-${kind}-webhook" data-channel="webhook" ${value.webhook ? 'checked' : ''}>
-                    <span>Outbound</span>
-                </label>
-            </div>
-        </div>`;
-    }).join('');
+// Event rows are server-rendered from NotificationEventCatalog, so labels, defaults and the
+// list of kinds can never drift from the backend. Only the saved checkbox values are applied.
+function applyNotificationEventValues(events) {
+    document.querySelectorAll('#notificationEventRows .notification-event-item').forEach((row) => {
+        const kind = row.dataset.kind;
+        const value = events?.[kind];
+        if (!kind || !value) {
+            return;
+        }
+        const inApp = row.querySelector('input[data-channel="inApp"]');
+        const webhook = row.querySelector('input[data-channel="webhook"]');
+        if (inApp) inApp.checked = value.inApp === true;
+        if (webhook) webhook.checked = value.webhook === true;
+    });
 }
 
 function collectNotificationEventRows() {
@@ -4467,18 +4408,43 @@ function collectNotificationEventRows() {
 
 async function initNotificationPreferences() {
     const container = document.getElementById('notificationEventRows');
-    const saveButton = document.getElementById('saveNotificationPreferencesBtn');
     const testButton = document.getElementById('testNotificationWebhookBtn');
     const retention = document.getElementById('notificationRetentionDays');
+    const quietEnabled = document.getElementById('notificationQuietEnabled');
+    const quietStart = document.getElementById('notificationQuietStart');
+    const quietEnd = document.getElementById('notificationQuietEnd');
+    function syncQuietInputs() {
+        [quietStart, quietEnd].forEach(input => { input.disabled = !quietEnabled.checked; });
+    }
+    quietEnabled.addEventListener('change', syncQuietInputs);
+
     const webhookUrl = document.getElementById('notificationWebhookUrl');
     const webhookLabel = document.getElementById('notificationWebhookUrlLabel');
-    const status = document.getElementById('notificationPreferencesStatus');
     const appriseModeRow = document.getElementById('notificationAppriseModeRow');
-    if (!container || !saveButton) {
+    const openWaFields = document.getElementById('notificationOpenWaFields');
+    const openWaBaseUrl = document.getElementById('notificationOpenWaBaseUrl');
+    const openWaSessionId = document.getElementById('notificationOpenWaSessionId');
+    const toggleOpenWaSessionId = document.getElementById('notificationToggleOpenWaSessionId');
+    function setOpenWaSessionVisible(visible) {
+        openWaSessionId.type = visible ? 'text' : 'password';
+        if (toggleOpenWaSessionId) {
+            toggleOpenWaSessionId.textContent = visible ? 'Hide' : 'Show';
+            toggleOpenWaSessionId.setAttribute('aria-pressed', String(visible));
+            toggleOpenWaSessionId.setAttribute('aria-label', visible ? 'Hide Session ID' : 'Show Session ID');
+        }
+    }
+    toggleOpenWaSessionId?.addEventListener('click', () => {
+        setOpenWaSessionVisible(openWaSessionId.type === 'password');
+    });
+    const openWaChatId = document.getElementById('notificationOpenWaChatId');
+    const openWaApiKey = document.getElementById('notificationOpenWaApiKey');
+    const removeOpenWaKey = document.getElementById('notificationRemoveOpenWaKey');
+    if (!container) {
         return;
     }
 
     function selectedProvider() {
+        if (document.getElementById('notificationProviderOpenWa')?.checked) return 'openwa';
         return document.getElementById('notificationProviderApprise')?.checked
             ? 'apprise'
             : 'genericWebhook';
@@ -4498,6 +4464,9 @@ async function initNotificationPreferences() {
 
     function syncProviderUi() {
         const isApprise = selectedProvider() === 'apprise';
+        const isOpenWa = selectedProvider() === 'openwa';
+        openWaFields.hidden = !isOpenWa;
+        document.getElementById('notificationWebhookField').hidden = isOpenWa;
         if (appriseModeRow) {
             appriseModeRow.hidden = !isApprise;
         }
@@ -4512,15 +4481,27 @@ async function initNotificationPreferences() {
     }
 
     function applyPreferencesPayload(payload) {
-        renderNotificationEventRows(payload?.events);
+        quietEnabled.checked = payload?.quietHours?.enabled === true;
+        quietStart.value = payload?.quietHours?.start ?? '21:00';
+        quietEnd.value = payload?.quietHours?.end ?? '08:00';
+        syncQuietInputs();
+        applyNotificationEventValues(payload?.events);
         if (retention) {
             retention.value = payload?.retentionDays ?? 30;
         }
-        setRadioValue('notificationProvider', payload?.provider === 'genericWebhook' ? 'genericWebhook' : 'apprise');
+        setRadioValue('notificationProvider', payload?.provider ?? 'apprise');
         setRadioValue(
             'notificationAppriseMode',
             payload?.apprisePayloadMode === 'nativeTitleBody' ? 'nativeTitleBody' : 'universalCompatibility');
         syncProviderUi();
+        openWaBaseUrl.value = payload?.openWaBaseUrl ?? '';
+        openWaSessionId.value = payload?.openWaSessionId ?? '';
+        setOpenWaSessionVisible(false);
+        openWaChatId.value = '';
+        openWaApiKey.value = '';
+        openWaChatId.placeholder = payload?.hasOpenWaChatId ? 'Saved — leave blank to keep' : '';
+        openWaApiKey.placeholder = payload?.hasOpenWaApiKey ? 'Saved — leave blank to keep' : '';
+        removeOpenWaKey.disabled = !payload?.hasOpenWaApiKey;
         if (webhookUrl) {
             const defaultPlaceholder = selectedProvider() === 'apprise'
                 ? 'http://host:8180/notify/deezspotag'
@@ -4529,12 +4510,33 @@ async function initNotificationPreferences() {
                 ? `Saved: ${payload.webhookPreview} - enter a new URL to replace it`
                 : defaultPlaceholder;
         }
-        if (status) {
-            const configuredLabel = selectedProvider() === 'apprise' ? 'Apprise endpoint configured' : 'Webhook configured';
-            status.textContent = payload?.webhookPreview
-                ? `${configuredLabel}: ${payload.webhookPreview}`
-                : 'No outbound endpoint configured. In-app notifications are still delivered.';
+
+    }
+
+    function collectPreferences() {
+        const provider = selectedProvider();
+        const body = {
+            events: collectNotificationEventRows(),
+            provider,
+            apprisePayloadMode: selectedAppriseMode(),
+            retentionDays: Number(retention?.value) || 30,
+            quietHours: {
+                enabled: quietEnabled.checked,
+                start: quietStart.value,
+                end: quietEnd.value
+            }
+        };
+        if (provider === 'openwa') {
+            Object.assign(body, {
+                openWaBaseUrl: openWaBaseUrl.value,
+                openWaSessionId: openWaSessionId.value,
+                openWaChatId: openWaChatId.value,
+                openWaApiKey: openWaApiKey.value
+            });
+        } else if (webhookUrl?.value.trim()) {
+            body.webhookUrl = webhookUrl.value.trim();
         }
+        return JSON.stringify(body);
     }
 
     try {
@@ -4547,44 +4549,6 @@ async function initNotificationPreferences() {
         container.textContent = 'Failed to load notification preferences.';
         return;
     }
-
-    saveButton.addEventListener('click', async () => {
-        try {
-            saveButton.disabled = true;
-            const body = {
-                events: collectNotificationEventRows(),
-                provider: selectedProvider(),
-                apprisePayloadMode: selectedAppriseMode(),
-                retentionDays: Number(retention?.value) || 30
-            };
-            if (webhookUrl?.value.trim()) {
-                body.webhookUrl = webhookUrl.value.trim();
-            }
-            const headers = { 'Content-Type': 'application/json' };
-            const csrf = document.querySelector('meta[name="deezspotag-csrf-token"]')?.getAttribute('content')?.trim();
-            if (csrf) {
-                headers['X-CSRF-TOKEN'] = csrf;
-            }
-            const response = await fetch('/api/notifications/preferences', {
-                method: 'POST',
-                headers,
-                credentials: 'same-origin',
-                body: JSON.stringify(body)
-            });
-            if (!response.ok) {
-                throw new Error(`HTTP ${response.status}`);
-            }
-            if (webhookUrl) {
-                webhookUrl.value = '';
-            }
-            applyPreferencesPayload(await response.json());
-            showToast('Notification settings saved.', 'success');
-        } catch (error) {
-            showToast('Failed to save notification settings.', 'error');
-        } finally {
-            saveButton.disabled = false;
-        }
-    });
 
     if (testButton) {
         testButton.addEventListener('click', async () => {
@@ -4604,7 +4568,9 @@ async function initNotificationPreferences() {
                 if (!response.ok) {
                     throw new Error(payload?.error || `HTTP ${response.status}`);
                 }
-                showToast('Test notification delivered.', 'success');
+                showToast(payload?.queued
+                    ? 'Test queued until quiet hours end.'
+                    : 'Test accepted by provider. Check the recipient separately.', 'success');
             } catch (error) {
                 showToast(error?.message || 'Webhook test failed.', 'error');
             } finally {
@@ -4613,9 +4579,46 @@ async function initNotificationPreferences() {
         });
     }
 
+    removeOpenWaKey?.addEventListener('click', async () => {
+        if (!window.confirm('Remove the saved OpenWA API key?')) return;
+        const response = await fetch('/api/notifications/preferences/openwa/remove-key', { method: 'POST' });
+        if (!response.ok) {
+            showToast((await response.json().catch(() => null))?.error || 'Could not remove the key.', 'error');
+            return;
+        }
+        removeOpenWaKey.disabled = true;
+        openWaApiKey.placeholder = '';
+        showToast('Saved OpenWA API key removed.', 'success');
+    });
+
     document.querySelectorAll('input[name="notificationProvider"]').forEach((input) => {
         input.addEventListener('change', syncProviderUi);
     });
+
+    let savedPreferences = collectPreferences();
+    return async function saveNotificationPreferences() {
+        const body = collectPreferences();
+        if (body === savedPreferences) return;
+
+        const headers = { 'Content-Type': 'application/json' };
+        const csrf = document.querySelector('meta[name="deezspotag-csrf-token"]')?.getAttribute('content')?.trim();
+        if (csrf) {
+            headers['X-CSRF-TOKEN'] = csrf;
+        }
+        const response = await fetch('/api/notifications/preferences', {
+            method: 'POST',
+            headers,
+            credentials: 'same-origin',
+            body
+        });
+        if (!response.ok) {
+            throw new Error((await response.json().catch(() => null))?.error || `HTTP ${response.status}`);
+        }
+        const payload = await response.json();
+        webhookUrl.value = '';
+        applyPreferencesPayload(payload);
+        savedPreferences = collectPreferences();
+    };
 }
 
 function bindApiTokenActions() {
@@ -5593,6 +5596,12 @@ async function saveSettings(showSuccessToast = true) {
                 }
             }));
             persistAppleNotificationPreference();
+            try {
+                const saveNotificationPreferences = await notificationPreferencesReady;
+                await saveNotificationPreferences?.();
+            } catch (error) {
+                throw new Error(`Other settings were saved, but notification settings could not be saved: ${error.message}`, { cause: error });
+            }
             if (showSuccessToast) {
                 showToast('Settings saved successfully!', 'success');
             }

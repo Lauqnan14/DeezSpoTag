@@ -5,6 +5,7 @@ using System.Linq;
 using System.Threading.Tasks;
 using DeezSpoTag.Web.Services.Notifications;
 using Microsoft.AspNetCore.Hosting;
+using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Logging.Abstractions;
 using Xunit;
 
@@ -12,6 +13,73 @@ namespace DeezSpoTag.Tests;
 
 public sealed class NotificationStoreTest : IDisposable
 {
+    [Theory]
+    [InlineData("22:00", "07:00", "Africa/Nairobi", "2026-11-29T18:59:00Z", null)]
+    [InlineData("22:00", "07:00", "Africa/Nairobi", "2026-11-29T19:00:00Z", "2026-11-30T04:00:00Z")]
+    [InlineData("22:00", "07:00", "Africa/Nairobi", "2026-11-30T03:59:00Z", "2026-11-30T04:00:00Z")]
+    [InlineData("22:00", "07:00", "Africa/Nairobi", "2026-11-30T04:00:00Z", null)]
+    [InlineData("09:00", "17:00", "UTC", "2026-11-29T09:00:00Z", "2026-11-29T17:00:00Z")]
+    [InlineData("09:00", "17:00", "UTC", "2026-11-29T17:00:00Z", null)]
+    [InlineData("00:00", "01:30", "America/New_York", "2026-11-01T05:45:00Z", "2026-11-01T06:30:00Z")]
+    [InlineData("00:00", "01:30", "America/New_York", "2026-11-01T06:30:00Z", null)]
+    [InlineData("01:00", "02:30", "America/New_York", "2026-03-08T06:30:00Z", "2026-03-08T07:00:00Z")]
+    public void QuietHoursUseSystemTimezoneAndRealDstBoundaries(string start, string end, string zone, string now, string? expected)
+    {
+        var quiet = new NotificationQuietHours { Enabled = true, Start = start, End = end };
+        Assert.Equal(expected is null ? null : DateTimeOffset.Parse(expected), quiet.ResumeUtc(DateTimeOffset.Parse(now), TimeZoneInfo.FindSystemTimeZoneById(zone)));
+    }
+
+    [Theory]
+    [InlineData("", "07:00")]
+    [InlineData("22:00", "22:00")]
+    [InlineData("25:00", "07:00")]
+    public void QuietHoursRejectInvalidEnabledSchedules(string start, string end)
+        => Assert.Throws<ArgumentException>(() => new NotificationQuietHours
+        { Enabled = true, Start = start, End = end }.Validate());
+
+    [Fact]
+    public void QuietHoursDefaultToNinePmThroughEightAmInContainerTimezone()
+    {
+        var preferences = System.Text.Json.JsonSerializer.Deserialize<NotificationPreferences>(
+            """{"QuietHours":{"Start":"","End":"","TimeZoneId":"Pacific/Honolulu"}}""")!;
+        preferences.EnsureDefaults();
+        Assert.Equal("21:00", preferences.QuietHours.Start);
+        Assert.Equal("08:00", preferences.QuietHours.End);
+        preferences.QuietHours.Enabled = true;
+        var localNight = new DateTime(2026, 11, 29, 21, 0, 0, DateTimeKind.Unspecified);
+        var nightUtc = new DateTimeOffset(TimeZoneInfo.ConvertTimeToUtc(localNight, TimeZoneInfo.Local));
+        var morningUtc = new DateTimeOffset(TimeZoneInfo.ConvertTimeToUtc(localNight.Date.AddDays(1).AddHours(8), TimeZoneInfo.Local));
+        Assert.Equal(morningUtc, preferences.QuietHours.ResumeUtc(nightUtc));
+        Assert.Null(preferences.QuietHours.ResumeUtc(nightUtc.AddMinutes(-1)));
+        Assert.Null(preferences.QuietHours.ResumeUtc(morningUtc));
+        Assert.DoesNotContain("TimeZoneId", System.Text.Json.JsonSerializer.Serialize(preferences.QuietHours));
+    }
+
+    [Fact]
+    public void QuietHoursAreDisabledForExistingPreferences()
+        => Assert.Null(NotificationPreferences.CreateDefault().QuietHours.ResumeUtc(DateTimeOffset.UtcNow));
+
+    [Fact]
+    public async Task VerifiedSessionCancelsUnsentWarningButKeepsNewExpiryAndOtherProviders()
+    {
+        var preferences = NotificationPreferences.CreateDefault();
+        preferences.WebhookUrl = "http://192.168.1.10/notify";
+        await _store.SavePreferencesAsync(preferences);
+        var warning = new NotificationRequest(NotificationKinds.VerificationRequired, "Verify", "Body",
+            DedupeKey: "verification_required:qobuz");
+        var first = await _store.AddOrCoalesceAsync(warning, 30, true);
+        await _store.AddOrCoalesceAsync(warning with { DedupeKey = "verification_required:tidal" }, 30, true);
+        await _store.ResolveIncidentAsync(warning.DedupeKey!, false);
+        var deliveries = (await _store.GetDeliveryStatusAsync()).Items;
+        Assert.Equal("cancelled", deliveries.Single(d => d.EntryId == first.Entry.Id).Status);
+        Assert.Equal("pending", deliveries.Single(d => d.EntryId != first.Entry.Id).Status);
+        Assert.False((await _store.GetAsync()).Single(e => e.Id == first.Entry.Id).IsOpen);
+        var next = await _store.AddOrCoalesceAsync(warning, 30, true);
+        Assert.True(next.IsNewIncident);
+        Assert.NotEqual(first.Entry.Id, next.Entry.Id);
+        Assert.Equal("pending", (await _store.GetDeliveryStatusAsync()).Items.Single(d => d.EntryId == next.Entry.Id).Status);
+    }
+
     [Theory]
     [InlineData("qobuz")]
     [InlineData("tidal")]
@@ -25,6 +93,7 @@ public sealed class NotificationStoreTest : IDisposable
         await _store.MarkReadAsync([first.Entry.Id]);
         var repeated = await _store.AddOrCoalesceAsync(request, 1);
         Assert.False(repeated.IsNewIncident);
+        Assert.True(repeated.Suppressed);
         Assert.Equal(1, repeated.Entry.OccurrenceCount);
         Assert.True(repeated.Entry.IsOpen);
         await _store.RemoveAsync([first.Entry.Id]);
@@ -122,9 +191,10 @@ public sealed class NotificationStoreTest : IDisposable
     [Fact]
     public async Task AddOrCoalesce_CollapsesRepeatsOfTheSameUnreadEvent()
     {
-        await _store.AddOrCoalesceAsync(Request("provider_unhealthy:zarz"), 30);
-        await _store.AddOrCoalesceAsync(Request("provider_unhealthy:zarz"), 30);
-        var third = await _store.AddOrCoalesceAsync(Request("provider_unhealthy:zarz"), 30);
+        var request = new NotificationRequest(NotificationKinds.DownloadFailed, "Download failed", "No sources worked.");
+        await _store.AddOrCoalesceAsync(request, 30);
+        await _store.AddOrCoalesceAsync(request, 30);
+        var third = await _store.AddOrCoalesceAsync(request, 30);
 
         var entries = await _store.GetAsync();
         Assert.Single(entries);
@@ -135,10 +205,11 @@ public sealed class NotificationStoreTest : IDisposable
     [Fact]
     public async Task AddOrCoalesce_StartsANewEntry_AfterTheEarlierOneWasRead()
     {
-        var first = await _store.AddOrCoalesceAsync(Request("provider_unhealthy:zarz"), 30);
+        var request = new NotificationRequest(NotificationKinds.DownloadFailed, "Download failed", "No sources worked.");
+        var first = await _store.AddOrCoalesceAsync(request, 30);
         await _store.MarkReadAsync([first.Entry.Id]);
 
-        await _store.AddOrCoalesceAsync(Request("provider_unhealthy:zarz"), 30);
+        await _store.AddOrCoalesceAsync(request, 30);
 
         var entries = await _store.GetAsync();
         Assert.Equal(2, entries.Count);
@@ -208,14 +279,22 @@ public sealed class NotificationStoreTest : IDisposable
     }
 
     [Fact]
-    public async Task RepeatsAreStillSuppressedAfterTheAlertWasRead()
+    public async Task OfflineAlertsStaySuppressedAfterMarkReadClearAndRestart()
     {
         var first = await _store.AddOrCoalesceAsync(Request("provider_unhealthy:zarz"), 30);
         await _store.MarkReadAsync([first.Entry.Id]);
 
         var afterRead = await _store.AddOrCoalesceAsync(Request("provider_unhealthy:zarz"), 30);
 
-        Assert.True(afterRead.IsNewIncident);
+        Assert.True(afterRead.Suppressed);
+        Assert.Equal(first.Entry.LastSeenUtc, afterRead.Entry.LastSeenUtc);
+        Assert.True(afterRead.Entry.IsOpen);
+        Assert.Equal(0, await _store.GetUnreadCountAsync());
+        Assert.Equal(1, await _store.ClearAsync());
+        var restarted = new NotificationStore(new StubEnvironment(_root), NullLogger<NotificationStore>.Instance);
+        Assert.True((await restarted.AddOrCoalesceAsync(Request("provider_unhealthy:zarz"), 1, webhookRequested: true)).Suppressed);
+        Assert.Empty(await restarted.GetAsync());
+        Assert.Empty(await restarted.GetPendingWebhooksAsync());
     }
 
     [Fact]
@@ -250,13 +329,14 @@ public sealed class NotificationStoreTest : IDisposable
     }
 
     [Fact]
-    public async Task ReadingClosesTheIncidentWithoutClaimingTheUserFixedIt()
+    public async Task MarkAllReadDoesNotResolveAnOfflineIncident()
     {
-        var first = await _store.AddOrCoalesceAsync(Request("provider_unhealthy:zarz"), 30);
-        await _store.MarkReadAsync([first.Entry.Id]);
+        await _store.AddOrCoalesceAsync(Request("provider_unhealthy:zarz"), 30);
+        Assert.Equal(1, await _store.MarkAllReadAsync());
 
         var entry = Assert.Single(await _store.GetAsync());
-        Assert.False(entry.IsOpen);
+        Assert.True(entry.IsOpen);
+        Assert.True(entry.IsRead);
         Assert.False(entry.ManuallyResolved);
     }
 
@@ -321,8 +401,11 @@ public sealed class NotificationStoreTest : IDisposable
         Assert.False(reloaded.Resolve(NotificationKinds.RunCompleted).Webhook);
     }
     [Fact]
-    public async Task PendingWebhookSurvivesRestartAndExhaustedDeliveryCanBeRetriedOnRepeat()
+    public async Task PendingWebhookSurvivesRestartAndExhaustedDeliveryRequiresExplicitRetry()
     {
+        var preferences = NotificationPreferences.CreateDefault();
+        preferences.WebhookUrl = "http://192.168.1.10/notify/test";
+        await _store.SavePreferencesAsync(preferences);
         var request = Request("pending-delivery");
         var added = await _store.AddOrCoalesceAsync(request, 30, webhookRequested: true);
         var restarted = new NotificationStore(new StubEnvironment(_root), NullLogger<NotificationStore>.Instance);
@@ -335,8 +418,10 @@ public sealed class NotificationStoreTest : IDisposable
         Assert.Empty(await restarted.GetPendingWebhooksAsync());
         var repeated = await restarted.AddOrCoalesceAsync(request, 30, webhookRequested: true);
         Assert.False(repeated.IsNewIncident);
-        Assert.True(repeated.Entry.WebhookPending);
-        Assert.Equal(0, repeated.Entry.WebhookAttempts);
+        Assert.False(repeated.Entry.WebhookPending);
+        Assert.Equal(2, repeated.Entry.WebhookAttempts);
+        Assert.True(await restarted.RetryDeliveryAsync(added.Entry.Id));
+        Assert.Equal(0, Assert.Single(await restarted.GetPendingWebhooksAsync()).WebhookAttempts);
         await restarted.RecordWebhookAttemptAsync(added.Entry.Id, true, null);
         var deliveredRepeat = await restarted.AddOrCoalesceAsync(request, 30, webhookRequested: true);
         Assert.False(deliveredRepeat.Entry.WebhookPending);
@@ -344,14 +429,15 @@ public sealed class NotificationStoreTest : IDisposable
     }
 
     [Fact]
-    public async Task CorruptEntriesAreNotOverwrittenWithAnEmptyHistory()
+    public async Task SqliteHistorySurvivesALegacyJsonFileWrittenLater()
     {
         await _store.AddOrCoalesceAsync(Request("original"), 30);
-        var path = Path.Join(_root, "notifications", "entries.json");
-        await File.WriteAllTextAsync(path, "{broken");
-        await Assert.ThrowsAsync<System.Text.Json.JsonException>(() =>
-            _store.AddOrCoalesceAsync(Request("new"), 30));
-        Assert.Equal("{broken", await File.ReadAllTextAsync(path));
+        await File.WriteAllTextAsync(Path.Join(_root, "notifications", "entries.json"), "{broken");
+
+        var restarted = new NotificationStore(new StubEnvironment(_root), NullLogger<NotificationStore>.Instance);
+        await restarted.AddOrCoalesceAsync(Request("new"), 30);
+
+        Assert.Equal(2, (await restarted.GetAsync()).Count);
     }
 
     [Fact]
@@ -364,6 +450,104 @@ public sealed class NotificationStoreTest : IDisposable
         Assert.False((await _store.LoadPreferencesAsync()).Resolve(NotificationKinds.ProviderUnhealthy).InApp);
         Assert.Empty(Directory.GetFiles(Path.Join(_root, "notifications"), "*.tmp"));
         Assert.Empty(await _store.GetAsync());
+    }
+
+    [Fact]
+    public async Task UpdateReminderWaits48HoursAcrossClearAndRestartEvenIfTheReleaseChanges()
+    {
+        var request = new NotificationRequest(NotificationKinds.AppUpdateAvailable,
+            "DeezSpoTag v2 is available", "New release", DedupeKey: "app_update_available:v2");
+        var newer = request with { DedupeKey = "app_update_available:v3", Title = "DeezSpoTag v3 is available" };
+        var clock = new ReminderClock { Now = DateTimeOffset.UtcNow };
+        var start = clock.Now;
+        var store = new NotificationStore(new StubEnvironment(_root), NullLogger<NotificationStore>.Instance, clock: clock);
+        await store.PatchPreferencesAsync(preferences =>
+        {
+            preferences.Events[NotificationKinds.AppUpdateAvailable].Webhook = true;
+            return preferences;
+        });
+
+        Assert.NotNull(await store.ApplyWorkAsync(new(request, null, false, null)));
+        await store.ClearAsync();
+        var restarted = new NotificationStore(new StubEnvironment(_root), NullLogger<NotificationStore>.Instance, clock: clock);
+        clock.Now = start.AddHours(48).AddTicks(-1);
+        Assert.Null(await restarted.ApplyWorkAsync(new(request, null, false, null)));
+        Assert.Null(await restarted.ApplyWorkAsync(new(newer, null, false, null)));
+        Assert.Empty(await restarted.GetAsync());
+        Assert.Equal(1, (await restarted.GetDeliveryStatusAsync()).Pending);
+
+        clock.Now = start.AddHours(48);
+        Assert.NotNull(await restarted.ApplyWorkAsync(new(request, null, false, null)));
+        Assert.Null(await restarted.ApplyWorkAsync(new(newer, null, false, null)));
+        var entry = Assert.Single(await restarted.GetAsync());
+        Assert.Equal(start.AddHours(48), entry.CreatedUtc);
+        Assert.Equal(1, entry.OccurrenceCount);
+        Assert.Equal(2, (await restarted.GetDeliveryStatusAsync()).Pending);
+    }
+
+    private sealed class ReminderClock : TimeProvider
+    {
+        public DateTimeOffset Now { get; set; }
+        public override DateTimeOffset GetUtcNow() => Now;
+    }
+
+    [Fact]
+    public async Task InflatedOneTimeCountsAreRepairedOnStartup()
+    {
+        var request = new NotificationRequest(NotificationKinds.AppUpdateAvailable,
+            "DeezSpoTag v3 is available", "New release", DedupeKey: "app_update_available:v3");
+        var added = await _store.AddOrCoalesceAsync(request, 30);
+        var connectionString = new SqliteConnectionStringBuilder
+        {
+            DataSource = Path.Join(_root, "notifications", "notifications.db"),
+            Mode = SqliteOpenMode.ReadWrite
+        }.ToString();
+        await using (var connection = new SqliteConnection(connectionString))
+        {
+            await connection.OpenAsync();
+            await using var command = connection.CreateCommand();
+            command.CommandText = "UPDATE notification_entries SET occurrence_count = 4 WHERE id = @id;";
+            command.Parameters.AddWithValue("@id", added.Entry.Id);
+            await command.ExecuteNonQueryAsync();
+        }
+
+        var restarted = new NotificationStore(new StubEnvironment(_root), NullLogger<NotificationStore>.Instance);
+
+        Assert.Equal(1, Assert.Single(await restarted.GetAsync()).OccurrenceCount);
+        await restarted.ClearAsync();
+        Assert.Null(await restarted.ApplyWorkAsync(new(request, null, false, null)));
+        Assert.Empty(await restarted.GetAsync());
+    }
+
+    [Theory]
+    [InlineData(NotificationKinds.DownloadFailed, true)]
+    [InlineData(NotificationKinds.ProviderUnhealthy, false)]
+    [InlineData(NotificationKinds.VerificationRequired, false)]
+    public async Task OnlyNonStickyIncidentsReopenAfterTheTimeWindow(string kind, bool reopens)
+    {
+        var request = Request("stale") with { Kind = kind };
+        var first = await _store.AddOrCoalesceAsync(request, 30);
+        var connectionString = new SqliteConnectionStringBuilder
+        {
+            DataSource = Path.Join(_root, "notifications", "notifications.db"),
+            Mode = SqliteOpenMode.ReadWrite
+        }.ToString();
+        await using (var connection = new SqliteConnection(connectionString))
+        {
+            await connection.OpenAsync();
+            await using var command = connection.CreateCommand();
+            command.CommandText = "UPDATE notification_entries SET last_seen_utc = @old WHERE id = @id;";
+            command.Parameters.AddWithValue("@old", DateTimeOffset.UtcNow.AddDays(-2).ToString("O"));
+            command.Parameters.AddWithValue("@id", first.Entry.Id);
+            await command.ExecuteNonQueryAsync();
+        }
+
+        Assert.Equal(reopens ? 1 : 0, await _store.CloseStaleIncidentsAsync());
+        var repeated = await _store.AddOrCoalesceAsync(request, 30);
+
+        Assert.Equal(reopens, repeated.IsNewIncident);
+        Assert.Equal(!reopens, repeated.Suppressed);
+        Assert.Equal(reopens ? 2 : 1, (await _store.GetAsync()).Count);
     }
 
     [Fact]
@@ -428,6 +612,39 @@ public sealed class NotificationStoreTest : IDisposable
         var saved = await _store.LoadPreferencesAsync();
         Assert.True(saved.Events[NotificationKinds.DownloadFailed].Webhook, "The event patch must survive a concurrent retention patch.");
         Assert.Equal(60, saved.RetentionDays);
+    }
+
+    [Fact]
+    public async Task FailedRecoveryWriteRollsBackIncidentClosureAndKeepsTheJobForReplay()
+    {
+        var original = Request("atomic-recovery");
+        await _store.AddOrCoalesceAsync(original, 30);
+        await _store.EnqueueJobAsync("resolve", "{}");
+        var job = Assert.Single(await _store.ClaimJobsAsync(1, TimeSpan.FromMinutes(1), "worker"));
+        var recovery = new NotificationRequest(NotificationKinds.ProviderRecovered, "Recovered", "Up", DedupeKey: "recovered");
+        var work = new NotificationService.NotificationWork(null, original.DedupeKey, false, recovery);
+
+        await using var connection = new SqliteConnection(
+            new SqliteConnectionStringBuilder { DataSource = Path.Join(_root, "notifications", "notifications.db") }.ToString());
+        await connection.OpenAsync();
+        await using var trigger = connection.CreateCommand();
+        trigger.CommandText = """
+            CREATE TRIGGER prevent_recovery BEFORE INSERT ON notification_entries
+            WHEN NEW.kind = 'provider_recovered' BEGIN SELECT RAISE(ABORT, 'injected failure'); END;
+            """;
+        await trigger.ExecuteNonQueryAsync();
+
+        await Assert.ThrowsAsync<SqliteException>(() => _store.ApplyJobAsync(job, "worker", work, default));
+        Assert.True(Assert.Single(await _store.GetAsync()).IsOpen);
+
+        trigger.CommandText = "DROP TRIGGER prevent_recovery;";
+        await trigger.ExecuteNonQueryAsync();
+        Assert.Null(await _store.ApplyJobAsync(job, "wrong-owner", work, default));
+        Assert.NotNull(await _store.ApplyJobAsync(job, "worker", work, default));
+        Assert.Null(await _store.ApplyJobAsync(job, "worker", work, default));
+        var entries = await _store.GetAsync();
+        Assert.Single(entries, entry => entry.Kind == NotificationKinds.ProviderRecovered);
+        Assert.False(Assert.Single(entries, entry => entry.Kind == NotificationKinds.ProviderUnhealthy).IsOpen);
     }
 
 }

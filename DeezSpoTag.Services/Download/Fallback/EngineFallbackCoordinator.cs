@@ -571,7 +571,7 @@ public sealed class EngineFallbackCoordinator
                 $"Fallback exhausted detail for {request.QueueUuid}: {exhausted.FallbackHistory[^1].Detail}");
         }
 
-        NotifyDownloadFailed(request, payloadForSerialization, attemptCount);
+        await NotifyDownloadFailed(request, payloadForSerialization, attemptCount);
     }
 
     /// <summary>
@@ -699,7 +699,7 @@ public sealed class EngineFallbackCoordinator
         };
     }
 
-    private void NotifyDownloadFailed(
+    private async ValueTask NotifyDownloadFailed(
         FallbackAdvanceRequest request,
         object payloadForSerialization,
         int attemptCount)
@@ -716,30 +716,32 @@ public sealed class EngineFallbackCoordinator
             }
         }
 
-        _notifications.Raise(
+        await _notifications.TryRaiseAsync(new NotificationRaiseContext(
             "download_failed",
             title,
-            detail,
-            "Warning",
-            $"download_failed:{request.QueueUuid}",
-            "download",
-            request.QueueUuid);
+            detail)
+        {
+            Severity = "Warning",
+            DedupeKey = $"download_failed:{request.QueueUuid}",
+            EntityType = "download",
+            EntityId = request.QueueUuid
+        }, _logger);
     }
 
     private static void AddFallbackAttempt(
         object payloadForSerialization,
-        (string Source, string? Quality) step,
-        int stepIndex,
+        (string Source, string? Quality, string StepId) step,
         string status,
         string errorClass,
-        string detail)
+        string detail,
+        IReadOnlyList<DeezSpoTag.Services.Download.Identity.LookupRouteEvidence>? lookupEvidence = null)
     {
         if (payloadForSerialization is not EngineQueueItemBase payload)
         {
             return;
         }
 
-        var stepId = $"step-{stepIndex}";
+        var stepId = step.StepId;
         var attemptDetail = string.IsNullOrWhiteSpace(step.Quality)
             ? $"{step.Source}: {detail}"
             : $"{step.Source} {step.Quality}: {detail}";

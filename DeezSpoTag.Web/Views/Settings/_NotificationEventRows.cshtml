@@ -1,0 +1,23 @@
+@using DeezSpoTag.Web.Services.Notifications
+@model IReadOnlyList<NotificationEventDescriptor>
+
+<div class="notification-event-list" id="notificationEventRows">
+    @foreach (var item in Model)
+    {
+        <div class="notification-event-card notification-event-item" data-kind="@item.Kind">
+            <span class="notification-event-title">@item.Label
+                <span class="settings-tooltip-icon" title="@item.Description" aria-label="@item.Description" tabindex="0"><i class="fas fa-question-circle" aria-hidden="true"></i></span>
+            </span>
+            <div class="notification-channel-grid">
+                <label class="checkbox-item" for="notify-@(item.Kind)-in-app">
+                    <input type="checkbox" id="notify-@(item.Kind)-in-app" data-channel="inApp" @(item.DefaultInApp ? "checked" : "")>
+                    <span class="checkbox-label">In-app</span>
+                </label>
+                <label class="checkbox-item" for="notify-@(item.Kind)-webhook">
+                    <input type="checkbox" id="notify-@(item.Kind)-webhook" data-channel="webhook" @(item.DefaultWebhook ? "checked" : "")>
+                    <span class="checkbox-label">Outbound</span>
+                </label>
+            </div>
+        </div>
+    }
+</div>

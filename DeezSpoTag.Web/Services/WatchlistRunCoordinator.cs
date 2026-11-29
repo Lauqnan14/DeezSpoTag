@@ -174,6 +174,7 @@ public sealed class WatchlistRunCoordinator : BackgroundService
     internal const int MaxWorkerRetryDelaySeconds = 60;
     internal const int MaxWorkerErrorLength = 500;
     private readonly IServiceProvider _serviceProvider;
+    private readonly IDeezSpoTagListener _toastEvents;
     private readonly BackgroundWorkCoordinator _workCoordinator;
     private readonly WatchlistRunSignal _runSignal;
     private readonly ILogger<WatchlistRunCoordinator> _logger;
@@ -191,6 +192,7 @@ public sealed class WatchlistRunCoordinator : BackgroundService
     private WatchlistRuntimeHealth _runtimeHealth = new(false, false, null, null, null, 0);
     private int _workerFailureStreak;
     private int _executeStarted;
+    private string? _lastWatchlistSummaryId;
 
     internal static int WorkerRetryDelaySecondsForAttempt(int attempt)
         => attempt <= WorkerRetryDelaySeconds.Length
@@ -229,6 +231,7 @@ public sealed class WatchlistRunCoordinator : BackgroundService
         _workCoordinator = workCoordinator;
         _runSignal = runSignal;
         _logger = logger;
+        _toastEvents = serviceProvider.GetRequiredService<IDeezSpoTagListener>();
     }
 
     public WatchlistRunCoordinator(
@@ -1295,7 +1298,44 @@ public sealed class WatchlistRunCoordinator : BackgroundService
                 IsRunning = false,
                 LastCycleCompletedUtc = cycleCompletedUtc
             });
+            PublishRunSummary(runMeasurement, cycleStartedUtc, cycleCompletedUtc, cycleCompleted,
+                cycleCancellation.IsCancellationRequested);
             _cycleGate.Release();
+        }
+    }
+
+    private void PublishRunSummary(
+        WatchlistPerformanceMeasurement measurement,
+        DateTimeOffset startedUtc,
+        DateTimeOffset completedUtc,
+        bool completed,
+        bool cancelled)
+    {
+        try
+        {
+            var outcome = !completed ? (cancelled ? "cancelled" : "failed") : "completed";
+            IReadOnlyList<WatchlistPlatformProgress> platforms;
+            lock (_runtimeHealthGate)
+            {
+                platforms = _runtimeHealth.PlatformProgress.ToArray();
+            }
+            long Value(string key) => measurement.Values.TryGetValue(key, out var value) ? value : 0;
+            var summary = WatchlistRunSummaryBuilder.Build(
+                $"{startedUtc:O}-{completedUtc:O}",
+                outcome,
+                platforms,
+                Value("queued_tracks"),
+                Value("artists_processed"),
+                Value("artists_succeeded"),
+                Value("artists_failed"),
+                measurement.SummaryItems.Select(item => new GroupedToastSummaryBuilder.Item(item.Label, item.Detail)));
+            if (summary is null || _lastWatchlistSummaryId == summary.Id) return;
+            _lastWatchlistSummaryId = summary.Id;
+            _toastEvents.Send("summaryToast", GroupedToastSummaryBuilder.ToSignalR(summary));
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Failed publishing watchlist run summary toast.");
         }
     }
 
@@ -2086,6 +2126,12 @@ public sealed class WatchlistRunCoordinator : BackgroundService
                         WatchlistPerformanceMeasurement.Current?.Increment("playlists_failed");
                     }
 
+                    WatchlistPerformanceMeasurement.Current?.RecordSummaryItem(
+                        activeItem.Playlist is { } playlist ? playlist.Name : activeItem.Source,
+                        $"Playlist {execution.Outcome.ToString().ToLowerInvariant()}"
+                        + (execution.PlaylistResult is { } queuedResult ? $" · {queuedResult.QueuedTracks} queued" : string.Empty)
+                        + (execution.PlaylistResult?.Success == false ? " · incomplete" : string.Empty));
+
                     // Fold this playlist's outcome into its platform's progress line. Truncation and
                     // failure stay visible here; everything else stays in per-playlist state and history.
                     RecordPlatformOutcome(
@@ -2406,6 +2452,9 @@ public sealed class WatchlistRunCoordinator : BackgroundService
             }
 
             var execution = await TryProcessItemAsync(item, settings, serviceProvider, stoppingToken);
+            WatchlistPerformanceMeasurement.Current?.RecordSummaryItem(
+                item.Artist?.ArtistName ?? "Monitored artist",
+                $"Artist {execution.Outcome.ToString().ToLowerInvariant()}");
             WatchlistPerformanceMeasurement.Current?.Increment("artists_processed");
             WatchlistPerformanceMeasurement.Current?.Increment(execution.Outcome switch
             {

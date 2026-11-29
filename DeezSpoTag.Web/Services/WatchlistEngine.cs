@@ -112,8 +112,25 @@ internal sealed class WatchlistPerformanceMeasurement : IDisposable
     public static WatchlistPerformanceMeasurement Start(ILogger logger, string source, string sourceId)
         => new(logger, source, sourceId);
     public IDisposable Measure(string stage) => new Stage(this, stage + "_ms");
+    private readonly List<(string Label, string Detail)> _summaryItems = [];
+    public IReadOnlyDictionary<string, long> Values => _values;
+    public IReadOnlyList<(string Label, string Detail)> SummaryItems => _summaryItems;
+
+    public void RecordSummaryItem(string label, string detail)
+    {
+        var safeLabel = DeezSpoTag.Core.Security.LogSanitizer.OneLine(label, 120);
+        var safeDetail = DeezSpoTag.Core.Security.LogSanitizer.OneLine(detail, 200);
+        if (safeLabel.Length == 0) return;
+        lock (_summaryItems) _summaryItems.Add((safeLabel, safeDetail));
+    }
+
     public void Increment(string counter, long amount = 1)
-        => _values.AddOrUpdate(counter, amount, (_, value) => value + amount);
+    {
+        _values.AddOrUpdate(counter, amount, (_, value) => value + amount);
+        // Nested playlist/artist scopes share their run's accounting with the run measurement.
+        if (_previous is not null && _runId is not null && _previous._runId == _runId)
+            _previous.Increment(counter, amount);
+    }
     public void RecordFirst(string milestone)
     {
         _values.TryAdd(milestone + "_ms", _elapsed.ElapsedMilliseconds);

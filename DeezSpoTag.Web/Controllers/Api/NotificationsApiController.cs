@@ -85,6 +85,97 @@ public sealed class NotificationsApiController : ControllerBase
         return Ok(new { removed, unreadCount = await _store.GetUnreadCountAsync() });
     }
 
+    [HttpGet("event-catalog")]
+    public IActionResult GetEventCatalog()
+        => Ok(NotificationEventCatalog.All.Select(descriptor => new
+        {
+            kind = descriptor.Kind,
+            label = descriptor.Label,
+            description = descriptor.Description,
+            severity = descriptor.DefaultSeverity.ToString(),
+            inApp = descriptor.DefaultInApp,
+            webhook = descriptor.DefaultWebhook,
+            sticky = descriptor.Sticky,
+            reopenAfterHours = descriptor.ReopenAfter == Timeout.InfiniteTimeSpan
+                ? (int?)null
+                : (int)descriptor.ReopenAfter.TotalHours
+        }));
+
+    [HttpGet("deliveries")]
+    public async Task<IActionResult> GetDeliveries([FromQuery] int offset = 0)
+    {
+        offset = Math.Max(0, offset);
+        var status = await _store.GetDeliveryStatusAsync(offset);
+        return Ok(new
+        {
+            status.Pending,
+            status.Processing,
+            status.Failed,
+            status.Dead,
+            status.Delivered,
+            status.Cancelled,
+            hasMore = (long)offset + status.Items.Count < (long)status.Pending + status.Processing
+                + status.Failed + status.Dead + status.Delivered + status.Cancelled,
+            items = status.Items.Select(item => new
+            {
+                item.Id,
+                item.EntryId,
+                item.Kind,
+                item.Status,
+                item.Attempts,
+                item.NextAttemptUtc,
+                item.LastError,
+                item.DeliveredUtc,
+                item.DuplicateRisk,
+                item.AcceptedParts,
+                item.LastAttemptUtc,
+                item.LastHttpStatus,
+                canRetry = item.Status == "dead" && item.ProtectedDestination is not null
+            })
+        });
+    }
+
+    [HttpPost("deliveries/{id}/retry")]
+    public async Task<IActionResult> RetryDelivery([FromRoute] string id, [FromQuery] bool confirmDuplicateRisk = false)
+    {
+        if (!await _store.RetryDeliveryAsync(id, confirmDuplicateRisk))
+        {
+            return NotFound(new { error = "This delivery cannot be retried using its original destination. Check its status and any duplicate-risk confirmation." });
+        }
+
+        _service.WakeDelivery();
+        _service.NotifyChanged();
+        return Ok(new { retried = true });
+    }
+
+    [HttpPost("preferences/openwa/remove-key")]
+    public async Task<IActionResult> RemoveOpenWaKey()
+        => await _store.RemoveOpenWaKeyAsync()
+            ? Ok(new { removed = true })
+            : Conflict(new { error = "Cancel or reassign outstanding deliveries that use this key before removing it." });
+
+    [HttpPost("deliveries/{id}/cancel")]
+    public async Task<IActionResult> CancelDelivery([FromRoute] string id)
+        => await _store.CancelDeliveryAsync(id)
+            ? Ok(new { cancelled = true })
+            : Conflict(new { error = "This delivery cannot be cancelled in its current state." });
+
+    [HttpPost("deliveries/{id}/reassign")]
+    public async Task<IActionResult> ReassignDelivery([FromRoute] string id, [FromQuery] bool confirmDuplicateRisk = false)
+    {
+        try
+        {
+            if (!await _store.ReassignDeliveryAsync(id, confirmDuplicateRisk))
+                return Conflict(new { error = "This delivery cannot be reassigned without review or confirmation." });
+            _service.WakeDelivery();
+            return Ok(new { reassigned = true });
+        }
+        catch (InvalidOperationException)
+        {
+            return Conflict(new { error = "A saved destination and retained notification are required." });
+        }
+    }
+
     [HttpGet("preferences")]
     public async Task<IActionResult> GetPreferences()
     {
@@ -100,10 +191,34 @@ public sealed class NotificationsApiController : ControllerBase
             return BadRequest(new { error = "A preferences payload is required." });
         }
 
+        var unknownKinds = request.Events?
+            .Where(pair => !NotificationKinds.IsKnown(pair.Key))
+            .Select(pair => pair.Key)
+            .ToList();
+        if (unknownKinds is { Count: > 0 })
+        {
+            return BadRequest(new { error = $"Unknown notification event kinds: {string.Join(", ", unknownKinds)}." });
+        }
+
         // Read, modify and save under one store critical section, so concurrent partial updates
         // cannot overwrite each other's fields with stale copies.
-        var saved = await _store.PatchPreferencesAsync(preferences =>
+        NotificationPreferences saved;
+        try
         {
+            saved = await _store.PatchPreferencesAsync(ApplyPatch);
+        }
+        catch (Exception ex) when (ex is InvalidOpenWaSettings or ArgumentException)
+        {
+            return BadRequest(new { error = ex.Message });
+        }
+
+        _service.NotifyChanged();
+        _service.WakeDelivery();
+        return Ok(BuildPreferencesResponse(saved));
+
+        NotificationPreferences ApplyPatch(NotificationPreferences preferences)
+        {
+            if (request.QuietHours is not null) preferences.QuietHours = request.QuietHours;
             if (request.Events is not null)
             {
                 foreach (var pair in request.Events.Where(pair => NotificationKinds.IsKnown(pair.Key)))
@@ -140,40 +255,58 @@ public sealed class NotificationsApiController : ControllerBase
                 preferences.RetentionDays = Math.Clamp(retention, 1, 365);
             }
 
-            return preferences;
-        });
+            if (request.OpenWaBaseUrl is not null)
+                preferences.OpenWaBaseUrl = request.OpenWaBaseUrl.Trim();
+            if (request.OpenWaSessionId is not null)
+                preferences.OpenWaSessionId = request.OpenWaSessionId.Trim();
+            if (!string.IsNullOrWhiteSpace(request.OpenWaChatId))
+                preferences.OpenWaChatId = request.OpenWaChatId.Trim();
+            if (!string.IsNullOrWhiteSpace(request.OpenWaApiKey))
+            {
+                var key = request.OpenWaApiKey.Trim();
+                if (key.Length > 1024 || key.Any(c => c <= 32 || c >= 127))
+                    throw new InvalidOpenWaSettings("The OpenWA API key is invalid.");
+                preferences.ProtectedOpenWaApiKey = _store.ProtectOpenWaApiKey(key);
+            }
+            if (preferences.ResolvedProvider == NotificationTransportProvider.OpenWa &&
+                (NotificationTransportAdapter.OpenWaEndpoint(preferences) is null ||
+                    preferences.OpenWaChatId.Length is 0 or > 256 ||
+                    preferences.OpenWaChatId.Any(char.IsWhiteSpace) ||
+                    preferences.OpenWaSessionId.Length > 256 ||
+                    preferences.ProtectedOpenWaApiKey is null))
+                throw new InvalidOpenWaSettings("Set a valid OpenWA base URL, session, chat destination and API key.");
 
-        _service.NotifyChanged();
-        return Ok(BuildPreferencesResponse(saved));
+            return preferences;
+        }
     }
 
     [HttpPost("webhook-test")]
     public async Task<IActionResult> TestWebhook(CancellationToken cancellationToken)
     {
         var preferences = await _store.LoadPreferencesAsync();
-        if (string.IsNullOrWhiteSpace(preferences.WebhookUrl))
+        if (string.IsNullOrWhiteSpace(preferences.OutboundEndpoint))
         {
             return BadRequest(new { error = "Save a webhook URL before sending a test." });
         }
 
         try
         {
-            var delivered = await _service.SendWebhookTestAsync(
-                preferences.WebhookUrl,
-                cancellationToken,
-                preferences);
-            return delivered
-                ? Ok(new { delivered = true })
-                : StatusCode(502, new { error = "The webhook endpoint did not accept the test notification." });
+            var result = await _service.SendProviderTestAsync(
+                preferences.OutboundEndpoint, preferences, cancellationToken);
+            if (result.QueuedUntilUtc is { } resume)
+                return Ok(new { accepted = false, queued = true, resumeAtUtc = resume });
+            return result.Accepted
+                ? Ok(new { accepted = true })
+                : StatusCode(502, new { error = result.Reason, providerStatus = result.HttpStatus });
         }
         catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
         {
-            _logger.LogWarning(ex, "Notification webhook test failed.");
+            _logger.LogWarning("Notification provider test failed ({ErrorType}).", ex.GetType().Name);
             return StatusCode(502, new { error = "Failed to reach the webhook endpoint." });
         }
     }
 
-    private static object BuildPreferencesResponse(NotificationPreferences preferences)
+    private object BuildPreferencesResponse(NotificationPreferences preferences)
         => new
         {
             events = NotificationKinds.All.ToDictionary(
@@ -187,9 +320,17 @@ public sealed class NotificationsApiController : ControllerBase
             apprisePayloadMode = NotificationTransportAdapter.ResolvePayloadModeValue(preferences.ResolvedApprisePayloadMode),
             hasWebhookUrl = !string.IsNullOrWhiteSpace(preferences.WebhookUrl),
             webhookPreview = preferences.BuildWebhookPreview(),
-            preferences.RetentionDays
+            openWaBaseUrl = preferences.OpenWaBaseUrl,
+            openWaSessionId = preferences.OpenWaSessionId,
+            hasOpenWaChatId = !string.IsNullOrWhiteSpace(preferences.OpenWaChatId),
+            hasOpenWaApiKey = preferences.ProtectedOpenWaApiKey is not null,
+            preferences.RetentionDays,
+            quietHours = preferences.QuietHours,
+            quietHoursActive = preferences.QuietHours.ResumeUtc(_store.UtcNow) is not null,
+            quietHoursResumeAtUtc = preferences.QuietHours.ResumeUtc(_store.UtcNow)
         };
 
+    private sealed class InvalidOpenWaSettings(string message) : Exception(message);
     public sealed record MarkReadRequest(List<string>? Ids);
     public sealed record NotificationChannelRequest(bool? InApp, bool? Webhook);
     public sealed record NotificationPreferencesRequest(
@@ -197,5 +338,10 @@ public sealed class NotificationsApiController : ControllerBase
         string? WebhookUrl,
         string? Provider,
         string? ApprisePayloadMode,
-        int? RetentionDays);
+        int? RetentionDays,
+        string? OpenWaBaseUrl = null,
+        string? OpenWaSessionId = null,
+        string? OpenWaChatId = null,
+        string? OpenWaApiKey = null,
+        NotificationQuietHours? QuietHours = null);
 }

@@ -47,7 +47,6 @@ public sealed class UpdateCheckService
     private readonly SemaphoreSlim _gate = new(1, 1);
 
     private AppVersionStatus? _cached;
-    private string? _announcedTag;
 
     public UpdateCheckService(
         GitHubReleaseClient releaseClient,
@@ -112,7 +111,7 @@ public sealed class UpdateCheckService
 
             if (updateAvailable)
             {
-                AnnounceOnce(status, release);
+                await RequestUpdateNotificationAsync(status, release);
             }
 
             return status;
@@ -132,25 +131,33 @@ public sealed class UpdateCheckService
         }
     }
 
-    /// <summary>Raises a notification the first time a given release tag is seen as available.</summary>
-    private void AnnounceOnce(AppVersionStatus status, GitHubReleaseSummary release)
+    /// <summary>Reports an available release to the notification dispatcher, which owns the reminder cadence.</summary>
+    private async ValueTask RequestUpdateNotificationAsync(AppVersionStatus status, GitHubReleaseSummary release)
     {
         var tag = release.Tag;
-        if (string.IsNullOrWhiteSpace(tag) || string.Equals(_announcedTag, tag, StringComparison.Ordinal))
+        if (string.IsNullOrWhiteSpace(tag))
         {
             return;
         }
 
-        _announcedTag = tag;
-        _notifications.Raise(
-            NotificationKinds.AppUpdateAvailable,
-            title: $"DeezSpoTag {tag} is available",
-            body: $"You are running {_versionInfo.CurrentVersion}. {tag} was published to the {status.Branch} branch.",
-            severity: "Info",
-            dedupeKey: $"{NotificationKinds.AppUpdateAvailable}:{tag}",
-            entityType: "app_version",
-            entityId: tag,
-            link: release.Url);
+        try
+        {
+            await _notifications.RaiseAsync(new NotificationRaiseContext(
+                NotificationKinds.AppUpdateAvailable,
+                $"DeezSpoTag {tag} is available",
+                $"You are running {_versionInfo.CurrentVersion}. {tag} was published to the {status.Branch} branch.")
+            {
+                Severity = "Info",
+                DedupeKey = $"{NotificationKinds.AppUpdateAvailable}:{tag}",
+                EntityType = "app_version",
+                EntityId = tag,
+                Link = release.Url
+            });
+        }
+        catch (NotificationPersistenceException)
+        {
+            _logger.LogWarning("Could not persist the app update notification.");
+        }
     }
 
     private bool HasIntervalElapsed(DateTimeOffset? checkedUtc)

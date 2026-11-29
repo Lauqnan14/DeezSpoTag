@@ -114,7 +114,7 @@ public sealed class UpdateCheckServiceTest
     }
 
     [Fact]
-    public async Task RepeatedPolling_RaisesTheUpdateNotificationOnlyOnce()
+    public async Task CachedPollsDoNotCallGitHubOrSubmitAnotherUpdateObservation()
     {
         var handler = new StubHandler(HttpStatusCode.OK, ReleasesJson((NewerReleaseTag, Prerelease: true)));
         var sink = new RecordingNotificationSink();
@@ -124,6 +124,7 @@ public sealed class UpdateCheckServiceTest
         await service.GetStatusAsync();
         await service.GetStatusAsync();
 
+        Assert.Equal(1, handler.CallCount);
         var raised = Assert.Single(sink.Raised);
         Assert.Equal("app_update_available", raised.kind);
         Assert.Contains(NewerReleaseTag, raised.title, StringComparison.Ordinal);
@@ -248,19 +249,13 @@ public sealed class UpdateCheckServiceTest
     {
         public List<(string kind, string title)> Raised { get; } = new();
 
-        public void Raise(
-            string kind,
-            string title,
-            string body,
-            string severity = "Info",
-            string? dedupeKey = null,
-            string? entityType = null,
-            string? entityId = null,
-            string? link = null)
-            => Raised.Add((kind, title));
-
-        public void Resolve(string dedupeKey, bool manuallyResolved, string? recoveryTitle = null, string? recoveryBody = null)
+        public ValueTask RaiseAsync(NotificationRaiseContext context, CancellationToken cancellationToken = default)
         {
+            Raised.Add((context.Kind, context.Title));
+            return ValueTask.CompletedTask;
         }
+
+        public ValueTask ResolveAsync(string dedupeKey, bool manuallyResolved, string? recoveryTitle = null,
+            string? recoveryBody = null, CancellationToken cancellationToken = default) => ValueTask.CompletedTask;
     }
 }

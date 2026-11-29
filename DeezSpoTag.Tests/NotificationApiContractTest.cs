@@ -1,0 +1,250 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Net.Http;
+using System.Threading;
+using System.Threading.Tasks;
+using DeezSpoTag.Services.Download.Shared.Models;
+using DeezSpoTag.Web.Controllers.Api;
+using DeezSpoTag.Web.Services;
+using DeezSpoTag.Web.Services.Notifications;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.Extensions.FileProviders;
+using Microsoft.Extensions.Logging.Abstractions;
+using Xunit;
+
+namespace DeezSpoTag.Tests;
+
+public sealed class NotificationApiContractTest : IDisposable
+{
+    private readonly string _root;
+    private readonly NotificationStore _store;
+    private readonly NotificationService _service;
+    private readonly NotificationsApiController _controller;
+
+    public NotificationApiContractTest()
+    {
+        _root = Path.Join(Path.GetTempPath(), "deezspotag-notify-api-" + Path.GetRandomFileName());
+        Directory.CreateDirectory(Path.Join(_root, "notifications"));
+        _store = new NotificationStore(new StubEnvironment(_root), NullLogger<NotificationStore>.Instance);
+        _service = new NotificationService(_store, new NullClientFactory(), new DeezSpoTagListener(),
+            NullLogger<NotificationService>.Instance);
+        _controller = new NotificationsApiController(_store, _service, NullLogger<NotificationsApiController>.Instance);
+    }
+
+    public void Dispose()
+    {
+        _service.Dispose();
+        try { Directory.Delete(_root, recursive: true); }
+        catch (IOException) { }
+    }
+
+    [Fact]
+    public async Task QuietHoursTestApiReportsQueuedRatherThanProviderAccepted()
+    {
+        var now = TimeZoneInfo.ConvertTime(DateTimeOffset.UtcNow, TimeZoneInfo.Local);
+        await _controller.SavePreferences(new(null, "http://192.168.1.10/notify", "genericWebhook", null, null,
+            QuietHours: new() { Enabled = true, Start = now.AddMinutes(-5).ToString("HH:mm"),
+                End = now.AddMinutes(5).ToString("HH:mm") }));
+        var response = Assert.IsType<OkObjectResult>(await _controller.TestWebhook(CancellationToken.None));
+        var json = System.Text.Json.JsonSerializer.Serialize(response.Value);
+        Assert.Contains("\"queued\":true", json);
+        Assert.Contains("\"accepted\":false", json);
+        Assert.Contains("resumeAtUtc", json);
+        Assert.Single((await _store.GetDeliveryStatusAsync()).Items);
+    }
+
+    [Fact]
+    public async Task QuietHoursInvalidPatchDoesNotReplaceSavedSettings()
+    {
+        var good = new NotificationsApiController.NotificationPreferencesRequest(null, null, null, null, null,
+            QuietHours: new() { Enabled = true, Start = "22:00", End = "07:00" });
+        Assert.IsType<OkObjectResult>(await _controller.SavePreferences(good));
+        Assert.IsType<BadRequestObjectResult>(await _controller.SavePreferences(good with
+        { QuietHours = new() { Enabled = true, Start = "22:00", End = "22:00" } }));
+        Assert.Equal("07:00", (await _store.LoadPreferencesAsync()).QuietHours.End);
+        await _controller.SavePreferences(new(null, null, null, null, 60));
+        Assert.True((await _store.LoadPreferencesAsync()).QuietHours.Enabled);
+    }
+
+    [Fact]
+    public async Task OpenWaKeyRemainsEncryptedInPreferencesAndDeliveriesAcrossRestart()
+    {
+        const string key = "quiet-encryption-fixture-key";
+        var saved = Assert.IsType<OkObjectResult>(await _controller.SavePreferences(new(null, null, "openwa", null, null,
+            "http://192.168.1.10:2785", "session", "chat", key)));
+        var prefs = await _store.LoadPreferencesAsync();
+        Assert.NotEqual(key, prefs.ProtectedOpenWaApiKey);
+        var api = System.Text.Json.JsonSerializer.Serialize(saved.Value);
+        Assert.DoesNotContain(key, api);
+        Assert.DoesNotContain(prefs.ProtectedOpenWaApiKey!, api);
+        await _store.AddOrCoalesceAsync(new(NotificationKinds.DownloadFailed, "Fixture", "Body"), 30, true);
+        var row = Assert.Single((await _store.GetDeliveryStatusAsync()).Items);
+        Assert.DoesNotContain(key, row.ProtectedDestination!);
+        await using var db = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={Path.Join(_root, "notifications", "notifications.db")}");
+        await db.OpenAsync();
+        await using var query = db.CreateCommand();
+        query.CommandText = "SELECT payload_json FROM notification_preferences LIMIT 1";
+        var stored = (string)(await query.ExecuteScalarAsync())!;
+        Assert.DoesNotContain(key, stored);
+        var reopened = new NotificationStore(new StubEnvironment(_root), NullLogger<NotificationStore>.Instance);
+        Assert.Equal(key, reopened.ReadOpenWaApiKey((await reopened.LoadPreferencesAsync()).ProtectedOpenWaApiKey!));
+        Assert.Equal(key, reopened.ReadOpenWaApiKey(reopened.ReadDeliveryDestination(row)!.ProtectedApiKey!));
+    }
+
+    [Fact]
+    public async Task QuietHoursPreferencesRoundTripWithoutEnablingByDefault()
+    {
+        var before = System.Text.Json.JsonSerializer.Serialize(Assert.IsType<OkObjectResult>(await _controller.GetPreferences()).Value);
+        Assert.Contains("quietHours", before);
+        var request = System.Text.Json.JsonSerializer.Deserialize<NotificationsApiController.NotificationPreferencesRequest>(
+            """{"quietHours":{"enabled":true,"start":"22:00","end":"07:00","timeZoneId":"Africa/Nairobi"}}""",
+            new System.Text.Json.JsonSerializerOptions { PropertyNameCaseInsensitive = true })!;
+        var result = Assert.IsType<OkObjectResult>(await _controller.SavePreferences(request));
+        var json = System.Text.Json.JsonSerializer.Serialize(result.Value);
+        Assert.Contains("22:00", json);
+        Assert.DoesNotContain("timeZoneId", json, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("07:00", json);
+    }
+
+    [Fact]
+    public void EventCatalogExposesEveryKnownKindWithItsLabel()
+    {
+        var result = Assert.IsType<OkObjectResult>(_controller.GetEventCatalog());
+        var events = Assert.IsAssignableFrom<IEnumerable<object>>(result.Value);
+        Assert.Equal(NotificationKinds.All.Count, events.Count());
+    }
+
+    [Fact]
+    public async Task DeliveryStatusAndRetryAreExposed()
+    {
+        var result = Assert.IsType<OkObjectResult>(await _controller.GetDeliveries());
+        Assert.NotNull(result.Value);
+        Assert.IsType<NotFoundObjectResult>(await _controller.RetryDelivery("missing-id"));
+
+        var preferences = NotificationPreferences.CreateDefault();
+        preferences.WebhookUrl = "http://192.168.1.10/notify/test";
+        await _store.SavePreferencesAsync(preferences);
+        var added = await _store.AddOrCoalesceAsync(
+            new NotificationRequest(NotificationKinds.DownloadFailed, "Dead letter", "Body", DedupeKey: "api:dead"),
+            30,
+            webhookRequested: true);
+        await _store.RecordWebhookAttemptAsync(added.Entry.Id, false, null);
+        Assert.IsType<OkObjectResult>(await _controller.RetryDelivery(added.Entry.Id));
+    }
+
+    [Fact]
+    public async Task UnknownKindsInPreferencesAreRejectedRatherThanSilentlyIgnored()
+    {
+        var request = new NotificationsApiController.NotificationPreferencesRequest(
+            new Dictionary<string, NotificationsApiController.NotificationChannelRequest>
+            {
+                ["not_a_kind"] = new(true, false)
+            },
+            null, null, null, null);
+
+        var result = Assert.IsType<BadRequestObjectResult>(await _controller.SavePreferences(request));
+        Assert.Contains("not_a_kind", result.Value?.ToString(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task OpenWaSettingsRejectMissingFieldsPreserveBlankSecretsAndOmitThemFromResponses()
+    {
+        var request = new NotificationsApiController.NotificationPreferencesRequest(
+            null, null, "openwa", null, null, "http://192.168.1.10:2785", "session-a", "private-chat", null);
+        Assert.IsType<BadRequestObjectResult>(await _controller.SavePreferences(request));
+        var saved = Assert.IsType<OkObjectResult>(await _controller.SavePreferences(request with { OpenWaApiKey = "private-key" }));
+        var json = System.Text.Json.JsonSerializer.Serialize(saved.Value);
+        Assert.Contains("openwa", json, StringComparison.Ordinal);
+        Assert.DoesNotContain("private-key", json, StringComparison.Ordinal);
+        Assert.DoesNotContain("private-chat", json, StringComparison.Ordinal);
+        Assert.IsType<OkObjectResult>(await _controller.SavePreferences(request with { OpenWaChatId = "", OpenWaApiKey = "" }));
+        var preferences = await _store.LoadPreferencesAsync();
+        Assert.Equal("private-chat", preferences.OpenWaChatId);
+        Assert.NotEqual("private-key", preferences.ProtectedOpenWaApiKey);
+        Assert.Equal("private-key", _store.ReadOpenWaApiKey(preferences.ProtectedOpenWaApiKey!));
+    }
+
+    [Fact]
+    public async Task CredentialRemovalRequiresOutstandingWorkToBeCancelled()
+    {
+        var request = new NotificationsApiController.NotificationPreferencesRequest(
+            null, null, "openwa", null, null, "http://192.168.1.10:2785", "session-a", "private-chat", "private-key");
+        Assert.IsType<OkObjectResult>(await _controller.SavePreferences(request));
+        var delivery = await _store.AddOrCoalesceAsync(new(NotificationKinds.DownloadFailed, "Test", "Body"), 30, true);
+        Assert.IsType<ConflictObjectResult>(await _controller.RemoveOpenWaKey());
+        Assert.IsType<OkObjectResult>(await _controller.CancelDelivery(delivery.Entry.Id));
+        Assert.IsType<OkObjectResult>(await _controller.RemoveOpenWaKey());
+        Assert.Null((await _store.LoadPreferencesAsync()).ProtectedOpenWaApiKey);
+    }
+
+    [Fact]
+    public async Task HeldDeliverySurvivesDismissalAndReassignmentCreatesANewIdentity()
+    {
+        var entry = await _store.AddOrCoalesceAsync(new(NotificationKinds.DownloadFailed, "Test", "Body"), 30, true);
+        await _store.RecordWebhookAttemptAsync(entry.Entry.Id, false, null, duplicateRisk: true);
+        await _store.ClearAsync();
+        Assert.Empty(await _store.GetAsync());
+        var preferences = NotificationPreferences.CreateDefault();
+        preferences.WebhookUrl = "http://192.168.1.11/notify/private-token";
+        await _store.SavePreferencesAsync(preferences);
+
+        Assert.IsType<ConflictObjectResult>(await _controller.ReassignDelivery(entry.Entry.Id));
+        Assert.IsType<OkObjectResult>(await _controller.ReassignDelivery(entry.Entry.Id, confirmDuplicateRisk: true));
+        var status = await _store.GetDeliveryStatusAsync();
+        var replacement = Assert.Single(status.Items, item => item.Status == "pending");
+        var original = Assert.Single(status.Items, item => item.Status == "cancelled");
+        Assert.Equal(entry.Entry.Id, replacement.EntryId);
+        Assert.NotEqual(original.Id, replacement.Id);
+        Assert.Empty(await _store.GetAsync());
+        var response = Assert.IsType<OkObjectResult>(await _controller.GetDeliveries());
+        var json = System.Text.Json.JsonSerializer.Serialize(response.Value);
+        Assert.DoesNotContain("private-token", json, StringComparison.Ordinal);
+        Assert.DoesNotContain("PayloadJson", json, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void NotificationEndpointsRequireAuthenticationAndAntiforgeryForBrowserWrites()
+    {
+        var controller = typeof(NotificationsApiController);
+        Assert.NotEmpty(controller.GetCustomAttributes(typeof(Microsoft.AspNetCore.Authorization.AuthorizeAttribute), inherit: true));
+        Assert.NotEmpty(controller.GetCustomAttributes(typeof(DeezSpoTag.Web.Filters.ApiTokenAwareValidateAntiforgeryAttribute), inherit: true));
+        Assert.DoesNotContain(controller.GetMethods().SelectMany(method =>
+            method.GetCustomAttributes(typeof(Microsoft.AspNetCore.Authorization.AllowAnonymousAttribute), inherit: true)), _ => true);
+    }
+
+    private sealed class NullClientFactory : IHttpClientFactory
+    {
+        public HttpClient CreateClient(string name) => new(new NullHandler());
+    }
+
+    private sealed class NullHandler : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+            => Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.OK));
+    }
+
+    private sealed class StubEnvironment : IWebHostEnvironment, IAppDataRootOverride
+    {
+        public string? AppDataRoot { get; }
+        public string WebRootPath { get; set; }
+        public IFileProvider WebRootFileProvider { get; set; }
+        public string ApplicationName { get; set; }
+        public IFileProvider ContentRootFileProvider { get; set; }
+        public string ContentRootPath { get; set; }
+        public string EnvironmentName { get; set; }
+
+        public StubEnvironment(string root)
+        {
+            AppDataRoot = root;
+            ContentRootPath = root;
+            WebRootPath = root;
+            EnvironmentName = "Test";
+            ApplicationName = "DeezSpoTag.Tests";
+            ContentRootFileProvider = new NullFileProvider();
+            WebRootFileProvider = new NullFileProvider();
+        }
+    }
+}

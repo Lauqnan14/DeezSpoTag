@@ -246,6 +246,8 @@ public sealed class DownloadOrchestrationService : BackgroundService, IDownloadQ
     private int _wakeSignalPending;
 
     private DateTimeOffset? _queueIdleSince;
+    private readonly DownloadWorkloadWindow _workloadWindow = new();
+    private string? _lastFailureSummaryId;
     private bool _pipelineRequested;
     private bool _wasQueueActive;
     private bool _taggingInProgress;
@@ -542,6 +544,7 @@ public sealed class DownloadOrchestrationService : BackgroundService, IDownloadQ
         CancellationToken cancellationToken)
     {
         _ = cancellationToken;
+        MarkDownloadWorkloadStarted();
         if (_postDownloadPipelineInProgress)
         {
             return allowManualQueueDuringEnrichment
@@ -563,6 +566,13 @@ public sealed class DownloadOrchestrationService : BackgroundService, IDownloadQ
         }
 
         return AllowDownloads();
+    }
+
+    /// <summary>Marks the start of a real download workload at the execution gate, so a short-lived
+    /// queue cannot complete entirely between orchestration polls and miss its failure summary.</summary>
+    private void MarkDownloadWorkloadStarted()
+    {
+        _workloadWindow.Start(DateTimeOffset.UtcNow);
     }
 
     private static DownloadQueueExecutionDecision AllowDownloads(bool enhancementPaused = false)
@@ -858,13 +868,15 @@ public sealed class DownloadOrchestrationService : BackgroundService, IDownloadQ
             || await HasActiveDownloadWorkAsync(cancellationToken);
         UpdateQueueActivityState(now, hasActiveDownloads);
 
+        await FlushDownloadFailureSummaryAsync(now, hasActiveDownloads, cancellationToken);
+
         var hasPendingPostDownloadEnrichment = await HasPendingPostDownloadEnrichmentAsync(cancellationToken);
         if (hasPendingPostDownloadEnrichment)
         {
             _pipelineRequested = true;
         }
 
-        if (await TryRunRetrySweepAsync(hasRunnableDownloads, cancellationToken))
+        if (await TryRunRetrySweepAsync(hasRunnableDownloads, hasPendingPostDownloadEnrichment, cancellationToken))
         {
             return;
         }
@@ -908,6 +920,36 @@ public sealed class DownloadOrchestrationService : BackgroundService, IDownloadQ
         }
     }
 
+    private async Task FlushDownloadFailureSummaryAsync(
+        DateTimeOffset now, bool hasActiveDownloads, CancellationToken cancellationToken)
+    {
+        if (hasActiveDownloads || _queueIdleSince is null) return;
+        if (_workloadWindow.Capture() is not { } captured) return;
+        var (since, generation) = captured;
+
+        // Any concurrent start increments the generation; the final compare rejects a stale flush
+        // even if all persisted checks already reported idle.
+        if (await _retryScheduler.HasPendingRetriesAsync(cancellationToken)) return;
+        if (await _queueRepository.HasActiveDownloadsAsync(cancellationToken)) return;
+        if (_cancellationRegistry.HasActiveProcessors) return;
+        var until = DateTimeOffset.UtcNow;
+        if (!_workloadWindow.TryClose(since, generation)) return;
+
+        var workloadId = since.UtcDateTime.ToString("yyyyMMddHHmmssfff", CultureInfo.InvariantCulture);
+        var summary = DownloadFailureSummaryBuilder.Build(workloadId,
+            await _queueRepository.GetFinalFailuresSinceAsync(since, until, cancellationToken));
+        if (summary is null || summary.Id == _lastFailureSummaryId) return;
+        _lastFailureSummaryId = summary.Id;
+        try
+        {
+            _toastEvents.Send("summaryToast", GroupedToastSummaryBuilder.ToSignalR(summary));
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Failed publishing download failure summary toast.");
+        }
+    }
+
     private async Task<bool> HasActiveDownloadWorkAsync(CancellationToken cancellationToken)
     {
         // A completed queue row can precede the processor's final cleanup. Ownership, including
@@ -920,6 +962,7 @@ public sealed class DownloadOrchestrationService : BackgroundService, IDownloadQ
     {
         if (hasActiveDownloads)
         {
+            if (!_wasQueueActive) MarkDownloadWorkloadStarted();
             _wasQueueActive = true;
             if (!IsProtectedEnrichmentPipelineRunning())
             {

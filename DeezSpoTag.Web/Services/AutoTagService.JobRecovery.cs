@@ -104,7 +104,7 @@ public partial class AutoTagService
         return new StopJobOutcome(false, null);
     }
 
-    private void HandleRunJobCanceled(AutoTagJob job)
+    private async ValueTask HandleRunJobCanceled(AutoTagJob job)
     {
         if (IsTerminalStopStatus(job.Status))
         {

@@ -1,5 +1,6 @@
 using DeezSpoTag.Services.Download.Queue;
 using DeezSpoTag.Services.Download.Shared;
+using DeezSpoTag.Services.Download.Shared.Models;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 
@@ -25,10 +26,19 @@ public static class PublicApiVerificationRetry
         IServiceProvider serviceProvider,
         CancellationToken cancellationToken, bool deferRetry = false, string? verifiedProviders = null)
     {
-        if (deferRetry) return 0;
         try
         {
             await using var scope = serviceProvider.CreateAsyncScope();
+            if (scope.ServiceProvider.GetService<INotificationSink>() is { } notifications)
+            {
+                var logger = scope.ServiceProvider.GetService<ILoggerFactory>()?.CreateLogger(typeof(PublicApiVerificationRetry))
+                    ?? Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance;
+                var label = slug switch { "amazon" => "Amazon Music", "qobuz" => "Qobuz", "tidal" => "Tidal", _ => null };
+                if (label is not null)
+                    await ResolveVerificationNotificationAsync(notifications, logger, slug, label);
+            }
+
+            if (deferRetry) return 0;
             var service = scope.ServiceProvider.GetService<VerificationRetryService>();
             if (service is null)
             {
@@ -59,6 +69,11 @@ public static class PublicApiVerificationRetry
         }
     }
 
+    internal static ValueTask ResolveVerificationNotificationAsync(
+        INotificationSink notifications, ILogger logger, string slug, string label)
+        => notifications.TryResolveAsync(logger, $"verification_required:{slug}", manuallyResolved: false,
+            $"{label} public API verified", "Downloads can use it again. No action was needed.");
+
     public static async Task<int> RecoverPendingAsync(IServiceProvider serviceProvider, CancellationToken cancellationToken)
     {
         await using var scope = serviceProvider.CreateAsyncScope();
@@ -81,6 +96,6 @@ public static class PublicApiVerificationRetry
         if (sources.Count > 0 && !sources.Any(source => usable.Contains(source, StringComparer.OrdinalIgnoreCase))) return false;
         if (sources.Count == 0 && usable.Count == 0) return false;
         var app = scopedProvider.GetRequiredService<DeezSpoTagApp>();
-        return await app.RetryDownloadAsync(queueUuid, cancellationToken, verificationRecovery: true);
+        return await app.RetryDownloadAsync(queueUuid, verificationRecovery: true, cancellationToken: cancellationToken);
     }
 }

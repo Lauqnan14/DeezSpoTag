@@ -29,10 +29,10 @@ public sealed class SignalRDeezSpoTagListener : IDeezSpoTagListener
     {
         if (data != null)
         {
-            _ = _hubContext.Clients.All.SendAsync(eventName, data);
-            if (eventName is "notificationRaised" or "notificationsChanged" or "toastNotification")
+            Observe(_hubContext.Clients.All.SendAsync(eventName, data), eventName);
+            if (eventName is "notificationRaised" or "notificationsChanged" or "toastNotification" or "summaryToast")
             {
-                _ = _notificationHub.Clients.All.SendAsync(eventName, data);
+                Observe(_notificationHub.Clients.All.SendAsync(eventName, data), eventName);
             }
             if (eventName == "updateQueue" || eventName == "downloadProgress")
             {
@@ -40,6 +40,15 @@ public sealed class SignalRDeezSpoTagListener : IDeezSpoTagListener
             }
         }
     }
+
+    private void Observe(Task task, string eventName)
+        => _ = task.ContinueWith(send => _logger.LogDebug(
+            send.Exception,
+            "SignalR event {Event} could not be delivered to all clients.",
+            eventName),
+            CancellationToken.None,
+            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
 
     private async Task PersistQueueProgressAsync(object data)
     {

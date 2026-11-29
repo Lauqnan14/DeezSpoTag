@@ -421,7 +421,7 @@ public partial class AutoTagService
             SaveJob(job);
         }
 
-        NotifyRunResumed(job, resumed.Id);
+        await NotifyRunResumed(job, resumed.Id);
         return new ResumeJobOutcome(true, null, resumed.Id);
     }
 

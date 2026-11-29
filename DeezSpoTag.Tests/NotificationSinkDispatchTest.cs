@@ -48,9 +48,11 @@ public sealed class NotificationSinkDispatchTest : IDisposable
     private sealed class RecordingListener : IDeezSpoTagListener
     {
         public int SendCount { get; private set; }
+        public System.Collections.Concurrent.ConcurrentQueue<(string Name, object? Payload)> Sent { get; } = new();
 
         public void Send(string eventName, object? data = null)
         {
+            Sent.Enqueue((eventName, data));
             if (eventName == "notificationRaised")
             {
                 SendCount++;
@@ -123,22 +125,28 @@ public sealed class NotificationSinkDispatchTest : IDisposable
     public async Task SinkRaise_ReachesTheStoreAndPushesInApp()
     {
         INotificationSink sink = _service;
-        sink.Raise(
+        await sink.RaiseAsync(new NotificationRaiseContext(
             "provider_unhealthy",
             "Tidal provider zarz is unavailable",
-            "Provider is rate limited.",
-            "Warning",
-            "provider_unhealthy:tidal:zarz",
-            "provider",
-            "zarz");
+            "Provider is rate limited.")
+        {
+            Severity = "Warning",
+            DedupeKey = "provider_unhealthy:tidal:zarz",
+            EntityType = "provider",
+            EntityId = "zarz",
+            Link = "https://example.test/providers/tidal"
+        });
 
         await DrainAsync();
 
         var entries = await _store.GetAsync();
         var entry = Assert.Single(entries);
         Assert.Equal("provider_unhealthy", entry.Kind);
+        Assert.Equal("provider_unhealthy:tidal:zarz", entry.DedupeKey);
         Assert.Equal(NotificationSeverity.Warning, entry.Severity);
+        Assert.Equal("provider", entry.EntityType);
         Assert.Equal("zarz", entry.EntityId);
+        Assert.Equal("https://example.test/providers/tidal", entry.Link);
         Assert.Equal(1, _listener.SendCount);
     }
 
@@ -146,14 +154,16 @@ public sealed class NotificationSinkDispatchTest : IDisposable
     public async Task SinkRaise_AcceptsDownloadBlocked()
     {
         INotificationSink sink = _service;
-        sink.Raise(
+        await sink.RaiseAsync(new NotificationRaiseContext(
             "download_blocked",
             "Download parked: staging artifact missing",
-            "Completed download abc123 lost its staging artifact.",
-            "Warning",
-            "download_blocked:abc123",
-            "download",
-            "abc123");
+            "Completed download abc123 lost its staging artifact.")
+        {
+            Severity = "Warning",
+            DedupeKey = "download_blocked:abc123",
+            EntityType = "download",
+            EntityId = "abc123"
+        });
 
         await DrainAsync();
 
@@ -167,7 +177,7 @@ public sealed class NotificationSinkDispatchTest : IDisposable
     public async Task SinkRaise_IgnoresUnknownKinds()
     {
         INotificationSink sink = _service;
-        sink.Raise("not_a_real_kind", "nope", "nope");
+        await sink.RaiseAsync(new NotificationRaiseContext("not_a_real_kind", "nope", "nope"));
 
         await _service.StartAsync(CancellationToken.None);
         await Task.Delay(100);
@@ -183,14 +193,16 @@ public sealed class NotificationSinkDispatchTest : IDisposable
         INotificationSink sink = _service;
         for (var index = 0; index < 5; index++)
         {
-            sink.Raise(
+            await sink.RaiseAsync(new NotificationRaiseContext(
                 "download_failed",
                 "Download failed: Lil Wayne - Let It All Work Out",
-                "All enabled sources were tried.",
-                "Warning",
-                "download_failed:abc123",
-                "download",
-                "abc123");
+                "All enabled sources were tried.")
+            {
+                Severity = "Warning",
+                DedupeKey = "download_failed:abc123",
+                EntityType = "download",
+                EntityId = "abc123"
+            });
         }
 
         await DrainAsync();
@@ -308,9 +320,9 @@ public sealed class NotificationSinkDispatchTest : IDisposable
         await service.StartAsync(CancellationToken.None);
         try
         {
-            service.Raise(new(NotificationKinds.ProviderUnhealthy, "First", "Slow webhook", DedupeKey: "slow"));
+            await service.RaiseAsync(new(NotificationKinds.ProviderUnhealthy, "First", "Slow webhook", DedupeKey: "slow"));
             await handler.Started.Task.WaitAsync(TimeSpan.FromSeconds(3));
-            service.Raise(new(NotificationKinds.DownloadFailed, "Second", "Must be visible", DedupeKey: "later"));
+            await service.RaiseAsync(new(NotificationKinds.DownloadFailed, "Second", "Must be visible", DedupeKey: "later"));
             for (var i = 0; i < 100 && (await _store.GetAsync()).Count < 2; i++) await Task.Delay(10);
             Assert.Equal(2, (await _store.GetAsync()).Count);
         }
@@ -342,26 +354,222 @@ public sealed class NotificationSinkDispatchTest : IDisposable
     }
 
     [Fact]
+    public async Task SuppressedAnnouncementDoesNotPushAnotherInAppEvent()
+    {
+        var request = new NotificationRequest(NotificationKinds.AppUpdateAvailable,
+            "DeezSpoTag v4 is available", "New release", DedupeKey: "app_update_available:v4");
+        Assert.NotNull(await _store.ApplyWorkAsync(new(request, null, false, null)));
+
+        await _service.StartAsync(CancellationToken.None);
+        try
+        {
+            await _service.RaiseAsync(request);
+            await Task.Delay(300);
+
+            Assert.Equal(0, _listener.SendCount);
+            Assert.Equal(1, Assert.Single(await _store.GetAsync()).OccurrenceCount);
+        }
+        finally { await _service.StopAsync(CancellationToken.None); }
+    }
+
+    [Fact]
     public async Task SeparateOutageCyclesProduceSeparateUnreadRecoveries()
     {
         var request = new NotificationRequest(NotificationKinds.ProviderUnhealthy, "Offline", "Provider down", DedupeKey: "provider-cycle");
         var recovery = new NotificationRequest(NotificationKinds.ProviderRecovered, "Online", "Provider up", DedupeKey: "provider-cycle:recovered");
         for (var cycle = 0; cycle < 2; cycle++)
         {
-            await _store.AddOrCoalesceAsync(request, 30);
+            var offline = await _store.AddOrCoalesceAsync(request, 30);
+            Assert.True(offline.IsNewIncident);
+            await _store.RemoveAsync([offline.Entry.Id]);
+            Assert.True((await _store.AddOrCoalesceAsync(request, 30)).Suppressed);
             await _service.ResolveIncidentAsync("provider-cycle", false, recovery);
+            await _service.ResolveIncidentAsync("provider-cycle", false, recovery);
+            Assert.Equal(cycle + 1, (await _store.GetAsync()).Count(entry => entry.Kind == NotificationKinds.ProviderRecovered));
         }
-        Assert.Equal(2, (await _store.GetAsync()).Count(entry => entry.Kind == NotificationKinds.ProviderRecovered));
+        await _store.ClearAsync();
+        await _service.ResolveIncidentAsync("provider-cycle", false, recovery);
+        Assert.Empty(await _store.GetAsync());
+    }
+
+    private sealed class TestClock : TimeProvider
+    {
+        private long _ticks = DateTimeOffset.UtcNow.UtcTicks;
+        public DateTimeOffset Now => new(Interlocked.Read(ref _ticks), TimeSpan.Zero);
+        public void Advance(TimeSpan amount) => Interlocked.Add(ref _ticks, amount.Ticks);
+        public override DateTimeOffset GetUtcNow() => Now;
     }
 
     [Fact]
-    public async Task BurstNotificationsAreNotDroppedWhenBoundedChannelFills()
+    public async Task PublicApiEventsProduceOneSummaryPerFixedWindowGroupedByOutcome()
+    {
+        var clock = new TestClock();
+        var store = new NotificationStore(new StubEnvironment(_root), NullLogger<NotificationStore>.Instance, clock: clock);
+        var listener = new RecordingListener();
+        using var service = new NotificationService(store, new ThrowingHttpClientFactory(), listener,
+            NullLogger<NotificationService>.Instance, clock);
+        await service.StartAsync(CancellationToken.None);
+        try
+        {
+            async Task RaiseAsync(string kind, string key, string title)
+            {
+                await service.RaiseAsync(new NotificationRequest(kind, title, title, DedupeKey: key,
+                    EntityType: "provider", EntityId: key["provider:".Length..]));
+            }
+
+            await RaiseAsync(NotificationKinds.ProviderUnhealthy, "provider:tidal", "Tidal offline");
+            await RaiseAsync(NotificationKinds.VerificationRequired, "provider:qobuz", "Qobuz needs verification");
+            await RaiseAsync(NotificationKinds.ProviderUnhealthy, "provider:tidal", "Tidal offline repeated");
+            for (var attempt = 0; attempt < 100
+                && (await store.GetAsync()).Count(entry => entry.Kind == NotificationKinds.ProviderUnhealthy
+                    || entry.Kind == NotificationKinds.VerificationRequired) < 2; attempt++)
+                await Task.Delay(10);
+            clock.Advance(TimeSpan.FromSeconds(4));
+            await RaiseAsync(NotificationKinds.ProviderRecovered, "provider:amazon", "Amazon online");
+            for (var attempt = 0; attempt < 100
+                && !(await store.GetAsync()).Any(entry => entry.Kind == NotificationKinds.ProviderRecovered); attempt++)
+                await Task.Delay(10);
+            Assert.Empty(listener.Sent.Where(item => item.Name == "summaryToast"));
+
+            clock.Advance(TimeSpan.FromSeconds(2));
+            for (var attempt = 0; attempt < 100 && listener.Sent.Count(item => item.Name == "summaryToast") < 1; attempt++)
+                await Task.Delay(10);
+            var summaries = listener.Sent.Where(item => item.Name == "summaryToast").ToArray();
+            using var problems = JsonDocument.Parse(JsonSerializer.Serialize(summaries[0].Payload));
+            var problemItems = problems.RootElement.GetProperty("summary").GetProperty("items");
+            Assert.Equal(2, problemItems.GetArrayLength());
+
+            clock.Advance(TimeSpan.FromSeconds(12));
+            for (var attempt = 0; attempt < 100 && listener.Sent.Count(item => item.Name == "summaryToast") < 2; attempt++)
+                await Task.Delay(10);
+            summaries = listener.Sent.Where(item => item.Name == "summaryToast").ToArray();
+            using var recovered = JsonDocument.Parse(JsonSerializer.Serialize(summaries[1].Payload));
+            Assert.Equal(1, recovered.RootElement.GetProperty("summary").GetProperty("items").GetArrayLength());
+
+            await _store.ResolveIncidentAsync("provider:qobuz", manuallyResolved: true);
+            clock.Advance(TimeSpan.FromSeconds(10));
+            await RaiseAsync(NotificationKinds.ProviderUnhealthy, "provider:qobuz", "Qobuz offline again");
+            for (var attempt = 0; attempt < 100
+                && !(await store.GetAsync()).Any(entry => entry.Kind == NotificationKinds.ProviderUnhealthy
+                    && entry.DedupeKey == "provider:qobuz" && entry.IsOpen); attempt++)
+                await Task.Delay(10);
+            clock.Advance(TimeSpan.FromSeconds(6));
+            for (var attempt = 0; attempt < 200
+                && listener.Sent.Count(item => item.Name == "summaryToast") < 3; attempt++)
+                await Task.Delay(10);
+            Assert.Equal(3, listener.Sent.Count(item => item.Name == "summaryToast"));
+        }
+        finally { await service.StopAsync(CancellationToken.None); }
+    }
+
+    [Fact]
+    public async Task RecoveryThroughTheResolvePathIsGroupedAndRespectsTheInAppChannel()
+    {
+        var clock = new TestClock();
+        var store = new NotificationStore(new StubEnvironment(_root), NullLogger<NotificationStore>.Instance, clock: clock);
+        var preferences = await store.LoadPreferencesAsync();
+        preferences.Events[NotificationKinds.ProviderUnhealthy].InApp = false;
+        await store.SavePreferencesAsync(preferences);
+        var listener = new RecordingListener();
+        using var service = new NotificationService(store, new ThrowingHttpClientFactory(), listener,
+            NullLogger<NotificationService>.Instance, clock);
+        await service.StartAsync(CancellationToken.None);
+        try
+        {
+            await service.RaiseAsync(new NotificationRequest(NotificationKinds.ProviderUnhealthy,
+                "Tidal offline", "Provider down", DedupeKey: "provider:tidal", EntityType: "provider", EntityId: "tidal"));
+            for (var attempt = 0; attempt < 100 && !((await store.GetAsync()).Any()); attempt++) await Task.Delay(10);
+            await service.ResolveAsync("provider:tidal", false, "Tidal online", "Provider recovered");
+            for (var attempt = 0; attempt < 100
+                && !((await store.GetAsync()).Any(entry => entry.Kind == NotificationKinds.ProviderRecovered)); attempt++)
+                await Task.Delay(10);
+            clock.Advance(TimeSpan.FromSeconds(6));
+            await Task.Delay(300);
+
+            Assert.DoesNotContain(listener.Sent, item => item.Name == "summaryToast");
+        }
+        finally { await service.StopAsync(CancellationToken.None); }
+    }
+
+    [Fact]
+    public async Task LateEventFlushesTheExpiredWindowBeforeStartingTheNext()
+    {
+        var clock = new TestClock();
+        var store = new NotificationStore(new StubEnvironment(_root), NullLogger<NotificationStore>.Instance, clock: clock);
+        var listener = new RecordingListener();
+        using var service = new NotificationService(store, new ThrowingHttpClientFactory(), listener,
+            NullLogger<NotificationService>.Instance, clock);
+        await service.StartAsync(CancellationToken.None);
+        try
+        {
+            await service.RaiseAsync(new NotificationRequest(NotificationKinds.ProviderUnhealthy,
+                "Tidal offline", "Provider down", DedupeKey: "provider:tidal", EntityType: "provider", EntityId: "tidal"));
+            for (var attempt = 0; attempt < 100 && !listener.Sent.Any(item => item.Name == "notificationRaised"); attempt++)
+                await Task.Delay(10);
+            clock.Advance(TimeSpan.FromSeconds(6));
+            await service.RaiseAsync(new NotificationRequest(NotificationKinds.ProviderUnhealthy,
+                "Qobuz offline", "Provider down", DedupeKey: "provider:qobuz", EntityType: "provider", EntityId: "qobuz"));
+            for (var attempt = 0; attempt < 100 && listener.Sent.Count(item => item.Name == "summaryToast") == 0; attempt++)
+                await Task.Delay(10);
+            using var first = JsonDocument.Parse(JsonSerializer.Serialize(
+                listener.Sent.First(item => item.Name == "summaryToast").Payload));
+            var firstItems = first.RootElement.GetProperty("summary").GetProperty("items");
+            Assert.Equal(1, firstItems.GetArrayLength());
+            Assert.Equal("provider:tidal", firstItems[0].GetProperty("label").GetString());
+
+            clock.Advance(TimeSpan.FromSeconds(6));
+            for (var attempt = 0; attempt < 100
+                && listener.Sent.Count(item => item.Name == "summaryToast") < 2; attempt++)
+                await Task.Delay(10);
+            using var second = JsonDocument.Parse(JsonSerializer.Serialize(
+                listener.Sent.Last(item => item.Name == "summaryToast").Payload));
+            var secondItems = second.RootElement.GetProperty("summary").GetProperty("items");
+            Assert.Equal(1, secondItems.GetArrayLength());
+            Assert.Equal("provider:qobuz", secondItems[0].GetProperty("label").GetString());
+        }
+        finally { await service.StopAsync(CancellationToken.None); }
+    }
+
+    [Fact]
+    public async Task AwaitedRaiseCommitsBeforeTheWorkerStartsAndFailsExplicitlyOnShutdown()
+    {
+        var request = new NotificationRequest(NotificationKinds.DownloadFailed, "Durable", "Body", DedupeKey: "before-start");
+        await _service.RaiseAsync(request);
+        var restarted = new NotificationStore(new StubEnvironment(_root), NullLogger<NotificationStore>.Instance);
+        Assert.Single(await restarted.ClaimJobsAsync(1, TimeSpan.FromMinutes(1), "independent-reader"));
+        await _service.StopAsync(CancellationToken.None);
+        await Assert.ThrowsAsync<NotificationPersistenceException>(() =>
+            _service.RaiseAsync(request with { DedupeKey = "after-stop" }).AsTask());
+        Assert.Empty(await restarted.ClaimJobsAsync(1, TimeSpan.FromMinutes(1), "independent-reader"));
+    }
+
+    [Fact]
+    public async Task FailedJobInsertIsReportedWithoutExposingPayloadOrAcknowledgingWork()
+    {
+        await _store.LoadPreferencesAsync();
+        using var connection = new Microsoft.Data.Sqlite.SqliteConnection(
+            "Data Source=" + Path.Join(_root, "notifications", "notifications.db"));
+        await connection.OpenAsync();
+        using var fixture = connection.CreateCommand();
+        fixture.CommandText = """
+            CREATE TRIGGER fail_enqueue BEFORE INSERT ON notification_jobs
+            BEGIN SELECT RAISE(ABORT, 'private fixture detail'); END;
+            """;
+        await fixture.ExecuteNonQueryAsync();
+        var error = await Assert.ThrowsAsync<NotificationPersistenceException>(() =>
+            _service.RaiseAsync(new(NotificationKinds.DownloadFailed, "private title", "private payload")).AsTask());
+        Assert.DoesNotContain("private", error.ToString(), StringComparison.OrdinalIgnoreCase);
+        Assert.Empty(await _store.ClaimJobsAsync(1, TimeSpan.FromMinutes(1), "observer"));
+    }
+
+    [Fact]
+    public async Task BurstNotificationsAreDurablyAcceptedAndDispatchedInOrder()
     {
         await _service.StartAsync(CancellationToken.None);
         try
         {
             for (var i = 0; i < 520; i++)
-                _service.Raise(new(NotificationKinds.DownloadFailed, "Failed", "Track unavailable", DedupeKey: $"burst:{i}"));
+                await _service.RaiseAsync(new(NotificationKinds.DownloadFailed, "Failed", "Track unavailable", DedupeKey: $"burst:{i}"));
             for (var i = 0; i < 500 && _listener.SendCount < 520; i++) await Task.Delay(20);
             Assert.Equal(520, _listener.SendCount);
         }
@@ -380,7 +588,7 @@ public sealed class NotificationSinkDispatchTest : IDisposable
         await service.StartAsync(CancellationToken.None);
         try
         {
-            service.Raise(new(NotificationKinds.ProviderUnhealthy, "Offline", "Provider unavailable", DedupeKey: "timeout-live"));
+            await service.RaiseAsync(new(NotificationKinds.ProviderUnhealthy, "Offline", "Provider unavailable", DedupeKey: "timeout-live"));
             NotificationEntry? entry = null;
             for (var i = 0; i < 100; i++)
             {
@@ -392,7 +600,7 @@ public sealed class NotificationSinkDispatchTest : IDisposable
             Assert.Equal(1, entry.WebhookAttempts);
             Assert.True(entry.WebhookPending);
             Assert.False(service.ExecuteTask!.IsCompleted);
-            service.Raise(new(NotificationKinds.DownloadFailed, "Later", "Still processes", DedupeKey: "after-timeout"));
+            await service.RaiseAsync(new(NotificationKinds.DownloadFailed, "Later", "Still processes", DedupeKey: "after-timeout"));
             for (var i = 0; i < 100 && (await _store.GetAsync()).Count < 2; i++) await Task.Delay(10);
             Assert.Equal(2, (await _store.GetAsync()).Count);
         }

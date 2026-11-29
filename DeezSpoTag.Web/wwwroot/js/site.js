@@ -246,11 +246,31 @@ globalThis.DeezSpoTagRevealMaterialIconsWhenReady = function (selector) {
         });
 };
 
+// Several page modules only read the application settings once at startup.
+// Sharing one promise avoids three identical requests on every page load.
+(function installSharedSettingsLoader() {
+    let pending = null;
+    globalThis.DeezSpoTagSharedSettings = {
+        get() {
+            if (!pending) {
+                pending = fetch('/api/settings', { credentials: 'same-origin', cache: 'no-store' })
+                    .then(response => response.ok ? response.json() : null)
+                    .catch(() => null);
+            }
+            return pending;
+        },
+        clear() {
+            pending = null;
+        }
+    };
+})();
+
 // Global DeezSpoTag namespace
 globalThis.DeezSpoTag = {
     // Notification management
     notifications: {
         active: [],
+        shownSummaries: new Set(),
         baseTop: 20,
         spacing: 10
     },
@@ -895,11 +915,21 @@ globalThis.DeezSpoTag = {
         });
         connection.on('notificationRaised', () => { void globalThis.DeezSpoTagNotifications?.refresh(); });
         connection.on('notificationsChanged', () => { void globalThis.DeezSpoTagNotifications?.refresh(); });
-        connection.on('toastNotification', (payload) => {
+        const handleToast = (payload) => {
             const message = String(payload?.message || '').trim();
             if (message) this.showNotification(message,
                 String(payload?.type || 'info').trim().toLowerCase(),
-                payload?.action ? { action: payload.action } : {});
+                {
+                    action: payload?.action,
+                    summary: payload?.summary
+                });
+        };
+        connection.on('toastNotification', handleToast);
+        connection.on('summaryToast', handleToast);
+        connection.on('spotifyHomeFeedUpdated', (payload) => {
+            globalThis.dispatchEvent(new CustomEvent('deezspotag:spotify-home-feed-updated', {
+                detail: payload || {}
+            }));
         });
         connection.on('deezerConnectionStateChanged', () => {
             this.loadConnectedPlatforms({ force: true, reason: 'deezer-state-event' });
@@ -2322,7 +2352,8 @@ globalThis.DeezSpoTag = {
         return href;
     },
 
-    // Show notification
+    // Show notification. A summary payload renders an expandable, non-truncating detail list;
+    // ordinary action feedback stays a single plain toast.
     showNotification(message, type = 'info', options = {}) {
         const alertClass = {
             'info': 'alert-info',
@@ -2330,6 +2361,9 @@ globalThis.DeezSpoTag = {
             'warning': 'alert-warning',
             'error': 'alert-danger'
         }[type] || 'alert-info';
+
+        const summary = this.normalizeToastSummary(options?.summary);
+        if (summary && this.notifications.shownSummaries.has(summary.id)) return;
 
         // Calculate position based on existing notifications
         const topPosition = this.calculateNotificationPosition();
@@ -2339,7 +2373,7 @@ globalThis.DeezSpoTag = {
         notificationElement.style.top = `${topPosition}px`;
         notificationElement.style.right = '20px';
         notificationElement.style.zIndex = '1060';
-        notificationElement.style.maxWidth = '400px';
+        notificationElement.style.maxWidth = summary ? '460px' : '400px';
         notificationElement.style.transition = 'all 0.3s ease';
 
         const messageSpan = document.createElement('span');
@@ -2356,6 +2390,41 @@ globalThis.DeezSpoTag = {
             notificationElement.appendChild(actionLink);
         }
 
+        let details = null;
+        if (summary) {
+            this.notifications.shownSummaries.add(summary.id);
+            details = document.createElement('details');
+            details.className = 'deezspot-notification-details';
+            const toggle = document.createElement('summary');
+            toggle.textContent = `Details (${summary.itemCount})`;
+            details.appendChild(toggle);
+            const list = document.createElement('div');
+            list.className = 'deezspot-notification-detail-list';
+            for (const item of summary.items) {
+                const row = document.createElement('div');
+                row.className = 'deezspot-notification-detail';
+                const label = document.createElement('span');
+                label.textContent = item.label;
+                row.appendChild(label);
+                if (item.detail) {
+                    const detail = document.createElement('small');
+                    detail.textContent = item.detail;
+                    row.appendChild(detail);
+                }
+                const href = this.sanitizeActionHref(item.href);
+                if (href) {
+                    const link = document.createElement('a');
+                    link.href = href;
+                    link.textContent = item.label;
+                    row.replaceChildren(link);
+                    if (item.detail) row.appendChild(Object.assign(document.createElement('small'), { textContent: item.detail }));
+                }
+                list.appendChild(row);
+            }
+            details.appendChild(list);
+            notificationElement.appendChild(details);
+        }
+
         const dismissButton = document.createElement('button');
         dismissButton.type = 'button';
         dismissButton.className = 'btn-close';
@@ -2367,18 +2436,67 @@ globalThis.DeezSpoTag = {
 
         document.body.appendChild(notificationElement);
 
-        dismissButton.addEventListener('click', () => {
+        const close = () => {
             notificationElement.remove();
             this.removeNotification(notificationElement);
-        });
+        };
+        dismissButton.addEventListener('click', close);
 
-        // Auto-dismiss after 5 seconds
-        setTimeout(() => {
-            if (notificationElement.isConnected) {
-                notificationElement.remove();
-                this.removeNotification(notificationElement);
+        const dismissal = this.scheduleNotificationDismissal(notificationElement, close, 5000);
+        if (details) {
+            let hovered = false;
+            let focused = false;
+            const sync = () => {
+                if (details.open || hovered || focused) dismissal.pause();
+                else dismissal.resume();
+            };
+            details.addEventListener('toggle', sync);
+            notificationElement.addEventListener('mouseenter', () => { hovered = true; sync(); });
+            notificationElement.addEventListener('mouseleave', () => { hovered = false; sync(); });
+            notificationElement.addEventListener('focusin', () => { focused = true; sync(); });
+            notificationElement.addEventListener('focusout', (event) => {
+                if (!notificationElement.contains(event.relatedTarget)) focused = false;
+                sync();
+            });
+        }
+    },
+
+    normalizeToastSummary(summary) {
+        if (!summary || typeof summary !== 'object') return null;
+        const id = String(summary.id || '').trim();
+        const items = Array.isArray(summary.items) ? summary.items : [];
+        if (!id || items.length === 0) return null;
+        return {
+            id,
+            itemCount: items.length,
+            items: items.map((item) => ({
+                label: String(item?.label || '').trim(),
+                detail: String(item?.detail || '').trim(),
+                href: String(item?.href || '').trim()
+            })).filter((item) => item.label)
+        };
+    },
+
+    scheduleNotificationDismissal(element, close, delayMs) {
+        const state = { timer: null, remaining: delayMs, started: 0, paused: false };
+        const start = () => {
+            state.started = Date.now();
+            state.timer = setTimeout(() => {
+                if (element.isConnected) close();
+            }, state.remaining);
+        };
+        const stop = () => {
+            if (state.timer !== null) {
+                clearTimeout(state.timer);
+                state.remaining = Math.max(250, state.remaining - (Date.now() - state.started));
+                state.timer = null;
             }
-        }, 5000);
+        };
+        start();
+        return {
+            pause() { if (!state.paused) { state.paused = true; stop(); } },
+            resume() { if (state.paused) { state.paused = false; state.remaining = delayMs; stop(); start(); } }
+        };
     },
 
     // Calculate position for new notification
@@ -2648,6 +2766,11 @@ document.addEventListener('DOMContentLoaded', () => {
         }
 
         void loadNotifications();
+        // SignalR and focus events cover normal updates; a slow poll keeps the unread badge
+        // correct through a prolonged hub outage or a missed push on another device.
+        globalThis.setInterval(() => {
+            if (!document.hidden) void loadNotifications();
+        }, 60000);
         let refreshTimer = null;
         window.DeezSpoTagNotifications = { refresh() {
             if (refreshTimer !== null) return;

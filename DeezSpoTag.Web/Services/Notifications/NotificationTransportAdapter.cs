@@ -9,7 +9,10 @@ public enum NotificationTransportProvider
     Apprise = 0,
 
     [JsonStringEnumMemberName("genericWebhook")]
-    GenericWebhook = 1
+    GenericWebhook = 1,
+
+    [JsonStringEnumMemberName("openwa")]
+    OpenWa = 2
 }
 
 [JsonConverter(typeof(JsonStringEnumConverter))]
@@ -26,6 +29,7 @@ public static class NotificationTransportAdapter
 {
     public const string AppriseProviderValue = "apprise";
     public const string GenericWebhookProviderValue = "genericWebhook";
+    public const string OpenWaProviderValue = "openwa";
     public const string UniversalCompatibilityModeValue = "universalCompatibility";
     public const string NativeTitleBodyModeValue = "nativeTitleBody";
 
@@ -118,9 +122,12 @@ public static class NotificationTransportAdapter
     }
 
     public static string ResolveProviderValue(NotificationTransportProvider provider)
-        => provider == NotificationTransportProvider.GenericWebhook
-            ? GenericWebhookProviderValue
-            : AppriseProviderValue;
+        => provider switch
+        {
+            NotificationTransportProvider.OpenWa => OpenWaProviderValue,
+            NotificationTransportProvider.GenericWebhook => GenericWebhookProviderValue,
+            _ => AppriseProviderValue
+        };
 
     public static string ResolvePayloadModeValue(ApprisePayloadMode mode)
         => mode == ApprisePayloadMode.NativeTitleBody
@@ -135,6 +142,9 @@ public static class NotificationTransportAdapter
         }
 
         var token = value.Trim().Replace("-", string.Empty, StringComparison.Ordinal).Replace("_", string.Empty, StringComparison.Ordinal);
+        if (token.Equals(OpenWaProviderValue, StringComparison.OrdinalIgnoreCase))
+            return NotificationTransportProvider.OpenWa;
+
         if (token.Equals("apprise", StringComparison.OrdinalIgnoreCase))
         {
             return NotificationTransportProvider.Apprise;
@@ -176,4 +186,95 @@ public static class NotificationTransportAdapter
 
     private static string ResolveBody(NotificationEntry entry)
         => string.IsNullOrWhiteSpace(entry.Body) ? entry.Title : entry.Body;
+
+    internal static string ResolveOpenWaTemplateName(string kind)
+        => kind.Trim().ToLowerInvariant() switch
+        {
+            NotificationKinds.VerificationRequired => "deezspotag_verification_required",
+            NotificationKinds.ArtistNewRelease => "deezspotag_artist_new_release",
+            NotificationKinds.PlaylistUpdated => "deezspotag_playlist_updated",
+            NotificationKinds.DownloadFailed => "deezspotag_download_failed",
+            NotificationKinds.DownloadBlocked => "deezspotag_download_blocked",
+            NotificationKinds.ProviderUnhealthy => "deezspotag_provider_unhealthy",
+            NotificationKinds.RunPaused => "deezspotag_run_paused",
+            NotificationKinds.RunResumed => "deezspotag_run_resumed",
+            NotificationKinds.RunCompleted => "deezspotag_run_completed",
+            NotificationKinds.ProviderRecovered => "deezspotag_provider_recovered",
+            NotificationKinds.AppUpdateAvailable => "deezspotag_app_update_available",
+            _ => throw new ArgumentOutOfRangeException(nameof(kind),
+                "No OpenWA template is configured for this notification event.")
+        };
+
+    internal static string? OpenWaEndpoint(NotificationPreferences preferences)
+    {
+        if (!Uri.TryCreate(preferences.OpenWaBaseUrl, UriKind.Absolute, out var uri)
+            || uri.Scheme is not ("http" or "https")
+            || !string.IsNullOrEmpty(uri.UserInfo) || !string.IsNullOrEmpty(uri.Query)
+            || !string.IsNullOrEmpty(uri.Fragment)
+            || string.IsNullOrWhiteSpace(preferences.OpenWaSessionId)
+            || preferences.OpenWaSessionId is "." or "..")
+            return null;
+
+        var session = Uri.EscapeDataString(preferences.OpenWaSessionId);
+        return $"{uri.AbsoluteUri.TrimEnd('/')}/api/sessions/{session}/messages/send-template";
+    }
+
+    internal static IReadOnlyList<string> BuildOpenWaPayloads(NotificationEntry entry, string chatId)
+    {
+        ArgumentNullException.ThrowIfNull(entry);
+        if (string.IsNullOrWhiteSpace(chatId))
+            throw new ArgumentException("An OpenWA destination chat is required.", nameof(chatId));
+
+        var templateName = ResolveOpenWaTemplateName(entry.Kind);
+        var title = entry.Title.Trim();
+        var body = entry.Body.Trim();
+        if (title.Length > 256)
+        {
+            // Preserve long titles in the body without letting them exhaust the template budget.
+            body = string.IsNullOrEmpty(body) || string.Equals(body, title, StringComparison.Ordinal)
+                ? title
+                : $"{title}\n\n{body}";
+            title = NotificationEventCatalog.Find(entry.Kind)?.Label ?? "Notification";
+        }
+        else
+        {
+            if (string.Equals(body, title, StringComparison.Ordinal))
+                body = string.Empty;
+            if (string.IsNullOrEmpty(title))
+                title = NotificationEventCatalog.Find(entry.Kind)?.Label ?? "Notification";
+        }
+
+        // Reserve room in the 4096-character message for the template header, title and numbering.
+        var parts = SplitOpenWaTemplateBody(body, maximumLength: 3500);
+        var payloads = new List<string>(parts.Count);
+        for (var index = 0; index < parts.Count; index++)
+        {
+            var partTitle = parts.Count == 1 ? title : $"{title} [{index + 1}/{parts.Count}]";
+            payloads.Add(System.Text.Json.JsonSerializer.Serialize(new
+            {
+                chatId,
+                templateName,
+                vars = new { title = partTitle, body = parts[index] },
+                linkPreview = false
+            }));
+        }
+        return payloads;
+    }
+
+    private static IReadOnlyList<string> SplitOpenWaTemplateBody(string body, int maximumLength)
+    {
+        if (body.Length == 0)
+            return [string.Empty];
+
+        var parts = new List<string>();
+        for (var start = 0; start < body.Length;)
+        {
+            var end = Math.Min(body.Length, start + maximumLength);
+            if (end < body.Length && char.IsHighSurrogate(body[end - 1]) && char.IsLowSurrogate(body[end]))
+                end--;
+            parts.Add(body[start..end]);
+            start = end;
+        }
+        return parts;
+    }
 }

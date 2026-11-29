@@ -102,6 +102,64 @@ public sealed class NotificationTransportAdapterTest
         Assert.Equal(ApprisePayloadMode.UniversalCompatibility, preferences.ResolvedApprisePayloadMode);
     }
 
+    [Fact]
+    public void OpenWaMapsEveryEventAndPreservesTheGeneratedTitleAndBody()
+    {
+        Assert.Equal(11, NotificationKinds.All.Count);
+        foreach (var kind in NotificationKinds.All)
+        {
+            var entry = Entry("Could not download One Dance — Drake",
+                "All enabled sources were tried, but none completed the download.", kind);
+            using var document = JsonDocument.Parse(Assert.Single(NotificationTransportAdapter.BuildOpenWaPayloads(entry, "test-chat")));
+            var root = document.RootElement;
+            Assert.Equal("deezspotag_" + kind, root.GetProperty("templateName").GetString());
+            Assert.Equal("deezspotag_" + kind, NotificationTransportAdapter.ResolveOpenWaTemplateName($" {kind.ToUpperInvariant()} "));
+            Assert.Equal("test-chat", root.GetProperty("chatId").GetString());
+            Assert.Equal(entry.Title, root.GetProperty("vars").GetProperty("title").GetString());
+            Assert.Equal(entry.Body, root.GetProperty("vars").GetProperty("body").GetString());
+            Assert.False(root.GetProperty("linkPreview").GetBoolean());
+            Assert.False(root.TryGetProperty("text", out _));
+        }
+    }
+
+    [Fact]
+    public void OpenWaPreservesLongTitlesAndDoesNotSplitSurrogatePairs()
+    {
+        var title = new string('t', 257);
+        var body = new string('b', 3240) + "🎵tail";
+        var payloads = NotificationTransportAdapter.BuildOpenWaPayloads(Entry(title, body), "test-chat");
+        Assert.Equal(2, payloads.Count);
+        using var first = JsonDocument.Parse(payloads[0]);
+        using var second = JsonDocument.Parse(payloads[1]);
+        var firstVars = first.RootElement.GetProperty("vars");
+        var secondVars = second.RootElement.GetProperty("vars");
+        Assert.Equal("Run completed [1/2]", firstVars.GetProperty("title").GetString());
+        Assert.Equal("Run completed [2/2]", secondVars.GetProperty("title").GetString());
+        Assert.Equal($"{title}\n\n{body[..3240]}", firstVars.GetProperty("body").GetString());
+        Assert.Equal("🎵tail", secondVars.GetProperty("body").GetString());
+    }
+
+    [Theory]
+    [InlineData("Run finished", " Run finished ", "Run finished")]
+    [InlineData(" ", "", "Run completed")]
+    public void OpenWaOmitsRepeatedBodyAndFallsBackForBlankTitle(string title, string body, string expectedTitle)
+    {
+        using var document = JsonDocument.Parse(Assert.Single(
+            NotificationTransportAdapter.BuildOpenWaPayloads(Entry(title, body), "test-chat")));
+        var vars = document.RootElement.GetProperty("vars");
+        Assert.Equal(expectedTitle, vars.GetProperty("title").GetString());
+        Assert.Equal(string.Empty, vars.GetProperty("body").GetString());
+    }
+
+    [Fact]
+    public void OpenWaRejectsUnknownEventsAndMissingChat()
+    {
+        Assert.Throws<ArgumentOutOfRangeException>(() =>
+            NotificationTransportAdapter.BuildOpenWaPayloads(Entry("Title", "Detail", "unknown"), "test-chat"));
+        Assert.Throws<ArgumentException>(() =>
+            NotificationTransportAdapter.BuildOpenWaPayloads(Entry("Title", "Detail"), " "));
+    }
+
     private static NotificationPreferences Preferences(
         NotificationTransportProvider provider,
         ApprisePayloadMode mode)

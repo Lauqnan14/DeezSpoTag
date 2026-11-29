@@ -2,6 +2,15 @@ using System.Text.Json.Serialization;
 
 namespace DeezSpoTag.Web.Services.Notifications;
 
+public enum NotificationSendOutcome { Accepted, TransientFailure, PermanentFailure, Uncertain }
+
+public sealed record NotificationSendResult(
+    NotificationSendOutcome Outcome, int? HttpStatus = null, string? Reason = null,
+    TimeSpan? RetryAfter = null, string? AcceptanceId = null, bool Hold = false, DateTimeOffset? QueuedUntilUtc = null)
+{
+    public bool Accepted => Outcome == NotificationSendOutcome.Accepted && QueuedUntilUtc is null;
+}
+
 [JsonConverter(typeof(JsonStringEnumConverter))]
 public enum NotificationSeverity
 {
@@ -24,24 +33,13 @@ public static class NotificationKinds
     public const string DownloadBlocked = "download_blocked";
     public const string AppUpdateAvailable = "app_update_available";
 
-    public static readonly IReadOnlyList<string> All =
-    [
-        VerificationRequired,
-        ArtistNewRelease,
-        PlaylistUpdated,
-        DownloadFailed,
-        ProviderUnhealthy,
-        RunPaused,
-        RunResumed,
-        RunCompleted,
-        ProviderRecovered,
-        DownloadBlocked,
-        AppUpdateAvailable
-    ];
+    /// <summary>
+    /// The identifiers are kept as constants so producers and tests can reference them, but the
+    /// authoritative list (with labels, defaults and incident policy) lives in the catalog.
+    /// </summary>
+    public static IReadOnlyList<string> All => NotificationEventCatalog.All.Select(entry => entry.Kind).ToList();
 
-    public static bool IsKnown(string? kind)
-        => !string.IsNullOrWhiteSpace(kind)
-           && All.Contains(kind.Trim(), StringComparer.OrdinalIgnoreCase);
+    public static bool IsKnown(string? kind) => NotificationEventCatalog.IsKnown(kind);
 }
 
 public sealed record NotificationEntry
@@ -99,9 +97,20 @@ public sealed class NotificationPreferences
 {
     public Dictionary<string, NotificationChannelPreference> Events { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     public string WebhookUrl { get; set; } = string.Empty;
+    public Guid ConfigurationRevision { get; set; }
+    public string OpenWaBaseUrl { get; set; } = string.Empty;
+    public string OpenWaSessionId { get; set; } = string.Empty;
+    public string OpenWaChatId { get; set; } = string.Empty;
+    public string? ProtectedOpenWaApiKey { get; set; }
+
+    [JsonIgnore]
+    internal string? OutboundEndpoint => ResolvedProvider == NotificationTransportProvider.OpenWa
+        ? NotificationTransportAdapter.OpenWaEndpoint(this)
+        : WebhookUrl;
     public NotificationTransportProvider? Provider { get; set; }
     public ApprisePayloadMode? AppriseMode { get; set; }
     public int RetentionDays { get; set; } = 30;
+    public NotificationQuietHours QuietHours { get; set; } = new();
 
     [JsonIgnore]
     public NotificationTransportProvider ResolvedProvider
@@ -123,10 +132,17 @@ public sealed class NotificationPreferences
 
     public void EnsureDefaults()
     {
+        QuietHours ??= new NotificationQuietHours();
+        if (string.IsNullOrWhiteSpace(QuietHours.Start)) QuietHours.Start = "21:00";
+        if (string.IsNullOrWhiteSpace(QuietHours.End)) QuietHours.End = "08:00";
         Events ??= new Dictionary<string, NotificationChannelPreference>(StringComparer.OrdinalIgnoreCase);
-        foreach (var kind in NotificationKinds.All.Where(kind => !Events.ContainsKey(kind)))
+        foreach (var descriptor in NotificationEventCatalog.All.Where(entry => !Events.ContainsKey(entry.Kind)))
         {
-            Events[kind] = new NotificationChannelPreference { InApp = true, Webhook = false };
+            Events[descriptor.Kind] = new NotificationChannelPreference
+            {
+                InApp = descriptor.DefaultInApp,
+                Webhook = descriptor.DefaultWebhook
+            };
         }
 
         foreach (var key in Events.Keys.Where(key => !NotificationKinds.IsKnown(key)).ToList())
@@ -150,7 +166,7 @@ public sealed class NotificationPreferences
     public NotificationChannelPreference Resolve(string kind)
         => Events.TryGetValue(kind, out var preference)
             ? preference
-            : new NotificationChannelPreference { InApp = true, Webhook = false };
+            : NotificationEventCatalog.DefaultChannels(kind);
 
     internal static bool LooksLikeAppriseEndpoint(string? url)
     {
@@ -183,5 +199,55 @@ public sealed class NotificationPreferences
 
         var hasPath = uri.PathAndQuery is { Length: > 1 };
         return hasPath ? $"{uri.Scheme}://{uri.Host}/••••" : $"{uri.Scheme}://{uri.Host}";
+    }
+}
+
+
+/// <summary>A daily wall-clock window evaluated in the container/system timezone.</summary>
+public sealed class NotificationQuietHours
+{
+    public bool Enabled { get; set; }
+    public string Start { get; set; } = "21:00";
+    public string End { get; set; } = "08:00";
+
+    public void Validate()
+    {
+        if (!Enabled) return;
+        if (!TimeOnly.TryParseExact(Start, "HH:mm", System.Globalization.CultureInfo.InvariantCulture,
+                System.Globalization.DateTimeStyles.None, out var start)
+            || !TimeOnly.TryParseExact(End, "HH:mm", System.Globalization.CultureInfo.InvariantCulture,
+                System.Globalization.DateTimeStyles.None, out var end) || start == end)
+            throw new ArgumentException("Quiet hours need different start and end times in HH:mm format.");
+
+    }
+
+    public DateTimeOffset? ResumeUtc(DateTimeOffset now) => ResumeUtc(now, TimeZoneInfo.Local);
+
+    internal DateTimeOffset? ResumeUtc(DateTimeOffset now, TimeZoneInfo zone)
+    {
+        if (!Enabled) return null;
+        Validate();
+        var localDate = TimeZoneInfo.ConvertTime(now, zone).Date;
+        var start = TimeOnly.ParseExact(Start, "HH:mm", System.Globalization.CultureInfo.InvariantCulture);
+        var end = TimeOnly.ParseExact(End, "HH:mm", System.Globalization.CultureInfo.InvariantCulture);
+        foreach (var date in new[] { localDate.AddDays(-1), localDate })
+        {
+            var from = Boundary(date + start.ToTimeSpan(), earliest: true);
+            var until = Boundary(date.AddDays(start > end ? 1 : 0) + end.ToTimeSpan(), earliest: false);
+            if (now >= from && now < until) return until;
+        }
+        return null;
+
+        DateTimeOffset Boundary(DateTime wall, bool earliest)
+        {
+            wall = DateTime.SpecifyKind(wall, DateTimeKind.Unspecified);
+            while (zone.IsInvalidTime(wall)) wall = wall.AddMinutes(1);
+            if (zone.IsAmbiguousTime(wall))
+            {
+                var candidates = zone.GetAmbiguousTimeOffsets(wall).Select(offset => new DateTimeOffset(wall, offset));
+                return (earliest ? candidates.Min() : candidates.Max()).ToUniversalTime();
+            }
+            return new DateTimeOffset(TimeZoneInfo.ConvertTimeToUtc(wall, zone), TimeSpan.Zero);
+        }
     }
 }

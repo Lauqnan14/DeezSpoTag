@@ -2066,6 +2066,38 @@ body.app-modal-open {
     }
 }
 
+.deezspot-notification-details {
+    margin-top: 8px;
+    border-top: 1px solid var(--border-secondary, rgba(128, 128, 128, 0.35));
+    padding-top: 6px;
+}
+
+.deezspot-notification-details summary {
+    cursor: pointer;
+    color: var(--primary-color, #0abf53);
+    font-size: 12px;
+    font-weight: 600;
+}
+
+.deezspot-notification-detail-list {
+    max-height: 220px;
+    overflow-y: auto;
+    margin-top: 6px;
+}
+
+.deezspot-notification-detail {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding: 4px 0;
+    border-bottom: 1px solid var(--border-secondary, rgba(128, 128, 128, 0.2));
+    overflow-wrap: anywhere;
+}
+
+.deezspot-notification-detail small {
+    color: var(--text-muted, #8a94a6);
+}
+
 /* Touch target minimum for interactive elements */
 @media (max-width: 768px) {
     button,

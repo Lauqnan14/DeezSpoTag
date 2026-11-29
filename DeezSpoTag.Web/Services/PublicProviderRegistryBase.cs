@@ -1,0 +1,522 @@
+using System.Diagnostics;
+using System.Net;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using DeezSpoTag.Core.Constants;
+using DeezSpoTag.Integrations.Amazon;
+using DeezSpoTag.Integrations.Qobuz;
+using DeezSpoTag.Integrations.Tidal;
+using DeezSpoTag.Services.Download.Shared.Models;
+using DeezSpoTag.Services.Security;
+using Microsoft.AspNetCore.DataProtection;
+
+namespace DeezSpoTag.Web.Services;
+
+/// <summary>
+/// The single implementation of the protected public-provider registry pipeline: load and reconcile
+/// the protected file, serialize state changes, probe health endpoints, apply cooldown/status
+/// transitions, and raise or resolve provider notifications. Provider-specific registries supply
+/// only their definitions, storage identity, DTO mapping, and the few documented behavior hooks.
+/// </summary>
+public sealed class PublicProviderRegistryDefinition
+{
+    public required string Id { get; init; }
+    public required string DisplayName { get; init; }
+    public required string Kind { get; init; }
+    public required string Endpoint { get; init; }
+    public string? Region { get; init; }
+    public string? HealthEndpoint { get; init; }
+    public string? HealthServiceKey { get; init; }
+    public bool RequiresVerification { get; init; }
+    public object? Capabilities { get; init; }
+}
+
+internal static class PublicProviderRegistryJson
+{
+    public static readonly JsonSerializerOptions Options = new(JsonSerializerDefaults.Web) { WriteIndented = true };
+}
+
+/// <summary>Persisted provider state. Nullable-only fields are omitted so existing registry files keep their shape.</summary>
+public sealed class PublicProviderState
+{
+    public string Id { get; set; } = string.Empty;
+    public string DisplayName { get; set; } = string.Empty;
+    public string Kind { get; set; } = string.Empty;
+    public string Endpoint { get; set; } = string.Empty;
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Region { get; set; }
+    public string? HealthEndpoint { get; set; }
+    public string? HealthServiceKey { get; set; }
+    public bool Enabled { get; set; }
+    public string Status { get; set; } = PublicProviderRegistryBase<object>.UnknownStatus;
+    public DateTimeOffset? LastCheckedAt { get; set; }
+    public DateTimeOffset? LastSuccessAt { get; set; }
+    public string? FailureCategory { get; set; }
+    public string? FailureMessage { get; set; }
+    public long? ResponseTimeMs { get; set; }
+    public DateTimeOffset? CooldownUntil { get; set; }
+}
+
+/// <summary>Everything that differs between the Amazon, Tidal, and Qobuz registries.</summary>
+public sealed class PublicProviderRegistryOptions<TProvider>
+{
+    public required string Name { get; init; }
+    public required string NotificationKind { get; init; }
+    public required Func<PublicProviderState, string> RecoveryTitle { get; init; }
+    public required string FileName { get; init; }
+    public required string ProtectionPurpose { get; init; }
+    public required IReadOnlyList<PublicProviderRegistryDefinition> Definitions { get; init; }
+
+    /// <summary>Maps persisted state to the provider-specific public record.</summary>
+    public required Func<PublicProviderState, TProvider> ToPublicProvider { get; init; }
+
+    /// <summary>Creates initial state from a definition. Defaults to a direct field copy.</summary>
+    public Func<PublicProviderRegistryDefinition, PublicProviderState>? CreateState { get; init; }
+
+    /// <summary>Returns an automatic failure cooldown, or null when the caller always supplies one.</summary>
+    public Func<string?, DateTimeOffset?>? ResolveCooldown { get; init; }
+
+    /// <summary>Amazon and Tidal also match an outcome endpoint against id, endpoint, and health endpoint.</summary>
+    public bool MatchByEndpoint { get; init; }
+
+    /// <summary>Qobuz keeps an online status when re-enabled; the other registries reset it to unknown.</summary>
+    public bool PreserveOnlineStatusWhenEnabled { get; init; }
+
+    /// <summary>Qobuz rewrites a legacy unprotected registry file on load.</summary>
+    public Func<string, CancellationToken, Task<bool>>? NeedsRewriteAfterLoadAsync { get; init; }
+
+    /// <summary>Qobuz keeps definition order as stored; Amazon and Tidal follow the definitions list.</summary>
+    public bool ReorderByDefinitions { get; init; } = true;
+
+    public IReadOnlyDictionary<string, string>? FailureStatusOverrides { get; init; }
+    public IReadOnlyDictionary<string, string>? FailureMessageOverrides { get; init; }
+}
+
+/// <summary>Shared behavior for all protected public-provider registries.</summary>
+public class PublicProviderRegistryBase<TProvider> where TProvider : class
+{
+    public const string UnknownStatus = "unknown";
+    public const string DisabledStatus = "disabled";
+
+    private readonly ProtectedCredentialFileStore _store;
+    private readonly IHttpClientFactory _httpClientFactory;
+    private readonly string _path;
+    private readonly SemaphoreSlim _gate = new(1, 1);
+    private readonly ILogger _logger;
+    private readonly INotificationSink _notifications;
+    private readonly PublicProviderRegistryOptions<TProvider> _options;
+
+    protected PublicProviderRegistryBase(
+        PublicProviderRegistryOptions<TProvider> options,
+        IWebHostEnvironment environment,
+        IDataProtectionProvider dataProtectionProvider,
+        ILogger logger,
+        IHttpClientFactory httpClientFactory,
+        INotificationSink? notifications = null)
+    {
+        _options = options;
+        _logger = logger;
+        _httpClientFactory = httpClientFactory;
+        _notifications = notifications ?? NullNotificationSink.Instance;
+        _store = new ProtectedCredentialFileStore(dataProtectionProvider, options.ProtectionPurpose);
+        _path = Path.Join(AppDataPaths.GetDataRoot(environment), "autotag", options.FileName);
+    }
+
+    public async Task<IReadOnlyList<TProvider>> GetProvidersAsync(CancellationToken cancellationToken)
+    {
+        await _gate.WaitAsync(cancellationToken);
+        try
+        {
+            return (await LoadNoLockAsync(cancellationToken)).Providers
+                .Select(_options.ToPublicProvider).ToArray();
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    public async Task<TProvider?> SetEnabledAsync(string providerId, bool enabled, CancellationToken cancellationToken)
+    {
+        await _gate.WaitAsync(cancellationToken);
+        try
+        {
+            var state = await LoadNoLockAsync(cancellationToken);
+            var provider = state.Providers.FirstOrDefault(item => string.Equals(item.Id, providerId, StringComparison.OrdinalIgnoreCase));
+            if (provider is null) return null;
+            provider.Enabled = enabled;
+            if (!enabled)
+            {
+                provider.Status = DisabledStatus;
+            }
+            else if (!_options.PreserveOnlineStatusWhenEnabled
+                     || string.Equals(provider.Status, DisabledStatus, StringComparison.OrdinalIgnoreCase))
+            {
+                provider.Status = UnknownStatus;
+            }
+            await SaveNoLockAsync(state, cancellationToken);
+            return _options.ToPublicProvider(provider);
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    public async Task<IReadOnlyList<TProvider>> CheckEnabledProvidersAsync(CancellationToken cancellationToken)
+    {
+        var providers = (await GetProvidersAsync(cancellationToken))
+            .Where(provider => IsEnabled(provider))
+            .ToArray();
+        await Task.WhenAll(providers.Select(provider => CheckProviderAsync(provider, cancellationToken)));
+        return await GetProvidersAsync(cancellationToken);
+    }
+
+    public Task RecordSuccessAsync(string providerId, long responseTimeMs, CancellationToken cancellationToken)
+        => UpdateDownloadOutcomeAsync(providerId, null, null, cancellationToken);
+
+    public Task RecordFailureAsync(string providerId, string category, long responseTimeMs, DateTimeOffset? cooldownUntil, CancellationToken cancellationToken)
+        => UpdateDownloadOutcomeAsync(providerId, category, cooldownUntil, cancellationToken);
+
+    public Task RecordFailureAsync(string providerId, string category, long responseTimeMs, CancellationToken cancellationToken)
+        => UpdateDownloadOutcomeAsync(providerId, category, _options.ResolveCooldown?.Invoke(category), cancellationToken);
+
+    protected virtual bool IsEnabled(TProvider provider) => provider switch
+    {
+        AmazonPublicProvider amazon => amazon.Enabled,
+        TidalPublicProvider tidal => tidal.Enabled,
+        QobuzPublicProvider qobuz => qobuz.Enabled,
+        _ => false
+    };
+
+    private async Task UpdateDownloadOutcomeAsync(
+        string providerId,
+        string? category,
+        DateTimeOffset? cooldownUntil,
+        CancellationToken cancellationToken)
+    {
+        await _gate.WaitAsync(cancellationToken);
+        try
+        {
+            var state = await LoadNoLockAsync(cancellationToken);
+            var provider = FindProvider(state, providerId);
+            if (provider is null) return;
+            provider.FailureCategory = category;
+            provider.FailureMessage = ResolveFailureMessage(category);
+            provider.CooldownUntil = cooldownUntil;
+            await SaveNoLockAsync(state, cancellationToken);
+            if (string.IsNullOrWhiteSpace(category))
+            {
+                await NotifyProviderRecovered(provider, ProviderHealthStatus.Online, activeCooldown: false);
+            }
+            else
+            {
+                await NotifyProviderUnhealthy(provider, requireCooldown: true);
+            }
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    private async Task UpdateHealthAsync(
+        string providerId,
+        string status,
+        string? category,
+        long responseTimeMs,
+        DateTimeOffset? cooldownUntil,
+        bool preserveActiveCooldown,
+        CancellationToken cancellationToken)
+    {
+        await _gate.WaitAsync(cancellationToken);
+        try
+        {
+            var state = await LoadNoLockAsync(cancellationToken);
+            var provider = FindProvider(state, providerId);
+            if (provider is null) return;
+            var now = DateTimeOffset.UtcNow;
+            var activeCooldown = preserveActiveCooldown
+                && provider.CooldownUntil.HasValue
+                && provider.CooldownUntil.Value > now;
+            provider.Status = provider.Enabled ? status : DisabledStatus;
+            provider.LastCheckedAt = now;
+            provider.LastSuccessAt = status == ProviderHealthStatus.Online ? now : provider.LastSuccessAt;
+            provider.FailureCategory = activeCooldown ? provider.FailureCategory : category;
+            provider.FailureMessage = activeCooldown ? provider.FailureMessage : ResolveFailureMessage(category);
+            provider.ResponseTimeMs = Math.Max(0, responseTimeMs);
+            provider.CooldownUntil = activeCooldown ? provider.CooldownUntil : cooldownUntil;
+            await SaveNoLockAsync(state, cancellationToken);
+            await NotifyProviderRecovered(provider, status, activeCooldown);
+            await NotifyProviderUnhealthy(provider, requireCooldown: false);
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    private PublicProviderState? FindProvider(PublicProviderRegistryState state, string providerId)
+    {
+        var normalized = (providerId ?? string.Empty).Trim().TrimEnd('/');
+        return state.Providers.FirstOrDefault(item =>
+            string.Equals(item.Id, normalized, StringComparison.OrdinalIgnoreCase)
+            || (_options.MatchByEndpoint && (
+                string.Equals(item.Endpoint, normalized, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(item.HealthEndpoint, normalized, StringComparison.OrdinalIgnoreCase))));
+    }
+
+    private async ValueTask NotifyProviderRecovered(PublicProviderState provider, string status, bool activeCooldown)
+    {
+        if (!provider.Enabled || activeCooldown || !string.Equals(status, ProviderHealthStatus.Online, StringComparison.OrdinalIgnoreCase))
+        {
+            return;
+        }
+        await _notifications.TryResolveAsync(_logger,
+            NotificationKey(provider.Id),
+            manuallyResolved: false,
+            _options.RecoveryTitle(provider),
+            "Downloads can use it again. No action was needed.");
+    }
+
+    private async ValueTask NotifyProviderUnhealthy(PublicProviderState provider, bool requireCooldown)
+    {
+        var onCooldown = provider.CooldownUntil.HasValue && provider.CooldownUntil.Value > DateTimeOffset.UtcNow;
+        if (!provider.Enabled || (requireCooldown ? !onCooldown
+            : string.Equals(provider.Status, ProviderHealthStatus.Online, StringComparison.OrdinalIgnoreCase)
+              || string.Equals(provider.Status, DisabledStatus, StringComparison.OrdinalIgnoreCase)
+              || string.Equals(provider.Status, UnknownStatus, StringComparison.OrdinalIgnoreCase)))
+        {
+            return;
+        }
+        await _notifications.TryRaiseAsync(new NotificationRaiseContext(
+            _options.NotificationKind,
+            $"{_options.Name} provider {provider.DisplayName} is unavailable",
+            $"{ResolveFailureMessage(provider.FailureCategory)}{BuildProviderUnhealthyDetail(provider)}")
+        {
+            Severity = "Warning",
+            DedupeKey = NotificationKey(provider.Id),
+            EntityType = "provider",
+            EntityId = provider.Id
+        }, _logger);
+    }
+
+    private string NotificationKey(string providerId) => $"{_options.NotificationKind}:{_options.Name.ToLowerInvariant()}:{providerId}";
+
+    private static string BuildProviderUnhealthyDetail(PublicProviderState provider)
+        => provider.CooldownUntil is { } until && until > DateTimeOffset.UtcNow
+            ? $" Downloads route around it until {until.ToUniversalTime():HH:mm:ss} UTC."
+            : " Downloads will route around it until it recovers.";
+
+    private async Task CheckProviderAsync(TProvider provider, CancellationToken cancellationToken)
+    {
+        var id = ProviderId(provider);
+        var providerName = _options.Name;
+        var healthEndpoint = ProviderHealthEndpoint(provider);
+        if (string.IsNullOrWhiteSpace(healthEndpoint))
+        {
+            await UpdateHealthAsync(id, UnknownStatus, null, 0, null, preserveActiveCooldown: true, cancellationToken);
+            return;
+        }
+        var stopwatch = Stopwatch.StartNew();
+        try
+        {
+            var category = await ProbeHealthEndpointAsync(healthEndpoint, ProviderHealthServiceKey(provider), cancellationToken);
+            stopwatch.Stop();
+            if (category is null)
+            {
+                await UpdateHealthAsync(id, ProviderHealthStatus.Online, null, stopwatch.ElapsedMilliseconds, null, preserveActiveCooldown: true, cancellationToken);
+                return;
+            }
+            await UpdateHealthAsync(
+                id, ResolveFailureStatus(category), category, stopwatch.ElapsedMilliseconds, null,
+                preserveActiveCooldown: true, cancellationToken);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (OperationCanceledException)
+        {
+            stopwatch.Stop();
+            await UpdateHealthAsync(id, ProviderHealthStatus.Degraded, ProviderHealthStatus.Timeout, stopwatch.ElapsedMilliseconds, null, preserveActiveCooldown: true, cancellationToken);
+        }
+        catch (HttpRequestException ex)
+        {
+            stopwatch.Stop();
+            _logger.LogDebug(ex, "{Name} public provider health check failed for {ProviderId}.", providerName, id);
+            await UpdateHealthAsync(id, ProviderHealthStatus.Degraded, ProviderHealthStatus.Transient, stopwatch.ElapsedMilliseconds, null, preserveActiveCooldown: true, cancellationToken);
+        }
+    }
+
+    private async Task<string?> ProbeHealthEndpointAsync(string healthEndpoint, string? serviceKey, CancellationToken cancellationToken)
+    {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeout.CancelAfter(TimeSpan.FromSeconds(4));
+        using var request = new HttpRequestMessage(HttpMethod.Get, healthEndpoint);
+        request.Headers.Accept.ParseAdd("application/json");
+        using var response = await _httpClientFactory.CreateClient().SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
+        if (response.StatusCode == HttpStatusCode.TooManyRequests) return ProviderHealthStatus.RateLimited;
+        if (!response.IsSuccessStatusCode)
+            return (int)response.StatusCode >= 500 ? ProviderHealthStatus.Transient : ProviderHealthStatus.Offline;
+        await using var stream = await response.Content.ReadAsStreamAsync(timeout.Token);
+        using var document = await JsonDocument.ParseAsync(stream, cancellationToken: timeout.Token);
+        return ProviderHealthPayloadClassifier.Classify(document.RootElement, serviceKey);
+    }
+
+    private string ResolveFailureStatus(string category)
+    {
+        if (_options.FailureStatusOverrides is not null
+            && _options.FailureStatusOverrides.TryGetValue(category, out var overridden))
+        {
+            return overridden;
+        }
+        return category switch
+        {
+            ProviderHealthStatus.RateLimited => ProviderHealthStatus.RateLimited,
+            ProviderHealthStatus.Timeout or ProviderHealthStatus.Transient => ProviderHealthStatus.Degraded,
+            _ => ProviderHealthStatus.Offline
+        };
+    }
+
+    private string? ResolveFailureMessage(string? category)
+    {
+        if (category is null) return null;
+        if (_options.FailureMessageOverrides is not null
+            && _options.FailureMessageOverrides.TryGetValue(category, out var overridden))
+        {
+            return overridden;
+        }
+        return category switch
+        {
+            ProviderHealthStatus.Timeout => "Provider check timed out.",
+            "empty_response" => "Provider returned no usable stream manifest.",
+            ProviderHealthStatus.RateLimited => "Provider is rate limited.",
+            ProviderHealthStatus.Transient => "Provider is temporarily unavailable.",
+            _ => "Provider is unavailable."
+        };
+    }
+
+    private async Task<PublicProviderRegistryState> LoadNoLockAsync(CancellationToken cancellationToken)
+    {
+        PublicProviderRegistryState? state = null;
+        if (File.Exists(_path))
+        {
+            try
+            {
+                var json = await _store.ReadTextAndMigrateAsync(_path, cancellationToken);
+                state = string.IsNullOrWhiteSpace(json)
+                    ? null
+                    : JsonSerializer.Deserialize<PublicProviderRegistryState>(json, PublicProviderRegistryJson.Options);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                _logger.LogWarning(ex, "Failed to load protected {Name} public provider registry.", _options.Name);
+            }
+        }
+        state ??= new PublicProviderRegistryState();
+        var changed = ReconcileDefaults(state);
+        var needsRewrite = File.Exists(_path)
+                           && _options.NeedsRewriteAfterLoadAsync is not null
+                           && await _options.NeedsRewriteAfterLoadAsync(_path, cancellationToken);
+        if (changed || !File.Exists(_path) || needsRewrite)
+        {
+            await SaveNoLockAsync(state, cancellationToken);
+        }
+        return state;
+    }
+
+    private async Task SaveNoLockAsync(PublicProviderRegistryState state, CancellationToken cancellationToken)
+    {
+        await _store.WriteTextAsync(_path, JsonSerializer.Serialize(state, PublicProviderRegistryJson.Options), cancellationToken);
+        if (!OperatingSystem.IsWindows())
+        {
+            File.SetUnixFileMode(_path, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+        }
+    }
+
+    private bool ReconcileDefaults(PublicProviderRegistryState state)
+    {
+        var definitions = _options.Definitions;
+        var allowedIds = definitions.Select(definition => definition.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var changed = state.Providers.RemoveAll(provider => !allowedIds.Contains(provider.Id)) > 0;
+        foreach (var definition in definitions)
+        {
+            var existing = state.Providers.FirstOrDefault(provider => string.Equals(provider.Id, definition.Id, StringComparison.OrdinalIgnoreCase));
+            if (existing is null)
+            {
+                state.Providers.Add(CreateState(definition));
+                changed = true;
+                continue;
+            }
+            if (existing.DisplayName != definition.DisplayName
+                || existing.Kind != definition.Kind
+                || existing.Endpoint != definition.Endpoint
+                || existing.Region != definition.Region
+                || existing.HealthEndpoint != definition.HealthEndpoint
+                || existing.HealthServiceKey != definition.HealthServiceKey)
+            {
+                existing.DisplayName = definition.DisplayName;
+                existing.Kind = definition.Kind;
+                existing.Endpoint = definition.Endpoint;
+                existing.Region = definition.Region;
+                existing.HealthEndpoint = definition.HealthEndpoint;
+                existing.HealthServiceKey = definition.HealthServiceKey;
+                changed = true;
+            }
+        }
+        if (_options.ReorderByDefinitions)
+        {
+            state.Providers = definitions
+                .Select(definition => state.Providers.Single(provider => string.Equals(provider.Id, definition.Id, StringComparison.OrdinalIgnoreCase)))
+                .ToList();
+        }
+        return changed;
+    }
+
+    private PublicProviderState CreateState(PublicProviderRegistryDefinition definition)
+        => _options.CreateState?.Invoke(definition) ?? new PublicProviderState
+        {
+            Id = definition.Id,
+            DisplayName = definition.DisplayName,
+            Kind = definition.Kind,
+            Endpoint = definition.Endpoint,
+            Region = definition.Region,
+            HealthEndpoint = definition.HealthEndpoint,
+            HealthServiceKey = definition.HealthServiceKey,
+            Enabled = true,
+            Status = UnknownStatus
+        };
+
+    private static string ProviderId(TProvider provider)
+        => provider switch
+        {
+            AmazonPublicProvider amazon => amazon.Id,
+            TidalPublicProvider tidal => tidal.Id,
+            QobuzPublicProvider qobuz => qobuz.Id,
+            _ => throw new InvalidOperationException($"Unknown public provider type {typeof(TProvider).Name}.")
+        };
+
+    private static string? ProviderHealthEndpoint(TProvider provider)
+        => provider switch
+        {
+            AmazonPublicProvider amazon => amazon.HealthEndpoint,
+            TidalPublicProvider tidal => tidal.HealthEndpoint,
+            QobuzPublicProvider qobuz => qobuz.HealthEndpoint,
+            _ => null
+        };
+
+    private static string? ProviderHealthServiceKey(TProvider provider)
+        => provider switch
+        {
+            AmazonPublicProvider amazon => amazon.HealthServiceKey,
+            TidalPublicProvider tidal => tidal.HealthServiceKey,
+            QobuzPublicProvider qobuz => qobuz.HealthServiceKey,
+            _ => null
+        };
+
+    private sealed class PublicProviderRegistryState
+    {
+        public List<PublicProviderState> Providers { get; set; } = new();
+    }
+}

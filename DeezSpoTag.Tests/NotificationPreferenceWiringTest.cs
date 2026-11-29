@@ -10,6 +10,40 @@ namespace DeezSpoTag.Tests;
 public sealed class NotificationPreferenceWiringTest
 {
     [Fact]
+    public async System.Threading.Tasks.Task NotificationSettingsUseTooltipsAndSerializeQuietHours()
+    {
+        const string script = """
+            const assert=require('node:assert/strict'),fs=require('fs');
+            const source=fs.readFileSync('DeezSpoTag.Web/Views/Settings/Index.cshtml','utf8');
+            const rows=fs.readFileSync('DeezSpoTag.Web/Views/Settings/_NotificationEventRows.cshtml','utf8');
+            assert.match(rows, /@foreach \(var item in Model\)/);
+            assert.match(rows, /class="notification-event-title">@item.Label\s*<span class="settings-tooltip-icon" title="@item.Description" aria-label="@item.Description" tabindex="0">/);
+            assert.doesNotMatch(rows + source, /notification-event-description/);
+            assert.match(source, /notification-event-list,\s*\.notification-settings-grid\s*\{[^}]*grid-template-columns: repeat\(2, minmax\(0, 1fr\)\)/);
+            assert.match(source, /@@media \(min-width: 1024px\)\s*\{\s*\.notification-event-list\s*\{\s*grid-template-columns: repeat\(4, minmax\(0, 1fr\)\)/);
+
+
+            assert.doesNotMatch(source,/notificationQuietTimezone|notificationDeliveryStatus|notificationDeliveryRows|loadDeliveryStatus/);
+            const section=source.slice(source.indexOf('<div class="notification-section-label">Quiet hours'),source.indexOf('<div class="settings-section" id="login-tab-settings"'));
+            assert.match(section, /class="settings-tooltip-icon"[^>]*title="In-app alerts remain active\. Outbound messages wait until quiet hours end\. Session warnings clear automatically after successful verification\."/);
+            assert.doesNotMatch(section, /<p\b|notificationQuietStatus|notificationPreferencesStatus/);
+            assert.doesNotMatch(source, /function notificationQuietHoursMessage|Choose where each event is delivered|notificationPreferencesStatus|notificationQuietStatus/);
+            assert.match(source, /<input type="password" id="notificationOpenWaSessionId" autocomplete="off">/);
+            const quietEnabled={checked:true},quietStart={value:'22:00'},quietEnd={value:'07:00'};
+            const selectedProvider=()=> 'openwa',selectedAppriseMode=()=> 'universalCompatibility',collectNotificationEventRows=()=>({});
+            const retention={value:'30'},openWaBaseUrl={value:'http://fixture:2785'},openWaSessionId={value:'session'},openWaChatId={value:''},openWaApiKey={value:''};
+            const start=source.indexOf('function collectPreferences()');
+            eval(source.slice(start,source.indexOf('\n    }',start)+6));
+            const payload=JSON.parse(collectPreferences());
+            assert.deepEqual(payload.quietHours,{enabled:true,start:'22:00',end:'07:00'});
+            assert.equal(payload.openWaApiKey,'');
+            quietEnabled.checked=false;
+            assert.equal(JSON.parse(collectPreferences()).quietHours.enabled,false);
+            """;
+        await RunNotificationNodeAsync(script);
+    }
+
+    [Fact]
     public void HomeLoadsSharedDownloadClientBeforeYouTubeActions()
     {
         var home = ReadSource("DeezSpoTag.Web/Views/Home/Index.cshtml");
@@ -180,21 +214,32 @@ public sealed class NotificationPreferenceWiringTest
     }
 
     [Fact]
-    public void SettingsEventRows_CoverEveryKnownNotificationKind()
+    public void SettingsEventRows_ComeFromTheCatalogRatherThanADuplicatedLabelMap()
     {
         var settings = ReadSource("DeezSpoTag.Web/Views/Settings/Index.cshtml");
-        var labelsBlock = ExtractBetween(settings, "const NOTIFICATION_EVENT_LABELS = {", "};");
+        var partial = ReadSource("DeezSpoTag.Web/Views/Settings/_NotificationEventRows.cshtml");
 
-        foreach (var kind in NotificationKinds.All)
-        {
-            Assert.Contains($"{kind}:", labelsBlock, StringComparison.Ordinal);
-        }
+        Assert.Contains("_NotificationEventRows", settings, StringComparison.Ordinal);
+        Assert.Contains("NotificationEventCatalog.All", settings, StringComparison.Ordinal);
+        Assert.DoesNotContain("NOTIFICATION_EVENT_LABELS", settings, StringComparison.Ordinal);
+        Assert.Contains("data-channel=\"inApp\"", partial, StringComparison.Ordinal);
+        Assert.Contains("data-channel=\"webhook\"", partial, StringComparison.Ordinal);
+        Assert.Contains("item.Kind", partial, StringComparison.Ordinal);
+    }
 
-        var labeledKinds = Regex.Matches(labelsBlock, @"^\s*([a-z_]+):", RegexOptions.Multiline)
-            .Select(match => match.Groups[1].Value)
-            .ToArray();
-        Assert.Equal(NotificationKinds.All.Count, labeledKinds.Length);
-        Assert.All(labeledKinds, kind => Assert.True(NotificationKinds.IsKnown(kind), kind));
+    [Theory]
+    [InlineData("in-app", "inApp", "In-app")]
+    [InlineData("webhook", "webhook", "Outbound")]
+    public void NotificationChannelsReuseTheSettingsCheckboxAndRetainTheirLabelAndBinding(
+        string suffix, string channel, string label)
+    {
+        var settings = ReadSource("DeezSpoTag.Web/Views/Settings/Index.cshtml");
+        var rows = ReadSource("DeezSpoTag.Web/Views/Settings/_NotificationEventRows.cshtml");
+        var id = $"notify-@(item.Kind)-{suffix}";
+        Assert.Matches(
+            $"""<label class="checkbox-item" for="{Regex.Escape(id)}">\s*<input type="checkbox" id="{Regex.Escape(id)}" data-channel="{channel}"[^>]*>\s*<span class="checkbox-label">{label}</span>""",
+            rows);
+        Assert.DoesNotContain(".notification-channel-option", settings, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -205,9 +250,117 @@ public sealed class NotificationPreferenceWiringTest
         Assert.Contains("headers['X-CSRF-TOKEN'] = csrf;", settings, StringComparison.Ordinal);
         Assert.Contains("fetch('/api/notifications/preferences'", settings, StringComparison.Ordinal);
         Assert.Contains("fetch('/api/notifications/webhook-test'", settings, StringComparison.Ordinal);
+        Assert.DoesNotContain("notification-option-card", settings, StringComparison.Ordinal);
+        Assert.DoesNotContain("saveNotificationPreferencesBtn", settings, StringComparison.Ordinal);
         Assert.Contains("document.getElementById('appleDownloadNotificationMode')?.addEventListener('change', persistAppleNotificationPreference);", settings, StringComparison.Ordinal);
         Assert.Contains("UserPrefs.set('appleDownloadNotificationMode', mode);", settings, StringComparison.Ordinal);
         Assert.Contains("new StorageEvent('storage'", settings, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async System.Threading.Tasks.Task PageSavePersistsOnlyEditedNotificationSettingsAndReportsPartialFailure()
+    {
+        const string script = """
+            const assert = require('node:assert/strict'), fs = require('fs'), vm = require('vm');
+            const source = fs.readFileSync('DeezSpoTag.Web/Views/Settings/Index.cshtml', 'utf8');
+            const elements = new Map(), requests = [], toasts = [];
+            const field = id => {
+                if (!elements.has(id)) elements.set(id, { value: '', type: 'password', handlers: {}, addEventListener(event, handler) { this.handlers[event] = handler; }, setAttribute(name, value) { this[name] = value; } });
+                return elements.get(id);
+            };
+            field('notificationProviderApprise').value = 'apprise';
+            let prefs = { provider: 'apprise', retentionDays: 30, webhookPreview: 'saved' };
+            let failNotifications = false, failGeneral = false, failLoad = false;
+            const context = {
+                document: {
+                    getElementById: id => id.startsWith('notificationDelivery') ? null : field(id),
+                    querySelector: () => ({ getAttribute: () => 'csrf-fixture' }),
+                    querySelectorAll: selector => selector.includes('notificationProvider') ? [field('notificationProviderApprise')] : []
+                },
+                settingsSaveInFlight: false, settingsSaveQueued: false, settingsSaveQueuedToast: false,
+                window: { dispatchEvent() {} }, CustomEvent: class {},
+                console: { error() {} }, showToast: (...args) => toasts.push(args),
+                updateDailyRecommendationAllocation: () => true, updateWeeklyRecommendationTotal: () => true,
+                collectFormData: () => ({ service: 'deezer' }), saveLibraryScanSettings: async () => {},
+                publishDownloadSourceSetting() {}, persistAppleNotificationPreference() {},
+                applyNotificationEventValues() {}, collectNotificationEventRows: () => ({}),
+                fetch: async (url, options) => {
+                    if (!options) return { ok: !failLoad, json: async () => prefs };
+                    requests.push([url, options]);
+                    if (url === '/api/settings') return { ok: !failGeneral, text: async () => '{}' };
+                    assert.equal(url, '/api/notifications/preferences');
+                    if (failNotifications) return { ok: false, json: async () => ({ error: 'Invalid provider' }) };
+                    prefs = { ...prefs, ...JSON.parse(options.body) };
+                    return { ok: true, json: async () => prefs };
+                }
+            };
+            vm.createContext(context);
+            for (const [start, end] of [
+                ['async function initNotificationPreferences(', 'function bindApiTokenActions('],
+                ['async function saveSettings(', 'function publishDownloadSourceSetting(']
+            ]) vm.runInContext(source.slice(source.indexOf(start), source.indexOf(end, source.indexOf(start))), context);
+            (async () => {
+                context.notificationPreferencesReady = context.initNotificationPreferences();
+                await context.notificationPreferencesReady;
+                const session=field('notificationOpenWaSessionId'), toggle=field('notificationToggleOpenWaSessionId');
+                session.value='private-session';
+                assert.equal(session.type,'password');
+                toggle.handlers.click();
+                assert.equal(session.type,'text');
+                assert.equal(toggle.textContent,'Hide');
+                assert.equal(toggle['aria-pressed'],'true');
+                toggle.handlers.click();
+                assert.equal(session.type,'password');
+                assert.equal(toggle.textContent,'Show');
+                assert.equal(toggle['aria-pressed'],'false');
+                assert.equal(session.value,'private-session');
+                await context.saveSettings();
+                assert.deepEqual(requests.map(r => r[0]), ['/api/settings']);
+                field('notificationRetentionDays').value = '60';
+                failGeneral = true;
+                await context.saveSettings();
+                assert.equal(requests.at(-1)[0], '/api/settings');
+                failGeneral = false;
+                failNotifications = true;
+                await context.saveSettings();
+                assert.match(toasts.at(-1)[0], /Other settings were saved.*Invalid provider/);
+                assert.equal(field('notificationRetentionDays').value, '60');
+                failNotifications = false;
+                toggle.handlers.click();
+                assert.equal(session.type,'text');
+                await context.saveSettings();
+                assert.equal(session.type,'password');
+                assert.equal(toggle.textContent,'Show');
+                const [url, post] = requests.at(-1);
+                assert.equal(url, '/api/notifications/preferences');
+                assert.equal(post.headers['X-CSRF-TOKEN'], 'csrf-fixture');
+                assert.equal(JSON.parse(post.body).retentionDays, 60);
+                assert.equal(toasts.at(-1)[1], 'success');
+                await context.saveSettings();
+                assert.equal(requests.at(-1)[0], '/api/settings');
+                failLoad = true;
+                context.notificationPreferencesReady = context.initNotificationPreferences();
+                await context.saveSettings();
+                assert.equal(requests.at(-1)[0], '/api/settings');
+                assert.equal(field('notificationEventRows').textContent, 'Failed to load notification preferences.');
+            })().catch(error => { console.error(error); process.exitCode = 1; });
+            """;
+        await RunNotificationNodeAsync(script);
+    }
+
+    [Theory]
+    [InlineData("notificationProviderApprise", "apprise", "Apprise")]
+    [InlineData("notificationProviderGeneric", "genericWebhook", "Generic webhook")]
+    [InlineData("notificationProviderOpenWa", "openwa", "OpenWA")]
+    [InlineData("notificationAppriseModeUniversal", "universalCompatibility", "Universal compatibility")]
+    [InlineData("notificationAppriseModeNative", "nativeTitleBody", "Native title/body")]
+    public void NotificationProviderChoicesUseTheGlobalRadioOptionStyle(string id, string value, string label)
+    {
+        var settings = ReadSource("DeezSpoTag.Web/Views/Settings/Index.cshtml");
+        var pattern = "<label class=\"checkbox-item\" for=\"" + id + "\">\\s*"
+            + "<input type=\"radio\" name=\"[^\"]+\" id=\"" + id + "\" value=\"" + value + "\"[^>]*>\\s*"
+            + "<span class=\"checkbox-label\">" + Regex.Escape(label) + "</span>";
+        Assert.Matches(pattern, settings);
     }
 
     [Fact]
@@ -255,11 +408,15 @@ public sealed class NotificationPreferenceWiringTest
         Assert.Contains("notifyAppleAware(kind, message, type = 'info', context = {})", client, StringComparison.Ordinal);
         Assert.Contains("this.refreshAppleNotificationMode();", client, StringComparison.Ordinal);
         Assert.Contains("createQueueNotifier(options = {}, url = '')", client, StringComparison.Ordinal);
-        Assert.Contains("this.notifyAppleAware('deferred', resolvedMessage, 'warning', { url, linkType });", client, StringComparison.Ordinal);
+        Assert.Contains("presentQueueResults(results, options = {})", client, StringComparison.Ordinal);
+        Assert.Contains("this.queueAppleOutcome(context.outcome || this.normalizeQueueOutcome({ message }));", client, StringComparison.Ordinal);
         Assert.Contains("if (appleMode !== 'off')", client, StringComparison.Ordinal);
         Assert.Contains("this.getAppleNotificationMode() === 'detailed'", client, StringComparison.Ordinal);
         Assert.Contains("if (mode === 'off')", client, StringComparison.Ordinal);
         Assert.Contains("if (mode === 'merged')", client, StringComparison.Ordinal);
+        // Apple no longer keeps its own started/completed/failed summary counters or wording.
+        Assert.DoesNotContain("appleNotifications.started", client, StringComparison.Ordinal);
+        Assert.DoesNotContain("Downloads: ${parts.join(', ')}", client, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -298,7 +455,7 @@ public sealed class NotificationPreferenceWiringTest
         throw new DirectoryNotFoundException("Could not resolve repository root.");
     }
     [Fact]
-    public async System.Threading.Tasks.Task DeezerQueueConfirmationUsesPersistedIdsEvenWhenLegacyDeferredFlagIsPresent()
+    public async System.Threading.Tasks.Task DeezerQueueConfirmationCountsPersistedIdsAndExplicitPending()
     {
         const string script = """
             const fs=require('fs'),vm=require('vm'),assert=require('node:assert/strict');
@@ -317,7 +474,9 @@ public sealed class NotificationPreferenceWiringTest
             (async()=>{
                 const result=await client.handleDeezerDownload(request);
                 assert.equal(result.success,true);assert.equal(result.downloadId,'saved-id');
-                assert.equal(seen.length,1);assert.equal(seen[0].type,'success');assert.match(seen[0].message,/Added 1/);
+                assert.equal(seen.length,1);assert.equal(seen[0].type,'warning');
+                assert.match(seen[0].message,/^Added 1 item to the queue\./);
+                assert.match(seen[0].message,/Status pending for 1 download request\(s\)/);
                 seen.length=0;response={success:true,deferred:true,deferredCount:1,downloadIds:[]};
                 const pending=await client.handleDeezerDownload(request);
                 assert.equal(pending.success,false);assert(!seen.some(item=>item.type==='success'));
@@ -354,13 +513,14 @@ public sealed class NotificationPreferenceWiringTest
             assert.equal(client.getBatchQueueToastType({ failed: 0, alreadyQueued: 0, skipped: 0, deferred: 2 }), 'warning');
             assert.equal(client.getBatchQueueToastType({ failed: 1, alreadyQueued: 0, skipped: 0, deferred: 2 }), 'warning');
             client.showNotification = (_message, type) => seen.push(type);
-            client.appleNotifications = { started: 2, completed: 0, failed: 0, timer: null };
+            client.appleNotifications = { mode: 'merged', pendingResults: [], timer: null };
+            client.queueAppleOutcome(client.normalizeQueueOutcome({ queued: ['a', 'b'] }));
             client.flushAppleNotificationSummary();
             assert.equal(seen.pop(), 'success');
-            client.queueAppleNotification('deferred');
+            client.queueAppleOutcome(client.normalizeQueueOutcome({ deferred: true, deferredCount: 1 }));
             client.flushAppleNotificationSummary();
             assert.equal(seen.pop(), 'warning');
-            client.appleNotifications.failed = 1;
+            client.queueAppleOutcome(client.normalizeQueueOutcome({ failed: 1, message: 'HTTP 500' }));
             client.flushAppleNotificationSummary();
             assert.equal(seen.pop(), 'error');
             """;
@@ -378,6 +538,71 @@ public sealed class NotificationPreferenceWiringTest
         try { await process.WaitForExitAsync(timeout.Token); }
         finally { if (!process.HasExited) process.Kill(entireProcessTree: true); }
         Assert.True(process.ExitCode == 0, await error + await output);
+    }
+
+    [Fact]
+    public async System.Threading.Tasks.Task GroupedToastShowsAllItemsAndPausesWhileExpanded()
+    {
+        const string script = """
+            const fs=require('fs'),vm=require('vm'),assert=require('node:assert/strict');
+            const site=fs.readFileSync('DeezSpoTag.Web/wwwroot/js/site.js','utf8');
+            const timers=[], nodes=[];
+            const element=(tag)=>{
+                const node={tagName:tag.toUpperCase(),children:[],textContent:'',className:'',style:{},attributes:{},
+                    isConnected:true, dataset:{}, open:false, listeners:{},
+                    appendChild(child){this.children.push(child);return child;},
+                    addEventListener(name,fn){(this.listeners[name]||=[]).push(fn);},
+                    replaceChildren(...children){this.children=children;},
+                    remove(){this.isConnected=false;},
+                    contains(){return false;}
+                };
+                nodes.push(node);
+                return node;
+            };
+            const context={
+                console, URL, Date, Set,
+                setTimeout:(fn,ms)=>{timers.push({fn,ms,cancelled:false});return timers.length;},
+                clearTimeout:(id)=>{if(timers[id-1])timers[id-1].cancelled=true;},
+                document:{createElement:element,body:{appendChild(){}},addEventListener(){}},
+                globalThis:{location:{href:'https://example.test/'}}
+            };
+            context.globalThis=context;
+            vm.createContext(context);
+            vm.runInContext('globalThis.location={href:"https://example.test/"}',context);
+            const start=site.indexOf('globalThis.DeezSpoTag = {');
+            const end=site.indexOf('\n};',site.indexOf('calculateNotificationPosition()',start));
+            vm.runInContext(site.slice(start,end)+'\n};',context);
+            const api=context.globalThis.DeezSpoTag;
+            const close=()=>{};
+            const summary={id:'downloads:run-1',items:[
+                {label:'Artist — Track',detail:'All sources failed',href:'https://example.test/Activities?tab=downloads-content'},
+                {label:'<img src=x>',detail:'unsafe'},
+                {label:'Third item'}
+            ]};
+            api.showNotification('3 downloads failed','warning',{summary});
+            api.showNotification('3 downloads failed','warning',{summary});
+            const detailNode=nodes.find(n=>n.tagName==='DETAILS');
+            assert.ok(detailNode);
+            assert.equal(detailNode.children[0].textContent,'Details (3)');
+            assert.equal(detailNode.children[1].children.length,3);
+            assert.equal(detailNode.children[1].children[0].children[0].tagName,'A');
+            assert.equal(detailNode.children[1].children[0].children[0].href,'https://example.test/Activities?tab=downloads-content');
+            assert.equal(detailNode.children[1].children[1].children[0].textContent,'<img src=x>');
+            assert.equal(api.notifications.shownSummaries.size,1);
+            const before=timers.filter(t=>!t.cancelled).length;
+            detailNode.open=true;
+            detailNode.listeners.toggle[0]();
+            assert.ok(timers.some(t=>t.cancelled),'Expanding pauses dismissal');
+            const toast=nodes.find(n=>n.className.includes('deezspot-notification') && n.listeners.mouseleave);
+            toast.listeners.mouseenter[0]();
+            toast.listeners.mouseleave[0]();
+            assert.ok(timers.filter(t=>!t.cancelled).length===0,'Leaving an expanded toast keeps it paused');
+            detailNode.open=false;
+            detailNode.listeners.toggle[0]();
+            assert.ok(timers.filter(t=>!t.cancelled).length>0,'Collapsing resumes dismissal after pointer leaves');
+            assert.ok(before>0);
+            """;
+        await RunNotificationNodeAsync(script);
     }
 
     [Fact]
@@ -414,13 +639,18 @@ public sealed class NotificationPreferenceWiringTest
             client.enqueuePendingQueueItems=()=>{};
             client.addPendingQueueIfNeeded=()=>{};
             let response={queued:['id-1','id-2','id-3']};
-            client.apiFetch=async(endpoint,options)=>{requests.push({endpoint,body:JSON.parse(options.body)});return {ok:true,json:async()=>response};};
+            client.apiFetch=async(endpoint,options)=>{
+                requests.push({endpoint,body:JSON.parse(options.body)});
+                const requestIndex=requests.length;
+                // Distinct requests persist distinct entries; duplicate IDs are tested separately.
+                return {ok:true,json:async()=>({...response,queued:response.queued?.map(id=>`${requestIndex}:${id}`)})};
+            };
 
             (async()=>{
              // Two album requests, three persisted entries each: the summary must report six queue items.
              await client.addMultipleToQueue(['https://www.qobuz.com/album/example/one','https://www.qobuz.com/album/example/two']);
              const summary=notifications.pop();
-             assert.match(summary.message,/Successfully added 6 item\(s\) to queue/);
+             assert.match(summary.message,/^Added 6 items to the queue\.$/);
              assert.equal(summary.type,'success');
              assert.equal(summary.action.label,'View');
              assert.equal(summary.action.href,'/Activities?tab=downloads-content');
@@ -431,7 +661,7 @@ public sealed class NotificationPreferenceWiringTest
              response={queued:['isrc-a','isrc-b','isrc-c']};
              await client.addMultipleToQueue(['isrc:USAAA0000002','isrc:USAAA0000003']);
              assert.equal(notifications.length,1,'silent batch children stay silent; only the aggregate remains');
-             assert.match(notifications[0].message,/Successfully added 6 item\(s\) to queue/);
+             assert.match(notifications[0].message,/^Added 6 items to the queue\.$/);
 
              // A partial result must preserve the skipped outcome for batch aggregation.
              notifications.length=0;
