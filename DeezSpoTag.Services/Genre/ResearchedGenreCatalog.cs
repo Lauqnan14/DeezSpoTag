@@ -21,14 +21,19 @@ using System.Text.Json.Serialization;
     IReadOnlyList<string> RegionTokens,
     IReadOnlyList<string> Places,
     IReadOnlyList<string> MemberCountries,
-    string? ResearchedKind);
+    string? ResearchedKind,
+    string? Finding = null,
+    IReadOnlyList<string>? Labels = null);
 
 /// <summary>
 /// One researched era. <see cref="Label"/> is the research wording.
 /// <see cref="Ranges"/> are the years a file update may match. A label with no
 /// range, such as colonial or medieval, matches no year.
 /// </summary>
-public sealed record ResearchEra(string Label, IReadOnlyList<ResearchEraRange> Ranges)
+public sealed record ResearchEra(
+    string Label,
+    IReadOnlyList<ResearchEraRange> Ranges,
+    string? PreviousLabel = null)
 {
     public bool Contains(int year) => Ranges.Any(range => range.Contains(year));
 }
@@ -686,43 +691,12 @@ public sealed class ResearchedGenreCatalog
     private static void EnsureAcyclic(IReadOnlyList<ResearchedGenreTerm> terms)
     {
         var byId = terms.ToDictionary(term => term.Id, StringComparer.OrdinalIgnoreCase);
-        var state = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-        var stack = new List<string>();
-
-        foreach (var term in terms)
-        {
-            Visit(term.Id);
-        }
-
-        void Visit(string id)
-        {
-            if (state.TryGetValue(id, out var mark))
-            {
-                if (mark == 1)
-                {
-                    var start = stack.FindIndex(item => string.Equals(item, id, StringComparison.OrdinalIgnoreCase));
-                    var cycle = start < 0 ? stack.Append(id) : stack.Skip(start).Append(id);
-                    throw new InvalidOperationException(
-                        "Researched taxonomy is corrupt: parent cycle " + string.Join(" -> ", cycle) + ".");
-                }
-
-                return;
-            }
-
-            state[id] = 1;
-            stack.Add(id);
-            if (byId.TryGetValue(id, out var term))
-            {
-                foreach (var parentId in term.ParentIds)
-                {
-                    Visit(parentId);
-                }
-            }
-
-            stack.RemoveAt(stack.Count - 1);
-            state[id] = 2;
-        }
+        GenreGraphGuard.EnsureAcyclic(
+            terms.Select(term => term.Id),
+            id => byId.TryGetValue(id, out var term) ? term.ParentIds : Array.Empty<string>(),
+            cycle => "Researched taxonomy is corrupt: parent cycle " + string.Join(" -> ", cycle) + ".");
     }
+
 
     private static void EnsureCounts(
         CatalogDocument document,
@@ -777,7 +751,38 @@ public sealed class ResearchedGenreCatalog
             research.RegionTokens ?? [],
             ReadGeoSlugs(termId, "place", research.Places, geo.IsPlace),
             ReadGeoSlugs(termId, "country", research.MemberCountries, geo.IsCountry),
-            BlankToNull(research.ResearchedKind));
+            BlankToNull(research.ResearchedKind),
+            BlankToNull(research.Finding),
+            ReadLabels(research));
+    }
+
+    private static IReadOnlyList<string> ReadLabels(CatalogResearch research)
+    {
+        if (research.Labels is { Count: > 0 })
+        {
+            return GenreAssociationCleaner.CleanLabels(string.Join(";", research.Labels));
+        }
+
+        return GenreAssociationCleaner.CleanLabels(research.Label);
+    }
+
+    /// <summary>The year ranges shipped with a clean era label, for edited notes.</summary>
+    public static IReadOnlyList<ResearchEraRange> EraRangesFor(string? label)
+    {
+        if (string.IsNullOrWhiteSpace(label))
+        {
+            return [];
+        }
+
+        var clean = GenreAssociationCleaner.CleanEraLabel(label);
+        return Current.Terms
+            .Select(term => term.Research?.Era)
+            .FirstOrDefault(era => era is not null
+                && (string.Equals(GenreAssociationCleaner.CanonicalEraLabel(era), clean, StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(GenreAssociationCleaner.CleanEraLabel(era.Label), clean, StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(era.PreviousLabel, clean, StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(GenreAssociationCleaner.CleanEraLabel(era.PreviousLabel), clean, StringComparison.OrdinalIgnoreCase)))
+            ?.Ranges ?? [];
     }
 
     private static ResearchEra? ReadEra(string termId, CatalogEra? era)
@@ -795,13 +800,13 @@ public sealed class ResearchedGenreCatalog
                 throw new InvalidOperationException($"Researched taxonomy is corrupt: term '{termId}' has an empty era range.");
             }
 
-            if (range.Start is < 1 or > 2100)
+            if (range.Start is < -4000 or > 2100)
             {
                 throw new InvalidOperationException(
                     $"Researched taxonomy is corrupt: term '{termId}' has era start '{range.Start}'.");
             }
 
-            if (range.End is < 1 or > 2100 || range.End < range.Start)
+            if (range.End is < -4000 or > 2100 || range.End < range.Start)
             {
                 throw new InvalidOperationException(
                     $"Researched taxonomy is corrupt: term '{termId}' has era end '{range.End}'.");
@@ -810,7 +815,7 @@ public sealed class ResearchedGenreCatalog
             ranges.Add(new ResearchEraRange(range.Start, range.End));
         }
 
-        return new ResearchEra(era.Label?.Trim() ?? string.Empty, ranges);
+        return new ResearchEra(era.Label?.Trim() ?? string.Empty, ranges, BlankToNull(era.PreviousLabel));
     }
 
     private static IReadOnlyList<string> ReadGeoSlugs(
@@ -935,16 +940,20 @@ public sealed class ResearchedGenreCatalog
     {
         public string? Status { get; set; }
         public string? Label { get; set; }
+        public List<string>? Labels { get; set; }
         public CatalogEra? Era { get; set; }
         public List<string>? RegionTokens { get; set; }
         public List<string>? Places { get; set; }
         public List<string>? MemberCountries { get; set; }
         public string? ResearchedKind { get; set; }
+        public string? Finding { get; set; }
     }
 
     public sealed class CatalogEra
     {
         public string? Label { get; set; }
+
+        public string? PreviousLabel { get; set; }
 
         public List<CatalogEraRange>? Ranges { get; set; }
     }

@@ -77,12 +77,14 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
         {
             using var file = TagLib.File.Create(context.File);
             var preSettings = await store.GetSettingsAsync(CancellationToken.None);
+            var preCatalog = new DeezSpoTag.Services.Genre.PersonalGenreCatalog(
+                await store.GetCustomTaxaAsync(CancellationToken.None), preSettings.TermEdits);
             snapshot = GenreSemanticTagIo.ReadSnapshot(
                 file,
                 extension,
                 ResolveStylesTagName(context.Plan.Config, extension),
-                new DeezSpoTag.Services.Genre.PersonalGenreCatalog(await store.GetCustomTaxaAsync(CancellationToken.None)),
-                DeezSpoTag.Services.Genre.GenreNormalizationSnapshot.Create(preSettings));
+                preCatalog,
+                DeezSpoTag.Services.Genre.GenreNormalizationSnapshot.Create(preSettings, catalog: preCatalog));
         }
         catch
         {
@@ -141,9 +143,10 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
             // the primary input.
             var stylesTagName = ResolveStylesTagName(context.Plan.Config, extension);
             var genreSettings = await store.GetSettingsAsync(context.Token);
-            var normalization = DeezSpoTag.Services.Genre.GenreNormalizationSnapshot.Create(genreSettings);
             var catalog = new DeezSpoTag.Services.Genre.PersonalGenreCatalog(
-                await store.GetCustomTaxaAsync(context.Token));
+                await store.GetCustomTaxaAsync(context.Token), genreSettings.TermEdits);
+            var normalization = DeezSpoTag.Services.Genre.GenreNormalizationSnapshot.Create(
+                genreSettings, catalog: catalog);
             var postSnapshot = PersonalGenreService.ReadFileSnapshot(
                 context.File, stylesTagName, catalog, normalization);
             var preSnapshot = await store.GetSnapshotAsync(
@@ -190,10 +193,17 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
             // recomputed, so the blocked values this stage reports are exactly the
             // ones the resolver was told about — the same list the cleanup preview
             // endpoint shows for this file.
-            var preview = GenreCleanupPreviewBuilder.Build(
-                resolution, postSnapshot.Observations, resolved.Context.RemovedByNormalization,
-                context.Plan.Config.CapitalizeGenres, stylesTagName,
-                resolved.Context.Normalization, catalog, genreSettings.SpellingConventions);
+            var preview = GenreCleanupPreviewBuilder.Build(new GenreCleanupPreviewBuilder.GenreCleanupPreviewOptions
+            {
+                Resolution = resolution,
+                BeforeObservations = postSnapshot.Observations,
+                RemovedByNormalization = resolved.Context.RemovedByNormalization,
+                CapitalizeGenres = context.Plan.Config.CapitalizeGenres,
+                CanonicalStyleField = stylesTagName,
+                Normalization = resolved.Context.Normalization,
+                Catalog = catalog,
+                SpellingConventions = genreSettings.SpellingConventions
+            });
 
             await store.SaveAutoTagResultAsync(
                 context.Plan.JobId, context.File, knownTrackId, resolution, "resolved", context.Token);
@@ -211,7 +221,9 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
                 plan,
                 context.Plan.Config.GenreIntelligence,
                 BuildConfiguredTagSet(context.Plan.Config.Tags),
-                resolution);
+                resolution,
+                catalog,
+                normalization);
             if (verify.Count > 0)
             {
                 await store.SaveAutoTagResultAsync(
@@ -237,10 +249,24 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
                 $"{(resolution.Classifications.Any(item => item.UserLocked) ? "user lock applied" : "no user lock")}; " +
                 $"tags written: {(written.Count == 0 ? "none" : string.Join(", ", written))}." +
                 (moves.Count == 0 ? string.Empty : " Corrections: " + string.Join("; ", moves) + "."));
-            EmitStatus(context, written.Count == 0 ? "skipped" : "tagged", message, null, false,
-                outcome: written.Count == 0
-                    ? (resolution.Genres.Count == 0 ? "no_canonical_result" : "no_selected_semantic_values")
-                    : "genre_intelligence_written");
+            string outcome;
+            if (written.Count > 0)
+            {
+                outcome = "genre_intelligence_written";
+            }
+            else if (resolution.Genres.Count == 0)
+            {
+                outcome = "no_canonical_result";
+            }
+            else
+            {
+                outcome = "no_selected_semantic_values";
+            }
+            EmitStatus(context, written.Count == 0 ? "skipped" : "tagged", new StatusEmissionDetails
+            {
+                Message = message,
+                Outcome = outcome
+            });
         }
         catch (Exception ex) when (ex is not OperationCanceledException && DeezSpoTag.Core.Diagnostics.ExpectedExceptionPolicy.IsRecoverable(ex))
         {
@@ -279,18 +305,18 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
     /// <summary>
     /// Writes the final semantic state.
     ///
-    /// Each enabled dimension is replaced wholesale rather than merged into what
+    /// Each selected dimension is replaced wholesale rather than merged into what
     /// the providers left, because the whole point of this stage is to leave a
     /// coherent classification instead of a provider's opinion plus corrections.
-    /// Every write is forced, so a dimension the run did not select for AutoTag is
-    /// still finalised here, and an existing value is never left in front of the
-    /// resolved one.
+    /// Writes inside a selected dimension are forced, so an existing value is never
+    /// left in front of the resolved one. A dimension the run did not select is not
+    /// written here; an empty selected dimension is explicitly cleared.
     ///
     /// StylesOptions is deliberately not applied. Those transformations belong to
     /// the provider stage, and re-running them over an already-classified result
     /// would undo the classification.
     /// </summary>
-    private static IReadOnlyList<string> WriteGenreIntelligenceTags(
+    private static List<string> WriteGenreIntelligenceTags(
         string path,
         AutoTagRunnerConfig config,
         DeezSpoTag.Services.Genre.PersonalGenreResolution resolution,
@@ -433,23 +459,39 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
 
     private static ProviderTagPlan BuildProviderTagPlan(AutoTagFileRunContext context)
     {
+        var configured = ResolveConfiguredProviderTags(context);
+        var (eligible, retained) = ResolveProviderTagEligibility(context, configured);
+        return new ProviderTagPlan(configured, eligible, retained);
+    }
+
+    private static HashSet<SupportedTag> ResolveConfiguredProviderTags(AutoTagFileRunContext context)
+    {
         var configured = context.Plan.Config.Tags
             .Select(tag => tag?.Trim())
-            .Where(tag => !string.IsNullOrWhiteSpace(tag))
-            .Select(tag => SupportedTagMap.TryGetValue(tag!, out var mapped) ? (SupportedTag?)mapped : null)
+            .OfType<string>()
+            .Where(tag => tag.Length > 0)
+            .Select(tag => SupportedTagMap.TryGetValue(tag, out var mapped) ? (SupportedTag?)mapped : null)
             .Where(tag => tag.HasValue)
-            .Select(tag => tag!.Value)
+            .Select(tag => tag ?? default)
             .ToHashSet();
 
-        if (context.Plan.PlatformSupportedTags.TryGetValue(context.Platform, out var supported))
+        if (!context.Plan.PlatformSupportedTags.TryGetValue(context.Platform, out var supported))
         {
-            var shared = SharedSongDetailKeys.Where(SupportedTagMap.ContainsKey).Select(key => SupportedTagMap[key]).ToHashSet();
-            var common = configured.Where(tag => shared.Contains(tag) || tag is SupportedTag.ArtistCountry or SupportedTag.ArtistCity
-                or SupportedTag.ArtistRegion or SupportedTag.ArtistLanguage).ToArray();
-            configured.IntersectWith(supported);
-            configured.UnionWith(common);
+            return configured;
         }
 
+        var shared = SharedSongDetailKeys.Where(SupportedTagMap.ContainsKey).Select(key => SupportedTagMap[key]).ToHashSet();
+        var common = configured.Where(tag => shared.Contains(tag) || tag is SupportedTag.ArtistCountry or SupportedTag.ArtistCity
+            or SupportedTag.ArtistRegion or SupportedTag.ArtistLanguage).ToArray();
+        configured.IntersectWith(supported);
+        configured.UnionWith(common);
+        return configured;
+    }
+
+    private static (HashSet<SupportedTag> Eligible, HashSet<SupportedTag> Retained) ResolveProviderTagEligibility(
+        AutoTagFileRunContext context,
+        HashSet<SupportedTag> configured)
+    {
         var retained = new HashSet<SupportedTag>();
         var eligible = new HashSet<SupportedTag>();
         try
@@ -483,7 +525,7 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
             eligible.UnionWith(configured);
         }
 
-        return new ProviderTagPlan(configured, eligible, retained);
+        return (eligible, retained);
     }
 
     private static void ApplyTechnicalOverrides(DeezSpoTagSettings settings, TechnicalTagSettings? technical)
@@ -568,15 +610,16 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
     }
 
     private async Task<TagFileWriteResult> TagFileAsync(
-        string filePath,
-        AutoTagTrack track,
-        TagSettings tagSettings,
-        AutoTagRunnerConfig config,
-        DeezSpoTagSettings settings,
-        string platformId,
-        ProviderIdentityPayload? providerIdentity,
+        TagFileWriteRequest request,
         CancellationToken token)
     {
+        var filePath = request.FilePath;
+        var track = request.Track;
+        var tagSettings = request.TagSettings;
+        var config = request.Config;
+        var settings = request.Settings;
+        var platformId = request.PlatformId;
+        var providerIdentity = request.ProviderIdentity;
         EnsureReleaseCategory(track);
         var separator = ResolveSeparatorForFormat(config, Path.GetExtension(filePath));
         ApplyArtistAliasPreference(track);
@@ -632,7 +675,11 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
                 track,
                 config,
                 platformId,
-                effectiveTagSettings.UseNullSeparator));
+                effectiveTagSettings.UseNullSeparator,
+                settings.GenreNormalization.AliasMap,
+                settings.GenreNormalization.BlockList,
+                settings.GenreNormalization.Enabled,
+                settings.GenreNormalization.IsAtomic));
         }
 
         // Provider identity is written once, through the backend that owns this
@@ -725,7 +772,8 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
             context.GenreAliasMap,
             context.GenreBlockList,
             context.SplitCompositeGenres,
-            context.AttemptedTags);
+            context.AttemptedTags,
+            context.GenreIsAtomic, context.GenreSpellingConventions);
         ApplyPrimaryTagWrites(tagWriteContext, context);
         ApplyAudioFeatureTagWrites(tagWriteContext, context);
         ApplyGenreAndStyleTagWrites(file, tagWriteContext, context);
@@ -770,10 +818,9 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
         var extension = Path.GetExtension(request.FilePath);
         var enabledTags = BuildConfiguredTagSet(request.Config.Tags);
         // Genre Intelligence owns the genre-spelling preferences. The provider
-        // stage still applies them, as it did before, because a downloaded or
-        // provider-supplied value is normalized on the way in. The terminal
-        // Genre Intelligence stage does not re-apply them: its output is already
-        // classified, and normalizing it again would undo that.
+        // stage applies them on the way in; the terminal stage classifies first
+        // and then builds its final plan from the same effective snapshot. The
+        // low-level writer must not normalize that plan a second time.
         var genreNormalization = request.Settings.GenreNormalization;
         var normalizeGenreTags = genreNormalization.Enabled;
         var genreAliasMap = genreNormalization.AliasMap;
@@ -808,6 +855,8 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
             GenreAliasMap = genreAliasMap,
             GenreBlockList = genreBlockList,
             SplitCompositeGenres = normalizeGenreTags,
+            GenreIsAtomic = genreNormalization.IsAtomic,
+            GenreSpellingConventions = genreNormalization.SpellingConventions,
             AllowsLyricsBySettings = allowsLyricsBySettings,
             AllowsSyncedType = allowsSyncedType,
             AllowsUnsyncedType = allowsUnsyncedType,
@@ -859,33 +908,58 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
         TagWriteContext tagWriteContext,
         TagWriteExecutionContext context)
     {
-        var genres = SanitizeGenres(context.CoreTrack.Album?.Genre ?? new List<string>(), context.GenreAliasMap, context.GenreBlockList, context.SplitCompositeGenres);
-        var styles = NormalizeStyleValues(context.SourceTrack.Styles, context.Separator);
+        // These values are already normalized and blocked below. Do not let a
+        // format-specific writer reapply catalog spellings after capitalization.
+        var preparedWriteContext = tagWriteContext with { SemanticValuesPrepared = true };
+        var genres = SanitizeGenres(
+            context.CoreTrack.Album?.Genre ?? new List<string>(),
+            context.GenreAliasMap,
+            context.GenreBlockList,
+            context.SplitCompositeGenres,
+            context.GenreIsAtomic, context.GenreSpellingConventions);
+        var styles = NormalizeStyleValues(
+            context.SourceTrack.Styles,
+            context.Separator,
+            context.GenreAliasMap,
+            context.GenreBlockList,
+            context.SplitCompositeGenres,
+            context.GenreIsAtomic, context.GenreSpellingConventions);
         (genres, styles) = ApplyStylesOptions(genres, styles, context.Config.StylesOptions);
 
         if (context.EnabledTags.Contains(GenreTag) && context.EffectiveTagSettings.Genre && genres.Count > 0)
         {
             var existingGenres = ReadExistingGenre(context.FilePath);
+            var incoming = context.Config.MergeGenres && context.Config.CapitalizeGenres
+                ? genres.ToHashSet(StringComparer.OrdinalIgnoreCase) : null;
             if (context.Config.MergeGenres)
             {
-                var existing = SanitizeGenres(existingGenres, context.GenreAliasMap, context.GenreBlockList, context.SplitCompositeGenres);
+                var existing = SanitizeGenres(
+                    existingGenres,
+                    context.GenreAliasMap,
+                    context.GenreBlockList,
+                    context.SplitCompositeGenres,
+                    context.GenreIsAtomic, context.GenreSpellingConventions);
                 var genreSet = new HashSet<string>(genres, StringComparer.OrdinalIgnoreCase);
                 genres.AddRange(existing.Where(genreSet.Add));
             }
 
-            genres = SanitizeGenres(genres, context.GenreAliasMap, context.GenreBlockList, context.SplitCompositeGenres);
+            genres = SanitizeGenres(
+                genres,
+                context.GenreAliasMap,
+                context.GenreBlockList,
+                context.SplitCompositeGenres,
+                context.GenreIsAtomic, context.GenreSpellingConventions);
             if (context.Config.CapitalizeGenres)
             {
-                genres = genres.Select(CapitalizeGenre).ToList();
+                genres = CapitalizeWithExplicitSpellings(genres, context.GenreAliasMap, context.GenreBlockList, incoming);
             }
-            genres = GenreTagAliasNormalizer.DedupeValues(genres, context.GenreBlockList);
 
             // Strict no-op: when the merge (after alias/split/capitalize) produced the
             // exact set already on the file — same values, same casing, any order —
             // the genre write is skipped entirely instead of touching the tag block.
             if (!GenreWriteAddsNothing(genres, existingGenres))
             {
-                SetField(tagWriteContext, new TagFieldBinding("TCON", Mp4GenreTag, "©gen", SupportedTag.Genre), genres);
+                SetField(preparedWriteContext, new TagFieldBinding("TCON", Mp4GenreTag, "©gen", SupportedTag.Genre), genres);
             }
         }
 
@@ -896,11 +970,17 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
 
         var styleTagName = ResolveStylesTagName(context.Config, context.Extension);
         var styleValues = styles;
+        var incomingStyles = context.Config.MergeGenres && context.Config.CapitalizeGenres
+            ? styles.ToHashSet(StringComparer.OrdinalIgnoreCase) : null;
         if (context.Config.MergeGenres)
         {
             var existingStyles = NormalizeStyleValues(
-                ReadExistingRawTag(file, context.Extension, styleTagName),
-                context.Separator);
+                ReadStoredStyleTokens(file, context.Extension, styleTagName, context.GenreIsAtomic),
+                context.Separator,
+                context.GenreAliasMap,
+                context.GenreBlockList,
+                context.SplitCompositeGenres,
+                context.GenreIsAtomic, context.GenreSpellingConventions);
             var existingStyleSet = new HashSet<string>(existingStyles, StringComparer.OrdinalIgnoreCase);
             existingStyles.AddRange(styleValues.Where(existingStyleSet.Add));
             styleValues = existingStyles;
@@ -908,14 +988,43 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
 
         if (context.Config.CapitalizeGenres)
         {
-            styleValues = styleValues.Select(CapitalizeGenre).ToList();
+            styleValues = CapitalizeWithExplicitSpellings(styleValues, context.GenreAliasMap, context.GenreBlockList, incomingStyles);
         }
 
         var rawName = context.Config.StylesOptions.Equals("customTag", StringComparison.OrdinalIgnoreCase)
             ? styleTagName
             : ResolveFieldRawName(SupportedTag.Style, ResolveFormatName(context.Extension), context.Config);
-        SetRaw(tagWriteContext, rawName, SupportedTag.Style, styleValues);
+        SetRaw(preparedWriteContext, rawName, SupportedTag.Style, styleValues);
     }
+
+    private static IEnumerable<string> ReadStoredStyleTokens(
+        TagLib.File file, string extension, string styleTagName, Func<string, bool> isAtomic)
+        => ReadRawTagValues(file, extension, styleTagName)
+            .SelectMany(value => GenreValueTokenizer.Tokenize(value, extension, normalizationEnabled: false, isAtomic: isAtomic));
+
+    /// <summary>
+    /// Capitalizes only ordinary spellings. A value with an explicit Original
+    /// name or saved alias retains the exact spelling the user chose, as do
+    /// explicitly kept composites and unknown values carried through a merge.
+    /// </summary>
+    private static List<string> CapitalizeWithExplicitSpellings(
+        IEnumerable<string> values, IReadOnlyDictionary<string, string> aliasMap,
+        IReadOnlyList<string> blockList,
+        IReadOnlySet<string>? incoming = null)
+        => GenreTagAliasNormalizer.DedupeValues(values.Select(value =>
+        {
+            if (GenreTagAliasNormalizer.IsKeptCombined(value, aliasMap)
+                || (incoming is not null && !incoming.Contains(value)
+                    && !aliasMap.ContainsKey(GenreTagAliasNormalizer.ToLookupKey(value))))
+            {
+                return value;
+            }
+
+            return DeezSpoTag.Services.Genre.GenreTermRecognizer.IsUserPreferredSpelling(value, aliasMap)
+                && aliasMap.TryGetValue(GenreTagAliasNormalizer.ToLookupKey(value), out var explicitSpelling)
+                ? explicitSpelling.Trim()
+                : CapitalizeGenre(value);
+        }), blockList);
 
     private static (List<string> Genres, List<string> Styles) ApplyStylesOptions(
         List<string> genres,
@@ -978,7 +1087,11 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
         AutoTagTrack track,
         AutoTagRunnerConfig config,
         string platformId,
-        bool useNullSeparator)
+        bool useNullSeparator,
+        IReadOnlyDictionary<string, string> genreAliasMap,
+        IReadOnlyList<string> genreBlockList,
+        bool splitCompositeGenres,
+        Func<string, bool> isAtomic)
     {
         if (config.Tags.Count == 0)
         {
@@ -993,7 +1106,16 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
             using var file = TagLib.File.Create(filePath);
             var enabledTags = BuildConfiguredTagSet(config.Tags);
             var separator = ResolveArtistSeparator(config, filePath);
-            var writes = BuildCustomTagWrites(track, config, platformId, extension, file);
+            var writes = BuildCustomTagWrites(
+                track,
+                config,
+                platformId,
+                extension,
+                file,
+                genreAliasMap,
+                genreBlockList,
+                splitCompositeGenres,
+                isAtomic);
 
             if (extension.Equals(".mp3", StringComparison.OrdinalIgnoreCase))
             {
@@ -1042,7 +1164,16 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
         return new[] { string.Join(separator, values) };
     }
 
-    private static List<CustomTagWrite> BuildCustomTagWrites(AutoTagTrack track, AutoTagRunnerConfig config, string platformId, string extension, TagLib.File file)
+    private static List<CustomTagWrite> BuildCustomTagWrites(
+        AutoTagTrack track,
+        AutoTagRunnerConfig config,
+        string platformId,
+        string extension,
+        TagLib.File file,
+        IReadOnlyDictionary<string, string> genreAliasMap,
+        IReadOnlyList<string> genreBlockList,
+        bool splitCompositeGenres,
+        Func<string, bool> isAtomic)
     {
         var writes = new List<CustomTagWrite>();
         var styleTagName = ResolveStylesTagName(config, extension);
@@ -1051,12 +1182,24 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
         if (track.Styles.Count > 0)
         {
             var separator = ResolveSeparatorForFormat(config, extension);
-            var styleValues = NormalizeStyleValues(track.Styles, separator);
+            var styleValues = NormalizeStyleValues(
+                track.Styles,
+                separator,
+                genreAliasMap,
+                genreBlockList,
+                splitCompositeGenres,
+                isAtomic);
+            var incomingStyles = config.MergeGenres && config.CapitalizeGenres
+                ? styleValues.ToHashSet(StringComparer.OrdinalIgnoreCase) : null;
             if (config.MergeGenres)
             {
                 var existing = NormalizeStyleValues(
-                    ReadExistingRawTag(file, extension, styleTagName),
-                    separator);
+                    ReadStoredStyleTokens(file, extension, styleTagName, isAtomic),
+                    separator,
+                    genreAliasMap,
+                    genreBlockList,
+                    splitCompositeGenres,
+                    isAtomic);
                 var existingStyleSet = new HashSet<string>(existing, StringComparer.OrdinalIgnoreCase);
                 existing.AddRange(styleValues.Where(existingStyleSet.Add));
                 styleValues = existing;
@@ -1064,7 +1207,7 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
 
             if (config.CapitalizeGenres)
             {
-                styleValues = styleValues.Select(CapitalizeGenre).ToList();
+                styleValues = CapitalizeWithExplicitSpellings(styleValues, genreAliasMap, genreBlockList, incomingStyles);
             }
 
             var styleRaw = config.StylesOptions.Equals("customTag", StringComparison.OrdinalIgnoreCase)
@@ -1124,7 +1267,20 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
         AddOtherTagWrites(writes, track.Other);
         AddMetaTagWrite(writes, config);
 
-        return writes;
+        // Provider Style was already normalized before final formatting. Only
+        // generic custom writes targeting semantic fields need normalization here.
+        return writes.Select(write => write.TagKey != StyleTag && IsGenreOrStyleRawTag(write.RawTagName)
+                ? write with
+                {
+                    Values = SanitizeGenres(
+                        write.Values,
+                        genreAliasMap,
+                        genreBlockList,
+                        splitCompositeGenres,
+                        isAtomic)
+                }
+                : write)
+            .ToList();
     }
 
     private static void AddSingleValueCustomTagWrite(

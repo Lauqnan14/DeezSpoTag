@@ -138,18 +138,12 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
     }
 
     private static string? ReadFirstRawTagValue(AutoTagAudioInfo info, string[] tagNames)
-    {
-        foreach (var value in tagNames
-                     .Where(candidate => info.Tags.TryGetValue(candidate, out var values)
-                         && values is { Count: > 0 })
-                     .SelectMany(tagName => info.Tags[tagName])
-                     .Where(value => !string.IsNullOrWhiteSpace(value)))
-        {
-            return value.Trim();
-        }
-
-        return null;
-    }
+        => tagNames
+            .Where(candidate => info.Tags.TryGetValue(candidate, out var values) && values is { Count: > 0 })
+            .SelectMany(tagName => info.Tags[tagName])
+            .Where(value => !string.IsNullOrWhiteSpace(value))
+            .Select(value => value.Trim())
+            .FirstOrDefault();
 
     private static string BuildAtlDashFieldName(string name)
     {
@@ -268,7 +262,11 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
     {
         if (binding.Tag == SupportedTag.Genre)
         {
-            values = SanitizeGenres(values, context.GenreAliasMap, context.GenreBlockList, context.SplitCompositeGenres);
+            if (!context.SemanticValuesPrepared)
+            {
+                values = SanitizeGenres(values, context.GenreAliasMap, context.GenreBlockList,
+                    context.SplitCompositeGenres, context.GenreIsAtomic, context.GenreSpellingConventions);
+            }
             if (context.PlatformId != "genre-intelligence")
                 values = PreserveGenreOrderWhenSetEqual(values, context.File.Tag?.Genres);
         }
@@ -304,49 +302,64 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
 
     private static void SetRaw(TagWriteContext context, string rawName, SupportedTag tag, List<string> values, bool force = false)
     {
-        if (tag == SupportedTag.Genre || IsGenreRawTag(rawName))
+        var preparedValues = PrepareRawTagValues(context, rawName, tag, values, ref force);
+        if (preparedValues is null)
         {
-            values = SanitizeGenres(values, context.GenreAliasMap, context.GenreBlockList, context.SplitCompositeGenres);
-            if (context.PlatformId != "genre-intelligence")
-                values = PreserveGenreOrderWhenSetEqual(values, context.File.Tag?.Genres);
-            if (values.Count == 0)
-            {
-                return;
-            }
-        }
-        else if (rawName.Equals(SpotifyUrlTag, StringComparison.OrdinalIgnoreCase))
-        {
-            values = NormalizeSpotifyTrackUrls(values);
-            if (values.Count == 0)
-            {
-                return;
-            }
-
-            var existingValues = ReadRawTagValues(context.File, context.Extension, SpotifyUrlTag);
-            force |= existingValues.Any(value => NormalizeSpotifyTrackUrl(value) == null);
+            return;
         }
 
-        force |= IsPreferredArtistAliasCorrection(context.File, tag, values);
-        if (!force && !ShouldOverwriteTag(context.Config, tag))
+        force |= IsPreferredArtistAliasCorrection(context.File, tag, preparedValues);
+        if (!force && !ShouldOverwriteTag(context.Config, tag) && ShouldRetainExistingRawTag(context, rawName, tag))
         {
-            if (tag == SupportedTag.OtherTags)
-            {
-                if (HasRawTag(context.File, context.Extension, rawName))
-                {
-                    context.AttemptedTags.Add(tag);
-                    return;
-                }
-            }
-            else if (HasTag(context.File, context.Extension, tag, context.Config, context.PlatformId))
-            {
-                context.AttemptedTags.Add(tag);
-                return;
-            }
+            context.AttemptedTags.Add(tag);
+            return;
         }
 
-        WriteRawTagValues(context, rawName, values);
+        WriteRawTagValues(context, rawName, preparedValues);
         context.AttemptedTags.Add(tag);
     }
+
+    private static List<string>? PrepareRawTagValues(
+        TagWriteContext context,
+        string rawName,
+        SupportedTag tag,
+        List<string> values,
+        ref bool force)
+    {
+        if (tag == SupportedTag.Genre
+            || tag == SupportedTag.Style
+            || IsGenreOrStyleRawTag(rawName))
+        {
+            if (!context.SemanticValuesPrepared)
+            {
+                values = SanitizeGenres(values, context.GenreAliasMap, context.GenreBlockList,
+                    context.SplitCompositeGenres, context.GenreIsAtomic, context.GenreSpellingConventions);
+            }
+            if (context.PlatformId != "genre-intelligence")
+                values = PreserveGenreOrderWhenSetEqual(values, context.File.Tag?.Genres);
+            return values.Count > 0 ? values : null;
+        }
+
+        if (!rawName.Equals(SpotifyUrlTag, StringComparison.OrdinalIgnoreCase))
+        {
+            return values;
+        }
+
+        values = NormalizeSpotifyTrackUrls(values);
+        if (values.Count == 0)
+        {
+            return null;
+        }
+
+        var existingValues = ReadRawTagValues(context.File, context.Extension, SpotifyUrlTag);
+        force |= existingValues.Any(value => NormalizeSpotifyTrackUrl(value) == null);
+        return values;
+    }
+
+    private static bool ShouldRetainExistingRawTag(TagWriteContext context, string rawName, SupportedTag tag)
+        => tag == SupportedTag.OtherTags
+            ? HasRawTag(context.File, context.Extension, rawName)
+            : HasTag(context.File, context.Extension, tag, context.Config, context.PlatformId);
 
     private static void SetTrackNumber(
         TagLib.File file,
@@ -379,44 +392,58 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
     {
         if (context.Extension.Equals(".mp3", StringComparison.OrdinalIgnoreCase))
         {
-            var id3 = (TagLib.Id3v2.Tag)file.GetTag(TagTypes.Id3v2, true);
-            if (!ShouldOverwriteTag(context.Config, SupportedTag.DiscTotal) && id3.DiscCount > 0)
-            {
-                return;
-            }
-
-            var discNumber = file.Tag.Disc > 0
-                ? file.Tag.Disc
-                : context.SourceTrack.DiscNumber is > 0
-                    ? (uint)context.SourceTrack.DiscNumber.Value
-                    : 0;
-            var frame = TagLib.Id3v2.TextInformationFrame.Get(id3, "TPOS", true);
-            frame.Text = new[] { discNumber > 0 ? $"{discNumber}/{total}" : $"0/{total}" };
+            SetId3DiscTotal(file, context, total);
             return;
         }
 
         if (context.Extension.Equals(FlacExtension, StringComparison.OrdinalIgnoreCase))
         {
-            var vorbis = (TagLib.Ogg.XiphComment)file.GetTag(TagTypes.Xiph, true);
-            if (!ShouldOverwriteTag(context.Config, SupportedTag.DiscTotal)
-                && TagRawProbe.HasVorbisRaw(vorbis, DiscTotalRawTag))
-            {
-                return;
-            }
-
-            SetVorbisRaw(vorbis, DiscTotalRawTag, new List<string> { total.ToString(CultureInfo.InvariantCulture) }, "");
+            SetVorbisDiscTotal(file, context, total);
             return;
         }
 
-        if (IsMp4Family(context.Extension))
+        if (IsMp4Family(context.Extension) && (ShouldOverwriteTag(context.Config, SupportedTag.DiscTotal) || file.Tag.DiscCount == 0))
         {
-            if (!ShouldOverwriteTag(context.Config, SupportedTag.DiscTotal) && file.Tag.DiscCount > 0)
-            {
-                return;
-            }
-
             file.Tag.DiscCount = (uint)total;
         }
+    }
+
+    private static void SetId3DiscTotal(TagLib.File file, TagWriteExecutionContext context, int total)
+    {
+        var id3 = (TagLib.Id3v2.Tag)file.GetTag(TagTypes.Id3v2, true);
+        if (!ShouldOverwriteTag(context.Config, SupportedTag.DiscTotal) && id3.DiscCount > 0)
+        {
+            return;
+        }
+
+        uint discNumber;
+        if (file.Tag.Disc > 0)
+        {
+            discNumber = file.Tag.Disc;
+        }
+        else if (context.SourceTrack.DiscNumber is > 0)
+        {
+            discNumber = (uint)context.SourceTrack.DiscNumber.Value;
+        }
+        else
+        {
+            discNumber = 0;
+        }
+
+        var frame = TagLib.Id3v2.TextInformationFrame.Get(id3, "TPOS", true);
+        frame.Text = new[] { discNumber > 0 ? $"{discNumber}/{total}" : $"0/{total}" };
+    }
+
+    private static void SetVorbisDiscTotal(TagLib.File file, TagWriteExecutionContext context, int total)
+    {
+        var vorbis = (TagLib.Ogg.XiphComment)file.GetTag(TagTypes.Xiph, true);
+        if (!ShouldOverwriteTag(context.Config, SupportedTag.DiscTotal)
+            && TagRawProbe.HasVorbisRaw(vorbis, DiscTotalRawTag))
+        {
+            return;
+        }
+
+        SetVorbisRaw(vorbis, DiscTotalRawTag, new List<string> { total.ToString(CultureInfo.InvariantCulture) }, "");
     }
 
     private static void SetId3Raw(TagLib.Id3v2.Tag tag, string name, List<string> values, string separator, bool useNullSeparator = false)
@@ -445,17 +472,6 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
     {
         var output = ApplySeparator(values, separator);
         tag.SetField(name, output);
-    }
-
-    private static List<string> ReadExistingRawTag(TagLib.File file, string extension, string name)
-    {
-        return ReadRawTagValuesCore(
-            file,
-            extension,
-            name,
-            static (apple, rawName) => TagRawProbe.HasAppleDashBox(apple, rawName)
-                ? new List<string> { rawName }
-                : new List<string>());
     }
 
     internal static List<string> ReadRawTagValues(TagLib.File file, string extension, string name)
@@ -629,7 +645,10 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
                 ApplySeparator(values, context.Separator),
                 context.GenreAliasMap,
                 context.GenreBlockList,
-                context.SplitCompositeGenres);
+                context.SplitCompositeGenres,
+                context.GenreIsAtomic,
+                context.GenreSpellingConventions,
+                context.SemanticValuesPrepared);
         }
     }
 

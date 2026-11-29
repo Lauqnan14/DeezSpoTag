@@ -35,7 +35,6 @@ public class AudioTagger
     private const string AppleDigitalMasterTag = "APPLE_DIGITAL_MASTER";
     private const string ComposerRole = "composer";
     private const string CoverDescription = "cover";
-    private const string LyricsKey = "lyrics";
     private const string LyricsUpperTag = "LYRICS";
     private const string LyricsSyncedTag = "LYRICS_SYNCED";
     private const string LengthUpperTag = "LENGTH";
@@ -85,6 +84,8 @@ public class AudioTagger
     private readonly DeezSpoTagSettingsService _settingsService;
     private IReadOnlyDictionary<string, string>? _genreAliasMap;
     private IReadOnlyList<string>? _genreBlockList;
+    private Func<string, bool>? _genreIsAtomic;
+    private IReadOnlyList<GenreSpellingConventionOption> _genreSpellingConventions = [];
     private bool _genreTagNormalizationEnabled;
 
     private static readonly HashSet<string> SupportedContributorRoles = new(StringComparer.Ordinal)
@@ -233,6 +234,12 @@ public class AudioTagger
     }
 
     private string[] SanitizeGenres(IEnumerable<string>? values)
+        => SanitizeMusicalValues(values);
+
+    private string[] SanitizeStyles(IEnumerable<string>? values)
+        => SanitizeMusicalValues(values);
+
+    private string[] SanitizeMusicalValues(IEnumerable<string>? values)
     {
         var aliasMap = GetGenreAliasMap();
         var splitComposite = IsGenreTagNormalizationEnabled();
@@ -240,7 +247,9 @@ public class AudioTagger
                 values,
                 aliasMap,
                 splitComposite,
-                GetGenreBlockList())
+                GetGenreBlockList(),
+                _genreIsAtomic,
+                _genreSpellingConventions)
             .ToArray();
     }
 
@@ -264,6 +273,8 @@ public class AudioTagger
         _genreTagNormalizationEnabled = normalization.Enabled;
         _genreBlockList = normalization.BlockList;
         _genreAliasMap = normalization.AliasMap;
+        _genreIsAtomic = normalization.IsAtomic;
+        _genreSpellingConventions = normalization.SpellingConventions;
         return _genreAliasMap;
     }
 
@@ -528,7 +539,7 @@ public class AudioTagger
         SetId3FrameIf(tag, save.Mood, "TMOO", "", track.Mood, save);
         SetId3FrameIf(tag, save.Activity, "TXXX", "ACTIVITY", track.Activity, save);
         SetId3FrameIf(tag, save.Language, "TXXX", LanguageRawTag, track.Language, save);
-        WriteMp3ListFrame(tag, save.Style, "TXXX", StyleUpperTag, track.Styles, save);
+        WriteMp3ListFrame(tag, save.Style, "TXXX", StyleUpperTag, SanitizeStyles(track.Styles), save);
         WriteMp3ListFrame(tag, save.Remixer, "TPE4", "", track.Remixers, save);
         WriteMp3OtherTags(tag, track, save);
         SetId3FrameIf(tag, save.MetaTags, "TXXX", TaggedDateTag, BuildTaggedDate(), save);
@@ -610,7 +621,11 @@ public class AudioTagger
         }
 
         SetId3FrameIf(tag, save.Url, "TXXX", WwwAudioFileTag, ResolveTrackUrl(track), save);
+        ApplyMp3IdentifierMetadata(tag, track, sourceId, save);
+    }
 
+    private void ApplyMp3IdentifierMetadata(Tag tag, DeezSpoTag.Core.Models.Track track, string sourceId, TagSettings save)
+    {
         if (save.TrackId)
         {
             if (!string.IsNullOrWhiteSpace(sourceId))
@@ -635,11 +650,11 @@ public class AudioTagger
         SetCustomFrameIfPresent(tag, "TXXX", RecordingIdUpperTag, save.RecordingId ? ResolveRecordingId(track) : null, save);
         SetCustomFrameIfPresent(tag, "TXXX", ArtistIdUpperTag, save.ArtistId ? ResolveArtistId(track) : null, save);
         SetCustomFrameIfPresent(tag, "TXXX", AlbumArtistIdUpperTag, save.AlbumArtistId ? ResolveAlbumArtistId(track) : null, save);
-        SetCustomFrameIfPresent(tag, "TXXX", ReleaseGroupIdUpperTag, save.ReleaseGroupId ? ResolveReleaseGroupId(track) : null, save);
+        SetCustomFrameIfPresent(tag, "TXXX", ReleaseGroupIdUpperTag, save.ReleaseGroupId ? ResolveReleaseGroupId() : null, save);
         SetCustomFrameIfPresent(tag, "TXXX", AlbumIdUpperTag, save.AlbumId ? ResolveAlbumId(track) : null, save);
-        SetCustomFrameIfPresent(tag, "TXXX", ReleaseStatusUpperTag, save.ReleaseStatus ? ResolveReleaseStatus(track) : null, save);
-        SetCustomFrameIfPresent(tag, "TXXX", ReleaseCountryUpperTag, save.ReleaseCountry ? ResolveReleaseCountry(track) : null, save);
-        SetCustomFrameIfPresent(tag, "TXXX", MediaUpperTag, save.Media ? ResolveMedia(track) : null, save);
+        SetCustomFrameIfPresent(tag, "TXXX", ReleaseStatusUpperTag, save.ReleaseStatus ? ResolveReleaseStatus() : null, save);
+        SetCustomFrameIfPresent(tag, "TXXX", ReleaseCountryUpperTag, save.ReleaseCountry ? ResolveReleaseCountry() : null, save);
+        SetCustomFrameIfPresent(tag, "TXXX", MediaUpperTag, save.Media ? ResolveMedia() : null, save);
     }
 
     private void ApplyMp3RatingMetadata(Tag tag, DeezSpoTag.Core.Models.Track track, TagSettings save)
@@ -691,6 +706,9 @@ public class AudioTagger
         SetId3FrameIf(tag, true, frameId, description, value, save);
     }
 
+    private IEnumerable<string> NormalizeOtherTagValues(string key, IEnumerable<string> values)
+        => GenreTagFieldNames.IsGenreOrStyle(key) ? SanitizeMusicalValues(values) : values;
+
     private void WriteMp3OtherTags(Tag tag, DeezSpoTag.Core.Models.Track track, TagSettings save)
     {
         if (!save.OtherTags || track.OtherTags.Count == 0)
@@ -700,7 +718,8 @@ public class AudioTagger
 
         foreach (var pair in track.OtherTags)
         {
-            var value = string.Join("; ", pair.Value.Where(static item => !string.IsNullOrWhiteSpace(item)));
+            var value = string.Join("; ", NormalizeOtherTagValues(pair.Key, pair.Value)
+                .Where(static item => !string.IsNullOrWhiteSpace(item)));
             SetId3FrameIf(tag, true, "TXXX", pair.Key, value, save);
         }
     }
@@ -1137,7 +1156,7 @@ public class AudioTagger
         SetVorbisCommentIf(tag, save.Mood, "MOOD", track.Mood);
         SetVorbisCommentIf(tag, save.Activity, "ACTIVITY", track.Activity);
         SetVorbisCommentIf(tag, save.Language, LanguageRawTag, track.Language);
-        SetVorbisCommentListIf(tag, save.Style, StyleUpperTag, track.Styles);
+        SetVorbisCommentListIf(tag, save.Style, StyleUpperTag, SanitizeStyles(track.Styles));
         SetVorbisCommentListIf(tag, save.Remixer, RemixerUpperTag, track.Remixers);
         WriteVorbisOtherTags(tag, track, save);
         SetVorbisCommentIf(tag, save.MetaTags, TaggedDateTag, BuildTaggedDate());
@@ -1231,11 +1250,11 @@ public class AudioTagger
         SetVorbisCommentIf(tag, save.RecordingId, RecordingIdUpperTag, ResolveRecordingId(track));
         SetVorbisCommentIf(tag, save.ArtistId, ArtistIdUpperTag, ResolveArtistId(track));
         SetVorbisCommentIf(tag, save.AlbumArtistId, AlbumArtistIdUpperTag, ResolveAlbumArtistId(track));
-        SetVorbisCommentIf(tag, save.ReleaseGroupId, ReleaseGroupIdUpperTag, ResolveReleaseGroupId(track));
+        SetVorbisCommentIf(tag, save.ReleaseGroupId, ReleaseGroupIdUpperTag, ResolveReleaseGroupId());
         SetVorbisCommentIf(tag, save.AlbumId, AlbumIdUpperTag, ResolveAlbumId(track));
-        SetVorbisCommentIf(tag, save.ReleaseStatus, ReleaseStatusUpperTag, ResolveReleaseStatus(track));
-        SetVorbisCommentIf(tag, save.ReleaseCountry, ReleaseCountryUpperTag, ResolveReleaseCountry(track));
-        SetVorbisCommentIf(tag, save.Media, MediaUpperTag, ResolveMedia(track));
+        SetVorbisCommentIf(tag, save.ReleaseStatus, ReleaseStatusUpperTag, ResolveReleaseStatus());
+        SetVorbisCommentIf(tag, save.ReleaseCountry, ReleaseCountryUpperTag, ResolveReleaseCountry());
+        SetVorbisCommentIf(tag, save.Media, MediaUpperTag, ResolveMedia());
     }
 
     private void ApplyFlacRatingMetadata(Tag tag, DeezSpoTag.Core.Models.Track track, TagSettings save)
@@ -1288,7 +1307,7 @@ public class AudioTagger
         }
     }
 
-    private static void ApplyAtlMp4AdditionalMetadata(AtlTrack file, DeezSpoTag.Core.Models.Track track, TagSettings save)
+    private void ApplyAtlMp4AdditionalMetadata(AtlTrack file, DeezSpoTag.Core.Models.Track track, TagSettings save)
     {
         ApplyAtlMp4AudioFeatures(file, track, save);
         ApplyAtlMp4IdentityMetadata(file, track, save);
@@ -1317,7 +1336,7 @@ public class AudioTagger
         SetAtlAdditionalFieldIf(file, save.Liveness && track.Liveness.HasValue, LivenessTag, FormatAudioFeature(track.Liveness ?? 0));
     }
 
-    private static void ApplyAtlMp4IdentityMetadata(AtlTrack file, DeezSpoTag.Core.Models.Track track, TagSettings save)
+    private void ApplyAtlMp4IdentityMetadata(AtlTrack file, DeezSpoTag.Core.Models.Track track, TagSettings save)
     {
         SetAtlAdditionalFieldIf(file, save.Barcode, BarcodeUpperTag, track.Album?.Barcode);
         SetAtlAdditionalFieldIf(file, save.ReleaseType, ReleaseTypeRawTag, ResolveReleaseType(track));
@@ -1329,7 +1348,7 @@ public class AudioTagger
         SetAtlAdditionalFieldIf(file, save.Mood, "MOOD", track.Mood);
         SetAtlAdditionalFieldIf(file, save.Activity, "ACTIVITY", track.Activity);
         SetAtlAdditionalFieldIf(file, save.Language, LanguageRawTag, track.Language);
-        SetAtlAdditionalFieldIf(file, save.Style, StyleUpperTag, track.Styles);
+        SetAtlAdditionalFieldIf(file, save.Style, StyleUpperTag, SanitizeStyles(track.Styles));
         SetAtlAdditionalFieldIf(file, save.Remixer, RemixerUpperTag, track.Remixers);
         WriteAtlOtherTags(file, track, save);
         SetAtlAdditionalFieldIf(file, save.MetaTags, TaggedDateTag, BuildTaggedDate());
@@ -1433,11 +1452,11 @@ public class AudioTagger
         SetAtlAdditionalFieldIf(file, save.RecordingId, RecordingIdUpperTag, ResolveRecordingId(track));
         SetAtlAdditionalFieldIf(file, save.ArtistId, ArtistIdUpperTag, ResolveArtistId(track));
         SetAtlAdditionalFieldIf(file, save.AlbumArtistId, AlbumArtistIdUpperTag, ResolveAlbumArtistId(track));
-        SetAtlAdditionalFieldIf(file, save.ReleaseGroupId, ReleaseGroupIdUpperTag, ResolveReleaseGroupId(track));
+        SetAtlAdditionalFieldIf(file, save.ReleaseGroupId, ReleaseGroupIdUpperTag, ResolveReleaseGroupId());
         SetAtlAdditionalFieldIf(file, save.AlbumId, AlbumIdUpperTag, ResolveAlbumId(track));
-        SetAtlAdditionalFieldIf(file, save.ReleaseStatus, ReleaseStatusUpperTag, ResolveReleaseStatus(track));
-        SetAtlAdditionalFieldIf(file, save.ReleaseCountry, ReleaseCountryUpperTag, ResolveReleaseCountry(track));
-        SetAtlAdditionalFieldIf(file, save.Media, MediaUpperTag, ResolveMedia(track));
+        SetAtlAdditionalFieldIf(file, save.ReleaseStatus, ReleaseStatusUpperTag, ResolveReleaseStatus());
+        SetAtlAdditionalFieldIf(file, save.ReleaseCountry, ReleaseCountryUpperTag, ResolveReleaseCountry());
+        SetAtlAdditionalFieldIf(file, save.Media, MediaUpperTag, ResolveMedia());
     }
 
     private static void ApplyAtlMp4RatingMetadata(AtlTrack file, DeezSpoTag.Core.Models.Track track, TagSettings save)
@@ -1723,7 +1742,7 @@ public class AudioTagger
         }
     }
 
-    private static void WriteAtlOtherTags(AtlTrack file, DeezSpoTag.Core.Models.Track track, TagSettings save)
+    private void WriteAtlOtherTags(AtlTrack file, DeezSpoTag.Core.Models.Track track, TagSettings save)
     {
         if (!save.OtherTags || track.OtherTags.Count == 0)
         {
@@ -1732,7 +1751,7 @@ public class AudioTagger
 
         foreach (var pair in track.OtherTags)
         {
-            SetAtlAdditionalField(file, pair.Key, pair.Value);
+            SetAtlAdditionalField(file, pair.Key, NormalizeOtherTagValues(pair.Key, pair.Value));
         }
     }
 
@@ -1803,7 +1822,7 @@ public class AudioTagger
 
         foreach (var pair in track.OtherTags)
         {
-            SetVorbisComment(tag, pair.Key, pair.Value);
+            SetVorbisComment(tag, pair.Key, NormalizeOtherTagValues(pair.Key, pair.Value));
         }
     }
 
@@ -1948,16 +1967,16 @@ public class AudioTagger
     private static string? ResolveAlbumArtistId(DeezSpoTag.Core.Models.Track track)
         => NormalizeEntityId(track.Album?.MainArtist?.Id);
 
-    private static string? ResolveReleaseGroupId(DeezSpoTag.Core.Models.Track track)
+    private static string? ResolveReleaseGroupId()
         => null;
 
-    private static string? ResolveReleaseStatus(DeezSpoTag.Core.Models.Track track)
+    private static string? ResolveReleaseStatus()
         => null;
 
-    private static string? ResolveReleaseCountry(DeezSpoTag.Core.Models.Track track)
+    private static string? ResolveReleaseCountry()
         => null;
 
-    private static string? ResolveMedia(DeezSpoTag.Core.Models.Track track)
+    private static string? ResolveMedia()
         => null;
 
     private static string? NormalizeEntityId(string? value)
@@ -2111,14 +2130,7 @@ public class AudioTagger
     }
 
     private static string? FirstNonEmpty(params string?[] values)
-    {
-        foreach (var value in values.Where(value => !string.IsNullOrWhiteSpace(value)))
-        {
-            return value!.Trim();
-        }
-
-        return null;
-    }
+        => values.FirstOrDefault(static value => !string.IsNullOrWhiteSpace(value))?.Trim();
 
     private static string? FormatIsoDate(DateTime? value)
     {

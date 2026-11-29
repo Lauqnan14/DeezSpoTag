@@ -60,12 +60,25 @@ public static class GenreNormalizationPreprocessor
     public static GenreNormalizationResult Apply(
         GenreSemanticSnapshot? snapshot,
         GenreNormalizationSnapshot? normalization,
-        PersonalGenreCatalog? catalog = null)
+        PersonalGenreCatalog? catalog = null,
+        IReadOnlySet<string>? decisionKeys = null)
     {
         normalization ??= GenreNormalizationSnapshot.Default;
         catalog ??= PersonalGenreCatalog.Default;
-        var aliasMap = GetSpellingAliases(normalization.AliasMap, catalog);
-        Func<string, bool> isAtomic = value => GenreTermRecognizer.IsWholeValueRecognized(value, catalog, normalization);
+        // Consolidations are explicit user decisions, so they are layered on top
+        // of the guard that otherwise refuses to rename one taxonomy term into
+        // another. They apply whether or not the legacy alias toggle is on.
+        var aliases = new Dictionary<string, string>(
+            GetSpellingAliases(normalization.AliasMap, catalog),
+            StringComparer.Ordinal);
+        foreach (var (key, spelling) in ConsolidationAliases(normalization.Consolidations, catalog))
+        {
+            aliases[key] = spelling;
+        }
+        var aliasMap = GenreTagAliasNormalizer.WithAliasesFrom(normalization.AliasMap, aliases);
+        Func<string, bool> isAtomic = value =>
+            GenreTermRecognizer.IsWholeValueRecognized(value, catalog, normalization)
+            || GenreTagAliasNormalizer.HasCompositePreference(value, aliasMap);
 
         if (snapshot is null || snapshot.Observations.Count == 0)
         {
@@ -100,51 +113,40 @@ public static class GenreNormalizationPreprocessor
                 or PersonalGenreTaxonKind.Substyle;
             var splitComposite = field == PersonalGenreTaxonKind.Genre && normalization.Enabled;
 
-            // One call for the whole field, never one call per value. The shared
-            // function deduplicates across the batch it is handed, so calling it
-            // per value would let "Afro Pop" and "Afropop" both survive as
-            // "Afropop" and the same composite would appear twice.
-            var normalized = GenreTagAliasNormalizer.NormalizeExpandFilterAndDedupeValues(
+            var normalized = GenreTagAliasNormalizer.NormalizeWithEvidence(
                 originals.Select(item => item.RawValue),
-                aliasMap,
+                musical ? aliasMap : aliases,
                 splitComposite,
                 blockedValues: musical ? normalization.BlockList : null,
-                isAtomic: isAtomic);
+                isAtomic: isAtomic,
+                spellingConventions: normalization.SpellingConventions);
 
-            var surviving = normalized.ToHashSet(StringComparer.Ordinal);
-            var lineage = BuildLineage(originals, aliasMap, splitComposite, isAtomic, surviving);
-
-            foreach (var original in originals)
+            var order = 0;
+            var seen = new HashSet<(string Output, string? DecisionSource)>();
+            foreach (var (original, result) in originals.Zip(normalized))
             {
-                var tokens = GenreTagAliasNormalizer.NormalizeAndExpandValues(
-                    [original.RawValue],
-                    aliasMap,
-                    splitComposite,
-                    isAtomic);
-
-                if (tokens.Any(token => surviving.Contains(token)))
+                if (result.Values.Count == 0)
                 {
+                    removed.Add(new RemovedGenreTagValue(
+                        original.RawValue, field, DescribeRemoval(original.RawValue, normalization, musical), original.Origin));
                     continue;
                 }
 
-                removed.Add(new RemovedGenreTagValue(
-                    original.RawValue,
-                    field,
-                    DescribeRemoval(original.RawValue, normalization, musical),
-                    original.Origin));
-            }
-
-            var order = 0;
-            foreach (var value in normalized)
-            {
-                var source = lineage.GetValueOrDefault(value);
-                var origin = originals.FirstOrDefault(item =>
-                    source is not null && string.Equals(item.RawValue, source, StringComparison.Ordinal));
-                kept.Add(new GenreTagObservation(value, field, order++, origin?.Origin ?? originals[0].Origin)
+                var source = original.OriginalValue ?? result.Original;
+                var sourceKey = GenreTagAliasNormalizer.ToLookupKey(source);
+                var decisionSource = decisionKeys?.Contains(sourceKey) == true ? sourceKey : null;
+                foreach (var value in result.Values)
                 {
-                    OriginalValue = source,
-                    PhysicalTag = origin?.PhysicalTag ?? originals[0].PhysicalTag
-                });
+                    var outputKey = GenreTagAliasNormalizer.ToLookupKey(value);
+                    if (!seen.Add((outputKey, decisionSource))) continue;
+                    kept.Add(original with
+                    {
+                        RawValue = value,
+                        Order = order++,
+                        OriginalValue = source,
+                        KeepCombined = musical && GenreTagAliasNormalizer.IsKeptCombined(value, aliasMap)
+                    });
+                }
             }
         }
 
@@ -158,38 +160,6 @@ public static class GenreNormalizationPreprocessor
         }
 
         return new GenreNormalizationResult(kept, removed);
-    }
-
-    /// <summary>
-    /// Records which value in the file each surviving normalized value came from.
-    /// </summary>
-    /// <remarks>
-    /// This is reporting only. Behaviour comes from the single shared call above;
-    /// this merely answers "the file said Hip Hop and we are writing Hip-Hop", so
-    /// the first original spelling that produced a value owns it.
-    /// </remarks>
-    private static Dictionary<string, string> BuildLineage(
-        IReadOnlyList<GenreTagObservation> originals,
-        IReadOnlyDictionary<string, string> aliasMap,
-        bool splitComposite,
-        Func<string, bool> isAtomic,
-        HashSet<string> surviving)
-    {
-        var lineage = new Dictionary<string, string>(StringComparer.Ordinal);
-        foreach (var original in originals)
-        {
-            foreach (var token in GenreTagAliasNormalizer.NormalizeAndExpandValues(
-                         [original.RawValue],
-                         aliasMap,
-                         splitComposite,
-                         isAtomic)
-                         .Where(surviving.Contains))
-            {
-                lineage.TryAdd(token, original.RawValue);
-            }
-        }
-
-        return lineage;
     }
 
     /// <summary>
@@ -221,6 +191,34 @@ public static class GenreNormalizationPreprocessor
         }
 
         return kept;
+    }
+
+    /// <summary>
+    /// The alias entries produced by explicit consolidation choices. Shared with
+    /// the final tag writer so the spelling written to a file matches the one
+    /// normalization used for classification.
+    /// </summary>
+    public static IEnumerable<KeyValuePair<string, string>> ConsolidationAliases(
+        IEnumerable<PersonalGenreConsolidation>? consolidations,
+        PersonalGenreCatalog? catalog = null)
+    {
+        foreach (var consolidation in consolidations ?? [])
+        {
+            if (!consolidation.Enabled)
+            {
+                continue;
+            }
+
+            var key = GenreTagAliasNormalizer.ToLookupKey(consolidation.SourceValue);
+            var spelling = !consolidation.PreserveWrittenSpelling
+                && catalog is not null && catalog.TryGetById(consolidation.TargetTaxonId, out var target)
+                ? target.Name
+                : consolidation.WrittenSpelling?.Trim();
+            if (key.Length > 0 && !string.IsNullOrWhiteSpace(spelling))
+            {
+                yield return new KeyValuePair<string, string>(key, spelling);
+            }
+        }
     }
 
     /// <summary>

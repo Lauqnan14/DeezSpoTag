@@ -40,7 +40,9 @@ public static class DownloadServiceExtensions
         services.AddSingleton<LibraryRepository>();
         services.AddScoped<IMetadataResolverRegistry, MetadataResolverRegistry>();
         services.AddSingleton<Download.Queue.DownloadQueueRepository>();
-        services.AddSingleton<DeezSpoTagSettingsService>();
+        // AddDeezSpoTagQueue() already registers DeezSpoTagSettingsService with the
+        // GenreNormalizationProvider factory. Registering it again here would win in
+        // DI and silently fall back to the legacy config carrier, so do not override it.
         services.AddSingleton<ISettingsService>(sp => sp.GetRequiredService<DeezSpoTagSettingsService>());
         services.AddSingleton<IDeezSpoTagListener, DeezSpoTagListener>();
         // Core download services (Deezer engine removed)
@@ -76,8 +78,20 @@ public static class DownloadServiceExtensions
         services.AddScoped<SearchFallbackService>();
         services.AddSingleton<SpotifyTrackMetadataResolver>();
         services.AddSingleton<IDownloadApiHealthTracker, DownloadApiHealthTracker>();
+        services.AddSingleton<IDeezerFallbackTrackResolver, DeezerFallbackTrackResolver>();
+        // One typed constructor keeps production DI activation unambiguous while optional
+        // engines remain absent in hosts that do not register them.
         services.AddSingleton<EngineFallbackSearchService>();
-        services.AddSingleton<EngineFallbackCoordinator>();
+        // Explicit construction: multiple satisfiable public constructors make reflection-based
+        // activation ambiguous. Resolve all collaborators here; the extra ctors are for tests.
+        services.AddSingleton<EngineFallbackCoordinator>(sp => new EngineFallbackCoordinator(
+            sp.GetRequiredService<DeezSpoTag.Services.Download.Queue.DownloadQueueRepository>(),
+            sp.GetRequiredService<DeezSpoTagSettingsService>(),
+            sp.GetRequiredService<DeezSpoTag.Services.Download.Utils.DeezerIsrcResolver>(),
+            sp.GetRequiredService<EngineFallbackSearchService>(),
+            sp.GetRequiredService<IActivityLogWriter>(),
+            sp,
+            sp.GetService<Microsoft.Extensions.Logging.ILogger<EngineFallbackCoordinator>>()));
         services.AddSingleton<DeezerIsrcResolver>();
         services.AddSingleton<Download.Tidal.TidalApiProviderSource>();
 

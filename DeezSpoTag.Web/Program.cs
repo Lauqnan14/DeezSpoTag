@@ -595,6 +595,7 @@ public partial class Program
         // permitted (private LAN allowed) so a DNS answer that changed since the URL check cannot
         // silently retarget the request.
         services.AddHttpClient(DeezSpoTag.Web.Services.Notifications.NotificationService.WebhookHttpClientName, client => client.Timeout = TimeSpan.FromSeconds(15))
+            .RemoveAllLoggers() // An endpoint path can contain a credential; the notification sender records only safe diagnostics.
             .ConfigurePrimaryHttpMessageHandler(static () => new SocketsHttpHandler
             {
                 AllowAutoRedirect = false,
@@ -750,7 +751,7 @@ public partial class Program
                       var provider = sp.GetRequiredService<DeezSpoTag.Integrations.Tidal.ITidalAccessTokenProvider>();
                       try
                       {
-                          var accessToken = await provider.GetAccessTokenAsync(token);
+                          var accessToken = await provider.GetCatalogAccessTokenAsync(token);
                           return string.IsNullOrWhiteSpace(accessToken) ? null : new DeezSpoTag.Integrations.Tidal.TidalTargetCredentials(
                               accessToken, await provider.GetCountryCodeAsync(token));
                       }
@@ -761,7 +762,9 @@ public partial class Program
                               .LogWarning("Tidal catalog application authentication is unavailable ({FailureType}).", ex.GetType().Name);
                           return null;
                       }
-                  }));
+                  },
+                  refreshRejectedToken: (rejectedToken, token) => sp.GetRequiredService<DeezSpoTag.Integrations.Tidal.ITidalAccessTokenProvider>()
+                      .RefreshRejectedTokenAsync(rejectedToken, token)));
           services.AddSingleton<IPlaylistSyncTarget>(sp =>
               new DeezSpoTag.Integrations.Tidal.TidalPlaylistSyncTarget(
                   sp.GetRequiredService<DeezSpoTag.Integrations.TargetApiTransport>(),
@@ -1625,7 +1628,10 @@ app.MapHub<DeezSpoTag.Web.Hubs.SoulseekHub>("/hubs/soulseek");
         services.AddSingleton<DeezSpoTag.Web.Services.AutoTag.IAutoTagPlatform, DeezSpoTag.Web.Services.AutoTag.SpotifyPlatform>();
         services.AddSingleton<DeezSpoTag.Web.Services.AutoTag.IAutoTagPlatform, DeezSpoTag.Web.Services.AutoTag.LastFmPlatform>();
         services.AddSingleton<DeezSpoTag.Web.Services.AutoTag.IAutoTagPlatform, DeezSpoTag.Web.Services.AutoTag.DeezerPlatform>();
-        services.AddSingleton<DeezSpoTag.Web.Services.AutoTag.IAutoTagPlatform, DeezSpoTag.Web.Services.AutoTag.BoomplayPlatform>();
+        if (DeezSpoTag.Web.Services.AutoTag.BoomplayAutoTagFeature.Enabled)
+        {
+            services.AddSingleton<DeezSpoTag.Web.Services.AutoTag.IAutoTagPlatform, DeezSpoTag.Web.Services.AutoTag.BoomplayPlatform>();
+        }
         services.AddSingleton<DeezSpoTag.Web.Services.AutoTag.IAutoTagPlatform, DeezSpoTag.Web.Services.AutoTag.BeatportPlatform>();
         services.AddSingleton<DeezSpoTag.Web.Services.AutoTag.IAutoTagPlatform, DeezSpoTag.Web.Services.AutoTag.DiscogsPlatform>();
         services.AddSingleton<DeezSpoTag.Web.Services.AutoTag.IAutoTagPlatform, DeezSpoTag.Web.Services.AutoTag.TraxsourcePlatform>();
@@ -1669,6 +1675,7 @@ app.MapHub<DeezSpoTag.Web.Hubs.SoulseekHub>("/hubs/soulseek");
         services.AddSingleton<DeezSpoTag.Web.Services.AutoTagConfigBuilder>();
         services.AddSingleton<DeezSpoTag.Web.Services.AutoTagProfileResolutionService>();
         services.AddSingleton<DeezSpoTag.Web.Services.AutoTagAliasEnhancementLauncher>();
+        services.AddSingleton<DeezSpoTag.Web.Services.LibraryAlbumMergeService>();
         services.AddSingleton<DeezSpoTag.Web.Services.DownloadTagSettingsConverter>();
         services.AddSingleton<DeezSpoTag.Services.Download.Shared.IDownloadTagSettingsResolver, DeezSpoTag.Web.Services.DownloadTagSettingsResolver>();
         services.AddSingleton<DeezSpoTag.Web.Services.TagSettingsMigrationService>();
@@ -2100,6 +2107,7 @@ app.MapHub<DeezSpoTag.Web.Hubs.SoulseekHub>("/hubs/soulseek");
         // Owns the genre-normalization preferences and serves them to the
         // tag-writing paths, so those no longer read the general settings.
         services.AddSingleton<DeezSpoTag.Services.Genre.GenreNormalizationProvider>();
+        services.AddHostedService(sp => sp.GetRequiredService<DeezSpoTag.Services.Genre.GenreNormalizationProvider>());
         services.AddSingleton<DeezSpoTag.Web.Services.PersonalGenreService>();
         services.AddSingleton<DeezSpoTag.Services.Library.LibraryRepository>();
         services.AddSingleton<DeezSpoTag.Services.Library.AudioQualitySignalAnalyzer>();
@@ -2406,9 +2414,7 @@ app.MapHub<DeezSpoTag.Web.Hubs.SoulseekHub>("/hubs/soulseek");
             var settingsService = scope.ServiceProvider
                 .GetRequiredService<DeezSpoTag.Services.Settings.DeezSpoTagSettingsService>();
             await genreNormalization.MigrateAndPrimeAsync(
-#pragma warning disable CS0618 // The single, deliberate read of the deprecated values.
-                settingsService.LoadSettings(),
-#pragma warning restore CS0618
+                settingsService.ReadLegacyGenreNormalizationForMigration(),
                 app.Lifetime.ApplicationStopping);
             RecordStartupCheckpoint(startupState, app.Logger, "genre normalization ready");
         }

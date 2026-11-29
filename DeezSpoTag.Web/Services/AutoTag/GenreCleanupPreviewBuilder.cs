@@ -20,16 +20,23 @@ using DeezSpoTag.Services.Genre;
 /// </remarks>
 internal static class GenreCleanupPreviewBuilder
 {
-    public static GenreCleanupPreview Build(
-        PersonalGenreResolution resolution,
-        IReadOnlyList<GenreTagObservation> beforeObservations,
-        IReadOnlyList<RemovedGenreTagValue> removedByNormalization,
-        bool capitalizeGenres = true,
-        string? canonicalStyleField = null,
-        GenreNormalizationSnapshot? normalization = null,
-        PersonalGenreCatalog? catalog = null,
-        IReadOnlyList<PersonalGenreSpellingConvention>? spellingConventions = null)
+    internal sealed record GenreCleanupPreviewOptions
     {
+        public required PersonalGenreResolution Resolution { get; init; }
+        public required IReadOnlyList<GenreTagObservation> BeforeObservations { get; init; }
+        public required IReadOnlyList<RemovedGenreTagValue> RemovedByNormalization { get; init; }
+        public bool CapitalizeGenres { get; init; } = true;
+        public string? CanonicalStyleField { get; init; }
+        public GenreNormalizationSnapshot? Normalization { get; init; }
+        public PersonalGenreCatalog? Catalog { get; init; }
+        public IReadOnlyList<PersonalGenreSpellingConvention>? SpellingConventions { get; init; }
+    }
+
+    public static GenreCleanupPreview Build(GenreCleanupPreviewOptions options)
+    {
+        var resolution = options.Resolution;
+        var beforeObservations = options.BeforeObservations;
+        var removedByNormalization = options.RemovedByNormalization;
         var beforeGenres = ValuesOf(beforeObservations, PersonalGenreTaxonKind.Genre);
         var beforeStyles = ValuesOf(beforeObservations, PersonalGenreTaxonKind.Style);
 
@@ -61,7 +68,12 @@ internal static class GenreCleanupPreviewBuilder
         // The after-lists are formatted exactly as the writer will format them, so
         // what the preview shows is what would be written.
         var plan = GenreSemanticTagIo.PlanFields(
-            resolution, capitalizeGenres, canonicalStyleField, normalization, catalog, spellingConventions);
+            resolution,
+            options.CapitalizeGenres,
+            options.CanonicalStyleField,
+            options.Normalization,
+            options.Catalog,
+            options.SpellingConventions);
         var afterGenres = PlanOrEmpty(plan, PersonalGenreTaxonKind.Genre);
         var afterStyles = PlanOrEmpty(plan, PersonalGenreTaxonKind.Style);
 
@@ -149,11 +161,19 @@ internal static class GenreCleanupPreviewBuilder
         // dimension is kept, not reported as a change. Without this every recognised
         // value would look like a canonicalization and the preview would claim to
         // have changes on a file that is already clean.
-        var action = movedField
-            ? GenreCleanupAction.Move
-            : changedSpelling
-                ? GenreCleanupAction.Canonicalize
-                : GenreCleanupAction.Keep;
+        GenreCleanupAction action;
+        if (movedField)
+        {
+            action = GenreCleanupAction.Move;
+        }
+        else if (changedSpelling)
+        {
+            action = GenreCleanupAction.Canonicalize;
+        }
+        else
+        {
+            action = GenreCleanupAction.Keep;
+        }
 
         return new GenreCleanupDecision(
             decision.RawValue,

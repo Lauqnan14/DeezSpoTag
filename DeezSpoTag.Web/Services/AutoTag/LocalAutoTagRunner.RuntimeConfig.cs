@@ -38,7 +38,13 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
     private static void ApplyRuntimeConfigOverrides(DeezSpoTagSettings settings, AutoTagRunnerConfig config)
     {
         ApplyFolderStructureOverrides(settings, config.FolderStructure);
+        ApplyArtworkFeatureOverrides(settings, config);
+        ApplyArtworkTextOverrides(settings, config);
+        ApplyArtworkSizeOverrides(settings, config);
+    }
 
+    private static void ApplyArtworkFeatureOverrides(DeezSpoTagSettings settings, AutoTagRunnerConfig config)
+    {
         if (config.SaveArtwork.HasValue)
         {
             settings.SaveArtwork = config.SaveArtwork.Value;
@@ -68,7 +74,10 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
         {
             settings.SaveTallAnimatedArtwork = config.SaveTallAnimatedArtwork.Value;
         }
+    }
 
+    private static void ApplyArtworkTextOverrides(DeezSpoTagSettings settings, AutoTagRunnerConfig config)
+    {
         if (!string.IsNullOrWhiteSpace(config.AnimatedArtworkFormats))
         {
             settings.AnimatedArtworkFormats = config.AnimatedArtworkFormats.Trim();
@@ -99,7 +108,10 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
         {
             settings.LocalArtworkFormat = normalizedArtworkFormat;
         }
+    }
 
+    private static void ApplyArtworkSizeOverrides(DeezSpoTagSettings settings, AutoTagRunnerConfig config)
+    {
         if (config.EmbedMaxQualityCover.HasValue)
         {
             settings.EmbedMaxQualityCover = config.EmbedMaxQualityCover.Value;
@@ -114,18 +126,22 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
         {
             settings.JpegImageQuality = Math.Clamp(config.JpegImageQuality.Value, 1, 100);
         }
+
         if (config.EmbeddedArtworkSize.HasValue)
         {
             settings.EmbeddedArtworkSize = Math.Clamp(config.EmbeddedArtworkSize.Value, 100, 5000);
         }
+
         if (config.LocalArtworkSize.HasValue)
         {
             settings.LocalArtworkSize = Math.Clamp(config.LocalArtworkSize.Value, 100, 5000);
         }
+
         if (config.AppleArtworkSize.HasValue)
         {
             settings.AppleArtworkSize = Math.Clamp(config.AppleArtworkSize.Value, 100, 5000);
         }
+
         if (!string.IsNullOrWhiteSpace(config.AppleArtworkSizeText))
         {
             settings.AppleArtworkSizeText = config.AppleArtworkSizeText.Trim();
@@ -217,6 +233,7 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
             TargetFiles = raw.TargetFiles?.Where(path => !string.IsNullOrWhiteSpace(path)).ToList(),
             PriorityTargetFiles = raw.PriorityTargetFiles?.Where(path => !string.IsNullOrWhiteSpace(path)).ToList(),
             EditionConflictReview = raw.EditionConflictReview,
+            PreserveAlbumIdentity = raw.PreserveAlbumIdentity,
             Tags = raw.Tags ?? new List<string>(),
             OverwriteTags = raw.OverwriteTags ?? new List<string>(),
             Separators = raw.Separators == null
@@ -357,13 +374,17 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
         IEnumerable<string> values,
         IReadOnlyDictionary<string, string>? genreAliasMap = null,
         IEnumerable<string>? genreBlockList = null,
-        bool splitComposite = false)
+        bool splitComposite = false,
+        Func<string, bool>? isAtomic = null,
+        IReadOnlyList<GenreSpellingConventionOption>? spellingConventions = null)
     {
         return GenreTagAliasNormalizer.NormalizeExpandFilterAndDedupeValues(
             values,
             genreAliasMap,
             splitComposite,
-            genreBlockList ?? BlockedGenres);
+            genreBlockList ?? BlockedGenres,
+            isAtomic,
+            spellingConventions);
     }
 
     private static string SanitizeLogValue(string? value)

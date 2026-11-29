@@ -35,6 +35,8 @@ namespace DeezSpoTag.Web.Services.AutoTag;
 public sealed partial class LocalAutoTagRunner : IAutoTagRunner
 {
 
+    private static readonly string[] CombinedCreditBucketKeys = [InvolvedPeopleTag, InvolvedPeopleRawTag];
+
     private static readonly ProviderIdentityField[] IdentityReturnedFields =
     [
         ProviderIdentityField.TrackId,
@@ -53,40 +55,53 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
         var identityTags = IdentityReturnedFields
             .Select(field => AutoTagIdentityTags.ResolveFamily("unknown", field).SupportedTag)
             .ToHashSet();
+        var returned = CollectTrackReturnedTags(track, plan, identityTags);
+        AddConfirmedIdentityTags(returned, providerIdentity, plan);
+        return returned;
+    }
 
-        var returned = CollectAutoTagTags(track)
+    private static HashSet<SupportedTag> CollectTrackReturnedTags(
+        AutoTagTrack track,
+        ProviderTagPlan plan,
+        HashSet<SupportedTag> identityTags)
+        => CollectAutoTagTags(track)
             .Select(tag => SupportedTagMap.TryGetValue(tag, out var mapped) ? (SupportedTag?)mapped : null)
             .Where(tag => tag.HasValue && plan.Eligible.Contains(tag.Value))
-            .Select(tag => tag!.Value)
+            .Select(tag => tag ?? default)
             // Provider identity is decided by the immutable provider payload, never by
             // a mutated track value or by whichever alias happens to exist on disk.
             .Where(tag => !identityTags.Contains(tag) && tag != SupportedTag.RecordingId)
             .ToHashSet();
 
-        if (providerIdentity is { IsNativeProviderResult: true })
+    private static void AddConfirmedIdentityTags(
+        HashSet<SupportedTag> returned,
+        ProviderIdentityPayload? providerIdentity,
+        ProviderTagPlan plan)
+    {
+        if (providerIdentity is not { IsNativeProviderResult: true })
         {
-            foreach (var field in IdentityReturnedFields)
-            {
-                if (string.IsNullOrWhiteSpace(providerIdentity.ValueFor(field)))
-                {
-                    continue;
-                }
+            return;
+        }
 
-                var family = AutoTagIdentityTags.ResolveFamily(providerIdentity.ProviderId, field);
-                if (plan.Eligible.Contains(family.SupportedTag))
-                {
-                    returned.Add(family.SupportedTag);
-                }
+        foreach (var field in IdentityReturnedFields)
+        {
+            if (string.IsNullOrWhiteSpace(providerIdentity.ValueFor(field)))
+            {
+                continue;
             }
 
-            if (!string.IsNullOrWhiteSpace(providerIdentity.TrackId)
-                && plan.Eligible.Contains(SupportedTag.RecordingId))
+            var family = AutoTagIdentityTags.ResolveFamily(providerIdentity.ProviderId, field);
+            if (plan.Eligible.Contains(family.SupportedTag))
             {
-                returned.Add(SupportedTag.RecordingId);
+                returned.Add(family.SupportedTag);
             }
         }
 
-        return returned;
+        if (!string.IsNullOrWhiteSpace(providerIdentity.TrackId)
+            && plan.Eligible.Contains(SupportedTag.RecordingId))
+        {
+            returned.Add(SupportedTag.RecordingId);
+        }
     }
 
     private static string? TryResolveProspectiveAlbumDirectory(AutoTagFileRunContext context, AutoTagTrack track)
@@ -339,25 +354,45 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
                 StringComparer.Ordinal);
     }
 
-    private static List<string> NormalizeStyleValues(IEnumerable<string> values, string separator)
+    private static List<string> NormalizeStyleValues(
+        IEnumerable<string> values,
+        string separator,
+        IReadOnlyDictionary<string, string>? genreAliasMap = null,
+        IEnumerable<string>? genreBlockList = null,
+        bool splitComposite = false,
+        Func<string, bool>? isAtomic = null,
+        IReadOnlyList<GenreSpellingConventionOption>? spellingConventions = null)
     {
-        var normalized = new List<string>();
-        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var pieces = new List<string>();
         foreach (var value in values)
         {
-            var effectiveSeparator = string.IsNullOrEmpty(separator) ? "," : separator;
-            var parts = value.Split(
-                effectiveSeparator,
-                StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-            foreach (var trimmed in parts
-                         .Select(part => part.Trim())
-                         .Where(candidate => candidate.Length > 0 && seen.Add(candidate)))
+            if (string.IsNullOrWhiteSpace(value))
             {
-                normalized.Add(trimmed);
+                continue;
+            }
+
+            var raw = value.Trim();
+            var wholeKey = GenreTagAliasNormalizer.ToLookupKey(raw);
+            var wholeValueIsKnown = isAtomic?.Invoke(raw) == true
+                || (wholeKey.Length > 0 && genreAliasMap?.ContainsKey(wholeKey) == true);
+            if (!wholeValueIsKnown)
+            {
+                // An empty separator is the legacy Vorbis convention where a
+                // comma still separates multiple stored values.
+                var effectiveSeparator = string.IsNullOrEmpty(separator) ? "," : separator;
+                pieces.AddRange(raw.Split(
+                    effectiveSeparator,
+                    StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries));
+            }
+            else
+            {
+                pieces.Add(raw);
             }
         }
 
-        return normalized;
+        // Style is the same musical vocabulary as Genre. In particular, a preferred
+        // spelling containing a comma, slash, ampersand or the word "and" is one value.
+        return SanitizeGenres(pieces, genreAliasMap, genreBlockList, splitComposite, isAtomic, spellingConventions);
     }
 
     private static void WriteReleaseDateTag(TagLib.File file, TagWriteExecutionContext context)
@@ -367,14 +402,14 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
             return;
         }
 
-        WriteDate(
+        WriteDate(new DateWriteContext(
             file,
             context.Extension,
             ReleaseDateTag,
             context.SourceTrack.ReleaseDate.Value,
             SupportedTag.ReleaseDate,
             context.Config,
-            context.EffectiveTagSettings.UseNullSeparator);
+            context.EffectiveTagSettings.UseNullSeparator));
         MarkAttemptedIfPresent(context, file, SupportedTag.ReleaseDate);
     }
 
@@ -385,14 +420,14 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
             return;
         }
 
-        WriteDate(
+        WriteDate(new DateWriteContext(
             file,
             context.Extension,
             PublishDateTag,
             context.SourceTrack.PublishDate.Value,
             SupportedTag.PublishDate,
             context.Config,
-            context.EffectiveTagSettings.UseNullSeparator);
+            context.EffectiveTagSettings.UseNullSeparator));
         MarkAttemptedIfPresent(context, file, SupportedTag.PublishDate);
     }
 
@@ -592,7 +627,7 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
             // Composer, lyricist, remixer and publisher keep their native
             // tag-library bindings (TCOM/TEXT/TXXX/TXXX) through their own
             // writers; a second dedicated field would duplicate the credit.
-            if (role.Key is "composer" or "lyricist" or "remixer" or "publisher")
+            if (role.Key is ComposerTag or LyricistTag or RemixerTag or "publisher")
             {
                 continue;
             }
@@ -631,9 +666,9 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
             .ToList();
         var rawName = role.Key switch
         {
-            "composer" => ResolveComposerRawName(context.Extension),
-            "lyricist" => ResolveLyricistRawName(context.Extension),
-            "remixer" when context.Extension.Equals(".mp3", StringComparison.OrdinalIgnoreCase) => "TPE4",
+            ComposerTag => ResolveComposerRawName(context.Extension),
+            LyricistTag => ResolveLyricistRawName(context.Extension),
+            RemixerTag when context.Extension.Equals(".mp3", StringComparison.OrdinalIgnoreCase) => "TPE4",
             _ => role.RawTag
         };
         var hasDedicated = ReadRawTagValues(tagWriteContext.File, tagWriteContext.Extension, rawName).Count > 0;
@@ -755,11 +790,11 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
     {
         var values = role.Key switch
         {
-            "lyricist" => ResolveFirstClassOrOtherValues(track.Lyricist, track, LyricistTag, LyricistRawTag, "TEXT"),
-            "publisher" => ResolveFirstClassOrOtherValues(track.Publisher, track, PublisherTag, PublisherRawTag),
-            "remixer" => track.Remixers.Concat(ResolveOtherValues(track, role.Key, role.RawTag))
+            LyricistTag => ResolveFirstClassOrOtherValues(track.Lyricist, track, LyricistTag, LyricistRawTag, "TEXT"),
+            PublisherTag => ResolveFirstClassOrOtherValues(track.Publisher, track, PublisherTag, PublisherRawTag),
+            RemixerTag => track.Remixers.Concat(ResolveOtherValues(track, role.Key, role.RawTag))
                 .Distinct(StringComparer.Ordinal).ToList(),
-            "composer" => ResolveOtherValues(track, ComposerTag, ComposerUpperTag, "TCOM"),
+            ComposerTag => ResolveOtherValues(track, ComposerTag, ComposerUpperTag, "TCOM"),
             _ => ResolveOtherValues(track, role.Key, role.RawTag)
         };
         if (values.Count > 0 || track.Other.Count == 0)
@@ -767,8 +802,13 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
             return values;
         }
 
+        return CollectCombinedCreditRoleValues(track, role);
+    }
+
+    private static List<string> CollectCombinedCreditRoleValues(AutoTagTrack track, CreditRoleDefinition role)
+    {
         var combined = new List<string>();
-        foreach (var bucketKey in new[] { InvolvedPeopleTag, InvolvedPeopleRawTag })
+        foreach (var bucketKey in CombinedCreditBucketKeys)
         {
             if (!track.Other.TryGetValue(bucketKey, out var entries))
             {
@@ -778,9 +818,10 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
             foreach (var entry in entries)
             {
                 if (SupportedTagCreditMappings.TryParseCombinedCreditEntry(entry, out var key, out var name)
-                    && string.Equals(key, role.Key, StringComparison.Ordinal))
+                    && string.Equals(key, role.Key, StringComparison.Ordinal)
+                    && !string.IsNullOrWhiteSpace(name))
                 {
-                    if (!string.IsNullOrWhiteSpace(name)) combined.Add(name);
+                    combined.Add(name);
                 }
             }
         }
@@ -793,8 +834,8 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
         return key switch
         {
             "songwriter" => settings.Songwriter,
-            "composer" => settings.Composer,
-            "lyricist" => settings.Lyricist,
+            ComposerTag => settings.Composer,
+            LyricistTag => settings.Lyricist,
             "producer" => settings.Producer,
             "executiveProducer" => settings.ExecutiveProducer,
             "coProducer" => settings.CoProducer,
@@ -809,7 +850,7 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
             "orchestrator" => settings.Orchestrator,
             "conductor" => settings.Conductor,
             "performer" => settings.Performer,
-            "remixer" => settings.Remixer,
+            RemixerTag => settings.Remixer,
             "djMixer" => settings.DjMixer,
             "publisher" => settings.Publisher,
             "director" => settings.Director,
@@ -937,14 +978,7 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
             return;
         }
 
-        if (context.EnabledTags.Contains(OtherTagsTag))
-        {
-            foreach (var rawName in context.SourceTrack.RawTagsToRemove)
-            {
-                RemoveRawTagValues(tagWriteContext, rawName);
-            }
-        }
-
+        RemoveRequestedRawTags(tagWriteContext, context);
         if (context.SourceTrack.Other.Count == 0)
         {
             return;
@@ -952,35 +986,58 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
 
         foreach (var kvp in context.SourceTrack.Other)
         {
-            if (IsNonPersistedOtherRawKey(kvp.Key))
+            if (!TryResolveOtherTagWrite(context, kvp.Key, out var supportedTag))
             {
                 continue;
             }
 
-            var isReleaseType = kvp.Key.Equals(ReleaseTypeRawTag, StringComparison.OrdinalIgnoreCase);
-            if (isReleaseType && !HasReleaseTypeTagEnabled(context.EnabledTags))
-            {
-                continue;
-            }
-
-            if (!isReleaseType && !context.EnabledTags.Contains(OtherTagsTag))
-            {
-                continue;
-            }
-
-            if (!ShouldAllowLyricsOtherTagKey(
-                    kvp.Key,
-                    context.AllowsLyricsBySettings,
-                    context.AllowsSyncedType,
-                    context.AllowsUnsyncedType,
-                    context.AllowsTtmlByFormat,
-                    !context.ShouldSkipEmbeddedLyrics))
-            {
-                continue;
-            }
-
-            SetRaw(tagWriteContext, kvp.Key, isReleaseType ? SupportedTag.ReleaseType : SupportedTag.OtherTags, kvp.Value.ToList());
+            SetRaw(tagWriteContext, kvp.Key, supportedTag, kvp.Value.ToList());
         }
+    }
+
+    private static void RemoveRequestedRawTags(TagWriteContext tagWriteContext, TagWriteExecutionContext context)
+    {
+        if (!context.EnabledTags.Contains(OtherTagsTag))
+        {
+            return;
+        }
+
+        foreach (var rawName in context.SourceTrack.RawTagsToRemove)
+        {
+            RemoveRawTagValues(tagWriteContext, rawName);
+        }
+    }
+
+    private static bool TryResolveOtherTagWrite(
+        TagWriteExecutionContext context,
+        string rawName,
+        out SupportedTag supportedTag)
+    {
+        supportedTag = SupportedTag.OtherTags;
+        if (IsNonPersistedOtherRawKey(rawName))
+        {
+            return false;
+        }
+
+        var isReleaseType = rawName.Equals(ReleaseTypeRawTag, StringComparison.OrdinalIgnoreCase);
+        if (isReleaseType ? !HasReleaseTypeTagEnabled(context.EnabledTags) : !context.EnabledTags.Contains(OtherTagsTag))
+        {
+            return false;
+        }
+
+        if (!ShouldAllowLyricsOtherTagKey(
+                rawName,
+                context.AllowsLyricsBySettings,
+                context.AllowsSyncedType,
+                context.AllowsUnsyncedType,
+                context.AllowsTtmlByFormat,
+                !context.ShouldSkipEmbeddedLyrics))
+        {
+            return false;
+        }
+
+        supportedTag = isReleaseType ? SupportedTag.ReleaseType : SupportedTag.OtherTags;
+        return true;
     }
 
     private static void WriteMetaTag(TagWriteContext tagWriteContext, TagWriteExecutionContext context)
@@ -1018,7 +1075,7 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
         throw new IOException($"Could not allocate a unique manual enrichment destination for {destinationPath}.");
     }
 
-    private static string ResolveStylesTagName(AutoTagRunnerConfig config, string extension)
+    internal static string ResolveStylesTagName(AutoTagRunnerConfig config, string extension)
     {
         if (config.StylesCustomTag == null)
         {
@@ -1075,16 +1132,10 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
         return "mp4";
     }
 
-    private static void WriteDate(
-        TagLib.File file,
-        string extension,
-        string kind,
-        DateTime date,
-        SupportedTag tag,
-        AutoTagRunnerConfig config,
-        bool useNullSeparator,
-        bool forceOverwrite = false)
+    private static void WriteDate(DateWriteContext context)
     {
+        var (file, extension, kind, date, tag, config, useNullSeparator) = context;
+        var forceOverwrite = context.ForceOverwrite;
         var useYearOnly = IsYearOnlyDateFormat(config.Technical?.DateFormat);
         var payload = new DateWritePayload(
             Date: date,
@@ -1126,17 +1177,12 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
                 return;
             }
 
-            if (config.Id3v24)
-            {
-                SetId3Raw(id3, "TDRC", new List<string> { payload.DateString }, ", ", useNullSeparator);
-                return;
-            }
-
-            SetId3Raw(id3, "TYER", new List<string> { payload.Year }, ", ", useNullSeparator);
-            if (!payload.UseYearOnly)
-            {
-                SetId3Raw(id3, "TDAT", new List<string> { payload.Date.ToString("ddMM", CultureInfo.InvariantCulture) }, ", ", useNullSeparator);
-            }
+            // Write the whole value to TDRC for both ID3 versions. TagLib maps the
+            // legacy TYER/TDAT pair onto a composite TDRC frame: writing them as
+            // separate fields first swapped month/day and then froze the composite
+            // so a later overwrite could not update it. The tag version itself is
+            // still selected by PrepareId3Version.
+            SetId3Raw(id3, "TDRC", new List<string> { payload.DateString }, ", ", useNullSeparator);
             return;
         }
 
@@ -1300,7 +1346,7 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
         }
     }
 
-    private static readonly IReadOnlyDictionary<string, string> GenreAcronymSpellings =
+    private static readonly Dictionary<string, string> GenreAcronymSpellings =
         new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
         {
             ["ccm"] = "CCM", ["edm"] = "EDM", ["ebm"] = "EBM", ["aor"] = "AOR",
@@ -1352,6 +1398,10 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
 
         return string.Join(' ', words);
     }
+
+    private static bool IsGenreOrStyleRawTag(string rawName)
+        => GenreTagFieldNames.IsGenreOrStyle(rawName)
+           || GenreTagFieldNames.IsGenreOrStyle(Mp4RawTagNameNormalizer.Normalize(rawName));
 
     private static bool IsGenreRawTag(string rawName)
     {

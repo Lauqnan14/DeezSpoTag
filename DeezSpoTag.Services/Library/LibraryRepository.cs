@@ -960,7 +960,7 @@ VALUES (@timestampUtc, @level, @message);";
             // second is the durable marker that the one-time import of the legacy
             // normalization values has already happened, and clearing it would let a
             // later startup re-import the old file over the user's current settings.
-            const string sql = @"
+            const string sql = $@"
 DELETE FROM personal_genre_observation_history;
 DELETE FROM personal_genre_snapshot;
 DELETE FROM personal_genre_autotag;
@@ -968,6 +968,7 @@ DELETE FROM personal_genre_classification_history;
 DELETE FROM personal_genre_resolution_history;
 DELETE FROM personal_genre_scope_lock;
 DELETE FROM personal_genre_lock;
+DELETE FROM personal_genre_migration WHERE name = '{DeezSpoTag.Services.Genre.PersonalGenreStore.LockLibraryIdentityName}';
 DELETE FROM personal_genre_track;
 DELETE FROM track_analysis;
 DELETE FROM track_genre;
@@ -2470,6 +2471,49 @@ WHERE rn = 1;";
         }
 
         return result;
+    }
+
+    public async Task<IReadOnlyList<long>> GetPlaylistWatchTrackIdsMissingTargetIdentityAsync(
+        string targetService,
+        CancellationToken cancellationToken = default)
+    {
+        var service = NormalizeServiceKey(targetService);
+        if (string.IsNullOrWhiteSpace(service))
+        {
+            return [];
+        }
+
+        await using var connection = await OpenConnectionAsync(cancellationToken);
+        const string sql = @"
+SELECT DISTINCT track.local_track_id
+FROM playlist_watch_track track
+JOIN playlist_watch_configured_sync_targets configured
+  ON configured.source = track.source
+ AND configured.source_id = track.source_id
+ AND configured.target = lower(@targetService)
+LEFT JOIN media_server_track_metadata metadata
+  ON metadata.track_id = track.local_track_id
+ AND lower(metadata.service) = lower(@targetService)
+WHERE track.local_track_id IS NOT NULL
+  AND NULLIF(TRIM(metadata.target_item_id), '') IS NULL
+  AND NOT EXISTS (
+      SELECT 1
+      FROM playlist_watch_target_membership membership
+      WHERE membership.source = track.source
+        AND membership.source_id = track.source_id
+        AND membership.track_source_id = track.track_source_id
+        AND lower(membership.target_service) = lower(@targetService)
+        AND lower(membership.sync_status) = 'playlist_synced')
+ORDER BY track.local_track_id;";
+        await using var command = new SqliteCommand(sql, connection);
+        command.Parameters.AddWithValue("targetService", service);
+        var trackIds = new List<long>();
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            trackIds.Add(reader.GetInt64(0));
+        }
+        return trackIds;
     }
 
     public async Task<LocalTrackIdentityDto?> GetLocalTrackIdentityAsync(
@@ -4948,14 +4992,14 @@ ON CONFLICT(track_id) DO UPDATE SET
         }
 
         await using var connection = await OpenConnectionAsync(cancellationToken);
-        var parameterNames = string.Join(", ", requestedPaths.Select(static (_, index) => $"@path{index}"));
-        await using var command = new SqliteCommand(
-            $"SELECT path, CAST(COALESCE(size, -1) AS TEXT) || '|' || COALESCE(mtime, '') FROM audio_file WHERE path IN ({parameterNames});",
-            connection);
-        for (var index = 0; index < requestedPaths.Count; index++)
-        {
-            command.Parameters.AddWithValue($"@path{index}", requestedPaths[index]);
-        }
+        // The IN list binds as one JSON parameter - the shared json_each pattern this
+        // repository already uses - so no SQL text is ever built from input.
+        const string sql = @"
+SELECT path, CAST(COALESCE(size, -1) AS TEXT) || '|' || COALESCE(mtime, '')
+FROM audio_file
+WHERE path IN (SELECT value FROM json_each(@pathsJson));";
+        await using var command = new SqliteCommand(sql, connection);
+        command.Parameters.AddWithValue("pathsJson", JsonSerializer.Serialize(requestedPaths));
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
@@ -8879,8 +8923,10 @@ ORDER BY name;";
         string? expectedPath, CancellationToken cancellationToken = default)
     {
         await using var connection = await OpenConnectionAsync(cancellationToken);
-        var column = background ? "preferred_background_path" : "preferred_image_path";
-        await using var command = new SqliteCommand($"UPDATE artist SET {column} = @path, updated_at = CURRENT_TIMESTAMP WHERE id = @artistId AND {column} IS @expected", connection);
+        var sql = background
+            ? "UPDATE artist SET preferred_background_path = @path, updated_at = CURRENT_TIMESTAMP WHERE id = @artistId AND preferred_background_path IS @expected"
+            : "UPDATE artist SET preferred_image_path = @path, updated_at = CURRENT_TIMESTAMP WHERE id = @artistId AND preferred_image_path IS @expected";
+        await using var command = new SqliteCommand(sql, connection);
         command.Parameters.AddWithValue("artistId", artistId);
         command.Parameters.AddWithValue("path", path);
         command.Parameters.AddWithValue("expected", (object?)expectedPath ?? DBNull.Value);
@@ -12194,21 +12240,7 @@ LIMIT 1;", connection);
             return null;
         }
 
-        return new BoomplayDeezerTrackMappingDto(
-            reader.GetString(0),
-            await reader.IsDBNullAsync(1, cancellationToken) ? null : reader.GetString(1),
-            await reader.IsDBNullAsync(2, cancellationToken) ? null : reader.GetString(2),
-            reader.GetString(3),
-            reader.GetString(4),
-            reader.GetString(5),
-            await reader.IsDBNullAsync(6, cancellationToken) ? null : reader.GetString(6),
-            await reader.IsDBNullAsync(7, cancellationToken) ? null : reader.GetInt32(7),
-            reader.GetString(8),
-            reader.GetString(9),
-            reader.GetString(10),
-            await reader.IsDBNullAsync(11, cancellationToken) ? null : reader.GetString(11),
-            await reader.IsDBNullAsync(12, cancellationToken) ? null : ParseDateTimeOffsetInvariant(reader.GetString(12)),
-            ParseDateTimeOffsetInvariant(reader.GetString(13)));
+        return await ReadBoomplayMappingAsync(reader, cancellationToken);
     }
 
     public async Task<IReadOnlyDictionary<string, BoomplayDeezerTrackMappingDto>> GetBoomplayDeezerTrackMappingsAsync(
@@ -12254,21 +12286,7 @@ LIMIT 1;", connection);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
-            var mapping = new BoomplayDeezerTrackMappingDto(
-                reader.GetString(0),
-                await reader.IsDBNullAsync(1, cancellationToken) ? null : reader.GetString(1),
-                await reader.IsDBNullAsync(2, cancellationToken) ? null : reader.GetString(2),
-                reader.GetString(3),
-                reader.GetString(4),
-                reader.GetString(5),
-                await reader.IsDBNullAsync(6, cancellationToken) ? null : reader.GetString(6),
-                await reader.IsDBNullAsync(7, cancellationToken) ? null : reader.GetInt32(7),
-                reader.GetString(8),
-                reader.GetString(9),
-                reader.GetString(10),
-                await reader.IsDBNullAsync(11, cancellationToken) ? null : reader.GetString(11),
-                await reader.IsDBNullAsync(12, cancellationToken) ? null : ParseDateTimeOffsetInvariant(reader.GetString(12)),
-                ParseDateTimeOffsetInvariant(reader.GetString(13)));
+            var mapping = await ReadBoomplayMappingAsync(reader, cancellationToken);
             mappings[mapping.BoomplayTrackId] = mapping;
         }
 
@@ -13015,6 +13033,42 @@ WHERE source = @source AND source_id = @sourceId;";
         return await QueryPlaylistWatchTrackSourceIdsAsync(sql, source, sourceId, cancellationToken);
     }
 
+    public async Task<IReadOnlyList<PlaylistWatchIgnoredTrackDto>> GetPlaylistWatchIgnoredTracksAsync(
+        CancellationToken cancellationToken = default)
+    {
+        if (!IsConfigured)
+        {
+            return Array.Empty<PlaylistWatchIgnoredTrackDto>();
+        }
+
+        const string sql = @"
+SELECT ignored.source,
+       ignored.source_id,
+       playlist.name,
+       ignored.track_source_id,
+       ignored.isrc
+FROM playlist_watch_ignore ignored
+JOIN playlist_watchlist playlist
+  ON playlist.source = ignored.source
+ AND playlist.source_id = ignored.source_id
+ORDER BY playlist.name COLLATE NOCASE, ignored.source, ignored.source_id, ignored.track_source_id;";
+        await using var connection = await OpenConnectionAsync(cancellationToken);
+        await using var command = new SqliteCommand(sql, connection);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        var rows = new List<PlaylistWatchIgnoredTrackDto>();
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            rows.Add(new PlaylistWatchIgnoredTrackDto(
+                reader.GetString(0),
+                reader.GetString(1),
+                reader.GetString(2),
+                reader.GetString(3),
+                reader.IsDBNull(4) ? null : reader.GetString(4)));
+        }
+
+        return rows;
+    }
+
     public async Task<IReadOnlyList<PlaylistWatchTrackStatusDto>> GetPlaylistWatchTrackStatusesAsync(
         string source,
         string sourceId,
@@ -13109,17 +13163,7 @@ ORDER BY CASE WHEN source_position IS NULL THEN 1 ELSE 0 END,
                 continue;
             }
 
-            var isrc = await reader.IsDBNullAsync(1, cancellationToken) ? null : reader.GetString(1);
-            var status = await reader.IsDBNullAsync(2, cancellationToken) ? string.Empty : reader.GetString(2);
-            var updatedAtText = await reader.IsDBNullAsync(3, cancellationToken) ? string.Empty : reader.GetString(3);
-            var updatedAt = string.IsNullOrWhiteSpace(updatedAtText)
-                ? DateTimeOffset.MinValue
-                : ParseDateTimeOffsetInvariant(updatedAtText);
-            var unavailableReason = await reader.IsDBNullAsync(4, cancellationToken) ? null : reader.GetString(4);
-            var unavailableSince = ReadNullableDateTimeOffset(reader, 5, cancellationToken);
-            var unavailableLastChecked = ReadNullableDateTimeOffset(reader, 6, cancellationToken);
-            var unavailableNextRetry = ReadNullableDateTimeOffset(reader, 7, cancellationToken);
-            var unavailableSettingsFingerprint = await reader.IsDBNullAsync(8, cancellationToken) ? null : reader.GetString(8);
+            var fields = await ReadWatchTrackStatusFieldsAsync(reader, cancellationToken);
             long? localTrackId = await reader.IsDBNullAsync(9, cancellationToken) ? null : reader.GetInt64(9);
             var identityStatus = await reader.IsDBNullAsync(10, cancellationToken) ? null : reader.GetString(10);
             var identityReason = await reader.IsDBNullAsync(11, cancellationToken) ? null : reader.GetString(11);
@@ -13135,14 +13179,14 @@ ORDER BY CASE WHEN source_position IS NULL THEN 1 ELSE 0 END,
             var missingTargetServices = await reader.IsDBNullAsync(21, cancellationToken) ? null : reader.GetString(21);
             statuses.Add(new PlaylistWatchTrackStatusDto(
                 trackSourceId,
-                isrc,
-                status,
-                updatedAt,
-                unavailableReason,
-                unavailableSince,
-                unavailableLastChecked,
-                unavailableNextRetry,
-                unavailableSettingsFingerprint,
+                fields.Isrc,
+                fields.Status,
+                fields.UpdatedAt,
+                fields.UnavailableReason,
+                fields.UnavailableSince,
+                fields.UnavailableLastChecked,
+                fields.UnavailableNextRetry,
+                fields.UnavailableFingerprint,
                 localTrackId,
                 identityStatus,
                 identityReason,
@@ -13159,6 +13203,47 @@ ORDER BY CASE WHEN source_position IS NULL THEN 1 ELSE 0 END,
         }
 
         return statuses;
+    }
+
+    public async Task<(bool Pending, bool Failed)> GetPlaylistWatchTargetIdentityWorkStateAsync(
+        string source,
+        string sourceId,
+        string targetService,
+        CancellationToken cancellationToken = default)
+    {
+        if (!TryNormalizePlaylistWatchKey(source, sourceId, out var normalizedSource, out var normalizedSourceId)
+            || string.IsNullOrWhiteSpace(targetService))
+        {
+            return (false, false);
+        }
+
+        await using var connection = await OpenConnectionAsync(cancellationToken);
+        const string sql = @"
+SELECT
+    COALESCE(SUM(CASE WHEN lower(outbox.status) IN ('pending','processing','retry') THEN 1 ELSE 0 END), 0),
+    COALESCE(SUM(CASE WHEN lower(outbox.status) = 'failed' THEN 1 ELSE 0 END), 0)
+FROM media_server_refresh_outbox outbox
+WHERE lower(outbox.target_service) = lower(@targetService)
+  AND json_valid(outbox.requested_track_ids_json)
+  AND EXISTS (
+      SELECT 1
+      FROM json_each(outbox.requested_track_ids_json) requested
+      JOIN playlist_watch_track track
+        ON track.local_track_id = CAST(requested.value AS INTEGER)
+      WHERE track.source = @source
+        AND track.source_id = @sourceId
+        AND track.local_track_id IS NOT NULL);";
+        await using var command = new SqliteCommand(sql, connection);
+        command.Parameters.AddWithValue(SourceField, normalizedSource);
+        command.Parameters.AddWithValue(SourceIdField, normalizedSourceId);
+        command.Parameters.AddWithValue("targetService", targetService.Trim().ToLowerInvariant());
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        if (!await reader.ReadAsync(cancellationToken))
+        {
+            return (false, false);
+        }
+
+        return (reader.GetInt64(0) > 0, reader.GetInt64(1) > 0);
     }
 
     public async Task UpdatePlaylistWatchTrackVerificationAsync(
@@ -13475,27 +13560,17 @@ LIMIT 1;";
                 continue;
             }
 
-            var matchedIsrc = await reader.IsDBNullAsync(1, cancellationToken) ? null : reader.GetString(1);
-            var status = await reader.IsDBNullAsync(2, cancellationToken) ? string.Empty : reader.GetString(2);
-            var updatedAtText = await reader.IsDBNullAsync(3, cancellationToken) ? string.Empty : reader.GetString(3);
-            var updatedAt = string.IsNullOrWhiteSpace(updatedAtText)
-                ? DateTimeOffset.MinValue
-                : ParseDateTimeOffsetInvariant(updatedAtText);
-            var unavailableReason = await reader.IsDBNullAsync(4, cancellationToken) ? null : reader.GetString(4);
-            var unavailableSince = ReadNullableDateTimeOffset(reader, 5, cancellationToken);
-            var unavailableLastChecked = ReadNullableDateTimeOffset(reader, 6, cancellationToken);
-            var unavailableNextRetry = ReadNullableDateTimeOffset(reader, 7, cancellationToken);
-            var unavailableSettingsFingerprint = await reader.IsDBNullAsync(8, cancellationToken) ? null : reader.GetString(8);
+            var fields = await ReadWatchTrackStatusFieldsAsync(reader, cancellationToken);
             statuses.Add(new PlaylistWatchTrackStatusDto(
                 matchedTrackSourceId,
-                matchedIsrc,
-                status,
-                updatedAt,
-                unavailableReason,
-                unavailableSince,
-                unavailableLastChecked,
-                unavailableNextRetry,
-                unavailableSettingsFingerprint));
+                fields.Isrc,
+                fields.Status,
+                fields.UpdatedAt,
+                fields.UnavailableReason,
+                fields.UnavailableSince,
+                fields.UnavailableLastChecked,
+                fields.UnavailableNextRetry,
+                fields.UnavailableFingerprint));
         }
 
         return statuses;
@@ -13940,14 +14015,8 @@ ON CONFLICT(source, source_id, track_source_id) DO UPDATE SET
             await using var command = new SqliteCommand(sql, connection, transaction);
             command.Parameters.AddWithValue(SourceField, normalizedSource);
             command.Parameters.AddWithValue(SourceIdField, normalizedSourceId);
-            command.Parameters.AddWithValue("trackSourceId", track.TrackSourceId.Trim());
-            command.Parameters.AddWithValue("isrc", (object?)track.Isrc ?? DBNull.Value);
-            command.Parameters.AddWithValue("sourcePosition", (object?)track.SourcePosition ?? DBNull.Value);
-            command.Parameters.AddWithValue("title", (object?)track.Title ?? DBNull.Value);
-            command.Parameters.AddWithValue("artist", (object?)track.Artist ?? DBNull.Value);
-            command.Parameters.AddWithValue("album", (object?)track.Album ?? DBNull.Value);
-            command.Parameters.AddWithValue("durationMs", (object?)track.DurationMs ?? DBNull.Value);
-            command.Parameters.AddWithValue("coverUrl", (object?)track.CoverUrl ?? DBNull.Value);
+            AddCoreTrackParameters(command, track.TrackSourceId.Trim(), track.Isrc, track.SourcePosition,
+                track.Title, track.Artist, track.Album, track.DurationMs, track.CoverUrl);
             command.Parameters.AddWithValue("candidateRevision", (object?)track.CandidateRevision ?? DBNull.Value);
             command.Parameters.AddWithValue("snapshotId", (object?)track.SnapshotId ?? DBNull.Value);
             command.Parameters.AddWithValue(
@@ -14024,14 +14093,8 @@ ON CONFLICT(source, source_id, track_source_id) DO UPDATE SET
             await using var command = new SqliteCommand(upsertSql, connection, transaction);
             command.Parameters.AddWithValue(SourceField, normalizedSource);
             command.Parameters.AddWithValue(SourceIdField, normalizedSourceId);
-            command.Parameters.AddWithValue("trackSourceId", track.TrackSourceId.Trim());
-            command.Parameters.AddWithValue("isrc", (object?)track.Isrc ?? DBNull.Value);
-            command.Parameters.AddWithValue("sourcePosition", (object?)track.SourcePosition ?? DBNull.Value);
-            command.Parameters.AddWithValue("title", (object?)track.Title ?? DBNull.Value);
-            command.Parameters.AddWithValue("artist", (object?)track.Artist ?? DBNull.Value);
-            command.Parameters.AddWithValue("album", (object?)track.Album ?? DBNull.Value);
-            command.Parameters.AddWithValue("durationMs", (object?)track.DurationMs ?? DBNull.Value);
-            command.Parameters.AddWithValue("coverUrl", (object?)track.CoverUrl ?? DBNull.Value);
+            AddCoreTrackParameters(command, track.TrackSourceId.Trim(), track.Isrc, track.SourcePosition,
+                track.Title, track.Artist, track.Album, track.DurationMs, track.CoverUrl);
             command.Parameters.AddWithValue("deezerId", (object?)track.DeezerId ?? DBNull.Value);
             command.Parameters.AddWithValue("mappingStatus", (object?)track.MappingStatus ?? DBNull.Value);
             command.Parameters.AddWithValue("snapshotId", (object?)track.SnapshotId ?? DBNull.Value);
@@ -15342,22 +15405,7 @@ ORDER BY CASE kind WHEN 'all' THEN 0 WHEN 'playlist' THEN 1 ELSE 2 END, updated_
         var requests = new List<WatchlistReconciliationRequestDto>();
         while (await reader.ReadAsync(cancellationToken))
         {
-            requests.Add(new WatchlistReconciliationRequestDto(
-                reader.GetString(0),
-                reader.GetString(1),
-                reader.GetString(2),
-                ParseUtcDateTimeOffsetInvariant(reader.GetString(3)),
-                ParseUtcDateTimeOffsetInvariant(reader.GetString(4)),
-                await reader.IsDBNullAsync(5, cancellationToken) ? "pending" : reader.GetString(5),
-                await reader.IsDBNullAsync(6, cancellationToken) ? 0 : reader.GetInt32(6),
-                await reader.IsDBNullAsync(7, cancellationToken) || string.IsNullOrWhiteSpace(reader.GetString(7))
-                    ? null
-                    : ParseUtcDateTimeOffsetInvariant(reader.GetString(7)),
-                await reader.IsDBNullAsync(8, cancellationToken) ? null : reader.GetString(8),
-                await reader.IsDBNullAsync(9, cancellationToken) ? null : ParseUtcDateTimeOffsetInvariant(reader.GetString(9)),
-                await reader.IsDBNullAsync(10, cancellationToken) ? null : reader.GetString(10),
-                reader.GetString(11), reader.GetString(12),
-                await reader.IsDBNullAsync(13, cancellationToken) ? null : reader.GetString(13)));
+            requests.Add(await ReadWatchlistReconciliationRequestAsync(reader, cancellationToken, applyDefaults: true));
         }
         return requests;
     }
@@ -15401,20 +15449,7 @@ RETURNING kind,source,identifier,created_at,updated_at,status,attempt_count,next
         var requests = new List<WatchlistReconciliationRequestDto>();
         while (await reader.ReadAsync(cancellationToken))
         {
-            requests.Add(new WatchlistReconciliationRequestDto(
-                reader.GetString(0),
-                reader.GetString(1),
-                reader.GetString(2),
-                ParseUtcDateTimeOffsetInvariant(reader.GetString(3)),
-                ParseUtcDateTimeOffsetInvariant(reader.GetString(4)),
-                reader.GetString(5),
-                reader.GetInt32(6),
-                await reader.IsDBNullAsync(7, cancellationToken) || string.IsNullOrWhiteSpace(reader.GetString(7)) ? null : ParseUtcDateTimeOffsetInvariant(reader.GetString(7)),
-                await reader.IsDBNullAsync(8, cancellationToken) ? null : reader.GetString(8),
-                await reader.IsDBNullAsync(9, cancellationToken) ? null : ParseUtcDateTimeOffsetInvariant(reader.GetString(9)),
-                await reader.IsDBNullAsync(10, cancellationToken) ? null : reader.GetString(10),
-                reader.GetString(11), reader.GetString(12),
-                await reader.IsDBNullAsync(13, cancellationToken) ? null : reader.GetString(13)));
+            requests.Add(await ReadWatchlistReconciliationRequestAsync(reader, cancellationToken, applyDefaults: false));
         }
         await reader.DisposeAsync();
         await transaction.CommitAsync(cancellationToken);
@@ -15772,19 +15807,20 @@ WHERE queue_uuid=@queueUuid;";
         ArgumentException.ThrowIfNullOrWhiteSpace(leaseOwner);
         await using var connection = await OpenConnectionAsync(cancellationToken);
         await using var transaction = (SqliteTransaction)await connection.BeginTransactionAsync(cancellationToken);
-        var excludedSql = excludeIds is { Count: > 0 }
-            ? " AND id NOT IN (SELECT value FROM json_each(@excludeIdsJson))"
-            : string.Empty;
-        await using var command = new SqliteCommand($@"
+        const string baseSql = @"
 UPDATE watchlist_finalization_outbox
 SET status='processing', lease_owner=@leaseOwner, lease_until_utc=@leaseUntilUtc, updated_at=CURRENT_TIMESTAMP
 WHERE id IN (
     SELECT id FROM watchlist_finalization_outbox
     WHERE ((lower(status) IN ('pending','retry') AND datetime(next_attempt_utc) <= datetime('now'))
-       OR (lower(status)='processing' AND datetime(lease_until_utc) <= datetime('now'))){excludedSql}
-    ORDER BY next_attempt_utc,id LIMIT @limit
+       OR (lower(status)='processing' AND datetime(lease_until_utc) <= datetime('now')))";
+        const string tail = @" ORDER BY next_attempt_utc,id LIMIT @limit
 )
-RETURNING id,queue_uuid,payload_json,final_file_paths_json,status,attempt_count,next_attempt_utc,lease_owner,lease_until_utc,last_error,updated_at;", connection, transaction);
+RETURNING id,queue_uuid,payload_json,final_file_paths_json,status,attempt_count,next_attempt_utc,lease_owner,lease_until_utc,last_error,updated_at;";
+        var sql = excludeIds is { Count: > 0 }
+            ? baseSql + " AND id NOT IN (SELECT value FROM json_each(@excludeIdsJson))" + tail
+            : baseSql + tail;
+        await using var command = new SqliteCommand(sql, connection, transaction);
         command.Parameters.AddWithValue("leaseOwner", leaseOwner.Trim());
         command.Parameters.AddWithValue("leaseUntilUtc", (DateTimeOffset.UtcNow + lease).ToString("O"));
         command.Parameters.AddWithValue("limit", Math.Clamp(limit, 1, 100));
@@ -23217,6 +23253,22 @@ ON CONFLICT(artist_id, server) DO UPDATE SET
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
+    public async Task<int> GetManualUnavailableCountAsync(
+        CancellationToken cancellationToken = default)
+    {
+        if (!IsConfigured)
+        {
+            return 0;
+        }
+
+        await using var connection = await OpenConnectionAsync(cancellationToken);
+        await using var command = new SqliteCommand(
+            "SELECT COUNT(*) FROM manual_unavailable_track;",
+            connection);
+        var result = await command.ExecuteScalarAsync(cancellationToken);
+        return result is null or DBNull ? 0 : Convert.ToInt32(result);
+    }
+
     public async Task<IReadOnlyList<ManualUnavailableTrackDto>> GetManualUnavailableTracksAsync(
         CancellationToken cancellationToken = default)
     {
@@ -23673,7 +23725,106 @@ WHERE id = @id
         }
     }
 
+    private sealed record WatchTrackStatusFields(
+        string? Isrc,
+        string Status,
+        DateTimeOffset UpdatedAt,
+        string? UnavailableReason,
+        DateTimeOffset? UnavailableSince,
+        DateTimeOffset? UnavailableLastChecked,
+        DateTimeOffset? UnavailableNextRetry,
+        string? UnavailableFingerprint);
+
+    private static async Task<WatchTrackStatusFields> ReadWatchTrackStatusFieldsAsync(
+        SqliteDataReader reader,
+        CancellationToken cancellationToken)
+    {
+        var isrc = await reader.IsDBNullAsync(1, cancellationToken) ? null : reader.GetString(1);
+        var status = await reader.IsDBNullAsync(2, cancellationToken) ? string.Empty : reader.GetString(2);
+        var updatedAtText = await reader.IsDBNullAsync(3, cancellationToken) ? string.Empty : reader.GetString(3);
+        var updatedAt = string.IsNullOrWhiteSpace(updatedAtText)
+            ? DateTimeOffset.MinValue
+            : ParseDateTimeOffsetInvariant(updatedAtText);
+        var unavailableReason = await reader.IsDBNullAsync(4, cancellationToken) ? null : reader.GetString(4);
+        var unavailableSince = ReadNullableDateTimeOffset(reader, 5, cancellationToken);
+        var unavailableLastChecked = ReadNullableDateTimeOffset(reader, 6, cancellationToken);
+        var unavailableNextRetry = ReadNullableDateTimeOffset(reader, 7, cancellationToken);
+        var unavailableSettingsFingerprint = await reader.IsDBNullAsync(8, cancellationToken) ? null : reader.GetString(8);
+        return new WatchTrackStatusFields(isrc, status, updatedAt, unavailableReason,
+            unavailableSince, unavailableLastChecked, unavailableNextRetry, unavailableSettingsFingerprint);
+    }
+
+    private static async Task<WatchlistReconciliationRequestDto> ReadWatchlistReconciliationRequestAsync(
+        SqliteDataReader reader,
+        CancellationToken cancellationToken,
+        bool applyDefaults)
+    {
+        var status = applyDefaults && await reader.IsDBNullAsync(5, cancellationToken)
+            ? "pending"
+            : reader.GetString(5);
+        var attemptCount = applyDefaults && await reader.IsDBNullAsync(6, cancellationToken)
+            ? 0
+            : reader.GetInt32(6);
+        var nextAttempt = await reader.IsDBNullAsync(7, cancellationToken) || string.IsNullOrWhiteSpace(reader.GetString(7))
+            ? (DateTimeOffset?)null
+            : ParseUtcDateTimeOffsetInvariant(reader.GetString(7));
+        return new WatchlistReconciliationRequestDto(
+            reader.GetString(0),
+            reader.GetString(1),
+            reader.GetString(2),
+            ParseUtcDateTimeOffsetInvariant(reader.GetString(3)),
+            ParseUtcDateTimeOffsetInvariant(reader.GetString(4)),
+            status,
+            attemptCount,
+            nextAttempt,
+            await reader.IsDBNullAsync(8, cancellationToken) ? null : reader.GetString(8),
+            await reader.IsDBNullAsync(9, cancellationToken) ? null : ParseUtcDateTimeOffsetInvariant(reader.GetString(9)),
+            await reader.IsDBNullAsync(10, cancellationToken) ? null : reader.GetString(10),
+            reader.GetString(11), reader.GetString(12),
+            await reader.IsDBNullAsync(13, cancellationToken) ? null : reader.GetString(13));
+    }
+
+    private static void AddCoreTrackParameters(
+        SqliteCommand command,
+        string trackSourceId,
+        object? isrc,
+        object? sourcePosition,
+        object? title,
+        object? artist,
+        object? album,
+        object? durationMs,
+        object? coverUrl)
+    {
+        command.Parameters.AddWithValue("trackSourceId", trackSourceId);
+        command.Parameters.AddWithValue("isrc", isrc ?? DBNull.Value);
+        command.Parameters.AddWithValue("sourcePosition", sourcePosition ?? DBNull.Value);
+        command.Parameters.AddWithValue("title", title ?? DBNull.Value);
+        command.Parameters.AddWithValue("artist", artist ?? DBNull.Value);
+        command.Parameters.AddWithValue("album", album ?? DBNull.Value);
+        command.Parameters.AddWithValue("durationMs", durationMs ?? DBNull.Value);
+        command.Parameters.AddWithValue("coverUrl", coverUrl ?? DBNull.Value);
+    }
+
     private sealed record FolderRoot(long Id, string Root, string RootPath);
+
+    private static async Task<BoomplayDeezerTrackMappingDto> ReadBoomplayMappingAsync(
+        SqliteDataReader reader,
+        CancellationToken cancellationToken)
+        => new BoomplayDeezerTrackMappingDto(
+        reader.GetString(0),
+        await reader.IsDBNullAsync(1, cancellationToken) ? null : reader.GetString(1),
+        await reader.IsDBNullAsync(2, cancellationToken) ? null : reader.GetString(2),
+        reader.GetString(3),
+        reader.GetString(4),
+        reader.GetString(5),
+        await reader.IsDBNullAsync(6, cancellationToken) ? null : reader.GetString(6),
+        await reader.IsDBNullAsync(7, cancellationToken) ? null : reader.GetInt32(7),
+        reader.GetString(8),
+        reader.GetString(9),
+        reader.GetString(10),
+        await reader.IsDBNullAsync(11, cancellationToken) ? null : reader.GetString(11),
+        await reader.IsDBNullAsync(12, cancellationToken) ? null : ParseDateTimeOffsetInvariant(reader.GetString(12)),
+        ParseDateTimeOffsetInvariant(reader.GetString(13)));
 }
 
 public sealed record ArtistMetadataPolicyDto(

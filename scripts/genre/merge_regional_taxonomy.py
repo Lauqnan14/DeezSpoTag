@@ -26,6 +26,22 @@ from pathlib import Path
 # tree alone; the research scratch file it used to live in is ignored.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from build_genre_taxonomy import parse_era
+from clean_association_research import (
+    ERA_OVERRIDES, INVALID_PLACES, canonical_era_label, clean_labels, merge_ranges,
+)
+from world_geography import REGION_ALIASES, build_world_geography, normalize_term_geography, slug as geo_slug
+
+
+def clean_era_after_parsing(text: str, term_id: str | None = None) -> dict | None:
+    """Keep the range parser's work, but store one numeric span."""
+    era = parse_era(text)
+    if era is None or not era.get("ranges"):
+        if term_id not in ERA_OVERRIDES:
+            return None
+        era = {"ranges": [dict(item) for item in ERA_OVERRIDES[term_id]]}
+    era["ranges"] = merge_ranges(era["ranges"])
+    era["label"] = canonical_era_label(era)
+    return era
 
 
 def load_workbook(path, read_only=False, data_only=False):
@@ -49,6 +65,13 @@ SHEETS = (
     "North America Core Taxonomy",
     "Latin America Core Taxonomy",
     "Europe Core Taxonomy",
+)
+EVIDENCE_SHEETS = (
+    "Research Evidence",
+    "Africa Research Evidence",
+    "North America Research Evidence",
+    "Latin America Research Evidence",
+    "Europe Research Evidence",
 )
 MUSICAL = {"Genre", "Style"}
 HELD_KINDS = {"Context", "Language", "Scene"}
@@ -81,17 +104,6 @@ TOKEN_SLUGS = {
 # ---------------------------------------------------------------------------
 # Geography derivation
 # ---------------------------------------------------------------------------
-
-# Display names the slug-to-title rule cannot produce on its own.
-COUNTRY_DISPLAY_OVERRIDES = {
-    "aland-islands": "Åland Islands",
-    "curacao": "Curaçao",
-    "cote-d-ivoire": "Côte d'Ivoire",
-    "drc": "DR Congo",
-    "reunion": "Réunion",
-    "sao-tome-and-principe": "São Tomé and Príncipe",
-    "us-virgin-islands": "U.S. Virgin Islands",
-}
 
 # Extra spellings the Location prose is allowed to name a country by. Keys are
 # word tuples in fold form; they are matched longest-first alongside the display
@@ -179,16 +191,6 @@ def fold_word(word: str) -> str:
     return "".join(ch for ch in stripped.lower() if ch.isalnum())
 
 
-def title_country(slug: str) -> str:
-    words = []
-    for index, part in enumerate(slug.split("-")):
-        if index and part in {"and", "of", "the"}:
-            words.append(part)
-        else:
-            words.append(part[:1].upper() + part[1:] if part else part)
-    return " ".join(words)
-
-
 def tokenize(text: str) -> list[dict]:
     """Words of a Location value, with clause, parenthesis and hyphen structure.
 
@@ -264,7 +266,7 @@ def tokenize(text: str) -> list[dict]:
     return tokens
 
 
-def build_country_phrases(countries: dict[str, str]) -> dict[tuple[str, ...], str]:
+def build_country_phrases(countries: dict[str, str], details=None) -> dict[tuple[str, ...], str]:
     phrases: dict[tuple[str, ...], str] = {}
 
     def add(words: list[str], slug: str) -> None:
@@ -280,6 +282,8 @@ def build_country_phrases(countries: dict[str, str]) -> dict[tuple[str, ...], st
         add(slug.split("-"), slug)
         for alias in COUNTRY_ALIASES.get(slug, []):
             add(list(alias), slug)
+        for alias in (details or {}).get(slug, {}).get("aliases", []):
+            add(alias.split(), slug)
     return phrases
 
 
@@ -469,12 +473,11 @@ def remember_place(places: dict[str, dict], place: dict) -> None:
             entry["countries"].append(slug)
 
 
-def derive_geo(workbook_path: Path) -> dict:
+def derive_geo(workbook_path: Path, existing_countries: dict) -> dict:
     """Countries, places and the per-clause review for the whole workbook.
 
-    Countries come from the Member Countries columns. Places come from the
-    Location prose of verified rows. The two vocabularies must stay disjoint: a
-    value is either a country or a place, never both.
+    The pinned world catalog resolves Member Countries and country mentions in
+    Location prose. The remaining place names stay in a disjoint vocabulary.
     """
     workbook = load_workbook(workbook_path, read_only=True, data_only=True)
     country_slugs: dict[str, list[str]] = {}
@@ -492,13 +495,19 @@ def derive_geo(workbook_path: Path) -> dict:
                     country_slugs[part].append(term_id)
     workbook.close()
 
-    countries = {
-        slug: COUNTRY_DISPLAY_OVERRIDES.get(slug, title_country(slug))
-        for slug in sorted(country_slugs)
+    geography = build_world_geography({**PROSE_COUNTRIES, **existing_countries})
+    countries = geography["countries"]
+    details = geography["countryDetails"]
+    aliases = {
+        geo_slug(name): key
+        for key, country in details.items()
+        for name in [countries[key], *country.get("aliases", [])]
     }
-    for slug, name in PROSE_COUNTRIES.items():
-        countries.setdefault(slug, name)
-    phrases = build_country_phrases(countries)
+    aliases.update({key: key for key in countries})
+    unknown = country_slugs.keys() - aliases.keys()
+    if unknown:
+        raise SystemExit(f"Unknown country IDs in the workbook: {sorted(unknown)}")
+    phrases = build_country_phrases(countries, details)
 
     places: dict[str, dict] = {}
     clauses: dict[str, dict] = {}
@@ -510,7 +519,7 @@ def derive_geo(workbook_path: Path) -> dict:
                 continue
             analysis = analyse_location(location, phrases)
             column_parts = [
-                part.strip() for part in clean(row.get("Member Countries")).split(";") if part.strip()
+                aliases[part.strip()] for part in clean(row.get("Member Countries")).split(";") if part.strip()
             ]
             extras = [slug for slug in analysis["countries"] if slug not in column_parts]
             missing = [slug for slug in column_parts if slug not in analysis["countries"]]
@@ -539,7 +548,8 @@ def derive_geo(workbook_path: Path) -> dict:
         raise SystemExit(f"Geo vocabularies overlap; a value cannot be both place and country: {overlap}")
 
     return {
-        "countries": countries,
+        **geography,
+        "countryAliases": aliases,
         "places": places,
         "clauses": [dict(clause, location=location) for location, clause in sorted(clauses.items())],
     }
@@ -590,15 +600,24 @@ def read_rows(workbook, name: str) -> list[dict]:
     return parsed
 
 
-def map_regions(tokens: list[str]) -> list[str]:
+def map_regions(tokens: list[str], geography: dict) -> list[str]:
     slugs = []
-    unknown = [token for token in tokens if token not in TOKEN_SLUGS]
-    if unknown:
-        raise SystemExit(f"Region token has no fold onto the app's region tabs: {unknown}")
+    established_tabs = {REGION_ALIASES.get(key, key): tabs for key, tabs in TOKEN_SLUGS.items()}
+    established_tabs.update({
+        "central-asia": ("central-asia",), "east-asia": ("east-asia",),
+        "south-asia": ("south-asia",), "southeast-asia": ("southeast-asia",),
+        "oceania": ("oceania-pacific",),
+    })
     for token in tokens:
-        for slug in TOKEN_SLUGS[token]:
-            if slug not in slugs:
-                slugs.append(slug)
+        region = geo_slug(token)
+        region = geography["regionAliases"].get(region, region)
+        if region not in geography["regions"]:
+            raise SystemExit(f"Unknown region in the workbook: {token}")
+        while region and region not in established_tabs:
+            region = geography["regions"][region].get("parent")
+        for tab in established_tabs.get(region, ()):
+            if tab not in slugs:
+                slugs.append(tab)
     return slugs
 
 
@@ -637,7 +656,37 @@ def geo_of(group: list[dict], phrases: dict[tuple[str, ...], str]) -> dict:
     }
 
 
-def research_of(group: list[dict], phrases: dict[tuple[str, ...], str]) -> dict:
+def read_findings(workbook) -> dict[str, str]:
+    """The audited Research finding text, one per term.
+
+    Only the finding is read. The workbook's Independent Source columns are
+    evidence for the auditor and are never imported: sources are not allowed in
+    the app.
+    """
+    grouped = defaultdict(list)
+    for sheet in EVIDENCE_SHEETS:
+        if sheet not in workbook.sheetnames:
+            continue
+        for row in read_rows(workbook, sheet):
+            term_id = clean(row.get("Runtime ID") or row.get("ID"))
+            if term_id:
+                grouped[term_id].append(row)
+    findings = {}
+    for term_id, rows in grouped.items():
+        verified = [row for row in rows
+                    if clean(row.get("Research Status")).lower() == "verified"] or rows
+        finding = clean(verified[0].get("Research finding"))
+        if finding:
+            findings[term_id] = finding
+    return findings
+
+
+def research_of(
+    group: list[dict],
+    phrases: dict[tuple[str, ...], str],
+    finding: str | None = None,
+    term_id: str | None = None,
+) -> dict:
     verified = [row for row in group if clean(row.get("Research Status")).lower() == "verified"] or group
     row = verified[0]
     tokens = []
@@ -649,13 +698,16 @@ def research_of(group: list[dict], phrases: dict[tuple[str, ...], str]) -> dict:
     geo = geo_of([item for item in group if clean(item.get("Research Status")).lower() == "verified"], phrases)
     research = {
         "status": clean(row.get("Research Status")) or "Verified",
-        "label": clean(row.get("Label")) or None,
-        "era": parse_era(clean(row.get("Era"))),
+        "labels": clean_labels(clean(row.get("Label"))),
+        "era": clean_era_after_parsing(clean(row.get("Era")), term_id),
         "regionTokens": tokens,
         "researchedKind": clean(row.get("Runtime Kind")) or None,
     }
+    if finding:
+        research["finding"] = finding
     if geo["places"]:
-        research["places"] = [place["slug"] for place in geo["places"]]
+        research["places"] = [place["slug"] for place in geo["places"]
+                              if place["slug"] not in INVALID_PLACES]
     if geo["memberCountries"]:
         research["memberCountries"] = geo["memberCountries"]
     return research
@@ -714,10 +766,12 @@ def merge(catalog_path: Path, workbook_path: Path, output_path: Path, geo_path: 
     previous_counts = dict(catalog.get("counts") or {})
     previous_version = catalog.get("version")
 
-    geo = derive_geo(workbook_path)
-    phrases = build_country_phrases(geo["countries"])
+    existing_geo = json.loads(geo_path.read_text(encoding="utf-8")) if geo_path.exists() else {}
+    geo = derive_geo(workbook_path, existing_geo.get("countries", {}))
+    phrases = build_country_phrases(geo["countries"], geo["countryDetails"])
 
     workbook = load_workbook(workbook_path, read_only=True, data_only=True)
+    findings = read_findings(workbook)
     grouped = defaultdict(list)
     for sheet in SHEETS:
         for row in read_rows(workbook, sheet):
@@ -742,7 +796,7 @@ def merge(catalog_path: Path, workbook_path: Path, output_path: Path, geo_path: 
             continue
         kinds = {clean(row.get("Runtime Kind")) for row in verified}
         musical = [row for row in verified if clean(row.get("Runtime Kind")) in MUSICAL]
-        research = research_of(verified, phrases)
+        research = research_of(verified, phrases, findings.get(term_id), term_id)
         if not musical:
             if term_id in by_id:
                 by_id[term_id]["research"] = research
@@ -771,7 +825,7 @@ def merge(catalog_path: Path, workbook_path: Path, output_path: Path, geo_path: 
                 part = part.strip()
                 if part and part not in tokens:
                     tokens.append(part)
-        mapped = map_regions(tokens)
+        mapped = map_regions(tokens, geo)
         existing = by_id.get(term_id)
         if existing is None:
             regions = mapped
@@ -928,6 +982,13 @@ def merge(catalog_path: Path, workbook_path: Path, output_path: Path, geo_path: 
             alias_map[key] = {"value": alias, "target": term["id"]}
 
     terms = sorted(by_id.values(), key=lambda term: term["id"])
+    normalize_term_geography(terms, geo)
+    for term in terms:
+        research = term.get("research") or {}
+        if research.get("memberCountries"):
+            research["memberCountries"] = list(dict.fromkeys(
+                geo["countryAliases"].get(value, value) for value in research["memberCountries"]
+            ))
     genres = sum(1 for term in terms if term.get("kind") == "Genre")
     styles = sum(1 for term in terms if term.get("kind") == "Style")
     parent_edges = sum(len(term.get("parentIds") or []) for term in terms)
@@ -994,11 +1055,7 @@ def merge(catalog_path: Path, workbook_path: Path, output_path: Path, geo_path: 
         used_places.update(research.get("places") or [])
     missing_countries = sorted(used_countries - set(geo["countries"]))
     if missing_countries:
-        # A stored country slug has to resolve. These are reported, not guessed
-        # into a different country; the display name is the slug's own title.
-        print("countries stored but absent from the workbook vocabulary:", missing_countries)
-        for slug in missing_countries:
-            geo["countries"][slug] = COUNTRY_DISPLAY_OVERRIDES.get(slug, title_country(slug))
+        raise SystemExit(f"Countries stored without a catalog entry: {missing_countries}")
     missing_places = sorted(slug for slug in used_places if slug not in geo["places"])
     if missing_places:
         raise SystemExit(f"Places stored without a catalog entry: {missing_places[:30]}")
@@ -1009,7 +1066,7 @@ def merge(catalog_path: Path, workbook_path: Path, output_path: Path, geo_path: 
     geo_document = {
         "version": VERSION,
         "source": {"file": workbook_path.name, "sha256": source_hash},
-        "countries": dict(sorted(geo["countries"].items())),
+        **{key: geo[key] for key in ("geographySource", "countries", "countryDetails", "regions", "regionAliases")},
         "places": {
             slug: {"name": place["name"], "countries": sorted(place["countries"])}
             for slug, place in sorted(geo["places"].items())

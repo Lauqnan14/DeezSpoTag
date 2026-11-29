@@ -138,6 +138,36 @@ public sealed class StyleConstructionEvidenceTest
     }
 
     [Fact]
+    public void LegacyFallbackObservationsCannotAuthorizeConstruction()
+    {
+        // A preserved original is a compatibility carry-forward, not verified
+        // evidence read from the file. Even an explicit mapping or rule attached
+        // to that fallback value must not promote it to file authority.
+        GenreTagObservation[] fallback =
+            [new("Hip-Hop", PersonalGenreTaxonKind.Genre, 0, GenreObservationOrigin.PreservedOriginal)];
+        var mapped = Build(fallback, mappings: [new(1, "Hip-Hop", "hip-hop")]);
+        var ruled = Build(fallback, rules: [new(2, "Hip-Hop", "hip-hop")]);
+
+        Assert.Empty(mapped.SemanticFacts);
+        Assert.Empty(ruled.SemanticFacts);
+        Assert.DoesNotContain(mapped.SemanticFacts, fact => fact.Origin == ConstructionEvidenceOrigin.ExplicitFile);
+    }
+
+    [Fact]
+    public void PublisherCreditTextIsNeverConstructionEvidence()
+    {
+        // Record-label and music-publisher credits are display/compatibility
+        // values. They carry no canonical taxonomy identity, so no fact — and
+        // therefore no qualified construction predicate — can be built from them.
+        var snapshot = Build([
+            new("Universal Music Publishing", PersonalGenreTaxonKind.Context),
+            new("Music Publishing Co", PersonalGenreTaxonKind.Scene)
+        ]);
+
+        Assert.Empty(snapshot.SemanticFacts);
+    }
+
+    [Fact]
     public void ContextOnlyMappingQualifiesOnlyWhenTheTargetHasACanonicalContextIdentity()
     {
         var valid = Build([new("local context", PersonalGenreTaxonKind.Genre)],

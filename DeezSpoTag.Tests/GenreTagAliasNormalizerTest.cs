@@ -36,7 +36,7 @@ public sealed class GenreTagAliasNormalizerTest
     }
 
     [Fact]
-    public void NormalizeAndExpandValues_SplitsAndNormalizesTokens_WhenWholeAliasDoesNotExist()
+    public void NormalizeAndExpandValues_KeepsCompositeWholeWhenNoUserDecisionExists()
     {
         var aliasMap = GenreTagAliasNormalizer.BuildAliasMap(
         [
@@ -52,7 +52,7 @@ public sealed class GenreTagAliasNormalizerTest
             aliasMap,
             splitComposite: true);
 
-        Assert.Equal(["HipHop", "Pop"], values);
+        Assert.Equal(["Hip-Hop/Pop"], values);
     }
 
     [Fact]
@@ -156,7 +156,7 @@ public sealed class GenreTagAliasNormalizerTest
             splitComposite: true,
             BlockedGenres);
 
-        Assert.Equal(["Rap", "HipHop", "Pop"], values);
+        Assert.Equal(["Rap/Pop", "HipHop"], values);
     }
 
     [Fact]
@@ -173,7 +173,7 @@ public sealed class GenreTagAliasNormalizerTest
             aliasMap,
             splitComposite: true);
 
-        Assert.Equal(["Funk", "Soul"], values);
+        Assert.Equal(["Funk / Soul"], values);
     }
 
     [Fact]
@@ -194,7 +194,7 @@ public sealed class GenreTagAliasNormalizerTest
             splitComposite: true,
             BlockedGenres);
 
-        Assert.Equal(["HipHop", "Pop"], values);
+        Assert.Equal(["Hip-Hop/Pop", "HipHop", "Pop"], values);
     }
 
     [Fact]
@@ -210,7 +210,7 @@ public sealed class GenreTagAliasNormalizerTest
     {
         var values = GenreTagAliasNormalizer.NormalizeBlockedValues(null);
 
-        Assert.Equal(["other", "others", "Worldwide"], values);
+        Assert.Equal(GenreTagAliasNormalizer.DefaultBlockedGenres, values);
     }
 
     [Fact]

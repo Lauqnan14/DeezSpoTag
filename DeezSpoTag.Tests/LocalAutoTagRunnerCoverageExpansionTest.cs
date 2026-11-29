@@ -33,7 +33,28 @@ public sealed class LocalAutoTagRunnerCoverageExpansionTest
 
     private static T InvokeStatic<T>(string methodName, params object?[] args)
     {
-        return (T)(RunnerMethod(methodName).Invoke(null, args)
+        var methods = typeof(LocalAutoTagRunner).GetMethods(BindingFlags.NonPublic | BindingFlags.Static)
+            .Concat(typeof(LocalAutoTagRunner).Assembly.GetTypes()
+                .Where(type => type.Name == typeof(LocalAutoTagRunner).Name && type != typeof(LocalAutoTagRunner))
+                .SelectMany(type => type.GetMethods(BindingFlags.NonPublic | BindingFlags.Static)))
+            .Where(method => method.Name == methodName && method.GetParameters().Length == args.Length)
+            .ToArray();
+        var method = methods.FirstOrDefault(candidate =>
+        {
+            var parameters = candidate.GetParameters();
+            for (var index = 0; index < parameters.Length; index++)
+            {
+                var argument = args[index];
+                if (argument is null) continue;
+                var expected = parameters[index].ParameterType;
+                if (!expected.IsInstanceOfType(argument) && !(expected.IsGenericType && argument.GetType().IsGenericType))
+                {
+                    return false;
+                }
+            }
+            return true;
+        }) ?? throw new InvalidOperationException($"LocalAutoTagRunner.{methodName} not found.");
+        return (T)(method.Invoke(null, args)
             ?? throw new InvalidOperationException($"LocalAutoTagRunner.{methodName} returned null."));
     }
 
@@ -619,7 +640,7 @@ public sealed class LocalAutoTagRunnerCoverageExpansionTest
         Assert.Contains("? validationInfo", runnerSource, StringComparison.Ordinal);
         Assert.Contains("trustSourceIdentity: identityIsTrusted", runnerSource, StringComparison.Ordinal);
         Assert.Contains("var match = await ResolvePlatformMatchAsync(context, matchInfo);", runnerSource, StringComparison.Ordinal);
-        Assert.Contains("RestoreTrustedCoreIdentity(original, working, file);", runnerSource, StringComparison.Ordinal);
+        Assert.Contains("RestoreTrustedCoreIdentity(plan.OriginalManualInfo[index], plan.ResolvedManualInfo[index], plan.Files[index]);", runnerSource, StringComparison.Ordinal);
         Assert.Contains("plan.OriginalManualInfo[index] = CloneAudioInfo(original);", runnerSource, StringComparison.Ordinal);
         Assert.Contains("HasTrustworthyEmbeddedIdentity(validationInfo, context.File)", runnerSource, StringComparison.Ordinal);
         Assert.Contains("usedShazamForStatus", runnerSource, StringComparison.Ordinal);
@@ -706,14 +727,14 @@ public sealed class LocalAutoTagRunnerCoverageExpansionTest
         var normalized = InvokeStatic<List<string>>(
             "NormalizeStyleValues",
             new[] { "Synthwave, New Wave", "Synthwave", "New Wave" },
-            ", ");
+            ", ", null, null, false, null, null);
 
         Assert.Equal(new[] { "Synthwave", "New Wave" }, normalized);
 
         var normalizedLegacyVorbis = InvokeStatic<List<string>>(
             "NormalizeStyleValues",
             new[] { "Synthwave, New Wave", "Synthwave" },
-            string.Empty);
+            string.Empty, null, null, false, null, null);
 
         Assert.Equal(new[] { "Synthwave", "New Wave" }, normalizedLegacyVorbis);
     }
@@ -723,10 +744,14 @@ public sealed class LocalAutoTagRunnerCoverageExpansionTest
     {
         var source = PartialSourceReader.ReadTypeSource("DeezSpoTag.Web", "Services", "AutoTag", "LocalAutoTagRunner.cs");
 
-        Assert.Contains(
-            "genres = GenreTagAliasNormalizer.DedupeValues(genres, context.GenreBlockList);",
-            source,
-            StringComparison.Ordinal);
+        var body = ExtractMethodBody(source, "private static void ApplyGenreAndStyleTagWrites");
+        var capitalize = body.IndexOf("CapitalizeWithExplicitSpellings(", StringComparison.Ordinal);
+        var finalNormalization = body.IndexOf("GenreWriteAddsNothing(", capitalize, StringComparison.Ordinal);
+
+        Assert.True(capitalize >= 0, "genre formatting must remain in the writer");
+        Assert.True(finalNormalization > capitalize,
+            "formatting must run before the no-op decision, preserving explicit OriginalNames");
+        Assert.Contains("context.GenreIsAtomic", body, StringComparison.Ordinal);
     }
 
     [Fact]

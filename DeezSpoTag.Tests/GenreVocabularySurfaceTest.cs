@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using DeezSpoTag.Services.Genre;
 using Microsoft.Extensions.Configuration;
@@ -97,8 +98,8 @@ public sealed class GenreVocabularySurfaceTest : IDisposable
                 $"'{taxon.Id}' provenance must come from the user's own list.");
         }
 
-        Assert.False(customIds.Contains("rap"));
-        Assert.False(customIds.Contains("bongo-flava"));
+        Assert.DoesNotContain("rap", customIds);
+        Assert.DoesNotContain("bongo-flava", customIds);
     }
 
     // ------------------------------------------------------------------ the shipped guards
@@ -234,6 +235,156 @@ public sealed class GenreVocabularySurfaceTest : IDisposable
         Assert.Contains("byId('pgTaxonName').value = taxon.name", script);
     }
 
+    [Fact]
+    public async Task InheritedNormalizationChoicesMarkTheirTargetsCustomWithoutChangingOtherTerms()
+    {
+        var store = NewStore();
+        await store.SaveSettingsAsync(new PersonalGenreSettings(
+            Consolidations: [new PersonalGenreConsolidation("Legacy soul", "soul", "My Soul")],
+            SplitRules: [new PersonalGenreSplitRule("My combined sound", ["Rap", "Hip-Hop"])]));
+        var service = new DeezSpoTag.Web.Services.PersonalGenreService(store, null!,
+            Microsoft.Extensions.Logging.Abstractions.NullLogger<DeezSpoTag.Web.Services.PersonalGenreService>.Instance);
+        var controller = new DeezSpoTag.Web.Controllers.Api.PersonalGenreApiController(service);
+        var response = Assert.IsType<Microsoft.AspNetCore.Mvc.OkObjectResult>(await controller.GetTaxonomy(default));
+        var json = JsonSerializer.SerializeToElement(response.Value,
+            new JsonSerializerOptions(JsonSerializerDefaults.Web));
+        var taxa = json.GetProperty("taxa").EnumerateArray().ToList();
+        foreach (var id in new[] { "soul", "rap", "hip-hop" })
+            Assert.Equal("custom", taxa.Single(item => item.GetProperty("id").GetString() == id).GetProperty("origin").GetString());
+        Assert.NotEqual("custom", taxa.Single(item => item.GetProperty("id").GetString() == "jazz").GetProperty("origin").GetString());
+        Assert.Empty(await store.GetCustomTaxaAsync());
+    }
+
+    // ------------------------------------------------------------------ the writing surface
+
+    /// <summary>
+    /// The vocabulary keeps its one open creation form and its one row editor. The
+    /// legacy alias toggle is hidden and the blocked list is a read-only legacy view,
+    /// because original names and aliases are always authoritative.
+    /// </summary>
+    [Fact]
+    public void WritingRulesDoNotReintroduceASecondCreationOrNormalizationFlow()
+    {
+        var markup = File.ReadAllText(RepoFile("DeezSpoTag.Web", "Views", "Shared", "_GenreIntelligence.cshtml"));
+        var script = File.ReadAllText(RepoFile("DeezSpoTag.Web", "wwwroot", "js", "personal-genre.js"));
+
+        Assert.Contains("id=\"pgWritingRules\"", markup, StringComparison.Ordinal);
+        Assert.Single(Regex.Matches(markup, "id=\"pgTaxonForm\""));
+        Assert.Empty(Regex.Matches(markup, "id=\"pgVocabularyOptionForm\""));
+        foreach (var value in new[] { "genre", "style", "label", "era", "place", "country" })
+        {
+            Assert.Contains("<option value=\"" + value + "\">", markup, StringComparison.Ordinal);
+        }
+        Assert.Single(Regex.Matches(markup, "id=\"pgAdvancedCompositeNormalization\""));
+
+        Assert.Contains("id=\"pgNormalizeGenreTags\" type=\"checkbox\" checked=\"checked\" hidden=\"hidden\" disabled=\"disabled\"", markup, StringComparison.Ordinal);
+        Assert.Contains("id=\"pgGenreBlockList\" rows=\"4\"", markup, StringComparison.Ordinal);
+        Assert.DoesNotContain("Add Genre", markup, StringComparison.Ordinal);
+        Assert.DoesNotContain("Add Style", markup, StringComparison.Ordinal);
+
+        // The row editors still promote aliases and flag combined values at the
+        // top of the one shared table.
+        Assert.Contains("id=\"pgCompositeReviewBody\"", markup, StringComparison.Ordinal);
+        Assert.Contains("data-pg-make-original", script, StringComparison.Ordinal);
+        Assert.Contains("advancedCompositeNormalization: byId('pgAdvancedCompositeNormalization')?.checked === true", script, StringComparison.Ordinal);
+        Assert.DoesNotContain("normalizeGenreTags: true", script, StringComparison.Ordinal);
+        Assert.Contains("function collectBlockList()", script, StringComparison.Ordinal);
+        Assert.Contains("genreTagBlockList: collectBlockList()", script, StringComparison.Ordinal);
+        Assert.Contains("blocked !== savedBlockList.join('\\n')", script, StringComparison.Ordinal);
+        Assert.Contains("await saveSettings(collectSettings());", script, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void VocabularyWritingRulesAndBlockListShareOneSaveButton()
+    {
+        var markup = File.ReadAllText(RepoFile("DeezSpoTag.Web", "Views", "Shared", "_GenreIntelligence.cshtml"));
+        var script = File.ReadAllText(RepoFile("DeezSpoTag.Web", "wwwroot", "js", "personal-genre.js"));
+
+        var sectionStart = markup.IndexOf("id=\"pgTaxonDetails\"", StringComparison.Ordinal);
+        Assert.True(sectionStart >= 0);
+        var sectionEnd = markup.IndexOf("</details>", sectionStart, StringComparison.Ordinal);
+        Assert.True(sectionEnd > sectionStart);
+        var section = markup[sectionStart..sectionEnd];
+
+        // The section is collapsed on load, keeping the vocabulary table visible.
+        Assert.DoesNotContain("id=\"pgTaxonDetails\" open", markup, StringComparison.Ordinal);
+        Assert.Contains("if (details && on) details.open = true;", script, StringComparison.Ordinal);
+
+        // Writing rules and blocked genres live in the vocabulary section, not
+        // in separate cards with their own save actions.
+        Assert.Contains("id=\"pgWritingRules\"", section, StringComparison.Ordinal);
+        Assert.Contains("id=\"pgBlockListGroup\"", section, StringComparison.Ordinal);
+        Assert.DoesNotContain("pgBlockListSave", section, StringComparison.Ordinal);
+        Assert.Single(Regex.Matches(section, "type=\"submit\""));
+        Assert.Contains("form=\"pgTaxonForm\">Save update</button>", section, StringComparison.Ordinal);
+
+        // Saving the section on its own must not be blocked by HTML validation
+        // on the optional vocabulary fields.
+        Assert.DoesNotContain("id=\"pgTaxonId\" required", section, StringComparison.Ordinal);
+        Assert.DoesNotContain("id=\"pgTaxonName\" required", section, StringComparison.Ordinal);
+
+        // The shared settings are persisted before the optional vocabulary
+        // fields are checked, with an explicit success path for settings-only
+        // saves.
+        var saveCall = script.IndexOf("await saveSettings(collectSettings());", StringComparison.Ordinal);
+        var idCheck = script.IndexOf("const id = byId('pgTaxonId').value.trim();", StringComparison.Ordinal);
+        Assert.True(saveCall >= 0 && idCheck > saveCall);
+        Assert.Contains("setStatus('Writing rules and blocked genres saved.', 'success')", script, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void ParentIdsAreStyleOnlyAndBothTokenFieldsSearchWithoutBlockingFreeText()
+    {
+        var markup = File.ReadAllText(RepoFile("DeezSpoTag.Web", "Views", "Shared", "_GenreIntelligence.cshtml"));
+        var script = File.ReadAllText(RepoFile("DeezSpoTag.Web", "wwwroot", "js", "personal-genre.js"));
+        var css = File.ReadAllText(RepoFile("DeezSpoTag.Web", "wwwroot", "css", "autotag.css"));
+
+        // Parent IDs are hidden until Kind = Style. The form-group class sets
+        // display:flex, so the hidden state needs an explicit CSS rule.
+        Assert.Contains("id=\"pgTaxonParentsGroup\" hidden=\"hidden\"", markup, StringComparison.Ordinal);
+        Assert.Contains("#autotag-genre-intelligence-panel #pgTaxonParentsGroup[hidden]", css, StringComparison.Ordinal);
+        Assert.Contains("byId('pgTaxonKind')?.addEventListener('change', syncParentFieldVisibility)", script, StringComparison.Ordinal);
+        Assert.Contains("group.hidden = String(kind.value || '').toLowerCase() !== 'style';", script, StringComparison.Ordinal);
+        Assert.Contains("form.dataset.pgColumns = group.hidden ? '4' : '5';", script, StringComparison.Ordinal);
+        Assert.Contains("#autotag-genre-intelligence-panel .gi-term-grid[data-pg-columns=\"4\"]", css, StringComparison.Ordinal);
+        Assert.Contains("grid-template-columns: repeat(4, minmax(0, 1fr));", css, StringComparison.Ordinal);
+        Assert.Contains("parentIds: splitCsv(byId('pgTaxonParents').value)", script, StringComparison.Ordinal);
+
+        // Both fields suggest existing values, but stay free-text inputs: a
+        // unique id or spelling is accepted even when no suggestion matches.
+        foreach (var id in new[] { "pgTaxonParents", "pgTaxonAliases" })
+        {
+            Assert.Contains("id=\"" + id + "\" placeholder=", markup, StringComparison.Ordinal);
+            Assert.Contains("id=\"" + id + "Suggestions\"", markup, StringComparison.Ordinal);
+            Assert.Contains("role=\"combobox\" aria-autocomplete=\"list\"", markup, StringComparison.Ordinal);
+        }
+        Assert.Contains("bindTokenAutocomplete('pgTaxonParents', 'parents')", script, StringComparison.Ordinal);
+        Assert.Contains("bindTokenAutocomplete('pgTaxonAliases', 'aliases')", script, StringComparison.Ordinal);
+        Assert.Contains("byId(inputId + 'Suggestions')", script, StringComparison.Ordinal);
+        Assert.Contains("keep typing to add a unique value.", script, StringComparison.Ordinal);
+        Assert.Contains("input.value = [...new Set(tokens)].join(', ');", script, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// Style Construction replaces both old cards with one decision surface. Its
+    /// table must show every action, preserve migrated priorities and keep locks
+    /// out of its own write path.
+    /// </summary>
+    [Fact]
+    public void StyleConstructionOwnsEveryDecisionAction()
+    {
+        var script = File.ReadAllText(RepoFile("DeezSpoTag.Web", "wwwroot", "js", "personal-genre.js"));
+
+        Assert.Contains("function renderDecisions()", script, StringComparison.Ordinal);
+        Assert.Contains("'Use as target term'", script, StringComparison.Ordinal);
+        Assert.Contains("'Context only'", script, StringComparison.Ordinal);
+        Assert.Contains("'Ignore'", script, StringComparison.Ordinal);
+        Assert.Contains("'Ambiguous'", script, StringComparison.Ordinal);
+        Assert.Contains("state.decisions.map(item =>", script, StringComparison.Ordinal);
+        Assert.Contains("item.priority", script, StringComparison.Ordinal);
+        Assert.Contains("apiBase + '/decisions'", script, StringComparison.Ordinal);
+    }
+
     // ------------------------------------------------------------------ the rendered surface
 
     /// <summary>
@@ -299,25 +450,19 @@ public sealed class GenreVocabularySurfaceTest : IDisposable
     }
 
     /// <summary>
-    /// Row actions follow the same origin the endpoint reports, so a term the user did
-    /// not create must never offer Edit or Delete, whichever protected vocabulary it
-    /// came from.
+    /// Every term can update its Original name and aliases. Delete remains gated on
+    /// the server-supplied editable flag, so protected vocabularies cannot be removed.
     /// </summary>
-    /// <remarks>
-    /// The assertion moved from <c>item.builtIn</c> to <c>item.editable</c> when the
-    /// surface began reporting three provenances (Core, Researched, Custom) instead of
-    /// two. The intent is unchanged and deliberately not relaxed: the gate is still a
-    /// server-supplied per-row decision, and <c>builtIn</c> remains in the payload so
-    /// the older region guardrail keeps asserting against it.
-    /// </remarks>
     [Fact]
-    public void RowActionsAreOfferedOnlyForTermsTheUserCreated()
+    public void EveryTermCanUpdateButOnlyUserCreatedTermsCanBeDeleted()
     {
         var script = File.ReadAllText(RepoFile("DeezSpoTag.Web", "wwwroot", "js", "personal-genre.js"));
 
         Assert.Contains(
-            "const actions = item.editable === true",
+            "const actions = '<div class=\"genre-intelligence-row-actions",
             script,
             StringComparison.Ordinal);
+        Assert.Contains("item.editable === true", script, StringComparison.Ordinal);
+        Assert.Contains("data-pg-delete-taxon", script, StringComparison.Ordinal);
     }
 }

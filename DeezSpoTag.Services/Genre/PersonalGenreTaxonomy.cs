@@ -13,7 +13,8 @@ public static class PersonalGenreTaxonomy
         // Global / universal Genres. Unscoped on purpose: these are used
         // worldwide and are never duplicated per region.
         // =================================================================
-        new("hip-hop", "Hip-Hop", PersonalGenreTaxonKind.Genre, Aliases: ["Hip Hop", "HipHop"]),
+        new("hip-hop", "Hip-Hop", PersonalGenreTaxonKind.Genre,
+            Aliases: ["Hip Hop", "HipHop", "Hip-Hop/Rap", "Rap/Hip-Hop"]),
         new("rnb", "R&B", PersonalGenreTaxonKind.Genre, Aliases: ["Rnb", "R and B", "Rhythm and Blues"]),
         new("reggae", "Reggae", PersonalGenreTaxonKind.Genre),
         new("dancehall", "Dancehall", PersonalGenreTaxonKind.Genre),

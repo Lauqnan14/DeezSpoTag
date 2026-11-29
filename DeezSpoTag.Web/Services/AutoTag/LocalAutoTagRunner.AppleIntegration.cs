@@ -34,6 +34,7 @@ namespace DeezSpoTag.Web.Services.AutoTag;
 
 public sealed partial class LocalAutoTagRunner : IAutoTagRunner
 {
+    private static readonly string[] AppleIdentityTargetPlatforms = ["apple"];
 
     private static void PreserveAtmosFileIsrc(string filePath, AutoTagAudioInfo source, AutoTagTrack? incoming)
         => PreserveAtmosFileIsrc(IsLocalAtmosFile(filePath), source, incoming);
@@ -99,13 +100,14 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
         if (wantsAppleLyrics)
         {
             await PopulatePlatformLyricsAsync(
-                AppleProvider,
-                filePath,
-                track,
-                config,
-                settings,
-                token,
-                appleIdentity?.AppleId);
+                new PlatformLyricsContext(
+                    AppleProvider,
+                    filePath,
+                    track,
+                    config,
+                    settings,
+                    appleIdentity?.AppleId),
+                token);
         }
 
         if (!wantsAnimatedArtwork)
@@ -120,14 +122,12 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
         }
 
         var maxResolution = settings.Video?.AppleMusicVideoMaxResolution ?? 2160;
-        var baseFileName = BuildAlbumArtworkBaseFileName(track, settings);
 
         await TryPopulateAppleAnimatedArtworkAsync(
             track,
             outputDir,
             storefront,
             maxResolution,
-            baseFileName,
             appleIdentity,
             settings,
             token);
@@ -165,26 +165,45 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
         JsonElement attributes,
         bool localFileIsAtmos)
     {
-        if (HasAnyTags(config, GenreTag)
-            && attributes.TryGetProperty("genreNames", out var genreNames)
-            && genreNames.ValueKind == JsonValueKind.Array)
+        ApplyAppleGenreMetadata(track, config, attributes);
+        ApplyAppleIdentityMetadata(track, config, attributes, localFileIsAtmos);
+        ApplyAppleCreditMetadata(track, config, attributes);
+        ApplyAppleDescriptiveMetadata(track, config, attributes);
+        ApplyAppleAudioTraits(track, config, localFileIsAtmos);
+    }
+
+    private static void ApplyAppleGenreMetadata(AutoTagTrack track, AutoTagRunnerConfig config, JsonElement attributes)
+    {
+        if (!HasAnyTags(config, GenreTag)
+            || !attributes.TryGetProperty("genreNames", out var genreNames)
+            || genreNames.ValueKind != JsonValueKind.Array)
         {
-            var genres = genreNames.EnumerateArray()
-                .Select(value => value.GetString())
-                .Where(value => !string.IsNullOrWhiteSpace(value))
-                .Select(value => value!.Trim())
-                .Where(value => !string.Equals(value, "Music", StringComparison.OrdinalIgnoreCase))
-                .Distinct(StringComparer.OrdinalIgnoreCase)
-                .ToList();
-            if (genres.Count > 0)
-            {
-                track.Genres = track.Genres
-                    .Concat(genres)
-                    .Distinct(StringComparer.OrdinalIgnoreCase)
-                    .ToList();
-            }
+            return;
         }
 
+        var genres = genreNames.EnumerateArray()
+            .Select(value => value.GetString())
+            .OfType<string>()
+            .Where(value => !string.IsNullOrWhiteSpace(value))
+            .Select(value => value.Trim())
+            .Where(value => !string.Equals(value, "Music", StringComparison.OrdinalIgnoreCase))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        if (genres.Count > 0)
+        {
+            track.Genres = track.Genres
+                .Concat(genres)
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+        }
+    }
+
+    private static void ApplyAppleIdentityMetadata(
+        AutoTagTrack track,
+        AutoTagRunnerConfig config,
+        JsonElement attributes,
+        bool localFileIsAtmos)
+    {
         var isrc = TryGetJsonString(attributes, "isrc");
         if (HasAnyTags(config, IsrcTag) && !string.IsNullOrWhiteSpace(isrc) && !localFileIsAtmos)
         {
@@ -196,17 +215,28 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
         {
             track.Label = recordLabel;
         }
+    }
 
+    private static void ApplyAppleCreditMetadata(AutoTagTrack track, AutoTagRunnerConfig config, JsonElement attributes)
+    {
         var composer = TryGetJsonString(attributes, "composerName");
-        if (HasAnyTags(config, ComposerTag) && !string.IsNullOrWhiteSpace(composer))
+        if (string.IsNullOrWhiteSpace(composer))
+        {
+            return;
+        }
+
+        if (HasAnyTags(config, ComposerTag))
         {
             track.Other[ComposerTag] = SplitCompositeRawValues(composer).ToList();
         }
-        if (HasAnyTags(config, InvolvedPeopleTag) && !string.IsNullOrWhiteSpace(composer))
+        if (HasAnyTags(config, InvolvedPeopleTag))
         {
             track.Other[InvolvedPeopleTag] = [.. SplitCompositeRawValues(composer).Select(name => $"Composer: {name}")];
         }
+    }
 
+    private static void ApplyAppleDescriptiveMetadata(AutoTagTrack track, AutoTagRunnerConfig config, JsonElement attributes)
+    {
         var copyright = TryGetJsonString(attributes, "copyright");
         if (HasAnyTags(config, CopyrightTag) && !string.IsNullOrWhiteSpace(copyright))
         {
@@ -219,7 +249,10 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
         {
             track.Explicit = string.Equals(rating.GetString(), "explicit", StringComparison.OrdinalIgnoreCase);
         }
+    }
 
+    private static void ApplyAppleAudioTraits(AutoTagTrack track, AutoTagRunnerConfig config, bool localFileIsAtmos)
+    {
         if (!HasAnyTags(config, OtherTagsTag))
         {
             return;
@@ -261,7 +294,6 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
         string outputDir,
         string storefront,
         int maxResolution,
-        string baseFileName,
         TrackIdentityResolution? appleIdentity,
         DeezSpoTagSettings settings,
         CancellationToken token)
@@ -367,7 +399,7 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
                     Isrc: track.Isrc,
                     DurationMs: track.Duration.HasValue ? (int)Math.Round(track.Duration.Value.TotalMilliseconds) : null,
                     AppleId: persistedAppleId,
-                    TargetPlatforms: new[] { "apple" },
+                    TargetPlatforms: AppleIdentityTargetPlatforms,
                     Storefront: storefront,
                     Language: "en-US",
                     MediaUserToken: settings.AppleMusic?.MediaUserToken),

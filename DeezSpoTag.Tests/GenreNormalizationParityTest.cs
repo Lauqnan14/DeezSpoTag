@@ -29,14 +29,13 @@ public sealed class GenreNormalizationParityTest
     /// </summary>
     private static List<string> AutoTagSanitizeGenres(
         IEnumerable<string> values,
-        IReadOnlyDictionary<string, string> aliasMap,
-        IReadOnlyList<string> blockList,
-        bool splitComposite)
+        GenreNormalizationSnapshot snapshot)
         => GenreTagAliasNormalizer.NormalizeExpandFilterAndDedupeValues(
             values,
-            aliasMap,
-            splitComposite,
-            blockList);
+            snapshot.AliasMap,
+            snapshot.Enabled,
+            snapshot.BlockList,
+            value => snapshot.AtomicKeys.Contains(GenreTagAliasNormalizer.ToLookupKey(value)));
 
     private static GenreNormalizationSnapshot Snapshot(
         bool enabled = true,
@@ -45,7 +44,8 @@ public sealed class GenreNormalizationParityTest
         => GenreNormalizationSnapshot.Create(
             enabled,
             rules?.ToArray(),
-            blocked?.ToArray());
+            blocked?.ToArray(),
+            catalog: PersonalGenreCatalog.Default);
 
     private static GenreSemanticSnapshot SnapshotOf(params (string Value, PersonalGenreTaxonKind Field)[] values)
     {
@@ -95,11 +95,7 @@ public sealed class GenreNormalizationParityTest
 
         // AutoTag splits composites only while the toggle is on, and applies the
         // block list whether or not it is on. Both are reproduced explicitly.
-        var expected = AutoTagSanitizeGenres(
-            input,
-            snapshot.AliasMap,
-            snapshot.BlockList,
-            splitComposite: normalizationEnabled);
+        var expected = AutoTagSanitizeGenres(input, snapshot);
 
         Assert.Equal(expected, actual);
     }
@@ -171,7 +167,7 @@ public sealed class GenreNormalizationParityTest
             .Select(item => item.RawValue)
             .ToList();
 
-        Assert.Equal(AutoTagSanitizeGenres(input, snapshot.AliasMap, snapshot.BlockList, true), actual);
+        Assert.Equal(AutoTagSanitizeGenres(input, snapshot), actual);
         Assert.Contains("Afropop", actual);
     }
 

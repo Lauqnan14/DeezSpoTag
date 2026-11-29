@@ -33,8 +33,9 @@ public class TrackDownloader
     private const string UnknownArtist = "Unknown Artist";
     private const string DeezerSource = "deezer";
     private const string AppleSource = "apple";
-    private const string AlbumType = "album";
     private static readonly string[] BlockedGenres = ["other", "others"];
+    private static readonly string[] AppleTargetPlatforms = [AppleSource];
+    private static readonly string[] SpotifyTargetPlatforms = ["spotify"];
     private readonly ILogger<TrackDownloader> _logger;
     private readonly IHttpClientFactory _httpClientFactory;
     private readonly EnhancedPathTemplateProcessor _pathProcessor;
@@ -64,24 +65,6 @@ public class TrackDownloader
         { 14, ".mp4" },   // MP4_RA2
         { 15, ".mp4" },   // MP4_RA1
         { 0, ".mp3" }     // LOCAL
-    };
-
-    private static readonly HashSet<string> KnownAudioExtensions = new(StringComparer.OrdinalIgnoreCase)
-    {
-        ".flac",
-        ".mp3",
-        ".m4a",
-        ".mp4",
-        ".m4b",
-        ".aac",
-        ".wav",
-        ".aif",
-        ".aiff",
-        ".ogg",
-        ".opus",
-        ".alac",
-        ".wma",
-        ".ape"
     };
 
     private readonly string _tempDir;
@@ -128,6 +111,7 @@ public class TrackDownloader
 
     private sealed class AlbumArtworkPopulationRequest
     {
+        public required Track Track { get; init; }
         public required DeezSpoTagModels.TrackDownloadResult DownloadResult { get; init; }
         public required DeezSpoTagSettings Settings { get; init; }
         public required DeezSpoTagModels.PathGenerationResult PathResult { get; init; }
@@ -136,6 +120,7 @@ public class TrackDownloader
         public string? ResolvedCoverUrl { get; init; }
         public bool CoverIsApple { get; init; }
         public string? AlbumMd5 { get; init; }
+        public bool UseDeezerCover { get; init; }
     }
 
     private sealed class TrackDownloadExecutionContext
@@ -891,75 +876,33 @@ public class TrackDownloader
         var artistFallbackOrder = ArtworkFallbackHelper.ResolveArtistOrder(settings);
         var albumConstraint = ArtworkFallbackHelper.ResolveAlbumConstraintForArtwork(coverAlbum.Title);
         var hasDeezerCover = coverAlbum.Pic != null && !string.IsNullOrEmpty(coverAlbum.Pic.Md5);
-        var hasDeezerArtist = coverAlbum.MainArtist?.Pic != null && !string.IsNullOrEmpty(coverAlbum.MainArtist.Pic.Md5);
         var appleTrackId = await ResolveAppleArtworkTrackIdAsync(track, coverAlbum, settings, cancellationToken);
         var deezerTrackId = ArtworkFallbackHelper.TryExtractDeezerTrackId(track);
 
         var deezerClient = await TryGetDeezerArtworkClientAsync(fallbackOrder, artistFallbackOrder);
+        var coverRequest = new CoverResolutionRequest
+        {
+            Track = track,
+            Settings = settings,
+            FallbackOrder = fallbackOrder,
+            CoverAlbum = coverAlbum,
+            AlbumConstraint = albumConstraint,
+            HasDeezerCover = hasDeezerCover,
+            AppleTrackId = appleTrackId,
+            DeezerTrackId = deezerTrackId,
+            DeezerClient = deezerClient
+        };
         var coverResolution = allowAlbumArtwork
-            ? await ResolveCoverArtworkAsync(
-                new CoverResolutionRequest
-                {
-                    Track = track,
-                    Settings = settings,
-                    FallbackOrder = fallbackOrder,
-                    CoverAlbum = coverAlbum,
-                    AlbumConstraint = albumConstraint,
-                    HasDeezerCover = hasDeezerCover,
-                    AppleTrackId = appleTrackId,
-                    DeezerTrackId = deezerTrackId,
-                    DeezerClient = deezerClient
-                },
-                cancellationToken)
+            ? await ResolveCoverArtworkAsync(coverRequest, cancellationToken)
             : (null, false, false, null);
 
         var (resolvedCoverUrl, coverIsApple, useDeezerCover, spotifyId) = coverResolution;
-        var artistResolution = await DownloadEngineArtworkHelper.ResolveArtistArtworkAsync(
-            new DownloadEngineArtworkHelper.ArtistImageResolveRequest(
-                _appleCatalogService,
-                _httpClientFactory,
-                settings,
-                deezerClient,
-                _spotifyArtworkResolver,
-                _lastFmArtistImageResolver,
-                appleTrackId,
-                deezerTrackId,
-                spotifyId,
-                track.MainArtist?.Name,
-                _logger)
-            {
-                AppleArtistId = track.Urls.GetValueOrDefault("apple_artist_id"),
-                DeezerArtistId = track.Urls.GetValueOrDefault("deezer_artist_id")
-                    ?? (hasDeezerArtist ? track.MainArtist?.Id : null),
-                SpotifyArtistId = track.Urls.GetValueOrDefault("spotify_artist_id")
-            },
+        await PopulateArtistArtworkAsync(
+            coverRequest,
+            pathResult,
+            result,
+            spotifyId,
             cancellationToken);
-        var resolvedArtistUrl = artistResolution?.Url;
-        var artistIsApple = string.Equals(artistResolution?.Provider, "apple", StringComparison.OrdinalIgnoreCase);
-        const bool useDeezerArtist = false;
-        result.ArtistArtworkProvider = artistResolution?.Provider;
-        result.ArtistArtworkSourceUrl = artistResolution?.Url;
-        result.ArtistArtworkResolutionMethod = artistResolution?.ResolutionMethod;
-        PopulateArtistArtworkResult(result, settings, pathResult, coverAlbum, resolvedArtistUrl, artistIsApple, useDeezerArtist);
-        if (settings.SaveArtworkArtist && !string.IsNullOrWhiteSpace(resolvedArtistUrl))
-        {
-            var artistPath = pathResult.ArtistPath
-                ?? pathResult.CoverPath
-                ?? Path.GetDirectoryName(pathResult.FilePath)
-                ?? pathResult.FilePath;
-            _ = await DownloadEngineArtworkHelper.SaveArtistArtworkAsync(
-                new DownloadEngineArtworkHelper.SaveArtistArtworkRequest(
-                    _imageDownloader,
-                    _pathProcessor,
-                    artistPath,
-                    resolvedArtistUrl,
-                    settings,
-                    track,
-                    AppleQueueHelpers.GetAppleArtworkSize(settings),
-                    settings.EmbedMaxQualityCover,
-                    _logger),
-                cancellationToken);
-        }
 
         if (!allowAlbumArtwork)
         {
@@ -976,45 +919,10 @@ public class TrackDownloader
             return;
         }
 
-        var embeddedSize = settings.EmbedMaxQualityCover ? settings.LocalArtworkSize : settings.EmbeddedArtworkSize;
-        var sourceSize = coverIsApple
-            ? AppleQueueHelpers.GetAppleArtworkSize(settings)
-            : ArtworkSizePolicy.ResolveRequestSize(
-                Math.Max(settings.LocalArtworkSize, embeddedSize),
-                useDeezerCover ? DeezerSource : null);
-        var embeddedFormat = ResolveEmbeddedFormat(settings);
-        var embeddedUrl = !string.IsNullOrWhiteSpace(resolvedCoverUrl)
-            ? resolvedCoverUrl
-            : GeneratePictureUrl(albumMd5!, sourceSize, embeddedFormat);
-        var embeddedPath = BuildEmbeddedCoverPath(
-            new EmbeddedCoverPathRequest
-            {
-                Track = track,
-                Playlist = playlist,
-                CoverAlbum = coverAlbum,
-                EmbeddedUrl = embeddedUrl,
-                CoverIsApple = coverIsApple,
-                Settings = settings,
-                EmbeddedSize = sourceSize,
-                ResolvedCoverUrl = resolvedCoverUrl
-            });
-
-        await TryDownloadEmbeddedCoverAsync(embeddedPath, embeddedUrl, coverIsApple, settings, sourceSize, cancellationToken);
-        if (System.IO.File.Exists(embeddedPath))
-        {
-            var preparedEmbeddedPath = await PrepareDirectDownloadArtworkAsync(
-                embeddedPath,
-                pathResult.CoverPath ?? Path.GetDirectoryName(pathResult.FilePath) ?? pathResult.FilePath,
-                _pathProcessor.GenerateAlbumName(settings.CoverImageTemplate, coverAlbum, settings, playlist),
-                Path.GetExtension(pathResult.FilePath),
-                settings,
-                cancellationToken);
-            ApplyEmbeddedCoverPathForTagging(track, coverAlbum, preparedEmbeddedPath);
-        }
-
-        PopulateAlbumArtworkResult(
+        await PopulateAlbumArtworkAsync(
             new AlbumArtworkPopulationRequest
             {
+                Track = track,
                 DownloadResult = result,
                 Settings = settings,
                 PathResult = pathResult,
@@ -1022,8 +930,153 @@ public class TrackDownloader
                 Playlist = playlist,
                 ResolvedCoverUrl = resolvedCoverUrl,
                 CoverIsApple = coverIsApple,
-                AlbumMd5 = albumMd5
+                AlbumMd5 = albumMd5,
+                UseDeezerCover = useDeezerCover
+            },
+            cancellationToken);
+    }
+
+    private async Task PopulateAlbumArtworkAsync(
+        AlbumArtworkPopulationRequest request,
+        CancellationToken cancellationToken)
+    {
+        var embeddedSize = request.Settings.EmbedMaxQualityCover
+            ? request.Settings.LocalArtworkSize
+            : request.Settings.EmbeddedArtworkSize;
+        var sourceSize = ResolveEmbeddedArtworkSourceSize(
+            request.Settings,
+            embeddedSize,
+            request.CoverIsApple,
+            request.UseDeezerCover);
+        var embeddedFormat = ResolveEmbeddedFormat(request.Settings);
+        var embeddedUrl = !string.IsNullOrWhiteSpace(request.ResolvedCoverUrl)
+            ? request.ResolvedCoverUrl
+            : GeneratePictureUrl(
+                request.AlbumMd5 ?? throw new InvalidOperationException("Album artwork requires an MD5 when no cover URL was resolved."),
+                sourceSize,
+                embeddedFormat);
+        var embeddedPath = BuildEmbeddedCoverPath(
+            new EmbeddedCoverPathRequest
+            {
+                Track = request.Track,
+                Playlist = request.Playlist,
+                CoverAlbum = request.CoverAlbum,
+                EmbeddedUrl = embeddedUrl,
+                CoverIsApple = request.CoverIsApple,
+                Settings = request.Settings,
+                EmbeddedSize = sourceSize,
+                ResolvedCoverUrl = request.ResolvedCoverUrl
             });
+
+        await TryDownloadEmbeddedCoverAsync(
+            embeddedPath,
+            embeddedUrl,
+            request.CoverIsApple,
+            request.Settings,
+            sourceSize,
+            cancellationToken);
+        if (!System.IO.File.Exists(embeddedPath))
+        {
+            PopulateAlbumArtworkResult(request);
+            return;
+        }
+
+        var preparedEmbeddedPath = await PrepareDirectDownloadArtworkAsync(
+            embeddedPath,
+            request.PathResult.CoverPath
+                ?? Path.GetDirectoryName(request.PathResult.FilePath)
+                ?? request.PathResult.FilePath,
+            _pathProcessor.GenerateAlbumName(
+                request.Settings.CoverImageTemplate,
+                request.CoverAlbum,
+                request.Settings,
+                request.Playlist),
+            Path.GetExtension(request.PathResult.FilePath),
+            request.Settings,
+            cancellationToken);
+        ApplyEmbeddedCoverPathForTagging(request.Track, request.CoverAlbum, preparedEmbeddedPath);
+        PopulateAlbumArtworkResult(request);
+    }
+
+    private async Task PopulateArtistArtworkAsync(
+        CoverResolutionRequest request,
+        DeezSpoTagModels.PathGenerationResult pathResult,
+        DeezSpoTagModels.TrackDownloadResult result,
+        string? spotifyId,
+        CancellationToken cancellationToken)
+    {
+        var track = request.Track;
+        var hasDeezerArtist = request.CoverAlbum.MainArtist?.Pic != null
+            && !string.IsNullOrEmpty(request.CoverAlbum.MainArtist.Pic.Md5);
+        var artistResolution = await DownloadEngineArtworkHelper.ResolveArtistArtworkAsync(
+            new DownloadEngineArtworkHelper.ArtistImageResolveRequest(
+                _appleCatalogService,
+                _httpClientFactory,
+                request.Settings,
+                request.DeezerClient,
+                _spotifyArtworkResolver,
+                _lastFmArtistImageResolver,
+                request.AppleTrackId,
+                request.DeezerTrackId,
+                spotifyId,
+                track.MainArtist?.Name,
+                _logger)
+            {
+                AppleArtistId = track.Urls.GetValueOrDefault("apple_artist_id"),
+                DeezerArtistId = track.Urls.GetValueOrDefault("deezer_artist_id")
+                    ?? (hasDeezerArtist ? track.MainArtist?.Id : null),
+                SpotifyArtistId = track.Urls.GetValueOrDefault("spotify_artist_id")
+            },
+            cancellationToken);
+        var resolvedArtistUrl = artistResolution?.Url;
+        var artistIsApple = string.Equals(artistResolution?.Provider, "apple", StringComparison.OrdinalIgnoreCase);
+        const bool useDeezerArtist = false;
+        result.ArtistArtworkProvider = artistResolution?.Provider;
+        result.ArtistArtworkSourceUrl = artistResolution?.Url;
+        result.ArtistArtworkResolutionMethod = artistResolution?.ResolutionMethod;
+        PopulateArtistArtworkResult(
+            result,
+            request.Settings,
+            pathResult,
+            request.CoverAlbum,
+            resolvedArtistUrl,
+            artistIsApple,
+            useDeezerArtist);
+        if (!request.Settings.SaveArtworkArtist || string.IsNullOrWhiteSpace(resolvedArtistUrl))
+        {
+            return;
+        }
+
+        var artistPath = pathResult.ArtistPath
+            ?? pathResult.CoverPath
+            ?? Path.GetDirectoryName(pathResult.FilePath)
+            ?? pathResult.FilePath;
+        _ = await DownloadEngineArtworkHelper.SaveArtistArtworkAsync(
+            new DownloadEngineArtworkHelper.SaveArtistArtworkRequest(
+                _imageDownloader,
+                _pathProcessor,
+                artistPath,
+                resolvedArtistUrl,
+                request.Settings,
+                track,
+                AppleQueueHelpers.GetAppleArtworkSize(request.Settings),
+                request.Settings.EmbedMaxQualityCover,
+                _logger),
+            cancellationToken);
+    }
+
+    private static int ResolveEmbeddedArtworkSourceSize(
+        DeezSpoTagSettings settings,
+        int embeddedSize,
+        bool coverIsApple,
+        bool useDeezerCover)
+    {
+        var deezerSource = useDeezerCover ? DeezerSource : null;
+        return coverIsApple
+            ? AppleQueueHelpers.GetAppleArtworkSize(settings)
+            : ArtworkSizePolicy.ResolveRequestSize(
+                Math.Max(settings.LocalArtworkSize, embeddedSize),
+                deezerSource);
     }
 
     private static async Task<string> PrepareDirectDownloadArtworkAsync(
@@ -1060,7 +1113,7 @@ public class TrackDownloader
         }
 
         var embeddedPath = Path.Join(
-            Path.GetDirectoryName(sourcePath)!,
+            Path.GetDirectoryName(sourcePath) ?? string.Empty,
             $"{Path.GetFileNameWithoutExtension(sourcePath)}.embedded.{prepared.Embedded.Extension}");
         await System.IO.File.WriteAllBytesAsync(embeddedPath, prepared.Embedded.Bytes, cancellationToken);
         return embeddedPath;
@@ -1100,7 +1153,7 @@ public class TrackDownloader
                 Isrc: track.ISRC,
                 DurationMs: track.Duration > 0 ? track.Duration * 1000 : null,
                 AppleId: ArtworkFallbackHelper.TryExtractAppleTrackId(track),
-                TargetPlatforms: new[] { AppleSource },
+                TargetPlatforms: AppleTargetPlatforms,
                 Storefront: storefront,
                 Language: "en-US",
                 MediaUserToken: settings.AppleMusic?.MediaUserToken),
@@ -1259,7 +1312,7 @@ public class TrackDownloader
                     Album: request.AlbumConstraint,
                     Isrc: request.Track.ISRC,
                     DurationMs: request.Track.Duration > 0 ? request.Track.Duration * 1000 : null,
-                    TargetPlatforms: new[] { "spotify" }),
+                    TargetPlatforms: SpotifyTargetPlatforms),
                 cancellationToken);
             state.SpotifyId = identity.SpotifyId;
         }
@@ -1295,7 +1348,8 @@ public class TrackDownloader
             return currentValue;
         }
 
-        var storefront = string.IsNullOrWhiteSpace(settings.AppleMusic?.Storefront) ? "us" : settings.AppleMusic!.Storefront;
+        var storefront = settings.AppleMusic?.Storefront;
+        storefront = string.IsNullOrWhiteSpace(storefront) ? "us" : storefront;
         var appleCoverUrl = await AppleQueueHelpers.ResolveAppleCoverFromCatalogAsync(
             _appleCatalogService,
             new AppleQueueHelpers.AppleCatalogCoverLookup
@@ -1499,7 +1553,10 @@ public class TrackDownloader
             }
 
             var formatExt = format == "jpg" ? $"jpg-{request.Settings.JpegImageQuality}" : format;
-            var url = GeneratePictureUrl(request.AlbumMd5!, request.Settings.LocalArtworkSize, formatExt);
+            var url = GeneratePictureUrl(
+                request.AlbumMd5 ?? throw new InvalidOperationException("Deezer album artwork requires an MD5."),
+                request.Settings.LocalArtworkSize,
+                formatExt);
             request.DownloadResult.AlbumURLs ??= new List<DeezSpoTagModels.ArtworkUrl>();
             request.DownloadResult.AlbumURLs.Add(new DeezSpoTagModels.ArtworkUrl { Url = url, Ext = format });
         }
@@ -1901,7 +1958,7 @@ public class TrackDownloader
             .Where(line => line != null && line.IsValid())
             .Select(line => new SyncLyric
             {
-                Timestamp = Math.Max(0, line!.Milliseconds),
+                Timestamp = Math.Max(0, line.Milliseconds),
                 Text = line.Text ?? string.Empty
             })
             .ToList();
@@ -1915,30 +1972,6 @@ public class TrackDownloader
     private static DeezSpoTagSettings BuildLyricsResolveSettings(DeezSpoTagSettings settings, TagSettings tagSettings)
     {
         return LyricsResolveSettingsBuilder.Build(settings, tagSettings);
-    }
-
-    private static string ResolveAudioFilenameStem(string pathOrName)
-    {
-        if (string.IsNullOrWhiteSpace(pathOrName))
-        {
-            return string.Empty;
-        }
-
-        var trimmed = pathOrName.Trim();
-        var fileName = Path.GetFileName(trimmed);
-        if (string.IsNullOrWhiteSpace(fileName))
-        {
-            return string.Empty;
-        }
-
-        var extension = Path.GetExtension(fileName);
-        if (string.IsNullOrWhiteSpace(extension) || !KnownAudioExtensions.Contains(extension))
-        {
-            return fileName;
-        }
-
-        var stem = Path.GetFileNameWithoutExtension(fileName);
-        return string.IsNullOrWhiteSpace(stem) ? fileName : stem;
     }
 
     private static void MergePublicTrackMetadata(Track track, DeezSpoTag.Core.Models.Deezer.ApiTrack apiTrack)
@@ -2072,8 +2105,8 @@ public class TrackDownloader
 
         var incomingGenres = GenreTagAliasNormalizer.DedupeValues(apiAlbum.Genres.Data
             .Select(genre => genre.Name)
-            .Where(name => !string.IsNullOrWhiteSpace(name))
-            .Select(name => name!), BlockedGenres);
+            .OfType<string>()
+            .Where(name => !string.IsNullOrWhiteSpace(name)), BlockedGenres);
         if (incomingGenres.Count == 0)
         {
             return;

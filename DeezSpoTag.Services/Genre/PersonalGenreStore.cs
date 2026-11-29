@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text.Json;
+using DeezSpoTag.Core.Utils;
 using DeezSpoTag.Services.Utils;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Configuration;
@@ -8,6 +9,8 @@ namespace DeezSpoTag.Services.Genre;
 
 public sealed class PersonalGenreStore
 {
+    private PersonalGenreSettings? _lastGoodSettings;
+
     /// <summary>
     /// Reads a recorded file snapshot for one AutoTag stage.
     /// </summary>
@@ -284,6 +287,62 @@ ON CONFLICT(job_id, file_path) DO UPDATE SET write_status = 'snapshot_error';
     }
     private readonly string? _connectionString;
     private readonly SemaphoreSlim _schemaGate = new(1, 1);
+
+    // Stored JSON may have been written by an older build with different casing.
+    // Reading it case-insensitively keeps those preferences readable instead of
+    // silently resetting them to defaults on the next save.
+    private static readonly JsonSerializerOptions StoredJsonOptions = new()
+    {
+        PropertyNameCaseInsensitive = true
+    };
+
+    /// <summary>
+    /// One connection and transaction shared by every write of a configuration
+    /// import. Without it a failure halfway through left settings and taxa saved
+    /// but decisions and preferences missing.
+    /// </summary>
+    public sealed class WriteScope : IAsyncDisposable
+    {
+        internal WriteScope(SqliteConnection connection, SqliteTransaction transaction)
+        {
+            Connection = connection;
+            Transaction = transaction;
+        }
+
+        internal SqliteConnection Connection { get; }
+        internal SqliteTransaction Transaction { get; }
+
+        /// <summary>Called by the owner after a successful commit, so a scoped
+        /// write can publish its last-good view only when it is durable.</summary>
+        internal Action? OnCommitted { get; set; }
+
+        public async Task CommitAsync(CancellationToken cancellationToken = default)
+        {
+            await Transaction.CommitAsync(cancellationToken);
+            OnCommitted?.Invoke();
+        }
+
+        public Task RollbackAsync(CancellationToken cancellationToken = default)
+            => Transaction.RollbackAsync(cancellationToken);
+
+        public ValueTask DisposeAsync()
+            => DisposeCoreAsync();
+
+        private async ValueTask DisposeCoreAsync()
+        {
+            await Transaction.DisposeAsync();
+            await Connection.DisposeAsync();
+        }
+    }
+
+    /// <summary>Starts an atomic write scope for a configuration import.</summary>
+    public async Task<WriteScope> BeginWriteScopeAsync(CancellationToken cancellationToken = default)
+    {
+        await EnsureSchemaAsync(cancellationToken);
+        var connection = await OpenAsync(cancellationToken);
+        var transaction = (SqliteTransaction)await connection.BeginTransactionAsync(cancellationToken);
+        return new WriteScope(connection, transaction);
+    }
     private volatile bool _schemaReady;
 
     public PersonalGenreStore(IConfiguration configuration)
@@ -293,36 +352,229 @@ ON CONFLICT(job_id, file_path) DO UPDATE SET write_status = 'snapshot_error';
         _connectionString = SqliteConnectionStringResolver.Resolve(rawConnection, "deezspotag.db");
     }
 
-    public async Task<PersonalGenreSettings> GetSettingsAsync(CancellationToken cancellationToken = default)
+    public Task<PersonalGenreSettings> GetSettingsAsync(CancellationToken cancellationToken = default)
+        => GetSettingsAsync(cancellationToken, null);
+
+    /// <summary>
+    /// Reads settings and their revision in one query, so a concurrent save cannot
+    /// pair old contents with a newer token (or the other way round).
+    /// </summary>
+    public async Task<(PersonalGenreSettings Settings, string? Revision)> GetSettingsWithRevisionAsync(
+        CancellationToken cancellationToken = default,
+        WriteScope? scope = null)
+    {
+        var (settings, revision) = await ReadSettingsAsync(cancellationToken, scope);
+        return (settings, revision);
+    }
+
+    /// <summary>
+    /// Checks the graph that the transaction is about to publish. Reads and the
+    /// resulting catalog share the scope, so an uncommitted cycle is rejected
+    /// before it can make every later read fail.
+    /// </summary>
+    public async Task EnsureEffectiveGraphIsSafeAsync(
+        WriteScope scope,
+        IReadOnlyList<PersonalGenreTermEdit>? edits,
+        CancellationToken cancellationToken = default)
+    {
+        var custom = await GetCustomTaxaAsync(cancellationToken, scope);
+        try
+        {
+            _ = new PersonalGenreCatalog(custom, edits);
+        }
+        catch (InvalidOperationException ex)
+        {
+            throw new ArgumentException(ex.Message, nameof(edits));
+        }
+    }
+
+    /// <summary>
+    /// The timestamp of the settings row, used as a revision token by the API so a
+    /// stale tab cannot overwrite edits made elsewhere.
+    /// </summary>
+    public async Task<string?> GetSettingsRevisionAsync(
+        CancellationToken cancellationToken = default,
+        WriteScope? scope = null)
     {
         await EnsureSchemaAsync(cancellationToken);
-        await using var connection = await OpenAsync(cancellationToken);
+        await using var ownedConnection = scope is null ? await OpenAsync(cancellationToken) : null;
+        var connection = scope?.Connection ?? ownedConnection!;
+        await using var command = new SqliteCommand(
+            "SELECT updated_at_utc FROM personal_genre_settings WHERE id = 1;",
+            connection,
+            scope?.Transaction);
+        var value = await command.ExecuteScalarAsync(cancellationToken);
+        return value is null || value == DBNull.Value ? null : Convert.ToString(value, CultureInfo.InvariantCulture);
+    }
+
+    internal async Task<PersonalGenreSettings> GetSettingsAsync(CancellationToken cancellationToken, WriteScope? scope)
+    {
+        var (settings, _) = await ReadSettingsAsync(cancellationToken, scope);
+        return settings;
+    }
+
+    private async Task<(PersonalGenreSettings Settings, string? Revision)> ReadSettingsAsync(
+        CancellationToken cancellationToken,
+        WriteScope? scope)
+    {
+        await EnsureSchemaAsync(cancellationToken);
+        await using var ownedConnection = scope is null ? await OpenAsync(cancellationToken) : null;
+        var connection = scope?.Connection ?? ownedConnection!;
         const string sql = """
 SELECT enabled, max_genres, preserve_unmapped_tags, include_parent_genres,
        normalize_genre_tags, genre_tag_alias_rules_json, genre_tag_block_list_json,
-       vocabulary_edits_json
+       vocabulary_edits_json, controlled_vocabulary_json, updated_at_utc
 FROM personal_genre_settings
 WHERE id = 1;
 """;
-        await using var command = new SqliteCommand(sql, connection);
+        await using var command = new SqliteCommand(sql, connection, scope?.Transaction);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         if (!await reader.ReadAsync(cancellationToken))
         {
-            return new PersonalGenreSettings();
+            return (new PersonalGenreSettings(), null);
         }
 
-        return new PersonalGenreSettings(
+        var revision = reader.IsDBNull(9) ? null : reader.GetString(9);
+        var aliasJson = reader.GetString(5);
+        var blockJson = reader.IsDBNull(6) ? null : reader.GetString(6);
+        var editsJson = reader.IsDBNull(7) ? null : reader.GetString(7);
+        var vocabularyJson = reader.IsDBNull(8) ? null : reader.GetString(8);
+
+        var issues = new List<string>();
+        var aliasesReadable = IsValidStoredJson(aliasJson, "alias rules");
+        var blockReadable = blockJson is null || IsValidStoredJson(blockJson, "block list");
+        var editsReadable = IsValidStoredJson(editsJson, "vocabulary edits");
+        var vocabularyReadable = IsValidStoredJson(vocabularyJson, "controlled vocabulary");
+        if (!aliasesReadable) issues.Add("alias rules");
+        if (!blockReadable) issues.Add("block list");
+        if (!editsReadable) issues.Add("vocabulary edits");
+        if (!vocabularyReadable) issues.Add("controlled vocabulary");
+
+        var edits = editsReadable ? ParseVocabularyEdits(editsJson) : null;
+        // Recover column by column. A stale cached document must not override
+        // readable values another host has since written (for example a block
+        // list); only unreadable columns fall back to the last good value.
+        if (issues.Count > 0 && _lastGoodSettings is not null)
+        {
+            var fallback = _lastGoodSettings;
+            var recovered = new PersonalGenreSettings(
+                reader.GetInt32(0) != 0,
+                Math.Clamp(reader.GetInt32(1), 1, 10),
+                reader.GetInt32(2) != 0,
+                reader.GetInt32(3) != 0,
+                reader.GetInt32(4) != 0,
+                aliasesReadable ? ParseAliasRules(aliasJson) : fallback.GenreTagAliasRules,
+                !blockReadable ? fallback.GenreTagBlockList
+                    : blockJson is null ? null : ParseStringList(blockJson),
+                TermEdits: editsReadable ? edits?.TermEdits : fallback.TermEdits,
+                SpellingConventions: editsReadable ? edits?.SpellingConventions : fallback.SpellingConventions,
+                ControlledVocabulary: vocabularyReadable
+                    ? ParseControlledVocabulary(vocabularyJson)
+                    : fallback.ControlledVocabulary,
+                AdvancedCompositeNormalization: editsReadable
+                    ? edits?.AdvancedCompositeNormalization ?? false
+                    : fallback.AdvancedCompositeNormalization,
+                SplitRules: editsReadable ? edits?.SplitRules : fallback.SplitRules,
+                Consolidations: editsReadable ? edits?.Consolidations : fallback.Consolidations)
+            {
+                DataIssues = issues,
+                DataIssuesRecoveredFromLastGood = true
+            };
+            return (recovered, revision);
+        }
+
+        // On a cold start there is no last-good document. Null means "never
+        // configured", which gets the shipped defaults. Returning an empty list
+        // here would present unreadable data as an intentional unblock-all.
+        var loaded = new PersonalGenreSettings(
             reader.GetInt32(0) != 0,
             Math.Clamp(reader.GetInt32(1), 1, 10),
             reader.GetInt32(2) != 0,
             reader.GetInt32(3) != 0,
             reader.GetInt32(4) != 0,
-            ParseAliasRules(reader.GetString(5)),
-            // An absent row means the user never configured a block list, which is
-            // different from an explicitly empty one.
-            reader.IsDBNull(6) ? null : ParseStringList(reader.GetString(6)),
-            TermEdits: reader.IsDBNull(7) ? null : ParseTermEdits(reader.GetString(7)),
-            SpellingConventions: reader.IsDBNull(7) ? null : ParseSpellingConventions(reader.GetString(7)));
+            aliasesReadable ? ParseAliasRules(aliasJson) : null,
+            // An absent or unreadable column means the user never configured a
+            // block list, which is different from an explicitly empty one.
+            !blockReadable ? null : blockJson is null ? null : ParseStringList(blockJson),
+            TermEdits: edits?.TermEdits,
+            SpellingConventions: edits?.SpellingConventions,
+            ControlledVocabulary: vocabularyReadable ? ParseControlledVocabulary(vocabularyJson) : null,
+            AdvancedCompositeNormalization: edits?.AdvancedCompositeNormalization ?? false,
+            SplitRules: edits?.SplitRules,
+            Consolidations: edits?.Consolidations)
+        {
+            DataIssues = issues
+        };
+        // A read inside a caller's transaction must not publish values that the
+        // owner may still roll back.
+        if (issues.Count == 0 && scope is null)
+        {
+            _lastGoodSettings = loaded;
+        }
+        return (loaded, revision);
+    }
+
+    private static bool IsValidStoredJson(string? json, string column)
+    {
+        if (json is null)
+        {
+            return true;
+        }
+        try
+        {
+            // Deserialize with the same shapes the loader will use, then check the
+            // fields that matter. Syntax alone accepts documents such as {} for a
+            // list, whose parse silently becomes an empty preference.
+            switch (column)
+            {
+                case "block list":
+                    var blocks = JsonSerializer.Deserialize<List<string>>(json, StoredJsonOptions);
+                    return blocks is not null && blocks.All(item => item is not null);
+                case "alias rules":
+                    var rules = JsonSerializer.Deserialize<List<PersonalGenreAliasRule>>(json, StoredJsonOptions);
+                    return rules is not null && rules.All(rule =>
+                        rule is not null
+                        && !string.IsNullOrWhiteSpace(rule.Alias)
+                        && !string.IsNullOrWhiteSpace(rule.Canonical));
+                case "vocabulary edits":
+                    var edits = JsonSerializer.Deserialize<VocabularyEditsDocument>(json, StoredJsonOptions);
+                    return edits is not null
+                        && (edits.TermEdits ?? []).All(item => item is not null && !string.IsNullOrWhiteSpace(item.TaxonId))
+                        && (edits.SpellingConventions ?? []).All(item =>
+                            item is not null
+                            && !string.IsNullOrWhiteSpace(item.Key)
+                            && !string.IsNullOrWhiteSpace(item.Spelling))
+                        && (edits.SplitRules ?? []).All(item =>
+                            item is not null
+                            && !string.IsNullOrWhiteSpace(item.SourceValue)
+                            && item.Parts is not null
+                            && item.Parts.All(part => part is not null))
+                        && (edits.Consolidations ?? []).All(item =>
+                            item is not null
+                            && !string.IsNullOrWhiteSpace(item.SourceValue)
+                            && !string.IsNullOrWhiteSpace(item.TargetTaxonId));
+                case "controlled vocabulary":
+                    var vocabulary = JsonSerializer.Deserialize<PersonalGenreControlledVocabulary>(json, StoredJsonOptions);
+                    return vocabulary is not null
+                        && new[] { vocabulary.Labels, vocabulary.Eras, vocabulary.Regions,
+                            vocabulary.Places, vocabulary.Countries }
+                            .Where(list => list is not null)
+                            .SelectMany(list => list!)
+                            .All(item => item is not null
+                                && !string.IsNullOrWhiteSpace(item.Slug)
+                                && !string.IsNullOrWhiteSpace(item.Name));
+                default:
+                    return true;
+            }
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
+        catch (NotSupportedException)
+        {
+            return false;
+        }
     }
 
     /// <summary>
@@ -334,12 +586,249 @@ WHERE id = 1;
     /// with the shipped ones because of that would lose data through an ordinary
     /// edit elsewhere.
     /// </summary>
-    public async Task<PersonalGenreSettings> SaveSettingsAsync(
+    public Task<PersonalGenreSettings> SaveSettingsAsync(
         PersonalGenreSettings settings,
         CancellationToken cancellationToken = default)
+        => SaveSettingsAsync(settings, cancellationToken, null, null, false);
+
+    /// <summary>
+    /// Callers that already own a write scope are internal operations. They never
+    /// publish into the last-good cache here; the owner decides when to commit.
+    /// </summary>
+    public Task<PersonalGenreSettings> SaveSettingsAsync(
+        PersonalGenreSettings settings,
+        CancellationToken cancellationToken,
+        WriteScope? scope)
+        => SaveSettingsAsync(settings, cancellationToken, scope, null, true);
+
+    public async Task<PersonalGenreSettings> SaveSettingsAsync(
+        PersonalGenreSettings settings,
+        CancellationToken cancellationToken,
+        WriteScope? scope,
+        string? expectedRevision,
+        bool isInternalSave = false)
     {
+        // Check and write in one transaction: a read on a separate connection
+        // would still let two tabs race between the comparison and the replace.
+        if (scope is null)
+        {
+            await using var ownedScope = await BeginWriteScopeAsync(cancellationToken);
+            var saved = await SaveSettingsAsync(
+                settings, cancellationToken, ownedScope, expectedRevision, isInternalSave);
+            // The owner commits here. Publishing the cache before this point would
+            // advertise preferences that a rollback would never make durable.
+            await ownedScope.CommitAsync(cancellationToken);
+            _lastGoodSettings = saved;
+            return saved;
+        }
+
         await EnsureSchemaAsync(cancellationToken);
-        var existing = await GetSettingsAsync(cancellationToken);
+        if (expectedRevision is not null)
+        {
+            var currentRevision = await GetSettingsRevisionAsync(cancellationToken, scope);
+            if (!string.Equals(currentRevision, expectedRevision, StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException(
+                    "Personal Genre settings changed in another tab or host. Reload before saving.");
+            }
+        }
+
+        var existing = await GetSettingsAsync(cancellationToken, scope);
+        if (existing.DataIssues.Count > 0 && _lastGoodSettings is null)
+        {
+            // A cold start has no preferences to fall back to. Persisting a partial
+            // payload here would silently replace unreadable configuration with
+            // defaults, so the user must repair or import it first.
+            throw new InvalidOperationException(
+                "Stored Personal Genre preferences are unreadable ("
+                + string.Join(", ", existing.DataIssues) + "); save is refused until they are repaired.");
+        }
+        var spellingConventions = (settings.SpellingConventions ?? existing.SpellingConventions ?? []).ToList();
+        // Only an explicit user edit may capture a new spelling convention.
+        // Migrations and other internal saves carry unchanged defaults through,
+        // and must never promote those defaults into personal preferences.
+        // Compare spellings, not whole records. Toggling Enabled on an existing
+        // default alias is not a new spelling choice and must not create one.
+        // Only rules the user actually introduces can create a preference. A
+        // default already present in the stored list is untouched, even when the
+        // UI echoes it back with every other rule.
+        var previousSpellings = (existing.GenreTagAliasRules ?? [])
+            .Select(rule => (rule.Alias, rule.Canonical))
+            .ToHashSet();
+        if (!isInternalSave && settings.GenreTagAliasRules is not null
+            && !settings.GenreTagAliasRules.SequenceEqual(existing.GenreTagAliasRules ?? []))
+        {
+            // Capture an explicitly supplied spelling before compatibility defaults
+            // are merged. Internal migration saves must never promote those defaults
+            // into personal choices. An unrelated partial save carries the unchanged
+            // list and therefore does not create a preference either.
+            foreach (var rule in settings.GenreTagAliasRules.Where(rule =>
+                         !previousSpellings.Contains((rule.Alias, rule.Canonical))
+                         && rule.Enabled))
+            {
+                if (rule is null || string.IsNullOrWhiteSpace(rule.Alias) || string.IsNullOrWhiteSpace(rule.Canonical)) continue;
+                var key = DeezSpoTag.Core.Utils.GenreTagAliasNormalizer.ToLookupKey(rule.Alias);
+                if (key.Length == 0 || rule.Canonical.IndexOfAny([',', ';']) >= 0
+                    || key != DeezSpoTag.Core.Utils.GenreTagAliasNormalizer.ToLookupKey(rule.Canonical)) continue;
+                var convention = spellingConventions.FirstOrDefault(item => item.Key == key);
+                if (convention is not null)
+                {
+                    // An independent convention stays independent. Editing the
+                    // alias must not overwrite its spelling or take over its
+                    // provenance, otherwise disabling the rule would delete it.
+                    if (string.IsNullOrWhiteSpace(convention.GeneratedFromRule))
+                    {
+                        continue;
+                    }
+                    // The user changed a spelling their rule had generated. Update
+                    // that convention so the saved rule and the written value agree.
+                    // A separate convention supplied in this payload still wins.
+                    var supplied = settings.SpellingConventions?
+                        .FirstOrDefault(item => item.Key == key);
+                    var previous = existing.SpellingConventions?
+                        .FirstOrDefault(item => item.Key == key);
+                    // A payload carried forward with `with` still contains the old
+                    // convention. That is not a new choice; an actually different
+                    // supplied spelling is.
+                    var explicitChoice = supplied is not null
+                        && (previous is null
+                            || !string.Equals(supplied.Spelling, previous.Spelling, StringComparison.Ordinal));
+                    if (!explicitChoice
+                        && !string.Equals(convention.Spelling, rule.Canonical.Trim(), StringComparison.Ordinal))
+                    {
+                        var index = spellingConventions.IndexOf(convention);
+                        spellingConventions[index] = convention with
+                        {
+                            Spelling = rule.Canonical.Trim(),
+                            GeneratedFromRule = rule.Alias
+                        };
+                    }
+                    continue;
+                }
+                spellingConventions.Add(new PersonalGenreSpellingConvention(
+                    key, rule.Canonical.Trim(), rule.Alias));
+            }
+
+            // Re-enabling a rule restores the convention its earlier save created.
+            // An independently supplied convention for the same key still wins.
+            foreach (var rule in settings.GenreTagAliasRules.Where(rule => rule.Enabled
+                         && rule is not null
+                         && !string.IsNullOrWhiteSpace(rule.Alias)
+                         && !string.IsNullOrWhiteSpace(rule.Canonical)
+                         && (existing.GenreTagAliasRules ?? []).Any(previous =>
+                             string.Equals(previous.Alias, rule.Alias, StringComparison.OrdinalIgnoreCase)
+                             && string.Equals(previous.Canonical, rule.Canonical, StringComparison.OrdinalIgnoreCase)
+                             && !previous.Enabled)))
+            {
+                var key = GenreTagAliasNormalizer.ToLookupKey(rule.Alias);
+                if (key.Length == 0 || key != GenreTagAliasNormalizer.ToLookupKey(rule.Canonical)) continue;
+                if (spellingConventions.Any(item => item.Key == key)) continue;
+                spellingConventions.Add(new PersonalGenreSpellingConvention(
+                    key, rule.Canonical.Trim(), rule.Alias));
+            }
+        }
+
+        var mergedRules = GenreNormalizationSnapshot.MergeDefaultAliasRules(
+            settings.GenreTagAliasRules ?? existing.GenreTagAliasRules,
+            PersonalGenreSettings.DefaultAliasRules);
+        // A generated spelling belongs to its rule. Disabling or deleting that
+        // rule removes the rewriting effect; an independent convention has no
+        // marker and survives.
+        spellingConventions.RemoveAll(convention =>
+            !string.IsNullOrWhiteSpace(convention.GeneratedFromRule)
+            && !mergedRules.Any(rule => rule.Enabled
+                && string.Equals(GenreTagAliasNormalizer.ToLookupKey(rule.Alias), convention.Key, StringComparison.Ordinal)
+                && string.Equals(GenreTagAliasNormalizer.ToLookupKey(rule.Canonical), convention.Key, StringComparison.Ordinal)));
+
+        // A name written by the final-name migration belongs to its rule in the
+        // same way. Clearing it restores the shipped name; an independently
+        // chosen name has no marker and is never touched.
+        // Build the same effective convention set the migration uses: enabled
+        // same-key alias rules first, stored conventions override them. Names
+        // are recomputed from the authoritative taxonomy name with the shared
+        // spelling applier, never from an already generated value.
+        var effectiveSpellings = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var rule in mergedRules.Where(rule => rule.Enabled
+                     && !string.IsNullOrWhiteSpace(rule.Alias)
+                     && !string.IsNullOrWhiteSpace(rule.Canonical)))
+        {
+            var ruleKey = GenreTagAliasNormalizer.ToLookupKey(rule.Alias);
+            if (ruleKey.Length > 0 && ruleKey == GenreTagAliasNormalizer.ToLookupKey(rule.Canonical))
+            {
+                effectiveSpellings[ruleKey] = rule.Canonical.Trim();
+            }
+        }
+        foreach (var convention in spellingConventions.Where(item =>
+                     !string.IsNullOrWhiteSpace(item.Key) && !string.IsNullOrWhiteSpace(item.Spelling)))
+        {
+            effectiveSpellings[convention.Key] = convention.Spelling;
+        }
+        var effectiveConventionList = effectiveSpellings
+            .Select(pair => new PersonalGenreSpellingConvention(pair.Key, pair.Value))
+            .ToList();
+
+        var termEdits = (settings.TermEdits ?? existing.TermEdits ?? []).ToList();
+        for (var index = 0; index < termEdits.Count; index++)
+        {
+            var edit = termEdits[index];
+            if (edit is null || string.IsNullOrWhiteSpace(edit.GeneratedFromRule))
+            {
+                continue;
+            }
+            var incoming = settings.TermEdits?.FirstOrDefault(item =>
+                string.Equals(item.TaxonId, edit.TaxonId, StringComparison.OrdinalIgnoreCase));
+            var previous = (existing.TermEdits ?? []).FirstOrDefault(item =>
+                string.Equals(item.TaxonId, edit.TaxonId, StringComparison.OrdinalIgnoreCase));
+            // Only an explicit user save can make a generated name independent.
+            // An internal migration save is the generator itself, not a new
+            // user choice, and must keep the provenance it just wrote.
+            if (!isInternalSave && incoming is not null && previous is not null
+                && !string.Equals(incoming.OriginalName, previous.OriginalName, StringComparison.Ordinal))
+            {
+                // The user chose a different name explicitly. It is independent
+                // from now on, even though the migration originally wrote one.
+                termEdits[index] = incoming with { GeneratedFromRule = null };
+                continue;
+            }
+            var originKey = GenreTagAliasNormalizer.ToLookupKey(edit.GeneratedFromRule);
+            // Include disabled rules: a disabled rule still owns the generated name,
+            // and re-enabling must use the current spelling preference.
+            var owner = mergedRules.FirstOrDefault(rule => string.Equals(
+                GenreTagAliasNormalizer.ToLookupKey(rule.Alias), originKey, StringComparison.Ordinal));
+            // Keep the last generated value unless the current conventions can
+            // recompute it; the bare rule canonical is only a fallback for older
+            // edits that never stored a generated compound name.
+            var currentGeneratedName = edit.GeneratedName ?? owner?.Canonical.Trim();
+            if (owner is not null
+                && PersonalGenreCatalog.Default.TryGetById(edit.TaxonId, out var baseTaxon)
+                && effectiveConventionList.Count > 0)
+            {
+                var recomputed = GenreSpellingConventions.Apply(baseTaxon.Name, effectiveConventionList);
+                // A convention can legitimately return a name to the shipped
+                // spelling, so comparing the result with the base name is not
+                // enough. Ask the same spelling applier with a sentinel: if it
+                // rewrites the authoritative name, the recomputed value is the
+                // current rule-owned value. If no convention matches, a name
+                // produced by a different migration branch stays untouched.
+                var probeConventions = effectiveConventionList
+                    .Select(convention => new PersonalGenreSpellingConvention(
+                        convention.Key, "__genre_probe__"))
+                    .ToList();
+                var conventionApplies = !string.Equals(
+                    GenreSpellingConventions.Apply(baseTaxon.Name, probeConventions),
+                    baseTaxon.Name,
+                    StringComparison.Ordinal);
+                if (conventionApplies)
+                {
+                    currentGeneratedName = recomputed;
+                }
+            }
+
+            termEdits[index] = owner is null || !owner.Enabled
+                ? edit with { OriginalName = null, GeneratedName = currentGeneratedName }
+                : edit with { OriginalName = currentGeneratedName, GeneratedName = currentGeneratedName };
+        }
+
         var normalized = settings with
         {
             MaxGenres = Math.Clamp(settings.MaxGenres, 1, 10),
@@ -347,22 +836,35 @@ WHERE id = 1;
             // folded in on every save, as they always were, so the list is a set
             // of conventions that is guaranteed present rather than a value that
             // can be accidentally emptied.
-            GenreTagAliasRules = GenreNormalizationSnapshot.MergeDefaultAliasRules(
-                settings.GenreTagAliasRules ?? existing.GenreTagAliasRules,
-                PersonalGenreSettings.DefaultAliasRules),
+            GenreTagAliasRules = mergedRules,
             GenreTagBlockList = settings.GenreTagBlockList ?? existing.GenreTagBlockList,
-            TermEdits = settings.TermEdits ?? existing.TermEdits,
-            SpellingConventions = settings.SpellingConventions ?? existing.SpellingConventions
+            TermEdits = termEdits.Count > 0 ? termEdits : null,
+            SpellingConventions = spellingConventions.Count > 0 ? spellingConventions : null,
+            ControlledVocabulary = settings.ControlledVocabulary ?? existing.ControlledVocabulary,
+            AdvancedCompositeNormalization = settings.AdvancedCompositeNormalization,
+            SplitRules = settings.SplitRules ?? existing.SplitRules,
+            Consolidations = settings.Consolidations ?? existing.Consolidations,
+            DataIssues = []
         };
-        await using var connection = await OpenAsync(cancellationToken);
+        // Validate the graph the caller is about to commit, using only data visible
+        // in this transaction. A rejected edit leaves the previous graph untouched.
+        await EnsureEffectiveGraphIsSafeAsync(scope, normalized.TermEdits, cancellationToken);
+        if (scope is not null)
+        {
+            scope.OnCommitted = () => _lastGoodSettings = normalized;
+        }
+
+        await using var ownedConnection = scope is null ? await OpenAsync(cancellationToken) : null;
+        var connection = scope?.Connection ?? ownedConnection!;
         const string sql = """
 INSERT INTO personal_genre_settings
     (id, enabled, max_genres, preserve_unmapped_tags, include_parent_genres,
      normalize_genre_tags, genre_tag_alias_rules_json, genre_tag_block_list_json,
-     vocabulary_edits_json, updated_at_utc)
+     vocabulary_edits_json, controlled_vocabulary_json, updated_at_utc)
 VALUES
     (1, @enabled, @maxGenres, @preserveUnmappedTags, @includeParentGenres,
-     @normalizeGenreTags, @aliasRulesJson, @blockListJson, @vocabularyEditsJson, @updatedAtUtc)
+     @normalizeGenreTags, @aliasRulesJson, @blockListJson, @vocabularyEditsJson,
+      @controlledVocabularyJson, @updatedAtUtc)
 ON CONFLICT(id) DO UPDATE SET
     enabled = excluded.enabled,
     max_genres = excluded.max_genres,
@@ -372,9 +874,10 @@ ON CONFLICT(id) DO UPDATE SET
     genre_tag_alias_rules_json = excluded.genre_tag_alias_rules_json,
     genre_tag_block_list_json = excluded.genre_tag_block_list_json,
     vocabulary_edits_json = excluded.vocabulary_edits_json,
+    controlled_vocabulary_json = excluded.controlled_vocabulary_json,
     updated_at_utc = excluded.updated_at_utc;
 """;
-        await using var command = new SqliteCommand(sql, connection);
+        await using var command = new SqliteCommand(sql, connection, scope?.Transaction);
         command.Parameters.AddWithValue("enabled", normalized.Enabled ? 1 : 0);
         command.Parameters.AddWithValue("maxGenres", normalized.MaxGenres);
         command.Parameters.AddWithValue("preserveUnmappedTags", normalized.PreserveUnmappedTags ? 1 : 0);
@@ -382,14 +885,21 @@ ON CONFLICT(id) DO UPDATE SET
         command.Parameters.AddWithValue("normalizeGenreTags", normalized.NormalizeGenreTags ? 1 : 0);
         command.Parameters.AddWithValue("aliasRulesJson", JsonSerializer.Serialize(
             (normalized.GenreTagAliasRules ?? PersonalGenreSettings.DefaultAliasRules)
-                .Select(rule => new PersonalGenreAliasRule(rule.Alias, rule.Canonical))
+                .Select(rule => new PersonalGenreAliasRule(rule.Alias, rule.Canonical, rule.Enabled))
                 .ToArray()));
         command.Parameters.AddWithValue("blockListJson", normalized.GenreTagBlockList is null
             ? DBNull.Value
             : JsonSerializer.Serialize(normalized.GenreTagBlockList));
         command.Parameters.AddWithValue("vocabularyEditsJson", SerializeVocabularyEdits(normalized));
+        command.Parameters.AddWithValue("controlledVocabularyJson", normalized.ControlledVocabulary is null
+            ? DBNull.Value
+            : JsonSerializer.Serialize(normalized.ControlledVocabulary));
         command.Parameters.AddWithValue("updatedAtUtc", DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture));
         await command.ExecuteNonQueryAsync(cancellationToken);
+        if (scope is null)
+        {
+            _lastGoodSettings = normalized;
+        }
         return normalized;
     }
 
@@ -400,36 +910,122 @@ ON CONFLICT(id) DO UPDATE SET
     /// would run on every startup and would overwrite anything the user changed
     /// here in the meantime.
     /// </summary>
-    public async Task<bool> HasMigrationAsync(string name, CancellationToken cancellationToken = default)
+    public async Task<bool> HasMigrationAsync(string name, CancellationToken cancellationToken = default, WriteScope? scope = null)
     {
         await EnsureSchemaAsync(cancellationToken);
-        await using var connection = await OpenAsync(cancellationToken);
+        await using var ownedConnection = scope is null ? await OpenAsync(cancellationToken) : null;
+        var connection = scope?.Connection ?? ownedConnection!;
         await using var command = new SqliteCommand(
-            "SELECT 1 FROM personal_genre_migration WHERE name = @name LIMIT 1;", connection);
+            "SELECT 1 FROM personal_genre_migration WHERE name = @name LIMIT 1;", connection, scope?.Transaction);
         command.Parameters.AddWithValue("name", name);
         return await command.ExecuteScalarAsync(cancellationToken) is not null;
     }
 
-    public async Task MarkMigrationAsync(string name, string? detail, CancellationToken cancellationToken = default)
+    /// <summary>
+    /// Reads the detail recorded for a migration marker, or null when it has not run.
+    /// A marker that recorded "no legacy preferences" must not permanently prevent a
+    /// later-arriving settings file from being imported.
+    /// </summary>
+    public async Task<string?> GetMigrationDetailAsync(string name, CancellationToken cancellationToken = default, WriteScope? scope = null)
     {
         await EnsureSchemaAsync(cancellationToken);
-        await using var connection = await OpenAsync(cancellationToken);
+        await using var ownedConnection = scope is null ? await OpenAsync(cancellationToken) : null;
+        var connection = scope?.Connection ?? ownedConnection!;
+        await using var command = new SqliteCommand(
+            "SELECT detail FROM personal_genre_migration WHERE name = @name LIMIT 1;", connection, scope?.Transaction);
+        command.Parameters.AddWithValue("name", name);
+        return await command.ExecuteScalarAsync(cancellationToken) as string;
+    }
+
+    /// <summary>
+    /// Updates the detail of an existing marker. Used when a migration that first
+    /// found no input later imports real preferences and must not run again.
+    /// </summary>
+    public async Task SetMigrationDetailAsync(string name, string detail, CancellationToken cancellationToken = default, WriteScope? scope = null)
+    {
+        await EnsureSchemaAsync(cancellationToken);
+        await using var ownedConnection = scope is null ? await OpenAsync(cancellationToken) : null;
+        var connection = scope?.Connection ?? ownedConnection!;
+        await using var command = new SqliteCommand(
+            "UPDATE personal_genre_migration SET detail = @detail WHERE name = @name;", connection, scope?.Transaction);
+        command.Parameters.AddWithValue("name", name);
+        command.Parameters.AddWithValue("detail", detail);
+        await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    public async Task MarkMigrationAsync(string name, string? detail, CancellationToken cancellationToken = default, WriteScope? scope = null)
+    {
+        await EnsureSchemaAsync(cancellationToken);
+        await using var ownedConnection = scope is null ? await OpenAsync(cancellationToken) : null;
+        var connection = scope?.Connection ?? ownedConnection!;
         await using var command = new SqliteCommand("""
 INSERT INTO personal_genre_migration (name, applied_at_utc, detail)
 VALUES (@name, @appliedAt, @detail)
 ON CONFLICT(name) DO NOTHING;
-""", connection);
+""", connection, scope?.Transaction);
         command.Parameters.AddWithValue("name", name);
         command.Parameters.AddWithValue("appliedAt", DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture));
         command.Parameters.AddWithValue("detail", (object?)detail ?? DBNull.Value);
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
+    public const string LockLibraryIdentityName = "personal-genre-lock-catalog-id-v1";
+
+    public async Task<string> GetLockLibraryIdentityAsync(CancellationToken cancellationToken = default)
+    {
+        var identity = await GetMigrationDetailAsync(LockLibraryIdentityName, cancellationToken);
+        if (!string.IsNullOrEmpty(identity))
+        {
+            return identity;
+        }
+        await MarkMigrationAsync(LockLibraryIdentityName, Guid.NewGuid().ToString("N"), cancellationToken);
+        return await GetMigrationDetailAsync(LockLibraryIdentityName, cancellationToken)
+            ?? throw new InvalidOperationException("Could not establish the genre lock library identity.");
+    }
+
+    public async Task<bool> IsLockLibraryAsync(string? identity, WriteScope scope, CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(identity)) return false;
+        await using var command = new SqliteCommand(
+            "SELECT detail FROM personal_genre_migration WHERE name = @name;", scope.Connection, scope.Transaction);
+        command.Parameters.AddWithValue("name", LockLibraryIdentityName);
+        return string.Equals(identity, await command.ExecuteScalarAsync(cancellationToken) as string, StringComparison.Ordinal);
+    }
+
+    public sealed record NormalizationRevision(string? SettingsChangedAt, long TaxonCount, string? TaxaChangedAt);
+
+    public async Task<NormalizationRevision> GetNormalizationRevisionAsync(CancellationToken cancellationToken)
+    {
+        await EnsureSchemaAsync(cancellationToken);
+        await using var connection = await OpenAsync(cancellationToken);
+        await using var command = new SqliteCommand("""
+SELECT (SELECT updated_at_utc FROM personal_genre_settings WHERE id = 1),
+       COUNT(*), MAX(updated_at_utc)
+FROM personal_genre_taxon;
+""", connection);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        await reader.ReadAsync(cancellationToken);
+        return new NormalizationRevision(
+            reader.IsDBNull(0) ? null : reader.GetString(0),
+            reader.GetInt64(1),
+            reader.IsDBNull(2) ? null : reader.GetString(2));
+    }
+
+    public async Task<bool> LockEntityExistsAsync(
+        string scopeType, long scopeId, WriteScope scope, CancellationToken cancellationToken)
+    {
+        var table = scopeType == "track" ? scopeType : NormalizeScopedLockType(scopeType);
+        await using var command = new SqliteCommand($"SELECT 1 FROM {table} WHERE id = @id LIMIT 1;",
+            scope.Connection, scope.Transaction);
+        command.Parameters.AddWithValue("id", scopeId);
+        return await command.ExecuteScalarAsync(cancellationToken) is not null;
+    }
+
     private static IReadOnlyList<PersonalGenreAliasRule> ParseAliasRules(string json)
     {
         try
         {
-            return JsonSerializer.Deserialize<List<PersonalGenreAliasRule>>(json) ?? [];
+            return JsonSerializer.Deserialize<List<PersonalGenreAliasRule>>(json, StoredJsonOptions) ?? [];
         }
         catch (JsonException)
         {
@@ -440,16 +1036,17 @@ ON CONFLICT(name) DO NOTHING;
     }
 
     public async Task<IReadOnlyList<PersonalGenreTaxon>> GetCustomTaxaAsync(
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default, WriteScope? scope = null)
     {
         await EnsureSchemaAsync(cancellationToken);
-        await using var connection = await OpenAsync(cancellationToken);
+        await using var ownedConnection = scope is null ? await OpenAsync(cancellationToken) : null;
+        var connection = scope?.Connection ?? ownedConnection!;
         const string sql = """
 SELECT id, name, kind, parent_ids_json, context_only, aliases_json, regions_json
 FROM personal_genre_taxon
 ORDER BY kind, name COLLATE NOCASE, id;
 """;
-        await using var command = new SqliteCommand(sql, connection);
+        await using var command = new SqliteCommand(sql, connection, scope?.Transaction);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         var output = new List<PersonalGenreTaxon>();
         while (await reader.ReadAsync(cancellationToken))
@@ -468,10 +1065,24 @@ ORDER BY kind, name COLLATE NOCASE, id;
         return output;
     }
 
-    public async Task<PersonalGenreTaxon> UpsertCustomTaxonAsync(
+    public Task<PersonalGenreTaxon> UpsertCustomTaxonAsync(
         PersonalGenreTaxon taxon,
         CancellationToken cancellationToken = default)
+        => UpsertCustomTaxonAsync(taxon, cancellationToken, null);
+
+    public async Task<PersonalGenreTaxon> UpsertCustomTaxonAsync(
+        PersonalGenreTaxon taxon,
+        CancellationToken cancellationToken,
+        WriteScope? scope)
     {
+        if (scope is null)
+        {
+            await using var ownedScope = await BeginWriteScopeAsync(cancellationToken);
+            var saved = await UpsertCustomTaxonAsync(taxon, cancellationToken, ownedScope);
+            await ownedScope.CommitAsync(cancellationToken);
+            return saved;
+        }
+
         await EnsureSchemaAsync(cancellationToken);
         var id = NormalizeCustomTaxonId(taxon.Id);
         var name = RequireValue(taxon.Name, nameof(taxon.Name));
@@ -495,7 +1106,7 @@ ORDER BY kind, name COLLATE NOCASE, id;
 
         foreach (var parentId in parentIds)
         {
-            await ValidateTaxonAsync(parentId, cancellationToken);
+            await ValidateTaxonAsync(parentId, cancellationToken, scope);
         }
 
         var aliases = (taxon.Aliases ?? Array.Empty<string>())
@@ -528,8 +1139,9 @@ ORDER BY kind, name COLLATE NOCASE, id;
             aliases,
             regions);
 
-        await ValidateCustomTaxonLookupAsync(normalized, cancellationToken);
-        await using var connection = await OpenAsync(cancellationToken);
+        await ValidateCustomTaxonLookupAsync(normalized, cancellationToken, scope);
+        await using var ownedConnection = scope is null ? await OpenAsync(cancellationToken) : null;
+        var connection = scope?.Connection ?? ownedConnection!;
         const string sql = """
 INSERT INTO personal_genre_taxon
     (id, name, kind, parent_ids_json, context_only, aliases_json, regions_json, created_at_utc, updated_at_utc)
@@ -544,7 +1156,7 @@ ON CONFLICT(id) DO UPDATE SET
     regions_json = excluded.regions_json,
     updated_at_utc = excluded.updated_at_utc;
 """;
-        await using var command = new SqliteCommand(sql, connection);
+        await using var command = new SqliteCommand(sql, connection, scope?.Transaction);
         command.Parameters.AddWithValue("id", normalized.Id);
         command.Parameters.AddWithValue("name", normalized.Name);
         command.Parameters.AddWithValue("kind", normalized.Kind.ToString().ToLowerInvariant());
@@ -556,12 +1168,18 @@ ON CONFLICT(id) DO UPDATE SET
             : JsonSerializer.Serialize(regions));
         command.Parameters.AddWithValue("now", DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture));
         await command.ExecuteNonQueryAsync(cancellationToken);
+
+        // The row is only visible inside this transaction. Validate the effective
+        // graph before the owner commits, so a cycle never reaches a later read.
+        var settings = await GetSettingsAsync(cancellationToken, scope);
+        await EnsureEffectiveGraphIsSafeAsync(scope, settings.TermEdits, cancellationToken);
         return normalized;
     }
 
     public async Task DeleteCustomTaxonAsync(
         string taxonId,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        WriteScope? scope = null)
     {
         await EnsureSchemaAsync(cancellationToken);
         var id = NormalizeCustomTaxonId(taxonId);
@@ -572,41 +1190,185 @@ ON CONFLICT(id) DO UPDATE SET
                 nameof(taxonId));
         }
 
-        await using var connection = await OpenAsync(cancellationToken);
+        await using var ownedConnection = scope is null ? await OpenAsync(cancellationToken) : null;
+        var connection = scope?.Connection ?? ownedConnection!;
         const string referenceSql = """
 SELECT
-    (SELECT COUNT(*) FROM personal_genre_mapping WHERE lower(target_taxon_id) = lower(@id)) +
-    (SELECT COUNT(*) FROM personal_genre_rule WHERE lower(target_taxon_id) = lower(@id)) +
+    (SELECT COUNT(*) FROM personal_genre_decision WHERE lower(target_taxon_id) = lower(@id)) +
     (SELECT COUNT(*) FROM personal_genre_lock WHERE lower(taxon_id) = lower(@id)) +
     (SELECT COUNT(*) FROM personal_genre_scope_lock WHERE lower(taxon_id) = lower(@id)) +
+    (SELECT COUNT(*) FROM personal_genre_learned_variant WHERE lower(taxon_id) = lower(@id)) +
     (SELECT COUNT(*)
        FROM personal_genre_taxon term, json_each(term.parent_ids_json) parent
       WHERE lower(CAST(parent.value AS TEXT)) = lower(@id));
 """;
-        await using (var referenceCommand = new SqliteCommand(referenceSql, connection))
+        await using (var referenceCommand = new SqliteCommand(referenceSql, connection, scope?.Transaction))
         {
             referenceCommand.Parameters.AddWithValue("id", id);
             var references = Convert.ToInt32(await referenceCommand.ExecuteScalarAsync(cancellationToken) ?? 0, CultureInfo.InvariantCulture);
             if (references > 0)
             {
                 throw new InvalidOperationException(
-                    $"Custom taxon '{id}' is still referenced by a mapping, rule, lock, or child term.");
+                    $"Custom taxon '{id}' is still referenced by a mapping, rule, lock, learned variant or child term.");
             }
         }
 
+        // Consolidations and term edits live in the settings document, not in a
+        // child table. Deleting a taxon they name would silently discard the
+        // user's authority over that value, so they are references too.
+        var settings = await GetSettingsAsync(cancellationToken, scope);
+        var normalizationReferences = (settings.Consolidations ?? [])
+                .Any(item => string.Equals(item.TargetTaxonId, id, StringComparison.OrdinalIgnoreCase))
+            || (settings.TermEdits ?? []).Any(item =>
+                string.Equals(item.TaxonId, id, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(item.MergedInto, id, StringComparison.OrdinalIgnoreCase)
+                || (item.ParentIds ?? []).Any(parent => string.Equals(parent, id, StringComparison.OrdinalIgnoreCase)));
+        if (normalizationReferences)
+        {
+            throw new InvalidOperationException(
+                $"Custom taxon '{id}' is still referenced by a saved normalization preference.");
+        }
+
+        // An approved split names its parts by the label the user recognized, which
+        // may be an alias of the custom term. Resolve them through the effective
+        // catalog instead of comparing strings.
+        var catalog = new PersonalGenreCatalog(
+            await GetCustomTaxaAsync(cancellationToken, scope), settings.TermEdits);
+        var splitReference = (settings.SplitRules ?? [])
+            .Where(rule => rule.Enabled && !rule.KeepCombined)
+            .SelectMany(rule => rule.Parts ?? [])
+            .Any(part => catalog.TryMatch(part, out var matched)
+                && string.Equals(matched.Id, id, StringComparison.OrdinalIgnoreCase));
+        if (splitReference)
+        {
+            throw new InvalidOperationException(
+                $"Custom taxon '{id}' is still referenced by an approved split rule.");
+        }
+
         const string deleteSql = "DELETE FROM personal_genre_taxon WHERE lower(id) = lower(@id);";
-        await using var deleteCommand = new SqliteCommand(deleteSql, connection);
+        await using var deleteCommand = new SqliteCommand(deleteSql, connection, scope?.Transaction);
         deleteCommand.Parameters.AddWithValue("id", id);
         await deleteCommand.ExecuteNonQueryAsync(cancellationToken);
     }
 
+    /// <summary>
+    /// The one-time move of tag mappings and user rules into one decision table.
+    /// The marker makes the move idempotent: a later edit through the decision API
+    /// is never overwritten by a fresh read of the legacy tables.
+    /// </summary>
+    public const string DecisionMigrationName = "style-construction-decisions-v1";
+
+    public async Task<IReadOnlyList<PersonalGenreDecision>> GetDecisionsAsync(
+        CancellationToken cancellationToken = default)
+    {
+        await EnsureSchemaAsync(cancellationToken);
+        await using var connection = await OpenAsync(cancellationToken);
+        const string sql = """
+SELECT id, source_value, target_taxon_id, input_field, priority, enabled, action, origin_kind
+FROM personal_genre_decision
+ORDER BY priority DESC, id;
+""";
+        await using var command = new SqliteCommand(sql, connection);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        var output = new List<PersonalGenreDecision>();
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            output.Add(new PersonalGenreDecision(
+                reader.GetInt64(0),
+                reader.GetString(1),
+                reader.IsDBNull(2) ? null : reader.GetString(2),
+                TryParseInputField(reader.IsDBNull(3) ? null : reader.GetString(3)),
+                reader.GetInt32(4),
+                reader.GetInt32(5) != 0,
+                ParseMappingAction(reader.IsDBNull(6) ? "map" : reader.GetString(6)),
+                reader.GetString(7)));
+        }
+
+        return output;
+    }
+
+    /// <summary>
+    /// Creates or updates one Style Construction decision. Id zero inserts; a
+    /// positive id updates in place. Origin is decision strength and is writable,
+    /// so an interpretation can be promoted to an override without losing its id.
+    /// </summary>
+    public Task<PersonalGenreDecision> UpsertDecisionAsync(
+        PersonalGenreDecision decision,
+        CancellationToken cancellationToken = default)
+        => UpsertDecisionAsync(decision, cancellationToken, null);
+
+    public async Task<PersonalGenreDecision> UpsertDecisionAsync(
+        PersonalGenreDecision decision,
+        CancellationToken cancellationToken,
+        WriteScope? scope)
+    {
+        await EnsureSchemaAsync(cancellationToken);
+        // Ignore and Ambiguous are answers about the value itself and need no
+        // target. Map and ContextOnly do, exactly as a mapping or a rule did.
+        if (decision.Action is PersonalGenreMappingAction.Map or PersonalGenreMappingAction.ContextOnly)
+        {
+            await ValidateTaxonAsync(decision.TargetTaxonId ?? string.Empty, cancellationToken, scope);
+        }
+        var sourceValue = RequireValue(decision.SourceValue, nameof(decision.SourceValue));
+        var origin = string.Equals(decision.Origin, "rule", StringComparison.Ordinal) ? "rule" : "mapping";
+        await using var ownedConnection = scope is null ? await OpenAsync(cancellationToken) : null;
+        var connection = scope?.Connection ?? ownedConnection!;
+
+        if (decision.Id > 0)
+        {
+            const string updateSql = """
+UPDATE personal_genre_decision
+SET source_value = @sourceValue,
+    target_taxon_id = @targetTaxonId,
+    input_field = @inputField,
+    priority = @priority,
+    enabled = @enabled,
+    action = @action,
+    origin_kind = @origin,
+    updated_at_utc = @updatedAtUtc
+WHERE id = @id;
+""";
+            await using var update = new SqliteCommand(updateSql, connection, scope?.Transaction);
+            BindDecision(update, decision with { SourceValue = sourceValue });
+            update.Parameters.AddWithValue("id", decision.Id);
+            update.Parameters.AddWithValue("updatedAtUtc", DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture));
+            var rows = await update.ExecuteNonQueryAsync(cancellationToken);
+            if (rows > 0)
+            {
+                return decision with { SourceValue = sourceValue, Origin = origin };
+            }
+        }
+
+        const string insertSql = """
+INSERT INTO personal_genre_decision
+    (source_value, target_taxon_id, input_field, priority, enabled, action, origin_kind, created_at_utc, updated_at_utc)
+VALUES
+    (@sourceValue, @targetTaxonId, @inputField, @priority, @enabled, @action, @origin, @now, @now);
+SELECT last_insert_rowid();
+""";
+        await using var insert = new SqliteCommand(insertSql, connection, scope?.Transaction);
+        BindDecision(insert, decision with { SourceValue = sourceValue, Origin = origin });
+        insert.Parameters.AddWithValue("now", DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture));
+        var id = Convert.ToInt64(await insert.ExecuteScalarAsync(cancellationToken), CultureInfo.InvariantCulture);
+        return decision with { Id = id, SourceValue = sourceValue, Origin = origin };
+    }
+
+    public async Task DeleteDecisionAsync(long id, CancellationToken cancellationToken = default)
+        => await DeleteByIdAsync("personal_genre_decision", id, cancellationToken);
+
+    /// <summary>
+    /// Compatibility view of the decisions that came from tag mappings. New
+    /// writes through this method stay visible to the unified resolver because
+    /// they go to the same decision table.
+    /// </summary>
     public async Task<IReadOnlyList<PersonalGenreMapping>> GetMappingsAsync(CancellationToken cancellationToken = default)
     {
         await EnsureSchemaAsync(cancellationToken);
         await using var connection = await OpenAsync(cancellationToken);
         const string sql = """
-SELECT id, match_value, target_taxon_id, input_field, priority, enabled, action
-FROM personal_genre_mapping
+SELECT id, source_value, target_taxon_id, input_field, priority, enabled, action
+FROM personal_genre_decision
+WHERE origin_kind = 'mapping'
 ORDER BY priority DESC, id;
 """;
         await using var command = new SqliteCommand(sql, connection);
@@ -617,7 +1379,7 @@ ORDER BY priority DESC, id;
             output.Add(new PersonalGenreMapping(
                 reader.GetInt64(0),
                 reader.GetString(1),
-                reader.GetString(2),
+                reader.IsDBNull(2) ? string.Empty : reader.GetString(2),
                 TryParseInputField(reader.IsDBNull(3) ? null : reader.GetString(3)),
                 reader.GetInt32(4),
                 reader.GetInt32(5) != 0,
@@ -627,53 +1389,26 @@ ORDER BY priority DESC, id;
         return output;
     }
 
-    public async Task<PersonalGenreMapping> UpsertMappingAsync(
+    public Task<PersonalGenreMapping> UpsertMappingAsync(
         PersonalGenreMapping mapping,
         CancellationToken cancellationToken = default)
+        => UpsertMappingAsync(mapping, cancellationToken, null);
+
+    public async Task<PersonalGenreMapping> UpsertMappingAsync(
+        PersonalGenreMapping mapping,
+        CancellationToken cancellationToken,
+        WriteScope? scope)
     {
-        if (mapping.Action is PersonalGenreMappingAction.Map or PersonalGenreMappingAction.ContextOnly)
-        {
-            await ValidateTaxonAsync(mapping.TargetTaxonId, cancellationToken);
-        }
-        var matchValue = RequireValue(mapping.MatchValue, nameof(mapping.MatchValue));
-        await using var connection = await OpenAsync(cancellationToken);
-
-        if (mapping.Id > 0)
-        {
-            const string updateSql = """
-UPDATE personal_genre_mapping
-SET match_value = @matchValue,
-    target_taxon_id = @targetTaxonId,
-    input_field = @inputField,
-    priority = @priority,
-    enabled = @enabled,
-    action = @action,
-    updated_at_utc = @updatedAtUtc
-WHERE id = @id;
-""";
-            await using var update = new SqliteCommand(updateSql, connection);
-            BindMapping(update, mapping with { MatchValue = matchValue });
-            update.Parameters.AddWithValue("id", mapping.Id);
-            update.Parameters.AddWithValue("updatedAtUtc", DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture));
-            var rows = await update.ExecuteNonQueryAsync(cancellationToken);
-            if (rows > 0)
-            {
-                return mapping with { MatchValue = matchValue };
-            }
-        }
-
-        const string insertSql = """
-INSERT INTO personal_genre_mapping
-    (match_value, target_taxon_id, input_field, priority, enabled, action, created_at_utc, updated_at_utc)
-VALUES
-    (@matchValue, @targetTaxonId, @inputField, @priority, @enabled, @action, @now, @now);
-SELECT last_insert_rowid();
-""";
-        await using var insert = new SqliteCommand(insertSql, connection);
-        BindMapping(insert, mapping with { MatchValue = matchValue });
-        insert.Parameters.AddWithValue("now", DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture));
-        var id = Convert.ToInt64(await insert.ExecuteScalarAsync(cancellationToken), CultureInfo.InvariantCulture);
-        return mapping with { Id = id, MatchValue = matchValue };
+        var saved = await UpsertDecisionAsync(new PersonalGenreDecision(
+            mapping.Id,
+            mapping.MatchValue,
+            mapping.TargetTaxonId,
+            mapping.InputField,
+            mapping.Priority,
+            mapping.Enabled,
+            mapping.Action,
+            "mapping"), cancellationToken, scope);
+        return mapping with { Id = saved.Id, MatchValue = saved.SourceValue };
     }
 
     /// <summary>
@@ -712,13 +1447,18 @@ LIMIT @limit;
         return output;
     }
 
+    /// <summary>
+    /// Compatibility view of the decisions that came from user rules. A rule is
+    /// a Map decision that keeps its original priority, enabled flag and id.
+    /// </summary>
     public async Task<IReadOnlyList<PersonalGenreRule>> GetRulesAsync(CancellationToken cancellationToken = default)
     {
         await EnsureSchemaAsync(cancellationToken);
         await using var connection = await OpenAsync(cancellationToken);
         const string sql = """
-SELECT id, match_value, target_taxon_id, input_field, priority, enabled
-FROM personal_genre_rule
+SELECT id, source_value, target_taxon_id, input_field, priority, enabled
+FROM personal_genre_decision
+WHERE origin_kind = 'rule'
 ORDER BY priority DESC, id;
 """;
         await using var command = new SqliteCommand(sql, connection);
@@ -729,7 +1469,7 @@ ORDER BY priority DESC, id;
             output.Add(new PersonalGenreRule(
                 reader.GetInt64(0),
                 reader.GetString(1),
-                reader.GetString(2),
+                reader.IsDBNull(2) ? string.Empty : reader.GetString(2),
                 TryParseInputField(reader.IsDBNull(3) ? null : reader.GetString(3)),
                 reader.GetInt32(4),
                 reader.GetInt32(5) != 0));
@@ -738,49 +1478,26 @@ ORDER BY priority DESC, id;
         return output;
     }
 
-    public async Task<PersonalGenreRule> UpsertRuleAsync(
+    public Task<PersonalGenreRule> UpsertRuleAsync(
         PersonalGenreRule rule,
         CancellationToken cancellationToken = default)
+        => UpsertRuleAsync(rule, cancellationToken, null);
+
+    public async Task<PersonalGenreRule> UpsertRuleAsync(
+        PersonalGenreRule rule,
+        CancellationToken cancellationToken,
+        WriteScope? scope)
     {
-        await ValidateTaxonAsync(rule.TargetTaxonId, cancellationToken);
-        var matchValue = RequireValue(rule.MatchValue, nameof(rule.MatchValue));
-        await using var connection = await OpenAsync(cancellationToken);
-
-        if (rule.Id > 0)
-        {
-            const string updateSql = """
-UPDATE personal_genre_rule
-SET match_value = @matchValue,
-    target_taxon_id = @targetTaxonId,
-    input_field = @inputField,
-    priority = @priority,
-    enabled = @enabled,
-    updated_at_utc = @updatedAtUtc
-WHERE id = @id;
-""";
-            await using var update = new SqliteCommand(updateSql, connection);
-            BindRule(update, rule with { MatchValue = matchValue });
-            update.Parameters.AddWithValue("id", rule.Id);
-            update.Parameters.AddWithValue("updatedAtUtc", DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture));
-            var rows = await update.ExecuteNonQueryAsync(cancellationToken);
-            if (rows > 0)
-            {
-                return rule with { MatchValue = matchValue };
-            }
-        }
-
-        const string insertSql = """
-INSERT INTO personal_genre_rule
-    (match_value, target_taxon_id, input_field, priority, enabled, created_at_utc, updated_at_utc)
-VALUES
-    (@matchValue, @targetTaxonId, @inputField, @priority, @enabled, @now, @now);
-SELECT last_insert_rowid();
-""";
-        await using var insert = new SqliteCommand(insertSql, connection);
-        BindRule(insert, rule with { MatchValue = matchValue });
-        insert.Parameters.AddWithValue("now", DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture));
-        var id = Convert.ToInt64(await insert.ExecuteScalarAsync(cancellationToken), CultureInfo.InvariantCulture);
-        return rule with { Id = id, MatchValue = matchValue };
+        var saved = await UpsertDecisionAsync(new PersonalGenreDecision(
+            rule.Id,
+            rule.MatchValue,
+            rule.TargetTaxonId,
+            rule.InputField,
+            rule.Priority,
+            rule.Enabled,
+            PersonalGenreMappingAction.Map,
+            "rule"), cancellationToken, scope);
+        return rule with { Id = saved.Id, MatchValue = saved.SourceValue };
     }
 
     public async Task SaveTrackResultAsync(
@@ -1001,12 +1718,44 @@ ORDER BY taxon_id;
         return output;
     }
 
-    public async Task<PersonalGenreLock> SaveLockAsync(
+    /// <summary>Every track lock, for exporting a user's full preference set.</summary>
+    public async Task<IReadOnlyList<PersonalGenreLock>> GetAllLocksAsync(CancellationToken cancellationToken = default)
+    {
+        await EnsureSchemaAsync(cancellationToken);
+        await using var connection = await OpenAsync(cancellationToken);
+        await using var command = new SqliteCommand("""
+            SELECT track_id, taxon_id, enabled, updated_at_utc
+            FROM personal_genre_lock
+            ORDER BY track_id, taxon_id;
+            """, connection);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        var output = new List<PersonalGenreLock>();
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            output.Add(new PersonalGenreLock(
+                reader.GetInt64(0),
+                reader.GetString(1),
+                reader.GetInt32(2) != 0,
+                ParseDateTimeOffset(reader.IsDBNull(3) ? null : reader.GetString(3)),
+                ScopeType: "track",
+                ScopeId: reader.GetInt64(0)));
+        }
+        return output;
+    }
+
+    public Task<PersonalGenreLock> SaveLockAsync(
         PersonalGenreLock item,
         CancellationToken cancellationToken = default)
+        => SaveLockAsync(item, cancellationToken, null);
+
+    public async Task<PersonalGenreLock> SaveLockAsync(
+        PersonalGenreLock item,
+        CancellationToken cancellationToken,
+        WriteScope? scope)
     {
-        await ValidateTaxonAsync(item.TaxonId, cancellationToken);
-        await using var connection = await OpenAsync(cancellationToken);
+        await ValidateTaxonAsync(item.TaxonId, cancellationToken, scope);
+        await using var ownedConnection = scope is null ? await OpenAsync(cancellationToken) : null;
+        var connection = scope?.Connection ?? ownedConnection!;
         var now = DateTimeOffset.UtcNow;
         const string sql = """
 INSERT INTO personal_genre_lock
@@ -1017,7 +1766,7 @@ ON CONFLICT(track_id, taxon_id) DO UPDATE SET
     enabled = excluded.enabled,
     updated_at_utc = excluded.updated_at_utc;
 """;
-        await using var command = new SqliteCommand(sql, connection);
+        await using var command = new SqliteCommand(sql, connection, scope?.Transaction);
         command.Parameters.AddWithValue("trackId", item.TrackId);
         command.Parameters.AddWithValue("taxonId", item.TaxonId);
         command.Parameters.AddWithValue("enabled", item.Enabled ? 1 : 0);
@@ -1041,6 +1790,30 @@ WHERE track_id = @trackId AND taxon_id = @taxonId;
         command.Parameters.AddWithValue("trackId", trackId);
         command.Parameters.AddWithValue("taxonId", taxonId);
         await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    /// <summary>Every artist/album lock, for exporting a user's full preference set.</summary>
+    public async Task<IReadOnlyList<PersonalGenreScopedLock>> GetAllScopedLocksAsync(CancellationToken cancellationToken = default)
+    {
+        await EnsureSchemaAsync(cancellationToken);
+        await using var connection = await OpenAsync(cancellationToken);
+        await using var command = new SqliteCommand("""
+            SELECT scope_type, scope_id, taxon_id, enabled, updated_at_utc
+            FROM personal_genre_scope_lock
+            ORDER BY scope_type, scope_id, taxon_id;
+            """, connection);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        var output = new List<PersonalGenreScopedLock>();
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            output.Add(new PersonalGenreScopedLock(
+                reader.GetString(0),
+                reader.GetInt64(1),
+                reader.GetString(2),
+                reader.GetInt32(3) != 0,
+                ParseDateTimeOffset(reader.IsDBNull(4) ? null : reader.GetString(4))));
+        }
+        return output;
     }
 
     public async Task<IReadOnlyList<PersonalGenreScopedLock>> GetScopedLocksAsync(
@@ -1075,9 +1848,15 @@ ORDER BY taxon_id;
         return output;
     }
 
-    public async Task<PersonalGenreScopedLock> SaveScopedLockAsync(
+    public Task<PersonalGenreScopedLock> SaveScopedLockAsync(
         PersonalGenreScopedLock item,
         CancellationToken cancellationToken = default)
+        => SaveScopedLockAsync(item, cancellationToken, null);
+
+    public async Task<PersonalGenreScopedLock> SaveScopedLockAsync(
+        PersonalGenreScopedLock item,
+        CancellationToken cancellationToken,
+        WriteScope? scope)
     {
         var scopeType = NormalizeScopedLockType(item.ScopeType);
         if (item.ScopeId <= 0)
@@ -1085,9 +1864,10 @@ ORDER BY taxon_id;
             throw new ArgumentException("Scope ID must be greater than zero.", nameof(item.ScopeId));
         }
 
-        await ValidateTaxonAsync(item.TaxonId, cancellationToken);
-        await ValidateScopeEntityAsync(scopeType, item.ScopeId, cancellationToken);
-        await using var connection = await OpenAsync(cancellationToken);
+        await ValidateTaxonAsync(item.TaxonId, cancellationToken, scope);
+        await ValidateScopeEntityAsync(scopeType, item.ScopeId, cancellationToken, scope);
+        await using var ownedConnection = scope is null ? await OpenAsync(cancellationToken) : null;
+        var connection = scope?.Connection ?? ownedConnection!;
         var now = DateTimeOffset.UtcNow;
         const string sql = """
 INSERT INTO personal_genre_scope_lock
@@ -1098,7 +1878,7 @@ ON CONFLICT(scope_type, scope_id, taxon_id) DO UPDATE SET
     enabled = excluded.enabled,
     updated_at_utc = excluded.updated_at_utc;
 """;
-        await using var command = new SqliteCommand(sql, connection);
+        await using var command = new SqliteCommand(sql, connection, scope?.Transaction);
         command.Parameters.AddWithValue("scopeType", scopeType);
         command.Parameters.AddWithValue("scopeId", item.ScopeId);
         command.Parameters.AddWithValue("taxonId", item.TaxonId);
@@ -1290,16 +2070,18 @@ VALUES
     private async Task ValidateScopeEntityAsync(
         string scopeType,
         long scopeId,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        WriteScope? scope = null)
     {
         await EnsureSchemaAsync(cancellationToken);
-        await using var connection = await OpenAsync(cancellationToken);
+        await using var ownedConnection = scope is null ? await OpenAsync(cancellationToken) : null;
+        var connection = scope?.Connection ?? ownedConnection!;
         // The scope table is one of two fixed names, so the check is spelled out
         // per table rather than spliced from the caller's string.
         const string ArtistScopeSql = "SELECT 1 FROM artist WHERE id = @scopeId LIMIT 1;";
         const string AlbumScopeSql = "SELECT 1 FROM album WHERE id = @scopeId LIMIT 1;";
         var sql = scopeType == "artist" ? ArtistScopeSql : AlbumScopeSql;
-        await using var command = new SqliteCommand(sql, connection);
+        await using var command = new SqliteCommand(sql, connection, scope?.Transaction);
         command.Parameters.AddWithValue("scopeId", scopeId);
         if (await command.ExecuteScalarAsync(cancellationToken) is null)
         {
@@ -1328,10 +2110,10 @@ VALUES
             : null;
 
     public async Task DeleteMappingAsync(long id, CancellationToken cancellationToken = default)
-        => await DeleteByIdAsync("personal_genre_mapping", id, cancellationToken);
+        => await DeleteDecisionAsync(id, cancellationToken);
 
     public async Task DeleteRuleAsync(long id, CancellationToken cancellationToken = default)
-        => await DeleteByIdAsync("personal_genre_rule", id, cancellationToken);
+        => await DeleteDecisionAsync(id, cancellationToken);
 
     private async Task DeleteByIdAsync(string table, long id, CancellationToken cancellationToken)
     {
@@ -1339,6 +2121,10 @@ VALUES
         await using var connection = await OpenAsync(cancellationToken);
         var sql = table switch
         {
+            "personal_genre_decision" => "DELETE FROM personal_genre_decision WHERE id = @id;",
+            // The legacy tables are never written now; these two cases remain so a
+            // direct delete against an old row still removes it if a caller held
+            // a pre-migration id.
             "personal_genre_mapping" => "DELETE FROM personal_genre_mapping WHERE id = @id;",
             "personal_genre_rule" => "DELETE FROM personal_genre_rule WHERE id = @id;",
             _ => throw new InvalidOperationException("Unsupported Personal Genre table.")
@@ -1392,9 +2178,41 @@ CREATE TABLE IF NOT EXISTS personal_genre_settings (
     -- an empty list meaning "the user wants nothing blocked".
     genre_tag_block_list_json TEXT NULL,
     vocabulary_edits_json TEXT NULL,
+    -- User-created values that extend the shipped closed vocabularies. NULL means
+    -- the user never added one; an empty list would mean they removed them all.
+    controlled_vocabulary_json TEXT NULL,
     updated_at_utc TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 INSERT OR IGNORE INTO personal_genre_settings (id) VALUES (1);
+
+-- Variants the user's files showed for a genre they opted into learning. These
+-- are proposals only: accepting one writes a taxonomy alias, so the taxonomy
+-- remains the single source of truth. A rejected value stays rejected rather
+-- than being proposed again on every run.
+CREATE TABLE IF NOT EXISTS personal_genre_learned_variant (
+    raw_value TEXT NOT NULL,
+    taxon_id TEXT NOT NULL,
+    occurrences INTEGER NOT NULL DEFAULT 1,
+    fields_json TEXT NULL,
+    first_seen_utc TEXT NULL,
+    last_seen_utc TEXT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    PRIMARY KEY (raw_value, taxon_id)
+);
+
+-- Advanced composite normalization proposals. The signature is the canonical
+-- set of target ids, so separator variants collapse to one review row.
+CREATE TABLE IF NOT EXISTS personal_genre_composite_proposal (
+    signature TEXT NOT NULL PRIMARY KEY,
+    raw_value TEXT NOT NULL,
+    parts_json TEXT NOT NULL,
+    source_values_json TEXT NULL,
+    occurrences INTEGER NOT NULL DEFAULT 1,
+    fields_json TEXT NULL,
+    first_seen_utc TEXT NULL,
+    last_seen_utc TEXT NULL,
+    status TEXT NOT NULL DEFAULT 'pending'
+);
 
 -- Records that the one-time move of genre normalization out of the general
 -- application settings has already happened. Without this a later change made
@@ -1471,6 +2289,26 @@ CREATE TABLE IF NOT EXISTS personal_genre_rule (
     updated_at_utc TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
+-- The unified Style Construction decision table. A tag mapping and a user rule
+-- are one instruction with an action and a priority now; origin_kind is storage
+-- provenance for the compatibility endpoints and is never read by resolution.
+-- The legacy tables above stay in place so a profile created before this change
+-- can be migrated once, and so an older build can still read its own rows.
+CREATE TABLE IF NOT EXISTS personal_genre_decision (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    source_value TEXT NOT NULL,
+    -- Ignore and Ambiguous are decisions about the value and have no target.
+    target_taxon_id TEXT NULL,
+    input_field TEXT,
+    priority INTEGER NOT NULL DEFAULT 100,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    action TEXT NOT NULL DEFAULT 'map',
+    origin_kind TEXT NOT NULL DEFAULT 'mapping',
+    created_at_utc TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at_utc TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_personal_genre_decision_match
+    ON personal_genre_decision (source_value, input_field, enabled, priority DESC);
 
 CREATE TABLE IF NOT EXISTS personal_genre_lock (
     track_id BIGINT NOT NULL REFERENCES track(id) ON DELETE CASCADE,
@@ -1567,6 +2405,7 @@ CREATE TABLE IF NOT EXISTS personal_genre_classification_history (
             await using var command = new SqliteCommand(sql, connection);
             await command.ExecuteNonQueryAsync(cancellationToken);
             await MigrateSchemaAsync(connection, cancellationToken);
+            await MigrateStyleConstructionDecisionsAsync(connection, cancellationToken);
             _schemaReady = true;
         }
         finally
@@ -1613,10 +2452,24 @@ CREATE TABLE IF NOT EXISTS personal_genre_classification_history (
         // A default of '[]' here would collapse those two states into one.
         await AddColumnIfMissingAsync(connection, "personal_genre_settings", "genre_tag_block_list_json", "TEXT", cancellationToken);
         await AddColumnIfMissingAsync(connection, "personal_genre_settings", "vocabulary_edits_json", "TEXT", cancellationToken);
+        await AddColumnIfMissingAsync(connection, "personal_genre_settings", "controlled_vocabulary_json", "TEXT", cancellationToken);
         // Regional organization is additive metadata. An existing row reads as NULL,
         // which is unscoped, so no user-created term is hidden by this change and no
         // existing row has to be rewritten.
         await AddColumnIfMissingAsync(connection, "personal_genre_taxon", "regions_json", "TEXT", cancellationToken);
+
+        // Very old build databases can be missing columns that later reads treat as
+        // present. Add them here so opening such a database cannot fail the decision
+        // migration or lose a decision trail written by an older version.
+        await AddColumnIfMissingAsync(connection, "personal_genre_mapping", "action", "TEXT", cancellationToken);
+        await AddColumnIfMissingAsync(connection, "personal_genre_autotag", "resolution_json", "TEXT", cancellationToken);
+        await AddColumnIfMissingAsync(connection, "personal_genre_autotag", "write_status", "TEXT", cancellationToken);
+        await AddColumnIfMissingAsync(connection, "personal_genre_autotag", "resolved_at_utc", "TEXT", cancellationToken);
+        await AddColumnIfMissingAsync(connection, "personal_genre_track", "scenes_json", "TEXT NOT NULL DEFAULT '[]'", cancellationToken);
+        await AddColumnIfMissingAsync(connection, "personal_genre_track", "languages_json", "TEXT NOT NULL DEFAULT '[]'", cancellationToken);
+        await AddColumnIfMissingAsync(connection, "personal_genre_track", "classifications_json", "TEXT NOT NULL DEFAULT '[]'", cancellationToken);
+        await AddColumnIfMissingAsync(connection, "personal_genre_track", "decisions_json", "TEXT NOT NULL DEFAULT '[]'", cancellationToken);
+        await AddColumnIfMissingAsync(connection, "personal_genre_resolution_history", "decisions_json", "TEXT NOT NULL DEFAULT '[]'", cancellationToken);
 
         // Only once the columns exist, so these cannot fail against a
         // provider-era table.
@@ -1663,6 +2516,156 @@ WHERE evidence_json IS NOT NULL AND evidence_json <> '[]';
         {
             await command.ExecuteNonQueryAsync(cancellationToken);
         }
+    }
+
+    /// <summary>
+    /// Moves the existing tag mappings and user rules into the decision table
+    /// once. The legacy rows are left untouched: they are the record of what the
+    /// user had, and the migration marker makes sure they are never re-read after
+    /// this pass.
+    /// </summary>
+    private static async Task MigrateStyleConstructionDecisionsAsync(
+        SqliteConnection connection,
+        CancellationToken cancellationToken)
+    {
+        await using (var marker = new SqliteCommand(
+            "SELECT 1 FROM personal_genre_migration WHERE name = @name LIMIT 1;", connection))
+        {
+            marker.Parameters.AddWithValue("name", DecisionMigrationName);
+            if (await marker.ExecuteScalarAsync(cancellationToken) is not null)
+            {
+                return;
+            }
+        }
+
+        await using var transaction = (SqliteTransaction)await connection.BeginTransactionAsync(cancellationToken);
+        try
+        {
+            var mappings = new List<PersonalGenreDecision>();
+            await using (var read = new SqliteCommand(
+                """
+                SELECT id, match_value, target_taxon_id, input_field, priority, enabled, action
+                FROM personal_genre_mapping
+                ORDER BY id;
+                """, connection, transaction))
+            {
+                await using var reader = await read.ExecuteReaderAsync(cancellationToken);
+                while (await reader.ReadAsync(cancellationToken))
+                {
+                    mappings.Add(new PersonalGenreDecision(
+                        reader.GetInt64(0),
+                        reader.GetString(1),
+                        reader.IsDBNull(2) ? null : reader.GetString(2),
+                        TryParseInputField(reader.IsDBNull(3) ? null : reader.GetString(3)),
+                        reader.GetInt32(4),
+                        reader.GetInt32(5) != 0,
+                        ParseMappingAction(reader.IsDBNull(6) ? "map" : reader.GetString(6)),
+                        "mapping"));
+                }
+            }
+
+            var rules = new List<PersonalGenreDecision>();
+            await using (var read = new SqliteCommand(
+                """
+                SELECT id, match_value, target_taxon_id, input_field, priority, enabled
+                FROM personal_genre_rule
+                ORDER BY id;
+                """, connection, transaction))
+            {
+                await using var reader = await read.ExecuteReaderAsync(cancellationToken);
+                while (await reader.ReadAsync(cancellationToken))
+                {
+                    rules.Add(new PersonalGenreDecision(
+                        reader.GetInt64(0),
+                        reader.GetString(1),
+                        reader.IsDBNull(2) ? null : reader.GetString(2),
+                        TryParseInputField(reader.IsDBNull(3) ? null : reader.GetString(3)),
+                        reader.GetInt32(4),
+                        reader.GetInt32(5) != 0,
+                        PersonalGenreMappingAction.Map,
+                        "rule"));
+                }
+            }
+
+            // Mapping ids are safe to keep. Rule ids are offset past the highest
+            // mapping id so the two id spaces cannot collide in one table; the
+            // offset is derived from stored data, never from insertion order, so a
+            // second run produces the same result. Where there are no mappings,
+            // a rule keeps its original id (including the id reported in an
+            // existing resolution's AppliedRuleIds).
+            var idOffset = mappings.Count == 0 ? 0L : mappings.Max(item => item.Id);
+            await using (var insert = new SqliteCommand(
+                """
+                INSERT OR IGNORE INTO personal_genre_decision
+                    (id, source_value, target_taxon_id, input_field, priority, enabled, action, origin_kind,
+                     created_at_utc, updated_at_utc)
+                VALUES
+                    (@id, @sourceValue, @targetTaxonId, @inputField, @priority, @enabled, @action, @origin,
+                     @now, @now);
+                """, connection, transaction))
+            {
+                var now = DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture);
+                insert.Parameters.Add("id", SqliteType.Integer);
+                insert.Parameters.AddWithValue("sourceValue", string.Empty);
+                insert.Parameters.Add("targetTaxonId", SqliteType.Text);
+                insert.Parameters.Add("inputField", SqliteType.Text);
+                insert.Parameters.Add("priority", SqliteType.Integer);
+                insert.Parameters.Add("enabled", SqliteType.Integer);
+                insert.Parameters.AddWithValue("action", "map");
+                insert.Parameters.AddWithValue("origin", "mapping");
+                insert.Parameters.AddWithValue("now", now);
+
+                foreach (var mapping in mappings)
+                {
+                    BindMigrationDecision(insert, mapping, mapping.Id, now);
+                    await insert.ExecuteNonQueryAsync(cancellationToken);
+                }
+
+                insert.Parameters["origin"].Value = "rule";
+                foreach (var rule in rules)
+                {
+                    BindMigrationDecision(insert, rule, idOffset + rule.Id, now);
+                    await insert.ExecuteNonQueryAsync(cancellationToken);
+                }
+            }
+
+            await using (var mark = new SqliteCommand(
+                """
+                INSERT INTO personal_genre_migration (name, applied_at_utc, detail)
+                VALUES (@name, @appliedAt, @detail)
+                ON CONFLICT(name) DO NOTHING;
+                """, connection, transaction))
+            {
+                mark.Parameters.AddWithValue("name", DecisionMigrationName);
+                mark.Parameters.AddWithValue("appliedAt", DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture));
+                mark.Parameters.AddWithValue("detail", $"mappings={mappings.Count};rules={rules.Count}");
+                await mark.ExecuteNonQueryAsync(cancellationToken);
+            }
+
+            await transaction.CommitAsync(cancellationToken);
+        }
+        catch
+        {
+            await transaction.RollbackAsync(cancellationToken);
+            throw;
+        }
+    }
+
+    private static void BindMigrationDecision(
+        SqliteCommand command,
+        PersonalGenreDecision decision,
+        long id,
+        string now)
+    {
+        command.Parameters["id"].Value = id;
+        command.Parameters["sourceValue"].Value = decision.SourceValue;
+        command.Parameters["targetTaxonId"].Value = (object?)decision.TargetTaxonId ?? DBNull.Value;
+        command.Parameters["inputField"].Value =
+            (object?)decision.InputField?.ToString().ToLowerInvariant() ?? DBNull.Value;
+        command.Parameters["priority"].Value = decision.Priority;
+        command.Parameters["enabled"].Value = decision.Enabled ? 1 : 0;
+        command.Parameters["action"].Value = decision.Action.ToString().ToLowerInvariant();
+        command.Parameters["now"].Value = now;
     }
 
     private static async Task AddColumnIfMissingAsync(
@@ -1715,7 +2718,8 @@ WHERE evidence_json IS NOT NULL AND evidence_json <> '[]';
     /// </remarks>
     private async Task ValidateCustomTaxonLookupAsync(
         PersonalGenreTaxon taxon,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        WriteScope? scope = null)
     {
         var candidates = LookupKeys(taxon);
 
@@ -1733,7 +2737,11 @@ WHERE evidence_json IS NOT NULL AND evidence_json <> '[]';
         // And a key another of the user's own taxa already owns. The taxon being
         // edited is skipped, so renaming, re-parenting and editing aliases remain
         // ordinary operations instead of colliding with the taxon's own previous state.
-        var existing = await GetCustomTaxaAsync(cancellationToken);
+        // When the caller has an open write scope, validation must read through
+        // that same transaction. A separate connection only sees committed data,
+        // so two terms added in one import transaction would both pass here and
+        // commit as an ambiguous label.
+        var existing = await GetCustomTaxaAsync(cancellationToken, scope);
         foreach (var other in existing.Where(item =>
             !string.Equals(item.Id, taxon.Id, StringComparison.OrdinalIgnoreCase)))
         {
@@ -1805,7 +2813,8 @@ WHERE evidence_json IS NOT NULL AND evidence_json <> '[]';
 
     private async Task ValidateTaxonAsync(
         string taxonId,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        WriteScope? scope = null)
     {
         var normalized = taxonId?.Trim() ?? string.Empty;
         if (IsShippedTaxonId(normalized))
@@ -1814,14 +2823,15 @@ WHERE evidence_json IS NOT NULL AND evidence_json <> '[]';
         }
 
         await EnsureSchemaAsync(cancellationToken);
-        await using var connection = await OpenAsync(cancellationToken);
+        await using var ownedConnection = scope is null ? await OpenAsync(cancellationToken) : null;
+        var connection = scope?.Connection ?? ownedConnection!;
         const string sql = """
 SELECT 1
 FROM personal_genre_taxon
 WHERE lower(id) = lower(@id)
 LIMIT 1;
 """;
-        await using var command = new SqliteCommand(sql, connection);
+        await using var command = new SqliteCommand(sql, connection, scope?.Transaction);
         command.Parameters.AddWithValue("id", normalized);
         var exists = await command.ExecuteScalarAsync(cancellationToken);
         if (exists is null)
@@ -1868,23 +2878,261 @@ LIMIT 1;
         return trimmed;
     }
 
-    private static void BindMapping(SqliteCommand command, PersonalGenreMapping mapping)
+    private static void BindDecision(SqliteCommand command, PersonalGenreDecision decision)
     {
-        command.Parameters.AddWithValue("matchValue", mapping.MatchValue);
-        command.Parameters.AddWithValue("targetTaxonId", mapping.TargetTaxonId);
-        command.Parameters.AddWithValue("inputField", (object?)mapping.InputField?.ToString().ToLowerInvariant() ?? DBNull.Value);
-        command.Parameters.AddWithValue("priority", mapping.Priority);
-        command.Parameters.AddWithValue("enabled", mapping.Enabled ? 1 : 0);
-        command.Parameters.AddWithValue("action", mapping.Action.ToString().ToLowerInvariant());
+        command.Parameters.AddWithValue("sourceValue", decision.SourceValue);
+        command.Parameters.AddWithValue("targetTaxonId", (object?)decision.TargetTaxonId ?? DBNull.Value);
+        command.Parameters.AddWithValue("inputField", (object?)decision.InputField?.ToString().ToLowerInvariant() ?? DBNull.Value);
+        command.Parameters.AddWithValue("priority", decision.Priority);
+        command.Parameters.AddWithValue("enabled", decision.Enabled ? 1 : 0);
+        command.Parameters.AddWithValue("action", decision.Action.ToString().ToLowerInvariant());
+        command.Parameters.AddWithValue("origin",
+            string.Equals(decision.Origin, "rule", StringComparison.Ordinal) ? "rule" : "mapping");
     }
 
-    private static void BindRule(SqliteCommand command, PersonalGenreRule rule)
+    /// <summary>
+    /// Proposed spelling variants, optionally narrowed to one status.
+    /// </summary>
+    public async Task<IReadOnlyList<PersonalGenreLearnedVariant>> GetLearnedVariantsAsync(
+        string? status = null,
+        CancellationToken cancellationToken = default)
     {
-        command.Parameters.AddWithValue("matchValue", rule.MatchValue);
-        command.Parameters.AddWithValue("targetTaxonId", rule.TargetTaxonId);
-        command.Parameters.AddWithValue("inputField", (object?)rule.InputField?.ToString().ToLowerInvariant() ?? DBNull.Value);
-        command.Parameters.AddWithValue("priority", rule.Priority);
-        command.Parameters.AddWithValue("enabled", rule.Enabled ? 1 : 0);
+        await EnsureSchemaAsync(cancellationToken);
+        await using var connection = await OpenAsync(cancellationToken);
+        var sql = """
+            SELECT raw_value, taxon_id, occurrences, fields_json, first_seen_utc, last_seen_utc, status
+            FROM personal_genre_learned_variant
+            """ + (status is null ? " ORDER BY raw_value;" : " WHERE status = @status ORDER BY raw_value;");
+        await using var command = new SqliteCommand(sql, connection);
+        if (status is not null)
+        {
+            command.Parameters.AddWithValue("status", status);
+        }
+
+        var results = new List<PersonalGenreLearnedVariant>();
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            var now = DateTimeOffset.UtcNow;
+            results.Add(new PersonalGenreLearnedVariant(
+                reader.GetString(0),
+                reader.GetString(1),
+                reader.GetInt32(2),
+                reader.IsDBNull(3) ? null : ParseStringList(reader.GetString(3)),
+                reader.IsDBNull(4) ? null : DateTimeOffset.TryParse(reader.GetString(4), out var first) ? first : now,
+                reader.IsDBNull(5) ? null : DateTimeOffset.TryParse(reader.GetString(5), out var last) ? last : now,
+                reader.GetString(6)));
+        }
+
+        return results;
+    }
+
+    /// <summary>
+    /// Records, or counts again, a variant observed in the user's files. A value the
+    /// user rejected is never re-opened by a later run.
+    /// </summary>
+    public Task UpsertLearnedVariantAsync(
+        PersonalGenreLearnedVariant variant,
+        CancellationToken cancellationToken = default)
+        => UpsertLearnedVariantAsync(variant, cancellationToken, null);
+
+    public async Task UpsertLearnedVariantAsync(
+        PersonalGenreLearnedVariant variant,
+        CancellationToken cancellationToken,
+        WriteScope? scope)
+    {
+        await EnsureSchemaAsync(cancellationToken);
+        var now = DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture);
+        await using var ownedConnection = scope is null ? await OpenAsync(cancellationToken) : null;
+        var connection = scope?.Connection ?? ownedConnection!;
+        await using var command = new SqliteCommand(
+            """
+            INSERT INTO personal_genre_learned_variant
+                (raw_value, taxon_id, occurrences, fields_json, first_seen_utc, last_seen_utc, status)
+            VALUES
+                (@rawValue, @taxonId, @occurrences, @fieldsJson, @now, @now, @status)
+            ON CONFLICT(raw_value, taxon_id) DO UPDATE SET
+                occurrences = CASE
+                    WHEN personal_genre_learned_variant.status = 'rejected'
+                    THEN personal_genre_learned_variant.occurrences
+                    ELSE personal_genre_learned_variant.occurrences + 1 END,
+                fields_json = excluded.fields_json,
+                last_seen_utc = excluded.last_seen_utc;
+            """,
+            connection, scope?.Transaction);
+        command.Parameters.AddWithValue("rawValue", variant.RawValue);
+        command.Parameters.AddWithValue("taxonId", variant.TargetTaxonId);
+        command.Parameters.AddWithValue("occurrences", Math.Max(1, variant.Occurrences));
+        command.Parameters.AddWithValue("status", string.IsNullOrWhiteSpace(variant.Status) ? "pending" : variant.Status);
+        command.Parameters.AddWithValue("fieldsJson", JsonSerializer.Serialize(variant.Fields ?? []));
+        command.Parameters.AddWithValue("now", now);
+        await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    /// <summary>Accepting or rejecting a proposal is a one-way decision.</summary>
+    public async Task<bool> SetLearnedVariantStatusAsync(
+        string rawValue,
+        string taxonId,
+        string status,
+        CancellationToken cancellationToken = default)
+    {
+        if (status is not ("accepted" or "rejected"))
+        {
+            return false;
+        }
+
+        await EnsureSchemaAsync(cancellationToken);
+        await using var connection = await OpenAsync(cancellationToken);
+        await using var command = new SqliteCommand(
+            """
+            UPDATE personal_genre_learned_variant
+            SET status = @status, last_seen_utc = @now
+            WHERE raw_value = @rawValue AND taxon_id = @taxonId;
+            """,
+            connection);
+        command.Parameters.AddWithValue("status", status);
+        command.Parameters.AddWithValue("now", DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture));
+        command.Parameters.AddWithValue("rawValue", rawValue);
+        command.Parameters.AddWithValue("taxonId", taxonId);
+        return await command.ExecuteNonQueryAsync(cancellationToken) > 0;
+    }
+
+    public async Task<IReadOnlyList<PersonalGenreCompositeProposal>> GetCompositeProposalsAsync(
+        string? status = null,
+        CancellationToken cancellationToken = default, WriteScope? scope = null)
+    {
+        await EnsureSchemaAsync(cancellationToken);
+        await using var ownedConnection = scope is null ? await OpenAsync(cancellationToken) : null;
+        var connection = scope?.Connection ?? ownedConnection!;
+        var sql = """
+            SELECT signature, raw_value, parts_json, source_values_json, occurrences,
+                   fields_json, first_seen_utc, last_seen_utc, status
+            FROM personal_genre_composite_proposal
+            """ + (status is null ? " ORDER BY raw_value;" : " WHERE status = @status ORDER BY raw_value;");
+        await using var command = new SqliteCommand(sql, connection, scope?.Transaction);
+        if (status is not null)
+        {
+            command.Parameters.AddWithValue("status", status);
+        }
+
+        var results = new List<PersonalGenreCompositeProposal>();
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            results.Add(new PersonalGenreCompositeProposal(
+                reader.GetString(0),
+                reader.GetString(1),
+                ParseStringList(reader.GetString(2)),
+                reader.GetInt32(4),
+                reader.IsDBNull(5) ? null : ParseStringList(reader.GetString(5)),
+                reader.IsDBNull(6) ? null : DateTimeOffset.TryParse(reader.GetString(6), out var first) ? first : null,
+                reader.IsDBNull(7) ? null : DateTimeOffset.TryParse(reader.GetString(7), out var last) ? last : null,
+                reader.GetString(8),
+                reader.IsDBNull(3) ? null : ParseStringList(reader.GetString(3))));
+        }
+
+        return results;
+    }
+
+    public Task UpsertCompositeProposalAsync(
+        PersonalGenreCompositeProposal proposal,
+        CancellationToken cancellationToken = default)
+        => UpsertCompositeProposalAsync(proposal, cancellationToken, null);
+
+    public async Task UpsertCompositeProposalAsync(
+        PersonalGenreCompositeProposal proposal,
+        CancellationToken cancellationToken,
+        WriteScope? scope)
+    {
+        await EnsureSchemaAsync(cancellationToken);
+        var now = DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture);
+        await using var ownedConnection = scope is null ? await OpenAsync(cancellationToken) : null;
+        var connection = scope?.Connection ?? ownedConnection!;
+
+        var sourceValues = new List<string> { proposal.RawValue };
+        sourceValues.AddRange(proposal.SourceValues ?? []);
+        await using (var read = new SqliteCommand(
+            "SELECT source_values_json FROM personal_genre_composite_proposal WHERE signature = @signature;",
+            connection, scope?.Transaction))
+        {
+            read.Parameters.AddWithValue("signature", proposal.Signature);
+            if (await read.ExecuteScalarAsync(cancellationToken) is string existingJson)
+            {
+                sourceValues.AddRange(ParseStringList(existingJson));
+            }
+        }
+        var distinctSources = sourceValues
+            .Where(value => !string.IsNullOrWhiteSpace(value))
+            .Select(value => value.Trim())
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+
+        await using var command = new SqliteCommand(
+            """
+            INSERT INTO personal_genre_composite_proposal
+                (signature, raw_value, parts_json, source_values_json, occurrences, fields_json, first_seen_utc, last_seen_utc, status)
+            VALUES
+                (@signature, @rawValue, @partsJson, @sourceValuesJson, @occurrences, @fieldsJson, @now, @now, @status)
+            ON CONFLICT(signature) DO UPDATE SET
+                occurrences = personal_genre_composite_proposal.occurrences + 1,
+                source_values_json = excluded.source_values_json,
+                fields_json = excluded.fields_json,
+                last_seen_utc = excluded.last_seen_utc;
+            """,
+            connection, scope?.Transaction);
+        command.Parameters.AddWithValue("signature", proposal.Signature);
+        command.Parameters.AddWithValue("occurrences", Math.Max(1, proposal.Occurrences));
+        command.Parameters.AddWithValue("status", string.IsNullOrWhiteSpace(proposal.Status) ? "pending" : proposal.Status);
+        command.Parameters.AddWithValue("rawValue", proposal.RawValue);
+        command.Parameters.AddWithValue("partsJson", JsonSerializer.Serialize(proposal.Parts));
+        command.Parameters.AddWithValue("sourceValuesJson", JsonSerializer.Serialize(distinctSources));
+        command.Parameters.AddWithValue("fieldsJson", JsonSerializer.Serialize(proposal.Fields ?? []));
+        command.Parameters.AddWithValue("now", now);
+        await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    public async Task<bool> IsCompositeProposalSuppressedAsync(
+        string signature,
+        CancellationToken cancellationToken = default)
+    {
+        await EnsureSchemaAsync(cancellationToken);
+        await using var connection = await OpenAsync(cancellationToken);
+        await using var command = new SqliteCommand(
+            """
+            SELECT 1 FROM personal_genre_composite_proposal
+            WHERE signature = @signature AND status IN ('accepted', 'kept', 'ignored')
+            LIMIT 1;
+            """,
+            connection);
+        command.Parameters.AddWithValue("signature", signature);
+        return await command.ExecuteScalarAsync(cancellationToken) is not null;
+    }
+
+    public async Task<bool> SetCompositeProposalStatusAsync(
+        string signature,
+        string status,
+        CancellationToken cancellationToken = default,
+        WriteScope? scope = null)
+    {
+        if (status is not ("accepted" or "kept" or "ignored"))
+        {
+            return false;
+        }
+
+        await EnsureSchemaAsync(cancellationToken);
+        await using var ownedConnection = scope is null ? await OpenAsync(cancellationToken) : null;
+        var connection = scope?.Connection ?? ownedConnection!;
+        await using var command = new SqliteCommand(
+            """
+            UPDATE personal_genre_composite_proposal
+            SET status = @status, last_seen_utc = @now
+            WHERE signature = @signature AND status = 'pending';
+            """,
+            connection, scope?.Transaction);
+        command.Parameters.AddWithValue("status", status);
+        command.Parameters.AddWithValue("now", DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture));
+        command.Parameters.AddWithValue("signature", signature);
+        return await command.ExecuteNonQueryAsync(cancellationToken) > 0;
     }
 
     /// <summary>
@@ -1901,20 +3149,64 @@ LIMIT 1;
                 : null;
 
     private static IReadOnlyList<string> ParseStringList(string json)
-        => JsonSerializer.Deserialize<List<string>>(json) ?? [];
+    {
+        try
+        {
+            return JsonSerializer.Deserialize<List<string>>(json, StoredJsonOptions) ?? [];
+        }
+        catch (JsonException)
+        {
+            // One malformed legacy value must not make the whole settings load fail.
+            return [];
+        }
+    }
+
+    private static VocabularyEditsDocument? ParseVocabularyEdits(string? json)
+    {
+        if (json is null) return null;
+        try
+        {
+            return JsonSerializer.Deserialize<VocabularyEditsDocument>(json, StoredJsonOptions);
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
+    private static PersonalGenreControlledVocabulary? ParseControlledVocabulary(string? json)
+    {
+        if (json is null) return null;
+        try
+        {
+            return JsonSerializer.Deserialize<PersonalGenreControlledVocabulary>(json, StoredJsonOptions);
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
 
     private sealed record VocabularyEditsDocument(
         IReadOnlyList<PersonalGenreTermEdit>? TermEdits,
-        IReadOnlyList<PersonalGenreSpellingConvention>? SpellingConventions);
+        IReadOnlyList<PersonalGenreSpellingConvention>? SpellingConventions,
+        bool AdvancedCompositeNormalization = false,
+        IReadOnlyList<PersonalGenreSplitRule>? SplitRules = null,
+        IReadOnlyList<PersonalGenreConsolidation>? Consolidations = null);
 
     private static string SerializeVocabularyEdits(PersonalGenreSettings settings)
-        => JsonSerializer.Serialize(new VocabularyEditsDocument(settings.TermEdits, settings.SpellingConventions));
+        => JsonSerializer.Serialize(new VocabularyEditsDocument(
+            settings.TermEdits,
+            settings.SpellingConventions,
+            settings.AdvancedCompositeNormalization,
+            settings.SplitRules,
+            settings.Consolidations));
 
     private static IReadOnlyList<PersonalGenreTermEdit>? ParseTermEdits(string json)
-        => JsonSerializer.Deserialize<VocabularyEditsDocument>(json)?.TermEdits;
+        => JsonSerializer.Deserialize<VocabularyEditsDocument>(json, StoredJsonOptions)?.TermEdits;
 
     private static IReadOnlyList<PersonalGenreSpellingConvention>? ParseSpellingConventions(string json)
-        => JsonSerializer.Deserialize<VocabularyEditsDocument>(json)?.SpellingConventions;
+        => JsonSerializer.Deserialize<VocabularyEditsDocument>(json, StoredJsonOptions)?.SpellingConventions;
 
     private static PersonalGenreMappingAction ParseMappingAction(string value)
         => value.Trim().ToLowerInvariant() switch

@@ -128,9 +128,6 @@ public sealed class VibeAudiomackMatchingTest
         Assert.Empty(versionResult!.Subgenres);
         Assert.Empty(versionResult.Moods);
 
-        const string creditDrift = """
-        {"id":9394068,"title":"Always Remember Us This Way","artist":"Lady Gaga","genre":"pop","featuring":"HWASA (화사)","subgenres":["country pop"],"moods":["emotional"],"url":"https://audiomack.com/lady-gaga/song/always-remember-us-this-way","url_slug":"always-remember-us-this-way","artist_slug":"lady-gaga","type":"song"}
-        """;
         // The caller asked for HWASA, the page credits a different guest: the
         // overlay is discarded rather than remapping a recording nobody asked for.
         const string foreignGuest = """

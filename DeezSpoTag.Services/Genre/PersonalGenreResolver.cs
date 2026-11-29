@@ -25,8 +25,9 @@ namespace DeezSpoTag.Services.Genre;
 ///
 /// <para>THEN CLASSIFY, in this order:</para>
 /// <list type="number">
-/// <item>Explicit user rule.</item>
-/// <item>User mapping: Map, ContextOnly, Ignore or Ambiguous.</item>
+/// <item>Unified Style Construction decision: one user instruction, ordered by
+/// priority, with Map, ContextOnly, Ignore or Ambiguous as its action. Migrated
+/// rules keep their priority and still report an applied rule id.</item>
 /// <item>Researched exclusion: the master decided this is not a Genre or a Style.</item>
 /// <item>Researched ambiguity: the master has held this term.</item>
 /// <item>Canonical and alias recognition against the taxonomy.</item>
@@ -52,6 +53,12 @@ public static class PersonalGenreResolver
 {
     public const string Version = "personal-genre-file-v2";
 
+    /// <summary>
+    /// Storage provenance of a decision row. Kept distinct from the action and
+    /// priority so a migrated rule is still reported as an applied rule.
+    /// </summary>
+    private const string RuleOrigin = "rule";
+
     public static PersonalGenreResolution Resolve(
         IReadOnlyList<GenreTagObservation>? observations,
         IReadOnlyList<PersonalGenreMapping>? mappings = null,
@@ -63,7 +70,12 @@ public static class PersonalGenreResolver
         IReadOnlyList<GenreTagObservation>? originalObservations = null,
         IReadOnlyList<RemovedGenreTagValue>? removedByNormalization = null,
         IReadOnlyCollection<string>? blockedIdentities = null,
-        IReadOnlyList<PersonalGenreTermEdit>? termEdits = null)
+        IReadOnlyList<PersonalGenreTermEdit>? termEdits = null,
+        // The unified input, last so every caller written before this model
+        // existed keeps its positional arguments. When supplied, decisions are
+        // the only user overrides consulted; mappings and rules stay accepted
+        // as a compatibility input.
+        IReadOnlyList<PersonalGenreDecision>? decisions = null)
     {
         settings ??= new PersonalGenreSettings();
         var blockedKeys = BuildBlockedKeys(blockedIdentities);
@@ -77,8 +89,16 @@ public static class PersonalGenreResolver
             .ToList();
 
         var catalog = new PersonalGenreCatalog(customTaxa, termEdits);
-        var effectiveMappings = mappings ?? Array.Empty<PersonalGenreMapping>();
-        var effectiveRules = rules ?? Array.Empty<PersonalGenreRule>();
+        var effectiveDecisions = decisions?.ToArray()
+            ?? (mappings ?? Array.Empty<PersonalGenreMapping>())
+                .Select(item => new PersonalGenreDecision(
+                    item.Id, item.MatchValue, item.TargetTaxonId, item.InputField,
+                    item.Priority, item.Enabled, item.Action, "mapping"))
+                .Concat((rules ?? Array.Empty<PersonalGenreRule>())
+                .Select(item => new PersonalGenreDecision(
+                    item.Id, item.MatchValue, item.TargetTaxonId, item.InputField,
+                    item.Priority, item.Enabled, PersonalGenreMappingAction.Map, RuleOrigin)))
+                .ToArray();
 
         // Values the shared Genre Normalization preferences removed are recorded
         // before classification runs, so a blocked value appears in the decision
@@ -109,8 +129,7 @@ public static class PersonalGenreResolver
         var carried = CarryForwardUninterpreted(
             originalObservations ?? Array.Empty<GenreTagObservation>(),
             effective,
-            effectiveMappings,
-            effectiveRules,
+            effectiveDecisions,
             catalog,
             (removedByNormalization ?? Array.Empty<RemovedGenreTagValue>())
                 .Select(item => item.Value)
@@ -123,12 +142,12 @@ public static class PersonalGenreResolver
         var appliedRuleIds = new List<string>();
         var candidates = new List<Candidate>();
         var preserved = new List<PreservedTagValue>();
-        var decisions = new List<PersonalGenreEvidenceDecision>(effective.Count);
+        var evidenceDecisions = new List<PersonalGenreEvidenceDecision>(effective.Count);
 
         for (var index = 0; index < effective.Count; index++)
         {
             var observation = effective[index];
-            var attempt = ResolveObservation(observation, effectiveMappings, effectiveRules, catalog, blockedKeys);
+            var attempt = ResolveObservation(observation, effectiveDecisions, catalog, blockedKeys);
             var reason = artistLocations is { Count: > 0 }
                 ? attempt.Reason + " " + DescribeLocationSupport(observation.RawValue, artistLocations)
                 : attempt.Reason;
@@ -136,7 +155,7 @@ public static class PersonalGenreResolver
             // before normalization ran keeps the same meaning, and separately the
             // spelling the saved preferences produced and the canonical term it was
             // recognised as.
-            decisions.Add(new PersonalGenreEvidenceDecision(
+            evidenceDecisions.Add(new PersonalGenreEvidenceDecision(
                 index,
                 observation.OriginalValue ?? observation.RawValue,
                 observation.InputField,
@@ -160,12 +179,17 @@ public static class PersonalGenreResolver
             // dimension its classification implies, not the one it was found in.
             if (attempt.Taxon is null)
             {
-                if (settings.PreserveUnmappedTags
-                    && attempt.Outcome is "unmapped" or "ambiguous" or "excluded")
+                if (attempt.Outcome == "kept_combined" || (settings.PreserveUnmappedTags
+                    && attempt.Outcome is "unmapped" or "ambiguous" or "excluded"))
                 {
-                    decisions[index] = decisions[index] with
+                    evidenceDecisions[index] = evidenceDecisions[index] with
                     {
-                        Outcome = attempt.Outcome == "excluded" ? "preserved_excluded" : "preserved_unmapped",
+                        Outcome = attempt.Outcome switch
+                        {
+                            "kept_combined" => "kept_combined",
+                            "excluded" => "preserved_excluded",
+                            _ => "preserved_unmapped"
+                        },
                         Reason = attempt.Reason + " It is returned to " + observation.InputField + " unchanged."
                     };
                     preserved.Add(new PreservedTagValue(
@@ -181,7 +205,7 @@ public static class PersonalGenreResolver
 
             if (IsBlocked(attempt.Taxon, blockedKeys))
             {
-                decisions[index] = decisions[index] with
+                evidenceDecisions[index] = evidenceDecisions[index] with
                 {
                     Outcome = "blocked",
                     TaxonId = null,
@@ -227,8 +251,8 @@ public static class PersonalGenreResolver
         // Removal decisions follow the classification decisions so the trail reads
         // in the order the values were handled: every surviving value first, then
         // every value the shared preferences removed.
-        var allDecisions = new List<PersonalGenreEvidenceDecision>(decisions.Count + removalDecisions.Count);
-        allDecisions.AddRange(decisions);
+        var allDecisions = new List<PersonalGenreEvidenceDecision>(evidenceDecisions.Count + removalDecisions.Count);
+        allDecisions.AddRange(evidenceDecisions);
         allDecisions.AddRange(removalDecisions);
 
         return new PersonalGenreResolution(
@@ -314,8 +338,7 @@ public static class PersonalGenreResolver
     private static List<GenreTagObservation> CarryForwardUninterpreted(
         IReadOnlyList<GenreTagObservation> originalObservations,
         IReadOnlyList<GenreTagObservation> postPlatform,
-        IReadOnlyList<PersonalGenreMapping> mappings,
-        IReadOnlyList<PersonalGenreRule> rules,
+        IReadOnlyList<PersonalGenreDecision> decisions,
         PersonalGenreCatalog catalog,
         IReadOnlyCollection<string>? removedByNormalization = null)
     {
@@ -353,9 +376,10 @@ public static class PersonalGenreResolver
                 GenreObservationOrigin.PreservedOriginal)
             {
                 PhysicalTag = original.PhysicalTag,
-                OriginalValue = original.OriginalValue
+                OriginalValue = original.OriginalValue,
+                KeepCombined = original.KeepCombined
             };
-            if (ResolveObservation(probe, mappings, rules, catalog).Taxon is not null)
+            if (ResolveObservation(probe, decisions, catalog).Taxon is not null)
             {
                 // The taxonomy understands this value. A platform replacing it is
                 // a deliberate correction, not a loss.
@@ -371,13 +395,13 @@ public static class PersonalGenreResolver
 
     private static ResolutionAttempt ResolveObservation(
         GenreTagObservation observation,
-        IReadOnlyList<PersonalGenreMapping> mappings,
-        IReadOnlyList<PersonalGenreRule> rules,
+        IReadOnlyList<PersonalGenreDecision> decisions,
         PersonalGenreCatalog catalog,
         HashSet<string>? blockedKeys = null)
     {
         blockedKeys ??= new HashSet<string>(StringComparer.Ordinal);
         var normalized = PersonalGenreTaxonomy.Normalize(observation.RawValue);
+        var originalKey = PersonalGenreTaxonomy.Normalize(observation.OriginalValue ?? observation.RawValue);
         if (normalized.Length == 0)
         {
             return new ResolutionAttempt(null, null, "unmapped", "The value contained no usable characters.");
@@ -387,8 +411,15 @@ public static class PersonalGenreResolver
         // When the field does not identify one identity, a rule or mapping may.
         // Otherwise the value stays ambiguous. Insertion order never chooses.
         string? overloadedAmbiguity = null;
+        var scopedDecisions = decisions
+            .Where(item => item.Enabled && InputFieldMatches(item.InputField, observation.InputField))
+            .Select(item => (Decision: item, Key: PersonalGenreTaxonomy.Normalize(item.SourceValue)))
+            .Where(item => item.Key == originalKey || item.Key == normalized)
+            .ToArray();
+        var hasOriginalDecision = originalKey != normalized && scopedDecisions.Any(item => item.Key == originalKey);
         var label = catalog.LookupLabel(observation.RawValue);
-        if (label.Status == PersonalGenreCatalog.LabelLookupStatus.Ambiguous
+        if (!hasOriginalDecision && !observation.KeepCombined
+            && label.Status == PersonalGenreCatalog.LabelLookupStatus.Ambiguous
             && GenreTaxonomyReconciliations.TrySelect(observation.InputField, label.Candidates, out var selected, out var selectionReason))
         {
             if (selected is not null)
@@ -408,74 +439,78 @@ public static class PersonalGenreResolver
             overloadedAmbiguity = selectionReason;
         }
 
-        var rule = rules
-            .Where(item => item.Enabled)
-            .Where(item => PersonalGenreTaxonomy.Normalize(item.MatchValue) == normalized)
-            .Where(item => InputFieldMatches(item.InputField, observation.InputField))
-            .OrderByDescending(item => item.Priority)
-            .ThenBy(item => item.Id)
-            .FirstOrDefault();
+        // One precedence chain for every user instruction. Priority decides
+        // within a class. Across classes a rule still outranks a mapping at any
+        // priority — that is the existing behaviour, and migrated rules carry
+        // their original priority, including values below a mapping's. Field
+        // scoping and enabled state are unchanged.
+        var candidates = scopedDecisions
+            .OrderBy(item => item.Key == originalKey ? 0 : 1)
+            .ThenBy(item => string.Equals(item.Decision.Origin, RuleOrigin, StringComparison.Ordinal) ? 0 : 1)
+            .ThenByDescending(item => item.Decision.Priority)
+            .ThenBy(item => item.Decision.Id)
+            .Select(item => item.Decision)
+            .ToArray();
 
-        if (rule is not null && catalog.TryGetById(rule.TargetTaxonId, out var ruleTaxon))
+        foreach (var decision in candidates)
         {
-            if (IsBlocked(ruleTaxon, blockedKeys))
+            var isRule = string.Equals(decision.Origin, RuleOrigin, StringComparison.Ordinal);
+            if (decision.Action == PersonalGenreMappingAction.Ignore)
             {
-                return new ResolutionAttempt(null, rule.Id, "blocked", $"User rule {rule.Id} targets '{ruleTaxon.Name}', which is blocked.");
+                return new ResolutionAttempt(null, null, "ignored", $"Rule {decision.Id} deliberately ignores this value.");
+            }
+
+            if (decision.Action == PersonalGenreMappingAction.Ambiguous)
+            {
+                return new ResolutionAttempt(null, null, "ambiguous", $"Rule {decision.Id} marks this value as ambiguous.");
+            }
+
+            // Map and ContextOnly need a live target. A row whose target has
+            // since been removed is skipped, so the next decision gets a say,
+            // exactly as an unresolvable rule used to fall through to a mapping.
+            if (string.IsNullOrWhiteSpace(decision.TargetTaxonId)
+                || !catalog.TryGetById(decision.TargetTaxonId, out var target))
+            {
+                continue;
+            }
+
+            if (IsBlocked(target, blockedKeys))
+            {
+                return new ResolutionAttempt(
+                    null,
+                    isRule ? decision.Id : null,
+                    "blocked",
+                    $"User {(isRule ? "rule" : "mapping")} {decision.Id} targets '{target.Name}', which is blocked.");
+            }
+
+            if (isRule && decision.Action == PersonalGenreMappingAction.Map)
+            {
+                return new ResolutionAttempt(
+                    UnifyKind(target),
+                    decision.Id,
+                    "rule_applied",
+                    DescribeIdentityChange(observation, catalog, target, $"Explicit user rule {decision.Id}"));
+            }
+
+            if (decision.Action == PersonalGenreMappingAction.ContextOnly)
+            {
+                return new ResolutionAttempt(
+                    target with { Kind = PersonalGenreTaxonKind.Context, ContextOnly = true },
+                    null,
+                    "context_only",
+                    $"Rule {decision.Id} restricts this value to Context.");
             }
 
             return new ResolutionAttempt(
-                UnifyKind(ruleTaxon),
-                rule.Id,
-                "rule_applied",
-                DescribeIdentityChange(observation, catalog, ruleTaxon, $"Explicit user rule {rule.Id}"));
+                UnifyKind(target),
+                null,
+                "mapping_applied",
+                DescribeIdentityChange(observation, catalog, target, $"Explicit user mapping {decision.Id}"));
         }
 
-        var mapping = mappings
-            .Where(item => item.Enabled)
-            .Where(item => PersonalGenreTaxonomy.Normalize(item.MatchValue) == normalized)
-            .Where(item => InputFieldMatches(item.InputField, observation.InputField))
-            .OrderByDescending(item => item.Priority)
-            .ThenBy(item => item.Id)
-            .FirstOrDefault();
-
-        if (mapping is not null)
+        if (observation.KeepCombined)
         {
-            if (mapping.Action == PersonalGenreMappingAction.Ignore)
-            {
-                return new ResolutionAttempt(null, null, "ignored", $"Rule {mapping.Id} deliberately ignores this value.");
-            }
-
-            if (mapping.Action == PersonalGenreMappingAction.Ambiguous)
-            {
-                return new ResolutionAttempt(null, null, "ambiguous", $"Rule {mapping.Id} marks this value as ambiguous.");
-            }
-
-            if (catalog.TryGetById(mapping.TargetTaxonId, out var mappedTaxon))
-            {
-                if (IsBlocked(mappedTaxon, blockedKeys))
-                {
-                    return new ResolutionAttempt(
-                        null,
-                        null,
-                        "blocked",
-                        $"User mapping {mapping.Id} targets '{mappedTaxon.Name}', which is blocked.");
-                }
-
-                if (mapping.Action == PersonalGenreMappingAction.ContextOnly)
-                {
-                    return new ResolutionAttempt(
-                        mappedTaxon with { Kind = PersonalGenreTaxonKind.Context, ContextOnly = true },
-                        null,
-                        "context_only",
-                        $"Rule {mapping.Id} restricts this value to Context.");
-                }
-
-                return new ResolutionAttempt(
-                    UnifyKind(mappedTaxon),
-                    null,
-                    "mapping_applied",
-                    DescribeIdentityChange(observation, catalog, mappedTaxon, $"Explicit user mapping {mapping.Id}"));
-            }
+            return new ResolutionAttempt(null, null, "kept_combined", "The user chose to keep this combined tag.");
         }
 
         if (overloadedAmbiguity is not null)

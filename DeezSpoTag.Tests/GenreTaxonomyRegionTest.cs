@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using DeezSpoTag.Services.Genre;
@@ -793,7 +794,7 @@ public sealed class GenreTaxonomyRegionTest : IDisposable
     // =================================================================
 
     [Fact]
-    public async Task Export_DeclaresSchemaVersionThree_AndCarriesRegions()
+    public async Task Export_DeclaresSchemaVersionFive_AndCarriesRegionsDecisionsAndLockIdentity()
     {
         var store = CreateStore();
         var service = CreateService(store);
@@ -804,9 +805,11 @@ public sealed class GenreTaxonomyRegionTest : IDisposable
 
         var exported = await service.ExportConfigurationAsync();
 
-        Assert.Equal(3, exported.SchemaVersion);
+        Assert.Equal(5, exported.SchemaVersion);
+        Assert.False(string.IsNullOrWhiteSpace(exported.LockLibraryId));
         Assert.Equal(PersonalGenreTaxonomy.Version, exported.TaxonomyVersion);
         Assert.Equal([PersonalGenreRegions.OceaniaPacific], Assert.Single(exported.CustomTaxa).Regions);
+        Assert.NotNull(exported.Decisions);
     }
 
     [Theory]
@@ -914,6 +917,15 @@ public sealed class GenreTaxonomyRegionTest : IDisposable
         {
             Assert.Contains(region.Slug, payload, StringComparison.Ordinal);
         }
+
+        // These region tabs use their registry names without decorative icons.
+        using var document = JsonDocument.Parse(payload);
+        var regions = document.RootElement.GetProperty("regions").EnumerateArray()
+            .ToDictionary(region => region.GetProperty("slug").GetString()!);
+        Assert.Equal("Africa", regions["africa"].GetProperty("name").GetString());
+        Assert.Equal(JsonValueKind.Null, regions["africa"].GetProperty("icon").ValueKind);
+        Assert.Equal("North America", regions["north-america"].GetProperty("name").GetString());
+        Assert.Equal(JsonValueKind.Null, regions["north-america"].GetProperty("icon").ValueKind);
 
         // Per-taxon regions are exposed, and an unscoped term says nothing.
         Assert.Contains("api-visible", payload, StringComparison.Ordinal);

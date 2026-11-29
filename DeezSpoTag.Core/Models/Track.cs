@@ -491,24 +491,35 @@ public class Track : AudioFeaturesBase
     }
 
     /// <summary>
-    /// Applies the user's genre-spelling preferences to the album's genres.
-    ///
+    /// Applies the user's genre-spelling preferences to the album's genres and
+    /// the track's styles. Both are the same musical vocabulary.
+    /// </summary>
+    /// <remarks>
     /// The preferences are Genre Intelligence's. They arrive on the settings
     /// object purely as a carrier, because this model cannot reach the store.
-    /// </summary>
+    /// </remarks>
     private void ApplyGenreTagNormalization(DeezSpoTagSettings settings)
     {
-        if (Album?.Genre == null || Album.Genre.Count == 0)
+        var normalization = settings.GenreNormalization;
+        if (Album?.Genre is { Count: > 0 })
         {
-            return;
+            Album.Genre = NormalizeMusicalValues(Album.Genre, normalization);
+        }
+        if (Styles.Count > 0)
+        {
+            Styles = NormalizeMusicalValues(Styles, normalization);
         }
 
-        var normalization = settings.GenreNormalization;
-        Album.Genre = GenreTagAliasNormalizer.NormalizeExpandFilterAndDedupeValues(
-            Album.Genre,
-            normalization.AliasMap,
-            normalization.Enabled,
-            normalization.BlockList);
+        static List<string> NormalizeMusicalValues(
+            IEnumerable<string> values,
+            GenreNormalizationOptions normalization)
+            => GenreTagAliasNormalizer.NormalizeExpandFilterAndDedupeValues(
+                values,
+                normalization.AliasMap,
+                normalization.Enabled,
+                normalization.BlockList,
+                normalization.IsAtomic,
+                normalization.SpellingConventions);
     }
 
     /// <summary>

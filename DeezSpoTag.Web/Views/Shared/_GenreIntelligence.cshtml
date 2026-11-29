@@ -5,23 +5,17 @@
         <div class="card-header"><h5 class="mb-0"><i class="fas fa-sitemap me-2"></i>Genre vocabulary</h5></div>
         <div class="card-body autotag-card-body">
             <div class="download-section">
-                <p class="helper mb-3">Built-ins are a protected foundation. Add custom Genre, Style, Context, Scene or Language terms. Style and Sub-genre are one classification: sub-genre metadata is read as Style. File terms under a region so the vocabulary stays easy to browse. Regions organise what you see; they never decide which genres can be used.</p>
                 <div class="genre-intelligence-map-wrap" id="pgRegionMap" data-active-region="global">
-                    <p class="helper pg-muted genre-intelligence-map-note mb-0">Highlighted to match the region you are browsing. Regions overlap, so a country can belong to more than one. The map is a guide; the tabs above are the navigation.</p>
                 </div>
-                <ul class="nav nav-tabs nav-fill ds-mobile-tabs genre-intelligence-region-tabs mb-3" id="genreIntelligenceRegionTabs" role="tablist" aria-label="Taxonomy regions">
+                <ul class="nav nav-tabs nav-fill ds-mobile-tabs genre-intelligence-region-tabs mb-3" id="genreIntelligenceRegionTabs" role="tablist" aria-label="Taxonomy geography">
                     <li class="nav-item">
                         <button class="nav-link active" id="pgRegionTab-global" type="button" role="tab" data-bs-toggle="tab" data-bs-target="#pgRegionPanel-global" aria-controls="pgRegionPanel-global" aria-selected="true" data-pg-region="global"><i class="fas fa-globe me-2"></i>Global</button>
                     </li>
-                    @foreach (var region in PersonalGenreRegions.All)
+                    @foreach (var tab in GenreResearchGeoCatalog.Current.BrowseTabs)
                     {
                         <li class="nav-item">
-                            <button class="nav-link" id="pgRegionTab-@region.Slug" type="button" role="tab" data-bs-toggle="tab" data-bs-target="#pgRegionPanel-@region.Slug" aria-controls="pgRegionPanel-@region.Slug" aria-selected="false" data-pg-region="@region.Slug">
-                                @if (!string.IsNullOrEmpty(region.Icon))
-                                {
-                                    <i class="fas @region.Icon me-2"></i>
-                                }
-                                @region.Name
+                            <button class="nav-link" id="pgRegionTab-@tab.Slug" type="button" role="tab" data-bs-toggle="tab" data-bs-target="#pgRegionPanel-@tab.Slug" aria-controls="pgRegionPanel-@tab.Slug" aria-selected="false" data-pg-region="@tab.Slug">
+                                @tab.Name
                             </button>
                         </li>
                     }
@@ -32,14 +26,21 @@
                 <div class="tab-content genre-intelligence-region-panes">
                     <div class="tab-pane fade show active" id="pgRegionPanel-global" role="tabpanel" aria-labelledby="pgRegionTab-global"></div>
                     <div class="tab-pane fade" id="pgRegionPanel-all" role="tabpanel" aria-labelledby="pgRegionTab-all"></div>
-                    @foreach (var region in PersonalGenreRegions.All)
+                    @foreach (var tab in GenreResearchGeoCatalog.Current.BrowseTabs)
                     {
-                        <div class="tab-pane fade" id="pgRegionPanel-@region.Slug" role="tabpanel" aria-labelledby="pgRegionTab-@region.Slug"></div>
+                        <div class="tab-pane fade" id="pgRegionPanel-@tab.Slug" role="tabpanel" aria-labelledby="pgRegionTab-@tab.Slug"></div>
                     }
                 </div>
+                <div id="pgBrowseRegions" class="genre-intelligence-browse-regions" role="group" aria-label="Regions" hidden="hidden"></div>
             </div>
             <div class="download-section">
-                <p class="helper mb-3" id="pgRegionScopeHint">Showing global and universal terms. Pick a region to see the vocabulary filed under it.</p>
+                <div class="genre-intelligence-country-scope mb-3">
+                    <div class="form-group">
+                        <label for="pgCountryFilter">Country</label>
+                        <select id="pgCountryFilter"><option value="">No country filter</option></select>
+                    </div>
+                    <p class="helper mb-0" id="pgRegionScopeHint" role="status">Showing global and universal terms. Pick a region to see the vocabulary filed under it.</p>
+                </div>
                 <div class="download-grid download-grid-4">
                     <div class="form-group"><label for="pgTaxonomySearch">Search taxonomy</label><input id="pgTaxonomySearch" type="search" placeholder="Search taxonomy…" /></div>
                     <div class="form-group">
@@ -68,18 +69,37 @@
                 </div>
             </div>
             <details class="download-section" id="pgTaxonDetails">
-                <summary class="download-section-title mb-0">Add or update custom taxon</summary>
-                <form id="pgTaxonForm" class="download-grid download-grid-3 genre-intelligence-checkbox-grid mt-3">
-                    <div class="form-group"><label for="pgTaxonId">ID</label><input id="pgTaxonId" required placeholder="e.g. reggaeton" /></div>
-                    <div class="form-group"><label for="pgTaxonName">Name</label><input id="pgTaxonName" required placeholder="e.g. Reggaeton" /></div>
-                    <div class="form-group"><label for="pgTaxonKind">Kind</label><select id="pgTaxonKind"><option value="genre">Genre</option><option value="style">Style</option><option value="context">Context</option><option value="scene">Scene</option><option value="language">Language</option></select></div>
-                    <div class="form-group"><label for="pgTaxonParents">Parent IDs</label><input id="pgTaxonParents" placeholder="hip-hop, pop" /><span class="helper">Comma separated; multiple parents are allowed.</span></div>
-                    <div class="form-group"><label for="pgTaxonAliases">Aliases</label><input id="pgTaxonAliases" placeholder="Reggaeton Music, Reggaetón" /><span class="helper">Comma-separated raw labels.</span></div>
-                    <div class="checkbox-group"><input id="pgTaxonContextOnly" type="checkbox" /><label for="pgTaxonContextOnly">Non-genre dimension</label></div>
-                    <div class="genre-intelligence-region-picker">
+                <summary class="download-section-title mb-0">Add or update vocabulary</summary>
+                <div class="download-section">
+                    <div class="download-section-title">Profile runtime settings</div>
+                    <div class="download-grid download-grid-4 genre-intelligence-checkbox-grid">
+                        <div class="checkbox-group"><input type="checkbox" id="autotagGenreIntelligenceEnabled" /><label for="autotagGenreIntelligenceEnabled">Enable Genre Intelligence</label></div>
+                        <div class="checkbox-group"><input type="checkbox" id="autotagGenreIntelligenceProviderFallback" checked /><label for="autotagGenreIntelligenceProviderFallback">Preserve Unrecognizable Tags</label></div>
+                        <div class="checkbox-group"><input type="checkbox" id="autotagGenreIntelligenceIncludeParents" /><label for="autotagGenreIntelligenceIncludeParents">Include Parent Genres</label></div>
+                        <div class="checkbox-group"><input id="pgAdvancedCompositeNormalization" type="checkbox" aria-describedby="pgFlagNewTagsScope" /><label for="pgAdvancedCompositeNormalization" title="Shared across profiles">Flag New tags</label></div>
+                    </div>
+                </div>
+                <form id="pgTaxonForm" class="gi-term-grid mt-3">
+                    <div class="form-group"><label for="pgTaxonId">ID</label><input id="pgTaxonId" placeholder="e.g. reggaeton" /></div>
+                    <div class="form-group"><label for="pgTaxonName">Original name</label><input id="pgTaxonName" placeholder="e.g. Reggaeton" /></div>
+                    <div class="form-group"><label for="pgTaxonKind">Kind</label><select id="pgTaxonKind"><optgroup label="Taxonomy"><option value="genre">Genre</option><option value="style">Style</option><option value="context">Context</option><option value="scene">Scene</option><option value="language">Language</option></optgroup><optgroup label="Research"><option value="label">Label</option><option value="era">Era</option><option value="region">Region</option><option value="place">Place</option><option value="country">Country</option></optgroup></select></div>
+                    <div class="form-group" id="pgTaxonParentsGroup" hidden="hidden">
+                        <label for="pgTaxonParents">Parent IDs</label>
+                        <div class="gi-token-autocomplete">
+                            <input id="pgTaxonParents" placeholder="Search or type a unique ID" autocomplete="off" role="combobox" aria-autocomplete="list" aria-expanded="false" />
+                            <div class="gi-token-suggestions" id="pgTaxonParentsSuggestions" hidden="hidden"></div>
+                        </div>
+                    </div>
+                    <div class="form-group">
+                        <label for="pgTaxonAliases">Aliases</label>
+                        <div class="gi-token-autocomplete">
+                            <input id="pgTaxonAliases" placeholder="Search or type a unique name" autocomplete="off" role="combobox" aria-autocomplete="list" aria-expanded="false" />
+                            <div class="gi-token-suggestions" id="pgTaxonAliasesSuggestions" hidden="hidden"></div>
+                        </div>
+                    </div>
+                    <div class="gi-form-subsection genre-intelligence-region-picker">
                         <div class="download-section-title">Regions</div>
-                        <p class="helper mb-2">Optional, and any combination is allowed. Leave every box clear to file the term globally. Regions only organise this vocabulary for browsing, so changing them never changes the term's ID, its parents, or how it is classified.</p>
-                        <div class="download-grid download-grid-4">
+                        <div class="download-grid download-grid-4 genre-intelligence-checkbox-grid gi-region-grid">
                             @foreach (var region in PersonalGenreRegions.All)
                             {
                                 <div class="checkbox-group">
@@ -89,31 +109,42 @@
                             }
                         </div>
                     </div>
-                    <div class="autotag-actions genre-intelligence-actions"><button class="action-btn action-btn-sm" id="pgVocabularyEdit" type="button" aria-pressed="false" aria-controls="pgVocabularyEditTools">Edit</button><button class="action-btn action-btn-sm" type="submit">Save Custom Taxon</button><button class="action-btn action-btn-sm" type="button" id="pgTaxonReset">Clear</button></div>
                 </form>
+                <div class="download-section gi-writing-rules" id="pgWritingRules">
+                @* The legacy automatic splitting preference is retained in storage.
+                   This hidden compatibility control is not submitted. *@
+                <input id="pgNormalizeGenreTags" type="checkbox" checked="checked" hidden="hidden" disabled="disabled" />
+                <div class="gi-legacy-view" id="pgBlockListGroup">
+                    <div class="download-section-title">Blocked genres</div>
+                    <div class="form-group"><label for="pgGenreBlockList">One genre per line, or comma-separated</label><textarea id="pgGenreBlockList" rows="4"></textarea></div>
+                </div>
+            </div>
+            <div class="gi-section-actions">
+                <button class="action-btn action-btn-sm gi-btn--primary" id="pgVocabularyEdit" type="button" aria-pressed="false" aria-controls="pgVocabularyEditTools">Edit</button>
+                <div class="gi-section-actions__group">
+                    <button class="action-btn action-btn-sm btn-danger" type="button" id="pgTaxonReset">Clear</button>
+                    <button class="action-btn action-btn-sm gi-btn--primary" type="submit" form="pgTaxonForm">Save update</button>
+                </div>
+            </div>
             </details>
             <div class="download-section">
-                <div class="download-section" id="pgVocabularyEditTools" hidden="hidden">
-                    <div class="download-section-title">Editing</div>
-                    <p class="helper mb-3">Parents and aliases stay on the row. Make an alias the original name, add or remove either list, or merge and split terms. A shared spelling changes one word everywhere. It does not merge the terms that contain it. Import and export are here only.</p>
-                    <div class="download-grid download-grid-2 genre-intelligence-checkbox-grid">
-                        <div class="form-group"><label for="pgSpellingWord">Shared word</label><input id="pgSpellingWord" placeholder="Hip-Hop" /></div>
-                        <div class="form-group"><label for="pgSpellingValue">Write as</label><input id="pgSpellingValue" placeholder="HipHop" /></div>
-                    </div>
-                    <div id="pgSpellingList"></div>
-                    <div class="autotag-actions genre-intelligence-actions">
-                        <button class="action-btn action-btn-sm" id="pgSpellingAdd" type="button">Save shared spelling</button>
-                        <button class="action-btn action-btn-sm" id="pgMergeSelected" type="button">Merge selected</button>
-                        <button class="action-btn action-btn-sm" id="pgSplitSelected" type="button">Split selected</button>
-                        <button class="action-btn action-btn-sm" id="pgExportButton" type="button">Export JSON</button>
-                        <label class="action-btn action-btn-sm" for="pgImportFile">Import JSON</label>
-                        <input id="pgImportFile" type="file" accept="application/json,.json" hidden="hidden" />
-                        <button class="action-btn action-btn-sm" id="pgImportButton" type="button">Apply import</button>
-                        <button class="action-btn action-btn-sm" id="pgVocabularySave" type="button">Save vocabulary</button>
-                        <button class="action-btn action-btn-sm" id="pgVocabularyDone" type="button">Done</button>
+                <div id="pgVocabularyEditTools" hidden="hidden">
+                    <div class="gi-vocab-toolbar">
+                        <div class="gi-vocab-toolbar__count"><strong id="pgSelectedCount">0</strong> selected</div>
+                        <div class="gi-vocab-toolbar__actions">
+                            <button class="action-btn action-btn-sm gi-btn--primary" id="pgVocabularySave" type="button">Save vocabulary</button>
+                            <div class="gi-vocab-toolbar__group">
+                                <button class="action-btn action-btn-sm" id="pgMergeSelected" type="button">Merge selected</button>
+                                <button class="action-btn action-btn-sm" id="pgSplitSelected" type="button">Split selected</button>
+                                <button class="action-btn action-btn-sm" id="pgExportButton" type="button">Export JSON</button>
+                                <label class="action-btn action-btn-sm" for="pgImportFile">Import JSON</label>
+                                <input id="pgImportFile" type="file" accept="application/json,.json" hidden="hidden" />
+                                <button class="action-btn action-btn-sm" id="pgImportButton" type="button">Apply import</button>
+                            </div>
+                        </div>
                     </div>
                 </div>
-                <div class="autotag-diff-table-wrap genre-intelligence-vocabulary-table"><table class="autotag-diff-table"><thead><tr><th class="genre-intelligence-edit-only">Select</th><th>Original name</th><th>Kind</th><th>Parents</th><th>Aliases</th><th>Regions</th><th>Origin</th><th class="genre-intelligence-edit-only">Research</th><th></th></tr></thead><tbody id="pgTaxonomyBody"></tbody></table></div>
+                <div class="autotag-diff-table-wrap genre-intelligence-vocabulary-table gi-table-wrap" id="pgVocabularyTableWrap"><table class="autotag-diff-table gi-table" id="pgTaxonomyTable"><thead><tr><th class="genre-intelligence-edit-only"><input type="checkbox" id="pgSelectAllTaxa" aria-label="Select all terms on this page" /></th><th>Original name</th><th>Kind</th><th>Parents</th><th>Aliases</th><th>Regions</th><th>Origin</th><th class="genre-intelligence-edit-only">Associations</th><th class="genre-intelligence-edit-only">Actions</th></tr></thead><tbody id="pgCompositeReviewBody" class="gi-review-block"></tbody><tbody id="pgTaxonomyBody"></tbody></table></div>
                 @* Paging rather than continuous loading: this is an administrative
                    reference list, so a deterministic page of rows is easier to read
                    back, to test, and to reach a known term in. *@
@@ -135,95 +166,47 @@
         </div>
     </article>
 
-    <article class="card bg-darker border-secondary mb-4 autotag-quality-background">
-        <div class="card-header"><h5 class="mb-0"><i class="fas fa-spell-check me-2"></i>Genre Normalization</h5></div>
+    <article class="card bg-darker border-secondary mb-4 autotag-quality-background gi-under-construction">
+        <div class="card-header"><h5 class="mb-0"><i class="fas fa-spell-check me-2"></i>Style Construction - Under Construction!!!</h5></div>
         <div class="card-body autotag-card-body">
             <div class="download-section">
-                <div class="download-section-title">Normalize equivalent names</div>
-                <p class="helper mb-3">Use one spelling for equivalent names, such as <em>Hip-Hop</em> and <em>Hip Hop</em>. Cleanup runs before classification for downloads, QuickTag and AutoTag.</p>
-                <div class="download-grid download-grid-2 genre-intelligence-checkbox-grid">
-                    <div class="checkbox-group"><input id="pgNormalizeGenreTags" type="checkbox" /><label for="pgNormalizeGenreTags">Normalize genre tags with alias list</label></div>
-                </div>
-            </div>
-            <div class="download-section" id="pgBlockListGroup">
-                <div class="download-section-title">Blocked genres</div>
-                <p class="helper mb-3">Blocked values are removed before genre tags are written. <em>other</em>, <em>others</em> and <em>Worldwide</em> are blocked by default.</p>
-                <div class="form-group"><label for="pgGenreBlockList">One genre per line, or comma-separated</label><textarea id="pgGenreBlockList" rows="4"></textarea></div>
-            </div>
-            <div class="download-section">
-                <div class="autotag-actions genre-intelligence-actions"><button class="action-btn action-btn-sm" type="button" id="pgSaveNormalization">Save Genre Normalization</button></div>
-            </div>
-        </div>
-    </article>
-
-    <article class="card bg-darker border-secondary mb-4 autotag-quality-background">
-        <div class="card-header"><h5 class="mb-0"><i class="fas fa-right-left me-2"></i>Tag Mappings</h5></div>
-        <div class="card-body autotag-card-body">
-            <div class="download-section">
-                <div class="download-section-title">Interpret a value found in a file</div>
-                <p class="helper mb-3">A mapping answers one question: when this value is found in a file, how should it be understood? Leave the field blank to match the value in any field, or restrict it to the field it actually appears in.</p>
-                <form id="pgMappingForm" class="download-grid download-grid-3 genre-intelligence-checkbox-grid">
-                    <input id="pgMappingId" type="hidden" value="0" />
-                    <div class="form-group"><label for="pgMappingValue">Value in the file</label><input id="pgMappingValue" required placeholder="e.g. My Afro Mix" /></div>
-                    <div class="form-group"><label for="pgMappingSource">File field</label><select id="pgMappingSource"><option value="">Any field</option><option value="Genre">Genre</option><option value="Style">Style</option><option value="Context">Context</option><option value="Scene">Scene</option><option value="Language">Language</option></select></div>
-                    <div class="form-group"><label for="pgMappingAction">Action</label><select id="pgMappingAction"><option value="0">Map</option><option value="1">Context only</option><option value="2">Ignore</option><option value="3">Ambiguous</option></select></div>
-                    <div class="form-group"><label for="pgMappingTarget">Target taxon</label><select id="pgMappingTarget" required></select><span class="helper">Used by Map and Context-only actions.</span></div>
-                    <div class="form-group"><label for="pgMappingPriority">Priority</label><input id="pgMappingPriority" type="number" value="100" /></div>
-                    <div class="checkbox-group"><input id="pgMappingEnabled" type="checkbox" checked /><label for="pgMappingEnabled">Enabled</label></div>
-                    <div class="autotag-actions genre-intelligence-actions"><button class="action-btn action-btn-sm" type="submit">Save Mapping</button><button class="action-btn action-btn-sm" type="button" id="pgMappingReset">Clear</button></div>
+                <div class="download-section-title">Decide what a value found in a file means</div>
+                <p class="helper mb-3">One decision per value and file field. A higher priority wins over a lower one; locks remain absolute and cannot be overridden here. Imported rules keep priority 1000.</p>
+                <form id="pgDecisionForm" class="download-grid download-grid-3 genre-intelligence-checkbox-grid">
+                    <input id="pgDecisionId" type="hidden" value="0" />
+                    <div class="form-group"><label for="pgDecisionValue">Value found</label><input id="pgDecisionValue" required placeholder="e.g. My Afro Mix" /></div>
+                    <div class="form-group"><label for="pgDecisionInputField">File field</label><select id="pgDecisionInputField"><option value="">Any field</option><option value="genre">Genre</option><option value="style">Style</option><option value="context">Context</option><option value="scene">Scene</option><option value="language">Language</option></select></div>
+                    <div class="form-group"><label for="pgDecisionAction">Decision</label><select id="pgDecisionAction"><option value="0">Use as target term</option><option value="1">Context only</option><option value="2">Ignore</option><option value="3">Ambiguous</option></select></div>
+                    <div class="form-group"><label for="pgDecisionOrigin">Strength</label><select id="pgDecisionOrigin"><option value="mapping">Interpretation</option><option value="rule">Override</option></select></div>
+                    <div class="form-group"><label for="pgDecisionTarget">Target term</label><select id="pgDecisionTarget"></select><span class="helper">Required only for “Use as target term”.</span></div>
+                    <div class="form-group"><label for="pgDecisionPriority">Priority</label><input id="pgDecisionPriority" type="number" value="100" /></div>
+                    <div class="checkbox-group"><input id="pgDecisionEnabled" type="checkbox" checked="checked" /><label for="pgDecisionEnabled">Enabled</label></div>
+                    <div class="autotag-actions genre-intelligence-actions"><button class="action-btn action-btn-sm gi-btn--primary" type="submit">Save decision</button><button class="action-btn action-btn-sm" type="button" id="pgDecisionReset">Clear</button></div>
                 </form>
             </div>
             <div class="download-section">
-                <div class="autotag-diff-table-wrap"><table class="autotag-diff-table"><thead><tr><th>Value in the file</th><th>File field</th><th>Action</th><th>Target</th><th>Priority</th><th>Status</th><th></th></tr></thead><tbody id="pgMappingsBody"></tbody></table></div>
+                <div class="autotag-diff-table-wrap gi-table-wrap"><table class="autotag-diff-table gi-table gi-decisions-table"><thead><tr><th>Value found</th><th>File field</th><th>Decision</th><th>Target term</th><th>Strength</th><th>Priority</th><th>Status</th><th class="genre-intelligence-edit-only">Actions</th></tr></thead><tbody id="pgDecisionsBody"></tbody></table></div>
+            </div>
+            <div class="download-section">
+                <div class="download-section-title">Additional semantic tags</div>
+                <div class="download-grid download-grid-3 genre-intelligence-checkbox-grid">
+                    <div class="checkbox-group"><input type="checkbox" id="autotagGenreIntelligenceWriteContext" /><label for="autotagGenreIntelligenceWriteContext">Write CONTEXT</label></div>
+                    <div class="checkbox-group"><input type="checkbox" id="autotagGenreIntelligenceWriteScene" /><label for="autotagGenreIntelligenceWriteScene">Write SCENE</label></div>
+                </div>
+                <p class="helper mt-3 mb-0">Genre, Style and Language follow the run's selected AutoTag tags. Style and Sub-genre are the same classification: SUBGENRE and similar tags are read as Style and written to the configured Style field. A tag the taxonomy does not recognise is written back to the field it was read from. An enabled field is cleared when the final result for that field is empty. These options are saved with the profile; enabling them does not run AutoTag immediately.</p>
             </div>
         </div>
     </article>
 
     <article class="card bg-darker border-secondary mb-4 autotag-quality-background">
-        <div class="card-header"><h5 class="mb-0"><i class="fas fa-list-check me-2"></i>User Rules</h5></div>
+        <div class="card-header"><h5 class="mb-0"><i class="fas fa-wrench me-2"></i>Maintenance</h5></div>
         <div class="card-body autotag-card-body">
-            <div class="download-section">
-                <p class="helper mb-3">Rules outrank tag mappings and built-in matching. Locks remain absolute with Track &gt; Album &gt; Artist precedence.</p>
-                <form id="pgRuleForm" class="download-grid download-grid-3 genre-intelligence-checkbox-grid">
-                    <input id="pgRuleId" type="hidden" value="0" />
-                    <div class="form-group"><label for="pgRuleValue">Match value</label><input id="pgRuleValue" required placeholder="e.g. Sunday Worship" /></div>
-                    <div class="form-group"><label for="pgRuleSource">File field</label><select id="pgRuleSource"><option value="">Any field</option><option value="Genre">Genre</option><option value="Style">Style</option><option value="Context">Context</option><option value="Scene">Scene</option><option value="Language">Language</option></select></div>
-                    <div class="form-group"><label for="pgRuleTarget">Target taxon</label><select id="pgRuleTarget" required></select></div>
-                    <div class="form-group"><label for="pgRulePriority">Priority</label><input id="pgRulePriority" type="number" value="1000" /></div>
-                    <div class="checkbox-group"><input id="pgRuleEnabled" type="checkbox" checked /><label for="pgRuleEnabled">Enabled</label></div>
-                    <div class="autotag-actions genre-intelligence-actions"><button class="action-btn action-btn-sm" type="submit">Save Rule</button><button class="action-btn action-btn-sm" type="button" id="pgRuleReset">Clear</button></div>
-                </form>
-            </div>
-            <div class="download-section">
-                <div class="autotag-diff-table-wrap"><table class="autotag-diff-table"><thead><tr><th>Match value</th><th>File field</th><th>Target</th><th>Priority</th><th>Status</th><th></th></tr></thead><tbody id="pgRulesBody"></tbody></table></div>
-            </div>
-        </div>
-    </article>
-
-    <article class="card bg-darker border-secondary mb-4 autotag-quality-background">
-        <div class="card-header">
-            <h5 class="mb-0"><i class="fas fa-sliders-h me-2"></i>Shared resolver settings</h5>
-        </div>
-        <div class="card-body autotag-card-body">
-            <form id="pgSettingsForm">
-                <div class="download-section">
-                    <p class="helper mb-3">These settings control how the genre-related tags already in your audio files are classified. AutoTag runtime choices remain profile-specific above.</p>
-                    <div class="download-grid download-grid-2 genre-intelligence-checkbox-grid">
-                        <div class="checkbox-group"><input id="pgEnabled" type="checkbox" /><label for="pgEnabled">Enable Personal Genre classification</label></div>
-                        <div class="form-group"><label for="pgMaxGenres">Retired genre limit</label><input id="pgMaxGenres" type="number" min="1" max="10" value="3" /><p class="helper mb-0">Kept so older profiles still load. It does not limit cleanup, preview, or the tags written to a file.</p></div>
-                        <div class="checkbox-group"><input id="pgPreserveUnmappedTags" type="checkbox" /><label for="pgPreserveUnmappedTags">Preserve tags the taxonomy does not recognise</label></div>
-                        <div class="checkbox-group"><input id="pgIncludeParents" type="checkbox" /><label for="pgIncludeParents">Include parent genres</label></div>
-                    </div>
+            <div class="download-section gi-maintenance">
+                <p class="helper mb-3" id="pgRebuildStatus">Rebuild re-reads each file's tags and re-resolves them. It does not re-run audio analysis and does not write tags to files.</p>
+                <div class="autotag-actions genre-intelligence-actions">
+                    <button class="action-btn action-btn-sm" type="button" id="pgRebuildButton">Rebuild Existing Results</button>
                 </div>
-                <div class="download-section">
-                    <div class="download-section-title">Maintenance</div>
-                    <p class="helper mb-3" id="pgRebuildStatus">Rebuild re-reads each file's tags and re-resolves them. It does not re-run audio analysis and does not write tags to files.</p>
-                    <div class="autotag-actions genre-intelligence-actions">
-                        <button class="action-btn action-btn-sm" type="submit">Save Resolver Settings</button>
-                        <button class="action-btn action-btn-sm" type="button" id="pgRebuildButton">Rebuild Existing Results</button>
-                    </div>
-                </div>
-            </form>
+            </div>
         </div>
     </article>
 
@@ -232,18 +215,52 @@
         <div class="card-body autotag-card-body">
             <details class="genre-intelligence-help">
                 <summary>How classification works</summary>
-            <div class="download-section">
-                <div class="download-section-title">The audio file is the source</div>
-                <p class="helper mb-0">Genre Intelligence reads the genre-related metadata in your audio files, classifies those values using the canonical and personal taxonomy, applies your mappings, rules and preferences, records the result, and rewrites the semantic tags consistently. It does not query any metadata service for genres, and it does not combine or vote on provider labels — by the time this stage runs, there is only the file.</p>
-            </div>
-            <div class="download-section">
-                <div class="download-section-title">Your own vocabulary is respected</div>
-                <p class="helper mb-0">A tag such as <em>My Personal Genre</em> is not an error. It is preserved and written back to the field it was read from, so your own tagging survives. Recognise it properly by adding a custom term, an alias, a mapping or a rule.</p>
-            </div>
-            <div class="download-section">
-                <div class="download-section-title">Classification boundary</div>
-                <p class="helper mb-0">Umbrella terms such as <em>Afrosounds</em> stay Context, while established musical forms such as <em>Bongo Flava</em> remain canonical Genres. The same separation applies to every region.</p>
-            </div>
+                <div class="download-section">
+                    <div class="download-section-title">The audio file is the source</div>
+                    <p class="helper mb-0">Genre Intelligence reads the genre-related metadata in your audio files, classifies those values using the canonical and personal taxonomy, applies your construction decisions, records the result, and rewrites the semantic tags consistently. It does not query any metadata service for genres, and it does not combine or vote on provider labels — by the time this stage runs, there is only the file.</p>
+                </div>
+                <div class="download-section">
+                    <div class="download-section-title">Your own vocabulary is respected</div>
+                    <p class="helper mb-0">A tag such as <em>My Personal Genre</em> is not an error. Original names and aliases are authoritative, so your own tagging survives. Use Style Construction to say what an unknown value means, or add a custom term to recognise it properly.</p>
+                </div>
+            </details>
+            <details class="genre-intelligence-help">
+                <summary>Vocabulary and regions</summary>
+                <div class="download-section">
+                    <div class="download-section-title">What is protected</div>
+                    <p class="helper mb-0">Built-in IDs and region memberships are a protected foundation. You can add custom Genre, Style, Context, Scene and Language terms, and update any term's Original name, aliases, kind and research. Style and Sub-genre are one classification: sub-genre metadata is read as Style. Regions organise what you see; they never decide which genres can be used.</p>
+                </div>
+                <div class="download-section">
+                    <div class="download-section-title">Adding or updating a term</div>
+                    <p class="helper mb-0">One form for terms and research values. Kind decides what the row is: Genre, Style, Context, Scene and Language are taxonomy terms; Label, Era, Region, Place and Country are research values. Parents, aliases and regions apply to taxonomy terms. Parent IDs are only available for Style. Both Parent IDs and Aliases search existing values as you type, but you can always type a unique value that is not in the vocabulary.</p>
+                </div>
+                <div class="download-section">
+                    <div class="download-section-title">Regions</div>
+                    <p class="helper mb-0">Optional, and any combination is allowed. Leave every box clear to file a term globally. Regions can overlap, so a country may belong to more than one; they filter the vocabulary you browse and never restrict which genres can be written.</p>
+                </div>
+            </details>
+            <details class="genre-intelligence-help">
+                <summary>Original names, combined tags and blocking</summary>
+                <div class="download-section">
+                    <div class="download-section-title">Original name</div>
+                    <p class="helper mb-0">The Original name is what tagging writes. Changing it keeps the previous spelling as an alias, so older tags still resolve to the same term. Aliases and parents are displayed exactly as they were captured; only the Final name receives your preferred spelling.</p>
+                </div>
+                <div class="download-section">
+                    <div class="download-section-title">Combined values</div>
+                    <p class="helper mb-0">Flagging a combined value does not approve a split. Approve it on the row to always split that value. If you previously enabled automatic splitting in Genre Normalization, that setting still applies. Known whole terms such as <em>R&amp;B</em> are not split automatically.</p>
+                </div>
+                <div class="download-section">
+                    <div class="download-section-title">Blocked genres</div>
+                    <p class="helper mb-0">Operational on its own: blocked values are removed before every AutoTag run, so they are never written to files. The list is independent of Style Construction and applies even when combined-tag detection is off. Removing a value from the list allows it again; adding one blocks it immediately. Other, Others, World, Worldwide and International are seeded by default and can be removed.</p>
+                </div>
+            </details>
+            <details class="genre-intelligence-help">
+                <summary>Profile runtime settings</summary>
+                <div class="download-section">
+                    <div class="download-section-title">Saved with the profile</div>
+                    <p class="helper mb-0">For the loaded profile. Enable Genre Intelligence, Preserve Unrecognizable Tags and Include Parent Genres are saved with Save Preferences above; changing them does not start AutoTag. Enable Genre Intelligence makes it the final AutoTag platform. Preserve Unrecognizable Tags returns values the taxonomy cannot classify to the field they came from, while blocked values and values you ignored are still removed. Include Parent Genres adds Genre ancestors of recognised Styles.</p>
+                    <p class="helper mb-0" id="pgFlagNewTagsScope">Flag New tags is shared across profiles and is saved with Save update. It surfaces combined values for optional splitting.</p>
+                </div>
             </details>
         </div>
     </article>

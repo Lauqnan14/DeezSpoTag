@@ -112,7 +112,9 @@ public sealed class SoundCloudClient : ISoundCloudClient, IDisposable
     internal const int MaxAssetBundleProbes = 12;
 
     private const string ApiV2Base = "https://api-v2.soundcloud.com";
-    private const string HomePageUrl = "https://soundcloud.com";
+    private const string SoundCloudWebHost = "soundcloud.com";
+    private const string ClientIdParameterPrefix = "client_id=";
+    private static readonly Uri HomePageUri = new UriBuilder(Uri.UriSchemeHttps, SoundCloudWebHost).Uri;
 
     private readonly IHttpClientFactory _httpClientFactory;
     private readonly ISoundCloudCredentialProvider _credentials;
@@ -200,7 +202,7 @@ public sealed class SoundCloudClient : ISoundCloudClient, IDisposable
         var bounded = Math.Clamp(limit, 1, 50);
 
         var clientId = await GetClientIdAsync(cancellationToken).ConfigureAwait(false);
-        var url = $"{ApiV2Base}/search/tracks?q={Uri.EscapeDataString(query)}&limit={bounded}&client_id={Uri.EscapeDataString(clientId)}";
+        var url = $"{ApiV2Base}/search/tracks?q={Uri.EscapeDataString(query)}&limit={bounded}&{ClientIdParameterPrefix}{Uri.EscapeDataString(clientId)}";
 
         var body = await GetApiAsync(url, cancellationToken).ConfigureAwait(false);
         var results = SoundCloudHydrationParser.ParseSearchResults(body);
@@ -252,7 +254,7 @@ public sealed class SoundCloudClient : ISoundCloudClient, IDisposable
         }
 
         var clientId = await GetClientIdAsync(cancellationToken).ConfigureAwait(false);
-        var url = $"{ApiV2Base}/me?client_id={Uri.EscapeDataString(clientId)}";
+        var url = $"{ApiV2Base}/me?{ClientIdParameterPrefix}{Uri.EscapeDataString(clientId)}";
 
         try
         {
@@ -353,7 +355,7 @@ public sealed class SoundCloudClient : ISoundCloudClient, IDisposable
 
         var builder = new StringBuilder(transcodingUrl);
         builder.Append(transcodingUrl.Contains('?', StringComparison.Ordinal) ? '&' : '?');
-        builder.Append("client_id=").Append(Uri.EscapeDataString(clientId));
+        builder.Append(ClientIdParameterPrefix).Append(Uri.EscapeDataString(clientId));
         builder.Append("&track_authorization=").Append(Uri.EscapeDataString(trackAuthorization));
 
         if (!string.IsNullOrWhiteSpace(secretToken))
@@ -503,51 +505,58 @@ public sealed class SoundCloudClient : ISoundCloudClient, IDisposable
 
         for (var hop = 0; hop < maxHops; hop++)
         {
-            using var request = new HttpRequestMessage(HttpMethod.Get, current);
-            request.Headers.TryAddWithoutValidation("User-Agent", UserAgent);
-
-            HttpResponseMessage response;
-            try
+            current = await ResolveRedirectAsync(client, current, cancellationToken).ConfigureAwait(false);
+            if (IsCanonicalTrackHost(current))
             {
-                response = await client
-                    .SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
-                    .ConfigureAwait(false);
-            }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-            {
-                throw;
-            }
-            catch (HttpRequestException ex)
-            {
-                throw new SoundCloudShortLinkException(
-                    $"The SoundCloud short link could not be resolved: {ex.Message}", ex);
-            }
-
-            using (response)
-            {
-                if (!IsRedirect(response.StatusCode))
-                {
-                    throw new SoundCloudShortLinkException(
-                        $"The SoundCloud short link did not redirect (status {(int)response.StatusCode}).");
-                }
-
-                var location = response.Headers.Location;
-                if (location is null)
-                {
-                    throw new SoundCloudShortLinkException("The SoundCloud short link redirected without a target.");
-                }
-
-                current = location.IsAbsoluteUri ? location : new Uri(current, location);
-
-                if (IsCanonicalTrackHost(current))
-                {
-                    return current.ToString();
-                }
+                return current.ToString();
             }
         }
 
         throw new SoundCloudShortLinkException(
             $"The SoundCloud short link did not resolve to a soundcloud.com URL after {maxHops} redirects.");
+    }
+
+    private static async Task<Uri> ResolveRedirectAsync(
+        HttpClient client,
+        Uri current,
+        CancellationToken cancellationToken)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Get, current);
+        request.Headers.TryAddWithoutValidation("User-Agent", UserAgent);
+
+        HttpResponseMessage response;
+        try
+        {
+            response = await client
+                .SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
+                .ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (HttpRequestException ex)
+        {
+            throw new SoundCloudShortLinkException(
+                $"The SoundCloud short link could not be resolved: {ex.Message}", ex);
+        }
+
+        using (response)
+        {
+            if (!IsRedirect(response.StatusCode))
+            {
+                throw new SoundCloudShortLinkException(
+                    $"The SoundCloud short link did not redirect (status {(int)response.StatusCode}).");
+            }
+
+            var location = response.Headers.Location;
+            if (location is null)
+            {
+                throw new SoundCloudShortLinkException("The SoundCloud short link redirected without a target.");
+            }
+
+            return location.IsAbsoluteUri ? location : new Uri(current, location);
+        }
     }
 
     /// <summary>
@@ -582,7 +591,7 @@ public sealed class SoundCloudClient : ISoundCloudClient, IDisposable
         }
 
         var host = uri.Host;
-        return host.Equals("soundcloud.com", StringComparison.OrdinalIgnoreCase)
+        return host.Equals(SoundCloudWebHost, StringComparison.OrdinalIgnoreCase)
                || host.EndsWith(".soundcloud.com", StringComparison.OrdinalIgnoreCase)
                || host.Equals("sndcdn.com", StringComparison.OrdinalIgnoreCase)
                || host.EndsWith(".sndcdn.com", StringComparison.OrdinalIgnoreCase);
@@ -687,63 +696,78 @@ public sealed class SoundCloudClient : ISoundCloudClient, IDisposable
                 ? ApplyClientId(url, clientId)
                 : url;
 
-            using var request = new HttpRequestMessage(HttpMethod.Get, effectiveUrl);
-            request.Headers.TryAddWithoutValidation("User-Agent", UserAgent);
-
-            var token = await _credentials.GetOAuthTokenAsync(cancellationToken).ConfigureAwait(false);
-            // Read once into a local the compiler can narrow, so the header below cannot dereference null and
-            // the failure classifier can still ask whether a token was in play.
-            var accessToken = token?.Trim();
-            var hasToken = !string.IsNullOrEmpty(accessToken);
-            if (hasToken && IsApiV2Url(effectiveUrl))
-            {
-                // The OAuth header is attached to api-v2 and nothing else. Sending it to a page request or a
-                // CDN request would leak it to a host that does not need it.
-                request.Headers.TryAddWithoutValidation("Authorization", "OAuth " + accessToken);
-            }
-
+            using var request = await CreateApiRequestAsync(effectiveUrl, cancellationToken).ConfigureAwait(false);
+            var hasToken = request.Headers.Contains("Authorization");
             using var client = _httpClientFactory.CreateClient(HttpClientName);
-            HttpResponseMessage response;
-            try
+            using var response = await SendApiRequestAsync(
+                client,
+                request,
+                effectiveUrl,
+                cancellationToken).ConfigureAwait(false);
+            if (response.IsSuccessStatusCode)
             {
-                response = await client
-                    .SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
-                    .ConfigureAwait(false);
-            }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-            {
-                throw;
-            }
-            catch (HttpRequestException ex)
-            {
-                throw new SoundCloudTransportException(
-                    $"Could not reach SoundCloud api-v2 for {SoundCloudUrlRedactor.Redact(effectiveUrl)}: {ex.Message}", ex);
+                return await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
             }
 
-            using (response)
+            if (!IsClientIdRejection(response.StatusCode) || attempt > 0 || !await TryInvalidateClientIdAsync(cancellationToken).ConfigureAwait(false))
             {
-                if (response.IsSuccessStatusCode)
-                {
-                    return await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
-                }
+                throw ClassifyApiRejection(response.StatusCode, effectiveUrl, hasToken);
+            }
 
-                if (!IsClientIdRejection(response.StatusCode) || attempt > 0 || !await TryInvalidateClientIdAsync(cancellationToken).ConfigureAwait(false))
-                {
-                    throw ClassifyApiRejection(response.StatusCode, effectiveUrl, hasToken);
-                }
-
-                // A stale client id was invalidated and refreshed exactly once. The loop retries once, and
-                // only then reports the failure rather than refreshing again.
-                if (_logger.IsEnabled(LogLevel.Debug))
-                {
-                    _logger.LogDebug(
-                        "SoundCloud rejected the cached client_id; refreshed it once and retrying {Url}.",
-                        SoundCloudUrlRedactor.Redact(effectiveUrl));
-                }
+            // A stale client id was invalidated and refreshed exactly once. The loop retries once, and
+            // only then reports the failure rather than refreshing again.
+            if (_logger.IsEnabled(LogLevel.Debug))
+            {
+                _logger.LogDebug(
+                    "SoundCloud rejected the cached client_id; refreshed it once and retrying {Url}.",
+                    SoundCloudUrlRedactor.Redact(effectiveUrl));
             }
         }
 
         return null;
+    }
+
+    private async Task<HttpRequestMessage> CreateApiRequestAsync(
+        string effectiveUrl,
+        CancellationToken cancellationToken)
+    {
+        var request = new HttpRequestMessage(HttpMethod.Get, effectiveUrl);
+        request.Headers.TryAddWithoutValidation("User-Agent", UserAgent);
+
+        var token = await _credentials.GetOAuthTokenAsync(cancellationToken).ConfigureAwait(false);
+        // Read once into a local the compiler can narrow, so the header below cannot dereference null.
+        var accessToken = token?.Trim();
+        if (!string.IsNullOrEmpty(accessToken) && IsApiV2Url(effectiveUrl))
+        {
+            // The OAuth header is attached to api-v2 and nothing else. Sending it to a page request or a
+            // CDN request would leak it to a host that does not need it.
+            request.Headers.TryAddWithoutValidation("Authorization", "OAuth " + accessToken);
+        }
+
+        return request;
+    }
+
+    private static async Task<HttpResponseMessage> SendApiRequestAsync(
+        HttpClient client,
+        HttpRequestMessage request,
+        string effectiveUrl,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await client
+                .SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
+                .ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (HttpRequestException ex)
+        {
+            throw new SoundCloudTransportException(
+                $"Could not reach SoundCloud api-v2 for {SoundCloudUrlRedactor.Redact(effectiveUrl)}: {ex.Message}", ex);
+        }
     }
 
     /// <summary>
@@ -830,7 +854,7 @@ public sealed class SoundCloudClient : ISoundCloudClient, IDisposable
     /// </remarks>
     private async Task<string> DiscoverClientIdAsync(CancellationToken cancellationToken)
     {
-        var html = await GetPageAsync(HomePageUrl, cancellationToken).ConfigureAwait(false);
+        var html = await GetPageAsync(HomePageUri.ToString(), cancellationToken).ConfigureAwait(false);
 
         var published = SoundCloudHydrationParser.ExtractClientIdFromHydration(html);
         if (!string.IsNullOrWhiteSpace(published))
@@ -910,37 +934,40 @@ public sealed class SoundCloudClient : ISoundCloudClient, IDisposable
         var tracks = set.Tracks
             .Select(track => string.IsNullOrWhiteSpace(track.PermalinkUrl)
                 && resolved.TryGetValue(track.Id, out var hydrated)
-                ? track with
-                {
-                    PermalinkUrl = hydrated.PermalinkUrl,
-                    Title = track.Title.Length > 0 ? track.Title : hydrated.Title,
-                    Artist = track.Artist.Length > 0 ? track.Artist : hydrated.Artist,
-
-                    // Coalesced on "has a value", not on "is not null". The readers return an empty string for
-                    // an absent field, so a null check kept every stub's blank and threw away the artwork the
-                    // hydrate call had just recovered - which left each row with no cover of its own.
-                    ArtworkUrl = Has(track.ArtworkUrl) ? track.ArtworkUrl : hydrated.ArtworkUrl,
-                    DurationMs = track.DurationMs > 0 ? track.DurationMs : hydrated.DurationMs,
-                    Isrc = Has(track.Isrc) ? track.Isrc : hydrated.Isrc,
-                    Genre = Has(track.Genre) ? track.Genre : hydrated.Genre,
-                    Label = Has(track.Label) ? track.Label : hydrated.Label,
-                    PublisherArtist = Has(track.PublisherArtist) ? track.PublisherArtist : hydrated.PublisherArtist,
-                    PublisherAlbumTitle = Has(track.PublisherAlbumTitle)
-                        ? track.PublisherAlbumTitle
-                        : hydrated.PublisherAlbumTitle,
-                    MetadataArtist = Has(track.MetadataArtist) ? track.MetadataArtist : hydrated.MetadataArtist,
-                    UploaderUsername = Has(track.UploaderUsername)
-                        ? track.UploaderUsername
-                        : hydrated.UploaderUsername,
-                    KeySignature = Has(track.KeySignature) ? track.KeySignature : hydrated.KeySignature,
-                    Bpm = track.Bpm ?? hydrated.Bpm,
-                    ReleaseDate = track.ReleaseDate ?? hydrated.ReleaseDate
-                }
-                : track)
+                    ? HydrateStubTrack(track, hydrated)
+                    : track)
             .ToList();
 
         return set with { Tracks = tracks };
     }
+
+    private static SoundCloudTrack HydrateStubTrack(SoundCloudTrack track, SoundCloudTrack hydrated)
+        => track with
+        {
+            PermalinkUrl = hydrated.PermalinkUrl,
+            Title = track.Title.Length > 0 ? track.Title : hydrated.Title,
+            Artist = track.Artist.Length > 0 ? track.Artist : hydrated.Artist,
+
+            // Coalesced on "has a value", not on "is not null". The readers return an empty string for
+            // an absent field, so a null check kept every stub's blank and threw away the artwork the
+            // hydrate call had just recovered - which left each row with no cover of its own.
+            ArtworkUrl = Has(track.ArtworkUrl) ? track.ArtworkUrl : hydrated.ArtworkUrl,
+            DurationMs = track.DurationMs > 0 ? track.DurationMs : hydrated.DurationMs,
+            Isrc = Has(track.Isrc) ? track.Isrc : hydrated.Isrc,
+            Genre = Has(track.Genre) ? track.Genre : hydrated.Genre,
+            Label = Has(track.Label) ? track.Label : hydrated.Label,
+            PublisherArtist = Has(track.PublisherArtist) ? track.PublisherArtist : hydrated.PublisherArtist,
+            PublisherAlbumTitle = Has(track.PublisherAlbumTitle)
+                ? track.PublisherAlbumTitle
+                : hydrated.PublisherAlbumTitle,
+            MetadataArtist = Has(track.MetadataArtist) ? track.MetadataArtist : hydrated.MetadataArtist,
+            UploaderUsername = Has(track.UploaderUsername)
+                ? track.UploaderUsername
+                : hydrated.UploaderUsername,
+            KeySignature = Has(track.KeySignature) ? track.KeySignature : hydrated.KeySignature,
+            Bpm = track.Bpm ?? hydrated.Bpm,
+            ReleaseDate = track.ReleaseDate ?? hydrated.ReleaseDate
+        };
 
     /// <inheritdoc />
     public async Task<SoundCloudTrack?> ResolveTrackByIdAsync(string idOrUrn, CancellationToken cancellationToken)
@@ -972,7 +999,8 @@ public sealed class SoundCloudClient : ISoundCloudClient, IDisposable
             return null;
         }
 
-        return SoundCloudHydrationParser.ParseSearchResults(body).FirstOrDefault();
+        var results = SoundCloudHydrationParser.ParseSearchResults(body);
+        return results.Count > 0 ? results[0] : null;
     }
 
     private async Task ResolveStubBatchAsync(
@@ -1012,13 +1040,13 @@ public sealed class SoundCloudClient : ISoundCloudClient, IDisposable
             return null;
         }
 
-        foreach (var candidate in url[(separator + 1)..].Split('&', StringSplitOptions.RemoveEmptyEntries)
-                     .Where(candidate => candidate.StartsWith("client_id=", StringComparison.Ordinal)))
-        {
-            return candidate["client_id=".Length..];
-        }
-
-        return null;
+        var parameters = url[(separator + 1)..].Split('&', StringSplitOptions.RemoveEmptyEntries);
+        var clientIdIndex = Array.FindIndex(
+            parameters,
+            static candidate => candidate.StartsWith(ClientIdParameterPrefix, StringComparison.Ordinal));
+        return clientIdIndex < 0
+            ? null
+            : parameters[clientIdIndex][ClientIdParameterPrefix.Length..];
     }
 
     /// <summary>
@@ -1043,14 +1071,14 @@ public sealed class SoundCloudClient : ISoundCloudClient, IDisposable
         var separator = url.IndexOf('?');
         if (separator < 0)
         {
-            return url + "?client_id=" + Uri.EscapeDataString(clientId);
+            return url + $"?{ClientIdParameterPrefix}" + Uri.EscapeDataString(clientId);
         }
 
         var path = url[..separator];
         var query = url[(separator + 1)..]
             .Split('&', StringSplitOptions.RemoveEmptyEntries)
-            .Where(pair => !pair.StartsWith("client_id=", StringComparison.Ordinal))
-            .Append($"client_id={Uri.EscapeDataString(clientId)}");
+            .Where(pair => !pair.StartsWith(ClientIdParameterPrefix, StringComparison.Ordinal))
+            .Append($"{ClientIdParameterPrefix}{Uri.EscapeDataString(clientId)}");
 
         return path + "?" + string.Join("&", query);
     }

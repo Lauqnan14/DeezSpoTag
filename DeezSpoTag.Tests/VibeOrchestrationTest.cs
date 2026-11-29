@@ -135,13 +135,20 @@ public sealed class VibeOrchestrationTest
         }
     }
 
-    private sealed class ReadOnlyEnvironment(string root) : IWebHostEnvironment, IAppDataRootOverride
+    private sealed class ReadOnlyEnvironment : IWebHostEnvironment, IAppDataRootOverride
     {
-        public string? AppDataRoot => root;
+        public ReadOnlyEnvironment(string root)
+        {
+            AppDataRoot = root;
+            ContentRootPath = root;
+            WebRootPath = root;
+        }
+
+        public string? AppDataRoot { get; set; }
         public string EnvironmentName { get; set; } = "Development";
         public string ApplicationName { get; set; } = "Tests";
-        public string ContentRootPath { get; set; } = root;
-        public string WebRootPath { get; set; } = root;
+        public string ContentRootPath { get; set; }
+        public string WebRootPath { get; set; }
         public IFileProvider ContentRootFileProvider { get; set; } = new NullFileProvider();
         public IFileProvider WebRootFileProvider { get; set; } = new NullFileProvider();
     }
@@ -208,6 +215,8 @@ public sealed class VibeOrchestrationTest
             null, // embedded
             null, TrackTags, null);
 
+        Assert.NotNull(vibe.ResolvedStyles);
+        Assert.NotNull(vibe.ResolvedGenres);
         Assert.Contains("Amapiano", vibe.ResolvedStyles);
         Assert.Contains("Electronic", vibe.ResolvedGenres);
         var sources = ParseSources(vibe.SemanticEvidenceJson);
@@ -237,6 +246,7 @@ public sealed class VibeOrchestrationTest
             Output(valenceSource: "deam-msd-musicnn-2", arousalSource: "deam-msd-musicnn-2"),
             null, null, null, null);
 
+        Assert.NotNull(vibe.ResolvedGenres);
         Assert.NotEmpty(vibe.ResolvedGenres);
         Assert.Equal("discogs519-maest-30s-pw-519l", vibe.GenreModel);
         Assert.Equal("deam-msd-musicnn-2", vibe.ValenceSource);
@@ -265,6 +275,8 @@ public sealed class VibeOrchestrationTest
 
         // Both audiomack styles and both audiomack moods survive — the winning tier
         // retains all of its values, never just the single highest.
+        Assert.NotNull(vibe.ResolvedStyles);
+        Assert.NotNull(vibe.ResolvedMoods);
         Assert.Equal(2, vibe.ResolvedStyles.Count);
         Assert.Equal(2, vibe.ResolvedMoods.Count);
     }
@@ -283,7 +295,8 @@ public sealed class VibeOrchestrationTest
             track, metrics, Output(), null, vibe);
 
         Assert.Equal(new[] { "Afrosounds" }, result.ResolvedGenres);
-        Assert.Contains("Amapiano", result.ResolvedStyles!);
+        Assert.NotNull(result.ResolvedStyles);
+        Assert.Contains("Amapiano", result.ResolvedStyles);
         Assert.Equal(new[] { "Happy", "Party" }, result.ResolvedMoods);
         Assert.NotNull(result.SemanticEvidenceJson);
         Assert.Equal("discogs519-maest-30s-pw-519l", result.GenreModel);
@@ -451,6 +464,7 @@ public sealed class VibeOrchestrationTest
 
         // Genre anchored by embedded; style falls through to the winning lower tier.
         Assert.Equal(new[] { "Afrosounds" }, vibe.ResolvedGenres);
+        Assert.NotNull(vibe.ResolvedStyles);
         Assert.Contains("Amapiano", vibe.ResolvedStyles);
         Assert.Equal(new[] { "Happy", "Party" }, vibe.ResolvedMoods);
     }
@@ -460,7 +474,8 @@ public sealed class VibeOrchestrationTest
             ? Array.Empty<string>()
             : JsonDocument.Parse(evidenceJson).RootElement
                 .EnumerateArray()
-                .Select(item => item.GetProperty("source").GetString()!)
+                .Select(item => item.GetProperty("source").GetString()
+                    ?? throw new InvalidOperationException("Vibe evidence is missing its source."))
                 .Distinct()
                 .ToArray();
 }

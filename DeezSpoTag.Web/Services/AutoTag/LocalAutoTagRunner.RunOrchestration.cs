@@ -36,15 +36,10 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
 {
 
     public async Task<AutoTagRunResult> RunAsync(
-        string jobId,
-        string rootPath,
-        string configPath,
-        Action<TaggingStatusWrap> statusCallback,
-        Action<string> logCallback,
-        Func<AutoTagCompletedBatch, CancellationToken, Task>? batchCompletedCallback,
-        AutoTagResumeCursor? resumeCursor,
+        AutoTagRunRequest request,
         CancellationToken cancellationToken)
     {
+        var jobId = request.JobId;
         var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         _jobTokens[jobId] = linkedCts;
         var token = linkedCts.Token;
@@ -54,22 +49,22 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
         try
         {
             await ArtistAliasGateway.EnsureLoadedAsync(token);
-            var (runPlan, failure) = await PrepareAutoTagRunPlanAsync(jobId, rootPath, configPath, token);
+            var (runPlan, failure) = await PrepareAutoTagRunPlanAsync(jobId, request.RootPath, request.ConfigPath, token);
             if (failure != null)
             {
                 return failure;
             }
 
-            var plan = runPlan!;
-            plan.IsResumedRun = resumeCursor != null;
-            LogShazamAvailability(plan, logCallback);
+            var plan = runPlan ?? throw new InvalidOperationException("AutoTag run plan was not prepared.");
+            plan.IsResumedRun = request.ResumeCursor != null;
+            LogShazamAvailability(plan, request.LogCallback);
             await ExecutePlatformPassesAsync(
                 plan,
                 jobMatchCache,
-                statusCallback,
-                logCallback,
-                batchCompletedCallback,
-                resumeCursor,
+                request.StatusCallback,
+                request.LogCallback,
+                request.BatchCompletedCallback,
+                request.ResumeCursor,
                 token);
             await ApplyPostLoopFallbackAsync(plan, token);
             PersistAlbumIdentities(plan);
@@ -202,47 +197,45 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
             plan,
             resumeCursor,
             preferPathAnchor: true);
+        var (passPlatformStart, passFileStart) = (startPlatformIndex, startFileIndex);
 
         // Mid-run pickup: files added while the run is in progress join the run when
         // their artist sorts after the current position, and are deferred to an
         // alphabetical end-wave when their position was already passed.
         var scheduler = new EnhancementPickupScheduler(plan, logCallback);
-        var (passPlatformStart, passFileStart) = (startPlatformIndex, startFileIndex);
+        var execution = new PlatformPassExecutionContext(
+            plan,
+            jobMatchCache,
+            statusCallback,
+            logCallback,
+            scheduler,
+            token);
         while (true)
         {
-            var passFileCount = plan.FileCount;
+            var currentPassFileCount = plan.FileCount;
             if (IsManualEnrichment(plan.Config))
             {
                 await PrepareExternalFileEnrichmentAsync(plan, jobMatchCache, statusCallback, logCallback, token);
-                OrganizeExternalFileBatchBeforeTagging(plan, jobMatchCache, statusCallback,
-                    0, passFileCount, logCallback, token);
+                OrganizeExternalFileBatchBeforeTagging(
+                    plan,
+                    0,
+                    currentPassFileCount,
+                    logCallback,
+                    token);
             }
             if (IsLibraryWideEnhancementBatchingEnabled(plan.Config))
             {
                 await ExecuteLibraryWideEnhancementBatchesAsync(
-                    plan,
-                    jobMatchCache,
-                    statusCallback,
-                    logCallback,
-                    batchCompletedCallback,
-                    passPlatformStart,
-                    passFileStart,
-                    passFileCount,
-                    scheduler,
-                    token);
+                    execution,
+                    new EnhancementBatchPassOptions(
+                        new PlatformPassRange(passPlatformStart, passFileStart, currentPassFileCount),
+                        batchCompletedCallback));
             }
             else
             {
                 await ExecutePlainPlatformPassAsync(
-                    plan,
-                    jobMatchCache,
-                    statusCallback,
-                    logCallback,
-                    passPlatformStart,
-                    passFileStart,
-                    passFileCount,
-                    scheduler,
-                    token);
+                    execution,
+                    new PlatformPassRange(passPlatformStart, passFileStart, currentPassFileCount));
             }
 
             if (!scheduler.BeginNextPass(plan, logCallback))
@@ -251,21 +244,21 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
             }
 
             passPlatformStart = 0;
-            passFileStart = passFileCount;
+            passFileStart = currentPassFileCount;
         }
     }
 
     private async Task ExecutePlainPlatformPassAsync(
-        AutoTagRunPlan plan,
-        JobMatchCacheState jobMatchCache,
-        Action<TaggingStatusWrap> statusCallback,
-        Action<string> logCallback,
-        int startPlatformIndex,
-        int startFileIndex,
-        int passFileCount,
-        EnhancementPickupScheduler scheduler,
-        CancellationToken token)
+        PlatformPassExecutionContext execution,
+        PlatformPassRange passRange)
     {
+        var (startPlatformIndex, startFileIndex, passFileCount) = passRange;
+        var plan = execution.Plan;
+        var jobMatchCache = execution.JobMatchCache;
+        var statusCallback = execution.StatusCallback;
+        var logCallback = execution.LogCallback;
+        var scheduler = execution.Scheduler;
+        var token = execution.Token;
         for (var platformIndex = startPlatformIndex; platformIndex < plan.PlatformCount; platformIndex++)
         {
             token.ThrowIfCancellationRequested();
@@ -306,17 +299,14 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
     }
 
     private async Task ExecuteLibraryWideEnhancementBatchesAsync(
-        AutoTagRunPlan plan,
-        JobMatchCacheState jobMatchCache,
-        Action<TaggingStatusWrap> statusCallback,
-        Action<string> logCallback,
-        Func<AutoTagCompletedBatch, CancellationToken, Task>? batchCompletedCallback,
-        int startPlatformIndex,
-        int startFileIndex,
-        int passFileCount,
-        EnhancementPickupScheduler scheduler,
-        CancellationToken token)
+        PlatformPassExecutionContext execution,
+        EnhancementBatchPassOptions options)
     {
+        var (startPlatformIndex, startFileIndex, passFileCount) = options.Range;
+        var batchCompletedCallback = options.BatchCompletedCallback;
+        var plan = execution.Plan;
+        var logCallback = execution.LogCallback;
+        var token = execution.Token;
         if (startPlatformIndex >= plan.PlatformCount)
         {
             return;
@@ -344,17 +334,13 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
             // one was moved and tagged while track two was still being identified - and track two could
             // resolve to a different folder. The album then arrives split across two directories, each with
             // a partial set of tags.
-            if (firstPlatformIndex == 0)
-            {
-                OrganizeExternalFileBatchBeforeTagging(
-                    plan,
-                    jobMatchCache,
-                    statusCallback,
-                    batchStart,
-                    batchEnd,
-                    logCallback,
-                    token);
-            }
+            OrganizeExternalFileBatchBeforeTagging(
+                plan,
+                batchStart,
+                batchEnd,
+                logCallback,
+                token,
+                organize: firstPlatformIndex == 0);
 
             for (var platformIndex = firstPlatformIndex; platformIndex < plan.PlatformCount; platformIndex++)
             {
@@ -363,40 +349,21 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
                 logCallback($"{AutoTagProtocol.LogMarker} {AutoTagProtocol.StartingPlatformMessage}{platform}");
 
                 var fileStart = platformIndex == firstPlatformIndex ? rangeFileStart : batchStart;
-                for (var fileIndex = fileStart; fileIndex < batchEnd; fileIndex++)
+                foreach (var fileIndex in Enumerable.Range(fileStart, batchEnd - fileStart)
+                             .Where(index => ShouldProcessEnhancementBatchFile(plan, index, token)))
                 {
                     token.ThrowIfCancellationRequested();
-                    if (plan.ReviewedFiles.Contains(plan.Files[fileIndex]))
-                    {
-                        continue;
-                    }
-
-                    var nextPlatformIndex = platformIndex;
-                    var nextFileIndex = fileIndex + 1;
-                    if (nextFileIndex >= batchEnd)
-                    {
-                        nextFileIndex = batchStart;
-                        nextPlatformIndex += 1;
-                    }
-
-                    if (nextPlatformIndex >= plan.PlatformCount)
-                    {
-                        if (batchEnd >= passFileCount)
-                        {
-                            nextFileIndex = 0;
-                            nextPlatformIndex = plan.PlatformCount;
-                        }
-                        else
-                        {
-                            nextFileIndex = batchEnd;
-                            nextPlatformIndex = 0;
-                        }
-                    }
-
+                    var (nextPlatformIndex, nextFileIndex) = ComputeBatchNextIndices(
+                        platformIndex,
+                        fileIndex,
+                        batchStart,
+                        batchEnd,
+                        plan.PlatformCount,
+                        passFileCount);
                     var context = new AutoTagFileRunContext
                     {
                         Plan = plan,
-                        JobMatchCache = jobMatchCache,
+                        JobMatchCache = execution.JobMatchCache,
                         Platform = platform,
                         PlatformIndex = platformIndex,
                         FileIndex = fileIndex,
@@ -404,7 +371,7 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
                         Progress = ComputeBatchOverallProgress(batchStart, batchEnd, platformIndex, fileIndex, plan.PlatformCount, plan.FileCount),
                         NextPlatformIndex = nextPlatformIndex,
                         NextFileIndex = nextFileIndex,
-                        StatusCallback = statusCallback,
+                        StatusCallback = execution.StatusCallback,
                         LogCallback = logCallback,
                         Token = token,
                         // True album-boundary batch position for the progress display.
@@ -413,23 +380,56 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
                         BatchSize = batchEnd - batchStart,
                         BatchProcessed = fileIndex - batchStart + 1
                     };
-                    await ProcessPlatformFileAsync(context);
+                    await ProcessPlatformFileAsync(context).ConfigureAwait(false);
                 }
             }
 
-            await ReconcileBatchAlbumIdentitiesAsync(plan, batchStart, batchEnd, logCallback, token);
-
+            await ReconcileBatchAlbumIdentitiesAsync(plan, batchStart, batchEnd, logCallback, token).ConfigureAwait(false);
             if (batchCompletedCallback != null)
             {
                 // Album-coherent batch: the sidecar/refresh hook sees complete albums.
                 var batchFiles = plan.Files.GetRange(batchStart, batchEnd - batchStart);
                 await batchCompletedCallback(
                     new AutoTagCompletedBatch(rangeIndex + 1, ranges.Count, batchFiles),
-                    token);
+                    token).ConfigureAwait(false);
             }
 
-            scheduler.ScanIfDue(batchEnd - 1, token);
+            execution.Scheduler.ScanIfDue(batchEnd - 1, token);
         }
+    }
+
+    private static bool ShouldProcessEnhancementBatchFile(
+        AutoTagRunPlan plan,
+        int fileIndex,
+        CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        return !plan.ReviewedFiles.Contains(plan.Files[fileIndex]);
+    }
+
+    private static (int PlatformIndex, int FileIndex) ComputeBatchNextIndices(
+        int platformIndex,
+        int fileIndex,
+        int batchStart,
+        int batchEnd,
+        int platformCount,
+        int passFileCount)
+    {
+        var nextFileIndex = fileIndex + 1;
+        if (nextFileIndex < batchEnd)
+        {
+            return (platformIndex, nextFileIndex);
+        }
+
+        var nextPlatformIndex = platformIndex + 1;
+        if (nextPlatformIndex < platformCount)
+        {
+            return (nextPlatformIndex, batchStart);
+        }
+
+        return batchEnd >= passFileCount
+            ? (platformCount, 0)
+            : (0, batchEnd);
     }
 
     private static bool IsLibraryWideEnhancementBatchingEnabled(AutoTagRunnerConfig config)
@@ -487,21 +487,42 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
         => EnhancementBatchPlanner.BuildRanges(files, fileCount, batchSize);
 
     /// <summary>Organizes the already-verified release groups before tag application, without new lookups.</summary>
-    private void OrganizeExternalFileBatchBeforeTagging(
+    private static void OrganizeExternalFileBatchBeforeTagging(
         AutoTagRunPlan plan,
-        JobMatchCacheState jobMatchCache,
-        Action<TaggingStatusWrap> statusCallback,
         int batchStart,
         int batchEnd,
         Action<string> logCallback,
-        CancellationToken token)
+        CancellationToken token,
+        bool organize = true)
     {
-        if (!IsExternalFileOrganizationRun(plan.Config.ManualReleasePreference, plan.Config.ManualDestinationFolderId)
+        if (!organize
+            || !IsExternalFileOrganizationRun(plan.Config.ManualReleasePreference, plan.Config.ManualDestinationFolderId)
             || plan.Config.MaterializeToTemplatePath != true)
         {
             return;
         }
 
+        var recognized = CollectPreparedExternalFiles(plan, batchStart, batchEnd, token);
+        if (recognized.Count == 0)
+        {
+            return;
+        }
+
+        // Group by the album identity each accepted match established. Tracks of one release share a key and
+        // therefore share a root; different releases stay apart.
+        foreach (var group in GroupPreparedExternalFiles(plan, recognized).Values)
+        {
+            token.ThrowIfCancellationRequested();
+            OrganizeExternalFileAlbumGroup(plan, group, recognized, logCallback);
+        }
+    }
+
+    private static Dictionary<int, (AutoTagAudioInfo Info, AutoTagTrack Track)> CollectPreparedExternalFiles(
+        AutoTagRunPlan plan,
+        int batchStart,
+        int batchEnd,
+        CancellationToken token)
+    {
         var recognized = new Dictionary<int, (AutoTagAudioInfo Info, AutoTagTrack Track)>();
         for (var fileIndex = batchStart; fileIndex < batchEnd; fileIndex++)
         {
@@ -521,49 +542,44 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
             }
 
             var accepted = GetPreparedExternalRelease(plan, fileIndex, token);
-
             if (accepted is not null)
             {
                 recognized[fileIndex] = (accepted.Value.Info, accepted.Value.Track);
             }
         }
 
-        if (recognized.Count == 0)
-        {
-            return;
-        }
+        return recognized;
+    }
 
-        // Group by the album identity each accepted match established. Tracks of one release share a key and
-        // therefore share a root; different releases stay apart.
+    private static Dictionary<string, List<int>> GroupPreparedExternalFiles(
+        AutoTagRunPlan plan,
+        Dictionary<int, (AutoTagAudioInfo Info, AutoTagTrack Track)> recognized)
+    {
         var groups = new Dictionary<string, List<int>>(StringComparer.Ordinal);
-        foreach (var entry in recognized)
+        foreach (var fileIndex in recognized.Keys)
         {
-            var key = plan.AlbumReleaseContexts.TryGetValue(entry.Key, out var releaseContext)
+            var key = plan.AlbumReleaseContexts.TryGetValue(fileIndex, out var releaseContext)
                 ? releaseContext.ReleaseKey
-                : $"file:{entry.Key}";
+                : $"file:{fileIndex}";
             if (!groups.TryGetValue(key, out var members))
             {
                 members = [];
                 groups[key] = members;
             }
 
-            members.Add(entry.Key);
+            members.Add(fileIndex);
         }
 
-        foreach (var group in groups.Values)
-        {
-            token.ThrowIfCancellationRequested();
-            OrganizeExternalFileAlbumGroup(plan, group, recognized, logCallback);
-        }
+        return groups;
     }
 
     /// <summary>
     ///     Moves one recognized album group into a single shared root, applying templates to the whole group.
     /// </summary>
-    private void OrganizeExternalFileAlbumGroup(
+    private static void OrganizeExternalFileAlbumGroup(
         AutoTagRunPlan plan,
         List<int> group,
-        IReadOnlyDictionary<int, (AutoTagAudioInfo Info, AutoTagTrack Track)> recognized,
+        Dictionary<int, (AutoTagAudioInfo Info, AutoTagTrack Track)> recognized,
         Action<string> logCallback)
     {
         // One root for the entire group, decided before anything moves.
@@ -621,64 +637,10 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
         // Every audio file is fingerprinted before any catalog lookup or tag write.
         foreach (var index in pending)
         {
-            token.ThrowIfCancellationRequested();
-            var file = plan.Files[index];
-            var original = BuildAudioInfo(file, plan.TargetPath, plan.Config.ParseFilename,
-                plan.Config.TracknameTemplate, plan.Config.TitleRegex);
-            plan.OriginalManualInfo[index] = CloneAudioInfo(original);
-            var working = CloneAudioInfo(original);
-            statusCallback(new TaggingStatusWrap
+            if (TryApplyShazamAndPrepareExternalAudio(plan, index, statusCallback, logCallback, token))
             {
-                Platform = ShazamPlatform, Progress = 0, PlatformIndex = 0, PlatformCount = plan.PlatformCount,
-                FileIndex = index, FileCount = plan.FileCount, NextPlatformIndex = 0, NextFileIndex = 0,
-                Status = new TaggingStatus
-                {
-                    Status = "processing", Path = file, Message = "Fingerprinting audio",
-                    RecognitionStrategy = "fingerprint", UsedShazam = false
-                }
-            });
-            logCallback($"onetagger_autotag: fingerprinting {index + 1}/{plan.FileCount}: {Path.GetFileName(file)}");
-            var recognition = TryApplyShazam(file, working, plan.Config, true, true, plan.ShazamCache, logCallback, token);
-            if (recognition.IsFatal) throw new AutoTagRunPausedException(recognition.Error ?? "Shazam is unavailable.");
-            statusCallback(new TaggingStatusWrap
-            {
-                Platform = ShazamPlatform, Progress = 0, PlatformIndex = 0, PlatformCount = plan.PlatformCount,
-                FileIndex = index, FileCount = plan.FileCount, NextPlatformIndex = 0, NextFileIndex = 0,
-                Status = new TaggingStatus
-                {
-                    Status = "processing", Path = file,
-                    Message = recognition.UsedShazam ? "Audio fingerprint identified" : "No audio fingerprint match",
-                    RecognitionStrategy = "fingerprint", UsedShazam = recognition.UsedShazam,
-                    Outcome = recognition.UsedShazam ? "fingerprint_identified" : "fingerprint_no_match"
-                }
-            });
-            if (recognition.UsedShazam) plan.ShazamIdentifiedFiles.Add(index);
-            else logCallback($"onetagger_autotag: fingerprint found no recording for {Path.GetFileName(file)}; provider matches still require recording verification");
-            if (recognition.UsedShazam && HasTrustworthyEmbeddedIdentity(original, file))
-            {
-                var fingerprintMatch = new AutoTagMatchResult
-                {
-                    Track = new AutoTagTrack { Title = working.Title, Artists = working.Artists.ToList() }
-                };
-                var conflict = EvaluateGlobalMismatchGuard(original, fingerprintMatch, plan.MatchingConfig);
-                if (!string.IsNullOrWhiteSpace(conflict))
-                {
-                    plan.ReviewedFiles.Add(file);
-                    plan.PreparedExternalFiles.Add(index);
-                    logCallback($"onetagger_autotag: fingerprint conflicts with embedded identity for {Path.GetFileName(file)}: {conflict}; file preserved for review");
-                    statusCallback(new TaggingStatusWrap
-                    {
-                        Platform = ShazamPlatform, Progress = 0, FileIndex = index, FileCount = plan.FileCount,
-                        NextPlatformIndex = 0, NextFileIndex = 0,
-                        Status = new TaggingStatus { Status = "review", Path = file,
-                            Message = "Audio fingerprint conflicts with the file's existing identity.",
-                            Outcome = "fingerprint_conflict", RecognitionStrategy = "fingerprint", UsedShazam = true }
-                    });
-                    continue;
-                }
+                RestoreTrustedCoreIdentity(plan.OriginalManualInfo[index], plan.ResolvedManualInfo[index], plan.Files[index]);
             }
-            RestoreTrustedCoreIdentity(original, working, file);
-            plan.ResolvedManualInfo[index] = CloneAudioInfo(working);
         }
 
         // Provider-major acquisition happens once. Tagging and organization consume these results,
@@ -689,7 +651,7 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
         for (var platformIndex = 0; platformIndex < plan.PlatformCount; platformIndex++)
         {
             var platform = plan.EffectivePlatforms[platformIndex];
-            if (IsLyricsOnlyPlatform(platform) || platform == "genre-intelligence") continue;
+            if (IsLyricsOnlyPlatform(platform) || platform == GenreIntelligencePlatform) continue;
             logCallback($"onetagger_autotag: resolving {platform} for {pending.Count} fingerprinted file(s)");
             foreach (var index in pending)
             {
@@ -701,13 +663,7 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
                     NextPlatformIndex = platformIndex, NextFileIndex = index,
                     StatusCallback = statusCallback, LogCallback = logCallback, Token = token
                 };
-                var original = plan.OriginalManualInfo[index];
-                var info = platform == ShazamPlatform && IsTrustedSourceIdentity(original, context.File, plan.Config)
-                    ? CloneAudioInfo(original) : CloneAudioInfo(plan.ResolvedManualInfo[index]);
-                var match = await ResolvePlatformMatchAsync(context, PrepareProviderMatchInfo(context, info));
-                var validation = HasTrustworthyEmbeddedIdentity(original, context.File)
-                    ? original : plan.ResolvedManualInfo[index];
-                if (match is not null && !IsAcceptableFirstMatch(context, validation, match)) match = null;
+                var match = await ResolvePreparedExternalMatchAsync(context).ConfigureAwait(false);
                 plan.ExternalMatchResults[(index, platform)] = match;
                 plan.ExternalMatchFailures[(index, platform)] = (context.MatchFailureOutcome, context.MatchFailureMessage);
                 if (match is not null) verified[index].Add((platform, match));
@@ -715,61 +671,259 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
         }
         foreach (var index in pending)
         {
-            var selected = SelectExternalRelease(verified[index].Select(item => item.Match).ToList(),
-                plan.Config.ManualReleasePreference);
-            if (selected is not null)
-            {
-                var preferredFound = AutoTagReleaseCategory.MatchesPreference(selected.Track.ReleaseType,
-                    selected.Track.TrackTotal, plan.Config.ManualReleasePreference);
-                var incompleteAvailability = plan.ExternalMatchFailures.Any(item => item.Key.FileIndex == index
-                    && item.Value.Outcome is "provider_error" or "provider_timeout" or "provider_unavailable" or "not_configured");
-                if (!preferredFound && incompleteAvailability)
-                {
-                    logCallback($"onetagger_autotag: release selection unresolved for {Path.GetFileName(plan.Files[index])}: a provider failed; absence of the preferred release is not established");
-                    plan.ReviewedFiles.Add(plan.Files[index]);
-                    statusCallback(new TaggingStatusWrap
-                    {
-                        Platform = ShazamPlatform, Progress = 0, FileIndex = index, FileCount = plan.FileCount,
-                        NextPlatformIndex = 0, NextFileIndex = 0,
-                        Status = new TaggingStatus { Status = "review", Path = plan.Files[index],
-                            Message = "Release selection could not be verified because a provider failed.",
-                            Outcome = "provider_error", UsedShazam = plan.ShazamIdentifiedFiles.Contains(index) }
-                    });
-                    plan.PreparedExternalFiles.Add(index);
-                    continue;
-                }
-                var source = verified[index].First(item => ReferenceEquals(item.Match, selected));
-                var selectionContext = new AutoTagFileRunContext
-                {
-                    Plan = plan, JobMatchCache = jobMatchCache, Platform = source.Platform,
-                    PlatformIndex = plan.EffectivePlatforms.IndexOf(source.Platform), FileIndex = index,
-                    File = plan.Files[index], Progress = 0, NextPlatformIndex = 0, NextFileIndex = index,
-                    StatusCallback = statusCallback, LogCallback = logCallback, Token = token
-                };
-                var (identity, authoritative) = ResolveCapturedIdentity(selectionContext, selected);
-                selected.ProviderIdentity = identity;
-                ApplyAlbumIdentityConsensus(selectionContext, plan.OriginalManualInfo[index], selected.Track,
-                    identity, hasAuthoritativeProviderResult: authoritative);
-                plan.ExternalReleaseMatches[index] = source;
-                plan.FrozenManualReleases[index] = ManualReleaseIdentity.FromTrack(selected.Track);
-                ConfirmPreparedReleaseIdentities(selectionContext, verified[index]);
-                logCallback($"onetagger_autotag: selected {selected.Track.ReleaseType ?? "unclassified"} release '{selected.Track.Album}' for {Path.GetFileName(plan.Files[index])} via {source.Platform}; preferred {plan.Config.ManualReleasePreference}");
-            }
+            SelectExternalReleaseForFile(
+                plan,
+                index,
+                verified[index],
+                jobMatchCache,
+                statusCallback,
+                logCallback,
+                token);
             plan.PreparedExternalFiles.Add(index);
         }
     }
 
-    internal static AutoTagMatchResult? SelectExternalRelease(IReadOnlyList<AutoTagMatchResult> verified, string? preference)
-        => verified.FirstOrDefault(match => AutoTagReleaseCategory.MatchesPreference(
-                match.Track.ReleaseType, match.Track.TrackTotal, preference))
-            ?? verified.FirstOrDefault(match => AutoTagReleaseCategory.Resolve(match.Track.ReleaseType, match.Track.TrackTotal) is not null)
-            ?? verified.FirstOrDefault();
+    private bool TryApplyShazamAndPrepareExternalAudio(
+        AutoTagRunPlan plan,
+        int index,
+        Action<TaggingStatusWrap> statusCallback,
+        Action<string> logCallback,
+        CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        var file = plan.Files[index];
+        var original = BuildAudioInfo(
+            file,
+            plan.TargetPath,
+            plan.Config.ParseFilename,
+            plan.Config.TracknameTemplate,
+            plan.Config.TitleRegex);
+        plan.OriginalManualInfo[index] = CloneAudioInfo(original);
+        var working = CloneAudioInfo(original);
+        EmitExternalFingerprintStatus(plan, index, file, "Fingerprinting audio", false, statusCallback);
+        logCallback($"onetagger_autotag: fingerprinting {index + 1}/{plan.FileCount}: {Path.GetFileName(file)}");
+        var recognition = TryApplyShazam(
+            new ShazamEnrichmentContext(
+                file,
+                working,
+                plan.Config,
+                EnableShazamFallback: true,
+                ForceShazamMatch: true,
+                plan.ShazamCache,
+                logCallback),
+            token);
+        if (recognition.IsFatal)
+        {
+            throw new AutoTagRunPausedException(recognition.Error ?? "Shazam is unavailable.");
+        }
 
-    private (AutoTagAudioInfo Info, AutoTagTrack Track)? GetPreparedExternalRelease(
+        EmitExternalFingerprintStatus(
+            plan,
+            index,
+            file,
+            recognition.UsedShazam ? "Audio fingerprint identified" : "No audio fingerprint match",
+            recognition.UsedShazam,
+            statusCallback,
+            recognition.UsedShazam ? "fingerprint_identified" : "fingerprint_no_match");
+        if (recognition.UsedShazam)
+        {
+            plan.ShazamIdentifiedFiles.Add(index);
+        }
+        else
+        {
+            logCallback($"onetagger_autotag: fingerprint found no recording for {Path.GetFileName(file)}; provider matches still require recording verification");
+        }
+
+        if (recognition.UsedShazam && HasTrustworthyEmbeddedIdentity(original, file))
+        {
+            var fingerprintMatch = new AutoTagMatchResult
+            {
+                Track = new AutoTagTrack { Title = working.Title, Artists = working.Artists.ToList() }
+            };
+            var conflict = EvaluateGlobalMismatchGuard(original, fingerprintMatch, plan.MatchingConfig);
+            if (!string.IsNullOrWhiteSpace(conflict))
+            {
+                plan.ReviewedFiles.Add(file);
+                plan.PreparedExternalFiles.Add(index);
+                logCallback($"onetagger_autotag: fingerprint conflicts with embedded identity for {Path.GetFileName(file)}: {conflict}; file preserved for review");
+                EmitExternalFingerprintStatus(
+                    plan,
+                    index,
+                    file,
+                    "Audio fingerprint conflicts with the file's existing identity.",
+                    true,
+                    statusCallback,
+                    "fingerprint_conflict");
+                return false;
+            }
+        }
+
+        plan.ResolvedManualInfo[index] = CloneAudioInfo(working);
+        return true;
+    }
+
+    private static void EmitExternalFingerprintStatus(
+        AutoTagRunPlan plan,
+        int index,
+        string file,
+        string message,
+        bool usedShazam,
+        Action<TaggingStatusWrap> statusCallback,
+        string? outcome = null)
+    {
+        statusCallback(new TaggingStatusWrap
+        {
+            Platform = ShazamPlatform,
+            Progress = 0,
+            PlatformIndex = 0,
+            PlatformCount = plan.PlatformCount,
+            FileIndex = index,
+            FileCount = plan.FileCount,
+            NextPlatformIndex = 0,
+            NextFileIndex = 0,
+            Status = new TaggingStatus
+            {
+                Status = outcome == "fingerprint_conflict" ? "review" : "processing",
+                Path = file,
+                Message = message,
+                RecognitionStrategy = "fingerprint",
+                UsedShazam = usedShazam,
+                Outcome = outcome
+            }
+        });
+    }
+
+    private async Task<AutoTagMatchResult?> ResolvePreparedExternalMatchAsync(AutoTagFileRunContext context)
+    {
+        var plan = context.Plan;
+        var original = plan.OriginalManualInfo[context.FileIndex];
+        var info = context.Platform == ShazamPlatform
+                   && IsTrustedSourceIdentity(original, context.File, plan.Config)
+            ? CloneAudioInfo(original)
+            : CloneAudioInfo(plan.ResolvedManualInfo[context.FileIndex]);
+        var match = await ResolvePlatformMatchAsync(context, PrepareProviderMatchInfo(context, info)).ConfigureAwait(false);
+        var validation = HasTrustworthyEmbeddedIdentity(original, context.File)
+            ? original
+            : plan.ResolvedManualInfo[context.FileIndex];
+        return match is not null && !IsAcceptableFirstMatch(context, validation, match)
+            ? null
+            : match;
+    }
+
+    private static void SelectExternalReleaseForFile(
+        AutoTagRunPlan plan,
+        int index,
+        List<(string Platform, AutoTagMatchResult Match)> verified,
+        JobMatchCacheState jobMatchCache,
+        Action<TaggingStatusWrap> statusCallback,
+        Action<string> logCallback,
+        CancellationToken token)
+    {
+        var selected = SelectExternalRelease(
+            verified.Select(item => item.Match).ToList(),
+            plan.Config.ManualReleasePreference);
+        if (selected is null)
+        {
+            return;
+        }
+
+        var preferredFound = AutoTagReleaseCategory.MatchesPreference(
+            selected.Track.ReleaseType,
+            selected.Track.TrackTotal,
+            plan.Config.ManualReleasePreference);
+        var incompleteAvailability = plan.ExternalMatchFailures.Any(item => item.Key.FileIndex == index
+            && item.Value.Outcome is ProviderErrorOutcome or "provider_timeout" or "provider_unavailable" or "not_configured");
+        if (!preferredFound && incompleteAvailability)
+        {
+            logCallback($"onetagger_autotag: release selection unresolved for {Path.GetFileName(plan.Files[index])}: a provider failed; absence of the preferred release is not established");
+            plan.ReviewedFiles.Add(plan.Files[index]);
+            statusCallback(new TaggingStatusWrap
+            {
+                Platform = ShazamPlatform,
+                Progress = 0,
+                FileIndex = index,
+                FileCount = plan.FileCount,
+                NextPlatformIndex = 0,
+                NextFileIndex = 0,
+                Status = new TaggingStatus
+                {
+                    Status = "review",
+                    Path = plan.Files[index],
+                    Message = "Release selection could not be verified because a provider failed.",
+                    Outcome = ProviderErrorOutcome,
+                    UsedShazam = plan.ShazamIdentifiedFiles.Contains(index)
+                }
+            });
+            return;
+        }
+
+        var source = verified.Find(item => ReferenceEquals(item.Match, selected));
+        if (source.Match is null)
+        {
+            throw new InvalidOperationException("Selected external release was not present in the verified matches.");
+        }
+        var selectionContext = new AutoTagFileRunContext
+        {
+            Plan = plan,
+            JobMatchCache = jobMatchCache,
+            Platform = source.Platform,
+            PlatformIndex = plan.EffectivePlatforms.IndexOf(source.Platform),
+            FileIndex = index,
+            File = plan.Files[index],
+            Progress = 0,
+            NextPlatformIndex = 0,
+            NextFileIndex = index,
+            StatusCallback = statusCallback,
+            LogCallback = logCallback,
+            Token = token
+        };
+        var (identity, authoritative) = ResolveCapturedIdentity(selectionContext, selected);
+        selected.ProviderIdentity = identity;
+        ApplyAlbumIdentityConsensus(
+            selectionContext,
+            plan.OriginalManualInfo[index],
+            selected.Track,
+            identity,
+            hasAuthoritativeProviderResult: authoritative);
+        plan.ExternalReleaseMatches[index] = source;
+        plan.FrozenManualReleases[index] = ManualReleaseIdentity.FromTrack(selected.Track);
+        ConfirmPreparedReleaseIdentities(selectionContext, verified);
+        logCallback($"onetagger_autotag: selected {selected.Track.ReleaseType ?? "unclassified"} release '{selected.Track.Album}' for {Path.GetFileName(plan.Files[index])} via {source.Platform}; preferred {plan.Config.ManualReleasePreference}");
+    }
+
+    internal static AutoTagMatchResult? SelectExternalRelease(IReadOnlyList<AutoTagMatchResult> verified, string? preference)
+    {
+        foreach (var match in verified)
+        {
+            if (AutoTagReleaseCategory.MatchesPreference(
+                    match.Track.ReleaseType,
+                    match.Track.TrackTotal,
+                    preference))
+            {
+                return match;
+            }
+        }
+
+        foreach (var match in verified)
+        {
+            if (AutoTagReleaseCategory.Resolve(match.Track.ReleaseType, match.Track.TrackTotal) is not null)
+            {
+                return match;
+            }
+        }
+
+        return verified.Count > 0 ? verified[0] : null;
+    }
+
+    private static (AutoTagAudioInfo Info, AutoTagTrack Track)? GetPreparedExternalRelease(
         AutoTagRunPlan plan, int fileIndex, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
-        if (!plan.ExternalReleaseMatches.TryGetValue(fileIndex, out var selected)) return null;
+        if (!plan.ExternalReleaseMatches.TryGetValue(fileIndex, out var selected))
+        {
+            return null;
+        }
+
         // The verified release, not a new per-file search, supplies the organization metadata.
         return (CloneAudioInfo(plan.ResolvedManualInfo[fileIndex]), selected.Match.Track);
     }
@@ -839,22 +993,9 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
             return;
         }
 
-        if (context.Plan.Config.GenreIntelligence?.Enabled == true)
+        if (await TryProcessGenreIntelligenceAsync(context).ConfigureAwait(false))
         {
-            try
-            {
-                await CapturePreAutoTagSemanticSnapshotAsync(context);
-            }
-            catch (Exception ex) when (ex is not OperationCanceledException && DeezSpoTag.Core.Diagnostics.ExpectedExceptionPolicy.IsRecoverable(ex))
-            {
-                EmitErrorStatus(context, ex.Message, false, "genre_intelligence_checkpoint_error");
-                return;
-            }
-            if (context.Platform == "genre-intelligence")
-            {
-                await ProcessGenreIntelligenceAsync(context);
-                return;
-            }
+            return;
         }
 
         var tagPlan = BuildProviderTagPlan(context);
@@ -868,54 +1009,7 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
             return;
         }
 
-        var isManualEnrichment = IsManualEnrichment(context.Plan.Config);
-        AutoTagAudioInfo? cachedManualInfo = null;
-        var firstManualPass = !isManualEnrichment
-            || !context.Plan.ResolvedManualInfo.TryGetValue(context.FileIndex, out cachedManualInfo);
-        var validationInfo = firstManualPass
-            ? BuildAudioInfo(
-                context.File,
-                context.Plan.TargetPath,
-                context.Plan.Config.ParseFilename,
-                context.Plan.Config.TracknameTemplate,
-                context.Plan.Config.TitleRegex)
-            : CloneAudioInfo(context.Plan.OriginalManualInfo[context.FileIndex]);
-        var info = firstManualPass
-            ? CloneAudioInfo(validationInfo)
-            : CloneAudioInfo(cachedManualInfo!);
-        var shazamResult = firstManualPass
-            ? TryApplyShazam(
-                context.File,
-                info,
-                context.Plan.Config,
-                context.Plan.EnableShazamFallback,
-                context.Plan.ForceShazamMatch,
-                context.Plan.ShazamCache,
-                context.LogCallback,
-                context.Token)
-            : new ShazamEnrichmentResult(
-                context.Plan.ShazamIdentifiedFiles.Contains(context.FileIndex),
-                null,
-                false);
-        var usedShazamForStatus = shazamResult.UsedShazam;
-
-        if (shazamResult.IsFatal)
-        {
-            throw new AutoTagRunPausedException(shazamResult.Error ?? "Shazam is unavailable.");
-        }
-
-        // A Shazam miss is a recognizer that could not hear this file, not a verdict on the file. The
-        // external-file operations used to review and return here, which meant MusicBrainz and every later
-        // platform were never consulted: a track the recognizer missed but a catalogue could identify came
-        // back as a review card, indistinguishable from a file no platform could identify at all. Review now
-        // happens only when the whole enabled chain has been exhausted (see IsLastPlatform above the
-        // rejection helpers), which is the condition the reader actually needs to see.
-        if (shazamResult.FailureKind == ShazamFailureKind.NoMatch
-            && !string.Equals(context.Platform, ShazamPlatform, StringComparison.OrdinalIgnoreCase))
-        {
-            context.LogCallback(
-                $"onetagger_autotag: shazam could not identify {Path.GetFileName(context.File)}; continuing with {context.Platform}");
-        }
+        var (validationInfo, info, usedShazamForStatus, isManualEnrichment) = PreparePlatformFileMatchInfo(context);
 
         // Shared optional details are independent of the selected matching provider.
         // Reuse the recognition cache above; an outage never changes the match/review decision.
@@ -936,7 +1030,7 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
                     context,
                     context.MatchFailureMessage ?? "provider request failed",
                     usedShazamForStatus,
-                    "provider_error",
+                    ProviderErrorOutcome,
                     tagPlan);
                 return;
             }
@@ -975,8 +1069,89 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
         await ApplyResolvedMatchAsync(context, info, validationInfo, match, usedShazamForStatus, tagPlan);
     }
 
+    private async Task<bool> TryProcessGenreIntelligenceAsync(AutoTagFileRunContext context)
+    {
+        if (context.Plan.Config.GenreIntelligence?.Enabled != true)
+        {
+            return false;
+        }
+
+        try
+        {
+            await CapturePreAutoTagSemanticSnapshotAsync(context).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException && DeezSpoTag.Core.Diagnostics.ExpectedExceptionPolicy.IsRecoverable(ex))
+        {
+            EmitErrorStatus(context, ex.Message, false, "genre_intelligence_checkpoint_error");
+            return true;
+        }
+
+        if (!string.Equals(context.Platform, GenreIntelligencePlatform, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        await ProcessGenreIntelligenceAsync(context).ConfigureAwait(false);
+        return true;
+    }
+
+    private (AutoTagAudioInfo ValidationInfo, AutoTagAudioInfo Info, bool UsedShazam, bool IsManualEnrichment) PreparePlatformFileMatchInfo(
+        AutoTagFileRunContext context)
+    {
+        var isManualEnrichment = IsManualEnrichment(context.Plan.Config);
+        AutoTagAudioInfo? cachedManualInfo = null;
+        var firstManualPass = !isManualEnrichment
+            || !context.Plan.ResolvedManualInfo.TryGetValue(context.FileIndex, out cachedManualInfo);
+        var validationInfo = firstManualPass
+            ? BuildAudioInfo(
+                context.File,
+                context.Plan.TargetPath,
+                context.Plan.Config.ParseFilename,
+                context.Plan.Config.TracknameTemplate,
+                context.Plan.Config.TitleRegex)
+            : CloneAudioInfo(context.Plan.OriginalManualInfo[context.FileIndex]);
+        var info = firstManualPass
+            ? CloneAudioInfo(validationInfo)
+            : CloneAudioInfo(cachedManualInfo
+                ?? throw new InvalidOperationException("Prepared external-file metadata is missing."));
+        var shazamResult = firstManualPass
+            ? TryApplyShazam(
+                new ShazamEnrichmentContext(
+                    context.File,
+                    info,
+                    context.Plan.Config,
+                    context.Plan.EnableShazamFallback,
+                    context.Plan.ForceShazamMatch,
+                    context.Plan.ShazamCache,
+                    context.LogCallback),
+                context.Token)
+            : new ShazamEnrichmentResult(
+                context.Plan.ShazamIdentifiedFiles.Contains(context.FileIndex),
+                null,
+                false);
+        if (shazamResult.IsFatal)
+        {
+            throw new AutoTagRunPausedException(shazamResult.Error ?? "Shazam is unavailable.");
+        }
+
+        // A Shazam miss is a recognizer that could not hear this file, not a verdict on the file. The
+        // external-file operations used to review and return here, which meant MusicBrainz and every later
+        // platform were never consulted: a track the recognizer missed but a catalogue could identify came
+        // back as a review card, indistinguishable from a file no platform could identify at all. Review now
+        // happens only when the whole enabled chain has been exhausted (see IsLastPlatform above the
+        // rejection helpers), which is the condition the reader actually needs to see.
+        if (shazamResult.FailureKind == ShazamFailureKind.NoMatch
+            && !string.Equals(context.Platform, ShazamPlatform, StringComparison.OrdinalIgnoreCase))
+        {
+            context.LogCallback(
+                $"onetagger_autotag: shazam could not identify {Path.GetFileName(context.File)}; continuing with {context.Platform}");
+        }
+
+        return (validationInfo, info, shazamResult.UsedShazam, isManualEnrichment);
+    }
+
     private static bool IsLastPlatform(AutoTagFileRunContext context)
-        => context.PlatformIndex == context.Plan.EffectivePlatforms.FindLastIndex(platform => platform != "genre-intelligence");
+        => context.PlatformIndex == context.Plan.EffectivePlatforms.FindLastIndex(platform => platform != GenreIntelligencePlatform);
 
     private static bool WasTaggedByAnyPlatform(AutoTagFileRunContext context)
         => context.Plan.TaggedFileIndices.Contains(context.FileIndex);
@@ -991,20 +1166,7 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
             return "match rejected by Boomplay guard (missing track payload)";
         }
 
-        List<string> sourceArtists;
-        if (info.Artists.Count > 0)
-        {
-            sourceArtists = info.Artists;
-        }
-        else if (string.IsNullOrWhiteSpace(info.Artist))
-        {
-            sourceArtists = [];
-        }
-        else
-        {
-            sourceArtists = [info.Artist];
-        }
-
+        var sourceArtists = ResolveSourceArtistCredits(info);
         var incomingArtists = match.Track.Artists ?? new List<string>();
         var artistStrictness = Math.Clamp(matchingConfig.Strictness + 0.12d, 0.80d, 0.98d);
         var artistCompatible = sourceArtists.Count > 0
@@ -1054,6 +1216,16 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
         }
 
         return null;
+    }
+
+    private static List<string> ResolveSourceArtistCredits(AutoTagAudioInfo info)
+    {
+        if (info.Artists.Count > 0)
+        {
+            return info.Artists;
+        }
+
+        return string.IsNullOrWhiteSpace(info.Artist) ? [] : [info.Artist];
     }
 
     private static async Task ApplyPostLoopFallbackAsync(AutoTagRunPlan plan, CancellationToken token)
@@ -1121,7 +1293,7 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
         var platforms = config.Platforms
             .Select(platform => platform?.Trim())
             .Where(platform => !string.IsNullOrWhiteSpace(platform))
-            .Where(platform => !string.Equals(platform, "genre-intelligence", StringComparison.OrdinalIgnoreCase))
+            .Where(platform => !string.Equals(platform, GenreIntelligencePlatform, StringComparison.OrdinalIgnoreCase))
             .Select(platform => platform!)
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToList();
@@ -1134,7 +1306,7 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
 
         if (config.GenreIntelligence?.Enabled == true)
         {
-            tagPlatforms.Add("genre-intelligence");
+            tagPlatforms.Add(GenreIntelligencePlatform);
         }
         return tagPlatforms;
     }

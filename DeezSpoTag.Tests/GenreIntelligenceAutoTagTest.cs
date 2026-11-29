@@ -9,6 +9,7 @@ using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Xml.Linq;
+using DeezSpoTag.Core.Utils;
 using DeezSpoTag.Services.Genre;
 using DeezSpoTag.Services.Library;
 using DeezSpoTag.Web.Services;
@@ -23,66 +24,85 @@ namespace DeezSpoTag.Tests;
 public sealed class GenreIntelligenceAutoTagTest
 {
     [Theory]
-    [InlineData(true, "Alternative CCM", "Album Rock")]
-    [InlineData(false, "alternative ccm", "album rock")]
-    public void ProviderStylePathsRespectCapitalizationAndCustomTag(bool enabled, string expectedStyle, string expectedGenre)
+    [InlineData("flac", false)]
+    [InlineData("flac", true)]
+    [InlineData("mp3", false)]
+    [InlineData("mp3", true)]
+    [InlineData("m4a", false)]
+    [InlineData("m4a", true)]
+    public void ProviderStylePathsRespectCapitalizationAndCustomTag(string extension, bool enabled)
     {
+        var expectedStyle = enabled ? "Alternative CCM" : "alternative ccm";
+        var expectedGenre = enabled ? "Album Rock" : "album rock";
+        var suffix = "." + extension;
         var directory = Path.Combine(Path.GetTempPath(), "genre-cap-provider-" + Guid.NewGuid());
         Directory.CreateDirectory(directory);
-        var path = Path.Combine(directory, "test.flac");
+        var path = Path.Combine(directory, "test" + suffix);
         try
         {
             CreateSilentAudio(path);
-            SetRawTag(path, "flac", "PERSONAL_STYLE", ["existing ccm"]);
+            SetRawTag(path, extension, "PERSONAL_STYLE", ["my private style", "World"]);
             using var file = TagLib.File.Create(path);
             var config = JsonSerializer.Deserialize<LocalAutoTagRunner.AutoTagRunnerConfig>("""
                 {"Tags":["genre","style"],"OverwriteTags":["genre","style"],"MergeGenres":true,
-                 "StylesOptions":"customTag","StylesCustomTag":{"Vorbis":"PERSONAL_STYLE"}}
+                 "StylesOptions":"customTag","StylesCustomTag":{"Id3":"PERSONAL_STYLE","Vorbis":"PERSONAL_STYLE","Mp4":"PERSONAL_STYLE"}}
                 """)!;
             config.CapitalizeGenres = enabled;
-            var track = new AutoTagTrack { Styles = ["alternative ccm"] };
+            var track = new AutoTagTrack { Styles = ["alternative ccm", "r&b/swing"] };
+            var normalization = GenreNormalizationSnapshot.Create(
+                new PersonalGenreSettings(SplitRules: [new("r&b/swing", [], KeepCombined: true)]),
+                PersonalGenreCatalog.Default);
+            bool IsAtomic(string value) => normalization.AtomicKeys.Contains(GenreTagAliasNormalizer.ToLookupKey(value));
             var customWrites = (System.Collections.IEnumerable)typeof(LocalAutoTagRunner)
                 .GetMethod("BuildCustomTagWrites", BindingFlags.NonPublic | BindingFlags.Static)!
-                .Invoke(null, [track, config, "test", ".flac", file])!;
+                .Invoke(null, [track, config, "test", suffix, file,
+                     normalization.AliasMap, normalization.BlockList, false,
+                     (Func<string, bool>)IsAtomic])!;
             var styleWrite = customWrites.Cast<object>().Single(item =>
                 (string)item.GetType().GetProperty("TagKey")!.GetValue(item)! == "style");
             Assert.Equal("PERSONAL_STYLE", styleWrite.GetType().GetProperty("RawTagName")!.GetValue(styleWrite));
             var values = (List<string>)styleWrite.GetType().GetProperty("Values")!.GetValue(styleWrite)!;
-            Assert.Equal(new[] { enabled ? "Existing CCM" : "existing ccm", expectedStyle }, values);
+            Assert.Equal(new[] { "my private style", expectedStyle, "r&b/swing" }, values);
 
             var execution = (LocalAutoTagRunner.TagWriteExecutionContext)Activator.CreateInstance(typeof(LocalAutoTagRunner.TagWriteExecutionContext))!;
             void Set(string name, object value) => execution.GetType().GetProperty(name)!.SetValue(execution, value);
             Set("FilePath", path); Set("SourceTrack", track);
             Set("CoreTrack", new DeezSpoTag.Core.Models.Track { Album = new DeezSpoTag.Core.Models.Album("Test Album") { Genre = ["album rock"] } });
             Set("EffectiveTagSettings", new DeezSpoTag.Core.Models.Settings.TagSettings { Genre = true });
-            Set("Config", config); Set("Extension", ".flac"); Set("Separator", "; ");
+            Set("Config", config); Set("Extension", suffix); Set("Separator", "; ");
             Set("EnabledTags", new HashSet<string> { "genre", "style" });
-            Set("GenreAliasMap", new Dictionary<string, string>()); Set("GenreBlockList", Array.Empty<string>());
-            var writeContext = new LocalAutoTagRunner.TagWriteContext(file, ".flac", config, "; ", "test", false,
-                new Dictionary<string, string>(), Array.Empty<string>(), false, new HashSet<SupportedTag>());
+            Set("GenreAliasMap", normalization.AliasMap); Set("GenreBlockList", normalization.BlockList);
+            Set("SplitCompositeGenres", false); Set("GenreIsAtomic", (Func<string, bool>)IsAtomic);
+            Set("GenreSpellingConventions", Array.Empty<GenreSpellingConventionOption>());
+            var writeContext = new LocalAutoTagRunner.TagWriteContext(file, suffix, config, "; ", "test", false,
+                normalization.AliasMap, normalization.BlockList, false, new HashSet<SupportedTag>(), IsAtomic);
             typeof(LocalAutoTagRunner).GetMethod("ApplyGenreAndStyleTagWrites", BindingFlags.NonPublic | BindingFlags.Static)!
                 .Invoke(null, [file, writeContext, execution]);
             file.Save();
-            Assert.Equal(expectedGenre, Assert.Single(file.Tag.Genres));
-            // A semicolon in a Vorbis value is a multi-value separator. The reader
-            // returns each style, which is the list the writer was given.
-            Assert.Equal(values, ReadRawTag(path, "flac", "PERSONAL_STYLE"));
+            using var verified = TagLib.File.Create(path);
+            Assert.Equal(expectedGenre, Assert.Single(ReadGenres(verified, extension)));
+            Assert.Equal(values, ReadRawTag(path, extension, "PERSONAL_STYLE"));
         }
         finally { Directory.Delete(directory, true); }
     }
 
     [Theory]
-    [InlineData(true, "Alternative CCM")]
-    [InlineData(false, "alternative ccm")]
-    public async Task FinalGenreIntelligenceRespectsCapitalization(bool enabled, string expected)
+    [InlineData("flac", true)]
+    [InlineData("flac", false)]
+    [InlineData("mp3", true)]
+    [InlineData("mp3", false)]
+    [InlineData("m4a", true)]
+    [InlineData("m4a", false)]
+    public async Task FinalGenreIntelligenceHonoursCapitalizationAndIsIdempotent(string extension, bool enabled)
     {
+        var expected = enabled ? "Alternative CCM" : "alternative ccm";
         var directory = Path.Combine(Path.GetTempPath(), "genre-cap-final-" + Guid.NewGuid());
         Directory.CreateDirectory(directory);
-        var path = Path.Combine(directory, "test.flac");
+        var path = Path.Combine(directory, "test." + extension);
         try
         {
             CreateSilentAudio(path);
-            SetRawTag(path, "flac", "STYLE", ["alternative ccm"]);
+            SetRawTag(path, extension, "PERSONAL_STYLE", ["alternative ccm"]);
             var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
             { ["ConnectionStrings:Library"] = "Data Source=" + Path.Combine(directory, "library.db") }).Build();
             await new LibraryDbService(configuration, NullLogger<LibraryDbService>.Instance).EnsureSchemaAsync();
@@ -90,9 +110,14 @@ public sealed class GenreIntelligenceAutoTagTest
             using var services = new ServiceCollection().AddSingleton<IConfiguration>(configuration).AddLogging()
                 .AddSingleton(store).AddSingleton<LibraryRepository>().AddSingleton<PersonalGenreService>().BuildServiceProvider();
             var outcome = await RunAutoTagAsync(services, path, directory, true, false, false, _ => { }, _ => { },
-                capitalizeGenres: enabled);
+                 capitalizeGenres: enabled, styleField: "PERSONAL_STYLE");
             Assert.True(outcome.Success, outcome.Error);
-            Assert.Equal(expected, Assert.Single(ReadRawTag(path, "flac", "STYLE")));
+            Assert.Equal(expected, Assert.Single(ReadRawTag(path, extension, "PERSONAL_STYLE")));
+            var before = await File.ReadAllBytesAsync(path);
+            var rerun = await RunAutoTagAsync(services, path, directory, true, false, false, _ => { }, _ => { },
+                capitalizeGenres: enabled, styleField: "PERSONAL_STYLE");
+            Assert.True(rerun.Success, rerun.Error);
+            Assert.Equal(before, await File.ReadAllBytesAsync(path));
         }
         finally
         {
@@ -131,7 +156,12 @@ public sealed class GenreIntelligenceAutoTagTest
                 new DeezSpoTag.Core.Models.Settings.AutoTagGenreIntelligenceSettings {
                     Enabled = true, MaxGenres = maxGenres, PreserveUnmappedTags = preserve, IncludeParentGenres = parents
                 }, CancellationToken.None);
-            Assert.Equal(new PersonalGenreSettings(true, maxGenres, preserve, parents), result.Context.Settings);
+            // Profile runtime choices win, while shared normalization preferences
+            // and taxonomy edits are preserved from the store.
+            Assert.True(result.Context.Settings.Enabled);
+            Assert.Equal(maxGenres, result.Context.Settings.MaxGenres);
+            Assert.Equal(preserve, result.Context.Settings.PreserveUnmappedTags);
+            Assert.Equal(parents, result.Context.Settings.IncludeParentGenres);
             Assert.Equal(preserve, result.Result.Resolution.Preserved.Any(value => value.Value == "My Personal Genre"));
             // MaxGenres is a retired stored value. It does not drop Rock or Jazz.
             Assert.Contains("Rock", result.Result.Resolution.Genres);
@@ -164,7 +194,9 @@ public sealed class GenreIntelligenceAutoTagTest
                 .Any(value => value.StartsWith("pg-", StringComparison.Ordinal) && value != "pg-muted"));
 
         var cards = root.Elements("article").ToList();
-        Assert.Equal(6, cards.Count);
+        Assert.Equal(
+            new[] { "Genre vocabulary", "Style Construction - Under Construction!!!", "Maintenance", "Help" },
+            cards.Select(card => card.Element("div")?.Element("h5")?.Value.Trim()).ToArray());
         Assert.All(cards, card =>
         {
             Assert.True(HasClass(card, "card"));
@@ -172,6 +204,7 @@ public sealed class GenreIntelligenceAutoTagTest
             var body = Assert.Single(card.Elements("div"), node => HasClass(node, "card-body"));
             Assert.NotEmpty(body.Descendants().Where(node => HasClass(node, "download-section")));
         });
+        Assert.True(HasClass(cards[1], "gi-under-construction"));
 
         var checkboxGroups = root.Descendants().Where(node => HasClass(node, "checkbox-group")).ToList();
         Assert.NotEmpty(checkboxGroups);
@@ -206,13 +239,15 @@ public sealed class GenreIntelligenceAutoTagTest
             Assert.DoesNotContain(banned, markup, StringComparison.OrdinalIgnoreCase);
         }
 
-        Assert.DoesNotContain("item.source", script, StringComparison.Ordinal);
+        Assert.DoesNotMatch(@"item\.source(?![A-Za-z])", script);
         Assert.DoesNotContain("preserveProviderFallback", script, StringComparison.Ordinal);
         Assert.Contains("inputField", script, StringComparison.Ordinal);
 
         // The architecture the UI describes must be the file.
         Assert.Contains("audio files", markup, StringComparison.OrdinalIgnoreCase);
-        Assert.Matches(@"Tag Mappings", markup);
+        Assert.Contains("Style Construction", markup, StringComparison.Ordinal);
+        Assert.DoesNotContain("Tag Mappings", markup, StringComparison.Ordinal);
+        Assert.DoesNotContain("User Rules", markup, StringComparison.Ordinal);
     }
 
     /// <summary>
@@ -227,13 +262,19 @@ public sealed class GenreIntelligenceAutoTagTest
         var settingsScript = Path.Combine(ResolveRoot(), "DeezSpoTag.Web/wwwroot/js/settings.js");
         var settingsJs = File.Exists(settingsScript) ? File.ReadAllText(settingsScript) : string.Empty;
 
-        // Present in the Genre Intelligence tab.
-        Assert.Contains("id=\"pgNormalizeGenreTags\"", genreTab);
-        Assert.Contains("id=\"pgGenreBlockList\"", genreTab);
+        // Normalization is no longer a separate card: original names and aliases
+        // are always authoritative. The retired toggle survives only as a hidden,
+        // disabled field and the blocked list is a read-only legacy view.
+        Assert.Contains("id=\"pgNormalizeGenreTags\" type=\"checkbox\" checked=\"checked\" hidden=\"hidden\" disabled=\"disabled\"", genreTab);
+        Assert.Contains("id=\"pgGenreBlockList\" rows=\"4\"", genreTab);
+        Assert.Contains("form=\"pgTaxonForm\">Save update</button>", genreTab);
         Assert.Contains("id=\"pgVocabularyEdit\"", genreTab);
         Assert.DoesNotContain("id=\"pgAliasRulesBody\"", genreTab);
-        Assert.Contains("id=\"pgSaveNormalization\"", genreTab);
-        Assert.Contains("Genre Normalization", genreTab);
+        Assert.DoesNotContain("id=\"pgSaveNormalization\"", genreTab);
+        Assert.DoesNotContain("Genre Normalization", genreTab.Replace(
+            "If you previously enabled automatic splitting in Genre Normalization, that setting still applies.", ""));
+        Assert.Contains("Profile runtime settings", genreTab);
+        Assert.Contains("Flag New tags", genreTab);
 
         // Absent from the general Settings page, markup and script alike.
         foreach (var gone in new[]
@@ -265,13 +306,15 @@ public sealed class GenreIntelligenceAutoTagTest
             let start;
             const confirmations = [];
             const fixtures = {
-                // The endpoint reports both the three-way origin and the plain editable
-                // flag, and the row actions follow editable rather than builtIn.
+                // The endpoint reports origin and editable separately. Every row can
+                // update its Original name; only editable custom rows expose Delete.
                 taxonomy: {taxa:[{id:'custom',name:'Custom & Genre',kind:'genre',parentIds:[],
                     aliases:[],builtIn:false,origin:'custom',editable:true}]},
-                settings: {enabled:true,maxGenres:2,preserveUnmappedTags:false,includeParentGenres:true},
-                mappings: [{id:1,matchValue:'Raw & value',inputField:'Style',targetTaxonId:'custom',action:0,priority:100,enabled:true}],
-                rules: [{id:2,matchValue:'Rule',targetTaxonId:'custom',priority:1000,enabled:true}]
+                settings: {advancedCompositeNormalization:false},
+                decisions: [
+                    {id:1,sourceValue:'Raw & value',inputField:'Style',targetTaxonId:'custom',action:0,priority:100,enabled:true},
+                    {id:2,sourceValue:'Migrated rule',inputField:null,targetTaxonId:null,action:2,priority:1000,enabled:true}
+                ]
             };
             const context = {console,Headers,
                 // The sandbox simulates a browser, and the page defers the taxon
@@ -279,16 +322,14 @@ public sealed class GenreIntelligenceAutoTagTest
                 setTimeout,
                 DeezSpoTag:{ui:{confirm:async(message, options)=>{confirmations.push({message,options}); return false;}}},
                 document:{getElementById:get,querySelectorAll:()=>[],addEventListener:(_,fn)=>{start=fn;}},
-                fetch:async url=>({ok:true,status:200,text:async()=>JSON.stringify(fixtures[url.split('/').pop()])})};
+                fetch:async url=>({ok:true,status:200,text:async()=>JSON.stringify(fixtures[url.split('?')[0].split('/').pop()])})};
             vm.runInNewContext(fs.readFileSync(process.argv[1],'utf8'), context);
             start();
             setImmediate(async()=>{
-                assert.match(get('pgStatus').textContent,/Ready/);
-                assert.equal(get('pgMaxGenres').value,2);
-                assert.equal(get('pgIncludeParents').checked,true);
-                // The settings round-trip must use the file-centric name.
-                assert.equal(get('pgPreserveUnmappedTags').checked,false);
-                for (const id of ['pgTaxonomyBody','pgMappingsBody','pgRulesBody']) {
+                // The load banner is intentionally silent; the status line is
+                // reserved for errors and the result of an explicit action.
+                assert.equal(get('pgStatus').textContent,'');
+                for (const id of ['pgTaxonomyBody','pgDecisionsBody']) {
                     assert.match(get(id).innerHTML,/class="action-btn action-btn-sm/);
                     assert.match(get(id).innerHTML,/genre-intelligence-row-actions/);
                     assert.doesNotMatch(get(id).innerHTML,/pg-btn/);
@@ -296,10 +337,13 @@ public sealed class GenreIntelligenceAutoTagTest
                 assert.match(get('pgTaxonomyBody').innerHTML,/Custom &amp; Genre/);
                 assert.match(get('pgTaxonomyBody').innerHTML,/genre-intelligence-badge/);
                 assert.doesNotMatch(get('pgTaxonomyBody').innerHTML,/text-bg-secondary/);
-                assert.match(get('pgMappingsBody').innerHTML,/Raw &amp; value/);
-                assert.match(get('pgMappingsBody').innerHTML,/Style/);
+                assert.match(get('pgDecisionsBody').innerHTML,/Raw &amp; value/);
+                assert.match(get('pgDecisionsBody').innerHTML,/Use as target term/);
+                assert.match(get('pgDecisionsBody').innerHTML,/Style/);
+                assert.match(get('pgDecisionsBody').innerHTML,/1000/);
+                assert.match(get('pgDecisionsBody').innerHTML,/Not used/);
 
-                await get('pgTaxonomyBody').listeners.click({target:{closest(selector){
+                await get('pgTaxonomyTable').listeners.click({target:{closest(selector){
                     return selector === '[data-pg-delete-taxon]' ? {dataset:{pgDeleteTaxon:'custom'}} : null;
                 }}});
                 assert.equal(confirmations.length,1);
@@ -469,10 +513,9 @@ public sealed class GenreIntelligenceAutoTagTest
                 }
 
                 // STYLE holds the classified Trap and the classified researched
-                // Style, each under its display spelling. "southern hip hop" is the
-                // researched master's spelling; what reaches the file is the formatted
-                // "Southern Hip Hop", because presentation is applied at the write
-                // boundary rather than baked into the vocabulary.
+                // Style. The shipped Original name stays lowercase in the
+                // resolution, but the Capitalize genres run setting formats it
+                // for display in the file.
                 var styles = ReadRawTag(path, extension, "STYLE");
                 Assert.Contains("Trap", styles);
                 Assert.Contains("Southern Hip Hop", styles);
@@ -676,7 +719,8 @@ public sealed class GenreIntelligenceAutoTagTest
         Action<string> onLog,
         Action<PersonalGenreTrackResult>? capture = null,
         bool writeScene = true,
-        bool capitalizeGenres = true)
+        bool capitalizeGenres = true,
+        string? styleField = null)
     {
         var collaborators = (LocalAutoTagRunner.LocalAutoTagRunnerCollaborators)Activator.CreateInstance(typeof(LocalAutoTagRunner.LocalAutoTagRunnerCollaborators))!;
         void Set(string name, object value) => collaborators.GetType().GetProperty(name)!.SetValue(collaborators, value);
@@ -692,6 +736,7 @@ public sealed class GenreIntelligenceAutoTagTest
             tags = new[] { "genre", "style" },
             targetFiles = new[] { path },
             capitalizeGenres,
+            stylesCustomTag = styleField is null ? null : new { id3 = styleField, vorbis = styleField, mp4 = styleField },
             enableShazam = false,
             parseFilename = false,
             genreIntelligence = new
@@ -704,8 +749,9 @@ public sealed class GenreIntelligenceAutoTagTest
         }));
 
         var outcome = await runner.RunAsync(
-            "job", directory, configPath, onStatus, onLog,
-            (_, _) => Task.CompletedTask, new AutoTagResumeCursor(0, 0, 1, 1), CancellationToken.None);
+            new AutoTagRunRequest("job", directory, configPath, onStatus, onLog,
+                (_, _) => Task.CompletedTask, new AutoTagResumeCursor(0, 0, 1, 1)),
+            CancellationToken.None);
 
         if (capture is not null)
         {
@@ -850,13 +896,14 @@ public sealed class GenreIntelligenceAutoTagTest
                 var result = await RunTerminalStageAsync(
                     services, path, directory, writeSubstyle: true, writeContext: true);
 
-                // "R and B" is a built-in alias of the R&B term. It is reported as
-                // an alias match, distinct from a direct name match, and the file
-                // receives the term's own display spelling.
+                // "R and B" is normalized to the term's Original name before
+                // matching, so the decision trail records a canonical match while
+                // retaining the file's original spelling.
                 var alias = Assert.Single(result.Resolution.Decisions, d => d.RawValue == "R and B");
-                Assert.Equal("alias_match", alias.Outcome);
+                Assert.Equal("canonical_match", alias.Outcome);
                 Assert.Equal("rnb", alias.TaxonId);
-                Assert.Contains("alias", alias.Reason, StringComparison.OrdinalIgnoreCase);
+                Assert.False(string.IsNullOrWhiteSpace(alias.Reason));
+                Assert.Equal("R&B", alias.NormalizedValue);
                 Assert.Contains("R&B", result.Resolution.Genres);
                 Assert.DoesNotContain("R and B", result.Resolution.Genres);
 
@@ -865,6 +912,70 @@ public sealed class GenreIntelligenceAutoTagTest
                 Assert.Equal("rule_applied", ruled.Outcome);
                 Assert.Equal("worship", ruled.TaxonId);
                 Assert.Contains("1", result.Resolution.AppliedRuleIds);
+            }
+        }
+        finally
+        {
+            Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+            Directory.Delete(directory, true);
+        }
+    }
+
+    /// <summary>
+    /// R&amp;B-family spellings are autodetected from an existing file tag and written
+    /// back in the taxon's canonical Original name. No manual rule is involved: the
+    /// shipped vocabulary itself supplies the identity and the spelling.
+    /// </summary>
+    [Theory]
+    [InlineData("R And B", "rnb", "R&B")]
+    [InlineData("Rhythm And Blues", "rnb", "R&B")]
+    [InlineData("Alternative RnB", "alt-rnb", "Alternative R&B")]
+    [InlineData("Alternative Rnb", "alt-rnb", "Alternative R&B")]
+    [InlineData("RnB/Swing", "rnb-swing", "R&B/Swing")]
+    public async Task RBVariantsAreAutodetectedAndWrittenCanonically(
+        string value, string taxonId, string canonical)
+    {
+        var directory = Path.Combine(Path.GetTempPath(), "genre-rnb-" + Guid.NewGuid());
+        Directory.CreateDirectory(directory);
+        try
+        {
+            var path = Path.Combine(directory, "track.flac");
+            CreateSilentAudio(path);
+            using (var file = TagLib.File.Create(path))
+            {
+                file.Tag.Genres = [value];
+                file.Save();
+            }
+
+            var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["ConnectionStrings:Library"] = "Data Source=" + Path.Combine(directory, "library.db")
+            }).Build();
+            await new LibraryDbService(configuration, NullLogger<LibraryDbService>.Instance).EnsureSchemaAsync();
+            var store = new PersonalGenreStore(configuration);
+            var services = new ServiceCollection().AddSingleton<IConfiguration>(configuration).AddLogging()
+                .AddSingleton(store).AddSingleton<LibraryRepository>().AddSingleton<PersonalGenreService>().BuildServiceProvider();
+            using (services)
+            {
+                await store.SaveSnapshotAsync(
+                    "job", path, GenreSnapshotStage.PreAutoTag, PersonalGenreService.ReadFileSnapshot(path), null);
+                var result = await RunTerminalStageAsync(
+                    services, path, directory, writeSubstyle: true, writeContext: true);
+
+                var decision = Assert.Single(result.Resolution.Decisions, d => d.RawValue == value);
+                Assert.Equal("canonical_match", decision.Outcome);
+                Assert.Equal(taxonId, decision.TaxonId);
+                Assert.Equal(canonical, decision.NormalizedValue);
+
+                var resolved = result.Resolution.Genres.Concat(result.Resolution.Styles).ToList();
+                Assert.Contains(canonical, resolved);
+                Assert.DoesNotContain(value, resolved);
+
+                var written = ReadGenres(TagLib.File.Create(path), "flac")
+                    .Concat(ReadRawTag(path, "flac", "STYLE"))
+                    .ToList();
+                Assert.Contains(canonical, written);
+                Assert.DoesNotContain(value, written);
             }
         }
         finally
@@ -988,11 +1099,11 @@ public sealed class GenreIntelligenceAutoTagTest
     }
 
     [Theory]
-    [InlineData("flac", true, "hip hop", "TRAP")]
-    [InlineData("mp3", true, "hip hop", "TRAP")]
-    [InlineData("m4a", true, "hip hop", "TRAP")]
-    [InlineData("flac", false, "Hip-Hop", "Trap")]
-    public async Task TerminalWriteHonorsSavedSpellingForRecognizedTerms(
+    [InlineData("flac", true, "HipHop", "TRAP")]
+    [InlineData("mp3", true, "HipHop", "TRAP")]
+    [InlineData("m4a", true, "HipHop", "TRAP")]
+    [InlineData("flac", false, "HipHop", "TRAP")]
+    public async Task TerminalWriteHonorsOriginalNameForRecognizedTerms(
         string extension, bool normalize, string expectedGenre, string expectedStyle)
     {
         var directory = Directory.CreateTempSubdirectory("genre-preferred-spelling-").FullName;
@@ -1014,7 +1125,11 @@ public sealed class GenreIntelligenceAutoTagTest
             var store = new PersonalGenreStore(configuration);
             await store.SaveSettingsAsync(new PersonalGenreSettings(
                 Enabled: true, NormalizeGenreTags: normalize,
-                GenreTagAliasRules: [new("Hip-Hop", "hip hop"), new("Trap", "TRAP")],
+                TermEdits:
+                [
+                    new("hip-hop", OriginalName: "HipHop"),
+                    new("trap", OriginalName: "TRAP")
+                ],
                 GenreTagBlockList: []));
             using var services = new ServiceCollection().AddSingleton<IConfiguration>(configuration).AddLogging()
                 .AddSingleton(store).AddSingleton<LibraryRepository>()
@@ -1037,7 +1152,7 @@ public sealed class GenreIntelligenceAutoTagTest
 
     /// <summary>
     /// The terminal stage preprocesses through the shared Genre Normalization
-    /// authority, so a user's alias preference is applied to the file's values
+    /// authority, so a term's Original name is applied to the file's values
     /// before classification sees them.
     /// </summary>
     /// <remarks>
@@ -1075,12 +1190,12 @@ public sealed class GenreIntelligenceAutoTagTest
             }).Build();
             await new LibraryDbService(configuration, NullLogger<LibraryDbService>.Instance).EnsureSchemaAsync();
             var store = new PersonalGenreStore(configuration);
-            // The user's saved spelling preference, plus a block list that does not
-            // touch this value, so the alias is the only thing that can change it.
+            // The user's Original name preference, plus a block list that does not
+            // touch this value, so the vocabulary spelling is the only change.
             await store.SaveSettingsAsync(new PersonalGenreSettings(
                 Enabled: true,
                 NormalizeGenreTags: true,
-                GenreTagAliasRules: [new PersonalGenreAliasRule("Hip-Hop", "Something Else Entirely")],
+                TermEdits: [new PersonalGenreTermEdit("hip-hop", OriginalName: "Something Else Entirely")],
                 GenreTagBlockList: ["Afrosounds"]));
 
             var services = new ServiceCollection().AddSingleton<IConfiguration>(configuration).AddLogging()
@@ -1094,9 +1209,8 @@ public sealed class GenreIntelligenceAutoTagTest
                 var result = await RunTerminalStageAsync(
                     services, path, directory, writeSubstyle: false, writeContext: false);
 
-                // The saved preference was applied to the value read from the file.
-                // The taxonomy does not know the rewritten spelling, so it is
-                // preserved instead of being classified or dropped.
+                // The saved Original name was applied before classification. The
+                // taxonomy still resolves the new spelling to the same identity.
                 using var verify = TagLib.File.Create(path);
                 var genres = ReadGenres(verify, "flac");
                 Assert.Contains("Something Else Entirely", genres);
@@ -1105,8 +1219,7 @@ public sealed class GenreIntelligenceAutoTagTest
                 // The decision trail records both the file's spelling and the
                 // normalized one, so the change is inspectable rather than silent.
                 var decision = Assert.Single(
-                    result.Resolution.Decisions.Where(item => item.Outcome == "preserved_unmapped"));
-                Assert.Equal("Hip-Hop", decision.RawValue);
+                    result.Resolution.Decisions.Where(item => item.RawValue == "Hip-Hop"));
                 Assert.Equal("Something Else Entirely", decision.NormalizedValue);
             }
         }
@@ -1276,8 +1389,10 @@ public sealed class GenreIntelligenceAutoTagTest
                 }
 
                 var statuses = new List<TaggingStatusWrap>(); var logs = new List<string>(); var batches = 0;
-                var result = await runner.RunAsync("job", directory, configPath, statuses.Add, logs.Add,
-                    (_, _) => { batches++; return Task.CompletedTask; }, new AutoTagResumeCursor(0, 0, 1, 1), CancellationToken.None);
+                var result = await runner.RunAsync(
+                    new AutoTagRunRequest("job", directory, configPath, statuses.Add, logs.Add,
+                        (_, _) => { batches++; return Task.CompletedTask; }, new AutoTagResumeCursor(0, 0, 1, 1)),
+                    CancellationToken.None);
                 Assert.True(result.Success, result.Error);
                 Assert.Contains(statuses, status => status.Platform == "genre-intelligence");
 
@@ -1387,8 +1502,10 @@ public sealed class GenreIntelligenceAutoTagTest
                 }));
 
                 var statuses = new List<TaggingStatusWrap>();
-                var result = await runner.RunAsync("job", directory, configPath, statuses.Add, _ => { },
-                    (_, _) => Task.CompletedTask, new AutoTagResumeCursor(0, 0, 1, 1), CancellationToken.None);
+                var result = await runner.RunAsync(
+                    new AutoTagRunRequest("job", directory, configPath, statuses.Add, _ => { },
+                        (_, _) => Task.CompletedTask, new AutoTagResumeCursor(0, 0, 1, 1)),
+                    CancellationToken.None);
                 Assert.True(result.Success, result.Error);
 
                 using var tagged = TagLib.File.Create(path);
@@ -1414,12 +1531,215 @@ public sealed class GenreIntelligenceAutoTagTest
         Assert.True(enhancement < genre && genre < technical);
         Assert.Contains("@await Html.PartialAsync(\"_GenreIntelligence\")", view);
         Assert.DoesNotContain("<partial name=\"_GenreIntelligence\"", view);
-        Assert.Contains("<div class=\"card bg-darker border-secondary mb-4 autotag-quality-background\">\n                <div class=\"card-header\"><h5 class=\"mb-0\"><i class=\"fas fa-sliders me-2\"></i>Profile runtime settings</h5></div>", view);
+        // The profile run settings live inside the vocabulary disclosure, not in
+        // their own card in the host view.
+        Assert.DoesNotContain("Profile runtime settings", view, StringComparison.Ordinal);
         var layout = File.ReadAllText(Path.Combine(root, "DeezSpoTag.Web/Views/Shared/_Layout.cshtml"));
         Assert.DoesNotContain("class=\"menu-item genre-intelligence\"", layout);
-        Assert.Contains("id=\"autotagGenreIntelligenceEnabled\"", view);
+        Assert.DoesNotContain("id=\"autotagGenreIntelligenceEnabled\"", view, StringComparison.Ordinal);
         var result = Assert.IsType<Microsoft.AspNetCore.Mvc.RedirectResult>(new DeezSpoTag.Web.Controllers.GenreIntelligenceController().Index());
         Assert.Equal("/AutoTag?tab=autotag-genre-intelligence-panel", result.Url);
+    }
+
+    /// <summary>
+    /// The three profile run choices live inside the vocabulary disclosure. The
+    /// two semantic write options belong to the Style Construction card. Retired
+    /// settings stay in stored config for old profiles, but must not appear as
+    /// controls or be read back out.
+    /// </summary>
+    [Fact]
+    public void ProfileRuntimeSettingsAndStyleConstructionOwnTheirOwnControls()
+    {
+        var root = ResolveRoot();
+        var view = File.ReadAllText(Path.Combine(root, "DeezSpoTag.Web/Views/AutoTag/Index.cshtml"));
+        var partial = File.ReadAllText(Path.Combine(root, "DeezSpoTag.Web/Views/Shared/_GenreIntelligence.cshtml"));
+        var script = File.ReadAllText(Path.Combine(root, "DeezSpoTag.Web/wwwroot/js/autotag.js"));
+
+        Assert.DoesNotContain("autotagGenreIntelligenceMaxGenres", view, StringComparison.Ordinal);
+        Assert.DoesNotContain("Retired genre limit", view, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("retired genre-limit", view, StringComparison.OrdinalIgnoreCase);
+
+        foreach (var id in new[]
+                 {
+                     "autotagGenreIntelligenceEnabled",
+                     "autotagGenreIntelligenceProviderFallback",
+                     "autotagGenreIntelligenceIncludeParents"
+                 })
+        {
+            Assert.DoesNotContain($"id=\"{id}\"", view, StringComparison.Ordinal);
+            Assert.Contains($"id=\"{id}\"", partial, StringComparison.Ordinal);
+        }
+        foreach (var id in new[]
+                 {
+                     "autotagGenreIntelligenceWriteContext",
+                     "autotagGenreIntelligenceWriteScene"
+                 })
+        {
+            Assert.DoesNotContain($"id=\"{id}\"", view, StringComparison.Ordinal);
+            Assert.Contains($"id=\"{id}\"", partial, StringComparison.Ordinal);
+        }
+
+        var sectionStart = partial.IndexOf("id=\"pgTaxonDetails\"", StringComparison.Ordinal);
+        var sectionEnd = partial.IndexOf("id=\"pgWritingRules\"", sectionStart, StringComparison.Ordinal);
+        var section = partial[sectionStart..sectionEnd];
+        Assert.Contains("Profile runtime settings", section, StringComparison.Ordinal);
+        Assert.Equal(3, Regex.Matches(section, "<input type=\"checkbox\" id=\"autotagGenreIntelligence").Count);
+        Assert.DoesNotContain("<input type=\"number\"", section, StringComparison.Ordinal);
+        // One row, and the first row in the disclosure — above the vocabulary form.
+        // The combined-tag trigger is the fourth control in that same row.
+        Assert.Contains("id=\"pgAdvancedCompositeNormalization\" type=\"checkbox\"", section, StringComparison.Ordinal);
+        Assert.DoesNotContain(">Execution</div>", section, StringComparison.Ordinal);
+        Assert.DoesNotContain(">Resolution</div>", section, StringComparison.Ordinal);
+        var settingsIndex = section.IndexOf("Profile runtime settings", StringComparison.Ordinal);
+        var formIndex = section.IndexOf("id=\"pgTaxonForm\"", StringComparison.Ordinal);
+        Assert.True(settingsIndex >= 0 && settingsIndex < formIndex);
+        Assert.Single(Regex.Matches(section[..formIndex], "download-grid download-grid-4 genre-intelligence-checkbox-grid"));
+        Assert.Contains(">Enable Genre Intelligence</label>", section, StringComparison.Ordinal);
+        Assert.Contains(">Preserve Unrecognizable Tags</label>", section, StringComparison.Ordinal);
+        Assert.Contains(">Include Parent Genres</label>", section, StringComparison.Ordinal);
+        Assert.Contains(">Flag New tags</label>", section, StringComparison.Ordinal);
+        Assert.DoesNotContain("Enable Genre Intelligence as the final AutoTag platform", partial, StringComparison.Ordinal);
+
+        // Markup stays collapsed; the page script opens it only when the profile
+        // has Genre Intelligence disabled.
+        Assert.DoesNotContain("id=\"pgTaxonDetails\" open", partial, StringComparison.Ordinal);
+        Assert.Contains("details.open = state.config?.genreIntelligence?.enabled !== true;", script, StringComparison.Ordinal);
+        Assert.Contains("syncVocabularyDisclosureToGenreEnablement();", script, StringComparison.Ordinal);
+
+        var constructionStart = partial.IndexOf("Style Construction - Under Construction!!!", StringComparison.Ordinal);
+        var constructionEnd = partial.IndexOf(">Maintenance</h5>", constructionStart, StringComparison.Ordinal);
+        var construction = partial[constructionStart..constructionEnd];
+        Assert.Contains("Additional semantic tags", construction, StringComparison.Ordinal);
+        Assert.Contains("id=\"autotagGenreIntelligenceWriteContext\"", construction, StringComparison.Ordinal);
+        Assert.Contains("id=\"autotagGenreIntelligenceWriteScene\"", construction, StringComparison.Ordinal);
+        Assert.DoesNotContain("id=\"autotagGenreIntelligenceEnabled\"", construction, StringComparison.Ordinal);
+
+        Assert.DoesNotContain("autotagGenreIntelligenceMaxGenres", script, StringComparison.Ordinal);
+        Assert.Contains("maxGenres: storedGenreIntelligence.maxGenres ?? 3", script, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void ProfileRuntimeSaveKeepsTheStoredRetiredLimitAndUsesTheRemainingToggles()
+    {
+        var script = """
+            const fs = require('fs'), vm = require('vm'), assert = require('assert');
+            const source = fs.readFileSync(process.argv[1], 'utf8');
+            const match = source.match(/state\.config\.genreIntelligence = \{[\s\S]*?\n        \};/);
+            assert(match, 'the profile runtime block was not found');
+            const fields = {
+                autotagGenreIntelligenceEnabled: {checked: true},
+                autotagGenreIntelligenceProviderFallback: {checked: false},
+                autotagGenreIntelligenceIncludeParents: {checked: true},
+                autotagGenreIntelligenceWriteContext: {checked: true},
+                autotagGenreIntelligenceWriteScene: {checked: false}
+            };
+            const el = id => fields[id] || null;
+
+            // An old profile's stored value survives a save, though no field shows it.
+            const state = {config: {genreIntelligence: {enabled: false, maxGenres: 7}}};
+            vm.runInNewContext(match[0], {state, storedGenreIntelligence: state.config.genreIntelligence, el});
+            const saved = state.config.genreIntelligence;
+            assert.equal(saved.maxGenres, 7);
+            assert.equal(saved.enabled, true);
+            assert.equal(saved.preserveUnmappedTags, false);
+            assert.equal(saved.includeParentGenres, true);
+            assert.equal(saved.writeContext, true);
+            assert.equal(saved.writeScene, false);
+            assert.equal(saved.writeSubstyle, false);
+            assert.ok(!('autotagGenreIntelligenceMaxGenres' in fields));
+
+            // A fresh profile has no stored value and no UI field: defaults still win.
+            const fresh = {config: {}};
+            vm.runInNewContext(match[0], {state: fresh, storedGenreIntelligence: {}, el: () => null});
+            assert.equal(fresh.config.genreIntelligence.maxGenres, 3);
+            assert.equal(fresh.config.genreIntelligence.enabled, false);
+            assert.equal(fresh.config.genreIntelligence.preserveUnmappedTags, true);
+            """;
+        var start = new ProcessStartInfo("node") { RedirectStandardError = true, RedirectStandardOutput = true };
+        start.ArgumentList.Add("-e"); start.ArgumentList.Add(script);
+        start.ArgumentList.Add(Path.Combine(ResolveRoot(), "DeezSpoTag.Web/wwwroot/js/autotag.js"));
+        using var process = Process.Start(start)!;
+        var error = process.StandardError.ReadToEnd(); process.WaitForExit();
+        Assert.True(process.ExitCode == 0, error);
+    }
+
+    [Fact]
+    public void TechnicalGenreControlsAreLabeledAsRuntimeRoutingNotTaxonomyRules()
+    {
+        var view = File.ReadAllText(Path.Combine(ResolveRoot(), "DeezSpoTag.Web/Views/AutoTag/Index.cshtml"));
+        const string note = "Runtime routing and formatting only. Genre taxonomy and spelling rules are managed in Genre Intelligence.";
+
+        // One note by Capitalize genres, one by Style/Genre Handling; neither
+        // control was moved out of the Technical tab.
+        Assert.Equal(2, view.Split([note], StringSplitOptions.None).Length - 1);
+        var capitalize = view.IndexOf("id=\"autotag-capitalize-genres\"", StringComparison.Ordinal);
+        var styleHeading = view.IndexOf("<!-- Style/Genre Handling -->", StringComparison.Ordinal);
+        var firstNote = view.IndexOf(note, StringComparison.Ordinal);
+        var secondNote = view.IndexOf(note, firstNote + note.Length, StringComparison.Ordinal);
+        Assert.True(capitalize >= 0 && capitalize < firstNote && firstNote - capitalize < 500);
+        Assert.True(styleHeading >= 0 && styleHeading < secondNote && secondNote - styleHeading < 2500);
+        Assert.Contains("id=\"autotag-styles-options\"", view, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void ConstructionPreviewHeadingNamesEvidenceAndPointsToTheRuleEditor()
+    {
+        var script = File.ReadAllText(Path.Combine(
+            ResolveRoot(), "DeezSpoTag.Web/wwwroot/js/library-track-analysis-page.js"));
+
+        Assert.Contains("'Style Construction evidence'", script, StringComparison.Ordinal);
+        Assert.Contains(
+            "Construction rules are managed in Genre Intelligence > Style Construction.",
+            script,
+            StringComparison.Ordinal);
+        Assert.DoesNotContain("No Style Construction preview is available", script, StringComparison.Ordinal);
+        Assert.DoesNotContain("Failed to load Style Construction preview", script, StringComparison.Ordinal);
+        // The read-only endpoint is untouched by the wording change.
+        Assert.Contains("'/construction-preview'", script, StringComparison.Ordinal);
+
+        var domScript = """
+            const fs = require('fs'), vm = require('vm'), assert = require('assert');
+            let loaded;
+            const summary = {textContent: 'Style Construction preview'};
+            const container = {textContent: '', innerHTML: '', children: [],
+                appendChild(node) {this.children.push(node);}, addEventListener() {}};
+            const details = {children: [summary, container],
+                getElementsByTagName(tag) {return tag === 'summary' ? [summary] : [];},
+                insertBefore(node, ref) {
+                    const index = this.children.indexOf(ref);
+                    if (index < 0) this.children.push(node); else this.children.splice(index, 0, node);
+                    return node;
+                }};
+            container.parentElement = details;
+            let note = null;
+            global.document = {
+                querySelector: () => ({dataset: {trackId: '42'}}),
+                getElementById: id => id === 'pgTrackConstruction' ? container
+                    : id === 'pgConstructionRulesNote' ? note : null,
+                createElement: tag => ({tagName: tag.toUpperCase(), textContent: '', id: '', className: ''}),
+                addEventListener: (event, cb) => {if (event === 'DOMContentLoaded') loaded = cb;}
+            };
+            global.loadTrackAnalysisPage = async () => {};
+            vm.runInThisContext(fs.readFileSync(process.argv[1], 'utf8'));
+
+            loaded();
+            assert.equal(summary.textContent, 'Style Construction evidence');
+            note = details.children.find(node => node.id === 'pgConstructionRulesNote');
+            assert(note, 'the construction rules note was not inserted');
+            assert.equal(note.className, 'pg-muted');
+            assert.equal(note.textContent,
+                'Construction rules are managed in Genre Intelligence > Style Construction.');
+            assert.strictEqual(details.children.indexOf(note), 1);
+            loaded();
+            assert.equal(details.children.filter(node => node.id === 'pgConstructionRulesNote').length, 1);
+            """;
+        var start = new ProcessStartInfo("node") { RedirectStandardError = true, RedirectStandardOutput = true };
+        start.ArgumentList.Add("-e"); start.ArgumentList.Add(domScript);
+        start.ArgumentList.Add(Path.Combine(
+            ResolveRoot(), "DeezSpoTag.Web/wwwroot/js/library-track-analysis-page.js"));
+        using var process = Process.Start(start)!;
+        var error = process.StandardError.ReadToEnd(); process.WaitForExit();
+        Assert.True(process.ExitCode == 0, error);
     }
 
     [Fact]
@@ -1499,7 +1819,10 @@ public sealed class GenreIntelligenceAutoTagTest
                 await connection.OpenAsync();
                 await using (var drop = connection.CreateCommand())
                 {
-                    drop.CommandText = "DROP TABLE personal_genre_snapshot; DROP TABLE personal_genre_mapping; DROP TABLE personal_genre_rule; DROP TABLE personal_genre_settings;";
+                    // Decisions and their marker are part of the current shape
+                    // too: an installation from before that migration has neither,
+                    // so both must be removed to emulate it faithfully.
+                    drop.CommandText = "DROP TABLE personal_genre_snapshot; DROP TABLE personal_genre_mapping; DROP TABLE personal_genre_rule; DROP TABLE personal_genre_settings; DROP TABLE personal_genre_decision; DELETE FROM personal_genre_migration WHERE name = 'style-construction-decisions-v1';";
                     await drop.ExecuteNonQueryAsync();
                 }
 

@@ -38,6 +38,9 @@ public sealed class PersonalGenreCatalog
 
     private readonly IReadOnlyDictionary<string, PersonalGenreTaxon> _byId;
     private readonly IReadOnlyDictionary<string, IReadOnlyList<CatalogEntry>> _byLookup;
+    // A merge hides the source taxon but its id remains in saved decisions,
+    // locks and preferences. Redirects keep TryGetById effective for those ids.
+    private readonly IReadOnlyDictionary<string, string> _mergedIds;
 
     /// <summary>
     /// The shared read-only catalog: built-ins plus the researched vocabulary.
@@ -56,6 +59,7 @@ public sealed class PersonalGenreCatalog
     {
         var baseCatalog = Base.Value;
         _byId = baseCatalog.ById;
+        _mergedIds = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         Taxa = baseCatalog.Taxa;
 
         if (customTaxa is null || customTaxa.Count == 0)
@@ -65,7 +69,9 @@ public sealed class PersonalGenreCatalog
             _byLookup = baseCatalog.Lookup;
             if (edits is { Count: > 0 })
             {
-                var edited = ApplyEdits(Taxa.ToList(), edits);
+                _mergedIds = BuildMergeRedirects(Taxa, edits);
+                var edited = ApplyEdits(Taxa.ToList(), edits, _mergedIds);
+                EnsureParentGraphIsSafe(edited);
                 _byLookup = BuildLookup(edited, new HashSet<string>(StringComparer.OrdinalIgnoreCase));
                 _byId = edited.ToDictionary(item => item.Id, StringComparer.OrdinalIgnoreCase);
                 Taxa = edited;
@@ -108,9 +114,11 @@ public sealed class PersonalGenreCatalog
         // the same key.
         if (edits is { Count: > 0 })
         {
-            merged = ApplyEdits(merged, edits);
+            _mergedIds = BuildMergeRedirects(merged, edits);
+            merged = ApplyEdits(merged, edits, _mergedIds);
         }
 
+        EnsureParentGraphIsSafe(merged);
         _byLookup = BuildLookup(merged, customIds);
         _byId = merged.ToDictionary(item => item.Id, StringComparer.OrdinalIgnoreCase);
         Taxa = merged;
@@ -121,9 +129,71 @@ public sealed class PersonalGenreCatalog
     /// An unknown parent is ignored. A merge keeps the source name as an alias of
     /// the target and removes the source from the effective catalog.
     /// </summary>
+    /// <summary>
+    /// Resolves each merge to its final destination. A chain such as A to B to C
+    /// must leave every saved reference to A or B pointing at C.
+    /// </summary>
+    private static Dictionary<string, string> BuildMergeRedirects(
+        IReadOnlyList<PersonalGenreTaxon> taxa,
+        IReadOnlyList<PersonalGenreTermEdit> edits)
+    {
+        var knownIds = taxa.Select(taxon => taxon.Id)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var redirects = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var edit in edits)
+        {
+            if (string.IsNullOrWhiteSpace(edit.TaxonId)
+                || string.IsNullOrWhiteSpace(edit.MergedInto)
+                || string.Equals(edit.TaxonId, edit.MergedInto, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { edit.TaxonId.Trim() };
+            var target = edit.MergedInto.Trim();
+            while (true)
+            {
+                if (!seen.Add(target))
+                {
+                    throw new InvalidOperationException(
+                        $"Merge chain cycle: {string.Join(" -> ", seen)}.");
+                }
+                var next = edits.FirstOrDefault(item =>
+                    !string.IsNullOrWhiteSpace(item.TaxonId)
+                    && !string.IsNullOrWhiteSpace(item.MergedInto)
+                    && string.Equals(item.TaxonId, target, StringComparison.OrdinalIgnoreCase)
+                    && !string.Equals(item.TaxonId, item.MergedInto, StringComparison.OrdinalIgnoreCase));
+                if (next is null)
+                {
+                    break;
+                }
+                target = next.MergedInto.Trim();
+            }
+            redirects[edit.TaxonId.Trim()] = target;
+        }
+
+        // A redirect to an id that is not in the effective taxonomy would leave
+        // the source listed but unresolvable. Reject the whole edit instead.
+        foreach (var (source, destination) in redirects)
+        {
+            if (!knownIds.Contains(source))
+            {
+                throw new InvalidOperationException(
+                    $"Merge source '{source}' is not in the effective taxonomy.");
+            }
+            if (!knownIds.Contains(destination))
+            {
+                throw new InvalidOperationException(
+                    $"Merge destination '{destination}' is not in the effective taxonomy.");
+            }
+        }
+        return redirects;
+    }
+
     private static List<PersonalGenreTaxon> ApplyEdits(
         List<PersonalGenreTaxon> merged,
-        IReadOnlyList<PersonalGenreTermEdit> edits)
+        IReadOnlyList<PersonalGenreTermEdit> edits,
+        IReadOnlyDictionary<string, string> redirects)
     {
         foreach (var edit in edits)
         {
@@ -140,14 +210,48 @@ public sealed class PersonalGenreCatalog
             }
 
             var taxon = merged[index];
+            var mergeTarget = redirects.TryGetValue(edit.TaxonId, out var finalTarget)
+                ? finalTarget
+                : edit.MergedInto;
             if (!string.IsNullOrWhiteSpace(edit.MergedInto)
-                && merged.Any(item => string.Equals(item.Id, edit.MergedInto, StringComparison.OrdinalIgnoreCase)))
+                && !string.Equals(edit.TaxonId, edit.MergedInto, StringComparison.OrdinalIgnoreCase)
+                && merged.Any(item => string.Equals(item.Id, mergeTarget, StringComparison.OrdinalIgnoreCase)))
             {
                 var targetIndex = merged.FindIndex(item =>
-                    string.Equals(item.Id, edit.MergedInto, StringComparison.OrdinalIgnoreCase));
+                    string.Equals(item.Id, mergeTarget, StringComparison.OrdinalIgnoreCase));
                 var target = merged[targetIndex];
-                var aliases = (target.Aliases ?? []).Append(taxon.Name).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+                // Every spelling of the source stays recognizable as an alias of
+                // the target. Its id matters too: saved decisions and locks still
+                // name the source id and must keep resolving after the merge.
+                var aliases = (target.Aliases ?? [])
+                    .Concat([taxon.Name, taxon.Id])
+                    .Concat(taxon.Aliases ?? [])
+                    .Where(value => !string.IsNullOrWhiteSpace(value))
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .ToArray();
                 merged[targetIndex] = target with { Aliases = aliases };
+
+                // Children move to the target as well. Leaving a child pointing at
+                // the removed id would make it unresolvable and fail the effective
+                // parent-graph guard.
+                for (var childIndex = 0; childIndex < merged.Count; childIndex++)
+                {
+                    var child = merged[childIndex];
+                    if (child.ParentIds is null)
+                    {
+                        continue;
+                    }
+                    var rewrittenParents = child.ParentIds
+                        .Select(parent => redirects.TryGetValue(parent, out var destination) ? destination : parent)
+                        .Distinct(StringComparer.OrdinalIgnoreCase)
+                        .ToArray();
+                    if (rewrittenParents.SequenceEqual(child.ParentIds, StringComparer.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+                    merged[childIndex] = child with { ParentIds = rewrittenParents };
+                }
+
                 merged.RemoveAt(index);
                 continue;
             }
@@ -155,15 +259,13 @@ public sealed class PersonalGenreCatalog
             var name = taxon.Name;
             var renameRefused = false;
             var aliasList = (taxon.Aliases ?? []).ToList();
-            if (!string.IsNullOrWhiteSpace(edit.OriginalName)
-                && (string.Equals(edit.OriginalName, taxon.Name, StringComparison.OrdinalIgnoreCase)
-                    || aliasList.Any(alias => string.Equals(alias, edit.OriginalName, StringComparison.OrdinalIgnoreCase))))
+            if (!string.IsNullOrWhiteSpace(edit.OriginalName))
             {
                 if (!string.Equals(edit.OriginalName, taxon.Name, StringComparison.Ordinal))
                 {
-                    // A rename must not hide another canonical term. If the alias the
-                    // user promotes is also a different term's name (or id), the
-                    // spelling choice is refused and both terms keep their spelling.
+                    // A new Original name or promoted alias must not hide another
+                    // term's name, id or alias. The spelling choice is refused and
+                    // both terms keep their spelling when that would happen.
                     // The resolver is built on every read path, so a stale or
                     // colliding saved edit degrades to "no rename" here rather than
                     // breaking recognition; the vocabulary editor validates the same
@@ -172,7 +274,8 @@ public sealed class PersonalGenreCatalog
                     renameRefused = merged.Any(other =>
                         !string.Equals(other.Id, taxon.Id, StringComparison.OrdinalIgnoreCase)
                         && (Normalize(other.Name) == collideName
-                            || Normalize(other.Id) == collideName));
+                            || Normalize(other.Id) == collideName
+                            || (other.Aliases ?? []).Any(alias => Normalize(alias) == collideName)));
                     if (!renameRefused)
                     {
                         aliasList.RemoveAll(alias => string.Equals(alias, edit.OriginalName, StringComparison.OrdinalIgnoreCase));
@@ -190,6 +293,14 @@ public sealed class PersonalGenreCatalog
                     .Where(alias => !string.Equals(alias, name, StringComparison.OrdinalIgnoreCase))
                     .Distinct(StringComparer.OrdinalIgnoreCase)
                     .ToList();
+            }
+
+            // A successful rename always keeps the previous Original name as an
+            // alias, even when the incoming edit supplied its own alias list.
+            if (!string.Equals(name, taxon.Name, StringComparison.Ordinal)
+                && aliasList.All(alias => !string.Equals(alias, taxon.Name, StringComparison.OrdinalIgnoreCase)))
+            {
+                aliasList.Insert(0, taxon.Name);
             }
 
             if (renameRefused
@@ -212,12 +323,23 @@ public sealed class PersonalGenreCatalog
                     .ToArray();
             }
 
-            merged[index] = taxon with
+            // A kind override is a change to the vocabulary itself, so every
+            // consumer of the catalog (classification, cleanup, preview and file
+            // writing) sees it. Substyle is a legacy storage value and is mapped
+            // to Style by NormalizeTaxon rather than being emitted as a kind.
+            var kind = taxon.Kind;
+            if (edit.Kind is { } requested && Enum.IsDefined(requested))
+            {
+                kind = requested;
+            }
+
+            merged[index] = NormalizeTaxon(taxon with
             {
                 Name = name,
+                Kind = kind,
                 Aliases = aliasList.Count == 0 ? null : aliasList,
                 ParentIds = parents is { Count: 0 } ? null : parents
-            };
+            });
         }
 
         return merged;
@@ -227,7 +349,14 @@ public sealed class PersonalGenreCatalog
     public IReadOnlyList<PersonalGenreTaxon> Taxa { get; }
 
     public bool TryGetById(string? id, out PersonalGenreTaxon taxon)
-        => _byId.TryGetValue(id?.Trim() ?? string.Empty, out taxon!);
+    {
+        var key = id?.Trim() ?? string.Empty;
+        if (_mergedIds.TryGetValue(key, out var destination))
+        {
+            key = destination;
+        }
+        return _byId.TryGetValue(key, out taxon!);
+    }
 
     public bool TryMatch(string? value, out PersonalGenreTaxon taxon)
         => TryMatch(value, out taxon, out _);
@@ -244,9 +373,9 @@ public sealed class PersonalGenreCatalog
     public bool TryMatch(string? value, out PersonalGenreTaxon taxon, out CatalogMatch match)
     {
         var lookup = LookupLabel(value);
-        if (lookup.Status == LabelLookupStatus.Unique
-            && _byLookup.TryGetValue(Normalize(value), out var entries))
+        if (lookup.Status == LabelLookupStatus.Unique)
         {
+            var entries = EntriesFor(value);
             var entry = entries[0];
             taxon = entry.Taxon;
             match = new CatalogMatch(entry.IsCustom, entry.MatchedValue, entry.MatchedAlias);
@@ -263,7 +392,8 @@ public sealed class PersonalGenreCatalog
     /// </summary>
     public LabelLookup LookupLabel(string? value)
     {
-        if (!_byLookup.TryGetValue(Normalize(value), out var entries) || entries.Count == 0)
+        var entries = EntriesFor(value);
+        if (entries.Count == 0)
         {
             return new LabelLookup(LabelLookupStatus.None, []);
         }
@@ -274,6 +404,14 @@ public sealed class PersonalGenreCatalog
             .ToList();
         var status = candidates.Count == 1 ? LabelLookupStatus.Unique : LabelLookupStatus.Ambiguous;
         return new LabelLookup(status, candidates);
+    }
+
+    private IReadOnlyList<CatalogEntry> EntriesFor(string? value)
+    {
+        if (!_byLookup.TryGetValue(Normalize(value), out var entries)) return [];
+        if (value is null || value.IndexOfAny([',', ';']) < 0) return entries;
+        return entries.Where(entry => entry.MatchedValue.IndexOfAny([',', ';']) >= 0
+            || entry.MatchedValue.IndexOfAny(['/', '\\']) < 0).ToArray();
     }
 
     /// <summary>Every lookup key that names more than one taxon, with the match path of each.</summary>
@@ -351,10 +489,26 @@ public sealed class PersonalGenreCatalog
             taxon = taxon with { Kind = PersonalGenreTaxonKind.Style };
         }
 
-        return taxon.ContextOnly
+        var normalized = taxon.ContextOnly
            && taxon.Kind is PersonalGenreTaxonKind.Genre or PersonalGenreTaxonKind.Style
             ? taxon with { Kind = PersonalGenreTaxonKind.Context }
             : taxon;
+
+        // Different spellings of one reference (Rap/Hip-Hop and Rap/Hip-hop,
+        // Hip-Hop and Hip Hop) reduce to the same lookup key. Keeping every
+        // spelling renders the same chip several times, so keep the first one.
+        if (normalized.Aliases is { Count: > 1 })
+        {
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            var aliases = normalized.Aliases
+                .Where(alias => !string.IsNullOrWhiteSpace(alias))
+                .Where(alias => !string.Equals(alias, normalized.Name, StringComparison.OrdinalIgnoreCase))
+                .Where(alias => seen.Add(Normalize(alias)))
+                .ToArray();
+            normalized = normalized with { Aliases = aliases.Length == 0 ? null : aliases };
+        }
+
+        return normalized;
     }
 
     /// <summary>
@@ -601,36 +755,15 @@ public sealed class PersonalGenreCatalog
     private static void EnsureParentGraphIsSafe(IReadOnlyList<PersonalGenreTaxon> taxa)
     {
         var byId = taxa.ToDictionary(item => item.Id, StringComparer.OrdinalIgnoreCase);
-        var state = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-        var stack = new List<string>();
-
-        foreach (var taxon in taxa)
-        {
-            if (taxon.Kind is PersonalGenreTaxonKind.Genre or PersonalGenreTaxonKind.Style)
+        GenreGraphGuard.EnsureAcyclic(
+            taxa.Where(taxon => taxon.Kind is PersonalGenreTaxonKind.Genre or PersonalGenreTaxonKind.Style)
+                .Select(taxon => taxon.Id),
+            id =>
             {
-                Visit(taxon.Id);
-            }
-        }
-
-        void Visit(string id)
-        {
-            if (state.TryGetValue(id, out var mark))
-            {
-                if (mark == 1)
+                if (!byId.TryGetValue(id, out var taxon) || taxon.ParentIds is null)
                 {
-                    var start = stack.FindIndex(item => string.Equals(item, id, StringComparison.OrdinalIgnoreCase));
-                    var cycle = start < 0 ? stack.Append(id) : stack.Skip(start).Append(id);
-                    throw new InvalidOperationException(
-                        "Effective taxonomy parent cycle: " + string.Join(" -> ", cycle) + ".");
+                    return Array.Empty<string>();
                 }
-
-                return;
-            }
-
-            state[id] = 1;
-            stack.Add(id);
-            if (byId.TryGetValue(id, out var taxon) && taxon.ParentIds is not null)
-            {
                 foreach (var parentId in taxon.ParentIds)
                 {
                     if (!byId.TryGetValue(parentId, out var parent))
@@ -638,21 +771,17 @@ public sealed class PersonalGenreCatalog
                         throw new InvalidOperationException(
                             $"Taxonomy term '{id}' parents '{parentId}', which is not in the effective taxonomy.");
                     }
-
                     if (parent.Kind is not (PersonalGenreTaxonKind.Genre or PersonalGenreTaxonKind.Style))
                     {
                         throw new InvalidOperationException(
                             $"Taxonomy term '{id}' parents '{parentId}', which is not a Genre or Style.");
                     }
-
-                    Visit(parentId);
                 }
-            }
-
-            stack.RemoveAt(stack.Count - 1);
-            state[id] = 2;
-        }
+                return taxon.ParentIds;
+            },
+            cycle => "Effective taxonomy parent cycle: " + string.Join(" -> ", cycle) + ".");
     }
+
 
     /// <summary>
     /// Builds the value lookup.

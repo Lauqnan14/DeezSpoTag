@@ -413,6 +413,20 @@ public sealed class GenreIntelligenceWriteCorrectnessTest : IDisposable
     }
 
     [Fact]
+    public void VerificationFailsWhenTheExpectedCapitalizationWasNotWritten()
+    {
+        var path = CreateAudio(".flac");
+        SetRawValues(path, "STYLE", "alternative ccm");
+        var plan = GenreSemanticTagIo.PlanFields(Resolution(styles: ["Alternative CCM"]));
+        var problems = GenreSemanticTagIo.VerifyWrittenFields(
+            path, ".flac", "STYLE", plan, new AutoTagGenreIntelligenceSettings(), new HashSet<string> { "style" });
+
+        var report = Assert.Single(problems);
+        Assert.Contains("unexpected: [alternative ccm]", report);
+        Assert.Contains("missing: [Alternative CCM]", report);
+    }
+
+    [Fact]
     public void VerificationFailsWhenStyleRepeats()
     {
         var path = CreateAudio(".flac");

@@ -151,7 +151,7 @@
         { tag: "title", label: "Title" },
         { tag: "version", label: "Version" },
         { tag: "remixer", label: "Remixers", tooltip: "Explicit remix credits from verified providers, including shared Shazam Song Details", sharedSongDetails: true },
-        { tag: "genre", label: "Genre", tooltip: "Shared across enabled providers, including Last.fm, Boomplay, Spotify, Deezer, Discogs, Bandcamp, and Beatport." },
+        { tag: "genre", label: "Genre", tooltip: "Shared across enabled providers, including Last.fm, Spotify, Deezer, Discogs, Bandcamp, and Beatport." },
         { tag: "style", label: "Style / Subgenre", tooltip: "Shared across enabled providers, including classified Last.fm tags, Discogs, Bandcamp, and Beatport." },
         { tag: "label", label: "Label" },
         { tag: "releaseId", label: "Release ID" },
@@ -173,7 +173,7 @@
         { tag: "danceability", label: "Danceability", tooltip: "Verified Shazam song analysis; respects the independent overwrite selection.", sharedSongDetails: true },
         { tag: "energy", label: "Energy", tooltip: "Verified Shazam song analysis; respects the independent overwrite selection.", sharedSongDetails: true },
         { tag: "key", label: "Key" },
-        { tag: "mood", label: "Mood", tooltip: "Shared across enabled providers. Last.fm supplies controlled community mood tags; Boomplay supplies editorial moods." },
+        { tag: "mood", label: "Mood", tooltip: "Shared across enabled providers. Last.fm supplies controlled community mood tags." },
         { tag: "activity", label: "Activity", tooltip: "Activity tags such as workout, reading, and sleeping." },
         { tag: "catalogNumber", label: "Catalog Number" },
         { tag: "trackNumber", label: "Track Number" },
@@ -426,13 +426,11 @@
     const SOURCE_LABELS = new Map([
         ["lastfm", "Last.fm"],
         ["shazam", "Shazam"],
-        ["boomplay", "Boomplay"],
         ...LYRICS_PROVIDER_REGISTRY.map((provider) => [provider.id, provider.label])
     ]);
     const PROVIDER_PLATFORM_IDS = Object.freeze(Object.assign({
         lastfm: Object.freeze(["lastfm"]),
-        shazam: Object.freeze(["shazam"]),
-        boomplay: Object.freeze(["boomplay"])
+        shazam: Object.freeze(["shazam"])
     }, Object.fromEntries(LYRICS_PROVIDER_REGISTRY.map((provider) => [
         provider.id,
         Object.freeze([provider.id, ...(provider.aliases || [])])
@@ -2692,7 +2690,6 @@
     // kept in separate columns. See autotag.js renderPlatformOptions and
     // .autotag-platform-options in autotag.css.
     const TECHNICAL_PLATFORM_ORDER = Object.freeze([
-        "boomplay",
         "lastfm",
         "discogs",
         "deezer",
@@ -3081,6 +3078,17 @@
         renderPlatformOptions();
     }
 
+    // The vocabulary panel is the home of the profile run settings. It starts
+    // expanded while Genre Intelligence is off, so the settings are discoverable;
+    // an enabled profile collapses it to keep the vocabulary table in view.
+    function syncVocabularyDisclosureToGenreEnablement() {
+        const details = document.getElementById("pgTaxonDetails");
+        if (!details) {
+            return;
+        }
+        details.open = state.config?.genreIntelligence?.enabled !== true;
+    }
+
     function loadConfigToUI() {
         ensureCustomDefaults();
         ensurePlatformCustomDefaults();
@@ -3110,8 +3118,9 @@
         };
 
         const genreIntelligence = state.config.genreIntelligence || {};
+        // The retired genre limit has no profile runtime control any more, so
+        // there is no field to restore it into. Old profiles keep their value.
         setChecked("autotagGenreIntelligenceEnabled", genreIntelligence.enabled === true);
-        el("autotagGenreIntelligenceMaxGenres").value = genreIntelligence.maxGenres ?? 3;
         setChecked("autotagGenreIntelligenceProviderFallback", genreIntelligence.preserveUnmappedTags !== false);
         setChecked("autotagGenreIntelligenceIncludeParents", genreIntelligence.includeParentGenres === true);
         setChecked("autotagGenreIntelligenceWriteContext", genreIntelligence.writeContext === true);
@@ -3243,7 +3252,7 @@
         loadItunesArtOptions();
         storeSelectedPlatforms();
         updateEnhancementRunScopeState();
-        refreshRecentDownloadTargetHint();
+        bindRecentDownloadTargetHint();
     }
 
     function normalizeStoredProfileId(value) {
@@ -4140,9 +4149,13 @@
     }
 
     function readConfigFromUI() {
+        // The retired genre limit is no longer exposed in the profile runtime
+        // card. Carry the stored value forward so saving an old profile does not
+        // overwrite it with a default; the value is not applied to a run.
+        const storedGenreIntelligence = state.config.genreIntelligence || {};
         state.config.genreIntelligence = {
             enabled: el("autotagGenreIntelligenceEnabled")?.checked === true,
-            maxGenres: Math.max(1, Math.min(10, Number(el("autotagGenreIntelligenceMaxGenres")?.value) || 3)),
+            maxGenres: storedGenreIntelligence.maxGenres ?? 3,
             preserveUnmappedTags: el("autotagGenreIntelligenceProviderFallback")?.checked !== false,
             includeParentGenres: el("autotagGenreIntelligenceIncludeParents")?.checked === true,
             writeSubstyle: false,
@@ -5068,6 +5081,22 @@
             }
             updateEnhancementRunScopeState();
         }
+    }
+
+    /// The hint needs the whole download queue (over 100 KB), which is pointless
+    /// until the user actually looks at the recent-run button.
+    function bindRecentDownloadTargetHint() {
+        const button = el("runSelectedEnhancementSectionsRecent");
+        if (!button || button.dataset.recentHintBound === "true") {
+            return;
+        }
+        button.dataset.recentHintBound = "true";
+        const load = () => {
+            delete button.dataset.recentHintBound;
+            void refreshRecentDownloadTargetHint();
+        };
+        button.addEventListener("pointerenter", load, { once: true });
+        button.addEventListener("focus", load, { once: true });
     }
 
     async function refreshRecentDownloadTargetHint() {
@@ -6788,11 +6817,10 @@
 
     async function loadLyricsSettings() {
         try {
-            const response = await fetch("/api/settings");
-            if (!response.ok) {
-                throw new Error(`HTTP ${response.status}`);
-            }
-            const data = await response.json();
+            const shared = globalThis.DeezSpoTagSharedSettings?.get?.();
+            const data = shared
+                ? await shared
+                : await (await fetch("/api/settings")).json();
             state.settingsCache = data?.settings || null;
             setAnimatedArtworkFormatControls(state.settingsCache?.animatedArtworkFormats || "mp4");
             setArtworkFormatControls(state.settingsCache?.localArtworkFormat || "jpg");
@@ -8306,6 +8334,7 @@
         refreshDownloadTagsForSource();
         ensurePlatformCustomDefaults();
         await initialProfilesLoad;
+        syncVocabularyDisclosureToGenreEnablement();
         await initAutoTagDefaultsPanel();
         await resumeFolderUniformityRunIfNeeded();
         const recoveredJobId = await resolveActiveAutoTagJobId();

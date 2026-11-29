@@ -182,13 +182,10 @@ public sealed class SecurityHardeningGuardrailTest
 
     private static readonly string[] BlockingWaitAllowlist =
     {
-        "EngineProcessorResolutionTest.cs",
-        "GenreRegionUiGuardrailTest.cs",
         "LibraryConfigStore.cs",
         "ShazamRecognitionService.cs",
         "SoulseekConnectionService.cs",
-        "SoulseekConnectionServiceTest.cs",
-        "SoulseekPeerSearchResolutionGuardrailTest.cs"
+        "SoulseekConnectionServiceTest.cs"
     };
 
     /// <summary>

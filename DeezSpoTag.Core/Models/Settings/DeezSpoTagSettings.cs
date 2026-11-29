@@ -499,6 +499,7 @@ public sealed class GenreTagAliasRule
 {
     public string Alias { get; set; } = string.Empty;
     public string Canonical { get; set; } = string.Empty;
+    public bool Enabled { get; set; } = true;
 }
 
 /// <summary>The old configuration payload, isolated from current runtime preferences.</summary>
@@ -549,11 +550,31 @@ public sealed record GenreNormalizationOptions
     /// <summary>Whether the user's spelling preferences are applied.</summary>
     public bool Enabled { get; init; }
 
-    /// <summary>Alias lookup, or empty when normalization is off.</summary>
+    /// <summary>Alias lookup for enabled legacy rules and explicit vocabulary spellings.</summary>
     public IReadOnlyDictionary<string, string> AliasMap { get; init; } =
         new Dictionary<string, string>(StringComparer.Ordinal);
 
+    /// <summary>
+    /// Lookup keys for whole values the effective vocabulary recognizes. These
+    /// keep preferred spellings such as "R and B" and canonical terms such as
+    /// "R&amp;B" atomic when a writer expands composite tags.
+    /// </summary>
+    public IReadOnlySet<string> AtomicKeys { get; init; } =
+        new HashSet<string>(StringComparer.Ordinal);
+
+    public bool IsAtomic(string? value)
+        => !string.IsNullOrWhiteSpace(value)
+           && GenreTagAliasNormalizer.CanUseWholeAlias(value, AliasMap)
+           && AtomicKeys.Contains(GenreTagAliasNormalizer.ToLookupKey(value));
+
     public IReadOnlyList<string> BlockList { get; init; } = GenreTagAliasNormalizer.DefaultBlockedGenres;
+
+    /// <summary>
+    /// Shared-word spelling preferences. These are applied by every writer, not
+    /// only by the AutoTag terminal stage, so a user's choice is written
+    /// consistently wherever a genre tag is saved.
+    /// </summary>
+    public IReadOnlyList<GenreSpellingConventionOption> SpellingConventions { get; init; } = [];
 }
 
 /// <summary>

@@ -102,6 +102,9 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
     private const string TtmlExtension = ".ttml";
     private const string ShazamPlatform = "shazam";
     private const string LyricsPlatform = "lyrics";
+    private const string GenreIntelligencePlatform = "genre-intelligence";
+    private const string RejectedOutcome = "rejected";
+    private const string ProviderErrorOutcome = "provider_error";
     private const string UnknownArtist = "Unknown Artist";
     private const string MultiArtistSeparatorDefault = "default";
     private const string MultiArtistSeparatorNothing = "nothing";
@@ -536,7 +539,6 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
     private readonly SoundcloudMatcher _soundcloudMatcher;
     private readonly ShazamMatcher _shazamMatcher;
     private readonly ShazamRecognitionService _shazamRecognitionService;
-    private readonly AppleLyricsService _appleLyricsService;
     private readonly AppleMusicCatalogService _appleMusicCatalogService;
     private readonly DownloadLyricsService _downloadLyricsService;
     private readonly DeezSpoTagSettingsService _settingsService;
@@ -577,7 +579,6 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
         _soundcloudMatcher = collaborators.SoundcloudMatcher;
         _shazamMatcher = collaborators.ShazamMatcher;
         _shazamRecognitionService = collaborators.ShazamRecognitionService;
-        _appleLyricsService = collaborators.AppleLyricsService;
         _appleMusicCatalogService = collaborators.AppleMusicCatalogService;
         _downloadLyricsService = collaborators.DownloadLyricsService;
         _settingsService = collaborators.SettingsService;

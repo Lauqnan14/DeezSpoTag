@@ -18,6 +18,21 @@ public sealed class GenreTaxonomyCatalogTest
 {
     private static ResearchedGenreCatalog Catalog => ResearchedGenreCatalog.Current;
 
+    [Fact]
+    public void StreamingHipHopReferencesAreAliasesOfOneGenre()
+    {
+        var catalog = PersonalGenreCatalog.Default;
+        foreach (var value in new[] { "Rap/Hip-Hop", "Hip-Hop/Rap" })
+        {
+            Assert.True(catalog.TryMatch(value, out var matched));
+            Assert.Equal("hip-hop", matched.Id);
+            Assert.Equal(PersonalGenreTaxonKind.Genre, matched.Kind);
+        }
+
+        Assert.True(catalog.TryMatch("Rap", out var rap));
+        Assert.Equal("rap", rap.Id);
+    }
+
     /// <summary>
     /// The resource must actually be embedded, so a shipped build cannot silently
     /// lose the vocabulary and start preserving values it should now classify.
@@ -36,10 +51,16 @@ public sealed class GenreTaxonomyCatalogTest
     [Fact]
     public void TheCatalogCarriesItsSourceProvenance()
     {
-        Assert.Equal("researched-master-2026-11-10-v8", Catalog.Version);
+        Assert.Equal("researched-master-2026-11-28-v17", Catalog.Version);
         Assert.Equal(64, Catalog.SourceSha256.Length);
         Assert.All(Catalog.SourceSha256, character => Assert.Contains(character, "0123456789abcdef"));
-        Assert.Equal(8, Catalog.Sources.Count);
+        Assert.Equal(10, Catalog.Sources.Count);
+        Assert.Contains(Catalog.Sources, source => source.Role == "research-vocabulary"
+            && source.File == "DeezSpoTag_Genre_Intelligence_Taxonomy_Research_v170.xlsx"
+            && source.Sha256 == "97a6da2cf8b1d3222e1b2216c1437736bd84d3a95eedd48e1b456e8dce4059d3");
+        Assert.Contains(Catalog.Sources, source => source.Role == "research-vocabulary"
+            && source.File == "DeezSpoTag_Alternative_Indie_Research_v170.xlsx"
+            && source.Sha256 == "ffadafcf2841adf088db48d4953a5008d10334ec496d224b41544d30011d1e24");
         Assert.Contains(Catalog.Sources, source => source.Role == "regional-vocabulary"
             && source.File == "global-taxonomy-v123-latam-q.xlsx");
         Assert.Contains(Catalog.Sources, source => source.Role == "regional-vocabulary"
@@ -109,17 +130,17 @@ public sealed class GenreTaxonomyCatalogTest
     [Fact]
     public void TheCatalogHoldsTheResearchedGenreAndStyleCounts()
     {
-        Assert.Equal(1460, Catalog.Genres);
-        Assert.Equal(2699, Catalog.Styles);
-        Assert.Equal(4159, Catalog.Terms.Count);
-        Assert.Equal(2644, Catalog.ParentEdges);
-        Assert.Equal(660, Catalog.MultiParentTerms);
+        Assert.Equal(1462, Catalog.Genres);
+        Assert.Equal(2711, Catalog.Styles);
+        Assert.Equal(4173, Catalog.Terms.Count);
+        Assert.Equal(2664, Catalog.ParentEdges);
+        Assert.Equal(665, Catalog.MultiParentTerms);
         var diff = Catalog.ImportDiff;
         Assert.NotNull(diff);
-        Assert.Equal("researched-master-2026-11-07-v7", diff!.PreviousVersion);
-        Assert.Equal(41, diff.TermsAdded);
+        Assert.Equal("researched-master-2026-11-27-v9", diff!.PreviousVersion);
+        Assert.Equal(3, diff.TermsAdded);
         Assert.Equal(0, diff.TermsRemoved);
-        Assert.True(Catalog.Terms.Any(term => term.Regions.Contains("europe")));
+        Assert.Contains(Catalog.Terms, term => term.Regions.Contains("europe"));
         Assert.True(Catalog.TryGetById("kapuka", out var kapuka));
         Assert.Contains("Boomba", kapuka.Aliases);
         Assert.Contains("nairobi", kapuka.Research?.Places!);

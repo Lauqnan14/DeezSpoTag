@@ -50,24 +50,47 @@ public sealed class MusicBrainzMatcher
             resolvedConfig.PreferredPrimaryType = matchingConfig.PreferredReleaseType;
         var preferences = MusicBrainzPreferences.FromConfig(resolvedConfig);
 
-        if (resolvedConfig.MatchById)
+        var identityMatch = await TryMatchByConfiguredIdentityAsync(info, matchingConfig, resolvedConfig, preferences, cancellationToken).ConfigureAwait(false);
+        if (identityMatch != null)
         {
-            var byIdResult = await TryMatchRecordingIdAsync(info, matchingConfig, resolvedConfig, preferences, cancellationToken);
+            return identityMatch;
+        }
+
+        return await TryMatchByTextAsync(info, matchingConfig, resolvedConfig, preferences, matchStartedAt, cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task<AutoTagMatchResult?> TryMatchByConfiguredIdentityAsync(
+        AutoTagAudioInfo info,
+        AutoTagMatchingConfig matchingConfig,
+        MusicBrainzMatchConfig config,
+        MusicBrainzPreferences preferences,
+        CancellationToken cancellationToken)
+    {
+        if (config.MatchById)
+        {
+            var byIdResult = await TryMatchRecordingIdAsync(info, matchingConfig, config, preferences, cancellationToken).ConfigureAwait(false);
             if (byIdResult != null)
             {
                 return byIdResult;
             }
         }
 
-        if (resolvedConfig.UseIsrcFirst && !string.IsNullOrWhiteSpace(info.Isrc))
+        if (config.UseIsrcFirst && !string.IsNullOrWhiteSpace(info.Isrc))
         {
-            var isrcResult = await TryMatchIsrcAsync(info, matchingConfig, resolvedConfig, preferences, cancellationToken);
-            if (isrcResult != null)
-            {
-                return isrcResult;
-            }
+            return await TryMatchIsrcAsync(info, matchingConfig, config, preferences, cancellationToken).ConfigureAwait(false);
         }
 
+        return null;
+    }
+
+    private async Task<AutoTagMatchResult?> TryMatchByTextAsync(
+        AutoTagAudioInfo info,
+        AutoTagMatchingConfig matchingConfig,
+        MusicBrainzMatchConfig config,
+        MusicBrainzPreferences preferences,
+        DateTimeOffset matchStartedAt,
+        CancellationToken cancellationToken)
+    {
         var queries = BuildQueries(info).ToList();
         for (var queryIndex = 0; queryIndex < queries.Count; queryIndex++)
         {
@@ -76,26 +99,26 @@ public sealed class MusicBrainzMatcher
                 break;
             }
 
-            var results = await _client.SearchAsync(queries[queryIndex], resolvedConfig.SearchLimit, cancellationToken);
+            var results = await _client.SearchAsync(queries[queryIndex], config.SearchLimit, cancellationToken).ConfigureAwait(false);
             if (results?.Recordings is null || results.Recordings.Count == 0)
             {
                 continue;
             }
 
             var tracks = results.Recordings
-                .Take(resolvedConfig.SearchLimit)
+                .Take(config.SearchLimit)
                 .Select(r => ToTrack(r, preferences))
                 .ToList();
-            var result = await TryBuildMatchResultAsync(info, tracks, matchingConfig, resolvedConfig, preferences, cancellationToken);
+            var result = await TryBuildMatchResultAsync(info, tracks, matchingConfig, config, preferences, cancellationToken).ConfigureAwait(false);
             if (result != null)
             {
                 return result;
             }
         }
 
-        if (!resolvedConfig.UseIsrcFirst && !string.IsNullOrWhiteSpace(info.Isrc))
+        if (!config.UseIsrcFirst && !string.IsNullOrWhiteSpace(info.Isrc))
         {
-            return await TryMatchIsrcAsync(info, matchingConfig, resolvedConfig, preferences, cancellationToken);
+            return await TryMatchIsrcAsync(info, matchingConfig, config, preferences, cancellationToken).ConfigureAwait(false);
         }
 
         return null;
@@ -120,6 +143,14 @@ public sealed class MusicBrainzMatcher
         "minor",
         "solo"
     };
+
+    private static readonly string[] AlbumIdTagNames =
+    [
+        "MUSICBRAINZ_ALBUMID",
+        "MUSICBRAINZ_ALBUM_ID",
+        "ALBUMID",
+        "MB_ALBUM_ID"
+    ];
 
 
     private async Task<AutoTagMatchResult?> TryMatchRecordingIdAsync(
@@ -345,7 +376,7 @@ public sealed class MusicBrainzMatcher
 
         try
         {
-            var releases = await _client.GetReleasesAsync(track.TrackId!, cancellationToken);
+            var releases = await _client.GetReleasesAsync(track.TrackId, cancellationToken).ConfigureAwait(false);
             if (releases == null)
             {
                 if (requireCatalogResults) throw new InvalidDataException("MusicBrainz did not return verifiable release details.");
@@ -420,191 +451,212 @@ public sealed class MusicBrainzMatcher
     {
         try
         {
-            if (track.RecordingRelations is not { Count: > 0 } && !string.IsNullOrWhiteSpace(track.TrackId))
-            {
-                var recording = await _client.GetRecordingAsync(track.TrackId!, cancellationToken);
-                if (recording?.Relations is { Count: > 0 })
-                {
-                    track.RecordingRelations = recording.Relations;
-                }
-
-                if (recording?.Genres is { Count: > 0 })
-                {
-                    track.RecordingGenres = GenreNames(recording.Genres);
-                }
-            }
-
+            await LoadRecordingRelationsAsync(track, cancellationToken).ConfigureAwait(false);
             if (track.RecordingRelations is not { Count: > 0 })
             {
                 return;
             }
 
-            var composers = new List<string>();
-            var composerIds = new List<string>();
-            var lyricists = new List<string>();
-            var writers = new List<string>();
-            var involvedPeople = new List<string>();
-
-            void AddComposer(string? name, string? artistId)
-            {
-                if (!string.IsNullOrWhiteSpace(name) && !composers.Contains(name, StringComparer.OrdinalIgnoreCase))
-                {
-                    composers.Add(name);
-                }
-
-                if (!string.IsNullOrWhiteSpace(artistId) && !composerIds.Contains(artistId, StringComparer.OrdinalIgnoreCase))
-                {
-                    composerIds.Add(artistId);
-                }
-            }
-
-            void AddLyricist(string name)
-            {
-                if (!lyricists.Contains(name, StringComparer.OrdinalIgnoreCase))
-                {
-                    lyricists.Add(name);
-                }
-
-                track.Lyricist ??= name;
-            }
-
-            void AddInvolved(string role, string name)
-            {
-                involvedPeople.Add($"{role}: {name}");
-            }
-
-            void CollectArtistRelation(Relation relation, bool instrumental)
-            {
-                var name = relation.Artist?.Name;
-                if (string.IsNullOrWhiteSpace(name))
-                {
-                    return;
-                }
-
-                var type = relation.Type ?? string.Empty;
-                if (type.Equals("instrument", StringComparison.OrdinalIgnoreCase)
-                    || type.Equals("vocal", StringComparison.OrdinalIgnoreCase)
-                    || type.Equals("performer", StringComparison.OrdinalIgnoreCase))
-                {
-                    var attributes = FormatPerformerAttributes(relation.Attributes, type, relation.AttributeCredits);
-                    AddInvolved(attributes.Length > 0 ? $"Performer ({attributes})" : "Performer", name);
-                    return;
-                }
-
-                if (type.Equals("composer", StringComparison.OrdinalIgnoreCase))
-                {
-                    AddComposer(name, relation.Artist!.Id);
-                    return;
-                }
-
-                if (type.Equals("writer", StringComparison.OrdinalIgnoreCase))
-                {
-                    if (!writers.Contains(name, StringComparer.OrdinalIgnoreCase))
-                    {
-                        writers.Add(name);
-                    }
-
-                    return;
-                }
-
-                if (type.Equals("lyricist", StringComparison.OrdinalIgnoreCase)
-                    || type.Equals("librettist", StringComparison.OrdinalIgnoreCase))
-                {
-                    if (!instrumental)
-                    {
-                        AddLyricist(name);
-                    }
-
-                    return;
-                }
-
-                if (type.Equals("remixer", StringComparison.OrdinalIgnoreCase))
-                {
-                    if (!track.Remixers.Contains(name, StringComparer.OrdinalIgnoreCase))
-                    {
-                        track.Remixers.Add(name);
-                    }
-
-                    return;
-                }
-
-                if (TryMapInvolvedRole(type, out var role))
-                {
-                    AddInvolved(role, name);
-                }
-            }
-
+            var credits = new RelationshipCredits(track);
             foreach (var relation in track.RecordingRelations)
             {
                 if (relation.TargetType?.Equals("artist", StringComparison.OrdinalIgnoreCase) == true)
                 {
-                    CollectArtistRelation(relation, instrumental: false);
+                    credits.CollectArtistRelation(relation, instrumental: false);
                     continue;
                 }
 
                 if (relation.TargetType?.Equals("work", StringComparison.OrdinalIgnoreCase) != true
-                    || string.IsNullOrWhiteSpace(relation.Work?.Id))
+                    || relation.Work is not { } work
+                    || string.IsNullOrWhiteSpace(work.Id))
                 {
                     continue;
                 }
 
-                var work = relation.Work!;
-                var instrumental = relation.Type?.Equals("performance", StringComparison.OrdinalIgnoreCase) == true
-                    && (relation.Attributes ?? new List<string>()).Any(attribute =>
-                        string.Equals(attribute, "instrumental", StringComparison.OrdinalIgnoreCase));
-                AddOtherValue(track.Other, "MUSICBRAINZ_WORKID", work.Id);
-                AddOtherValue(track.Other, "WORK", work.Title);
-                AddOtherValues(track.Other, "ISWC", work.Iswcs);
-                if (instrumental)
-                {
-                    AddOtherValue(track.Other, "language", "zxx");
-                }
-                else if (work.Languages is { Count: > 0 })
-                {
-                    AddOtherValues(track.Other, "language", work.Languages);
-                }
-                else
-                {
-                    AddOtherValue(track.Other, "language", work.Language);
-                }
-
+                var instrumental = IsInstrumentalPerformance(relation);
+                ApplyWorkMetadata(track, work, instrumental);
                 foreach (var workRelation in (work.Relations ?? new List<Relation>())
                              .Where(candidate => candidate.TargetType?.Equals("artist", StringComparison.OrdinalIgnoreCase) == true))
                 {
-                    CollectArtistRelation(workRelation, instrumental);
+                    credits.CollectArtistRelation(workRelation, instrumental);
                 }
             }
 
-            if (composers.Count > 0)
-            {
-                AddOtherValues(track.Other, "composer", composers);
-            }
-
-            if (composerIds.Count > 0)
-            {
-                AddOtherValues(track.Other, "MUSICBRAINZ_COMPOSERID", composerIds);
-            }
-
-            if (lyricists.Count > 0)
-            {
-                AddOtherValues(track.Other, "lyricist", lyricists);
-            }
-
-            if (writers.Count > 0)
-            {
-                AddOtherValues(track.Other, "writer", writers);
-            }
-
-            if (involvedPeople.Count > 0)
-            {
-                AddOtherValues(track.Other, "involvedPeople", involvedPeople);
-            }
+            credits.Apply();
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             if (_logger.IsEnabled(LogLevel.Debug))
             {
                 _logger.LogDebug(ex, "Failed to derive MusicBrainz relationship credits for {RecordingId}", track.RecordingId);
+            }
+        }
+    }
+
+    private async Task LoadRecordingRelationsAsync(MusicBrainzTrack track, CancellationToken cancellationToken)
+    {
+        if (track.RecordingRelations is { Count: > 0 } || string.IsNullOrWhiteSpace(track.TrackId))
+        {
+            return;
+        }
+
+        var recording = await _client.GetRecordingAsync(track.TrackId, cancellationToken).ConfigureAwait(false);
+        if (recording?.Relations is { Count: > 0 })
+        {
+            track.RecordingRelations = recording.Relations;
+        }
+
+        if (recording?.Genres is { Count: > 0 })
+        {
+            track.RecordingGenres = GenreNames(recording.Genres);
+        }
+    }
+
+    private static bool IsInstrumentalPerformance(Relation relation)
+        => relation.Type?.Equals("performance", StringComparison.OrdinalIgnoreCase) == true
+           && (relation.Attributes ?? new List<string>()).Any(attribute =>
+               string.Equals(attribute, "instrumental", StringComparison.OrdinalIgnoreCase));
+
+    private static void ApplyWorkMetadata(MusicBrainzTrack track, Work work, bool instrumental)
+    {
+        AddOtherValue(track.Other, "MUSICBRAINZ_WORKID", work.Id);
+        AddOtherValue(track.Other, "WORK", work.Title);
+        AddOtherValues(track.Other, "ISWC", work.Iswcs);
+        if (instrumental)
+        {
+            AddOtherValue(track.Other, "language", "zxx");
+        }
+        else if (work.Languages is { Count: > 0 })
+        {
+            AddOtherValues(track.Other, "language", work.Languages);
+        }
+        else
+        {
+            AddOtherValue(track.Other, "language", work.Language);
+        }
+    }
+
+    private sealed class RelationshipCredits
+    {
+        private readonly MusicBrainzTrack _track;
+        private readonly List<string> _composers = new();
+        private readonly List<string> _composerIds = new();
+        private readonly List<string> _lyricists = new();
+        private readonly List<string> _writers = new();
+        private readonly List<string> _involvedPeople = new();
+
+        public RelationshipCredits(MusicBrainzTrack track)
+        {
+            _track = track;
+        }
+
+        public void CollectArtistRelation(Relation relation, bool instrumental)
+        {
+            if (relation.Artist is not { } artist || string.IsNullOrWhiteSpace(artist.Name))
+            {
+                return;
+            }
+
+            var name = artist.Name;
+            var type = relation.Type ?? string.Empty;
+            if (type.Equals("instrument", StringComparison.OrdinalIgnoreCase)
+                || type.Equals("vocal", StringComparison.OrdinalIgnoreCase)
+                || type.Equals("performer", StringComparison.OrdinalIgnoreCase))
+            {
+                AddPerformer(relation, type, name);
+                return;
+            }
+
+            if (type.Equals("composer", StringComparison.OrdinalIgnoreCase))
+            {
+                AddComposer(name, artist.Id);
+                return;
+            }
+
+            if (type.Equals("writer", StringComparison.OrdinalIgnoreCase))
+            {
+                AddUnique(_writers, name);
+                return;
+            }
+
+            if (type.Equals("lyricist", StringComparison.OrdinalIgnoreCase)
+                || type.Equals("librettist", StringComparison.OrdinalIgnoreCase))
+            {
+                if (!instrumental)
+                {
+                    AddLyricist(name);
+                }
+                return;
+            }
+
+            if (type.Equals("remixer", StringComparison.OrdinalIgnoreCase))
+            {
+                AddUnique(_track.Remixers, name);
+                return;
+            }
+
+            if (TryMapInvolvedRole(type, out var role))
+            {
+                AddInvolved(role, name);
+            }
+        }
+
+        public void Apply()
+        {
+            if (_composers.Count > 0)
+            {
+                AddOtherValues(_track.Other, "composer", _composers);
+            }
+            if (_composerIds.Count > 0)
+            {
+                AddOtherValues(_track.Other, "MUSICBRAINZ_COMPOSERID", _composerIds);
+            }
+            if (_lyricists.Count > 0)
+            {
+                AddOtherValues(_track.Other, "lyricist", _lyricists);
+            }
+            if (_writers.Count > 0)
+            {
+                AddOtherValues(_track.Other, "writer", _writers);
+            }
+            if (_involvedPeople.Count > 0)
+            {
+                AddOtherValues(_track.Other, "involvedPeople", _involvedPeople);
+            }
+        }
+
+        private void AddPerformer(Relation relation, string type, string name)
+        {
+            var attributes = FormatPerformerAttributes(relation.Attributes, type, relation.AttributeCredits);
+            AddInvolved(attributes.Length > 0 ? $"Performer ({attributes})" : "Performer", name);
+        }
+
+        private void AddComposer(string? name, string? artistId)
+        {
+            if (!string.IsNullOrWhiteSpace(name))
+            {
+                AddUnique(_composers, name);
+            }
+            if (!string.IsNullOrWhiteSpace(artistId))
+            {
+                AddUnique(_composerIds, artistId);
+            }
+        }
+
+        private void AddLyricist(string name)
+        {
+            AddUnique(_lyricists, name);
+            _track.Lyricist ??= name;
+        }
+
+        private void AddInvolved(string role, string name)
+            => _involvedPeople.Add($"{role}: {name}");
+
+        private static void AddUnique(List<string> values, string value)
+        {
+            if (!values.Contains(value, StringComparer.OrdinalIgnoreCase))
+            {
+                values.Add(value);
             }
         }
     }
@@ -666,7 +718,7 @@ public sealed class MusicBrainzMatcher
     private static string FormatPerformerAttributes(
         IReadOnlyList<string>? attributes,
         string relationType,
-        IReadOnlyDictionary<string, string>? attributeCredits)
+        Dictionary<string, string>? attributeCredits)
     {
         var prefixes = new List<string>();
         var nouns = new List<string>();
@@ -763,20 +815,16 @@ public sealed class MusicBrainzMatcher
             return null;
         }
 
-        foreach (var localeMatches in preferredLocales
-                     .Select(preferredLocale => aliases
-                         .Where(alias => !string.IsNullOrWhiteSpace(alias.Name)
-                             && !string.IsNullOrWhiteSpace(alias.Locale)
-                             && (string.Equals(alias.Locale, preferredLocale, StringComparison.OrdinalIgnoreCase)
-                                 || string.Equals(alias.Locale.Split('_')[0], preferredLocale, StringComparison.OrdinalIgnoreCase)))
-                         .ToList())
-                     .Where(matches => matches.Count > 0))
-        {
-            var primary = localeMatches.FirstOrDefault(alias => alias.Primary == true);
-            return (primary ?? localeMatches.First()).Name;
-        }
-
-        return null;
+        return preferredLocales
+            .Select(preferredLocale => aliases
+                .Where(alias => !string.IsNullOrWhiteSpace(alias.Name)
+                    && !string.IsNullOrWhiteSpace(alias.Locale)
+                    && (string.Equals(alias.Locale, preferredLocale, StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(alias.Locale.Split('_')[0], preferredLocale, StringComparison.OrdinalIgnoreCase)))
+                .ToList())
+            .Where(matches => matches.Count > 0)
+            .Select(matches => (matches.FirstOrDefault(alias => alias.Primary == true) ?? matches[0]).Name)
+            .FirstOrDefault();
     }
 
     private static bool IsTitleCompatibleWithSource(
@@ -1068,17 +1116,12 @@ public sealed class MusicBrainzMatcher
     }
 
     private static string? ReadFileAlbumId(AutoTagAudioInfo info)
-    {
-        foreach (var value in new[] { "MUSICBRAINZ_ALBUMID", "MUSICBRAINZ_ALBUM_ID", "ALBUMID", "MB_ALBUM_ID" }
-                     .Where(key => info.Tags.TryGetValue(key, out var values) && values is { Count: > 0 })
-                     .Select(key => info.Tags[key].FirstOrDefault(v => !string.IsNullOrWhiteSpace(v)))
-                     .Where(candidate => !string.IsNullOrWhiteSpace(candidate)))
-        {
-            return value!.Trim();
-        }
-
-        return null;
-    }
+        => AlbumIdTagNames
+            .Where(key => info.Tags.TryGetValue(key, out var values) && values is { Count: > 0 })
+            .SelectMany(key => info.Tags[key])
+            .Where(candidate => !string.IsNullOrWhiteSpace(candidate))
+            .Select(candidate => candidate.Trim())
+            .FirstOrDefault();
 
     private static Release? SelectBestRelease(
         List<Release> releases,
@@ -1214,15 +1257,8 @@ public sealed class MusicBrainzMatcher
     private static string? FirstPreferredEventCountry(Release release, MusicBrainzPreferences preferences)
     {
         var eventCountries = EnumerateEventCountries(release).ToList();
-        foreach (var preferred in preferences.PreferredCountries)
-        {
-            if (eventCountries.Any(country => string.Equals(country, preferred, StringComparison.OrdinalIgnoreCase)))
-            {
-                return preferred;
-            }
-        }
-
-        return null;
+        return preferences.PreferredCountries.FirstOrDefault(preferred =>
+            eventCountries.Any(country => string.Equals(country, preferred, StringComparison.OrdinalIgnoreCase)));
     }
 
     private static IEnumerable<string> EnumerateEventCountries(Release release)
@@ -1321,9 +1357,19 @@ public sealed class MusicBrainzMatcher
         }
 
         var artistFloor = Math.Clamp(providerConfig?.MinStrictness ?? 65, 0, 100) / 100.0;
-        var sourceArtists = info.Artists.Count > 0
-            ? info.Artists
-            : string.IsNullOrWhiteSpace(info.Artist) ? [] : new List<string> { info.Artist };
+        List<string> sourceArtists;
+        if (info.Artists.Count > 0)
+        {
+            sourceArtists = info.Artists;
+        }
+        else if (!string.IsNullOrWhiteSpace(info.Artist))
+        {
+            sourceArtists = new List<string> { info.Artist };
+        }
+        else
+        {
+            sourceArtists = [];
+        }
         var candidateArtists = track.Artists.Count > 0 ? track.Artists : track.AlbumArtists;
         if (sourceArtists.Count > 0
             && candidateArtists.Count > 0

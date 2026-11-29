@@ -69,6 +69,11 @@ builder.Services.AddScoped<DeezSpoTag.Integrations.Deezer.DeezerGatewayService>(
 builder.Services.AddScoped<DeezSpoTag.Integrations.Deezer.DeezerClient>();
 builder.Services.AddScoped<DeezSpoTag.Services.Download.AuthenticatedDeezerService>();
 builder.Services.AddDownloadEngine();
+// The worker host writes downloaded tags too, so it reads the same effective
+// vocabulary and Original name preferences as the web and API hosts.
+builder.Services.AddSingleton<DeezSpoTag.Services.Genre.PersonalGenreStore>();
+builder.Services.AddSingleton<DeezSpoTag.Services.Genre.GenreNormalizationProvider>();
+builder.Services.AddHostedService(sp => sp.GetRequiredService<DeezSpoTag.Services.Genre.GenreNormalizationProvider>());
 builder.Services.AddSingleton<AudioQualitySignalAnalyzer>();
 builder.Services.AddSingleton<ArtistAliasService>();
 builder.Services.AddSingleton<DeezSpoTag.Services.Download.Shared.IDownloadQueueExecutionGate, WorkerDownloadQueueExecutionGate>();
@@ -101,6 +106,17 @@ builder.Services.AddSingleton<DeezSpoTag.Services.Download.Apple.AppleWrapperDec
 builder.Services.AddSingleton<DeezSpoTag.Services.Download.Apple.AppleEngineProcessor>();
 
 var host = builder.Build();
+
+using (var startupScope = host.Services.CreateScope())
+{
+    var normalization = startupScope.ServiceProvider
+        .GetRequiredService<DeezSpoTag.Services.Genre.GenreNormalizationProvider>();
+    var settingsService = startupScope.ServiceProvider
+        .GetRequiredService<DeezSpoTag.Services.Settings.DeezSpoTagSettingsService>();
+    await normalization.MigrateAndPrimeAsync(
+        settingsService.ReadLegacyGenreNormalizationForMigration(),
+        host.Services.GetRequiredService<IHostApplicationLifetime>().ApplicationStopping);
+}
 
 // Wire the static alias gateway used by non-DI download components.
 DeezSpoTag.Services.Library.ArtistAliasGateway.Configure(

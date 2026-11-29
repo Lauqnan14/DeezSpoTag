@@ -244,6 +244,41 @@ public class DeezSpoTagSettingsService : ISettingsService
         }
     }
 
+    /// <summary>
+    /// Reads real legacy input without creating or repairing config.json. Startup
+    /// may already have created a default file; that is not evidence that the
+    /// user chose those defaults over preferences from a later-restored volume.
+    /// </summary>
+    public DeezSpoTagSettings? ReadLegacyGenreNormalizationForMigration()
+    {
+        lock (_settingsSync)
+        {
+            if (!File.Exists(_settingsFilePath)) return null;
+            try
+            {
+                var settings = JsonSerializer.Deserialize<DeezSpoTagSettings>(
+                    ReadSettingsJsonCached(), SettingsDeserializeOptions);
+                if (settings is null) return null;
+                var legacy = settings.LegacyGenreNormalization;
+                var defaults = new LegacyGenreNormalizationSettings();
+                var defaultAliases = GenreTagAliasNormalizer.BuildAliasMap(defaults.GenreTagAliasRules);
+                var aliases = GenreTagAliasNormalizer.BuildAliasMap(legacy.GenreTagAliasRules);
+                var defaultBlocks = defaults.GenreTagBlockList.Select(GenreTagAliasNormalizer.ToLookupKey).ToHashSet();
+                var blocks = legacy.GenreTagBlockList?.Select(GenreTagAliasNormalizer.ToLookupKey).ToHashSet();
+                return legacy.NormalizeGenreTags
+                    || blocks is not null && !blocks.SetEquals(defaultBlocks)
+                    || aliases.Any(pair => !defaultAliases.TryGetValue(pair.Key, out var value)
+                        || !string.Equals(value, pair.Value, StringComparison.Ordinal))
+                    ? settings : null;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+            {
+                _logger.LogWarning(ex, "Could not read legacy genre preferences for migration; the existing genre configuration was not changed.");
+                return null;
+            }
+        }
+    }
+
     private DeezSpoTagSettings LoadSettingsLocked()
     {
         var logLoad = ShouldLogSettingsLoad();
@@ -290,10 +325,10 @@ public class DeezSpoTagSettingsService : ISettingsService
     /// cache during startup. This only copies them onto the object the tag-writing
     /// paths read, because those paths are synchronous and cannot reach the store.
     ///
-    /// Where there is no provider — the worker and API hosts, which have no library
-    /// database — the values still in the configuration file are used, so those
-    /// hosts keep behaving exactly as they did. They have not been migrated, so
-    /// reading the old properties there is the only place their values exist.
+    /// Where there is no provider — a standalone worker or host without the library
+    /// database — the values still in the configuration file are used, so those hosts
+    /// retain their legacy configuration path. The API and diagnostic CLI register the
+    /// provider and therefore use the effective store-backed vocabulary instead.
     /// </summary>
     private void ApplyGenreNormalizationTo(DeezSpoTagSettings settings)
     {
@@ -304,7 +339,9 @@ public class DeezSpoTagSettingsService : ISettingsService
             {
                 Enabled = snapshot.Enabled,
                 AliasMap = snapshot.AliasMap,
-                BlockList = snapshot.BlockList
+                AtomicKeys = snapshot.AtomicKeys,
+                BlockList = snapshot.BlockList,
+                SpellingConventions = snapshot.SpellingConventions
             };
     }
 
@@ -322,7 +359,9 @@ public class DeezSpoTagSettingsService : ISettingsService
             AliasMap = settings.LegacyGenreNormalization.NormalizeGenreTags
                 ? GenreTagAliasNormalizer.BuildAliasMap(settings.LegacyGenreNormalization.GenreTagAliasRules ?? [])
                 : new Dictionary<string, string>(StringComparer.Ordinal),
-            BlockList = GenreTagAliasNormalizer.NormalizeBlockedValues(settings.LegacyGenreNormalization.GenreTagBlockList)
+            AtomicKeys = GenreNormalizationSnapshot.Default.AtomicKeys,
+            BlockList = new PersonalGenreSettings(
+                GenreTagBlockList: settings.LegacyGenreNormalization.GenreTagBlockList).EffectiveBlockList
         };
 
     private void EnsureConfigDirectoryExists()

@@ -5,8 +5,9 @@ namespace DeezSpoTag.Core.Utils;
 ///
 /// A separator character is not proof of multiple terms. The whole value is
 /// asked first, through <paramref name="isAtomic"/>, whether it is one known
-/// term. Only a value that is not recognized is split, and only on the
-/// separators that container uses.
+/// term. Only container value separators (comma and semicolon) split a value.
+/// Ampersand, slash and "and" are part of a composite genre and are kept whole
+/// for Genre Intelligence to record as a user-decision proposal.
 /// </summary>
 public static class GenreValueTokenizer
 {
@@ -36,59 +37,59 @@ public static class GenreValueTokenizer
             return output;
         }
 
-        foreach (var piece in value.Split('\0', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        // An explicit stack tokenizes every segment. Recursion previously stopped
+        // after eight levels and emitted the remaining tail verbatim, which left
+        // long lists unclassifiable and unfilterable. Each segment is strictly
+        // shorter than the value it came from, so this loop always terminates.
+        var pieces = value.Split('\0', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        var pending = new Stack<string>(pieces.Length);
+        for (var index = pieces.Length - 1; index >= 0; index--)
         {
-            Expand(piece, extension, normalizationEnabled, isAtomic, output, depth: 0);
+            pending.Push(pieces[index]);
+        }
+
+        while (pending.Count > 0)
+        {
+            var trimmed = pending.Pop().Trim();
+            if (trimmed.Length == 0)
+            {
+                continue;
+            }
+
+            // The whole value is offered to the recognizer before any separator
+            // is considered, so comma-containing names and composites stay whole.
+            if (isAtomic?.Invoke(trimmed) == true)
+            {
+                output.Add(trimmed);
+                continue;
+            }
+
+            // Split only container-level value separators. Ampersand, slash and
+            // the word "and" join a composite genre; they are preserved so Genre
+            // Intelligence can record the composite for a user decision instead of
+            // silently guessing which terms it contains.
+            var split = false;
+            foreach (var separators in SeparatorGroups(extension, normalizationEnabled))
+            {
+                var index = trimmed.IndexOfAny(separators);
+                if (index < 0)
+                {
+                    continue;
+                }
+                // Push the right segment first so the left one is emitted first.
+                pending.Push(trimmed[(index + 1)..]);
+                pending.Push(trimmed[..index]);
+                split = true;
+                break;
+            }
+
+            if (!split)
+            {
+                output.Add(trimmed);
+            }
         }
 
         return output;
-    }
-
-    private static void Expand(
-        string value,
-        string? extension,
-        bool normalizationEnabled,
-        Func<string, bool>? isAtomic,
-        List<string> output,
-        int depth)
-    {
-        var trimmed = value.Trim();
-        if (trimmed.Length == 0)
-        {
-            return;
-        }
-
-        // A separator that does not produce a smaller token must not recurse.
-        if (depth > 8)
-        {
-            output.Add(trimmed);
-            return;
-        }
-
-        if (isAtomic?.Invoke(trimmed) == true)
-        {
-            output.Add(trimmed);
-            return;
-        }
-
-        var separators = Separators(extension, normalizationEnabled);
-        if (separators.Length == 0 || trimmed.IndexOfAny(separators) < 0)
-        {
-            output.Add(trimmed);
-            return;
-        }
-
-        var parts = trimmed.Split(separators, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-        if (parts.Length <= 1)
-        {
-            output.Add(trimmed);
-            return;
-        }
-
-        foreach (var part in parts)
-        {
-            Expand(part, extension, normalizationEnabled, isAtomic, output, depth + 1);
-        }
     }
 
     /// <summary>
@@ -99,22 +100,21 @@ public static class GenreValueTokenizer
     /// decoded even when normalization is off. A Vorbis comment is already one
     /// value; a semicolon still marks multiple terms, and a comma is only a
     /// separator when normalization is on, because a comma is legal inside one
-    /// Vorbis value. Slash is a normalization separator in every container, and
-    /// only then. Ampersand is never a separator.
+    /// Vorbis value. Composite markers such as ampersand, slash and "and" are not
+    /// value separators. They remain in the observation so a composite that is
+    /// not in the taxonomy can be proposed to the user.
     /// </remarks>
-    private static char[] Separators(string? extension, bool normalizationEnabled)
+    private static char[][] SeparatorGroups(string? extension, bool normalizationEnabled)
     {
         var name = (extension ?? string.Empty).Trim().TrimStart('.').ToLowerInvariant();
         var joinedContainer = name is "mp3" or "m4a" or "mp4" or "m4b" or "m4p" or "aac";
         if (joinedContainer)
         {
-            return normalizationEnabled
-                ? [',', ';', '/', '\\']
-                : [',', ';'];
+            return [[','], [';']];
         }
 
         return normalizationEnabled
-            ? [';', ',', '/', '\\']
-            : [';'];
+            ? [[';'], [',']]
+            : [[';']];
     }
 }

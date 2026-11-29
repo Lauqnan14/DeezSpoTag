@@ -302,7 +302,12 @@ public sealed class GenreDisplaySpellingTest
         };
         var resolution = PersonalGenreResolver.Resolve(observations);
         var plan = GenreSemanticTagIo.PlanFields(resolution);
-        var preview = GenreCleanupPreviewBuilder.Build(resolution, observations, []);
+        var preview = GenreCleanupPreviewBuilder.Build(new GenreCleanupPreviewBuilder.GenreCleanupPreviewOptions
+        {
+            Resolution = resolution,
+            BeforeObservations = observations,
+            RemovedByNormalization = []
+        });
 
         // The preview's after-lists are read straight from the write plan, so the two
         // cannot drift. The research classifies "southern hip hop" as a Style and

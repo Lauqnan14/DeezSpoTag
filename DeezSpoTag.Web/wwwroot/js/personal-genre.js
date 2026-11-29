@@ -2,25 +2,44 @@
     'use strict';
 
     const apiBase = '/api/personal-genre';
+    // Associations are lists of values, not one value per term. Only Status and
+    // Era are single; the rest stay open so several can be picked in a row.
+    const MULTIPLE_RESEARCH = new Set(['labels', 'regionTokens', 'places', 'countries']);
     const state = {
-        taxonomy: [], settings: null, mappings: [], rules: [], aliasRules: [],
+        // Style Construction owns every interpretation decision. The old mapping
+        // and rule cards were folded into this one list, served by /decisions.
+        taxonomy: [], settings: null, decisions: [],
         // Region is presentation state only. It is never sent to the resolver and it
         // never changes a classification; it only decides which slice of the one
         // taxonomy this table is currently showing.
         region: 'global',
-        regionNames: {}
+        continent: 'global',
+        browseContinents: new Map(),
+        regionNames: {},
+        country: '',
+        countries: [],
+        // Closed lists the row editors select from. Fetched with research when
+        // edit mode opens; typing only filters these, it never adds a value.
+        options: null,
+        pickerOptionHtml: {},
+        compositeProposals: [],
+        // Which already-saved normalization rule is being edited inline.
+        savedRuleEdit: null,
+        // Table state is owned by the table so loading, empty, filtered-empty and
+        // error are all real states of the vocabulary surface rather than a single
+        // message above it.
+        taxonomyLoading: false,
+        taxonomyError: null
     };
     const byId = id => document.getElementById(id);
 
     document.addEventListener('DOMContentLoaded', () => {
-        bindSettings();
-        bindAliasRules();
+        bindMaintenance();
         bindRegions();
         bindRegionMapLoading();
         bindTaxonomy();
         bindTaxonomyControls();
-        bindMappings();
-        bindRules();
+        bindDecisions();
         bindPortability();
         bindVocabularyEdit();
         bindVocabularyMerge();
@@ -29,178 +48,142 @@
 
     async function loadAll() {
         setStatus('Loading Personal Genre…');
+        state.taxonomyLoading = true;
+        renderTaxonomyLoading();
+        const includeResearch = isVocabularyEditing();
         try {
             const results = await Promise.all([
-                requestJson(apiBase + '/taxonomy'),
+                requestJson(taxonomyUrl(includeResearch)),
                 requestJson(apiBase + '/settings'),
-                requestJson(apiBase + '/mappings'),
-                requestJson(apiBase + '/rules')
+                requestJson(apiBase + '/decisions')
             ]);
             const taxonomy = results[0];
+            state.taxonomyLoading = false;
+            state.taxonomyError = null;
             state.taxonomy = Array.isArray(taxonomy && taxonomy.taxa) ? taxonomy.taxa : [];
             // The region vocabulary comes from the same response as the taxonomy, so
             // the names are never written out a second time on the client.
             readRegionDirectory(taxonomy && taxonomy.regions);
-            state.researchLoaded = false;
+            readBrowseContinents(taxonomy && taxonomy.browseContinents);
+            readCountryDirectory(taxonomy && taxonomy.countries);
+            state.researchLoaded = includeResearch;
             state.settings = results[1] || {};
-            state.mappings = Array.isArray(results[2]) ? results[2] : [];
-            state.rules = Array.isArray(results[3]) ? results[3] : [];
+            state.decisions = Array.isArray(results[2]) ? results[2] : [];
             renderSettings();
-            renderAliasRules();
+            void loadCompositeProposals();
             renderTaxonomy();
-            if (byId('personalGenrePage')?.classList.contains('pg-editing')) {
+            if (isVocabularyEditing() && !includeResearch) {
                 ensureResearch().then(() => renderTaxonomy()).catch(error => setStatus(error.message, 'error'));
             }
-            // The table is on screen first. The mapping and rule pickers are filled
+            // The table is on screen first. The decision target picker is filled
             // after that paint so 4,000 options do not block the vocabulary.
             scheduleTaxonSelects();
-            renderMappings();
-            renderRules();
-            setStatus(
-                'Ready · ' + state.taxonomy.length + ' taxonomy terms · ' +
-                state.mappings.length + ' mappings · ' + state.rules.length + ' rules',
-                'success');
+            renderDecisions();
+            // An outstanding data-integrity warning must survive a successful
+            // load. Clear the status only when this response established that
+            // there is nothing unreadable left to report.
+            if (!(state.settings?.dataIssues || []).length) setStatus('');
         } catch (error) {
             console.error('Personal Genre load failed.', error);
+            state.taxonomyLoading = false;
+            // Only the vocabulary owns the table's error state. A failure in a
+            // later panel must not hide terms that were already rendered.
+            if (!state.taxonomy.length) {
+                state.taxonomyError = error.message || 'Failed to load Personal Genre.';
+                renderTaxonomy();
+            }
             setStatus(error.message || 'Failed to load Personal Genre.', 'error');
         }
     }
 
-    function bindSettings() {
-        const form = byId('pgSettingsForm');
-        if (!form) return;
-        form.addEventListener('submit', async event => {
-            event.preventDefault();
-            try {
-                // The normalization fields are sent with every save so a resolver
-                // change cannot silently drop them.
-                await saveSettings(collectSettings());
-                setStatus('Personal Genre settings saved.', 'success');
-            } catch (error) {
-                setStatus(error.message, 'error');
-            }
-        });
-
+    function bindMaintenance() {
         byId('pgRebuildButton')?.addEventListener('click', () => {
             void rebuildExistingResults();
         });
 
-        byId('pgAliasRuleAdd')?.addEventListener('click', () => {
-            state.aliasRules = [...(state.aliasRules || []), { alias: '', canonical: '' }];
-            renderAliasRules();
-            const rows = byId('pgAliasRulesBody')?.querySelectorAll('input');
-            rows?.[rows.length - 2]?.focus();
-        });
+        // Vocabulary, writing rules and blocked genres share one section and one
+        // save action. The legacy alias toggle is retired; profile runtime owns
+        // enable, preserve, include and the retired genre limit.
 
-        byId('pgSaveNormalization')?.addEventListener('click', async () => {
+        byId('pgTaxonKind')?.addEventListener('change', syncParentFieldVisibility);
+        bindTokenAutocomplete('pgTaxonParents', 'parents');
+        bindTokenAutocomplete('pgTaxonAliases', 'aliases');
+        syncParentFieldVisibility();
+
+        byId('pgTaxonomyTable')?.addEventListener('click', async event => {
+            const savedEdit = event.target.closest?.('[data-pg-saved-edit]');
+            const savedToggle = event.target.closest?.('[data-pg-saved-toggle]');
+            const savedDelete = event.target.closest?.('[data-pg-saved-delete]');
+            const savedSave = event.target.closest?.('[data-pg-saved-save]');
+            const savedCancel = event.target.closest?.('[data-pg-saved-cancel]');
+            const savedButton = savedEdit || savedToggle || savedDelete || savedSave || savedCancel;
+            if (savedButton) {
+                event.preventDefault();
+                const action = savedEdit ? 'edit' : (savedToggle ? 'toggle'
+                    : (savedDelete ? 'delete' : (savedSave ? 'save' : 'cancel')));
+                const rawId = savedEdit?.dataset.pgSavedEdit
+                    || savedToggle?.dataset.pgSavedToggle
+                    || savedDelete?.dataset.pgSavedDelete
+                    || savedSave?.dataset.pgSavedSave
+                    || savedCancel?.dataset.pgSavedCancel;
+                await manageSavedRule(action, rawId, savedSave?.closest('tr'));
+                return;
+            }
+            const accept = event.target.closest?.('[data-pg-split-proposal]');
+            const keep = event.target.closest?.('[data-pg-keep-proposal]');
+            const ignore = event.target.closest?.('[data-pg-ignore-proposal]');
+            if (!accept && !keep && !ignore) return;
+            const signature = (accept || keep || ignore).dataset.pgSplitProposal ||
+                (accept || keep || ignore).dataset.pgKeepProposal ||
+                (accept || keep || ignore).dataset.pgIgnoreProposal;
+            const action = accept ? 'accept' : (keep ? 'keep' : 'ignore');
             try {
-                await saveSettings(collectSettings());
-                setStatus('Genre normalization saved.', 'success');
+                await requestJson(apiBase + '/composite-proposals/' + action, {
+                    method: 'POST',
+                    body: JSON.stringify({ signature: signature })
+                });
+                state.settings = await requestJson(apiBase + '/settings');
+                renderSettings();
+                await reloadTaxonomy();
+                await loadCompositeProposals();
+                setStatus(accept ? 'Combined tag approved for splitting.' :
+                    (keep ? 'Combined tag will stay as one value.' : 'Combined tag ignored.'), 'success');
             } catch (error) {
                 setStatus(error.message, 'error');
             }
         });
     }
 
-    /// Builds the complete settings payload.
+    /// Builds the settings payload this tab still owns.
     ///
-    /// The normalization fields are always included, never only when their own
-    /// card is saved. The server treats an omitted alias list as "use the
-    /// defaults", so a partial payload from the main settings form would silently
-    /// discard the user's alias rules every time they changed something else.
+    /// Do not echo hidden compatibility preferences or full rule lists. A
+    /// vocabulary save must not enable legacy automatic splitting, clear an
+    /// untouched block list, or undo a newer rule from another browser tab.
     function collectSettings() {
+        const blocked = byId('pgGenreBlockList')?.value;
+        const savedBlockList = state.settings?.genreTagBlockList || [];
         return {
-            enabled: byId('pgEnabled').checked,
-            maxGenres: clampInt(byId('pgMaxGenres').value, 1, 10, 3),
-            preserveUnmappedTags: byId('pgPreserveUnmappedTags').checked,
-            includeParentGenres: byId('pgIncludeParents').checked,
-            normalizeGenreTags: byId('pgNormalizeGenreTags')?.checked === true,
-            genreTagAliasRules: collectAliasRules(),
-            genreTagBlockList: collectBlockList()
+            ...(blocked !== undefined && blocked !== savedBlockList.join('\n')
+                ? { genreTagBlockList: collectBlockList() } : {}),
+            advancedCompositeNormalization: byId('pgAdvancedCompositeNormalization')?.checked === true,
         };
+    }
+
+    function collectBlockList() {
+        const raw = byId('pgGenreBlockList')?.value || '';
+        const saved = new Set(state.settings?.genreTagBlockList || []);
+        return [...new Set(raw.split(/\r?\n/)
+            .flatMap(line => saved.has(line.trim()) ? [line.trim()] : line.split(',').map(value => value.trim()))
+            .filter(Boolean))];
     }
 
     async function saveSettings(payload) {
         state.settings = await requestJson(apiBase + '/settings', {
             method: 'POST',
-            body: JSON.stringify(payload)
+            body: JSON.stringify({ ...payload, expectedRevision: state.settings?.revision || null })
         });
-        // Re-read the normalization fields from the response so the editor shows
-        // exactly what was stored, including the values the server normalized.
-        if (state.settings) {
-            state.aliasRules = Array.isArray(state.settings.genreTagAliasRules)
-                ? state.settings.genreTagAliasRules
-                : [];
-            renderSettings();
-            renderAliasRules();
-            if (byId('pgGenreBlockList')) {
-                byId('pgGenreBlockList').value =
-                    (state.settings.genreTagBlockList || []).join('\n');
-            }
-        }
+        if (state.settings) renderSettings({ preserveDrafts: true });
         return state.settings;
-    }
-
-    /// Reads the alias editor back out of the DOM. A half-filled row is dropped
-    /// rather than sent: an empty alias has no meaning to the normalizer.
-    function collectAliasRules() {
-        const rows = byId('pgAliasRulesBody')?.querySelectorAll('tr[data-pg-alias]');
-        if (!rows) return [];
-        const output = [];
-        rows.forEach(row => {
-            const alias = row.querySelector('.pg-alias-alias')?.value.trim() || '';
-            const canonical = row.querySelector('.pg-alias-canonical')?.value.trim() || '';
-            if (alias && canonical) {
-                output.push({ alias, canonical });
-            }
-        });
-        return output;
-    }
-
-    /// Splits the block list on newlines as well as commas, because the control
-    /// invites one value per line.
-    function collectBlockList() {
-        return byId('pgGenreBlockList')?.value
-            .split(/[\n,]/)
-            .map(item => item.trim())
-            .filter(Boolean)
-            .filter((item, index, array) =>
-                array.findIndex(candidate => candidate.toLowerCase() === item.toLowerCase()) === index) || [];
-    }
-
-    function renderAliasRules() {
-        const body = byId('pgAliasRulesBody');
-        if (!body) return;
-        const rules = state.aliasRules || [];
-        // The empty-state paragraph is a sibling of the table, so it is toggled
-        // through its hidden attribute rather than the table's own markup.
-        const empty = byId('pgAliasRulesEmpty');
-        if (empty && typeof empty.toggleAttribute === 'function') {
-            empty.toggleAttribute('hidden', rules.length > 0);
-        }
-
-        body.innerHTML = rules.map((rule, index) =>
-            '<tr data-pg-alias>' +
-            '<td><input class="pg-alias-alias" value="' + escapeHtml(rule.alias || '') + '" placeholder="Afro-Pop"></td>' +
-            '<td><input class="pg-alias-canonical" value="' + escapeHtml(rule.canonical || '') + '" placeholder="Afropop"></td>' +
-            '<td><div class="genre-intelligence-row-actions">' +
-            '<button class="action-btn action-btn-sm btn-danger" type="button" data-pg-remove-alias="' + index + '">Remove</button>' +
-            '</div></td></tr>'
-        ).join('');
-    }
-
-    function bindAliasRules() {
-        byId('pgAliasRulesBody')?.addEventListener('click', event => {
-            const remove = event.target.closest('[data-pg-remove-alias]');
-            if (!remove) return;
-            const index = Number(remove.dataset.pgRemoveAlias);
-            if (Number.isNaN(index)) return;
-            // Capture first: removing a row re-renders the table, and an unsaved
-            // edit in another row would otherwise be lost.
-            state.aliasRules = collectAliasRules();
-            state.aliasRules.splice(index, 1);
-            renderAliasRules();
-        });
     }
 
     async function rebuildExistingResults() {
@@ -255,37 +238,291 @@
         }
     }
 
-    function renderSettings() {
+    function renderSettings({ preserveDrafts = false } = {}) {
         const settings = state.settings || {};
-        byId('pgEnabled').checked = settings.enabled !== false;
-        byId('pgMaxGenres').value = clampInt(settings.maxGenres, 1, 10, 3);
-        byId('pgPreserveUnmappedTags').checked = settings.preserveUnmappedTags !== false;
-        byId('pgIncludeParents').checked = settings.includeParentGenres === true;
-        if (byId('pgNormalizeGenreTags')) {
-            byId('pgNormalizeGenreTags').checked = settings.normalizeGenreTags === true;
+        if (byId('pgAdvancedCompositeNormalization')) {
+            byId('pgAdvancedCompositeNormalization').checked = settings.advancedCompositeNormalization === true;
         }
-        state.aliasRules = Array.isArray(settings.genreTagAliasRules)
-            ? settings.genreTagAliasRules
-            : [];
-        state.termEdits = Array.isArray(settings.termEdits) ? settings.termEdits : [];
-        state.spellingConventions = Array.isArray(settings.spellingConventions) ? settings.spellingConventions : [];
+        if (!preserveDrafts) {
+            state.termEdits = Array.isArray(settings.termEdits) ? settings.termEdits : [];
+            state.spellingConventions = Array.isArray(settings.spellingConventions) ? settings.spellingConventions : [];
+        }
         if (byId('pgGenreBlockList')) {
             byId('pgGenreBlockList').value = (settings.genreTagBlockList || []).join('\n');
         }
-        renderSpellingConventions();
+        if ((settings.dataIssues || []).length) {
+            setStatus(settings.dataIssuesRecovered
+                ? 'Some stored preferences could not be read; last known values are in use.'
+                : 'Some stored preferences could not be read; shipped defaults are in use until they are repaired.',
+                'error');
+        }
+        void ensureVocabularyOptions().catch(() => {});
     }
 
-    function renderSpellingConventions() {
-        const list = byId('pgSpellingList');
-        if (!list) return;
-        const conventions = state.spellingConventions || [];
-        list.innerHTML = conventions.length
-            ? '<ul class="genre-intelligence-conventions">' + conventions.map((item, index) =>
-                '<li><span>Write <strong>' + escapeHtml(item.key) + '</strong> as <strong>' +
-                escapeHtml(item.spelling) + '</strong></span>' +
-                '<button class="action-btn action-btn-sm btn-danger" type="button" data-pg-remove-spelling="' +
-                index + '">Remove</button></li>').join('') + '</ul>'
-            : '<p class="helper mb-0">No shared spelling conventions yet.</p>';
+    async function loadCompositeProposals() {
+        try {
+            const payload = await requestJson(apiBase + '/composite-proposals?status=pending');
+            state.compositeProposals = Array.isArray(payload) ? payload : [];
+        } catch {
+            state.compositeProposals = [];
+        }
+        renderCompositeReview();
+    }
+
+    function originalNameForValue(value) {
+        const key = String(value || '').toLowerCase().replace(/[^0-9a-z]/g, '');
+        const taxon = state.taxonomy.find(item =>
+            [item.id, item.name].concat(item.aliases || [])
+                .some(candidate => String(candidate || '').toLowerCase().replace(/[^0-9a-z]/g, '') === key));
+        return taxon?.name || value;
+    }
+
+    function savedRuleCollections() {
+        const settings = state.settings || {};
+        // customGenreTagAliasRules is a read-only projection. The writable
+        // collection is genreTagAliasRules; it is the one the API binds.
+        return {
+            split: settings.splitRules || [],
+            consolidation: settings.consolidations || [],
+            alias: settings.genreTagAliasRules || []
+        };
+    }
+
+    function savedRuleCollectionName(kind) {
+        if (kind === 'alias') return 'genreTagAliasRules';
+        return kind === 'split' ? 'splitRules' : 'consolidations';
+    }
+
+    function isPersonalAliasRule(rule) {
+        return (state.settings?.customGenreTagAliasRules || []).some(candidate =>
+            spellingKey(candidate.alias) === spellingKey(rule.alias)
+            && spellingKey(candidate.canonical) === spellingKey(rule.canonical));
+    }
+
+    function savedRuleId(item) {
+        return item.kind + ':' + item.index;
+    }
+
+    function savedRuleEditRow(item, columns) {
+        const textInput = (field, value) =>
+            '<input type="text" data-pg-saved-field="' + field + '" value="' + escapeAttribute(value || '') + '" />';
+        const checkInput = (field, checked) =>
+            '<input type="checkbox" data-pg-saved-field="' + field + '"' + (checked ? ' checked' : '') + ' />';
+        let fields;
+        if (item.kind === 'split') {
+            fields = textInput('sourceValue', item.sourceValue)
+                + textInput('parts', (item.rule.parts || []).join(','))
+                + checkInput('keepCombined', item.rule.keepCombined === true);
+        } else if (item.kind === 'consolidation') {
+            fields = textInput('sourceValue', item.sourceValue)
+                + textInput('targetTaxonId', item.rule.targetTaxonId)
+                + textInput('writtenSpelling', item.rule.writtenSpelling)
+                + checkInput('preserveWrittenSpelling', item.rule.preserveWrittenSpelling === true);
+        } else {
+            fields = textInput('alias', item.rule.alias)
+                + textInput('canonical', item.rule.canonical)
+                + checkInput('enabled', item.rule.enabled !== false);
+        }
+        return '<tr class="gi-review-row gi-saved-edit-row"><td colspan="' + columns + '">' + fields +
+            '<div class="genre-intelligence-row-actions">' +
+            '<button class="action-btn action-btn-sm gi-btn--primary" type="button" data-pg-saved-save="' +
+                escapeAttribute(savedRuleId(item)) + '">Save</button>' +
+            '<button class="action-btn action-btn-sm gi-btn--ghost" type="button" data-pg-saved-cancel="' +
+                escapeAttribute(savedRuleId(item)) + '">Cancel</button>' +
+            '</div></td></tr>';
+    }
+
+    /// Applies an action to an already-saved preference through the settings
+    /// replacement endpoint. There is no second rules system: the same list the
+    /// API already owns is written back with one entry changed.
+    async function manageSavedRule(action, rawId, row) {
+        const [kind, indexText] = String(rawId || '').split(':');
+        const index = Number.parseInt(indexText, 10);
+
+        // Cancel is a UI-only action: it must work from the rendered button even
+        // when the draft no longer matches a stored rule.
+        if (action === 'cancel') {
+            state.savedRuleEdit = null;
+            renderCompositeReview();
+            return;
+        }
+        const collection = savedRuleCollections()[kind];
+        if (!collection || !Number.isInteger(index) || !collection[index]) return;
+        const rule = collection[index];
+
+        if (action === 'edit') {
+            state.savedRuleEdit = { kind, index };
+            renderCompositeReview();
+            return;
+        }
+
+        const rules = collection.map(item => ({ ...item }));
+        if (action === 'delete') {
+            rules.splice(index, 1);
+        } else if (action === 'toggle') {
+            rules[index] = { ...rule, enabled: rule.enabled === false };
+        } else if (action === 'save') {
+            const value = field => row?.querySelector?.('[data-pg-saved-field="' + field + '"]');
+            const checked = field => value(field)?.checked === true;
+            const text = field => String(value(field)?.value ?? '').trim();
+            if (kind === 'split') {
+                rules[index] = {
+                    ...rule,
+                    sourceValue: text('sourceValue'),
+                    parts: text('parts').split(',').map(part => part.trim()).filter(Boolean),
+                    keepCombined: checked('keepCombined')
+                };
+            } else if (kind === 'consolidation') {
+                rules[index] = {
+                    ...rule,
+                    sourceValue: text('sourceValue'),
+                    targetTaxonId: text('targetTaxonId'),
+                    writtenSpelling: text('writtenSpelling'),
+                    preserveWrittenSpelling: checked('preserveWrittenSpelling')
+                };
+            } else {
+                rules[index] = {
+                    ...rule,
+                    alias: text('alias'),
+                    canonical: text('canonical'),
+                    enabled: checked('enabled')
+                };
+            }
+        } else {
+            return;
+        }
+
+        try {
+            await saveSettings({ [savedRuleCollectionName(kind)]: rules });
+        } catch (error) {
+            // A rejected save must not leave the row claiming success.
+            setStatus(error.message || 'The preference could not be saved.', 'error');
+            return;
+        }
+        state.savedRuleEdit = null;
+        await reloadTaxonomy();
+        await loadCompositeProposals();
+        setStatus('Saved normalization preference updated.', 'success');
+    }
+
+    function renderSavedNormalizationPreferences() {
+        const settings = state.settings || {};
+        const aliasRules = settings.genreTagAliasRules || [];
+        const preferences = [
+            ...(settings.splitRules || []).map((rule, index) => ({
+                kind: 'split', index, rule,
+                sourceValue: rule.sourceValue, targets: rule.keepCombined ? [rule.sourceValue] : rule.parts || [],
+                operation: rule.keepCombined ? 'Keep combined' : 'Split', enabled: rule.enabled !== false
+            })),
+            ...(settings.consolidations || []).map((rule, index) => ({
+                kind: 'consolidation', index, rule,
+                sourceValue: rule.sourceValue,
+                targets: [rule.preserveWrittenSpelling ? rule.writtenSpelling : originalNameForValue(rule.targetTaxonId)],
+                identities: [rule.targetTaxonId],
+                operation: 'Normalize', enabled: rule.enabled !== false
+            })),
+            ...aliasRules
+                .map((rule, index) => ({ rule, index }))
+                .filter(item => settings.normalizeGenreTags === true || isPersonalAliasRule(item.rule))
+                .filter(item => item.rule.enabled === false || !state.taxonomy.some(taxon => taxon.name === item.rule.canonical
+                    && [taxon.id, taxon.name].concat(taxon.aliases || []).some(value => spellingKey(value) === spellingKey(item.rule.alias))))
+                .map(item => ({
+                    kind: 'alias', index: item.index, rule: item.rule,
+                    sourceValue: item.rule.alias, targets: [item.rule.canonical],
+                    operation: 'Normalize',
+                    enabled: settings.normalizeGenreTags === true && item.rule.enabled !== false
+                }))
+        ];
+        const query = (byId('pgTaxonomySearch')?.value || '').trim().toLowerCase();
+        const queryKey = spellingKey(query);
+        const origin = (byId('pgTaxonomyOriginFilter')?.value || '').trim().toLowerCase();
+        const kind = (byId('pgTaxonomyKindFilter')?.value || '').trim().toLowerCase();
+        const filtered = preferences.filter(item => {
+            if (!item.sourceValue || (origin && origin !== 'custom')) return false;
+            const targets = (item.identities || item.targets).map(value => state.taxonomy.find(taxon =>
+                [taxon.id, taxon.name].concat(taxon.aliases || []).some(candidate => spellingKey(candidate) === spellingKey(value))));
+            if (kind && !targets.some(taxon => String(taxon?.kind || '').toLowerCase() === kind)) return false;
+            if ((state.country || !['global', 'all'].includes(state.region)) && !targets.some(taxon => taxon && matchesRegion(taxon))) return false;
+            const values = [item.sourceValue, item.operation].concat(item.targets);
+            return !query || values.join(' ').toLowerCase().includes(query)
+                || (queryKey && values.some(value => spellingKey(value).includes(queryKey)));
+        });
+        if (!filtered.length) return '';
+        const editing = byId('personalGenrePage')?.classList.contains('pg-editing') === true;
+        const columns = editing ? 9 : 6;
+        return '<tr class="gi-review-heading"><td colspan="' + columns + '">Saved normalization preferences</td></tr>' +
+            filtered.map(item => {
+                const id = escapeAttribute(savedRuleId(item));
+                const actions = editing
+                    ? '<div class="genre-intelligence-row-actions">' +
+                        '<button class="action-btn action-btn-sm" type="button" data-pg-saved-edit="' + id + '">Edit</button>' +
+                        '<button class="action-btn action-btn-sm" type="button" data-pg-saved-toggle="' + id + '">' +
+                            (item.enabled ? 'Disable' : 'Enable') + '</button>' +
+                        '<button class="action-btn action-btn-sm gi-btn--ghost" type="button" data-pg-saved-delete="' + id + '">Delete</button>' +
+                        '</div>'
+                    : '';
+                const editRow = editing && state.savedRuleEdit
+                    && state.savedRuleEdit.kind === item.kind && state.savedRuleEdit.index === item.index
+                    ? savedRuleEditRow(item, columns)
+                    : '';
+                return '<tr class="gi-review-row" data-pg-saved-row="' + id + '"><td colspan="' + columns + '">' +
+                    '<span class="genre-intelligence-badge genre-intelligence-badge-custom">Custom</span> ' +
+                    '<span class="pg-token-chip">' + escapeHtml(item.sourceValue) + '</span> &rarr; ' +
+                    item.targets.map(value => '<span class="pg-token-chip">' + escapeHtml(value) + '</span>').join(' ') +
+                    '<span class="gi-term-id">' + escapeHtml(item.operation) + ' · ' + (item.enabled ? 'Enabled' : 'Disabled') + '</span>' +
+                    actions + '</td></tr>' + editRow;
+            }).join('');
+    }
+
+    /// Pending combined values are rows at the top of the same vocabulary table.
+    /// They stay proposals until the user explicitly approves, keeps or ignores
+    /// them, and the amber block follows the visible columns in both modes.
+    function renderCompositeReview() {
+        const body = byId('pgCompositeReviewBody');
+        if (!body) return;
+        const saved = renderSavedNormalizationPreferences();
+        const items = state.settings?.advancedCompositeNormalization === true
+            ? (state.compositeProposals || [])
+            : [];
+        if (!items.length) {
+            body.innerHTML = saved;
+            return;
+        }
+
+        const editing = byId('personalGenrePage')?.classList.contains('pg-editing') === true;
+        const columns = editing ? 9 : 6;
+        const heading = '<tr class="gi-review-heading"><td colspan="' + columns + '">' +
+            'Needs your decision <small>' + items.length + ' combined value' +
+            (items.length === 1 ? '' : 's') + ' observed · nothing applied yet</small></td></tr>';
+        const rows = items.map(item => {
+            const sources = (item.sourceValues || [item.rawValue])
+                .filter((value, index, array) => value && array.findIndex(other =>
+                    String(other).toLowerCase() === String(value).toLowerCase()) === index);
+            const variants = sources.filter(value => String(value).toLowerCase() !== String(item.rawValue).toLowerCase()).map(displaySpelling);
+            const parts = (item.parts || []).map(originalNameForValue).map(displaySpelling).map(part =>
+                '<span class="pg-token-chip">' + escapeHtml(part) + '</span>').join('');
+            const aliases = variants.length
+                ? '<div class="pg-token-chips">' + variants.map(value =>
+                    '<span class="pg-token-chip">' + escapeHtml(value) + '</span>').join('') + '</div>'
+                : '<span class="gi-dash">—</span>';
+            return '<tr class="gi-review-row">' +
+                '<td class="genre-intelligence-edit-only"></td>' +
+                '<td><span class="gi-term-name">' + escapeHtml(item.rawValue) + '</span>' +
+                    '<span class="gi-term-id">seen ' + escapeHtml(String(item.occurrences || 1)) + ' time' +
+                    ((item.occurrences || 1) === 1 ? '' : 's') + '</span></td>' +
+                '<td><span class="genre-intelligence-badge genre-intelligence-badge-pending">Combined</span></td>' +
+                '<td><div class="pg-token-chips">' + parts + '</div></td>' +
+                '<td>' + aliases + '</td>' +
+                '<td><span class="gi-dash">—</span></td>' +
+                '<td><span class="genre-intelligence-badge genre-intelligence-badge-neutral">Detected</span></td>' +
+                '<td class="genre-intelligence-edit-only"><span class="genre-intelligence-badge genre-intelligence-badge-pending">Pending</span></td>' +
+                '<td class="genre-intelligence-edit-only"><div class="genre-intelligence-row-actions">' +
+                    '<button class="action-btn action-btn-sm gi-btn--primary" type="button" data-pg-split-proposal="' + escapeAttribute(item.signature) + '">Approve split</button>' +
+                    '<button class="action-btn action-btn-sm" type="button" data-pg-keep-proposal="' + escapeAttribute(item.signature) + '">Keep combined</button>' +
+                    '<button class="action-btn action-btn-sm gi-btn--ghost" type="button" data-pg-ignore-proposal="' + escapeAttribute(item.signature) + '">Ignore</button>' +
+                '</div></td></tr>';
+        }).join('');
+        body.innerHTML = saved + heading + rows;
     }
 
     function readRegionDirectory(regions) {
@@ -300,27 +537,21 @@
         return state.regionNames[slug] || slug;
     }
 
-    /// Whether a term belongs in the region view currently on screen.
-    ///
-    /// A regional view shows that region's own terms together with the universal
-    /// ones, because a taxonomy browser that hid Pop and Rock when you switched to
-    /// Africa would be lying about the vocabulary. The two groups stay visually
-    /// distinct, and neither is duplicated: this is one filter over one list.
     function matchesRegion(item) {
-        const current = String(state.region || '').toLowerCase();
-        if (current === 'all') return true;
-        const regions = Array.isArray(item.regions) ? item.regions : [];
-        if (current === 'global') return regions.length === 0;
-        return regions.some(slug => String(slug || '').toLowerCase() === current) || regions.length === 0;
+        if (state.country) return (item.countryIds || []).includes(state.country);
+        if (state.region === 'all') return true;
+        if (state.region === 'global') return isUniversal(item);
+        const scopes = item.browseScopes ?? item.regions ?? [];
+        return scopes.includes(state.region) && scopes.includes(state.continent || state.region);
     }
 
     function isUniversal(item) {
-        return !Array.isArray(item.regions) || item.regions.length === 0;
+        return (item.browseScopes ?? item.regions ?? []).length === 0;
     }
 
     // The world map is a separate, fairly large asset. It is fetched the first
     // time the Genre Intelligence tab is actually shown rather than being inlined,
-    // so an AutoTag visit never pays for a decorative illustration.
+    // so other AutoTag tabs never pay for the map.
     const regionMapUrl = '/images/world/world-regions.svg';
     let regionMapRequest = null;
 
@@ -362,10 +593,11 @@
             regionMapRequest = fetch(regionMapUrl, { credentials: 'same-origin', cache: 'force-cache' })
                 .then(response => (response && response.ok ? response.text() : ''))
                 .then(markup => {
-                    // The map is decoration. If it cannot be fetched the feature is
-                    // unaffected, so the failure is contained here.
                     const svg = sanitizeRegionSvg(markup);
-                    if (svg) host.prepend(svg);
+                    if (svg) {
+                        host.prepend(svg);
+                        bindMapCountries();
+                    }
                 })
                 .catch(() => { regionMapRequest = null; });
         }
@@ -374,6 +606,11 @@
     function bindRegionMapLoading() {
         const host = byId('pgRegionMap');
         if (!host) return;
+        host.addEventListener('click', event => {
+            const country = event.target.closest('path[data-pg-country]')?.dataset.pgCountry;
+            if (country) setCountry(state.country === country ? '' : country);
+        });
+        byId('pgCountryFilter')?.addEventListener('change', event => setCountry(event.target.value));
 
         const panel = byId('autotag-genre-intelligence-panel');
         if (panel && panel.classList && typeof panel.classList.contains === 'function'
@@ -394,18 +631,103 @@
         }
     }
 
-    /// Mirrors the selected region onto the map.
-    ///
-    /// The attribute is the only thing that changes. Highlighting itself is CSS, so
-    /// switching regions costs one attribute write and no per-country DOM work.
+    function readCountryDirectory(countries) {
+        state.countries = Array.isArray(countries) ? countries : [];
+        const select = byId('pgCountryFilter');
+        if (select) {
+            select.innerHTML = '<option value="">No country filter</option>' +
+                state.countries.map(country => '<option value="' + escapeAttribute(country.slug) +
+                    '">' + escapeHtml(country.name) + '</option>').join('');
+        }
+        bindMapCountries();
+    }
+
+    function bindMapCountries() {
+        const codes = new Map(state.countries.map(country => [country.code, country]));
+        byId('pgRegionMap')?.querySelectorAll?.('svg path[data-country]').forEach(path => {
+            const country = codes.get(path.dataset.country);
+            if (!country) return;
+            path.dataset.pgCountry = country.slug;
+            let title = path.querySelector('title');
+            if (!title) {
+                title = document.createElementNS('http://www.w3.org/2000/svg', 'title');
+                path.appendChild(title);
+            }
+            title.textContent = country.name;
+        });
+        renderRegionMap();
+    }
+
     function renderRegionMap() {
         const host = byId('pgRegionMap');
-        if (host && host.dataset) host.dataset.activeRegion = state.region;
+        if (host && host.dataset) {
+            const continent = state.browseContinents.get(state.continent);
+            const region = continent?.regions.find(item => item.slug === state.region);
+            const scoped = !!continent && !state.country;
+            const continentCountries = new Set(continent?.countryIds || []);
+            const regionCountries = new Set(region?.countryIds || []);
+            host.dataset.activeRegion = state.region;
+            host.dataset.activeCountry = state.country;
+            host.dataset.browseScope = String(scoped);
+            host.querySelectorAll?.('svg path[data-country]').forEach(path => {
+                const country = path.dataset.pgCountry;
+                const inRegion = !region || (regionCountries.size
+                    ? regionCountries.has(country)
+                    : (path.dataset.regions || '').split(/\s+/).includes(region.slug));
+                path.classList.toggle('pg-browse-country', scoped && continentCountries.has(country) && inRegion);
+            });
+            host.querySelector?.('.pg-country-selected')?.classList.remove('pg-country-selected');
+            if (state.country) {
+                host.querySelector('[data-pg-country="' + CSS.escape(state.country) + '"]')
+                    ?.classList.add('pg-country-selected');
+            }
+        }
+        const select = byId('pgCountryFilter');
+        if (select) select.value = state.country;
+    }
+
+    function setCountry(country) {
+        const destination = country && state.countries.find(item => item.slug === country)?.browseTab;
+        const region = state.browseContinents.get(destination)?.regions.find(item => item.slug === state.region);
+        if (destination && (destination !== state.continent || (region && !region.countryIds.includes(country)))) {
+            byId('pgRegionTab-' + destination)?.click();
+        }
+        state.country = country;
+        renderRegionMap();
+        taxonomyFilterChanged();
+    }
+
+    function readBrowseContinents(continents) {
+        state.browseContinents = new Map((continents || []).map(continent => [continent.slug, continent]));
+        renderBrowseRegions();
+    }
+
+    function renderBrowseRegions() {
+        const row = byId('pgBrowseRegions');
+        if (!row) return;
+        const continent = state.browseContinents.get(state.continent);
+        row.hidden = !continent;
+        row.innerHTML = continent ? [continent, ...continent.regions].map(region => {
+            const label = region === continent ? 'All ' + continent.name : region.name;
+            return '<button type="button" class="action-btn action-btn-sm" data-pg-browse-region="' +
+                escapeAttribute(region.slug) + '" aria-pressed="' + (region.slug === state.region) + '">' +
+                escapeHtml(label) + '</button>';
+        }).join('') : '';
     }
 
     function bindRegions() {
         const tabs = byId('genreIntelligenceRegionTabs');
         if (!tabs || typeof tabs.addEventListener !== 'function') return;
+
+        const row = byId('pgBrowseRegions');
+        row?.addEventListener('click', event => {
+            const trigger = event.target.closest('[data-pg-browse-region]');
+            if (!trigger) return;
+            state.region = trigger.dataset.pgBrowseRegion;
+            row.querySelectorAll('[data-pg-browse-region]').forEach(button =>
+                button.setAttribute('aria-pressed', String(button === trigger)));
+            setCountry('');
+        });
 
         // A tab change is presentation only. It re-renders the same taxonomy and
         // touches nothing the resolver can observe.
@@ -415,11 +737,13 @@
         const apply = event => {
             const trigger = event.target.closest('[data-pg-region]');
             if (!trigger) return;
-            state.region = trigger.dataset.pgRegion || 'global';
-            // A region change is a filter change, so the page returns to the start
-            // rather than leaving the user on page 40 of the new region.
-            taxonomyFilterChanged();
-            renderRegionMap();
+            const continent = trigger.dataset.pgRegion || 'global';
+            if (event.type === 'shown.bs.tab' && !trigger.classList.contains('active')) return;
+            if (state.continent === continent &&
+                (event.type !== 'click' || (state.region === continent && !state.country))) return;
+            state.region = state.continent = continent;
+            renderBrowseRegions();
+            setCountry('');
         };
 
         // Capture runs before Bootstrap moves the active class. The region comes
@@ -475,6 +799,26 @@
     function renderRegionScopeHint() {
         const hint = byId('pgRegionScopeHint');
         if (!hint) return;
+        if (state.country) {
+            const country = state.countries.find(item => item.slug === state.country);
+            hint.textContent = 'Showing taxonomy terms associated with ' + country?.name + ' only.';
+            return;
+        }
+        if (state.region !== 'global' && state.region !== 'all') {
+            const continent = state.browseContinents?.get(state.continent);
+            const scope = continent?.regions.find(region => region.slug === state.region) ?? continent;
+            const tabName = byId('pgRegionTab-' + state.region)?.textContent.trim();
+            hint.textContent = 'Showing taxonomy terms associated with ' + (scope?.name || tabName || regionName(state.region)) + '.';
+            return;
+        }
+        const query = (byId('pgTaxonomySearch')?.value || '').trim();
+        if (query) {
+            const view = state.region === 'all' ? 'All'
+                : state.region === 'global' ? 'Global'
+                    : regionName(state.region);
+            hint.textContent = 'Searching every region for “' + query + '”. Clear the search to return to the ' + view + ' view.';
+            return;
+        }
         if (state.region === 'all') {
             hint.textContent = 'Showing every taxonomy term once. Pick a region to narrow the vocabulary.';
             return;
@@ -483,38 +827,122 @@
             hint.textContent = 'Showing global and universal terms. Pick a region to see the vocabulary filed under it.';
             return;
         }
-        hint.textContent = 'Showing ' + regionName(state.region) +
-            ' terms together with the universal ones. Global terms are never filed under a region.';
     }
 
     function bindTaxonomy() {
         byId('pgTaxonomySearch')?.addEventListener('input', renderTaxonomy);
         byId('pgTaxonomyKindFilter')?.addEventListener('change', renderTaxonomy);
         byId('pgTaxonReset')?.addEventListener('click', resetTaxonForm);
-        byId('pgTaxonKind')?.addEventListener('change', event => {
-            if (['context', 'scene', 'language'].includes(event.target.value)) {
-                byId('pgTaxonContextOnly').checked = true;
-            }
+
+        byId('pgSelectAllTaxa')?.addEventListener('change', event => {
+            const checked = event.target.checked === true;
+            document.querySelectorAll('[data-pg-select-taxon]').forEach(input => {
+                input.checked = checked;
+                const row = input.closest?.('[data-pg-taxon]');
+                row?.classList?.toggle?.('gi-row-selected', checked);
+            });
+            updateSelectedCount();
+        });
+
+        // Kind and research are edited on the row. Marking the row dirty lets the
+        // save collect only what the user actually changed.
+        byId('pgTaxonomyTable')?.addEventListener('input', event => {
+            if (!event.target.matches?.('[data-pg-picker-search]')) return;
+            const query = String(event.target.value || '').trim().toLowerCase();
+            const menu = event.target.closest?.('.pg-picker-menu');
+            menu?.querySelectorAll('.pg-picker-option').forEach(node => {
+                node.hidden = query.length > 0 && !String(node.textContent || '').toLowerCase().includes(query);
+            });
+        });
+
+        byId('pgTaxonomyTable')?.addEventListener('change', event => {
+            if (!byId('personalGenrePage')?.classList.contains('pg-editing')) return;
+            if (!event.target.matches?.('[data-pg-kind], [data-pg-research-field], [data-pg-original-name]')) return;
+            const row = event.target.closest?.('[data-pg-taxon]');
+            if (!row?.dataset) return;
+            row.dataset.pgEdited = 'true';
+            syncRowEdit(row);
         });
 
         byId('pgTaxonForm')?.addEventListener('submit', async event => {
             event.preventDefault();
-            const id = byId('pgTaxonId').value.trim();
-            const name = byId('pgTaxonName').value.trim();
-            if (!id || !name) {
-                setStatus('Custom taxonomy ID and name are required.', 'error');
+            if (!state.settings) {
+                setStatus('Genre settings are not loaded. Reload the vocabulary before saving.', 'error');
                 return;
             }
 
+            // One save button covers the whole section. Writing rules and
+            // blocked genres are saved every time, even when no vocabulary
+            // term is being added or updated, so editing either on its own
+            // never requires an ID or name.
+            try {
+                await saveSettings(collectSettings());
+            } catch (error) {
+                setStatus(error.message, 'error');
+                return;
+            }
+
+            const id = byId('pgTaxonId').value.trim();
+            const name = byId('pgTaxonName').value.trim();
+            if (!id && !name) {
+                setStatus('Writing rules and blocked genres saved.', 'success');
+                return;
+            }
+            if (!id || !name) {
+                setStatus('Enter both ID and Original name to add or update a vocabulary term; writing rules and blocked genres were saved.', 'error');
+                return;
+            }
+
+            const kindValue = byId('pgTaxonKind').value;
+            if (['label', 'era', 'region', 'place', 'country'].includes(kindValue)) {
+                try {
+                    state.options = await requestJson(apiBase + '/vocabulary-options', {
+                        method: 'POST',
+                        body: JSON.stringify({ kind: kindValue, slug: id, name: name })
+                    });
+                    state.pickerOptionHtml = {};
+                    resetTaxonForm();
+                    setStatus('Added research value "' + name + '". You can now select it on a row.', 'success');
+                } catch (error) {
+                    setStatus(error.message, 'error');
+                }
+                return;
+            }
+
+            const form = byId('pgTaxonForm');
+            const existingId = form?.dataset.pgExistingTaxon;
+            const existing = state.taxonomy.find(item => item.id === existingId);
             const payload = {
                 id: id,
                 name: name,
                 kind: kindToNumber(byId('pgTaxonKind').value),
                 parentIds: splitCsv(byId('pgTaxonParents').value),
-                contextOnly: byId('pgTaxonContextOnly').checked,
+                contextOnly: existing?.contextOnly === true,
                 aliases: splitCsv(byId('pgTaxonAliases').value),
                 regions: collectTaxonRegions()
             };
+            if (existing) {
+                const edit = draftFor(existing.id);
+                edit.originalName = name;
+                edit.kind = kindToNumber(byId('pgTaxonKind').value);
+                edit.parentIds = splitCsv(byId('pgTaxonParents').value);
+                edit.aliases = splitCsv(byId('pgTaxonAliases').value);
+                try {
+                    await saveVocabularyEdits();
+                    if (!existing.builtIn) {
+                        await requestJson(apiBase + '/taxonomy/custom', {
+                            method: 'POST',
+                            body: JSON.stringify(payload)
+                        });
+                        await reloadTaxonomy();
+                    }
+                    resetTaxonForm();
+                    setStatus('Original name and aliases for "' + name + '" saved.', 'success');
+                } catch (error) {
+                    setStatus(error.message, 'error');
+                }
+                return;
+            }
 
             try {
                 await requestJson(apiBase + '/taxonomy/custom', {
@@ -529,11 +957,70 @@
             }
         });
 
-        byId('pgTaxonomyBody')?.addEventListener('click', async event => {
+        byId('pgTaxonomyTable')?.addEventListener('click', async event => {
+            const action = event.target.closest?.('[data-pg-table-action]');
+            if (action) {
+                const which = action.dataset.pgTableAction;
+                if (which === 'retry') void loadAll();
+                if (which === 'clear-filters') clearTaxonomyFilters();
+                if (which === 'add-taxon') {
+                    const details = byId('pgTaxonDetails');
+                    if (details) details.open = true;
+                }
+                return;
+            }
+
+            if (event.target.matches?.('[data-pg-select-taxon]')) {
+                updateSelectedCount();
+                const row = event.target.closest?.('[data-pg-taxon]');
+                row?.classList?.toggle?.('gi-row-selected', event.target.checked === true);
+                return;
+            }
+
+            const trigger = event.target.closest?.('[data-pg-picker-trigger]');
+            if (trigger) {
+                const menu = trigger.closest('.pg-picker')?.querySelector('.pg-picker-menu');
+                const wasHidden = menu?.hidden === true;
+                document.querySelectorAll('#pgTaxonomyBody .pg-picker-menu').forEach(node => { node.hidden = true; });
+                if (menu) {
+                    menu.hidden = !wasHidden;
+                    if (wasHidden) {
+                        const list = menu.querySelector('.pg-picker-options');
+                        const key = trigger.dataset.pgPickerTrigger;
+                        if (list && !list.childElementCount) {
+                            list.innerHTML = pickerOptionHtml(key, list.dataset.pgOptionKey,
+                                trigger.closest('[data-pg-taxon]'));
+                        }
+                        const search = menu.querySelector('.pg-picker-search');
+                        if (search) { search.value = ''; search.focus(); }
+                        menu.querySelectorAll('.pg-picker-option').forEach(node => { node.hidden = false; });
+                    }
+                }
+                return;
+            }
+
+            const option = event.target.closest?.('[data-pg-picker-option]');
+            if (option) {
+                applyPickerSelection(
+                    option.closest('[data-pg-taxon]'),
+                    option.dataset.pgPickerOption,
+                    option.dataset.pgOptionValue);
+                return;
+            }
+
+            const pickerRemove = event.target.closest?.('[data-pg-remove-picker]');
+            if (pickerRemove) {
+                applyPickerRemove(
+                    pickerRemove.closest('[data-pg-taxon]'),
+                    pickerRemove.dataset.pgRemovePicker,
+                    pickerRemove.dataset.pgPickerValue);
+                return;
+            }
+
             const edit = event.target.closest('[data-pg-edit-taxon]');
             if (edit) {
                 const taxon = state.taxonomy.find(item => item.id === edit.dataset.pgEditTaxon);
-                if (taxon && !taxon.builtIn) fillTaxonForm(taxon);
+                if (taxon) fillTaxonForm(taxon);
                 return;
             }
 
@@ -556,30 +1043,58 @@
         });
     }
 
+    function isVocabularyEditing() {
+        return byId('personalGenrePage')?.classList.contains('pg-editing') === true;
+    }
+
+    function taxonomyUrl(includeResearch) {
+        return apiBase + '/taxonomy' + (includeResearch ? '?includeResearch=true' : '');
+    }
+
     async function reloadTaxonomy() {
-        const taxonomy = await requestJson(apiBase + '/taxonomy');
+        const includeResearch = isVocabularyEditing();
+        const taxonomy = await requestJson(taxonomyUrl(includeResearch));
         state.taxonomy = Array.isArray(taxonomy && taxonomy.taxa) ? taxonomy.taxa : [];
         readRegionDirectory(taxonomy && taxonomy.regions);
-        state.researchLoaded = false;
-        if (byId('personalGenrePage')?.classList.contains('pg-editing')) {
-            await ensureResearch();
+        readBrowseContinents(taxonomy && taxonomy.browseContinents);
+        readCountryDirectory(taxonomy && taxonomy.countries);
+        state.researchLoaded = includeResearch;
+        state.options = null;
+        if (isVocabularyEditing()) {
+            await Promise.all([ensureResearch(), ensureVocabularyOptions()]);
         }
         renderTaxonomy();
         scheduleTaxonSelects();
-        renderMappings();
-        renderRules();
+        renderDecisions();
     }
 
     /// Research is not part of the browse payload. It is fetched once, when the
     /// user actually opens edit mode, so the first paint does not wait on it.
     async function ensureResearch() {
         if (state.researchLoaded) return;
-        const payload = await requestJson(apiBase + '/taxonomy?includeResearch=true');
-        const byIdMap = new Map((payload && payload.taxa || []).map(item => [item.id, item.research || null]));
-        state.taxonomy.forEach(item => {
-            if (byIdMap.has(item.id)) item.research = byIdMap.get(item.id);
+        const taxa = state.taxonomy;
+        if (state.researchRequest?.taxa === taxa) return state.researchRequest.promise;
+        const promise = requestJson(taxonomyUrl(true)).then(payload => {
+            if (state.taxonomy !== taxa) return;
+            const byIdMap = new Map((payload && payload.taxa || []).map(item => [item.id, item.research || null]));
+            taxa.forEach(item => {
+                if (byIdMap.has(item.id)) item.research = byIdMap.get(item.id);
+            });
+            state.researchLoaded = true;
+        }).finally(() => {
+            if (state.researchRequest?.taxa === taxa) state.researchRequest = null;
         });
-        state.researchLoaded = true;
+        state.researchRequest = { taxa, promise };
+        return promise;
+    }
+
+    /// The closed vocabularies are fetched once, like research, and never typed
+    /// into. A newly created option replaces this cache immediately.
+    async function ensureVocabularyOptions() {
+        if (state.options) return;
+        state.options = await requestJson(apiBase + '/vocabulary-options') || {};
+        state.pickerOptionHtml = {};
+        if (byId('personalGenrePage')?.classList.contains('pg-editing')) renderTaxonomy();
     }
 
     /// Page state for the vocabulary table.
@@ -597,33 +1112,269 @@
         renderTaxonomy();
     }
 
+    function clearTaxonomyFilters() {
+        const search = byId('pgTaxonomySearch');
+        if (search) search.value = '';
+        ['pgTaxonomyKindFilter', 'pgTaxonomyOriginFilter'].forEach(id => {
+            const select = byId(id);
+            if (select) select.value = '';
+        });
+        // The empty state can be caused by a geographic scope, so Clear filters
+        // has to reset that too, not only search, kind and origin.
+        state.country = '';
+        state.region = state.continent = 'global';
+        (document.querySelectorAll?.('[data-pg-region]') || []).forEach(button => {
+            const active = button.dataset?.pgRegion === 'global';
+            button.classList?.toggle?.('active', active);
+            button.setAttribute?.('aria-selected', String(active));
+        });
+        if (typeof renderBrowseRegions === 'function') renderBrowseRegions();
+        if (typeof renderRegionMap === 'function') renderRegionMap();
+        taxonomyPage.number = 1;
+        renderTaxonomy();
+    }
+
+    function updateSelectedCount() {
+        const label = byId('pgSelectedCount');
+        if (label) {
+            label.textContent = String(document.querySelectorAll('[data-pg-select-taxon]:checked').length);
+        }
+    }
+
+    /// Reads the research pickers back into the shape the settings API stores.
+    /// Values come from hidden inputs written by picker selections, never from
+    /// typed text; an empty single value clears that note.
+    function collectResearch(row) {
+        const readAll = key => [...row.querySelectorAll('input[data-pg-research-field="' + key + '"]')]
+            .map(field => String(field.value || ''))
+            .filter(Boolean);
+        const read = key => readAll(key)[0] || '';
+        return {
+            status: read('status'),
+            labels: readAll('labels'),
+            era: read('era'),
+            regionTokens: readAll('regionTokens'),
+            places: readAll('places'),
+            countries: readAll('countries')
+        };
+    }
+
+    /// A row edit is captured on the draft so the next save carries it, whether
+    /// the save comes from the toolbar or from an alias/parent action on the row.
+    function syncRowEdit(row) {
+        const id = row?.dataset?.pgTaxon;
+        if (!id) return;
+        const edit = draftFor(id);
+        const kindSelect = row.querySelector('[data-pg-kind]');
+        if (kindSelect) edit.kind = kindToNumber(kindSelect.value);
+        const originalName = row.querySelector('[data-pg-original-name]');
+        if (originalName) edit.originalName = String(originalName.value || '').trim();
+        if (row.querySelector('[data-pg-research-field]')) edit.research = collectResearch(row);
+    }
+
+    function saveRowEdit(row) {
+        if (!row?.dataset) return;
+        // The picker already wrote the exact edit. Clear the dirty marker so the
+        // save sweep cannot re-read stale hidden inputs and overwrite it.
+        delete row.dataset.pgEdited;
+        void saveVocabularyEdits().catch(error => setStatus(error.message, 'error'));
+    }
+
+    /// Redraw only the picker that changed. Re-rendering the table after every
+    /// click closed the list and hid the fact that several values can be added.
+    function refreshResearchPicker(row, key, values, keepOpen) {
+        const picker = row?.querySelector?.('.pg-picker[data-pg-picker="' + key + '"]');
+        if (!picker) return;
+        const counterpart = linkedPickerField(key);
+        if (counterpart) {
+            row.querySelector('.pg-picker[data-pg-picker="' + counterpart + '"] .pg-picker-options')
+                ?.replaceChildren();
+        }
+        const optionKey = picker.querySelector('.pg-picker-options')?.dataset.pgOptionKey || key;
+        const query = picker.querySelector('.pg-picker-search')?.value || '';
+        picker.outerHTML = renderPicker({
+            key: key, label: key, optionKey: optionKey, research: true,
+            multiple: MULTIPLE_RESEARCH.has(key), values: values
+        });
+        const next = row.querySelector('.pg-picker[data-pg-picker="' + key + '"]');
+        const menu = next?.querySelector('.pg-picker-menu');
+        const options = menu?.querySelector('.pg-picker-options');
+        if (options && keepOpen) options.innerHTML = pickerOptionHtml(key, optionKey, row);
+        if (!menu) return;
+        menu.hidden = !keepOpen;
+        const search = menu.querySelector('.pg-picker-search');
+        if (search) {
+            search.value = query;
+            if (keepOpen) search.focus();
+        }
+        menu.querySelectorAll('.pg-picker-option').forEach(node => {
+            node.hidden = query.length > 0 &&
+                !String(node.textContent || '').toLowerCase().includes(query.toLowerCase());
+        });
+    }
+
+    function applyPickerSelection(row, key, value) {
+        const id = row?.dataset?.pgTaxon;
+        if (!id || !value) return;
+        const edit = draftFor(id);
+
+        if (key === 'parent' || key === 'alias') {
+            const list = key === 'alias' ? 'aliases' : 'parentIds';
+            edit[list] = edit[list] || [];
+            if (!edit[list].some(item => String(item).toLowerCase() === value.toLowerCase())) {
+                edit[list].push(value);
+            }
+            saveRowEdit(row);
+            return;
+        }
+
+        // Start from what the row already shows so one field change does not
+        // clear the other associations.
+        // The visible hidden inputs are the current state of every association,
+        // including changes made in this session. A stored draft can be older
+        // than the row, so read the row rather than freezing an empty draft.
+        const research = collectResearch(row);
+        const multiple = MULTIPLE_RESEARCH.has(key);
+        if (multiple) {
+            research[key] = research[key] || [];
+            if (!research[key].some(item => String(item).toLowerCase() === value.toLowerCase())) {
+                research[key].push(value);
+            }
+        } else {
+            research[key] = value;
+        }
+        edit.research = research;
+        refreshResearchPicker(row, key, multiple ? research[key] : [value], multiple);
+        if (row.dataset) row.dataset.pgEdited = 'true';
+        setStatus(multiple
+            ? 'Association added. Add more here, then save the vocabulary.'
+            : 'Association updated. Save the vocabulary to keep it.', 'success');
+    }
+
+    function applyPickerRemove(row, key, value) {
+        const id = row?.dataset?.pgTaxon;
+        if (!id) return;
+        const edit = draftFor(id);
+        // The visible hidden inputs are the current state of every association,
+        // including changes made in this session. A stored draft can be older
+        // than the row, so read the row rather than freezing an empty draft.
+        const research = collectResearch(row);
+        const multiple = MULTIPLE_RESEARCH.has(key);
+        if (!multiple) {
+            research[key] = '';
+        } else {
+            research[key] = (research[key] || []).filter(item =>
+                String(item).toLowerCase() !== value.toLowerCase());
+        }
+        edit.research = research;
+        refreshResearchPicker(row, key, multiple ? research[key] : [], multiple);
+        if (row.dataset) row.dataset.pgEdited = 'true';
+        setStatus(multiple
+            ? 'Association removed. Save the vocabulary to keep the change.'
+            : 'Association cleared. Save the vocabulary to keep the change.', 'success');
+    }
+
+    /// Skeleton rows shape the table while the catalogue loads, so the page does
+    /// not jump when the real rows arrive.
+    function renderTaxonomyLoading() {
+        const body = byId('pgTaxonomyBody');
+        if (body) body.innerHTML = renderTaxonomyState('loading');
+    }
+
+    /// The four states a reference table actually has. Each one is a row in the
+    /// same table, so the surrounding card and pager keep their shape.
+    function renderTaxonomyState(kind, detail) {
+        const cell = (content, extraClass) =>
+            '<tr><td colspan="9" class="pg-table-state ' + (extraClass || '') + '">' + content + '</td></tr>';
+        const button = (action, label, modifier) =>
+            '<button class="action-btn action-btn-sm ' + (modifier || '') + '" type="button" data-pg-table-action="' + action + '">' + label + '</button>';
+        if (kind === 'loading') {
+            const skeleton = '<div class="pg-skeleton" style="width:72%"></div>';
+            return cell('<div>' + skeleton + '</div><div>' + skeleton + '</div><div>' + skeleton + '</div>');
+        }
+        if (kind === 'error') {
+            return cell(
+                '<h4>The vocabulary could not be loaded</h4>' +
+                '<p>' + escapeHtml(detail || 'Check the connection and try again.') + '</p>' +
+                button('retry', 'Retry'),
+                'pg-table-state--error');
+        }
+        if (kind === 'empty') {
+            return cell(
+                '<h4>Nothing filed under this region yet</h4>' +
+                '<p>This region has no vocabulary. Switch to Global, or add a custom term and file it here.</p>' +
+                button('add-taxon', 'Add a custom term'));
+        }
+        if (kind === 'empty-scope') {
+            return cell(
+                '<h4>Nothing filed under ' + escapeHtml(detail) + '</h4>' +
+                '<p>Clear the geographic filter, or choose another region or country.</p>' +
+                button('clear-filters', 'Clear filters'));
+        }
+        return cell(
+            '<h4>No terms match these filters</h4>' +
+            '<p>Try a different search, or clear the kind and origin filters.</p>' +
+            button('clear-filters', 'Clear filters'));
+    }
+
     function renderTaxonomy() {
         const body = byId('pgTaxonomyBody');
         if (!body) return;
+        renderCompositeReview();
         const query = (byId('pgTaxonomySearch')?.value || '').trim().toLowerCase();
+        const queryKey = spellingKey(query);
         const kind = (byId('pgTaxonomyKindFilter')?.value || '').trim().toLowerCase();
         const origin = (byId('pgTaxonomyOriginFilter')?.value || '').trim().toLowerCase();
         const sort = byId('pgTaxonomySort')?.value || 'name';
 
         renderRegionScopeHint();
 
-        // Filters apply to the entire vocabulary, not to the current page.
+        // Global search spans the taxonomy; geographic selections stay scoped.
         const filtered = state.taxonomy.filter(item => {
-            if (!matchesRegion(item)) return false;
+            if ((!query || state.country || state.region !== 'global') && !matchesRegion(item)) return false;
             if (kind && String(item.kind || '').toLowerCase() !== kind) return false;
             if (origin && taxonomyOrigin(item) !== origin) return false;
             if (!query) return true;
-            const haystack = [
+            const values = [
                 item.id, item.name, item.displayName, item.kind
-            ].concat(item.parentIds || [], item.aliases || [], item.regions || []).join(' ').toLowerCase();
-            return haystack.includes(query);
+            ].concat(item.parentIds || [], item.aliases || [], item.regions || []);
+            return values.join(' ').toLowerCase().includes(query)
+                || (queryKey && values.some(value => spellingKey(value).includes(queryKey)));
         });
 
         // Sorting also applies to the whole filtered set.
         const sorted = filtered.slice().sort(comparatorFor(sort));
 
+        if (state.taxonomyLoading) {
+            body.innerHTML = renderTaxonomyState('loading');
+            renderTaxonomyPager(0, 0, 0);
+            return;
+        }
+        if (state.taxonomyError) {
+            body.innerHTML = renderTaxonomyState('error', state.taxonomyError);
+            renderTaxonomyPager(0, 0, 0);
+            return;
+        }
+        if (!state.taxonomy.length) {
+            body.innerHTML = renderTaxonomyState('empty');
+            renderTaxonomyPager(0, 0, 0);
+            return;
+        }
         if (!sorted.length) {
-            body.innerHTML = '<tr><td colspan="9" class="text-muted">No matching taxonomy terms.</td></tr>';
+            const geographic = state.country || (state.region !== 'global' && state.region !== 'all');
+            if (!query && !kind && !origin && geographic) {
+                const scopeLabel = state.country
+                    ? ((Array.isArray(state.countries)
+                        ? state.countries.find(country => country.slug === state.country)?.name : null) || state.country)
+                    : (state.browseContinents?.get?.(state.continent)?.regions
+                            ?.find(region => region.slug === state.region)?.name
+                        || byId('pgBrowseRegions')?.querySelector?.('[data-pg-browse-region="' + state.region + '"]')?.textContent.trim()
+                        || byId('pgRegionTab-' + state.region)?.textContent.trim()
+                        || regionName(state.region));
+                body.innerHTML = renderTaxonomyState('empty-scope', scopeLabel);
+            } else {
+                body.innerHTML = renderTaxonomyState('filtered');
+            }
             renderTaxonomyPager(0, 0, 0);
             return;
         }
@@ -641,16 +1392,21 @@
         renderTaxonomyPager(start + 1, Math.min(start + page.length, total), total);
     }
 
+    // A collator created once per render thousands of localeCompare calls. Reuse
+    // instances so sorting the 4,000-term vocabulary stays cheap on tab changes.
+    const nameCollator = new Intl.Collator(undefined, { sensitivity: 'base' });
+    const plainCollator = new Intl.Collator(undefined);
+
     function comparatorFor(sort) {
-        const byName = (left, right) => String(left.name || '').localeCompare(
-            String(right.name || ''), undefined, { sensitivity: 'base' });
+        const byName = (left, right) => nameCollator.compare(
+            String(left.name || ''), String(right.name || ''));
         if (sort === 'kind') {
             return (left, right) =>
-                String(left.kind || '').localeCompare(String(right.kind || '')) || byName(left, right);
+                plainCollator.compare(String(left.kind || ''), String(right.kind || '')) || byName(left, right);
         }
         if (sort === 'origin') {
             return (left, right) =>
-                taxonomyOrigin(left).localeCompare(taxonomyOrigin(right)) || byName(left, right);
+                plainCollator.compare(taxonomyOrigin(left), taxonomyOrigin(right)) || byName(left, right);
         }
         if (sort === 'recent') {
             return (left, right) => String(right.id || '').localeCompare(String(left.id || ''));
@@ -658,17 +1414,22 @@
         return byName;
     }
 
+    function spellingKey(value) {
+        return String(value || '').toLowerCase().replace(/[^0-9a-z]/g, '');
+    }
+
+    function isRAndB(value) {
+        const key = spellingKey(value);
+        return key === 'rb' || key === 'rnb' || key === 'randb' || key === 'rhythmandblues';
+    }
+
     function capWord(word) {
         const chars = [...word];
         if (chars.length === 0) return word;
         chars[0] = chars[0].toUpperCase();
         for (let c = 1; c < chars.length; c++) {
-            // Both '&' and '-' start a new part of a compound, matching the
-            // writer's CapitalizeGenre exactly: R&B, K-Pop and Hip-Hop keep
-            // their capitals, and digit-led compounds such as "2-step" stay
-            // untouched.
             const previous = chars[c - 1];
-            const started = (previous === '&' || (previous === '-' && /[A-Za-z]/.test(chars[c - 2] ?? '')));
+            const started = previous === '&' || (previous === '-' && /[A-Za-z]/.test(chars[c - 2] ?? ''));
             if (started && /[0-9A-Za-z]/.test(chars[c])) {
                 chars[c] = chars[c].toUpperCase();
             }
@@ -676,27 +1437,216 @@
         return chars.join('');
     }
 
-    /// A display-only spelling for token chips. The stored value keeps its raw
-    /// casing for edits, so the chips read like the terms they name.
+    /// Display capitalization for captured values. Aliases, parents and research
+    /// values are capitalized exactly as they were observed (R&B family defaults
+    /// to R&B), but the user's preferred spelling is NOT applied here — that
+    /// belongs only to the Final name, which is what gets written to files.
     function displaySpelling(value) {
-        return String(value || '').trim().split(/\s+/).filter(Boolean).map(capWord).join(' ');
+        const raw = String(value || '').trim();
+        if (!raw) return raw;
+        if (isRAndB(raw)) return 'R&B';
+        return raw.split(/(\/|\s+)/).map(part => {
+            if (!part || /^[\/\s]+$/.test(part)) return part;
+            if (isRAndB(part)) return 'R&B';
+            return capWord(part);
+        }).join('');
     }
 
-    function renderTokenList(values, kind) {
-        const items = (values || []).filter(Boolean);
-        const list = items.length
-            ? items.map(value =>
-                '<li><span>' + escapeHtml(displaySpelling(value)) + '</span>' +
-                (kind === 'alias'
-                    ? '<button class="action-btn action-btn-sm genre-intelligence-edit-only" type="button" data-pg-make-original="' + escapeAttribute(value) + '">Make original name</button>'
-                    : '') +
-                '<button class="action-btn action-btn-sm btn-danger genre-intelligence-edit-only" type="button" data-pg-remove-token="' + escapeAttribute(kind) + '" data-pg-token="' + escapeAttribute(value) + '">Remove</button></li>')
-                .join('')
-            : '<li><span class="text-muted">—</span></li>';
-        return '<ul class="pg-token-list" data-pg-tokens="' + kind + '">' + list + '</ul>' +
-            '<div class="genre-intelligence-edit-only">' +
-            '<input data-pg-add="' + kind + '" placeholder="' + (kind === 'alias' ? 'Add alias' : 'Add parent id') + '" /> ' +
-            '<button class="action-btn action-btn-sm" type="button" data-pg-add-token="' + kind + '">Add</button></div>';
+    function pickerOptions(key) {
+        const options = state.options || {};
+        return Array.isArray(options[key]) ? options[key] : [];
+    }
+
+    /// One closed-list picker. Typing filters the options; it never becomes a
+    /// value. Only an option the user clicks is written into the edit.
+    function renderPicker(config) {
+        const values = (config.values || []).filter(Boolean);
+        const chips = values.length
+            ? values.map(value => {
+                // Capitalize the displayed label and apply the user's preferred
+                // spelling. The stored value in data-pg-token stays raw.
+                const label = linkedPickerField(config.key)
+                    ? pickerOptions(config.optionKey).find(option => option.value === value)?.label || value
+                    : displaySpelling(value);
+                const make = config.tokenKind === 'alias'
+                    ? '<button class="action-btn action-btn-sm genre-intelligence-edit-only pg-chip-action pg-chip-make-original" type="button" data-pg-make-original="' +
+                        escapeAttribute(value) + '" title="Make original" aria-label="Make original: ' +
+                        escapeAttribute(value) + '"><i class="fas fa-star" aria-hidden="true"></i></button>'
+                    : '';
+                const remove = config.tokenKind
+                    ? 'data-pg-remove-token="' + escapeAttribute(config.tokenKind) + '" data-pg-token="' + escapeAttribute(value) + '"'
+                    : 'data-pg-remove-picker="' + escapeAttribute(config.key) + '" data-pg-picker-value="' + escapeAttribute(value) + '"';
+                return '<span class="pg-token-chip"><span>' + escapeHtml(label) + '</span>' + make +
+                    '<button class="genre-intelligence-edit-only pg-chip-action" type="button" ' + remove +
+                    ' aria-label="Remove ' + escapeAttribute(label) + '">×</button></span>';
+            }).join('')
+            : '';
+
+        // Research fields are read back from hidden inputs, so the same picker
+        // works for both the token lists and the single-valued research notes.
+        const hidden = config.research
+            ? (config.multiple
+                ? values.map(value => '<input type="hidden" data-pg-research-field="' + escapeAttribute(config.key) + '" value="' + escapeAttribute(value) + '" />').join('')
+                : '<input type="hidden" data-pg-research-field="' + escapeAttribute(config.key) + '" value="' + escapeAttribute(values[0] || '') + '" />')
+            : '';
+
+        return '<div class="pg-picker" data-pg-picker="' + escapeAttribute(config.key) + '">' + hidden +
+            '<div class="pg-token-chips">' + chips + '</div>' +
+            '<div class="pg-picker-control genre-intelligence-edit-only">' +
+            '<button class="action-btn action-btn-sm pg-picker-trigger" type="button" data-pg-picker-trigger="' +
+            escapeAttribute(config.key) + '">Choose</button></div>' +
+            '<div class="pg-picker-menu" role="listbox" hidden>' +
+            '<input type="text" class="pg-picker-search" data-pg-picker-search="' + escapeAttribute(config.key) +
+            '" placeholder="Search…" aria-label="Search ' + escapeHtml(config.label || config.key) + '" />' +
+            '<div class="pg-picker-options" data-pg-option-key="' +
+            escapeAttribute(config.optionKey) + '"></div></div></div>';
+    }
+
+    /// Option lists are built only when a picker is actually opened, and cached
+    /// per vocabulary key. Rendering thousands of options into 800 rows up front
+    /// was the dominant cost of entering edit mode.
+    function linkedPickerField(key) {
+        if (key === 'countries') return 'regionTokens';
+        if (key === 'regionTokens') return 'countries';
+        return null;
+    }
+
+    function pickerOptionHtml(key, optionKey, row) {
+        const cacheKey = key + '\u0000' + optionKey;
+        const counterpart = linkedPickerField(key);
+        if (!counterpart && state.pickerOptionHtml[cacheKey] !== undefined) {
+            return state.pickerOptionHtml[cacheKey];
+        }
+        let options = pickerOptions(optionKey);
+        if (counterpart && row) {
+            const current = new Set([...row.querySelectorAll(
+                'input[data-pg-research-field="' + counterpart + '"]')].map(input => input.value.toLowerCase()));
+            if (current.size) {
+                // East Africa members match both East Africa and Africa, so
+                // they still come first when a row explicitly selects both.
+                const matches = option => (option.linkedValues || [])
+                    .filter(value => current.has(value.toLowerCase())).length;
+                options = [...options].sort((left, right) => matches(right) - matches(left));
+            }
+        }
+        const html = options.length
+            ? options.map(option => {
+                const value = typeof option === 'string' ? option : String(option.value ?? option.slug ?? '');
+                const label = typeof option === 'string' ? option : String(option.label ?? option.name ?? value);
+                const kind = option && option.kind ? '<small>' + escapeHtml(option.kind) + '</small>' : '';
+                return '<button type="button" class="pg-picker-option" data-pg-picker-option="' +
+                    escapeAttribute(key) + '" data-pg-option-value="' + escapeAttribute(value) + '">' +
+                    escapeHtml(label) + kind + '</button>';
+            }).join('')
+            : '<div class="pg-picker-empty">No options yet. Add one first.</div>';
+        if (!counterpart) state.pickerOptionHtml[cacheKey] = html;
+        return html;
+    }
+
+    /// The form inputs for parents and aliases are searchable, but unlike the
+    /// closed-list row pickers they remain plain text: a unique id or spelling
+    /// the user types is accepted even when no suggestion matches.
+    function tokenizeField(value) {
+        return String(value || '').split(',').map(part => part.trim()).filter(Boolean);
+    }
+
+    function currentTokenQuery(input) {
+        return String(input?.value || '').split(',').pop().trim();
+    }
+
+    function suggestionEntries(optionKey) {
+        return pickerOptions(optionKey).map(option => {
+            const value = typeof option === 'string'
+                ? option
+                : String(option?.value ?? option?.slug ?? option?.id ?? '');
+            const label = typeof option === 'string'
+                ? option
+                : String(option?.label ?? option?.name ?? value);
+            const kind = option && typeof option === 'object' && option.kind
+                ? String(option.kind) : '';
+            return { value: value, label: displaySpelling(label), kind: kind };
+        }).filter(entry => entry.value);
+    }
+
+    function closeSuggestions(input) {
+        if (!input?.id) return;
+        const menu = byId(input.id + 'Suggestions');
+        if (menu) menu.hidden = true;
+        input.setAttribute?.('aria-expanded', 'false');
+    }
+
+    function renderSuggestions(input, optionKey) {
+        const menu = input?.id ? byId(input.id + 'Suggestions') : null;
+        if (!menu) return;
+        const query = currentTokenQuery(input).toLowerCase();
+        const chosen = new Set(tokenizeField(input.value).map(value => value.toLowerCase()));
+        const matches = suggestionEntries(optionKey).filter(entry =>
+            !chosen.has(entry.value.toLowerCase()) &&
+            (!query || entry.label.toLowerCase().includes(query) || entry.value.toLowerCase().includes(query))
+        ).slice(0, 12);
+
+        if (!matches.length) {
+            menu.innerHTML = '<div class="pg-picker-empty">' +
+                (query ? 'No match — keep typing to add a unique value.' : 'Start typing to search.') +
+                '</div>';
+        } else {
+            menu.innerHTML = matches.map(entry =>
+                '<button type="button" class="gi-token-suggestion" data-pg-suggestion-value="' +
+                escapeAttribute(entry.value) + '"><span>' + escapeHtml(entry.label) + '</span>' +
+                (entry.kind ? '<small>' + escapeHtml(entry.kind) + '</small>' : '') +
+                '</button>').join('');
+        }
+        menu.hidden = false;
+        input.setAttribute?.('aria-expanded', 'true');
+    }
+
+    function bindTokenAutocomplete(inputId, optionKey) {
+        const input = byId(inputId);
+        if (!input) return;
+        const menu = byId(inputId + 'Suggestions');
+        const show = async () => {
+            try {
+                await ensureVocabularyOptions();
+            } catch (error) {
+                console.warn('Vocabulary suggestions unavailable.', error);
+            }
+            renderSuggestions(input, optionKey);
+        };
+        input.addEventListener('focus', () => { void show(); });
+        input.addEventListener('input', () => { void show(); });
+        input.addEventListener('blur', () => closeSuggestions(input));
+        input.addEventListener('keydown', event => {
+            if (event.key === 'Escape' || event.key === 'Enter' || event.key === 'Tab') {
+                closeSuggestions(input);
+            }
+        });
+        // Keep focus on the input while a suggestion is clicked, so the blur
+        // handler cannot close the menu before the click lands.
+        menu?.addEventListener('pointerdown', event => event.preventDefault());
+        menu?.addEventListener('click', event => {
+            const option = event.target.closest?.('[data-pg-suggestion-value]');
+            if (!option) return;
+            const tokens = tokenizeField(input.value);
+            const query = currentTokenQuery(input);
+            if (query) tokens[tokens.length - 1] = option.dataset.pgSuggestionValue;
+            else tokens.push(option.dataset.pgSuggestionValue);
+            input.value = [...new Set(tokens)].join(', ');
+            closeSuggestions(input);
+            input.focus();
+        });
+    }
+
+    /// Parents and aliases are references to values that already exist in the
+    /// app: taxonomy terms for parents, known spellings for aliases.
+    function renderTokenCell(values, kind) {
+        return renderPicker({
+            key: kind,
+            tokenKind: kind,
+            values: values,
+            optionKey: kind === 'alias' ? 'aliases' : 'parents',
+            multiple: true,
+            label: kind === 'alias' ? 'aliases' : 'parents'
+        });
     }
 
     /// Year span a file update can match. A leftover prose string is not a range,
@@ -713,51 +1663,79 @@
         return era.label || '';
     }
 
+    /// Places and countries arrive as {slug, name}. The name is what the user
+    /// reads; a raw slug, a leftover prose location or a source URL is not shown.
+    function geoNames(entries) {
+        return (entries || [])
+            .map(entry => entry && typeof entry === 'object' ? (entry.name || '') : String(entry || ''))
+            .filter(Boolean)
+            .join(', ');
+    }
+
+    function researchValues(research, key) {
+        if (!research) return [];
+        const value = research[key];
+        if (Array.isArray(value)) {
+            return value.map(entry => entry && typeof entry === 'object'
+                ? (key === 'countries' ? entry.slug || entry.name || '' : entry.name || '')
+                : String(entry || ''))
+                .filter(Boolean);
+        }
+        const single = key === 'era' ? eraText(value) : value;
+        return single ? [String(single)] : [];
+    }
+
+    /// Associations is edit-only. It contains only the editable research fields,
+    /// using the existing vocabulary editor styling. Findings stay in the shipped
+    /// catalog but are not rendered here.
     function renderResearch(item) {
         const research = item.research;
-        if (!research) {
-            return '<span class="text-muted">No research record.</span>';
-        }
-        const line = (label, value) => '<div><strong>' + label + '</strong> ' + escapeHtml(value || '—') + '</div>';
-        // Places and countries arrive as {slug, name}. The name is what the user
-        // reads. A raw slug, a leftover prose location, or a source URL is not shown.
-        const chips = (entries) => (entries || [])
-            .map(entry => entry && typeof entry === 'object' ? entry.name : '')
-            .filter(Boolean)
-            .map(name => '<span class="pg-geo-chip">' + escapeHtml(name) + '</span>')
-            .join(' ');
-        const chipLine = (label, entries) => {
-            const rendered = chips(entries);
-            return '<div><strong>' + label + '</strong> ' + (rendered || '—') + '</div>';
-        };
-        return '<div class="pg-research">' +
-            line('Status', research.status) +
-            chipLine('Places', research.places) +
-            line('Label', research.label) +
-            line('Era', eraText(research.era)) +
-            line('Region', (research.regionTokens || []).join('; ')) +
-            chipLine('Countries', research.countries) +
+        const fields = [
+            ['status', 'Status', 'statuses', false],
+            ['labels', 'Label', 'labels', true],
+            ['era', 'Era', 'eras', false],
+            ['regionTokens', 'Region', 'regions', true],
+            ['places', 'Places', 'places', true],
+            ['countries', 'Countries', 'countries', true]
+        ];
+        return '<div class="pg-associations-editor-grid">' +
+            fields.map(([key, label, optionKey, multiple]) =>
+                '<div' + (multiple ? ' class="pg-field-wide"' : '') + '><label>' + label + '</label>' +
+                renderPicker({
+                    key: key, label: label, optionKey: optionKey, multiple: multiple,
+                    research: true, values: researchValues(research, key)
+                }) + '</div>').join('') +
             '</div>';
     }
 
     function renderTaxonomyRow(item) {
-        const actions = item.editable === true
-            ? '<div class="genre-intelligence-row-actions genre-intelligence-edit-only">' +
-                '<button class="action-btn action-btn-sm" type="button" data-pg-edit-taxon="' + escapeAttribute(item.id) + '">Edit</button>' +
-                '<button class="action-btn action-btn-sm btn-danger" type="button" data-pg-delete-taxon="' + escapeAttribute(item.id) + '">Delete</button>' +
-                '</div>'
-            : '';
+        const actions = '<div class="genre-intelligence-row-actions genre-intelligence-edit-only">' +
+            '<button class="action-btn action-btn-sm" type="button" data-pg-edit-taxon="' + escapeAttribute(item.id) + '">Update</button>' +
+            (item.editable === true
+                ? '<button class="action-btn action-btn-sm btn-danger" type="button" data-pg-delete-taxon="' + escapeAttribute(item.id) + '">Delete</button>'
+                : '') +
+            '</div>';
+        const kind = String(item.kind || 'genre').toLowerCase();
+        const contextModifier = kind === 'context' ? ' genre-intelligence-badge-context' : '';
+        const kindBadge = '<span class="view-only genre-intelligence-badge genre-intelligence-badge-kind' + contextModifier + '">' + escapeHtml(item.kind) + '</span>';
+        const kindSelect = '<select class="pg-kind-select genre-intelligence-edit-only" data-pg-kind aria-label="Kind for ' + escapeAttribute(item.name) + '">' +
+            ['genre', 'style', 'context', 'scene', 'language'].map(option =>
+                '<option value="' + option + '"' + (option === kind ? ' selected="selected"' : '') + '>' +
+                option.charAt(0).toUpperCase() + option.slice(1) + '</option>').join('') +
+            '</select>';
         return '<tr data-pg-taxon="' + escapeAttribute(item.id) + '"' + (isUniversal(item) ? ' class="genre-intelligence-row-universal"' : '') + '>' +
             '<td class="genre-intelligence-edit-only"><input type="checkbox" data-pg-select-taxon="' + escapeAttribute(item.id) + '" aria-label="Select ' + escapeAttribute(item.name) + '" /></td>' +
-            '<td><strong>' + escapeHtml(item.displayName ?? item.name) + '</strong><br><span class="text-muted">' + escapeHtml(item.id) + '</span></td>' +
-            '<td><span class="genre-intelligence-badge genre-intelligence-badge-kind">' + escapeHtml(item.kind) + '</span>' +
-                (item.contextOnly ? '<br><span class="text-muted">context-only</span>' : '') + '</td>' +
-            '<td>' + renderTokenList(item.parentIds, 'parent') + '</td>' +
-            '<td>' + renderTokenList(item.aliases, 'alias') + '</td>' +
+            '<td><button class="gi-term-name view-only" type="button" data-pg-edit-taxon="' + escapeAttribute(item.id) + '">' + escapeHtml(displaySpelling(item.name)) + '</button>' +
+                '<input class="gi-original-name-input genre-intelligence-edit-only" data-pg-original-name value="' + escapeAttribute(item.name) + '" aria-label="Original name for ' + escapeAttribute(item.name) + '" />' +
+                '<span class="gi-term-id">' + escapeHtml(item.id) + '</span>' +
+                (item.contextOnly ? '<span class="gi-term-flag">context-only</span>' : '') + '</td>' +
+            '<td>' + kindBadge + kindSelect + '</td>' +
+            '<td>' + renderTokenCell(item.parentIds, 'parent') + '</td>' +
+            '<td>' + renderTokenCell(item.aliases, 'alias') + '</td>' +
             '<td>' + renderRegionsCell(item) + '</td>' +
             '<td>' + renderOriginCell(item) + '</td>' +
             '<td class="genre-intelligence-edit-only">' + renderResearch(item) + '</td>' +
-            '<td>' + actions + '</td>' +
+            '<td class="genre-intelligence-edit-only">' + actions + '</td>' +
             '</tr>';
     }
 
@@ -810,211 +1788,195 @@
         byId('pgTaxonId').readOnly = true;
         byId('pgTaxonName').value = taxon.name || '';
         byId('pgTaxonKind').value = String(taxon.kind || 'genre').toLowerCase();
+        syncParentFieldVisibility();
         byId('pgTaxonParents').value = (taxon.parentIds || []).join(', ');
         byId('pgTaxonAliases').value = (taxon.aliases || []).join(', ');
-        byId('pgTaxonContextOnly').checked = taxon.contextOnly === true;
         fillTaxonRegions(taxon.regions);
-        const details = byId('pgTaxonForm')?.closest('details');
+        document.querySelectorAll('[data-pg-region-option]').forEach(option => {
+            option.disabled = taxon.builtIn === true;
+        });
+        const form = byId('pgTaxonForm');
+        if (form) form.dataset.pgExistingTaxon = taxon.id;
+        const details = form?.closest('details');
         if (details) details.open = true;
         byId('pgTaxonName')?.focus();
     }
 
     function resetTaxonForm() {
         byId('pgTaxonForm')?.reset();
+        delete byId('pgTaxonForm')?.dataset.pgExistingTaxon;
         byId('pgTaxonId').readOnly = false;
+        document.querySelectorAll('[data-pg-region-option]').forEach(option => {
+            option.disabled = false;
+        });
         byId('pgTaxonKind').value = 'genre';
-        byId('pgTaxonContextOnly').checked = false;
+        syncParentFieldVisibility();
         fillTaxonRegions([]);
     }
 
-    function bindMappings() {
-        byId('pgMappingReset')?.addEventListener('click', resetMappingForm);
-        byId('pgMappingForm')?.addEventListener('submit', async event => {
+    /// Parent IDs are a Style-only field. The input stays in the DOM so editing
+    /// an existing term never drops parents that were already stored; it is only
+    /// hidden for the other Kinds.
+    function syncParentFieldVisibility() {
+        const group = byId('pgTaxonParentsGroup');
+        const kind = byId('pgTaxonKind');
+        if (group && kind) {
+            group.hidden = String(kind.value || '').toLowerCase() !== 'style';
+        }
+        // The form grid follows the number of visible fields: five with Parent
+        // IDs, four without, using the same column sizing as the sections above.
+        const form = byId('pgTaxonForm');
+        if (form && group) {
+            form.dataset.pgColumns = group.hidden ? '4' : '5';
+        }
+        if (group?.hidden) closeSuggestions(byId('pgTaxonParents'));
+    }
+
+    /// One Style Construction decision is one answer to "what does this value in
+    /// this file field mean?". The transport shape is fixed by /decisions; the old
+    /// mapping and rule payloads are not accepted by it.
+    function bindDecisions() {
+        byId('pgDecisionReset')?.addEventListener('click', resetDecisionForm);
+        byId('pgDecisionAction')?.addEventListener('change', syncDecisionTargetRequirement);
+        byId('pgDecisionOrigin')?.addEventListener('change', event => {
+            byId('pgDecisionPriority').value = event.target.value === 'rule' ? '1000' : '100';
+        });
+        byId('pgDecisionForm')?.addEventListener('submit', async event => {
             event.preventDefault();
+            const sourceValue = String(byId('pgDecisionValue').value || '').trim();
+            if (!sourceValue) {
+                setStatus('Value found is required.', 'error');
+                return;
+            }
+            const action = toInt(byId('pgDecisionAction').value, 0);
+            const target = byId('pgDecisionTarget').value;
+            if (action === 0 && !target) {
+                setStatus('Choose a target term for “Use as target term”.', 'error');
+                byId('pgDecisionTarget')?.focus();
+                return;
+            }
             const payload = {
-                id: Number(byId('pgMappingId').value) || 0,
-                matchValue: byId('pgMappingValue').value.trim(),
-                targetTaxonId: byId('pgMappingTarget').value,
-                inputField: nullableText(byId('pgMappingSource').value),
-                priority: toInt(byId('pgMappingPriority').value, 100),
-                action: toInt(byId('pgMappingAction').value, 0),
-                enabled: byId('pgMappingEnabled').checked
+                id: Number(byId('pgDecisionId').value) || 0,
+                sourceValue: sourceValue,
+                inputField: nullableText(byId('pgDecisionInputField').value),
+                targetTaxonId: action === 0 ? target : null,
+                action: action,
+                origin: byId('pgDecisionOrigin').value === 'rule' ? 'rule' : 'mapping',
+                priority: toInt(byId('pgDecisionPriority').value, 100),
+                enabled: byId('pgDecisionEnabled').checked
             };
 
             try {
-                await requestJson(apiBase + '/mappings', { method: 'POST', body: JSON.stringify(payload) });
-                resetMappingForm();
-                await reloadMappings();
-                setStatus('Tag mapping saved.', 'success');
+                await requestJson(apiBase + '/decisions', { method: 'POST', body: JSON.stringify(payload) });
+                resetDecisionForm();
+                await reloadDecisions();
+                setStatus('Style Construction decision saved.', 'success');
             } catch (error) {
                 setStatus(error.message, 'error');
             }
         });
 
-        byId('pgMappingsBody')?.addEventListener('click', async event => {
-            const edit = event.target.closest('[data-pg-edit-mapping]');
+        byId('pgDecisionsBody')?.addEventListener('click', async event => {
+            const edit = event.target.closest('[data-pg-edit-decision]');
             if (edit) {
-                const item = state.mappings.find(mapping => String(mapping.id) === edit.dataset.pgEditMapping);
-                if (item) fillMappingForm(item);
+                const item = state.decisions.find(decision =>
+                    String(decision.id) === edit.dataset.pgEditDecision);
+                if (item) fillDecisionForm(item);
                 return;
             }
 
-            const remove = event.target.closest('[data-pg-delete-mapping]');
+            const remove = event.target.closest('[data-pg-delete-decision]');
             if (!remove) return;
-            const id = Number(remove.dataset.pgDeleteMapping);
-            if (!id || !await confirmAction('Delete this provider mapping?', 'Delete provider mapping?')) return;
+            const id = Number(remove.dataset.pgDeleteDecision);
+            if (!id || !await confirmAction(
+                'Delete this Style Construction decision?',
+                'Delete decision?')) return;
             try {
-                await requestJson(apiBase + '/mappings/' + id, { method: 'DELETE' });
-                await reloadMappings();
-                setStatus('Provider mapping deleted.', 'success');
+                await requestJson(apiBase + '/decisions/' + id, { method: 'DELETE' });
+                await reloadDecisions();
+                setStatus('Style Construction decision deleted.', 'success');
             } catch (error) {
                 setStatus(error.message, 'error');
             }
         });
     }
 
-    async function reloadMappings() {
-        state.mappings = await requestJson(apiBase + '/mappings');
-        renderMappings();
+    /// Only "Use as target term" needs a target. The other three decisions are
+    /// complete without one, so the field is required conditionally.
+    function syncDecisionTargetRequirement() {
+        const target = byId('pgDecisionTarget');
+        if (!target) return;
+        const needed = toInt(byId('pgDecisionAction')?.value, 0) === 0;
+        target.required = needed;
+        target.closest?.('.form-group')?.classList?.toggle?.('gi-decision-target-optional', !needed);
     }
 
-    function renderMappings() {
-        const body = byId('pgMappingsBody');
+    async function reloadDecisions() {
+        state.decisions = await requestJson(apiBase + '/decisions');
+        renderDecisions();
+    }
+
+    function renderDecisions() {
+        const body = byId('pgDecisionsBody');
         if (!body) return;
-        if (!state.mappings.length) {
-            body.innerHTML = '<tr><td colspan="7" class="text-muted">No tag mappings yet.</td></tr>';
+        if (!state.decisions.length) {
+            body.innerHTML = '<tr><td colspan="8" class="text-muted">No decisions yet.</td></tr>';
             return;
         }
 
-        body.innerHTML = state.mappings.map(item =>
+        body.innerHTML = state.decisions.map(item =>
             '<tr>' +
-            '<td><strong>' + escapeHtml(item.matchValue) + '</strong></td>' +
+            '<td><strong>' + escapeHtml(item.sourceValue) + '</strong></td>' +
             '<td>' + formatInputField(item.inputField) + '</td>' +
-            '<td>' + escapeHtml(formatMappingAction(item.action)) + '</td>' +
-            '<td>' + formatMappingTarget(item) + '</td>' +
+            '<td>' + escapeHtml(formatDecisionAction(item.action)) + '</td>' +
+            '<td>' + formatDecisionTarget(item) + '</td>' +
+            '<td>' + (item.origin === 'rule' ? 'Override' : 'Interpretation') + '</td>' +
             '<td>' + escapeHtml(String(item.priority)) + '</td>' +
             '<td><span class="' + (item.enabled ? 'text-success' : '') + '">' + (item.enabled ? 'Enabled' : 'Disabled') + '</span></td>' +
-            '<td><div class="genre-intelligence-row-actions">' +
-            '<button class="action-btn action-btn-sm" type="button" data-pg-edit-mapping="' + escapeAttribute(item.id) + '">Edit</button>' +
-            '<button class="action-btn action-btn-sm btn-danger" type="button" data-pg-delete-mapping="' + escapeAttribute(item.id) + '">Delete</button>' +
+            '<td class="genre-intelligence-edit-only"><div class="genre-intelligence-row-actions">' +
+            '<button class="action-btn action-btn-sm" type="button" data-pg-edit-decision="' + escapeAttribute(item.id) + '">Edit</button>' +
+            '<button class="action-btn action-btn-sm btn-danger" type="button" data-pg-delete-decision="' + escapeAttribute(item.id) + '">Delete</button>' +
             '</div></td></tr>'
         ).join('');
     }
 
-    function fillMappingForm(item) {
-        byId('pgMappingId').value = item.id || 0;
-        byId('pgMappingValue').value = item.matchValue || '';
-        byId('pgMappingSource').value = item.inputField || '';
-        byId('pgMappingAction').value = String(normalizeMappingActionValue(item.action));
+    function fillDecisionForm(item) {
+        byId('pgDecisionId').value = item.id || 0;
+        byId('pgDecisionValue').value = item.sourceValue || '';
+        byId('pgDecisionInputField').value = item.inputField || '';
+        byId('pgDecisionAction').value = String(normalizeDecisionActionValue(item.action));
         populateTaxonSelects();
-        byId('pgMappingTarget').value = item.targetTaxonId || '';
-        byId('pgMappingPriority').value = item.priority ?? 100;
-        byId('pgMappingEnabled').checked = item.enabled !== false;
-        byId('pgMappingValue').focus();
+        byId('pgDecisionTarget').value = item.targetTaxonId || '';
+        byId('pgDecisionOrigin').value = item.origin === 'rule' ? 'rule' : 'mapping';
+        byId('pgDecisionPriority').value = item.priority ?? 100;
+        byId('pgDecisionEnabled').checked = item.enabled !== false;
+        syncDecisionTargetRequirement();
+        byId('pgDecisionValue').focus();
     }
 
-    function resetMappingForm() {
-        byId('pgMappingForm')?.reset();
-        byId('pgMappingId').value = 0;
-        byId('pgMappingPriority').value = 100;
-        byId('pgMappingAction').value = '0';
-        byId('pgMappingEnabled').checked = true;
+    function resetDecisionForm() {
+        byId('pgDecisionForm')?.reset();
+        byId('pgDecisionId').value = 0;
+        byId('pgDecisionPriority').value = 100;
+        byId('pgDecisionAction').value = '0';
+        byId('pgDecisionOrigin').value = 'mapping';
+        byId('pgDecisionEnabled').checked = true;
+        syncDecisionTargetRequirement();
     }
 
-    function bindRules() {
-        byId('pgRuleReset')?.addEventListener('click', resetRuleForm);
-        byId('pgRuleForm')?.addEventListener('submit', async event => {
-            event.preventDefault();
-            const payload = {
-                id: Number(byId('pgRuleId').value) || 0,
-                matchValue: byId('pgRuleValue').value.trim(),
-                targetTaxonId: byId('pgRuleTarget').value,
-                inputField: nullableText(byId('pgRuleSource').value),
-                priority: toInt(byId('pgRulePriority').value, 1000),
-                enabled: byId('pgRuleEnabled').checked
-            };
-
-            try {
-                await requestJson(apiBase + '/rules', { method: 'POST', body: JSON.stringify(payload) });
-                resetRuleForm();
-                await reloadRules();
-                setStatus('User rule saved.', 'success');
-            } catch (error) {
-                setStatus(error.message, 'error');
-            }
-        });
-
-        byId('pgRulesBody')?.addEventListener('click', async event => {
-            const edit = event.target.closest('[data-pg-edit-rule]');
-            if (edit) {
-                const item = state.rules.find(rule => String(rule.id) === edit.dataset.pgEditRule);
-                if (item) fillRuleForm(item);
-                return;
-            }
-
-            const remove = event.target.closest('[data-pg-delete-rule]');
-            if (!remove) return;
-            const id = Number(remove.dataset.pgDeleteRule);
-            if (!id || !await confirmAction('Delete this user rule?', 'Delete user rule?')) return;
-            try {
-                await requestJson(apiBase + '/rules/' + id, { method: 'DELETE' });
-                await reloadRules();
-                setStatus('User rule deleted.', 'success');
-            } catch (error) {
-                setStatus(error.message, 'error');
-            }
-        });
-    }
-
-    async function reloadRules() {
-        state.rules = await requestJson(apiBase + '/rules');
-        renderRules();
-    }
-
-    function renderRules() {
-        const body = byId('pgRulesBody');
-        if (!body) return;
-        if (!state.rules.length) {
-            body.innerHTML = '<tr><td colspan="6" class="text-muted">No user rules yet.</td></tr>';
-            return;
-        }
-
-        body.innerHTML = state.rules.map(item =>
-            '<tr>' +
-            '<td><strong>' + escapeHtml(item.matchValue) + '</strong></td>' +
-            '<td>' + formatInputField(item.inputField) + '</td>' +
-            '<td>' + formatTaxon(item.targetTaxonId) + '</td>' +
-            '<td>' + escapeHtml(String(item.priority)) + '</td>' +
-            '<td><span class="' + (item.enabled ? 'text-success' : '') + '">' + (item.enabled ? 'Enabled' : 'Disabled') + '</span></td>' +
-            '<td><div class="genre-intelligence-row-actions">' +
-            '<button class="action-btn action-btn-sm" type="button" data-pg-edit-rule="' + escapeAttribute(item.id) + '">Edit</button>' +
-            '<button class="action-btn action-btn-sm btn-danger" type="button" data-pg-delete-rule="' + escapeAttribute(item.id) + '">Delete</button>' +
-            '</div></td></tr>'
-        ).join('');
-    }
-
-    function fillRuleForm(item) {
-        byId('pgRuleId').value = item.id || 0;
-        byId('pgRuleValue').value = item.matchValue || '';
-        byId('pgRuleSource').value = item.inputField || '';
-        populateTaxonSelects();
-        byId('pgRuleTarget').value = item.targetTaxonId || '';
-        byId('pgRulePriority').value = item.priority ?? 1000;
-        byId('pgRuleEnabled').checked = item.enabled !== false;
-        byId('pgRuleValue').focus();
-    }
-
-    function resetRuleForm() {
-        byId('pgRuleForm')?.reset();
-        byId('pgRuleId').value = 0;
-        byId('pgRulePriority').value = 1000;
-        byId('pgRuleEnabled').checked = true;
-    }
-
+    /// The decision target picker holds the whole taxonomy. Building thousands of
+    /// options on page load delayed the vocabulary table, so it is filled the
+    /// first time a user opens it.
     function scheduleTaxonSelects() {
-        setTimeout(() => {
-            if (state.taxonomy.length) populateTaxonSelects();
-        }, 0);
+        const select = byId('pgDecisionTarget');
+        if (!select || select.dataset.pgTaxonsReady === 'true') return;
+        const fill = () => {
+            if (!state.taxonomy.length) return;
+            populateTaxonSelects();
+            select.dataset.pgTaxonsReady = 'true';
+        };
+        select.addEventListener('focus', fill, { once: true });
+        select.addEventListener('click', fill, { once: true });
     }
 
     function populateTaxonSelects() {
@@ -1039,15 +2001,13 @@
                 return '<optgroup label="' + capitalize(kind) + '">' + options + '</optgroup>';
             }).join('');
 
-        ['pgMappingTarget', 'pgRuleTarget'].forEach(id => {
-            const select = byId(id);
-            if (!select) return;
-            const previous = select.value;
-            select.innerHTML = html;
-            if (previous && state.taxonomy.some(item => item.id === previous)) {
-                select.value = previous;
-            }
-        });
+        const select = byId('pgDecisionTarget');
+        if (!select) return;
+        const previous = select.value;
+        select.innerHTML = html;
+        if (previous && state.taxonomy.some(item => item.id === previous)) {
+            select.value = previous;
+        }
     }
 
     function setVocabularyEditing(on) {
@@ -1064,6 +2024,7 @@
             button.textContent = on ? 'Done' : 'Edit';
             button.setAttribute('aria-pressed', on ? 'true' : 'false');
         }
+        renderCompositeReview();
     }
 
     function draftFor(id) {
@@ -1085,14 +2046,22 @@
     }
 
     async function saveVocabularyEdits() {
+        // The change handler captures a row as soon as it is edited. Sweep any row
+        // still marked dirty so a toolbar save cannot race with that handler.
+        document.querySelectorAll('#pgTaxonomyBody [data-pg-taxon][data-pg-edited="true"]').forEach(row => {
+            syncRowEdit(row);
+            if (row.dataset) delete row.dataset.pgEdited;
+        });
         await requestJson(apiBase + '/settings', {
             method: 'POST',
             body: JSON.stringify({
                 termEdits: state.termEdits || [],
-                spellingConventions: state.spellingConventions || []
+                spellingConventions: state.spellingConventions || [],
+                expectedRevision: state.settings?.revision || null
             })
         });
         await loadAll();
+        updateSelectedCount();
         setStatus('Vocabulary edits saved.', 'success');
     }
 
@@ -1101,33 +2070,12 @@
             const on = !byId('personalGenrePage')?.classList.contains('pg-editing');
             setVocabularyEditing(on);
             if (on) {
-                ensureResearch()
+                Promise.all([ensureResearch(), ensureVocabularyOptions()])
                     .then(() => renderTaxonomy())
-                    .catch(error => setStatus(error.message || 'Could not load research.', 'error'));
+                    .catch(error => setStatus(error.message || 'Could not load the vocabulary options.', 'error'));
             }
         });
-        byId('pgVocabularyDone')?.addEventListener('click', () => setVocabularyEditing(false));
         byId('pgVocabularySave')?.addEventListener('click', () => saveVocabularyEdits().catch(error => setStatus(error.message, 'error')));
-        byId('pgSpellingAdd')?.addEventListener('click', () => {
-            const word = byId('pgSpellingWord')?.value.trim();
-            const spelling = byId('pgSpellingValue')?.value.trim();
-            if (!word || !spelling) {
-                setStatus('Enter the shared word and the spelling to write.', 'error');
-                return;
-            }
-            const key = word.toLowerCase().replace(/[^0-9a-z]/g, '');
-            state.spellingConventions = (state.spellingConventions || []).filter(item => item.key !== key);
-            state.spellingConventions.push({ key, spelling });
-            saveVocabularyEdits().catch(error => setStatus(error.message, 'error'));
-        });
-        byId('pgSpellingList')?.addEventListener('click', event => {
-            const remove = event.target.closest('[data-pg-remove-spelling]');
-            if (!remove) return;
-            const index = Number.parseInt(remove.dataset.pgRemoveSpelling, 10);
-            if (!Number.isInteger(index) || index < 0) return;
-            state.spellingConventions = (state.spellingConventions || []).filter((_, position) => position !== index);
-            saveVocabularyEdits().catch(error => setStatus(error.message, 'error'));
-        });
     }
 
     function handleVocabularyTokenClick(event) {
@@ -1137,13 +2085,15 @@
         const make = event.target.closest('[data-pg-make-original]');
         if (make) {
             const alias = make.dataset.pgMakeOriginal;
-            // A promoted alias must not also be a different term's name; the
-            // catalog would refuse the rename anyway, but the user is told here.
+            // A promoted alias must not also belong to a different term. The
+            // catalog refuses the rename too, but the row editor explains it.
+            const key = alias.toLowerCase().replace(/[^0-9a-z]/g, '');
             const owner = state.taxonomy.find(item =>
                 item.id !== row.dataset.pgTaxon &&
-                String(item.name ?? '').toLowerCase() === alias.toLowerCase());
+                [item.name, item.id].concat(item.aliases || []).some(value =>
+                    String(value || '').toLowerCase().replace(/[^0-9a-z]/g, '') === key));
             if (owner) {
-                setStatus('"' + alias + '" is already the original name of ' + owner.name + '. Merge the terms instead.', 'error');
+                setStatus('"' + alias + '" already belongs to ' + owner.name + '. Merge the terms instead.', 'error');
                 return true;
             }
             edit.aliases = edit.aliases.filter(item => item.toLowerCase() !== alias.toLowerCase());
@@ -1251,7 +2201,8 @@
                     'Import complete · ' + result.customTaxaImported + ' custom taxa · ' +
                     result.mappingsImported + ' mappings · ' +
                     result.rulesImported + ' rules · ' +
-                    result.duplicatesSkipped + ' duplicates skipped',
+                    result.duplicatesSkipped + ' duplicates skipped' +
+                    (result.lockRowsSkipped ? ' · ' + result.lockRowsSkipped + ' locks skipped (different or missing library data)' : ''),
                     'success');
             } catch (error) {
                 setStatus(error.message || 'Import failed.', 'error');
@@ -1289,28 +2240,30 @@
         return payload;
     }
 
-    function normalizeMappingActionValue(value) {
+    /// Action is an int on the wire: 0 Map, 1 ContextOnly, 2 Ignore, 3 Ambiguous.
+    /// Older string spellings from legacy imports are still understood on read.
+    function normalizeDecisionActionValue(value) {
         if (typeof value === 'number') return value;
         switch (String(value || '').toLowerCase().replaceAll('_', '')) {
             case 'contextonly': return 1;
             case 'ignore': return 2;
             case 'ambiguous': return 3;
-            default: return 0;
+            case 'map': return 0;
+            default: return toInt(value, 0);
         }
     }
 
-    function formatMappingAction(value) {
-        switch (normalizeMappingActionValue(value)) {
+    function formatDecisionAction(value) {
+        switch (normalizeDecisionActionValue(value)) {
             case 1: return 'Context only';
             case 2: return 'Ignore';
             case 3: return 'Ambiguous';
-            default: return 'Map';
+            default: return 'Use as target term';
         }
     }
 
-    function formatMappingTarget(item) {
-        const action = normalizeMappingActionValue(item.action);
-        if (action === 2 || action === 3) {
+    function formatDecisionTarget(item) {
+        if (normalizeDecisionActionValue(item.action) !== 0) {
             return '<span class="text-muted">Not used</span>';
         }
         return formatTaxon(item.targetTaxonId);
@@ -1353,7 +2306,7 @@
 
     function formatInputField(value) {
         return value
-            ? escapeHtml(String(value))
+            ? escapeHtml(capitalize(String(value)))
             : '<span class="text-muted">Any field</span>';
     }
 
@@ -1372,12 +2325,6 @@
             case 'language': return 5;
             default: return 0;
         }
-    }
-
-    function clampInt(value, min, max, fallback) {
-        const parsed = Number.parseInt(value, 10);
-        if (!Number.isFinite(parsed)) return fallback;
-        return Math.min(max, Math.max(min, parsed));
     }
 
     function toInt(value, fallback) {

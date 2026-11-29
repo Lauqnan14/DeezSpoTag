@@ -13,11 +13,37 @@
         });
     }
 
+    /// The heading for the read-only preview is markup on the page. Relabel it
+    /// here to name the evidence it shows and to say where the construction rules
+    /// themselves are managed. The preview endpoint and its rendering are unchanged.
+    function labelConstructionEvidence() {
+        const container = document.getElementById('pgTrackConstruction');
+        const details = container?.parentElement;
+        if (!details || typeof details.getElementsByTagName !== 'function' ||
+            typeof details.insertBefore !== 'function') {
+            return;
+        }
+        const summary = details.getElementsByTagName('summary')[0];
+        if (summary) {
+            summary.textContent = 'Style Construction evidence';
+        }
+        if (document.getElementById('pgConstructionRulesNote')) {
+            return;
+        }
+        const note = document.createElement('p');
+        note.id = 'pgConstructionRulesNote';
+        note.className = 'pg-muted';
+        note.textContent = 'Construction rules are managed in Genre Intelligence > Style Construction.';
+        details.insertBefore(note, container);
+    }
+
     async function initializeTrackAnalysisPage() {
         const page = document.querySelector('.library-track-analysis-page[data-track-id]');
         if (!page) {
             return;
         }
+
+        labelConstructionEvidence();
 
         try {
             await loadRuntimeScript();
@@ -110,7 +136,7 @@
                     '/api/personal-genre/tracks/' + encodeURIComponent(trackId) + '/construction-preview', {}, true);
                 container.innerHTML = '';
                 if (!preview) {
-                    appendText(container, 'No Style Construction preview is available for this file.');
+                    appendText(container, 'No Style Construction evidence is available for this file.');
                     return;
                 }
                 const labels = {
@@ -140,7 +166,7 @@
                 });
             } catch (error) {
                 container.innerHTML = '';
-                appendText(container, error.message || 'Failed to load Style Construction preview.');
+                appendText(container, error.message || 'Failed to load Style Construction evidence.');
             }
         }
 

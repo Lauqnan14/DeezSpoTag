@@ -316,6 +316,74 @@ public sealed class PublishingWorkflowGuardrailTest
         }
     }
 
+    /// <summary>
+    /// The non-DJ gap-closure candidate paths have no test class named after them, so each
+    /// needs an explicit affected-test mapping in scripts/guardrails.sh. Every expected
+    /// suite below exercises a real caller of the changed file (not a class-name smoke match).
+    /// </summary>
+    [Theory]
+    [InlineData("DeezSpoTag.Integrations/Deezer/DeezerApiService.cs", new[] { "DeezerAuthenticationPathGuardrailTest", "DeezerLoginStatusBehaviorTest", "ApiControllerDeezerRecoveryTest", "DeezerFallbackBitrateParityTest", "EngineFallbackCoordinatorProviderFailureTest" })]
+    [InlineData("DeezSpoTag.Integrations/Jellyfin/JellyfinPlaylistEntryDiff.cs", new[] { "JellyfinPlaylistBatchingTest", "PlatformPlaylistSyncTargetTest", "PlaylistSyncEngineTest" })]
+    [InlineData("DeezSpoTag.Integrations/Qobuz/QobuzApiModels.cs", new[] { "QobuzMetadataServiceTest", "QobuzTrackResolverTest" })]
+    [InlineData("DeezSpoTag.Integrations/Tidal/TidalAuthentication.cs", new[] { "TidalAccessTokenProviderTest", "TidalSpotifyResolutionGuardrailTest" })]
+    [InlineData("DeezSpoTag.Services/Download/DownloadServiceExtensions.cs", new[] { "SpotifyIdResolverIdentityTest", "ProviderIntegrationSurfaceTest", "EngineFallbackCoordinatorProviderFailureTest" })]
+    [InlineData("DeezSpoTag.Services/Download/QualityCatalog.cs", new[] { "DownloadQualityOrderMonotonicityTest", "SoundCloudApiSurfaceTest", "SoulseekQualityNormalizationTest", "ActualDownloadQualityLabelTest" })]
+    [InlineData("DeezSpoTag.Services/Metadata/Qobuz/QobuzDiscoveryContext.cs", new[] { "QobuzTrackResolverTest", "QobuzFallbackSearchPreferenceRegressionTest" })]
+    [InlineData("DeezSpoTag.Services/Download/Queue/DownloadQueueRepository.cs", new[] { "WatchlistApiContractTest", "WatchlistDurabilityRepositoryTest", "WatchlistLoadingPerformanceRegressionTest" })]
+    [InlineData("DeezSpoTag.Services/Download/Queue/DownloadQueueRecoveryPolicy.cs", new[] { "WatchlistDurabilityRepositoryTest" })]
+    [InlineData("DeezSpoTag.Tests/MatrixReliabilityCohortFixture.cs", new[] { "DownloadQueuePreResolutionRepositoryTest", "SixProviderMatrixTest", "HoldoutCorpusTest" })]
+    [InlineData("DeezSpoTag.Web/Areas/Identity/Pages/_Layout.cshtml", new[] { "LoginViewPresentationTest", "IdentityLoginAntiforgeryGuardrailTest", "AssetUrlGuardrailTest" })]
+    [InlineData("DeezSpoTag.Web/Controllers/ActivitiesController.cs", new[] { "ActivitiesControllerContractTest", "QueueItemErrorLineTest", "WatchlistSettingsBehaviorTest" })]
+    [InlineData("DeezSpoTag.Web/Controllers/Api/AppleTracklistApiController.cs", new[] { "AppleTracklistNativePlaybackGuardrailTest", "AppleBrowseTest" })]
+    [InlineData("DeezSpoTag.Web/Controllers/Api/MetadataAgentApiController.cs", new[] { "MetadataAgentArtistResolutionTest", "NavidromeApiClientArtistLookupTest" })]
+    [InlineData("DeezSpoTag.Web/Controllers/Api/LibraryPlaylistWatchlistApiController.cs", new[] { "WatchlistApiContractTest", "PlaylistSyncTargetAggregationTest", "WatchlistStoredIdentitySyncGateTest", "WatchlistBlockedBulkTest", "MonitoredPlaylistPresentationGuardrailTest" })]
+    [InlineData("DeezSpoTag.Web/Hubs/CrossDeviceSyncHub.cs", new[] { "NotificationSinkDispatchTest", "NotificationTransportAdapterTest", "SpotifyHomeFeedMvcActivationTest", "SpotifyHomeFeedLoadingTest" })]
+    [InlineData("DeezSpoTag.Web/Services/AppleVideoAtmosCapabilityService.cs", new[] { "AtmosPipelineGuardrailTest", "AppleAtmosVariantSelectionTest" })]
+    [InlineData("DeezSpoTag.Web/Services/ArtistWatchService.cs", new[] { "ArtistWatchAlbumGroupSelectionTest", "PlaylistSyncTargetAggregationTest", "WatchlistRunCoordinatorHardeningTest", "WatchlistSettingsBehaviorTest" })]
+    [InlineData("DeezSpoTag.Web/Services/AudioCollisionDedupe.cs", new[] { "DuplicateQualityPreferenceTest" })]
+    [InlineData("DeezSpoTag.Web/Services/BoomplayMetadataService.cs", new[] { "BoomplayClassificationMetadataTest", "BoomplayReliabilityGuardTest" })]
+    [InlineData("DeezSpoTag.Web/Services/CoverPort/CoverArtArchiveCoverSource.cs", new[] { "CoverSourceErrorPolicyTest", "ArtworkFallbackHelperTest", "DownloadEngineArtworkHelperTest" })]
+    [InlineData("DeezSpoTag.Web/Services/CoverPort/DeezerCoverSource.cs", new[] { "CoverSourceErrorPolicyTest", "ArtworkFallbackHelperTest", "DownloadEngineArtworkHelperTest" })]
+    [InlineData("DeezSpoTag.Web/Services/CoverPort/DiscogsCoverSource.cs", new[] { "CoverSourceErrorPolicyTest", "ArtworkFallbackHelperTest", "DownloadEngineArtworkHelperTest" })]
+    [InlineData("DeezSpoTag.Web/Services/CoverPort/ItunesCoverSource.cs", new[] { "CoverSourceErrorPolicyTest", "ArtworkFallbackHelperTest", "DownloadEngineArtworkHelperTest" })]
+    [InlineData("DeezSpoTag.Web/Services/CoverPort/LastFmCoverSource.cs", new[] { "CoverSourceErrorPolicyTest", "ArtworkFallbackHelperTest", "DownloadEngineArtworkHelperTest" })]
+    [InlineData("DeezSpoTag.Web/Services/Favorites/QobuzFavoritesService.cs", new[] { "FavoritesProviderGuardrailTest", "FavoritesProviderRegistryTest" })]
+    [InlineData("DeezSpoTag.Web/Services/FfmpegProcessFactory.cs", new[] { "DuplicateQualityPreferenceTest", "TrackAnalysisBackgroundServiceGuardrailTest" })]
+    [InlineData("DeezSpoTag.Web/Services/PublicProviderRegistryBase.cs", new[] { "PublicProviderRegistrySharedTest", "FavoritesProviderRegistryTest" })]
+    [InlineData("DeezSpoTag.Web/Services/QobuzPublicProviderRegistry.cs", new[] { "PublicProviderRegistrySharedTest", "QobuzQualityFallbackTest" })]
+    [InlineData("DeezSpoTag.Web/Services/QualityScannerService.cs", new[] { "QualityChecksLibraryScopeTest", "QualityChecksSingleLibraryRunTest", "DeliveredAudioQualityGuardTest" })]
+    [InlineData("DeezSpoTag.Web/Services/TidalPublicProviderRegistry.cs", new[] { "PublicProviderRegistrySharedTest", "TidalApiProviderSourceTest" })]
+    [InlineData("DeezSpoTag.Web/Views/Login/Index.cshtml", new[] { "LoginViewPresentationTest", "IdentityLoginAntiforgeryGuardrailTest", "PublicApiProviderRenderingGuardrailTest" })]
+    [InlineData("DeezSpoTag.Web/Views/Shared/_LoginPlatformIdentityScripts.cshtml", new[] { "LoginViewPresentationTest", "TabPreferenceConsolidationGuardrailTest" })]
+    [InlineData("DeezSpoTag.Web/Views/Shared/_TrackQuickDownloadStyles.cshtml", new[] { "YouTubeBrowseTest", "AppleTracklistNativePlaybackGuardrailTest", "MediaSessionGuardrailTest" })]
+    [InlineData("DeezSpoTag.Web/wwwroot/js/video-preview.js", new[] { "DuplicationConsolidationTest", "AppleBrowseTest", "AssetUrlGuardrailTest", "MediaSessionGuardrailTest" })]
+    [InlineData("DeezSpoTag.Web/wwwroot/sw.js", new[] { "PwaInstallSupportGuardrailTest", "AssetUrlGuardrailTest", "SecurityHardeningGuardrailTest" })]
+    public async Task AppendixAChangedPaths_SelectTheirMappedBehavioralRegressions(string sourcePath, string[] expectedTests)
+    {
+        using var fixture = await GuardrailFixture.CreateAsync();
+        await fixture.CommitFileAsync(sourcePath, "// non-DJ gap-closure candidate changed");
+        var result = await fixture.RunAsync();
+        Assert.Equal(0, result.ExitCode);
+        Assert.Equal(2, fixture.Calls.Length);
+        foreach (var expected in expectedTests)
+        {
+            Assert.Contains($"FullyQualifiedName~DeezSpoTag.Tests.{expected}.", fixture.Calls[1]);
+        }
+    }
+
+    [Fact]
+    public async Task MappedNonDjPath_DoesNotBroadenRunToUnrelatedSuites()
+    {
+        using var fixture = await GuardrailFixture.CreateAsync();
+        await fixture.CommitFileAsync("DeezSpoTag.Web/Services/CoverPort/ItunesCoverSource.cs", "// cover source changed");
+        var result = await fixture.RunAsync();
+        Assert.Equal(0, result.ExitCode);
+        Assert.Contains("CoverSourceErrorPolicyTest", fixture.Calls[1]);
+        Assert.DoesNotContain("AutoTag", fixture.Calls[1]);
+        Assert.DoesNotContain("PlaylistSync", fixture.Calls[1]);
+        Assert.DoesNotContain("DownloadQueue", fixture.Calls[1]);
+    }
+
     [Fact]
     public async Task PlexManualScanController_SelectsScopedScanRegressions()
     {
@@ -336,6 +404,8 @@ public sealed class PublishingWorkflowGuardrailTest
     [InlineData("DeezSpoTag.Web/Services/PersonalGenreService.cs")]
     [InlineData("scripts/genre/build_genre_taxonomy.py")]
     [InlineData("scripts/genre/merge_regional_taxonomy.py")]
+    [InlineData("scripts/genre/world_geography.py")]
+    [InlineData("scripts/genre/un-m49-2026-11-28.tsv")]
     public async Task GenreIntelligenceCandidateFiles_SelectTheirMappedRegressions(string sourcePath)
     {
         var expectedTests = sourcePath switch
@@ -345,6 +415,8 @@ public sealed class PublishingWorkflowGuardrailTest
             "DeezSpoTag.Web/Controllers/Api/PersonalGenreApiController.cs" => new[] { "GenreVocabularySurfaceTest", "GenreVocabularyEditTest", "GenreTaxonomyRegionTest", "GenreNormalizationMigrationTest", "StyleConstructionPreviewTest" },
             "DeezSpoTag.Web/Services/PersonalGenreService.cs" => new[] { "GenreVocabularySurfaceTest", "GenreVocabularyEditTest", "GenreTaxonomyRegionTest", "GenreNormalizationMigrationTest", "StyleConstructionPreviewTest" },
             "DeezSpoTag.Web/Services/GenreIntelligenceResolutionContext.cs" => new[] { "GenreIntelligenceResolutionParityTest" },
+            "scripts/genre/merge_regional_taxonomy.py" => new[] { "GenreEraTest", "GenreResearchGeoTest" },
+            "scripts/genre/world_geography.py" or "scripts/genre/un-m49-2026-11-28.tsv" => new[] { "GenreResearchGeoTest" },
             _ => new[] { "GenreEraTest" },
         };
 
@@ -406,18 +478,33 @@ public sealed class PublishingWorkflowGuardrailTest
     [InlineData("DeezSpoTag.Web/Tools/shazam_related/runtime.mjs", true)]
     [InlineData("DeezSpoTag.Web/Tools/shazam_related/node_modules/fixture.js", true)]
     [InlineData("docs/superpowers/plans/temporary-plan.md", true)]
+    [InlineData("docs/public-api-compatibility-matrix.md", true)]
     [InlineData("DeezSpoTag.Web/Reports/temporary-log.txt", true)]
     [InlineData("DeezSpoTag.Web/appsettings.Local.json", true)]
+    [InlineData("nested/secrets.json", true)]
+    [InlineData("nested/credentials.json", true)]
+    [InlineData("nested/cookies.txt", true)]
+    [InlineData("nested/private.key", true)]
+    [InlineData("nested/id_ed25519", true)]
     public async Task RequiredSourceIsTrackableAndTemporaryOrPrivateFilesStayIgnored(string path, bool ignored)
     {
-        var start = new ProcessStartInfo("git") { WorkingDirectory = ResolveSrcRoot(),
-            RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false };
-        foreach (var argument in new[] { "check-ignore", "--no-index", "--", path }) start.ArgumentList.Add(argument);
-        using var process = Process.Start(start)!;
-        await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10));
-        Assert.Equal(ignored ? 0 : 1, process.ExitCode);
-        var output = await process.StandardOutput.ReadToEndAsync();
-        Assert.Equal(ignored, !string.IsNullOrWhiteSpace(output));
+        var result = await RunGitAsync("check-ignore", "--no-index", "--", path);
+        Assert.Equal(ignored ? 0 : 1, result.ExitCode);
+        Assert.Equal(ignored, !string.IsNullOrWhiteSpace(result.Output));
+    }
+
+    [Theory]
+    [InlineData("README.md")]
+    [InlineData("DeezSpoTag.Web/docs/shazam-behavior.md")]
+    public async Task TrackedMarkdown_RemainsTrackedAndIsNotIgnored(string path)
+    {
+        var tracked = await RunGitAsync("ls-files", "--error-unmatch", "--", path);
+        Assert.Equal(0, tracked.ExitCode);
+        Assert.Equal(path, tracked.Output.Trim());
+
+        var ignored = await RunGitAsync("check-ignore", "--", path);
+        Assert.Equal(1, ignored.ExitCode);
+        Assert.True(string.IsNullOrWhiteSpace(ignored.Output));
     }
 
     [Fact]
@@ -434,6 +521,10 @@ public sealed class PublishingWorkflowGuardrailTest
             ("DeezSpoTag.Web/Services/PlatformSyncConnectionProvider.cs", "PlaylistSyncReadinessTest"),
             ("DeezSpoTag.Web/Tools/shazam_related/runtime.ts", "ShazamRelatedRuntimeTest"),
             ("DeezSpoTag.Web/Views/Artist/Index.cshtml", "LibraryArtistCatalogueBrowserTest"),
+            ("DeezSpoTag.Web/wwwroot/js/library.js", "LibraryAlbumMergeTest"),
+            ("DeezSpoTag.Web/Program.cs", "LibraryAlbumMergeTest"),
+            ("DeezSpoTag.Web/Services/LibraryAlbumMergeService.cs", "LibraryAlbumMergeTest"),
+            ("DeezSpoTag.Web/Controllers/Api/LibraryAlbumMergeApiController.cs", "LibraryAlbumMergeTest"),
             ("DeezSpoTag.Web/Views/Library/Artist.cshtml", "ArtistVisualPickerNoDeletionGuardrailTest"),
             ("DeezSpoTag.Web/wwwroot/css/themes.css", "NotificationPreferenceWiringTest"),
             ("DeezSpoTag.Web/wwwroot/js/user-preferences.js", "DailyRecommendationSettingsTest"),
@@ -673,6 +764,23 @@ public sealed class PublishingWorkflowGuardrailTest
         }
 
         public void Dispose() => Directory.Delete(directory, recursive: true);
+    }
+
+    private static async Task<(int ExitCode, string Output)> RunGitAsync(params string[] arguments)
+    {
+        var start = new ProcessStartInfo("git")
+        {
+            WorkingDirectory = ResolveSrcRoot(),
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false
+        };
+        foreach (var argument in arguments) start.ArgumentList.Add(argument);
+        using var process = Process.Start(start)!;
+        var output = process.StandardOutput.ReadToEndAsync();
+        var error = process.StandardError.ReadToEndAsync();
+        await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10));
+        return (process.ExitCode, (await output) + (await error));
     }
 
     private static string ResolveSrcRoot()

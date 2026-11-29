@@ -28,6 +28,47 @@ public sealed class GenreTaxonomyHierarchyTest : IDisposable
     }
 
     [Fact]
+    public void EffectiveCatalogCaller_RejectsParentCycleWithFullPath()
+    {
+        PersonalGenreTaxon[] taxa =
+        [
+            new("cycle-a", "Cycle A", PersonalGenreTaxonKind.Style, ParentIds: ["cycle-b"]),
+            new("cycle-b", "Cycle B", PersonalGenreTaxonKind.Style, ParentIds: ["cycle-a"])
+        ];
+
+        var error = Assert.Throws<System.Reflection.TargetInvocationException>(() => InvokeEffectiveGraphGuard(taxa));
+
+        var inner = Assert.IsType<InvalidOperationException>(error.InnerException);
+        Assert.Equal("Effective taxonomy parent cycle: cycle-a -> cycle-b -> cycle-a.", inner.Message);
+    }
+
+    [Fact]
+    public void EffectiveCatalogCaller_RejectsUnknownAndNonMusicalParents()
+    {
+        var method = typeof(PersonalGenreCatalog).GetMethod(
+            "EnsureParentGraphIsSafe", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!;
+        PersonalGenreTaxon[] unknown =
+        [
+            new("child", "Child", PersonalGenreTaxonKind.Style, ParentIds: ["missing"])
+        ];
+        PersonalGenreTaxon[] nonMusical =
+        [
+            new("child", "Child", PersonalGenreTaxonKind.Style, ParentIds: ["context"]),
+            new("context", "Context", PersonalGenreTaxonKind.Context)
+        ];
+
+        var unknownError = Assert.Throws<System.Reflection.TargetInvocationException>(() => method.Invoke(null, [unknown]));
+        Assert.Contains("which is not in the effective taxonomy", unknownError.InnerException!.Message, StringComparison.Ordinal);
+        var kindError = Assert.Throws<System.Reflection.TargetInvocationException>(() => method.Invoke(null, [nonMusical]));
+        Assert.Contains("which is not a Genre or Style", kindError.InnerException!.Message, StringComparison.Ordinal);
+    }
+
+    private static void InvokeEffectiveGraphGuard(IReadOnlyList<PersonalGenreTaxon> taxa)
+        => typeof(PersonalGenreCatalog).GetMethod(
+            "EnsureParentGraphIsSafe", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!
+            .Invoke(null, [taxa]);
+
+    [Fact]
     public void VerifiedMultiParentStyleKeepsBothParents()
     {
         Assert.True(ResearchedGenreCatalog.Current.TryGetById("folk-pop", out var researched));
@@ -62,7 +103,9 @@ public sealed class GenreTaxonomyHierarchyTest : IDisposable
         Assert.True(catalog.TryGetById("aboriginal", out var noSafe));
         Assert.True(catalog.TryGetById("alternative-pop-rock", out var recheck));
         Assert.Empty(noSafe.ParentIds ?? []);
-        Assert.Equal(["pop", "rock"], recheck.ParentIds);
+        // The 2026-11-27 Alternative/Indie audit removed Pop from this term's
+        // parents; Rock is inherited from Alternative Rock. No parent is invented.
+        Assert.Equal(["rock"], recheck.ParentIds);
         // hypertechno is the reconciled spelling of hyper techno. The verified
         // parentage row used the alias id, so it was excluded instead of splitting
         // that identity or attaching the EDM parent.

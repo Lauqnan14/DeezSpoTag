@@ -12,8 +12,10 @@ using DeezSpoTag.Services.Library;
 using DeezSpoTag.Web.Services;
 using DeezSpoTag.Web.Services.ArtistLocation;
 using DeezSpoTag.Web.Services.AutoTag;
+using Microsoft.AspNetCore.Hosting;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.FileProviders;
 using Microsoft.Extensions.Logging.Abstractions;
 using Xunit;
 
@@ -45,6 +47,29 @@ public sealed class GenreIntelligenceResolutionParityTest : IDisposable
     public void Dispose() => _fixture.Dispose();
 
     // ---------------------------------------------------------------- parity
+
+    [Fact]
+    public async Task CleanupPreviewUsesTheSelectedSavedProfileAndItsCustomStyleField()
+    {
+        await Given(new StoredState { Genres = ["Rock"] });
+        LocalAutoTagRunner.SetSemanticRawTagForTest(_fixture.AudioPath, "PERSONAL_STYLE", ["alternative ccm"]);
+        var (service, profilePath) = _fixture.WithCleanupProfiles();
+        var before = await File.ReadAllBytesAsync(_fixture.AudioPath);
+        var profilesBefore = await File.ReadAllTextAsync(profilePath);
+
+        var normal = await service.GetCleanupPreviewAsync(42, CancellationToken.None);
+        var capitalized = await service.GetCleanupPreviewAsync(42, CancellationToken.None, "capitalized");
+
+        Assert.Equal(["alternative ccm"], normal!.AfterStyles);
+        Assert.Equal(["Alternative CCM"], capitalized!.AfterStyles);
+        await _fixture.AssignCleanupFolderProfileAsync("capitalized");
+        var folderDefault = await service.GetCleanupPreviewAsync(42, CancellationToken.None);
+        var explicitOverride = await service.GetCleanupPreviewAsync(42, CancellationToken.None, "default");
+        Assert.Equal(capitalized.AfterStyles, folderDefault!.AfterStyles);
+        Assert.Equal(normal.AfterStyles, explicitOverride!.AfterStyles);
+        Assert.Equal(before, await File.ReadAllBytesAsync(_fixture.AudioPath));
+        Assert.Equal(profilesBefore, await File.ReadAllTextAsync(profilePath));
+    }
 
     [Fact]
     public async Task TheAutoTagStageAndTheCleanupPreviewAgreeOnTheSameFile()
@@ -241,10 +266,9 @@ public sealed class GenreIntelligenceResolutionParityTest : IDisposable
         // Saved preview settings still turn preservation off and derive parents.
         // Hip-Hop comes from Bongo Flava, and House is now derived from Amapiano
         // because the v7 research verified Amapiano's house parentage. The spelling
-        // follows the saved default alias rule (Hip-Hop -> HipHop), exactly like the
-        // write.
+        // follows the taxonomy Original name (Hip-Hop), exactly like the write.
         Assert.Equal(
-            new[] { "Bongo Flava", "Reggae", "Gospel", "HipHop", "House" },
+            new[] { "Bongo Flava", "Reggae", "Gospel", "Hip-Hop", "House" },
             preview.AfterGenres.ToArray());
         Assert.DoesNotContain("My Personal Genre", preview.AfterGenres);
     }
@@ -322,9 +346,9 @@ public sealed class GenreIntelligenceResolutionParityTest : IDisposable
         var (_, preview) = await ResolveBothWaysAsync();
 
         // The file mentions no place, so there is nothing to corroborate and no term
-        // appears that the file did not already hold. The spelling follows the saved
-        // default alias rule (Hip-Hop -> HipHop), exactly like the write.
-        Assert.Equal(new[] { "HipHop" }, preview.AfterGenres.ToArray());
+        // appears that the file did not already hold. The spelling follows the
+        // taxonomy Original name (Hip-Hop), exactly like the write.
+        Assert.Equal(new[] { "Hip-Hop" }, preview.AfterGenres.ToArray());
         Assert.Empty(preview.AfterStyles);
         Assert.Empty(preview.Moved);
     }
@@ -410,9 +434,12 @@ public sealed class GenreIntelligenceResolutionParityTest : IDisposable
             42, _fixture.AudioPath, postSnapshot, preSnapshot, _fixture.GenreIntelligence, CancellationToken.None);
 
         var preview = DeezSpoTag.Web.Services.AutoTag.GenreCleanupPreviewBuilder.Build(
-            resolved.Result.Resolution,
-            postSnapshot.Observations,
-            resolved.Context.RemovedByNormalization);
+            new DeezSpoTag.Web.Services.AutoTag.GenreCleanupPreviewBuilder.GenreCleanupPreviewOptions
+            {
+                Resolution = resolved.Result.Resolution,
+                BeforeObservations = postSnapshot.Observations,
+                RemovedByNormalization = resolved.Context.RemovedByNormalization
+            });
 
         return (resolved.Result.Resolution, preview.Removed.ToArray());
     }
@@ -427,9 +454,11 @@ public sealed class GenreIntelligenceResolutionParityTest : IDisposable
         // spelling conventions the writer passes, because those change what is
         // written even when the classification itself is identical.
         var settings = _savedSettings ?? new PersonalGenreSettings();
+        var catalog = new PersonalGenreCatalog(edits: settings.TermEdits);
         var plan = DeezSpoTag.Web.Services.AutoTag.GenreSemanticTagIo.PlanFields(
             left,
-            normalization: GenreNormalizationSnapshot.Create(settings),
+            normalization: GenreNormalizationSnapshot.Create(settings, catalog),
+            catalog: catalog,
             spellingConventions: settings.SpellingConventions);
         Assert.Equal(
             plan.TryGetValue(PersonalGenreTaxonKind.Genre, out var genres) ? genres.ToArray() : [],
@@ -512,6 +541,46 @@ public sealed class GenreIntelligenceResolutionParityTest : IDisposable
         public PersonalGenreService Service { get; }
         public ArtistLocationOverrideStore Overrides { get; }
         public ArtistLocationResolver Locations { get; }
+
+        internal (PersonalGenreService Service, string ProfilePath) WithCleanupProfiles()
+        {
+            var profiles = new TaggingProfileService(new PreviewEnvironment(_directory),
+                NullLogger<TaggingProfileService>.Instance);
+            var profilePath = Path.Combine(_directory, "autotag", "tagging-profiles.json");
+            File.WriteAllText(profilePath, """
+                [
+                  {"id":"default","name":"Default","isDefault":true,"autoTag":{"capitalizeGenres":false,"stylesCustomTag":{"vorbis":"PERSONAL_STYLE"}}},
+                  {"id":"capitalized","name":"Capitalized","isDefault":false,"autoTag":{"capitalizeGenres":true,"stylesCustomTag":{"vorbis":"PERSONAL_STYLE"}}}
+                ]
+                """);
+            var configuration = new ConfigurationBuilder()
+                .AddInMemoryCollection(new Dictionary<string, string?> { ["ConnectionStrings:Library"] = _connectionString })
+                .Build();
+            return (new PersonalGenreService(Store,
+                new LibraryRepository(configuration, NullLogger<LibraryRepository>.Instance),
+                NullLogger<PersonalGenreService>.Instance, taggingProfiles: profiles), profilePath);
+        }
+
+        internal async Task AssignCleanupFolderProfileAsync(string profileId)
+        {
+            await using var db = new SqliteConnection(_connectionString);
+            await db.OpenAsync();
+            await using var command = db.CreateCommand();
+            command.CommandText = "UPDATE folder SET auto_tag_profile_id = @profile WHERE id = 1";
+            command.Parameters.AddWithValue("@profile", profileId);
+            Assert.Equal(1, await command.ExecuteNonQueryAsync());
+        }
+
+        private sealed class PreviewEnvironment(string root) : IWebHostEnvironment, IAppDataRootOverride
+        {
+            public string AppDataRoot { get; } = root;
+            public string ApplicationName { get; set; } = "GenrePreviewTest";
+            public string EnvironmentName { get; set; } = "Testing";
+            public string ContentRootPath { get; set; } = root;
+            public string WebRootPath { get; set; } = root;
+            public IFileProvider ContentRootFileProvider { get; set; } = new NullFileProvider();
+            public IFileProvider WebRootFileProvider { get; set; } = new NullFileProvider();
+        }
 
         /// <summary>The AutoTag profile settings, which the write path prefers.</summary>
         public AutoTagGenreIntelligenceSettings GenreIntelligence { get; } = new()

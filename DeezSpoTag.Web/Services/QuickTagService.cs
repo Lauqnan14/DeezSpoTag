@@ -4,6 +4,7 @@ using System.Reflection;
 using System.Text;
 using System.Text.Json;
 using DeezSpoTag.Core.Utils;
+using DeezSpoTag.Services.Genre;
 using DeezSpoTag.Services.Library;
 using DeezSpoTag.Services.Settings;
 using Microsoft.Extensions.DependencyInjection;
@@ -293,8 +294,8 @@ public sealed class QuickTagService
         }
 
         var separators = request.Separators ?? QuickTagSeparators.Default;
-        var (genreAliasMap, genreBlockList, splitCompositeGenres) = ResolveGenreNormalization();
-        var rawTagWriteOptions = new RawTagWriteOptions(separators, request.Id3CommLang, genreAliasMap, genreBlockList, splitCompositeGenres);
+        var (genreAliasMap, genreBlockList, splitCompositeGenres, isAtomic, spellingConventions) = ResolveGenreNormalization();
+        var rawTagWriteOptions = new RawTagWriteOptions(separators, request.Id3CommLang, genreAliasMap, genreBlockList, splitCompositeGenres, isAtomic, spellingConventions);
         var chapterSnapshot = AtlTagHelper.CaptureChapters(fullPath, extension, _logger);
 
         using (var file = TagLib.File.Create(fullPath))
@@ -307,7 +308,7 @@ public sealed class QuickTagService
             file.Save();
         }
 
-        ApplyMp4AtlFallbackIfNeeded(fullPath, extension, request, separators, genreAliasMap, genreBlockList, splitCompositeGenres);
+        ApplyMp4AtlFallbackIfNeeded(fullPath, extension, request, rawTagWriteOptions);
 
         AtlTagHelper.RestoreChapters(fullPath, chapterSnapshot, _logger);
 
@@ -340,19 +341,16 @@ public sealed class QuickTagService
             }
 
             var separators = QuickTagSeparators.Default;
+            var (genreAliasMap, genreBlockList, splitCompositeGenres, isAtomic, spellingConventions) = ResolveGenreNormalization();
             var chapterSnapshot = AtlTagHelper.CaptureChapters(sourceFullPath, sourceExtension, _logger);
-            var snapshot = BuildCloneTagSnapshot(sourceFullPath, sourceExtension, separators);
+            var snapshot = BuildCloneTagSnapshot(sourceFullPath, sourceExtension, separators, isAtomic);
 
-            var (genreAliasMap, genreBlockList, splitCompositeGenres) = ResolveGenreNormalization();
-            var cloneRawTagWriteOptions = new RawTagWriteOptions(separators, null, genreAliasMap, genreBlockList, splitCompositeGenres);
+            var cloneRawTagWriteOptions = new RawTagWriteOptions(separators, null, genreAliasMap, genreBlockList, splitCompositeGenres, isAtomic, spellingConventions);
             WriteCloneTagSnapshot(
                 destinationFullPath,
                 destinationExtension,
                 snapshot,
-                cloneRawTagWriteOptions,
-                genreAliasMap,
-                genreBlockList,
-                splitCompositeGenres);
+                cloneRawTagWriteOptions);
 
             AtlTagHelper.RestoreChapters(destinationFullPath, chapterSnapshot, _logger);
             return QuickTagCloneResult.Ok(snapshot.RawTags.Count);
@@ -408,12 +406,16 @@ public sealed class QuickTagService
         return null;
     }
 
-    private static CloneTagSnapshot BuildCloneTagSnapshot(string sourceFullPath, string sourceExtension, QuickTagSeparators separators)
+    private static CloneTagSnapshot BuildCloneTagSnapshot(
+        string sourceFullPath,
+        string sourceExtension,
+        QuickTagSeparators separators,
+        Func<string, bool> isAtomic)
     {
         using var sourceFile = TagLib.File.Create(sourceFullPath);
         return new CloneTagSnapshot
         {
-            RawTags = ReadAllTags(sourceFile, sourceExtension, separators),
+            RawTags = ReadAllTags(sourceFile, sourceExtension, separators, isAtomic),
             Title = sourceFile.Tag.Title,
             Performers = (sourceFile.Tag.Performers ?? Array.Empty<string>()).ToArray(),
             Album = sourceFile.Tag.Album,
@@ -441,10 +443,7 @@ public sealed class QuickTagService
         string destinationFullPath,
         string destinationExtension,
         CloneTagSnapshot snapshot,
-        RawTagWriteOptions cloneRawTagWriteOptions,
-        IReadOnlyDictionary<string, string> genreAliasMap,
-        IReadOnlyList<string> genreBlockList,
-        bool splitCompositeGenres)
+        RawTagWriteOptions cloneRawTagWriteOptions)
     {
         using var destinationFile = TagLib.File.Create(destinationFullPath);
         destinationFile.Tag.Title = snapshot.Title;
@@ -452,7 +451,9 @@ public sealed class QuickTagService
         destinationFile.Tag.Album = snapshot.Album;
         destinationFile.Tag.AlbumArtists = snapshot.AlbumArtists;
         destinationFile.Tag.Composers = snapshot.Composers;
-        destinationFile.Tag.Genres = FilterBlockedGenres(snapshot.Genres, genreAliasMap, genreBlockList, splitCompositeGenres).ToArray();
+        destinationFile.Tag.Genres = FilterBlockedGenres(snapshot.Genres, cloneRawTagWriteOptions.GenreAliasMap,
+            cloneRawTagWriteOptions.GenreBlockList, cloneRawTagWriteOptions.SplitCompositeGenres,
+            cloneRawTagWriteOptions.IsAtomic, cloneRawTagWriteOptions.SpellingConventions).ToArray();
         destinationFile.Tag.Year = snapshot.Year;
         destinationFile.Tag.BeatsPerMinute = snapshot.BeatsPerMinute;
         destinationFile.Tag.Track = snapshot.Track;
@@ -540,10 +541,7 @@ public sealed class QuickTagService
         string fullPath,
         string extension,
         QuickTagSaveRequest request,
-        QuickTagSeparators separators,
-        IReadOnlyDictionary<string, string> genreAliasMap,
-        IReadOnlyList<string> genreBlockList,
-        bool splitCompositeGenres)
+        RawTagWriteOptions options)
     {
         if (!AtlTagHelper.IsMp4Family(extension) || request.Changes.Count == 0)
         {
@@ -575,7 +573,7 @@ public sealed class QuickTagService
 
             foreach (var change in request.Changes)
             {
-                ApplyMp4AtlChange(track, additional, change, separators, genreAliasMap, genreBlockList, splitCompositeGenres);
+                ApplyMp4AtlChange(track, additional, change, options);
             }
 
             track.AdditionalFields = additional;
@@ -602,7 +600,9 @@ public sealed class QuickTagService
         QuickTagSeparators Separators,
         IReadOnlyDictionary<string, string> GenreAliasMap,
         IReadOnlyList<string> GenreBlockList,
-        bool SplitCompositeGenres);
+        bool SplitCompositeGenres,
+        Func<string, bool> IsAtomic,
+        IReadOnlyList<GenreSpellingConventionOption> SpellingConventions);
 
     private static readonly Dictionary<string, Action<Mp4AtlChangeContext>> Mp4AtlChangeHandlers = new(StringComparer.Ordinal)
     {
@@ -627,10 +627,7 @@ public sealed class QuickTagService
         ATL.Track track,
         Dictionary<string, string> additional,
         QuickTagChangeRequest change,
-        QuickTagSeparators separators,
-        IReadOnlyDictionary<string, string> genreAliasMap,
-        IReadOnlyList<string> genreBlockList,
-        bool splitCompositeGenres)
+        RawTagWriteOptions options)
     {
         var type = (change.Type ?? string.Empty).Trim().ToLowerInvariant();
         if (!Mp4AtlChangeHandlers.TryGetValue(type, out var handler))
@@ -638,12 +635,14 @@ public sealed class QuickTagService
             return;
         }
 
-        handler(new Mp4AtlChangeContext(track, additional, change, separators, genreAliasMap, genreBlockList, splitCompositeGenres));
+        handler(new Mp4AtlChangeContext(track, additional, change, options.Separators, options.GenreAliasMap,
+            options.GenreBlockList, options.SplitCompositeGenres, options.IsAtomic, options.SpellingConventions));
     }
 
     private static void ApplyMp4AtlGenre(Mp4AtlChangeContext context)
     {
-        var values = FilterBlockedGenres(ParseStringValues(context.Change.Value), context.GenreAliasMap, context.GenreBlockList, context.SplitCompositeGenres);
+        var values = FilterBlockedGenres(ParseStringValues(context.Change.Value), context.GenreAliasMap, context.GenreBlockList,
+            context.SplitCompositeGenres, context.IsAtomic, context.SpellingConventions);
         context.Track.Genre = JoinValues(values, context.Separators.Mp4 ?? ", ");
     }
 
@@ -707,9 +706,10 @@ public sealed class QuickTagService
         var rawTag = context.Change.Tag;
         var normalized = NormalizeAtlMp4FieldName(rawTag);
         var values = ParseStringValues(context.Change.Value);
-        if (IsGenreTag(rawTag) || normalized.Equals(GenreTag, StringComparison.OrdinalIgnoreCase))
+        if (IsGenreOrStyleTag(rawTag) || normalized.Equals(GenreTag, StringComparison.OrdinalIgnoreCase) || IsStyleTag(normalized))
         {
-            values = FilterBlockedGenres(values, context.GenreAliasMap, context.GenreBlockList, context.SplitCompositeGenres);
+            values = FilterBlockedGenres(values, context.GenreAliasMap, context.GenreBlockList,
+                context.SplitCompositeGenres, context.IsAtomic, context.SpellingConventions);
         }
 
         var joined = JoinValues(values, context.Separators.Mp4 ?? ", ");
@@ -1362,7 +1362,7 @@ public sealed class QuickTagService
     private QuickTagFileDto BuildFileDto(TagLib.File file, string filePath, QuickTagSeparators separators)
     {
         var extension = Path.GetExtension(filePath).ToLowerInvariant();
-        var tags = ReadAllTags(file, extension, separators);
+        var tags = ReadAllTags(file, extension, separators, ResolveGenreNormalization().IsAtomic);
         AtlTagHelper.AppendChapterTags(tags, filePath, extension, _logger);
 
         var title = ResolveFileTitle(filePath, file, tags);
@@ -1555,7 +1555,11 @@ public sealed class QuickTagService
         return false;
     }
 
-    private static Dictionary<string, List<string>> ReadAllTags(TagLib.File file, string extension, QuickTagSeparators separators)
+    private static Dictionary<string, List<string>> ReadAllTags(
+        TagLib.File file,
+        string extension,
+        QuickTagSeparators separators,
+        Func<string, bool>? isAtomic = null)
     {
         var tags = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
 
@@ -1565,19 +1569,19 @@ public sealed class QuickTagService
             case ".wav":
             case ".aif":
             case AiffExtension:
-                ReadId3Tags(tags, file, extension, separators);
+                ReadId3Tags(tags, file, extension, separators, isAtomic);
                 break;
 
             case FlacExtension:
             case ".ogg":
             case OpusExtension:
-                ReadVorbisTags(tags, file, separators);
+                ReadVorbisTags(tags, file, separators, isAtomic);
                 break;
 
             case ".m4a":
             case ".mp4":
             case ".m4b":
-                ReadMp4Tags(tags, file, separators);
+                ReadMp4Tags(tags, file, separators, isAtomic);
                 break;
         }
 
@@ -1588,7 +1592,8 @@ public sealed class QuickTagService
         Dictionary<string, List<string>> tags,
         TagLib.File file,
         string extension,
-        QuickTagSeparators separators)
+        QuickTagSeparators separators,
+        Func<string, bool>? isAtomic)
     {
         var id3 = (TagLib.Id3v2.Tag?)file.GetTag(TagTypes.Id3v2, false);
         if (id3 != null)
@@ -1601,89 +1606,91 @@ public sealed class QuickTagService
                         var key = string.IsNullOrWhiteSpace(userFrame.Description)
                             ? "TXXX"
                             : userFrame.Description;
-                        MergeTagValues(tags, key, userFrame.Text, separators.Id3);
+                        MergeTagValues(tags, key, userFrame.Text, separators.Id3, isAtomic);
                         break;
                     case TagLib.Id3v2.TextInformationFrame textFrame:
-                        MergeTagValues(tags, textFrame.FrameId.ToString(), textFrame.Text, separators.Id3);
+                        MergeTagValues(tags, textFrame.FrameId.ToString(), textFrame.Text, separators.Id3, isAtomic);
                         break;
                     case TagLib.Id3v2.CommentsFrame commentsFrame:
-                        MergeTagValues(tags, "COMM", new[] { commentsFrame.Text }, separators.Id3);
+                        MergeTagValues(tags, "COMM", new[] { commentsFrame.Text }, separators.Id3, isAtomic);
                         break;
                     case TagLib.Id3v2.UnsynchronisedLyricsFrame lyricsFrame:
-                        MergeTagValues(tags, "USLT", new[] { lyricsFrame.Text }, separators.Id3);
+                        MergeTagValues(tags, "USLT", new[] { lyricsFrame.Text }, separators.Id3, isAtomic);
                         break;
                 }
             }
         }
 
-        MergeTagValues(tags, "COMM", new[] { file.Tag.Comment }, separators.Id3);
-        MergeTagValues(tags, "USLT", new[] { file.Tag.Lyrics }, separators.Id3);
-        MergeTagValues(tags, "TMOO", ReadRawTagValues(file, extension, "TMOO"), separators.Id3);
+        MergeTagValues(tags, "COMM", new[] { file.Tag.Comment }, separators.Id3, isAtomic);
+        MergeTagValues(tags, "USLT", new[] { file.Tag.Lyrics }, separators.Id3, isAtomic);
+        MergeTagValues(tags, "TMOO", ReadRawTagValues(file, extension, "TMOO"), separators.Id3, isAtomic);
     }
 
     private static void ReadVorbisTags(
         Dictionary<string, List<string>> tags,
         TagLib.File file,
-        QuickTagSeparators separators)
+        QuickTagSeparators separators,
+        Func<string, bool>? isAtomic)
     {
         var vorbis = (TagLib.Ogg.XiphComment?)file.GetTag(TagTypes.Xiph, false);
         if (vorbis != null)
         {
             foreach (var pair in EnumerateVorbisFields(vorbis))
             {
-                MergeTagValues(tags, pair.Key, pair.Value, separators.Vorbis);
+                MergeTagValues(tags, pair.Key, pair.Value, separators.Vorbis, isAtomic);
             }
         }
 
-        MergeTagValues(tags, CommentTag, new[] { file.Tag.Comment }, separators.Vorbis);
-        MergeTagValues(tags, LyricsTag, new[] { file.Tag.Lyrics }, separators.Vorbis);
+        MergeTagValues(tags, CommentTag, new[] { file.Tag.Comment }, separators.Vorbis, isAtomic);
+        MergeTagValues(tags, LyricsTag, new[] { file.Tag.Lyrics }, separators.Vorbis, isAtomic);
     }
 
     private static void ReadMp4Tags(
         Dictionary<string, List<string>> tags,
         TagLib.File file,
-        QuickTagSeparators separators)
+        QuickTagSeparators separators,
+        Func<string, bool>? isAtomic)
     {
-        MergeTagValues(tags, "©nam", new[] { file.Tag.Title }, separators.Mp4);
-        MergeTagValues(tags, "©ART", file.Tag.Performers, separators.Mp4);
-        MergeTagValues(tags, "©alb", new[] { file.Tag.Album }, separators.Mp4);
-        MergeTagValues(tags, "aART", file.Tag.AlbumArtists, separators.Mp4);
-        MergeTagValues(tags, "©wrt", file.Tag.Composers, separators.Mp4);
-        MergeTagValues(tags, "©gen", file.Tag.Genres, separators.Mp4);
-        MergeTagValues(tags, "cprt", new[] { file.Tag.Copyright }, separators.Mp4);
-        MergeTagValues(tags, ITunesIsrcTag, new[] { file.Tag.ISRC }, separators.Mp4);
-        MergeTagValues(tags, "iTunes:KEY", new[] { file.Tag.InitialKey }, separators.Mp4);
+        MergeTagValues(tags, "©nam", new[] { file.Tag.Title }, separators.Mp4, isAtomic);
+        MergeTagValues(tags, "©ART", file.Tag.Performers, separators.Mp4, isAtomic);
+        MergeTagValues(tags, "©alb", new[] { file.Tag.Album }, separators.Mp4, isAtomic);
+        MergeTagValues(tags, "aART", file.Tag.AlbumArtists, separators.Mp4, isAtomic);
+        MergeTagValues(tags, "©wrt", file.Tag.Composers, separators.Mp4, isAtomic);
+        MergeTagValues(tags, "©gen", file.Tag.Genres, separators.Mp4, isAtomic);
+        MergeTagValues(tags, "cprt", new[] { file.Tag.Copyright }, separators.Mp4, isAtomic);
+        MergeTagValues(tags, ITunesIsrcTag, new[] { file.Tag.ISRC }, separators.Mp4, isAtomic);
+        MergeTagValues(tags, "iTunes:KEY", new[] { file.Tag.InitialKey }, separators.Mp4, isAtomic);
 
         if (file.Tag.Year > 0)
         {
-            MergeTagValues(tags, "©day", new[] { file.Tag.Year.ToString() }, separators.Mp4);
+            MergeTagValues(tags, "©day", new[] { file.Tag.Year.ToString() }, separators.Mp4, isAtomic);
         }
 
         var trackPosition = FormatMp4Position(file.Tag.Track, file.Tag.TrackCount);
         if (!string.IsNullOrWhiteSpace(trackPosition))
         {
-            MergeTagValues(tags, "trkn", new[] { trackPosition }, separators.Mp4);
+            MergeTagValues(tags, "trkn", new[] { trackPosition }, separators.Mp4, isAtomic);
         }
 
         var discPosition = FormatMp4Position(file.Tag.Disc, file.Tag.DiscCount);
         if (!string.IsNullOrWhiteSpace(discPosition))
         {
-            MergeTagValues(tags, "disk", new[] { discPosition }, separators.Mp4);
+            MergeTagValues(tags, "disk", new[] { discPosition }, separators.Mp4, isAtomic);
         }
 
         if (file.Tag.BeatsPerMinute > 0)
         {
             var bpmValue = ((int)file.Tag.BeatsPerMinute).ToString();
-            MergeTagValues(tags, "tmpo", new[] { bpmValue }, separators.Mp4);
+            MergeTagValues(tags, "tmpo", new[] { bpmValue }, separators.Mp4, isAtomic);
         }
 
-        MergeTagValues(tags, "©cmt", new[] { file.Tag.Comment }, separators.Mp4);
-        MergeTagValues(tags, "©lyr", new[] { file.Tag.Lyrics }, separators.Mp4);
+        MergeTagValues(tags, "©cmt", new[] { file.Tag.Comment }, separators.Mp4, isAtomic);
+        MergeTagValues(tags, "©lyr", new[] { file.Tag.Lyrics }, separators.Mp4, isAtomic);
 
         var apple = (TagLib.Mpeg4.AppleTag?)file.GetTag(TagTypes.Apple, false);
         if (apple == null)
         {
-            ReadMp4AtlAdditionalTags(tags, file.Name, separators);
+            ReadMp4AtlAdditionalTags(tags, file.Name, separators, isAtomic);
             return;
         }
 
@@ -1692,17 +1699,18 @@ public sealed class QuickTagService
             var values = ReadAppleDashBox(apple, key);
             if (values.Count > 0)
             {
-                MergeTagValues(tags, $"iTunes:{key}", values, separators.Mp4);
+                MergeTagValues(tags, $"iTunes:{key}", values, separators.Mp4, isAtomic);
             }
         }
 
-        ReadMp4AtlAdditionalTags(tags, file.Name, separators);
+        ReadMp4AtlAdditionalTags(tags, file.Name, separators, isAtomic);
     }
 
     private static void ReadMp4AtlAdditionalTags(
         Dictionary<string, List<string>> tags,
         string filePath,
-        QuickTagSeparators separators)
+        QuickTagSeparators separators,
+        Func<string, bool>? isAtomic)
     {
         if (string.IsNullOrWhiteSpace(filePath) || !IOFile.Exists(filePath))
         {
@@ -1725,7 +1733,7 @@ public sealed class QuickTagService
                 }
 
                 var key = NormalizeMp4AtlAdditionalDisplayKey(rawKey);
-                MergeTagValues(tags, key, new[] { rawValue }, separators.Mp4);
+                MergeTagValues(tags, key, new[] { rawValue }, separators.Mp4, isAtomic);
             }
         }
         catch (Exception ex) when (DeezSpoTag.Core.Diagnostics.ExpectedExceptionPolicy.IsRecoverable(ex))
@@ -1747,14 +1755,23 @@ public sealed class QuickTagService
         return key;
     }
 
-    private static void MergeTagValues(Dictionary<string, List<string>> target, string key, IEnumerable<string?> values, string? separator)
+    private static void MergeTagValues(
+        Dictionary<string, List<string>> target,
+        string key,
+        IEnumerable<string?> values,
+        string? separator,
+        Func<string, bool>? isAtomic = null)
     {
         if (string.IsNullOrWhiteSpace(key))
         {
             return;
         }
 
-        var split = SplitBySeparator(values, separator);
+        var split = SplitBySeparator(
+            values,
+            separator,
+            isAtomic,
+            IsGenreOrStyleTag(key));
         if (split.Count == 0)
         {
             return;
@@ -1772,7 +1789,11 @@ public sealed class QuickTagService
         }
     }
 
-    private static List<string> SplitBySeparator(IEnumerable<string?> values, string? separator)
+    private static List<string> SplitBySeparator(
+        IEnumerable<string?> values,
+        string? separator,
+        Func<string, bool>? isAtomic = null,
+        bool preserveWholeValue = false)
     {
         var output = new List<string>();
 
@@ -1789,7 +1810,8 @@ public sealed class QuickTagService
                 continue;
             }
 
-            if (string.IsNullOrEmpty(separator))
+            if (string.IsNullOrEmpty(separator)
+                || (preserveWholeValue && isAtomic?.Invoke(cleaned) == true))
             {
                 output.Add(cleaned);
                 continue;
@@ -1844,7 +1866,9 @@ public sealed class QuickTagService
         string? Id3CommLang,
         IReadOnlyDictionary<string, string> GenreAliasMap,
         IReadOnlyList<string> GenreBlockList,
-        bool SplitCompositeGenres);
+        bool SplitCompositeGenres,
+        Func<string, bool> IsAtomic,
+        IReadOnlyList<GenreSpellingConventionOption> SpellingConventions);
 
     private static void ApplyChange(
         TagLib.File file,
@@ -1861,7 +1885,7 @@ public sealed class QuickTagService
                         ParseStringValues(change.Value),
                         rawTagWriteOptions.GenreAliasMap,
                         rawTagWriteOptions.GenreBlockList,
-                        rawTagWriteOptions.SplitCompositeGenres);
+                        rawTagWriteOptions.SplitCompositeGenres, rawTagWriteOptions.IsAtomic, rawTagWriteOptions.SpellingConventions);
                     file.Tag.Genres = values.ToArray();
                     break;
                 }
@@ -1985,13 +2009,13 @@ public sealed class QuickTagService
                     }
 
                     var values = ParseStringValues(change.Value);
-                    if (IsGenreTag(change.Tag))
+                    if (IsGenreOrStyleTag(change.Tag))
                     {
                         values = FilterBlockedGenres(
                             values,
                             rawTagWriteOptions.GenreAliasMap,
                             rawTagWriteOptions.GenreBlockList,
-                            rawTagWriteOptions.SplitCompositeGenres);
+                            rawTagWriteOptions.SplitCompositeGenres, rawTagWriteOptions.IsAtomic);
                     }
 
                     SetRawTag(file, extension, change.Tag, values, rawTagWriteOptions);
@@ -2419,13 +2443,13 @@ public sealed class QuickTagService
 
         var isComment = IsCommentTag(rawName);
         var isLyrics = IsLyricsTag(rawName);
-        if (IsGenreTag(rawName))
+        if (IsGenreOrStyleTag(rawName))
         {
             values = FilterBlockedGenres(
                 values,
                 rawTagWriteOptions.GenreAliasMap,
                 rawTagWriteOptions.GenreBlockList,
-                rawTagWriteOptions.SplitCompositeGenres);
+                rawTagWriteOptions.SplitCompositeGenres, rawTagWriteOptions.IsAtomic, rawTagWriteOptions.SpellingConventions);
         }
 
         if (isComment)
@@ -2516,23 +2540,39 @@ public sealed class QuickTagService
             || mp4Normalized.Equals("©gen", StringComparison.OrdinalIgnoreCase);
     }
 
-    private (IReadOnlyDictionary<string, string> AliasMap, IReadOnlyList<string> BlockList, bool SplitCompositeGenres) ResolveGenreNormalization()
+    private static bool IsStyleTag(string rawName)
+        => GenreTagFieldNames.IsStyle(Mp4RawTagNameNormalizer.Normalize(rawName));
+
+    private static bool IsGenreOrStyleTag(string rawName)
+        => IsGenreTag(rawName) || IsStyleTag(rawName);
+
+    private (IReadOnlyDictionary<string, string> AliasMap, IReadOnlyList<string> BlockList, bool SplitCompositeGenres, Func<string, bool> IsAtomic, IReadOnlyList<GenreSpellingConventionOption> SpellingConventions) ResolveGenreNormalization()
     {
         try
         {
             var settings = _settingsService.LoadSettings();
             // Genre Intelligence owns these preferences; the settings object only
-            // carries them. The block list applies whether or not normalization is
-            // enabled, which is why it is read outside the conditional.
+            // carries them. Explicit per-term spellings remain active when the
+            // legacy composite-normalization toggle is off.
             var normalization = settings.GenreNormalization;
-            return normalization.Enabled
-                ? (normalization.AliasMap, normalization.BlockList, true)
-                : (new Dictionary<string, string>(StringComparer.Ordinal), normalization.BlockList, false);
+            return (normalization.AliasMap, normalization.BlockList, normalization.Enabled,
+                normalization.IsAtomic, normalization.SpellingConventions);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            _logger.LogDebug(ex, "Failed to load genre alias rules for QuickTag save; continuing without alias normalization.");
-            return (new Dictionary<string, string>(StringComparer.Ordinal), GenreTagAliasNormalizer.DefaultBlockedGenres, false);
+            // Never silently replace the user's preferences with an empty alias map.
+            // The provider keeps the last good snapshot across transient load errors.
+            var provider = _serviceProvider.GetService<GenreNormalizationProvider>();
+            if (provider?.IsLoaded == true)
+            {
+                var cached = provider.Current;
+                _logger.LogWarning(ex, "Settings load failed; using the last known genre preferences for QuickTag.");
+                return (cached.AliasMap, cached.BlockList, cached.Enabled,
+                    value => cached.AtomicKeys.Contains(GenreTagAliasNormalizer.ToLookupKey(value)),
+                    cached.SpellingConventions);
+            }
+            _logger.LogWarning(ex, "Genre preferences could not be loaded; using inert defaults for QuickTag.");
+            return (new Dictionary<string, string>(StringComparer.Ordinal), GenreTagAliasNormalizer.DefaultBlockedGenres, false, static _ => false, []);
         }
     }
 
@@ -2540,13 +2580,17 @@ public sealed class QuickTagService
         IEnumerable<string> values,
         IReadOnlyDictionary<string, string> genreAliasMap,
         IEnumerable<string> genreBlockList,
-        bool splitCompositeGenres)
+        bool splitCompositeGenres,
+        Func<string, bool>? isAtomic = null,
+        IReadOnlyList<GenreSpellingConventionOption>? spellingConventions = null)
     {
         return GenreTagAliasNormalizer.NormalizeExpandFilterAndDedupeValues(
             values,
             genreAliasMap,
             splitCompositeGenres,
-            genreBlockList);
+            genreBlockList,
+            isAtomic,
+            spellingConventions);
     }
 
     private static string ResolveSeparatorForExtension(string extension, QuickTagSeparators separators)

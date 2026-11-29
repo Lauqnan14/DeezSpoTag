@@ -10,6 +10,7 @@ using System.Threading.Tasks;
 using DeezSpoTag.Core.Models.Settings;
 using DeezSpoTag.Services.Library;
 using DeezSpoTag.Services.Settings;
+using DeezSpoTag.Services.Genre;
 using DeezSpoTag.Services.Utils;
 using DeezSpoTag.Web.Services;
 using Microsoft.Extensions.DependencyInjection;
@@ -171,44 +172,43 @@ internal static class Program
         await IOFile.WriteAllTextAsync(beforePath, JsonSerializer.Serialize(beforeTags, new JsonSerializerOptions { WriteIndented = true }));
 
         var configPath = await BuildSpotifyE2EConfigAsync(sessionDir);
-        var provider = BuildRunnerProvider();
+        var provider = await BuildRunnerProvider();
         var runner = provider.GetRequiredService<LocalAutoTagRunner>();
         var statusEvents = new List<TaggingStatusWrap>();
         var logs = new List<string>();
 
         var result = await runner.RunAsync(
-            Guid.NewGuid().ToString("N"),
-            sessionDir,
-            configPath,
-            status =>
-            {
-                lock (statusEvents)
+            new AutoTagRunRequest(
+                JobId: Guid.NewGuid().ToString("N"),
+                RootPath: sessionDir,
+                ConfigPath: configPath,
+                StatusCallback: status =>
                 {
-                    statusEvents.Add(new TaggingStatusWrap
+                    lock (statusEvents)
                     {
-                        Platform = status.Platform,
-                        Progress = status.Progress,
-                        Status = status.Status == null
-                            ? null
-                            : new TaggingStatus
-                            {
-                                Status = status.Status.Status,
-                                Path = status.Status.Path,
-                                Message = status.Status.Message,
-                                Accuracy = status.Status.Accuracy
-                            }
-                    });
-                }
-            },
-            log =>
-            {
-                lock (logs)
+                        statusEvents.Add(new TaggingStatusWrap
+                        {
+                            Platform = status.Platform,
+                            Progress = status.Progress,
+                            Status = status.Status == null
+                                ? null
+                                : new TaggingStatus
+                                {
+                                    Status = status.Status.Status,
+                                    Path = status.Status.Path,
+                                    Message = status.Status.Message,
+                                    Accuracy = status.Status.Accuracy
+                                }
+                        });
+                    }
+                },
+                LogCallback: log =>
                 {
-                    logs.Add(log);
-                }
-            },
-            null,
-            null,
+                    lock (logs)
+                    {
+                        logs.Add(log);
+                    }
+                }),
             CancellationToken.None);
 
         var afterTags = DumpTags(targetFile);
@@ -281,7 +281,7 @@ internal static class Program
         var beforePath = Path.Join(sessionDir, "before-tags.json");
         await IOFile.WriteAllTextAsync(beforePath, JsonSerializer.Serialize(beforeTags, new JsonSerializerOptions { WriteIndented = true }));
 
-        var provider = BuildRunnerProvider();
+        var provider = await BuildRunnerProvider();
         var metadataService = provider.GetRequiredService<SpotifyMetadataService>();
         var runner = provider.GetRequiredService<LocalAutoTagRunner>();
 
@@ -296,10 +296,19 @@ internal static class Program
         var track = BuildAutoTagTrack(summary);
 
         var configJson = await LoadAutoTagConfigJsonAsync();
-        var config = BuildConfigFromJson(runner, configJson);
-        var tagSettings = BuildTagSettingsViaReflection(runner, config);
+        var config = BuildConfigFromJson(configJson);
+        var settings = provider.GetRequiredService<DeezSpoTagSettingsService>().LoadSettings();
+        var request = new LocalAutoTagRunner.TagFileWriteRequest
+        {
+            FilePath = targetFile,
+            Track = track,
+            TagSettings = BuildTagSettingsViaReflection(runner, config, settings),
+            Config = config,
+            Settings = settings,
+            PlatformId = "spotify"
+        };
 
-        await InvokeTagFileAsync(runner, targetFile, track, tagSettings, config, "spotify", CancellationToken.None);
+        await InvokeTagFileAsync(runner, request, CancellationToken.None);
 
         var afterTags = DumpTags(targetFile);
         var afterPath = Path.Join(sessionDir, "after-tags.json");
@@ -337,7 +346,7 @@ internal static class Program
         return 0;
     }
 
-    private static ServiceProvider BuildRunnerProvider()
+    private static async Task<ServiceProvider> BuildRunnerProvider()
     {
         var dataRoot = Environment.GetEnvironmentVariable("DEEZSPOTAG_DATA_DIR") ?? AppDataPathResolver.GetDefaultWorkersDataDir();
         var contentRoot = ResolveWebContentRoot();
@@ -357,7 +366,16 @@ internal static class Program
         services.AddSingleton<IHttpContextAccessor, HttpContextAccessor>();
         services.AddSingleton<ISpotifyUserContextAccessor, SpotifyUserContextAccessor>();
         services.AddHttpClient();
-
+        services.AddSingleton<PersonalGenreStore>();
+        services.AddSingleton<GenreNormalizationProvider>();
+        services.AddSingleton<PersonalGenreService>();
+        services.AddSingleton<DeezSpoTagSettingsService>(sp =>
+        {
+            var logger = sp.GetRequiredService<ILogger<DeezSpoTagSettingsService>>();
+            var genreNormalization = sp.GetService<GenreNormalizationProvider>();
+            return new DeezSpoTagSettingsService(logger, genreNormalization);
+        });
+        services.AddSingleton<ISettingsService>(sp => sp.GetRequiredService<DeezSpoTagSettingsService>());
 
         services.AddSingleton<LibraryRepository>();
         services.AddSingleton<LibraryConfigStore>();
@@ -373,9 +391,44 @@ internal static class Program
         RegisterSharedAutoTagServices(services);
         services.AddTransient<SpotifyMatcher>();
         services.AddTransient<LastFmMatcher>();
+        services.AddSingleton<LocalAutoTagRunner.LocalAutoTagRunnerCollaborators>(sp =>
+            new LocalAutoTagRunner.LocalAutoTagRunnerCollaborators
+            {
+                Logger = sp.GetRequiredService<ILogger<LocalAutoTagRunner>>(),
+                HttpClientFactory = sp.GetRequiredService<IHttpClientFactory>(),
+                MusicBrainzMatcher = sp.GetRequiredService<MusicBrainzMatcher>(),
+                BeatportMatcher = sp.GetRequiredService<BeatportMatcher>(),
+                DiscogsMatcher = sp.GetRequiredService<DiscogsMatcher>(),
+                TraxsourceMatcher = sp.GetRequiredService<TraxsourceMatcher>(),
+                BandcampMatcher = sp.GetRequiredService<BandcampMatcher>(),
+                BpmSupremeMatcher = sp.GetRequiredService<BpmSupremeMatcher>(),
+                ItunesMatcher = sp.GetRequiredService<ItunesMatcher>(),
+                SpotifyMatcher = sp.GetRequiredService<SpotifyMatcher>(),
+                DeezerMatcher = sp.GetRequiredService<DeezerMatcher>(),
+                LastFmMatcher = sp.GetRequiredService<LastFmMatcher>(),
+                // The diagnostic URL path performs one direct provider write. It does not
+                // run Shazam, lyrics, enhancement or identity resolution, so those full-web
+                // collaborators are deliberately absent rather than duplicating the web host.
+                BoomplayMatcher = null!,
+                AudiomackMatcher = null!,
+                SoundcloudMatcher = null!,
+                ShazamMatcher = null!,
+                ShazamRecognitionService = null!,
+                AppleLyricsService = null!,
+                AppleMusicCatalogService = null!,
+                DownloadLyricsService = null!,
+                SettingsService = sp.GetRequiredService<DeezSpoTagSettingsService>(),
+                ServiceScopeFactory = sp.GetRequiredService<IServiceScopeFactory>(),
+                TrackIdentityResolver = null!
+            });
         services.AddTransient<LocalAutoTagRunner>();
 
-        return services.BuildServiceProvider();
+        var provider = services.BuildServiceProvider();
+        using var startupScope = provider.CreateScope();
+        var normalization = startupScope.ServiceProvider.GetRequiredService<GenreNormalizationProvider>();
+        var settingsService = startupScope.ServiceProvider.GetRequiredService<DeezSpoTagSettingsService>();
+        await normalization.MigrateAndPrimeAsync(settingsService.ReadLegacyGenreNormalizationForMigration());
+        return provider;
     }
 
     private static void RegisterSharedAutoTagServices(IServiceCollection services)
@@ -433,42 +486,36 @@ internal static class Program
         return new JsonObject();
     }
 
-    private static object BuildConfigFromJson(LocalAutoTagRunner runner, JsonObject configJson)
+    private static LocalAutoTagRunner.AutoTagRunnerConfig BuildConfigFromJson(JsonObject configJson)
     {
-        var runnerType = runner.GetType();
-        var configType = runnerType.GetNestedType("AutoTagRunnerConfig", BindingFlags.NonPublic);
-        if (configType == null)
-        {
-            throw new InvalidOperationException("AutoTagRunnerConfig type not found.");
-        }
-
-        var configString = configJson.ToJsonString();
-        var config = JsonSerializer.Deserialize(configString, configType, new JsonSerializerOptions
-        {
-            PropertyNameCaseInsensitive = true,
-            Converters =
+        var config = JsonSerializer.Deserialize<LocalAutoTagRunner.AutoTagRunnerConfig>(
+            configJson.ToJsonString(),
+            new JsonSerializerOptions
             {
-                new MultipleMatchesSortConverter()
-            }
-        }) ?? Activator.CreateInstance(configType)!;
+                PropertyNameCaseInsensitive = true,
+                Converters =
+                {
+                    new MultipleMatchesSortConverter()
+                }
+            }) ?? new LocalAutoTagRunner.AutoTagRunnerConfig();
 
-        SetProperty(config, "Platforms", new List<string> { "spotify" });
-        SetProperty(config, "DownloadTagSource", "spotify");
-        SetProperty(config, "IncludeSubfolders", false);
-        SetProperty(config, "SkipTagged", false);
-        SetProperty(config, "Overwrite", true);
+        config.Platforms = new List<string> { "spotify" };
+        config.DownloadTagSource = "spotify";
+        config.IncludeSubfolders = false;
+        config.SkipTagged = false;
+        config.Overwrite = true;
 
         if (configJson.TryGetPropertyValue("tags", out var tagsNode) && tagsNode is JsonArray tagsArray)
         {
-            var tags = tagsArray
+            config.Tags = tagsArray
                 .Select(node => node?.GetValue<string>())
-                .Where(v => !string.IsNullOrWhiteSpace(v))
-                .ToList()!;
-            SetProperty(config, "Tags", tags);
+                .OfType<string>()
+                .Where(value => !string.IsNullOrWhiteSpace(value))
+                .ToList();
         }
         else
         {
-            SetProperty(config, "Tags", new List<string>
+            config.Tags = new List<string>
             {
                 "title",
                 "artist",
@@ -489,13 +536,16 @@ internal static class Program
                 "releaseId",
                 "trackId",
                 "metaTags"
-            });
+            };
         }
 
         return config;
     }
 
-    private static TagSettings BuildTagSettingsViaReflection(LocalAutoTagRunner runner, object config)
+    private static TagSettings BuildTagSettingsViaReflection(
+        LocalAutoTagRunner runner,
+        LocalAutoTagRunner.AutoTagRunnerConfig config,
+        DeezSpoTagSettings settings)
     {
         var runnerType = runner.GetType();
         var buildTagSettings = runnerType.GetMethod("BuildTagSettings", BindingFlags.NonPublic | BindingFlags.Static);
@@ -504,16 +554,13 @@ internal static class Program
             throw new InvalidOperationException("BuildTagSettings method not found.");
         }
 
-        return (TagSettings)buildTagSettings.Invoke(null, new[] { config })!;
+        return (TagSettings?)buildTagSettings.Invoke(null, [config, settings])
+            ?? throw new InvalidOperationException("BuildTagSettings did not return tag settings.");
     }
 
     private static async Task InvokeTagFileAsync(
         LocalAutoTagRunner runner,
-        string filePath,
-        AutoTagTrack track,
-        TagSettings settings,
-        object config,
-        string platformId,
+        LocalAutoTagRunner.TagFileWriteRequest request,
         CancellationToken token)
     {
         var runnerType = runner.GetType();
@@ -523,7 +570,8 @@ internal static class Program
             throw new InvalidOperationException("TagFileAsync method not found.");
         }
 
-        var task = (Task)tagFileAsync.Invoke(runner, new object[] { filePath, track, settings, config, platformId, token })!;
+        var task = (Task?)tagFileAsync.Invoke(runner, [request, token])
+            ?? throw new InvalidOperationException("TagFileAsync did not return a task.");
         await task.ConfigureAwait(false);
     }
 
@@ -578,17 +626,6 @@ internal static class Program
         }
 
         return null;
-    }
-
-    private static void SetProperty(object target, string name, object? value)
-    {
-        var prop = target.GetType().GetProperty(name, BindingFlags.Public | BindingFlags.Instance | BindingFlags.IgnoreCase);
-        if (prop == null || !prop.CanWrite)
-        {
-            return;
-        }
-
-        prop.SetValue(target, value);
     }
 
     private static async Task<string> BuildSpotifyE2EConfigAsync(string runPath)

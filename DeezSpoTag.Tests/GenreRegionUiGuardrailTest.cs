@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Threading.Tasks;
 using System.Text.RegularExpressions;
 using System.Xml.Linq;
 using DeezSpoTag.Services.Genre;
@@ -23,24 +24,28 @@ namespace DeezSpoTag.Tests;
 public sealed class GenreRegionUiGuardrailTest
 {
     [Fact]
-    public void GenreIntelligence_StillHasExactlySixTopLevelCards()
+    public void GenreIntelligence_HasTheFourApprovedTopLevelCardsInOrder()
     {
         var root = LoadGenreMarkup();
 
         var cards = root.Elements("article").ToList();
-        Assert.Equal(6, cards.Count);
-        var vocabulary = cards.Single(card => card.Descendants().Any(node => node.Attribute("id")?.Value == "pgTaxonomyBody"));
+        Assert.Equal(
+            new[] { "Genre vocabulary", "Style Construction - Under Construction!!!", "Maintenance", "Help" },
+            cards.Select(card => card.Element("div")?.Element("h5")?.Value.Trim()).ToArray());
+        var vocabulary = cards[0];
+        Assert.Contains(vocabulary.Descendants(), node => node.Attribute("id")?.Value == "pgTaxonomyBody");
         Assert.Contains(vocabulary.Descendants(), node => node.Attribute("id")?.Value == "pgExportButton");
         var tools = vocabulary.Descendants().Single(node => node.Attribute("id")?.Value == "pgVocabularyEditTools");
         Assert.Equal("hidden", tools.Attribute("hidden")?.Value);
 
-        // The Edit toggle lives inside the collapsible custom-taxon panel, beside
-        // that form's own action buttons, rather than on the card header.
+        // The Edit toggle lives inside the vocabulary form, beside that form's
+        // own action buttons, rather than on the card header. The section starts
+        // collapsed; the Edit/add-taxon actions open it from JS.
         var details = vocabulary.Descendants().Single(node => node.Attribute("id")?.Value == "pgTaxonDetails");
         var editButton = vocabulary.Descendants().Single(node => node.Attribute("id")?.Value == "pgVocabularyEdit");
         Assert.Contains(editButton, details.Descendants());
         Assert.Contains(details.Descendants(), node => node.Attribute("id")?.Value == "pgTaxonReset");
-        Assert.Equal("hidden", details.Attribute("open")?.Value ?? "hidden");
+        Assert.Null(details.Attribute("open"));
 
         // The structure the existing AutoTag-card idiom requires is unchanged.
         Assert.All(cards, card =>
@@ -51,9 +56,56 @@ public sealed class GenreRegionUiGuardrailTest
             Assert.NotEmpty(body.Descendants().Where(node => HasClass(node, "download-section")));
         });
 
-        // Regions were added inside Genre vocabulary, not as an eighth card.
-        Assert.Contains(cards, card =>
-            card.Descendants().Any(node => node.Attribute("id")?.Value == "pgTaxonomyBody"));
+        // Regions and writing rules live inside Genre vocabulary; the old
+        // Normalization, Tag Mappings, User Rules and resolver cards are gone.
+        Assert.Contains(vocabulary.Descendants(), node => node.Attribute("id")?.Value == "pgWritingRules");
+    }
+
+    [Fact]
+    public void WritingRules_AreCompactAndOwnOnlyTheCombinedTagTrigger()
+    {
+        var markup = File.ReadAllText(Path.Combine(
+            ResolveRoot(), "DeezSpoTag.Web/Views/Shared/_GenreIntelligence.cshtml"));
+        var root = LoadGenreMarkup();
+
+        var vocabulary = root.Elements("article").First();
+        var rules = vocabulary.Descendants()
+            .Single(node => node.Attribute("id")?.Value == "pgWritingRules");
+        // The combined-tag trigger is one of the four controls in the first row
+        // of the disclosure, not a separate stacked section.
+        Assert.Contains(vocabulary.Descendants(), node => node.Attribute("id")?.Value == "pgAdvancedCompositeNormalization");
+        Assert.DoesNotContain(rules.Descendants(), node => node.Attribute("id")?.Value == "pgAdvancedCompositeNormalization");
+        Assert.Contains(rules.Descendants(), node => node.Attribute("id")?.Value == "pgNormalizeGenreTags");
+        Assert.Contains(rules.Descendants(), node => node.Attribute("id")?.Value == "pgGenreBlockList");
+
+        // The legacy alias toggle is retired. The blocked-genres field is an
+        // independently operational writing rule with its own save button.
+        var normalize = rules.Descendants().Single(node => node.Attribute("id")?.Value == "pgNormalizeGenreTags");
+        Assert.Equal("hidden", normalize.Attribute("hidden")?.Value);
+        Assert.Equal("disabled", normalize.Attribute("disabled")?.Value);
+        var blockList = rules.Descendants().Single(node => node.Attribute("id")?.Value == "pgGenreBlockList");
+        Assert.Null(blockList.Attribute("readonly"));
+        // The explanation now lives in the Help card, not beside the field.
+        var help = root.Elements("article").Last();
+        Assert.Contains("independent of Style Construction", help.Value, StringComparison.OrdinalIgnoreCase);
+        foreach (var away in new[]
+        {
+            "Built-in IDs and region memberships", "For the loaded profile",
+            "One form for terms", "Optional, and any combination",
+            "Original name is what tagging writes", "Operational on its own"
+        })
+        {
+            Assert.DoesNotContain(away, vocabulary.Value, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains(away, help.Value, StringComparison.OrdinalIgnoreCase);
+        }
+
+        // The combined-tag trigger is no longer duplicated in the region section.
+        Assert.Single(Regex.Matches(markup, "id=\"pgAdvancedCompositeNormalization\""));
+        // There is exactly one preserve-unmapped control on the entire tab, and
+        // this tab no longer owns one at all: profile runtime does.
+        Assert.DoesNotContain("id=\"pgPreserveUnmappedTags\"", markup, StringComparison.Ordinal);
+        Assert.DoesNotContain("id=\"pgSaveNormalization\"", markup, StringComparison.Ordinal);
+        Assert.DoesNotContain("id=\"pgSettingsForm\"", markup, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -78,20 +130,16 @@ public sealed class GenreRegionUiGuardrailTest
         Assert.Contains(vocabulary.Descendants("button"),
             button => button.Attribute("data-pg-region")?.Value == "all");
 
-        // The nine region triggers and their panes are rendered server-side from the
-        // one registry, so a region added later needs no markup change.
         var markup = File.ReadAllText(Path.Combine(
             ResolveRoot(), "DeezSpoTag.Web/Views/Shared/_GenreIntelligence.cshtml"));
-        Assert.Contains("@foreach (var region in PersonalGenreRegions.All)", markup, StringComparison.Ordinal);
-
-        // The tab list, the pane list and the custom-taxon picker are all generated
-        // from the registry: three loops, no hard-coded region anywhere.
-        Assert.Equal(3, Regex.Matches(markup, @"foreach \(var region in PersonalGenreRegions\.All\)").Count);
+        Assert.Equal(2, Regex.Matches(markup, @"foreach \(var tab in GenreResearchGeoCatalog\.Current\.BrowseTabs\)").Count);
+        Assert.Single(vocabulary.Descendants(), node => node.Attribute("id")?.Value == "pgBrowseRegions");
+        Assert.Single(Regex.Matches(markup, @"foreach \(var region in PersonalGenreRegions\.All\)").Cast<Match>());
 
         // The pane pattern is the one the triggers target, so the ids line up.
-        Assert.Contains("id=\"pgRegionPanel-@region.Slug\"", markup, StringComparison.Ordinal);
-        Assert.Contains("data-bs-target=\"#pgRegionPanel-@region.Slug\"", markup, StringComparison.Ordinal);
-        Assert.Contains("data-pg-region=\"@region.Slug\"", markup, StringComparison.Ordinal);
+        Assert.Contains("id=\"pgRegionPanel-@tab.Slug\"", markup, StringComparison.Ordinal);
+        Assert.Contains("data-bs-target=\"#pgRegionPanel-@tab.Slug\"", markup, StringComparison.Ordinal);
+        Assert.Contains("data-pg-region=\"@tab.Slug\"", markup, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -208,11 +256,13 @@ public sealed class GenreRegionUiGuardrailTest
             "all",
             items.Last().Descendants("button").Single().Attribute("data-pg-region")?.Value);
 
-        // Exactly three entries: Global, the generated regions, then All.
         Assert.Equal(3, items.Count);
         var generated = items[1].ToString();
-        Assert.Contains("@region.Slug", generated, StringComparison.Ordinal);
-        Assert.Contains("@region.Name", generated, StringComparison.Ordinal);
+        Assert.Contains("@tab.Slug", generated, StringComparison.Ordinal);
+        Assert.Contains("@tab.Name", generated, StringComparison.Ordinal);
+        Assert.Equal(
+            new[] { "north-america", "latin-america-and-caribbean", "africa", "mena", "europe", "asia", "oceania" },
+            GenreResearchGeoCatalog.Current.BrowseTabs.Select(tab => tab.Slug));
     }
 
     [Theory]
@@ -235,20 +285,10 @@ public sealed class GenreRegionUiGuardrailTest
     [Fact]
     public void CentralAsia_IsHighlightableByItsOwnRegionSlug()
     {
-        var css = File.ReadAllText(Path.Combine(ResolveRoot(), "DeezSpoTag.Web/wwwroot/css/autotag.css"));
-        Assert.Contains(
-            "#pgRegionMap[data-active-region=\"central-asia\"] svg path[data-regions~=\"central-asia\"]",
-            css,
-            StringComparison.Ordinal);
-
-        // And the tab and pane are generated from the registry like every other region.
-        var root = LoadGenreMarkup();
-        var markup = File.ReadAllText(Path.Combine(
-            ResolveRoot(), "DeezSpoTag.Web/Views/Shared/_GenreIntelligence.cshtml"));
-        Assert.Contains("foreach (var region in PersonalGenreRegions.All)", markup, StringComparison.Ordinal);
-        Assert.True(DeezSpoTag.Services.Genre.PersonalGenreRegions.IsKnown("central-asia"));
-        Assert.NotNull(root.Descendants()
-            .SingleOrDefault(node => node.Attribute("id")?.Value == "genreIntelligenceRegionTabs"));
+        var asia = GenreResearchGeoCatalog.Current.BrowseContinents.Single(continent => continent.Slug == "asia");
+        var centralAsia = Assert.Single(asia.Regions, region => region.Slug == "central-asia");
+        Assert.Contains("kazakhstan", centralAsia.CountryIds);
+        Assert.DoesNotContain("india", centralAsia.CountryIds);
     }
 
     [Fact]
@@ -312,7 +352,7 @@ public sealed class GenreRegionUiGuardrailTest
     }
 
     [Fact]
-    public void CustomTaxaCanBeFiledUnderCentralAsia()
+    public async Task CustomTaxaCanBeFiledUnderCentralAsia()
     {
         var store = new PersonalGenreStore(new Microsoft.Extensions.Configuration.ConfigurationBuilder()
             .AddInMemoryCollection(new Dictionary<string, string?>
@@ -321,14 +361,14 @@ public sealed class GenreRegionUiGuardrailTest
                     "Data Source=" + Path.Combine(Path.GetTempPath(), "central-asia-" + Guid.NewGuid() + ".db")
             }).Build());
 
-        var saved = store.UpsertCustomTaxonAsync(
+        var saved = await store.UpsertCustomTaxonAsync(
             new PersonalGenreTaxon("my-central-asian", "My Central Asian", PersonalGenreTaxonKind.Genre,
-                Regions: [DeezSpoTag.Services.Genre.PersonalGenreRegions.CentralAsia])).GetAwaiter().GetResult();
+                Regions: [DeezSpoTag.Services.Genre.PersonalGenreRegions.CentralAsia]));
 
         Assert.Equal([DeezSpoTag.Services.Genre.PersonalGenreRegions.CentralAsia], saved.Regions);
         Assert.Equal(
             [DeezSpoTag.Services.Genre.PersonalGenreRegions.CentralAsia],
-            store.GetCustomTaxaAsync().GetAwaiter().GetResult().Single().Regions);
+            (await store.GetCustomTaxaAsync()).Single().Regions);
     }
 
     /// <summary>ISO country code to the region slugs the shipped asset assigns it.</summary>
@@ -372,6 +412,9 @@ public sealed class GenreRegionUiGuardrailTest
         Assert.Contains("overflow-x: auto", css, StringComparison.Ordinal);
         Assert.Contains("flex-wrap: nowrap", css, StringComparison.Ordinal);
         Assert.Contains("white-space: nowrap", css, StringComparison.Ordinal);
+        Assert.Matches(@"\.genre-intelligence-region-tabs \.nav-item\s*\{\s*flex: 1 0 auto;", css);
+        Assert.Matches(@"\.genre-intelligence-region-tabs \.nav-link\s*\{\s*width: 100%;", css);
+        Assert.Matches(@"\.genre-intelligence-region-tabs\s*\{[^}]*overflow-y: hidden;", css);
 
         // Every rule is scoped to the panel, matching how the rest of the Genre
         // Intelligence styling is written.
@@ -383,6 +426,23 @@ public sealed class GenreRegionUiGuardrailTest
                 Assert.StartsWith("#autotag-genre-intelligence-panel", trimmed, StringComparison.Ordinal);
             }
         }
+    }
+
+    [Fact]
+    public void SelectedBrowseRegion_OverridesTheSharedButtonTheme()
+    {
+        var css = File.ReadAllText(Path.Combine(ResolveRoot(), "DeezSpoTag.Web/wwwroot/css/autotag.css"));
+        var selector = ".genre-intelligence-browse-regions button[aria-pressed=\"true\"]";
+        var start = css.IndexOf(selector, StringComparison.Ordinal);
+        Assert.True(start >= 0, "The selected region state is missing.");
+        var block = css[(start + selector.Length)..];
+        block = block[..block.IndexOf('}', StringComparison.Ordinal)];
+
+        Assert.Contains("background-color: var(--bg-primary) !important", block, StringComparison.Ordinal);
+        Assert.Contains("border-color: var(--primary-color) !important", block, StringComparison.Ordinal);
+        Assert.Contains("color: var(--primary-color) !important", block, StringComparison.Ordinal);
+        Assert.Contains("box-shadow", block, StringComparison.Ordinal);
+        Assert.Contains("font-weight: 600", block, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -435,13 +495,15 @@ public sealed class GenreRegionUiGuardrailTest
     }
 
     [Fact]
-    public void BuiltInTerms_CannotBeEditedAndSoCannotHaveTheirRegionsChanged()
+    public void BuiltInTerms_CanUpdateOriginalNameButNotRegions()
     {
         var script = File.ReadAllText(Path.Combine(ResolveRoot(), "DeezSpoTag.Web/wwwroot/js/personal-genre.js"));
 
-        // Editing a term is gated on it not being built in, which is what makes
-        // built-in region membership read-only.
-        Assert.Contains("!taxon.builtIn", script, StringComparison.Ordinal);
+        // Original name and aliases are editable for every term, but the region
+        // picker is disabled for protected built-ins.
+        Assert.Contains("data-pg-original-name", script, StringComparison.Ordinal);
+        Assert.Contains("option.disabled = taxon.builtIn === true", script, StringComparison.Ordinal);
+        Assert.DoesNotContain("if (taxon && !taxon.builtIn)", script, StringComparison.Ordinal);
 
         var root = LoadGenreMarkup();
         var table = root.Descendants("table")
@@ -469,14 +531,14 @@ public sealed class GenreRegionUiGuardrailTest
         Assert.Contains("pgTaxonomyKindFilter", script, StringComparison.Ordinal);
 
         // The existing custom taxon fields are all still present.
-        foreach (var id in new[] { "pgTaxonId", "pgTaxonName", "pgTaxonKind", "pgTaxonParents", "pgTaxonAliases", "pgTaxonContextOnly" })
+        foreach (var id in new[] { "pgTaxonId", "pgTaxonName", "pgTaxonKind", "pgTaxonParents", "pgTaxonAliases" })
         {
             Assert.Contains(root.Descendants(), node => node.Attribute("id")?.Value == id);
         }
     }
 
     [Fact]
-    public void RegionMap_IsADecorativeHostWithNoControlsAndNoInlinePaths()
+    public void RegionMap_LoadsOnDemandAndHasALabeledCountrySelector()
     {
         var root = LoadGenreMarkup();
 
@@ -488,20 +550,21 @@ public sealed class GenreRegionUiGuardrailTest
         // then pure CSS, so selecting a region costs one attribute write.
         Assert.Equal("global", host.Attribute("data-active-region")?.Value);
 
-        // Nothing about the map is interactive, so there is no control to reach.
-        Assert.DoesNotContain(root.Descendants(), node => HasClass(node, "genre-intelligence-map-control"));
+        Assert.Single(root.Descendants("label"), node => node.Attribute("for")?.Value == "pgCountryFilter");
+        Assert.Single(root.Descendants("select"), node => node.Attribute("id")?.Value == "pgCountryFilter");
         Assert.Empty(root.Descendants("svg"));
 
         // The country paths are large enough that inlining them would slow every
-        // AutoTag page load, so the host ships empty and the asset is fetched on
-        // demand only when this tab is shown.
-        Assert.False(string.IsNullOrWhiteSpace(host.Value.Trim()));
+        // AutoTag page load, so the host ships empty — no helper text, no paths —
+        // and the asset is fetched on demand only when this tab is shown.
+        Assert.True(string.IsNullOrWhiteSpace(host.Value.Trim()));
         var script = File.ReadAllText(Path.Combine(ResolveRoot(), "DeezSpoTag.Web/wwwroot/js/personal-genre.js"));
         Assert.Contains("/images/world/world-regions.svg", script, StringComparison.Ordinal);
         Assert.Contains("autotag-genre-intelligence-panel", script, StringComparison.Ordinal);
 
-        // The caption is honest about the overlap rather than claiming exclusivity.
-        Assert.Contains("belong to more than one", host.Value, StringComparison.OrdinalIgnoreCase);
+        // The map note was removed from the UI; overlap guidance is no longer
+        // shown here, so the host must not regain inline explanatory text.
+        Assert.DoesNotContain("belong to more than one", host.Value, StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]
@@ -509,13 +572,12 @@ public sealed class GenreRegionUiGuardrailTest
     {
         var css = File.ReadAllText(Path.Combine(ResolveRoot(), "DeezSpoTag.Web/wwwroot/css/autotag.css"));
 
-        // One highlight rule per region, all driven by the wrapper attribute.
-        foreach (var slug in DeezSpoTag.Services.Genre.PersonalGenreRegions.AllSlugs)
-        {
-            var selector =
-                $"#pgRegionMap[data-active-region=\"{slug}\"] svg path[data-regions~=\"{slug}\"]";
-            Assert.Contains(selector, css, StringComparison.Ordinal);
-        }
+        const string selector = "#pgRegionMap[data-browse-scope=\"true\"] svg path.pg-browse-country";
+        Assert.Contains(selector, css, StringComparison.Ordinal);
+        Assert.Contains("#pgRegionMap[data-active-region=\"mena\"] svg path[data-regions~=\"mena\"]",
+            css, StringComparison.Ordinal);
+        Assert.Contains("#pgRegionMap[data-active-region=\"latin-america-and-caribbean\"] svg path[data-regions~=\"latin-america-caribbean\"]",
+            css, StringComparison.Ordinal);
 
         // The wrapper attribute is what the script writes when a tab is selected.
         var script = File.ReadAllText(Path.Combine(ResolveRoot(), "DeezSpoTag.Web/wwwroot/js/personal-genre.js"));
@@ -537,7 +599,7 @@ public sealed class GenreRegionUiGuardrailTest
 
         // Every highlight selector resolves to one declaration block, and that block
         // derives its colours from the theme rather than hard-coding them.
-        var start = css.IndexOf("#pgRegionMap[data-active-region=\"africa\"]", StringComparison.Ordinal);
+        var start = css.IndexOf(selector, StringComparison.Ordinal);
         Assert.True(start >= 0, "the region highlight rule is missing");
         var end = css.IndexOf('}', start);
         var rule = css.Substring(start, end - start);
@@ -679,19 +741,16 @@ public sealed class GenreRegionUiGuardrailTest
     }
 
     [Fact]
-    public void RegionView_ShowsThatRegionsTermsPlusTheUniversalOnes_WithoutDuplicating()
+    public void ContinentView_ShowsItsOwnTermsWithoutUniversalOrUnrelatedEntries()
     {
-        var rendered = RenderTaxonomyFor("east-asia");
+        var rendered = RenderTaxonomyFor("asia");
 
         Assert.Contains("k-pop", rendered, StringComparison.Ordinal);
-        // The universal term is offered alongside the regional one, because a
-        // vocabulary browser that hid Pop and Rock in the East Asia view would be
-        // misrepresenting the taxonomy.
-        Assert.Contains("hip-hop", rendered, StringComparison.Ordinal);
+        Assert.Contains("thai-pop", rendered, StringComparison.Ordinal);
+        Assert.DoesNotContain("hip-hop", rendered, StringComparison.Ordinal);
         Assert.DoesNotContain("samba", rendered, StringComparison.Ordinal);
 
         // One canonical entry, listed once.
-        Assert.Equal(1, CountOccurrences(rendered, "data-pg-taxon=\"hip-hop\""));
         Assert.Equal(1, CountOccurrences(rendered, "data-pg-taxon=\"k-pop\""));
     }
 
@@ -713,17 +772,46 @@ public sealed class GenreRegionUiGuardrailTest
     [Fact]
     public void RegionLabels_ComeFromTheServerRatherThanBeingDuplicatedOnTheClient()
     {
-        var rendered = RenderTaxonomyFor("east-asia");
+        var rendered = RenderTaxonomyFor("asia", subregion: "east-asia");
 
         // The API supplied the display name, and the client used it verbatim.
         Assert.Contains("East Asia", rendered, StringComparison.Ordinal);
     }
 
     [Fact]
-    public void UniversalTerms_AreMarkedDistinctlyInsideARegionView()
+    public void UniversalTerms_AreMarkedDistinctlyInsideGlobal()
     {
-        var rendered = RenderTaxonomyFor("east-asia");
+        var rendered = RenderTaxonomyFor("global");
         Assert.Contains("genre-intelligence-row-universal", rendered, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void ClickingASubregionNarrowsTheMapAndTaxonomyWithinTheContinent()
+    {
+        var rendered = RenderTaxonomyFor("asia", query: "pop", subregion: "southeast-asia");
+        Assert.Contains("data-pg-taxon=\"thai-pop\"", rendered, StringComparison.Ordinal);
+        Assert.DoesNotContain("data-pg-taxon=\"k-pop\"", rendered, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("mena", "arabic-pop")]
+    [InlineData("latin-america-and-caribbean", "samba")]
+    public void SharedRegionsHaveOneCombinedViewWithoutASubregionRow(string scope, string term)
+    {
+        var rendered = RenderTaxonomyFor(scope);
+        Assert.Contains($"data-pg-taxon=\"{term}\"", rendered, StringComparison.Ordinal);
+        Assert.DoesNotContain("data-pg-taxon=\"k-pop\"", rendered, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("pop")]
+    public void ClickingACountryScopesBrowsingAndSearchToItsExplicitAssociations(string query)
+    {
+        var rendered = RenderTaxonomyFor("asia", "kenya", query, subregion: "east-asia");
+        Assert.Contains("data-pg-taxon=\"kenyan-pop\"", rendered, StringComparison.Ordinal);
+        Assert.DoesNotContain("data-pg-taxon=\"k-pop\"", rendered, StringComparison.Ordinal);
+        Assert.DoesNotContain("data-pg-taxon=\"hip-hop\"", rendered, StringComparison.Ordinal);
     }
 
     /// <summary>
@@ -731,13 +819,17 @@ public sealed class GenreRegionUiGuardrailTest
     /// the resulting markup. The fixture deliberately mixes one universal term with
     /// one East Asian and one Latin American term.
     /// </summary>
-    private static string RenderTaxonomyFor(string region)
+    private static string RenderTaxonomyFor(string region, string country = "", string query = "", string subregion = "")
     {
         // The region arrives as a process argument rather than through string
         // interpolation, because the harness itself is full of braces.
         var script = """
             const fs = require('fs'), vm = require('vm');
+            const assert = require('node:assert/strict');
             const wanted = process.argv[2];
+            const country = process.argv[3];
+            const query = process.argv[4];
+            const subregion = process.argv[5];
             const nodes = new Map();
             const get = id => {
                 if (!nodes.has(id)) nodes.set(id, {value:'', checked:false, innerHTML:'', textContent:'',
@@ -756,33 +848,105 @@ public sealed class GenreRegionUiGuardrailTest
                         {slug:'east-asia', name:'East Asia', order:70, icon:null},
                         {slug:'latin-america-caribbean', name:'Latin America & Caribbean', order:30, icon:null}
                     ],
+                    countries: [{slug:'kenya',name:'Kenya',code:'KE',browseTab:'africa'}],
+                    browseContinents: [{slug:'asia',name:'Asia',countryIds:['south-korea','thailand'],regions:[
+                        {slug:'east-asia',name:'East Asia',countryIds:['south-korea']},
+                        {slug:'southeast-asia',name:'Southeast Asia',countryIds:['thailand']}
+                    ]},{slug:'africa',name:'Africa',countryIds:['kenya'],regions:[]}],
                     taxa: [
                         {id:'hip-hop', name:'Hip-Hop', kind:'genre', parentIds:[], aliases:[], builtIn:true},
                         {id:'k-pop', name:'K-Pop', kind:'style', parentIds:['pop'], aliases:[],
-                         regions:['east-asia'], builtIn:true},
+                         regions:['east-asia'], browseScopes:['asia','east-asia'], countryIds:['south-korea'], builtIn:true},
+                        {id:'thai-pop', name:'Thai Pop', kind:'style', regions:['southeast-asia'],
+                         browseScopes:['asia','southeast-asia']},
+                        {id:'arabic-pop', name:'Arabic Pop', kind:'style', browseScopes:['mena']},
                         {id:'samba', name:'Samba', kind:'genre', parentIds:[], aliases:[],
-                         regions:['latin-america-caribbean'], builtIn:true}
+                         regions:['latin-america-caribbean'], browseScopes:['south-america','latin-america-and-caribbean'], builtIn:true}
                     ]},
-                settings: {enabled:true, maxGenres:3, preserveUnmappedTags:true, includeParentGenres:false},
-                mappings: [],
-                rules: []
+                settings: {advancedCompositeNormalization:false},
+                decisions: []
             };
-            const context = {console, Headers,
+            if (country) fixtures.taxonomy.taxa.push(
+                {id:'kenyan-pop', name:'Kenyan Pop', kind:'style', browseScopes:['africa'], countryIds:['kenya']},
+                {id:'african-pop', name:'African Pop', kind:'style', browseScopes:['africa']});
+            const context = {console, Headers, CSS:{escape:value=>value},
                 DeezSpoTag:{ui:{confirm:async()=>false}},
                 document:{
                     getElementById:get,
                     querySelectorAll: sel => sel === '[data-pg-region-option]' ? regionBoxes : [],
                     addEventListener:(_, fn) => { start = fn; }},
-                fetch: async url => ({ok:true, status:200, text:async()=>JSON.stringify(fixtures[url.split('/').pop()])})};
+                fetch: async url => ({ok:true, status:200, text:async()=>JSON.stringify(fixtures[url.split('?')[0].split('/').pop()])})};
             vm.runInNewContext(fs.readFileSync(process.argv[1],'utf8'), context);
             start();
             setImmediate(async()=>{
                 // Switch region the way a user would: press the tab.
                 const tabs = get('genreIntelligenceRegionTabs');
-                const trigger = {dataset:{pgRegion:wanted},
-                                 closest: sel => sel === '[data-pg-region]' ? trigger : null};
-                tabs.listeners.click({target: trigger});
-                tabs.listeners['shown.bs.tab']({target: trigger});
+                let activeTab;
+                const tab = slug => {
+                    const trigger = get('pgRegionTab-' + slug);
+                    trigger.dataset.pgRegion = slug;
+                    trigger.closest = selector => selector === '[data-pg-region]' ? trigger : null;
+                    trigger.classList.contains = name => name === 'active' && activeTab === slug;
+                    trigger.click = () => {
+                        tabs.listeners.click({type:'click', target:trigger});
+                        tabs.listeners['show.bs.tab']({type:'show.bs.tab', target:trigger});
+                        activeTab = slug;
+                    };
+                    return trigger;
+                };
+                tab(wanted).click();
+                if (wanted === 'mena' || wanted === 'latin-america-and-caribbean') {
+                    assert.equal(get('pgBrowseRegions').hidden, true);
+                    assert.equal(get('pgRegionMap').dataset.activeRegion, wanted);
+                }
+                if (wanted === 'asia') {
+                    const row = get('pgBrowseRegions');
+                    assert.equal(row.hidden, false);
+                    assert.match(row.innerHTML, /All Asia/);
+                    assert.match(row.innerHTML, /East Asia/);
+                    assert.match(row.innerHTML, /Southeast Asia/);
+                    if (subregion) {
+                        const button = {dataset:{pgBrowseRegion:subregion},setAttribute(){}};
+                        row.querySelectorAll = () => [button];
+                        const map = get('pgRegionMap');
+                        const lit = new Set();
+                        map.querySelectorAll = () => ['south-korea','thailand'].map(slug => (
+                            {dataset:{pgCountry:slug},classList:{toggle:(_, on) => on ? lit.add(slug) : lit.delete(slug)}}));
+                        get('pgTaxonomySearch').value = query;
+                        row.listeners.click({target:{closest:()=>button}});
+                        assert.equal(map.dataset.activeRegion, subregion);
+                        assert.deepEqual([...lit], [subregion === 'east-asia' ? 'south-korea' : 'thailand']);
+                    }
+                }
+                if (country) {
+                    get('pgTaxonomySearch').value = query;
+                    const map = get('pgRegionMap');
+                    const path = {dataset:{pgCountry:country}};
+                    let highlighted = false;
+                    path.classList = {
+                        add(){highlighted=true;},
+                        remove(){highlighted=false;}
+                    };
+                    map.querySelector = selector => selector === '[data-pg-country="kenya"]' ||
+                        (selector === '.pg-country-selected' && highlighted) ? path : null;
+                    const event = {target:{closest:()=>path}};
+                    const africa = tab('africa');
+                    map.listeners.click(event);
+                    tabs.listeners['shown.bs.tab']({type:'shown.bs.tab',target:africa});
+                    assert.equal(activeTab, 'africa');
+                    assert.equal(map.dataset.activeRegion, 'africa');
+                    assert.match(get('pgBrowseRegions').innerHTML, /All Africa/);
+                    assert.equal(map.dataset.activeCountry, country);
+                    assert.equal(get('pgCountryFilter').value, country);
+                    assert.equal(highlighted, true);
+                    assert.match(get('pgRegionScopeHint').textContent, /Kenya only/);
+                    process.stdout.write(get('pgTaxonomyBody').innerHTML);
+                    map.listeners.click(event);
+                    assert.equal(map.dataset.activeCountry, '');
+                    assert.equal(highlighted, false);
+                    assert.match(get('pgTaxonomyBody').innerHTML, /data-pg-taxon="african-pop"/);
+                    return;
+                }
                 process.stdout.write(get('pgTaxonomyBody').innerHTML);
             });
             """;
@@ -796,6 +960,9 @@ public sealed class GenreRegionUiGuardrailTest
         start.ArgumentList.Add(script);
         start.ArgumentList.Add(scriptPath);
         start.ArgumentList.Add(region);
+        start.ArgumentList.Add(country);
+        start.ArgumentList.Add(query);
+        start.ArgumentList.Add(subregion);
         using var process = Process.Start(start)!;
         var stdout = process.StandardOutput.ReadToEnd();
         var error = process.StandardError.ReadToEnd();

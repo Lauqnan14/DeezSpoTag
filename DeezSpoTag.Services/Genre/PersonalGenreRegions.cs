@@ -65,9 +65,9 @@ public static class PersonalGenreRegions
     /// </remarks>
     private static readonly PersonalGenreRegion[] BuiltIn =
     [
-        new(NorthAmerica, "North America", 10, "fa-globe-americas"),
+        new(NorthAmerica, "North America", 10),
         new(LatinAmericaCaribbean, "Latin America & Caribbean", 20),
-        new(Africa, "Africa", 25, "fa-globe-africa"),
+        new(Africa, "Africa", 25),
         new(Mena, "MENA", 30),
         new(Europe, "Europe", 40),
         new(CentralAsia, "Central Asia", 50),

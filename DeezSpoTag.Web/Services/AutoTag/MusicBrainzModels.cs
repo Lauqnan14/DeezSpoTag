@@ -127,7 +127,7 @@ public sealed class ReleaseMedia
     public List<MusicBrainzTrack> Tracks { get; set; } = new();
 }
 
-public sealed class MusicBrainzTrack
+public sealed class MusicBrainzTrack : AutoTagTrackIdentityBase
 {
     public string Id { get; set; } = "";
     public int Position { get; set; }
@@ -136,49 +136,16 @@ public sealed class MusicBrainzTrack
     public Recording Recording { get; set; } = new();
 
     public string Platform { get; set; } = "musicbrainz";
-    public string Title { get; set; } = "";
-    public List<string> Artists { get; set; } = new();
-    public List<string> AlbumArtists { get; set; } = new();
-    public string? Album { get; set; }
     public string Url { get; set; } = "";
-    public string? TrackId { get; set; }
     public string ReleaseId { get; set; } = "";
-    public string? RecordingId { get; set; }
-    public string? ArtistId { get; set; }
-    public List<string> ArtistIds { get; set; } = new();
-    public string? AlbumArtistId { get; set; }
-    public List<string> AlbumArtistIds { get; set; } = new();
-    public string? MediumTrackId { get; set; }
-    public string? ReleaseGroupId { get; set; }
-    public string? AlbumId { get; set; }
-    public string? ReleaseStatus { get; set; }
-    public string? ReleaseCountry { get; set; }
-    public string? Barcode { get; set; }
-    public List<string> Media { get; set; } = new();
     public TimeSpan Duration { get; set; }
     public int? ReleaseYear { get; set; }
-    public DateTime? ReleaseDate { get; set; }
-    public string? Isrc { get; set; }
-    public List<string> Isrcs { get; set; } = new();
-    public string? Lyricist { get; set; }
-    public List<string> Remixers { get; set; } = new();
     [JsonPropertyName("relations")]
     public List<Relation>? RecordingRelations { get; set; }
     [JsonPropertyName("aliases")]
     public List<Alias>? Aliases { get; set; }
     public List<ArtistCredit>? ArtistCredits { get; set; }
-    public string? Label { get; set; }
-    public List<string> Labels { get; set; } = new();
-    public string? CatalogNumber { get; set; }
-    public List<string> CatalogNumbers { get; set; } = new();
     public List<string> RecordingGenres { get; set; } = new();
-    public int? TrackNumber { get; set; }
-    public int? TrackTotal { get; set; }
-    public string? ReleaseType { get; set; }
-    public int? DiscNumber { get; set; }
-    public int? DiscTotal { get; set; }
-    public List<string> Genres { get; set; } = new();
-    public string? Art { get; set; }
     public List<(string Key, List<string> Values)> Other { get; set; } = new();
 }
 

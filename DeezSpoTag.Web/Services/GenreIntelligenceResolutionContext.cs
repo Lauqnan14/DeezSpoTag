@@ -96,8 +96,12 @@ public sealed record GenreIntelligenceResolutionContext(
     GenreNormalizationResult NormalizedPost,
     GenreNormalizationResult? NormalizedPre,
     IReadOnlyList<RemovedGenreTagValue> RemovedByNormalization,
+    // Mappings and Rules are the compatibility views used by construction
+    // evidence. Decisions is what the resolver actually reads, so all three
+    // paths agree on the same single set of user instructions.
     IReadOnlyList<PersonalGenreMapping> Mappings,
     IReadOnlyList<PersonalGenreRule> Rules,
+    IReadOnlyList<PersonalGenreDecision> Decisions,
     IReadOnlyList<PersonalGenreLock> Locks,
     IReadOnlyList<PersonalGenreTaxon> CustomTaxa,
     IReadOnlyList<GenreArtistLocationContext> ArtistLocations)
@@ -120,7 +124,8 @@ public sealed record GenreIntelligenceResolutionContext(
             originalObservations: NormalizedPre?.Observations,
             removedByNormalization: RemovedByNormalization,
             blockedIdentities: Normalization.BlockList,
-            termEdits: Settings.TermEdits);
+            termEdits: Settings.TermEdits,
+            decisions: Decisions);
 }
 
 /// <summary>

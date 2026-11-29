@@ -71,44 +71,66 @@ internal static class GenreSemanticTagIo
         var normalizationEnabled = normalization?.Enabled == true;
         var observations = new List<GenreTagObservation>();
 
-        Add(PersonalGenreTaxonKind.Genre, "GENRE", file.Tag.Genres ?? []);
+        observations.AddRange(ReadObservations(
+            PersonalGenreTaxonKind.Genre, "GENRE", file.Tag.Genres ?? [], extension, normalizationEnabled, atomic, keepDuplicateValues));
         foreach (var tag in StylePhysicalFields.DiscoveryNames(stylesTagName))
         {
-            Add(PersonalGenreTaxonKind.Style, tag, LocalAutoTagRunner.ReadRawTagValues(file, extension, tag));
+            observations.AddRange(ReadObservations(
+                PersonalGenreTaxonKind.Style, tag, LocalAutoTagRunner.ReadRawTagValues(file, extension, tag),
+                extension, normalizationEnabled, atomic, keepDuplicateValues));
         }
 
-        Add(PersonalGenreTaxonKind.Context, "CONTEXT", LocalAutoTagRunner.ReadRawTagValues(file, extension, "CONTEXT"));
-        Add(PersonalGenreTaxonKind.Scene, "SCENE", LocalAutoTagRunner.ReadRawTagValues(file, extension, "SCENE"));
-        Add(PersonalGenreTaxonKind.Language, LocalAutoTagRunner.LanguageTagName,
-            LocalAutoTagRunner.ReadRawTagValues(file, extension, LocalAutoTagRunner.LanguageTagName));
+        observations.AddRange(ReadObservations(
+            PersonalGenreTaxonKind.Context, "CONTEXT", LocalAutoTagRunner.ReadRawTagValues(file, extension, "CONTEXT"),
+            extension, normalizationEnabled, atomic, keepDuplicateValues));
+        observations.AddRange(ReadObservations(
+            PersonalGenreTaxonKind.Scene, "SCENE", LocalAutoTagRunner.ReadRawTagValues(file, extension, "SCENE"),
+            extension, normalizationEnabled, atomic, keepDuplicateValues));
+        observations.AddRange(ReadObservations(
+            PersonalGenreTaxonKind.Language, LocalAutoTagRunner.LanguageTagName,
+            LocalAutoTagRunner.ReadRawTagValues(file, extension, LocalAutoTagRunner.LanguageTagName),
+            extension, normalizationEnabled, atomic, keepDuplicateValues));
 
         return new GenreSemanticSnapshot(observations, DateTimeOffset.UtcNow);
+    }
 
-        void Add(PersonalGenreTaxonKind field, string physicalTag, IEnumerable<string> rawValues)
+    private static List<GenreTagObservation> ReadObservations(
+        PersonalGenreTaxonKind field,
+        string physicalTag,
+        IEnumerable<string> rawValues,
+        string extension,
+        bool normalizationEnabled,
+        Func<string, bool> atomic,
+        bool keepDuplicateValues)
+    {
+        var observations = new List<GenreTagObservation>();
+        var order = 0;
+        var seen = keepDuplicateValues ? null : new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var raw in rawValues)
         {
-            var order = 0;
-            var seen = keepDuplicateValues ? null : new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (var raw in rawValues)
+            if (string.IsNullOrWhiteSpace(raw))
             {
-                if (string.IsNullOrWhiteSpace(raw))
+                continue;
+            }
+
+            foreach (var token in GenreValueTokenizer.Tokenize(raw.Trim(), extension, normalizationEnabled, atomic))
+            {
+                if (seen is not null && !seen.Add(token))
                 {
                     continue;
                 }
 
-                foreach (var token in GenreValueTokenizer.Tokenize(raw.Trim(), extension, normalizationEnabled, atomic))
+                observations.Add(new GenreTagObservation(token, field, order++)
                 {
-                    if (seen is not null && !seen.Add(token))
-                    {
-                        continue;
-                    }
-
-                    observations.Add(new GenreTagObservation(token, field, order++)
-                    {
-                        PhysicalTag = physicalTag
-                    });
-                }
+                    PhysicalTag = physicalTag,
+                    // Keep the value as it appeared in the file so composite
+                    // proposals and the decision trail can refer to the original.
+                    OriginalValue = raw.Trim()
+                });
             }
         }
+
+        return observations;
     }
 
     /// <summary>
@@ -179,21 +201,48 @@ internal static class GenreSemanticTagIo
         PersonalGenreCatalog? catalog = null,
         IReadOnlyList<DeezSpoTag.Services.Genre.PersonalGenreSpellingConvention>? spellingConventions = null)
     {
-        var plan = new Dictionary<PersonalGenreTaxonKind, List<string>>();
-        var seen = new Dictionary<PersonalGenreTaxonKind, HashSet<string>>();
         canonicalStyleField = string.IsNullOrWhiteSpace(canonicalStyleField) ? "STYLE" : canonicalStyleField.Trim();
-        var spellingAliases = normalization?.Enabled == true
-            ? GenreNormalizationPreprocessor.GetSpellingAliases(
-                normalization.AliasMap, catalog ?? PersonalGenreCatalog.Default)
-            : null;
+        var spellingAliases = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (normalization is not null)
+        {
+            foreach (var pair in GenreNormalizationPreprocessor.GetSpellingAliases(
+                         normalization.AliasMap, catalog ?? PersonalGenreCatalog.Default))
+            {
+                spellingAliases[pair.Key] = pair.Value;
+            }
+        }
 
-        Add(PersonalGenreTaxonKind.Genre, resolution.Genres);
-        Add(PersonalGenreTaxonKind.Style, resolution.Styles);
+        // Explicit consolidations override the identity-level guard and must be
+        // applied by the writer too, not only by preprocessing.
+        foreach (var pair in GenreNormalizationPreprocessor.ConsolidationAliases(
+                     normalization?.Consolidations, catalog ?? PersonalGenreCatalog.Default))
+        {
+            // Once a real classification is present, its identity is final.
+            // Normalizing its name again could override a saved decision, lock,
+            // or an explicit part of an approved split.
+            if (!resolution.Classifications.Any(item =>
+                GenreTagAliasNormalizer.ToLookupKey(item.Name) == pair.Key))
+            {
+                spellingAliases[pair.Key] = pair.Value;
+            }
+        }
+        var legacySpellings = ResolveLegacySpellings(resolution, normalization);
+        var context = new GenreFieldPlanContext(
+            capitalizeGenres,
+            spellingAliases,
+            normalization,
+            spellingConventions,
+            legacySpellings,
+            new Dictionary<PersonalGenreTaxonKind, List<string>>(),
+            new Dictionary<PersonalGenreTaxonKind, HashSet<string>>());
+
+        AddValues(context, PersonalGenreTaxonKind.Genre, resolution.Genres);
+        AddValues(context, PersonalGenreTaxonKind.Style, resolution.Styles);
         // Legacy Substyle lists are the same musical dimension as Style.
-        Add(PersonalGenreTaxonKind.Style, resolution.Substyles);
-        Add(PersonalGenreTaxonKind.Context, resolution.Contexts);
-        Add(PersonalGenreTaxonKind.Scene, resolution.Scenes);
-        Add(PersonalGenreTaxonKind.Language, resolution.Languages);
+        AddValues(context, PersonalGenreTaxonKind.Style, resolution.Substyles);
+        AddValues(context, PersonalGenreTaxonKind.Context, resolution.Contexts);
+        AddValues(context, PersonalGenreTaxonKind.Scene, resolution.Scenes);
+        AddValues(context, PersonalGenreTaxonKind.Language, resolution.Languages);
 
         // A value the taxonomy does not know returns to the field it was read
         // from. An unknown stored in a non-canonical Style tag stays there. It is
@@ -209,70 +258,152 @@ internal static class GenreSemanticTagIo
                 continue;
             }
 
-            Add(field, [preserved.Value], format: false);
+            AddValues(context, field, [preserved.Value], format: false);
         }
 
-        return plan;
+        return context.Plan;
+    }
 
-        void Add(PersonalGenreTaxonKind field, IReadOnlyList<string> values, bool format = true)
+    private sealed record GenreFieldPlanContext(
+        bool CapitalizeGenres,
+        IReadOnlyDictionary<string, string>? SpellingAliases,
+        GenreNormalizationSnapshot? Normalization,
+        IReadOnlyList<DeezSpoTag.Services.Genre.PersonalGenreSpellingConvention>? SpellingConventions,
+        IReadOnlyDictionary<(PersonalGenreTaxonKind, string), string> LegacySpellings,
+        Dictionary<PersonalGenreTaxonKind, List<string>> Plan,
+        Dictionary<PersonalGenreTaxonKind, HashSet<string>> Seen);
+
+    private static Dictionary<(PersonalGenreTaxonKind, string), string> ResolveLegacySpellings(
+        PersonalGenreResolution resolution, GenreNormalizationSnapshot? normalization)
+    {
+        var spellings = new Dictionary<(PersonalGenreTaxonKind, string), string>();
+        foreach (var rule in normalization?.Consolidations ?? [])
         {
-            foreach (var value in values)
+            if (!rule.Enabled || !rule.PreserveWrittenSpelling) continue;
+            var sourceKey = GenreTagAliasNormalizer.ToLookupKey(rule.SourceValue);
+            var matches = resolution.Decisions.Any(evidence =>
+                evidence.TaxonId == rule.TargetTaxonId
+                && evidence.Outcome is "canonical_match" or "alias_match" or "custom_match"
+                && (GenreTagAliasNormalizer.ToLookupKey(evidence.RawValue) == sourceKey
+                    || string.Equals(evidence.RawValue, rule.WrittenSpelling, StringComparison.Ordinal)));
+            if (!matches) continue;
+            foreach (var classified in resolution.Classifications.Where(item =>
+                         item.TaxonId == rule.TargetTaxonId && !item.UserLocked))
             {
-                if (string.IsNullOrWhiteSpace(value))
-                {
-                    continue;
-                }
+                spellings.TryAdd((classified.Kind, classified.Name), rule.WrittenSpelling);
+            }
+        }
+        return spellings;
+    }
 
-                var shouldCapitalize = format && (capitalizeGenres
-                    || field is not (PersonalGenreTaxonKind.Genre or PersonalGenreTaxonKind.Style));
-                var output = shouldCapitalize
-                    ? LocalAutoTagRunner.CapitalizeGenre(value.Trim())
-                    : value.Trim();
+    private static void AddValues(
+        GenreFieldPlanContext context,
+        PersonalGenreTaxonKind field,
+        IReadOnlyList<string> values,
+        bool format = true)
+    {
+        foreach (var value in values)
+        {
+            var output = FormatPlanValue(context, field, value, format);
+            if (output is null)
+            {
+                continue;
+            }
 
-                // Classification owns the identity; saved normalization owns its
-                // spelling. Apply spelling last so capitalization cannot undo it.
-                // Preserved unknowns have already been normalized before resolving.
-                if (format && spellingAliases is not null)
-                {
-                    output = GenreTagAliasNormalizer.NormalizeValue(output, spellingAliases);
-                }
+            AddPlanValue(context, field, output);
+        }
+    }
 
-                if (format && spellingConventions is { Count: > 0 })
-                {
-                    output = GenreSpellingConventions.Apply(output, spellingConventions);
-                }
-                if (normalization is not null
-                    && field is PersonalGenreTaxonKind.Genre or PersonalGenreTaxonKind.Style
-                    && GenreTagAliasNormalizer.DedupeValues([output], normalization.BlockList).Count == 0)
-                {
-                    continue;
-                }
+    private static void AddPlanValue(
+        GenreFieldPlanContext context,
+        PersonalGenreTaxonKind field,
+        string output)
+    {
+        if (!context.Seen.TryGetValue(field, out var keys))
+        {
+            keys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            context.Seen[field] = keys;
+            context.Plan[field] = [];
+        }
 
-                if (!seen.TryGetValue(field, out var keys))
-                {
-                    keys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                    seen[field] = keys;
-                    plan[field] = [];
-                }
+        if (keys.Add(output))
+        {
+            context.Plan[field].Add(output);
+        }
+    }
 
-                if (keys.Add(output))
-                {
-                    plan[field].Add(output);
-                }
+    private static string? FormatPlanValue(
+        GenreFieldPlanContext context,
+        PersonalGenreTaxonKind field,
+        string value,
+        bool format)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            return null;
+        }
+
+        var trimmed = value.Trim();
+        if (!format)
+        {
+            return trimmed;
+        }
+
+        var shouldCapitalize = context.CapitalizeGenres
+            || field is not (PersonalGenreTaxonKind.Genre or PersonalGenreTaxonKind.Style);
+        var output = trimmed;
+
+        // Every known taxonomy value is in the spelling lookup. A shipped
+        // spelling is not an explicit preference: only the user's own Original
+        // name (or a custom term) must survive the Capitalize genres setting.
+        var hasExplicitSpelling = context.SpellingAliases is not null
+            && DeezSpoTag.Services.Genre.GenreTermRecognizer.IsUserPreferredSpelling(trimmed, context.SpellingAliases);
+        if (hasExplicitSpelling)
+        {
+            output = context.SpellingAliases![GenreTagAliasNormalizer.ToLookupKey(trimmed)];
+        }
+        else
+        {
+            if (context.SpellingConventions is { Count: > 0 })
+            {
+                output = DeezSpoTag.Services.Genre.GenreSpellingConventions.Apply(output, context.SpellingConventions);
+            }
+
+            // Canonicalize the identity first. Capitalizing afterwards changes
+            // the display casing of shipped names without undoing the alias
+            // correction that turned "RnB/Swing" into "R&B/Swing".
+            output = GenreTagAliasNormalizer.NormalizeValue(output, context.SpellingAliases);
+            if (shouldCapitalize)
+            {
+                output = LocalAutoTagRunner.CapitalizeGenre(output);
             }
         }
 
-        static bool IsAlternateStyleTag(string? physicalTag, string canonical)
+        if (context.LegacySpellings.TryGetValue((field, trimmed), out var legacySpelling))
         {
-            if (string.IsNullOrWhiteSpace(physicalTag)
-                || physicalTag.Equals(canonical, StringComparison.OrdinalIgnoreCase))
-            {
-                return false;
-            }
-
-            return StylePhysicalFields.DiscoveryNames(canonical)
-                .Any(name => name.Equals(physicalTag, StringComparison.OrdinalIgnoreCase));
+            output = legacySpelling;
         }
+
+        if (context.Normalization is not null
+            && field is PersonalGenreTaxonKind.Genre or PersonalGenreTaxonKind.Style
+            && GenreTagAliasNormalizer.DedupeValues([output], context.Normalization.BlockList).Count == 0)
+        {
+            return null;
+        }
+
+        return output;
+    }
+
+    private static bool IsAlternateStyleTag(string? physicalTag, string canonical)
+    {
+        if (string.IsNullOrWhiteSpace(physicalTag)
+            || physicalTag.Equals(canonical, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        return StylePhysicalFields.DiscoveryNames(canonical)
+            .Any(name => name.Equals(physicalTag, StringComparison.OrdinalIgnoreCase));
     }
 
     /// <summary>
@@ -286,6 +417,8 @@ internal static class GenreSemanticTagIo
     /// </summary>
     /// <param name="plan">The intended final values, per dimension.</param>
     /// <param name="options">The enabled-write flags, so a disabled dimension is not reported as missing.</param>
+    /// <param name="catalog">The effective catalog used to recognize whole separator-containing terms.</param>
+    /// <param name="normalization">The effective alias and atomic-key snapshot used by the terminal writer.</param>
     internal static IReadOnlyList<string> VerifyWrittenFields(
         string path,
         string extension,
@@ -293,7 +426,9 @@ internal static class GenreSemanticTagIo
         IReadOnlyDictionary<PersonalGenreTaxonKind, List<string>> plan,
         AutoTagGenreIntelligenceSettings options,
         IReadOnlyCollection<string>? selectedTags = null,
-        PersonalGenreResolution? resolution = null)
+        PersonalGenreResolution? resolution = null,
+        PersonalGenreCatalog? catalog = null,
+        GenreNormalizationSnapshot? normalization = null)
     {
         var problems = new List<string>();
         GenreSemanticSnapshot actual;
@@ -301,7 +436,13 @@ internal static class GenreSemanticTagIo
         {
             // Verification keeps repeated physical values. Classification still
             // collapses them, and a set comparison here would hide Trap, Trap.
-            actual = ReadSnapshot(file, extension, stylesTagName, keepDuplicateValues: true);
+            actual = ReadSnapshot(
+                file,
+                extension,
+                stylesTagName,
+                catalog,
+                normalization,
+                keepDuplicateValues: true);
         }
 
         foreach (var field in new[]
@@ -373,8 +514,7 @@ internal static class GenreSemanticTagIo
     }
 
     /// <summary>
-    /// Compares trim and casing only. Punctuation stays, so an old spelling such as
-    /// "Hip Hop" is not treated as the same value as "Hip-Hop".
+    /// Compares exact spellings after trimming, including case and punctuation.
     /// </summary>
     private static string? DescribeMismatch(string label, IReadOnlyList<string> expected, IReadOnlyList<string> actual)
     {
@@ -401,7 +541,7 @@ internal static class GenreSemanticTagIo
         foreach (var value in source)
         {
             var index = remaining.FindIndex(candidate =>
-                string.Equals(candidate, value, StringComparison.OrdinalIgnoreCase));
+                string.Equals(candidate, value, StringComparison.Ordinal));
             if (index < 0)
             {
                 missing.Add(value);
@@ -469,11 +609,21 @@ internal static class GenreSemanticTagIo
                 continue;
             }
 
-            moves.Add(gained.Count == 0
-                ? $"{classification.Key}: removed {string.Join(", ", lost)}"
-                : lost.Count == 0
-                    ? $"{classification.Key}: added {string.Join(", ", gained)}"
-                    : $"{classification.Key}: {string.Join(", ", gained)} replaced {string.Join(", ", lost)}");
+            string move;
+            if (gained.Count == 0)
+            {
+                move = $"{classification.Key}: removed {string.Join(", ", lost)}";
+            }
+            else if (lost.Count == 0)
+            {
+                move = $"{classification.Key}: added {string.Join(", ", gained)}";
+            }
+            else
+            {
+                move = $"{classification.Key}: {string.Join(", ", gained)} replaced {string.Join(", ", lost)}";
+            }
+
+            moves.Add(move);
         }
 
         return moves;

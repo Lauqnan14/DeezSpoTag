@@ -1,4 +1,7 @@
+using System.Text.RegularExpressions;
+using System.Text.Json;
 using DeezSpoTag.Core.Models.Settings;
+using DeezSpoTag.Core.Utils;
 using DeezSpoTag.Services.Genre;
 using DeezSpoTag.Services.Library;
 using DeezSpoTag.Web.Services.AutoTag;
@@ -26,8 +29,16 @@ public sealed class PersonalGenreService
     /// Version 3 adds the optional per-taxon <c>Regions</c> list. It is purely
     /// additive: a version 1 or 2 payload simply has no Regions, which is read as
     /// unscoped, so both remain importable unchanged.
+    ///
+    /// Version 4 adds the optional <c>Decisions</c> list. The legacy Mappings and
+    /// Rules lists stay in the payload, so a version 1-3 file still imports; a
+    /// version 4 file round-trips its decisions exactly.
+    ///
+    /// Version 5 identifies the library whose track and scope ids a lock refers
+    /// to. Locks from another library are skipped instead of being attached to
+    /// unrelated records.
     /// </summary>
-    private const int ConfigurationSchemaVersion = 3;
+    private const int ConfigurationSchemaVersion = 5;
 
     private const int SupportedConfigurationSchemaVersion = 1;
 
@@ -37,6 +48,7 @@ public sealed class PersonalGenreService
     private readonly ILogger<PersonalGenreService> _logger;
     private readonly ArtistLocation.ArtistLocationResolver? _artistLocations;
     private readonly DeezSpoTag.Services.Library.ArtistLocationOverrideStore? _artistLocationOverrides;
+    private readonly TaggingProfileService? _taggingProfiles;
 
     public PersonalGenreService(
         PersonalGenreStore store,
@@ -44,7 +56,8 @@ public sealed class PersonalGenreService
         ILogger<PersonalGenreService> logger,
         GenreNormalizationProvider? normalizationProvider = null,
         ArtistLocation.ArtistLocationResolver? artistLocations = null,
-        DeezSpoTag.Services.Library.ArtistLocationOverrideStore? artistLocationOverrides = null)
+        DeezSpoTag.Services.Library.ArtistLocationOverrideStore? artistLocationOverrides = null,
+        TaggingProfileService? taggingProfiles = null)
     {
         _store = store;
         _repository = repository;
@@ -52,6 +65,7 @@ public sealed class PersonalGenreService
         _logger = logger;
         _artistLocations = artistLocations;
         _artistLocationOverrides = artistLocationOverrides;
+        _taggingProfiles = taggingProfiles;
     }
 
     public async Task<IReadOnlyList<PersonalGenreTaxon>> GetTaxonomyAsync(
@@ -62,28 +76,169 @@ public sealed class PersonalGenreService
         return new PersonalGenreCatalog(custom, settings.TermEdits).Taxa;
     }
 
+    /// <summary>
+    /// The closed lists the vocabulary row editors may select from. Built from
+    /// the shipped catalogs plus the user's own taxonomy and option additions.
+    /// </summary>
+    public async Task<GenrePickerOptions> GetVocabularyOptionsAsync(
+        CancellationToken cancellationToken = default)
+    {
+        var custom = await _store.GetCustomTaxaAsync(cancellationToken);
+        var settings = await _store.GetSettingsAsync(cancellationToken);
+        var catalog = new PersonalGenreCatalog(custom, settings.TermEdits);
+        return PersonalGenreOptions.Build(catalog, settings.ControlledVocabulary, settings.TermEdits);
+    }
+
+    public Task<IReadOnlyList<PersonalGenreCompositeProposal>> GetCompositeProposalsAsync(
+        string? status = null,
+        CancellationToken cancellationToken = default)
+        => _store.GetCompositeProposalsAsync(status, cancellationToken);
+
+    /// <summary>
+    /// Approves a composite split. Every observed separator variant becomes a
+    /// split rule, and a conflicting consolidation is removed so the value cannot
+    /// become atomic again.
+    /// </summary>
+    public async Task<bool> AcceptCompositeProposalAsync(
+        string signature,
+        CancellationToken cancellationToken = default)
+    {
+        var proposal = (await _store.GetCompositeProposalsAsync("pending", cancellationToken))
+            .SingleOrDefault(item => item.Signature == signature);
+        if (proposal is null || proposal.Parts.Count < 2)
+        {
+            return false;
+        }
+
+        var settings = await _store.GetSettingsAsync(cancellationToken);
+        var catalog = new PersonalGenreCatalog(
+            await _store.GetCustomTaxaAsync(cancellationToken), settings.TermEdits);
+        foreach (var part in proposal.Parts)
+        {
+            if (!catalog.TryMatch(part, out var taxon)
+                || taxon.Kind is not (PersonalGenreTaxonKind.Genre or PersonalGenreTaxonKind.Style))
+            {
+                return false;
+            }
+        }
+
+        var sources = (proposal.SourceValues ?? [proposal.RawValue])
+            .Concat([proposal.RawValue])
+            .Where(value => !string.IsNullOrWhiteSpace(value))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+        var sourceKeys = sources.Select(GenreTagAliasNormalizer.ToLookupKey).ToHashSet(StringComparer.Ordinal);
+        var splitRules = (settings.SplitRules ?? [])
+            .Where(rule => !sourceKeys.Contains(GenreTagAliasNormalizer.ToLookupKey(rule.SourceValue)))
+            .ToList();
+        splitRules.AddRange(sources.Select(source =>
+            new PersonalGenreSplitRule(source, proposal.Parts, Enabled: true)));
+        var consolidations = (settings.Consolidations ?? [])
+            .Where(item => !sourceKeys.Contains(GenreTagAliasNormalizer.ToLookupKey(item.SourceValue)))
+            .ToList();
+
+        return await SaveCompositeDecisionAsync(settings with
+        {
+            SplitRules = splitRules,
+            Consolidations = consolidations
+        }, signature, "accepted", cancellationToken);
+    }
+
+    public async Task<bool> KeepCompositeProposalCombinedAsync(
+        string signature,
+        CancellationToken cancellationToken = default)
+    {
+        var proposal = (await _store.GetCompositeProposalsAsync("pending", cancellationToken))
+            .SingleOrDefault(item => item.Signature == signature);
+        if (proposal is null || proposal.Parts.Count < 2)
+        {
+            return false;
+        }
+
+        var settings = await _store.GetSettingsAsync(cancellationToken);
+        var sources = (proposal.SourceValues ?? [proposal.RawValue])
+            .Concat([proposal.RawValue])
+            .Where(value => !string.IsNullOrWhiteSpace(value))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+        var sourceKeys = sources.Select(GenreTagAliasNormalizer.ToLookupKey).ToHashSet(StringComparer.Ordinal);
+        return await SaveCompositeDecisionAsync(settings with
+        {
+            SplitRules = (settings.SplitRules ?? [])
+                .Where(rule => !sourceKeys.Contains(GenreTagAliasNormalizer.ToLookupKey(rule.SourceValue)))
+                .Concat(sources.Select(source => new PersonalGenreSplitRule(source, [], KeepCombined: true)))
+                .ToArray(),
+            Consolidations = (settings.Consolidations ?? [])
+                .Where(item => !sourceKeys.Contains(GenreTagAliasNormalizer.ToLookupKey(item.SourceValue)))
+                .ToArray()
+        }, signature, "kept", cancellationToken);
+    }
+
+    private async Task<bool> SaveCompositeDecisionAsync(
+        PersonalGenreSettings settings, string signature, string status, CancellationToken cancellationToken)
+    {
+        await using var scope = await _store.BeginWriteScopeAsync(cancellationToken);
+        if (!await _store.SetCompositeProposalStatusAsync(signature, status, cancellationToken, scope))
+        {
+            return false;
+        }
+        await _store.SaveSettingsAsync(settings, cancellationToken, scope);
+        await scope.CommitAsync(cancellationToken);
+        if (_normalizationProvider is not null)
+        {
+            await _normalizationProvider.RefreshAsync(cancellationToken);
+        }
+        return true;
+    }
+
+    public Task<bool> IgnoreCompositeProposalAsync(
+        string signature,
+        CancellationToken cancellationToken = default)
+        => _store.SetCompositeProposalStatusAsync(signature, "ignored", cancellationToken);
+
     public Task<IReadOnlyList<PersonalGenreTaxon>> GetCustomTaxaAsync(
         CancellationToken cancellationToken = default)
         => _store.GetCustomTaxaAsync(cancellationToken);
 
-    public Task<PersonalGenreTaxon> UpsertCustomTaxonAsync(
+    public async Task<PersonalGenreTaxon> UpsertCustomTaxonAsync(
         PersonalGenreTaxon taxon,
         CancellationToken cancellationToken = default)
-        => _store.UpsertCustomTaxonAsync(taxon, cancellationToken);
+    {
+        var saved = await _store.UpsertCustomTaxonAsync(taxon, cancellationToken);
+        if (_normalizationProvider is not null)
+        {
+            await _normalizationProvider.RefreshAsync(cancellationToken);
+        }
+        return saved;
+    }
 
-    public Task DeleteCustomTaxonAsync(
+    public async Task DeleteCustomTaxonAsync(
         string taxonId,
         CancellationToken cancellationToken = default)
-        => _store.DeleteCustomTaxonAsync(taxonId, cancellationToken);
+    {
+        await _store.DeleteCustomTaxonAsync(taxonId, cancellationToken);
+        if (_normalizationProvider is not null)
+        {
+            await _normalizationProvider.RefreshAsync(cancellationToken);
+        }
+    }
 
     public Task<PersonalGenreSettings> GetSettingsAsync(CancellationToken cancellationToken = default)
         => _store.GetSettingsAsync(cancellationToken);
 
+    public Task<(PersonalGenreSettings Settings, string? Revision)> GetSettingsWithRevisionAsync(
+        CancellationToken cancellationToken = default)
+        => _store.GetSettingsWithRevisionAsync(cancellationToken);
+
+    public Task<string?> GetSettingsRevisionAsync(CancellationToken cancellationToken = default)
+        => _store.GetSettingsRevisionAsync(cancellationToken);
+
     public async Task<PersonalGenreSettings> SaveSettingsAsync(
         PersonalGenreSettings settings,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        string? expectedRevision = null)
     {
-        var saved = await _store.SaveSettingsAsync(settings, cancellationToken);
+        var saved = await _store.SaveSettingsAsync(settings, cancellationToken, null, expectedRevision);
         // The tag-writing paths read the preferences through the provider, so a
         // save has to refresh it. Otherwise a change would not reach a download or
         // a QuickTag write until the process restarted.
@@ -116,6 +271,17 @@ public sealed class PersonalGenreService
 
     public Task DeleteRuleAsync(long id, CancellationToken cancellationToken = default)
         => _store.DeleteRuleAsync(id, cancellationToken);
+
+    public Task<IReadOnlyList<PersonalGenreDecision>> GetDecisionsAsync(CancellationToken cancellationToken = default)
+        => _store.GetDecisionsAsync(cancellationToken);
+
+    public Task<PersonalGenreDecision> UpsertDecisionAsync(
+        PersonalGenreDecision decision,
+        CancellationToken cancellationToken = default)
+        => _store.UpsertDecisionAsync(decision, cancellationToken);
+
+    public Task DeleteDecisionAsync(long id, CancellationToken cancellationToken = default)
+        => _store.DeleteDecisionAsync(id, cancellationToken);
 
     public async Task<PersonalGenreTrackResult?> GetTrackResultAsync(
         long trackId,
@@ -181,11 +347,20 @@ public sealed class PersonalGenreService
     public async Task<PersonalGenreConfiguration> ExportConfigurationAsync(
         CancellationToken cancellationToken = default)
     {
+        var lockLibraryId = await _store.GetLockLibraryIdentityAsync(cancellationToken);
         var settings = await _store.GetSettingsAsync(cancellationToken);
         var customTaxa = await _store.GetCustomTaxaAsync(cancellationToken);
         var mappings = await _store.GetMappingsAsync(cancellationToken);
         var rules = await _store.GetRulesAsync(cancellationToken);
+        var decisions = await _store.GetDecisionsAsync(cancellationToken);
+        var locks = await _store.GetAllLocksAsync(cancellationToken);
+        var scopedLocks = await _store.GetAllScopedLocksAsync(cancellationToken);
+        var learnedVariants = await _store.GetLearnedVariantsAsync(status: null, cancellationToken: cancellationToken);
+        var compositeProposals = await _store.GetCompositeProposalsAsync(status: null, cancellationToken: cancellationToken);
 
+        // Mappings and Rules are kept for readers on an older build. Decisions is
+        // the authoritative list for this build; ids are cleared on export so an
+        // import into another library assigns its own identities.
         return new PersonalGenreConfiguration(
             ConfigurationSchemaVersion,
             PersonalGenreTaxonomy.Version,
@@ -193,7 +368,13 @@ public sealed class PersonalGenreService
             settings,
             customTaxa,
             mappings.Select(item => item with { Id = 0 }).ToArray(),
-            rules.Select(item => item with { Id = 0 }).ToArray());
+            rules.Select(item => item with { Id = 0 }).ToArray(),
+            decisions.Select(item => item with { Id = 0 }).ToArray(),
+            locks.ToArray(),
+            scopedLocks.ToArray(),
+            learnedVariants.ToArray(),
+            compositeProposals.ToArray(),
+            lockLibraryId);
     }
 
     public async Task<PersonalGenreImportResult> ImportConfigurationAsync(
@@ -207,7 +388,11 @@ public sealed class PersonalGenreService
                 nameof(configuration));
         }
 
-        await _store.SaveSettingsAsync(configuration.Settings, cancellationToken);
+        var hasLocalLocks = configuration.Locks is { Count: > 0 } || configuration.ScopedLocks is { Count: > 0 };
+        await using var scope = await _store.BeginWriteScopeAsync(cancellationToken);
+        try
+        {
+        var sameLockLibrary = hasLocalLocks && await _store.IsLockLibraryAsync(configuration.LockLibraryId, scope, cancellationToken);
 
         var customTaxaImported = 0;
         var pendingTaxa = (configuration.CustomTaxa ?? Array.Empty<PersonalGenreTaxon>())
@@ -215,7 +400,11 @@ public sealed class PersonalGenreService
             .Select(group => group.Last())
             .ToList();
         var existingCustomTaxa = await _store.GetCustomTaxaAsync(cancellationToken);
-        var availableTaxonIds = PersonalGenreTaxonomy.GetDefaultTaxa()
+        // Import has to accept the same parents the vocabulary editor accepts.
+        // The 156-term built-in array omits the researched taxonomy that a user
+        // can already select as a parent in the UI, so the effective catalog is
+        // the authority here.
+        var availableTaxonIds = PersonalGenreCatalog.Default.Taxa
             .Select(item => item.Id)
             .Concat(existingCustomTaxa.Select(item => item.Id))
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
@@ -234,7 +423,7 @@ public sealed class PersonalGenreService
                     continue;
                 }
 
-                var saved = await _store.UpsertCustomTaxonAsync(taxon, cancellationToken);
+                var saved = await _store.UpsertCustomTaxonAsync(taxon, cancellationToken, scope);
                 availableTaxonIds.Add(saved.Id);
                 pendingTaxa.Remove(taxon);
                 customTaxaImported++;
@@ -256,43 +445,146 @@ public sealed class PersonalGenreService
                 nameof(configuration));
         }
 
-        var existingMappings = (await _store.GetMappingsAsync(cancellationToken)).ToList();
-        var existingRules = (await _store.GetRulesAsync(cancellationToken)).ToList();
+        // Save settings only after their referenced custom taxa exist in the same
+        // transaction. A merge into a term declared in this file is valid even
+        // though it could not be validated against the database before import.
+        await _store.SaveSettingsAsync(configuration.Settings, cancellationToken, scope);
+
+        var existingDecisions = (await _store.GetDecisionsAsync(cancellationToken)).ToList();
         var mappingsImported = 0;
         var rulesImported = 0;
+        var decisionsImported = 0;
         var duplicatesSkipped = 0;
 
-        foreach (var mapping in configuration.Mappings ?? Array.Empty<PersonalGenreMapping>())
+        if (configuration.Decisions is not null)
         {
-            if (existingMappings.Any(existing => SameMappingIdentity(existing, mapping)))
+            // New shape. Only Decisions is imported: Mappings and Rules in the
+            // same file are the compatibility projection of these very rows, so
+            // importing both would duplicate every instruction.
+            foreach (var decision in configuration.Decisions)
             {
-                duplicatesSkipped++;
-                continue;
+                if (existingDecisions.Any(existing => SameDecisionIdentity(existing, decision)))
+                {
+                    duplicatesSkipped++;
+                    continue;
+                }
+
+                var saved = await _store.UpsertDecisionAsync(decision with { Id = 0 }, cancellationToken, scope);
+                existingDecisions.Add(saved);
+                decisionsImported++;
+                // Keep the legacy counters meaningful for an older UI reading the
+                // import result: they describe the same rows by provenance.
+                if (string.Equals(saved.Origin, "rule", StringComparison.Ordinal))
+                {
+                    rulesImported++;
+                }
+                else
+                {
+                    mappingsImported++;
+                }
+            }
+        }
+        else
+        {
+            // Legacy shape. The compatibility write methods keep the original
+            // origin kind, so the rows still appear in the old endpoints.
+            foreach (var mapping in configuration.Mappings ?? Array.Empty<PersonalGenreMapping>())
+            {
+                var legacyMapping = new PersonalGenreDecision(
+                    0, mapping.MatchValue, mapping.TargetTaxonId, mapping.InputField,
+                    mapping.Priority, mapping.Enabled, mapping.Action, "mapping");
+                if (existingDecisions.Any(existing => SameDecisionIdentity(existing, legacyMapping)))
+                {
+                    duplicatesSkipped++;
+                    continue;
+                }
+
+                var saved = await _store.UpsertMappingAsync(mapping with { Id = 0 }, cancellationToken, scope);
+                existingDecisions.Add(new PersonalGenreDecision(
+                    saved.Id, saved.MatchValue, saved.TargetTaxonId, saved.InputField,
+                    saved.Priority, saved.Enabled, saved.Action, "mapping"));
+                mappingsImported++;
             }
 
-            var saved = await _store.UpsertMappingAsync(mapping with { Id = 0 }, cancellationToken);
-            existingMappings.Add(saved);
-            mappingsImported++;
+            foreach (var rule in configuration.Rules ?? Array.Empty<PersonalGenreRule>())
+            {
+                var legacyRule = new PersonalGenreDecision(
+                    0, rule.MatchValue, rule.TargetTaxonId, rule.InputField,
+                    rule.Priority, rule.Enabled, PersonalGenreMappingAction.Map, "rule");
+                if (existingDecisions.Any(existing => SameDecisionIdentity(existing, legacyRule)))
+                {
+                    duplicatesSkipped++;
+                    continue;
+                }
+
+                var saved = await _store.UpsertRuleAsync(rule with { Id = 0 }, cancellationToken, scope);
+                existingDecisions.Add(new PersonalGenreDecision(
+                    saved.Id, saved.MatchValue, saved.TargetTaxonId, saved.InputField,
+                    saved.Priority, saved.Enabled, PersonalGenreMappingAction.Map, "rule"));
+                rulesImported++;
+            }
         }
 
-        foreach (var rule in configuration.Rules ?? Array.Empty<PersonalGenreRule>())
+        // The remaining preference-bearing tables used to be left behind on
+        // import. They are additive: a lock, learned variant or composite
+        // decision in the file is restored without disturbing existing rows.
+        var preferenceRowsImported = 0;
+        var lockRowsSkipped = 0;
+        foreach (var lockItem in configuration.Locks ?? [])
         {
-            if (existingRules.Any(existing => SameRuleIdentity(existing, rule)))
+            if (!sameLockLibrary || !await _store.LockEntityExistsAsync("track", lockItem.TrackId, scope, cancellationToken))
             {
-                duplicatesSkipped++;
+                lockRowsSkipped++;
                 continue;
             }
-
-            var saved = await _store.UpsertRuleAsync(rule with { Id = 0 }, cancellationToken);
-            existingRules.Add(saved);
-            rulesImported++;
+            await _store.SaveLockAsync(lockItem, cancellationToken, scope);
+            preferenceRowsImported++;
+        }
+        foreach (var scopedLock in configuration.ScopedLocks ?? [])
+        {
+            if (!sameLockLibrary || !await _store.LockEntityExistsAsync(scopedLock.ScopeType, scopedLock.ScopeId, scope, cancellationToken))
+            {
+                lockRowsSkipped++;
+                continue;
+            }
+            await _store.SaveScopedLockAsync(scopedLock, cancellationToken, scope);
+            preferenceRowsImported++;
+        }
+        foreach (var variant in configuration.LearnedVariants ?? [])
+        {
+            await _store.UpsertLearnedVariantAsync(variant, cancellationToken, scope);
+            preferenceRowsImported++;
+        }
+        foreach (var proposal in configuration.CompositeProposals ?? [])
+        {
+            await _store.UpsertCompositeProposalAsync(proposal, cancellationToken, scope);
+            preferenceRowsImported++;
         }
 
+        // The whole import shares one transaction. Reject a graph that would break
+        // every later catalog read before anything becomes durable.
+        await _store.EnsureEffectiveGraphIsSafeAsync(scope, configuration.Settings.TermEdits, cancellationToken);
+        await scope.CommitAsync(cancellationToken);
+        // Refresh only after the commit, so the writer cache sees the whole import.
+        if (_normalizationProvider is not null)
+        {
+            await _normalizationProvider.RefreshAsync(cancellationToken);
+        }
         return new PersonalGenreImportResult(
             customTaxaImported,
             mappingsImported,
             rulesImported,
-            duplicatesSkipped);
+            duplicatesSkipped,
+            decisionsImported,
+            preferenceRowsImported,
+            lockRowsSkipped);
+        }
+        catch
+        {
+            // Nothing from this import is kept when any part fails.
+            await scope.RollbackAsync(CancellationToken.None);
+            throw;
+        }
     }
 
     public async Task<PersonalGenreRebuildResult> RebuildBatchAsync(
@@ -358,7 +650,7 @@ public sealed class PersonalGenreService
             return null;
         }
 
-        var postSnapshot = ReadFileSnapshot(path);
+        var postSnapshot = await ReadFileSnapshotAsync(path, settings, cancellationToken);
         var resolution = await ResolveAndStoreAsync(
             trackId, postSnapshot, preSnapshot: null, GenreIntelligenceLocationPolicy.ProviderChain,
             cancellationToken);
@@ -382,12 +674,15 @@ public sealed class PersonalGenreService
         CancellationToken cancellationToken)
     {
         // An AutoTag run is the only caller allowed to resolve location through the
-        // provider chain: it is already spending network budget on this file.
-        var settings = new PersonalGenreSettings(
-            true,
-            Math.Clamp(options.MaxGenres, 1, 10),
-            options.PreserveUnmappedTags,
-            options.IncludeParentGenres);
+        // provider chain. Runtime choices override the profile, but shared taxonomy
+        // edits and normalization preferences must survive that override.
+        var settings = (await _store.GetSettingsAsync(cancellationToken)) with
+        {
+            Enabled = true,
+            MaxGenres = Math.Clamp(options.MaxGenres, 1, 10),
+            PreserveUnmappedTags = options.PreserveUnmappedTags,
+            IncludeParentGenres = options.IncludeParentGenres
+        };
 
         return await ResolveAndStoreAsync(
             trackId,
@@ -414,6 +709,18 @@ public sealed class PersonalGenreService
         var extension = Path.GetExtension(path);
         using var file = TagLib.File.Create(path);
         return GenreSemanticTagIo.ReadSnapshot(file, extension, stylesTagName, catalog, normalization);
+    }
+
+    private async Task<GenreSemanticSnapshot> ReadFileSnapshotAsync(
+        string path,
+        PersonalGenreSettings settings,
+        CancellationToken cancellationToken,
+        string stylesTagName = "STYLE")
+    {
+        var custom = await _store.GetCustomTaxaAsync(cancellationToken);
+        var catalog = new PersonalGenreCatalog(custom, settings.TermEdits);
+        var normalization = await ResolveNormalizationAsync(cancellationToken);
+        return ReadFileSnapshot(path, stylesTagName, catalog, normalization);
     }
 
     /// <summary>
@@ -517,10 +824,15 @@ public sealed class PersonalGenreService
         // AutoTag provider stage, so a value the user's block list forbids is
         // forbidden here too rather than being handled by a second rule set.
         var normalization = await ResolveNormalizationAsync(cancellationToken);
-        var normalizedPost = GenreNormalizationPreprocessor.Apply(postSnapshot, normalization);
+        var customTaxa = await _store.GetCustomTaxaAsync(cancellationToken);
+        var catalog = new PersonalGenreCatalog(customTaxa, settings.TermEdits);
+        var decisions = await _store.GetDecisionsAsync(cancellationToken);
+        var decisionKeys = decisions.Where(item => item.Enabled)
+            .Select(item => GenreTagAliasNormalizer.ToLookupKey(item.SourceValue)).ToHashSet(StringComparer.Ordinal);
+        var normalizedPost = GenreNormalizationPreprocessor.Apply(postSnapshot, normalization, catalog, decisionKeys);
         var normalizedPre = preSnapshot is null
             ? null
-            : GenreNormalizationPreprocessor.Apply(preSnapshot, normalization);
+            : GenreNormalizationPreprocessor.Apply(preSnapshot, normalization, catalog, decisionKeys);
 
         var location = await ResolveArtistLocationAsync(trackId, locationPolicy, cancellationToken, filePath);
 
@@ -533,11 +845,62 @@ public sealed class PersonalGenreService
             CollectRemovals(normalizedPost, normalizedPre),
             await _store.GetMappingsAsync(cancellationToken),
             await _store.GetRulesAsync(cancellationToken),
+            decisions,
             trackId.HasValue
                 ? await _store.GetEffectiveLocksAsync(trackId.Value, cancellationToken)
                 : [],
-            await _store.GetCustomTaxaAsync(cancellationToken),
+            customTaxa,
             location?.ToGenreContext() ?? []);
+    }
+
+    /// <summary>
+    /// Flags safe combined values found in a real run. Detection is deterministic:
+    /// the whole value must not be atomic, and every proposed part must resolve
+    /// to a known Genre or Style. Nothing is applied until the user approves it.
+    /// </summary>
+    internal async Task RecordCompositeProposalsAsync(
+        PersonalGenreSettings settings,
+        GenreSemanticSnapshot snapshot,
+        CancellationToken cancellationToken)
+    {
+        if (!settings.AdvancedCompositeNormalization || snapshot.Observations.Count == 0)
+        {
+            return;
+        }
+
+        try
+        {
+            var catalog = new PersonalGenreCatalog(
+                await _store.GetCustomTaxaAsync(cancellationToken), settings.TermEdits);
+            var normalization = GenreNormalizationSnapshot.Create(settings, catalog: catalog);
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var observation in snapshot.Observations
+                         .Where(item => item.InputField is PersonalGenreTaxonKind.Genre
+                             or PersonalGenreTaxonKind.Style))
+            {
+                var raw = (observation.OriginalValue ?? observation.RawValue ?? string.Empty).Trim();
+                if (raw.Length == 0
+                    || !GenreCompositeDetector.TryDetect(raw, catalog, normalization, out var split)
+                    || !seen.Add(split.Signature)
+                    || await _store.IsCompositeProposalSuppressedAsync(split.Signature, cancellationToken))
+                {
+                    continue;
+                }
+
+                await _store.UpsertCompositeProposalAsync(new PersonalGenreCompositeProposal(
+                    split.Signature,
+                    raw,
+                    split.Parts,
+                    Fields: [observation.InputField.ToString()],
+                    SourceValues: split.SourceValues),
+                    cancellationToken);
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            // Proposal bookkeeping is optional and must never fail the tag run.
+            _logger.LogWarning(ex, "Could not record genre composite proposals.");
+        }
     }
 
     private async Task<GenreIntelligenceFileResolution> ResolveAndStoreAsync(
@@ -553,6 +916,13 @@ public sealed class PersonalGenreService
         var context = await BuildResolutionContextAsync(
             settings, postSnapshot, preSnapshot, locationPolicy, trackId, cancellationToken, filePath);
         var resolution = context.Resolve();
+        // Learning is a shared preference, not a per-profile run setting. An
+        // AutoTag run supplies its own settings for classification, so read the
+        // stored profile once here rather than losing the opt-in.
+        var learningSettings = runSettings is null
+            ? settings
+            : await _store.GetSettingsAsync(cancellationToken);
+        await RecordCompositeProposalsAsync(learningSettings, postSnapshot, cancellationToken);
 
         var result = new PersonalGenreTrackResult(
             trackId ?? 0,
@@ -579,7 +949,8 @@ public sealed class PersonalGenreService
     /// </remarks>
     public async Task<GenreCleanupPreview?> GetCleanupPreviewAsync(
         long trackId,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        string? profileId = null)
     {
         var path = await _repository.GetTrackPrimaryFilePathAsync(trackId, cancellationToken);
         if (path is null || !File.Exists(path))
@@ -593,6 +964,19 @@ public sealed class PersonalGenreService
             return null;
         }
 
+        var profile = await ReadCleanupProfileAsync(path, profileId, cancellationToken);
+        var stylesTagName = profile is null
+            ? "STYLE"
+            : LocalAutoTagRunner.ResolveStylesTagName(profile, Path.GetExtension(path));
+        if (profile?.GenreIntelligence is { } runtime)
+        {
+            settings = settings with
+            {
+                PreserveUnmappedTags = runtime.PreserveUnmappedTags,
+                IncludeParentGenres = runtime.IncludeParentGenres
+            };
+        }
+
         // The same context the AutoTag stage builds, so the answer here is the answer
         // a run would write. Two inputs are deliberately absent, and both are stated
         // rather than forgotten:
@@ -603,17 +987,51 @@ public sealed class PersonalGenreService
         // this resolver cannot interpret, and location only annotates a reason.
         var context = await BuildResolutionContextAsync(
             settings,
-            ReadFileSnapshot(path),
+            await ReadFileSnapshotAsync(path, settings, cancellationToken, stylesTagName),
             preSnapshot: null,
             GenreIntelligenceLocationPolicy.StoredOnly,
             trackId,
             cancellationToken);
 
-        return GenreCleanupPreviewBuilder.Build(
-            context.Resolve(), context.PostSnapshot.Observations, context.RemovedByNormalization,
-            normalization: context.Normalization,
-            catalog: new PersonalGenreCatalog(context.CustomTaxa, context.Settings.TermEdits),
-            spellingConventions: context.Settings.SpellingConventions);
+        return GenreCleanupPreviewBuilder.Build(new GenreCleanupPreviewBuilder.GenreCleanupPreviewOptions
+        {
+            Resolution = context.Resolve(),
+            BeforeObservations = context.PostSnapshot.Observations,
+            RemovedByNormalization = context.RemovedByNormalization,
+            CapitalizeGenres = profile?.CapitalizeGenres ?? true,
+            CanonicalStyleField = stylesTagName,
+            Normalization = context.Normalization,
+            Catalog = new PersonalGenreCatalog(context.CustomTaxa, context.Settings.TermEdits),
+            SpellingConventions = context.Settings.SpellingConventions
+        });
+    }
+
+    private async Task<LocalAutoTagRunner.AutoTagRunnerConfig?> ReadCleanupProfileAsync(
+        string path, string? profileId, CancellationToken cancellationToken)
+    {
+        if (_taggingProfiles is null) return null;
+
+        var profiles = await _taggingProfiles.LoadReadOnlyAsync(cancellationToken);
+        if (profiles.Count == 0) return null;
+        var folder = (await _repository.GetFoldersAsync(cancellationToken))
+            .Where(item => item.Enabled && PathComparisonHelper.IsPathUnderRoot(item.RootPath, path))
+            .OrderByDescending(item => item.RootPath.Length)
+            .FirstOrDefault();
+        var selected = TaggingProfileService.FindByIdOrName(profiles, profileId)
+            ?? TaggingProfileService.FindByIdOrName(profiles, folder?.AutoTagProfileId)
+            ?? TaggingProfileService.ResolveFallback(profiles);
+        return CleanupProfileConfig(selected);
+    }
+
+    internal static LocalAutoTagRunner.AutoTagRunnerConfig? CleanupProfileConfig(TaggingProfile? profile)
+    {
+        if (profile?.AutoTag?.Data is not { } data) return null;
+        // Read only the relevant settings; malformed unrelated fields should
+        // not prevent a read-only preview.
+        var keys = new[] { "capitalizeGenres", "stylesCustomTag", "genreIntelligence" };
+        var subset = keys.Where(data.ContainsKey).ToDictionary(key => key, key => data[key]);
+        return JsonSerializer.SerializeToElement(subset)
+            .Deserialize<LocalAutoTagRunner.AutoTagRunnerConfig>(JsonSerializerOptions.Web);
     }
 
     /// <summary>Evaluates construction research against current cleaned file evidence without saving or writing.</summary>
@@ -631,13 +1049,13 @@ public sealed class PersonalGenreService
         // and no provider lookup.
         var context = await BuildResolutionContextAsync(
             settings,
-            ReadFileSnapshot(path),
+            await ReadFileSnapshotAsync(path, settings, cancellationToken),
             preSnapshot: null,
             GenreIntelligenceLocationPolicy.StoredOnly,
             trackId,
             cancellationToken);
 
-        var catalog = new PersonalGenreCatalog(context.CustomTaxa);
+        var catalog = new PersonalGenreCatalog(context.CustomTaxa, context.Settings.TermEdits);
         var cleanup = context.Resolve();
         var snapshot = StyleConstructionEvidenceBuilder.Build(
             trackId, context.PostSnapshot, cleanup, catalog, context.Locks, context.Mappings, context.Rules,
@@ -740,7 +1158,10 @@ public sealed class PersonalGenreService
 
         try
         {
-            return GenreNormalizationSnapshot.Create(await _store.GetSettingsAsync(cancellationToken));
+            var settings = await _store.GetSettingsAsync(cancellationToken);
+            var custom = await _store.GetCustomTaxaAsync(cancellationToken);
+            return GenreNormalizationSnapshot.Create(
+                settings, catalog: new PersonalGenreCatalog(custom, settings.TermEdits));
         }
         catch (Exception ex) when (DeezSpoTag.Core.Diagnostics.ExpectedExceptionPolicy.IsRecoverable(ex))
         {
@@ -776,12 +1197,17 @@ public sealed class PersonalGenreService
             .ToList();
     }
 
-    private static bool SameMappingIdentity(
-        PersonalGenreMapping left,
-        PersonalGenreMapping right)
+    /// <summary>
+    /// The import identity of a decision: source value, target, field and action.
+    /// Priority is deliberately excluded, matching the old mapping identity, so
+    /// importing a preference edit does not create a second instruction.
+    /// </summary>
+    private static bool SameDecisionIdentity(
+        PersonalGenreDecision left,
+        PersonalGenreDecision right)
         => string.Equals(
-               PersonalGenreTaxonomy.Normalize(left.MatchValue),
-               PersonalGenreTaxonomy.Normalize(right.MatchValue),
+               PersonalGenreTaxonomy.Normalize(left.SourceValue),
+               PersonalGenreTaxonomy.Normalize(right.SourceValue),
                StringComparison.Ordinal)
            && string.Equals(
                (left.TargetTaxonId ?? string.Empty).Trim(),
@@ -789,17 +1215,4 @@ public sealed class PersonalGenreService
                StringComparison.OrdinalIgnoreCase)
            && left.InputField == right.InputField
            && left.Action == right.Action;
-
-    private static bool SameRuleIdentity(
-        PersonalGenreRule left,
-        PersonalGenreRule right)
-        => string.Equals(
-               PersonalGenreTaxonomy.Normalize(left.MatchValue),
-               PersonalGenreTaxonomy.Normalize(right.MatchValue),
-               StringComparison.Ordinal)
-           && string.Equals(
-               left.TargetTaxonId.Trim(),
-               right.TargetTaxonId.Trim(),
-               StringComparison.OrdinalIgnoreCase)
-           && left.InputField == right.InputField;
 }

@@ -26,6 +26,14 @@ public sealed class PersonalGenreApiController : ControllerBase
     {
         var taxa = await _service.GetTaxonomyAsync(cancellationToken);
 
+        // Research notes are shipped read-only data, but the vocabulary editor can
+        // store a per-term override. Build the lookup once so a page of thousands of
+        // terms does not re-scan the edits for every row.
+        var settings = await _service.GetSettingsAsync(cancellationToken);
+        var researchEdits = (settings.TermEdits ?? [])
+            .Where(item => item.Research is not null)
+            .ToDictionary(item => item.TaxonId, item => item.Research!, StringComparer.OrdinalIgnoreCase);
+
         // Three provenances, because "built in" no longer says enough: the original
         // 156 protected terms and the 3,745 generated from the researched master are
         // both protected, but they came from different places and the user should be
@@ -36,8 +44,24 @@ public sealed class PersonalGenreApiController : ControllerBase
         var coreIds = PersonalGenreTaxonomy.GetDefaultTaxa()
             .Select(item => item.Id)
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var editedIds = (settings.TermEdits ?? [])
+            .Select(item => item.TaxonId)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var normalizationTargetIds = (settings.Consolidations ?? [])
+            .Select(rule => rule.TargetTaxonId).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var normalizationValues = (settings.SplitRules ?? []).SelectMany(rule => rule.KeepCombined
+                ? [rule.SourceValue] : rule.Parts)
+            .Concat(PersonalAliasRules(settings).Select(rule => rule.Canonical));
+        foreach (var value in normalizationValues)
+        {
+            var key = DeezSpoTag.Core.Utils.GenreTagAliasNormalizer.ToLookupKey(value);
+            var target = taxa.FirstOrDefault(taxon => new[] { taxon.Id, taxon.Name }
+                .Concat(taxon.Aliases ?? []).Any(label => DeezSpoTag.Core.Utils.GenreTagAliasNormalizer.ToLookupKey(label) == key));
+            if (target is not null) normalizationTargetIds.Add(target.Id);
+        }
 
         var researched = DeezSpoTag.Services.Genre.ResearchedGenreCatalog.Current;
+        var geo = GenreResearchGeoCatalog.Current;
 
         return Ok(new
         {
@@ -70,64 +94,105 @@ public sealed class PersonalGenreApiController : ControllerBase
                 order = region.Order,
                 icon = region.Icon
             }),
-            taxa = taxa.Select(item => new
+            browseContinents = geo.BrowseContinents,
+            countries = geo.Countries.Select(pair => new
             {
-                item.Id,
-                item.Name,
-                displayName = item.Kind is PersonalGenreTaxonKind.Genre or PersonalGenreTaxonKind.Style
-                    ? FormatVocabularyDisplayName(item.Name)
-                    : item.Name,
-                kind = item.Kind.ToString().ToLowerInvariant(),
-                item.ParentIds,
-                item.ContextOnly,
-                item.Aliases,
-                // Regional organization metadata. Null or empty means unscoped, which
-                // is how every universal term is expressed. It never affects resolution.
-                item.Regions,
-                // Core is the legacy protected vocabulary, Researched is the generated
-                // master, Custom is the user's own. Both protected origins are
-                // read-only; only Custom offers Edit and Delete.
-                origin = !customIds.Contains(item.Id)
-                    ? (coreIds.Contains(item.Id) ? "core" : "researched")
-                    : "custom",
-                editable = customIds.Contains(item.Id),
-                builtIn = !customIds.Contains(item.Id),
-                research = includeResearch ? TryProjectResearch(item.Id) : null
+                slug = pair.Key,
+                name = pair.Value,
+                browseTab = geo.BrowseTabForCountry(pair.Key),
+                // The existing SVG identifies Kosovo with the commonly used XK code.
+                code = pair.Key == "kosovo" ? "XK" : geo.CountryDetails.GetValueOrDefault(pair.Key)?.Alpha2
+            }).OrderBy(country => country.name, StringComparer.OrdinalIgnoreCase),
+            taxa = taxa.Select(item =>
+            {
+                var shipped = researched.TryGetById(item.Id, out var term) ? term.Research : null;
+                researchEdits.TryGetValue(item.Id, out var user);
+                var countryIds = (user?.Countries ?? shipped?.MemberCountries ?? [])
+                    .Select(geo.ResolveCountry).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+                var regionIds = (user?.RegionTokens ?? shipped?.RegionTokens ?? [])
+                    .Select(geo.ResolveRegion).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+                return new
+                {
+                    item.Id,
+                    item.Name,
+                    displayName = item.Kind is PersonalGenreTaxonKind.Genre or PersonalGenreTaxonKind.Style
+                        ? FormatVocabularyDisplayName(item.Name)
+                        : item.Name,
+                    kind = item.Kind.ToString().ToLowerInvariant(),
+                    item.ParentIds,
+                    item.ContextOnly,
+                    item.Aliases,
+                    // Regional organization metadata. Null or empty means unscoped, which
+                    // is how every universal term is expressed. It never affects resolution.
+                    item.Regions,
+                    // Core is the legacy protected vocabulary, Researched is the generated
+                    // master, Custom is the user's own. Both protected origins are
+                    // read-only; only Custom offers Edit and Delete.
+                    origin = customIds.Contains(item.Id) || editedIds.Contains(item.Id) || normalizationTargetIds.Contains(item.Id)
+                        ? "custom"
+                        : (coreIds.Contains(item.Id) ? "core" : "researched"),
+                    editable = customIds.Contains(item.Id),
+                    builtIn = !customIds.Contains(item.Id),
+                    countryIds,
+                    browseScopes = geo.BrowseScopesFor(item.Regions, regionIds, countryIds),
+                    research = includeResearch ? TryProjectResearch(shipped, user, countryIds, regionIds, geo) : null
+                };
             })
         });
     }
 
-    private static object? TryProjectResearch(string taxonId)
+    /// <summary>
+    /// Projects the research notes for one term. A shipped record and a user
+    /// override are merged field by field, so changing one note does not discard
+    /// the others. An empty string or list in an override clears that field.
+    /// </summary>
+    private static object? TryProjectResearch(
+        ResearchedGenreResearch? shipped,
+        PersonalGenreResearchEdit? user,
+        IReadOnlyList<string> countryIds,
+        IReadOnlyList<string> regionIds,
+        GenreResearchGeoCatalog geo)
     {
-        if (!ResearchedGenreCatalog.Current.TryGetById(taxonId, out var term) || term.Research is null)
+        if (shipped is null && user is null)
         {
             return null;
         }
 
-        var research = term.Research;
+        var labels = user?.Labels is { Count: > 0 }
+            ? user.Labels
+            : user?.Label is not null
+                ? DeezSpoTag.Services.Genre.GenreAssociationCleaner.CleanLabels(user.Label)
+                : shipped?.Labels?.Count > 0
+                    ? shipped.Labels
+                    : DeezSpoTag.Services.Genre.GenreAssociationCleaner.CleanLabels(shipped?.Label);
+        var eraRanges = user?.Era is null
+            ? shipped?.Era?.Ranges ?? []
+            : DeezSpoTag.Services.Genre.ResearchedGenreCatalog.EraRangesFor(user.Era);
+        var era = eraRanges.Count > 0
+            ? DeezSpoTag.Services.Genre.GenreAssociationCleaner.FormatEra(eraRanges)
+            : DeezSpoTag.Services.Genre.GenreAssociationCleaner.CleanEraLabel(user?.Era ?? shipped?.Era?.Label);
+        var ranges = eraRanges
+            .Select(range => new { range.Start, range.End }).ToArray();
+        // Keep Places' existing display and override behavior.
+        var places = user?.Places is { } userPlaces
+            ? userPlaces.Select(place => new { slug = place, name = place }).ToArray()
+            : shipped?.Places.Select(slug => new { slug, name = geo.PlaceName(slug) }).ToArray() ?? [];
+        var countries = countryIds
+            .Select(slug => new { slug, name = geo.CountryName(slug) }).ToArray();
+
         return new
         {
-            research.Status,
-            research.Label,
-            Era = research.Era is null
-                ? null
-                : new
-                {
-                    research.Era.Label,
-                    Ranges = research.Era.Ranges.Select(range => new { range.Start, range.End })
-                },
-            research.RegionTokens,
-            Places = research.Places.Select(slug => new
-            {
-                slug,
-                name = GenreResearchGeoCatalog.Current.PlaceName(slug)
-            }),
-            Countries = research.MemberCountries.Select(slug => new
-            {
-                slug,
-                name = GenreResearchGeoCatalog.Current.CountryName(slug)
-            }),
-            research.ResearchedKind
+            Status = user?.Status ?? shipped?.Status,
+            Label = user?.Label ?? shipped?.Label,
+            Labels = labels,
+            Era = string.IsNullOrWhiteSpace(era) ? null : new { Label = era, Ranges = ranges },
+            RegionTokens = regionIds,
+            Places = places,
+            Countries = countries,
+            shipped?.ResearchedKind,
+            // Findings are read-only from the audited catalog. Sources are never
+            // projected: they are not allowed in the app.
+            Finding = shipped?.Finding
         };
     }
 
@@ -173,7 +238,9 @@ public sealed class PersonalGenreApiController : ControllerBase
     [HttpGet("settings")]
     public async Task<IActionResult> GetSettings(CancellationToken cancellationToken)
     {
-        var settings = await _service.GetSettingsAsync(cancellationToken);
+        // Contents and token come from the same row read, never from two reads
+        // that a concurrent save could slip between.
+        var (settings, revision) = await _service.GetSettingsWithRevisionAsync(cancellationToken);
         return Ok(new
         {
             settings.Enabled,
@@ -185,13 +252,27 @@ public sealed class PersonalGenreApiController : ControllerBase
             // the storage shape, and so an empty list stays an empty list.
             settings.NormalizeGenreTags,
             genreTagAliasRules = settings.GenreTagAliasRules?
-                .Select(rule => new { rule.Alias, rule.Canonical })
+                .Select(rule => new { rule.Alias, rule.Canonical, rule.Enabled })
                 .ToArray() ?? [],
-            genreTagBlockList = settings.GenreTagBlockList ?? [],
+            customGenreTagAliasRules = PersonalAliasRules(settings).ToArray(),
+            genreTagBlockList = settings.EffectiveBlockList,
             termEdits = settings.TermEdits ?? [],
-            spellingConventions = settings.SpellingConventions ?? []
+            spellingConventions = settings.SpellingConventions ?? [],
+            advancedCompositeNormalization = settings.AdvancedCompositeNormalization,
+            splitRules = settings.SplitRules ?? [],
+            consolidations = settings.Consolidations ?? [],
+            dataIssues = settings.DataIssues,
+            dataIssuesRecovered = settings.DataIssuesRecoveredFromLastGood,
+            revision = revision
         });
     }
+
+    private static IEnumerable<PersonalGenreAliasRule> PersonalAliasRules(PersonalGenreSettings settings)
+        => (settings.GenreTagAliasRules ?? []).Where(rule => settings.NormalizeGenreTags
+            || !PersonalGenreSettings.DefaultAliasRules.Any(stock =>
+                DeezSpoTag.Core.Utils.GenreTagAliasNormalizer.ToLookupKey(stock.Alias)
+                    == DeezSpoTag.Core.Utils.GenreTagAliasNormalizer.ToLookupKey(rule.Alias)
+                && string.Equals(stock.Canonical, rule.Canonical, StringComparison.Ordinal)));
 
     [HttpPost("settings")]
     public async Task<IActionResult> UpdateSettings(
@@ -204,6 +285,83 @@ public sealed class PersonalGenreApiController : ControllerBase
         // the settings record would read their defaults as an instruction: the
         // toggle would be turned off and the rules would be reset.
         var current = await _service.GetSettingsAsync(cancellationToken);
+
+        // A term edit may only reference values the app actually knows. The row
+        // editor offers closed lists; this is the matching server-side guard.
+        if (request.TermEdits is not null)
+        {
+            var edits = request.TermEdits.ToArray();
+            var custom = await _service.GetCustomTaxaAsync(cancellationToken);
+            PersonalGenreCatalog catalog;
+            try
+            {
+                catalog = new PersonalGenreCatalog(custom, edits);
+            }
+            catch (InvalidOperationException ex)
+            {
+                return BadRequest(new { error = ex.Message });
+            }
+            // Legacy compatibility comes from what is already stored, not from
+            // the incoming payload, or a client could seed its own allowed values.
+            var options = PersonalGenreOptions.Build(catalog, current.ControlledVocabulary, current.TermEdits);
+            var invalid = PersonalGenreOptions.FirstInvalidValue(edits, options);
+            if (invalid is not null)
+            {
+                return BadRequest(new { error = invalid });
+            }
+            foreach (var edit in edits.Where(item => !string.IsNullOrWhiteSpace(item.OriginalName)))
+            {
+                if (!catalog.TryGetById(edit.TaxonId, out var taxon)
+                    || !string.Equals(taxon.Name, edit.OriginalName, StringComparison.Ordinal))
+                {
+                    return BadRequest(new
+                    {
+                        error = $"Original name '{edit.OriginalName}' is already used by another term."
+                    });
+                }
+            }
+        }
+
+        // Split and consolidation targets come from closed pickers; enforce that
+        // every stored preference still points at real musical terms.
+        if (request.SplitRules is not null || request.Consolidations is not null)
+        {
+            var custom = await _service.GetCustomTaxaAsync(cancellationToken);
+            PersonalGenreCatalog catalog;
+            try
+            {
+                catalog = new PersonalGenreCatalog(
+                    custom, request.TermEdits?.ToArray() ?? current.TermEdits);
+            }
+            catch (InvalidOperationException ex)
+            {
+                return BadRequest(new { error = ex.Message });
+            }
+            foreach (var rule in request.SplitRules ?? [])
+            {
+                if (string.IsNullOrWhiteSpace(rule.SourceValue) || (!rule.KeepCombined && rule.Parts.Count < 2))
+                {
+                    return BadRequest(new { error = "A split rule needs a source value and at least two parts." });
+                }
+                foreach (var part in rule.Parts)
+                {
+                    if (!catalog.TryMatch(part, out var taxon)
+                        || taxon.Kind is not (PersonalGenreTaxonKind.Genre or PersonalGenreTaxonKind.Style))
+                    {
+                        return BadRequest(new { error = $"Split part '{part}' is not a known Genre or Style." });
+                    }
+                }
+            }
+            foreach (var consolidation in request.Consolidations ?? [])
+            {
+                if (!catalog.TryGetById(consolidation.TargetTaxonId, out var target)
+                    || target.Kind is not (PersonalGenreTaxonKind.Genre or PersonalGenreTaxonKind.Style))
+                {
+                    return BadRequest(new { error = $"Consolidation target '{consolidation.TargetTaxonId}' is not a known Genre or Style." });
+                }
+            }
+        }
+
         var merged = new PersonalGenreSettings(
             request.Enabled ?? current.Enabled,
             request.MaxGenres ?? current.MaxGenres,
@@ -213,11 +371,123 @@ public sealed class PersonalGenreApiController : ControllerBase
             request.GenreTagAliasRules?.ToArray() ?? current.GenreTagAliasRules,
             request.GenreTagBlockList?.ToArray() ?? current.GenreTagBlockList,
             request.TermEdits?.ToArray() ?? current.TermEdits,
-            request.SpellingConventions?.ToArray() ?? current.SpellingConventions);
+            request.SpellingConventions?.ToArray() ?? current.SpellingConventions,
+            current.ControlledVocabulary,
+            request.AdvancedCompositeNormalization ?? current.AdvancedCompositeNormalization,
+            request.SplitRules?.ToArray() ?? current.SplitRules,
+            request.Consolidations?.ToArray() ?? current.Consolidations);
 
-        await _service.SaveSettingsAsync(merged, cancellationToken);
+        try
+        {
+            await _service.SaveSettingsAsync(merged, cancellationToken, request.ExpectedRevision);
+        }
+        catch (ArgumentException ex)
+        {
+            return BadRequest(new { error = ex.Message });
+        }
+        catch (InvalidOperationException ex)
+        {
+            return Conflict(new { error = ex.Message });
+        }
         return await GetSettings(cancellationToken);
     }
+
+    /// <summary>Combined values flagged for an optional, user-approved split.</summary>
+    [HttpGet("composite-proposals")]
+    public async Task<IActionResult> GetCompositeProposals(
+        [FromQuery] string? status = null,
+        CancellationToken cancellationToken = default)
+        => Ok(await _service.GetCompositeProposalsAsync(status, cancellationToken));
+
+    [HttpPost("composite-proposals/accept")]
+    public async Task<IActionResult> AcceptCompositeProposal(
+        [FromBody] PersonalGenreCompositeProposalDecision request,
+        CancellationToken cancellationToken)
+    {
+        var accepted = await _service.AcceptCompositeProposalAsync(
+            request.Signature ?? string.Empty, cancellationToken);
+        return accepted ? Ok() : NotFound();
+    }
+
+    [HttpPost("composite-proposals/keep")]
+    public async Task<IActionResult> KeepCompositeProposalCombined(
+        [FromBody] PersonalGenreCompositeProposalDecision request,
+        CancellationToken cancellationToken)
+    {
+        var kept = await _service.KeepCompositeProposalCombinedAsync(
+            request.Signature ?? string.Empty, cancellationToken);
+        return kept ? Ok() : NotFound();
+    }
+
+    [HttpPost("composite-proposals/ignore")]
+    public async Task<IActionResult> IgnoreCompositeProposal(
+        [FromBody] PersonalGenreCompositeProposalDecision request,
+        CancellationToken cancellationToken)
+    {
+        var ignored = await _service.IgnoreCompositeProposalAsync(
+            request.Signature ?? string.Empty, cancellationToken);
+        return ignored ? Ok() : NotFound();
+    }
+
+    /// <summary>The closed lists the vocabulary row editors select from.</summary>
+    [HttpGet("vocabulary-options")]
+    public async Task<IActionResult> GetVocabularyOptions(CancellationToken cancellationToken)
+        => Ok(await _service.GetVocabularyOptionsAsync(cancellationToken));
+
+    /// <summary>
+    /// Step one of adding a value: create it in the user's controlled vocabulary
+    /// so it can then be selected in a row.
+    /// </summary>
+    [HttpPost("vocabulary-options")]
+    public async Task<IActionResult> AddVocabularyOption(
+        [FromBody] PersonalGenreVocabularyOptionRequest request,
+        CancellationToken cancellationToken)
+    {
+        var kind = request.Kind?.Trim().ToLowerInvariant();
+        var slug = request.Slug?.Trim();
+        var name = request.Name?.Trim();
+        if (kind is not ("label" or "era" or "region" or "place" or "country"))
+        {
+            return BadRequest(new { error = "Unknown vocabulary option kind." });
+        }
+        if (string.IsNullOrWhiteSpace(slug) || string.IsNullOrWhiteSpace(name))
+        {
+            return BadRequest(new { error = "An ID and a display name are required." });
+        }
+
+        var current = await _service.GetSettingsAsync(cancellationToken);
+        var existing = current.ControlledVocabulary ?? new PersonalGenreControlledVocabulary();
+        var option = new PersonalGenreVocabularyOption(slug, name);
+
+        IReadOnlyList<PersonalGenreVocabularyOption>? labels = existing.Labels;
+        IReadOnlyList<PersonalGenreVocabularyOption>? eras = existing.Eras;
+        IReadOnlyList<PersonalGenreVocabularyOption>? regions = existing.Regions;
+        IReadOnlyList<PersonalGenreVocabularyOption>? places = existing.Places;
+        IReadOnlyList<PersonalGenreVocabularyOption>? countries = existing.Countries;
+        switch (kind)
+        {
+            case "label": labels = Add(labels, option); break;
+            case "era": eras = Add(eras, option); break;
+            case "region": regions = Add(regions, option); break;
+            case "place": places = Add(places, option); break;
+            case "country": countries = Add(countries, option); break;
+        }
+
+        await _service.SaveSettingsAsync(current with
+        {
+            ControlledVocabulary = new PersonalGenreControlledVocabulary(labels, eras, regions, places, countries)
+        }, cancellationToken);
+        return Ok(await _service.GetVocabularyOptionsAsync(cancellationToken));
+    }
+
+    private static IReadOnlyList<PersonalGenreVocabularyOption> Add(
+        IReadOnlyList<PersonalGenreVocabularyOption>? existing,
+        PersonalGenreVocabularyOption option)
+        => (existing ?? [])
+            .Append(option)
+            .GroupBy(item => item.Slug, StringComparer.OrdinalIgnoreCase)
+            .Select(group => group.Last())
+            .ToArray();
 
     [HttpGet("mappings")]
     public async Task<IActionResult> GetMappings(CancellationToken cancellationToken)
@@ -270,6 +540,83 @@ public sealed class PersonalGenreApiController : ControllerBase
         await _service.DeleteRuleAsync(id, cancellationToken);
         return NoContent();
     }
+
+    /// <summary>
+    /// Style Construction decisions. This is the unified replacement for the
+    /// mapping and rule tables above; those endpoints remain as compatibility
+    /// views of the same rows.
+    /// </summary>
+    [HttpGet("decisions")]
+    public async Task<IActionResult> GetDecisions(CancellationToken cancellationToken)
+        => Ok((await _service.GetDecisionsAsync(cancellationToken)).Select(ProjectDecision).ToArray());
+
+    [HttpPost("decisions")]
+    public async Task<IActionResult> UpsertDecision(
+        [FromBody] PersonalGenreDecisionRequest request,
+        CancellationToken cancellationToken)
+    {
+        // The wire action is the existing PersonalGenreMappingAction value:
+        // 0 Map, 1 ContextOnly, 2 Ignore, 3 Ambiguous. No new numbers.
+        if (request.Action is < 0 or > 3)
+        {
+            return BadRequest(new { error = "Unknown decision action." });
+        }
+
+        PersonalGenreTaxonKind? inputField = null;
+        if (!string.IsNullOrWhiteSpace(request.InputField))
+        {
+            if (!Enum.TryParse<PersonalGenreTaxonKind>(request.InputField.Trim(), ignoreCase: true, out var parsed))
+            {
+                return BadRequest(new { error = $"Unknown decision input field '{request.InputField}'." });
+            }
+
+            inputField = parsed;
+        }
+
+        try
+        {
+            var saved = await _service.UpsertDecisionAsync(
+                new PersonalGenreDecision(
+                    request.Id,
+                    request.SourceValue ?? string.Empty,
+                    request.TargetTaxonId,
+                    inputField,
+                    request.Priority,
+                    request.Enabled ?? true,
+                    (PersonalGenreMappingAction)request.Action,
+                    string.Equals(request.Origin, "rule", StringComparison.OrdinalIgnoreCase) ? "rule" : "mapping"),
+                cancellationToken);
+            return Ok(ProjectDecision(saved));
+        }
+        catch (ArgumentException ex)
+        {
+            return BadRequest(new { error = ex.Message });
+        }
+    }
+
+    [HttpDelete("decisions/{id:long}")]
+    public async Task<IActionResult> DeleteDecision(long id, CancellationToken cancellationToken)
+    {
+        await _service.DeleteDecisionAsync(id, cancellationToken);
+        return NoContent();
+    }
+
+    /// <summary>
+    /// The fixed UI contract: action is an int, inputField is a lower-case string
+    /// or null, and origin is "mapping" or "rule".
+    /// </summary>
+    internal static object ProjectDecision(PersonalGenreDecision decision)
+        => new
+        {
+            id = decision.Id,
+            sourceValue = decision.SourceValue,
+            inputField = decision.InputField?.ToString().ToLowerInvariant(),
+            targetTaxonId = decision.TargetTaxonId,
+            action = (int)decision.Action,
+            origin = decision.Origin,
+            priority = decision.Priority,
+            enabled = decision.Enabled
+        };
 
     [HttpGet("configuration/export")]
     public async Task<IActionResult> ExportConfiguration(CancellationToken cancellationToken)
@@ -414,9 +761,10 @@ public sealed class PersonalGenreApiController : ControllerBase
     /// side effect; the write stays where it already was, in an enabled AutoTag run.
     /// </remarks>
     [HttpGet("tracks/{trackId:long}/cleanup-preview")]
-    public async Task<IActionResult> GetCleanupPreview(long trackId, CancellationToken cancellationToken)
+    public async Task<IActionResult> GetCleanupPreview(
+        long trackId, CancellationToken cancellationToken, [FromQuery] string? profileId = null)
     {
-        var preview = await _service.GetCleanupPreviewAsync(trackId, cancellationToken);
+        var preview = await _service.GetCleanupPreviewAsync(trackId, cancellationToken, profileId);
         return preview is null ? NotFound() : Ok(preview);
     }
 
@@ -479,4 +827,55 @@ public sealed class PersonalGenreSettingsRequest
     public List<PersonalGenreTermEdit>? TermEdits { get; set; }
 
     public List<PersonalGenreSpellingConvention>? SpellingConventions { get; set; }
+
+    public bool? AdvancedCompositeNormalization { get; set; }
+
+    public List<PersonalGenreSplitRule>? SplitRules { get; set; }
+
+    public List<PersonalGenreConsolidation>? Consolidations { get; set; }
+
+    /// <summary>
+    /// The revision returned by the last GET. When supplied, the write is rejected
+    /// with 409 if another tab or host saved in the meantime.
+    /// </summary>
+    public string? ExpectedRevision { get; set; }
+}
+
+/// <summary>
+/// The write shape for one Style Construction decision. Id zero creates, a
+/// positive id updates. A null inputField means the decision applies in any
+/// field; action uses the existing mapping-action numbers (0-3).
+/// </summary>
+public sealed class PersonalGenreDecisionRequest
+{
+    public long Id { get; set; }
+
+    public string? SourceValue { get; set; }
+
+    public string? InputField { get; set; }
+
+    public string? TargetTaxonId { get; set; }
+
+    public int Action { get; set; }
+
+    /// <summary>"mapping" for an interpretation, "rule" for an explicit override.</summary>
+    public string? Origin { get; set; }
+
+    public int Priority { get; set; } = 100;
+
+    public bool? Enabled { get; set; }
+}
+
+/// <summary>A decision about one proposed combined-value split.</summary>
+public sealed class PersonalGenreCompositeProposalDecision
+{
+    public string? Signature { get; set; }
+}
+
+/// <summary>A value the user is adding to one of the closed pickers.</summary>
+public sealed class PersonalGenreVocabularyOptionRequest
+{
+    public string? Kind { get; set; }
+    public string? Slug { get; set; }
+    public string? Name { get; set; }
 }

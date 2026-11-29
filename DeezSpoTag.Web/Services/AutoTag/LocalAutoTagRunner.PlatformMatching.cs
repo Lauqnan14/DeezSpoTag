@@ -114,7 +114,7 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
     /// </summary>
     private static bool IsForeignFallbackResult(
         string provider,
-        IReadOnlyDictionary<string, List<string>>? other)
+        Dictionary<string, List<string>>? other)
     {
         if (other is null
             || !other.TryGetValue("SHAZAM_MATCH_PROVIDER", out var values)
@@ -196,6 +196,18 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
         AutoTagFileRunContext context,
         AutoTagAudioInfo info)
     {
+        // Tagging through Boomplay is disabled until its API gap is fixed. This guard
+        // sits ahead of prepared matches and the match cache so a stored profile or a
+        // direct API run cannot bypass the disabled provider.
+        if (!BoomplayAutoTagFeature.Enabled
+            && string.Equals(context.Platform, BoomplayPlatform, StringComparison.OrdinalIgnoreCase))
+        {
+            context.MatchFailureOutcome = "disabled";
+            context.MatchFailureMessage = "Boomplay tagging is disabled.";
+            context.LogCallback($"onetagger_autotag: {context.Platform} skipped; provider disabled");
+            return null;
+        }
+
         if (context.Plan.PreparedExternalFiles.Contains(context.FileIndex)
             && context.Plan.ExternalMatchResults.TryGetValue((context.FileIndex, context.Platform), out var prepared))
         {
@@ -239,8 +251,7 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
                     Config = context.Plan.Config,
                     Settings = context.Plan.Settings,
                     MatchingConfig = context.Plan.MatchingConfig,
-                    ShazamCache = context.Plan.ShazamCache,
-                    IsManualEnrichment = IsManualEnrichment(context.Plan.Config)
+                    ShazamCache = context.Plan.ShazamCache
                 });
             if (match == null)
             {
@@ -250,7 +261,7 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             _logger.LogWarning(ex, "AutoTag platform {Platform} failed for {File}", SanitizeLogValue(context.Platform), SanitizeLogValue(context.File));
-            context.MatchFailureOutcome = IsProviderNotConfigured(ex) ? "not_configured" : "provider_error";
+            context.MatchFailureOutcome = IsProviderNotConfigured(ex) ? "not_configured" : ProviderErrorOutcome;
             context.MatchFailureMessage = ex.Message;
             return null;
         }
@@ -289,7 +300,7 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
             || (ex is OperationCanceledException && !context.Token.IsCancellationRequested))
         {
             context.Token.ThrowIfCancellationRequested();
-            timeoutSource.Cancel();
+            await timeoutSource.CancelAsync().ConfigureAwait(false);
             ObserveBackgroundTask(matchTask);
             var openedCircuit = NotePlatformMatchTimeout(context.JobMatchCache, context.Platform);
             context.MatchFailureOutcome = "provider_timeout";
@@ -370,14 +381,95 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
         var returnedProviderReleaseId = capturedIdentity.ValueFor(ProviderIdentityField.ReleaseId);
         var providerReleaseIdIsValid = returnedProviderReleaseId is null
             || IsPlatformReleaseIdShapeValid(context.Platform, returnedProviderReleaseId);
+        if (!ValidateResolvedMatch(
+                context,
+                info,
+                validationInfo,
+                match,
+                providerReleaseIdIsValid,
+                usedShazamForStatus,
+                tagPlan))
+        {
+            return;
+        }
+
+        EmitTaggingStatus(context, match.Accuracy, usedShazamForStatus);
+
+        try
+        {
+            var isManualEnrichment = IsManualEnrichment(context.Plan.Config);
+            var (originalFile, presentBefore) = await PrepareResolvedMatchForWriteAsync(
+                context,
+                info,
+                validationInfo,
+                match,
+                isManualEnrichment,
+                tagPlan.Eligible).ConfigureAwait(false);
+            context.Plan.FrozenManualReleases.TryGetValue(context.FileIndex, out var frozenRelease);
+            await PopulateResolvedMatchOptionalDetailsAsync(
+                context,
+                info,
+                match,
+                frozenRelease,
+                isManualEnrichment).ConfigureAwait(false);
+            var returnedTags = await WriteAndVerifyResolvedMatchAsync(
+                context,
+                match,
+                tagPlan).ConfigureAwait(false);
+            if (isManualEnrichment)
+            {
+                await EnsureManualArtistArtworkAsync(context, info, match.Track).ConfigureAwait(false);
+            }
+
+            context.Plan.TaggedByAnyPlatform.Add(originalFile);
+            context.Plan.TaggedByAnyPlatform.Add(context.File);
+            context.Plan.TaggedFileIndices.Add(context.FileIndex);
+            var writtenTags = returnedTags
+                .Where(tag => ShouldOverwriteTag(context.Plan.Config, tag) || !presentBefore.Contains(tag))
+                .ToHashSet();
+            var missingTags = tagPlan.Eligible
+                .Where(tag => !returnedTags.Contains(tag))
+                .ToHashSet();
+            var outcome = writtenTags.Count > 0 ? "tagged" : "matched_no_changes";
+            EmitTaggedStatus(
+                context,
+                new StatusEmissionDetails
+                {
+                    Message = outcome == "matched_no_changes" ? "provider matched but supplied no new eligible values" : null,
+                    Accuracy = match.Accuracy,
+                    UsedShazam = usedShazamForStatus,
+                    Outcome = outcome,
+                    TagPlan = tagPlan,
+                    Match = match,
+                    ReturnedTags = returnedTags,
+                    WrittenTags = writtenTags,
+                    MissingTags = missingTags
+                });
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException && ex is not AutoTagRunPausedException)
+        {
+            _logger.LogWarning(ex, "AutoTag failed for {File} on {Platform}", SanitizeLogValue(context.File), SanitizeLogValue(context.Platform));
+            EmitErrorStatus(context, ex.Message, usedShazamForStatus, ProviderErrorOutcome, tagPlan, match);
+        }
+    }
+
+    private static bool ValidateResolvedMatch(
+        AutoTagFileRunContext context,
+        AutoTagAudioInfo info,
+        AutoTagAudioInfo validationInfo,
+        AutoTagMatchResult match,
+        bool providerReleaseIdIsValid,
+        bool usedShazamForStatus,
+        ProviderTagPlan tagPlan)
+    {
         var isManualEnrichment = IsManualEnrichment(context.Plan.Config);
         if (string.Equals(context.Platform, BoomplayPlatform, StringComparison.OrdinalIgnoreCase))
         {
             var boomplayGuardReason = EvaluateBoomplayReliabilityGuard(validationInfo, match, context.Plan.MatchingConfig);
             if (!string.IsNullOrWhiteSpace(boomplayGuardReason))
             {
-                EmitSkippedStatus(context, boomplayGuardReason, usedShazamForStatus, "rejected", tagPlan);
-                return;
+                EmitSkippedStatus(context, boomplayGuardReason, usedShazamForStatus, RejectedOutcome, tagPlan);
+                return false;
             }
         }
 
@@ -395,29 +487,14 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
                 usedShazamForStatus,
                 tagPlan,
                 match);
-            return;
+            return false;
         }
 
         context.Plan.FrozenManualReleases.TryGetValue(context.FileIndex, out var frozenRelease);
-        if (isManualEnrichment && frozenRelease != null)
+        if (isManualEnrichment && frozenRelease != null
+            && !ApplyFrozenReleaseGuard(context, frozenRelease, match, usedShazamForStatus, tagPlan))
         {
-            var frozenMismatch = EvaluateGlobalMismatchGuard(
-                frozenRelease.ToAudioInfo(),
-                match,
-                context.Plan.MatchingConfig);
-            if (!string.IsNullOrWhiteSpace(frozenMismatch)
-                || !AlbumsReferToSameRelease(frozenRelease.Album, match.Track.Album))
-            {
-                EmitSkippedStatus(
-                    context,
-                    frozenMismatch ?? "provider release conflicts with the frozen manual-enrichment release",
-                    usedShazamForStatus,
-                    outcome: "rejected",
-                    tagPlan: tagPlan);
-                return;
-            }
-
-            frozenRelease.ApplyTo(match.Track);
+            return false;
         }
 
         var validationBasis = HasTrustworthyEmbeddedIdentity(validationInfo, context.File)
@@ -431,22 +508,14 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
             treatSourceAsUntrusted: !HasTrustworthyEmbeddedIdentity(validationInfo, context.File));
         if (!string.IsNullOrWhiteSpace(mismatchReason))
         {
-            if (string.Equals(context.Platform, ShazamPlatform, StringComparison.OrdinalIgnoreCase))
-            {
-                EmitReviewStatus(
-                    context,
-                    mismatchReason,
-                    usedShazamForStatus,
-                    AutoTagReviewMetadata.FromMatch(validationInfo, match.Track),
-                    "rejected",
-                    tagPlan,
-                    match);
-                context.Plan.ReviewedFiles.Add(context.File);
-                return;
-            }
-
-            EmitSkippedStatus(context, mismatchReason, usedShazamForStatus, "rejected", tagPlan);
-            return;
+            EmitResolvedMismatchStatus(
+                context,
+                validationInfo,
+                match,
+                mismatchReason,
+                usedShazamForStatus,
+                tagPlan);
+            return false;
         }
 
         // Album/folder-aware edition handling: when the file's album and the matched
@@ -457,229 +526,349 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
         var editionConflict = PreserveAlbumEditionIdentity(validationBasis, match.Track);
         if (editionConflict && context.Plan.Config.EditionConflictReview == true)
         {
+            if (match.ProviderIdentity is not { } capturedIdentity)
+            {
+                return false;
+            }
+
             ApplyAlbumIdentityConsensus(
                 context,
                 validationBasis,
                 match.Track,
                 capturedIdentity,
                 hasAuthoritativeProviderResult: providerReleaseIdIsValid);
-            var editionMessage = "album edition conflict: file and provider describe different editions of the same album";
             EmitReviewStatus(
                 context,
-                editionMessage,
+                "album edition conflict: file and provider describe different editions of the same album",
                 usedShazamForStatus,
                 AutoTagReviewMetadata.FromMatch(validationInfo, match.Track),
-                "rejected",
+                RejectedOutcome,
+                tagPlan,
+                match);
+            context.Plan.ReviewedFiles.Add(context.File);
+            return false;
+        }
+
+        return true;
+    }
+
+    private static bool ApplyFrozenReleaseGuard(
+        AutoTagFileRunContext context,
+        ManualReleaseIdentity frozenRelease,
+        AutoTagMatchResult match,
+        bool usedShazamForStatus,
+        ProviderTagPlan tagPlan)
+    {
+        var frozenMismatch = EvaluateGlobalMismatchGuard(
+            frozenRelease.ToAudioInfo(),
+            match,
+            context.Plan.MatchingConfig);
+        if (!string.IsNullOrWhiteSpace(frozenMismatch)
+            || !AlbumsReferToSameRelease(frozenRelease.Album, match.Track.Album))
+        {
+            EmitSkippedStatus(
+                context,
+                frozenMismatch ?? "provider release conflicts with the frozen manual-enrichment release",
+                usedShazamForStatus,
+                outcome: RejectedOutcome,
+                tagPlan: tagPlan);
+            return false;
+        }
+
+        frozenRelease.ApplyTo(match.Track);
+        return true;
+    }
+
+    private static void EmitResolvedMismatchStatus(
+        AutoTagFileRunContext context,
+        AutoTagAudioInfo validationInfo,
+        AutoTagMatchResult match,
+        string mismatchReason,
+        bool usedShazamForStatus,
+        ProviderTagPlan tagPlan)
+    {
+        if (string.Equals(context.Platform, ShazamPlatform, StringComparison.OrdinalIgnoreCase))
+        {
+            EmitReviewStatus(
+                context,
+                mismatchReason,
+                usedShazamForStatus,
+                AutoTagReviewMetadata.FromMatch(validationInfo, match.Track),
+                RejectedOutcome,
                 tagPlan,
                 match);
             context.Plan.ReviewedFiles.Add(context.File);
             return;
         }
 
-        EmitTaggingStatus(context, match.Accuracy, usedShazamForStatus);
+        EmitSkippedStatus(context, mismatchReason, usedShazamForStatus, RejectedOutcome, tagPlan);
+    }
 
-        try
+    private async Task<(string OriginalFile, HashSet<SupportedTag> PresentBefore)> PrepareResolvedMatchForWriteAsync(
+        AutoTagFileRunContext context,
+        AutoTagAudioInfo info,
+        AutoTagAudioInfo validationInfo,
+        AutoTagMatchResult match,
+        bool isManualEnrichment,
+        HashSet<SupportedTag> eligibleTags)
+    {
+        var capturedIdentity = match.ProviderIdentity
+            ?? throw new InvalidOperationException("A resolved match must have a captured provider identity.");
+        var validationBasis = HasTrustworthyEmbeddedIdentity(validationInfo, context.File)
+            ? validationInfo
+            : info;
+        var originalFile = context.File;
+        PreserveSourceTitleWording(validationBasis, match.Track);
+        PreserveRicherArtistCreditsFromSource(info, match.Track, context.Plan.Settings);
+        ApplyFolderContextGuards(context.File, context.Plan.TargetPath, match.Track);
+        var capturedReleaseId = capturedIdentity.ValueFor(ProviderIdentityField.ReleaseId);
+        var providerReleaseIdIsValid = capturedReleaseId is null
+            || IsPlatformReleaseIdShapeValid(context.Platform, capturedReleaseId);
+        ApplyAlbumIdentityConsensus(
+            context,
+            validationBasis,
+            match.Track,
+            capturedIdentity,
+            hasAuthoritativeProviderResult: providerReleaseIdIsValid);
+        match.ProviderIdentity = MergeEstablishedIdentity(match.Track, capturedIdentity, context.Platform);
+        if (isManualEnrichment && !context.Plan.FrozenManualReleases.ContainsKey(context.FileIndex))
         {
-            var originalFile = context.File;
-            PreserveSourceTitleWording(validationBasis, match.Track);
-            PreserveRicherArtistCreditsFromSource(info, match.Track, context.Plan.Settings);
-            ApplyFolderContextGuards(context.File, context.Plan.TargetPath, match.Track);
-            ApplyAlbumIdentityConsensus(
-                context,
-                validationBasis,
+            context.Plan.FrozenManualReleases[context.FileIndex] = ManualReleaseIdentity.FromTrack(match.Track);
+        }
+
+        if (!isManualEnrichment
+            || !context.Plan.MaterializedManualPaths.TryGetValue(context.FileIndex, out var materializedPath))
+        {
+            materializedPath = MaterializeFileToTemplatePath(
+                context.File,
                 match.Track,
-                capturedIdentity,
-                hasAuthoritativeProviderResult: providerReleaseIdIsValid);
-            match.ProviderIdentity = MergeEstablishedIdentity(match.Track, capturedIdentity, context.Platform);
-            if (isManualEnrichment && frozenRelease == null)
+                context.Plan.Config,
+                context.Plan.Settings,
+                context.Plan.TagSettings,
+                context.Plan.AlbumReleaseContexts.TryGetValue(context.FileIndex, out var albumContext)
+                    ? albumContext.AlbumRoot
+                    : null);
+            if (isManualEnrichment)
             {
-                frozenRelease = ManualReleaseIdentity.FromTrack(match.Track);
-                context.Plan.FrozenManualReleases[context.FileIndex] = frozenRelease;
+                context.Plan.MaterializedManualPaths[context.FileIndex] = materializedPath;
+                PersistManualMaterializedTargetPath(
+                    context.Plan,
+                    context.File,
+                    materializedPath);
             }
-            if (!isManualEnrichment
-                || !context.Plan.MaterializedManualPaths.TryGetValue(context.FileIndex, out var materializedPath))
-            {
-                materializedPath = MaterializeFileToTemplatePath(
+        }
+
+        if (!isManualEnrichment)
+        {
+            TransferShazamRecognitionCache(context.Plan, context.File, materializedPath);
+        }
+
+        context.File = materializedPath;
+        context.Plan.Files[context.FileIndex] = context.File;
+        if (context.Plan.Config.GenreIntelligence?.Enabled == true && originalFile != materializedPath)
+        {
+            using var evidenceScope = _serviceScopeFactory.CreateScope();
+            var evidenceStore = evidenceScope.ServiceProvider.GetRequiredService<DeezSpoTag.Services.Genre.PersonalGenreStore>();
+            // The file has already moved: carry the pre-AutoTag snapshot to the
+            // new path even if cancellation arrived during materialisation, then
+            // honour the token. Losing it would erase the user's original values.
+            await evidenceStore.CopyAutoTagCheckpointAsync(
+                context.Plan.JobId,
+                originalFile,
+                materializedPath,
+                CancellationToken.None).ConfigureAwait(false);
+        }
+
+        // The captured payload only becomes a confirmed identity once the match passed
+        // validation: fallback, inherited, shape-only and rejected matches never do.
+        context.Plan.RecordConfirmedProviderIdentity(context.FileIndex, capturedIdentity);
+        var presentBefore = CapturePresentTags(context.File, context.Plan.Config, context.Platform, eligibleTags);
+        return (originalFile, presentBefore);
+    }
+
+    private async Task PopulateResolvedMatchOptionalDetailsAsync(
+        AutoTagFileRunContext context,
+        AutoTagAudioInfo info,
+        AutoTagMatchResult match,
+        ManualReleaseIdentity? frozenRelease,
+        bool isManualEnrichment)
+    {
+        await RunBoundedOptionalStepAsync(
+            context,
+            "artwork fallback",
+            ArtworkFallbackTimeout,
+            stepToken => EnsureArtworkFallbackAsync(context, info, match.Track, stepToken)).ConfigureAwait(false);
+        if (isManualEnrichment && frozenRelease != null)
+        {
+            frozenRelease.Art ??= match.Track.Art;
+            frozenRelease.ApplyTo(match.Track);
+        }
+
+        if (ShouldRequestAnyLyrics(context.Plan.Config, context.Plan.Settings))
+        {
+            await RunBoundedOptionalStepAsync(
+                context,
+                "lyrics",
+                LyricsResolutionTimeout,
+                stepToken => PopulatePlatformLyricsAsync(
+                    new PlatformLyricsContext(
+                        context.Platform,
+                        context.File,
+                        match.Track,
+                        context.Plan.Config,
+                        context.Plan.Settings,
+                        ProviderTrackId: null,
+                        ConfirmedIdentity: context.Plan.TryGetConfirmedProviderIdentity(
+                            context.FileIndex,
+                            context.Platform,
+                            out var confirmed)
+                            ? confirmed
+                            : null),
+                    stepToken)).ConfigureAwait(false);
+        }
+
+        if (context.Plan.AttemptedAppleExtras.Add(context.FileIndex))
+        {
+            await RunBoundedOptionalStepAsync(
+                context,
+                "Apple extras",
+                AppleExtrasTimeout,
+                stepToken => PopulateAppleExtrasAsync(
+                    context.Platform,
                     context.File,
                     match.Track,
                     context.Plan.Config,
                     context.Plan.Settings,
-                    context.Plan.TagSettings,
-                    context.Plan.AlbumReleaseContexts.TryGetValue(context.FileIndex, out var albumContext)
-                        ? albumContext.AlbumRoot
-                        : null);
-                if (isManualEnrichment)
-                {
-                    context.Plan.MaterializedManualPaths[context.FileIndex] = materializedPath;
-                    PersistManualMaterializedTargetPath(
-                        context.Plan,
-                        context.File,
-                        materializedPath);
-                }
-            }
-            if (!isManualEnrichment) TransferShazamRecognitionCache(context.Plan, context.File, materializedPath);
-            context.File = materializedPath;
-            context.Plan.Files[context.FileIndex] = context.File;
-            if (context.Plan.Config.GenreIntelligence?.Enabled == true && originalFile != materializedPath)
-            {
-                using var evidenceScope = _serviceScopeFactory.CreateScope();
-                var evidenceStore = evidenceScope.ServiceProvider.GetRequiredService<DeezSpoTag.Services.Genre.PersonalGenreStore>();
-                // The file has already moved: carry the pre-AutoTag snapshot to the
-                // new path even if cancellation arrived during materialisation, then
-                // honour the token. Losing it would erase the user's original values.
-                await evidenceStore.CopyAutoTagCheckpointAsync(context.Plan.JobId, originalFile, materializedPath, CancellationToken.None);
-            }
-            // The captured payload only becomes a confirmed identity once the match passed
-            // validation: fallback, inherited, shape-only and rejected matches never do.
-            context.Plan.RecordConfirmedProviderIdentity(context.FileIndex, capturedIdentity);
-            var presentBefore = CapturePresentTags(context.File, context.Plan.Config, context.Platform, tagPlan.Eligible);
-            await RunBoundedOptionalStepAsync(
-                context,
-                "artwork fallback",
-                ArtworkFallbackTimeout,
-                stepToken => EnsureArtworkFallbackAsync(context, info, match.Track, stepToken));
-            if (isManualEnrichment && frozenRelease != null)
-            {
-                frozenRelease.Art ??= match.Track.Art;
-                frozenRelease.ApplyTo(match.Track);
-            }
-            if (ShouldRequestAnyLyrics(context.Plan.Config, context.Plan.Settings))
-            {
-                await RunBoundedOptionalStepAsync(
-                    context,
-                    "lyrics",
-                    LyricsResolutionTimeout,
-                    stepToken => PopulatePlatformLyricsAsync(
-                        context.Platform,
-                        context.File,
-                        match.Track,
-                        context.Plan.Config,
-                        context.Plan.Settings,
-                        stepToken,
-                        providerTrackId: null,
-                        confirmedIdentity: context.Plan.TryGetConfirmedProviderIdentity(
-                            context.FileIndex,
-                            context.Platform,
-                            out var confirmed)
-                                ? confirmed
-                                : null));
-            }
-            if (context.Plan.AttemptedAppleExtras.Add(context.FileIndex))
-            {
-                await RunBoundedOptionalStepAsync(
-                    context,
-                    "Apple extras",
-                    AppleExtrasTimeout,
-                    stepToken => PopulateAppleExtrasAsync(
-                        context.Platform,
-                        context.File,
-                        match.Track,
-                        context.Plan.Config,
-                        context.Plan.Settings,
-                        stepToken,
-                        confirmedIdentity: context.Plan.TryGetConfirmedProviderIdentity(
-                            context.FileIndex,
-                            AppleProvider,
-                            out var confirmedApple)
-                                ? confirmedApple
-                                : null));
-            }
-            await RunBoundedOptionalStepAsync(
-                context,
-                "artist metadata",
-                LyricsResolutionTimeout,
-                stepToken => PopulateArtistMetadataAsync(match.Track, stepToken, context.Platform, context.File,
-                    context.Plan.TagSettings.SingleAlbumArtist
-                    || string.Equals(context.Plan.TagSettings.MultiArtistSeparator, MultiArtistSeparatorNothing, StringComparison.OrdinalIgnoreCase)));
-            if (!context.Plan.SharedSongDetailTags.TryGetValue(context.FileIndex, out var provisionalDetails))
-                context.Plan.SharedSongDetailTags[context.FileIndex] = provisionalDetails = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            // Snapshot native fields before adding optional shared values. Only a later native
-            // result may replace fields this run provisionally filled from Shazam.
-            var nativeDetailKeys = CollectAutoTagTags(match.Track).Where(SharedSongDetailKeys.Contains).ToHashSet(StringComparer.OrdinalIgnoreCase);
-            var writeConfig = BuildSharedDetailsWriteConfig(context.Plan.Config, provisionalDetails, match.Track);
-            var addedDetails = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            if (await GetSharedSongDetailsAsync(context) is { } songDetails)
-            {
-                var eligibleDetails = string.Equals(context.Platform, ShazamPlatform, StringComparison.OrdinalIgnoreCase)
-                    ? context.Plan.Config.Tags.Where(SharedSongDetailKeys.Contains).ToHashSet(StringComparer.OrdinalIgnoreCase)
-                    : MissingSharedDetailKeys(context);
-                addedDetails = MergeSharedSongDetails(match.Track, songDetails, eligibleDetails);
-            }
-            var writeResult = await TagFileAsync(
-                context.File,
-                match.Track,
-                context.Plan.TagSettings,
-                writeConfig,
-                context.Plan.Settings,
-                context.Platform,
-                match.ProviderIdentity,
-                context.Token);
-            var returnedTags = ResolveReturnedEligibleTags(match.Track, tagPlan, match.ProviderIdentity);
-            returnedTags.IntersectWith(writeResult.AttemptedTags);
-            var persistenceFailures = VerifyPersistedTags(
-                context.File,
-                context.Plan.Config,
-                context.Platform,
-                match.Track,
-                match.ProviderIdentity,
-                returnedTags);
-            if (!context.Plan.NativeSongDetailTags.TryGetValue(context.FileIndex, out var nativeOwners))
-                context.Plan.NativeSongDetailTags[context.FileIndex] = nativeOwners = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (var key in nativeDetailKeys.Concat(addedDetails).Distinct(StringComparer.OrdinalIgnoreCase))
-            {
-                if (!SupportedTagMap.TryGetValue(key, out var tag) || !returnedTags.Contains(tag) || persistenceFailures.Contains(tag)) continue;
-                if (nativeDetailKeys.Contains(key) || string.Equals(context.Platform, ShazamPlatform, StringComparison.OrdinalIgnoreCase))
-                {
-                    provisionalDetails.Remove(key);
-                    nativeOwners.Add(key);
-                }
-                else provisionalDetails.Add(key);
-            }
-            if (persistenceFailures.Remove(SupportedTag.AlbumArt))
-            {
-                returnedTags.Remove(SupportedTag.AlbumArt);
-                context.LogCallback(
-                    $"onetagger_autotag: {context.Platform} artwork was not persisted; retaining provider metadata and reporting artwork as missing");
-            }
-            if (persistenceFailures.Remove(SupportedTag.OtherTags))
-            {
-                returnedTags.Remove(SupportedTag.OtherTags);
-                context.LogCallback(
-                    $"onetagger_autotag: {context.Platform} extra tags were not persisted; identity tags were kept");
-            }
-            if (persistenceFailures.Count > 0)
-            {
-                throw new IOException($"Metadata persistence verification failed for: {string.Join(", ", persistenceFailures.Select(ToTagKey))}.");
-            }
-            if (isManualEnrichment)
-            {
-                await EnsureManualArtistArtworkAsync(context, info, match.Track);
-            }
-            context.Plan.TaggedByAnyPlatform.Add(originalFile);
-            context.Plan.TaggedByAnyPlatform.Add(context.File);
-            context.Plan.TaggedFileIndices.Add(context.FileIndex);
-            var writtenTags = returnedTags
-                .Where(tag => ShouldOverwriteTag(context.Plan.Config, tag) || !presentBefore.Contains(tag))
-                .ToHashSet();
-            var missingTags = tagPlan.Eligible
-                .Where(tag => !returnedTags.Contains(tag))
-                .ToHashSet();
-            var outcome = writtenTags.Count > 0 ? "tagged" : "matched_no_changes";
-            EmitTaggedStatus(
-                context,
-                match.Accuracy,
-                usedShazamForStatus,
-                outcome,
-                tagPlan,
-                match,
-                returnedTags,
-                writtenTags,
-                missingTags);
+                    stepToken,
+                    confirmedIdentity: context.Plan.TryGetConfirmedProviderIdentity(
+                        context.FileIndex,
+                        AppleProvider,
+                        out var confirmedApple)
+                            ? confirmedApple
+                            : null)).ConfigureAwait(false);
         }
-        catch (Exception ex) when (ex is not OperationCanceledException && ex is not AutoTagRunPausedException)
+
+        await RunBoundedOptionalStepAsync(
+            context,
+            "artist metadata",
+            LyricsResolutionTimeout,
+            stepToken => PopulateArtistMetadataAsync(
+                match.Track,
+                context.Platform,
+                context.File,
+                context.Plan.TagSettings.SingleAlbumArtist
+                    || string.Equals(context.Plan.TagSettings.MultiArtistSeparator, MultiArtistSeparatorNothing, StringComparison.OrdinalIgnoreCase),
+                stepToken)).ConfigureAwait(false);
+    }
+
+    private async Task<HashSet<SupportedTag>> WriteAndVerifyResolvedMatchAsync(
+        AutoTagFileRunContext context,
+        AutoTagMatchResult match,
+        ProviderTagPlan tagPlan)
+    {
+        if (!context.Plan.SharedSongDetailTags.TryGetValue(context.FileIndex, out var provisionalDetails))
         {
-            _logger.LogWarning(ex, "AutoTag failed for {File} on {Platform}", SanitizeLogValue(context.File), SanitizeLogValue(context.Platform));
-            EmitErrorStatus(context, ex.Message, usedShazamForStatus, "provider_error", tagPlan, match);
+            context.Plan.SharedSongDetailTags[context.FileIndex] = provisionalDetails = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        }
+
+        // Snapshot native fields before adding optional shared values. Only a later native
+        // result may replace fields this run provisionally filled from Shazam.
+        var nativeDetailKeys = CollectAutoTagTags(match.Track)
+            .Where(SharedSongDetailKeys.Contains)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var writeConfig = BuildSharedDetailsWriteConfig(context.Plan.Config, provisionalDetails, match.Track);
+        var addedDetails = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (await GetSharedSongDetailsAsync(context).ConfigureAwait(false) is { } songDetails)
+        {
+            var eligibleDetails = string.Equals(context.Platform, ShazamPlatform, StringComparison.OrdinalIgnoreCase)
+                ? context.Plan.Config.Tags.Where(SharedSongDetailKeys.Contains).ToHashSet(StringComparer.OrdinalIgnoreCase)
+                : MissingSharedDetailKeys(context);
+            addedDetails = MergeSharedSongDetails(match.Track, songDetails, eligibleDetails);
+        }
+
+        var writeResult = await TagFileAsync(
+            new TagFileWriteRequest
+            {
+                FilePath = context.File,
+                Track = match.Track,
+                TagSettings = context.Plan.TagSettings,
+                Config = writeConfig,
+                Settings = context.Plan.Settings,
+                PlatformId = context.Platform,
+                ProviderIdentity = match.ProviderIdentity
+            },
+            context.Token).ConfigureAwait(false);
+        var returnedTags = ResolveReturnedEligibleTags(match.Track, tagPlan, match.ProviderIdentity);
+        returnedTags.IntersectWith(writeResult.AttemptedTags);
+        var persistenceFailures = VerifyPersistedTags(
+            context.File,
+            context.Plan.Config,
+            context.Platform,
+            match.Track,
+            match.ProviderIdentity,
+            returnedTags);
+        UpdateSharedDetailOwnership(
+            context,
+            nativeDetailKeys,
+            addedDetails,
+            returnedTags,
+            persistenceFailures,
+            provisionalDetails);
+
+        if (persistenceFailures.Remove(SupportedTag.AlbumArt))
+        {
+            returnedTags.Remove(SupportedTag.AlbumArt);
+            context.LogCallback(
+                $"onetagger_autotag: {context.Platform} artwork was not persisted; retaining provider metadata and reporting artwork as missing");
+        }
+
+        if (persistenceFailures.Remove(SupportedTag.OtherTags))
+        {
+            returnedTags.Remove(SupportedTag.OtherTags);
+            context.LogCallback(
+                $"onetagger_autotag: {context.Platform} extra tags were not persisted; identity tags were kept");
+        }
+
+        if (persistenceFailures.Count > 0)
+        {
+            throw new IOException($"Metadata persistence verification failed for: {string.Join(", ", persistenceFailures.Select(ToTagKey))}.");
+        }
+
+        return returnedTags;
+    }
+
+    private static void UpdateSharedDetailOwnership(
+        AutoTagFileRunContext context,
+        HashSet<string> nativeDetailKeys,
+        HashSet<string> addedDetails,
+        HashSet<SupportedTag> returnedTags,
+        HashSet<SupportedTag> persistenceFailures,
+        HashSet<string> provisionalDetails)
+    {
+        if (!context.Plan.NativeSongDetailTags.TryGetValue(context.FileIndex, out var nativeOwners))
+        {
+            context.Plan.NativeSongDetailTags[context.FileIndex] = nativeOwners = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        }
+
+        foreach (var key in nativeDetailKeys.Concat(addedDetails).Distinct(StringComparer.OrdinalIgnoreCase))
+        {
+            if (!SupportedTagMap.TryGetValue(key, out var tag)
+                || !returnedTags.Contains(tag)
+                || persistenceFailures.Contains(tag))
+            {
+                continue;
+            }
+
+            if (nativeDetailKeys.Contains(key)
+                || string.Equals(context.Platform, ShazamPlatform, StringComparison.OrdinalIgnoreCase))
+            {
+                provisionalDetails.Remove(key);
+                nativeOwners.Add(key);
+            }
+            else
+            {
+                provisionalDetails.Add(key);
+            }
         }
     }
 
@@ -881,6 +1070,12 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
         PlatformMatchContext context,
         CancellationToken token)
     {
+        if (!BoomplayAutoTagFeature.Enabled
+            && string.Equals(platform, BoomplayPlatform, StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+
         var enableLyrics = ShouldRequestAnyLyrics(context.Config, context.Settings);
         var hasLyricsSidecar = enableLyrics && LyricsSidecarsSatisfyPreference(context.FilePath, context.Config, context.Settings);
         var beatportReleaseMeta = HasAnyTags(context.Config, AlbumArtistTag, TrackTotalTag);
@@ -940,7 +1135,7 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
             case "lastfm":
                 return await _lastFmMatcher.MatchAsync(info, LoadConfig(context.Config.Custom, "lastfm", new LastFmConfig()), token);
             case ShazamPlatform:
-                return await MatchShazamAsync(context.FilePath, info, context.Config, context.Settings, context.MatchingConfig, context.ShazamCache, token);
+                return await MatchShazamAsync(context.FilePath, info, context.Config, context.MatchingConfig, context.ShazamCache, token);
             default:
                 return null;
         }
@@ -1269,7 +1464,7 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
     private static string? ToMusicBrainzShapedId(string? value)
         => Guid.TryParse(value, out _) ? value : null;
 
-    private static IReadOnlyList<string> NormalizeIdentityList(IReadOnlyList<string>? values)
+    private static List<string> NormalizeIdentityList(IReadOnlyList<string>? values)
     {
         if (values is not { Count: > 0 })
         {

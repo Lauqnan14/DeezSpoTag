@@ -3,11 +3,17 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
 using System.Threading.Tasks;
+using DeezSpoTag.Core.Models;
 using DeezSpoTag.Core.Models.Settings;
 using DeezSpoTag.Core.Utils;
 using DeezSpoTag.Services.Genre;
+using DeezSpoTag.Services.Download;
+using DeezSpoTag.Services.Download.Shared;
+using DeezSpoTag.Services.Settings;
 using DeezSpoTag.Web.Services.AutoTag;
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Xunit;
 
 namespace DeezSpoTag.Tests;
@@ -23,6 +29,39 @@ namespace DeezSpoTag.Tests;
 /// </remarks>
 public sealed class GenreIntelligenceSharedAuthorityTest
 {
+    [Fact]
+    public void SpellingConventionsReachTheSharedTrackWriter()
+    {
+        var settings = new DeezSpoTagSettings();
+        settings.GenreNormalization = settings.GenreNormalization with
+        {
+            SpellingConventions = [new GenreSpellingConventionOption("hiphop", "HipHop")]
+        };
+        var track = new Track { Album = new Album("Album") { Genre = ["kenyan hip hop"] } };
+
+        track.ApplySettings(settings);
+
+        Assert.Equal(["kenyan HipHop"], track.Album.Genre);
+    }
+
+    [Fact]
+    public void DownloadEngineKeepsTheProviderAwareSettingsServiceRegistration()
+    {
+        // AddDownloadEngine used to register DeezSpoTagSettingsService a second time.
+        // The last DI registration wins, so every host ended up with a service that
+        // had no GenreNormalizationProvider and read only the legacy config file.
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddSingleton<IConfiguration>(new ConfigurationBuilder().Build());
+        services.AddDeezSpoTagQueue();
+        services.AddDownloadEngine();
+
+        var registration = services.Last(descriptor =>
+            descriptor.ServiceType == typeof(DeezSpoTagSettingsService));
+        Assert.NotNull(registration.ImplementationFactory);
+        Assert.Null(registration.ImplementationType);
+    }
+
     // ---------------------------------------------------------------- one block-list authority
 
     [Fact]

@@ -12,6 +12,28 @@
     var defaultLyricsProviderOrder = string.Join(
         ",",
         DeezSpoTag.Services.Download.Utils.LyricsProviderRegistry.DefaultOrder);
+
+    // The remembered tab is rendered server-side so the first paint is already
+    // on the user's chosen tab. The inline fallback below only corrects a value
+    // saved moments before navigation, before the server mirror caught up.
+    var _initialAutotagTab = ViewData["InitialAutotagTab"] as string;
+    Func<string, string> tabClass = target => string.Equals(target, _initialAutotagTab, StringComparison.OrdinalIgnoreCase)
+        ? "nav-link active"
+        : "nav-link";
+    Func<string, string> tabSelected = target => string.Equals(target, _initialAutotagTab, StringComparison.OrdinalIgnoreCase)
+        ? "true"
+        : "false";
+    Func<string, string> paneClass = target => string.Equals(target, _initialAutotagTab, StringComparison.OrdinalIgnoreCase)
+        ? "tab-pane fade show active"
+        : "tab-pane fade";
+    var tpProfiles = "#autotag-profiles-panel";
+    var tpFolders = "#autotag-folders-panel";
+    var tpPlatforms = "#autotag-platforms-panel";
+    var tpStage1 = "#autotag-stage1-panel";
+    var tpStage2 = "#autotag-stage2-panel";
+    var tpStage3 = "#autotag-stage3-panel";
+    var tpGenre = "#autotag-genre-intelligence-panel";
+    var tpTechnical = "#autotag-technical-panel";
 }
 
 @section Styles {
@@ -160,42 +182,42 @@
         <!-- Tabs Navigation -->
         <ul class="nav nav-tabs nav-fill mb-4 ds-mobile-tabs" id="autotagTabs">
             <li class="nav-item">
-                <button class="nav-link active" id="autotag-profiles-tab" data-bs-toggle="tab" data-bs-target="#autotag-profiles-panel" type="button" role="tab">
+                <button class="@tabClass(tpProfiles)" id="autotag-profiles-tab" data-bs-toggle="tab" data-bs-target="#autotag-profiles-panel" type="button" role="tab" aria-selected="@tabSelected(tpProfiles)">
                     <i class="fas fa-layer-group me-2"></i>Profiles
                 </button>
             </li>
             <li class="nav-item">
-                <button class="nav-link" id="autotag-folders-tab" data-bs-toggle="tab" data-bs-target="#autotag-folders-panel" type="button" role="tab">
+                <button class="@tabClass(tpFolders)" id="autotag-folders-tab" data-bs-toggle="tab" data-bs-target="#autotag-folders-panel" type="button" role="tab" aria-selected="@tabSelected(tpFolders)">
                     <i class="fas fa-folder-tree me-2"></i>Folders
                 </button>
             </li>
             <li class="nav-item">
-                <button class="nav-link" id="autotag-platforms-tab" data-bs-toggle="tab" data-bs-target="#autotag-platforms-panel" type="button" role="tab">
+                <button class="@tabClass(tpPlatforms)" id="autotag-platforms-tab" data-bs-toggle="tab" data-bs-target="#autotag-platforms-panel" type="button" role="tab" aria-selected="@tabSelected(tpPlatforms)">
                     <i class="fas fa-globe me-2"></i>Platforms
                 </button>
             </li>
             <li class="nav-item">
-                <button class="nav-link" id="autotag-stage1-tab" data-bs-toggle="tab" data-bs-target="#autotag-stage1-panel" type="button" role="tab">
+                <button class="@tabClass(tpStage1)" id="autotag-stage1-tab" data-bs-toggle="tab" data-bs-target="#autotag-stage1-panel" type="button" role="tab" aria-selected="@tabSelected(tpStage1)">
                     <i class="fas fa-download me-2"></i>Download
                 </button>
             </li>
             <li class="nav-item">
-                <button class="nav-link" id="autotag-stage2-tab" data-bs-toggle="tab" data-bs-target="#autotag-stage2-panel" type="button" role="tab">
+                <button class="@tabClass(tpStage2)" id="autotag-stage2-tab" data-bs-toggle="tab" data-bs-target="#autotag-stage2-panel" type="button" role="tab" aria-selected="@tabSelected(tpStage2)">
                     <i class="fas fa-magic me-2"></i>Enrichment
                 </button>
             </li>
             <li class="nav-item">
-                <button class="nav-link" id="autotag-stage3-tab" data-bs-toggle="tab" data-bs-target="#autotag-stage3-panel" type="button" role="tab">
+                <button class="@tabClass(tpStage3)" id="autotag-stage3-tab" data-bs-toggle="tab" data-bs-target="#autotag-stage3-panel" type="button" role="tab" aria-selected="@tabSelected(tpStage3)">
                     <i class="fas fa-book me-2"></i>Enhancement
                 </button>
             </li>
             <li class="nav-item">
-                <button class="nav-link" id="autotag-genre-intelligence-tab" data-bs-toggle="tab" data-bs-target="#autotag-genre-intelligence-panel" type="button" role="tab" aria-controls="autotag-genre-intelligence-panel" aria-selected="false">
+                <button class="@tabClass(tpGenre)" id="autotag-genre-intelligence-tab" data-bs-toggle="tab" data-bs-target="#autotag-genre-intelligence-panel" type="button" role="tab" aria-controls="autotag-genre-intelligence-panel" aria-selected="@tabSelected(tpGenre)">
                     <i class="fas fa-tags me-2"></i>Genre Intelligence
                 </button>
             </li>
             <li class="nav-item">
-                <button class="nav-link" id="autotag-technical-tab" data-bs-toggle="tab" data-bs-target="#autotag-technical-panel" type="button" role="tab">
+                <button class="@tabClass(tpTechnical)" id="autotag-technical-tab" data-bs-toggle="tab" data-bs-target="#autotag-technical-panel" type="button" role="tab" aria-selected="@tabSelected(tpTechnical)">
                     <i class="fas fa-cog me-2"></i>Technical
                 </button>
             </li>
@@ -204,7 +226,7 @@
 
     <div class="tab-content" id="autotagTabsContent">
         <!-- ==================== TAB 1: PROFILES ==================== -->
-        <div class="tab-pane fade show active" id="autotag-profiles-panel" role="tabpanel">
+        <div class="@paneClass(tpProfiles)" id="autotag-profiles-panel" role="tabpanel">
             <div class="stage-header">
                 <div class="stage-number"><i class="fas fa-layer-group"></i></div>
                 <div class="stage-title">
@@ -249,7 +271,7 @@
         </div>
 
         <!-- ==================== TAB 2: FOLDERS ==================== -->
-        <div class="tab-pane fade" id="autotag-folders-panel" role="tabpanel">
+        <div class="@paneClass(tpFolders)" id="autotag-folders-panel" role="tabpanel">
             <script>
                 window.LibraryFolderQualityOptions = @Html.Raw(System.Text.Json.JsonSerializer.Serialize(
                     DeezSpoTag.Services.Download.QualityCatalog.GetLibraryFolderQualityOptions()
@@ -659,7 +681,7 @@
         </div>
 
         <!-- ==================== TAB 3: DOWNLOAD ==================== -->
-        <div class="tab-pane fade" id="autotag-stage1-panel" role="tabpanel">
+        <div class="@paneClass(tpStage1)" id="autotag-stage1-panel" role="tabpanel">
             <div class="stage-header">
                 <div class="stage-number"><i class="fas fa-download"></i></div>
                 <div class="stage-title">
@@ -747,7 +769,7 @@
         </div>
 
         <!-- ==================== TAB 4: ENRICHMENT ==================== -->
-        <div class="tab-pane fade" id="autotag-stage2-panel" role="tabpanel">
+        <div class="@paneClass(tpStage2)" id="autotag-stage2-panel" role="tabpanel">
             <div class="stage-header">
                 <div class="stage-number"><i class="fas fa-magic"></i></div>
                 <div class="stage-title">
@@ -848,7 +870,7 @@
         </div>
 
         <!-- ==================== TAB 5: ENHANCEMENT ==================== -->
-        <div class="tab-pane fade" id="autotag-stage3-panel" role="tabpanel">
+        <div class="@paneClass(tpStage3)" id="autotag-stage3-panel" role="tabpanel">
             <div class="stage-header">
                 <div class="stage-number"><i class="fas fa-layer-group"></i></div>
                 <div class="stage-title">
@@ -1448,7 +1470,7 @@
         </div>
 
         <!-- ==================== TAB 6: PLATFORMS ==================== -->
-        <div class="tab-pane fade" id="autotag-platforms-panel" role="tabpanel">
+        <div class="@paneClass(tpPlatforms)" id="autotag-platforms-panel" role="tabpanel">
             <div class="stage-header">
                 <div class="stage-number"><i class="fas fa-globe"></i></div>
                 <div class="stage-title">
@@ -1475,42 +1497,16 @@
             </div>
         </div>
 
-        <div class="tab-pane fade" id="autotag-genre-intelligence-panel" role="tabpanel" aria-labelledby="autotag-genre-intelligence-tab">
+        <div class="@paneClass(tpGenre)" id="autotag-genre-intelligence-panel" role="tabpanel" aria-labelledby="autotag-genre-intelligence-tab">
             <div class="stage-header">
                 <div class="stage-number"><i class="fas fa-tags"></i></div>
                 <div class="stage-title"><h5>Genre Intelligence</h5><p>Classify and organise the genre tags in your files. Run settings belong to the loaded profile; vocabulary, mappings and rules are shared.</p></div>
-            </div>
-            <div class="card bg-darker border-secondary mb-4 autotag-quality-background">
-                <div class="card-header"><h5 class="mb-0"><i class="fas fa-sliders me-2"></i>Profile runtime settings</h5></div>
-                <div class="card-body autotag-card-body">
-                    <p class="helper mb-3">For the loaded profile. Use Save Preferences above to save these run settings.</p>
-                    <div class="download-section genre-intelligence-checkbox-grid">
-                        <div class="download-section-title">Execution</div>
-                        <div class="checkbox-group"><input type="checkbox" id="autotagGenreIntelligenceEnabled" /><label for="autotagGenreIntelligenceEnabled">Enable Genre Intelligence as the final AutoTag platform</label></div>
-                    </div>
-                    <div class="download-section">
-                        <div class="download-section-title">Resolution</div>
-                        <div class="download-grid download-grid-3 genre-intelligence-checkbox-grid">
-                            <div class="form-group"><label for="autotagGenreIntelligenceMaxGenres">Retired genre limit</label><input type="number" id="autotagGenreIntelligenceMaxGenres" min="1" max="10" value="3" /><p class="helper mb-0">Kept so older profiles still load. It does not limit cleanup, preview, or the tags written to a file.</p></div>
-                            <div class="checkbox-group"><input type="checkbox" id="autotagGenreIntelligenceProviderFallback" checked /><label for="autotagGenreIntelligenceProviderFallback">Preserve tags the taxonomy does not recognise</label></div>
-                            <div class="checkbox-group"><input type="checkbox" id="autotagGenreIntelligenceIncludeParents" /><label for="autotagGenreIntelligenceIncludeParents">Include parent genres</label></div>
-                        </div>
-                    </div>
-                    <div class="download-section">
-                        <div class="download-section-title">Additional semantic tags</div>
-                        <div class="download-grid download-grid-3 genre-intelligence-checkbox-grid">
-                            <div class="checkbox-group"><input type="checkbox" id="autotagGenreIntelligenceWriteContext" /><label for="autotagGenreIntelligenceWriteContext">Write CONTEXT</label></div>
-                            <div class="checkbox-group"><input type="checkbox" id="autotagGenreIntelligenceWriteScene" /><label for="autotagGenreIntelligenceWriteScene">Write SCENE</label></div>
-                        </div>
-                        <p class="helper mt-3 mb-0">Genre, Style and Language follow the run's selected AutoTag tags. Style and Sub-genre are the same classification: SUBGENRE and similar tags are read as Style and written to the configured Style field. A tag the taxonomy does not recognise is written back to the field it was read from. An enabled field is cleared when the final result for that field is empty. The retired genre-limit value is stored with the profile and is not applied to cleanup or to the file. These options are saved with the profile; enabling them does not run AutoTag immediately.</p>
-                    </div>
-                </div>
             </div>
             @await Html.PartialAsync("_GenreIntelligence")
         </div>
 
         <!-- ==================== TAB 8: TECHNICAL ==================== -->
-        <div class="tab-pane fade" id="autotag-technical-panel" role="tabpanel">
+        <div class="@paneClass(tpTechnical)" id="autotag-technical-panel" role="tabpanel">
             <div class="stage-header">
                 <div class="stage-number"><i class="fas fa-cog"></i></div>
                 <div class="stage-title">
@@ -2206,6 +2202,7 @@
                                 <label for="autotag-capitalize-genres">Capitalize genres</label>
                             </div>
                         </div>
+                        <p class="helper mb-0 mt-3">Runtime routing and formatting only. Genre taxonomy and spelling rules are managed in Genre Intelligence.</p>
                     </div>
 
                     <div class="download-section">
@@ -2250,6 +2247,7 @@
                                 <input type="text" id="autotag-styles-mp4" placeholder="MP4" />
                             </div>
                         </div>
+                        <p class="helper mb-0 mt-3">Runtime routing and formatting only. Genre taxonomy and spelling rules are managed in Genre Intelligence.</p>
                     </div>
 
                     <div class="download-section">
@@ -2300,6 +2298,36 @@
         </div>
     </div>
 </div>
+
+<script>
+// The markup starts on Profiles, but a returning user wants their remembered
+// tab. Restoring it here, before the page scripts load, avoids the Profiles
+// panel flashing on screen and then being replaced.
+(function restoreAutoTagTabBeforePaint() {
+    try {
+        if (localStorage.getItem('tabs-preference-enabled') === 'false') return;
+        if (new URLSearchParams(location.search).has('tab') || location.hash.length > 1) return;
+        if (!(localStorage.getItem('autotag-active-profile-id') || '').trim()) return;
+        var key = 'tabs:last:' + location.pathname + ':autotagTabs';
+        var target = localStorage.getItem(key) || '';
+        if (!target || target === '#autotag-profiles-panel') return;
+        var list = document.getElementById('autotagTabs');
+        var tabs = list ? Array.prototype.slice.call(list.querySelectorAll('[data-bs-toggle="tab"]')) : [];
+        var tab = tabs.filter(function (node) { return node.getAttribute('data-bs-target') === target; })[0];
+        var panel = document.querySelector(target);
+        if (!tab || !panel) return;
+        var activeTab = list.querySelector('.nav-link.active');
+        var activePanel = document.querySelector('#autotagTabsContent .tab-pane.active');
+        if (activeTab) { activeTab.classList.remove('active'); activeTab.setAttribute('aria-selected', 'false'); }
+        if (activePanel) { activePanel.classList.remove('active', 'show'); }
+        tab.classList.add('active');
+        tab.setAttribute('aria-selected', 'true');
+        panel.classList.add('active', 'show');
+    } catch (error) {
+        // Storage unavailable: the server's Profiles default stays in place.
+    }
+})();
+</script>
 
 <script>
 (function ensureAutoTagMaterialIconsReveal() {

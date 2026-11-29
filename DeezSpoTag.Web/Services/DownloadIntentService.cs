@@ -22,6 +22,7 @@ using DeezSpoTag.Services.Download.Shared;
 using DeezSpoTag.Services.Apple;
 using DeezSpoTag.Services.Download.Fallback;
 using DeezSpoTag.Services.Library;
+using DeezSpoTag.Services.Matching;
 using DeezSpoTag.Services.Metadata.Qobuz;
 using DeezSpoTag.Core.Utils;
 using Microsoft.Extensions.DependencyInjection;
@@ -217,6 +218,8 @@ public sealed class DownloadIntentService
     private readonly ILogger<DownloadIntentService> _logger;
     private IReadOnlyDictionary<string, string>? _genreAliasMap;
     private IReadOnlyList<string>? _genreBlockList;
+    private Func<string, bool>? _genreIsAtomic;
+    private IReadOnlyList<GenreSpellingConventionOption> _genreSpellingConventions = [];
     private bool _genreTagNormalizationEnabled;
 
     public DownloadIntentService(
@@ -377,7 +380,8 @@ public sealed class DownloadIntentService
             intent.AllowQualityUpgrade,
             requestedQualityRank,
             initialStatus: "queued",
-            cancellationToken);
+            cancellationToken,
+            effectiveSettings: settings);
         if (!enqueueDecision.Success)
         {
             return new DownloadIntentResult
@@ -546,7 +550,8 @@ public sealed class DownloadIntentService
             intent.AllowQualityUpgrade,
             requestedQualityRank,
             initialStatus,
-            cancellationToken);
+            cancellationToken,
+            effectiveSettings: settings);
         var skipped = 0;
         if (enqueueDecision.Success)
         {
@@ -654,6 +659,9 @@ public sealed class DownloadIntentService
             state.Routing.Availability,
             await ResolveSoulseekEligibilityAsync(cancellationToken).ConfigureAwait(false)));
 
+        // The matrix call applies its accepted candidates to the intent. If saved identities were
+        // reused without candidate artwork, the existing catalogue-artwork lookup recovers the image
+        // from a matched ID before the payload is built.
         await ResolveTrackIdentityMatrixAsync(
             intent,
             state.Settings,
@@ -663,6 +671,7 @@ public sealed class DownloadIntentService
                     .Select(step => step.Engine)
                     .Append(target.Engine)),
             cancellationToken);
+        await RecoverSavedIdentityDisplayArtworkAsync(intent, state.Settings, cancellationToken);
 
         var sourceUrl = ResolveSourceUrlFromIntentIdentity(intent, target.Engine)
             ?? target.Resolution.SourceUrl
@@ -689,62 +698,18 @@ public sealed class DownloadIntentService
             amazonId);
         if (!string.IsNullOrWhiteSpace(identityError))
         {
-            return new QueuePreResolutionPayload.ResolutionResult(
-                resolvedEngine,
-                null,
-                selectedQuality,
-                fallbackInfo.AutoIndex,
-                fallbackInfo.FallbackPlan,
-                identityError,
-                Isrc: intent.Isrc,
-                DeezerId: intent.DeezerId,
-                DeezerAlbumId: intent.DeezerAlbumId,
-                DeezerArtistId: intent.DeezerArtistId,
-                SpotifyId: intent.SpotifyId,
-                SpotifyArtistId: intent.SpotifyArtistId,
-                AppleId: intent.AppleId,
-                AppleArtistId: intent.AppleArtistId,
-                AppleAlbumId: intent.AppleAlbumId,
-                AppleAlbumName: intent.AppleAlbumName,
-                AppleArtistName: intent.AppleArtistName,
-                AppleIsrc: intent.AppleIsrc,
-                AppleDurationMs: intent.AppleDurationMs,
-                QobuzId: qobuzId,
-                TidalId: tidalId,
-                AmazonId: amazonId,
-                DurationMs: intent.DurationMs > 0 ? intent.DurationMs : item.DurationMs,
-                DestinationFolderId: intent.DestinationFolderId ?? item.DestinationFolderId,
-                ContentType: string.IsNullOrWhiteSpace(intent.ContentType) ? item.ContentType : intent.ContentType,
-                Metadata: BuildResolvedQueueMetadata(intent));
+            return CreateResolutionResult(
+                       item, intent, resolvedEngine, null, selectedQuality, fallbackInfo.AutoIndex, fallbackInfo.FallbackPlan, identityError,
+                       qobuzId, tidalId, amazonId,
+                       BuildResolvedQueueMetadata(intent),
+                       null);
         }
 
-        return new QueuePreResolutionPayload.ResolutionResult(
-            resolvedEngine,
-            sourceUrl,
-            selectedQuality,
-            fallbackInfo.AutoIndex,
-            fallbackInfo.FallbackPlan,
-            target.Resolution.Message,
-            Isrc: intent.Isrc,
-            DeezerId: intent.DeezerId,
-            DeezerAlbumId: intent.DeezerAlbumId,
-            DeezerArtistId: intent.DeezerArtistId,
-            SpotifyId: intent.SpotifyId,
-            SpotifyArtistId: intent.SpotifyArtistId,
-            AppleId: intent.AppleId,
-            AppleArtistId: intent.AppleArtistId,
-            AppleAlbumId: intent.AppleAlbumId,
-            AppleAlbumName: intent.AppleAlbumName,
-            AppleArtistName: intent.AppleArtistName,
-            AppleIsrc: intent.AppleIsrc,
-            AppleDurationMs: intent.AppleDurationMs,
-            QobuzId: qobuzId,
-            TidalId: tidalId,
-            AmazonId: amazonId,
-            DurationMs: intent.DurationMs > 0 ? intent.DurationMs : item.DurationMs,
-            DestinationFolderId: intent.DestinationFolderId ?? item.DestinationFolderId,
-            ContentType: string.IsNullOrWhiteSpace(intent.ContentType) ? item.ContentType : intent.ContentType,
-            Metadata: BuildResolvedQueueMetadata(intent));
+        return CreateResolutionResult(
+                   item, intent, resolvedEngine, sourceUrl, selectedQuality, fallbackInfo.AutoIndex, fallbackInfo.FallbackPlan, target.Resolution.Message,
+                   qobuzId, tidalId, amazonId,
+                   BuildResolvedQueueMetadata(intent),
+                   null);
     }
 
     private async Task<QueuePreResolutionPayload.ResolutionResult> ResolveQueuedPayloadFromSavedPlanAsync(
@@ -766,13 +731,58 @@ public sealed class DownloadIntentService
         var startIndex = ResolveSavedPlanStartIndex(item, payload, fallbackPlan);
 
         var resolutionHistory = new List<FallbackAttempt>();
-        void RecordResolutionFailure(FallbackPlanStep step, string reason, string errorClass)
-            => resolutionHistory.Add(new FallbackAttempt(step.StepId, "skipped", errorClass,
-                $"{step.Engine} quality={step.Quality}: {reason}"));
-
         // Catalog identity is recording-level work, independent of the quality step.
         // Share it only inside this queue attempt; the next retry must make a fresh request.
         Task<TrackIdentityResolution?>? identityLookup = null;
+        // A new attempt belongs to the CURRENT retry generation. Stamping 0 here made fresh
+        // conclusive evidence invisible to the existing current-generation availability reducer.
+        var currentGeneration = QueueSourceSettingsSnapshot.ReadRetryGeneration(payload);
+        void RecordResolutionFailure(FallbackPlanStep step, string reason, string errorClass)
+        {
+            var completedIdentity = identityLookup?.IsCompletedSuccessfully == true
+                ? identityLookup.Result
+                : null;
+            PlatformIdentityCandidate? failedCandidate = null;
+            if (completedIdentity is not null)
+            {
+                failedCandidate = completedIdentity.Candidates.LastOrDefault(candidate =>
+                    !candidate.Accepted
+                    && string.Equals(candidate.Platform, step.Engine, StringComparison.OrdinalIgnoreCase));
+            }
+            var evidence = failedCandidate?.LookupEvidence;
+            var selected = FallbackFailureClassifier.SelectLookupFailure(evidence);
+            if (errorClass == FallbackFailureClassifier.IdentityUnresolved
+                && selected?.FailureClass is { } failureClass
+                && !string.IsNullOrWhiteSpace(failureClass))
+            {
+                errorClass = failureClass;
+            }
+            // Only a typed, completed-negative answer from the matrix may become conclusive
+            // absence for this engine's step. Unknown/unanswered results stay non-conclusive.
+            if (errorClass == FallbackFailureClassifier.IdentityUnresolved
+                && failedCandidate?.LookupStatus == DeezSpoTag.Services.Download.Fallback.EngineLookupStatus.CompletedEmpty)
+            {
+                errorClass = FallbackFailureClassifier.Unavailable;
+            }
+            // Failed is a KNOWN recording whose acquisition failed. A 500/parser error while
+            // resolving the identity is not an acquisition failure; without an accepted identity
+            // for this engine it is an unanswered lookup, never the Failed product outcome.
+            var hasAcceptedIdentity = completedIdentity is not null
+                && completedIdentity.Candidates.Any(candidate =>
+                    candidate.Accepted
+                    && string.Equals(candidate.Platform, step.Engine, StringComparison.OrdinalIgnoreCase));
+            if (errorClass == FallbackFailureClassifier.DownloadFailed && !hasAcceptedIdentity)
+            {
+                errorClass = FallbackFailureClassifier.CatalogLookupFailed;
+            }
+            var detail = selected is null
+                ? $"{step.Engine} quality={step.Quality}: {reason}"
+                : FallbackFailureClassifier.BuildLookupFailureDetail(step.Engine, step.Quality, evidence);
+            resolutionHistory.Add(new FallbackAttempt(step.StepId, "skipped", errorClass,
+                detail, Generation: currentGeneration, LookupEvidence: evidence,
+                FailureStage: FallbackFailureClassifier.LookupStage));
+        }
+
         Task<TrackIdentityResolution?> ResolveIdentityOnceAsync()
             => identityLookup ??= ResolveTrackIdentityMatrixAsync(intent, settings,
                 BuildIdentityTargetsForDownload(settings, fallbackPlan.Select(step => step.Engine)), cancellationToken);
@@ -822,6 +832,28 @@ public sealed class DownloadIntentService
                 continue;
             }
 
+            // A direct first-engine identity must not skip the cross-platform matrix: the
+            // accepted candidate completes this attempt's memoized recording lookup exactly
+            // once, and its accepted identities reach the intent before the payload is
+            // built. An optional target's failure is evidence only and never rejects a
+            // known download identity.
+            try
+            {
+                var attemptResolution = await ResolveIdentityOnceAsync();
+                if (attemptResolution is not null)
+                {
+                    ApplyResolvedIdentity(intent, attemptResolution);
+                }
+                await RecoverSavedIdentityDisplayArtworkAsync(intent, settings, cancellationToken);
+            }
+            catch (Exception ex) when (!cancellationToken.IsCancellationRequested
+                                       && FallbackFailureClassifier.IsRecoverableProviderFailure(ex))
+            {
+                _logger.LogWarning(ex,
+                    "Cross-platform identity completion failed for a resolved {Engine} candidate; the accepted download identity is unaffected.",
+                    step.Engine);
+            }
+
             var sourceUrl = ResolveSourceUrlFromIntentIdentity(intent, step.Engine)
                 ?? candidate.SourceUrl
                 ?? intent.SourceUrl;
@@ -861,34 +893,11 @@ public sealed class DownloadIntentService
                 continue;
             }
 
-            return new QueuePreResolutionPayload.ResolutionResult(
-                step.Engine,
-                sourceUrl,
-                step.Quality,
-                index,
-                fallbackPlan,
-                null,
-                Isrc: intent.Isrc,
-                DeezerId: intent.DeezerId,
-                DeezerAlbumId: intent.DeezerAlbumId,
-                DeezerArtistId: intent.DeezerArtistId,
-                SpotifyId: intent.SpotifyId,
-                SpotifyArtistId: intent.SpotifyArtistId,
-                AppleId: intent.AppleId,
-                AppleArtistId: intent.AppleArtistId,
-                AppleAlbumId: intent.AppleAlbumId,
-                AppleAlbumName: intent.AppleAlbumName,
-                AppleArtistName: intent.AppleArtistName,
-                AppleIsrc: intent.AppleIsrc,
-                AppleDurationMs: intent.AppleDurationMs,
-                QobuzId: qobuzId,
-                TidalId: tidalId,
-                AmazonId: amazonId,
-                DurationMs: intent.DurationMs > 0 ? intent.DurationMs : item.DurationMs,
-                DestinationFolderId: intent.DestinationFolderId ?? item.DestinationFolderId,
-                ContentType: string.IsNullOrWhiteSpace(intent.ContentType) ? item.ContentType : intent.ContentType,
-                Metadata: BuildResolvedQueueMetadata(intent),
-                FallbackHistory: resolutionHistory);
+            return CreateResolutionResult(
+                       item, intent, step.Engine, sourceUrl, step.Quality, index, fallbackPlan, null,
+                       qobuzId, tidalId, amazonId,
+                       BuildResolvedQueueMetadata(intent),
+                       resolutionHistory);
         }
 
         // One line on the item, same as everywhere else in the queue: the reason, and nothing the status beside
@@ -901,13 +910,34 @@ public sealed class DownloadIntentService
             ? string.Join("; ", operationalFailures)
             : string.IsNullOrWhiteSpace(lastSkipReason) ? "No enabled source has this track." : lastSkipReason.Trim();
 
-        return new QueuePreResolutionPayload.ResolutionResult(
-            item.Engine,
-            null,
-            null,
-            null,
+        return CreateResolutionResult(
+                   item, intent, item.Engine, null, null, null, fallbackPlan, preResolutionError,
+                   intent.QobuzId, intent.TidalId, intent.AmazonId,
+                   null,
+                   resolutionHistory);
+    }
+
+    private static QueuePreResolutionPayload.ResolutionResult CreateResolutionResult(
+        DownloadQueueItem item,
+        DownloadIntent intent,
+        string engine,
+        string? sourceUrl,
+        string? quality,
+        int? autoIndex,
+        IReadOnlyList<FallbackPlanStep>? fallbackPlan,
+        string? error,
+        string? qobuzId,
+        string? tidalId,
+        string? amazonId,
+        QueuePreResolutionPayload.ResolvedMetadata? metadata = null,
+        IReadOnlyList<FallbackAttempt>? fallbackHistory = null)
+        => new(
+            engine,
+            sourceUrl,
+            quality,
+            autoIndex,
             fallbackPlan,
-            preResolutionError,
+            error,
             Isrc: intent.Isrc,
             DeezerId: intent.DeezerId,
             DeezerAlbumId: intent.DeezerAlbumId,
@@ -921,14 +951,17 @@ public sealed class DownloadIntentService
             AppleArtistName: intent.AppleArtistName,
             AppleIsrc: intent.AppleIsrc,
             AppleDurationMs: intent.AppleDurationMs,
-            QobuzId: intent.QobuzId,
-            TidalId: intent.TidalId,
-            AmazonId: intent.AmazonId,
+            QobuzId: qobuzId,
+            TidalId: tidalId,
+            AmazonId: amazonId,
             DurationMs: intent.DurationMs > 0 ? intent.DurationMs : item.DurationMs,
             DestinationFolderId: intent.DestinationFolderId ?? item.DestinationFolderId,
             ContentType: string.IsNullOrWhiteSpace(intent.ContentType) ? item.ContentType : intent.ContentType,
-            FallbackHistory: resolutionHistory);
-    }
+            DisplayCoverUrl: intent.DisplayCoverUrl,
+            DisplayCoverIdentityKey: intent.DisplayCoverIdentityKey,
+            DisplayCoverCleared: intent.DisplayCoverInvalidatedByMatching,
+            Metadata: metadata,
+            FallbackHistory: fallbackHistory);
 
     internal static int ResolveSavedPlanStartIndex(
         DownloadQueueItem item,
@@ -1090,6 +1123,8 @@ public sealed class DownloadIntentService
             DurationMs: durationMs,
             DestinationFolderId: intent.DestinationFolderId ?? item.DestinationFolderId,
             ContentType: DownloadContentTypes.Atmos,
+            DisplayCoverUrl: intent.DisplayCoverUrl,
+            DisplayCoverIdentityKey: intent.DisplayCoverIdentityKey,
             Album: ResolveResolvedAlbumForAtmos(intent.Album, resolvedAtmosTrack!.Album),
             AlbumArtist: FirstNonEmpty(intent.AlbumArtist, resolvedAtmosTrack!.Artist, intent.Artist),
             Metadata: new QueuePreResolutionPayload.ResolvedMetadata(
@@ -1107,6 +1142,16 @@ public sealed class DownloadIntentService
             DownloadOrigin = ReadPayloadString(payload, "DownloadOrigin", "downloadOrigin") ?? string.Empty,
             SourceUrl = ReadPayloadString(payload, "SourceUrl", "sourceUrl") ?? string.Empty,
             Url = ReadPayloadString(payload, "Url", "url") ?? string.Empty,
+            // Queue reconstruction is the one trusted path: these were validated during the original
+            // preparation and persisted in the payload. The initial UI request never sets them.
+            TrustPersistedYouTubeSongIdentity = true,
+            YouTubeMusicId = ReadPayloadString(payload, "YouTubeMusicId", "youtubeMusicId") ?? string.Empty,
+            YouTubeMusicUrl = ReadPayloadString(payload, "YouTubeMusicUrl", "youtubeMusicUrl") ?? string.Empty,
+            OriginalYouTubeMusicId = ReadPayloadString(payload, "OriginalYouTubeMusicId", "originalYouTubeMusicId") ?? string.Empty,
+            OriginalYouTubeMusicUrl = ReadPayloadString(payload, "OriginalYouTubeMusicUrl", "originalYouTubeMusicUrl") ?? string.Empty,
+            ResolvedYouTubeSongId = ReadPayloadString(payload, "ResolvedYouTubeSongId", "resolvedYouTubeSongId") ?? string.Empty,
+            ResolvedYouTubeSongUrl = ReadPayloadString(payload, "ResolvedYouTubeSongUrl", "resolvedYouTubeSongUrl") ?? string.Empty,
+            ResolvedYouTubeSongDurationMs = ReadPayloadNullableInt32(payload, "ResolvedYouTubeSongDurationMs", "resolvedYouTubeSongDurationMs"),
             PreferredEngine = ReadPayloadString(payload, "Engine", "engine") ?? item.Engine,
             Quality = ReadPayloadString(payload, "Quality", "quality") ?? string.Empty,
             ContentType = ReadPayloadString(payload, "ContentType", "contentType") ?? item.ContentType ?? string.Empty,
@@ -1153,6 +1198,7 @@ public sealed class DownloadIntentService
             AlbumArtist = ReadPayloadString(payload, "AlbumArtist", "albumArtist") ?? string.Empty,
             Cover = NormalizeQueueCover(ReadPayloadString(payload, "Cover", "cover")),
             DisplayCoverUrl = NormalizeQueueCover(ReadPayloadString(payload, "DisplayCoverUrl", "displayCoverUrl")),
+            DisplayCoverIdentityKey = ReadPayloadString(payload, "DisplayCoverIdentityKey", "displayCoverIdentityKey") ?? string.Empty,
             Genres = ReadPayloadStringList(payload, "Genres", "genres"),
             Label = ReadPayloadString(payload, "Label", "label") ?? string.Empty,
             Copyright = ReadPayloadString(payload, "Copyright", "copyright") ?? string.Empty,
@@ -2043,8 +2089,15 @@ public sealed class DownloadIntentService
         {
             if (youtubeId is null) throw new ArgumentException("YouTube downloads require an exact video URL.");
             intent.SourceService = "ytmusic";
-            // Page images may be video stills. Only accepted catalogue identities supply queue artwork.
-            intent.Cover = intent.DisplayCoverUrl = string.Empty;
+            // Page images may be video stills. Only artwork accepted from a validated catalogue identity
+            // may be shown. A fresh browser request has none; a trusted queue reconstruction already
+            // carries the image the application accepted and keeps it through retries and restarts.
+            intent.Cover = string.Empty;
+            if (!intent.TrustPersistedYouTubeSongIdentity)
+            {
+                intent.DisplayCoverUrl = string.Empty;
+                intent.DisplayCoverIdentityKey = string.Empty;
+            }
             intent.SourceUrl = "https://music.youtube.com/watch?v=" + youtubeId;
             intent.SpotifyId = intent.DeezerId = intent.QobuzId = intent.TidalId = intent.AmazonId = intent.AppleId = intent.Isrc = "";
             // Manual admission persists the unresolved item first. The queue resolver calls
@@ -2062,6 +2115,8 @@ public sealed class DownloadIntentService
                                 candidate.Platform + ": " + candidate.Reason))));
                     throw new InvalidOperationException("Could not find a verified match for this YouTube Music song. Download blocked.");
                 }
+                // Artwork already available from the validated identity is part of the initial queue payload.
+                ApplyValidatedDisplayCover(intent, identity, isYouTube: true);
             }
         }
         NormalizeEnqueueSettings(settings);
@@ -2552,13 +2607,45 @@ public sealed class DownloadIntentService
             {
                 return candidate;
             }
+            var failed = identityResolution!.Candidates
+                .Where(candidate => !candidate.Accepted && string.Equals(candidate.Platform, engine, StringComparison.OrdinalIgnoreCase))
+                .ToArray();
+            var allEvidence = failed.SelectMany(static candidate => candidate.LookupEvidence ?? []).ToList();
+            var selected = FallbackFailureClassifier.SelectLookupFailure(allEvidence);
             var reason = string.Join("; ", rejections);
-            var diagnosis = rejections.Any(static reason => reason!.Contains("timeout", StringComparison.OrdinalIgnoreCase))
-                ? "provider timed out"
-                : rejections.Any(static reason => reason!.EndsWith("-error", StringComparison.OrdinalIgnoreCase))
-                    ? "catalog lookup failed"
-                    : "identity_unresolved";
-            return (string.Empty, null, $"{candidate.Message} {engine} {diagnosis}: {reason}".Trim(), candidate.MappingSource);
+            // The shared reducer decides the cause; reason suffixes are only a legacy fallback
+            // when a provider adapter supplied no evidence at all.
+            var family = selected?.FailureClass
+                ?? failed.Select(static candidate => candidate.FailureClass)
+                    .FirstOrDefault(value => !string.IsNullOrWhiteSpace(value))
+                ?? (rejections.Any(static value => value!.Contains("timeout", StringComparison.OrdinalIgnoreCase))
+                    ? FallbackFailureClassifier.ProviderTimeout
+                    : rejections.Any(static value => value!.EndsWith("-error", StringComparison.OrdinalIgnoreCase))
+                        ? FallbackFailureClassifier.CatalogLookupFailed
+                        : FallbackFailureClassifier.IdentityUnresolved);
+            string diagnosis;
+            if (allEvidence.Count > 0)
+            {
+                diagnosis = FallbackFailureClassifier.BuildLookupFailureDetail(engine, null, allEvidence);
+            }
+            else
+            {
+                // Legacy adapters carry no route evidence; keep their truthful reason wording.
+                diagnosis = family.Contains(FallbackFailureClassifier.ProviderTimeout, StringComparison.OrdinalIgnoreCase)
+                    ? "provider timed out"
+                    : family.Contains(FallbackFailureClassifier.AuthenticationRequired, StringComparison.OrdinalIgnoreCase)
+                        ? "authentication required"
+                        : family.Contains(FallbackFailureClassifier.CatalogLookupFailed, StringComparison.OrdinalIgnoreCase)
+                            ? "catalog lookup failed"
+                            : "identity_unresolved";
+                var legacyStatus = failed.FirstOrDefault(value => value.HttpStatusCode is > 0)?.HttpStatusCode;
+                if (legacyStatus is > 0)
+                {
+                    diagnosis += " (HTTP " + legacyStatus.Value.ToString(CultureInfo.InvariantCulture) + ")";
+                }
+            }
+            var diagnosisWithEngine = allEvidence.Count > 0 ? diagnosis : $"{engine} {diagnosis}";
+            return (string.Empty, null, $"{candidate.Message} {diagnosisWithEngine}: {reason}".Trim(), candidate.MappingSource);
         }
 
         var generatedIdentityResult = TryResolveDirectEngineIdentity(intent, engine, sourceUrl);
@@ -2907,25 +2994,7 @@ public sealed class DownloadIntentService
         var settings = _settingsService.LoadSettings();
         var normalizedEngine = NormalizeEngineName(engine);
         var resolution = await _trackIdentityResolver.ResolveAsync(
-            new TrackIdentityResolutionRequest(
-                SourcePlatform: FirstNonEmpty(intent.SourceService, InferPlatformFromUrl(intent.SourceUrl)),
-                SourceUrl: FirstNonEmpty(intent.SourceUrl, intent.Url),
-                Title: intent.Title,
-                Artist: intent.Artist,
-                Album: intent.Album,
-                Isrc: intent.Isrc,
-                DurationMs: intent.DurationMs > 0 ? intent.DurationMs : null,
-                SpotifyId: intent.SpotifyId,
-                DeezerId: intent.DeezerId,
-                AppleId: intent.AppleId,
-                QobuzId: intent.QobuzId,
-                TidalId: intent.TidalId,
-                AmazonId: intent.AmazonId,
-                TargetPlatforms: new[] { normalizedEngine },
-                Storefront: settings.AppleMusic?.Storefront,
-                Language: EnglishUsLocale,
-                MediaUserToken: settings.AppleMusic?.MediaUserToken,
-                RequiredPlatforms: new[] { normalizedEngine }),
+            BuildIdentityResolutionRequest(intent, settings, new[] { normalizedEngine }, new[] { normalizedEngine }),
             cancellationToken);
         ApplyResolvedIdentity(intent, resolution);
         var resolvedUrl = ResolveSourceUrlFromIdentityResolution(resolution, normalizedEngine)
@@ -2934,6 +3003,37 @@ public sealed class DownloadIntentService
             ? null
             : (engine, resolvedUrl, string.Empty, "central-identity");
     }
+
+    private static TrackIdentityResolutionRequest BuildIdentityResolutionRequest(
+        DownloadIntent intent,
+        DeezSpoTagSettings settings,
+        IReadOnlyList<string> targets,
+        IReadOnlyList<string> required)
+        => new(
+            SourcePlatform: FirstNonEmpty(intent.SourceService, InferPlatformFromUrl(intent.SourceUrl)),
+            SourceUrl: FirstNonEmpty(intent.SourceUrl, intent.Url),
+            Title: intent.Title,
+            Artist: intent.Artist,
+            Album: intent.Album,
+            Isrc: intent.Isrc,
+            DurationMs: intent.DurationMs > 0 ? intent.DurationMs : null,
+            SpotifyId: intent.SpotifyId,
+            DeezerId: intent.DeezerId,
+            AppleId: intent.AppleId,
+            QobuzId: intent.QobuzId,
+            TidalId: intent.TidalId,
+            AmazonId: intent.AmazonId,
+            TargetPlatforms: targets,
+            Storefront: settings.AppleMusic?.Storefront,
+            Language: EnglishUsLocale,
+            MediaUserToken: settings.AppleMusic?.MediaUserToken,
+            RequiredPlatforms: required,
+            ResolvedYouTubeSongId: intent.TrustPersistedYouTubeSongIdentity ? intent.ResolvedYouTubeSongId : null,
+            ResolvedYouTubeSongUrl: intent.TrustPersistedYouTubeSongIdentity ? intent.ResolvedYouTubeSongUrl : null,
+            ResolvedYouTubeSongDurationMs: intent.TrustPersistedYouTubeSongIdentity ? intent.ResolvedYouTubeSongDurationMs : null,
+            TrustPersistedSongIdentity: intent.TrustPersistedYouTubeSongIdentity,
+            OriginalYouTubeMusicId: intent.OriginalYouTubeMusicId,
+            OriginalYouTubeMusicUrl: intent.OriginalYouTubeMusicUrl);
 
     private static string? ResolveSourceUrlFromIdentityResolution(
         TrackIdentityResolution resolution,
@@ -3084,25 +3184,7 @@ public sealed class DownloadIntentService
     {
         var engines = BuildIdentityEngineSet(targetEngines);
         return _trackIdentityResolver.ResolveAsync(
-            new TrackIdentityResolutionRequest(
-                SourcePlatform: FirstNonEmpty(intent.SourceService, InferPlatformFromUrl(intent.SourceUrl)),
-                SourceUrl: FirstNonEmpty(intent.SourceUrl, intent.Url),
-                Title: intent.Title,
-                Artist: intent.Artist,
-                Album: intent.Album,
-                Isrc: intent.Isrc,
-                DurationMs: intent.DurationMs > 0 ? intent.DurationMs : null,
-                SpotifyId: intent.SpotifyId,
-                DeezerId: intent.DeezerId,
-                AppleId: intent.AppleId,
-                QobuzId: intent.QobuzId,
-                TidalId: intent.TidalId,
-                AmazonId: intent.AmazonId,
-                TargetPlatforms: engines,
-                Storefront: settings.AppleMusic?.Storefront,
-                Language: EnglishUsLocale,
-                MediaUserToken: settings.AppleMusic?.MediaUserToken,
-                RequiredPlatforms: engines),
+            BuildIdentityResolutionRequest(intent, settings, engines.ToArray(), engines.ToArray()),
             cancellationToken);
     }
 
@@ -3142,17 +3224,11 @@ public sealed class DownloadIntentService
     private static void ApplyResolvedIdentity(DownloadIntent intent, TrackIdentityResolution resolution)
     {
         var isYouTube = DeezSpoTag.Integrations.YouTube.YouTubeMusicSearchClient.GetVideoId(intent.SourceUrl) is not null;
-        if (isYouTube && resolution.Candidates.Count > 0)
+        if (isYouTube && (resolution.ResolvedYouTubeSongId is not null
+                          || resolution.Candidates.Any(candidate => candidate.Accepted)))
         {
-            // PrepareEnqueueAsync discards untrusted page images before resolution.
-            // Preserve tagging artwork and queue artwork when existing identities are reused.
-            intent.DisplayCoverUrl = resolution.Candidates
-                .Where(candidate => candidate.Accepted && !string.IsNullOrWhiteSpace(candidate.Id))
-                .Select(candidate => NormalizeQueueCover(candidate.CoverUrl))
-                .FirstOrDefault(cover => !string.IsNullOrWhiteSpace(cover)) ?? string.Empty;
-        }
-        if (isYouTube && resolution.Candidates.Any(candidate => candidate.Accepted))
-        {
+            // A validated song entry is itself trusted metadata for a YouTube download, even when
+            // this attempt produced no accepted catalogue candidate.
             intent.Title = resolution.Title ?? ""; intent.Artist = resolution.Artist ?? ""; intent.Album = resolution.Album ?? "";
             intent.DurationMs = resolution.DurationMs ?? 0;
         }
@@ -3180,7 +3256,280 @@ public sealed class DownloadIntentService
         intent.AmazonId = EngineLinkParser.NormalizeAmazonTrackId(intent.AmazonId)
             ?? EngineLinkParser.NormalizeAmazonTrackId(resolution.AmazonId)
             ?? string.Empty;
+
+        // The matrix YouTube identity is the validated SONG; the exact video the reader selected
+        // is retained separately as provenance and never changes because of a search result.
+        var sourceVideoId = DeezSpoTag.Integrations.YouTube.YouTubeMusicSearchClient.GetVideoId(intent.SourceUrl);
+        if (sourceVideoId is not null)
+        {
+            intent.OriginalYouTubeMusicId = sourceVideoId;
+            intent.OriginalYouTubeMusicUrl = intent.SourceUrl ?? string.Empty;
+        }
+        var resolvedSongId = DeezSpoTag.Integrations.YouTube.YouTubeMusicSearchClient.GetVideoId(resolution.ResolvedYouTubeSongUrl)
+            ?? DeezSpoTag.Integrations.YouTube.YouTubeMusicSearchClient.GetVideoId($"https://music.youtube.com/watch?v={resolution.ResolvedYouTubeSongId}");
+        if (sourceVideoId is not null && resolvedSongId is not null)
+        {
+            intent.YouTubeMusicId = resolvedSongId;
+            intent.YouTubeMusicUrl = $"https://music.youtube.com/watch?v={resolvedSongId}";
+        }
+        else
+        {
+            intent.YouTubeMusicId = FirstNonEmpty(
+                DeezSpoTag.Integrations.YouTube.YouTubeMusicSearchClient.GetVideoId(resolution.YouTubeMusicUrl),
+                resolution.YouTubeMusicId) ?? string.Empty;
+            intent.YouTubeMusicUrl = FirstNonEmpty(resolution.YouTubeMusicUrl, intent.YouTubeMusicUrl) ?? string.Empty;
+        }
+
+        if (sourceVideoId is not null)
+        {
+            // The resolved song is a separate identity: a saved song id validated for one selected
+            // video must not be replayed when the reader selects a different video.
+            var resolvedId = DeezSpoTag.Integrations.YouTube.YouTubeMusicSearchClient.GetVideoId(resolution.ResolvedYouTubeSongUrl)
+                ?? DeezSpoTag.Integrations.YouTube.YouTubeMusicSearchClient.GetVideoId($"https://music.youtube.com/watch?v={resolution.ResolvedYouTubeSongId}");
+            intent.ResolvedYouTubeSongId = resolvedId ?? string.Empty;
+            intent.ResolvedYouTubeSongUrl = resolvedId is null
+                ? string.Empty
+                : $"https://music.youtube.com/watch?v={resolvedId}";
+            intent.ResolvedYouTubeSongDurationMs = resolution.ResolvedYouTubeSongDurationMs;
+        }
+
+        ApplyValidatedDisplayCover(intent, resolution, isYouTube);
     }
+
+    /// <summary>
+    ///     Applies only catalogue artwork accepted from a validated identity. An empty matching result
+    ///     never clears an image the application already accepted; a result for a different validated
+    ///     recording does, even when that result carries no artwork of its own.
+    /// </summary>
+    private static void ApplyValidatedDisplayCover(
+        DownloadIntent intent,
+        TrackIdentityResolution resolution,
+        bool isYouTube)
+    {
+        var accepted = resolution.Candidates
+            .Where(candidate => candidate.Accepted && !string.IsNullOrWhiteSpace(candidate.Id))
+            .ToArray();
+        var withArtwork = accepted
+            .Select(candidate => (Candidate: candidate, Cover: NormalizeQueueCover(candidate.CoverUrl)))
+            .FirstOrDefault(entry => !string.IsNullOrWhiteSpace(entry.Cover));
+        if (withArtwork.Candidate is not null)
+        {
+            intent.DisplayCoverUrl = withArtwork.Cover;
+            intent.DisplayCoverIdentityKey = BuildDisplayCoverIdentityKey(intent, resolution, withArtwork.Candidate);
+            intent.DisplayCoverInvalidatedByMatching = false;
+            return;
+        }
+
+        var existing = ParseDisplayCoverIdentityKey(intent.DisplayCoverIdentityKey);
+        var current = ParseDisplayCoverIdentityKey(BuildDisplayCoverIdentityKey(intent, resolution, null));
+        if (IsDifferentRecording(existing, current))
+        {
+            // Positive evidence of a different recording (a conflicting ISRC or resolved song),
+            // not merely the absence of the old provider's token, invalidates the old image.
+            intent.DisplayCoverUrl = string.Empty;
+            intent.DisplayCoverIdentityKey = string.Empty;
+            intent.DisplayCoverInvalidatedByMatching = true;
+            return;
+        }
+
+        var existingKey = intent.DisplayCoverIdentityKey?.Trim() ?? string.Empty;
+        if (existingKey.Length == 0
+            && !string.IsNullOrWhiteSpace(intent.DisplayCoverUrl)
+            && isYouTube
+            && resolution.Candidates.Count > 0)
+        {
+            // Nothing accepted this image. A browser or video-page thumbnail must never become
+            // catalogue or file artwork, so an actual matching attempt discards it.
+            intent.DisplayCoverUrl = string.Empty;
+            intent.DisplayCoverInvalidatedByMatching = true;
+        }
+    }
+
+    private static string DisplayCoverIdentityToken(PlatformIdentityCandidate candidate)
+    {
+        var platform = candidate.Platform?.Trim().ToLowerInvariant() ?? string.Empty;
+        var id = candidate.Id?.Trim() ?? string.Empty;
+        return platform.Length > 0 && id.Length > 0 ? platform + ":" + id : string.Empty;
+    }
+
+    /// <summary>
+    ///     When a saved identity is reused without candidate artwork and no image was persisted,
+    ///     recovers queue presentation artwork through the existing per-provider catalogue artwork
+    ///     lookups using the matched ID. No downloaded-file artwork setting is read or written here.
+    /// </summary>
+    private async Task RecoverSavedIdentityDisplayArtworkAsync(
+        DownloadIntent intent,
+        DeezSpoTagSettings settings,
+        CancellationToken cancellationToken)
+    {
+        if (!string.IsNullOrWhiteSpace(intent.DisplayCoverUrl)
+            || string.IsNullOrWhiteSpace(intent.SpotifyId)
+                && string.IsNullOrWhiteSpace(intent.AppleId)
+                && string.IsNullOrWhiteSpace(NormalizeDeezerTrackId(intent.DeezerId)))
+        {
+            return;
+        }
+
+        string? cover = null;
+        foreach (var provider in ArtworkFallbackHelper.ResolveOrder(settings))
+        {
+            try
+            {
+                if (provider.Equals("spotify", StringComparison.OrdinalIgnoreCase))
+                {
+                    var resolver = _serviceProvider?.GetService<ISpotifyArtworkResolver>();
+                    if (resolver is not null && !string.IsNullOrWhiteSpace(intent.SpotifyId))
+                    {
+                        cover = await resolver.ResolveAlbumCoverUrlAsync(
+                            intent.SpotifyId,
+                            cancellationToken,
+                            ArtworkFallbackHelper.ResolveAlbumConstraintForArtwork(intent.Album));
+                    }
+                }
+                else if (provider.Equals("apple", StringComparison.OrdinalIgnoreCase))
+                {
+                    cover = await ArtworkFallbackHelper.TryResolveAppleCoverAsync(
+                        _appleCatalogService,
+                        _serviceProvider?.GetService<System.Net.Http.IHttpClientFactory>(),
+                        new ArtworkFallbackHelper.AppleCoverLookupRequest(
+                            settings, intent.AppleId, intent.Title, intent.Artist, intent.Album),
+                        _logger,
+                        cancellationToken);
+                }
+                else if (provider.Equals("deezer", StringComparison.OrdinalIgnoreCase))
+                {
+                    cover = await ArtworkFallbackHelper.TryResolveDeezerCoverAsync(
+                        _deezerClient,
+                        NormalizeDeezerTrackId(intent.DeezerId),
+                        settings.LocalArtworkSize,
+                        _logger,
+                        cancellationToken,
+                        intent.Album);
+                }
+            }
+            catch (Exception ex) when (!cancellationToken.IsCancellationRequested
+                                       && FallbackFailureClassifier.IsRecoverableProviderFailure(ex))
+            {
+                _logger.LogDebug(ex, "Queue display artwork lookup through {Provider} failed; the placeholder is kept.", provider);
+            }
+
+            if (!string.IsNullOrWhiteSpace(cover))
+            {
+                break;
+            }
+        }
+
+        if (string.IsNullOrWhiteSpace(cover))
+        {
+            return;
+        }
+
+        intent.DisplayCoverUrl = NormalizeQueueCover(cover);
+        intent.DisplayCoverIdentityKey = BuildDisplayCoverIdentityKeyFromIntent(intent);
+        intent.DisplayCoverInvalidatedByMatching = false;
+    }
+
+    private static string BuildDisplayCoverIdentityKeyFromIntent(DownloadIntent intent)
+    {
+        var parts = new List<string>();
+        var isrc = TrackCandidateValidator.NormalizeIsrc(intent.Isrc);
+        if (isrc.Length > 0)
+        {
+            parts.Add("isrc:" + isrc);
+        }
+        if (!string.IsNullOrWhiteSpace(intent.ResolvedYouTubeSongId))
+        {
+            parts.Add("song:" + intent.ResolvedYouTubeSongId.Trim());
+        }
+        var providerToken = !string.IsNullOrWhiteSpace(intent.SpotifyId)
+            ? "spotify:" + intent.SpotifyId.Trim()
+            : !string.IsNullOrWhiteSpace(intent.AppleId)
+                ? "apple:" + intent.AppleId.Trim()
+                : !string.IsNullOrWhiteSpace(NormalizeDeezerTrackId(intent.DeezerId))
+                    ? "deezer:" + NormalizeDeezerTrackId(intent.DeezerId)
+                    : string.Empty;
+        if (providerToken.Length > 0)
+        {
+            parts.Add("track:" + providerToken);
+        }
+        return string.Join("|", parts);
+    }
+
+    /// <summary>
+    ///     Recording-level anchors for accepted display artwork. Provider tokens are kept for
+    ///     diagnostics, but only ISRC and the resolved song id can prove the recording changed:
+    ///     the same recording routinely resolves on a different platform on a later attempt.
+    /// </summary>
+    private readonly record struct DisplayCoverAnchors(string Isrc, string Song, string Track);
+
+    private static string BuildDisplayCoverIdentityKey(
+        DownloadIntent intent,
+        TrackIdentityResolution resolution,
+        PlatformIdentityCandidate? artCandidate)
+    {
+        var parts = new List<string>();
+        var isrc = TrackCandidateValidator.NormalizeIsrc(resolution.Isrc);
+        if (isrc.Length == 0)
+        {
+            isrc = TrackCandidateValidator.NormalizeIsrc(intent.Isrc);
+        }
+        if (isrc.Length > 0)
+        {
+            parts.Add("isrc:" + isrc);
+        }
+
+        var songId = DeezSpoTag.Integrations.YouTube.YouTubeMusicSearchClient.GetVideoId(resolution.ResolvedYouTubeSongUrl)
+            ?? DeezSpoTag.Integrations.YouTube.YouTubeMusicSearchClient.GetVideoId($"https://music.youtube.com/watch?v={resolution.ResolvedYouTubeSongId}")
+            ?? DeezSpoTag.Integrations.YouTube.YouTubeMusicSearchClient.GetVideoId(resolution.YouTubeMusicUrl)
+            ?? intent.ResolvedYouTubeSongId;
+        if (!string.IsNullOrWhiteSpace(songId))
+        {
+            parts.Add("song:" + songId.Trim());
+        }
+
+        var token = artCandidate is null ? string.Empty : DisplayCoverIdentityToken(artCandidate);
+        if (token.Length > 0)
+        {
+            parts.Add("track:" + token);
+        }
+
+        return string.Join("|", parts);
+    }
+
+    private static DisplayCoverAnchors ParseDisplayCoverIdentityKey(string? key)
+    {
+        var isrc = string.Empty;
+        var song = string.Empty;
+        var track = string.Empty;
+        foreach (var part in (key ?? string.Empty).Split('|', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            if (part.StartsWith("isrc:", StringComparison.OrdinalIgnoreCase))
+            {
+                isrc = part[5..];
+            }
+            else if (part.StartsWith("song:", StringComparison.OrdinalIgnoreCase))
+            {
+                song = part[5..];
+            }
+            else if (part.StartsWith("track:", StringComparison.OrdinalIgnoreCase))
+            {
+                track = part[6..];
+            }
+            else if (part.Contains(':'))
+            {
+                // Keys written before recording anchors existed held only a provider token.
+                track = part;
+            }
+        }
+
+        return new DisplayCoverAnchors(isrc, song, track);
+    }
+
+    private static bool IsDifferentRecording(DisplayCoverAnchors stored, DisplayCoverAnchors current)
+        => (!string.IsNullOrEmpty(stored.Isrc) && !string.IsNullOrEmpty(current.Isrc)
+            && !string.Equals(stored.Isrc, current.Isrc, StringComparison.OrdinalIgnoreCase))
+           || (!string.IsNullOrEmpty(stored.Song) && !string.IsNullOrEmpty(current.Song)
+               && !string.Equals(stored.Song, current.Song, StringComparison.OrdinalIgnoreCase));
 
     private static HashSet<string> BuildIdentityEngineSet(IEnumerable<string>? targetEngines)
     {
@@ -4320,7 +4669,9 @@ public sealed class DownloadIntentService
             values,
             aliasMap,
             _genreTagNormalizationEnabled,
-            GetGenreBlockList());
+            GetGenreBlockList(),
+            _genreIsAtomic,
+            _genreSpellingConventions);
     }
 
     private IReadOnlyDictionary<string, string> GetGenreAliasMap()
@@ -4336,6 +4687,8 @@ public sealed class DownloadIntentService
         _genreTagNormalizationEnabled = normalization.Enabled;
         _genreBlockList = normalization.BlockList;
         _genreAliasMap = normalization.AliasMap;
+        _genreIsAtomic = normalization.IsAtomic;
+        _genreSpellingConventions = normalization.SpellingConventions;
         return _genreAliasMap;
     }
 
@@ -6679,7 +7032,8 @@ public sealed class DownloadIntentService
             request.AllowQualityUpgrade,
             ParseRequestedQualityRank(secondaryQuality),
             request.InitialStatus,
-            request.CancellationToken);
+            request.CancellationToken,
+            effectiveSettings: request.Settings);
         if (enqueueDecision.Success)
         {
             request.Queued.Add(enqueueDecision.QueueUuid ?? payload.Id);
@@ -6766,7 +7120,8 @@ public sealed class DownloadIntentService
             request.AllowQualityUpgrade,
             ParseRequestedQualityRank(secondaryQuality),
             request.InitialStatus,
-            request.CancellationToken);
+            request.CancellationToken,
+            effectiveSettings: request.Settings);
         if (enqueueDecision.Success)
         {
             request.Queued.Add(enqueueDecision.QueueUuid ?? payload.Id);
@@ -6838,7 +7193,8 @@ public sealed class DownloadIntentService
             request.AllowQualityUpgrade,
             ParseRequestedQualityRank(secondaryQuality),
             request.InitialStatus,
-            request.CancellationToken);
+            request.CancellationToken,
+            effectiveSettings: request.Settings);
         if (enqueueDecision.Success)
         {
             request.Queued.Add(enqueueDecision.QueueUuid ?? payload.Id);
@@ -7387,7 +7743,8 @@ public sealed class DownloadIntentService
         bool allowQualityUpgrade,
         int? requestedQualityRank,
         string initialStatus,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        DeezSpoTagSettings? effectiveSettings = null)
         where TPayload : class
     {
         if (payload == null)
@@ -7395,7 +7752,7 @@ public sealed class DownloadIntentService
             return EnqueueItemDecision.Fail("invalid_payload", "Queue payload is missing.");
         }
 
-        var context = BuildEnqueueItemContext(payload, blockRules, allowQualityUpgrade, requestedQualityRank);
+        var context = BuildEnqueueItemContext(payload, blockRules, allowQualityUpgrade, requestedQualityRank, effectiveSettings);
         var requireResolvedEngineIdentity = !IsPreResolutionPayload(payload);
         var payloadFailure = TryValidateResolvedQueuePayload(payload, context, requireResolvedEngineIdentity);
         if (payloadFailure != null)
@@ -7431,9 +7788,10 @@ public sealed class DownloadIntentService
         IReadOnlyList<PlaylistTrackBlockRule>? blockRules,
         bool allowQualityUpgrade,
         int? requestedQualityRank,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        DeezSpoTagSettings? effectiveSettings = null)
         where TPayload : class
-        => EnqueueItemAsync(payload, blockRules, allowQualityUpgrade, requestedQualityRank, "queued", cancellationToken);
+        => EnqueueItemAsync(payload, blockRules, allowQualityUpgrade, requestedQualityRank, "queued", cancellationToken, effectiveSettings);
 
     private static bool IsPreResolutionPayload<TPayload>(TPayload payload)
         where TPayload : class
@@ -7447,11 +7805,15 @@ public sealed class DownloadIntentService
         TPayload payload,
         IReadOnlyList<PlaylistTrackBlockRule>? blockRules,
         bool allowQualityUpgrade,
-        int? requestedQualityRank)
+        int? requestedQualityRank,
+        DeezSpoTagSettings? effectiveSettings = null)
         where TPayload : class
     {
         var identity = BuildPayloadIdentity(payload);
-        var settings = _settingsService.LoadSettings();
+        // Use the settings that produced this request's saved plan. Reloading globals here is
+        // what let a request-specific engine/quality selection be persisted with a snapshot of
+        // the (differing) global selection, so retries rejected the item as source_disabled.
+        var settings = effectiveSettings ?? _settingsService.LoadSettings();
         var requestedLocalQualityRank = ParseRequestedLocalQualityRank(identity.PayloadQuality, requestedQualityRank);
         return new EnqueueItemContext(
             identity,
@@ -7714,6 +8076,7 @@ public sealed class DownloadIntentService
         payload.ContentType = context.ContentType;
         payload.Cover = intent.Cover ?? string.Empty;
         payload.DisplayCoverUrl = NormalizeQueueCover(intent.DisplayCoverUrl);
+        payload.DisplayCoverIdentityKey = intent.DisplayCoverIdentityKey?.Trim() ?? string.Empty;
         payload.AutoIndex = Math.Max(0, context.SelectedAutoIndex);
         payload.FallbackPlan = context.FallbackPlan;
         payload.ReleaseDate = context.ReleaseDate;
@@ -7721,6 +8084,17 @@ public sealed class DownloadIntentService
         payload.Position = intent.Position;
         payload.SpotifyId = intent.SpotifyId ?? string.Empty;
         payload.SpotifyArtistId = intent.SpotifyArtistId ?? string.Empty;
+        // The matrix identity is the resolved song; the exact selected video is provenance.
+        var originalVideoId = DeezSpoTag.Integrations.YouTube.YouTubeMusicSearchClient.GetVideoId(intent.OriginalYouTubeMusicUrl)
+            ?? DeezSpoTag.Integrations.YouTube.YouTubeMusicSearchClient.GetVideoId($"https://music.youtube.com/watch?v={intent.OriginalYouTubeMusicId}")
+            ?? DeezSpoTag.Integrations.YouTube.YouTubeMusicSearchClient.GetVideoId(payload.SourceUrl);
+        payload.OriginalYouTubeMusicId = originalVideoId ?? string.Empty;
+        payload.OriginalYouTubeMusicUrl = originalVideoId is null ? string.Empty : $"https://music.youtube.com/watch?v={originalVideoId}";
+        payload.YouTubeMusicId = intent.YouTubeMusicId ?? string.Empty;
+        payload.YouTubeMusicUrl = intent.YouTubeMusicUrl ?? string.Empty;
+        payload.ResolvedYouTubeSongId = intent.ResolvedYouTubeSongId ?? string.Empty;
+        payload.ResolvedYouTubeSongUrl = intent.ResolvedYouTubeSongUrl ?? string.Empty;
+        payload.ResolvedYouTubeSongDurationMs = intent.ResolvedYouTubeSongDurationMs;
         payload.DestinationFolderId = context.DestinationFolderId;
         payload.QualityBucket = context.QualityBucket;
         payload.Size = 1;
@@ -7780,13 +8154,19 @@ public sealed class DownloadIntentService
 
     private static bool IsPreviewLikeAppleDurationMs(int durationMs, int? appleDurationMs)
     {
-        if (durationMs <= 0 || appleDurationMs is not > 0)
+        if (durationMs <= 0 || appleDurationMs is not > 0
+            || !AudioDurationGuard.IsCommonPreviewLength(durationMs / 1000d))
         {
             return false;
         }
 
+        // A common preview length is never the full recording duration when a trusted Apple
+        // duration exists. Either it agrees with that duration (both are the preview) or it
+        // contradicts a materially longer full recording (a preview of the same work). Reject
+        // both so a conflicting preview cannot overwrite a trusted duration or be copied as
+        // the recording duration.
         return Math.Abs(durationMs - appleDurationMs.Value) <= 2000
-               && AudioDurationGuard.IsCommonPreviewLength(durationMs / 1000d);
+               || appleDurationMs.Value - durationMs > 2000;
     }
 
     private static bool IsMusicContentTypeForPreviewGuard(string? contentType)
@@ -7910,6 +8290,14 @@ public sealed class DownloadIntentService
     private static void ApplySourceSettingsSnapshot<TPayload>(TPayload payload, DeezSpoTagSettings settings)
     {
         if (payload is not EngineQueueItemBase queuePayload)
+        {
+            return;
+        }
+
+        // A carried-over/copied item can already hold the snapshot captured from its request.
+        // Never replace that with freshly loaded global settings: the saved plan and the
+        // snapshot must describe the same selection or retries reject it as source_disabled.
+        if (queuePayload.SourceSettingsSnapshot?.HasValues == true)
         {
             return;
         }

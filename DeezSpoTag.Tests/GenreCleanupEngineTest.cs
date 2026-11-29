@@ -421,7 +421,12 @@ public sealed class GenreCleanupEngineTest
             preprocessed.Observations,
             removedByNormalization: preprocessed.Removed);
 
-        var preview = GenreCleanupPreviewBuilder.Build(resolution, observations, preprocessed.Removed);
+        var preview = GenreCleanupPreviewBuilder.Build(new GenreCleanupPreviewBuilder.GenreCleanupPreviewOptions
+        {
+            Resolution = resolution,
+            BeforeObservations = observations,
+            RemovedByNormalization = preprocessed.Removed
+        });
 
         // Before and after for both dimensions. "Hip Hop" is written back as the
         // built-in display spelling "Hip-Hop", because a built-in term keeps its own
@@ -453,7 +458,12 @@ public sealed class GenreCleanupEngineTest
             new GenreTagObservation("Hip-Hop", PersonalGenreTaxonKind.Genre, 0)
         };
         var resolution = PersonalGenreResolver.Resolve(observations);
-        var preview = GenreCleanupPreviewBuilder.Build(resolution, observations, []);
+        var preview = GenreCleanupPreviewBuilder.Build(new GenreCleanupPreviewBuilder.GenreCleanupPreviewOptions
+        {
+            Resolution = resolution,
+            BeforeObservations = observations,
+            RemovedByNormalization = []
+        });
 
         Assert.False(preview.HasChanges);
         Assert.False(preview.WouldWrite);
@@ -471,8 +481,14 @@ public sealed class GenreCleanupEngineTest
         };
         var resolution = PersonalGenreResolver.Resolve(observations);
 
-        var first = GenreCleanupPreviewBuilder.Build(resolution, observations, []);
-        var second = GenreCleanupPreviewBuilder.Build(resolution, observations, []);
+        var options = new GenreCleanupPreviewBuilder.GenreCleanupPreviewOptions
+        {
+            Resolution = resolution,
+            BeforeObservations = observations,
+            RemovedByNormalization = []
+        };
+        var first = GenreCleanupPreviewBuilder.Build(options);
+        var second = GenreCleanupPreviewBuilder.Build(options);
 
         Assert.Equal(first.Decisions.Count, second.Decisions.Count);
         Assert.Equal(resolution.Genres, second.AfterGenres);

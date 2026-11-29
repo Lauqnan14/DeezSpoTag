@@ -10,6 +10,7 @@ using DeezSpoTag.Core.Utils;
 using DeezSpoTag.Services.Genre;
 using DeezSpoTag.Services.Settings;
 using DeezSpoTag.Web.Controllers.Api;
+using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging.Abstractions;
 using Xunit;
@@ -53,6 +54,146 @@ public sealed class GenreNormalizationMigrationTest : IDisposable
 
     private static GenreNormalizationProvider CreateProvider(PersonalGenreStore store)
         => new(store, NullLogger<GenreNormalizationProvider>.Instance);
+
+    [Fact]
+    public async Task FreshInstallDoesNotTurnCompatibilityDefaultsIntoPersonalNames()
+    {
+        var store = CreateStore();
+        using var provider = CreateProvider(store);
+        await provider.MigrateAndPrimeAsync(null);
+        await provider.MigrateAndPrimeAsync(null);
+
+        var settings = await store.GetSettingsAsync();
+        Assert.False(settings.NormalizeGenreTags);
+        Assert.Empty(settings.TermEdits ?? []);
+        var catalog = new PersonalGenreCatalog(await store.GetCustomTaxaAsync(), settings.TermEdits);
+        Assert.True(catalog.TryGetById("hip-hop", out var hipHop));
+        Assert.Equal("Hip-Hop", hipHop.Name);
+        Assert.Equal(["Hip-Hop"], GenreTagAliasNormalizer.NormalizeAndExpandValues(
+            ["Hip Hop"], provider.Current.AliasMap, splitComposite: false));
+    }
+
+    [Fact]
+    public async Task SavingOnlyBlockListDoesNotTurnDefaultsIntoPersonalNames()
+    {
+        var store = CreateStore();
+        var existing = await store.GetSettingsAsync();
+        await store.SaveSettingsAsync(existing with { GenreTagBlockList = ["Blocked by this user"] });
+        using var provider = CreateProvider(store);
+        await provider.MigrateAndPrimeAsync(null);
+        var settings = await store.GetSettingsAsync();
+        Assert.Empty(settings.TermEdits ?? []);
+        Assert.Empty(settings.SpellingConventions ?? []);
+        Assert.Equal(["Blocked by this user"], settings.EffectiveBlockList);
+    }
+
+    [Fact]
+    public async Task EditingOneAliasDoesNotPromoteUnchangedCompatibilityDefaults()
+    {
+        var store = CreateStore();
+        await store.SaveSettingsAsync(new PersonalGenreSettings(GenreTagBlockList: []));
+        var existing = await store.GetSettingsAsync();
+        await store.SaveSettingsAsync(existing with
+        {
+            GenreTagAliasRules = (existing.GenreTagAliasRules ?? []).Append(new PersonalGenreAliasRule("My Jazz Name", "Jazz")).ToArray()
+        });
+        using var provider = CreateProvider(store);
+        await provider.MigrateAndPrimeAsync(null);
+        var settings = await store.GetSettingsAsync();
+        Assert.Empty(settings.SpellingConventions ?? []);
+        Assert.Empty(settings.TermEdits ?? []);
+        Assert.Contains(settings.GenreTagAliasRules!, rule => rule.Alias == "My Jazz Name");
+    }
+
+    [Fact]
+    public async Task MalformedAliasValuesDoNotCrashPreferenceCaptureOrMigration()
+    {
+        var store = CreateStore();
+        await store.SaveSettingsAsync(new PersonalGenreSettings(NormalizeGenreTags: true,
+            GenreTagAliasRules: [new PersonalGenreAliasRule("Broken", null!), new PersonalGenreAliasRule("", "Ignored")]));
+        // Also cover an older database that predates validation of individual rules.
+        await using (var connection = new SqliteConnection("Data Source=" + Path.Combine(_directory, "library.db")))
+        {
+            await connection.OpenAsync();
+            await using var command = connection.CreateCommand();
+            command.CommandText = "UPDATE personal_genre_settings SET genre_tag_alias_rules_json = '[{\"Alias\":\"Broken\",\"Canonical\":null}]' WHERE id = 1;";
+            await command.ExecuteNonQueryAsync();
+        }
+        using var provider = CreateProvider(store);
+        await provider.MigrateAndPrimeAsync(null);
+        Assert.DoesNotContain((await store.GetSettingsAsync()).GenreTagAliasRules!, rule => rule.Alias == "Broken");
+    }
+
+    [Fact]
+    public async Task StreamingAliasesReachAnExistingPersonalNameWithoutDeletingExplicitSplits()
+    {
+        var store = CreateStore();
+        await store.SaveSettingsAsync(new PersonalGenreSettings(
+            NormalizeGenreTags: true,
+            TermEdits: [new PersonalGenreTermEdit("hip-hop", OriginalName: "HipHop", Aliases: ["Hip Hop", "Hip-Hop"])],
+            SplitRules: [new PersonalGenreSplitRule("Rap/Hip-Hop", ["Rap", "HipHop"])]));
+        using var provider = CreateProvider(store);
+        await provider.MigrateAndPrimeAsync(null);
+        var settings = await store.GetSettingsAsync();
+        var catalog = new PersonalGenreCatalog(await store.GetCustomTaxaAsync(), settings.TermEdits);
+        Assert.True(catalog.TryMatch("Hip-Hop/Rap", out var matched));
+        Assert.Equal("hip-hop", matched.Id);
+        Assert.Equal("HipHop", matched.Name);
+        Assert.Single(settings.SplitRules!);
+        Assert.Equal(["Rap", "HipHop"], GenreTagAliasNormalizer.NormalizeAndExpandValues(
+            ["Rap/Hip-Hop"], provider.Current.AliasMap, splitComposite: false));
+        Assert.Equal(["HipHop"], GenreTagAliasNormalizer.NormalizeAndExpandValues(
+            ["Hip-Hop/Rap"], provider.Current.AliasMap, splitComposite: true));
+        await provider.MigrateAndPrimeAsync(null);
+        Assert.Equal(settings.TermEdits!.Count, (await store.GetSettingsAsync()).TermEdits!.Count);
+    }
+
+    [Fact]
+    public async Task ExplicitLegacyListToSingleGenreRemainsAPersonalConsolidation()
+    {
+        var store = CreateStore();
+        await store.SaveSettingsAsync(new PersonalGenreSettings(NormalizeGenreTags: true,
+            GenreTagAliasRules: [new PersonalGenreAliasRule("Rap, HipHop", "HipHop")]));
+        using var provider = CreateProvider(store);
+        await provider.MigrateAndPrimeAsync(null);
+        var settings = await store.GetSettingsAsync();
+        Assert.Contains(settings.Consolidations!, rule => rule.SourceValue == "Rap, HipHop" && rule.TargetTaxonId == "hip-hop");
+        Assert.Equal("HipHop", Assert.Single(GenreTagAliasNormalizer.NormalizeAndExpandValues(
+            ["Rap, HipHop"], provider.Current.AliasMap, splitComposite: true)));
+    }
+
+    [Fact]
+    public async Task IndependentInstallationsKeepDifferentNamesAndSplitDecisions()
+    {
+        var first = CreateStore();
+        var secondConfig = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["ConnectionStrings:Library"] = "Data Source=" + Path.Combine(_directory, "other-library.db")
+        }).Build();
+        var second = new PersonalGenreStore(secondConfig);
+        await first.SaveSettingsAsync(new PersonalGenreSettings(NormalizeGenreTags: true,
+            TermEdits: [new PersonalGenreTermEdit("hip-hop", OriginalName: "HipHop")],
+            SplitRules: [new PersonalGenreSplitRule("Rap/Hip-Hop", ["Rap", "HipHop"])]));
+        await second.SaveSettingsAsync(new PersonalGenreSettings(NormalizeGenreTags: true,
+            TermEdits: [new PersonalGenreTermEdit("hip-hop", OriginalName: "My Hip Hop")],
+            SplitRules: [new PersonalGenreSplitRule("Rap/Hip-Hop", ["Rap", "My Hip Hop"])]));
+        using var firstProvider = CreateProvider(first);
+        using var secondProvider = CreateProvider(second);
+        await firstProvider.MigrateAndPrimeAsync(null);
+        await secondProvider.MigrateAndPrimeAsync(null);
+        // The first user explicitly replaces their old split with the shared
+        // identity. This is a local choice, never a global migration of splits.
+        await first.SaveSettingsAsync((await first.GetSettingsAsync()) with { SplitRules = [] });
+        await firstProvider.RefreshAsync();
+        Assert.Equal("HipHop", Assert.Single(GenreTagAliasNormalizer.NormalizeAndExpandValues(
+            ["Hip-Hop/Rap", "Rap/Hip-Hop"], firstProvider.Current.AliasMap, splitComposite: true).Distinct()));
+        Assert.Equal(["My Hip Hop"], GenreTagAliasNormalizer.NormalizeAndExpandValues(
+            ["Hip-Hop/Rap"], secondProvider.Current.AliasMap, splitComposite: true));
+        Assert.Equal(["Rap", "My Hip Hop"], GenreTagAliasNormalizer.NormalizeAndExpandValues(
+            ["Rap/Hip-Hop"], secondProvider.Current.AliasMap, splitComposite: false));
+        await firstProvider.MigrateAndPrimeAsync(null);
+        Assert.Single((await second.GetSettingsAsync()).SplitRules!);
+    }
 
     private static DeezSpoTagSettings LegacySettings(
         bool enabled = true,
@@ -119,6 +260,219 @@ public sealed class GenreNormalizationMigrationTest : IDisposable
         // The shipped defaults are folded back in, as they were before the move.
         Assert.Equal("Afropop", aliases["Afro-Pop"]);
         Assert.Equal("HipHop", aliases["Hip-Hop"]);
+    }
+
+    [Fact]
+    public async Task VocabularyMigration_PreservesDefaultsAndMovesUserRulesWithoutLoss()
+    {
+        var store = CreateStore();
+        await store.SaveSettingsAsync(new PersonalGenreSettings(
+            NormalizeGenreTags: true,
+            GenreTagAliasRules:
+            [
+                new PersonalGenreAliasRule("Rnb", "RnB"),
+                new PersonalGenreAliasRule("Legacy RnB", "RnB"),
+                new PersonalGenreAliasRule("Rap", "HipHop"),
+                new PersonalGenreAliasRule("Rap/hip Hop", "Rap, HipHop")
+            ]));
+        var provider = CreateProvider(store);
+
+        await provider.MigrateAndPrimeAsync(null);
+
+        var migrated = await store.GetSettingsAsync();
+        var aliases = migrated.GenreTagAliasRules!
+            .ToDictionary(rule => GenreTagAliasNormalizer.ToLookupKey(rule.Alias), rule => rule.Canonical);
+        Assert.Equal("Afropop", aliases[GenreTagAliasNormalizer.ToLookupKey("Afro-Pop")]);
+        Assert.Equal("HipHop", aliases[GenreTagAliasNormalizer.ToLookupKey("Hip-Hop")]);
+        // An explicit preferred spelling now wins over the shipped term name.
+        Assert.Equal("HipHop", provider.Current.AliasMap[GenreTagAliasNormalizer.ToLookupKey("Hip-Hop")]);
+        Assert.Equal("HipHop", Assert.Single(migrated.TermEdits!, item => item.TaxonId == "hip-hop").OriginalName);
+        Assert.Equal("RnB", Assert.Single(migrated.TermEdits!, item => item.TaxonId == "rnb").OriginalName);
+        var migratedCatalog = new PersonalGenreCatalog(await store.GetCustomTaxaAsync(), migrated.TermEdits);
+        Assert.True(migratedCatalog.TryGetById("rnb", out var rnb));
+        Assert.Contains("R&B", rnb.Aliases!);
+        var consolidation = Assert.Single(migrated.Consolidations!,
+            item => item.SourceValue == "Rap" && item.TargetTaxonId == "hip-hop");
+        // The user's own spelling survives a cross-identity migration.
+        Assert.Equal("HipHop", consolidation.WrittenSpelling);
+        // The user's exact preference is a split into two tags, not a single alias.
+        var split = Assert.Single(migrated.SplitRules!, item => item.SourceValue == "Rap/hip Hop");
+        Assert.Equal(["Rap", "HipHop"], split.Parts);
+        Assert.Equal(["Rap", "HipHop"], GenreTagAliasNormalizer.NormalizeAndExpandValues(
+            ["Rap/Hip-Hop"], provider.Current.AliasMap, splitComposite: false));
+        Assert.Contains(migrated.TermEdits!, item =>
+            (item.Aliases ?? []).Any(alias => GenreTagAliasNormalizer.ToLookupKey(alias) == "raphiphop"));
+        Assert.Equal("RnB", provider.Current.AliasMap[GenreTagAliasNormalizer.ToLookupKey("Rhythm and Blues")]);
+        Assert.Equal("RnB", provider.Current.AliasMap[GenreTagAliasNormalizer.ToLookupKey("Legacy RnB")]);
+    }
+
+    [Fact]
+    public async Task MalformedStoredPreferenceJsonDoesNotLoseTheRestOfTheSettings()
+    {
+        var store = CreateStore();
+        await store.SaveSettingsAsync(new PersonalGenreSettings(NormalizeGenreTags: true));
+
+        var path = Path.Combine(_directory, "library.db");
+        await using (var connection = new SqliteConnection($"Data Source={path}"))
+        {
+            await connection.OpenAsync();
+            await using var command = new SqliteCommand("""
+                UPDATE personal_genre_settings
+                SET genre_tag_block_list_json = '{broken',
+                    vocabulary_edits_json = '{broken',
+                    controlled_vocabulary_json = '{broken'
+                WHERE id = 1;
+                """, connection);
+            await command.ExecuteNonQueryAsync();
+        }
+
+        var settings = await store.GetSettingsAsync();
+        Assert.True(settings.NormalizeGenreTags,
+            "a bad value in one preference column must not reset the others");
+    }
+
+    [Fact]
+    public async Task PreferredSpellingRuleReplacesTheShippedNameEverywhere()
+    {
+        var store = CreateStore();
+        await store.SaveSettingsAsync(new PersonalGenreSettings(
+            GenreTagAliasRules: [new PersonalGenreAliasRule("Hip-Hop", "HipHop")]));
+        var provider = CreateProvider(store);
+
+        await provider.MigrateAndPrimeAsync(null);
+
+        var settings = await store.GetSettingsAsync();
+        var edit = Assert.Single(settings.TermEdits!, item => item.TaxonId == "hip-hop");
+        Assert.Equal("HipHop", edit.OriginalName);
+        Assert.Contains("Hip-Hop", edit.Aliases!);
+
+        var swedish = Assert.Single(settings.TermEdits!, item => item.TaxonId == "swedish-hip-hop");
+        Assert.Equal("Swedish HipHop", swedish.OriginalName);
+        Assert.Contains("Swedish Hip-Hop", swedish.Aliases!);
+
+        Assert.Equal("HipHop", provider.Current.AliasMap[GenreTagAliasNormalizer.ToLookupKey("Hip-Hop")]);
+        Assert.Equal("HipHop", provider.Current.AliasMap[GenreTagAliasNormalizer.ToLookupKey("Hip Hop")]);
+        Assert.Equal("Swedish HipHop", provider.Current.AliasMap[GenreTagAliasNormalizer.ToLookupKey("Swedish Hip-Hop")]);
+    }
+
+    [Fact]
+    public async Task StreamingAliasesDoNotEraseAHistoricExplicitSplitPreference()
+    {
+        var store = CreateStore();
+        await store.SaveSettingsAsync(new PersonalGenreSettings(
+            SplitRules: [new PersonalGenreSplitRule("Rap/hip Hop", ["Rap", "HipHop"])],
+            TermEdits:
+            [
+                new PersonalGenreTermEdit("hip-hop", Aliases:
+                    ["Hip-Hop/Rap", "Rap/Hip-Hop", "Rap/hip Hop"])
+            ]));
+        var provider = CreateProvider(store);
+
+        await provider.MigrateAndPrimeAsync(null);
+
+        var settings = await store.GetSettingsAsync();
+        var edit = Assert.Single(settings.TermEdits!, item => item.TaxonId == "hip-hop");
+        Assert.Contains(edit.Aliases!, alias => GenreTagAliasNormalizer.ToLookupKey(alias) == "raphiphop");
+        Assert.Contains(edit.Aliases!, alias => GenreTagAliasNormalizer.ToLookupKey(alias) == "hiphoprap");
+        var split = Assert.Single(settings.SplitRules!, rule => rule.SourceValue == "Rap/hip Hop");
+        Assert.Equal(["Rap", "HipHop"], split.Parts);
+        Assert.Equal(["Rap", "HipHop"], GenreTagAliasNormalizer.NormalizeExpandFilterAndDedupeValues(
+            ["Rap/Hip-Hop"], provider.Current.AliasMap, splitComposite: false));
+    }
+
+    [Fact]
+    public async Task FreshAndRestartedDatabasesDoNotGetAnInventedSplit()
+    {
+        var store = CreateStore();
+        await CreateProvider(store).MigrateAndPrimeAsync(null);
+        await CreateProvider(store).MigrateAndPrimeAsync(null);
+        Assert.Empty((await store.GetSettingsAsync()).SplitRules ?? []);
+    }
+
+    [Fact]
+    public async Task ARealLegacyFileCanArriveLateAndIsImportedOnce()
+    {
+        var store = CreateStore();
+        await CreateProvider(store).MigrateAndPrimeAsync(null);
+        var restored = LegacySettings(aliases: [new() { Alias = "Rap", Canonical = "RnB" }], blocked: ["custom"]);
+        var provider = CreateProvider(store);
+        await provider.MigrateAndPrimeAsync(restored);
+        var migrated = await store.GetSettingsAsync();
+        Assert.Contains(migrated.Consolidations!, rule =>
+            GenreTagAliasNormalizer.ToLookupKey(rule.SourceValue) == GenreTagAliasNormalizer.ToLookupKey("Rap")
+            && rule.WrittenSpelling == "RnB");
+        Assert.Equal(["custom"], migrated.EffectiveBlockList);
+        await store.SaveSettingsAsync(migrated with { NormalizeGenreTags = false, GenreTagBlockList = [] });
+        await CreateProvider(store).MigrateAndPrimeAsync(restored);
+        var afterRestart = await store.GetSettingsAsync();
+        Assert.Empty(afterRestart.EffectiveBlockList);
+        Assert.False(afterRestart.NormalizeGenreTags);
+    }
+
+    [Fact]
+    public async Task UpgradePreservesDisabledNormalizationExplicitEmptyBlocksAndCustomOriginalName()
+    {
+        var store = CreateStore();
+        await store.SaveSettingsAsync(new PersonalGenreSettings(
+            TermEdits: [new PersonalGenreTermEdit("swedish-hip-hop", OriginalName: "Swedish Personal Hip Hop")]));
+        var provider = CreateProvider(store);
+        await provider.MigrateAndPrimeAsync(LegacySettings(
+            enabled: false, aliases: [new() { Alias = "My Name", Canonical = "RnB" }], blocked: []));
+        var settings = await store.GetSettingsAsync();
+        Assert.False(provider.Current.Enabled);
+        Assert.False(provider.Current.AliasMap.ContainsKey(GenreTagAliasNormalizer.ToLookupKey("My Name")));
+        Assert.Empty(settings.EffectiveBlockList);
+        Assert.Equal("Swedish Personal Hip Hop",
+            Assert.Single(settings.TermEdits!, item => item.TaxonId == "swedish-hip-hop").OriginalName);
+    }
+
+    [Fact]
+    public async Task ASecondHostRefreshesTheSharedBlockListWithoutRestarting()
+    {
+        var writerStore = CreateStore();
+        var web = CreateProvider(writerStore);
+        var worker = CreateProvider(CreateStore());
+        await web.MigrateAndPrimeAsync(null);
+        await worker.MigrateAndPrimeAsync(null);
+        await writerStore.SaveSettingsAsync((await writerStore.GetSettingsAsync()) with
+        {
+            GenreTagBlockList = ["Worker Block"]
+        });
+
+        await worker.StartAsync(CancellationToken.None);
+        try
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            while (!worker.Current.BlockList.Contains("Worker Block"))
+            {
+                await Task.Delay(50, timeout.Token);
+            }
+            Assert.Equal(["Worker Block"], worker.Current.BlockList);
+        }
+        finally
+        {
+            await worker.StopAsync(CancellationToken.None);
+        }
+    }
+
+    [Fact]
+    public async Task VocabularyMigration_DoesNotOverwriteLaterOriginalNameChanges()
+    {
+        var store = CreateStore();
+        await store.SaveSettingsAsync(new PersonalGenreSettings(
+            GenreTagAliasRules: [new PersonalGenreAliasRule("Rnb", "RnB")]));
+        var provider = CreateProvider(store);
+        await provider.MigrateAndPrimeAsync(null);
+
+        var current = await store.GetSettingsAsync();
+        await store.SaveSettingsAsync(current with
+        {
+            TermEdits = [new PersonalGenreTermEdit("rnb", OriginalName: "R and B")]
+        });
+        await provider.MigrateAndPrimeAsync(null);
+
+        var after = await store.GetSettingsAsync();
+        Assert.Equal("R and B", Assert.Single(after.TermEdits!).OriginalName);
     }
 
     [Fact]
@@ -285,6 +639,72 @@ public sealed class GenreNormalizationMigrationTest : IDisposable
         Assert.Equal("Afropop", aliases["Afro-Pop"]);
         // The block list has no such fold: it has always been purely the user's.
         Assert.Equal(new[] { "x", "y" }, reloaded.GenreTagBlockList);
+    }
+
+    [Fact]
+    public async Task DefaultBlockedGenresAreSeededOnceAndCanThenBeRemoved()
+    {
+        var store = CreateStore();
+        var provider = CreateProvider(store);
+        await provider.MigrateAndPrimeAsync(LegacySettings());
+
+        var settings = await store.GetSettingsAsync();
+        foreach (var value in GenreTagAliasNormalizer.DefaultBlockedGenres)
+        {
+            Assert.Contains(settings.GenreTagBlockList!, item =>
+                GenreTagAliasNormalizer.ToLookupKey(item) == GenreTagAliasNormalizer.ToLookupKey(value));
+        }
+
+        // The seeded list is an explicit user list from here on: removing a
+        // default sticks, because a configured list is never force-merged.
+        await store.SaveSettingsAsync(new PersonalGenreSettings(
+            GenreTagBlockList: settings.GenreTagBlockList!
+                .Where(item => !string.Equals(item, "World", StringComparison.OrdinalIgnoreCase))
+                .ToArray()));
+        await CreateProvider(store).MigrateAndPrimeAsync(LegacySettings());
+        var afterRemoval = await store.GetSettingsAsync();
+        Assert.DoesNotContain(afterRemoval.EffectiveBlockList, item =>
+            string.Equals(item, "World", StringComparison.OrdinalIgnoreCase));
+        Assert.Contains(afterRemoval.EffectiveBlockList, item =>
+            string.Equals(item, "Worldwide", StringComparison.OrdinalIgnoreCase));
+    }
+
+    [Fact]
+    public async Task UpgradeDoesNotReintroduceDefaultsIntoAnExistingCustomList()
+    {
+        var store = CreateStore();
+        await store.SaveSettingsAsync(new PersonalGenreSettings(GenreTagBlockList: ["Misc", "other"]));
+        await CreateProvider(store).MigrateAndPrimeAsync(null);
+        await CreateProvider(store).MigrateAndPrimeAsync(LegacySettings());
+        Assert.Equal(["Misc", "other"], (await store.GetSettingsAsync()).EffectiveBlockList);
+    }
+
+    [Fact]
+    public async Task MigrationFailureRollsBackSettingsAndMarkersAndCanBeRetried()
+    {
+        var store = CreateStore();
+        await store.GetSettingsAsync();
+        await using var connection = new SqliteConnection($"Data Source={Path.Combine(_directory, "library.db")}");
+        await connection.OpenAsync();
+        await using var command = connection.CreateCommand();
+        command.CommandText = $"""
+            CREATE TRIGGER fail_genre_migration BEFORE INSERT ON personal_genre_migration
+            WHEN NEW.name = '{GenreNormalizationProvider.DefaultBlockedGenresMigrationName}'
+            BEGIN SELECT RAISE(ABORT, 'migration test failure'); END;
+            """;
+        await command.ExecuteNonQueryAsync();
+        var legacy = LegacySettings(blocked: ["custom only"]);
+
+        await Assert.ThrowsAsync<SqliteException>(() => CreateProvider(store).MigrateAndPrimeAsync(legacy));
+        Assert.False(await store.HasMigrationAsync(GenreNormalizationProvider.LegacySettingsMigrationName));
+        Assert.Null((await store.GetSettingsAsync()).GenreTagBlockList);
+
+        command.CommandText = "DROP TRIGGER fail_genre_migration;";
+        await command.ExecuteNonQueryAsync();
+        var restarted = CreateProvider(store);
+        await restarted.MigrateAndPrimeAsync(legacy);
+        Assert.True(await store.HasMigrationAsync(GenreNormalizationProvider.LegacySettingsMigrationName));
+        Assert.Equal(["custom only"], restarted.Current.BlockList);
     }
 
     [Fact]
@@ -576,6 +996,62 @@ public sealed class GenreNormalizationMigrationTest : IDisposable
         Assert.False(snapshot.Enabled);
         Assert.Empty(snapshot.AliasMap);
         Assert.Equal(new[] { "other" }, snapshot.BlockList);
+    }
+
+    [Fact]
+    public async Task OriginalNamesReachTheSettingsCarrierUsedByDownloads()
+    {
+        var store = CreateStore();
+        await store.SaveSettingsAsync(new PersonalGenreSettings(
+            NormalizeGenreTags: false,
+            TermEdits: [new PersonalGenreTermEdit("rnb", OriginalName: "RnB")]));
+        var provider = CreateProvider(store);
+        await provider.RefreshAsync();
+        var settingsService = new DeezSpoTagSettingsService(
+            NullLogger<DeezSpoTagSettingsService>.Instance, provider);
+
+        var settings = settingsService.LoadSettings();
+
+        Assert.False(settings.GenreNormalization.Enabled);
+        Assert.Equal("RnB", settings.GenreNormalization.AliasMap[
+            GenreTagAliasNormalizer.ToLookupKey("Rhythm and Blues")]);
+    }
+
+    [Fact]
+    public async Task ImportingOriginalNamesRefreshesTheWriterProvider()
+    {
+        var store = CreateStore();
+        var provider = CreateProvider(store);
+        var service = new DeezSpoTag.Web.Services.PersonalGenreService(
+            store, null!, NullLogger<DeezSpoTag.Web.Services.PersonalGenreService>.Instance, provider);
+
+        await service.ImportConfigurationAsync(new PersonalGenreConfiguration(
+            1,
+            PersonalGenreTaxonomy.Version,
+            DateTimeOffset.UtcNow,
+            new PersonalGenreSettings(TermEdits: [new PersonalGenreTermEdit("rnb", OriginalName: "RnB")]),
+            [],
+            [],
+            []));
+
+        Assert.True(provider.IsLoaded);
+        Assert.Equal("RnB", provider.Current.AliasMap[GenreTagAliasNormalizer.ToLookupKey("R&B")]);
+    }
+
+    [Fact]
+    public async Task CustomTaxonChangesRefreshTheWriterProvider()
+    {
+        var store = CreateStore();
+        var provider = CreateProvider(store);
+        var service = new DeezSpoTag.Web.Services.PersonalGenreService(
+            store, null!, NullLogger<DeezSpoTag.Web.Services.PersonalGenreService>.Instance, provider);
+
+        await service.UpsertCustomTaxonAsync(new PersonalGenreTaxon(
+            "my-term", "My Term", PersonalGenreTaxonKind.Genre, Aliases: ["MT"]));
+        Assert.Equal("My Term", provider.Current.AliasMap[GenreTagAliasNormalizer.ToLookupKey("MT")]);
+
+        await service.DeleteCustomTaxonAsync("my-term");
+        Assert.False(provider.Current.AliasMap.ContainsKey(GenreTagAliasNormalizer.ToLookupKey("MT")));
     }
 
     [Fact]

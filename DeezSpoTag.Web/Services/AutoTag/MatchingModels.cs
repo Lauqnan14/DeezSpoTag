@@ -43,53 +43,20 @@ public sealed class AutoTagMatchResult
     internal ProviderIdentityPayload? ProviderIdentity { get; set; }
 }
 
-public sealed class AutoTagTrack : AudioFeaturesBase
+public sealed class AutoTagTrack : AutoTagTrackIdentityBase
 {
-    public string Title { get; set; } = "";
-    public List<string> Artists { get; set; } = new();
-    public List<string> AlbumArtists { get; set; } = new();
-    public string? Album { get; set; }
     public string? Url { get; set; }
-    public string? TrackId { get; set; }
     public string? ReleaseId { get; set; }
-    public string? RecordingId { get; set; }
-    public string? ArtistId { get; set; }
-    public List<string> ArtistIds { get; set; } = new();
-    public string? AlbumArtistId { get; set; }
-    public List<string> AlbumArtistIds { get; set; } = new();
-    public string? MediumTrackId { get; set; }
-    public string? ReleaseGroupId { get; set; }
-    public string? AlbumId { get; set; }
-    public string? ReleaseStatus { get; set; }
-    public string? ReleaseCountry { get; set; }
-    public string? Barcode { get; set; }
-    public List<string> Media { get; set; } = new();
     public TimeSpan? Duration { get; set; }
-    public int? TrackNumber { get; set; }
-    public int? TrackTotal { get; set; }
-    public string? ReleaseType { get; set; }
-    public int? DiscNumber { get; set; }
-    public int? DiscTotal { get; set; }
-    public string? Isrc { get; set; }
-    public List<string> Isrcs { get; set; } = new();
-    public string? Label { get; set; }
-    public List<string> Labels { get; set; } = new();
-    public string? CatalogNumber { get; set; }
-    public List<string> CatalogNumbers { get; set; } = new();
-    public string? Lyricist { get; set; }
     public string? Publisher { get; set; }
     public string? Description { get; set; }
-    public List<string> Genres { get; set; } = new();
     public List<string> Styles { get; set; } = new();
-    public string? Art { get; set; }
     public long? Bpm { get; set; }
     public string? Key { get; set; }
     public string? Version { get; set; }
-    public List<string> Remixers { get; set; } = new();
     public string? Mood { get; set; }
     public string? Activity { get; set; }
     public bool? Explicit { get; set; }
-    public DateTime? ReleaseDate { get; set; }
     public DateTime? PublishDate { get; set; }
     public Dictionary<string, List<string>> Other { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     public HashSet<string> RawTagsToRemove { get; set; } = new(StringComparer.OrdinalIgnoreCase);

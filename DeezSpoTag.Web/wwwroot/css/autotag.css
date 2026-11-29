@@ -1178,6 +1178,13 @@ body.autotag-col-resizing * {
     display: none;
 }
 
+/* One control per cell. Browsing hides the editors above; editing hides the
+   browse rendering, so a kind badge never stacks on its select and a research
+   summary never sits above its editor. */
+#autotag-genre-intelligence-panel #personalGenrePage.pg-editing .view-only {
+    display: none;
+}
+
 #personalGenrePage.pg-editing .pg-token-list {
     list-style: none;
     margin: 0;
@@ -1229,6 +1236,45 @@ body.autotag-col-resizing * {
 
 #autotag-genre-intelligence-panel .genre-intelligence-badge-custom {
     background: color-mix(in srgb, var(--primary-color) 24%, var(--bg-tertiary));
+}
+
+/* Protected rows have no Edit/Delete action; a quiet badge says so instead of
+   leaving an empty cell. Context-only terms carry a warning tone because they
+   are classified outside the Genre/Style pair. */
+#autotag-genre-intelligence-panel .genre-intelligence-badge-neutral {
+    border-color: var(--border-secondary);
+    background: var(--bg-tertiary);
+    color: var(--text-muted);
+}
+
+#autotag-genre-intelligence-panel .genre-intelligence-badge-context {
+    border-color: color-mix(in srgb, var(--warning-color) 34%, var(--border-secondary));
+    background: color-mix(in srgb, var(--warning-color) 10%, var(--bg-tertiary));
+    color: var(--warning-color);
+}
+
+#autotag-genre-intelligence-panel .genre-intelligence-badge-pending {
+    border-color: color-mix(in srgb, var(--warning-color) 48%, var(--border-secondary));
+    background: color-mix(in srgb, var(--warning-color) 14%, var(--bg-tertiary));
+    color: var(--warning-color);
+}
+
+#autotag-genre-intelligence-panel .pg-chip-action {
+    min-height: 0;
+    padding: 0 1px;
+    border: 0;
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 11px;
+    font-weight: 600;
+}
+
+#autotag-genre-intelligence-panel .pg-chip-action:hover {
+    color: var(--primary-color);
+}
+
+#autotag-genre-intelligence-panel .pg-chip-action[data-pg-remove-token]:hover {
+    color: var(--error-color);
 }
 
 /* Regional taxonomy organisation. Regions group the vocabulary for browsing only;
@@ -1302,22 +1348,9 @@ body.autotag-col-resizing * {
     transition: fill 140ms ease-out;
 }
 
-/* One rule per region, so highlighting is pure CSS driven by a single attribute
-   on the wrapper. Membership is many-to-many, so a country filed under two regions
-   lights up for either of them. */
-#autotag-genre-intelligence-panel #pgRegionMap[data-active-region="africa"] svg path[data-regions~="africa"],
-#autotag-genre-intelligence-panel #pgRegionMap[data-active-region="north-america"] svg path[data-regions~="north-america"],
-#autotag-genre-intelligence-panel #pgRegionMap[data-active-region="latin-america-caribbean"] svg path[data-regions~="latin-america-caribbean"],
-#autotag-genre-intelligence-panel #pgRegionMap[data-active-region="europe"] svg path[data-regions~="europe"],
+/* Global and All light the whole map; shared views use their existing map groupings. */
+#autotag-genre-intelligence-panel #pgRegionMap[data-active-region="latin-america-and-caribbean"] svg path[data-regions~="latin-america-caribbean"],
 #autotag-genre-intelligence-panel #pgRegionMap[data-active-region="mena"] svg path[data-regions~="mena"],
-#autotag-genre-intelligence-panel #pgRegionMap[data-active-region="central-asia"] svg path[data-regions~="central-asia"],
-#autotag-genre-intelligence-panel #pgRegionMap[data-active-region="south-asia"] svg path[data-regions~="south-asia"],
-#autotag-genre-intelligence-panel #pgRegionMap[data-active-region="east-asia"] svg path[data-regions~="east-asia"],
-#autotag-genre-intelligence-panel #pgRegionMap[data-active-region="southeast-asia"] svg path[data-regions~="southeast-asia"],
-#autotag-genre-intelligence-panel #pgRegionMap[data-active-region="oceania-pacific"] svg path[data-regions~="oceania-pacific"],
-/* Global and All are not a region, they are the absence of one: a universal genre
-   belongs to everywhere, so the whole map is lit for them. Leaving the map dark
-   there would wrongly imply the world had no vocabulary at all. */
 #autotag-genre-intelligence-panel #pgRegionMap[data-active-region="global"] svg path,
 #autotag-genre-intelligence-panel #pgRegionMap[data-active-region="all"] svg path {
     fill: color-mix(in srgb, var(--primary-color) 62%, var(--bg-primary));
@@ -1328,6 +1361,42 @@ body.autotag-col-resizing * {
 #autotag-genre-intelligence-panel .genre-intelligence-map-note {
     text-align: center;
     font-size: 0.78rem;
+}
+
+#autotag-genre-intelligence-panel .genre-intelligence-country-scope {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: end;
+    gap: 8px 16px;
+}
+
+#autotag-genre-intelligence-panel #pgRegionMap[data-active-country]:where(:not([data-active-country=""])) svg path[data-country] {
+    fill: color-mix(in srgb, var(--text-muted) 14%, var(--bg-primary));
+    stroke: var(--border-secondary);
+    stroke-width: 0.6;
+}
+
+#autotag-genre-intelligence-panel #pgRegionMap svg path[data-pg-country] {
+    cursor: pointer;
+}
+
+#autotag-genre-intelligence-panel #pgRegionMap[data-browse-scope="true"] svg path[data-country] {
+    fill: color-mix(in srgb, var(--text-muted) 14%, var(--bg-primary));
+    stroke: var(--border-secondary);
+    stroke-width: 0.6;
+}
+
+#autotag-genre-intelligence-panel #pgRegionMap[data-browse-scope="true"] svg path.pg-browse-country {
+    fill: color-mix(in srgb, var(--primary-color) 62%, var(--bg-primary));
+    stroke: var(--primary-color);
+    stroke-width: 1;
+}
+
+#autotag-genre-intelligence-panel #pgRegionMap[data-active-country] svg path[data-pg-country]:hover,
+#autotag-genre-intelligence-panel #pgRegionMap[data-active-country] svg path.pg-country-selected {
+    fill: var(--primary-color);
+    stroke: var(--text-primary);
+    stroke-width: 1.2;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -1341,16 +1410,35 @@ body.autotag-col-resizing * {
 #autotag-genre-intelligence-panel .genre-intelligence-region-tabs {
     flex-wrap: nowrap;
     overflow-x: auto;
+    overflow-y: hidden;
     scrollbar-width: thin;
 }
 
 #autotag-genre-intelligence-panel .genre-intelligence-region-tabs .nav-item {
-    flex: 0 0 auto;
+    flex: 1 0 auto;
     white-space: nowrap;
 }
 
 #autotag-genre-intelligence-panel .genre-intelligence-region-tabs .nav-link {
+    width: 100%;
     white-space: nowrap;
+}
+
+#autotag-genre-intelligence-panel .genre-intelligence-browse-regions:not([hidden]) {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-bottom: 12px;
+}
+
+#autotag-genre-intelligence-panel .genre-intelligence-browse-regions button[aria-pressed="true"] {
+    /* themes.css gives .action-btn !important colours, so the pressed state must
+       override those declarations explicitly to stay distinguishable. */
+    background-color: var(--bg-primary) !important;
+    border-color: var(--primary-color) !important;
+    color: var(--primary-color) !important;
+    box-shadow: 0 0 0 1px var(--primary-color), 0 0 12px color-mix(in srgb, var(--primary-color) 35%, transparent) !important;
+    font-weight: 600;
 }
 
 /* The panes are filter targets rather than content, so they take no vertical space. */
@@ -1419,6 +1507,733 @@ body.autotag-col-resizing * {
 #autotag-genre-intelligence-panel .genre-intelligence-vocabulary-table {
     max-height: 420px;
     overflow: auto;
+}
+
+/* Vocabulary table: a compact reference surface. The table scrolls inside its
+   own inset container and keeps a sticky header, so thousands of terms stay
+   scannable without pushing the rest of the settings page down. Colours come
+   from the active theme; the new classes only arrange and space what is already
+   there. */
+#autotag-genre-intelligence-panel .gi-table-wrap {
+    max-height: 720px;
+}
+
+/* The vocabulary table is fluid: its columns are proportions of the panel, so
+   neither the web nor the mobile view needs a horizontal scrollbar. */
+#autotag-genre-intelligence-panel .gi-table {
+    min-width: 0;
+    table-layout: fixed;
+}
+
+#autotag-genre-intelligence-panel .gi-table th:nth-child(1) { width: 4%; }
+#autotag-genre-intelligence-panel .gi-table th:nth-child(2) { width: 20%; }
+#autotag-genre-intelligence-panel .gi-table th:nth-child(3) { width: 8%; }
+#autotag-genre-intelligence-panel .gi-table th:nth-child(4) { width: 14%; }
+#autotag-genre-intelligence-panel .gi-table th:nth-child(5) { width: 16%; }
+#autotag-genre-intelligence-panel .gi-table th:nth-child(6) { width: 13%; }
+#autotag-genre-intelligence-panel .gi-table th:nth-child(7) { width: 8%; }
+#autotag-genre-intelligence-panel .gi-table th:nth-child(8) { width: 11%; }
+#autotag-genre-intelligence-panel .gi-table th:nth-child(9) { width: 6%; }
+
+/* Style Construction has different columns from the vocabulary table. It keeps
+   the shared sticky header and cell styling, but not the vocabulary's narrow
+   checkbox-first widths or its 1460px min-width (which forced a scrollbar). */
+#autotag-genre-intelligence-panel .gi-decisions-table {
+    min-width: 0;
+    /* Fixed layout keeps the header cells at their declared widths while a
+       full-colspan body row stretches across the panel. Auto layout lets the
+       header fill the same width as the rows, empty or not. */
+    table-layout: auto;
+}
+
+#autotag-genre-intelligence-panel .gi-decisions-table th:nth-child(1) { width: 185px; }
+#autotag-genre-intelligence-panel .gi-decisions-table th:nth-child(2) { width: 95px; }
+#autotag-genre-intelligence-panel .gi-decisions-table th:nth-child(3) { width: 120px; }
+#autotag-genre-intelligence-panel .gi-decisions-table th:nth-child(4) { width: 175px; }
+#autotag-genre-intelligence-panel .gi-decisions-table th:nth-child(5) { width: 105px; }
+#autotag-genre-intelligence-panel .gi-decisions-table th:nth-child(6) { width: 95px; }
+#autotag-genre-intelligence-panel .gi-decisions-table th:nth-child(7) { width: 100px; }
+#autotag-genre-intelligence-panel .gi-decisions-table th:nth-child(8) { width: 160px; }
+
+/* Small screens keep the term's identity and kind, plus Research and Actions so
+   editing remains possible. The secondary reference columns stay available in
+   the row editor, so the table never has to scroll sideways. */
+@media (max-width: 760px) {
+    #autotag-genre-intelligence-panel .gi-table th:nth-child(4),
+    #autotag-genre-intelligence-panel .gi-table th:nth-child(5),
+    #autotag-genre-intelligence-panel .gi-table th:nth-child(6),
+    #autotag-genre-intelligence-panel .gi-table th:nth-child(7),
+    #autotag-genre-intelligence-panel .gi-table td:nth-child(4),
+    #autotag-genre-intelligence-panel .gi-table td:nth-child(5),
+    #autotag-genre-intelligence-panel .gi-table td:nth-child(6),
+    #autotag-genre-intelligence-panel .gi-table td:nth-child(7) {
+        display: none;
+    }
+
+    #autotag-genre-intelligence-panel .gi-table th:nth-child(1) { width: 8%; }
+    #autotag-genre-intelligence-panel .gi-table th:nth-child(2) { width: 42%; }
+    #autotag-genre-intelligence-panel .gi-table th:nth-child(3) { width: 12%; }
+    #autotag-genre-intelligence-panel .gi-table th:nth-child(8) { width: 20%; }
+    #autotag-genre-intelligence-panel .gi-table th:nth-child(9) { width: 18%; }
+}
+
+/* Browse mode hides the edit-only columns. With a fixed table layout their
+   declared widths still reserve space, leaving a blank strip after Origin and a
+   half-width header above the state rows. Give the hidden columns zero width and
+   spread the visible ones across the whole table. */
+#autotag-genre-intelligence-panel #personalGenrePage:not(.pg-editing) .gi-table th:nth-child(1),
+#autotag-genre-intelligence-panel #personalGenrePage:not(.pg-editing) .gi-table th:nth-child(8),
+#autotag-genre-intelligence-panel #personalGenrePage:not(.pg-editing) .gi-table th:nth-child(9) {
+    width: 0;
+}
+
+#autotag-genre-intelligence-panel #personalGenrePage:not(.pg-editing) .gi-table th:nth-child(2) { width: 27%; }
+#autotag-genre-intelligence-panel #personalGenrePage:not(.pg-editing) .gi-table th:nth-child(3) { width: 10%; }
+#autotag-genre-intelligence-panel #personalGenrePage:not(.pg-editing) .gi-table th:nth-child(4) { width: 18%; }
+#autotag-genre-intelligence-panel #personalGenrePage:not(.pg-editing) .gi-table th:nth-child(5) { width: 20%; }
+#autotag-genre-intelligence-panel #personalGenrePage:not(.pg-editing) .gi-table th:nth-child(6) { width: 17%; }
+#autotag-genre-intelligence-panel #personalGenrePage:not(.pg-editing) .gi-table th:nth-child(7) { width: 8%; }
+
+@media (max-width: 760px) {
+    #autotag-genre-intelligence-panel #personalGenrePage:not(.pg-editing) .gi-table th:nth-child(4),
+    #autotag-genre-intelligence-panel #personalGenrePage:not(.pg-editing) .gi-table th:nth-child(5),
+    #autotag-genre-intelligence-panel #personalGenrePage:not(.pg-editing) .gi-table th:nth-child(6),
+    #autotag-genre-intelligence-panel #personalGenrePage:not(.pg-editing) .gi-table th:nth-child(7) {
+        width: 0;
+    }
+
+    #autotag-genre-intelligence-panel #personalGenrePage:not(.pg-editing) .gi-table th:nth-child(2) { width: 72%; }
+    #autotag-genre-intelligence-panel #personalGenrePage:not(.pg-editing) .gi-table th:nth-child(3) { width: 28%; }
+}
+
+#autotag-genre-intelligence-panel .gi-table thead th {
+    position: sticky;
+    top: 0;
+    z-index: 2;
+    padding: 11px 12px;
+    background: var(--bg-quaternary);
+    border-bottom: 1px solid var(--border-accent);
+    color: var(--primary-color);
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+}
+
+#autotag-genre-intelligence-panel .gi-table tbody td {
+    padding: 12px;
+    border-bottom: 1px solid var(--border-secondary);
+    vertical-align: top;
+    font-size: 13px;
+}
+
+#autotag-genre-intelligence-panel .gi-table tbody tr:last-child td {
+    border-bottom: 0;
+}
+
+#autotag-genre-intelligence-panel .gi-table tbody tr:hover td {
+    background: color-mix(in srgb, var(--primary-color) 5%, transparent);
+}
+
+#autotag-genre-intelligence-panel .gi-table tbody tr.gi-row-selected td {
+    background: color-mix(in srgb, var(--primary-color) 9%, transparent);
+}
+
+#autotag-genre-intelligence-panel .gi-term-name {
+    padding: 0;
+    border: 0;
+    background: transparent;
+    color: var(--text-primary);
+    font-size: 14px;
+    font-weight: 700;
+    text-align: left;
+    cursor: pointer;
+}
+
+#autotag-genre-intelligence-panel .gi-term-name:hover {
+    color: var(--primary-color);
+}
+
+#autotag-genre-intelligence-panel .gi-term-id {
+    display: block;
+    margin-top: 2px;
+    color: var(--text-muted);
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 11px;
+}
+
+#autotag-genre-intelligence-panel .gi-term-flag {
+    display: block;
+    margin-top: 4px;
+    color: var(--warning-color);
+    font-size: 11px;
+}
+
+#autotag-genre-intelligence-panel .gi-dash {
+    color: color-mix(in srgb, var(--text-muted) 60%, transparent);
+}
+
+/* Pending combined values are part of the vocabulary list, not a second panel.
+   The amber border follows the first and last visible cells in each mode. */
+#autotag-genre-intelligence-panel .gi-review-block .gi-review-heading td {
+    border-top: 2px solid var(--warning-color);
+    border-right: 2px solid var(--warning-color);
+    border-left: 2px solid var(--warning-color);
+    background: color-mix(in srgb, var(--warning-color) 11%, var(--bg-primary));
+    color: var(--warning-color);
+    font-size: 11px;
+    font-weight: 800;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+}
+
+#autotag-genre-intelligence-panel .gi-review-block .gi-review-heading small {
+    float: right;
+    color: var(--text-muted);
+    font-size: 10px;
+    font-weight: 600;
+    letter-spacing: 0;
+    text-transform: none;
+}
+
+#autotag-genre-intelligence-panel .gi-review-block .gi-review-row td {
+    border-bottom: 1px solid color-mix(in srgb, var(--warning-color) 24%, var(--border-secondary));
+    background: color-mix(in srgb, var(--warning-color) 5%, var(--bg-primary));
+}
+
+#autotag-genre-intelligence-panel .gi-review-block .gi-review-row:hover td {
+    background: color-mix(in srgb, var(--warning-color) 8%, var(--bg-primary));
+}
+
+#autotag-genre-intelligence-panel .gi-review-block tr:last-child td {
+    border-bottom: 2px solid var(--warning-color);
+}
+
+#personalGenrePage.pg-editing .gi-review-block .gi-review-row td:first-child {
+    border-left: 2px solid var(--warning-color);
+}
+
+#personalGenrePage.pg-editing .gi-review-block .gi-review-row td:last-child {
+    border-right: 2px solid var(--warning-color);
+}
+
+#personalGenrePage:not(.pg-editing) .gi-review-block .gi-review-row td:nth-child(2) {
+    border-left: 2px solid var(--warning-color);
+}
+
+#personalGenrePage:not(.pg-editing) .gi-review-block .gi-review-row td:nth-child(7) {
+    border-right: 2px solid var(--warning-color);
+}
+
+#autotag-genre-intelligence-panel .gi-original-name-input {
+    width: 100%;
+    min-height: 34px;
+    padding: 7px 9px;
+    border: 1px solid var(--border-accent);
+    border-radius: 7px;
+    background: var(--bg-tertiary);
+    color: var(--text-primary);
+    font-size: 13px;
+    font-weight: 700;
+}
+
+/* "Make original" is an icon action beside the remove control: a star marks
+   the alias that can become the written name, with the wording kept in the
+   tooltip and accessible label so the chip stays compact. */
+#autotag-genre-intelligence-panel .pg-chip-make-original {
+    display: inline-flex;
+    width: 18px;
+    height: 18px;
+    align-items: center;
+    justify-content: center;
+    margin-left: 2px;
+    padding: 0;
+    border-left: 1px solid var(--border-secondary);
+    border-radius: 0 4px 4px 0;
+    color: var(--text-muted);
+    font-size: 11px;
+    line-height: 1;
+}
+
+#autotag-genre-intelligence-panel .pg-token-chip button.pg-chip-make-original:hover {
+    background: color-mix(in srgb, var(--primary-color) 14%, transparent);
+    color: var(--primary-color);
+}
+
+/* Token fields replace the old stacked chip list. Chips wrap inline and the
+   add control sits on one compact row instead of stretching the row height. */
+#autotag-genre-intelligence-panel .pg-token-field {
+    min-width: 0;
+}
+
+#autotag-genre-intelligence-panel .pg-token-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+    align-items: center;
+}
+
+#autotag-genre-intelligence-panel .pg-token-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 3px 7px;
+    border: 1px solid var(--border-secondary);
+    border-radius: 6px;
+    background: var(--bg-tertiary);
+    color: var(--text-primary);
+    font-size: 12px;
+}
+
+#autotag-genre-intelligence-panel .pg-token-chip button {
+    border: 0;
+    padding: 0 1px;
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 13px;
+    line-height: 1;
+}
+
+#autotag-genre-intelligence-panel .pg-token-chip button:hover {
+    color: var(--error-color);
+}
+
+#autotag-genre-intelligence-panel .pg-token-add {
+    display: flex;
+    gap: 6px;
+    margin-top: 8px;
+}
+
+#autotag-genre-intelligence-panel .pg-token-add input {
+    flex: 1 1 auto;
+    min-width: 0;
+    min-height: 30px;
+    padding: 5px 8px;
+    border: 1px solid var(--border-secondary);
+    border-radius: 7px;
+    background: var(--bg-tertiary);
+    color: var(--text-primary);
+    font-size: 12px;
+}
+
+/* Closed-list picker. Every value in the row editor is selected from the app's
+   own vocabularies: typing only filters the list, it never becomes a value. */
+#autotag-genre-intelligence-panel .pg-picker {
+    position: relative;
+    min-width: 0;
+}
+
+#autotag-genre-intelligence-panel .pg-token-chip {
+    white-space: nowrap;
+}
+
+#autotag-genre-intelligence-panel .pg-picker-control {
+    margin-top: 8px;
+}
+
+#autotag-genre-intelligence-panel .pg-picker-trigger {
+    min-width: 76px;
+    justify-content: center;
+    white-space: nowrap;
+}
+
+#autotag-genre-intelligence-panel .pg-picker-menu {
+    position: absolute;
+    z-index: 8;
+    top: 100%;
+    left: 0;
+    display: flex;
+    flex-direction: column;
+    width: max(100%, 220px);
+    max-height: 260px;
+    overflow: hidden;
+    padding: 8px;
+    border: 1px solid var(--border-accent);
+    border-radius: 9px;
+    background: var(--bg-quaternary);
+    box-shadow: 0 12px 28px color-mix(in srgb, var(--bg-primary) 70%, transparent);
+}
+
+#autotag-genre-intelligence-panel .pg-picker-search {
+    position: sticky;
+    top: 0;
+    z-index: 1;
+    flex: 0 0 auto;
+    width: 100%;
+    min-width: 0;
+    min-height: 30px;
+    margin-bottom: 6px;
+    padding: 5px 8px;
+    border: 1px solid var(--border-secondary);
+    border-radius: 7px;
+    background: var(--bg-primary);
+    color: var(--text-primary);
+    font-size: 12px;
+}
+
+/* Only the options scroll. The search field above them stays in view. */
+#autotag-genre-intelligence-panel .pg-picker-options {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+}
+
+#autotag-genre-intelligence-panel .pg-picker-option {
+    display: flex;
+    width: 100%;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 6px 8px;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--text-primary);
+    font-size: 12px;
+    text-align: left;
+}
+
+#autotag-genre-intelligence-panel .pg-picker-option:hover,
+#autotag-genre-intelligence-panel .pg-picker-option:focus-visible {
+    background: color-mix(in srgb, var(--primary-color) 14%, transparent);
+    color: var(--primary-color);
+}
+
+#autotag-genre-intelligence-panel .pg-picker-option small {
+    color: var(--text-muted);
+    font-size: 10px;
+}
+
+#autotag-genre-intelligence-panel .pg-picker-empty {
+    padding: 8px;
+    color: var(--text-muted);
+    font-size: 12px;
+}
+
+/* Parent IDs are a Style-only field. .form-group sets display:flex, so the
+   hidden attribute needs an explicit rule to take effect. */
+#autotag-genre-intelligence-panel #pgTaxonParentsGroup[hidden] {
+    display: none;
+}
+
+/* Search-as-you-type for the vocabulary form's token fields. Unlike the row
+   pickers, these stay plain text inputs: a value not in the list is accepted. */
+#autotag-genre-intelligence-panel .gi-token-autocomplete {
+    position: relative;
+    min-width: 0;
+}
+
+#autotag-genre-intelligence-panel .gi-token-suggestions {
+    position: absolute;
+    z-index: 9;
+    top: 100%;
+    left: 0;
+    width: max(100%, 220px);
+    max-height: 220px;
+    overflow: auto;
+    padding: 6px;
+    border: 1px solid var(--border-accent);
+    border-radius: 9px;
+    background: var(--bg-quaternary);
+    box-shadow: 0 12px 28px color-mix(in srgb, var(--bg-primary) 70%, transparent);
+}
+
+#autotag-genre-intelligence-panel .gi-token-suggestions[hidden] {
+    display: none;
+}
+
+#autotag-genre-intelligence-panel .gi-token-suggestion {
+    display: flex;
+    width: 100%;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 6px 8px;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--text-primary);
+    font-size: 12px;
+    text-align: left;
+}
+
+#autotag-genre-intelligence-panel .gi-token-suggestion:hover,
+#autotag-genre-intelligence-panel .gi-token-suggestion:focus-visible {
+    background: color-mix(in srgb, var(--primary-color) 14%, transparent);
+    color: var(--primary-color);
+}
+
+#autotag-genre-intelligence-panel .gi-token-suggestion small {
+    color: var(--text-muted);
+    font-size: 10px;
+}
+
+#autotag-genre-intelligence-panel .pg-kind-select {
+    min-width: 100px;
+    min-height: 30px;
+    padding: 4px 7px;
+    border: 1px solid var(--border-accent);
+    border-radius: 7px;
+    background: var(--bg-tertiary);
+    color: var(--text-primary);
+    font-size: 12px;
+}
+
+/* Associations is edit-only and carries only the editable fields, using the
+   existing vocabulary editor styling. No prose, no source trails. */
+/* Edit mode gives Associations enough room for its fields while the other
+   columns stay readable. */
+#autotag-genre-intelligence-panel #personalGenrePage.pg-editing .gi-table th:nth-child(2) { width: 16%; }
+#autotag-genre-intelligence-panel #personalGenrePage.pg-editing .gi-table th:nth-child(5) { width: 14%; }
+#autotag-genre-intelligence-panel #personalGenrePage.pg-editing .gi-table th:nth-child(6) { width: 11%; }
+#autotag-genre-intelligence-panel #personalGenrePage.pg-editing .gi-table th:nth-child(8) { width: 19%; }
+
+#autotag-genre-intelligence-panel .pg-associations-editor-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 8px;
+    padding: 8px;
+    border: 1px solid var(--border-secondary);
+    border-radius: 8px;
+    background: var(--bg-tertiary);
+}
+
+#autotag-genre-intelligence-panel .pg-associations-editor-grid label {
+    display: block;
+    margin-bottom: 4px;
+    color: var(--text-muted);
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+}
+
+#autotag-genre-intelligence-panel .pg-associations-editor-grid .pg-picker-trigger {
+    width: 100%;
+}
+
+#autotag-genre-intelligence-panel .pg-associations-editor-grid .pg-picker-menu {
+    width: max(100%, 220px);
+}
+
+/* Table states: loading, empty, filtered-empty and error are real rows in the
+   same table, so the surrounding layout never jumps between them. */
+#autotag-genre-intelligence-panel .pg-table-state {
+    padding: 44px 20px;
+    text-align: center;
+}
+
+#autotag-genre-intelligence-panel .pg-table-state h4 {
+    margin: 0 0 6px;
+    color: var(--text-primary);
+    font-size: 15px;
+}
+
+#autotag-genre-intelligence-panel .pg-table-state p {
+    margin: 0 0 14px;
+    color: var(--text-muted);
+    font-size: 13px;
+}
+
+#autotag-genre-intelligence-panel .pg-table-state--error h4 {
+    color: var(--error-color);
+}
+
+#autotag-genre-intelligence-panel .pg-skeleton {
+    height: 12px;
+    border-radius: 6px;
+    background: linear-gradient(
+        90deg,
+        var(--bg-tertiary),
+        var(--bg-quaternary),
+        var(--bg-tertiary));
+    background-size: 200% 100%;
+    animation: pg-shimmer 1.3s linear infinite;
+}
+
+@keyframes pg-shimmer {
+    to { background-position: -200% 0; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    #autotag-genre-intelligence-panel .pg-skeleton {
+        animation: none;
+    }
+}
+
+/* One grouped action bar in edit mode, with a single primary action. */
+#autotag-genre-intelligence-panel .gi-vocab-toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 12px;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 12px;
+    padding: 10px 12px;
+    border: 1px solid var(--border-secondary);
+    border-radius: 10px;
+    background: var(--bg-tertiary);
+}
+
+#autotag-genre-intelligence-panel .gi-vocab-toolbar__count {
+    color: var(--text-muted);
+    font-size: 13px;
+}
+
+#autotag-genre-intelligence-panel .gi-vocab-toolbar__count strong {
+    color: var(--primary-color);
+}
+
+#autotag-genre-intelligence-panel .gi-vocab-toolbar__actions,
+#autotag-genre-intelligence-panel .gi-vocab-toolbar__group {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: center;
+}
+
+#autotag-genre-intelligence-panel .gi-vocab-toolbar__actions {
+    justify-content: flex-end;
+}
+
+#autotag-genre-intelligence-panel .gi-vocab-toolbar .gi-btn--primary {
+    background-color: var(--primary-color) !important;
+    border-color: var(--primary-color) !important;
+    color: var(--bg-primary) !important;
+    font-weight: 700;
+}
+
+#autotag-genre-intelligence-panel .gi-vocab-toolbar .gi-btn--ghost {
+    background-color: transparent !important;
+    border-color: transparent !important;
+    color: var(--text-muted) !important;
+}
+
+/* Style Construction is not ready for use yet. Dim the whole card and mute its
+   header so it reads as unavailable without moving or hiding its controls. */
+#autotag-genre-intelligence-panel .gi-under-construction {
+    opacity: 0.55;
+    filter: grayscale(0.7);
+}
+
+#autotag-genre-intelligence-panel .gi-under-construction .card-header h5 {
+    color: var(--text-muted) !important;
+}
+
+#autotag-genre-intelligence-panel .gi-term-grid {
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    gap: 12px 16px;
+    align-items: end;
+}
+
+/* Parent IDs is a Style-only field. With it hidden the form has four visible
+   columns, so it adopts the same column sizing as the four-column sections. */
+#autotag-genre-intelligence-panel .gi-term-grid[data-pg-columns="4"] {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
+#autotag-genre-intelligence-panel .gi-form-subsection {
+    grid-column: 1 / -1;
+    margin-top: 16px;
+    padding-top: 16px;
+    border-top: 1px solid var(--border-secondary);
+}
+
+#autotag-genre-intelligence-panel .gi-region-grid {
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+}
+
+@media (max-width: 1200px) {
+    #autotag-genre-intelligence-panel .gi-term-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    #autotag-genre-intelligence-panel .gi-term-grid[data-pg-columns="4"] { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    #autotag-genre-intelligence-panel .gi-region-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+
+@media (max-width: 760px) {
+    #autotag-genre-intelligence-panel .gi-term-grid { grid-template-columns: 1fr; }
+    #autotag-genre-intelligence-panel .gi-term-grid[data-pg-columns="4"] { grid-template-columns: 1fr; }
+    #autotag-genre-intelligence-panel .gi-region-grid { grid-template-columns: 1fr; }
+}
+
+/* The two creation forms share one right-aligned action bar. Every action,
+   including Edit, is bound to form="..." where needed; there is no second
+   floating row at the end of either form. */
+#autotag-genre-intelligence-panel .gi-section-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: center;
+    justify-content: flex-end;
+    margin-top: 16px;
+    padding-top: 12px;
+    border-top: 1px solid var(--border-secondary);
+}
+
+#autotag-genre-intelligence-panel .gi-section-actions__group {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: center;
+    justify-content: flex-end;
+}
+
+#autotag-genre-intelligence-panel .gi-section-actions .gi-btn--primary {
+    background-color: var(--primary-color) !important;
+    border-color: var(--primary-color) !important;
+    color: var(--bg-primary) !important;
+    font-weight: 700;
+}
+
+#autotag-genre-intelligence-panel .gi-section-actions .gi-btn--ghost {
+    background-color: transparent !important;
+    border-color: transparent !important;
+    color: var(--text-muted) !important;
+}
+
+/* Writing rules stay compact and live inside Genre vocabulary. The blocked-genres
+   box is a temporary legacy view, so it reads as read-only rather than editable. */
+#autotag-genre-intelligence-panel .gi-writing-rules {
+    border-top: 1px solid var(--border-secondary);
+    padding-top: 12px;
+}
+
+#autotag-genre-intelligence-panel .gi-writing-rules .download-section-title {
+    font-size: 0.95rem;
+    margin-bottom: 6px;
+}
+
+#autotag-genre-intelligence-panel .gi-legacy-view {
+    margin-top: 14px;
+    padding-top: 12px;
+    border-top: 1px solid var(--border-secondary);
+}
+
+#autotag-genre-intelligence-panel .gi-legacy-view textarea[readonly] {
+    color: var(--text-muted);
+    background-color: var(--bg-secondary);
+    cursor: default;
+}
+
+/* Only "Use as target term" requires a target. The other decisions show the
+   field as optional instead of implying a second required action. */
+#autotag-genre-intelligence-panel .gi-decision-target-optional label::after {
+    content: " (optional)";
+    color: var(--text-muted);
+}
+
+#autotag-genre-intelligence-panel .gi-maintenance {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 12px;
+    align-items: center;
+    justify-content: space-between;
+}
+
+#autotag-genre-intelligence-panel .gi-maintenance .helper {
+    flex: 1 1 320px;
+    margin-bottom: 0;
 }
 
 #autotag-genre-intelligence-panel summary {

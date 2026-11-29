@@ -39,10 +39,15 @@ public sealed class GenreEraTest
         Assert.Contains("afrobeat", catalog.TermsActiveIn(1968).Select(term => term.Id));
         Assert.DoesNotContain("afrobeat", catalog.TermsActiveIn(2024).Select(term => term.Id));
 
-        // Colonial has no stated year, so no file year may be treated as inside it.
+        // A word-only research note now carries the historical years of the
+        // named period in that term's region, so a file year can be matched.
         Assert.True(catalog.TryGetById("aboio", out var aboio));
-        Assert.Empty(aboio.Research!.Era!.Ranges);
+        var colonial = Assert.Single(aboio.Research!.Era!.Ranges);
+        Assert.Equal(1500, colonial.Start);
+        Assert.Equal(1888, colonial.End);
+        Assert.True(aboio.Research.Era.Contains(1800));
         Assert.False(aboio.Research.Era.Contains(1900));
+        Assert.Contains("aboio", catalog.TermsActiveIn(1800).Select(term => term.Id));
         Assert.DoesNotContain("aboio", catalog.TermsActiveIn(1900).Select(term => term.Id));
 
         Assert.True(catalog.TryGetById("kapuka", out var kapuka));

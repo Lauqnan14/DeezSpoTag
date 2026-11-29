@@ -152,6 +152,23 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
 
     private sealed record ArtistSortMeta(string ArtistKey, string AlbumKey, int? TrackNumber, bool WeakIdentity);
 
+    private sealed record PlatformPassExecutionContext(
+        AutoTagRunPlan Plan,
+        JobMatchCacheState JobMatchCache,
+        Action<TaggingStatusWrap> StatusCallback,
+        Action<string> LogCallback,
+        EnhancementPickupScheduler Scheduler,
+        CancellationToken Token);
+
+    private readonly record struct PlatformPassRange(
+        int StartPlatformIndex,
+        int StartFileIndex,
+        int PassFileCount);
+
+    private readonly record struct EnhancementBatchPassOptions(
+        PlatformPassRange Range,
+        Func<AutoTagCompletedBatch, CancellationToken, Task>? BatchCompletedCallback);
+
     private sealed class PlatformMatchContext
     {
         public required string FilePath { get; init; }
@@ -159,7 +176,6 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
         public required DeezSpoTagSettings Settings { get; init; }
         public required AutoTagMatchingConfig MatchingConfig { get; init; }
         public required IDictionary<string, ShazamRecognitionInfo?> ShazamCache { get; init; }
-        public required bool IsManualEnrichment { get; init; }
     }
 
     private sealed class AudioInfoDraft
@@ -200,6 +216,35 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
         public string? TempCoverPath { get; init; }
     }
 
+    internal sealed record TagFileWriteRequest
+    {
+        public required string FilePath { get; init; }
+        public required AutoTagTrack Track { get; init; }
+        public required TagSettings TagSettings { get; init; }
+        public required AutoTagRunnerConfig Config { get; init; }
+        public required DeezSpoTagSettings Settings { get; init; }
+        public required string PlatformId { get; init; }
+        public ProviderIdentityPayload? ProviderIdentity { get; init; }
+    }
+
+    internal sealed record PlatformLyricsContext(
+        string Platform,
+        string FilePath,
+        AutoTagTrack Track,
+        AutoTagRunnerConfig Config,
+        DeezSpoTagSettings Settings,
+        string? ProviderTrackId = null,
+        ProviderIdentityPayload? ConfirmedIdentity = null);
+
+    internal readonly record struct ShazamEnrichmentContext(
+        string FilePath,
+        AutoTagAudioInfo Info,
+        AutoTagRunnerConfig Config,
+        bool EnableShazamFallback,
+        bool ForceShazamMatch,
+        Dictionary<string, ShazamRecognitionInfo?> Cache,
+        Action<string> LogCallback);
+
     internal sealed class TagWriteExecutionContext
     {
         public required string FilePath { get; init; }
@@ -216,6 +261,10 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
         public required IReadOnlyDictionary<string, string> GenreAliasMap { get; init; }
         public required IReadOnlyList<string> GenreBlockList { get; init; }
         public required bool SplitCompositeGenres { get; init; }
+        public required Func<string, bool> GenreIsAtomic { get; init; }
+
+        /// <summary>Shared-word spelling preferences applied by every provider-stage writer.</summary>
+        public required IReadOnlyList<GenreSpellingConventionOption> GenreSpellingConventions { get; init; }
         public required bool AllowsLyricsBySettings { get; init; }
         public required bool AllowsSyncedType { get; init; }
         public required bool AllowsUnsyncedType { get; init; }
@@ -276,7 +325,10 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
         IReadOnlyDictionary<string, string> GenreAliasMap,
         IReadOnlyList<string> GenreBlockList,
         bool SplitCompositeGenres,
-        HashSet<SupportedTag> AttemptedTags);
+        HashSet<SupportedTag> AttemptedTags,
+        Func<string, bool>? GenreIsAtomic = null,
+        IReadOnlyList<GenreSpellingConventionOption>? GenreSpellingConventions = null,
+        bool SemanticValuesPrepared = false);
 
     private readonly record struct TagFieldBinding(
         string Id3Frame,
@@ -289,6 +341,18 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
         bool UseYearOnly,
         string Year,
         string DateString);
+
+    private readonly record struct DateWriteContext(
+        TagLib.File File,
+        string Extension,
+        string Kind,
+        DateTime Date,
+        SupportedTag Tag,
+        AutoTagRunnerConfig Config,
+        bool UseNullSeparator)
+    {
+        public bool ForceOverwrite { get; init; }
+    }
 
     private readonly record struct LyricsSidecarWriteResult(
         bool WroteLrcSidecar,
@@ -351,11 +415,13 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
                     context.File.Tag.Album = values.FirstOrDefault() ?? "";
                     return true;
                 case SupportedTag.Genre:
-                    context.File.Tag.Genres = SanitizeGenres(
+                    context.File.Tag.Genres = context.SemanticValuesPrepared ? values.ToArray() : SanitizeGenres(
                         values,
                         context.GenreAliasMap,
                         context.GenreBlockList,
-                        context.SplitCompositeGenres).ToArray();
+                        context.SplitCompositeGenres,
+                        context.GenreIsAtomic,
+                        context.GenreSpellingConventions).ToArray();
                     return true;
                 case SupportedTag.BPM:
                     if (int.TryParse(values.FirstOrDefault(), out var bpm))
@@ -398,12 +464,15 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
             string[] values,
             IReadOnlyDictionary<string, string> genreAliasMap,
             IReadOnlyList<string> genreBlockList,
-            bool splitCompositeGenres)
+            bool splitCompositeGenres,
+            Func<string, bool>? isAtomic = null,
+            IReadOnlyList<GenreSpellingConventionOption>? spellingConventions = null,
+            bool semanticValuesPrepared = false)
         {
             var apple = (TagLib.Mpeg4.AppleTag)file.GetTag(TagTypes.Apple, true);
             var normalized = Mp4RawTagNameNormalizer.Normalize(rawName);
-            var output = IsGenreRawTag(normalized) || IsGenreRawTag(rawName)
-                ? SanitizeGenres(values, genreAliasMap, genreBlockList, splitCompositeGenres).ToArray()
+            var output = !semanticValuesPrepared && (IsGenreOrStyleRawTag(normalized) || IsGenreOrStyleRawTag(rawName))
+                ? SanitizeGenres(values, genreAliasMap, genreBlockList, splitCompositeGenres, isAtomic, spellingConventions).ToArray()
                 : values;
             TrySetAppleDashBox(apple, normalized, output);
         }
@@ -697,6 +766,12 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
 
         /// <summary>Flag a file for review instead of silently resolving an album edition conflict.</summary>
         public bool? EditionConflictReview { get; set; }
+
+        /// <summary>
+        /// Set by the manual album-edition merge follow-up: gap filling may add missing
+        /// metadata but must not rewrite the winner's album identity chosen by the user.
+        /// </summary>
+        public bool PreserveAlbumIdentity { get; set; }
         public List<string> Tags { get; set; } = new();
         public List<string> OverwriteTags { get; set; } = new();
         internal AutoTagRunnerConfig CopyForSharedSongDetails() => (AutoTagRunnerConfig)MemberwiseClone();
