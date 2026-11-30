@@ -75,8 +75,29 @@ DeezSpoTag.Web/Tools/models/*
 DeezSpoTag.Web/DeezSpoTag.Web/Tools/models/
 DeezSpoTag.Web/spotify/auth/
 DeezSpoTag.Web/spotify/blobs/
-DeezSpoTag.Web/credentials.json
+credentials.json
+secrets.json
+*.secret
+*.secrets
+*.cookies
+cookies*.txt
+.netrc
+_netrc
+id_rsa
+id_dsa
+id_ecdsa
+id_ed25519
+*.pem
+*.key
+*.ppk
+*.p12
+*.pfx
+*.jks
+*.keystore
+*.kdbx
+*.ovpn
 Layout.png
+tmp/
 
 # Local environment files
 .env
