@@ -5,6 +5,8 @@ namespace DeezSpoTag.Services.Download.Shared.Utils;
 
 public static class AudioDurationGuard
 {
+    private static readonly double[] CommonPreviewLengths = [30d, 45d, 50d, 51d, 52d, 60d, 90d, 120d];
+
     public static AudioDurationGuardResult ValidateAgainstPreview(string filePath, int expectedDurationSeconds)
     {
         if (string.IsNullOrWhiteSpace(filePath) || !IOFile.Exists(filePath))
@@ -85,8 +87,7 @@ public static class AudioDurationGuard
     }
 
     public static bool IsCommonPreviewLength(double actualSeconds)
-        => new[] { 30d, 45d, 50d, 51d, 52d, 60d, 90d, 120d }
-            .Any(length => Math.Abs(actualSeconds - length) <= 2d);
+        => CommonPreviewLengths.Any(length => Math.Abs(actualSeconds - length) <= 2d);
 }
 
 public sealed record AudioDurationGuardResult(bool Success, bool Conclusive, string Message)

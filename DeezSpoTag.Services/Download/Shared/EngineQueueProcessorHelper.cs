@@ -13,6 +13,8 @@ namespace DeezSpoTag.Services.Download.Shared;
 
 internal static class EngineQueueProcessorHelper
 {
+    private const string CompletedStatus = "completed";
+
     internal readonly record struct ProcessorDeps(
         DownloadQueueRepository QueueRepository,
         DownloadCancellationRegistry CancellationRegistry,
@@ -39,27 +41,6 @@ internal static class EngineQueueProcessorHelper
         Func<TPayload, string, CancellationToken, Task>? RejectAcquiredAudioAsync = null,
         Func<TPayload, string, CancellationToken, Task>? CompleteAudioOnlyAsync = null)
         where TPayload : EngineQueueItemBase;
-
-    /// <summary>
-    ///     Whether this engine hands a verified file to a later enrichment stage instead of tagging it here.
-    /// </summary>
-    /// <remarks>
-    ///     <para>
-    ///         A peer-to-peer source publishes a filename, not an identity. Tagging the delivered bytes
-    ///         immediately means writing whatever the peer happened to embed, and reporting a tag-writing
-    ///         failure for a transfer that actually succeeded. Verification - the transfer, the delivered
-    ///         size, the plan's quality step, the exact peer - has already happened by this point and is not
-    ///         in question.
-    ///     </para>
-    ///     <para>
-    ///         Opt-in rather than default, because every other engine's current behaviour is correct: its
-    ///         downloads already carry catalogue identity, and routing them through an enrichment handoff
-    ///         would change working engines to fix one that does not.
-    ///     </para>
-    /// </remarks>
-    private static bool DefersToEnrichmentStage<TPayload>(QueueWorkContext<TPayload> workContext)
-        where TPayload : EngineQueueItemBase
-        => workContext.Callbacks.CompleteAudioOnlyAsync is not null;
 
     private readonly record struct PrefetchContext(
         string QueueUuid,
@@ -302,11 +283,11 @@ internal static class EngineQueueProcessorHelper
         // An engine that defers to enrichment stops here, with a verified file and nothing more done to it.
         // No artwork prefetch, no tag writing: the enrichment stage owns both, and it needs the file at its
         // materialized staging path rather than at a destination the reader has not chosen yet.
-        if (DefersToEnrichmentStage(workContext))
+        if (workContext.Callbacks.CompleteAudioOnlyAsync is { } completeAudioOnly)
         {
             try
             {
-                await workContext.Callbacks.CompleteAudioOnlyAsync!(
+                await completeAudioOnly(
                     workContext.Payload,
                     outputPath,
                     itemToken);
@@ -321,13 +302,14 @@ internal static class EngineQueueProcessorHelper
             catch (DownloadFinalizationException ex)
             {
                 await DownloadLifecycleCheckpoint.PersistFinalizationFailureAsync(
-                    workContext.Deps.QueueRepository,
-                    workContext.Deps.RetryScheduler,
-                    workContext.Deps.Listener,
-                    workContext.Item.QueueUuid,
-                    workContext.EngineName,
-                    workContext.Payload,
-                    ex,
+                    new DownloadLifecycleCheckpoint.DownloadFinalizationFailureContext(
+                        workContext.Deps.QueueRepository,
+                        workContext.Deps.RetryScheduler,
+                        workContext.Deps.Listener,
+                        workContext.Item.QueueUuid,
+                        workContext.EngineName,
+                        workContext.Payload,
+                        ex),
                     CancellationToken.None);
             }
 
@@ -346,13 +328,14 @@ internal static class EngineQueueProcessorHelper
         catch (DownloadFinalizationException ex)
         {
             await DownloadLifecycleCheckpoint.PersistFinalizationFailureAsync(
-                workContext.Deps.QueueRepository,
-                workContext.Deps.RetryScheduler,
-                workContext.Deps.Listener,
-                workContext.Item.QueueUuid,
-                workContext.EngineName,
-                workContext.Payload,
-                ex,
+                new DownloadLifecycleCheckpoint.DownloadFinalizationFailureContext(
+                    workContext.Deps.QueueRepository,
+                    workContext.Deps.RetryScheduler,
+                    workContext.Deps.Listener,
+                    workContext.Item.QueueUuid,
+                    workContext.EngineName,
+                    workContext.Payload,
+                    ex),
                 CancellationToken.None);
             return;
         }
@@ -512,11 +495,11 @@ internal static class EngineQueueProcessorHelper
 
         ActualDownloadQualityLabel.ApplyTo(workContext.Payload, outputPath);
         DownloadLifecycleCheckpoint.MarkCompleted(workContext.Payload);
-        FallbackAttemptRecorder.RecordCurrent(
+        FallbackAttemptRecorder.RecordCurrent(new(
             workContext.Payload,
-            "completed",
+            CompletedStatus,
             "none",
-            BuildCompletedQualityDetail(workContext.Payload));
+            BuildCompletedQualityDetail(workContext.Payload)));
         await QueueHelperUtils.UpdateFinalDestinationPayloadAsync(
             new QueueHelperUtils.UpdateFinalDestinationPayloadRequest<TPayload>(
                 workContext.Deps.QueueRepository,
@@ -537,13 +520,13 @@ internal static class EngineQueueProcessorHelper
             workContext.ItemToken);
         await workContext.Deps.QueueRepository.UpdateStatusAsync(
             workContext.Item.QueueUuid,
-            "completed",
+            CompletedStatus,
             downloaded: 1,
             progress: 100,
             cancellationToken: workContext.ItemToken);
         await EngineAudioPostDownloadHelper.UpdateWatchlistTrackStatusAsync(
             workContext.Payload,
-            "completed",
+            CompletedStatus,
             workContext.Deps.ServiceProvider,
             workContext.ItemToken,
             workContext.Item.QueueUuid);
@@ -557,7 +540,7 @@ internal static class EngineQueueProcessorHelper
         workContext.Deps.Listener.Send("updateQueue", new
         {
             uuid = workContext.Item.QueueUuid,
-            status = "completed",
+            status = CompletedStatus,
             progress = 100,
             downloaded = 1,
             failed = 0,

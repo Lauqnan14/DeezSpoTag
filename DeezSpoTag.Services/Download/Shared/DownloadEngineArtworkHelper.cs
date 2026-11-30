@@ -31,6 +31,7 @@ public static class DownloadEngineArtworkHelper
     private const string DeezerProvider = DownloadTagSourceHelper.DeezerSource;
 
     private const string SpotifyProvider = DownloadTagSourceHelper.SpotifySource;
+    private const string ExactNameResolutionMethod = "exact-name";
     private const int ArtistArtworkCacheLimit = 2048;
     private static readonly TimeSpan RegexTimeout = TimeSpan.FromMilliseconds(250);
     private static readonly Regex DeezerCoverSizeRegex = new(
@@ -372,11 +373,14 @@ public static class DownloadEngineArtworkHelper
                 cancellationToken);
             if (resolution != null)
             {
-                request.Logger.LogDebug(
-                    "Artist artwork resolved from {Provider} using {ResolutionMethod} for {Artist}",
-                    resolution.Provider,
-                    resolution.ResolutionMethod,
-                    DeezSpoTag.Core.Security.LogSanitizer.OneLine(request.Artist));
+                if (request.Logger.IsEnabled(LogLevel.Debug))
+                {
+                    request.Logger.LogDebug(
+                        "Artist artwork resolved from {Provider} using {ResolutionMethod} for {Artist}",
+                        resolution.Provider,
+                        resolution.ResolutionMethod,
+                        DeezSpoTag.Core.Security.LogSanitizer.OneLine(request.Artist));
+                }
                 StoreArtistArtwork(cacheKey, resolution);
                 return resolution;
             }
@@ -512,11 +516,14 @@ public static class DownloadEngineArtworkHelper
             _ => request.SpotifyArtistId
         };
 
-        request.Logger.LogDebug(
-            "Artist portrait unavailable from every provider; using {Provider} album artwork for {Artist}",
-            provider,
-            DeezSpoTag.Core.Security.LogSanitizer.OneLine(request.Artist));
-        return new ArtistArtworkResolution(provider, url!, providerArtistId, "album-artwork-fallback");
+        if (request.Logger.IsEnabled(LogLevel.Debug))
+        {
+            request.Logger.LogDebug(
+                "Artist portrait unavailable from every provider; using {Provider} album artwork for {Artist}",
+                provider,
+                DeezSpoTag.Core.Security.LogSanitizer.OneLine(request.Artist));
+        }
+        return new ArtistArtworkResolution(provider, url, providerArtistId, "album-artwork-fallback");
     }
 
     private static async Task<string?> ResolveAppleAlbumArtworkForArtistAsync(
@@ -530,7 +537,7 @@ public static class DownloadEngineArtworkHelper
 
         var storefront = string.IsNullOrWhiteSpace(request.Settings.AppleMusic?.Storefront)
             ? "us"
-            : request.Settings.AppleMusic!.Storefront;
+            : request.Settings.AppleMusic.Storefront;
         return await AppleQueueHelpers.ResolveAppleArtistImageFromSongAsync(
             request.AppleCatalog,
             request.AppleId,
@@ -594,13 +601,16 @@ public static class DownloadEngineArtworkHelper
             request.Logger,
             cancellationToken,
             request.Artist);
+        var resolutionMethod = string.IsNullOrWhiteSpace(request.DeezerId)
+            ? ExactNameResolutionMethod
+            : "track-relationship";
         return string.IsNullOrWhiteSpace(imageUrl)
             ? null
             : new ArtistArtworkResolution(
                 DeezerProvider,
                 imageUrl,
                 request.DeezerArtistId,
-                string.IsNullOrWhiteSpace(request.DeezerId) ? "exact-name" : "track-relationship");
+                resolutionMethod);
     }
 
     private static async Task<ArtistArtworkResolution?> TryResolveAppleArtistImageAsync(
@@ -611,7 +621,7 @@ public static class DownloadEngineArtworkHelper
         {
             var storefront = string.IsNullOrWhiteSpace(request.Settings.AppleMusic?.Storefront)
                 ? "us"
-                : request.Settings.AppleMusic!.Storefront;
+                : request.Settings.AppleMusic.Storefront;
             var byArtistId = await AppleQueueHelpers.ResolveAppleArtistImageByIdAsync(
                 request.AppleCatalog,
                 request.AppleArtistId,
@@ -637,13 +647,16 @@ public static class DownloadEngineArtworkHelper
             request.Artist,
             request.Logger,
             cancellationToken);
+        var resolutionMethod = string.IsNullOrWhiteSpace(request.AppleId)
+            ? ExactNameResolutionMethod
+            : "track-relationship";
         return string.IsNullOrWhiteSpace(imageUrl)
             ? null
             : new ArtistArtworkResolution(
                 AppleProvider,
                 imageUrl,
                 request.AppleArtistId,
-                string.IsNullOrWhiteSpace(request.AppleId) ? "exact-name" : "track-relationship");
+                resolutionMethod);
     }
 
     private static async Task<ArtistArtworkResolution?> TryResolveSpotifyArtistImageAsync(
@@ -683,7 +696,7 @@ public static class DownloadEngineArtworkHelper
         var byName = await request.SpotifyArtworkResolver.ResolveArtistImageByNameAsync(request.Artist, cancellationToken);
         return string.IsNullOrWhiteSpace(byName)
             ? null
-            : new ArtistArtworkResolution(SpotifyProvider, byName, request.SpotifyArtistId, "exact-name");
+            : new ArtistArtworkResolution(SpotifyProvider, byName, request.SpotifyArtistId, ExactNameResolutionMethod);
     }
 
     private static async Task<ArtistArtworkResolution?> TryResolveLastFmArtistImageAsync(
@@ -698,7 +711,7 @@ public static class DownloadEngineArtworkHelper
         var imageUrl = await request.LastFmArtistImageResolver.ResolveArtistImageByNameAsync(request.Artist, cancellationToken);
         return string.IsNullOrWhiteSpace(imageUrl)
             ? null
-            : new ArtistArtworkResolution("lastfm", imageUrl, null, "exact-name");
+            : new ArtistArtworkResolution("lastfm", imageUrl, null, ExactNameResolutionMethod);
     }
 
     public sealed record ArtistArtworkSaveResult(
@@ -831,7 +844,7 @@ public static class DownloadEngineArtworkHelper
 
     private static ArtistArtworkSaveResult BuildArtistArtworkSaveResult(IReadOnlyList<ValidatedArtistArtwork> savedArtwork)
     {
-        var first = savedArtwork.FirstOrDefault();
+        var first = savedArtwork.Count > 0 ? savedArtwork[0] : null;
         return new ArtistArtworkSaveResult(
             savedArtwork.Select(item => item.Path).ToArray(),
             first?.Width,
@@ -855,8 +868,11 @@ public static class DownloadEngineArtworkHelper
             using var image = await Image.LoadAsync(downloadedPath, cancellationToken);
             if (DeezerImageUrlValidator.IsArtistPlaceholder(image))
             {
-                logger.LogInformation("Rejected Deezer placeholder artist artwork {Path}",
-                    DeezSpoTag.Core.Security.LogSanitizer.OneLine(downloadedPath));
+                if (logger.IsEnabled(LogLevel.Information))
+                {
+                    logger.LogInformation("Rejected Deezer placeholder artist artwork {Path}",
+                        DeezSpoTag.Core.Security.LogSanitizer.OneLine(downloadedPath));
+                }
                 if (!protectedExisting) File.Delete(downloadedPath);
                 return null;
             }

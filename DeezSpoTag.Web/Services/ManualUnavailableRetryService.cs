@@ -234,7 +234,7 @@ public sealed class ManualUnavailableRetryService : BackgroundService
             // Automatic re-check: pass the Monitoring origin so the requeue SQL refuses to
             // revive a row the user cancelled (a manual origin would clear the cancellation
             // if a cancel lands between the status check above and this retry).
-            if (await app.RetryDownloadAsync(track.QueueUuid, cancellationToken, origin: QueueRequeueOrigin.Monitoring))
+            if (await app.RetryDownloadAsync(track.QueueUuid, origin: QueueRequeueOrigin.Monitoring, cancellationToken: cancellationToken))
             {
                 // Keep the record scheduled: if this re-attempt fails again, the next re-check
                 // must still fire. The record retires only when a re-check reaches a terminal

@@ -195,35 +195,20 @@ public static class DownloadEngineSettingsHelper
             return;
         }
 
+        ApplyTemplateOverrides(settings, overrides);
+        ApplyArtworkToggleOverrides(settings, overrides);
+        ApplyArtworkFormatOverrides(settings, overrides);
+        ApplyArtworkSizeOverrides(settings, overrides);
+        ApplyAnimatedArtworkBudgetOverride(settings, overrides);
+    }
+
+    private static void ApplyTemplateOverrides(
+        DeezSpoTagSettings settings,
+        DownloadProfileRuntimeOverrides overrides)
+    {
         if (!string.IsNullOrWhiteSpace(overrides.TracknameTemplate))
         {
             settings.TracknameTemplate = overrides.TracknameTemplate.Trim();
-        }
-
-        if (overrides.SaveArtwork.HasValue)
-        {
-            settings.SaveArtwork = overrides.SaveArtwork.Value;
-        }
-
-        if (overrides.SaveAnimatedArtwork.HasValue)
-        {
-            settings.SaveAnimatedArtwork = overrides.SaveAnimatedArtwork.Value;
-        }
-
-        var animatedArtworkFormats = NormalizeAnimatedArtworkFormats(overrides.AnimatedArtworkFormats);
-        if (!string.IsNullOrWhiteSpace(animatedArtworkFormats))
-        {
-            settings.AnimatedArtworkFormats = animatedArtworkFormats;
-        }
-
-        if (overrides.DlAlbumcoverForPlaylist.HasValue)
-        {
-            settings.DlAlbumcoverForPlaylist = overrides.DlAlbumcoverForPlaylist.Value;
-        }
-
-        if (overrides.SaveArtworkArtist.HasValue)
-        {
-            settings.SaveArtworkArtist = overrides.SaveArtworkArtist.Value;
         }
 
         if (!string.IsNullOrWhiteSpace(overrides.CoverImageTemplate))
@@ -245,13 +230,54 @@ public static class DownloadEngineSettingsHelper
         {
             settings.ArtistImageTemplate = overrides.ArtistImageTemplate.Trim();
         }
+    }
+
+    private static void ApplyArtworkToggleOverrides(
+        DeezSpoTagSettings settings,
+        DownloadProfileRuntimeOverrides overrides)
+    {
+        if (overrides.SaveArtwork.HasValue)
+        {
+            settings.SaveArtwork = overrides.SaveArtwork.Value;
+        }
+
+        if (overrides.SaveAnimatedArtwork.HasValue)
+        {
+            settings.SaveAnimatedArtwork = overrides.SaveAnimatedArtwork.Value;
+        }
+
+        if (overrides.DlAlbumcoverForPlaylist.HasValue)
+        {
+            settings.DlAlbumcoverForPlaylist = overrides.DlAlbumcoverForPlaylist.Value;
+        }
+
+        if (overrides.SaveArtworkArtist.HasValue)
+        {
+            settings.SaveArtworkArtist = overrides.SaveArtworkArtist.Value;
+        }
+    }
+
+    private static void ApplyArtworkFormatOverrides(
+        DeezSpoTagSettings settings,
+        DownloadProfileRuntimeOverrides overrides)
+    {
+        var animatedArtworkFormats = NormalizeAnimatedArtworkFormats(overrides.AnimatedArtworkFormats);
+        if (!string.IsNullOrWhiteSpace(animatedArtworkFormats))
+        {
+            settings.AnimatedArtworkFormats = animatedArtworkFormats;
+        }
 
         var localArtworkFormat = NormalizeLocalArtworkFormat(overrides.LocalArtworkFormat);
         if (!string.IsNullOrWhiteSpace(localArtworkFormat))
         {
             settings.LocalArtworkFormat = localArtworkFormat;
         }
+    }
 
+    private static void ApplyArtworkSizeOverrides(
+        DeezSpoTagSettings settings,
+        DownloadProfileRuntimeOverrides overrides)
+    {
         if (overrides.EmbedMaxQualityCover.HasValue)
         {
             settings.EmbedMaxQualityCover = overrides.EmbedMaxQualityCover.Value;
@@ -278,7 +304,12 @@ public static class DownloadEngineSettingsHelper
         {
             settings.AppleArtworkSizeText = overrides.AppleArtworkSizeText.Trim();
         }
+    }
 
+    private static void ApplyAnimatedArtworkBudgetOverride(
+        DeezSpoTagSettings settings,
+        DownloadProfileRuntimeOverrides overrides)
+    {
         if (overrides.AnimatedArtworkMaxSizeMb.HasValue)
         {
             settings.AnimatedArtworkMaxSizeMb = Math.Clamp(overrides.AnimatedArtworkMaxSizeMb.Value, 1, 200);

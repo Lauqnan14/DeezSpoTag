@@ -136,6 +136,175 @@ public sealed class QueueItemErrorLineTest
         Assert.DoesNotContain("verification", line);
     }
 
+
+    /// <summary>
+    /// The exhaustion summary describes the walk that just ran: the latest current-
+    /// generation attempt per step. A finished generation's terminal answer is diagnostic
+    /// history and must never resurface as this attempt's failure reason.
+    /// </summary>
+    [Fact]
+    public void ExhaustionSummary_ShowsTheCurrentGenerationsReasonNotTheStaleOne()
+    {
+        var payload = new SoulseekQueueItem
+        {
+            RetryGeneration = 1,
+            FallbackPlan =
+            [
+                new("step-0", "qobuz", "7", [], "isrc"),
+                new("step-1", "tidal", "LOSSLESS", [], "isrc")
+            ],
+            FallbackHistory =
+            [
+                new("step-0", "failed", "unavailable", "stale generation reason", 0),
+                new("step-1", "failed", "unavailable", "stale generation reason", 0),
+                new("step-0", "skipped", "provider_timeout", "current generation reason", 1),
+                new("step-1", "skipped", "provider_timeout", "current generation reason", 1)
+            ]
+        };
+        var method = typeof(EngineFallbackCoordinator).GetMethod("BuildExhaustionMessage", BindingFlags.NonPublic | BindingFlags.Static)!;
+        var line = (string)method.Invoke(null, new object[] { payload, "qobuz" })!;
+
+        // The current generation's timeouts are the reasons shown; the stale generation's
+        // conclusive-unavailable phrasing must not resurface for either step.
+        Assert.Contains("timed out", line, StringComparison.Ordinal);
+        Assert.DoesNotContain("had no copy of this track", line, StringComparison.Ordinal);
+    }
+
+
+    /// <summary>
+    /// Mixed conclusive outcomes across generations decide from the current generation
+    /// only: an old generation that conclusively answered every step, plus a current
+    /// generation that has answered only some, must not read as conclusively unavailable.
+    /// </summary>
+    [Fact]
+    public void ExhaustionSummary_MixedGenerations_DecideFromTheCurrentOne()
+    {
+        var payload = new SoulseekQueueItem
+        {
+            RetryGeneration = 1,
+            FallbackPlan =
+            [
+                new("step-0", "qobuz", "7", [], "isrc"),
+                new("step-1", "tidal", "LOSSLESS", [], "isrc")
+            ],
+            FallbackHistory =
+            [
+                new("step-0", "failed", "unavailable", "old generation answered conclusively", 0),
+                new("step-1", "failed", "unavailable", "old generation answered conclusively", 0),
+                new("step-0", "skipped", "unavailable", "current generation answered this step", 1)
+            ]
+        };
+        var method = typeof(EngineFallbackCoordinator).GetMethod("BuildExhaustionMessage", BindingFlags.NonPublic | BindingFlags.Static)!;
+        var line = (string)method.Invoke(null, new object[] { payload, "qobuz" })!;
+
+        // The current generation's own step answer is shown; the stale generation's
+        // conclusive answer for the still-unanswered tidal step never resurfaces.
+        Assert.Contains("Qobuz", line, StringComparison.Ordinal);
+        Assert.Contains("had no copy of this track", line, StringComparison.Ordinal);
+        Assert.DoesNotContain("Tidal", line, StringComparison.Ordinal);
+
+        // The unavailable verdict for the item as a whole is judged from the current
+        // generation: the tidal step has not answered, so the plan is not unavailable.
+        Assert.False(FallbackFailureClassifier.IsPlanUnavailable(
+            payload.FallbackPlan, payload.FallbackHistory, payload.SourceSettingsSnapshot, payload.RetryGeneration));
+        Assert.True(FallbackFailureClassifier.IsPlanUnavailable(
+            payload.FallbackPlan, payload.FallbackHistory, payload.SourceSettingsSnapshot, 0));
+    }
+
+
+    /// <summary>
+    /// RED (Task 3): when the current generation is conclusively absent but an old
+    /// generation answered quality-below for the same step, the wording must follow the
+    /// current generation - plain absence - and never borrow the stale quality verdict.
+    /// </summary>
+    [Fact]
+    public void ExhaustionWording_StaleQualityAnswerCannotRelabelCurrentAbsence()
+    {
+        var payload = new SoulseekQueueItem
+        {
+            SpotifyId = "7ybEwT5YLzprwTXO0LfLPm",
+            RetryGeneration = 1,
+            FallbackPlan =
+            [
+                new("step-0", "qobuz", "7", [], "isrc"),
+                new("step-1", "tidal", "LOSSLESS", [], "isrc")
+            ],
+            FallbackHistory =
+            [
+                new("step-0", "skipped", "quality_below_requested", "old generation: below quality", 0),
+                new("step-0", "skipped", "unavailable", "current generation: absent", 1),
+                new("step-1", "skipped", "unavailable", "current generation: absent", 1)
+            ]
+        };
+        var method = typeof(EngineFallbackCoordinator).GetMethod("BuildExhaustionMessage", BindingFlags.NonPublic | BindingFlags.Static)!;
+        var line = (string)method.Invoke(null, new object[] { payload, "qobuz" })!;
+
+        Assert.Contains("not on any enabled download source", line, StringComparison.Ordinal);
+        Assert.DoesNotContain("at the selected quality", line, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// The plan's own delayed-write case: an old generation's answer can be appended to the
+    /// history AFTER the current generation's entries (a delayed response finishing late).
+    /// Insertion order must never decide the verdict - only the generation field does.
+    /// </summary>
+    [Fact]
+    public void ExhaustionWording_DelayedStaleWriteCannotRelabelTheCurrentVerdict()
+    {
+        var payload = new SoulseekQueueItem
+        {
+            SpotifyId = "7ybEwT5YLzprwTXO0LfLPm",
+            RetryGeneration = 1,
+            FallbackPlan =
+            [
+                new("step-0", "qobuz", "7", [], "isrc"),
+                new("step-1", "tidal", "LOSSLESS", [], "isrc")
+            ],
+            FallbackHistory =
+            [
+                new("step-0", "skipped", "unavailable", "current generation: absent", 1),
+                new("step-1", "skipped", "unavailable", "current generation: absent", 1),
+                // A delayed old-generation response, persisted after the current walk's rows.
+                new("step-0", "skipped", "quality_below_requested", "delayed stale write: below quality", 0)
+            ]
+        };
+        var method = typeof(EngineFallbackCoordinator).GetMethod("BuildExhaustionMessage", BindingFlags.NonPublic | BindingFlags.Static)!;
+        var line = (string)method.Invoke(null, new object[] { payload, "qobuz" })!;
+
+        Assert.Contains("not on any enabled download source", line, StringComparison.Ordinal);
+        Assert.DoesNotContain("at the selected quality", line, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// The reverse mix - an old generation answered absence, the current generation answered
+    /// quality-below - must keep the current quality wording.
+    /// </summary>
+    [Fact]
+    public void ExhaustionWording_CurrentQualityAnswerIsNotSuppressedByStaleAbsence()
+    {
+        var payload = new SoulseekQueueItem
+        {
+            SpotifyId = "7ybEwT5YLzprwTXO0LfLPm",
+            RetryGeneration = 1,
+            FallbackPlan =
+            [
+                new("step-0", "qobuz", "7", [], "isrc"),
+                new("step-1", "tidal", "LOSSLESS", [], "isrc")
+            ],
+            FallbackHistory =
+            [
+                new("step-0", "skipped", "unavailable", "old generation: absent", 0),
+                new("step-0", "skipped", "quality_below_requested", "current generation: below quality", 1),
+                new("step-1", "skipped", "quality_below_requested", "current generation: below quality", 1)
+            ]
+        };
+        var method = typeof(EngineFallbackCoordinator).GetMethod("BuildExhaustionMessage", BindingFlags.NonPublic | BindingFlags.Static)!;
+        var line = (string)method.Invoke(null, new object[] { payload, "qobuz" })!;
+
+        Assert.Contains("at the selected quality", line, StringComparison.Ordinal);
+        Assert.DoesNotContain("not on any enabled download source", line, StringComparison.Ordinal);
+    }
+
     [Fact]
     public void AnEmptyHistoryStillGivesOneShortLine()
     {
@@ -144,6 +313,143 @@ public sealed class QueueItemErrorLineTest
         var line = Exhaust("", "Soulseek");
 
         Assert.Equal("Soulseek did not deliver the file.", line);
+    }
+
+    [Fact]
+    public void AllConclusivelyAbsentWithSpotifyIdentity_ClarityOverAFailureLine()
+    {
+        // When every enabled engine conclusively answered that the recording is absent, the
+        // reader needs the cross-platform fact stated plainly: the identity is resolved on
+        // Spotify and no enabled download source has it. The same conclusive-unavailability
+        // rule that governs the item's status governs this sentence.
+        var payload = new SoulseekQueueItem
+        {
+            SpotifyId = "7ybEwT5YLzprwTXO0LfLPm",
+            FallbackPlan =
+            [
+                new("step-0", "qobuz", "7", [], "isrc"),
+                new("step-1", "tidal", "LOSSLESS", [], "isrc"),
+                new("step-2", "amazon", "HD_FLAC", [], "isrc")
+            ],
+            FallbackHistory =
+            [
+                new("step-0", "skipped", "unavailable", "qobuz quality=7: recording absent"),
+                new("step-1", "skipped", "unavailable", "tidal quality=LOSSLESS: recording absent"),
+                new("step-2", "skipped", "unavailable", "amazon: recording absent")
+            ]
+        };
+        var method = typeof(EngineFallbackCoordinator).GetMethod("BuildExhaustionMessage", BindingFlags.NonPublic | BindingFlags.Static)!;
+        var line = (string)method.Invoke(null, new object[] { payload, "qobuz" })!;
+
+        Assert.Contains("not on any enabled download source", line, StringComparison.Ordinal);
+        Assert.Contains("Spotify only", line, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// A conclusive below-quality answer is an availability statement about the selected
+    /// quality, not absence: the recording may exist on those sources at a lower quality.
+    /// The clarification must never word that as "not on any enabled download source".
+    /// </summary>
+    [Fact]
+    public void ConclusiveBelowQualityWithSpotifyIdentity_StatesTheQualityLimitNotAbsence()
+    {
+        var payload = new SoulseekQueueItem
+        {
+            SpotifyId = "7ybEwT5YLzprwTXO0LfLPm",
+            FallbackPlan =
+            [
+                new("step-0", "qobuz", "7", [], "isrc"),
+                new("step-1", "tidal", "LOSSLESS", [], "isrc")
+            ],
+            FallbackHistory =
+            [
+                new("step-0", "skipped", "quality_below_requested", "qobuz quality=7: below request"),
+                new("step-1", "skipped", "catalog_quality_below_requested", "tidal quality=LOSSLESS: catalogue below request")
+            ]
+        };
+        var method = typeof(EngineFallbackCoordinator).GetMethod("BuildExhaustionMessage", BindingFlags.NonPublic | BindingFlags.Static)!;
+        var line = (string)method.Invoke(null, new object[] { payload, "qobuz" })!;
+
+        Assert.Contains("at the selected quality", line, StringComparison.Ordinal);
+        Assert.DoesNotContain("not on any enabled download source", line, StringComparison.Ordinal);
+        Assert.DoesNotContain("Spotify only", line, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void MixedAbsenceAndBelowQualityWithSpotifyIdentity_StatesTheQualityLimitNotAbsence()
+    {
+        var payload = new SoulseekQueueItem
+        {
+            SpotifyId = "7ybEwT5YLzprwTXO0LfLPm",
+            FallbackPlan =
+            [
+                new("step-0", "qobuz", "7", [], "isrc"),
+                new("step-1", "tidal", "LOSSLESS", [], "isrc")
+            ],
+            FallbackHistory =
+            [
+                new("step-0", "skipped", "unavailable", "qobuz quality=7: recording absent"),
+                new("step-1", "skipped", "quality_below_requested", "tidal quality=LOSSLESS: below request")
+            ]
+        };
+        var method = typeof(EngineFallbackCoordinator).GetMethod("BuildExhaustionMessage", BindingFlags.NonPublic | BindingFlags.Static)!;
+        var line = (string)method.Invoke(null, new object[] { payload, "qobuz" })!;
+
+        Assert.Contains("at the selected quality", line, StringComparison.Ordinal);
+        Assert.DoesNotContain("not on any enabled download source", line, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void UnresolvedIdentitiesNeverBecomeASpotifyOnlyVerdict()
+    {
+        // An unresolved identity means the engine could not answer for this recording - not
+        // that the recording is absent from the source. The clarification must stay reserved
+        // for conclusive absence, or a lookup outage becomes fabricated absence.
+        var payload = new SoulseekQueueItem
+        {
+            SpotifyId = "7ybEwT5YLzprwTXO0LfLPm",
+            FallbackPlan =
+            [
+                new("step-0", "qobuz", "7", [], "isrc"),
+                new("step-1", "tidal", "LOSSLESS", [], "isrc"),
+                new("step-2", "amazon", "HD_FLAC", [], "isrc")
+            ],
+            FallbackHistory =
+            [
+                new("step-0", "skipped", "identity_unresolved", "qobuz quality=7: qobuz-unresolved"),
+                new("step-1", "skipped", "identity_unresolved", "tidal quality=LOSSLESS: tidal-unresolved"),
+                new("step-2", "skipped", "identity_unresolved", "amazon-unresolved")
+            ]
+        };
+        var method = typeof(EngineFallbackCoordinator).GetMethod("BuildExhaustionMessage", BindingFlags.NonPublic | BindingFlags.Static)!;
+        var line = (string)method.Invoke(null, new object[] { payload, "qobuz" })!;
+
+        Assert.DoesNotContain("not on any enabled download source", line, StringComparison.Ordinal);
+        Assert.DoesNotContain("Spotify only", line, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void AnOperationalFailureNeverBecomesASpotifyOnlyVerdict()
+    {
+        var payload = new SoulseekQueueItem
+        {
+            SpotifyId = "7ybEwT5YLzprwTXO0LfLPm",
+            FallbackPlan =
+            [
+                new("step-0", "qobuz", "7", [], "isrc"),
+                new("step-1", "tidal", "LOSSLESS", [], "isrc")
+            ],
+            FallbackHistory =
+            [
+                new("step-0", "skipped", "identity_unresolved", "qobuz-unresolved"),
+                // A catalogue the app could not reach is not evidence of absence.
+                new("step-1", "skipped", "catalog_lookup_failed", "Qobuz catalog lookup failed: 403")
+            ]
+        };
+        var method = typeof(EngineFallbackCoordinator).GetMethod("BuildExhaustionMessage", BindingFlags.NonPublic | BindingFlags.Static)!;
+        var line = (string)method.Invoke(null, new object[] { payload, "qobuz" })!;
+
+        Assert.DoesNotContain("Spotify only", line, StringComparison.Ordinal);
     }
 
     [Fact]

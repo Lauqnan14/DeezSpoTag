@@ -47,6 +47,9 @@ public static class QueuePreResolutionPayload
         string? ContentType = null,
         string? Album = null,
         string? AlbumArtist = null,
+        string? DisplayCoverUrl = null,
+        string? DisplayCoverIdentityKey = null,
+        bool DisplayCoverCleared = false,
         ResolvedMetadata? Metadata = null,
         IReadOnlyList<FallbackAttempt>? FallbackHistory = null);
 
@@ -180,15 +183,50 @@ public static class QueuePreResolutionPayload
 
         var history = (payload["FallbackHistory"] ?? payload["fallbackHistory"])
             ?.Deserialize<List<FallbackAttempt>>() ?? [];
-        foreach (var attempt in result.FallbackHistory)
-        {
-            if (!history.Contains(attempt))
-            {
-                history.Add(attempt);
-            }
-        }
+        history.AddRange(result.FallbackHistory.Except(history));
         payload["FallbackHistory"] = JsonSerializer.SerializeToNode(history);
         payload.Remove("fallbackHistory");
+    }
+
+    /// <summary>
+    /// Writes only recording-identity facts. Accepted matrix identities must survive an
+    /// audio-resolution failure, so this writer is shared by the success and failure paths.
+    /// It never writes resolution status, engine, quality, source URL, timestamps or errors.
+    /// </summary>
+    public static void ApplyIdentityEvidence(JsonObject payload, ResolutionResult result)
+    {
+        ArgumentNullException.ThrowIfNull(payload);
+        ArgumentNullException.ThrowIfNull(result);
+
+        SetResolutionPairIfPresent(payload, "Isrc", "isrc", result.Isrc);
+        SetResolutionPairIfPresent(payload, "DeezerId", "deezerId", result.DeezerId);
+        SetResolutionPairIfPresent(payload, "DeezerAlbumId", "deezerAlbumId", result.DeezerAlbumId);
+        SetResolutionPairIfPresent(payload, "DeezerArtistId", "deezerArtistId", result.DeezerArtistId);
+        SetResolutionPairIfPresent(payload, "SpotifyId", "spotifyId", result.SpotifyId);
+        SetResolutionPairIfPresent(payload, "SpotifyAlbumId", "spotifyAlbumId", result.SpotifyAlbumId);
+        SetResolutionPairIfPresent(payload, "SpotifyArtistId", "spotifyArtistId", result.SpotifyArtistId);
+        SetResolutionPairIfPresent(payload, "AppleId", "appleId", result.AppleId);
+        SetResolutionPairIfPresent(payload, "AppleAlbumId", "appleAlbumId", result.AppleAlbumId);
+        SetResolutionPairIfPresent(payload, "AppleArtistId", "appleArtistId", result.AppleArtistId);
+        SetResolutionPairIfPresent(payload, "AppleAlbumName", "appleAlbumName", result.AppleAlbumName);
+        SetResolutionPairIfPresent(payload, "AppleArtistName", "appleArtistName", result.AppleArtistName);
+        SetResolutionPairIfPresent(payload, "AppleIsrc", "appleIsrc", result.AppleIsrc);
+        if (result.AppleDurationMs.HasValue && result.AppleDurationMs.Value > 0)
+        {
+            SetResolutionPair(payload, "AppleDurationMs", "appleDurationMs", result.AppleDurationMs.Value);
+        }
+        SetResolutionPairIfPresent(payload, "QobuzId", "qobuzId", result.QobuzId);
+        SetResolutionPairIfPresent(payload, "TidalId", "tidalId", result.TidalId);
+        SetResolutionPairIfPresent(payload, "AmazonId", "amazonId", result.AmazonId);
+        SetResolutionPairIfPresent(payload, "Album", "album", result.Album);
+        SetResolutionPairIfPresent(payload, "CollectionName", "collectionName", result.Album);
+        SetResolutionPairIfPresent(payload, "AlbumArtist", "albumArtist", result.AlbumArtist);
+        ApplyResolvedMetadata(payload, result.Metadata);
+        if (result.DurationMs.HasValue && result.DurationMs.Value > 0)
+        {
+            SetResolutionPair(payload, "DurationMs", "durationMs", result.DurationMs.Value);
+            SetResolutionPair(payload, "DurationSeconds", "durationSeconds", Math.Max(1, (int)Math.Round(result.DurationMs.Value / 1000d)));
+        }
     }
 
     public static void ApplyResolved(JsonObject payload, ResolutionResult result, DateTimeOffset now)
@@ -212,8 +250,9 @@ public static class QueuePreResolutionPayload
             SetResolutionPair(payload, "Quality", "quality", result.Quality);
         }
 
-        SetResolutionPairIfPresent(payload, "Isrc", "isrc", result.Isrc);
-        SetResolutionPairIfPresent(payload, "DeezerId", "deezerId", result.DeezerId);
+        ApplyIdentityEvidence(payload, result);
+
+        // Identity-only fields are written by ApplyIdentityEvidence above.
         SetResolutionPairIfPresent(payload, "DeezerAlbumId", "deezerAlbumId", result.DeezerAlbumId);
         SetResolutionPairIfPresent(payload, "DeezerArtistId", "deezerArtistId", result.DeezerArtistId);
         SetResolutionPairIfPresent(payload, "SpotifyId", "spotifyId", result.SpotifyId);
@@ -225,25 +264,33 @@ public static class QueuePreResolutionPayload
         SetResolutionPairIfPresent(payload, "AppleAlbumName", "appleAlbumName", result.AppleAlbumName);
         SetResolutionPairIfPresent(payload, "AppleArtistName", "appleArtistName", result.AppleArtistName);
         SetResolutionPairIfPresent(payload, "AppleIsrc", "appleIsrc", result.AppleIsrc);
-        if (result.AppleDurationMs.HasValue && result.AppleDurationMs.Value > 0)
-        {
-            SetResolutionPair(payload, "AppleDurationMs", "appleDurationMs", result.AppleDurationMs.Value);
-        }
         SetResolutionPairIfPresent(payload, "QobuzId", "qobuzId", result.QobuzId);
         SetResolutionPairIfPresent(payload, "TidalId", "tidalId", result.TidalId);
         SetResolutionPairIfPresent(payload, "AmazonId", "amazonId", result.AmazonId);
         SetResolutionPairIfPresent(payload, "ContentType", "contentType", result.ContentType);
         SetResolutionPairIfPresent(payload, "Album", "album", result.Album);
         SetResolutionPairIfPresent(payload, "CollectionName", "collectionName", result.Album);
-        SetResolutionPairIfPresent(payload, "AlbumArtist", "albumArtist", result.AlbumArtist);
-        ApplyResolvedMetadata(payload, result.Metadata);
-
-        if (result.DurationMs.HasValue && result.DurationMs.Value > 0)
+        // An empty matching result leaves the display artwork already persisted on this row untouched,
+        // so a retry cannot erase it. A match that invalidated the previous recording writes the cleared
+        // value explicitly, so a stale image is not retained merely because it is non-empty.
+        if (result.DisplayCoverCleared)
         {
-            SetResolutionPair(payload, "DurationMs", "durationMs", result.DurationMs.Value);
-            var durationSeconds = Math.Max(1, (int)Math.Round(result.DurationMs.Value / 1000d));
-            SetResolutionPair(payload, "DurationSeconds", "durationSeconds", durationSeconds);
+            SetResolutionPair(payload, "DisplayCoverUrl", "displayCoverUrl", string.Empty);
+            SetResolutionPair(payload, "DisplayCoverIdentityKey", "displayCoverIdentityKey", string.Empty);
+            // A durable signal for the existing queue-update event: an empty image alone cannot tell
+            // "matching replaced a different recording" from "no artwork has ever been found".
+            SetResolutionPair(payload, "DisplayCoverInvalidated", "displayCoverInvalidated", true);
         }
+        else
+        {
+            SetResolutionPairIfPresent(payload, "DisplayCoverUrl", "displayCoverUrl", result.DisplayCoverUrl);
+            SetResolutionPairIfPresent(payload, "DisplayCoverIdentityKey", "displayCoverIdentityKey", result.DisplayCoverIdentityKey);
+            if (!string.IsNullOrWhiteSpace(result.DisplayCoverUrl))
+            {
+                SetResolutionPair(payload, "DisplayCoverInvalidated", "displayCoverInvalidated", false);
+            }
+        }
+        ApplyResolvedMetadata(payload, result.Metadata);
 
         if (result.DestinationFolderId.HasValue && result.DestinationFolderId.Value > 0)
         {
@@ -385,6 +432,12 @@ public static class QueuePreResolutionPayload
     }
 
     private static void SetResolutionPair(JsonObject payload, string pascalKey, string camelKey, long value)
+    {
+        payload[pascalKey] = value;
+        payload[camelKey] = value;
+    }
+
+    private static void SetResolutionPair(JsonObject payload, string pascalKey, string camelKey, bool value)
     {
         payload[pascalKey] = value;
         payload[camelKey] = value;

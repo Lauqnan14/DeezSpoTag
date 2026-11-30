@@ -130,7 +130,7 @@ public sealed class DownloadMoveService
             .Select(root => DownloadPathResolver.ResolveIoPath(root))
             .Where(rootIo => !string.IsNullOrWhiteSpace(rootIo) && Directory.Exists(rootIo)))
         {
-            foreach (var file in Directory.EnumerateFiles(rootIo!, "*", SearchOption.AllDirectories))
+            foreach (var file in Directory.EnumerateFiles(rootIo, "*", SearchOption.AllDirectories))
             {
                 var displayPath = DownloadPathResolver.NormalizeDisplayPath(file);
                 ioPaths[displayPath] = file;

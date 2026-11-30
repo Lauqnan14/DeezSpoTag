@@ -23,10 +23,7 @@ DeezSpoTag.DownloadClient = {
     settingsPromise: null,
     appleNotifications: {
         mode: 'detailed',
-        started: 0,
-        completed: 0,
-        failed: 0,
-        deferred: 0,
+        pendingResults: [],
         timer: null
     },
 
@@ -334,11 +331,10 @@ DeezSpoTag.DownloadClient = {
 
         this.settingsPromise = (async () => {
             try {
-                const response = await this.apiFetch('/api/settings');
-                if (!response.ok) {
-                    throw new Error(`Failed to load settings (${response.status})`);
-                }
-                const payload = await response.json();
+                const shared = globalThis.DeezSpoTagSharedSettings?.get?.();
+                const payload = shared
+                    ? await shared
+                    : await (await this.apiFetch('/api/settings')).json();
                 this.settings = payload?.settings || payload?.settings?.settings || payload || null;
                 return this.settings;
             } catch (error) {
@@ -425,6 +421,8 @@ DeezSpoTag.DownloadClient = {
         ].map((value) => String(value || '').toLowerCase()).join(' ');
         return haystack.includes('apple') || this.isAppleUrl(context.url);
     },
+    // Apple's off/merged/detailed preference only gates *when* the shared message is shown. The
+    // words, counts and severity always come from the shared queue-outcome contract below.
     notifyAppleAware(kind, message, type = 'info', context = {}) {
         if (!this.isAppleNotificationContext(context)) {
             this.showNotification(message, type, context.options);
@@ -436,7 +434,7 @@ DeezSpoTag.DownloadClient = {
             return;
         }
         if (mode === 'merged') {
-            this.queueAppleNotification(kind);
+            this.queueAppleOutcome(context.outcome || this.normalizeQueueOutcome({ message }));
             return;
         }
 
@@ -444,22 +442,13 @@ DeezSpoTag.DownloadClient = {
             this.showNotification(message, type, context.options);
         }
     },
-    queueAppleNotification(kind) {
-        if (kind === 'started') {
-            this.appleNotifications.started += 1;
-        } else if (kind === 'completed') {
-            this.appleNotifications.completed += 1;
-        } else if (kind === 'failed') {
-            this.appleNotifications.failed += 1;
-        } else if (kind === 'deferred') {
-            this.appleNotifications.deferred = (this.appleNotifications.deferred || 0) + 1;
-        }
-
-        if (this.appleNotifications.timer) {
+    queueAppleOutcome(outcome) {
+        const pending = this.appleNotifications;
+        pending.pendingResults.push(outcome);
+        if (pending.timer) {
             return;
         }
-
-        this.appleNotifications.timer = setTimeout(() => {
+        pending.timer = setTimeout(() => {
             this.flushAppleNotificationSummary();
         }, 1500);
     },
@@ -469,31 +458,12 @@ DeezSpoTag.DownloadClient = {
             clearTimeout(pending.timer);
             pending.timer = null;
         }
-
-        const parts = [];
-        if (pending.started > 0) {
-            parts.push(`${pending.started} started`);
+        if (!Array.isArray(pending.pendingResults) || pending.pendingResults.length === 0) {
+            return;
         }
-        if (pending.completed > 0) {
-            parts.push(`${pending.completed} completed`);
-        }
-        if (pending.failed > 0) {
-            parts.push(`${pending.failed} failed`);
-        }
-
-        if (pending.deferred > 0) parts.push(`${pending.deferred} awaiting matching, not yet in the download queue`);
-        if (parts.length) {
-            let type = pending.deferred > 0 ? 'warning' : 'success';
-            if (pending.failed > 0) {
-                type = 'error';
-            }
-            this.showNotification(`Downloads: ${parts.join(', ')}`, type);
-        }
-
-        pending.started = 0;
-        pending.completed = 0;
-        pending.failed = 0;
-        pending.deferred = 0;
+        const results = pending.pendingResults.slice();
+        pending.pendingResults = [];
+        this.presentQueueResults(results, { bypassAppleGate: true });
     },
 
     resolveSingleCandidateDestinationId(select) {
@@ -608,7 +578,7 @@ DeezSpoTag.DownloadClient = {
 
         const resolvedMessage = apiError.message || message;
         if (!options?.silent) {
-            this.notifyAppleAware('failed', resolvedMessage, notificationType, { linkType });
+            this.presentSingleOutcome({ alreadyQueued: true, message: resolvedMessage }, { linkType });
         }
         this.logDownloadEvent('info', resolvedMessage);
         this.clearPendingDownload(url, bitrate, destinationFolderId, options);
@@ -632,7 +602,7 @@ DeezSpoTag.DownloadClient = {
 
         const resolvedMessage = result.message || message;
         if (!options?.silent) {
-            this.notifyAppleAware('failed', resolvedMessage, notificationType, { linkType });
+            this.presentSingleOutcome({ alreadyQueued: true, message: resolvedMessage }, { linkType });
         }
         this.logDownloadEvent('info', resolvedMessage);
         this.clearPendingDownload(url, bitrate, destinationFolderId, options);
@@ -654,15 +624,12 @@ DeezSpoTag.DownloadClient = {
         }
 
         if (!options?.silent) {
-            this.notifyAppleAware(
-                'started',
-                `Added ${result.queued.length} item(s) to the queue`,
-                'success',
-                { engine, queueType, linkType, logLabel });
+            this.presentSingleOutcome(result, { engine, queueType, linkType, logLabel });
         }
         this.logDownloadEvent('success', `added to queue (${logLabel})`);
         this.clearPendingDownload(url, bitrate, destinationFolderId, options);
         return {
+            ...result,
             success: true,
             downloadId: result.queued[0],
             downloadIds: result.queued,
@@ -687,18 +654,18 @@ DeezSpoTag.DownloadClient = {
         }
 
         const deferredCount = Number.isFinite(result.deferredCount) ? result.deferredCount : 1;
-        const resolvedMessage = `Status pending for ${deferredCount} download request(s). Check Downloads for the current status.`;
+        const deferredOutcome = { ...result, deferred: true, deferredCount };
         const parsedUrl = this.tryParseAbsoluteUrl(url);
         if (parsedUrl && this.hostMatches(parsedUrl.hostname, ['youtube.com', 'youtu.be'])) {
             if (!options?.silent) {
-                this.showQueueToast(resolvedMessage, 'warning');
+                this.presentQueueResults([deferredOutcome], { bypassAppleGate: true, url });
             }
         } else {
-            if (!options?.silent) this.notifyAppleAware('deferred', resolvedMessage, 'warning', { url, linkType });
+            if (!options?.silent) this.presentSingleOutcome(deferredOutcome, { url, linkType });
         }
         this.logDownloadEvent('info', logMessage);
         this.clearPendingDownload(url, bitrate, destinationFolderId, options);
-        return { success: false, deferred: true, linkType };
+        return { ...deferredOutcome, success: false, linkType };
     },
     async enqueueStandardDownloadRequest({
         endpoint,
@@ -775,22 +742,26 @@ DeezSpoTag.DownloadClient = {
             logLabel: url
         };
         return {
-            notify: (message, type = 'info', notificationOptions = {}) => {
-                if (options.silent) {
+            // Every notification, including skip/error ones, goes through the shared contract with
+            // the actual result. Merged Apple mode then aggregates real outcomes, never message text.
+            notify: (message, type = 'info', notificationOptions = {}, raw = null) => {
+                if (options?.silent) {
                     return;
                 }
-                const kind = type === 'success' || type === 'info' ? 'started' : 'failed';
-                this.notifyAppleAware(kind, message, type, { ...appleContext, options: notificationOptions });
+                const source = raw && typeof raw === 'object'
+                    ? raw
+                    : {
+                        ...(type === 'warning' ? { skipped: 1 } : { failed: 1 }),
+                        message,
+                        reasonCodes: notificationOptions?.reasonCodes || []
+                    };
+                this.presentQueueResults([source], appleContext);
             },
-            notifyQueue: (message, type = 'success') => {
-                if (options.silent) {
+            notifyQueue: (message, type = 'success', raw = null) => {
+                if (options?.silent) {
                     return;
                 }
-                if (this.isAppleNotificationContext(appleContext)) {
-                    this.notifyAppleAware('started', message, type, appleContext);
-                    return;
-                }
-                this.showQueueToast(message, type);
+                this.presentQueueResults([raw && typeof raw === 'object' ? raw : {}], appleContext);
             }
         };
     },
@@ -945,11 +916,19 @@ DeezSpoTag.DownloadClient = {
 
         const result = await response.json();
         if (Array.isArray(result.queued) && result.queued.length > 0) {
-            notifyQueue(`Added ${result.queued.length} item(s) to the queue`, 'success');
+            if (!options?.silent) {
+                this.presentSingleOutcome(result, {
+                    url,
+                    engine: sourceService,
+                    sourceService,
+                    linkType: result.engine || intentContext.preferredEngine || sourceService
+                });
+            }
             const resolvedEngine = this.resolveEngine(result.engine, sourceService);
             this.logDownloadEvent('success', `added to queue (${resolvedEngine || 'intent'})`);
             this.removePendingQueueIfNeeded(url, bitrate, destinationId, options);
             return {
+                ...result,
                 success: true,
                 downloadId: result.queued[0],
                 downloadIds: result.queued,
@@ -970,7 +949,8 @@ DeezSpoTag.DownloadClient = {
         const reasonCodes = this.getReasonCodes(result);
         const message = this.resolveApiMessage(result, 'Item was not queued.');
         if (this.isSkipReason(reasonCodes, message)) {
-            notify(this.resolveSkipToastMessage(reasonCodes, message), 'warning');
+            const skipDetail = this.resolveSkipToastMessage(reasonCodes, message);
+            notify(skipDetail, 'warning', {}, { ...result, skipDetail });
             this.logDownloadEvent('info', message);
             this.removePendingQueueIfNeeded(url, bitrate, destinationId, options);
             return {
@@ -1266,7 +1246,7 @@ DeezSpoTag.DownloadClient = {
         }
 
         const resolvedMessage = this.resolveSkipToastMessage(reasonCodes, message);
-        context.notify(resolvedMessage, 'warning');
+        context.notify(resolvedMessage, 'warning', {}, { ...result, skipDetail: resolvedMessage });
         this.logDownloadEvent('info', message);
         this.removePendingQueueIfNeeded(context.url, context.bitrate, context.destinationId, context.options);
         return {
@@ -1391,12 +1371,15 @@ DeezSpoTag.DownloadClient = {
         }
 
         this.logDownloadEvent('success', `added to queue (${result.linkType || 'download'})`);
-        const addedCount = Array.isArray(result.downloadIds) && result.downloadIds.length > 0
-            ? result.downloadIds.length
-            : 1;
-        context.notifyQueue(`Added ${addedCount} item(s) to the queue`, 'success');
+        if (!context.options?.silent) {
+            this.presentSingleOutcome(result, {
+                url: context.url,
+                linkType: result.linkType || 'deezer'
+            });
+        }
         this.removePendingQueueIfNeeded(context.url, context.bitrate, context.destinationId, context.options);
         return {
+            ...result,
             success: true,
             downloadId: result.downloadId,
             downloadIds: result.downloadIds || [],
@@ -1565,7 +1548,12 @@ DeezSpoTag.DownloadClient = {
         console.error('Error adding to download queue:', error);
         const isSkip = error?.skipLike === true;
         if (isSkip) {
-            notify(this.resolveSkipToastMessage(error?.reasonCodes || [], errorMessage), 'warning');
+            const skipDetail = this.resolveSkipToastMessage(error?.reasonCodes || [], errorMessage);
+            notify(skipDetail, 'warning', {}, {
+                skipped: 1,
+                reasonCodes: error?.reasonCodes || [],
+                skipDetail
+            });
             this.logDownloadEvent('warning', `skipped: ${errorMessage}`);
         } else {
             const unresolvedRecording = (error?.reasonCodes || []).includes('unresolved_engine_identity');
@@ -1662,17 +1650,7 @@ DeezSpoTag.DownloadClient = {
             return;
         }
 
-        const results = {
-            success: 0,
-            queuedItems: 0,
-            deferred: 0,
-            failed: 0,
-            alreadyQueued: 0,
-            skipped: 0,
-            inputDuplicates,
-            reasonCounts: {},
-            errors: []
-        };
+        const results = { inputDuplicates };
 
         const appleBatch = dedupedUrls.length > 0 && dedupedUrls.every((entry) => this.isAppleUrl(entry));
         const appleMode = appleBatch ? this.getAppleNotificationMode() : 'detailed';
@@ -1706,7 +1684,7 @@ DeezSpoTag.DownloadClient = {
                         pendingPrequeued: true,
                         silent: true
                     });
-                    this.recordBatchQueueOutcome(results, outcome, url, bitrate, destinationId);
+                    this.recordBatchQueueOutcome(results, outcome);
                 } catch (error) {
                     this.recordBatchQueueError(results, url, error);
                 }
@@ -1715,49 +1693,17 @@ DeezSpoTag.DownloadClient = {
 
         await Promise.all(workers);
     },
-    recordBatchQueueOutcome(results, outcome, url, bitrate, destinationId) {
-        if (outcome?.alreadyQueued) {
-            results.alreadyQueued++;
-            this.mergeBatchReasonCounts(results, outcome);
-            return;
-        }
-        if (outcome?.deferred) {
-            results.deferred++;
-            return;
-        }
-        if (outcome?.success) {
-            results.success++;
-            // Count the queue entries that were actually persisted, not the requests that returned
-            // successfully: one request can expand into several queued items (albums, multi-output).
-            results.queuedItems += Number(outcome.queuedCount
-                ?? (Array.isArray(outcome.downloadIds) ? outcome.downloadIds.length : 0)) || 1;
-            if (Number(outcome.skippedCount) > 0) {
-                results.skipped += Number(outcome.skippedCount);
-                this.mergeBatchReasonCounts(results, outcome);
-            }
-            return;
-        }
-        if (outcome?.skipped) {
-            results.skipped++;
-            this.mergeBatchReasonCounts(results, outcome);
-            return;
-        }
-        results.failed++;
-        results.errors.push(`${url}: ${outcome?.errorMessage || 'Unknown error'}`);
-        this.mergeBatchReasonCounts(results, outcome);
+    recordBatchQueueOutcome(results, outcome) {
+        // Single and bulk submissions use the same classification and real queue identifiers.
+        Object.assign(results, this.aggregateQueueOutcomes([
+            results,
+            this.normalizeQueueOutcome(outcome)
+        ]));
     },
     recordBatchQueueError(results, url, error) {
-        results.failed++;
-        results.errors.push(`${url}: ${error?.message || 'Unknown error'}`);
-    },
-    mergeBatchReasonCounts(results, outcome) {
-        const reasonCodes = this.collectReasonCodes(outcome);
-        reasonCodes.forEach((reasonCode) => {
-            const normalized = String(reasonCode || '').trim();
-            if (!normalized) {
-                return;
-            }
-            results.reasonCounts[normalized] = (results.reasonCounts[normalized] || 0) + 1;
+        this.recordBatchQueueOutcome(results, {
+            failed: 1,
+            errorMessage: `${url}: ${error?.message || 'Unknown error'}`
         });
     },
     collectReasonCodes(result) {
@@ -1773,76 +1719,23 @@ DeezSpoTag.DownloadClient = {
         return [];
     },
     showBatchQueueSummary(results) {
-        if (results.queuedItems > 0 || results.success > 0) {
-            this.showQueueToast(
-                this.buildSuccessfulBatchQueueMessage(results),
-                this.getBatchQueueToastType(results)
-            );
-            return;
-        }
-
-        if (results.deferred > 0 && results.failed === 0) {
-            this.showQueueToast(this.buildDeferredBatchQueueMessage(results), 'warning');
-            return;
-        }
-
-        if ((results.alreadyQueued > 0 || results.skipped > 0) && results.failed === 0) {
-            this.showNotification(this.buildSkippedBatchQueueMessage(results), 'warning');
-            return;
-        }
-
-        this.showNotification(this.buildFailedBatchQueueMessage(results), 'error');
+        // Aggregation preserves the same structured evidence used by individual confirmations.
+        this.presentQueueResults([this.batchResultAsOutcome(results)], { bypassAppleGate: true });
+    },
+    batchResultAsOutcome(results) {
+        // Older callers may supply these field names. They are never evidence of admission:
+        // only the preserved queue IDs can establish that an item was queued.
+        return {
+            ...results,
+            pending: results?.pending ?? results?.deferred,
+            failures: results?.failures ?? results?.errors
+        };
     },
     getBatchQueueToastType(results) {
-        return results.failed > 0 || results.alreadyQueued > 0 || results.skipped > 0 || results.deferred > 0 ? 'warning' : 'success';
-    },
-    buildSuccessfulBatchQueueMessage(results) {
-        const duplicateSummary = this.buildDuplicateInputSummary(results.inputDuplicates);
-        const deferredSummary = results.deferred > 0 ? ` (${results.deferred} deferred)` : '';
-        const alreadyQueuedSummary = results.alreadyQueued > 0 ? ` (${results.alreadyQueued} already queued)` : '';
-        const skippedSummary = results.skipped > 0 ? ` (${results.skipped} skipped)` : '';
-        const failedSummary = results.failed > 0 ? ` (${results.failed} failed)` : '';
-        return `Successfully added ${results.queuedItems} item(s) to queue${duplicateSummary}${deferredSummary}${alreadyQueuedSummary}${skippedSummary}${failedSummary}`;
+        return this.composeQueueOutcome(this.normalizeQueueOutcome(this.batchResultAsOutcome(results)))?.type || 'error';
     },
     buildDeferredBatchQueueMessage(results) {
-        return `Status pending for ${results.deferred} download request(s). Check Downloads for the current status.`;
-    },
-    buildSkippedBatchQueueMessage(results) {
-        const reasonSummary = this.formatBatchReasonSummary(results.reasonCounts);
-        const duplicateSummary = results.inputDuplicates > 0 ? ` and ${results.inputDuplicates} duplicate input(s)` : '';
-        const parts = [];
-        if (results.alreadyQueued > 0) {
-            parts.push(`${results.alreadyQueued} already in queue`);
-        }
-        if (results.skipped > 0) {
-            parts.push(`${results.skipped} skipped`);
-        }
-        return `No new queue items added: ${parts.join(', ')}${duplicateSummary}${reasonSummary}`;
-    },
-    buildFailedBatchQueueMessage(results) {
-        const reasonSummary = this.formatBatchReasonSummary(results.reasonCounts);
-        const duplicateSummary = this.buildDuplicateInputSummary(results.inputDuplicates);
-        return `Failed to add any items to queue${duplicateSummary}${reasonSummary}`;
-    },
-    buildDuplicateInputSummary(duplicateCount) {
-        return duplicateCount > 0 ? ` (${duplicateCount} duplicate input(s) removed)` : '';
-    },
-    formatBatchReasonSummary(reasonCounts) {
-        const entries = Object.entries(reasonCounts || {});
-        if (entries.length === 0) {
-            return '';
-        }
-
-        const sortedEntries = [...entries];
-        sortedEntries.sort((a, b) => b[1] - a[1]);
-        const summary = sortedEntries
-            .slice(0, 3)
-            .map(([reason, count]) => {
-                const label = this.reasonCodeToMessage(reason) || String(reason || '').replaceAll('_', ' ');
-                return `${label} (${count})`;
-            })
-            .join(', ');
-        return summary ? ` [${summary}]` : '';
+        return this.composeQueueOutcome(this.normalizeQueueOutcome({ deferredCount: Number(results?.deferred) || 0 }))?.message || '';
     },
     loadPendingQueue() {
         try {
@@ -2255,6 +2148,278 @@ DeezSpoTag.DownloadClient = {
         this.logger[level]?.(`${prefix}${message}`, { engine });
     },
 
+    // -----------------------------------------------------------------------------------------
+    // Shared queue-outcome contract.
+    //
+    // A single response (or addToQueue outcome) is normalized into one shape; normalized outcomes
+    // are aggregated; one message, severity and action are composed from the aggregate; and the
+    // composed message is rendered through the global toast renderer. Queue admission, dedupe and
+    // engine selection happen before this point and are deliberately untouched here.
+    // -----------------------------------------------------------------------------------------
+    normalizeQueueOutcome(raw) {
+        const source = raw && typeof raw === 'object' ? raw : {};
+        const ids = [];
+        // Only real identifiers count as confirmed admission. Booleans, objects and flags must never
+        // become a queue item, whatever field they arrive in.
+        const isQueueId = (value) => {
+            if (typeof value === 'string') return value.trim().length > 0;
+            if (typeof value === 'number') return Number.isFinite(value);
+            return false;
+        };
+        const addIds = (value) => {
+            if (Array.isArray(value)) {
+                value.forEach((entry) => { if (isQueueId(entry)) ids.push(String(entry).trim()); });
+            } else if (isQueueId(value)) {
+                ids.push(String(value).trim());
+            }
+        };
+        addIds(source.queued);
+        addIds(source.downloadIds);
+        addIds(source.downloadId);
+        addIds(source.queueIds);
+        // Re-normalizing an already normalized outcome must be a no-op.
+        addIds(source.queuedIds);
+        const queuedIds = [...new Set(ids)];
+
+        const cleanText = (value) => typeof value === 'string'
+            ? value.replace(/<[^>]*>/g, '').trim() : '';
+        const cleanDetails = (values) => [...new Set((Array.isArray(values) ? values : [])
+            .map(cleanText).filter(Boolean))];
+        const reasonCodes = this.collectReasonCodes(source);
+        const skippedReasons = {};
+        const skippedDetails = cleanDetails(source.skippedDetails);
+        const addSkipReason = (code, count) => {
+            const key = String(code || '').trim();
+            if (!key) return;
+            skippedReasons[key] = (skippedReasons[key] || 0) + count;
+            const mapped = this.reasonCodeToMessage(key);
+            if (mapped && !skippedDetails.includes(mapped)) skippedDetails.push(mapped);
+        };
+
+        let alreadyQueued = Math.max(0, Number(source.alreadyQueued) || 0);
+        let skipped = Math.max(0, Number(source.skipped ?? source.skippedCount) || 0);
+        let failed = Math.max(0, Number(source.failed ?? source.failedCount) || 0);
+
+        const explicitPending = Number.isFinite(source.deferredCount) || Number.isFinite(source.pending);
+        let pending = Number.isFinite(source.deferredCount)
+            ? Math.max(0, Number(source.deferredCount))
+            : (source.deferred ? 1 : 0);
+        if (Number.isFinite(source.pending)) {
+            pending = Math.max(0, Number(source.pending));
+        }
+        // Only a bare legacy deferred flag is superseded by persisted IDs. An explicit pending
+        // count describes separate requests and survives alongside admitted queue entries.
+        if (queuedIds.length > 0 && !explicitPending) {
+            pending = 0;
+        }
+
+        const failures = cleanDetails(source.failures);
+        const message = cleanText(String(source.message || source.errorMessage || source.error || ''));
+        const isSkip = this.isSkipReason(reasonCodes, message)
+            || source.skipped === true || source.skipLike === true;
+        const isGenericMessage = /^(nothing queued|item was not queued|no tracks were queued)\.?$/i.test(message);
+
+        if (skipped > 0) {
+            Object.entries(source.skippedReasons || {}).forEach(([code, count]) => {
+                if (Number.isFinite(count) && count > 0) addSkipReason(code, count);
+            });
+            reasonCodes.forEach((code) => {
+                if (!Object.hasOwn(skippedReasons, code)) addSkipReason(code, 1);
+            });
+        } else if (isSkip && failed === 0 && queuedIds.length === 0
+            && alreadyQueued === 0 && pending === 0) {
+            skipped = 1;
+            reasonCodes.forEach((code) => addSkipReason(code, 1));
+        }
+        if (skipped > 0 && message && !isGenericMessage && !skippedDetails.includes(message)) {
+            skippedDetails.push(message);
+        }
+        const suppliedSkipDetail = cleanText(source.skipDetail || source.skippedDetail);
+        if (skipped > 0 && suppliedSkipDetail && !skippedDetails.includes(suppliedSkipDetail)) {
+            skippedDetails.unshift(suppliedSkipDetail);
+        }
+
+        // Computed after skip classification: a reason-only duplicate is a skip exactly once,
+        // never a skip and a failure at the same time.
+        const noPositiveSignal = queuedIds.length === 0 && alreadyQueued === 0
+            && skipped === 0 && pending === 0 && failed === 0;
+        if (message && (failed > 0 || noPositiveSignal)) {
+            failed = Math.max(failed, 1);
+            if (!failures.includes(message)) failures.push(message);
+        } else if (noPositiveSignal) {
+            failed = Math.max(failed, 1);
+        }
+
+        return {
+            queuedIds,
+            queuedCount: queuedIds.length,
+            alreadyQueued,
+            skipped,
+            skippedReasons,
+            skippedDetails,
+            failed,
+            failures,
+            pending,
+            requestCount: Number.isFinite(source.requestCount)
+                ? Math.max(0, Number(source.requestCount))
+                : (queuedIds.length || skipped || alreadyQueued || pending || failed || 1)
+        };
+    },
+    aggregateQueueOutcomes(outcomes) {
+        const queuedIds = [];
+        const skippedReasons = {};
+        const skippedDetails = [];
+        const failures = [];
+        const summary = {
+            queuedCount: 0,
+            alreadyQueued: 0,
+            skipped: 0,
+            skippedReasons,
+            skippedDetails,
+            failed: 0,
+            failures,
+            pending: 0,
+            requestCount: 0
+        };
+        (Array.isArray(outcomes) ? outcomes : [outcomes]).forEach((outcome) => {
+            if (!outcome) return;
+            (outcome.queuedIds || []).forEach((id) => {
+                if (!queuedIds.includes(id)) queuedIds.push(id);
+            });
+            summary.alreadyQueued += Number(outcome.alreadyQueued) || 0;
+            summary.skipped += Number(outcome.skipped) || 0;
+            summary.failed += Number(outcome.failed) || 0;
+            summary.pending += Number(outcome.pending) || 0;
+            summary.requestCount += Number(outcome.requestCount) || 0;
+            Object.entries(outcome.skippedReasons || {}).forEach(([reason, count]) => {
+                skippedReasons[reason] = (skippedReasons[reason] || 0) + (Number(count) || 0);
+            });
+            (outcome.skippedDetails || []).forEach((detail) => {
+                if (detail && !skippedDetails.includes(detail)) skippedDetails.push(String(detail));
+            });
+            (outcome.failures || []).forEach((failure) => {
+                if (failure && !failures.includes(failure)) failures.push(failure);
+            });
+        });
+        summary.queuedIds = queuedIds;
+        summary.queuedCount = queuedIds.length;
+        return summary;
+    },
+    composeQueueOutcome(summary, options = {}) {
+        const queued = Number(summary?.queuedCount) || 0;
+        const already = Number(summary?.alreadyQueued) || 0;
+        const skipped = Number(summary?.skipped) || 0;
+        const failed = Number(summary?.failed) || 0;
+        const pending = Number(summary?.pending) || 0;
+        if (queued + already + skipped + failed + pending === 0) {
+            return null;
+        }
+
+        const parts = [];
+        if (queued > 0) {
+            parts.push(`Added ${queued} item${queued === 1 ? '' : 's'} to the queue.`);
+        }
+        if (already > 0) {
+            parts.push(already === 1 ? 'Item already queued.' : `${already} items already queued.`);
+        }
+        if (skipped > 0) {
+            parts.push(`${skipped} skipped.`);
+            const skipDetail = (summary?.skippedDetails || []).find((entry) => typeof entry === 'string' && entry.trim());
+            if (skipDetail) {
+                parts.push(`${String(skipDetail).replace(/\.+$/, '')}.`);
+            }
+        }
+        if (pending > 0) {
+            parts.push(`Status pending for ${pending} download request(s). Check Downloads for the current status.`);
+        }
+        if (failed > 0) {
+            parts.push(`${failed} failed.`);
+        }
+
+        const hasDetail = (summary?.failures || []).length > 0;
+        const firstFailure = hasDetail ? String(summary.failures[0]) : '';
+        let type;
+        if (failed > 0 && queued === 0 && pending === 0 && already === 0 && skipped === 0) {
+            // A pure rejection keeps the server's own words.
+            const detail = firstFailure || 'Failed to add to queue.';
+            const message = /^(failed to|http\b|error\b|could not|unable to)/i.test(detail)
+                ? detail
+                : `Failed to add to queue: ${detail}`;
+            return { message, type: 'error', action: false };
+        }
+        if (failed > 0 && pending === 0) {
+            // A confirmed failure with nothing still pending is an error. When requests are also
+            // pending, the aggregate stays a warning: the final outcome is not known yet.
+            type = 'error';
+        } else if (queued > 0 && skipped === 0 && failed === 0 && pending === 0 && already === 0) {
+            type = 'success';
+        } else {
+            type = 'warning';
+        }
+
+        let message = parts.join(' ');
+        if (hasDetail && failed > 0 && queued === 0) {
+            message = `${message} ${firstFailure}`;
+        }
+        const withAction = queued > 0 || pending > 0 || already > 0;
+        return {
+            message,
+            type,
+            action: withAction
+                ? (options.action || { label: 'View', href: '/Activities?tab=downloads-content' })
+                : false
+        };
+    },
+    presentQueueResults(results, options = {}) {
+        const outcomes = (Array.isArray(results) ? results : [results]).map((entry) => this.normalizeQueueOutcome(entry));
+        const summary = this.aggregateQueueOutcomes(outcomes);
+        const presentation = this.composeQueueOutcome(summary, options);
+        if (presentation && !options.silent) {
+            if (options.bypassAppleGate) {
+                this.showQueuePresentation(presentation);
+            } else {
+                this.notifyAppleAware(
+                    presentation.type === 'success' ? 'started' : 'failed',
+                    presentation.message,
+                    presentation.type,
+                    {
+                        outcome: summary,
+                        options: presentation.action ? { action: presentation.action } : {},
+                        url: options.url,
+                        engine: options.engine,
+                        linkType: options.linkType,
+                        sourceService: options.sourceService
+                    });
+            }
+        }
+        return summary;
+    },
+    // Presents a single normalized-able result. Used by the client's own handlers.
+    presentSingleOutcome(raw, context = {}, options = {}) {
+        return this.presentQueueResults([raw], {
+            silent: options.silent,
+            url: context.url,
+            engine: context.engine,
+            linkType: context.linkType,
+            sourceService: context.sourceService
+        });
+    },
+    // Adapter for the Login verification endpoint, which reports a confirmed recovery count
+    // without returning queue IDs. The count is explicit and is treated as confirmed admission.
+    presentRecoveryCount(count, options = {}) {
+        const amount = Math.max(0, Number(count) || 0);
+        if (amount === 0) return null;
+        return this.presentQueueResults(
+            [{ queued: Array.from({ length: amount }, (_, index) => `recovery-${index}`) }],
+            options);
+    },
+    showQueuePresentation(presentation) {
+        this.showQueueToast(
+            presentation.message,
+            presentation.type,
+            presentation.action ? { action: presentation.action } : {});
+    },
+
     // Utility functions
     getCurrentUserId() {
         // Get current user ID from session/auth
@@ -2265,10 +2430,11 @@ DeezSpoTag.DownloadClient = {
         globalThis.DeezSpoTag.ui.showToast(message, { ...options, type });
     },
 
-    showQueueToast(message, type = 'success') {
-        this.showNotification(message, type, {
-            action: { label: 'View', href: '/Activities?tab=downloads-content' }
-        });
+    showQueueToast(message, type = 'success', options = {}) {
+        const action = Object.prototype.hasOwnProperty.call(options, 'action')
+            ? options.action
+            : { label: 'View', href: '/Activities?tab=downloads-content' };
+        this.showNotification(message, type, { ...options, action });
     },
 
     downloadSelectedTracks(trackIds, bitrate = 0) {

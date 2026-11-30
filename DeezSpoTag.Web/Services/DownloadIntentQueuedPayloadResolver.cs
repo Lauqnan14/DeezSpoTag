@@ -24,6 +24,8 @@ public sealed class DownloadIntentQueuedPayloadResolver : IQueuedDownloadPayload
         var originalPayloadJson = item.PayloadJson ?? string.Empty;
         var payload = QueuePreResolutionPayload.ParseOrEmpty(originalPayloadJson);
         var result = await _downloadIntentService.ResolveQueuedPayloadAsync(item, cancellationToken);
+        // Accepted recording identities are independent of audio/acquisition success.
+        QueuePreResolutionPayload.ApplyIdentityEvidence(payload, result);
         QueuePreResolutionPayload.ApplyHistory(payload, result);
         if (!string.IsNullOrWhiteSpace(result.Error))
         {
@@ -68,7 +70,8 @@ public sealed class DownloadIntentQueuedPayloadResolver : IQueuedDownloadPayload
         }
 
         return FallbackFailureClassifier.IsPlanUnavailable(
-            plan, history, QueueSourceSettingsSnapshot.ReadFromPayload(payload))
+            plan, history, QueueSourceSettingsSnapshot.ReadFromPayload(payload),
+            QueueSourceSettingsSnapshot.ReadRetryGeneration(payload))
             ? UnavailableStatus
             : FailedStatus;
     }

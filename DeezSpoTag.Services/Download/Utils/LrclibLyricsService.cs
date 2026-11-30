@@ -504,7 +504,7 @@ public sealed class LrclibLyricsService
     {
         if (!string.IsNullOrWhiteSpace(candidate.ErrorMessage))
         {
-            return new LyricsIdentityValidationResult(false, candidate.ErrorMessage!, 0);
+            return new LyricsIdentityValidationResult(false, candidate.ErrorMessage, 0);
         }
 
         return LyricsIdentityValidator.ValidateSearchCandidate(

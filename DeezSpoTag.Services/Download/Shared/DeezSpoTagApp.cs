@@ -24,6 +24,7 @@ namespace DeezSpoTag.Services.Download.Shared;
 public class DeezSpoTagApp : DeezSpoTag.Services.Download.Deezer.IDeezerQueueContext
 {
     private const string DeezerEngine = "deezer";
+    private const string UnknownEngine = "unknown";
     private const string SoulseekEngine = "soulseek";
     private const string SoundCloudEngine = "soundcloud";
     private const string DeezSpoTagEngineAlias = "deezspotag";
@@ -247,39 +248,52 @@ public class DeezSpoTagApp : DeezSpoTag.Services.Download.Deezer.IDeezerQueueCon
 
     private async Task HandleUnhandledProcessorCancellationAsync(DownloadQueueItem item, OperationCanceledException ex)
     {
-        if (_cancellationRegistry.WasUserPaused(item.QueueUuid))
+        var context = new EngineAudioPostDownloadHelper.CancellationHandlingContext(
+            _queueRepository,
+            _cancellationRegistry,
+            // The listener is wired by the host before workers start; the escape path has no
+            // notification consumers of its own, so an unset listener is the same as none.
+            Listener!,
+            _retryScheduler,
+            item.Engine ?? UnknownEngine,
+            _serviceProvider);
+        var decision = await EngineAudioPostDownloadHelper.GetCancellationDecisionAsync(
+            item.QueueUuid, context, CancellationToken.None);
+        if (decision is EngineAudioPostDownloadHelper.CancellationDecision.UserPaused)
         {
-            await _queueRepository.UpdateStatusAsync(
-                item.QueueUuid,
-                PausedStatus,
-                "Paused by user",
-                cancellationToken: CancellationToken.None);
-            await _retryScheduler.ClearAsync(item.QueueUuid, CancellationToken.None);
+            if (await _queueRepository.UpdateStatusUnlessTerminalAsync(item.QueueUuid, PausedStatus, "Paused by user", CancellationToken.None))
+            {
+                await _retryScheduler.ClearAsync(item.QueueUuid, CancellationToken.None);
+            }
+
             return;
         }
 
-        if (_cancellationRegistry.WasUserCanceled(item.QueueUuid))
+        if (decision is EngineAudioPostDownloadHelper.CancellationDecision.UserCanceled)
         {
-            await _queueRepository.UpdateStatusAsync(
-                item.QueueUuid,
-                CanceledStatus,
-                "Canceled by user",
-                cancellationToken: CancellationToken.None);
-            await _retryScheduler.ClearAsync(item.QueueUuid, CancellationToken.None);
-            _cancellationRegistry.ClearUserCanceled(item.QueueUuid);
+            if (await _queueRepository.UpdateStatusUnlessTerminalAsync(item.QueueUuid, CanceledStatus, "Canceled by user", CancellationToken.None))
+            {
+                await _retryScheduler.ClearAsync(item.QueueUuid, CancellationToken.None);
+                _cancellationRegistry.ClearUserCanceled(item.QueueUuid);
+            }
+
+            return;
+        }
+
+        if (decision is EngineAudioPostDownloadHelper.CancellationDecision.Terminal)
+        {
             return;
         }
 
         var timedOut = _cancellationRegistry.WasTimedOut(item.QueueUuid);
         var timeoutException = timedOut
-            ? new TimeoutException(DownloadQueueRecoveryPolicy.BuildStallTimeoutMessage(item.Engine), ex)
+            ? new TimeoutException(DownloadQueueRecoveryPolicy.BuildStallTimeoutMessage(item.Engine ?? string.Empty), ex)
             : new TimeoutException($"Unhandled queue processor cancellation for {item.QueueUuid}.", ex);
         _logger.LogError(
             timeoutException,
-            timedOut
-                ? "Queue processor timeout escaped engine for {QueueUuid}"
-                : "Queue processor cancellation escaped engine for {QueueUuid}",
-            item.QueueUuid);
+            "Queue processor cancellation escaped engine for {QueueUuid} (timedOut={TimedOut})",
+            item.QueueUuid,
+            timedOut);
 
         if (await TryAdvanceFallbackAsync(item))
         {
@@ -368,13 +382,24 @@ public class DeezSpoTagApp : DeezSpoTag.Services.Download.Deezer.IDeezerQueueCon
     private static AggregateException ResolveRetryFailure(DownloadQueueItem item)
     {
         var payload = QueuePreResolutionPayload.ParseOrEmpty(item.PayloadJson ?? string.Empty);
-        var outcomes = ReadRecoveryHistory(payload);
+        var generation = QueueSourceSettingsSnapshot.ReadRetryGeneration(payload);
+        var outcomes = FallbackFailureClassifier.CurrentGenerationAttempts(ReadRecoveryHistory(payload), generation);
         var failure = new AggregateException(item.Error ?? string.Empty,
             outcomes.Where(attempt => attempt is not null)
                 .Select(attempt => FallbackFailureClassifier.IsTemporaryProviderClass(attempt.ErrorClass)
                     ? (Exception)new HttpRequestException($"{attempt.ErrorClass}: {attempt.Detail}")
                     : new InvalidOperationException($"{attempt.ErrorClass}: {attempt.Detail}"))
                 .Prepend(new InvalidOperationException(item.Error ?? string.Empty)));
+        var retryAfter = outcomes
+            .SelectMany(attempt => attempt.LookupEvidence ?? [])
+            .Where(route => route.RetryAfterUtc.HasValue)
+            .Select(route => route.RetryAfterUtc!.Value)
+            .OrderDescending()
+            .FirstOrDefault();
+        if (retryAfter != default)
+        {
+            failure.Data[FallbackFailureClassifier.ProviderRetryAfterUtc] = retryAfter;
+        }
         return failure;
     }
 
@@ -391,9 +416,8 @@ public class DeezSpoTagApp : DeezSpoTag.Services.Download.Deezer.IDeezerQueueCon
             FailedStatus,
             string.IsNullOrWhiteSpace(error) ? "Unhandled processor failure." : error,
             cancellationToken: CancellationToken.None);
-        await _retryScheduler.ScheduleRetryAsync(item.QueueUuid, item.Engine ?? "unknown", error,
-            CancellationToken.None, FallbackFailureClassifier.MinimumRetryDelay(exception),
-            FallbackFailureClassifier.IsTemporaryProviderFailure(exception));
+        await _retryScheduler.ScheduleRetryAsync(item.QueueUuid, item.Engine ?? UnknownEngine, error,
+            FallbackFailureClassifier.MinimumRetryDelay(exception), CancellationToken.None);
     }
 
     public async Task ProcessQueueItemAsync(DownloadQueueItem nextItem, CancellationToken cancellationToken = default)
@@ -408,10 +432,9 @@ public class DeezSpoTagApp : DeezSpoTag.Services.Download.Deezer.IDeezerQueueCon
                 var retryFailure = ResolveRetryFailure(effectiveItem);
                 await _retryScheduler.ScheduleRetryAsync(
                     effectiveItem.QueueUuid,
-                    effectiveItem.Engine ?? "unknown",
+                    effectiveItem.Engine ?? UnknownEngine,
                     effectiveItem.Error ?? "Track unavailable in enabled download sources.",
-                    cancellationToken, FallbackFailureClassifier.MinimumRetryDelay(retryFailure),
-                    FallbackFailureClassifier.IsTemporaryProviderFailure(retryFailure));
+                    FallbackFailureClassifier.MinimumRetryDelay(retryFailure), cancellationToken);
                 return;
             }
             if (string.Equals(effectiveItem.Status, UnavailableStatus, StringComparison.OrdinalIgnoreCase))
@@ -433,7 +456,7 @@ public class DeezSpoTagApp : DeezSpoTag.Services.Download.Deezer.IDeezerQueueCon
             {
                 _logger.LogWarning("Unsupported engine '{Engine}' for queue item {QueueUuid}", effectiveItem.Engine, effectiveItem.QueueUuid);
                 await _queueRepository.UpdateStatusAsync(effectiveItem.QueueUuid, FailedStatus, "Unsupported engine", cancellationToken: cancellationToken);
-                await _retryScheduler.ScheduleRetryAsync(effectiveItem.QueueUuid, effectiveItem.Engine ?? "unknown", "unsupported engine", cancellationToken);
+                await _retryScheduler.ScheduleRetryAsync(effectiveItem.QueueUuid, effectiveItem.Engine ?? UnknownEngine, "unsupported engine", cancellationToken);
                 return;
             }
 
@@ -445,9 +468,8 @@ public class DeezSpoTagApp : DeezSpoTag.Services.Download.Deezer.IDeezerQueueCon
             {
                 _logger.LogError(ex, "Engine processing failed for {QueueUuid}", effectiveItem.QueueUuid);
                 await _queueRepository.UpdateStatusAsync(effectiveItem.QueueUuid, FailedStatus, ex.Message, cancellationToken: cancellationToken);
-                await _retryScheduler.ScheduleRetryAsync(effectiveItem.QueueUuid, effectiveItem.Engine ?? "unknown", ex.Message,
-                    cancellationToken, FallbackFailureClassifier.MinimumRetryDelay(ex),
-                    FallbackFailureClassifier.IsTemporaryProviderFailure(ex));
+                await _retryScheduler.ScheduleRetryAsync(effectiveItem.QueueUuid, effectiveItem.Engine ?? UnknownEngine, ex.Message,
+                    FallbackFailureClassifier.MinimumRetryDelay(ex), cancellationToken);
             }
         }
         finally
@@ -518,6 +540,9 @@ public class DeezSpoTagApp : DeezSpoTag.Services.Download.Deezer.IDeezerQueueCon
             resolution.Item.Engine,
             resolution.Item.PayloadJson ?? normalizedItem.PayloadJson ?? string.Empty,
             cancellationToken);
+        // The artwork is durable before the browser is asked to repaint this row. The same event and
+        // the same cover reader are used for every other queue update, so no separate polling is needed.
+        PublishQueueDisplayCover(resolution.Item);
         if (!string.IsNullOrWhiteSpace(resolution.Error))
         {
             var terminalStatus = EngineAudioPostDownloadHelper.IsTrackUnavailableFailure(resolution.Error)
@@ -529,7 +554,8 @@ public class DeezSpoTagApp : DeezSpoTag.Services.Download.Deezer.IDeezerQueueCon
             {
                 var history = ReadRecoveryHistory(resolvedPayload);
                 terminalStatus = FallbackFailureClassifier.IsPlanUnavailable(
-                    savedPlan, history, QueueSourceSettingsSnapshot.ReadFromPayload(resolvedPayload))
+                    savedPlan, history, QueueSourceSettingsSnapshot.ReadFromPayload(resolvedPayload),
+                    QueueSourceSettingsSnapshot.ReadRetryGeneration(resolvedPayload))
                     ? UnavailableStatus : FailedStatus;
             }
             else if (terminalStatus == UnavailableStatus)
@@ -549,6 +575,25 @@ public class DeezSpoTagApp : DeezSpoTag.Services.Download.Deezer.IDeezerQueueCon
         }
 
         return resolution.Item with { Status = "running" };
+    }
+
+    private void PublishQueueDisplayCover(DownloadQueueItem item)
+    {
+        var payload = QueuePayloadJsonParser.Parse(item.PayloadJson);
+        var cover = QueuePayloadJsonParser.ReadCoverUrl(payload, "displayCoverUrl", "DisplayCoverUrl") ?? string.Empty;
+        var invalidated = payload.TryGetValue("DisplayCoverInvalidated", out var flag)
+                          && flag is bool value && value;
+        if (string.IsNullOrWhiteSpace(cover) && !invalidated)
+        {
+            return;
+        }
+
+        Listener?.Send(UpdateQueueEvent, new
+        {
+            uuid = item.QueueUuid,
+            displayCoverUrl = cover,
+            displayCoverInvalidated = invalidated
+        });
     }
 
     public Task<DownloadQueueItem?> GetQueueItemAsync(string uuid, CancellationToken cancellationToken = default)
@@ -620,7 +665,11 @@ public class DeezSpoTagApp : DeezSpoTag.Services.Download.Deezer.IDeezerQueueCon
         DeezSpoTagSpeedTracker.Clear(uuid);
     }
 
-    public async Task<bool> RetryDownloadAsync(string uuid, CancellationToken cancellationToken = default, bool verificationRecovery = false, QueueRequeueOrigin? origin = null)
+    public async Task<bool> RetryDownloadAsync(
+        string uuid,
+        bool verificationRecovery = false,
+        QueueRequeueOrigin? origin = null,
+        CancellationToken cancellationToken = default)
     {
         if (string.IsNullOrWhiteSpace(uuid))
         {
@@ -693,7 +742,20 @@ public class DeezSpoTagApp : DeezSpoTag.Services.Download.Deezer.IDeezerQueueCon
             // state: a processor woken by that signal may fail and schedule a fresh retry, and
             // a cleanup running afterwards would erase it and strand the row without a due time.
             await _queueRepository.ClearRetryArtifactsAsync(uuid, cancellationToken);
-            await _retryScheduler.ClearAsync(uuid, cancellationToken);
+            if (verificationRecovery)
+            {
+                // A new qualifying verification grants a BOUNDED budget (one further attempt),
+                // not a brand-new full MaxRetries allowance. This also leaves no permanent
+                // automatic cycle: once the bounded budget is consumed the row stays Failed
+                // until another explicit verification or a manual retry.
+                await _retryScheduler.ClearAsync(uuid, resetAttempts: false, cancellationToken);
+                var maxRetries = Math.Max(0, _settingsService.LoadSettings().MaxRetries);
+                await _queueRepository.SetRetryAttemptCountAsync(uuid, Math.Max(0, maxRetries - 1), cancellationToken);
+            }
+            else
+            {
+                await _retryScheduler.ClearAsync(uuid, cancellationToken);
+            }
 
             // Accept the transition before mutating anything: a rejected requeue (for
             // example Monitoring against a cancelled row) must leave the row untouched,
@@ -703,15 +765,18 @@ public class DeezSpoTagApp : DeezSpoTag.Services.Download.Deezer.IDeezerQueueCon
             var requeued = await _queueRepository.RequeueAsync(
                 uuid,
                 requeueOrigin,
-                cancellationToken,
-                payloadJson: updatedPayloadForWatchlist,
-                engine: string.IsNullOrWhiteSpace(firstStepEngine) ? null : firstStepEngine);
+                updatedPayloadForWatchlist,
+                string.IsNullOrWhiteSpace(firstStepEngine) ? null : firstStepEngine,
+                cancellationToken);
             if (!requeued)
             {
-                _logger.LogInformation(
-                    "Retry blocked for {QueueUuid}: requeue rejected (origin={Origin}).",
-                    safeUuid,
-                    requeueOrigin);
+                if (_logger.IsEnabled(LogLevel.Information))
+                {
+                    _logger.LogInformation(
+                        "Retry blocked for {QueueUuid}: requeue rejected (origin={Origin}).",
+                        safeUuid,
+                        requeueOrigin);
+                }
                 return false;
             }
 
@@ -720,9 +785,12 @@ public class DeezSpoTagApp : DeezSpoTag.Services.Download.Deezer.IDeezerQueueCon
             // A cancellation that landed while this retry was being prepared wins.
             if (_cancellationRegistry.WasUserCanceled(uuid))
             {
-                _logger.LogInformation(
-                    "Retry reverted to cancelled for {QueueUuid}: a newer user cancellation landed.",
-                    safeUuid);
+                if (_logger.IsEnabled(LogLevel.Information))
+                {
+                    _logger.LogInformation(
+                        "Retry reverted to cancelled for {QueueUuid}: a newer user cancellation landed.",
+                        safeUuid);
+                }
                 await _queueRepository.UpdateStatusAsync(uuid, CanceledStatus, cancellationToken: cancellationToken);
                 DeezSpoTagSpeedTracker.Clear(uuid);
                 return false;

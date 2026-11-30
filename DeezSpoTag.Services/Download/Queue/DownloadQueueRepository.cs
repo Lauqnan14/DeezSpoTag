@@ -32,6 +32,15 @@ public enum QueueRequeueOrigin
 
 public sealed record DownloadQueueStatusCounts(int ActiveDownloads, int CompletedDownloads);
 
+public sealed record DownloadQueueRetryRequest(
+    string QueueUuid,
+    string Engine,
+    string Reason,
+    int MaxAttempts,
+    TimeSpan? MinimumDelay = null,
+    int RetryDelaySeconds = 3,
+    int RetryDelayIncrease = 5);
+
 public sealed class DownloadQueueRepository
 {
     public sealed record QueueStateChangedEvent(string QueueUuid, string Status);
@@ -43,9 +52,18 @@ public sealed class DownloadQueueRepository
         OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
     private const string DownloadTaskTable = "download_task";
     private const string FilesPropertyLower = "files";
+    private const string FilesProperty = "Files";
     private const string PayloadParameterName = "payload";
+    private const string EngineParameterName = "@engine";
+    private const string PayloadDependencyParameterName = "@payload";
+    private const string StatusParameterName = "@status";
+    private const string FailedParameterName = StatusFailed;
+    private const string LyricsArtifactsKey = "lyricsArtifacts";
+    private const string LyricsArtifactsLegacyKey = "LyricsArtifacts";
     private const string MoveStatusPending = "pending";
-    private const string MoveStatusRunning = "running";
+    private const string QueueStatusRunning = "running";
+    private const string QueueStatusCompleted = "completed";
+    private const string MoveStatusRunning = QueueStatusRunning;
     private const string MoveStatusMoved = "moved";
     private const string MoveStatusBlocked = "blocked";
     private const string StatusFailed = "failed";
@@ -53,14 +71,20 @@ public sealed class DownloadQueueRepository
     private const string StereoContentType = "stereo";
     private const string MoveStatusNotRequired = "not_required";
     private const string EnrichmentStatusPending = "pending";
-    private const string EnrichmentStatusRunning = "running";
-    private const string EnrichmentStatusCompleted = "completed";
+    private const string EnrichmentStatusRunning = QueueStatusRunning;
+    private const string EnrichmentStatusCompleted = QueueStatusCompleted;
     private const string EnrichmentStatusFailed = StatusFailed;
     private const string EnrichmentStatusCanceled = "canceled";
     private const string EnrichmentStatusInterrupted = "interrupted";
     private const string EnrichmentStatusNotRequired = "not_required";
     private const string CompletedQueueStatusSqlCondition = "lower(status) IN ('completed', 'complete')";
-    private const string ResolutionStatusSql = "lower(CASE WHEN json_valid(payload) THEN COALESCE(CAST(json_extract(payload, '$.ResolutionStatus') AS TEXT), CAST(json_extract(payload, '$.resolutionStatus') AS TEXT), '') ELSE '' END)";
+    // A cooldown deferral may only move a row that is still in a retryable lifecycle. This mirrors
+    // the active/retryable status set used elsewhere in the queue, deliberately excluding 'paused':
+    // a user pause must survive a cooldown notification that arrives after processing began.
+    private const string DeferralEligibleStatusSqlCondition =
+        "lower(status) IN ('failed', 'retry_waiting', 'queued', 'resolving', 'inqueue', 'running', 'downloading', 'retrying')";
+    private const string SqlEmptyString = "''";
+    private const string ResolutionStatusSql = "lower(CASE WHEN json_valid(payload) THEN COALESCE(CAST(json_extract(payload, '$.ResolutionStatus') AS TEXT), CAST(json_extract(payload, '$.resolutionStatus') AS TEXT), '') ELSE " + SqlEmptyString + " END)";
     private const string QueuedItemReadyForDownloadSqlCondition =
         "(" + ResolutionStatusSql + " = '' OR " + ResolutionStatusSql + " IN ('pending', 'failed', 'resolved'))";
     private const string UpdateDownloadTaskSqlPrefix = "\nUPDATE " + DownloadTaskTable;
@@ -147,22 +171,36 @@ SELECT CASE
         }
     }
 
-    public async Task<bool> RequeueAsync(
+    public Task<bool> RequeueAsync(
         string queueUuid,
         QueueRequeueOrigin origin,
-        CancellationToken cancellationToken = default,
-        string? payloadJson = null,
-        string? engine = null)
-        => await RequeueAsync(queueUuid, origin, requeueToFront: false, newestFirst: false, cancellationToken, payloadJson, engine);
+        CancellationToken cancellationToken = default)
+        => RequeueAsync(queueUuid, origin, requeueToFront: false, newestFirst: false, payloadJson: null, engine: null, cancellationToken);
+
+    public Task<bool> RequeueAsync(
+        string queueUuid,
+        QueueRequeueOrigin origin,
+        string? payloadJson,
+        string? engine,
+        CancellationToken cancellationToken = default)
+        => RequeueAsync(queueUuid, origin, requeueToFront: false, newestFirst: false, payloadJson, engine, cancellationToken);
+
+    public Task<bool> RequeueAsync(
+        string queueUuid,
+        QueueRequeueOrigin origin,
+        bool requeueToFront,
+        bool newestFirst,
+        CancellationToken cancellationToken = default)
+        => RequeueAsync(queueUuid, origin, requeueToFront, newestFirst, payloadJson: null, engine: null, cancellationToken);
 
     public async Task<bool> RequeueAsync(
         string queueUuid,
         QueueRequeueOrigin origin,
         bool requeueToFront,
         bool newestFirst,
-        CancellationToken cancellationToken = default,
-        string? payloadJson = null,
-        string? engine = null)
+        string? payloadJson,
+        string? engine,
+        CancellationToken cancellationToken)
     {
         await EnsureSchemaAsync(cancellationToken);
         await using var connection = await OpenConnectionAsync(cancellationToken);
@@ -273,7 +311,7 @@ WHERE queue_uuid = @queueUuid;";
         command.Parameters.AddWithValue("queueUuid", queueUuid);
         command.Parameters.AddWithValue("progress", progress ?? (object)DBNull.Value);
         command.Parameters.AddWithValue("downloaded", downloaded ?? (object)DBNull.Value);
-        command.Parameters.AddWithValue("failed", failed ?? (object)DBNull.Value);
+        command.Parameters.AddWithValue(FailedParameterName, failed ?? (object)DBNull.Value);
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
@@ -317,6 +355,48 @@ WHERE lower(queue_uuid) IN (SELECT lower(value) FROM json_each(@uuidsJson));", c
         return results;
     }
 
+    /// <summary>
+    /// Batch lookup of the minimal queue state needed to present watchlist counts and verify
+    /// pending-claim ownership. Unlike <see cref="GetTasksAsync"/>, this does not materialize
+    /// payloads, progress, errors, track metadata, or unrelated queue rows.
+    /// </summary>
+    public async Task<IReadOnlyDictionary<string, WatchlistQueueState>> GetWatchlistQueueStatesAsync(
+        IReadOnlyCollection<string> queueUuids,
+        CancellationToken cancellationToken = default)
+    {
+        var requested = queueUuids
+            .Where(static uuid => !string.IsNullOrWhiteSpace(uuid))
+            .Select(static uuid => uuid.Trim())
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        if (requested.Count == 0)
+        {
+            return new Dictionary<string, WatchlistQueueState>(StringComparer.OrdinalIgnoreCase);
+        }
+
+        await EnsureSchemaAsync(cancellationToken);
+        await using var connection = await OpenConnectionAsync(cancellationToken);
+        await using var command = new SqliteCommand(@"
+SELECT queue_uuid, status, enrichment_status, move_status, updated_at
+FROM download_task
+WHERE lower(queue_uuid) IN (SELECT lower(value) FROM json_each(@uuidsJson));", connection);
+        command.Parameters.AddWithValue("uuidsJson", System.Text.Json.JsonSerializer.Serialize(requested));
+        var results = new Dictionary<string, WatchlistQueueState>(StringComparer.OrdinalIgnoreCase);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            var state = new WatchlistQueueState(
+                reader.GetString(0),
+                reader.IsDBNull(1) ? string.Empty : reader.GetString(1),
+                GetNullableString(reader, 2),
+                GetNullableString(reader, 3),
+                ParseTimestampOrUtcNow(GetNullableString(reader, 4)));
+            results[state.QueueUuid] = state;
+        }
+
+        return results;
+    }
+
     public async Task<DownloadQueueItem?> GetByUuidAsync(string queueUuid, CancellationToken cancellationToken = default)
     {
         if (string.IsNullOrWhiteSpace(queueUuid))
@@ -331,7 +411,8 @@ SELECT id, queue_uuid, engine, artist_name, track_title, isrc, deezer_track_id, 
        spotify_track_id, spotify_album_id, spotify_artist_id, apple_track_id, apple_album_id, apple_artist_id,
        duration_ms, destination_folder_id, quality_rank, queue_order, content_type, move_status, enrichment_status,
        status, payload, progress, downloaded, failed, error, created_at, updated_at, final_destinations_json,
-       qobuz_track_id, qobuz_album_id, qobuz_artist_id, tidal_track_id, tidal_album_id, tidal_artist_id, amazon_track_id, amazon_album_id, amazon_artist_id
+       qobuz_track_id, qobuz_album_id, qobuz_artist_id, tidal_track_id, tidal_album_id, tidal_artist_id, amazon_track_id, amazon_album_id, amazon_artist_id,
+        retry_attempt_count, retry_next_at, retry_reason
 FROM download_task
 WHERE queue_uuid = @queueUuid
 LIMIT 1;";
@@ -439,7 +520,7 @@ LIMIT 1;";
             var item = ReadItem(reader);
             await UpdateDequeuedItemStatusAsync(connection, transaction, item.Id, cancellationToken);
             await transaction.CommitAsync(cancellationToken);
-            return item with { Status = "running" };
+            return item with { Status = QueueStatusRunning };
         }
         finally
         {
@@ -637,17 +718,39 @@ WHERE status IN ('queued', 'resolving')
         return result is null or DBNull ? 0 : Convert.ToInt32(result);
     }
 
-    public async Task<bool> ScheduleRetryAsync(
+    public async Task<int> GetQueuedCountAsync(CancellationToken cancellationToken = default)
+    {
+        await EnsureSchemaAsync(cancellationToken);
+        await using var connection = await OpenConnectionAsync(cancellationToken);
+        const string sql = @"
+SELECT COUNT(*)
+FROM download_task
+WHERE status IN ('queued', 'resolving');";
+        await using var command = new SqliteCommand(sql, connection);
+        var result = await command.ExecuteScalarAsync(cancellationToken);
+        return result is null or DBNull ? 0 : Convert.ToInt32(result);
+    }
+
+    public Task<bool> ScheduleRetryAsync(
         string queueUuid,
         string engine,
         string reason,
         int maxAttempts,
-        CancellationToken cancellationToken = default,
-        TimeSpan? minimumDelay = null,
-        bool continueProviderRecovery = false)
+        CancellationToken cancellationToken = default)
+        => ScheduleRetryAsync(
+            new DownloadQueueRetryRequest(queueUuid, engine, reason, maxAttempts),
+            cancellationToken);
+
+    public async Task<bool> ScheduleRetryAsync(
+        DownloadQueueRetryRequest request,
+        CancellationToken cancellationToken = default)
     {
         await EnsureSchemaAsync(cancellationToken);
         await using var connection = await OpenConnectionAsync(cancellationToken);
+        // The first retry (retry_attempt_count = 0) is due after RetryDelaySeconds; each later
+        // retry adds RetryDelayIncrease. A provider-advertised Retry-After may only extend the
+        // delay, never shorten it. There is no separate provider-recovery bypass: the attempt
+        // budget is a hard cap for every queue execution.
         const string sql = @"
 UPDATE download_task
 SET status = 'retry_waiting',
@@ -749,6 +852,25 @@ ORDER BY datetime(retry_next_at), id;";
         return result;
     }
 
+    /// <summary>
+    /// Sets the durable attempt counter when a verification release grants a bounded budget.
+    /// Never reopens a terminal cancelled row.
+    /// </summary>
+    public async Task SetRetryAttemptCountAsync(
+        string queueUuid,
+        int retryAttemptCount,
+        CancellationToken cancellationToken = default)
+    {
+        await EnsureSchemaAsync(cancellationToken);
+        await using var connection = await OpenConnectionAsync(cancellationToken);
+        await using var command = new SqliteCommand(
+            "UPDATE download_task SET retry_attempt_count = @count WHERE queue_uuid = @uuid "
+            + "AND lower(status) NOT IN ('canceled','cancelled');", connection);
+        command.Parameters.AddWithValue("count", Math.Max(0, retryAttemptCount));
+        command.Parameters.AddWithValue("uuid", queueUuid);
+        await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
     public async Task ClearRetryScheduleAsync(
         string queueUuid,
         bool resetAttempts,
@@ -767,19 +889,6 @@ WHERE queue_uuid = @queueUuid;";
         command.Parameters.AddWithValue("resetAttempts", resetAttempts ? 1 : 0);
         command.Parameters.AddWithValue("queueUuid", queueUuid);
         await command.ExecuteNonQueryAsync(cancellationToken);
-    }
-
-    public async Task<int> GetQueuedCountAsync(CancellationToken cancellationToken = default)
-    {
-        await EnsureSchemaAsync(cancellationToken);
-        await using var connection = await OpenConnectionAsync(cancellationToken);
-        const string sql = @"
-SELECT COUNT(*)
-FROM download_task
-WHERE status IN ('queued', 'resolving');";
-        await using var command = new SqliteCommand(sql, connection);
-        var result = await command.ExecuteScalarAsync(cancellationToken);
-        return result is null or DBNull ? 0 : Convert.ToInt32(result);
     }
 
     public async Task<int> GetRunnableDownloadCountAsync(CancellationToken cancellationToken = default)
@@ -1007,7 +1116,7 @@ WHERE queue_uuid = @queueUuid;";
         var updated = await command.ExecuteNonQueryAsync(cancellationToken);
         if (updated > 0)
         {
-            PublishQueueStateChanged(queueUuid, "completed");
+            PublishQueueStateChanged(queueUuid, QueueStatusCompleted);
         }
     }
 
@@ -1019,12 +1128,12 @@ WHERE queue_uuid = @queueUuid;";
         }
 
         var status = item.Status?.Trim().ToLowerInvariant();
-        if (status is "running" or "downloading" or "failed" or "retrying")
+        if (status is QueueStatusRunning or "downloading" or StatusFailed or "retrying")
         {
             return true;
         }
 
-        if (status is not "completed" and not "complete")
+        if (status is not QueueStatusCompleted and not "complete")
         {
             return false;
         }
@@ -1098,7 +1207,7 @@ LIMIT 1;";
 
     public async Task<bool> UpdateStatusAsync(string queueUuid, string status, string? error = null, int? downloaded = null, int? failed = null, double? progress = null, CancellationToken cancellationToken = default)
     {
-        var completed = string.Equals(status, "completed", StringComparison.OrdinalIgnoreCase)
+        var completed = string.Equals(status, QueueStatusCompleted, StringComparison.OrdinalIgnoreCase)
             || string.Equals(status, "complete", StringComparison.OrdinalIgnoreCase);
         if (progress.HasValue)
         {
@@ -1158,8 +1267,48 @@ WHERE queue_uuid = @queueUuid
         command.Parameters.AddWithValue("status", status);
         command.Parameters.AddWithValue("error", (object?)error ?? DBNull.Value);
         command.Parameters.AddWithValue("downloaded", (object?)downloaded ?? DBNull.Value);
-        command.Parameters.AddWithValue("failed", (object?)failed ?? DBNull.Value);
+        command.Parameters.AddWithValue(FailedParameterName, (object?)failed ?? DBNull.Value);
         command.Parameters.AddWithValue("progress", (object?)progress ?? DBNull.Value);
+        command.Parameters.AddWithValue("queueUuid", queueUuid);
+        var updated = await command.ExecuteNonQueryAsync(cancellationToken);
+        if (updated > 0)
+        {
+            await TryCleanupStagingForTerminalStatusAsync(connection, queueUuid, status, cancellationToken);
+            PublishQueueStateChanged(queueUuid, status);
+        }
+
+        return updated > 0;
+    }
+
+    /// <summary>
+    ///     Updates the status only when the row is not already terminal from the caller's
+    ///     perspective (completed/complete/failed). Used by cancellation bookkeeping so a
+    ///     completion landing between the decision read and this write cannot be overwritten.
+    ///     Returns whether the update applied.
+    /// </summary>
+    public async Task<bool> UpdateStatusUnlessTerminalAsync(
+        string queueUuid,
+        string status,
+        string? error = null,
+        CancellationToken cancellationToken = default)
+    {
+        await EnsureSchemaAsync(cancellationToken);
+        await using var connection = await OpenConnectionAsync(cancellationToken);
+        const string sql = @"
+UPDATE download_task
+SET status = @status,
+    error = @error,
+    public_api_unverified_when_queued = CASE WHEN lower(@status) IN ('completed', 'complete', 'finished', 'canceled', 'cancelled') THEN 0 ELSE public_api_unverified_when_queued END,
+    updated_at = CURRENT_TIMESTAMP
+WHERE queue_uuid = @queueUuid
+  -- A completed, failed or conclusively unavailable row may not be overwritten by a cancellation.
+  AND lower(status) NOT IN ('completed', 'complete', 'failed', 'unavailable')
+  -- Durable cancellation contract, mirroring UpdateStatusAsync: a canceled row may only
+  -- be rewritten as canceled.
+  AND (lower(status) NOT IN ('canceled', 'cancelled') OR lower(@status) IN ('canceled', 'cancelled'));";
+        await using var command = new SqliteCommand(sql, connection);
+        command.Parameters.AddWithValue("status", status);
+        command.Parameters.AddWithValue("error", (object?)error ?? DBNull.Value);
         command.Parameters.AddWithValue("queueUuid", queueUuid);
         var updated = await command.ExecuteNonQueryAsync(cancellationToken);
         if (updated > 0)
@@ -1276,7 +1425,7 @@ WHERE queue_uuid <> @queueUuid
     private static bool IsStagingCleanupTerminalStatus(string status)
     {
         var normalized = status.Trim().ToLowerInvariant();
-        return normalized is "failed" or "error" or "canceled" or "cancelled" or "unavailable";
+        return normalized is StatusFailed or "error" or "canceled" or "cancelled" or "unavailable";
     }
 
     private static async Task UpdateStagingCleanupStatusAsync(
@@ -1430,7 +1579,7 @@ WHERE queue_uuid = @queueUuid
             var item = ReadItem(reader);
             await UpdateDequeuedItemStatusAsync(connection, transaction, item.Id, cancellationToken);
             await transaction.CommitAsync(cancellationToken);
-            return item with { Status = "running" };
+            return item with { Status = QueueStatusRunning };
         }
         finally
         {
@@ -1472,22 +1621,31 @@ WHERE status = 'running'
   AND lower(engine) IN ({placeholders})
 LIMIT 1;";
 
-    // SQL expressions passed here are fixed repository identifiers/parameters, never user input.
-    private static string BuildPublicApiDependencySql(string engine, string payload)
-        => $@"(lower(trim({engine})) IN ('qobuz', 'tidal', 'amazon') OR EXISTS (
-            SELECT 1 FROM json_each(CASE WHEN json_valid({payload})
-                THEN COALESCE(json_extract({payload}, '$.FallbackPlan'), json_extract({payload}, '$.fallbackPlan'), '[]')
+    // One parameterized fragment. Callers bind @engine/@payload/@status; DBNull means "use the
+    // stored column", so no SQL text is ever built from values.
+    private const string PublicApiDependencySql =
+        @"(lower(trim(COALESCE(@engine, engine))) IN ('qobuz', 'tidal', 'amazon') OR EXISTS (
+            SELECT 1 FROM json_each(CASE WHEN json_valid(COALESCE(@payload, payload))
+                THEN COALESCE(json_extract(COALESCE(@payload, payload), '$.FallbackPlan'), json_extract(COALESCE(@payload, payload), '$.fallbackPlan'), '[]')
                 ELSE '[]' END) step
             WHERE CASE WHEN json_valid(step.value)
                 THEN lower(trim(COALESCE(json_extract(step.value, '$.Engine'), json_extract(step.value, '$.engine'))))
                 ELSE '' END IN ('qobuz', 'tidal', 'amazon')))";
 
-    private static string BuildPublicApiRetryEligibilityAssignment(
-        string engine, string payload, string status = "status")
-        => $@"public_api_unverified_when_queued = CASE
-            WHEN lower(COALESCE({status}, '')) IN ('completed', 'complete', 'finished', 'canceled', 'cancelled') THEN 0
-            WHEN {BuildPublicApiDependencySql(engine, payload)} THEN 1
+    private const string PublicApiRetryEligibilityAssignment =
+        @"public_api_unverified_when_queued = CASE
+            WHEN lower(COALESCE(COALESCE(@status, status), '')) IN ('completed', 'complete', 'finished', 'canceled', 'cancelled') THEN 0
+            WHEN " + PublicApiDependencySql + @" THEN 1
             ELSE public_api_unverified_when_queued END";
+
+    private static void BindIfMissing(SqliteCommand command, string name, object? value)
+    {
+        var key = name.TrimStart('@');
+        if (!command.Parameters.Contains(key) && !command.Parameters.Contains(name))
+        {
+            command.Parameters.AddWithValue(key, value ?? DBNull.Value);
+        }
+    }
 
     private static string BuildFailedForVerificationRetrySql(bool requireUnverifiedFlag, bool verifiedEpoch = false)
     {
@@ -1516,9 +1674,6 @@ ORDER BY COALESCE(last_queued_at_utc, created_at), id;";
             command.Parameters.AddWithValue($"publicEngine{index}", publicEngines[index]);
         }
     }
-
-    private static string NormalizeEngine(string? engine)
-        => string.IsNullOrWhiteSpace(engine) ? string.Empty : engine.Trim().ToLowerInvariant();
 
     private static string BuildDequeueSelectSql(bool newestFirst, string extraWhereClause)
     {
@@ -1554,7 +1709,8 @@ WHERE 1 = 1
 	spotify_track_id, spotify_album_id, spotify_artist_id, apple_track_id, apple_album_id, apple_artist_id,
 	duration_ms, destination_folder_id, quality_rank, queue_order, content_type, move_status, enrichment_status,
 	status, payload, progress, downloaded, failed, error, created_at, updated_at, final_destinations_json,
-	qobuz_track_id, qobuz_album_id, qobuz_artist_id, tidal_track_id, tidal_album_id, tidal_artist_id, amazon_track_id, amazon_album_id, amazon_artist_id";
+	qobuz_track_id, qobuz_album_id, qobuz_artist_id, tidal_track_id, tidal_album_id, tidal_artist_id, amazon_track_id, amazon_album_id, amazon_artist_id,
+	retry_attempt_count, retry_next_at, retry_reason";
 
         return @"
 SELECT " + selectedColumns + @"
@@ -1616,7 +1772,7 @@ SET payload = @payload,
         WHEN json_valid(@payload) THEN COALESCE(NULLIF(trim(COALESCE(json_extract(@payload, '$.AmazonId'), json_extract(@payload, '$.amazonId'))), ''), amazon_track_id)
         ELSE amazon_track_id
     END,
-    " + BuildPublicApiRetryEligibilityAssignment("engine", "@payload", "status") + @",
+    " + PublicApiRetryEligibilityAssignment + @",
     updated_at = CURRENT_TIMESTAMP
 -- A cancelled row keeps its payload: late retry preparation must not rewrite it.
 WHERE queue_uuid = @queueUuid
@@ -1624,6 +1780,9 @@ WHERE queue_uuid = @queueUuid
         await using var command = new SqliteCommand(sql, connection, transaction);
         command.Parameters.AddWithValue(PayloadParameterName, payloadJson);
         command.Parameters.AddWithValue("queueUuid", queueUuid);
+        BindIfMissing(command, EngineParameterName, DBNull.Value);
+        BindIfMissing(command, PayloadDependencyParameterName, DBNull.Value);
+        BindIfMissing(command, StatusParameterName, DBNull.Value);
         await command.ExecuteNonQueryAsync(cancellationToken);
         await transaction.CommitAsync(cancellationToken);
     }
@@ -1668,8 +1827,8 @@ WHERE queue_uuid = @queueUuid
 
     private static void PreserveCanonicalLyricsArtifacts(JsonObject current, JsonObject incoming)
     {
-        var currentState = current["lyricsArtifacts"] ?? current["LyricsArtifacts"];
-        var incomingState = incoming["lyricsArtifacts"] ?? incoming["LyricsArtifacts"];
+        var currentState = current[LyricsArtifactsKey] ?? current[LyricsArtifactsLegacyKey];
+        var incomingState = incoming[LyricsArtifactsKey] ?? incoming[LyricsArtifactsLegacyKey];
         if (currentState == null)
         {
             return;
@@ -1679,8 +1838,8 @@ WHERE queue_uuid = @queueUuid
         var incomingRevision = (incomingState as JsonObject)?["revision"]?.GetValue<long?>() ?? -1;
         if (incomingState == null || incomingRevision < currentRevision)
         {
-            incoming.Remove("LyricsArtifacts");
-            incoming["lyricsArtifacts"] = currentState.DeepClone();
+            incoming.Remove(LyricsArtifactsLegacyKey);
+            incoming[LyricsArtifactsKey] = currentState.DeepClone();
         }
     }
 
@@ -1732,7 +1891,7 @@ WHERE queue_uuid = @queueUuid
         try
         {
             var payload = JsonNode.Parse(payloadJson) as JsonObject;
-            return (payload?["lyricsArtifacts"] ?? payload?["LyricsArtifacts"])
+            return (payload?[LyricsArtifactsKey] ?? payload?[LyricsArtifactsLegacyKey])
                 ?.Deserialize<LyricsArtifactState>();
         }
         catch (JsonException)
@@ -1767,12 +1926,12 @@ WHERE queue_uuid = @queueUuid
 
     private static void MergeFileArrays(JsonObject current, JsonObject incoming)
     {
-        if (current["Files"] is not JsonArray currentFiles || currentFiles.Count == 0)
+        if (current[FilesProperty] is not JsonArray currentFiles || currentFiles.Count == 0)
         {
             return;
         }
 
-        var merged = incoming["Files"] is JsonArray incomingFiles
+        var merged = incoming[FilesProperty] is JsonArray incomingFiles
             ? (JsonArray)incomingFiles.DeepClone()
             : new JsonArray();
         var serialized = new HashSet<string>(
@@ -1788,7 +1947,7 @@ WHERE queue_uuid = @queueUuid
             merged.Add(file.DeepClone());
         }
 
-        incoming["Files"] = merged;
+        incoming[FilesProperty] = merged;
     }
 
     public async Task UpdatePrefetchFilesAndArtworkAsync(
@@ -1874,7 +2033,7 @@ SET engine = @engine,
         WHEN json_valid(@payload) THEN COALESCE(NULLIF(trim(COALESCE(json_extract(@payload, '$.AmazonId'), json_extract(@payload, '$.amazonId'))), ''), amazon_track_id)
         ELSE amazon_track_id
     END,
-    " + BuildPublicApiRetryEligibilityAssignment("@engine", "@payload", "status") + @",
+    " + PublicApiRetryEligibilityAssignment + @",
     updated_at = CURRENT_TIMESTAMP
 -- A cancelled row keeps its engine/payload: late retry preparation must not rewrite it.
 WHERE queue_uuid = @queueUuid
@@ -1883,6 +2042,9 @@ WHERE queue_uuid = @queueUuid
         command.Parameters.AddWithValue("engine", engine);
         command.Parameters.AddWithValue(PayloadParameterName, payloadJson);
         command.Parameters.AddWithValue("queueUuid", queueUuid);
+        BindIfMissing(command, EngineParameterName, DBNull.Value);
+        BindIfMissing(command, PayloadDependencyParameterName, DBNull.Value);
+        BindIfMissing(command, StatusParameterName, DBNull.Value);
         await command.ExecuteNonQueryAsync(cancellationToken);
         await transaction.CommitAsync(cancellationToken);
     }
@@ -1915,7 +2077,7 @@ SET payload = @payload,
         WHEN @status = 'queued' THEN NULL
         ELSE error
     END,
-    " + BuildPublicApiRetryEligibilityAssignment("COALESCE(@engine, engine)", "@payload", "COALESCE(@status, status)") + @",
+    " + PublicApiRetryEligibilityAssignment + @",
     updated_at = CURRENT_TIMESTAMP
 WHERE queue_uuid = @queueUuid
   AND status IN ('queued', 'resolving', 'running')
@@ -1927,6 +2089,9 @@ WHERE queue_uuid = @queueUuid
         command.Parameters.AddWithValue("error", (object?)error ?? DBNull.Value);
         command.Parameters.AddWithValue("queueUuid", queueUuid);
         command.Parameters.AddWithValue("expectedPayload", (object?)expectedPayloadJson ?? DBNull.Value);
+        BindIfMissing(command, EngineParameterName, DBNull.Value);
+        BindIfMissing(command, PayloadDependencyParameterName, DBNull.Value);
+        BindIfMissing(command, StatusParameterName, DBNull.Value);
         var updated = await command.ExecuteNonQueryAsync(cancellationToken) > 0;
         await transaction.CommitAsync(cancellationToken);
         if (updated && !string.IsNullOrWhiteSpace(status))
@@ -1988,16 +2153,19 @@ SET payload = @payload,
         WHEN @status = 'queued' THEN NULL
         ELSE error
     END,
-    " + BuildPublicApiRetryEligibilityAssignment("@engine", "@payload", "COALESCE(@status, status)") + @",
+    " + PublicApiRetryEligibilityAssignment + @",
     updated_at = CURRENT_TIMESTAMP
 WHERE queue_uuid = @queueUuid
   AND status IN ('queued', 'resolving')
   AND ((payload IS NULL AND @expectedPayload IS NULL) OR payload = @expectedPayload);";
         await using var command = new SqliteCommand(sql, connection, transaction);
         BindCurrentIdentityParameters(command, item, mergedPayloadJson);
-        command.Parameters.AddWithValue("@status", (object?)status ?? DBNull.Value);
+        command.Parameters.AddWithValue(StatusParameterName, (object?)status ?? DBNull.Value);
         command.Parameters.AddWithValue("@error", (object?)error ?? DBNull.Value);
         command.Parameters.AddWithValue("@expectedPayload", (object?)expectedPayloadJson ?? DBNull.Value);
+        BindIfMissing(command, EngineParameterName, DBNull.Value);
+        BindIfMissing(command, PayloadDependencyParameterName, DBNull.Value);
+        BindIfMissing(command, StatusParameterName, DBNull.Value);
         var updated = await command.ExecuteNonQueryAsync(cancellationToken) > 0;
         await transaction.CommitAsync(cancellationToken);
         if (updated && !string.IsNullOrWhiteSpace(status))
@@ -2014,7 +2182,7 @@ WHERE queue_uuid = @queueUuid
         string? payloadJson = null)
     {
         BindQueueIdentityParameters(command, item, "@");
-        command.Parameters.AddWithValue("@payload", (object?)payloadJson ?? (object?)item.PayloadJson ?? DBNull.Value);
+        command.Parameters.AddWithValue(PayloadDependencyParameterName, (object?)payloadJson ?? (object?)item.PayloadJson ?? DBNull.Value);
     }
 
     public async Task UpdateFinalDestinationsAsync(
@@ -2035,13 +2203,16 @@ WHERE queue_uuid = @queueUuid
 UPDATE download_task
 SET final_destinations_json = @finalDestinationsJson,
     payload = COALESCE(@payload, payload),
-    " + BuildPublicApiRetryEligibilityAssignment("engine", "COALESCE(@payload, payload)", "status") + @",
+    " + PublicApiRetryEligibilityAssignment + @",
     updated_at = CURRENT_TIMESTAMP
 WHERE queue_uuid = @queueUuid;";
         await using var command = new SqliteCommand(sql, connection, transaction);
         command.Parameters.AddWithValue("queueUuid", queueUuid);
         command.Parameters.AddWithValue("finalDestinationsJson", (object?)finalDestinationsJson ?? DBNull.Value);
         command.Parameters.AddWithValue(PayloadParameterName, (object?)effectivePayloadJson ?? DBNull.Value);
+        BindIfMissing(command, EngineParameterName, DBNull.Value);
+        BindIfMissing(command, PayloadDependencyParameterName, DBNull.Value);
+        BindIfMissing(command, StatusParameterName, DBNull.Value);
         await command.ExecuteNonQueryAsync(cancellationToken);
         await transaction.CommitAsync(cancellationToken);
     }
@@ -2055,7 +2226,7 @@ WHERE queue_uuid = @queueUuid;";
         try
         {
             var payload = JsonNode.Parse(payloadJson) as JsonObject;
-            var artifactsNode = payload?["lyricsArtifacts"] ?? payload?["LyricsArtifacts"];
+            var artifactsNode = payload?[LyricsArtifactsKey] ?? payload?[LyricsArtifactsLegacyKey];
             var state = artifactsNode?.Deserialize<LyricsArtifactState>();
             var destinations = JsonSerializer.Deserialize<Dictionary<string, string>>(finalDestinationsJson);
             if (payload == null
@@ -2085,8 +2256,8 @@ WHERE queue_uuid = @queueUuid;";
                 return payloadJson;
             }
 
-            payload.Remove("LyricsArtifacts");
-            payload["lyricsArtifacts"] = JsonSerializer.SerializeToNode(state);
+            payload.Remove(LyricsArtifactsLegacyKey);
+            payload[LyricsArtifactsKey] = JsonSerializer.SerializeToNode(state);
             return payload.ToJsonString();
         }
         catch (Exception ex) when (ex is JsonException or NotSupportedException)
@@ -2096,7 +2267,7 @@ WHERE queue_uuid = @queueUuid;";
     }
 
     private static string? ResolveFinalLyricsDestination(
-        IReadOnlyDictionary<string, string> destinations,
+        Dictionary<string, string> destinations,
         string format,
         string? source)
     {
@@ -2281,7 +2452,7 @@ WHERE queue_uuid = @queueUuid;";
         var sql = @"
 UPDATE download_task
 SET engine = @engine,
-    " + BuildPublicApiRetryEligibilityAssignment("@engine", "payload", "status") + @",
+    " + PublicApiRetryEligibilityAssignment + @",
     updated_at = CURRENT_TIMESTAMP
 -- A cancelled row keeps its engine: late retry preparation must not rewrite it.
 WHERE queue_uuid = @queueUuid
@@ -2289,6 +2460,9 @@ WHERE queue_uuid = @queueUuid
         await using var command = new SqliteCommand(sql, connection);
         command.Parameters.AddWithValue("engine", engine);
         command.Parameters.AddWithValue("queueUuid", queueUuid);
+        BindIfMissing(command, EngineParameterName, DBNull.Value);
+        BindIfMissing(command, PayloadDependencyParameterName, DBNull.Value);
+        BindIfMissing(command, StatusParameterName, DBNull.Value);
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
@@ -2364,7 +2538,7 @@ WHERE queue_uuid = @queueUuid
         string sql = @$"
 	UPDATE download_task
 	SET engine = @engine,
-    {BuildPublicApiRetryEligibilityAssignment("@engine", "@payload")},
+    {PublicApiRetryEligibilityAssignment},
     artist_name = @artistName,
     track_title = @trackTitle,
     isrc = @isrc,
@@ -2410,6 +2584,9 @@ WHERE queue_uuid = @queueUuid
 WHERE queue_uuid = @queueUuid;";
         await using var command = new SqliteCommand(sql, connection);
         BindCommonParameters(command, item);
+        BindIfMissing(command, EngineParameterName, DBNull.Value);
+        BindIfMissing(command, PayloadDependencyParameterName, DBNull.Value);
+        BindIfMissing(command, StatusParameterName, DBNull.Value);
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
@@ -3287,8 +3464,13 @@ CREATE TABLE IF NOT EXISTS " + DownloadTaskTable + @" (
         await using (var recoveryMigration = new SqliteCommand(@"
 UPDATE download_task SET public_api_unverified_when_queued = 1
 WHERE lower(status) NOT IN ('completed', 'complete', 'finished', 'canceled', 'cancelled')
- AND " + BuildPublicApiDependencySql("engine", "payload") + ";", connection))
+ AND " + PublicApiDependencySql + ";", connection))
+        {
+            BindIfMissing(recoveryMigration, EngineParameterName, DBNull.Value);
+            BindIfMissing(recoveryMigration, PayloadDependencyParameterName, DBNull.Value);
+            BindIfMissing(recoveryMigration, StatusParameterName, DBNull.Value);
             await recoveryMigration.ExecuteNonQueryAsync(cancellationToken);
+        }
         await EnsureColumnAsync(connection, DownloadTaskTable, "last_queued_at_utc", "TEXT", cancellationToken);
         await EnsureIndexesAsync(connection, cancellationToken);
         await NormalizeLegacyPlaceholderIdsAsync(connection, cancellationToken);
@@ -3334,7 +3516,7 @@ WHERE json_valid(payload)
             AddLegacyLyricsFormats(payload["prefetchLyricsType"]?.ToString(), resolved);
             var downloaded = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var filesByFormat = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            CollectLegacyLyricsFiles(payload["files"] ?? payload["Files"], downloaded, filesByFormat);
+            CollectLegacyLyricsFiles(payload["files"] ?? payload[FilesProperty], downloaded, filesByFormat);
             resolved.UnionWith(downloaded);
             if (resolved.Contains("ttml") || resolved.Contains("lrc"))
             {
@@ -3343,10 +3525,20 @@ WHERE json_valid(payload)
                 filesByFormat.Remove("txt");
             }
 
+            string lyricsStatus;
+            if (downloaded.Count > 0)
+            {
+                lyricsStatus = QueueStatusCompleted;
+            }
+            else
+            {
+                lyricsStatus = resolved.Count > 0 ? "resolved" : "unavailable";
+            }
+
             var state = new LyricsArtifactState
             {
                 Revision = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
-                Status = downloaded.Count > 0 ? "completed" : (resolved.Count > 0 ? "resolved" : "unavailable"),
+                Status = lyricsStatus,
                 ResolvedFormats = resolved.ToList(),
                 DownloadedFormats = downloaded.ToList(),
                 FilesByFormat = filesByFormat
@@ -3358,7 +3550,7 @@ WHERE json_valid(payload)
             payload.Remove("LyricsStatus");
             payload.Remove("lyricsStatus");
             payload.Remove("lyrics_status");
-            payload["lyricsArtifacts"] = JsonSerializer.SerializeToNode(state);
+            payload[LyricsArtifactsKey] = JsonSerializer.SerializeToNode(state);
 
             await using var update = new SqliteCommand(
                 "UPDATE download_task SET payload = @payload WHERE id = @id;",
@@ -3374,7 +3566,7 @@ WHERE json_valid(payload)
         await clearLegacyStatus.ExecuteNonQueryAsync(cancellationToken);
     }
 
-    private static void AddLegacyLyricsFormats(string? raw, ISet<string> formats)
+    private static void AddLegacyLyricsFormats(string? raw, HashSet<string> formats)
     {
         if (string.IsNullOrWhiteSpace(raw))
         {
@@ -3396,8 +3588,8 @@ WHERE json_valid(payload)
 
     private static void CollectLegacyLyricsFiles(
         JsonNode? filesNode,
-        ISet<string> downloaded,
-        IDictionary<string, string> filesByFormat)
+        HashSet<string> downloaded,
+        Dictionary<string, string> filesByFormat)
     {
         if (filesNode is not JsonArray files)
         {
@@ -3439,48 +3631,9 @@ WHERE payload IS NOT NULL AND trim(payload) <> '';";
             {
                 var queueUuid = reader.GetString(0);
                 var raw = reader.IsDBNull(1) ? null : reader.GetString(1);
-                JsonObject? payload;
-                try
+                if (TryBuildNormalizedLegacyExecutionPlan(raw, out var normalizedPayload))
                 {
-                    payload = JsonNode.Parse(raw ?? string.Empty) as JsonObject;
-                }
-                catch (JsonException)
-                {
-                    continue;
-                }
-
-                if (payload == null)
-                {
-                    continue;
-                }
-
-                var changed = false;
-                var plan = DownloadExecutionPlan.Read(payload);
-                var legacySources = payload["AutoSources"] as JsonArray
-                    ?? payload["autoSources"] as JsonArray;
-                if (plan.Count == 0 && legacySources != null)
-                {
-                    var encoded = legacySources
-                        .Select(static node => node?.ToString())
-                        .Where(static value => !string.IsNullOrWhiteSpace(value))
-                        .Select(static value => value!)
-                        .ToList();
-                    plan = DownloadExecutionPlan.FromEncodedSources(encoded);
-                    if (plan.Count > 0)
-                    {
-                        payload["FallbackPlan"] = JsonSerializer.SerializeToNode(plan);
-                        payload["fallbackPlan"] = JsonSerializer.SerializeToNode(plan);
-                        changed = true;
-                    }
-                }
-
-                changed |= payload.Remove("AutoSources");
-                changed |= payload.Remove("autoSources");
-                changed |= payload.Remove("FallbackQueuedExternally");
-                changed |= payload.Remove("fallbackQueuedExternally");
-                if (changed)
-                {
-                    updates.Add((queueUuid, payload.ToJsonString()));
+                    updates.Add((queueUuid, normalizedPayload));
                 }
             }
         }
@@ -3493,6 +3646,57 @@ WHERE payload IS NOT NULL AND trim(payload) <> '';";
             command.Parameters.AddWithValue("queueUuid", update.QueueUuid);
             await command.ExecuteNonQueryAsync(cancellationToken);
         }
+    }
+
+    private static bool TryBuildNormalizedLegacyExecutionPlan(string? raw, out string normalizedPayload)
+    {
+        normalizedPayload = string.Empty;
+        JsonObject? payload;
+        try
+        {
+            payload = JsonNode.Parse(raw ?? string.Empty) as JsonObject;
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
+
+        if (payload == null)
+        {
+            return false;
+        }
+
+        var changed = false;
+        var plan = DownloadExecutionPlan.Read(payload);
+        var legacySources = payload["AutoSources"] as JsonArray
+            ?? payload["autoSources"] as JsonArray;
+        if (plan.Count == 0 && legacySources != null)
+        {
+            var encoded = legacySources
+                .Select(static node => node?.ToString())
+                .OfType<string>()
+                .Where(static value => !string.IsNullOrWhiteSpace(value))
+                .ToList();
+            plan = DownloadExecutionPlan.FromEncodedSources(encoded);
+            if (plan.Count > 0)
+            {
+                payload["FallbackPlan"] = JsonSerializer.SerializeToNode(plan);
+                payload["fallbackPlan"] = JsonSerializer.SerializeToNode(plan);
+                changed = true;
+            }
+        }
+
+        changed |= payload.Remove("AutoSources");
+        changed |= payload.Remove("autoSources");
+        changed |= payload.Remove("FallbackQueuedExternally");
+        changed |= payload.Remove("fallbackQueuedExternally");
+        if (!changed)
+        {
+            return false;
+        }
+
+        normalizedPayload = payload.ToJsonString();
+        return true;
     }
 
     private async Task<SqliteConnection> OpenConnectionAsync(CancellationToken cancellationToken)
@@ -3808,7 +4012,7 @@ LIMIT 1;";
             AddPayloadPathProperty(document.RootElement, "FilePath", target);
             AddPayloadPathProperty(document.RootElement, "filePath", target);
 
-            AddPayloadFilePathsProperty(document.RootElement, "Files", target);
+            AddPayloadFilePathsProperty(document.RootElement, FilesProperty, target);
             AddPayloadFilePathsProperty(document.RootElement, FilesPropertyLower, target);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
@@ -3902,7 +4106,7 @@ LIMIT 1;";
         command.Parameters.AddWithValue(PayloadParameterName, (object?)item.PayloadJson ?? DBNull.Value);
         command.Parameters.AddWithValue("progress", (object?)item.Progress ?? DBNull.Value);
         command.Parameters.AddWithValue("downloaded", (object?)item.Downloaded ?? DBNull.Value);
-        command.Parameters.AddWithValue("failed", (object?)item.Failed ?? DBNull.Value);
+        command.Parameters.AddWithValue(FailedParameterName, (object?)item.Failed ?? DBNull.Value);
         command.Parameters.AddWithValue("error", (object?)item.Error ?? DBNull.Value);
         command.Parameters.AddWithValue("publicApiUnverifiedWhenQueued", item.PublicApiUnverifiedWhenQueued ? 1 : 0);
         command.Parameters.AddWithValue(
@@ -3953,14 +4157,9 @@ LIMIT 1;";
     private static string? ResolvePayloadIdentity(string? payloadJson, params string[] keys)
     {
         var payload = QueuePreResolutionPayload.ParseOrEmpty(payloadJson);
-        foreach (var value in keys
-                     .Select(key => NormalizeId(payload[key]?.ToString()))
-                     .Where(value => !string.IsNullOrWhiteSpace(value)))
-        {
-            return value;
-        }
-
-        return null;
+        return keys
+            .Select(key => NormalizeId(payload[key]?.ToString()))
+            .FirstOrDefault(value => !string.IsNullOrWhiteSpace(value));
     }
 
     private static async Task<int> GetNextQueueOrderAsync(
@@ -4051,7 +4250,7 @@ WHERE queue_order IS NOT NULL;";
             GetNullableString(reader, 30)
         );
 
-        return reader.FieldCount < 40
+        var withIdentities = reader.FieldCount < 40
             ? item
             : item with
             {
@@ -4064,6 +4263,15 @@ WHERE queue_order IS NOT NULL;";
                 AmazonTrackId = EngineLinkParser.NormalizeAmazonTrackId(GetNullableString(reader, 37)),
                 AmazonAlbumId = GetNullableString(reader, 38),
                 AmazonArtistId = GetNullableString(reader, 39)
+            };
+
+        return reader.FieldCount < 43
+            ? withIdentities
+            : withIdentities with
+            {
+                RetryAttemptCount = Math.Max(0, GetNullableInt32(reader, 40) ?? 0),
+                RetryNextAtUtc = ParseTimestampOrNull(GetNullableString(reader, 41)),
+                RetryReason = GetNullableString(reader, 42)
             };
     }
 
@@ -4079,11 +4287,11 @@ WHERE queue_order IS NOT NULL;";
     private static double? GetNullableDouble(SqliteDataReader reader, int ordinal)
         => reader.IsDBNull(ordinal) ? null : reader.GetDouble(ordinal);
 
-    private static DateTimeOffset ParseTimestampOrUtcNow(string? raw)
+    private static DateTimeOffset? ParseTimestampOrNull(string? raw)
     {
         if (string.IsNullOrWhiteSpace(raw))
         {
-            return DateTimeOffset.UtcNow;
+            return null;
         }
 
         return DateTimeOffset.TryParse(
@@ -4092,8 +4300,11 @@ WHERE queue_order IS NOT NULL;";
             DateTimeStyles.AssumeUniversal | DateTimeStyles.AllowWhiteSpaces,
             out var parsed)
             ? parsed
-            : DateTimeOffset.UtcNow;
+            : null;
     }
+
+    private static DateTimeOffset ParseTimestampOrUtcNow(string? raw)
+        => ParseTimestampOrNull(raw) ?? DateTimeOffset.UtcNow;
 
     /// <summary>
     /// Writes the verification record onto an existing row. Used when the queueing decision can only
@@ -4132,8 +4343,8 @@ WHERE queue_uuid = @queueUuid;";
     /// </summary>
     public async Task<IReadOnlyList<string>> GetFailedForVerificationRetryAsync(
         bool requireUnverifiedFlag,
-        CancellationToken cancellationToken = default,
-        DateTimeOffset? verifiedAtUtc = null)
+        DateTimeOffset? verifiedAtUtc = null,
+        CancellationToken cancellationToken = default)
     {
         await EnsureSchemaAsync(cancellationToken);
         await using var connection = await OpenConnectionAsync(cancellationToken);
@@ -4154,11 +4365,17 @@ WHERE queue_uuid = @queueUuid;";
         return results;
     }
 
+    public Task<IReadOnlyList<string>> GetFailedForVerificationRetryAsync(
+        bool requireUnverifiedFlag,
+        CancellationToken cancellationToken)
+        => GetFailedForVerificationRetryAsync(requireUnverifiedFlag, verifiedAtUtc: null, cancellationToken);
+
     public async Task MarkPublicApiVerificationRetryAttemptAsync(string queueUuid, DateTimeOffset verifiedAtUtc, CancellationToken cancellationToken)
     {
         await EnsureSchemaAsync(cancellationToken);
         await using var connection = await OpenConnectionAsync(cancellationToken);
-        await using var command = new SqliteCommand("UPDATE download_task SET last_public_api_retry_verification_at_utc = @verifiedAt WHERE queue_uuid = @uuid;", connection);
+        await using var command = new SqliteCommand(
+            "UPDATE download_task SET last_public_api_retry_verification_at_utc = @verifiedAt WHERE queue_uuid = @uuid;", connection);
         command.Parameters.AddWithValue("verifiedAt", FormatTimestampForStorage(verifiedAtUtc)!);
         command.Parameters.AddWithValue("uuid", queueUuid);
         await command.ExecuteNonQueryAsync(cancellationToken);
@@ -4299,7 +4516,7 @@ LIMIT 1;";
     private static bool IsCompletedStatus(string? status)
     {
         var normalized = status?.Trim().ToLowerInvariant();
-        return normalized is "completed" or "complete";
+        return normalized is QueueStatusCompleted or "complete";
     }
 }
 
@@ -4416,6 +4633,13 @@ public sealed class MetadataLookupRequest
     public string? ArtistPrimaryName { get; init; }
 }
 
+public sealed record WatchlistQueueState(
+    string QueueUuid,
+    string Status,
+    string? EnrichmentStatus,
+    string? FinalizationStatus,
+    DateTimeOffset UpdatedAt);
+
 public sealed record DownloadQueueItem(
     long Id,
     string QueueUuid,
@@ -4471,6 +4695,11 @@ public sealed record DownloadQueueItem(
     /// Recovery attempts have a separate persisted verification timestamp.
     /// </summary>
     public DateTimeOffset? LastQueuedAtUtc { get; init; }
+
+    /// <summary>Durable retry state used by the queue API; legacy rows report zero/null.</summary>
+    public int RetryAttemptCount { get; init; }
+    public DateTimeOffset? RetryNextAtUtc { get; init; }
+    public string? RetryReason { get; init; }
 
     public DownloadQueueItem(
         long Id,

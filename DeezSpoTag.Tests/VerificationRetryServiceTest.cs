@@ -523,6 +523,66 @@ public sealed class VerificationRetryServiceTest : IDisposable
         return stamp!.Value;
     }
 
+    // ---- Task 4: public recovery is per-provider, not "latest verification wins" ----
+
+    private async Task SeedTidalOnlyFailureAsync(DownloadQueueRepository repository, string queueUuid)
+    {
+        await repository.EnqueueAsync(CreateItem(queueUuid) with
+        {
+            Engine = "tidal",
+            Status = "failed",
+            PayloadJson = "{\"FallbackPlan\":[{\"StepId\":\"step-0\",\"Engine\":\"tidal\",\"Quality\":\"LOSSLESS\",\"RequiredInputs\":[],\"ResolutionStrategy\":\"isrc\"}]}"
+        }, CancellationToken.None);
+    }
+
+    [Fact]
+    public async Task RecoverPendingAsync_DoesNotReopenAnItemForAnUnrelatedProviderVerification()
+    {
+        using var scope = new TestConfigRootScope(Path.Join(_tempRoot, "unrelated-route"));
+        var settings = new DeezSpoTagSettingsService(NullLogger<DeezSpoTagSettingsService>.Instance);
+        var store = new PublicApiSessionVerificationStore(settings);
+        store.RecordVerified("amazon", DateTimeOffset.UtcNow.AddSeconds(2));
+        var repository = CreateRepository();
+        await SeedTidalOnlyFailureAsync(repository, "tidal-only");
+
+        var service = new VerificationRetryService(repository, store, settings,
+            new NullActivityLogWriter(), NullLogger<VerificationRetryService>.Instance);
+        var released = new List<string>();
+
+        var count = await service.RecoverPendingAsync((uuid, _) =>
+        {
+            released.Add(uuid);
+            return Task.FromResult(true);
+        });
+
+        Assert.Equal(0, count);
+        Assert.Empty(released);
+    }
+
+    [Fact]
+    public async Task RecoverPendingAsync_ReleasesAnItemForItsOwnVerifiedProvider()
+    {
+        using var scope = new TestConfigRootScope(Path.Join(_tempRoot, "related-route"));
+        var settings = new DeezSpoTagSettingsService(NullLogger<DeezSpoTagSettingsService>.Instance);
+        var store = new PublicApiSessionVerificationStore(settings);
+        store.RecordVerified("tidal", DateTimeOffset.UtcNow.AddSeconds(2));
+        var repository = CreateRepository();
+        await SeedTidalOnlyFailureAsync(repository, "tidal-related");
+
+        var service = new VerificationRetryService(repository, store, settings,
+            new NullActivityLogWriter(), NullLogger<VerificationRetryService>.Instance);
+        var released = new List<string>();
+
+        var count = await service.RecoverPendingAsync((uuid, _) =>
+        {
+            released.Add(uuid);
+            return Task.FromResult(true);
+        });
+
+        Assert.Equal(1, count);
+        Assert.Equal(new[] { "tidal-related" }, released.ToArray());
+    }
+
     private static DownloadQueueItem CreateItem(string queueUuid)
         => new(
             Id: 0,

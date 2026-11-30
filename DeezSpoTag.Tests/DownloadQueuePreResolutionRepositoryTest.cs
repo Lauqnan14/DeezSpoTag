@@ -1,9 +1,23 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
+using System.Net;
+using System.Net.Http;
+using System.Reflection;
+using System.Runtime.CompilerServices;
+using System.Text.Json.Nodes;
 using System.Threading;
 using System.Threading.Tasks;
+using DeezSpoTag.Core.Models.Settings;
+using DeezSpoTag.Integrations.Deezer;
+using DeezSpoTag.Services.Authentication;
+using DeezSpoTag.Services.Download;
+using DeezSpoTag.Services.Download.Fallback;
+using DeezSpoTag.Services.Download.Identity;
 using DeezSpoTag.Services.Download.Queue;
+using DeezSpoTag.Services.Settings;
+using DeezSpoTag.Web.Services;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging.Abstractions;
 using Xunit;
@@ -249,6 +263,7 @@ public sealed class DownloadQueuePreResolutionRepositoryTest
     {
         var tempRoot = Path.Join(Path.GetTempPath(), "deezspotag-preresolution-repository-tests-" + Path.GetRandomFileName());
         Directory.CreateDirectory(tempRoot);
+        Directory.CreateDirectory(Path.Join(tempRoot, "deezspotag"));
         var queueDbPath = Path.Join(tempRoot, "queue.db");
 
         var queueRepository = BuildRepository(tempRoot, queueDbPath);
@@ -266,6 +281,303 @@ public sealed class DownloadQueuePreResolutionRepositoryTest
             .Build();
 
         return new DownloadQueueRepository(config, NullLogger<DownloadQueueRepository>.Instance);
+    }
+
+    [Fact]
+    public async Task ExpectedNegativePersistsUnavailableAcrossRestart()
+    {
+        await using var context = CreateContext();
+        using var configScope = new TestConfigRootScope(context.TempRoot);
+        var steps = new[]
+        {
+            ("step-0", "qobuz", "7"), ("step-1", "tidal", "HI_RES"), ("step-2", "amazon", "ULTRA_HD_FLAC"),
+            ("step-3", "qobuz", "6"), ("step-4", "tidal", "LOSSLESS"), ("step-5", "amazon", "HD_FLAC")
+        };
+        var payload = new JsonObject
+        {
+            ["FallbackPlan"] = System.Text.Json.JsonSerializer.SerializeToNode(steps.Select(step =>
+                new FallbackPlanStep(step.Item1, step.Item2, step.Item3, Array.Empty<string>(), "isrc"))),
+            ["RetryGeneration"] = 10
+        };
+
+        // No history is hand-written here: the real saved-plan resolver must derive every
+        // conclusive step answer from the matrix's typed CompletedEmpty candidates.
+        var service = (DownloadIntentService)RuntimeHelpers.GetUninitializedObject(typeof(DownloadIntentService));
+        SetPrivateField(service, "_settingsService", new DeezSpoTagSettingsService(NullLogger<DeezSpoTagSettingsService>.Instance));
+        SetPrivateField(service, "_trackIdentityResolver", new CompletedEmptyMatrixResolver());
+        SetPrivateField(service, "_logger", NullLogger<DownloadIntentService>.Instance);
+        var queuedResolver = new DownloadIntentQueuedPayloadResolver(service);
+
+        var item = CreateQueueItem("expected-negative", "qobuz", payload.ToJsonString());
+        var resolution = await queuedResolver.ResolveAsync(item, CancellationToken.None);
+        Assert.Equal("unavailable", resolution.Item.Status);
+        var resolved = QueuePreResolutionPayload.ParseOrEmpty(resolution.Item.PayloadJson);
+        var attempts = System.Text.Json.JsonSerializer.Deserialize<List<FallbackAttempt>>(
+            resolved["FallbackHistory"]!.ToJsonString())!;
+        Assert.Equal(steps.Length, attempts.Count);
+        Assert.All(attempts, attempt => Assert.Equal(10, attempt.Generation));
+        Assert.All(attempts, attempt => Assert.Equal("unavailable", attempt.ErrorClass));
+        // Lookup-stage attribution is additive and survives persistence: it must never be
+        // mistaken for the acquisition stage of a known recording whose download failed.
+        Assert.All(attempts, attempt => Assert.Equal(FallbackFailureClassifier.LookupStage, attempt.FailureStage));
+        Assert.Equal("unavailable", Classify(resolved));
+
+        await context.QueueRepository.EnqueueAsync(item, skipDuplicateCheck: true, CancellationToken.None);
+        await context.QueueRepository.UpdatePayloadAndEngineAsync(
+            item.QueueUuid, resolution.Item.Engine, RequirePayloadJson(resolution.Item), CancellationToken.None);
+        await context.QueueRepository.UpdateStatusAsync(
+            item.QueueUuid, resolution.Item.Status, resolution.Error, cancellationToken: CancellationToken.None);
+
+        var restarted = BuildRepository(context.TempRoot, context.QueueDbPath);
+        var reloaded = await restarted.GetByUuidAsync(item.QueueUuid, CancellationToken.None);
+        Assert.NotNull(reloaded);
+        Assert.Equal("unavailable", Classify(QueuePreResolutionPayload.ParseOrEmpty(reloaded!.PayloadJson)));
+        AssertActivitiesUnavailable(reloaded);
+
+        // One current-generation unanswered step must still flip the persisted row to Failed.
+        var unresolved = QueuePreResolutionPayload.ParseOrEmpty(reloaded.PayloadJson);
+        var entries = System.Text.Json.JsonSerializer.Deserialize<List<FallbackAttempt>>(unresolved["FallbackHistory"]!.ToJsonString())!;
+        entries[2] = entries[2] with { ErrorClass = "identity_unresolved" };
+        unresolved["FallbackHistory"] = System.Text.Json.JsonSerializer.SerializeToNode(entries);
+        Assert.Equal("failed", Classify(unresolved));
+    }
+
+    /// <summary>
+    /// Section 9F: the tail of the chain must be driven by a REAL provider HTTP response and
+    /// the real matrix, not by a hand-built CompletedEmpty candidate. A native fake-HTTP Deezer
+    /// empty answer goes through the production parser, validator, TrackIdentityResolver,
+    /// saved-plan resolver, SQLite, a reopened repository, and the Activities payload. Flipping
+    /// one current step to an unanswered lookup must then produce Failed, not Unavailable.
+    /// </summary>
+    [Fact]
+    public async Task NativeFakeHttpMatrix_PersistsUnavailableAcrossRestartAndReachesActivities()
+    {
+        await using var context = CreateContext();
+        using var configScope = new TestConfigRootScope(context.TempRoot);
+        var steps = new[]
+        {
+            ("step-0", "deezer", "9"), ("step-1", "deezer", "27")
+        };
+        var payload = new JsonObject
+        {
+            ["FallbackPlan"] = System.Text.Json.JsonSerializer.SerializeToNode(steps.Select(step =>
+                new FallbackPlanStep(step.Item1, step.Item2, step.Item3, Array.Empty<string>(), "isrc"))),
+            ["RetryGeneration"] = 7,
+            ["Title"] = "Unrelated Song",
+            ["Artist"] = "Unrelated Artist",
+            ["Isrc"] = "USZZZ9999999",
+            ["DurationMs"] = 180000
+        };
+
+        var service = (DownloadIntentService)RuntimeHelpers.GetUninitializedObject(typeof(DownloadIntentService));
+        SetPrivateField(service, "_settingsService", new DeezSpoTagSettingsService(NullLogger<DeezSpoTagSettingsService>.Instance));
+        SetPrivateField(service, "_trackIdentityResolver", BuildNativeHttpDeezerMatrix(false));
+        SetPrivateField(service, "_logger", NullLogger<DownloadIntentService>.Instance);
+        var queuedResolver = new DownloadIntentQueuedPayloadResolver(service);
+
+        var item = CreateQueueItem("native-http-negative", "deezer", payload.ToJsonString());
+        var resolution = await queuedResolver.ResolveAsync(item, CancellationToken.None);
+        Assert.Equal("unavailable", resolution.Item.Status);
+
+        var resolved = QueuePreResolutionPayload.ParseOrEmpty(resolution.Item.PayloadJson);
+        var attempts = System.Text.Json.JsonSerializer.Deserialize<List<FallbackAttempt>>(
+            resolved["FallbackHistory"]!.ToJsonString())!;
+        Assert.Equal(steps.Length, attempts.Count);
+        Assert.All(attempts, attempt =>
+        {
+            Assert.Equal(7, attempt.Generation);
+            Assert.Equal("unavailable", attempt.ErrorClass);
+        });
+        // The matrix really ran: every attempt carries native per-route evidence.
+        Assert.All(attempts, attempt => Assert.NotEmpty(attempt.LookupEvidence ?? []));
+
+        await context.QueueRepository.EnqueueAsync(item, skipDuplicateCheck: true, CancellationToken.None);
+        await context.QueueRepository.UpdatePayloadAndEngineAsync(
+            item.QueueUuid, resolution.Item.Engine, RequirePayloadJson(resolution.Item), CancellationToken.None);
+        await context.QueueRepository.UpdateStatusAsync(
+            item.QueueUuid, resolution.Item.Status, resolution.Error, cancellationToken: CancellationToken.None);
+
+        var restarted = BuildRepository(context.TempRoot, context.QueueDbPath);
+        var reloaded = await restarted.GetByUuidAsync(item.QueueUuid, CancellationToken.None);
+        Assert.NotNull(reloaded);
+        Assert.Equal("unavailable", Classify(QueuePreResolutionPayload.ParseOrEmpty(reloaded!.PayloadJson)));
+        AssertActivitiesUnavailable(reloaded);
+
+        // Flip exactly one required NATIVE response (the ISRC read) to a 500 and replay the
+        // whole path on a new item. No history is hand-edited: the resolver must derive Failed
+        // from the provider's answer, then SQLite/restart must preserve it.
+        var failingService = (DownloadIntentService)RuntimeHelpers.GetUninitializedObject(typeof(DownloadIntentService));
+        SetPrivateField(failingService, "_settingsService", new DeezSpoTagSettingsService(NullLogger<DeezSpoTagSettingsService>.Instance));
+        SetPrivateField(failingService, "_trackIdentityResolver", BuildNativeHttpDeezerMatrix(true));
+        SetPrivateField(failingService, "_logger", NullLogger<DownloadIntentService>.Instance);
+        var failingPayload = (JsonObject)payload.DeepClone();
+        var failingItem = CreateQueueItem("native-http-failed-step", "deezer", failingPayload.ToJsonString());
+        var failedResolution = await new DownloadIntentQueuedPayloadResolver(failingService)
+            .ResolveAsync(failingItem, CancellationToken.None);
+        Assert.Equal("failed", failedResolution.Item.Status);
+
+        await context.QueueRepository.EnqueueAsync(failingItem, skipDuplicateCheck: true, CancellationToken.None);
+        await context.QueueRepository.UpdatePayloadAndEngineAsync(
+            failingItem.QueueUuid, failedResolution.Item.Engine, RequirePayloadJson(failedResolution.Item), CancellationToken.None);
+        await context.QueueRepository.UpdateStatusAsync(
+            failingItem.QueueUuid, failedResolution.Item.Status, failedResolution.Error, cancellationToken: CancellationToken.None);
+        var restartedFailed = BuildRepository(context.TempRoot, context.QueueDbPath);
+        var failedReloaded = await restartedFailed.GetByUuidAsync(failingItem.QueueUuid, CancellationToken.None);
+        Assert.NotNull(failedReloaded);
+        Assert.Equal("failed", Classify(QueuePreResolutionPayload.ParseOrEmpty(failedReloaded!.PayloadJson)));
+        var failedPayload = (Dictionary<string, object>)typeof(DeezSpoTag.Web.Controllers.ActivitiesController)
+            .GetMethod("BuildQueuePayload", BindingFlags.Static | BindingFlags.NonPublic)!
+            .Invoke(null, [failedReloaded, new DeezSpoTagSettings(), null, null, null])!;
+        Assert.Equal("unresolved", failedPayload["displayOutcome"]);
+    }
+
+    /// <summary>
+    /// Real Deezer native HTTP (fake handler), real parser and real matrix — no fabricated
+    /// CompletedEmpty candidate. Mirrors SixProviderMatrixTest's native Deezer adapter.
+    /// </summary>
+    private static TrackIdentityResolver BuildNativeHttpDeezerMatrix(bool failIsrcRoute)
+    {
+        var session = new DeezerSessionManager(NullLogger<DeezerSessionManager>.Instance,
+            () => null, () => new NativeEmptyDeezerHandler(failIsrcRoute));
+        var client = new DeezerClient(NullLogger<DeezerClient>.Instance, session);
+        var auth = new AuthenticatedDeezerService(NullLogger<AuthenticatedDeezerService>.Instance,
+            client, new NativeEmptyLoginStorage());
+        return new TrackIdentityResolver(null!, null!, null!, null!, null!, null!, auth, client, null,
+            NullLogger<TrackIdentityResolver>.Instance);
+    }
+
+    private sealed class NativeEmptyDeezerHandler(bool failIsrcRoute) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (failIsrcRoute && request.RequestUri!.AbsolutePath.Contains("isrc:", StringComparison.OrdinalIgnoreCase))
+            {
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.InternalServerError)
+                {
+                    Content = new StringContent("{\"error\":{\"code\":500,\"message\":\"upstream failure\"}}")
+                });
+            }
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("{\"data\":[]}")
+            });
+        }
+    }
+
+    private sealed class NativeEmptyLoginStorage : ILoginStorageService
+    {
+        public Task<LoginData?> LoadLoginCredentialsAsync() => Task.FromResult<LoginData?>(null);
+        public Task SaveLoginCredentialsAsync(LoginData data) => Task.CompletedTask;
+        public Task ResetLoginCredentialsAsync() => Task.CompletedTask;
+        public Task ForceFixCorruptedFileAsync() => Task.CompletedTask;
+    }
+
+    private static void SetPrivateField(object target, string name, object value)
+        => target.GetType().GetField(name, BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(target, value);
+
+    private static void AssertActivitiesUnavailable(DownloadQueueItem item)
+    {
+        var method = typeof(DeezSpoTag.Web.Controllers.ActivitiesController)
+            .GetMethod("BuildQueuePayload", BindingFlags.Static | BindingFlags.NonPublic);
+        Assert.NotNull(method);
+        var payload = (Dictionary<string, object>)method!.Invoke(
+            null, [item, new DeezSpoTagSettings(), null, null, null])!;
+        Assert.Equal("unavailable", payload["status"]);
+        Assert.True(payload.ContainsKey("failureMessage"));
+        Assert.Contains(payload["failureMessage"]!.ToString(), new[]
+        {
+            "Unavailable among the enabled services", "Quality unavailable", "Session verification needed"
+        });
+    }
+
+    private sealed class CompletedEmptyMatrixResolver : ITrackIdentityResolver
+    {
+        public Task<TrackIdentityResolution> ResolveAsync(TrackIdentityResolutionRequest request, CancellationToken ct)
+        {
+            var platforms = new[] { "qobuz", "tidal", "amazon", "deezer", "apple", "spotify" };
+            var candidates = platforms.Select(platform => new PlatformIdentityCandidate(
+                platform, null, null, "central", false, $"{platform}-unresolved",
+                LookupStatus: EngineLookupStatus.CompletedEmpty)).ToArray();
+            return Task.FromResult(TrackIdentityResolution.Empty(request) with { Candidates = candidates });
+        }
+    }
+
+    public static IEnumerable<object[]> FrozenCohort()
+        // Afro has a single Deezer step with an already-accepted identity; its one-step
+        // regional restriction is covered by its own existing regression, not by a
+        // uniform all-steps-negative walk.
+        => MatrixReliabilityCohortFixture.Items
+            .Where(item => !string.Equals(item.QueueUuid, "afro", StringComparison.Ordinal))
+            .Select(item => new object[] { item });
+
+    [Theory]
+    [MemberData(nameof(FrozenCohort))]
+    public async Task FrozenCohort_CompleteNegativesPersistUnavailableAcrossRestart(
+        MatrixReliabilityCohortFixture.Item cohortItem)
+    {
+        await using var context = CreateContext();
+        using var configScope = new TestConfigRootScope(context.TempRoot);
+        var steps = cohortItem.SavedPlan
+            .Select((step, index) => (StepId: $"step-{index}", step.Engine, step.Quality))
+            .ToArray();
+        var payload = new JsonObject
+        {
+            ["FallbackPlan"] = System.Text.Json.JsonSerializer.SerializeToNode(steps.Select(step =>
+                new FallbackPlanStep(step.StepId, step.Engine, step.Quality, Array.Empty<string>(), "isrc"))),
+            ["RetryGeneration"] = 10,
+            ["Isrc"] = cohortItem.Isrc,
+            ["DeezerId"] = cohortItem.DeezerId,
+            ["AppleId"] = cohortItem.AppleId,
+            ["SpotifyId"] = cohortItem.SpotifyId
+        };
+
+        var service = (DownloadIntentService)RuntimeHelpers.GetUninitializedObject(typeof(DownloadIntentService));
+        SetPrivateField(service, "_settingsService", new DeezSpoTagSettingsService(NullLogger<DeezSpoTagSettingsService>.Instance));
+        SetPrivateField(service, "_trackIdentityResolver", new CompletedEmptyMatrixResolver());
+        SetPrivateField(service, "_logger", NullLogger<DownloadIntentService>.Instance);
+        var queuedResolver = new DownloadIntentQueuedPayloadResolver(service);
+        var item = CreateQueueItem(cohortItem.QueueUuid, cohortItem.SavedPlan[0].Engine, payload.ToJsonString());
+        var resolution = await queuedResolver.ResolveAsync(item, CancellationToken.None);
+
+        Assert.Equal("unavailable", resolution.Item.Status);
+        var resolved = QueuePreResolutionPayload.ParseOrEmpty(resolution.Item.PayloadJson);
+        var attempts = System.Text.Json.JsonSerializer.Deserialize<List<FallbackAttempt>>(
+            resolved["FallbackHistory"]!.ToJsonString())!;
+        Assert.Equal(steps.Length, attempts.Count);
+        Assert.All(attempts, attempt => Assert.Equal("unavailable", attempt.ErrorClass));
+
+        await context.QueueRepository.EnqueueAsync(item, skipDuplicateCheck: true, CancellationToken.None);
+        await context.QueueRepository.UpdatePayloadAndEngineAsync(
+            item.QueueUuid, resolution.Item.Engine, RequirePayloadJson(resolution.Item), CancellationToken.None);
+        await context.QueueRepository.UpdateStatusAsync(
+            item.QueueUuid, resolution.Item.Status, resolution.Error, cancellationToken: CancellationToken.None);
+
+        var restarted = BuildRepository(context.TempRoot, context.QueueDbPath);
+        var reloaded = await restarted.GetByUuidAsync(item.QueueUuid, CancellationToken.None);
+        Assert.NotNull(reloaded);
+        Assert.Equal("unavailable", Classify(QueuePreResolutionPayload.ParseOrEmpty(reloaded!.PayloadJson)));
+        AssertActivitiesUnavailable(reloaded);
+
+        // One unanswered current step must flip the frozen cohort row back to Failed.
+        var unresolved = QueuePreResolutionPayload.ParseOrEmpty(reloaded.PayloadJson);
+        var entries = System.Text.Json.JsonSerializer.Deserialize<List<FallbackAttempt>>(
+            unresolved["FallbackHistory"]!.ToJsonString())!;
+        entries[0] = entries[0] with { ErrorClass = "identity_unresolved" };
+        unresolved["FallbackHistory"] = System.Text.Json.JsonSerializer.SerializeToNode(entries);
+        Assert.Equal("failed", Classify(unresolved));
+    }
+
+    private static string RequirePayloadJson(DownloadQueueItem item)
+        => item.PayloadJson
+            ?? throw new InvalidOperationException($"Queue item '{item.QueueUuid}' did not produce payload JSON.");
+
+    private static string Classify(System.Text.Json.Nodes.JsonObject payload)
+    {
+        var method = typeof(DeezSpoTag.Web.Services.DownloadIntentQueuedPayloadResolver)
+            .GetMethod("ResolveResolutionFailureStatus", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static);
+        Assert.NotNull(method);
+        return (string)method!.Invoke(null, [payload, "no enabled source can deliver this recording"])!;
     }
 
     private static DownloadQueueItem CreateQueueItem(string queueUuid, string engine, string payloadJson)

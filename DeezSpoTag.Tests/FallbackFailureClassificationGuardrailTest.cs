@@ -5,10 +5,12 @@ using System.Linq;
 using System.Net;
 using System.Net.Http;
 using System.Reflection;
+using System.Text.RegularExpressions;
 using DeezSpoTag.Core.Models.Settings;
 using DeezSpoTag.Services.Download.Tidal;
 using DeezSpoTag.Services.Download.Fallback;
 using DeezSpoTag.Services.Download.Shared;
+using DeezSpoTag.Services.Download.Utils;
 using Xunit;
 
 namespace DeezSpoTag.Tests;
@@ -17,6 +19,121 @@ public sealed class FallbackFailureClassificationGuardrailTest
 {
     private static readonly string RepoRoot = Path.GetFullPath(
         Path.Combine(AppContext.BaseDirectory, "..", "..", "..", ".."));
+
+
+    /// <summary>
+    /// A catalogue-lookup aggregate is an anonymous public-catalog request for every provider
+    /// that builds one. Raw HTTP rejections of that request - 401/403, with no richer provider
+    /// contract behind them - are operational catalogue failures for Qobuz and Amazon alike:
+    /// they must never be recorded as the user's authentication verdict. Richer authentication
+    /// evidence still classifies through the normal branches.
+    /// </summary>
+    [Theory]
+    [InlineData("Amazon catalog lookup failed during credit enrichment.", HttpStatusCode.Unauthorized)]
+    [InlineData("Amazon catalog lookup failed during credit enrichment.", HttpStatusCode.Forbidden)]
+    [InlineData("Amazon catalog lookup failed during credit enrichment.", HttpStatusCode.InternalServerError)]
+    [InlineData("Qobuz catalog lookup failed for every search source.", HttpStatusCode.Forbidden)]
+    [InlineData("Qobuz catalog lookup failed for every search source.", HttpStatusCode.Unauthorized)]
+    public void CatalogLookupAggregates_KeepCatalogueAttributionForRawHttpRejections(
+        string aggregateMessage,
+        HttpStatusCode status)
+    {
+        var failure = new AggregateException(aggregateMessage,
+            new HttpRequestException("rejected", inner: null, statusCode: status));
+
+        Assert.Equal(FallbackFailureClassifier.CatalogLookupFailed, FallbackFailureClassifier.Classify(failure));
+    }
+
+
+    /// <summary>
+    /// A conclusive Deezer answer classifies exactly what it proved and nothing more: a
+    /// quality restriction on this account is below-requested-quality evidence, a region or
+    /// licence block is absence for this account. Either way it belongs to the saved step
+    /// that answered - the classification never treats one route's answer as the item's.
+    /// </summary>
+    [Theory]
+    [InlineData(null, "blocked in the current deezer region", FallbackFailureClassifier.Unavailable)]
+    [InlineData("mapped_but_geo_blocked", "blocked in the current deezer region", FallbackFailureClassifier.Unavailable)]
+    [InlineData("mapped_but_license_blocked", "licence restricted", FallbackFailureClassifier.Unavailable)]
+    [InlineData("mapped_but_quality_unavailable", "requested quality is unavailable on deezer", FallbackFailureClassifier.QualityBelowRequested)]
+    [InlineData("mapped_but_quality_unavailable_360", "360/atmos quality is unavailable", FallbackFailureClassifier.QualityBelowRequested)]
+    [InlineData(null, "cannot stream the requested quality on your deezer plan", FallbackFailureClassifier.QualityBelowRequested)]
+    [InlineData(null, "360/atmos quality is unavailable for this release", FallbackFailureClassifier.QualityBelowRequested)]
+    public void ConclusiveDeezerAnswers_ClassifyWhatTheyActuallyProved(string? errorId, string message, string expected)
+    {
+        Assert.Equal(expected, FallbackFailureClassifier.ClassifyConclusiveDeezerAnswer(errorId, message));
+    }
+
+    /// <summary>
+    /// The whole-item Deezer shortcut is gone: a conclusive answer records against the
+    /// saved step that produced it through the shared recorder, and the item's terminal
+    /// status comes from the shared per-step evidence reducer.
+    /// </summary>
+    [Fact]
+    public void DeezerEngineProcessor_NoWholeItemUnavailableShortcut()
+    {
+        var source = File.ReadAllText(Path.Combine(RepoRoot,
+            "DeezSpoTag.Services/Download/Deezer/DeezerEngineProcessor.cs"));
+
+        Assert.DoesNotContain("FailConclusiveUnavailabilityAsync", source, StringComparison.Ordinal);
+        Assert.DoesNotContain("UpdateStatusAsync(queueUuid, \"unavailable\"", source, StringComparison.Ordinal);
+        Assert.Contains("EngineAudioPostDownloadHelper.RecordConclusiveStepAnswer", source, StringComparison.Ordinal);
+        Assert.Contains("EngineAudioPostDownloadHelper.ResolveTerminalDownloadStatus", source, StringComparison.Ordinal);
+    }
+
+
+    /// <summary>
+    /// The shared attempt recorder attributes through the plan's stored step IDs: a payload
+    /// whose current row carries a non-positional ID keeps its attempt on that row instead
+    /// of a rebuilt positional ID no history row ever used.
+    /// </summary>
+    [Fact]
+    public void AttemptRecorder_UsesThePlansStoredStepIdForTheCurrentRow()
+    {
+        var payloadType = typeof(DeezSpoTag.Services.Download.Qobuz.QobuzQueueItem);
+        var payload = Activator.CreateInstance(payloadType) as EngineQueueItemBase
+            ?? throw new InvalidOperationException("Qobuz queue payload could not be created.");
+        payload.FallbackPlan = [new FallbackPlanStep("step-4", "qobuz", "27", [], "isrc")];
+        payload.AutoIndex = 0;
+
+        var recorder = typeof(FallbackFailureClassifier).Assembly.GetType(
+            "DeezSpoTag.Services.Download.Fallback.FallbackAttemptRecorder")
+            ?? throw new InvalidOperationException("Fallback attempt recorder was not found.");
+        var record = recorder.GetMethod("RecordCurrent", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.Public)
+            ?? throw new InvalidOperationException("Fallback attempt recorder method was not found.");
+        var contextType = recorder.GetNestedType(
+            "FallbackAttemptContext", System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic)
+            ?? throw new InvalidOperationException("Fallback attempt context was not found.");
+        var context = Activator.CreateInstance(
+            contextType,
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic,
+            binder: null,
+            args: [payload, "failed", "provider_timeout", "timed out"],
+            culture: null)
+            ?? throw new InvalidOperationException("Fallback attempt context could not be created.");
+        // The typed context carries additive evidence, stage and cause fields. They must
+        // round-trip into the persisted attempt so attribution survives a SQLite reopen.
+        (contextType.GetProperty("FailureStage")
+            ?? throw new InvalidOperationException("Failure stage context field was not found."))
+            .SetValue(context, FallbackFailureClassifier.LookupStage);
+        (contextType.GetProperty("ValidatedIdentity")
+            ?? throw new InvalidOperationException("Validated identity context field was not found."))
+            .SetValue(context, "qobuz-identity");
+        (contextType.GetProperty("HttpStatusCode")
+            ?? throw new InvalidOperationException("HTTP status context field was not found."))
+            .SetValue(context, 404);
+        (contextType.GetProperty("ProviderContract")
+            ?? throw new InvalidOperationException("Provider contract context field was not found."))
+            .SetValue(context, "contract");
+        record.Invoke(null, [context]);
+
+        var attempt = Assert.Single(payload.FallbackHistory);
+        Assert.Equal("step-4", attempt.StepId);
+        Assert.Equal(FallbackFailureClassifier.LookupStage, attempt.FailureStage);
+        Assert.Equal("qobuz-identity", attempt.ValidatedIdentity);
+        Assert.Equal(404, attempt.HttpStatusCode);
+        Assert.Equal("contract", attempt.ProviderContract);
+    }
 
     [Fact]
     public void GenericSummaryDoesNotHideTemporaryFailureInSavedProviderOutcomes()
@@ -29,6 +146,8 @@ public sealed class FallbackFailureClassificationGuardrailTest
 
     [Theory]
     [InlineData(404, "TRACK_UNAVAILABLE", false, "none", "unavailable")]
+    [InlineData(404, "TRACK_NOT_FOUND", false, "none", "unavailable")]
+    [InlineData(404, "TRACK_NOT_AVAILABLE", false, "none", "unavailable")]
     [InlineData(409, "QUALITY_UNAVAILABLE", false, "none", "quality_below_requested")]
     [InlineData(404, "TRACK_UNAVAILABLE", true, "none", "provider_transient")]
     [InlineData(404, "TRACK_UNAVAILABLE", false, "poll_existing", "provider_transient")]
@@ -87,7 +206,10 @@ public sealed class FallbackFailureClassificationGuardrailTest
         Assert.Contains("CatalogQualityBelowRequested => true", classifier, StringComparison.Ordinal);
         Assert.Contains("QualityBelowRequested => true", classifier, StringComparison.Ordinal);
         Assert.Contains("SameEngineBlocked => true", classifier, StringComparison.Ordinal);
-        Assert.Contains("Unresolved => true", classifier, StringComparison.Ordinal);
+        // A lookup/identity non-answer is not a terminal failure; only a conclusive
+        // absence or quality answer ends the search as unavailable.
+        Assert.Contains("Unresolved => false", classifier, StringComparison.Ordinal);
+        Assert.Contains("IdentityUnresolved => false", classifier, StringComparison.Ordinal);
         Assert.Contains("Unsupported => true", classifier, StringComparison.Ordinal);
         Assert.Contains("Unavailable => true", classifier, StringComparison.Ordinal);
         Assert.Contains("NotConfigured => true", classifier, StringComparison.Ordinal);
@@ -210,8 +332,9 @@ public sealed class FallbackFailureClassificationGuardrailTest
     }
 
     [Theory]
-    [InlineData(401, "authentication_required")]
-    [InlineData(403, "authentication_required")]
+    // Catalogue 401/403 is an operational lookup failure, never a user verification verdict.
+    [InlineData(401, "catalog_lookup_failed")]
+    [InlineData(403, "catalog_lookup_failed")]
     [InlineData(429, "provider_rate_limited")]
     [InlineData(503, "catalog_lookup_failed")]
     public void FailedCatalogAccessRetainsItsCause(int status, string expected)
@@ -461,5 +584,49 @@ public sealed class FallbackFailureClassificationGuardrailTest
             [new("step-0", "failed", "unavailable", "")], null));
         Assert.False(FallbackFailureClassifier.IsPlanUnavailable(
             [], [new("step-0", "failed", "unavailable", "")], null));
+    }
+
+    [Fact]
+    public void LookupMissesAreNotTerminalFailures()
+    {
+        // A catalogue lookup or identity miss is a non-answer, not a failure of the saved
+        // selection. It must keep the remaining steps and later retries available.
+        Assert.False(FallbackFailureClassifier.IsTerminalErrorClass(FallbackFailureClassifier.CatalogLookupFailed));
+        Assert.False(FallbackFailureClassifier.IsTerminalErrorClass(FallbackFailureClassifier.IdentityUnresolved));
+        Assert.False(FallbackFailureClassifier.IsTerminalErrorClass(FallbackFailureClassifier.Unresolved));
+        Assert.False(FallbackFailureClassifier.IsTerminalErrorClass(FallbackFailureClassifier.ProviderQualityUnknown));
+        // Only a conclusive absence/quality answer is terminal.
+        Assert.True(FallbackFailureClassifier.IsTerminalErrorClass(FallbackFailureClassifier.Unavailable));
+        Assert.True(FallbackFailureClassifier.IsTerminalErrorClass(FallbackFailureClassifier.QualityBelowRequested));
+        Assert.True(FallbackFailureClassifier.IsTerminalErrorClass(FallbackFailureClassifier.CatalogQualityBelowRequested));
+    }
+
+    [Fact]
+    public void DefinitiveDeezerAnswersAreConclusiveAndTransientOnesAreNot()
+    {
+        Assert.True(FallbackFailureClassifier.IsConclusiveDeezerUnavailability(BitrateSelector.ErrorMappedButGeoBlocked));
+        Assert.True(FallbackFailureClassifier.IsConclusiveDeezerUnavailability(BitrateSelector.ErrorMappedButLicenseBlocked));
+        Assert.True(FallbackFailureClassifier.IsConclusiveDeezerUnavailability(BitrateSelector.ErrorMappedButQualityUnavailable));
+        Assert.True(FallbackFailureClassifier.IsConclusiveDeezerUnavailabilityMessage(
+            "Mapped track exists, but it is blocked in the current Deezer region."));
+        Assert.False(FallbackFailureClassifier.IsConclusiveDeezerUnavailability(BitrateSelector.ErrorTransientTokenFailure));
+        Assert.False(FallbackFailureClassifier.IsConclusiveDeezerUnavailabilityMessage("Retry may succeed after token renewal."));
+    }
+
+    [Fact]
+    public void InternalRegexBudgetExpiryKeepsParserAttributionInsteadOfUpstreamTimeout()
+    {
+        // FREAKY's NAS evidence was an internal regex timeout while parsing a large manifest.
+        // It must stay an internal, recoverable parser failure - never an upstream provider
+        // timeout and never evidence that the recording or requested quality is absent.
+        var timeout = new RegexMatchTimeoutException("<S\\b[^>]*>", "[\\s\\S]*", TimeSpan.FromMilliseconds(250));
+
+        Assert.Equal(FallbackFailureClassifier.InternalParserFailure, FallbackFailureClassifier.Classify(timeout));
+        Assert.True(FallbackFailureClassifier.IsTemporaryProviderClass(FallbackFailureClassifier.InternalParserFailure));
+        Assert.False(FallbackFailureClassifier.IsConclusiveAbsenceClass(FallbackFailureClassifier.InternalParserFailure));
+        Assert.True(FallbackFailureClassifier.IsTemporaryProviderFailure(timeout));
+        Assert.False(FallbackFailureClassifier.IsPlanUnavailable(
+            [new("step-0", "tidal", "DOLBY_ATMOS", [], "isrc")],
+            [new("step-0", "failed", FallbackFailureClassifier.InternalParserFailure, "manifest regex budget exceeded")]));
     }
 }

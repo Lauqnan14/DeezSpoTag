@@ -60,13 +60,13 @@ public sealed class SidecarFetchActivityTest
         => Assert.Equal(expected, SidecarFetchActivity.Describe(work));
 
     [Theory]
-    [InlineData(LyricsSidecarWorkKind.None, null)]
-    [InlineData(LyricsSidecarWorkKind.FetchMissing, "Fetching lyrics")]
-    [InlineData(LyricsSidecarWorkKind.UpgradeLrcToWord, "Updating lyrics")]
-    [InlineData(LyricsSidecarWorkKind.RewriteTtmlToWord, "Updating TTML")]
-    [InlineData(LyricsSidecarWorkKind.RemoveLineSyncedTtml, "Removing line-synced TTML")]
-    [InlineData(LyricsSidecarWorkKind.UpgradeLrcToWord | LyricsSidecarWorkKind.RewriteTtmlToWord, "Updating lyrics and TTML")]
-    public void DescribeLyricsWork_UsesEnhancementWording(LyricsSidecarWorkKind work, string? expected)
+    [InlineData(LyricsSidecarWorkKinds.None, null)]
+    [InlineData(LyricsSidecarWorkKinds.FetchMissing, "Fetching lyrics")]
+    [InlineData(LyricsSidecarWorkKinds.UpgradeLrcToWord, "Updating lyrics")]
+    [InlineData(LyricsSidecarWorkKinds.RewriteTtmlToWord, "Updating TTML")]
+    [InlineData(LyricsSidecarWorkKinds.RemoveLineSyncedTtml, "Removing line-synced TTML")]
+    [InlineData(LyricsSidecarWorkKinds.UpgradeLrcToWord | LyricsSidecarWorkKinds.RewriteTtmlToWord, "Updating lyrics and TTML")]
+    public void DescribeLyricsWork_UsesEnhancementWording(LyricsSidecarWorkKinds work, string? expected)
         => Assert.Equal(expected, SidecarFetchActivity.DescribeLyricsWork(work));
 
     [Fact]
@@ -74,18 +74,18 @@ public sealed class SidecarFetchActivityTest
     {
         Assert.Equal(
             "Fetching album artwork, animated artwork and lyrics",
-            SidecarFetchActivity.DescribeEnhancement(true, true, LyricsSidecarWorkKind.FetchMissing));
+            SidecarFetchActivity.DescribeEnhancement(true, true, LyricsSidecarWorkKinds.FetchMissing));
         Assert.Equal(
             "Fetching album artwork, animated artwork and updating lyrics",
-            SidecarFetchActivity.DescribeEnhancement(true, true, LyricsSidecarWorkKind.UpgradeLrcToWord));
+            SidecarFetchActivity.DescribeEnhancement(true, true, LyricsSidecarWorkKinds.UpgradeLrcToWord));
         Assert.Equal(
             "Updating lyrics",
-            SidecarFetchActivity.DescribeEnhancement(false, false, LyricsSidecarWorkKind.UpgradeLrcToWord));
+            SidecarFetchActivity.DescribeEnhancement(false, false, LyricsSidecarWorkKinds.UpgradeLrcToWord));
         Assert.Equal(
             "Removing line-synced TTML",
-            SidecarFetchActivity.DescribeEnhancement(false, false, LyricsSidecarWorkKind.RemoveLineSyncedTtml));
+            SidecarFetchActivity.DescribeEnhancement(false, false, LyricsSidecarWorkKinds.RemoveLineSyncedTtml));
         Assert.Equal(
             "Fetching album artwork",
-            SidecarFetchActivity.DescribeEnhancement(true, false, LyricsSidecarWorkKind.None));
+            SidecarFetchActivity.DescribeEnhancement(true, false, LyricsSidecarWorkKinds.None));
     }
 }

@@ -49,11 +49,11 @@ public sealed class SidecarFetchProgressTest
         string filePath,
         long trackId,
         bool shouldFetch,
-        LyricsSidecarWorkKind? work = null)
+        LyricsSidecarWorkKinds? work = null)
         => new(
             trackId,
             filePath,
-            work ?? (shouldFetch ? LyricsSidecarWorkKind.FetchMissing : LyricsSidecarWorkKind.None),
+            work ?? (shouldFetch ? LyricsSidecarWorkKinds.FetchMissing : LyricsSidecarWorkKinds.None),
             Array.Empty<string>(),
             shouldFetch ? null : "already present");
 
@@ -132,12 +132,12 @@ public sealed class SidecarFetchProgressTest
             true,
             AlbumPlan(filePath, still: true, animated: true),
             true,
-            LyricsPlan(filePath, 42, shouldFetch: true, LyricsSidecarWorkKind.UpgradeLrcToWord));
+            LyricsPlan(filePath, 42, shouldFetch: true, LyricsSidecarWorkKinds.UpgradeLrcToWord));
         var lyricsOnly = AutoTagService.ResolveSidecarFileNeeds(
             false,
             null,
             true,
-            LyricsPlan(filePath, 42, shouldFetch: true, LyricsSidecarWorkKind.UpgradeLrcToWord));
+            LyricsPlan(filePath, 42, shouldFetch: true, LyricsSidecarWorkKinds.UpgradeLrcToWord));
 
         Assert.Equal(
             "Fetching album artwork, animated artwork and updating lyrics",
@@ -156,7 +156,7 @@ public sealed class SidecarFetchProgressTest
             scope.OwnsAlbumArtwork,
             null,
             scope.HandlesLyrics,
-            LyricsPlan(filePath, 42, shouldFetch: false, LyricsSidecarWorkKind.RemoveLineSyncedTtml));
+            LyricsPlan(filePath, 42, shouldFetch: false, LyricsSidecarWorkKinds.RemoveLineSyncedTtml));
 
         Assert.False(needs.IsAlreadyComplete);
         Assert.False(needs.RequiresFetch);

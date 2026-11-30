@@ -1,8 +1,10 @@
 using DeezSpoTag.Services.Download.Queue;
 using DeezSpoTag.Services.Download.Soulseek;
 using DeezSpoTag.Services.Download.Shared;
+using DeezSpoTag.Services.Download.Shared.Models;
 using DeezSpoTag.Services.Download.Shared.Utils;
 using DeezSpoTag.Services.Download.Utils;
+using DeezSpoTag.Services.Metadata.Qobuz;
 using DeezSpoTag.Services.Settings;
 using Microsoft.Extensions.DependencyInjection;
 using DeezSpoTag.Services.Apple;
@@ -16,6 +18,30 @@ public sealed class EngineFallbackCoordinator
     private static readonly TimeSpan FallbackStepResolveTimeout = TimeSpan.FromSeconds(8);
     private static readonly TimeSpan AmazonFallbackStepResolveTimeout = TimeSpan.FromSeconds(25);
     private static readonly TimeSpan SoulseekFallbackStepResolveTimeout = TimeSpan.FromSeconds(20);
+
+    // One fallback advance handles one saved step, so a context created inside that call cannot
+    // span the two equivalent Qobuz qualities. Keep a bounded generation-scoped registry so the
+    // same recording's discovery is reused across the walk. The generation is part of the key:
+    // a retry or a settings change starts fresh and never inherits a negative or a failure.
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, QobuzDiscoveryContext>
+        SharedQobuzDiscovery = new(StringComparer.Ordinal);
+    private const int MaxSharedDiscoveryContexts = 64;
+
+    private static QobuzDiscoveryContext GetSharedQobuzDiscovery(string key, string contextKey)
+    {
+        if (SharedQobuzDiscovery.TryGetValue(key, out var existing))
+        {
+            return existing;
+        }
+        if (SharedQobuzDiscovery.Count >= MaxSharedDiscoveryContexts)
+        {
+            foreach (var stale in SharedQobuzDiscovery.Keys.Take(MaxSharedDiscoveryContexts / 4))
+            {
+                SharedQobuzDiscovery.TryRemove(stale, out _);
+            }
+        }
+        return SharedQobuzDiscovery.GetOrAdd(key, _ => new QobuzDiscoveryContext(contextKey));
+    }
 
     /// <summary>
     ///     SoundCloud's resolution budget.
@@ -33,6 +59,7 @@ public sealed class EngineFallbackCoordinator
     private const string AmazonEngine = "amazon";
     private const string SoulseekEngine = "soulseek";
     private const string SoundCloudEngine = "soundcloud";
+    private const string SkippedStatus = "skipped";
     private readonly DownloadQueueRepository _queueRepository;
     private readonly DeezSpoTagSettingsService _settingsService;
     private readonly DeezerIsrcResolver _deezerIsrcResolver;
@@ -61,7 +88,12 @@ public sealed class EngineFallbackCoordinator
         string ContentType,
         QueueSourceSettingsSnapshot SourceSettingsSnapshot,
         List<FallbackPlanStep> FallbackPlan,
-        object Payload);
+        object Payload,
+        string ResolvedYouTubeSongId = "",
+        string ResolvedYouTubeSongUrl = "",
+        int? ResolvedYouTubeSongDurationMs = null,
+        string OriginalYouTubeMusicId = "",
+        string OriginalYouTubeMusicUrl = "");
 
     private sealed record FallbackPayloadMutators(
         Action<(string Source, string? Quality, int Index)> ApplyStep,
@@ -101,7 +133,12 @@ public sealed class EngineFallbackCoordinator
         ///     Carried because a SoundCloud id cannot be turned back into a URL, so the only thing a step can
         ///     reuse is a permalink the item already has.
         /// </remarks>
-        string? SoundCloudUrl = null);
+        string? SoundCloudUrl = null,
+        string? ResolvedYouTubeSongId = null,
+        string? ResolvedYouTubeSongUrl = null,
+        int? ResolvedYouTubeSongDurationMs = null,
+        string? OriginalYouTubeMusicId = null,
+        string? OriginalYouTubeMusicUrl = null);
 
     public EngineFallbackCoordinator(
         DownloadQueueRepository queueRepository,
@@ -109,7 +146,6 @@ public sealed class EngineFallbackCoordinator
         DeezerIsrcResolver deezerIsrcResolver,
         EngineFallbackSearchService fallbackSearchService,
         IActivityLogWriter activityLog,
-        DeezSpoTag.Services.Download.Shared.Models.INotificationSink? notifications = null,
         IServiceProvider? serviceProvider = null,
         ILogger<EngineFallbackCoordinator>? logger = null)
     {
@@ -118,11 +154,24 @@ public sealed class EngineFallbackCoordinator
         _deezerIsrcResolver = deezerIsrcResolver;
         _fallbackSearchService = fallbackSearchService;
         _activityLog = activityLog;
-        _notifications = notifications ?? DeezSpoTag.Services.Download.Shared.Models.NullNotificationSink.Instance;
+        _notifications = serviceProvider?.GetService<DeezSpoTag.Services.Download.Shared.Models.INotificationSink>()
+            ?? DeezSpoTag.Services.Download.Shared.Models.NullNotificationSink.Instance;
 
         // Optional so a host that registers the coordinator without the Soulseek engine still resolves it.
         _serviceProvider = serviceProvider;
         _logger = logger ?? NullLogger<EngineFallbackCoordinator>.Instance;
+    }
+
+    public EngineFallbackCoordinator(
+        DownloadQueueRepository queueRepository,
+        DeezSpoTagSettingsService settingsService,
+        DeezerIsrcResolver deezerIsrcResolver,
+        EngineFallbackSearchService fallbackSearchService,
+        IActivityLogWriter activityLog,
+        DeezSpoTag.Services.Download.Shared.Models.INotificationSink notifications)
+        : this(queueRepository, settingsService, deezerIsrcResolver, fallbackSearchService, activityLog)
+    {
+        _notifications = notifications;
     }
 
     /// <summary>
@@ -163,7 +212,7 @@ public sealed class EngineFallbackCoordinator
         {
             throw;
         }
-        catch (Exception ex) when (ProbeFailureMeansUnverified(ex))
+        catch (Exception) when (ProbeFailureMeansUnverified())
         {
             // A probe that could not answer has not verified a login. Letting the exception escape instead
             // would abandon the whole ladder walk on one unreachable engine.
@@ -182,14 +231,13 @@ public sealed class EngineFallbackCoordinator
     ///     would abandon every remaining engine because one was unreachable - turning a single
     ///     misbehaving service into a failed download.
     ///     <para>
-    ///         Named and given an exception so the blanket catch reads as a decision rather than an
+    ///         Named and given an exception filter so the blanket catch reads as a decision rather than an
     ///         oversight. The project's guardrail bans an unexplained catch-all
-    ///         (an unfiltered catch of the base exception type), and an unnamed one could not be told apart
-    ///         from a swallowed bug. This form keeps that guardrail intact for every other call site
-    ///         while saying out loud that totality is the intent here.
+    ///         (an unfiltered catch of the base exception type); this form keeps that guardrail intact for
+    ///         every other call site while saying out loud that totality is the intent here.
     ///     </para>
     /// </remarks>
-    private static bool ProbeFailureMeansUnverified(Exception ex) => true;
+    private static bool ProbeFailureMeansUnverified() => true;
 
     public Task<bool> TryAdvanceAsync<TPayload>(
         string queueUuid,
@@ -223,7 +271,12 @@ public sealed class EngineFallbackCoordinator
             ContentType: payload.ContentType,
             SourceSettingsSnapshot: payload.SourceSettingsSnapshot,
             FallbackPlan: payload.FallbackPlan,
-            Payload: payload);
+            Payload: payload,
+            ResolvedYouTubeSongId: payload.ResolvedYouTubeSongId,
+            ResolvedYouTubeSongUrl: payload.ResolvedYouTubeSongUrl,
+            ResolvedYouTubeSongDurationMs: payload.ResolvedYouTubeSongDurationMs,
+            OriginalYouTubeMusicId: payload.OriginalYouTubeMusicId,
+            OriginalYouTubeMusicUrl: payload.OriginalYouTubeMusicUrl);
 
         var mutators = new FallbackPayloadMutators(
             ApplyStep: step =>
@@ -280,10 +333,22 @@ public sealed class EngineFallbackCoordinator
             request.SpotifyId,
             resolvedIsrc);
 
+        // One discovery context per saved-plan walk (one retry generation). Equivalent Qobuz
+        // quality steps in this walk reuse the same identity discovery; a new walk starts fresh,
+        // so a failure or a completed absence is never carried into a new generation.
+        var contextKey = (resolutionRequest.Storefront ?? string.Empty) + "|" + (resolutionRequest.UserCountry ?? string.Empty);
+        var generation = payloadForSerialization is DeezSpoTag.Services.Download.Shared.EngineQueueItemBase generated
+            ? generated.RetryGeneration.ToString(System.Globalization.CultureInfo.InvariantCulture)
+            : "0";
+        var qobuzDiscovery = GetSharedQobuzDiscovery(
+            request.QueueUuid + "|" + generation + "|" + contextKey, contextKey);
+
         for (var stepIndex = nextIndex; stepIndex < planSteps.Count; stepIndex++)
         {
             var step = planSteps[stepIndex];
-            var stepId = $"step-{stepIndex}";
+            // The plan's persisted StepId is the attribution key; a positional rebuild would
+            // detach attempts from the steps that recorded them after any plan filtering.
+            var stepId = step.StepId;
             if (IsExhaustedStep(stepContext.PayloadForSerialization, stepId))
             {
                 continue;
@@ -294,8 +359,7 @@ public sealed class EngineFallbackCoordinator
                 AddFallbackAttempt(
                     stepContext.PayloadForSerialization,
                     step,
-                    stepIndex,
-                    "skipped",
+                    SkippedStatus,
                     "source_disabled",
                     "Engine or quality is disabled in the queue item's source settings.");
                 continue;
@@ -306,8 +370,7 @@ public sealed class EngineFallbackCoordinator
                 AddFallbackAttempt(
                     stepContext.PayloadForSerialization,
                     step,
-                    stepIndex,
-                    "skipped",
+                    SkippedStatus,
                     "same_engine_blocked",
                     "Same-engine quality fallback is disabled.");
                 continue;
@@ -318,7 +381,8 @@ public sealed class EngineFallbackCoordinator
                 step,
                 stepIndex,
                 stepContext,
-                cancellationToken);
+                cancellationToken,
+                qobuzDiscovery);
             if (advanced)
             {
                 return true;
@@ -349,21 +413,48 @@ public sealed class EngineFallbackCoordinator
             return request.Isrc;
         }
 
-        var resolvedIsrc = await _deezerIsrcResolver.ResolveByTrackIdAsync(request.DeezerId, cancellationToken);
-        if (!string.IsNullOrWhiteSpace(resolvedIsrc))
+        // Optional enrichment only: it runs inside the same bounded budget a resolution
+        // step gets, its failure is retained as a warning, and a timeout or outage leaves
+        // the walk to continue with the steps whose own inputs are already sufficient.
+        using var enrichmentScope = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        enrichmentScope.CancelAfter(ResolveFallbackStepTimeout(request.CurrentEngine));
+        try
         {
-            return resolvedIsrc;
-        }
+            // The inner Deezer API surface is token-less, so the budget is enforced on the
+            // await itself: when the budget expires the walk proceeds immediately and the
+            // abandoned work can no longer delay any saved step.
+            var resolvedIsrc = await _deezerIsrcResolver.ResolveByTrackIdAsync(
+                    request.DeezerId, enrichmentScope.Token)
+                .WaitAsync(enrichmentScope.Token);
+            if (!string.IsNullOrWhiteSpace(resolvedIsrc))
+            {
+                return resolvedIsrc;
+            }
 
-        return await _deezerIsrcResolver.ResolveByMetadataAsync(
-            request.Title,
-            request.Artist,
-            request.Album,
-            request.DurationMs,
-            cancellationToken);
+            return await _deezerIsrcResolver.ResolveByMetadataAsync(
+                    request.Title,
+                    request.Artist,
+                    request.Album,
+                    request.DurationMs,
+                    enrichmentScope.Token)
+                .WaitAsync(enrichmentScope.Token);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            _activityLog.Warn(
+                $"Deezer ISRC enrichment timed out before the saved walk for {request.QueueUuid}; steps continue from their own identities.");
+            return null;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException
+                                   && DeezSpoTag.Core.Diagnostics.ExpectedExceptionPolicy.IsRecoverable(ex))
+        {
+            _activityLog.Warn(
+                $"Deezer ISRC enrichment failed for {request.QueueUuid}: {DeezSpoTag.Core.Security.LogSanitizer.OneLine(ex.Message)}; steps continue from their own identities.");
+            return null;
+        }
     }
 
-    private static int ResolveNextPlanIndex(List<(string Source, string? Quality)> planSteps, FallbackAdvanceRequest request)
+    private static int ResolveNextPlanIndex(List<(string Source, string? Quality, string StepId)> planSteps, FallbackAdvanceRequest request)
     {
         if (request.AutoIndex < 0 || request.AutoIndex >= planSteps.Count)
         {
@@ -402,11 +493,16 @@ public sealed class EngineFallbackCoordinator
             MediaUserToken: settings.AppleMusic?.MediaUserToken,
             UserCountry: userCountry,
             FallbackSearchEnabled: settings.FallbackSearch,
-            SoundCloudUrl: ReadSoundCloudUrl(payloadForSerialization, request));
+            SoundCloudUrl: ReadSoundCloudUrl(payloadForSerialization, request),
+            ResolvedYouTubeSongId: request.ResolvedYouTubeSongId,
+            ResolvedYouTubeSongUrl: request.ResolvedYouTubeSongUrl,
+            ResolvedYouTubeSongDurationMs: request.ResolvedYouTubeSongDurationMs,
+            OriginalYouTubeMusicId: request.OriginalYouTubeMusicId,
+            OriginalYouTubeMusicUrl: request.OriginalYouTubeMusicUrl);
     }
 
     private static bool ShouldSkipStep(
-        (string Source, string? Quality) step,
+        (string Source, string? Quality, string StepId) step,
         string currentEngine,
         bool fallbackBitrateEnabled)
     {
@@ -426,8 +522,11 @@ public sealed class EngineFallbackCoordinator
             return false;
         }
 
+        // Only the current generation's terminal outcome closes a step: an earlier
+        // generation's answer is diagnostic history, not a verdict for this walk.
         return payload.FallbackHistory.Any(attempt =>
             string.Equals(attempt.StepId, stepId, StringComparison.OrdinalIgnoreCase)
+            && attempt.Generation == payload.RetryGeneration
             && IsTerminalFallbackAttempt(attempt));
     }
 
@@ -436,10 +535,11 @@ public sealed class EngineFallbackCoordinator
 
     private async Task<bool> TryAdvanceToStepAsync(
         FallbackAdvanceRequest request,
-        (string Source, string? Quality) step,
+        (string Source, string? Quality, string StepId) step,
         int stepIndex,
         FallbackStepExecutionContext context,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        QobuzDiscoveryContext? qobuzDiscovery = null)
     {
         // A plan persisted while Soulseek had a valid login may outlive that login. Rechecking the authority
         // here keeps a stale plan from starting work the admission gate would refuse; the probe is what
@@ -457,8 +557,7 @@ public sealed class EngineFallbackCoordinator
                 AddFallbackAttempt(
                     context.PayloadForSerialization,
                     step,
-                    stepIndex,
-                    "skipped",
+                    SkippedStatus,
                     "soulseek_login_required",
                     "Soulseek has no verified login; trying the next source.");
                 _activityLog.Warn(
@@ -467,24 +566,24 @@ public sealed class EngineFallbackCoordinator
             }
         }
 
-        string? resolvedUrl;
+        EngineFallbackSearchResult? resolution;
         try
         {
-            resolvedUrl = await ResolveSourceUrlAsync(
+            resolution = await ResolveSourceUrlAsync(
                 context.ResolutionRequest with
                 {
                     Engine = step.Source,
                     Quality = step.Quality ?? context.ResolutionRequest.Quality
                 },
-                cancellationToken);
+                cancellationToken,
+                qobuzDiscovery);
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
             AddFallbackAttempt(
                 context.PayloadForSerialization,
                 step,
-                stepIndex,
-                "skipped",
+                SkippedStatus,
                 "timeout",
                 "Timed out while resolving fallback URL.");
             _activityLog.Warn($"Fallback skip: {request.QueueUuid} -> {step.Source} (resolution timeout)");
@@ -496,28 +595,23 @@ public sealed class EngineFallbackCoordinator
             AddFallbackAttempt(
                 context.PayloadForSerialization,
                 step,
-                stepIndex,
-                "skipped",
+                SkippedStatus,
                 FallbackFailureClassifier.Classify(ex),
                 ex.Message);
             _activityLog.Warn($"Fallback skip: {request.QueueUuid} -> {step.Source} (provider resolution failed: {ex.Message})");
             return false;
         }
 
+        var resolvedUrl = resolution?.ResolvedUrl;
         if (string.IsNullOrWhiteSpace(resolvedUrl))
         {
-            AddFallbackAttempt(
-                context.PayloadForSerialization,
-                step,
-                stepIndex,
-                "skipped",
-                "unresolved",
-                "No resolvable URL for enabled fallback step.");
-            _activityLog.Warn($"Fallback skip: {request.QueueUuid} -> {step.Source} (no resolvable URL)");
+            RecordUnresolvedFallbackStep(request, context, step, resolution);
             return false;
         }
 
-        context.Mutators.SetSourceUrl(resolvedUrl!);
+        context.Mutators.SetSourceUrl(resolvedUrl);
+        // A resolved URL is an identity, not an availability verdict: the engine's own
+        // validation, acquisition and delivered-quality guards decide from here.
         TrySetResolvedEngineId(context.PayloadForSerialization, step.Source, resolvedUrl);
         context.Mutators.ApplyStep((step.Source, step.Quality, stepIndex));
         MarkCentralResolutionPending(context.PayloadForSerialization);
@@ -534,6 +628,67 @@ public sealed class EngineFallbackCoordinator
 
         _activityLog.Info($"Fallback advanced: {request.QueueUuid} -> {step.Source} (auto_index={stepIndex})");
         return true;
+    }
+
+    private void RecordUnresolvedFallbackStep(
+        FallbackAdvanceRequest request,
+        FallbackStepExecutionContext context,
+        (string Source, string? Quality, string StepId) step,
+        EngineFallbackSearchResult? resolution)
+    {
+        // The lookup says what it actually established, and only that: a completed
+        // empty search is a conclusive scoped answer for this saved step, while a
+        // failed lookup is an unanswered route recorded with its real cause. Neither
+        // stops the saved walk - the remaining steps still run.
+        if (resolution?.Status == EngineLookupStatus.CompletedEmpty)
+        {
+            AddFallbackAttempt(
+                context.PayloadForSerialization,
+                step,
+                SkippedStatus,
+                FallbackFailureClassifier.Unavailable,
+                "Enabled lookup completed without the recording.",
+                resolution.LookupEvidence);
+            _activityLog.Warn($"Fallback skip: {request.QueueUuid} -> {step.Source} (completed lookup without the recording)");
+            return;
+        }
+
+        if (resolution?.Status == EngineLookupStatus.CompletedQualityUnavailable)
+        {
+            // A completed probe that positively established the requested quality does
+            // not exist for this recording is a quality-specific conclusive answer for
+            // this saved step: the quality classifier class, never catalogue absence.
+            AddFallbackAttempt(
+                context.PayloadForSerialization,
+                step,
+                SkippedStatus,
+                FallbackFailureClassifier.QualityBelowRequested,
+                resolution.FailureDetail ?? "The enabled lookup established the requested quality does not exist.",
+                resolution.LookupEvidence);
+            _activityLog.Warn($"Fallback skip: {request.QueueUuid} -> {step.Source} (requested quality established unavailable)");
+            return;
+        }
+
+        if (resolution?.Status == EngineLookupStatus.Failed)
+        {
+            AddFallbackAttempt(
+                context.PayloadForSerialization,
+                step,
+                SkippedStatus,
+                resolution.FailureClass ?? FallbackFailureClassifier.Unresolved,
+                resolution.FailureDetail ?? "The enabled lookup could not finish reliably.",
+                resolution.LookupEvidence);
+            _activityLog.Warn($"Fallback skip: {request.QueueUuid} -> {step.Source} (lookup failed: {resolution.FailureDetail})");
+            return;
+        }
+
+        AddFallbackAttempt(
+            context.PayloadForSerialization,
+            step,
+            SkippedStatus,
+            "unresolved",
+            "No resolvable URL for enabled fallback step.");
+        _activityLog.Warn($"Fallback skip: {request.QueueUuid} -> {step.Source} (no resolvable URL)");
     }
 
     private async Task PersistFallbackExhaustionAsync(
@@ -580,52 +735,109 @@ public sealed class EngineFallbackCoordinator
     private static string BuildExhaustionMessage(object payloadForSerialization, string? engine)
     {
         var source = SourceLabel(engine);
-
         if (payloadForSerialization is not EngineQueueItemBase payload || payload.FallbackHistory.Count == 0)
         {
             return $"{source} did not deliver the file.";
         }
 
-        if (payload.FallbackPlan.Count > 0)
-        {
-            var enabledSteps = FallbackFailureClassifier.EnabledSavedPlanSteps(
-                payload.FallbackPlan, payload.SourceSettingsSnapshot).ToList();
-            var outcomes = enabledSteps.Select(step => new
-                {
-                    Step = step,
-                    Attempt = payload.FallbackHistory.LastOrDefault(attempt =>
-                        string.Equals(attempt.StepId, step.StepId, StringComparison.OrdinalIgnoreCase))
-                })
-                .Where(outcome => outcome.Attempt is not null
-                    && outcome.Attempt.ErrorClass != "source_disabled"
-                    && (outcome.Attempt.Status == "failed" || outcome.Attempt.Status == "skipped"))
-                .GroupBy(outcome => (Source: SourceLabel(outcome.Step.Engine), Reason: DescribeLastAttempt(outcome.Attempt!)))
-                .Select(group =>
-                {
-                    var qualities = group.Select(outcome => outcome.Step.Quality)
-                        .Where(quality => !string.IsNullOrWhiteSpace(quality))
-                        .Distinct(StringComparer.OrdinalIgnoreCase);
-                    var qualityText = string.Join(", ", qualities);
-                    var label = string.IsNullOrWhiteSpace(qualityText)
-                        ? group.Key.Source
-                        : $"{group.Key.Source} ({qualityText})";
-                    return $"{label} {group.Key.Reason.TrimEnd('.')}";
-                }).ToList();
-            if (outcomes.Count > 0)
-            {
-                return string.Join("; ", outcomes) + ".";
-            }
+        return payload.FallbackPlan.Count > 0
+            ? BuildSavedPlanExhaustionMessage(payload)
+            : BuildCurrentAttemptExhaustionMessage(payload, source);
+    }
 
+    private static string BuildSavedPlanExhaustionMessage(EngineQueueItemBase payload)
+    {
+        var enabledSteps = FallbackFailureClassifier.EnabledSavedPlanSteps(
+            payload.FallbackPlan, payload.SourceSettingsSnapshot).ToList();
+        // One current-generation view serves every selection in this summary: the
+        // per-step outcomes and the conclusive quality-versus-absence wording both
+        // read it, so neither can be decided by insertion order or a stale
+        // generation's delayed write.
+        var currentGenerationAttempts = FallbackFailureClassifier.CurrentGenerationAttempts(
+            payload.FallbackHistory, payload.RetryGeneration).ToList();
+        var outcomes = enabledSteps.Select(step => new
+            {
+                Step = step,
+                Attempt = currentGenerationAttempts.LastOrDefault(attempt =>
+                    string.Equals(attempt.StepId, step.StepId, StringComparison.OrdinalIgnoreCase))
+            })
+            .Where(outcome => outcome.Attempt is not null
+                && outcome.Attempt.ErrorClass != "source_disabled"
+                && (outcome.Attempt.Status == "failed" || outcome.Attempt.Status == SkippedStatus))
+            .GroupBy(outcome => (Source: SourceLabel(outcome.Step.Engine), Reason: DescribeLastAttempt(
+                outcome.Attempt ?? throw new InvalidOperationException("A filtered fallback outcome lost its attempt."))))
+            .Select(group =>
+            {
+                var qualities = group.Select(outcome => outcome.Step.Quality)
+                    .Where(quality => !string.IsNullOrWhiteSpace(quality))
+                    .Distinct(StringComparer.OrdinalIgnoreCase);
+                var qualityText = string.Join(", ", qualities);
+                var label = string.IsNullOrWhiteSpace(qualityText)
+                    ? group.Key.Source
+                    : $"{group.Key.Source} ({qualityText})";
+                return $"{label} {group.Key.Reason.TrimEnd('.')}";
+            }).ToList();
+        if (outcomes.Count == 0)
+        {
             return enabledSteps.Count == 0
                 ? "No enabled download steps remain in the saved selection."
                 : "No failure details were recorded for the enabled download selection.";
         }
 
-        var attempt = payload.FallbackHistory.LastOrDefault(static entry =>
+        var message = string.Join("; ", outcomes) + ".";
+        message += BuildConclusiveAvailabilitySuffix(payload, enabledSteps, currentGenerationAttempts);
+        return message;
+    }
+
+    private static string BuildConclusiveAvailabilitySuffix(
+        EngineQueueItemBase payload,
+        IReadOnlyList<FallbackPlanStep> enabledSteps,
+        IReadOnlyList<FallbackAttempt> currentGenerationAttempts)
+    {
+        // When every enabled engine conclusively answered, say so plainly instead of
+        // leaving an undifferentiated failure line. The item's resolved Spotify identity
+        // is the cross-platform evidence the reader needs: it distinguishes "the app
+        // failed" from a real answer about the sources. The same conclusive-unavailability
+        // rule that governs the item's status governs this sentence, and the sentence
+        // must state exactly what the evidence proves: confirmed absence reads as
+        // absence, while a conclusive below-quality answer is an availability statement
+        // about the selected quality - the recording may exist on those sources, so it
+        // must never be worded as absence.
+        if (string.IsNullOrWhiteSpace(payload.SpotifyId)
+            || !FallbackFailureClassifier.IsPlanUnavailable(
+                payload.FallbackPlan,
+                payload.FallbackHistory,
+                payload.SourceSettingsSnapshot,
+                payload.RetryGeneration))
+        {
+            return string.Empty;
+        }
+
+        var conclusiveClasses = enabledSteps
+            .Select(step => currentGenerationAttempts.LastOrDefault(attempt =>
+                string.Equals(attempt.StepId, step.StepId, StringComparison.OrdinalIgnoreCase))?.ErrorClass)
+            .Where(FallbackFailureClassifier.IsConclusiveAbsenceClass)
+            .ToList();
+        var belowSelectedQuality = conclusiveClasses.Any(value =>
+            value is FallbackFailureClassifier.QualityBelowRequested
+                or FallbackFailureClassifier.CatalogQualityBelowRequested);
+        return belowSelectedQuality
+            ? " No enabled download source offers this recording at the selected quality; its identity is resolved on Spotify."
+            : " The recording is not on any enabled download source; its identity is resolved on Spotify only.";
+    }
+
+    private static string BuildCurrentAttemptExhaustionMessage(EngineQueueItemBase payload, string source)
+    {
+        // The explanation reads the walk that just ran: attempts of the current retry
+        // generation only, in the order they were recorded.
+        var currentAttempts = FallbackFailureClassifier.CurrentGenerationAttempts(
+            payload.FallbackHistory, payload.RetryGeneration).ToList();
+        var attempt = currentAttempts.LastOrDefault(static entry =>
                 entry.ErrorClass is FallbackFailureClassifier.ProviderVerificationRequired or FallbackFailureClassifier.AuthenticationRequired)
-            ?? payload.FallbackHistory.LastOrDefault(static entry => entry.Status == "failed")
-            ?? payload.FallbackHistory.LastOrDefault(static entry =>
+            ?? currentAttempts.LastOrDefault(static entry => entry.Status == "failed")
+            ?? currentAttempts.LastOrDefault(static entry =>
                 entry.ErrorClass is not (FallbackFailureClassifier.Unresolved or FallbackFailureClassifier.IdentityUnresolved))
+            ?? currentAttempts.LastOrDefault()
             ?? payload.FallbackHistory[^1];
         return $"{source} {DescribeLastAttempt(attempt)}";
     }
@@ -758,7 +970,10 @@ public sealed class EngineFallbackCoordinator
             stepId,
             status,
             errorClass,
-            attemptDetail));
+            attemptDetail,
+            payload.RetryGeneration,
+            lookupEvidence,
+            FailureStage: FallbackFailureClassifier.LookupStage));
     }
 
     private static void SetResolutionError(object payloadForSerialization, string message)
@@ -790,67 +1005,47 @@ public sealed class EngineFallbackCoordinator
             return;
         }
 
-        if (string.Equals(source, AppleEngine, StringComparison.OrdinalIgnoreCase))
+        switch (source.ToLowerInvariant())
         {
-            var resolvedAppleId = AppleIdParser.TryExtractFromUrl(resolvedUrl);
-            if (!string.IsNullOrWhiteSpace(resolvedAppleId))
-            {
-                TrySetStringProperty(payloadForSerialization, "AppleId", resolvedAppleId);
-            }
-
-            return;
+            case AppleEngine:
+                TrySetExtractedEngineId(payloadForSerialization, "AppleId", AppleIdParser.TryExtractFromUrl, resolvedUrl);
+                break;
+            case QobuzEngine:
+                TrySetExtractedEngineId(payloadForSerialization, "QobuzId", EngineLinkParser.TryExtractQobuzTrackId, resolvedUrl);
+                break;
+            case SoundCloudEngine:
+                // SoundCloud ids are numeric but the permalink carries the uploader and track slugs, so only the
+                // URL can be recovered from a resolved link. Both the engine's own resolved field and the shared
+                // SourceUrl are set so the next attempt does not have to search again.
+                TrySetStringProperty(payloadForSerialization, "SoundCloudResolvedUrl", resolvedUrl);
+                TrySetStringProperty(payloadForSerialization, "SourceUrl", resolvedUrl);
+                break;
+            case TidalEngine:
+                TrySetExtractedEngineId(payloadForSerialization, "TidalId", EngineLinkParser.TryExtractTidalTrackId, resolvedUrl);
+                break;
+            case AmazonEngine:
+                TrySetExtractedEngineId(
+                    payloadForSerialization,
+                    "AmazonId",
+                    url => EngineLinkParser.TryExtractAmazonTrackId(url, EngineLinkParser.RegexTimeout),
+                    resolvedUrl);
+                break;
+            case DeezerEngine:
+                TrySetExtractedEngineId(payloadForSerialization, "DeezerId", EngineLinkParser.TryExtractDeezerTrackId, resolvedUrl);
+                break;
         }
+    }
 
-        if (string.Equals(source, QobuzEngine, StringComparison.OrdinalIgnoreCase))
+    private static void TrySetExtractedEngineId(
+        object payloadForSerialization,
+        string propertyName,
+        Func<string, string?> extractor,
+        string resolvedUrl)
+    {
+        var resolvedId = extractor(resolvedUrl);
+        if (!string.IsNullOrWhiteSpace(resolvedId))
         {
-            var resolvedQobuzId = EngineLinkParser.TryExtractQobuzTrackId(resolvedUrl);
-            if (!string.IsNullOrWhiteSpace(resolvedQobuzId))
-            {
-                TrySetStringProperty(payloadForSerialization, "QobuzId", resolvedQobuzId);
-            }
-
-            return;
-        }
-
-        if (string.Equals(source, SoundCloudEngine, StringComparison.OrdinalIgnoreCase))
-        {
-            // SoundCloud ids are numeric but the permalink carries the uploader and track slugs, so only the
-            // URL can be recovered from a resolved link. Both the engine's own resolved field and the shared
-            // SourceUrl are set so the next attempt does not have to search again.
-            TrySetStringProperty(payloadForSerialization, "SoundCloudResolvedUrl", resolvedUrl);
-            TrySetStringProperty(payloadForSerialization, "SourceUrl", resolvedUrl);
-            return;
-        }
-
-        if (string.Equals(source, TidalEngine, StringComparison.OrdinalIgnoreCase))
-        {
-            var resolvedTidalId = EngineLinkParser.TryExtractTidalTrackId(resolvedUrl);
-            if (!string.IsNullOrWhiteSpace(resolvedTidalId))
-            {
-                TrySetStringProperty(payloadForSerialization, "TidalId", resolvedTidalId);
-            }
-
-            return;
-        }
-
-        if (string.Equals(source, AmazonEngine, StringComparison.OrdinalIgnoreCase))
-        {
-            var resolvedAmazonId = EngineLinkParser.TryExtractAmazonTrackId(resolvedUrl, EngineLinkParser.RegexTimeout);
-            if (!string.IsNullOrWhiteSpace(resolvedAmazonId))
-            {
-                TrySetStringProperty(payloadForSerialization, "AmazonId", resolvedAmazonId);
-            }
-
-            return;
-        }
-
-        if (string.Equals(source, DeezerEngine, StringComparison.OrdinalIgnoreCase))
-        {
-            var resolvedDeezerId = EngineLinkParser.TryExtractDeezerTrackId(resolvedUrl);
-            if (!string.IsNullOrWhiteSpace(resolvedDeezerId))
-            {
-                TrySetStringProperty(payloadForSerialization, "DeezerId", resolvedDeezerId);
-            }
+            TrySetStringProperty(payloadForSerialization, propertyName, resolvedId);
         }
     }
 
@@ -871,11 +1066,11 @@ public sealed class EngineFallbackCoordinator
             cancellationToken);
     }
 
-    private static List<(string Source, string? Quality)> BuildPlanSteps(
+    private static List<(string Source, string? Quality, string StepId)> BuildPlanSteps(
         FallbackAdvanceRequest request,
         object payloadForSerialization)
     {
-        var steps = new List<(string Source, string? Quality)>();
+        var steps = new List<(string Source, string? Quality, string StepId)>();
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         if (request.FallbackPlan != null && request.FallbackPlan.Count > 0)
@@ -892,7 +1087,7 @@ public sealed class EngineFallbackCoordinator
 
             foreach (var step in normalizedPlan)
             {
-                AppendPlanStep(steps, seen, step.Engine, step.Quality);
+                AppendPlanStep(steps, seen, step.Engine, step.Quality, step.StepId);
             }
         }
 
@@ -900,10 +1095,11 @@ public sealed class EngineFallbackCoordinator
     }
 
     private static void AppendPlanStep(
-        List<(string Source, string? Quality)> steps,
+        List<(string Source, string? Quality, string StepId)> steps,
         HashSet<string> seen,
         string? source,
-        string? quality)
+        string? quality,
+        string? stepId = null)
     {
         if (string.IsNullOrWhiteSpace(source))
         {
@@ -915,13 +1111,17 @@ public sealed class EngineFallbackCoordinator
         var key = DownloadSourceOrder.EncodeAutoSource(normalizedSource, normalizedQuality);
         if (seen.Add(key))
         {
-            steps.Add((normalizedSource, normalizedQuality));
+            // A freshly synthesized row (no persisted plan) gets its position as its id,
+            // which is exactly how new plans are first written; persisted rows keep theirs.
+            steps.Add((normalizedSource, normalizedQuality,
+                string.IsNullOrWhiteSpace(stepId) ? $"step-{steps.Count}" : stepId.Trim()));
         }
     }
 
-    private async Task<string?> ResolveSourceUrlAsync(
+    private async Task<EngineFallbackSearchResult?> ResolveSourceUrlAsync(
         SourceResolutionRequest request,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        QobuzDiscoveryContext? qobuzDiscovery = null)
     {
         using var stepCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         stepCts.CancelAfter(ResolveFallbackStepTimeout(request.Engine));
@@ -948,8 +1148,9 @@ public sealed class EngineFallbackCoordinator
                 request.UserCountry,
                 request.FallbackSearchEnabled,
                 request.SoundCloudUrl),
-            stepCts.Token);
-        return result.ResolvedUrl;
+            stepCts.Token,
+            qobuzDiscovery);
+        return result;
     }
 
     /// <summary>

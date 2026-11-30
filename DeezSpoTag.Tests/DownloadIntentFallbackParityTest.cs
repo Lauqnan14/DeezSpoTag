@@ -52,6 +52,142 @@ public sealed class DownloadIntentFallbackParityTest
         finally { Directory.Delete(root, true); }
     }
 
+
+    /// <summary>
+    /// A direct first-engine identity must not skip the cross-platform matrix: the accepted
+    /// candidate still completes the attempt-scoped recording lookup once, and the payload
+    /// carries the missing platform identities the lookup established.
+    /// </summary>
+    [Fact]
+    public async Task DirectFirstEngineIdentityStillCompletesCrossPlatformMatrix()
+    {
+        var root = Path.Join(Path.GetTempPath(), "direct-first-matrix-" + Path.GetRandomFileName());
+        Directory.CreateDirectory(root);
+        try
+        {
+            using var scope = new TestConfigRootScope(root);
+            var resolver = new ResolvingSpotifyMatrixResolver();
+            var service = CreateService(resolver);
+            var intent = CreateUnresolvedIntent();
+            intent.SourceService = "deezer";
+            intent.DeezerId = "3466216111";
+            var plan = new List<FallbackPlanStep> { new("step-0", "deezer", "9", [], "direct_url") };
+
+            var result = await (Task<QueuePreResolutionPayload.ResolutionResult>)GetSavedPlanMethod().Invoke(service,
+                [CreateQueueItem(), intent, new JsonObject { ["AutoIndex"] = 0 }, plan, CancellationToken.None])!;
+
+            Assert.Null(result.Error);
+            Assert.Equal("deezer", result.Engine);
+            // The matrix ran exactly once in this attempt and its accepted Spotify identity
+            // reached the intent, even though the direct Deezer id won the engine.
+            Assert.Equal(1, resolver.CallCount);
+            Assert.Equal("spotify-direct-1", intent.SpotifyId);
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    /// <summary>
+    /// A failed optional identity target cannot reject a known download identity: the direct
+    /// engine still delivers, and the optional failure stays as recorded evidence only.
+    /// </summary>
+    [Fact]
+    public async Task MatrixOptionalFailureDoesNotRejectKnownDownloadIdentity()
+    {
+        var root = Path.Join(Path.GetTempPath(), "optional-failure-matrix-" + Path.GetRandomFileName());
+        Directory.CreateDirectory(root);
+        try
+        {
+            using var scope = new TestConfigRootScope(root);
+            var resolver = new FailingOptionalYouTubeMatrixResolver();
+            var service = CreateService(resolver);
+            var intent = CreateUnresolvedIntent();
+            intent.SourceService = "deezer";
+            intent.DeezerId = "3466216111";
+            var plan = new List<FallbackPlanStep> { new("step-0", "deezer", "9", [], "direct_url") };
+
+            var result = await (Task<QueuePreResolutionPayload.ResolutionResult>)GetSavedPlanMethod().Invoke(service,
+                [CreateQueueItem(), intent, new JsonObject { ["AutoIndex"] = 0 }, plan, CancellationToken.None])!;
+
+            Assert.Null(result.Error);
+            Assert.Equal("deezer", result.Engine);
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    /// <summary>
+    /// YouTube preparation and the saved-plan resolution share one matrix attempt: the
+    /// memoized lookup is created once and reused by every quality step, direct or not.
+    /// </summary>
+    [Fact]
+    public async Task YouTubePreparationAndSavedPlanShareOneMatrixAttempt()
+    {
+        var root = Path.Join(Path.GetTempPath(), "one-matrix-attempt-" + Path.GetRandomFileName());
+        Directory.CreateDirectory(root);
+        try
+        {
+            using var scope = new TestConfigRootScope(root);
+            var resolver = new ResolvingSpotifyMatrixResolver();
+            var service = CreateService(resolver);
+            var intent = CreateUnresolvedIntent();
+            intent.SourceService = "ytmusic";
+            intent.SourceUrl = "https://music.youtube.com/watch?v=dQw4w9WgXcQ";
+            intent.DeezerId = "3466216111";
+            var plan = new List<FallbackPlanStep>
+            {
+                new("step-0", "deezer", "9", [], "direct_url"),
+                new("step-1", "deezer", "3", [], "direct_url")
+            };
+
+            var result = await (Task<QueuePreResolutionPayload.ResolutionResult>)GetSavedPlanMethod().Invoke(service,
+                [CreateQueueItem(), intent, new JsonObject { ["AutoIndex"] = 0 }, plan, CancellationToken.None])!;
+
+            Assert.Null(result.Error);
+            // Every quality step of this attempt shared the one memoized matrix call.
+            Assert.Equal(1, resolver.CallCount);
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    private sealed class ResolvingSpotifyMatrixResolver : ITrackIdentityResolver
+    {
+        public int CallCount { get; private set; }
+
+        public Task<TrackIdentityResolution> ResolveAsync(TrackIdentityResolutionRequest request, CancellationToken token)
+        {
+            CallCount++;
+            return Task.FromResult(TrackIdentityResolution.Empty(request) with
+            {
+                SpotifyId = "spotify-direct-1",
+                Candidates = [new PlatformIdentityCandidate("spotify", "spotify-direct-1",
+                    "https://open.spotify.com/track/spotify-direct-1", "central", true, "matched")]
+            });
+        }
+    }
+
+    private sealed class FailingOptionalYouTubeMatrixResolver : ITrackIdentityResolver
+    {
+        public int CallCount { get; private set; }
+
+        public Task<TrackIdentityResolution> ResolveAsync(TrackIdentityResolutionRequest request, CancellationToken token)
+        {
+            CallCount++;
+            return Task.FromResult(TrackIdentityResolution.Empty(request) with
+            {
+                Candidates = [new PlatformIdentityCandidate("ytmusic", null, null, "central", false,
+                    "lookup-failed", FailureClass: FallbackFailureClassifier.ProviderTimeout)]
+            });
+        }
+    }
+
     private sealed class CountingRejectingIdentityResolver : ITrackIdentityResolver
     {
         public int CallCount { get; private set; }
@@ -144,6 +280,19 @@ public sealed class DownloadIntentFallbackParityTest
             Assert.True(string.IsNullOrEmpty(intent.Cover));
         }
         finally { Directory.Delete(root, recursive: true); }
+    }
+
+    /// <summary>
+    /// Visible queue admission happens before any matrix HTTP: preparing the visible item
+    /// without a queued row makes zero identity-resolver calls and keeps the selected URL.
+    /// </summary>
+    [Fact]
+    public async Task VisibleAdmissionPrecedesMatrixHttp()
+    {
+        await VisibleYouTubePreparationDoesNotMatchBeforeQueueInsertion();
+        var serviceSource = File.ReadAllText(Path.Combine(
+            AppContext.BaseDirectory, "../../../../DeezSpoTag.Web/Services/DownloadIntentService.cs"));
+        Assert.Contains("deferRecordingMatch", serviceSource, StringComparison.Ordinal);
     }
 
     [Theory]
@@ -485,17 +634,19 @@ public sealed class DownloadIntentFallbackParityTest
             var result = await (Task<QueuePreResolutionPayload.ResolutionResult>)GetSavedPlanMethod().Invoke(service,
                 [CreateQueueItem() with { Engine = "qobuz" }, CreateUnresolvedIntent(), payload, plan, CancellationToken.None])!;
 
+            var history = result.FallbackHistory
+                ?? throw new InvalidOperationException("The saved-plan result did not retain fallback history.");
             Assert.Equal(
                 new[]
                 {
                     "catalog_lookup_failed", "provider_timeout", "identity_unresolved",
                     "catalog_lookup_failed", "provider_timeout", "identity_unresolved"
                 },
-                result.FallbackHistory.Select(attempt => attempt.ErrorClass).ToArray());
-            Assert.Equal(6, result.FallbackHistory!.Count);
+                history.Select(attempt => attempt.ErrorClass).ToArray());
+            Assert.Equal(6, history.Count);
             // A rejected anonymous catalogue request must never be recorded as a
             // signed-session/authentication verdict for the step.
-            Assert.DoesNotContain(result.FallbackHistory, attempt => attempt.ErrorClass == "authentication_required");
+            Assert.DoesNotContain(history, attempt => attempt.ErrorClass == "authentication_required");
             // No cause is masked by the last failure (NAS showed only missing_url).
             Assert.Contains("catalog lookup failed", result.Error, StringComparison.Ordinal);
             Assert.Contains("tidal provider timed out", result.Error, StringComparison.Ordinal);

@@ -66,6 +66,11 @@ public sealed class QuickTagTagSourceService
     {
         var provider = NormalizeProvider(request.Provider);
 
+        if (!BoomplayAutoTagFeature.Enabled && provider == BoomplayProvider)
+        {
+            return Unsupported(provider, "Boomplay tagging is disabled.");
+        }
+
         // AcoustID fingerprints the selected audio file instead of running a text
         // search — it needs no text query, only a local file.
         if (provider == AcoustIdProvider)

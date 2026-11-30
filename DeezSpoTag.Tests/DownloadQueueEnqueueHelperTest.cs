@@ -298,6 +298,48 @@ public sealed class DownloadQueueEnqueueHelperTest
     }
 
     [Fact]
+    public async Task RetryDownloadAsync_VerificationRecoveryGrantsBoundedBudget()
+    {
+        await using var context = await CreateContextAsync();
+        var settings = context.SettingsService.LoadSettings();
+        settings.MaxRetries = 3;
+        context.SettingsService.SaveSettings(settings);
+        var (app, _) = CreateApp(context);
+        var payload = CreatePayload("verification-budget");
+        payload.FallbackPlan = [new("step-0", "qobuz", "27", [], "direct_url")];
+        await context.QueueRepository.EnqueueAsync(
+            CreateQueueItem(payload, "failed"), CancellationToken.None);
+        for (var attempt = 0; attempt < 3; attempt++)
+        {
+            Assert.True(await context.QueueRepository.ScheduleRetryAsync(payload.Id, "qobuz", $"failure {attempt}", 3));
+        }
+        await context.QueueRepository.UpdateStatusAsync(payload.Id, "failed", "retry cap exhausted");
+        await using (var probe = new SqliteConnection($"Data Source={Path.Join(context.TempRoot, "queue.db")}"))
+        {
+            await probe.OpenAsync();
+            await using var probeCommand = probe.CreateCommand();
+            probeCommand.CommandText = "SELECT retry_attempt_count FROM download_task WHERE queue_uuid = $uuid";
+            probeCommand.Parameters.AddWithValue("$uuid", payload.Id);
+            Assert.Equal(3, Convert.ToInt32(await probeCommand.ExecuteScalarAsync()));
+        }
+
+        var accepted = await app.RetryDownloadAsync(payload.Id, verificationRecovery: true);
+
+        Assert.True(accepted);
+        var row = await context.QueueRepository.GetByUuidAsync(payload.Id, CancellationToken.None);
+        Assert.NotNull(row);
+        Assert.Equal("queued", row!.Status);
+        await using (var probe = new SqliteConnection($"Data Source={Path.Join(context.TempRoot, "queue.db")}"))
+        {
+            await probe.OpenAsync();
+            await using var probeCommand = probe.CreateCommand();
+            probeCommand.CommandText = "SELECT retry_attempt_count FROM download_task WHERE queue_uuid = $uuid";
+            probeCommand.Parameters.AddWithValue("$uuid", payload.Id);
+            Assert.Equal(2, Convert.ToInt32(await probeCommand.ExecuteScalarAsync()));
+        }
+    }
+
+    [Fact]
     public async Task RetryDownloadAsync_MonitoringOrigin_RequeuesFailedItem()
     {
         await using var context = await CreateContextAsync();

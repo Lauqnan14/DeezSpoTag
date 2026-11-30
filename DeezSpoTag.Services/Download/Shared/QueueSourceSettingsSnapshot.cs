@@ -140,6 +140,24 @@ public sealed class QueueSourceSettingsSnapshot
         return effective;
     }
 
+    /// <summary>
+    /// The retry generation a persisted payload is currently executing. Payloads written
+    /// before generations existed report zero, which matches any payload that has never
+    /// been retried, so legacy evidence keeps its original meaning.
+    /// </summary>
+    public static int ReadRetryGeneration(JsonObject payloadObj)
+    {
+        if (payloadObj == null)
+        {
+            return 0;
+        }
+
+        var node = payloadObj["RetryGeneration"] ?? payloadObj["retryGeneration"];
+        return node is JsonValue value && value.TryGetValue<int>(out var generation)
+            ? generation
+            : 0;
+    }
+
     public static QueueSourceSettingsSnapshot? ReadFromPayload(JsonObject payloadObj)
     {
         if (payloadObj == null)

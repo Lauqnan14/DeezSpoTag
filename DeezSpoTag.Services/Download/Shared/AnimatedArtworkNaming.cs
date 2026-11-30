@@ -20,14 +20,14 @@ public static class AnimatedArtworkNaming
         return string.IsNullOrWhiteSpace(stem) ? DefaultSquareStem : stem;
     }
 
+    public static string ResolveSquareStem(DeezSpoTagSettings? settings)
+        => ResolveSquareStem(settings?.AnimatedArtworkSquareFileName);
+
     public static string ResolveTallStem(string? configured)
     {
         var stem = SanitizeStem(configured);
         return string.IsNullOrWhiteSpace(stem) ? DefaultTallStem : stem;
     }
-
-    public static string ResolveSquareStem(DeezSpoTagSettings? settings)
-        => ResolveSquareStem(settings?.AnimatedArtworkSquareFileName);
 
     public static string ResolveTallStem(DeezSpoTagSettings? settings)
         => ResolveTallStem(settings?.AnimatedArtworkTallFileName);

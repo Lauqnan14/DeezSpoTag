@@ -249,7 +249,9 @@ public sealed class DownloadExecutionPlanTest
 
         Assert.Equal(["apple|ATMOS", "tidal|DOLBY_ATMOS"], normalized
             .Select(step => $"{step.Engine}|{step.Quality}"));
-        Assert.Equal(["step-0", "step-1"], normalized.Select(step => step.StepId));
+        // Filtering preserves the persisted StepIds so attempt history stays attached to the
+        // step it recorded; only the surviving steps and their order change.
+        Assert.Equal(["step-1", "step-2"], normalized.Select(step => step.StepId));
     }
 
     private static DownloadQueueItem CreateQueueItem(string engine) => new(

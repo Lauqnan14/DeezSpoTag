@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Threading.Tasks;
 using DeezSpoTag.Services.Download.Shared;
 using DeezSpoTag.Services.Download.Soulseek;
 using DeezSpoTag.Services.Library;
@@ -95,7 +96,7 @@ public sealed class EngineProcessorResolutionTest
     }
 
     [Fact]
-    public void AHostWithNoCredentialStoreResolvesTheEngineAndReportsItUnconfigured()
+    public async Task AHostWithNoCredentialStoreResolvesTheEngineAndReportsItUnconfigured()
     {
         // The workers host has no encrypted credential store. A Soulseek item there must fail with the
         // ordinary "not configured" message rather than being unable to construct the graph at all.
@@ -104,8 +105,8 @@ public sealed class EngineProcessorResolutionTest
         var credentials = provider.GetRequiredService<ISoulseekCredentialProvider>();
         var connection = provider.GetRequiredService<ISoulseekConnectionService>();
 
-        Assert.Null(credentials.GetCredentialsAsync().GetAwaiter().GetResult());
-        Assert.False(connection.IsAvailableAsync().GetAwaiter().GetResult());
+        Assert.Null(await credentials.GetCredentialsAsync());
+        Assert.False(await connection.IsAvailableAsync());
     }
 
     [Fact]

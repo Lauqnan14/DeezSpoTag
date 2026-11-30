@@ -40,7 +40,6 @@ public class DeezSpoTagLoggingService
             var errorLines = errors
                 .Select(FormatErrorForLog)
                 .Where(static errorLine => !string.IsNullOrEmpty(errorLine))
-                .Select(static errorLine => errorLine!)
                 .ToList();
 
             if (errorLines.Count > 0)
@@ -79,7 +78,6 @@ public class DeezSpoTagLoggingService
             var searchedLines = searchedTracks
                 .Select(FormatSearchedTrackForLog)
                 .Where(static trackLine => !string.IsNullOrEmpty(trackLine))
-                .Select(static trackLine => trackLine!)
                 .ToList();
 
             if (searchedLines.Count > 0)

@@ -45,13 +45,19 @@ public sealed class DownloadRetryScheduler
         return _lastKnownPending;
     }
 
+    public Task<bool> ScheduleRetryAsync(
+        string queueUuid,
+        string engine,
+        string reason,
+        CancellationToken cancellationToken = default)
+        => ScheduleRetryAsync(queueUuid, engine, reason, minimumDelay: null, cancellationToken);
+
     public async Task<bool> ScheduleRetryAsync(
         string queueUuid,
         string engine,
         string reason,
-        CancellationToken cancellationToken = default,
-        TimeSpan? minimumDelay = null,
-        bool continueProviderRecovery = false)
+        TimeSpan? minimumDelay,
+        CancellationToken cancellationToken = default)
     {
         if (string.IsNullOrWhiteSpace(queueUuid)
             || _cancellationRegistry.WasUserCanceled(queueUuid))
@@ -66,13 +72,18 @@ public sealed class DownloadRetryScheduler
             return false;
         }
 
-        var maxRetries = Math.Max(0, _settingsService.LoadSettings().MaxRetries);
+        var settings = _settingsService.LoadSettings();
+        var maxRetries = Math.Max(0, settings.MaxRetries);
         var scheduled = await _queueRepository.ScheduleRetryAsync(
-            queueUuid,
-            string.IsNullOrWhiteSpace(engine) ? "unknown" : engine,
-            reason ?? string.Empty,
-            maxRetries,
-            cancellationToken, minimumDelay, continueProviderRecovery);
+            new DownloadQueueRetryRequest(
+                queueUuid,
+                string.IsNullOrWhiteSpace(engine) ? "unknown" : engine,
+                reason ?? string.Empty,
+                maxRetries,
+                minimumDelay,
+                settings.RetryDelaySeconds,
+                settings.RetryDelayIncrease),
+            cancellationToken);
         _lastKnownPending = scheduled || await _queueRepository.HasScheduledRetriesAsync(cancellationToken);
         if (scheduled)
         {
@@ -85,6 +96,29 @@ public sealed class DownloadRetryScheduler
         }
 
         return scheduled;
+    }
+
+    /// <summary>
+    /// Defers an item that was stopped by a provider cooldown before any request was sent. The
+    /// hard attempt budget is untouched; a later real failure still consumes it normally.
+    /// </summary>
+    public async Task<bool> DeferRetryAsync(
+        string queueUuid, string reason, DateTimeOffset until, CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(queueUuid)
+            || _cancellationRegistry.WasUserCanceled(queueUuid))
+        {
+            return false;
+        }
+
+        var deferred = await _queueRepository.DeferRetryAsync(queueUuid, reason, until, cancellationToken);
+        _lastKnownPending = deferred || await _queueRepository.HasScheduledRetriesAsync(cancellationToken);
+        if (deferred)
+        {
+            _activityLog.Warn($"Durable retry deferred to provider cooldown (engine=qobuz): {queueUuid} {reason}");
+            _onRetryQueued?.Invoke();
+        }
+        return deferred;
     }
 
     public async Task<bool> RunRetrySweepAsync(CancellationToken cancellationToken = default)
@@ -208,7 +242,15 @@ public sealed class DownloadRetryScheduler
         {
             Set(field, char.ToLowerInvariant(field[0]) + field[1..], JsonValue.Create(string.Empty));
         }
-        Set("FallbackHistory", "fallbackHistory", new JsonArray());
+        // Prior attempt diagnostics survive the retry as history: the new walk records and
+        // decides from its own generation, so an old generation's terminal answer can
+        // neither block a retried step nor mark the item unavailable from stale evidence.
+        var currentGeneration = payload["RetryGeneration"] ?? payload["retryGeneration"];
+        var nextGeneration = currentGeneration is JsonValue generationValue
+            && generationValue.TryGetValue<int>(out var persistedGeneration)
+                ? persistedGeneration + 1
+                : 1;
+        Set("RetryGeneration", "retryGeneration", JsonValue.Create(nextGeneration));
 
         await _queueRepository.UpdatePayloadAndEngineAsync(
             queueUuid,
@@ -218,8 +260,14 @@ public sealed class DownloadRetryScheduler
         _activityLog.Info($"Restarted saved fallback plan before retry: {queueUuid}");
     }
 
+    public Task ClearAsync(
+        string queueUuid,
+        CancellationToken cancellationToken = default)
+        => ClearAsync(queueUuid, resetAttempts: true, cancellationToken);
+
     public async Task ClearAsync(
         string queueUuid,
+        bool resetAttempts,
         CancellationToken cancellationToken = default)
     {
         if (string.IsNullOrWhiteSpace(queueUuid))
@@ -227,7 +275,7 @@ public sealed class DownloadRetryScheduler
             return;
         }
 
-        await _queueRepository.ClearRetryScheduleAsync(queueUuid, resetAttempts: true, cancellationToken);
+        await _queueRepository.ClearRetryScheduleAsync(queueUuid, resetAttempts, cancellationToken);
         _lastKnownPending = await _queueRepository.HasScheduledRetriesAsync(cancellationToken);
     }
 }

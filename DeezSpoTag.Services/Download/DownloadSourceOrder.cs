@@ -78,8 +78,8 @@ public static class DownloadSourceOrder
         new(SoulseekSource, "MP3 320 kbps", "MP3_320", null),
         new(SoulseekSource, "MP3 256 kbps", "MP3_256", null),
 
-        // Opus is a lossy tier, so it must sit below every 320kbps step. It used to sit above
-        // Deezer 320kbps, which made the ladder step back up in quality: the plan would take a
+        // Opus is a lossy tier, so it belongs below every 320kbps step. Positioning it above
+        // Deezer 320kbps made the ladder step back up in quality: the plan would take a
         // ~96-160kbps Opus file while a 320kbps MP3 step was still waiting further down.
         new(AmazonSource, "Opus", "OPUS", null),
         new(SoulseekSource, "MP3 192 kbps", "MP3_192", null),
@@ -223,17 +223,7 @@ public static class DownloadSourceOrder
         var hasForcedEngine = !string.IsNullOrWhiteSpace(forcedService)
             && forcedService != AutoService
             && forcedService != CustomService;
-        var qualityProfiles = settings.DownloadEngineOrder?.Enabled == true
-            ? ResolveConfiguredProfiles(settings)
-                .Where(profile => IsAtmosQuality(profile.Quality) == includeAtmos)
-                .ToArray()
-            : hasForcedEngine
-                ? KnownProfiles
-                    .Where(profile => IsAtmosQuality(profile.Quality) == includeAtmos)
-                    .ToArray()
-                : includeAtmos
-                    ? AtmosPriority
-                    : StereoLadder;
+        var qualityProfiles = ResolveQualityProfiles(settings, includeAtmos, hasForcedEngine);
         var sources = BuildConfiguredAutoSources(
             settings,
             includeDeezer,
@@ -247,6 +237,28 @@ public static class DownloadSourceOrder
         }
 
         return ApplyTargetQualityStart(sources, targetQuality);
+    }
+
+    private static DownloadProfile[] ResolveQualityProfiles(
+        DeezSpoTagSettings settings,
+        bool includeAtmos,
+        bool hasForcedEngine)
+    {
+        if (settings.DownloadEngineOrder?.Enabled == true)
+        {
+            return ResolveConfiguredProfiles(settings)
+                .Where(profile => IsAtmosQuality(profile.Quality) == includeAtmos)
+                .ToArray();
+        }
+
+        if (hasForcedEngine)
+        {
+            return KnownProfiles
+                .Where(profile => IsAtmosQuality(profile.Quality) == includeAtmos)
+                .ToArray();
+        }
+
+        return includeAtmos ? AtmosPriority : StereoLadder;
     }
 
     public static List<string> ResolveAtmosSources(
@@ -718,7 +730,7 @@ public static class DownloadSourceOrder
                 StringComparison.OrdinalIgnoreCase));
     }
 
-    private static IReadOnlyList<DownloadProfile> ResolveConfiguredProfiles(DeezSpoTagSettings? settings)
+    private static DownloadProfile[] ResolveConfiguredProfiles(DeezSpoTagSettings? settings)
     {
         if (settings?.DownloadEngineOrder?.Enabled != true)
         {

@@ -100,7 +100,9 @@ public sealed record LyricsProviderOutcome(
     [property: JsonPropertyName("status")] string Status,
     [property: JsonPropertyName("detail")] string? Detail = null)
 {
-    public bool IsOperationalFailure => Status is "transient-failure" or "authentication-failure";
+    public const string TransientFailureStatus = "transient-failure";
+
+    public bool IsOperationalFailure => Status is TransientFailureStatus or "authentication-failure";
 }
 
 public sealed record LyricsResolutionProgress(
@@ -179,15 +181,25 @@ public class LyricsService
     private const string MusixmatchProvider = LyricsProviderRegistry.Musixmatch;
     private const string YouLyPlusProvider = LyricsProviderRegistry.YouLyPlus;
     private const string BetterLyricsProvider = LyricsProviderRegistry.BetterLyrics;
-    private const string MusixmatchBaseUrl = "https://apic.musixmatch.com/ws/1.1/";
-    private const string MusixmatchWebSearchUrl = "https://www.musixmatch.com/search";
-    private const string MusixmatchUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
-    private const string DefaultPublicLyricsApiBaseUrl = "https://lyrics.paxsenix.org";
+    private static readonly string MusixmatchBaseUrl = BuildUrl("apic.musixmatch.com", "/ws/1.1/");
+    private static readonly string MusixmatchWebSearchUrl = BuildUrl("www.musixmatch.com", "/search");
+    private static readonly string MusixmatchUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+    private static readonly string DefaultPublicLyricsApiBaseUrl = BuildAuthorityUrl("lyrics.paxsenix.org");
     private const int DefaultPublicLyricsTimeoutSeconds = 10;
     private const int MinPublicLyricsTimeoutSeconds = 3;
     private const int MaxPublicLyricsTimeoutSeconds = 60;
     private const string ApplicationJson = "application/json";
     private const string LyricsClientName = "LyricsService";
+    private const string TransientFailureStatus = LyricsProviderOutcome.TransientFailureStatus;
+    private const string CompletedPhase = "completed";
+    private const string EnhancedLrcOutput = "enhanced-lrc";
+    private const string PlainTextOutput = "plain-text";
+    private const string AcceptHeader = "Accept";
+    private const string AcceptLanguageHeader = "Accept-Language";
+    private const string DefaultAcceptLanguage = "en-US,en;q=0.9";
+    private const string CookieHeader = "Cookie";
+    private const string DurationPropertyName = "duration";
+    private const string MusixmatchUserTokenField = "usertoken";
 
     /// <summary>
     /// Named client for the public Apple Music lyrics API. Its own timeout is only a backstop;
@@ -206,6 +218,7 @@ public class LyricsService
     private static readonly string SpotifyOpenRootUrl = BuildRootUrl("open.spotify.com");
     private static readonly string DeezerPipeApiUrl = BuildUrl("pipe.deezer.com", "/api/");
     private static readonly string DeezerGwUserDataUrl = BuildUrl("www.deezer.com", "/ajax/gw-light.php?method=deezer.getUserData&input=3&api_version=1.0&api_token=null");
+    private static readonly string BetterLyricsApiUrl = BuildUrl("lyrics-api.boidu.dev", "/getLyrics");
     private static readonly IReadOnlyList<string> DefaultLyricsProviderOrder = LyricsProviderRegistry.DefaultOrder;
     private static readonly string[] YouLyPlusServers =
     [
@@ -215,6 +228,10 @@ public class LyricsService
         "https://lyricsplus.prjktla.workers.dev",
         "https://lyricsplus-seven.vercel.app",
         "https://lyrics-plus-backend.vercel.app"
+    ];
+    private static readonly string[] AppleIdentityUrlKeys =
+    [
+        "apple_track_id", "apple_id", "appleid", "apple", "apple_url", "source_url"
     ];
     private static readonly ConcurrentDictionary<string, CachedLyricsResult> ProviderResultCache =
         new(StringComparer.Ordinal);
@@ -246,8 +263,18 @@ public class LyricsService
         return $"{BuildAuthorityUrl(host)}{pathAndQuery}";
     }
 
+    private readonly record struct LyricsProgressUpdate(
+        string Phase,
+        string? Provider,
+        string? Outcome,
+        string? Detail,
+        bool Incomplete);
+
     private sealed class LyricsResolutionState
     {
+        public LyricsOutputRequirements Requirements { get; set; }
+        public Func<LyricsResolutionProgress, CancellationToken, ValueTask>? Progress { get; set; }
+        public TimeSpan ProviderBudget { get; set; }
         public string? Arl { get; set; }
         public string? TtmlFallback { get; set; }
         public LyricsSourceFormat TtmlFallbackSourceFormat { get; set; } = LyricsSourceFormat.Unknown;
@@ -315,14 +342,14 @@ public class LyricsService
         Func<LyricsResolutionProgress, CancellationToken, ValueTask>? progress,
         CancellationToken cancellationToken = default)
     {
-        return await ResolveLyricsCoreAsync(track, settings, providerOptions, progress, cancellationToken,
-            TimeSpan.FromSeconds(120), TimeSpan.FromSeconds(30));
+        return await ResolveLyricsCoreAsync(track, settings, providerOptions, progress,
+            TimeSpan.FromSeconds(120), TimeSpan.FromSeconds(30), cancellationToken);
     }
 
     private async Task<LyricsResolutionResult> ResolveLyricsCoreAsync(
         Track track, DeezSpoTagSettings settings, LyricsProviderOptions? providerOptions,
         Func<LyricsResolutionProgress, CancellationToken, ValueTask>? progress,
-        CancellationToken cancellationToken, TimeSpan totalBudget, TimeSpan providerBudget)
+        TimeSpan totalBudget, TimeSpan providerBudget, CancellationToken cancellationToken)
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         deadline.CancelAfter(totalBudget);
@@ -333,70 +360,118 @@ public class LyricsService
             return EmptyResolution(plan, "Track is required");
         }
 
-        var shouldFetch = ShouldHandleLyricsBySettings(settings);
-        if (!shouldFetch)
+        if (!ShouldHandleLyricsBySettings(settings))
         {
             return EmptyResolution(plan, null);
         }
 
         var outputRequirements = ResolveOutputRequirements(settings);
         var providers = ResolveLyricsProvidersForDownload(settings, providerOptions?.PeerLyricsPath);
-
-        var state = new LyricsResolutionState();
-        await ReportProgressAsync(progress, "started", null, null, outputRequirements, state, null, false, cancellationToken);
-
-        foreach (var round in BuildCapabilityRounds(outputRequirements, providers, plan.TypeOrder))
+        var state = new LyricsResolutionState
         {
-            if (!ShouldEnterRound(round.Round, outputRequirements)
+            Requirements = outputRequirements,
+            Progress = progress,
+            ProviderBudget = providerBudget
+        };
+        await ReportProgressAsync(progress, new LyricsProgressUpdate("started", null, null, null, false),
+            outputRequirements, state, cancellationToken);
+
+        var rounds = BuildCapabilityRounds(outputRequirements, providers, plan.TypeOrder);
+        await ExecuteCapabilityRoundsAsync(rounds, track, settings, providerOptions, state, deadline.Token, cancellationToken);
+
+        cancellationToken.ThrowIfCancellationRequested();
+        if (deadline.IsCancellationRequested)
+        {
+            foreach (var unattempted in providers.Except(state.ProvidersAttempted, StringComparer.OrdinalIgnoreCase))
+            {
+                state.ProviderOutcomes.Add(new LyricsProviderOutcome(unattempted, TransientFailureStatus,
+                    "Lyrics resolution deadline exceeded before this provider could be attempted."));
+            }
+        }
+
+        return await CompleteResolutionAsync(state, plan, outputRequirements, progress, cancellationToken);
+    }
+
+    private async Task ExecuteCapabilityRoundsAsync(
+        List<LyricsRoundPlan> rounds,
+        Track track,
+        DeezSpoTagSettings settings,
+        LyricsProviderOptions? providerOptions,
+        LyricsResolutionState state,
+        CancellationToken deadlineToken,
+        CancellationToken cancellationToken)
+    {
+        foreach (var round in rounds)
+        {
+            if (!ShouldEnterRound(round.Round, state.Requirements)
                 || (round.Round == LyricsCapabilityRound.PlainText
-                    && HasResolvedRichOutput(outputRequirements, state.ResolvedLyrics))
+                    && HasResolvedRichOutput(state.Requirements, state.ResolvedLyrics))
                 || IsRoundSatisfied(round.Round, state.ResolvedLyrics))
             {
                 continue;
             }
 
             state.CurrentRound = round.Round;
-            await ReportProgressAsync(progress, "round-started", null, null, outputRequirements, state,
-                round.Goal, false, cancellationToken);
+            await ReportProgressAsync(state.Progress, new LyricsProgressUpdate("round-started", null, null, round.Goal, false),
+                state.Requirements, state, cancellationToken);
+            await ExecuteRoundProvidersAsync(round, track, settings, providerOptions, state, deadlineToken, cancellationToken);
+        }
+    }
 
-            foreach (var provider in FilterRoundProviders(round, state.ProvidersAttempted))
+    private async Task ExecuteRoundProvidersAsync(
+        LyricsRoundPlan round,
+        Track track,
+        DeezSpoTagSettings settings,
+        LyricsProviderOptions? providerOptions,
+        LyricsResolutionState state,
+        CancellationToken deadlineToken,
+        CancellationToken cancellationToken)
+    {
+        foreach (var provider in FilterRoundProviders(round, state.ProvidersAttempted))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (deadlineToken.IsCancellationRequested)
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                if (deadline.IsCancellationRequested) break;
-                state.ProvidersAttempted.Add(provider);
-                await ReportProgressAsync(progress, "provider-started", provider, null, outputRequirements, state, null, false, cancellationToken);
-                var providerLyrics = await TryResolveProviderSafelyAsync(provider, track, settings, providerOptions, state, deadline.Token, cancellationToken, providerBudget);
-                var providerOutcome = state.ProviderOutcomes.LastOrDefault(outcome =>
-                    string.Equals(outcome.Provider, provider, StringComparison.OrdinalIgnoreCase));
-                if (providerLyrics == null || !providerLyrics.IsLoaded())
-                {
-                    await ReportProgressAsync(progress, "provider-completed", provider, providerOutcome?.Status,
-                        outputRequirements, state, providerOutcome?.Detail, false, cancellationToken);
-                    continue;
-                }
+                break;
+            }
 
-                MergeProviderLyrics(state, providerLyrics, provider);
-                await ReportProgressAsync(progress, "provider-completed", provider, providerOutcome?.Status,
-                    outputRequirements, state, providerOutcome?.Detail, false, cancellationToken);
+            state.ProvidersAttempted.Add(provider);
+            await ReportProgressAsync(state.Progress, new LyricsProgressUpdate("provider-started", provider, null, null, false),
+                state.Requirements, state, cancellationToken);
+            var providerLyrics = await TryResolveProviderSafelyAsync(
+                provider, track, settings, providerOptions, state, deadlineToken, cancellationToken);
+            var providerOutcome = state.ProviderOutcomes.LastOrDefault(outcome =>
+                string.Equals(outcome.Provider, provider, StringComparison.OrdinalIgnoreCase));
+            if (providerLyrics == null || !providerLyrics.IsLoaded())
+            {
+                await ReportProgressAsync(state.Progress,
+                    new LyricsProgressUpdate("provider-completed", provider, providerOutcome?.Status, providerOutcome?.Detail, false),
+                    state.Requirements, state, cancellationToken);
+                continue;
+            }
 
-                // The round stops at its first success so the remaining providers in the tier
-                // are never called. A round satisfied here may still leave later rounds needed
-                // for other requested outputs, so the loop continues rather than returning.
-                if (IsRoundSatisfied(round.Round, state.ResolvedLyrics))
-                {
-                    break;
-                }
+            MergeProviderLyrics(state, providerLyrics, provider);
+            await ReportProgressAsync(state.Progress,
+                new LyricsProgressUpdate("provider-completed", provider, providerOutcome?.Status, providerOutcome?.Detail, false),
+                state.Requirements, state, cancellationToken);
+
+            // The round stops at its first success so the remaining providers in the tier
+            // are never called. A round satisfied here may still leave later rounds needed
+            // for other requested outputs, so the loop continues rather than returning.
+            if (IsRoundSatisfied(round.Round, state.ResolvedLyrics))
+            {
+                break;
             }
         }
+    }
 
-        cancellationToken.ThrowIfCancellationRequested();
-        if (deadline.IsCancellationRequested)
-        {
-            foreach (var unattempted in providers.Except(state.ProvidersAttempted, StringComparer.OrdinalIgnoreCase))
-                state.ProviderOutcomes.Add(new LyricsProviderOutcome(unattempted, "transient-failure",
-                    "Lyrics resolution deadline exceeded before this provider could be attempted."));
-        }
-
+    private async Task<LyricsResolutionResult> CompleteResolutionAsync(
+        LyricsResolutionState state,
+        LyricsResolutionPlan plan,
+        LyricsOutputRequirements outputRequirements,
+        Func<LyricsResolutionProgress, CancellationToken, ValueTask>? progress,
+        CancellationToken cancellationToken)
+    {
         if (state.ResolvedLyrics?.IsLoaded() == true)
         {
             if (!string.IsNullOrWhiteSpace(state.TtmlFallback) && string.IsNullOrWhiteSpace(state.ResolvedLyrics.TtmlLyrics))
@@ -408,46 +483,43 @@ public class LyricsService
             if (ShouldReturnResolvedLyrics(state, outputRequirements, requireAllRequestedRichLyrics: false))
             {
                 var completed = BuildResolutionResult(state, plan, outputRequirements, null);
-                await ReportProgressAsync(progress, "completed", null, null, outputRequirements, state,
-                    completed.Error, completed.Incomplete, cancellationToken);
+                await ReportProgressAsync(progress,
+                    new LyricsProgressUpdate(CompletedPhase, null, null, completed.Error, completed.Incomplete),
+                    outputRequirements, state, cancellationToken);
                 return completed;
             }
         }
 
         if (!string.IsNullOrWhiteSpace(state.TtmlFallback) && outputRequirements.WantsTtmlLyrics)
         {
-            var lyrics = new LyricsSource
+            state.ResolvedLyrics = new LyricsSource
             {
                 TtmlLyrics = state.TtmlFallback,
                 TtmlLyricsSourceFormat = state.TtmlFallbackSourceFormat
             };
-            state.ResolvedLyrics = lyrics;
             var completed = BuildResolutionResult(state, plan, outputRequirements, null);
-            await ReportProgressAsync(progress, "completed", null, null, outputRequirements, state,
-                completed.Error, completed.Incomplete, cancellationToken);
+            await ReportProgressAsync(progress,
+                new LyricsProgressUpdate(CompletedPhase, null, null, completed.Error, completed.Incomplete),
+                outputRequirements, state, cancellationToken);
             return completed;
         }
 
         var error = state.DeezerAttempted && state.DeezerMissingAuth && string.IsNullOrEmpty(state.Arl)
             ? "No ARL available for lyrics fetching"
             : "No lyrics available from configured providers";
-
         state.ResolvedLyrics = LyricsNew.CreateError(error);
         var unavailable = BuildResolutionResult(state, plan, outputRequirements, error);
-        await ReportProgressAsync(progress, "completed", null, null, outputRequirements, state,
-            unavailable.Error, unavailable.Incomplete, cancellationToken);
+        await ReportProgressAsync(progress,
+            new LyricsProgressUpdate(CompletedPhase, null, null, unavailable.Error, unavailable.Incomplete),
+            outputRequirements, state, cancellationToken);
         return unavailable;
     }
 
     private static async ValueTask ReportProgressAsync(
         Func<LyricsResolutionProgress, CancellationToken, ValueTask>? callback,
-        string phase,
-        string? provider,
-        string? outcome,
+        LyricsProgressUpdate update,
         LyricsOutputRequirements requirements,
         LyricsResolutionState state,
-        string? detail,
-        bool incomplete,
         CancellationToken cancellationToken)
     {
         if (callback == null)
@@ -456,7 +528,7 @@ public class LyricsService
         }
 
         var progressRequirements = requirements;
-        if (phase != "completed"
+        if (update.Phase != CompletedPhase
             && requirements.WantsEnhancedSynchronizedLyrics
             && state.CurrentRound is not (LyricsCapabilityRound.LineSynchronizedLrc or LyricsCapabilityRound.PlainText))
         {
@@ -466,42 +538,47 @@ public class LyricsService
         var requested = DescribeRequestedOutputs(requirements).ToList();
         if (requirements.WantsEnhancedSynchronizedLyrics
             && HasResolvedLrcOutput(progressRequirements, state.ResolvedLyrics)
-            && !state.ResolvedLyrics!.HasEnhancedSynchronizedLyrics())
+            && state.ResolvedLyrics is { } resolvedLyrics
+            && !resolvedLyrics.HasEnhancedSynchronizedLyrics())
         {
-            requested.Remove("enhanced-lrc");
+            requested.Remove(EnhancedLrcOutput);
             requested.Add("line-lrc");
         }
         if (requirements.WantsPlainLyrics
             && requirements.WantsRichLyrics
             && !HasResolvedRichOutput(requirements, state.ResolvedLyrics)
-            && (state.CurrentRound == LyricsCapabilityRound.PlainText || phase == "completed"))
+            && (state.CurrentRound == LyricsCapabilityRound.PlainText || update.Phase == CompletedPhase))
         {
-            requested.Add("plain-text");
+            requested.Add(PlainTextOutput);
         }
         var resolved = DescribeResolvedOutputs(progressRequirements, state.ResolvedLyrics)
             .Where(output => requested.Contains(output, StringComparer.OrdinalIgnoreCase)).ToArray();
         var remaining = requested.Except(resolved, StringComparer.OrdinalIgnoreCase).ToArray();
         var formats = DescribeResolvedFormats(progressRequirements, state.ResolvedLyrics)
-            .Where(format => format != "txt" || requested.Contains("plain-text", StringComparer.OrdinalIgnoreCase)).ToArray();
+            .Where(format => format != "txt" || requested.Contains(PlainTextOutput, StringComparer.OrdinalIgnoreCase)).ToArray();
+        var lrcTiming = HasResolvedLrcOutput(progressRequirements, state.ResolvedLyrics)
+            ? DescribeProgressLrcTiming(requirements, state.ResolvedLyrics)
+            : null;
         await callback(new LyricsResolutionProgress(
-            phase,
-            provider,
-            outcome,
+            update.Phase,
+            update.Provider,
+            update.Outcome,
             requested,
             resolved,
             remaining,
-            DeezSpoTag.Core.Security.LogSanitizer.OneLine(detail),
-            incomplete)
+            DeezSpoTag.Core.Security.LogSanitizer.OneLine(update.Detail),
+            update.Incomplete)
         {
-            LookupGoal = phase == "provider-started" && state.CurrentRound is { } round
+            LookupGoal = update.Phase == "provider-started" && state.CurrentRound is { } round
                 ? DescribeRoundGoal(round)
                 : null,
             ResolvedFormats = formats,
-            LrcTiming = HasResolvedLrcOutput(progressRequirements, state.ResolvedLyrics)
-                ? (requirements.WantsEnhancedSynchronizedLyrics ? DescribeResolvedLrcTiming(state.ResolvedLyrics) : "line")
-                : null
+            LrcTiming = lrcTiming
         }, cancellationToken);
     }
+
+    private static string? DescribeProgressLrcTiming(LyricsOutputRequirements requirements, LyricsBase? lyrics)
+        => requirements.WantsEnhancedSynchronizedLyrics ? DescribeResolvedLrcTiming(lyrics) : "line";
 
     private static string? DescribeResolvedLrcTiming(LyricsBase? lyrics)
     {
@@ -549,9 +626,9 @@ public class LyricsService
     {
         var outputs = new List<string>(4);
         if (requirements.WantsTtmlLyrics) outputs.Add("word-ttml");
-        if (requirements.WantsEnhancedSynchronizedLyrics) outputs.Add("enhanced-lrc");
+        if (requirements.WantsEnhancedSynchronizedLyrics) outputs.Add(EnhancedLrcOutput);
         else if (requirements.WantsLrcLyrics) outputs.Add("line-lrc");
-        if (requirements.WantsPlainLyrics && !requirements.WantsRichLyrics) outputs.Add("plain-text");
+        if (requirements.WantsPlainLyrics && !requirements.WantsRichLyrics) outputs.Add(PlainTextOutput);
         return outputs.ToArray();
     }
 
@@ -562,11 +639,11 @@ public class LyricsService
         if (HasResolvedLrcOutput(requirements, lyrics))
         {
             outputs.Add(requirements.WantsEnhancedSynchronizedLyrics && lyrics!.HasEnhancedSynchronizedLyrics()
-                ? "enhanced-lrc" : "line-lrc");
+                ? EnhancedLrcOutput : "line-lrc");
         }
         if (!HasResolvedRichOutput(requirements, lyrics)
             && requirements.WantsPlainLyrics
-            && !string.IsNullOrWhiteSpace(lyrics?.UnsyncedLyrics)) outputs.Add("plain-text");
+            && !string.IsNullOrWhiteSpace(lyrics?.UnsyncedLyrics)) outputs.Add(PlainTextOutput);
         return outputs.ToArray();
     }
 
@@ -628,11 +705,10 @@ public class LyricsService
         LyricsProviderOptions? providerOptions,
         LyricsResolutionState state,
         CancellationToken cancellationToken,
-        CancellationToken callerToken,
-        TimeSpan providerBudget)
+        CancellationToken callerToken)
     {
         using var providerDeadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        providerDeadline.CancelAfter(providerBudget);
+        providerDeadline.CancelAfter(state.ProviderBudget);
         cancellationToken = providerDeadline.Token;
         var started = Stopwatch.GetTimestamp();
         try
@@ -662,7 +738,7 @@ public class LyricsService
         }
         catch (OperationCanceledException ex)
         {
-            state.ProviderOutcomes.Add(new LyricsProviderOutcome(provider, "transient-failure", ex.Message));
+            state.ProviderOutcomes.Add(new LyricsProviderOutcome(provider, TransientFailureStatus, ex.Message));
             _logger.LogWarning(
                 ex,
                 "Lyrics provider {Provider} timed out for track {TrackId}, advancing to next provider",
@@ -673,12 +749,12 @@ public class LyricsService
         catch (HttpRequestException ex) when (ex.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
         {
             state.ProviderOutcomes.Add(new LyricsProviderOutcome(provider, "authentication-failure", ex.Message));
-            _logger.LogWarning("Lyrics provider {Provider} authentication failed with HTTP {StatusCode}.", provider, (int)ex.StatusCode.Value);
+            _logger.LogWarning(ex, "Lyrics provider {Provider} authentication failed with HTTP {StatusCode}.", provider, (int)ex.StatusCode.Value);
             return null;
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            state.ProviderOutcomes.Add(new LyricsProviderOutcome(provider, "transient-failure", ex.Message));
+            state.ProviderOutcomes.Add(new LyricsProviderOutcome(provider, TransientFailureStatus, ex.Message));
             _logger.LogWarning(
                 ex,
                 "Lyrics provider {Provider} threw an exception for track {TrackId}, advancing to next provider",
@@ -688,8 +764,11 @@ public class LyricsService
         }
         finally
         {
-            _logger.LogInformation("Lyrics provider {Provider} finished in {ElapsedMs} ms (budget {BudgetMs} ms).",
-                provider, (long)Stopwatch.GetElapsedTime(started).TotalMilliseconds, (long)providerBudget.TotalMilliseconds);
+            if (_logger.IsEnabled(LogLevel.Information))
+            {
+                _logger.LogInformation("Lyrics provider {Provider} finished in {ElapsedMs} ms (budget {BudgetMs} ms).",
+                    provider, (long)Stopwatch.GetElapsedTime(started).TotalMilliseconds, (long)state.ProviderBudget.TotalMilliseconds);
+            }
         }
     }
 
@@ -699,7 +778,7 @@ public class LyricsService
         LyricsResolutionState state)
     {
         var error = lyrics?.ErrorMessage ?? string.Empty;
-        if (error.Contains("deadline", StringComparison.OrdinalIgnoreCase)) return "transient-failure";
+        if (error.Contains("deadline", StringComparison.OrdinalIgnoreCase)) return TransientFailureStatus;
         if (lyrics?.IsLoaded() == true)
         {
             return "resolved";
@@ -796,7 +875,7 @@ public class LyricsService
     /// cannot serve a round's goal are excluded, and rounds left without any provider are
     /// dropped so the caller never enters a round it cannot satisfy.
     /// </summary>
-    private static IReadOnlyList<LyricsRoundPlan> BuildCapabilityRounds(
+    private static List<LyricsRoundPlan> BuildCapabilityRounds(
         LyricsOutputRequirements requirements,
         IReadOnlyList<string> orderedProviders,
         string? typeOrder = null)
@@ -813,7 +892,7 @@ public class LyricsService
         // their position; a null/blank order keeps the legacy declaration order so a
         // legacy caller keeps today's behavior exactly.
         var allRounds = Enum.GetValues<LyricsCapabilityRound>();
-        var rounds = new List<LyricsRoundPlan>(4);
+        var rounds = new List<LyricsRoundPlan>(requirements.WantsRichLyrics ? 4 : 1);
         var planned = new HashSet<LyricsCapabilityRound>();
         var effectiveTypeOrder = string.IsNullOrWhiteSpace(typeOrder)
             ? null
@@ -849,7 +928,7 @@ public class LyricsService
     {
         "ttml-lyrics" => LyricsCapabilityRound.NativeTtml,
         "syllable-lyrics" => LyricsCapabilityRound.WordSynchronizedLrc,
-        "lyrics" or "synced-lyrics" => LyricsCapabilityRound.LineSynchronizedLrc,
+        LyricsType or "synced-lyrics" => LyricsCapabilityRound.LineSynchronizedLrc,
         "unsynced-lyrics" => LyricsCapabilityRound.PlainText,
         _ => null
     };
@@ -861,7 +940,7 @@ public class LyricsService
     /// </summary>
     private static IReadOnlyList<string> FilterRoundProviders(
         LyricsRoundPlan round,
-        IReadOnlyCollection<string> alreadyAttempted)
+        List<string> alreadyAttempted)
     {
         if (alreadyAttempted.Count == 0)
         {
@@ -888,7 +967,7 @@ public class LyricsService
             LyricsCapabilityRound.WordSynchronizedLrc => "word-timed LRC",
             LyricsCapabilityRound.LineSynchronizedLrc => "line-synced LRC",
             LyricsCapabilityRound.PlainText => "plain lyrics",
-            _ => "lyrics"
+            _ => LyricsType
         };
 
     /// <summary>
@@ -976,13 +1055,13 @@ public class LyricsService
                 DeezerProvider,
                 track,
                 settings,
-                () => TryResolveDeezerProviderLyricsAsync(track, settings, state, cancellationToken)),
+                () => TryResolveDeezerProviderLyricsAsync(track, state, cancellationToken)),
             SpotifyProvider => await ResolveCachedProviderLyricsAsync(
                 SpotifyProvider,
                 track,
                 settings,
                 () => ResolveLoadedLyricsOrNullAsync(
-                    () => ResolveSpotifyLyricsAsync(track, settings, cancellationToken))),
+                    () => ResolveSpotifyLyricsAsync(track, cancellationToken))),
             LrclibProvider => await ResolveCachedProviderLyricsAsync(
                 LrclibProvider,
                 track,
@@ -1163,7 +1242,6 @@ public class LyricsService
 
     private async Task<LyricsBase?> TryResolveDeezerProviderLyricsAsync(
         Track track,
-        DeezSpoTagSettings settings,
         LyricsResolutionState state,
         CancellationToken cancellationToken)
     {
@@ -1555,15 +1633,9 @@ public class LyricsService
             return track.SourceId.Trim();
         }
 
-        foreach (var resolved in EnumerateAppleIdentityCandidates(track)
+        return EnumerateAppleIdentityCandidates(track)
             .Select(value => AppleIdParser.Resolve(value, value))
-            .Where(resolved => !string.IsNullOrWhiteSpace(resolved)
-                && long.TryParse(resolved, out _)))
-        {
-            return resolved;
-        }
-
-        return null;
+            .FirstOrDefault(resolved => !string.IsNullOrWhiteSpace(resolved) && long.TryParse(resolved, out _));
     }
 
     private static IEnumerable<string> EnumerateAppleIdentityCandidates(Track track)
@@ -1578,14 +1650,14 @@ public class LyricsService
             yield break;
         }
 
-        foreach (var value in new[] { "apple_track_id", "apple_id", "appleid", "apple", "apple_url", "source_url" }
+        foreach (var value in AppleIdentityUrlKeys
             .Select(key => track.Urls.TryGetValue(key, out var candidate)
                 && !string.IsNullOrWhiteSpace(candidate)
                 ? candidate
                 : null)
-            .Where(value => value is not null))
+            .OfType<string>())
         {
-            yield return value!;
+            yield return value;
         }
     }
 
@@ -1594,6 +1666,11 @@ public class LyricsService
     /// timeout so a stalled public host cannot hold up the remaining capability rounds, and logs
     /// the observed latency so the configured budget can be tuned from real measurements.
     /// </summary>
+    private readonly record struct PublicLyricsFetchResult(
+        string? Body,
+        HttpRequestException? Failure,
+        TimeSpan? RetryAfter);
+
     private async Task<string?> FetchPublicLyricsBodyAsync(
         string url,
         string source,
@@ -1610,54 +1687,96 @@ public class LyricsService
             for (var attempt = 1; attempt <= 3; attempt++)
             {
                 timeoutCts.Token.ThrowIfCancellationRequested();
-                HttpRequestException? failure;
-                TimeSpan? retryAfter = null;
-                try
+                var result = await TryFetchPublicLyricsOnceAsync(client, url, cancellationToken, timeoutCts.Token);
+                var failure = result.Failure;
+                if (failure == null)
                 {
-                    using var request = new HttpRequestMessage(HttpMethod.Get, url);
-                    request.Headers.TryAddWithoutValidation(UserAgentHeader, DefaultSpotifyWebPlayerUserAgent);
-                    request.Headers.TryAddWithoutValidation("Accept", $"{ApplicationJson}, text/plain, application/xml, text/xml");
-                    using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeoutCts.Token);
-                    cancellationToken.ThrowIfCancellationRequested();
-                    if (response.IsSuccessStatusCode)
-                        return await response.Content.ReadAsStringAsync(timeoutCts.Token);
-                    if (response.StatusCode == HttpStatusCode.NotFound) return null;
-
-                    failure = new HttpRequestException(
-                        $"Apple public lyrics request failed with HTTP {(int)response.StatusCode}.", null, response.StatusCode);
-                    if (response.StatusCode is not (HttpStatusCode.RequestTimeout or HttpStatusCode.TooManyRequests
-                        or HttpStatusCode.InternalServerError or HttpStatusCode.BadGateway
-                        or HttpStatusCode.ServiceUnavailable or HttpStatusCode.GatewayTimeout))
-                        throw failure;
-
-                    retryAfter = response.Headers.RetryAfter?.Delta;
-                    if (retryAfter == null && response.Headers.RetryAfter?.Date is { } retryDate)
-                        retryAfter = retryDate - DateTimeOffset.UtcNow;
-                }
-                catch (HttpRequestException ex) when (ex.StatusCode == null)
-                {
-                    failure = new HttpRequestException("Apple public lyrics transport request failed.", ex);
+                    return result.Body;
                 }
 
-                if (attempt == 3) throw failure;
+                if (attempt == 3)
+                {
+                    throw failure;
+                }
+
                 var delay = TimeSpan.FromMilliseconds(attempt == 1 ? 250 : 500);
-                if (retryAfter > delay) delay = retryAfter.Value;
+                if (result.RetryAfter > delay)
+                {
+                    delay = result.RetryAfter.Value;
+                }
+
                 var remaining = timeout - Stopwatch.GetElapsedTime(startedAt);
-                if (delay >= remaining) throw failure;
-                _logger.LogDebug("Retrying public Apple lyrics after temporary failure; attempt {Attempt} of 3 for {Source}.", attempt + 1, sourceName);
+                if (delay >= remaining)
+                {
+                    throw failure;
+                }
+
+                _logger.LogDebug("Retrying public Apple lyrics for {Source} ({SourceName}); attempt {Attempt} of 3.",
+                    source, sourceName, attempt + 1);
                 await Task.Delay(delay, timeoutCts.Token);
             }
             throw new InvalidOperationException("Apple public lyrics attempts exhausted.");
         }
         finally
         {
-            var elapsed = Stopwatch.GetElapsedTime(startedAt);
-            _logger.LogInformation("Apple public lyrics lookup for {Source} finished in {ElapsedMs} ms (budget {BudgetMs} ms).",
-                sourceName, (long)elapsed.TotalMilliseconds, (long)timeout.TotalMilliseconds);
+            if (_logger.IsEnabled(LogLevel.Information))
+            {
+                var elapsed = Stopwatch.GetElapsedTime(startedAt);
+                _logger.LogInformation("Apple public lyrics lookup for {Source} ({SourceName}) finished in {ElapsedMs} ms (budget {BudgetMs} ms).",
+                    source, sourceName, (long)elapsed.TotalMilliseconds, (long)timeout.TotalMilliseconds);
+            }
         }
     }
 
-    private static LyricsBase ParsePaxsenixLyricsPayload(
+    private static async Task<PublicLyricsFetchResult> TryFetchPublicLyricsOnceAsync(
+        HttpClient client,
+        string url,
+        CancellationToken callerToken,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Get, url);
+            request.Headers.TryAddWithoutValidation(UserAgentHeader, DefaultSpotifyWebPlayerUserAgent);
+            request.Headers.TryAddWithoutValidation(AcceptHeader, $"{ApplicationJson}, text/plain, application/xml, text/xml");
+            using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+            callerToken.ThrowIfCancellationRequested();
+            if (response.IsSuccessStatusCode)
+            {
+                return new PublicLyricsFetchResult(await response.Content.ReadAsStringAsync(cancellationToken), null, null);
+            }
+            if (response.StatusCode == HttpStatusCode.NotFound)
+            {
+                return new PublicLyricsFetchResult(null, null, null);
+            }
+
+            var failure = new HttpRequestException(
+                $"Apple public lyrics request failed with HTTP {(int)response.StatusCode}.", null, response.StatusCode);
+            if (response.StatusCode is not (HttpStatusCode.RequestTimeout or HttpStatusCode.TooManyRequests
+                or HttpStatusCode.InternalServerError or HttpStatusCode.BadGateway
+                or HttpStatusCode.ServiceUnavailable or HttpStatusCode.GatewayTimeout))
+            {
+                throw failure;
+            }
+
+            var retryAfter = response.Headers.RetryAfter?.Delta;
+            if (retryAfter == null && response.Headers.RetryAfter?.Date is { } retryDate)
+            {
+                retryAfter = retryDate - DateTimeOffset.UtcNow;
+            }
+
+            return new PublicLyricsFetchResult(null, failure, retryAfter);
+        }
+        catch (HttpRequestException ex) when (ex.StatusCode == null)
+        {
+            return new PublicLyricsFetchResult(
+                null,
+                new HttpRequestException("Apple public lyrics transport request failed.", ex),
+                null);
+        }
+    }
+
+    private static LyricsSource ParsePaxsenixLyricsPayload(
         JsonElement root,
         DeezSpoTagSettings? settings = null)
     {
@@ -1704,7 +1823,7 @@ public class LyricsService
         return lyrics;
     }
 
-    private static LyricsBase BuildLyricsFromAppleTtml(
+    private static LyricsSource BuildLyricsFromAppleTtml(
         string ttml,
         DeezSpoTagSettings? settings)
     {
@@ -1756,16 +1875,21 @@ public class LyricsService
                 }
                 break;
             case JsonValueKind.Array:
+                return TryFindStringInArray(element, namePredicate, out value);
+        }
+
+        return false;
+    }
+
+    private static bool TryFindStringInArray(JsonElement element, Func<string, bool> namePredicate, out string value)
+    {
+        value = string.Empty;
+        var items = element.EnumerateArray();
+        while (items.MoveNext())
+        {
+            if (TryFindStringByName(items.Current, namePredicate, out value))
             {
-                var items = element.EnumerateArray();
-                while (items.MoveNext())
-                {
-                    if (TryFindStringByName(items.Current, namePredicate, out value))
-                    {
-                        return true;
-                    }
-                }
-                break;
+                return true;
             }
         }
 
@@ -1777,42 +1901,67 @@ public class LyricsService
         values = new List<string>();
         if (element.ValueKind == JsonValueKind.Object)
         {
-            foreach (var property in element.EnumerateObject())
+            return TryFindStringArrayInObject(element, namePredicate, out values);
+        }
+        if (element.ValueKind == JsonValueKind.Array)
+        {
+            return TryFindStringArrayInArray(element, namePredicate, out values);
+        }
+
+        return false;
+    }
+
+    private static bool TryFindStringArrayInObject(
+        JsonElement element,
+        Func<string, bool> namePredicate,
+        out List<string> values)
+    {
+        values = new List<string>();
+        foreach (var property in element.EnumerateObject())
+        {
+            if (namePredicate(property.Name) && property.Value.ValueKind == JsonValueKind.Array)
             {
-                if (namePredicate(property.Name) && property.Value.ValueKind == JsonValueKind.Array)
+                var lines = ReadStringArray(property.Value);
+                if (lines.Count > 0)
                 {
-                    var lines = property.Value.EnumerateArray()
-                        .Where(static item => item.ValueKind == JsonValueKind.String)
-                        .Select(static item => item.GetString())
-                        .Where(static line => !string.IsNullOrWhiteSpace(line))
-                        .Cast<string>()
-                        .ToList();
-                    if (lines.Count > 0)
-                    {
-                        values = lines;
-                        return true;
-                    }
-                }
-                if (TryFindStringArrayByName(property.Value, namePredicate, out values))
-                {
+                    values = lines;
                     return true;
                 }
             }
-        }
-        else if (element.ValueKind == JsonValueKind.Array)
-        {
-            var items = element.EnumerateArray();
-            while (items.MoveNext())
+            if (TryFindStringArrayByName(property.Value, namePredicate, out values))
             {
-                if (TryFindStringArrayByName(items.Current, namePredicate, out values))
-                {
-                    return true;
-                }
+                return true;
             }
         }
 
         return false;
     }
+
+    private static bool TryFindStringArrayInArray(
+        JsonElement element,
+        Func<string, bool> namePredicate,
+        out List<string> values)
+    {
+        values = new List<string>();
+        var items = element.EnumerateArray();
+        while (items.MoveNext())
+        {
+            if (TryFindStringArrayByName(items.Current, namePredicate, out values))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static List<string> ReadStringArray(JsonElement element)
+        => element.EnumerateArray()
+            .Where(static item => item.ValueKind == JsonValueKind.String)
+            .Select(static item => item.GetString())
+            .OfType<string>()
+            .Where(static line => !string.IsNullOrWhiteSpace(line))
+            .ToList();
 
     private static bool IsTtmlPropertyName(string name)
     {
@@ -1829,7 +1978,7 @@ public class LyricsService
     private static bool IsPlainLyricsPropertyName(string name)
     {
         var normalized = NormalizeJsonName(name);
-        return normalized is "lyrics" or "plainlyrics" or "unsyncedlyrics" or "unsynced" or "text";
+        return normalized is LyricsType or "plainlyrics" or "unsyncedlyrics" or "unsynced" or "text";
     }
 
     private static string NormalizeJsonName(string name)
@@ -1842,7 +1991,7 @@ public class LyricsService
     {
         var trimmed = value.TrimStart();
         return LooksLikeTtml(value)
-               && (trimmed.StartsWith("<", StringComparison.Ordinal)
+               && (trimmed.StartsWith('<')
                    || trimmed.StartsWith("<?xml", StringComparison.OrdinalIgnoreCase));
     }
 
@@ -1879,7 +2028,7 @@ public class LyricsService
         return lines;
     }
 
-    private async Task<LyricsBase?> ResolveCachedProviderLyricsAsync(
+    private static async Task<LyricsBase?> ResolveCachedProviderLyricsAsync(
         string provider,
         Track track,
         DeezSpoTagSettings settings,
@@ -2023,7 +2172,7 @@ public class LyricsService
         try
         {
             var root = AppDataPathResolver.GetDefaultWorkersDataDir();
-            return Path.Join(root, "cache", "lyrics", $"{cacheKey}.json");
+            return Path.Join(root, "cache", LyricsType, $"{cacheKey}.json");
         }
         catch (Exception ex) when (DeezSpoTag.Core.Diagnostics.ExpectedExceptionPolicy.IsRecoverable(ex))
         {
@@ -2072,7 +2221,7 @@ public class LyricsService
         };
     }
 
-    private static LyricsBase CloneLyrics(LyricsBase source)
+    private static LyricsSource CloneLyrics(LyricsBase source)
     {
         return new LyricsSource
         {
@@ -2128,7 +2277,7 @@ public class LyricsService
         using var request = new HttpRequestMessage(
             HttpMethod.Get,
             BuildLyricsProviderUri(
-                "https://lyrics-api.boidu.dev/getLyrics",
+                BetterLyricsApiUrl,
                 track,
                 artist,
                 ("s", track.Title),
@@ -2260,7 +2409,7 @@ public class LyricsService
             artist,
             ("title", track.Title),
             ("artist", artist),
-            ("duration", track.Duration > 0 ? track.Duration.ToString(CultureInfo.InvariantCulture) : null),
+            (DurationPropertyName, track.Duration > 0 ? track.Duration.ToString(CultureInfo.InvariantCulture) : null),
             ("album", track.Album?.Title),
             ("id", string.IsNullOrWhiteSpace(track.Id) ? null : track.Id),
             ("isrc", string.IsNullOrWhiteSpace(track.ISRC) ? null : track.ISRC));
@@ -2296,7 +2445,7 @@ public class LyricsService
         return new Uri($"{baseUrl}?{query}", UriKind.Absolute);
     }
 
-    private static LyricsBase? ParseYouLyPlusPayload(
+    private static LyricsSource? ParseYouLyPlusPayload(
         JsonElement root,
         Track track,
         string artist,
@@ -2308,7 +2457,7 @@ public class LyricsService
         }
 
         var result = new LyricsSource();
-        if (root.TryGetProperty("lyrics", out var lyricsElement)
+        if (root.TryGetProperty(LyricsType, out var lyricsElement)
             && lyricsElement.ValueKind == JsonValueKind.Array)
         {
             result.SyncedLyrics = ParseYouLyPlusLines(lyricsElement);
@@ -2349,7 +2498,7 @@ public class LyricsService
             && !string.IsNullOrWhiteSpace(returnedArtist.GetString());
         var titleMatches = !hasTitle || MetadataTextMatches(track.Title, returnedTitle.GetString());
         var artistMatches = !hasArtist || MetadataTextMatches(artist, returnedArtist.GetString());
-        var durationMatches = !root.TryGetProperty("duration", out var returnedDuration)
+        var durationMatches = !root.TryGetProperty(DurationPropertyName, out var returnedDuration)
             || !returnedDuration.TryGetDouble(out var duration)
             || track.Duration <= 0
             || Math.Abs(duration - track.Duration) <= 10;
@@ -2357,7 +2506,7 @@ public class LyricsService
     }
 
     private static bool YouLyPlusTimelineMatches(
-        IReadOnlyCollection<SynchronizedLyric> lines,
+        List<SynchronizedLyric> lines,
         int expectedDurationSeconds)
     {
         if (lines.Count == 0)
@@ -2366,20 +2515,20 @@ public class LyricsService
         }
 
         var previousMilliseconds = -1;
-        foreach (var line in lines)
+        foreach (var milliseconds in lines.Select(static line => line.Milliseconds))
         {
-            if (line.Milliseconds < 0 || line.Milliseconds < previousMilliseconds)
+            if (milliseconds < 0 || milliseconds < previousMilliseconds)
             {
                 return false;
             }
 
-            previousMilliseconds = line.Milliseconds;
+            previousMilliseconds = milliseconds;
         }
 
-        var finalMilliseconds = lines.Max(static line =>
+        var finalMilliseconds = lines.Max(static (SynchronizedLyric line) =>
             Math.Max(line.Milliseconds + Math.Max(0, line.Duration),
-                line.Words?.Count > 0
-                    ? line.Words.Max(static word => word.EndMilliseconds)
+                line.Words is { Count: > 0 } words
+                    ? words.Max(static (SynchronizedLyricWord word) => word.EndMilliseconds)
                     : line.Milliseconds));
         return expectedDurationSeconds <= 0
             || finalMilliseconds <= ((long)expectedDurationSeconds + 15L) * 1000L;
@@ -2413,36 +2562,11 @@ public class LyricsService
                 continue;
             }
 
-            var duration = item.TryGetProperty("duration", out var durationElement)
+            var duration = item.TryGetProperty(DurationPropertyName, out var durationElement)
                 && durationElement.TryGetInt32(out var parsedDuration)
                 ? Math.Max(0, parsedDuration)
                 : 0;
-            var words = new List<SynchronizedLyricWord>();
-            if (item.TryGetProperty("syllabus", out var syllables)
-                && syllables.ValueKind == JsonValueKind.Array)
-            {
-                foreach (var syllable in syllables.EnumerateArray())
-                {
-                    var text = syllable.TryGetProperty("text", out var wordText)
-                        ? wordText.GetString()
-                        : null;
-                    if (!syllable.TryGetProperty("time", out var wordTime)
-                        || !wordTime.TryGetInt32(out var start)
-                        || !syllable.TryGetProperty("duration", out var wordDuration)
-                        || !wordDuration.TryGetInt32(out var length)
-                        || string.IsNullOrEmpty(text)
-                        || length <= 0)
-                    {
-                        continue;
-                    }
-                    words.Add(new SynchronizedLyricWord(text, start, checked(start + length))
-                    {
-                        IsBackground = syllable.TryGetProperty("isBackground", out var background)
-                            && background.ValueKind == JsonValueKind.True
-                    });
-                }
-            }
-
+            var words = ParseYouLyPlusWords(item);
             var lineText = item.TryGetProperty("text", out var textElement)
                 ? textElement.GetString()
                 : null;
@@ -2462,6 +2586,39 @@ public class LyricsService
             });
         }
         return lines;
+    }
+
+    private static List<SynchronizedLyricWord> ParseYouLyPlusWords(JsonElement item)
+    {
+        var words = new List<SynchronizedLyricWord>();
+        if (!item.TryGetProperty("syllabus", out var syllables) || syllables.ValueKind != JsonValueKind.Array)
+        {
+            return words;
+        }
+
+        foreach (var syllable in syllables.EnumerateArray())
+        {
+            var text = syllable.TryGetProperty("text", out var wordText)
+                ? wordText.GetString()
+                : null;
+            if (!syllable.TryGetProperty("time", out var wordTime)
+                || !wordTime.TryGetInt32(out var start)
+                || !syllable.TryGetProperty(DurationPropertyName, out var wordDuration)
+                || !wordDuration.TryGetInt32(out var length)
+                || string.IsNullOrEmpty(text)
+                || length <= 0)
+            {
+                continue;
+            }
+
+            words.Add(new SynchronizedLyricWord(text, start, checked(start + length))
+            {
+                IsBackground = syllable.TryGetProperty("isBackground", out var background)
+                    && background.ValueKind == JsonValueKind.True
+            });
+        }
+
+        return words;
     }
 
     public static bool TryApplySynthesizedWordTtml(LyricsBase lyrics, DeezSpoTagSettings settings)
@@ -2522,9 +2679,9 @@ public class LyricsService
         return builder.ToString();
     }
 
-    private static IReadOnlyList<string> ResolveTtmlSpanTexts(
+    private static string[] ResolveTtmlSpanTexts(
         string? lineText,
-        IReadOnlyList<SynchronizedLyricWord> timedWords)
+        List<SynchronizedLyricWord> timedWords)
     {
         var providerTexts = timedWords
             .Select(static word => word.Text ?? string.Empty)
@@ -2651,7 +2808,7 @@ public class LyricsService
             new("q_track", title),
             new("q_artist", artist),
             new("page_size", Math.Clamp(options.SearchPageSize, 1, 100).ToString(CultureInfo.InvariantCulture)),
-            new("usertoken", token)
+            new(MusixmatchUserTokenField, token)
         };
 
         // Musixmatch: f_has_lyrics=1 returns only content containing lyrics; omitting the
@@ -2708,12 +2865,10 @@ public class LyricsService
             return null;
         }
 
-        if (IsMusixmatchAuthRejected(searchDocument.RootElement))
+        if (IsMusixmatchAuthRejected(searchDocument))
         {
-            ClearMusixmatchAuthCache();
-            return tokenRetryUsed
-                ? null
-                : await FetchMusixmatchLyricsPayloadAsync(expected, title, artist, options, cancellationToken, tokenRetryUsed: true);
+            return await RetryMusixmatchAfterAuthFailureAsync(
+                expected, title, artist, options, tokenRetryUsed, null, cancellationToken);
         }
 
         var selectedTrack = SelectMusixmatchTrack(expected, ParseMusixmatchSearchTracks(searchDocument.RootElement), options);
@@ -2731,17 +2886,15 @@ public class LyricsService
             new List<KeyValuePair<string, string>>
             {
                 new("track_id", trackId),
-                new("usertoken", token),
+                new(MusixmatchUserTokenField, token),
                 new("f_richsync_length", duration),
                 new("f_richsync_length_max_deviation", Math.Clamp(options.RichsyncMaxDeviationSeconds, 0, 60).ToString(CultureInfo.InvariantCulture))
             },
             cancellationToken);
-        if (richsyncDocument != null && IsMusixmatchAuthRejected(richsyncDocument.RootElement))
+        if (IsMusixmatchAuthRejected(richsyncDocument))
         {
-            ClearMusixmatchAuthCache();
-            return tokenRetryUsed
-                ? payload
-                : await FetchMusixmatchLyricsPayloadAsync(expected, title, artist, options, cancellationToken, tokenRetryUsed: true);
+            return await RetryMusixmatchAfterAuthFailureAsync(
+                expected, title, artist, options, tokenRetryUsed, payload, cancellationToken);
         }
 
         payload.RichsyncBody = TryReadMusixmatchRichsyncBody(richsyncDocument?.RootElement);
@@ -2751,17 +2904,15 @@ public class LyricsService
             new List<KeyValuePair<string, string>>
             {
                 new("track_id", trackId),
-                new("usertoken", token),
+                new(MusixmatchUserTokenField, token),
                 new("f_subtitle_length", duration),
                 new("f_subtitle_length_max_deviation", Math.Clamp(options.SubtitleMaxDeviationSeconds, 0, 60).ToString(CultureInfo.InvariantCulture))
             },
             cancellationToken);
-        if (subtitleDocument != null && IsMusixmatchAuthRejected(subtitleDocument.RootElement))
+        if (IsMusixmatchAuthRejected(subtitleDocument))
         {
-            ClearMusixmatchAuthCache();
-            return tokenRetryUsed
-                ? payload
-                : await FetchMusixmatchLyricsPayloadAsync(expected, title, artist, options, cancellationToken, tokenRetryUsed: true);
+            return await RetryMusixmatchAfterAuthFailureAsync(
+                expected, title, artist, options, tokenRetryUsed, payload, cancellationToken);
         }
 
         payload.SubtitleBody = TryReadMusixmatchSubtitleBody(subtitleDocument?.RootElement);
@@ -2771,19 +2922,36 @@ public class LyricsService
             new List<KeyValuePair<string, string>>
             {
                 new("track_id", trackId),
-                new("usertoken", token)
+                new(MusixmatchUserTokenField, token)
             },
             cancellationToken);
-        if (lyricsDocument != null && IsMusixmatchAuthRejected(lyricsDocument.RootElement))
+        if (IsMusixmatchAuthRejected(lyricsDocument))
         {
-            ClearMusixmatchAuthCache();
-            return tokenRetryUsed
-                ? payload
-                : await FetchMusixmatchLyricsPayloadAsync(expected, title, artist, options, cancellationToken, tokenRetryUsed: true);
+            return await RetryMusixmatchAfterAuthFailureAsync(
+                expected, title, artist, options, tokenRetryUsed, payload, cancellationToken);
         }
 
         payload.LyricsBody = TryReadMusixmatchLyricsBody(lyricsDocument?.RootElement);
         return payload;
+    }
+
+    private async Task<MusixmatchLyricsPayload?> RetryMusixmatchAfterAuthFailureAsync(
+        Track expected,
+        string title,
+        string artist,
+        MusixmatchOptions options,
+        bool tokenRetryUsed,
+        MusixmatchLyricsPayload? payload,
+        CancellationToken cancellationToken)
+    {
+        ClearMusixmatchAuthCache();
+        if (tokenRetryUsed)
+        {
+            return payload;
+        }
+
+        return await FetchMusixmatchLyricsPayloadAsync(
+            expected, title, artist, options, cancellationToken, tokenRetryUsed: true);
     }
 
     private async Task<JsonDocument?> GetMusixmatchSignedJsonAsync(
@@ -2802,8 +2970,8 @@ public class LyricsService
         using var client = _httpClientFactory.CreateClient(LyricsClientName);
         using var request = new HttpRequestMessage(HttpMethod.Get, url);
         request.Headers.TryAddWithoutValidation(UserAgentHeader, MusixmatchUserAgent);
-        request.Headers.TryAddWithoutValidation("Accept", "application/json, text/plain, */*");
-        request.Headers.TryAddWithoutValidation("Accept-Language", "en-US,en;q=0.9");
+        request.Headers.TryAddWithoutValidation(AcceptHeader, "application/json, text/plain, */*");
+        request.Headers.TryAddWithoutValidation(AcceptLanguageHeader, DefaultAcceptLanguage);
         request.Headers.TryAddWithoutValidation("Origin", "https://www.musixmatch.com");
         request.Headers.TryAddWithoutValidation("Referer", "https://www.musixmatch.com/");
 
@@ -2842,9 +3010,9 @@ public class LyricsService
             using var client = _httpClientFactory.CreateClient(LyricsClientName);
             using var searchRequest = new HttpRequestMessage(HttpMethod.Get, MusixmatchWebSearchUrl);
             searchRequest.Headers.TryAddWithoutValidation(UserAgentHeader, MusixmatchUserAgent);
-            searchRequest.Headers.TryAddWithoutValidation("Cookie", "mxm_bab=AB");
-            searchRequest.Headers.TryAddWithoutValidation("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8");
-            searchRequest.Headers.TryAddWithoutValidation("Accept-Language", "en-US,en;q=0.9");
+            searchRequest.Headers.TryAddWithoutValidation(CookieHeader, "mxm_bab=AB");
+            searchRequest.Headers.TryAddWithoutValidation(AcceptHeader, "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8");
+            searchRequest.Headers.TryAddWithoutValidation(AcceptLanguageHeader, DefaultAcceptLanguage);
 
             using var searchResponse = await client.SendAsync(searchRequest, cancellationToken);
             searchResponse.EnsureSuccessStatusCode();
@@ -2861,8 +3029,8 @@ public class LyricsService
 
             using var jsRequest = new HttpRequestMessage(HttpMethod.Get, appJsMatch.Groups["url"].Value);
             jsRequest.Headers.TryAddWithoutValidation(UserAgentHeader, MusixmatchUserAgent);
-            jsRequest.Headers.TryAddWithoutValidation("Accept", "*/*");
-            jsRequest.Headers.TryAddWithoutValidation("Accept-Language", "en-US,en;q=0.9");
+            jsRequest.Headers.TryAddWithoutValidation(AcceptHeader, "*/*");
+            jsRequest.Headers.TryAddWithoutValidation(AcceptLanguageHeader, DefaultAcceptLanguage);
 
             using var jsResponse = await client.SendAsync(jsRequest, cancellationToken);
             jsResponse.EnsureSuccessStatusCode();
@@ -2982,6 +3150,9 @@ public class LyricsService
             + "&signature_protocol=sha256";
     }
 
+    private static bool IsMusixmatchAuthRejected(JsonDocument? document)
+        => document != null && IsMusixmatchAuthRejected(document.RootElement);
+
     private static bool IsMusixmatchAuthRejected(JsonElement root)
     {
         return TryReadMusixmatchRootStatus(root, out var statusCode)
@@ -3022,26 +3193,31 @@ public class LyricsService
         var tracks = new List<MusixmatchTrack>();
         foreach (var item in trackList.EnumerateArray())
         {
-            if (!item.TryGetProperty("track", out var trackElement) || trackElement.ValueKind != JsonValueKind.Object)
+            var track = TryDeserializeMusixmatchTrack(item);
+            if (track != null)
             {
-                continue;
-            }
-
-            try
-            {
-                var track = trackElement.Deserialize<MusixmatchTrack>();
-                if (track != null)
-                {
-                    tracks.Add(track);
-                }
-            }
-            catch (JsonException)
-            {
-                continue;
+                tracks.Add(track);
             }
         }
 
         return tracks;
+    }
+
+    private static MusixmatchTrack? TryDeserializeMusixmatchTrack(JsonElement item)
+    {
+        if (!item.TryGetProperty("track", out var trackElement) || trackElement.ValueKind != JsonValueKind.Object)
+        {
+            return null;
+        }
+
+        try
+        {
+            return trackElement.Deserialize<MusixmatchTrack>();
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
     }
 
     private static MusixmatchTrack? SelectMusixmatchTrack(
@@ -3104,7 +3280,7 @@ public class LyricsService
     {
         if (root == null
             || !TryGetMusixmatchBody(root.Value, out var body)
-            || !body.TryGetProperty("lyrics", out var lyrics)
+            || !body.TryGetProperty(LyricsType, out var lyrics)
             || lyrics.ValueKind != JsonValueKind.Object
             || !lyrics.TryGetProperty("lyrics_body", out var lyricsBodyElement)
             || lyricsBodyElement.ValueKind != JsonValueKind.String)
@@ -3399,7 +3575,6 @@ public class LyricsService
 
     private async Task<LyricsBase> ResolveSpotifyLyricsAsync(
         Track track,
-        DeezSpoTagSettings settings,
         CancellationToken cancellationToken)
     {
         var spotifyTrackId = ResolveSpotifyLyricsTrackId(track);
@@ -3797,8 +3972,8 @@ public class LyricsService
 
             // Set headers
             request.Headers.Add(UserAgentHeader, "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/96.0.4664.110 Safari/537.36");
-            request.Headers.Add("Accept", "*/*");
-            request.Headers.Add("Accept-Language", "en-US,en;q=0.9");
+            request.Headers.Add(AcceptHeader, "*/*");
+            request.Headers.Add(AcceptLanguageHeader, DefaultAcceptLanguage);
             request.Headers.Add("Authorization", $"Bearer {jwtToken}");
 
             // Set cookies
@@ -3807,7 +3982,7 @@ public class LyricsService
             {
                 cookieValue += $"; sid={sid}";
             }
-            request.Headers.Add("Cookie", cookieValue);
+            request.Headers.Add(CookieHeader, cookieValue);
 
             // Set content
             var jsonContent = JsonSerializer.Serialize(requestBody);
@@ -3949,9 +4124,9 @@ public class LyricsService
     {
         var request = new HttpRequestMessage(HttpMethod.Post, url);
         request.Headers.Add(UserAgentHeader, "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/96.0.4664.110 Safari/537.36");
-        request.Headers.Add("Accept", "*/*");
-        request.Headers.Add("Accept-Language", "en-US,en;q=0.9");
-        request.Headers.Add("Cookie", BuildGwCookie(arl, sid));
+        request.Headers.Add(AcceptHeader, "*/*");
+        request.Headers.Add(AcceptLanguageHeader, DefaultAcceptLanguage);
+        request.Headers.Add(CookieHeader, BuildGwCookie(arl, sid));
         request.Content = new StringContent(body, System.Text.Encoding.UTF8, ApplicationJson);
         return request;
     }
@@ -4042,15 +4217,15 @@ public class LyricsService
             using var request = new HttpRequestMessage(HttpMethod.Post, url);
 
             request.Headers.Add(UserAgentHeader, "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/96.0.4664.110 Safari/537.36");
-            request.Headers.Add("Accept", "*/*");
-            request.Headers.Add("Accept-Language", "en-US,en;q=0.9");
+            request.Headers.Add(AcceptHeader, "*/*");
+            request.Headers.Add(AcceptLanguageHeader, DefaultAcceptLanguage);
 
             var cookieValue = $"arl={arl}";
             if (!string.IsNullOrEmpty(sid))
             {
                 cookieValue += $"; sid={sid}";
             }
-            request.Headers.Add("Cookie", cookieValue);
+            request.Headers.Add(CookieHeader, cookieValue);
             request.Content = new StringContent("{}", System.Text.Encoding.UTF8, ApplicationJson);
 
             using var response = await httpClient.SendAsync(request, cancellationToken);
@@ -4116,9 +4291,12 @@ public class LyricsService
 
         if (!lyrics.CanSaveLrcSidecar())
         {
-            _logger.LogDebug(
-                "Synchronized lyrics source format {SourceFormat} cannot be saved as LRC, skipping LRC creation",
-                lyrics.SyncedLyricsSourceFormat);
+            if (_logger.IsEnabled(LogLevel.Debug))
+            {
+                _logger.LogDebug(
+                    "Synchronized lyrics source format {SourceFormat} cannot be saved as LRC, skipping LRC creation",
+                    lyrics.SyncedLyricsSourceFormat);
+            }
             return false;
         }
 
@@ -4175,8 +4353,8 @@ public class LyricsService
         Track track,
         (string FilePath, string Filename, string ExtrasPath, string CoverPath, string ArtistPath) paths,
         DeezSpoTagSettings settings,
-        CancellationToken cancellationToken = default,
-        Func<CancellationToken, ValueTask>? onWritePhaseStarted = null)
+        Func<CancellationToken, ValueTask>? onWritePhaseStarted = null,
+        CancellationToken cancellationToken = default)
     {
         if (_logger.IsEnabled(LogLevel.Debug))
         {
@@ -4285,7 +4463,7 @@ public class LyricsService
         return files.Count == 0 ? LyricsSaveResult.Empty : new LyricsSaveResult(files);
     }
 
-    private static void AddWrittenLyricsFile(IDictionary<string, string> files, string format, string path)
+    private static void AddWrittenLyricsFile(Dictionary<string, string> files, string format, string path)
     {
         if (System.IO.File.Exists(path))
         {
@@ -4330,23 +4508,6 @@ public class LyricsService
         }
     }
 
-    private static bool IsWordSynchronizedTtmlFile(string path)
-    {
-        if (!System.IO.File.Exists(path))
-        {
-            return false;
-        }
-
-        try
-        {
-            return AppleLyricsService.IsWordSyncedTtml(System.IO.File.ReadAllText(path));
-        }
-        catch (Exception ex) when (DeezSpoTag.Core.Diagnostics.ExpectedExceptionPolicy.IsRecoverable(ex))
-        {
-            return false;
-        }
-    }
-
     private sealed class LyricsSaveState((string FilePath, string Filename, string ExtrasPath, string CoverPath, string ArtistPath) paths, DeezSpoTagSettings settings)
     {
         public string LrcPath { get; } = Path.Join(paths.FilePath, $"{paths.Filename}.lrc");
@@ -4363,6 +4524,23 @@ public class LyricsService
         public bool HadExistingTtml { get; set; }
         public bool HadExistingTxt { get; set; }
         public bool SavedLyrics { get; set; }
+
+        private static bool IsWordSynchronizedTtmlFile(string path)
+        {
+            if (!System.IO.File.Exists(path))
+            {
+                return false;
+            }
+
+            try
+            {
+                return AppleLyricsService.IsWordSyncedTtml(System.IO.File.ReadAllText(path));
+            }
+            catch (Exception ex) when (DeezSpoTag.Core.Diagnostics.ExpectedExceptionPolicy.IsRecoverable(ex))
+            {
+                return false;
+            }
+        }
     }
 
     private async Task TrySaveLrcSidecarAsync(
@@ -4386,40 +4564,14 @@ public class LyricsService
 
         try
         {
-            var timingPreference = LrcTimingModes.Normalize(settings.LrcTimingPreference, settings.PreferEnhancedLrc);
-            var enhanced = wantsEnhanced
-                ? GenerateEnhancedLrcContent(lyrics, track.Title, track.MainArtist?.Name, track.Album?.Title)
-                : string.Empty;
-            var usedEnhanced = !string.IsNullOrEmpty(enhanced);
-            if (timingPreference == LrcTimingModes.WordEnhanced && !usedEnhanced)
+            var lrcContent = GenerateLrcForSave(lyrics, track, settings, state, wantsEnhanced, out var usedEnhanced);
+            if (lrcContent == null)
             {
-                return;
-            }
-
-            if (!usedEnhanced && !IsLyricsTypeSelected(settings, LyricsType))
-            {
-                return;
-            }
-
-            var upgradingExistingLineLrc = state.HadExistingLrc
-                && LrcTimingModes.ImpliesEnhanced(timingPreference)
-                && ReadExistingLrcTiming(state.LrcPath) == LrcTimingKind.Line;
-            if (upgradingExistingLineLrc && !usedEnhanced)
-            {
-                return;
-            }
-
-            var lrcContent = usedEnhanced
-                ? enhanced
-                : GenerateLrcContent(lyrics, track.Title, track.MainArtist?.Name, track.Album?.Title);
-            if (string.IsNullOrEmpty(lrcContent))
-            {
-                _logger.LogWarning("Generated LRC content is empty for track {TrackId}", track.Id);
                 return;
             }
 
             if (!usedEnhanced
-                && LrcTimingModes.ImpliesEnhanced(timingPreference)
+                && LrcTimingModes.ImpliesEnhanced(LrcTimingModes.Normalize(settings.LrcTimingPreference, settings.PreferEnhancedLrc))
                 && state.HadExistingLrc
                 && IsExistingLrcWordSynchronized(state.LrcPath))
             {
@@ -4455,6 +4607,50 @@ public class LyricsService
         {
             _logger.LogWarning(ex, "Error downloading synchronized lyrics.");
         }
+    }
+
+    private string? GenerateLrcForSave(
+        LyricsBase lyrics,
+        Track track,
+        DeezSpoTagSettings settings,
+        LyricsSaveState state,
+        bool wantsEnhanced,
+        out bool usedEnhanced)
+    {
+        usedEnhanced = false;
+        var timingPreference = LrcTimingModes.Normalize(settings.LrcTimingPreference, settings.PreferEnhancedLrc);
+        var enhanced = wantsEnhanced
+            ? GenerateEnhancedLrcContent(lyrics, track.Title, track.MainArtist?.Name, track.Album?.Title)
+            : string.Empty;
+        usedEnhanced = !string.IsNullOrEmpty(enhanced);
+        if (timingPreference == LrcTimingModes.WordEnhanced && !usedEnhanced)
+        {
+            return null;
+        }
+
+        if (!usedEnhanced && !IsLyricsTypeSelected(settings, LyricsType))
+        {
+            return null;
+        }
+
+        var upgradingExistingLineLrc = state.HadExistingLrc
+            && LrcTimingModes.ImpliesEnhanced(timingPreference)
+            && ReadExistingLrcTiming(state.LrcPath) == LrcTimingKind.Line;
+        if (upgradingExistingLineLrc && !usedEnhanced)
+        {
+            return null;
+        }
+
+        var lrcContent = usedEnhanced
+            ? enhanced
+            : GenerateLrcContent(lyrics, track.Title, track.MainArtist?.Name, track.Album?.Title);
+        if (string.IsNullOrEmpty(lrcContent))
+        {
+            _logger.LogWarning("Generated LRC content is empty for track {TrackId}", track.Id);
+            return null;
+        }
+
+        return lrcContent;
     }
 
     private static LrcTimingKind ReadExistingLrcTiming(string path)
@@ -4679,22 +4875,6 @@ public class LyricsService
         return formats;
     }
 
-    private static string NormalizeLyricsOutputFormat(string? value)
-    {
-        var formats = ParseLyricsOutputFormats(value);
-        if (formats.Contains("lrc") && formats.Contains("ttml"))
-        {
-            return "both";
-        }
-
-        if (formats.Contains("ttml"))
-        {
-            return "ttml";
-        }
-
-        return "lrc";
-    }
-
     private static IReadOnlyList<string> NormalizeLyricsOutputFormatToken(string? value)
         => value?.Trim().ToLowerInvariant() switch
         {
@@ -4703,7 +4883,7 @@ public class LyricsService
             "synced" => ["lrc"],
             "synced-lyrics" => ["lrc"],
             "elrc" => ["lrc"],
-            "enhanced-lrc" => ["lrc"],
+            EnhancedLrcOutput => ["lrc"],
             "enhanced-synchronized-lyrics" => ["lrc"],
             "enhanced-synchronised-lyrics" => ["lrc"],
             "ttml" => ["ttml"],

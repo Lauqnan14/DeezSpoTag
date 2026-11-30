@@ -2,7 +2,12 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Net.Http;
 using System.Reflection;
+using System.Runtime.CompilerServices;
+using System.Threading;
+using System.Threading.Tasks;
+using DeezSpoTag.Services.Download;
 using DeezSpoTag.Services.Download.Deezer;
 using DeezSpoTag.Services.Download.Fallback;
 using DeezSpoTag.Services.Download.Apple;
@@ -14,7 +19,10 @@ using DeezSpoTag.Services.Download.Identity;
 using DeezSpoTag.Services.Download.Queue;
 using DeezSpoTag.Core.Models.Settings;
 using DeezSpoTag.Services.Download.Shared.Models;
+using DeezSpoTag.Services.Settings;
 using DeezSpoTag.Web.Services;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Logging.Abstractions;
 using Xunit;
 
 namespace DeezSpoTag.Tests;
@@ -149,6 +157,125 @@ public sealed class DownloadIntentPayloadPopulationTest
         Assert.Equal(intent.SourceUrl, payload.SourceUrl);
         Assert.Equal("https://www.deezer.com/track/3466216111", payload.ResolvedSourceUrl);
         Assert.DoesNotContain("dQw4w9WgXcQ", payload.ResolvedSourceUrl);
+    }
+
+
+    /// <summary>
+    /// A resolved YouTube identity survives the whole payload lifecycle: intent population,
+    /// JSON queue round-trip, and the explicit dictionary serialization the queue row persists.
+    /// All six existing catalogue identities and Apple album/artist/stereo metadata stay intact
+    /// alongside it.
+    /// </summary>
+    [Fact]
+    public void YouTubeIdentityRoundTripsThroughIntentMatrixAndQueue()
+    {
+        var intent = new DownloadIntent
+        {
+            SourceService = "ytmusic",
+            SourceUrl = "https://music.youtube.com/watch?v=dQw4w9WgXcQ",
+            Title = "Song",
+            Artist = "Artist",
+            Album = "Album",
+            Isrc = "USAAA1234567",
+            SpotifyId = "spotify-1",
+            DeezerId = "3466216111",
+            AppleId = "apple-1",
+            AppleAlbumId = "album-9",
+            AppleArtistName = "Artist",
+            QobuzId = "7777",
+            TidalId = "125064025",
+            AmazonId = "B0DIRECTID",
+            YouTubeMusicId = "dQw4w9WgXcQ",
+            YouTubeMusicUrl = "https://music.youtube.com/watch?v=dQw4w9WgXcQ"
+        };
+        var payload = new DeezerQueueItem();
+        InvokePopulateStandardQueuePayload(payload, intent, 180);
+
+        Assert.Equal("dQw4w9WgXcQ", payload.YouTubeMusicId);
+        Assert.Equal("https://music.youtube.com/watch?v=dQw4w9WgXcQ", payload.YouTubeMusicUrl);
+        Assert.Equal("spotify-1", payload.SpotifyId);
+        Assert.Equal("3466216111", payload.DeezerId);
+        Assert.Equal("apple-1", payload.AppleId);
+        Assert.Equal("album-9", payload.AppleAlbumId);
+        Assert.Equal("7777", payload.QobuzId);
+        Assert.Equal("125064025", payload.TidalId);
+        Assert.Equal("B0DIRECTID", payload.AmazonId);
+
+        // The queue row's explicit dictionary serialization carries the identity too.
+        var queueRow = payload.ToQueuePayload();
+        Assert.Equal("dQw4w9WgXcQ", Convert.ToString(queueRow["youtubeMusicId"]));
+        Assert.Equal("https://music.youtube.com/watch?v=dQw4w9WgXcQ", Convert.ToString(queueRow["youtubeMusicUrl"]));
+
+        // JSON round-trip through the persisted payload preserves every identity.
+        var json = System.Text.Json.JsonSerializer.Serialize(payload);
+        var reloaded = System.Text.Json.JsonSerializer.Deserialize<DeezerQueueItem>(json)!;
+        Assert.Equal("dQw4w9WgXcQ", reloaded.YouTubeMusicId);
+        Assert.Equal("https://music.youtube.com/watch?v=dQw4w9WgXcQ", reloaded.YouTubeMusicUrl);
+        Assert.Equal("spotify-1", reloaded.SpotifyId);
+        Assert.Equal("3466216111", reloaded.DeezerId);
+        Assert.Equal("apple-1", reloaded.AppleId);
+        Assert.Equal("album-9", reloaded.AppleAlbumId);
+        Assert.Equal("Artist", reloaded.AppleArtistName);
+        Assert.Equal("7777", reloaded.QobuzId);
+        Assert.Equal("125064025", reloaded.TidalId);
+        Assert.Equal("B0DIRECTID", reloaded.AmazonId);
+    }
+
+    /// <summary>
+    /// Legacy payloads written before the YouTube identity fields existed keep loading with
+    /// the same values as before; the new fields default to empty.
+    /// </summary>
+    [Fact]
+    public void LegacyQueuePayloadWithoutYouTubeFieldsStillLoads()
+    {
+        // A real serialized payload with the new fields removed is a true legacy payload:
+        // exactly what rows written before the YouTube identity existed look like.
+        var current = new DeezerQueueItem
+        {
+            Id = "queue-1",
+            Title = "Song",
+            Artist = "Artist",
+            SpotifyId = "spotify-1",
+            DeezerId = "3466216111",
+            AppleId = "apple-1",
+            AppleAlbumId = "album-9",
+            AppleArtistName = "Artist",
+            QobuzId = "7777",
+            TidalId = "125064025",
+            AmazonId = "B0DIRECTID",
+            YouTubeMusicId = "dQw4w9WgXcQ",
+            YouTubeMusicUrl = "https://music.youtube.com/watch?v=dQw4w9WgXcQ"
+        };
+        using var document = System.Text.Json.JsonDocument.Parse(
+            System.Text.Json.JsonSerializer.Serialize(current));
+        using var stream = new MemoryStream();
+        using (var writer = new System.Text.Json.Utf8JsonWriter(stream))
+        {
+            writer.WriteStartObject();
+            foreach (var property in document.RootElement.EnumerateObject())
+            {
+                if (property.NameEquals("YouTubeMusicId") || property.NameEquals("YouTubeMusicUrl"))
+                {
+                    continue;
+                }
+                property.WriteTo(writer);
+            }
+            writer.WriteEndObject();
+        }
+        var legacyJson = System.Text.Encoding.UTF8.GetString(stream.ToArray());
+
+        var reloaded = System.Text.Json.JsonSerializer.Deserialize<DeezerQueueItem>(legacyJson)!;
+
+        Assert.Equal("", reloaded.YouTubeMusicId);
+        Assert.Equal("", reloaded.YouTubeMusicUrl);
+        Assert.Equal("spotify-1", reloaded.SpotifyId);
+        Assert.Equal("3466216111", reloaded.DeezerId);
+        Assert.Equal("apple-1", reloaded.AppleId);
+        Assert.Equal("album-9", reloaded.AppleAlbumId);
+        Assert.Equal("Artist", reloaded.AppleArtistName);
+        Assert.Equal("7777", reloaded.QobuzId);
+        Assert.Equal("125064025", reloaded.TidalId);
+        Assert.Equal("B0DIRECTID", reloaded.AmazonId);
     }
 
     private static readonly MethodInfo PopulateStandardQueuePayloadMethod =
@@ -420,6 +547,61 @@ public sealed class DownloadIntentPayloadPopulationTest
     }
 
     [Fact]
+    public void ResolvedDuration_RecoversMissingIntentDuration_AndSurvivesQueueRestart()
+    {
+        var request = new DeezSpoTag.Services.Download.Identity.TrackIdentityResolutionRequest(
+            "deezer", "https://www.deezer.com/track/4249878541", "Come Over", "Lutan Fyah", null, null, null);
+        // A validated Apple recording identity establishes the full duration; the intent had no
+        // duration at all (the saved-source condition this repair targets).
+        var resolution = DeezSpoTag.Services.Download.Identity.TrackIdentityResolution.Empty(request) with
+        {
+            AppleId = "386702322",
+            AppleDurationMs = 191797,
+            DurationMs = 191797
+        };
+        var intent = new DownloadIntent
+        {
+            SourceService = "deezer", SourceUrl = request.SourceUrl!, DeezerId = "26428111"
+        };
+        typeof(DownloadIntentService).GetMethod("ApplyResolvedIdentity", BindingFlags.Static | BindingFlags.NonPublic)!
+            .Invoke(null, [intent, resolution]);
+
+        Assert.Equal(191797, intent.DurationMs);
+        Assert.Equal(191797, intent.AppleDurationMs);
+
+        // The duration reaches the queue payload and survives a restarted reconstruction.
+        var payload = new DeezerQueueItem();
+        InvokePopulateStandardQueuePayload(payload, intent, 191);
+        Assert.Equal(191, payload.DurationSeconds);
+        var json = System.Text.Json.JsonSerializer.Serialize(payload);
+        var reloaded = System.Text.Json.JsonSerializer.Deserialize<DeezerQueueItem>(json)!;
+        Assert.Equal(191, reloaded.DurationSeconds);
+        Assert.Equal(191797, reloaded.AppleDurationMs);
+    }
+
+    [Fact]
+    public void PreviewLikeDuration_DoesNotOverwriteTrustedAppleDuration()
+    {
+        var request = new DeezSpoTag.Services.Download.Identity.TrackIdentityResolutionRequest(
+            "deezer", "https://www.deezer.com/track/4249878541", "Come Over", "Lutan Fyah", null, null, null);
+        // A contradictory preview-length answer (~30s) must not borrow the trusted full Apple
+        // duration; the resolver's preview guard rejects it before it reaches the intent.
+        var resolution = DeezSpoTag.Services.Download.Identity.TrackIdentityResolution.Empty(request) with
+        {
+            AppleDurationMs = 191797,
+            DurationMs = 30000
+        };
+        var intent = new DownloadIntent { SourceService = "deezer", SourceUrl = request.SourceUrl! };
+        typeof(DownloadIntentService).GetMethod("ApplyResolvedIdentity", BindingFlags.Static | BindingFlags.NonPublic)!
+            .Invoke(null, [intent, resolution]);
+
+        // The preview-length answer is not copied as the recording duration; the trusted full
+        // Apple duration stays in its own field for a later, validated recovery.
+        Assert.Equal(0, intent.DurationMs);
+        Assert.Equal(191797, intent.AppleDurationMs);
+    }
+
+    [Fact]
     public void CreateManualParityQueueIntent_PreservesResolvedMetadata()
     {
         var intent = new DownloadIntent
@@ -600,5 +782,356 @@ public sealed class DownloadIntentPayloadPopulationTest
     private static string? ReadDecisionProperty(object decision, string propertyName)
     {
         return decision.GetType().GetProperty(propertyName)?.GetValue(decision) as string;
+    }
+
+    // ---- Task 1: the saved request selection, not freshly reloaded globals, is the queue snapshot ----
+
+    private static DeezSpoTagSettings CreateDeezerOnlySelection()
+    {
+        var settings = new DeezSpoTagSettings { Service = "custom" };
+        settings.DownloadEngineOrder.Enabled = true;
+        foreach (var engine in settings.DownloadEngineOrder.Engines)
+        {
+            engine.Enabled = string.Equals(engine.Engine, "deezer", StringComparison.OrdinalIgnoreCase);
+            foreach (var quality in engine.Qualities)
+            {
+                quality.Enabled = engine.Enabled;
+            }
+        }
+
+        return settings;
+    }
+
+    [Fact]
+    public void ApplySourceSettingsSnapshot_PreservesAnExistingRequestSnapshot()
+    {
+        // A copied/carried-over item already carries the snapshot captured from its request.
+        // Admission must not replace it with global settings or the saved Deezer-only plan
+        // becomes "source disabled" on the next retry/restart.
+        var requested = CreateDeezerOnlySelection();
+        var payload = new DeezerQueueItem
+        {
+            SourceSettingsSnapshot = QueueSourceSettingsSnapshot.Capture(requested)
+        };
+        var globals = new DeezSpoTagSettings { Service = "auto" };
+        globals.DownloadEngineOrder.Enabled = true;
+
+        var method = typeof(DownloadIntentService)
+            .GetMethod("ApplySourceSettingsSnapshot", BindingFlags.NonPublic | BindingFlags.Static)!
+            .MakeGenericMethod(typeof(DeezerQueueItem));
+        method.Invoke(null, new object[] { payload, globals });
+
+        Assert.NotNull(payload.SourceSettingsSnapshot);
+        Assert.Equal("custom", payload.SourceSettingsSnapshot!.Service);
+        var effective = payload.SourceSettingsSnapshot.ApplyTo(new DeezSpoTagSettings());
+        Assert.True(DownloadSourceOrder.IsSourceQualityEnabled(effective, "deezer", "9"));
+        Assert.False(DownloadSourceOrder.IsSourceQualityEnabled(effective, "soulseek", "FLAC"));
+        Assert.False(DownloadSourceOrder.IsSourceQualityEnabled(effective, "qobuz", "27"));
+    }
+
+    private static void SetIntentServiceField(DownloadIntentService service, string name, object value)
+        => typeof(DownloadIntentService).GetField(name, BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(service, value);
+
+    [Fact]
+    public void ApplySourceSettingsSnapshot_PreservesSixStepSelectionAgainstLocalGlobals()
+    {
+        // The six-step NAS plan (two qualities each for qobuz/tidal/amazon) must survive
+        // admission even when local globals have Soulseek enabled and a different ladder.
+        var requested = new DeezSpoTagSettings { Service = "custom" };
+        requested.DownloadEngineOrder.Enabled = true;
+        var requestedSelection = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "qobuz|7", "tidal|HI_RES", "amazon|ULTRA_HD_FLAC",
+            "qobuz|6", "tidal|LOSSLESS", "amazon|HD_FLAC"
+        };
+        foreach (var engine in requested.DownloadEngineOrder.Engines)
+        {
+            engine.Enabled = requestedSelection.Any(entry => entry.StartsWith(engine.Engine + "|", StringComparison.OrdinalIgnoreCase));
+            foreach (var quality in engine.Qualities)
+            {
+                quality.Enabled = requestedSelection.Contains(engine.Engine + "|" + quality.Quality);
+            }
+        }
+
+        var payload = new QobuzQueueItem { SourceSettingsSnapshot = QueueSourceSettingsSnapshot.Capture(requested) };
+        var globals = new DeezSpoTagSettings { Service = "auto" };
+        globals.DownloadEngineOrder.Enabled = true;
+        globals.Soulseek.AutomationEnabled = true;
+
+        var method = typeof(DownloadIntentService)
+            .GetMethod("ApplySourceSettingsSnapshot", BindingFlags.NonPublic | BindingFlags.Static)!
+            .MakeGenericMethod(typeof(QobuzQueueItem));
+        method.Invoke(null, new object[] { payload, globals });
+
+        var restored = payload.SourceSettingsSnapshot!.ApplyTo(new DeezSpoTagSettings());
+        foreach (var entry in requestedSelection)
+        {
+            var separator = entry.IndexOf('|');
+            Assert.True(DownloadSourceOrder.IsSourceQualityEnabled(restored, entry[..separator], entry[(separator + 1)..]));
+        }
+        Assert.False(DownloadSourceOrder.IsSourceQualityEnabled(restored, "soulseek", "FLAC"));
+        Assert.False(DownloadSourceOrder.IsSourceQualityEnabled(restored, "deezer", "9"));
+        Assert.False(DownloadSourceOrder.IsSourceQualityEnabled(restored, "qobuz", "27"));
+    }
+
+    [Fact]
+    public void ApplySourceSettingsSnapshot_PreservesAtmosOnlySelectionAgainstGlobals()
+    {
+        var requested = new DeezSpoTagSettings { Service = "custom" };
+        requested.DownloadEngineOrder.Enabled = true;
+        foreach (var engine in requested.DownloadEngineOrder.Engines)
+        {
+            engine.Enabled = string.Equals(engine.Engine, "tidal", StringComparison.OrdinalIgnoreCase);
+            foreach (var quality in engine.Qualities)
+            {
+                quality.Enabled = engine.Enabled && string.Equals(quality.Quality, "DOLBY_ATMOS", StringComparison.OrdinalIgnoreCase);
+            }
+        }
+
+        var payload = new TidalQueueItem { SourceSettingsSnapshot = QueueSourceSettingsSnapshot.Capture(requested) };
+        var globals = new DeezSpoTagSettings { Service = "auto" };
+
+        var method = typeof(DownloadIntentService)
+            .GetMethod("ApplySourceSettingsSnapshot", BindingFlags.NonPublic | BindingFlags.Static)!
+            .MakeGenericMethod(typeof(TidalQueueItem));
+        method.Invoke(null, new object[] { payload, globals });
+
+        var restored = payload.SourceSettingsSnapshot!.ApplyTo(new DeezSpoTagSettings());
+        Assert.True(DownloadSourceOrder.IsSourceQualityEnabled(restored, "tidal", "DOLBY_ATMOS"));
+        Assert.False(DownloadSourceOrder.IsSourceQualityEnabled(restored, "tidal", "LOSSLESS"));
+        Assert.False(DownloadSourceOrder.IsSourceQualityEnabled(restored, "qobuz", "27"));
+    }
+
+    [Fact]
+    public async Task EnqueueSnapshot_PersistsEffectiveSelectionAgainstGlobalSettings()
+    {
+        var root = System.IO.Path.Join(System.IO.Path.GetTempPath(), "snapshot-effective-" + Guid.NewGuid().ToString("N"));
+        System.IO.Directory.CreateDirectory(root);
+        try
+        {
+            using var scope = new TestConfigRootScope(root);
+            var settingsService = new DeezSpoTagSettingsService(NullLogger<DeezSpoTagSettingsService>.Instance);
+            var globals = settingsService.LoadSettings();
+            globals.Service = "auto";
+            globals.DownloadEngineOrder.Enabled = true; // globals explicitly disagree with the request
+            settingsService.SaveSettings(globals);
+
+            var configuration = new ConfigurationBuilder()
+                .AddInMemoryCollection(new Dictionary<string, string?>
+                {
+                    ["ConnectionStrings:Queue"] = "Data Source=" + System.IO.Path.Join(root, "queue.db") + ";Pooling=False"
+                })
+                .Build();
+            var repository = new DownloadQueueRepository(configuration, NullLogger<DownloadQueueRepository>.Instance);
+            var service = (DownloadIntentService)RuntimeHelpers.GetUninitializedObject(typeof(DownloadIntentService));
+            SetIntentServiceField(service, "_settingsService", settingsService);
+            SetIntentServiceField(service, "_queueRepository", repository);
+
+            var effective = CreateDeezerOnlySelection();
+            var payload = new DeezerQueueItem
+            {
+                Id = "snap-effective-1",
+                DeezerId = "123",
+                Title = "Track",
+                Artist = "Artist",
+                Album = "Album",
+                Isrc = "USAAA1234567",
+                SourceUrl = "https://www.deezer.com/track/123",
+                ContentType = "stereo",
+                DurationSeconds = 180,
+                DestinationFolderId = 17
+            };
+            payload.FallbackPlan = new List<FallbackPlanStep> { new("step-0", "deezer", "9", Array.Empty<string>(), "direct_url") };
+            payload.AutoIndex = 0;
+
+            // The enqueue path must hand the effective (request) settings to the context; before the
+            // fix the context reloaded globals and persisted those as the snapshot.
+            var buildContext = typeof(DownloadIntentService)
+                .GetMethod("BuildEnqueueItemContext", BindingFlags.NonPublic | BindingFlags.Instance)!
+                .MakeGenericMethod(typeof(DeezerQueueItem));
+            var context = buildContext.Invoke(service, new object?[] { payload, null, false, null, effective })!;
+
+            var insert = typeof(DownloadIntentService)
+                .GetMethod("InsertQueueItemAsync", BindingFlags.NonPublic | BindingFlags.Instance)!
+                .MakeGenericMethod(typeof(DeezerQueueItem));
+            await (Task)insert.Invoke(service, new object?[] { payload, context, "queued", CancellationToken.None })!;
+
+            var stored = await repository.GetByUuidAsync(payload.Id, CancellationToken.None);
+            Assert.NotNull(stored);
+            var revived = System.Text.Json.JsonSerializer.Deserialize<DeezerQueueItem>(stored!.PayloadJson!)!;
+            Assert.NotNull(revived.SourceSettingsSnapshot);
+            Assert.Equal("custom", revived.SourceSettingsSnapshot!.Service);
+            var restored = revived.SourceSettingsSnapshot.ApplyTo(new DeezSpoTagSettings());
+            Assert.True(DownloadSourceOrder.IsSourceQualityEnabled(restored, "deezer", "9"));
+            Assert.False(DownloadSourceOrder.IsSourceQualityEnabled(restored, "soulseek", "FLAC"));
+            Assert.Equal("deezer", Assert.Single(revived.FallbackPlan).Engine, ignoreCase: true);
+            Assert.Equal(17, stored.DestinationFolderId);
+        }
+        finally { System.IO.Directory.Delete(root, true); }
+    }
+
+
+    // ---- Task 5: the full accepted identity matrix survives SQLite restart and retry advance ----
+
+    private const string MatrixYouTubeUrl = "https://music.youtube.com/watch?v=dQw4w9WgXcQ";
+    private const string MatrixResolvedUrl = "https://www.deezer.com/track/3466216111";
+
+    /// <summary>
+    /// A real resolved YouTube-origin queue item is persisted through the SQLite queue repository,
+    /// reloaded, advanced past its failed delivering engine with the existing fallback coordinator,
+    /// and reloaded again. Every accepted identity, the exact source video and the resolved
+    /// delivering URL must survive both transitions unchanged.
+    /// </summary>
+    [Fact]
+    public async Task YouTubeOriginMatrix_SurvivesSqliteReloadAndFailedEngineAdvance()
+    {
+        var root = System.IO.Path.Join(System.IO.Path.GetTempPath(), "yt-matrix-sqlite-" + Guid.NewGuid().ToString("N"));
+        System.IO.Directory.CreateDirectory(root);
+        try
+        {
+            using var scope = new TestConfigRootScope(root);
+            var settingsService = new DeezSpoTagSettingsService(NullLogger<DeezSpoTagSettingsService>.Instance);
+            var settings = settingsService.LoadSettings();
+            settings.FallbackSearch = true;
+            settingsService.SaveSettings(settings);
+
+            var configuration = new ConfigurationBuilder()
+                .AddInMemoryCollection(new Dictionary<string, string?>
+                {
+                    ["ConnectionStrings:Queue"] = "Data Source=" + System.IO.Path.Join(root, "queue.db") + ";Pooling=False"
+                })
+                .Build();
+            var repository = new DownloadQueueRepository(configuration, NullLogger<DownloadQueueRepository>.Instance);
+
+            var intent = new DownloadIntent
+            {
+                SourceService = "ytmusic",
+                SourceUrl = MatrixYouTubeUrl,
+                Title = "Song",
+                Artist = "Artist",
+                Album = "Album",
+                Isrc = "USAAA1234567",
+                SpotifyId = "spotify-1",
+                DeezerId = "3466216111",
+                AppleId = "apple-1",
+                AppleAlbumId = "album-9",
+                AppleArtistName = "Artist",
+                QobuzId = "7777",
+                TidalId = "125064025",
+                AmazonId = "B0DIRECTID",
+                YouTubeMusicId = "dQw4w9WgXcQ",
+                YouTubeMusicUrl = MatrixYouTubeUrl
+            };
+            var payload = new QobuzQueueItem
+            {
+                Id = "yt-matrix-sqlite-1",
+                Engine = "qobuz",
+                SourceService = "ytmusic",
+                Quality = "27",
+                ContentType = "stereo",
+                AutoIndex = 0
+            };
+            InvokePopulateStandardQueuePayload(payload, intent, 180);
+            payload.FallbackPlan = new List<FallbackPlanStep>
+            {
+                new("step-0", "qobuz", "27", Array.Empty<string>(), "isrc"),
+                new("step-1", "deezer", "9", Array.Empty<string>(), "direct_url")
+            };
+
+            // The queue-resolution fixture keeps the exact YouTube origin as SourceUrl and the
+            // matched delivering URL separately in ResolvedSourceUrl.
+            Assert.Equal(MatrixYouTubeUrl, payload.SourceUrl);
+            Assert.Equal(MatrixResolvedUrl, payload.ResolvedSourceUrl);
+
+            await repository.EnqueueAsync(new DownloadQueueItem(
+                Id: 0, QueueUuid: payload.Id, Engine: payload.Engine, ArtistName: payload.Artist,
+                TrackTitle: payload.Title, Isrc: payload.Isrc, DeezerTrackId: payload.DeezerId,
+                DeezerAlbumId: null, DeezerArtistId: null, SpotifyTrackId: null,
+                SpotifyAlbumId: null, SpotifyArtistId: null, AppleTrackId: null,
+                AppleAlbumId: null, AppleArtistId: null, DurationMs: 180000,
+                DestinationFolderId: null, QualityRank: null, QueueOrder: null,
+                Status: "running", PayloadJson: System.Text.Json.JsonSerializer.Serialize(payload),
+                Progress: 0, Downloaded: 0, Failed: 0, Error: null,
+                CreatedAt: DateTimeOffset.UtcNow, UpdatedAt: DateTimeOffset.UtcNow));
+
+            var first = await ReloadMatrixAsync(repository, payload.Id);
+            AssertMatrix(first, MatrixYouTubeUrl, MatrixResolvedUrl);
+
+            var catalog = new DeezSpoTag.Services.Apple.AppleMusicCatalogService(
+                new NotFoundHttpClientFactory(), settingsService,
+                NullLogger<DeezSpoTag.Services.Apple.AppleMusicCatalogService>.Instance,
+                new Microsoft.Extensions.Caching.Memory.MemoryCache(new Microsoft.Extensions.Caching.Memory.MemoryCacheOptions()));
+            var coordinator = new EngineFallbackCoordinator(
+                repository, settingsService,
+                new DeezSpoTag.Services.Download.Utils.DeezerIsrcResolver(
+                    null!, NullLogger<DeezSpoTag.Services.Download.Utils.DeezerIsrcResolver>.Instance),
+                new EngineFallbackSearchService(catalog, NullLogger<EngineFallbackSearchService>.Instance),
+                new NullActivityLogWriter());
+
+            // qobuz failed; the real coordinator advances the saved plan to the next engine.
+            Assert.True(await coordinator.TryAdvanceAsync(first.Id, "qobuz", first, CancellationToken.None));
+            Assert.Equal("deezer", first.Engine, ignoreCase: true);
+
+            var second = await ReloadMatrixAsync(repository, payload.Id);
+            // Advancing legitimately repoints SourceUrl at the new delivering engine and may
+            // re-mark resolution; the persisted row must match that advanced state exactly while
+            // the exact YouTube origin and every accepted identity stay untouched.
+            AssertMatrix(second, first.SourceUrl, first.ResolvedSourceUrl);
+            Assert.Equal(first.ResolvedEngine, second.ResolvedEngine);
+            Assert.Equal(first.ResolutionStatus, second.ResolutionStatus);
+            Assert.Equal(first.SourceUrl, second.SourceUrl);
+            Assert.NotEqual(MatrixYouTubeUrl, second.SourceUrl);
+            Assert.False(string.Equals("ytmusic", second.Engine, StringComparison.OrdinalIgnoreCase));
+            Assert.False(string.Equals("ytmusic", second.SourceService, StringComparison.OrdinalIgnoreCase));
+        }
+        finally
+        {
+            System.IO.Directory.Delete(root, true);
+        }
+    }
+
+    private static async Task<QobuzQueueItem> ReloadMatrixAsync(DownloadQueueRepository repository, string uuid)
+    {
+        var stored = await repository.GetByUuidAsync(uuid, CancellationToken.None);
+        Assert.NotNull(stored);
+        var payload = System.Text.Json.JsonSerializer.Deserialize<QobuzQueueItem>(stored!.PayloadJson!)!;
+        Assert.NotNull(payload);
+        return payload;
+    }
+
+    private static void AssertMatrix(QobuzQueueItem payload, string sourceUrl, string resolvedUrl)
+    {
+        Assert.Equal("dQw4w9WgXcQ", payload.YouTubeMusicId);
+        Assert.Equal(MatrixYouTubeUrl, payload.YouTubeMusicUrl);
+        Assert.Equal("spotify-1", payload.SpotifyId);
+        Assert.Equal("3466216111", payload.DeezerId);
+        Assert.Equal("apple-1", payload.AppleId);
+        Assert.Equal("album-9", payload.AppleAlbumId);
+        Assert.Equal("Artist", payload.AppleArtistName);
+        Assert.Equal("7777", payload.QobuzId);
+        Assert.Equal("125064025", payload.TidalId);
+        Assert.Equal("B0DIRECTID", payload.AmazonId);
+        Assert.Equal(sourceUrl, payload.SourceUrl);
+        Assert.Equal(resolvedUrl, payload.ResolvedSourceUrl);
+    }
+
+    private sealed class NotFoundHttpClientFactory : IHttpClientFactory
+    {
+        public HttpClient CreateClient(string name) => new(new NotFoundHandler());
+
+        private sealed class NotFoundHandler : HttpMessageHandler
+        {
+            protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+                => Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.NotFound));
+        }
+    }
+
+    private sealed class NullActivityLogWriter : IActivityLogWriter
+    {
+        public void Info(string message) { }
+
+        public void Warn(string message) { }
+
+        public void Error(string message) { }
     }
 }

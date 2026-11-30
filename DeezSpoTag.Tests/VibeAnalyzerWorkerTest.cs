@@ -26,7 +26,7 @@ public sealed class VibeAnalyzerWorkerTest : IAsyncLifetime
         Assert.True(second.Succeeded, second.FailureReason);
         using var payload = JsonDocument.Parse(Assert.IsType<string>(first.PayloadJson));
         Assert.Equal("enhanced", payload.RootElement.GetProperty("AnalysisMode").GetString());
-        Assert.Equal(1, File.ReadAllLines(startsPath).Length);
+        Assert.Single(File.ReadAllLines(startsPath));
         Assert.Equal(1, worker.GetSnapshot().StartCount);
     }
 

@@ -37,11 +37,13 @@ public static partial class EngineAudioPostDownloadHelper
     private const string QobuzSource = "qobuz";
     private const string TidalSource = "tidal";
     private const string AmazonSource = "amazon";
+    private const string TrackRoute = "track/";
     private const string MzStaticHost = "mzstatic.com";
     private const string UnknownArtist = "Unknown Artist";
     private const string CompletedStatus = "completed";
     private const string DownloadedStatus = "downloaded";
     private const string FailedStatus = "failed";
+    private const string UnavailableStatus = "unavailable";
     private const string FetchingStatus = "fetching";
     private const string SkippedStatus = "skipped";
     private const string CompletedStatusName = "completed";
@@ -256,6 +258,11 @@ public static partial class EngineAudioPostDownloadHelper
         string? ArtistName,
         string? Isrc,
         int? DurationMs);
+
+    private sealed record ArtworkPrefetchOptions(
+        AppleArtworkIdentity? AppleIdentity,
+        int AppleArtworkSize,
+        bool PreferMaxQualityCover);
 
     private static readonly ConcurrentDictionary<string, PrefetchGateState> PrefetchGates =
         new(StringComparer.OrdinalIgnoreCase);
@@ -568,7 +575,7 @@ public static partial class EngineAudioPostDownloadHelper
             payload.DeezerId,
             track.Urls.GetValueOrDefault(DeezerTrackIdKey),
             track.Urls.GetValueOrDefault("deezer_id"),
-            ExtractSourceTrackId(track.Urls.GetValueOrDefault("deezer"), DeezerSource),
+            ExtractSourceTrackId(track.Urls.GetValueOrDefault(DeezerSource), DeezerSource),
             ExtractSourceTrackId(payload.SourceUrl, DeezerSource, allowRawId: false),
             ExtractSourceTrackId(payload.Url, DeezerSource, allowRawId: false),
             ExtractSourceTrackId(track.DownloadURL, DeezerSource, allowRawId: false)));
@@ -643,7 +650,8 @@ public static partial class EngineAudioPostDownloadHelper
                 artist,
                 title,
                 album,
-                durationMs);
+                durationMs,
+                cancellationToken);
             return NormalizeDeezerId(byMetadata);
         }
         catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
@@ -1321,11 +1329,11 @@ public static partial class EngineAudioPostDownloadHelper
 
     private static void ApplyLyricsIdentityUrls(Track track, EngineQueueItemBase payload)
     {
-        ApplyTrackUrl(track, "spotify_track_id", SpotifySource, payload.LyricsIdentitySpotifyId, "https://open.spotify.com/track/");
-        ApplyTrackUrl(track, DeezerTrackIdKey, DeezerSource, payload.LyricsIdentityDeezerId, "https://www.deezer.com/track/");
-        ApplyTrackUrl(track, "qobuz_track_id", QobuzSource, payload.LyricsIdentityQobuzId, "https://play.qobuz.com/track/");
-        ApplyTrackUrl(track, "tidal_track_id", TidalSource, payload.LyricsIdentityTidalId, "https://listen.tidal.com/track/");
-        ApplyTrackUrl(track, "amazon_track_id", AmazonSource, payload.LyricsIdentityAmazonId, "https://music.amazon.com/tracks/");
+        ApplyTrackUrl(track, "spotify_track_id", SpotifySource, payload.LyricsIdentitySpotifyId, BuildTrackEndpoint("open.spotify.com", TrackRoute));
+        ApplyTrackUrl(track, DeezerTrackIdKey, DeezerSource, payload.LyricsIdentityDeezerId, BuildTrackEndpoint("www.deezer.com", TrackRoute));
+        ApplyTrackUrl(track, "qobuz_track_id", QobuzSource, payload.LyricsIdentityQobuzId, BuildTrackEndpoint("play.qobuz.com", TrackRoute));
+        ApplyTrackUrl(track, "tidal_track_id", TidalSource, payload.LyricsIdentityTidalId, BuildTrackEndpoint("listen.tidal.com", TrackRoute));
+        ApplyTrackUrl(track, "amazon_track_id", AmazonSource, payload.LyricsIdentityAmazonId, BuildTrackEndpoint("music.amazon.com", "tracks/"));
         if (!string.IsNullOrWhiteSpace(payload.LyricsIdentityAppleId))
         {
             var appleId = payload.LyricsIdentityAppleId;
@@ -1334,6 +1342,9 @@ public static partial class EngineAudioPostDownloadHelper
             track.Urls[AppleSource] = $"https://music.apple.com/us/song/{appleId}?i={appleId}";
         }
     }
+
+    private static string BuildTrackEndpoint(string host, string route)
+        => $"{Uri.UriSchemeHttps}://{host}/{route}";
 
     private static void ApplyTrackUrl(Track track, string idKey, string sourceKey, string? id, string urlPrefix)
     {
@@ -1530,8 +1541,11 @@ public static partial class EngineAudioPostDownloadHelper
         request.Payload.FinalizationStage = stage;
         var elapsed = request.Payload.AcquisitionStageUpdatedUtc is { } started
             ? Math.Max(0, (long)(DateTimeOffset.UtcNow - started).TotalMilliseconds) : 0;
-        request.Logger.LogInformation("Download {QueueUuid} finalization stage {Stage}, elapsed {ElapsedMs} ms.",
-            request.QueueUuid, stage, elapsed);
+        if (request.Logger.IsEnabled(LogLevel.Information))
+        {
+            request.Logger.LogInformation("Download {QueueUuid} finalization stage {Stage}, elapsed {ElapsedMs} ms.",
+                request.QueueUuid, stage, elapsed);
+        }
         var repository = request.Scope.GetService<DownloadQueueRepository>();
         if (repository != null)
             await QueueHelperUtils.UpdatePayloadAsync(repository, request.QueueUuid, request.Payload, cancellationToken);
@@ -1550,11 +1564,11 @@ public static partial class EngineAudioPostDownloadHelper
 
         var host = uri.Host.ToLowerInvariant();
         if (host.Contains("mzstatic", StringComparison.Ordinal)) return AppleSource;
-        if (host.Contains("deezer", StringComparison.Ordinal) || host.Contains("dzcdn", StringComparison.Ordinal)) return DeezerSource;
-        if (host.Contains("spotify", StringComparison.Ordinal) || host.Contains("scdn", StringComparison.Ordinal)) return SpotifySource;
-        if (host.Contains("qobuz", StringComparison.Ordinal)) return QobuzSource;
-        if (host.Contains("tidal", StringComparison.Ordinal)) return TidalSource;
-        if (host.Contains("amazon", StringComparison.Ordinal) || host.Contains("media-amazon", StringComparison.Ordinal)) return AmazonSource;
+        if (host.Contains(DeezerSource, StringComparison.Ordinal) || host.Contains("dzcdn", StringComparison.Ordinal)) return DeezerSource;
+        if (host.Contains(SpotifySource, StringComparison.Ordinal) || host.Contains("scdn", StringComparison.Ordinal)) return SpotifySource;
+        if (host.Contains(QobuzSource, StringComparison.Ordinal)) return QobuzSource;
+        if (host.Contains(TidalSource, StringComparison.Ordinal)) return TidalSource;
+        if (host.Contains(AmazonSource, StringComparison.Ordinal) || host.Contains("media-amazon", StringComparison.Ordinal)) return AmazonSource;
         return uri.Host;
     }
 
@@ -1621,7 +1635,7 @@ public static partial class EngineAudioPostDownloadHelper
         if (string.IsNullOrWhiteSpace(track.DownloadURL))
         {
             track.DownloadURL = !string.IsNullOrWhiteSpace(payload.Url)
-                ? payload.Url!
+                ? payload.Url
                 : payload.SourceUrl ?? string.Empty;
         }
 
@@ -1975,6 +1989,36 @@ public static partial class EngineAudioPostDownloadHelper
         var lyricsArtifacts = LyricsArtifactState.Fetching(
             LyricsService.DescribeResolutionPlan(request.Settings),
             previousLyricsArtifacts);
+        await PersistInitialPrefetchProgressAsync(
+            request,
+            prefetchPaths,
+            requirements,
+            gateState,
+            initialArtworkStatus,
+            lyricsArtifacts,
+            cancellationToken);
+        ArtworkPrefetchStatusHelper.Send(
+            request.Listener,
+            prefetchPaths.QueueUuid,
+            initialArtworkStatus);
+        if (requirements.ShouldFetchLyrics)
+        {
+            QueueLyricsArtifactHelper.Send(request.Listener, prefetchPaths.QueueUuid, lyricsArtifacts);
+        }
+
+        var execution = new PrefetchExecutionContext(request, prefetchPaths, requirements, gateState, lyricsArtifacts);
+        await TryEnqueuePrefetchWorkAsync(request, execution);
+    }
+
+    private static async Task PersistInitialPrefetchProgressAsync(
+        PrefetchRequest request,
+        PrefetchPathContext prefetchPaths,
+        PrefetchRequirements requirements,
+        PrefetchGateState gateState,
+        string initialArtworkStatus,
+        LyricsArtifactState lyricsArtifacts,
+        CancellationToken cancellationToken)
+    {
         try
         {
             await request.QueueRepository.UpdateArtworkPrefetchProgressAsync(
@@ -1994,43 +2038,42 @@ public static partial class EngineAudioPostDownloadHelper
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            request.Logger.LogDebug(
-                ex,
-                "{Engine} failed to persist initial prefetch progress for {QueueUuid}",
-                request.Engine,
-                prefetchPaths.QueueUuid);
+            if (request.Logger.IsEnabled(LogLevel.Debug))
+            {
+                request.Logger.LogDebug(
+                    ex,
+                    "{Engine} failed to persist initial prefetch progress for {QueueUuid}",
+                    request.Engine,
+                    prefetchPaths.QueueUuid);
+            }
         }
-        ArtworkPrefetchStatusHelper.Send(
-            request.Listener,
-            prefetchPaths.QueueUuid,
-            initialArtworkStatus);
-        if (requirements.ShouldFetchLyrics)
-        {
-            QueueLyricsArtifactHelper.Send(request.Listener, prefetchPaths.QueueUuid, lyricsArtifacts);
-        }
+    }
 
-        var execution = new PrefetchExecutionContext(request, prefetchPaths, requirements, gateState, lyricsArtifacts);
+    private static async Task TryEnqueuePrefetchWorkAsync(PrefetchRequest request, PrefetchExecutionContext execution)
+    {
         try
         {
             var queued = request.TaskScheduler.TryEnqueue(
-                prefetchPaths.QueueUuid,
+                execution.Paths.QueueUuid,
                 request.Engine,
                 async (provider, token) =>
                 {
-                    using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(token, gateState.Cancellation.Token);
+                    using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(token, execution.GateState.Cancellation.Token);
                     await RunPrefetchWorkAsync(provider, execution, linkedCts.Token);
                 });
-            if (!queued)
+            if (queued)
             {
-                request.Logger.LogWarning(
-                    "{Engine} prefetch scheduler is saturated for {QueueUuid}; audio acquisition will continue and finalization will retry sidecars.",
-                    request.Engine,
-                    prefetchPaths.QueueUuid);
-                var unavailable = new PrefetchCompletionResult(false, "Sidecar prefetch is waiting for scheduler capacity.", null);
-                gateState.ArtworkCompletion.TrySetResult(unavailable);
-                gateState.LyricsCompletion.TrySetResult();
-                gateState.Completion.TrySetResult(unavailable);
+                return;
             }
+
+            request.Logger.LogWarning(
+                "{Engine} prefetch scheduler is saturated for {QueueUuid}; audio acquisition will continue and finalization will retry sidecars.",
+                request.Engine,
+                execution.Paths.QueueUuid);
+            var unavailable = new PrefetchCompletionResult(false, "Sidecar prefetch is waiting for scheduler capacity.", null);
+            execution.GateState.ArtworkCompletion.TrySetResult(unavailable);
+            execution.GateState.LyricsCompletion.TrySetResult();
+            execution.GateState.Completion.TrySetResult(unavailable);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -2038,43 +2081,53 @@ public static partial class EngineAudioPostDownloadHelper
                 ex,
                 "{Engine} prefetch scheduling failed for {QueueUuid}",
                 request.Engine,
-                prefetchPaths.QueueUuid);
-            try
-            {
-                await request.QueueRepository.UpdateArtworkPrefetchProgressAsync(
-                    prefetchPaths.QueueUuid,
-                    requirements.ShouldFetchArtwork ? FailedStatus : SkippedStatus,
-                    CancellationToken.None);
-            }
-            catch (Exception persistEx) when (persistEx is not OperationCanceledException)
+                execution.Paths.QueueUuid);
+            await PersistFailedPrefetchSchedulingStateAsync(request, execution);
+        }
+    }
+
+    private static async Task PersistFailedPrefetchSchedulingStateAsync(
+        PrefetchRequest request,
+        PrefetchExecutionContext execution)
+    {
+        var failedArtworkStatus = execution.Requirements.ShouldFetchArtwork ? FailedStatus : SkippedStatus;
+        try
+        {
+            await request.QueueRepository.UpdateArtworkPrefetchProgressAsync(
+                execution.Paths.QueueUuid,
+                failedArtworkStatus,
+                CancellationToken.None);
+        }
+        catch (Exception persistEx) when (persistEx is not OperationCanceledException)
+        {
+            if (request.Logger.IsEnabled(LogLevel.Debug))
             {
                 request.Logger.LogDebug(
                     persistEx,
                     "{Engine} failed to persist failed prefetch scheduling state for {QueueUuid}",
                     request.Engine,
-                    prefetchPaths.QueueUuid);
+                    execution.Paths.QueueUuid);
             }
-            ArtworkPrefetchStatusHelper.Send(
-                request.Listener,
-                prefetchPaths.QueueUuid,
-                requirements.ShouldFetchArtwork ? FailedStatus : SkippedStatus);
-            if (requirements.ShouldFetchLyrics)
-            {
-                lyricsArtifacts.Revision++;
-                lyricsArtifacts.Status = FailedStatus;
-                lyricsArtifacts.Error = "Lyrics work could not be scheduled.";
-                await request.QueueRepository.UpdateLyricsArtifactsAsync(
-                    prefetchPaths.QueueUuid,
-                    lyricsArtifacts,
-                    CancellationToken.None);
-                QueueLyricsArtifactHelper.Send(request.Listener, prefetchPaths.QueueUuid, lyricsArtifacts);
-            }
-            var unavailable = new PrefetchCompletionResult(false, "Artwork prefetch could not be scheduled.", null);
-            gateState.ArtworkCompletion.TrySetResult(unavailable);
-            gateState.LyricsCompletion.TrySetResult();
-            gateState.Completion.TrySetResult(unavailable);
-            return;
         }
+        ArtworkPrefetchStatusHelper.Send(
+            request.Listener,
+            execution.Paths.QueueUuid,
+            failedArtworkStatus);
+        if (execution.Requirements.ShouldFetchLyrics)
+        {
+            execution.LyricsArtifacts.Revision++;
+            execution.LyricsArtifacts.Status = FailedStatus;
+            execution.LyricsArtifacts.Error = "Lyrics work could not be scheduled.";
+            await request.QueueRepository.UpdateLyricsArtifactsAsync(
+                execution.Paths.QueueUuid,
+                execution.LyricsArtifacts,
+                CancellationToken.None);
+            QueueLyricsArtifactHelper.Send(request.Listener, execution.Paths.QueueUuid, execution.LyricsArtifacts);
+        }
+        var unavailable = new PrefetchCompletionResult(false, "Artwork prefetch could not be scheduled.", null);
+        execution.GateState.ArtworkCompletion.TrySetResult(unavailable);
+        execution.GateState.LyricsCompletion.TrySetResult();
+        execution.GateState.Completion.TrySetResult(unavailable);
     }
 
     private static async Task RunPrefetchWorkAsync(
@@ -2093,6 +2146,7 @@ public static partial class EngineAudioPostDownloadHelper
             var appleArtworkSize = AppleQueueHelpers.GetAppleArtworkSize(settings);
             var preferMaxQualityCover = settings.EmbedMaxQualityCover;
             var appleIdentity = ResolveAppleArtworkIdentity(execution);
+            var artworkOptions = new ArtworkPrefetchOptions(appleIdentity, appleArtworkSize, preferMaxQualityCover);
             var coverUrls = await DownloadEngineArtworkHelper.ResolveStandardAudioCoverUrlsAsync(
                 new DownloadEngineArtworkHelper.StandardAudioCoverResolveRequest(
                     settings,
@@ -2117,9 +2171,7 @@ public static partial class EngineAudioPostDownloadHelper
                 execution,
                 runtime,
                 coverUrls,
-                appleIdentity,
-                appleArtworkSize,
-                preferMaxQualityCover,
+                artworkOptions,
                 runState,
                 token);
             var lyricsTask = BuildLyricsPrefetchTask(execution, runState, token);
@@ -2190,9 +2242,7 @@ public static partial class EngineAudioPostDownloadHelper
         PrefetchExecutionContext execution,
         PrefetchRuntimeServices runtime,
         IReadOnlyList<string> coverUrls,
-        AppleArtworkIdentity? appleIdentity,
-        int appleArtworkSize,
-        bool preferMaxQualityCover,
+        ArtworkPrefetchOptions options,
         PrefetchRunState runState,
         CancellationToken token)
     {
@@ -2206,9 +2256,7 @@ public static partial class EngineAudioPostDownloadHelper
             execution,
             runtime,
             coverUrls,
-            appleIdentity,
-            appleArtworkSize,
-            preferMaxQualityCover,
+            options,
             runState,
             token);
     }
@@ -2236,9 +2284,7 @@ public static partial class EngineAudioPostDownloadHelper
         PrefetchExecutionContext execution,
         PrefetchRuntimeServices runtime,
         IReadOnlyList<string> coverUrls,
-        AppleArtworkIdentity? appleIdentity,
-        int appleArtworkSize,
-        bool preferMaxQualityCover,
+        ArtworkPrefetchOptions options,
         PrefetchRunState runState,
         CancellationToken token)
     {
@@ -2248,9 +2294,7 @@ public static partial class EngineAudioPostDownloadHelper
                 execution,
                 runtime,
                 coverUrls,
-                appleIdentity,
-                appleArtworkSize,
-                preferMaxQualityCover,
+                options,
                 token);
             runState.ArtworkStatus = runState.ArtworkResult.Success ? CompletedStatus : FailedStatus;
             if (!runState.ArtworkResult.Success && !string.IsNullOrWhiteSpace(runState.ArtworkResult.FailureReason))
@@ -2485,9 +2529,7 @@ public static partial class EngineAudioPostDownloadHelper
         PrefetchExecutionContext execution,
         PrefetchRuntimeServices runtime,
         IReadOnlyList<string> coverUrls,
-        AppleArtworkIdentity? appleIdentity,
-        int appleArtworkSize,
-        bool preferMaxQualityCover,
+        ArtworkPrefetchOptions options,
         CancellationToken token)
     {
         var generatedSidecarPaths = new List<string>();
@@ -2499,8 +2541,8 @@ public static partial class EngineAudioPostDownloadHelper
                 execution,
                 runtime,
                 coverUrls,
-                appleArtworkSize,
-                preferMaxQualityCover,
+                options.AppleArtworkSize,
+                options.PreferMaxQualityCover,
                 token);
             if (!primaryResult.Success)
             {
@@ -2516,13 +2558,13 @@ public static partial class EngineAudioPostDownloadHelper
 
         if (execution.Requirements.ShouldFetchAnimatedArtwork && runtime.AppleCatalog != null && runtime.HttpClientFactory != null)
         {
-            animatedSidecarPaths.AddRange(await LogMissingAnimatedArtworkAsync(execution, runtime, appleIdentity, token));
+            animatedSidecarPaths.AddRange(await LogMissingAnimatedArtworkAsync(execution, runtime, options.AppleIdentity, token));
             generatedSidecarPaths.AddRange(animatedSidecarPaths);
         }
 
         if (execution.Requirements.ShouldFetchArtistArtwork)
         {
-            var artistResult = await TrySaveArtistArtworkAsync(execution, runtime, appleArtworkSize, preferMaxQualityCover, token);
+            var artistResult = await TrySaveArtistArtworkAsync(execution, runtime, options.PreferMaxQualityCover, token);
             if (artistResult.GeneratedSidecarPaths != null)
             {
                 generatedSidecarPaths.AddRange(artistResult.GeneratedSidecarPaths);
@@ -2724,15 +2766,23 @@ public static partial class EngineAudioPostDownloadHelper
     private static async Task<PrefetchArtworkResult> TrySaveArtistArtworkAsync(
         PrefetchExecutionContext execution,
         PrefetchRuntimeServices runtime,
-        int appleArtworkSize,
         bool preferMaxQualityCover,
         CancellationToken token)
     {
-        var savedPaths = await SaveArtistArtworkAsync(execution, runtime, appleArtworkSize, preferMaxQualityCover, token);
+        var savedPaths = await SaveArtistArtworkAsync(execution, runtime, preferMaxQualityCover, token);
         return savedPaths.Count > 0
             ? new PrefetchArtworkResult(true, GeneratedSidecarPaths: savedPaths)
             : new PrefetchArtworkResult(false, "Artist artwork download failed.");
     }
+
+    private sealed record PrimaryArtworkSaveContext(
+        PrefetchExecutionContext Execution,
+        PrefetchRuntimeServices Runtime,
+        string CoverUrl,
+        string OutputDirectory,
+        string CoverName,
+        List<string> SavedPaths,
+        HashSet<string> ProtectedPaths);
 
     private sealed record DownloadedArtworkPaths(
         IReadOnlyList<string> Paths,
@@ -2759,59 +2809,90 @@ public static partial class EngineAudioPostDownloadHelper
             execution.Request.Context.Track.Album,
             settings,
             execution.Request.Context.Track.Playlist);
+        var saveContext = new PrimaryArtworkSaveContext(
+            execution, runtime, coverUrl, outputDirectory, coverName, savedPaths, protectedPaths);
+        var options = new ArtworkPrefetchOptions(null, appleArtworkSize, preferMaxQualityCover);
         if (isAppleCover)
         {
-            foreach (var format in AppleQueueHelpers.GetArtworkOutputFormats(settings))
-            {
-                var targetPath = Path.Join(outputDirectory, $"{coverName}.{format}");
-                if (File.Exists(targetPath) && settings.OverwriteFile is not ("y" or "t"))
-                {
-                    protectedPaths.Add(targetPath);
-                }
-                var downloaded = await AppleQueueHelpers.DownloadAppleArtworkAsync(
-                    runtime.ImageDownloader,
-                    new AppleQueueHelpers.AppleArtworkDownloadRequest
-                    {
-                        RawUrl = coverUrl,
-                        OutputPath = targetPath,
-                        Settings = settings,
-                        Size = appleArtworkSize,
-                        Overwrite = settings.OverwriteFile,
-                        PreferMaxQuality = preferMaxQualityCover,
-                        Logger = execution.Request.Logger
-                    },
-                    token);
-                if (!string.IsNullOrWhiteSpace(downloaded) && File.Exists(downloaded))
-                {
-                    savedPaths.Add(downloaded);
-                }
-            }
-            ApplyTemporaryEmbeddedArtworkPath(execution, savedPaths);
-            return new DownloadedArtworkPaths(savedPaths, protectedPaths);
+            await SaveApplePrimaryArtworkAsync(saveContext, options, token);
         }
-
-        var formats = ArtworkFormatPolicy.Parse(settings.LocalArtworkFormat);
-        foreach (var format in formats)
+        else
         {
-            var targetPath = Path.Join(outputDirectory, $"{coverName}.{format}");
-            if (File.Exists(targetPath) && settings.OverwriteFile is not ("y" or "t"))
-            {
-                protectedPaths.Add(targetPath);
-            }
-            var downloaded = await runtime.ImageDownloader.DownloadImageAsync(
-                coverUrl,
-                targetPath,
-                settings.OverwriteFile,
-                preferMaxQualityCover,
-                token);
-            if (!string.IsNullOrWhiteSpace(downloaded) && File.Exists(downloaded))
-            {
-                savedPaths.Add(downloaded);
-            }
+            await SaveStandardPrimaryArtworkAsync(saveContext, options, token);
         }
 
         ApplyTemporaryEmbeddedArtworkPath(execution, savedPaths);
         return new DownloadedArtworkPaths(savedPaths, protectedPaths);
+    }
+
+    private static async Task SaveApplePrimaryArtworkAsync(
+        PrimaryArtworkSaveContext context,
+        ArtworkPrefetchOptions options,
+        CancellationToken token)
+    {
+        var settings = context.Execution.Request.Settings;
+        foreach (var format in AppleQueueHelpers.GetArtworkOutputFormats(settings))
+        {
+            var targetPath = ResolveArtworkTargetPath(
+                context.OutputDirectory, context.CoverName, format, settings.OverwriteFile, context.ProtectedPaths);
+            var downloaded = await AppleQueueHelpers.DownloadAppleArtworkAsync(
+                context.Runtime.ImageDownloader,
+                new AppleQueueHelpers.AppleArtworkDownloadRequest
+                {
+                    RawUrl = context.CoverUrl,
+                    OutputPath = targetPath,
+                    Settings = settings,
+                    Size = options.AppleArtworkSize,
+                    Overwrite = settings.OverwriteFile,
+                    PreferMaxQuality = options.PreferMaxQualityCover,
+                    Logger = context.Execution.Request.Logger
+                },
+                token);
+            AddDownloadedArtworkPath(context.SavedPaths, downloaded);
+        }
+    }
+
+    private static async Task SaveStandardPrimaryArtworkAsync(
+        PrimaryArtworkSaveContext context,
+        ArtworkPrefetchOptions options,
+        CancellationToken token)
+    {
+        var settings = context.Execution.Request.Settings;
+        foreach (var format in ArtworkFormatPolicy.Parse(settings.LocalArtworkFormat))
+        {
+            var targetPath = ResolveArtworkTargetPath(
+                context.OutputDirectory, context.CoverName, format, settings.OverwriteFile, context.ProtectedPaths);
+            var downloaded = await context.Runtime.ImageDownloader.DownloadImageAsync(
+                context.CoverUrl,
+                targetPath,
+                settings.OverwriteFile,
+                options.PreferMaxQualityCover,
+                token);
+            AddDownloadedArtworkPath(context.SavedPaths, downloaded);
+        }
+    }
+
+    private static string ResolveArtworkTargetPath(
+        string outputDirectory,
+        string coverName,
+        string format,
+        string? overwrite,
+        HashSet<string> protectedPaths)
+    {
+        var targetPath = Path.Join(outputDirectory, $"{coverName}.{format}");
+        if (File.Exists(targetPath) && overwrite is not ("y" or "t"))
+        {
+            protectedPaths.Add(targetPath);
+        }
+        return targetPath;
+    }
+
+    private static void AddDownloadedArtworkPath(List<string> savedPaths, string? downloaded)
+    {
+        if (!string.IsNullOrWhiteSpace(downloaded) && File.Exists(downloaded))
+        {
+            savedPaths.Add(downloaded);
+        }
     }
 
     private sealed record PreparedArtworkPaths(string EmbeddedPath, IReadOnlyList<string> SidecarPaths);
@@ -2861,7 +2942,7 @@ public static partial class EngineAudioPostDownloadHelper
 
     private static void ApplyTemporaryEmbeddedArtworkPath(
         PrefetchExecutionContext execution,
-        IReadOnlyList<string> savedPaths)
+        List<string> savedPaths)
     {
         if (execution.Request.Settings.SaveArtwork
             || execution.Request.Settings.Tags?.Cover != true
@@ -2926,6 +3007,7 @@ public static partial class EngineAudioPostDownloadHelper
     {
         var resolvedAppleId = appleIdentity?.AppleId;
         var settings = execution.Request.Settings;
+        var storefront = settings.AppleMusic?.Storefront;
         var request = new AppleQueueHelpers.AnimatedArtworkSaveRequest
         {
             AppleId = resolvedAppleId,
@@ -2933,7 +3015,7 @@ public static partial class EngineAudioPostDownloadHelper
             Album = appleIdentity?.AlbumName ?? execution.Request.Payload.Album,
             SquareFileName = settings.AnimatedArtworkSquareFileName,
             TallFileName = settings.AnimatedArtworkTallFileName,
-            Storefront = string.IsNullOrWhiteSpace(settings.AppleMusic?.Storefront) ? "us" : settings.AppleMusic!.Storefront,
+            Storefront = string.IsNullOrWhiteSpace(storefront) ? "us" : storefront,
             MaxResolution = settings.Video.AppleMusicVideoMaxResolution,
             OutputDir = execution.Paths.CoverPath,
             Logger = execution.Request.Logger,
@@ -2990,7 +3072,6 @@ public static partial class EngineAudioPostDownloadHelper
     private static async Task<IReadOnlyList<string>> SaveArtistArtworkAsync(
         PrefetchExecutionContext execution,
         PrefetchRuntimeServices runtime,
-        int appleArtworkSize,
         bool preferMaxQualityCover,
         CancellationToken token)
     {
@@ -3334,7 +3415,7 @@ public static partial class EngineAudioPostDownloadHelper
             return;
         }
 
-        if (string.Equals(status, "unavailable", StringComparison.OrdinalIgnoreCase)
+        if (string.Equals(status, UnavailableStatus, StringComparison.OrdinalIgnoreCase)
             && !string.IsNullOrWhiteSpace(payload.WatchlistUnavailableSettingsFingerprint))
         {
             await libraryRepository.MarkPlaylistWatchTrackUnavailableAsync(
@@ -3384,23 +3465,8 @@ public static partial class EngineAudioPostDownloadHelper
             return;
         }
 
-        if (IsFailedOrCanceledWatchStatus(status))
-        {
-            await UpdateSharedWatchDownloadClaimsStatusAsync(
-                libraryRepository,
-                resolvedQueueUuid,
-                payload,
-                status,
-                cancellationToken);
-            await libraryRepository.UpdatePlaylistWatchDownloadClaimStatusAsync(
-                resolvedQueueUuid,
-                payload.WatchlistSource,
-                payload.WatchlistPlaylistId,
-                payload.WatchlistTrackId,
-                status,
-                cancellationToken);
-        }
-        else if (string.Equals(status, "unavailable", StringComparison.OrdinalIgnoreCase))
+        if (IsFailedOrCanceledWatchStatus(status)
+            || string.Equals(status, UnavailableStatus, StringComparison.OrdinalIgnoreCase))
         {
             await UpdateSharedWatchDownloadClaimsStatusAsync(
                 libraryRepository,
@@ -3479,7 +3545,7 @@ public static partial class EngineAudioPostDownloadHelper
                 continue;
             }
 
-            if (string.Equals(status, "unavailable", StringComparison.OrdinalIgnoreCase)
+            if (string.Equals(status, UnavailableStatus, StringComparison.OrdinalIgnoreCase)
                 && !string.IsNullOrWhiteSpace(payload.WatchlistUnavailableSettingsFingerprint))
             {
                 await libraryRepository.MarkPlaylistWatchTrackUnavailableAsync(
@@ -3529,9 +3595,9 @@ public static partial class EngineAudioPostDownloadHelper
 
     private static bool CanProcessAtmosPayload(string? engineName)
     {
-        return string.Equals(engineName, "apple", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(engineName, "tidal", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(engineName, "amazon", StringComparison.OrdinalIgnoreCase);
+        return string.Equals(engineName, AppleSource, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(engineName, TidalSource, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(engineName, AmazonSource, StringComparison.OrdinalIgnoreCase);
     }
 
     public static async Task<TPayload?> InitializeQueueItemAsync<TPayload>(
@@ -3600,6 +3666,41 @@ public static partial class EngineAudioPostDownloadHelper
         return payload;
     }
 
+    public enum CancellationDecision
+    {
+        UserPaused,
+        UserCanceled,
+        Other,
+        Terminal
+    }
+
+    public static async Task<CancellationDecision> GetCancellationDecisionAsync(
+        string queueUuid,
+        CancellationHandlingContext context,
+        CancellationToken cancellationToken)
+    {
+        // Bookkeeping must complete even when the caller's processing token is already
+        // cancelled, so the status read is not aborted by it.
+        var current = await context.QueueRepository.GetByUuidAsync(queueUuid, CancellationToken.None);
+        var status = current?.Status ?? CancelledStatus;
+        if (status is CompletedStatusName or FailedStatus or UnavailableStatus)
+        {
+            return CancellationDecision.Terminal;
+        }
+
+        if (context.CancellationRegistry.WasUserPaused(queueUuid))
+        {
+            return CancellationDecision.UserPaused;
+        }
+
+        if (context.CancellationRegistry.WasUserCanceled(queueUuid))
+        {
+            return CancellationDecision.UserCanceled;
+        }
+
+        return CancellationDecision.Other;
+    }
+
     public static async Task HandleCancellationAsync<TPayload>(
         string queueUuid,
         TPayload? payload,
@@ -3608,34 +3709,45 @@ public static partial class EngineAudioPostDownloadHelper
         where TPayload : EngineQueueItemBase
     {
         await CancelPrefetchAndWaitAsync(queueUuid, PrefetchCancelDrainTimeout, cancellationToken);
-        var current = await context.QueueRepository.GetByUuidAsync(queueUuid, cancellationToken);
-        var status = current?.Status ?? CancelledStatus;
-        if (status is CompletedStatusName or FailedStatus)
+        var decision = await GetCancellationDecisionAsync(queueUuid, context, cancellationToken);
+        if (decision is CancellationDecision.UserPaused)
+        {
+            // The write is conditional: completion landing between the decision and the write
+            // must not be overwritten by a late pause or cancel.
+            if (await context.QueueRepository.UpdateStatusUnlessTerminalAsync(queueUuid, PausedStatus, cancellationToken: CancellationToken.None))
+            {
+                context.Listener.Send(UpdateQueueEvent, new { uuid = queueUuid, status = PausedStatus });
+            }
+
+            return;
+        }
+
+        if (decision is CancellationDecision.UserCanceled)
+        {
+            if (await context.QueueRepository.UpdateStatusUnlessTerminalAsync(queueUuid, CanceledStatus, cancellationToken: CancellationToken.None))
+            {
+                context.Listener.Send(UpdateQueueEvent, new { uuid = queueUuid, status = CanceledStatus });
+            }
+
+            return;
+        }
+
+        if (decision is not CancellationDecision.Other)
         {
             return;
         }
 
-        if (context.CancellationRegistry.WasUserPaused(queueUuid))
+        if (await context.QueueRepository.UpdateStatusUnlessTerminalAsync(queueUuid, CancelledStatus, "Cancelled", CancellationToken.None))
         {
-            await context.QueueRepository.UpdateStatusAsync(queueUuid, PausedStatus, cancellationToken: cancellationToken);
-            context.Listener.Send(UpdateQueueEvent, new { uuid = queueUuid, status = PausedStatus });
-            return;
-        }
+            if (payload != null)
+            {
+                await UpdateWatchlistTrackStatusAsync(payload, CancelledStatus, context.ServiceProvider, CancellationToken.None);
+            }
 
-        if (context.CancellationRegistry.WasUserCanceled(queueUuid))
-        {
-            await context.QueueRepository.UpdateStatusAsync(queueUuid, CanceledStatus, cancellationToken: cancellationToken);
-            context.Listener.Send(UpdateQueueEvent, new { uuid = queueUuid, status = CanceledStatus });
-            return;
+            // Retry bookkeeping must complete even when the processing token is already
+            // cancelled, so the retry write is not aborted by it.
+            await context.RetryScheduler.ScheduleRetryAsync(queueUuid, context.EngineName, CancelledStatus, CancellationToken.None);
         }
-
-        await context.QueueRepository.UpdateStatusAsync(queueUuid, CancelledStatus, "Cancelled", cancellationToken: cancellationToken);
-        if (payload != null)
-        {
-            await UpdateWatchlistTrackStatusAsync(payload, CancelledStatus, context.ServiceProvider, cancellationToken);
-        }
-
-        await context.RetryScheduler.ScheduleRetryAsync(queueUuid, context.EngineName, CancelledStatus, cancellationToken);
     }
 
     public static async Task HandleFailureAsync<TPayload>(
@@ -3650,48 +3762,85 @@ public static partial class EngineAudioPostDownloadHelper
         if (payload != null && exception is DownloadFinalizationException finalizationFailure)
         {
             await DownloadLifecycleCheckpoint.PersistFinalizationFailureAsync(
-                context.QueueRepository,
-                context.RetryScheduler,
-                context.Listener,
-                queueUuid,
-                context.EngineName,
-                payload,
-                finalizationFailure,
+                new DownloadLifecycleCheckpoint.DownloadFinalizationFailureContext(
+                    context.QueueRepository,
+                    context.RetryScheduler,
+                    context.Listener,
+                    queueUuid,
+                    context.EngineName,
+                    payload,
+                    finalizationFailure),
                 CancellationToken.None);
             return;
         }
 
-        if (payload != null && !stoppingToken.IsCancellationRequested)
+        if (await TryRecordAndAdvanceFallbackAsync(exception, queueUuid, payload, context, stoppingToken))
         {
-            var quality = string.IsNullOrWhiteSpace(payload.Quality) ? "unknown" : payload.Quality;
-            if (exception is not DeliveredAudioQualityBelowPlanStepException)
-            {
-                FallbackAttemptRecorder.RecordCurrent(
-                    payload,
-                    "failed",
-                    FallbackFailureClassifier.Classify(exception),
-                    exception.Message);
-            }
-            context.ActivityLog.Warn($"Download failed (engine={context.EngineName} quality={quality}): {queueUuid} {exception.Message}");
-            var advanced = await context.TryAdvanceAsync(
-                queueUuid,
-                payload.Engine,
-                payload,
-                stoppingToken);
-            if (advanced)
-            {
-                context.ActivityLog.Info($"Fallback advanced: {queueUuid} -> {payload.Engine} (auto_index={payload.AutoIndex})");
-                context.Listener.SendAddedToQueue(context.QueuePayloadFactory(payload));
-                return;
-            }
+            return;
         }
 
+        await PersistTerminalFailureAsync(exception, queueUuid, payload, context);
+    }
+
+    private static async Task<bool> TryRecordAndAdvanceFallbackAsync<TPayload>(
+        Exception exception,
+        string queueUuid,
+        TPayload? payload,
+        FailureHandlingContext<TPayload> context,
+        CancellationToken stoppingToken)
+        where TPayload : EngineQueueItemBase
+    {
+        if (payload == null || stoppingToken.IsCancellationRequested)
+        {
+            return false;
+        }
+
+        var quality = string.IsNullOrWhiteSpace(payload.Quality) ? "unknown" : payload.Quality;
+        if (exception is not DeliveredAudioQualityBelowPlanStepException)
+        {
+            var stepEngine = ResolveCurrentStepEngine(payload);
+            FallbackAttemptRecorder.RecordCurrent(new(
+                payload,
+                FailedStatus,
+                FallbackFailureClassifier.Classify(exception),
+                exception.Message)
+            {
+                FailureStage = FallbackFailureClassifier.AcquisitionStage,
+                ValidatedIdentity = ResolveValidatedAudioIdentity(payload, stepEngine),
+                HttpStatusCode = FallbackFailureClassifier.GetHttpStatusCode(exception),
+                ProviderContract = FallbackFailureClassifier.GetProviderContract(exception)
+            });
+        }
+        context.ActivityLog.Warn($"Download failed (engine={context.EngineName} quality={quality}): {queueUuid} {exception.Message}");
+        var advanced = await context.TryAdvanceAsync(
+            queueUuid,
+            payload.Engine,
+            payload,
+            stoppingToken);
+        if (!advanced)
+        {
+            return false;
+        }
+
+        context.ActivityLog.Info($"Fallback advanced: {queueUuid} -> {payload.Engine} (auto_index={payload.AutoIndex})");
+        context.Listener.SendAddedToQueue(context.QueuePayloadFactory(payload));
+        return true;
+    }
+
+    private static async Task PersistTerminalFailureAsync<TPayload>(
+        Exception exception,
+        string queueUuid,
+        TPayload? payload,
+        FailureHandlingContext<TPayload> context)
+        where TPayload : EngineQueueItemBase
+    {
         await CancelPrefetchAndWaitAsync(queueUuid, PrefetchCancelDrainTimeout, CancellationToken.None);
         var failureMessage = !string.IsNullOrWhiteSpace(payload?.ResolutionError)
             ? payload.ResolutionError
             : exception.Message;
         var terminalStatus = ResolveTerminalDownloadStatus(payload, queueUuid, failureMessage, context.Logger);
-        if (IsFinalDestinationDedupeBlock(failureMessage)
+        var finalDestinationDedupeBlock = IsFinalDestinationDedupeBlock(failureMessage);
+        if (finalDestinationDedupeBlock
             && payload != null
             && await TryCompleteWatchlistFinalDestinationDedupeAsync(
                 queueUuid,
@@ -3704,7 +3853,7 @@ public static partial class EngineAudioPostDownloadHelper
             return;
         }
 
-        if (!IsFinalDestinationDedupeBlock(failureMessage))
+        if (!finalDestinationDedupeBlock)
         {
             await context.QueueRepository.UpdatePrefetchFilesAndArtworkAsync(
                 queueUuid,
@@ -3721,12 +3870,11 @@ public static partial class EngineAudioPostDownloadHelper
         }
 
         context.ActivityLog.Error($"Download failed (engine={context.EngineName}): {queueUuid} {failureMessage}");
-        if (!string.Equals(terminalStatus, "unavailable", StringComparison.OrdinalIgnoreCase)
-            && !IsFinalDestinationDedupeBlock(failureMessage))
+        if (!string.Equals(terminalStatus, UnavailableStatus, StringComparison.OrdinalIgnoreCase)
+            && !finalDestinationDedupeBlock)
         {
             await context.RetryScheduler.ScheduleRetryAsync(queueUuid, context.EngineName, failureMessage,
-                CancellationToken.None, FallbackFailureClassifier.MinimumRetryDelay(exception),
-                FallbackFailureClassifier.IsTemporaryProviderFailure(exception));
+                FallbackFailureClassifier.MinimumRetryDelay(exception), CancellationToken.None);
         }
     }
 
@@ -3839,21 +3987,108 @@ public static partial class EngineAudioPostDownloadHelper
         where TPayload : EngineQueueItemBase
     {
         var terminalStatus = IsTrackUnavailableFailure(failureMessage)
-            ? "unavailable"
+            ? UnavailableStatus
             : FailedStatus;
         if (payload is { FallbackPlan.Count: > 0 })
         {
             terminalStatus = FallbackFailureClassifier.IsPlanUnavailable(
-                payload.FallbackPlan, payload.FallbackHistory, payload.SourceSettingsSnapshot)
-                ? "unavailable" : FailedStatus;
+                payload.FallbackPlan, payload.FallbackHistory, payload.SourceSettingsSnapshot,
+                payload.RetryGeneration)
+                ? UnavailableStatus
+                : FailedStatus;
         }
-        else if (terminalStatus == "unavailable")
+        else if (terminalStatus == UnavailableStatus)
         {
             logger.LogWarning("Cannot confirm unavailability without saved engine/quality outcomes for {QueueUuid}.", queueUuid);
             terminalStatus = FailedStatus;
         }
 
         return terminalStatus;
+    }
+
+    /// <summary>
+    ///     Records a conclusive engine answer against the saved plan step that actually
+    ///     answered - the step for this engine and quality - so the shared reducer can
+    ///     decide the item from real per-step evidence. The answer is never attributed to
+    ///     another engine's step, and no fabricated step is invented when the plan has none
+    ///     for this engine: without a matching step there is nothing to answer for.
+    /// </summary>
+    public static bool RecordConclusiveStepAnswer<TPayload>(
+        TPayload payload,
+        string engine,
+        string? quality,
+        string errorClass,
+        string message)
+        where TPayload : EngineQueueItemBase
+    {
+        var stepId = ResolveEnginePlanStepId(payload, engine, quality);
+        if (string.IsNullOrWhiteSpace(stepId))
+        {
+            return false;
+        }
+
+        payload.FallbackHistory.Add(new FallbackAttempt(
+            stepId, "failed", errorClass, message, payload.RetryGeneration,
+            FailureStage: FallbackFailureClassifier.LookupStage));
+        return true;
+    }
+
+    /// <summary>
+    ///     The saved plan step for one engine and quality: an exact quality match wins, the
+    ///     engine's first step is the fallback when the stored quality spelling differs, and
+    ///     an engine absent from the plan has no step at all.
+    /// </summary>
+    public static string? ResolveEnginePlanStepId(EngineQueueItemBase payload, string engine, string? quality)
+    {
+        var engineSteps = payload.FallbackPlan
+            .Where(step => string.Equals(step.Engine, engine, StringComparison.OrdinalIgnoreCase))
+            .ToList();
+        if (engineSteps.Count == 0)
+        {
+            return null;
+        }
+
+        var normalizedQuality = (quality ?? string.Empty).Trim();
+        var exact = engineSteps.FirstOrDefault(step =>
+            string.Equals((step.Quality ?? string.Empty).Trim(), normalizedQuality, StringComparison.OrdinalIgnoreCase));
+        return (exact ?? engineSteps[0]).StepId;
+    }
+
+    /// <summary>
+    /// The engine of the plan step the item is currently executing. Attribution of an
+    /// acquisition failure uses the saved step, not a positional guess.
+    /// </summary>
+    public static string? ResolveCurrentStepEngine(EngineQueueItemBase payload)
+    {
+        var index = Math.Max(0, payload.AutoIndex);
+        if (index < payload.FallbackPlan.Count
+            && !string.IsNullOrWhiteSpace(payload.FallbackPlan[index].Engine))
+        {
+            return payload.FallbackPlan[index].Engine;
+        }
+        return string.IsNullOrWhiteSpace(payload.Engine) ? null : payload.Engine;
+    }
+
+    /// <summary>
+    /// The validated AUDIO identity for one engine. Presentation-only ids (artwork, lyrics,
+    /// artist ids) are deliberately absent: keeping them out prevents a saved sidebar id from
+    /// being mistaken for proof that audio acquisition was attempted for this recording.
+    /// </summary>
+    public static string? ResolveValidatedAudioIdentity(EngineQueueItemBase payload, string? engine)
+    {
+        if (string.IsNullOrWhiteSpace(engine)) return null;
+        var value = engine.Trim().ToLowerInvariant() switch
+        {
+            AmazonSource => payload.AmazonId,
+            QobuzSource => payload.QobuzId,
+            TidalSource => payload.TidalId,
+            DeezerSource => payload.DeezerId,
+            AppleSource => payload.AppleId,
+            SpotifySource => payload.SpotifyId,
+            "soundcloud" => payload.SoundCloudId,
+            _ => string.Empty
+        };
+        return string.IsNullOrWhiteSpace(value) ? null : value.Trim();
     }
 
     public static bool IsTrackUnavailableFailure(string? message)
@@ -3873,7 +4108,7 @@ public static partial class EngineAudioPostDownloadHelper
             || normalized.Contains("timed out", StringComparison.Ordinal)
             || normalized.Contains("timeout", StringComparison.Ordinal)
             || normalized.Contains("provider", StringComparison.Ordinal)
-                && normalized.Contains("unavailable", StringComparison.Ordinal))
+                && normalized.Contains(UnavailableStatus, StringComparison.Ordinal))
         {
             return false;
         }

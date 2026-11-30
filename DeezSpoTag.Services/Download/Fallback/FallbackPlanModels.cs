@@ -14,7 +14,34 @@ public sealed record FallbackAttempt(
     string StepId,
     string Status,
     string ErrorClass,
-    string Detail);
+    string Detail,
+    /// <summary>
+    /// The retry generation this attempt belongs to. Attempt diagnostics are preserved
+    /// across retries; only attempts from the current generation decide a walk's outcome,
+    /// so a terminal attempt from a finished generation can neither suppress a retried
+    /// walk nor mark the item unavailable from stale evidence. Legacy payloads default
+    /// to zero, matching payloads that have never been retried.
+    /// </summary>
+    int Generation = 0,
+    /// <summary>
+    /// Per-route evidence that produced this attempt. Additive: legacy attempts have null
+    /// evidence and never acquire a diagnosis from older generations.
+    /// </summary>
+    IReadOnlyList<DeezSpoTag.Services.Download.Identity.LookupRouteEvidence>? LookupEvidence = null,
+    /// <summary>
+    /// Where the failure happened: catalog/identity lookup or audio acquisition. Additive and
+    /// null for legacy attempts, which keep their conservative historical interpretation.
+    /// </summary>
+    string? FailureStage = null,
+    /// <summary>
+    /// The validated AUDIO identity actually used by an acquisition attempt. Never an artwork,
+    /// lyrics or other presentation-only id; null for lookup attempts and legacy history.
+    /// </summary>
+    string? ValidatedIdentity = null,
+    /// <summary>Upstream HTTP status of a recorded provider failure, when one was observed.</summary>
+    int? HttpStatusCode = null,
+    /// <summary>Sanitized provider error contract of a recorded failure, when one was supplied.</summary>
+    string? ProviderContract = null);
 
 public static class DownloadExecutionPlan
 {
@@ -54,9 +81,11 @@ public static class DownloadExecutionPlan
         string? quality)
     {
         var atmosRequest = IsAtmosRequest(contentType, quality);
+        // Filtering keeps every stored StepId exactly as it was persisted: attempt history
+        // is attributed by these IDs, so a renumbered plan would silently detach a step
+        // from its own recorded outcomes. The plan's order still governs execution.
         return plan
             .Where(step => IsAtmosStep(step.Engine, step.Quality) == atmosRequest)
-            .Select((step, index) => step with { StepId = $"step-{index}" })
             .ToList();
     }
 
@@ -126,8 +155,8 @@ public static class DownloadExecutionPlan
            ?? payload[legacyName]?.GetValue<string>();
 
     private static bool PlansMatch(
-        IReadOnlyList<FallbackPlanStep> stored,
-        IReadOnlyList<FallbackPlanStep> normalized)
+        List<FallbackPlanStep> stored,
+        List<FallbackPlanStep> normalized)
     {
         if (stored.Count != normalized.Count)
         {

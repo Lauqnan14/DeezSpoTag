@@ -216,8 +216,8 @@ public sealed class EngineAudioPostDownloadHelperLyricsTest
         var lookupTrack = Assert.IsType<Track>(GetStaticMethod("CreateLyricsLookupTrack").Invoke(null, [variantTrack, payload]));
 
         Assert.Equal("Canonical title", lookupTrack.Title);
-        Assert.Equal("Canonical artist", lookupTrack.MainArtist.Name);
-        Assert.Equal("Canonical album", lookupTrack.Album.Title);
+        Assert.Equal("Canonical artist", Assert.IsType<Artist>(lookupTrack.MainArtist).Name);
+        Assert.Equal("Canonical album", Assert.IsType<Album>(lookupTrack.Album).Title);
         Assert.Equal("CANONICAL-ISRC", lookupTrack.ISRC);
         Assert.Equal(158, lookupTrack.Duration);
         Assert.Equal("canonical-tidal-id", lookupTrack.Urls["tidal_track_id"]);
@@ -276,6 +276,141 @@ public sealed class EngineAudioPostDownloadHelperLyricsTest
         Assert.Equal("1604260328", track.Urls["apple_track_id"]);
         Assert.Equal("1616948912", track.Urls["deezer_track_id"]);
         Assert.Equal("0IYRMpl9aTh4uz4NAk89IE", track.Urls["spotify_track_id"]);
+    }
+
+
+    /// <summary>
+    /// A YouTube-origin payload persists the exact video URL through the existing source_url
+    /// dictionary convention. No YouTube-specific provider key is introduced: the URL cannot
+    /// become a download engine or a lyrics provider, and the six accepted catalogue identities
+    /// stay on their own keys.
+    /// </summary>
+    [Fact]
+    public void YouTubeOriginUrl_UsesSourceUrlConvention_WithoutBecomingAnEngineOrLyricsProvider()
+    {
+        const string youtubeUrl = "https://music.youtube.com/watch?v=dQw4w9WgXcQ";
+        var payload = new TestQueueItem
+        {
+            Id = "yt-consumer",
+            Engine = "qobuz",
+            SourceService = "ytmusic",
+            SourceUrl = youtubeUrl,
+            YouTubeMusicId = "dQw4w9WgXcQ",
+            YouTubeMusicUrl = youtubeUrl,
+            SpotifyId = "spotify-1",
+            DeezerId = "deez-1",
+            AppleId = "apple-1",
+            QobuzId = "qobuz-1",
+            TidalId = "tidal-1",
+            AmazonId = "B0AMAZON1",
+            Title = "Song",
+            Artist = "Artist"
+        };
+        object?[] arguments = [payload, new DeezSpoTagSettings(), "qobuz", "qobuz-1", null];
+
+        var track = Assert.IsType<Track>(GetStaticMethod("CreateTrackFromPayload").Invoke(null, arguments));
+        EngineAudioPostDownloadHelper.SynchronizeTrackWithPayloadForTagging(track, payload);
+
+        Assert.Equal(youtubeUrl, track.Urls["source_url"]);
+        Assert.DoesNotContain(track.Urls.Keys, key => key.Contains("youtube", StringComparison.OrdinalIgnoreCase));
+        Assert.DoesNotContain(track.Urls.Keys, key => key.Equals("ytmusic", StringComparison.OrdinalIgnoreCase));
+        // Every catalogue ID stays on its own provider key; none is derived from the YouTube URL.
+        Assert.Equal("spotify-1", track.Urls["spotify_track_id"]);
+        Assert.Equal("deez-1", track.Urls["deezer_track_id"]);
+        Assert.Equal("apple-1", track.Urls["apple_track_id"]);
+        Assert.Equal("qobuz-1", track.Urls["qobuz_track_id"]);
+        Assert.Equal("tidal-1", track.Urls["tidal_track_id"]);
+        Assert.Equal("B0AMAZON1", track.Urls["amazon_track_id"]);
+        Assert.Equal("qobuz", payload.Engine);
+    }
+
+    /// <summary>
+    /// The stereo lyrics snapshot is authoritative even while an Atmos delivering Apple ID is
+    /// queued. Each provider receives its own matched stereo ID, never another platform's ID.
+    /// <summary>
+    /// Afro-style case: an empty lyrics-specific snapshot must not erase the engine's
+    /// own accepted URLs. The lyrics consumer resolves the Deezer ID from those URLs.
+    /// </summary>
+    [Fact]
+    public void AcceptedMatrixIdsReachLyricsAfterFailedResolutionAndRestart()
+    {
+        var payload = new TestQueueItem
+        {
+            Id = "failed-audio-accepted-identity",
+            LyricsIdentityTitle = "Afro (mama oh)",
+            LyricsIdentityArtist = "Rorexxie, Prof. Omari Shabani, Les Wanyika",
+            LyricsIdentityIsrc = "QZDA72400612",
+            LyricsIdentityDeezerId = string.Empty,
+            LyricsIdentityAppleId = string.Empty
+        };
+        var variantTrack = new Track
+        {
+            Id = "2655468492",
+            Title = "Afro (mama oh)",
+            MainArtist = new Artist("0", "Rorexxie"),
+            Album = new Album("0", "Sikiliza Bazee"),
+            ISRC = "QZDA72400612",
+            Source = "deezer",
+            SourceId = "2655468492",
+            Urls = new Dictionary<string, string>
+            {
+                ["deezer_track_id"] = "2655468492",
+                ["deezer"] = "https://www.deezer.com/track/2655468492"
+            }
+        };
+
+        var lookup = Assert.IsType<Track>(GetStaticMethod("CreateLyricsLookupTrack").Invoke(null, [variantTrack, payload]));
+
+        Assert.Equal("2655468492", lookup.Urls["deezer_track_id"]);
+        Assert.True(DeezSpoTag.Services.Utils.TrackIdNormalization.TryResolveDeezerTrackId(lookup, out var resolved));
+        Assert.Equal("2655468492", resolved);
+    }
+
+    /// </summary>
+    [Fact]
+    public void StereoLyricsSnapshot_UsesEachProvidersOwnIdWithAtmosDeliveringAppleId()
+    {
+        var payload = new TestQueueItem
+        {
+            Id = "atmos-delivery",
+            AppleId = "atmos-apple-id",
+            LyricsIdentityTitle = "Stereo title",
+            LyricsIdentityArtist = "Stereo artist",
+            LyricsIdentityIsrc = "USAAA1234567",
+            LyricsIdentityAppleId = "stereo-apple-id",
+            LyricsIdentitySpotifyId = "stereo-spotify-id",
+            LyricsIdentityDeezerId = "stereo-deezer-id",
+            LyricsIdentityQobuzId = "stereo-qobuz-id",
+            LyricsIdentityTidalId = "stereo-tidal-id",
+            LyricsIdentityAmazonId = "stereo-amazon-id",
+            LyricsIdentityDurationSeconds = 180
+        };
+        var variantTrack = new Track
+        {
+            Id = "atmos-delivery",
+            Title = "Atmos title",
+            MainArtist = new Artist("0", "Atmos artist"),
+            Album = new Album("0", "Atmos album"),
+            ISRC = "ATMOS-ISRC",
+            Urls = new Dictionary<string, string> { ["apple_track_id"] = "atmos-apple-id" }
+        };
+
+        var lookup = Assert.IsType<Track>(GetStaticMethod("CreateLyricsLookupTrack").Invoke(null, [variantTrack, payload]));
+
+        Assert.Equal("Stereo title", lookup.Title);
+        Assert.Equal("USAAA1234567", lookup.ISRC);
+        Assert.Equal("stereo-apple-id", lookup.Urls["apple_track_id"]);
+        Assert.Equal("https://music.apple.com/us/song/stereo-apple-id?i=stereo-apple-id", lookup.Urls["apple"]);
+        Assert.Equal("stereo-spotify-id", lookup.Urls["spotify_track_id"]);
+        Assert.Equal("https://open.spotify.com/track/stereo-spotify-id", lookup.Urls["spotify"]);
+        Assert.Equal("stereo-deezer-id", lookup.Urls["deezer_track_id"]);
+        Assert.Equal("https://www.deezer.com/track/stereo-deezer-id", lookup.Urls["deezer"]);
+        Assert.Equal("stereo-qobuz-id", lookup.Urls["qobuz_track_id"]);
+        Assert.Equal("stereo-tidal-id", lookup.Urls["tidal_track_id"]);
+        Assert.Equal("stereo-amazon-id", lookup.Urls["amazon_track_id"]);
+        Assert.Equal("atmos-apple-id", payload.AppleId);
+        Assert.Equal("atmos-apple-id", variantTrack.Urls["apple_track_id"]);
+        Assert.All(lookup.Urls.Values, value => Assert.DoesNotContain("atmos-apple-id", value, StringComparison.Ordinal));
     }
 
     private sealed class TestQueueItem : EngineQueueItemBase

@@ -168,14 +168,11 @@ public static class LyricsSettingsPolicy
 
     private static HashSet<string> ParseSelectedTypes(string? rawValue)
     {
-        var selected = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var normalized in (rawValue ?? string.Empty)
-                     .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-                     .Select(NormalizeTypeToken)
-                     .Where(static token => !string.IsNullOrWhiteSpace(token)))
-        {
-            selected.Add(normalized);
-        }
+        var selected = (rawValue ?? string.Empty)
+            .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Select(NormalizeTypeToken)
+            .Where(static token => !string.IsNullOrWhiteSpace(token))
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
 
         if (selected.Count == 0)
         {

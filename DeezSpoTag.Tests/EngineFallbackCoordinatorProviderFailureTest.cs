@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Net;
 using System.Net.Http;
 using System.Reflection;
@@ -11,12 +12,17 @@ using DeezSpoTag.Core.Models.Settings;
 using DeezSpoTag.Services.Download.Shared;
 using DeezSpoTag.Services.Apple;
 using DeezSpoTag.Services.Download;
+using DeezSpoTag.Services.Download.Deezer;
 using DeezSpoTag.Services.Download.Fallback;
+using DeezSpoTag.Services.Download.Identity;
 using DeezSpoTag.Services.Download.Qobuz;
 using DeezSpoTag.Services.Download.Queue;
 using DeezSpoTag.Services.Download.Shared.Models;
 using DeezSpoTag.Services.Download.Soulseek;
+using DeezSpoTag.Services.Download.Tidal;
+using DeezSpoTag.Integrations.Tidal;
 using DeezSpoTag.Services.Download.Utils;
+using DeezSpoTag.Services.Matching;
 using DeezSpoTag.Services.Settings;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Caching.Memory;
@@ -60,7 +66,7 @@ public sealed class EngineFallbackCoordinatorProviderFailureTest : IDisposable
     }
 
     [Fact]
-    public async Task TemporaryProviderFailure_DoesNotBecomePermanentWhenNormalRetriesAreExhausted()
+    public async Task TemporaryProviderFailure_StaysRecoverableButHonorsTheAttemptCap()
     {
         var settings = _settings.LoadSettings(); settings.MaxRetries = 1; _settings.SaveSettings(settings);
         var payload = BuildPayload(); payload.FallbackPlan = [new("step-0", "qobuz", "7", [], "isrc")]; payload.Quality = "7";
@@ -72,32 +78,37 @@ public sealed class EngineFallbackCoordinatorProviderFailureTest : IDisposable
         var context = new EngineAudioPostDownloadHelper.FailureHandlingContext<QobuzQueueItem>(
             _repository, new NullActivityLogWriter(), listener, retry, services,
             (_, _, _, _) => Task.FromResult(false), p => p.ToQueuePayload(), "qobuz", NullLogger.Instance);
-        for (var attempt = 0; attempt < 3; attempt++)
+        var failure = new HttpRequestException("Provider HTTP 503", null, HttpStatusCode.ServiceUnavailable);
+
+        // One bounded retry is allowed (initial + MaxRetries = 2 executions).
+        await EngineAudioPostDownloadHelper.HandleFailureAsync(failure, payload.Id, payload, context, CancellationToken.None);
+        Assert.Equal("retry_waiting", (await _repository.GetByUuidAsync(payload.Id))!.Status);
+        await using (var db = new SqliteConnection($"Data Source={Path.Join(_root, "queue.db")}"))
         {
-            await EngineAudioPostDownloadHelper.HandleFailureAsync(new HttpRequestException("Provider HTTP 503", null, HttpStatusCode.ServiceUnavailable),
-                payload.Id, payload, context, CancellationToken.None);
-            Assert.Equal("retry_waiting", (await _repository.GetByUuidAsync(payload.Id))!.Status);
-            await using (var db = new SqliteConnection($"Data Source={Path.Join(_root, "queue.db")}"))
-            {
-                await db.OpenAsync();
-                await using var command = db.CreateCommand();
-                command.CommandText = "UPDATE download_task SET retry_next_at = '2000-01-01T00:00:00Z' WHERE queue_uuid = $uuid";
-                command.Parameters.AddWithValue("$uuid", payload.Id);
-                await command.ExecuteNonQueryAsync();
-            }
-            Assert.True(await retry.RunRetrySweepAsync());
-            Assert.Equal("queued", (await _repository.GetByUuidAsync(payload.Id))!.Status);
+            await db.OpenAsync();
+            await using var command = db.CreateCommand();
+            command.CommandText = "UPDATE download_task SET retry_next_at = '2000-01-01T00:00:00Z' WHERE queue_uuid = $uuid";
+            command.Parameters.AddWithValue("$uuid", payload.Id);
+            await command.ExecuteNonQueryAsync();
         }
+        Assert.True(await retry.RunRetrySweepAsync());
+        Assert.Equal("queued", (await _repository.GetByUuidAsync(payload.Id))!.Status);
+
+        // The next failure is beyond the cap: it is not rescheduled, but it remains a
+        // recoverable temporary failure rather than a fabricated unavailability.
+        await EngineAudioPostDownloadHelper.HandleFailureAsync(failure, payload.Id, payload, context, CancellationToken.None);
+        Assert.NotEqual("retry_waiting", (await _repository.GetByUuidAsync(payload.Id))!.Status);
+        Assert.True(FallbackFailureClassifier.IsTemporaryProviderFailure(failure));
     }
 
     [Fact]
-    public async Task NasSixOutcomeFailureKeepsProviderRecoveryBeyondAttemptExhaustion()
+    public async Task NasSixOutcomeFailureStaysRecoverableAndHonorsAttemptCap()
     {
         // Mirrors the NAS stranded row: six skipped outcomes (catalogue 403 / mapping
         // timeout / missing URL, two qualities each) with no step proving absence. The
-        // reconstructed failure history is a temporary provider failure, so provider
-        // recovery must keep scheduling retries even after the ordinary attempt budget
-        // is exhausted, and the retry sweep must restart the saved plan from step-0.
+        // reconstructed failure history is a temporary provider failure, so the row stays
+        // recoverable and the due sweep restarts the saved plan from step-0. The attempt
+        // budget is a hard cap: no provider-recovery bypass schedules retries forever.
         var payload = BuildPayload();
         payload.Engine = "amazon";
         payload.SourceService = "amazon";
@@ -132,27 +143,27 @@ public sealed class EngineFallbackCoordinatorProviderFailureTest : IDisposable
         Assert.True(FallbackFailureClassifier.IsTemporaryProviderFailure(retryFailure));
         Assert.False(FallbackFailureClassifier.IsPlanUnavailable(payload.FallbackPlan, payload.FallbackHistory));
 
-        // Exhaust the ordinary attempt budget: without provider recovery the item stays
-        // terminal instead of silently looping.
+        var retry = new DownloadRetryScheduler(_repository, _settings, new NullActivityLogWriter(),
+            new DeezSpoTagListener(), NullLogger<DownloadRetryScheduler>.Instance, new DownloadCancellationRegistry());
+
+        // Two attempts are already spent, so this third retry is still inside the cap.
         await using (var db = new SqliteConnection($"Data Source={Path.Join(_root, "queue.db")}"))
         {
             await db.OpenAsync();
             await using var command = db.CreateCommand();
-            command.CommandText = "UPDATE download_task SET retry_attempt_count = 99 WHERE queue_uuid = $uuid";
+            command.CommandText = "UPDATE download_task SET retry_attempt_count = 2 WHERE queue_uuid = $uuid";
             command.Parameters.AddWithValue("$uuid", payload.Id);
             await command.ExecuteNonQueryAsync();
         }
-        Assert.False(await _repository.ScheduleRetryAsync(payload.Id, "amazon", item.Error ?? "missing_url", 3));
-
-        // Provider recovery continues past the budget...
-        var retry = new DownloadRetryScheduler(_repository, _settings, new NullActivityLogWriter(),
-            new DeezSpoTagListener(), NullLogger<DownloadRetryScheduler>.Instance, new DownloadCancellationRegistry());
-        Assert.True(await retry.ScheduleRetryAsync(payload.Id, "amazon", item.Error ?? "missing_url", default,
-            minimumDelay: null, continueProviderRecovery: true));
+        Assert.True(await retry.ScheduleRetryAsync(payload.Id, "amazon", item.Error ?? "missing_url"));
         Assert.Equal("retry_waiting", (await _repository.GetByUuidAsync(payload.Id))!.Status);
 
-        // ...and the due sweep requeues the same UUID and restarts the saved plan from
-        // its first enabled step, preserving the saved plan rather than current settings.
+        // The fourth attempt exceeds the cap even though the failure is only a temporary
+        // provider failure; recoverability is preserved as deferred state, not a bypass.
+        Assert.False(await retry.ScheduleRetryAsync(payload.Id, "amazon", item.Error ?? "missing_url"));
+
+        // The due sweep requeues the same UUID and restarts the saved plan from its first
+        // enabled step, preserving the saved plan rather than current settings.
         await using (var db = new SqliteConnection($"Data Source={Path.Join(_root, "queue.db")}"))
         {
             await db.OpenAsync();
@@ -169,7 +180,11 @@ public sealed class EngineFallbackCoordinatorProviderFailureTest : IDisposable
         Assert.NotNull(restarted);
         Assert.Equal(0, restarted!.AutoIndex);
         Assert.Equal("qobuz", restarted.Engine);
-        Assert.Empty(restarted.FallbackHistory);
+        // The retry restarts the saved plan under a new generation; every prior attempt
+        // stays as diagnostic history instead of being erased.
+        Assert.Equal(6, restarted.FallbackHistory.Count);
+        Assert.Equal(1, restarted.RetryGeneration);
+        Assert.All(restarted.FallbackHistory, attempt => Assert.Equal(0, attempt.Generation));
     }
 
     [Fact]
@@ -434,11 +449,11 @@ public sealed class EngineFallbackCoordinatorProviderFailureTest : IDisposable
     }
 
     [Fact]
-    public async Task QobuzTemporaryOutage_BeyondTheAttemptBudget_KeepsProviderRecoveryScheduled()
+    public async Task QobuzTemporaryOutage_BeyondTheAttemptBudget_IsNotRescheduled()
     {
-        // A temporary outage that exhausts the ordinary retry budget must still schedule a
-        // retry (provider recovery continues past the budget), matching the shared helper's
-        // failure path - otherwise the downloaded-pending state strands after the budget.
+        // A temporary outage past the attempt cap must not schedule another retry. The row
+        // stays recoverable (temporary provider failure, no conclusive absence) but the cap
+        // is a hard bound; deferred recovery is handled by the verification-aware path.
         var settings = _settings.LoadSettings(); settings.MaxRetries = 3; _settings.SaveSettings(settings);
         var payload = BuildPayload();
         await EnqueueAsync(payload);
@@ -463,12 +478,13 @@ public sealed class EngineFallbackCoordinatorProviderFailureTest : IDisposable
 
         var failure = new HttpRequestException("Qobuz download stream failed: HTTP 503 (Service Unavailable).",
             null, HttpStatusCode.ServiceUnavailable);
-        typeof(QobuzEngineProcessor)
+        await (System.Threading.Tasks.Task)typeof(QobuzEngineProcessor)
             .GetMethod("MarkFinalFailureAsync", BindingFlags.Instance | BindingFlags.NonPublic)!
-            .Invoke(processor, [payload.Id, payload, failure]);
+            .Invoke(processor, [payload.Id, payload, failure])!;
 
-        Assert.True(await ((DownloadRetryScheduler)GetProcessorField(processor, "_retryScheduler")!).HasPendingRetriesAsync());
-        Assert.Equal("retry_waiting", (await _repository.GetByUuidAsync(payload.Id))!.Status);
+        Assert.False(await ((DownloadRetryScheduler)GetProcessorField(processor, "_retryScheduler")!).HasPendingRetriesAsync());
+        Assert.NotEqual("retry_waiting", (await _repository.GetByUuidAsync(payload.Id))!.Status);
+        Assert.True(FallbackFailureClassifier.IsTemporaryProviderFailure(failure));
     }
 
     private static void SetProcessorField(object processor, string name, object? value)
@@ -494,12 +510,13 @@ public sealed class EngineFallbackCoordinatorProviderFailureTest : IDisposable
         var settings = _settings.LoadSettings();
         settings.MaxRetries = 3;
         settings.DownloadLocation = Path.Join(_root, "library");
-        settings.SaveLyrics = false;
-        settings.SyncedLyrics = false;
-        settings.SaveArtwork = false;
+        settings.SaveLyrics = true;
+        settings.SyncedLyrics = true;
+        settings.SaveArtwork = true;
         settings.SaveAnimatedArtwork = false;
         settings.SaveArtworkArtist = false;
-        settings.Tags.Cover = false;
+        settings.Tags.Cover = true;
+        settings.LyricsFallbackEnabled = false;
         _settings.SaveSettings(settings);
         Directory.CreateDirectory(settings.DownloadLocation);
 
@@ -547,8 +564,13 @@ public sealed class EngineFallbackCoordinatorProviderFailureTest : IDisposable
         // The recording becomes obtainable: drive the REAL processor with a provider that
         // delivers actual audio - a real encoder-produced FLAC containing audio frames, not
         // just metadata blocks. The row must complete through the actual pipeline.
-        var fakeDownloader = new FakeQobuzDownloadService(_root, RealEncodedFlacBytes());
+        var fakeDownloader = new FakeQobuzDownloadService(
+            _root, RealEncodedFlacBytes(), "[00:01.00]Captured lyric line\n", new byte[] { 0xFF, 0xD8, 0xFF, 0xD9 });
         using var scopeServices = BuildProcessorScope(listener);
+        using var prefetchScheduler = new PostDownloadTaskScheduler(
+            scopeServices.GetRequiredService<IServiceScopeFactory>(),
+            NullLogger<PostDownloadTaskScheduler>.Instance);
+        await prefetchScheduler.StartAsync(CancellationToken.None);
         var processor = System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(QobuzEngineProcessor));
         SetProcessorField(processor, "_queueRepository", _repository);
         SetProcessorField(processor, "_cancellationRegistry", registry);
@@ -560,7 +582,7 @@ public sealed class EngineFallbackCoordinatorProviderFailureTest : IDisposable
         SetProcessorField(processor, "_fallbackCoordinator", null);
         SetProcessorField(processor, "_activityLog", new NullActivityLogWriter());
         SetProcessorField(processor, "_lyricsService", null);
-        SetProcessorField(processor, "_postDownloadTaskScheduler", null);
+        SetProcessorField(processor, "_postDownloadTaskScheduler", prefetchScheduler);
         SetProcessorField(processor, "_folderConversionSettingsOverlay", new StubFolderConversionOverlay());
         SetProcessorField(processor, "_tagSettingsResolver", new StubDownloadTagSettingsResolver());
         SetProcessorField(processor, "_logger", NullLogger<QobuzEngineProcessor>.Instance);
@@ -594,6 +616,117 @@ public sealed class EngineFallbackCoordinatorProviderFailureTest : IDisposable
         Assert.True(parsed.Properties.Duration > TimeSpan.Zero);
         Assert.True(ContainsFlacAudioFrame(finalBytes),
             "The delivered FLAC must contain actual audio frames, not only metadata blocks.");
+        Assert.Contains(settings.DownloadLocation, fakeDownloader.LastWrittenPath!, StringComparison.Ordinal);
+        Assert.Equal("Track", parsed.Tag.Title);
+        Assert.Equal("Artist", parsed.Tag.FirstPerformer ?? string.Join(",", parsed.Tag.AlbumArtists));
+        Assert.Equal("Album", parsed.Tag.Album);
+        Assert.Equal("HD_FLAC", payload.Quality);
+        var destinationDirectory = Path.GetDirectoryName(fakeDownloader.LastWrittenPath!)!;
+        var lrcPath = Path.Join(destinationDirectory, "proof.lrc");
+        var coverPath = Path.Join(destinationDirectory, "proof.jpg");
+        Assert.True(File.Exists(lrcPath), "The captured lyric sidecar must survive finalization at the destination.");
+        Assert.True(File.Exists(coverPath), "The captured artwork sidecar must survive finalization at the destination.");
+        Assert.Contains("Captured lyric line", await File.ReadAllTextAsync(lrcPath));
+    }
+
+    [Fact]
+    public async Task LaterEnabledEngineDeliversAfterEarlierLookupFailure()
+    {
+        // The first saved step's provider lookup fails. The REAL fallback coordinator must
+        // advance the row to the later Qobuz step, and only then does the real processor
+        // download, validate delivered quality and finalize. No transition is hand-written.
+        var settings = _settings.LoadSettings();
+        settings.MaxRetries = 3;
+        settings.FallbackSearch = true;
+        settings.DownloadLocation = Path.Join(_root, "library-later-engine");
+        settings.SaveLyrics = true;
+        settings.SyncedLyrics = true;
+        settings.SaveArtwork = true;
+        settings.SaveAnimatedArtwork = false;
+        settings.SaveArtworkArtist = false;
+        settings.Tags.Cover = true;
+        settings.LyricsFallbackEnabled = false;
+        _settings.SaveSettings(settings);
+        Directory.CreateDirectory(settings.DownloadLocation);
+
+        var payload = BuildPayload();
+        payload.Engine = "qobuz";
+        payload.SourceService = "qobuz";
+        payload.Quality = "27";
+        payload.AutoIndex = 0;
+        payload.FallbackPlan =
+        [
+            new("step-0", "qobuz", "27", [], "isrc"),
+            new("step-1", "amazon", "ULTRA_HD_FLAC", [], "mapped_url"),
+            new("step-2", "qobuz", "6", [], "isrc")
+        ];
+        payload.FallbackHistory = [];
+        await EnqueueAsync(payload);
+
+        var failingResolver = new ThrowingAmazonResolver(httpFailure: true);
+        var coordinator = BuildCoordinator(failingResolver);
+        var advanced = await coordinator.TryAdvanceAsync(payload.Id, "qobuz", payload, CancellationToken.None);
+        Assert.True(advanced, "The failed earlier lookup must advance the saved plan.");
+        Assert.True(failingResolver.CallCount > 0, "The earlier engine's provider lookup must actually have run and failed.");
+        Assert.Equal("qobuz", payload.Engine);
+        Assert.Equal(2, payload.AutoIndex);
+        var queued = await _repository.GetByUuidAsync(payload.Id);
+        Assert.NotNull(queued);
+        Assert.Equal("qobuz", queued!.Engine);
+
+        var listener = new DeezSpoTagListener();
+        var registry = new DownloadCancellationRegistry();
+        var retry = new DownloadRetryScheduler(_repository, _settings, new NullActivityLogWriter(), listener,
+            NullLogger<DownloadRetryScheduler>.Instance, registry);
+        var fakeDownloader = new FakeQobuzDownloadService(
+            _root, RealEncodedFlacBytes(), "[00:01.00]Captured lyric line\n", new byte[] { 0xFF, 0xD8, 0xFF, 0xD9 });
+        using var scopeServices = BuildProcessorScope(listener);
+        using var prefetchScheduler = new PostDownloadTaskScheduler(
+            scopeServices.GetRequiredService<IServiceScopeFactory>(),
+            NullLogger<PostDownloadTaskScheduler>.Instance);
+        await prefetchScheduler.StartAsync(CancellationToken.None);
+        var processor = System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(QobuzEngineProcessor));
+        SetProcessorField(processor, "_queueRepository", _repository);
+        SetProcessorField(processor, "_cancellationRegistry", registry);
+        SetProcessorField(processor, "_settingsService", _settings);
+        SetProcessorField(processor, "_deezspotagListener", listener);
+        SetProcessorField(processor, "_retryScheduler", retry);
+        SetProcessorField(processor, "_qobuzDownloader", fakeDownloader);
+        SetProcessorField(processor, "_serviceProvider", scopeServices);
+        SetProcessorField(processor, "_fallbackCoordinator", coordinator);
+        SetProcessorField(processor, "_activityLog", new NullActivityLogWriter());
+        SetProcessorField(processor, "_lyricsService", null);
+        SetProcessorField(processor, "_postDownloadTaskScheduler", prefetchScheduler);
+        SetProcessorField(processor, "_folderConversionSettingsOverlay", new StubFolderConversionOverlay());
+        SetProcessorField(processor, "_tagSettingsResolver", new StubDownloadTagSettingsResolver());
+        SetProcessorField(processor, "_logger", NullLogger<QobuzEngineProcessor>.Instance);
+
+        await ((QobuzEngineProcessor)processor).ProcessQueueItemAsync(queued!, CancellationToken.None);
+
+        var completed = await _repository.GetByUuidAsync(payload.Id);
+        Assert.NotNull(completed);
+        Assert.Equal(1, fakeDownloader.DownloadCount);
+        Assert.True(string.Equals("completed", completed!.Status, StringComparison.OrdinalIgnoreCase),
+            $"The later engine did not complete the row: status={completed.Status}, error={completed.Error}");
+        Assert.Equal(100, completed.Progress);
+        Assert.Equal("qobuz", completed.Engine);
+        Assert.Equal("6", payload.Quality);
+        Assert.False(await retry.HasPendingRetriesAsync());
+
+        Assert.NotNull(fakeDownloader.LastWrittenPath);
+        Assert.True(File.Exists(fakeDownloader.LastWrittenPath));
+        var finalBytes = await File.ReadAllBytesAsync(fakeDownloader.LastWrittenPath!);
+        Assert.Equal("fLaC", System.Text.Encoding.ASCII.GetString(finalBytes, 0, 4));
+        Assert.True(ContainsFlacAudioFrame(finalBytes));
+        using var parsed = TagLib.File.Create(fakeDownloader.LastWrittenPath!);
+        Assert.Equal(44100, parsed.Properties.AudioSampleRate);
+        Assert.Equal(16, parsed.Properties.BitsPerSample);
+        Assert.True(parsed.Properties.Duration > TimeSpan.Zero);
+        Assert.Equal("Track", parsed.Tag.Title);
+        Assert.Equal("Artist", parsed.Tag.FirstPerformer ?? string.Join(",", parsed.Tag.AlbumArtists));
+        var destinationDirectory = Path.GetDirectoryName(fakeDownloader.LastWrittenPath!)!;
+        Assert.True(File.Exists(Path.Join(destinationDirectory, "proof.lrc")));
+        Assert.True(File.Exists(Path.Join(destinationDirectory, "proof.jpg")));
     }
 
     /// <summary>
@@ -762,7 +895,8 @@ public sealed class EngineFallbackCoordinatorProviderFailureTest : IDisposable
         return services.BuildServiceProvider();
     }
 
-    private sealed class FakeQobuzDownloadService(string rootPath, byte[] audioBytes) : IQobuzDownloadService
+    private sealed class FakeQobuzDownloadService(
+        string rootPath, byte[] audioBytes, string? sidecarLyrics = null, byte[]? sidecarCover = null) : IQobuzDownloadService
     {
         public int DownloadCount { get; private set; }
         public string? LastWrittenPath { get; private set; }
@@ -787,6 +921,14 @@ public sealed class EngineFallbackCoordinatorProviderFailureTest : IDisposable
             Directory.CreateDirectory(outputDir);
             var path = Path.Join(outputDir, "proof.flac");
             await File.WriteAllBytesAsync(path, audioBytes, cancellationToken);
+            if (sidecarLyrics is not null)
+            {
+                await File.WriteAllTextAsync(Path.Join(outputDir, "proof.lrc"), sidecarLyrics, cancellationToken);
+            }
+            if (sidecarCover is not null)
+            {
+                await File.WriteAllBytesAsync(Path.Join(outputDir, "proof.jpg"), sidecarCover, cancellationToken);
+            }
             LastWrittenPath = path;
             return path;
         }
@@ -920,10 +1062,235 @@ public sealed class EngineFallbackCoordinatorProviderFailureTest : IDisposable
         Assert.Equal(acquired ? "amazon" : "qobuz", item.Engine);
         Assert.Equal(acquired ? 1 : 0, saved.AutoIndex);
         Assert.Equal(acquired ? "resolved" : "pending", saved.ResolutionStatus);
-        Assert.Equal(acquired ? 1 : 0, saved.FallbackHistory.Count);
+        // Prior attempt diagnostics survive the retried walk: the history is preserved and
+        // the new walk decides from its own generation. Acquired audio is never renormalized.
+        Assert.Single(saved.FallbackHistory);
+        Assert.Equal(acquired ? 0 : 1, saved.RetryGeneration);
         Assert.Equal(3, saved.FallbackPlan.Count);
         Assert.Equal("stereo", saved.ContentType);
         if (acquired) Assert.Equal(payload.AcquiredAudioPath, saved.AcquiredAudioPath);
+    }
+
+    [Fact]
+    public void LiveSourceCannotAcceptStudioVariant()
+    {
+        var source = new TrackMatchSource(null, "Song (Live)", "Artist", null, 180000);
+        var candidate = new TrackMatchCandidate("provider-live-1", null, "Song", "Artist", null, 180000);
+        var validation = TrackCandidateValidator.Validate(source, candidate);
+
+        Assert.False(validation.Accepted);
+        Assert.Equal(LookupCandidateDisposition.DefinitivelyDifferent,
+            FallbackFailureClassifier.ClassifyCandidateRejection(source, candidate, validation, true));
+    }
+
+    [Fact]
+    public async Task TidalExhaustedDifferentRecordingsProduceCompletedEmpty()
+    {
+        var service = TidalWithRows("""
+            {"data":[{"type":"tracks","id":"99887766","attributes":{
+              "title":"Other Song","artist":"Other Artist","isrc":"USZZZ9999999","duration":180}}],
+              "meta":{"total":1}}
+            """);
+
+        var lookup = await service.ResolveTrackIdentityLookupAsync(
+            "Song", "Artist", "USABC1234567", 180, CancellationToken.None);
+
+        Assert.Null(lookup.Value);
+        Assert.True(FallbackFailureClassifier.ResolveLookupStatus(false, lookup.Evidence) == EngineLookupStatus.CompletedEmpty,
+            string.Join(" | ", lookup.Evidence.Select(route =>
+                $"{route.RouteKey}:c={route.Completed}:e={route.Exhausted}:f={route.FailureClass}:"
+                + string.Join(",", (route.Candidates ?? []).Select(c => $"{c.Disposition}/{c.Reason}")))));
+        Assert.Contains(lookup.Evidence.SelectMany(route => route.Candidates ?? []),
+            candidate => candidate.Disposition == LookupCandidateDisposition.DefinitivelyDifferent);
+    }
+
+    [Fact]
+    public async Task TidalUnresolvedPlausibleRecordingPreventsCompletedEmpty()
+    {
+        var service = TidalWithRows("""
+            {"data":[{"type":"tracks","id":"99887766","attributes":{
+              "title":"Song","artist":"Artist"}}],
+              "meta":{"total":1}}
+            """);
+
+        var lookup = await service.ResolveTrackIdentityLookupAsync(
+            "Song", "Artist", "USABC1234567", 180, CancellationToken.None);
+
+        Assert.Null(lookup.Value);
+        Assert.Equal(EngineLookupStatus.Failed,
+            FallbackFailureClassifier.ResolveLookupStatus(false, lookup.Evidence));
+        Assert.Contains(lookup.Evidence.SelectMany(route => route.Candidates ?? []),
+            candidate => candidate.Disposition == LookupCandidateDisposition.Unresolved);
+    }
+
+    [Fact]
+    public async Task TidalEmpty200WithoutNativeTotalDoesNotProveAbsence()
+    {
+        // The captured live ISRC/search lookups are exactly this shape: HTTP 200, zero rows,
+        // no native total. Until the provider's completion semantics are established, that is
+        // an unanswered lookup -- never a completed absence.
+        var service = TidalWithRows("""{"data":[]}""");
+
+        var lookup = await service.ResolveTrackIdentityLookupAsync(
+            "Song", "Artist", "USABC1234567", 180, CancellationToken.None);
+
+        Assert.Null(lookup.Value);
+        Assert.NotEqual(EngineLookupStatus.CompletedEmpty,
+            FallbackFailureClassifier.ResolveLookupStatus(false, lookup.Evidence));
+        var tidalRoutes = lookup.Evidence.Where(route => route.RouteKey.StartsWith("tidal:v2-", StringComparison.Ordinal)).ToList();
+        Assert.NotEmpty(tidalRoutes);
+        Assert.All(tidalRoutes, route => Assert.False(route.Exhausted));
+    }
+
+    [Fact]
+    public async Task TidalEmpty200WithNativeZeroTotalIsConclusive()
+    {
+        // Only a provider-supplied authoritative total may close an empty native filter.
+        var service = TidalWithRows("""{"data":[],"meta":{"total":0}}""");
+
+        var lookup = await service.ResolveTrackIdentityLookupAsync(
+            "Song", "Artist", "USABC1234567", 180, CancellationToken.None);
+
+        Assert.Null(lookup.Value);
+        Assert.Equal(EngineLookupStatus.CompletedEmpty,
+            FallbackFailureClassifier.ResolveLookupStatus(false, lookup.Evidence));
+    }
+
+    [Fact]
+    public async Task TidalPositiveIsrcControlResolvesThroughTheNativeRoute()
+    {
+        // Positive control for the filter: a response carrying the exact ISRC must resolve.
+        var service = TidalWithRows("""
+            {"data":[{"type":"tracks","id":"12345","attributes":{
+              "title":"Song","artist":"Artist","isrc":"USABC1234567","duration":180}}],
+             "meta":{"total":1}}
+            """);
+
+        var lookup = await service.ResolveTrackIdentityLookupAsync(
+            "Song", "Artist", "USABC1234567", 180, CancellationToken.None);
+
+        Assert.Contains("12345", lookup.Value ?? string.Empty);
+    }
+
+    [Fact]
+    public async Task TidalNextPagePositiveIsDiscoveredAndResolves()
+    {
+        var service = TidalWithPages(
+            """{"data":[{"type":"tracks","id":"99887766","attributes":{"title":"Other","artist":"Other","isrc":"USZZZ9999999","duration":180}}],"meta":{"total":2},"links":{"next":"https://openapi.tidal.com/v2/searchResults?offset=1"}}""",
+            """{"data":[{"type":"tracks","id":"12345","attributes":{"title":"Song","artist":"Artist","isrc":"USABC1234567","duration":180}}],"meta":{"total":2}}""");
+
+        var lookup = await service.ResolveTrackIdentityLookupAsync(
+            "Song", "Artist", "USABC1234567", 180, CancellationToken.None);
+
+        Assert.Contains("12345", lookup.Value ?? string.Empty);
+    }
+
+    [Fact]
+    public async Task TidalSecondPageFailureDoesNotBecomeAnAbsence()
+    {
+        var handler = new TidalPagingHandler(
+            """{"data":[],"meta":{"total":2},"links":{"next":"https://openapi.tidal.com/v2/tracks?offset=1"}}""",
+            HttpStatusCode.InternalServerError, "upstream");
+        var service = TidalWithHandler(handler);
+
+        var lookup = await service.ResolveTrackIdentityLookupAsync(
+            "Song", "Artist", "USABC1234567", 180, CancellationToken.None);
+
+        Assert.Null(lookup.Value);
+        Assert.NotEqual(EngineLookupStatus.CompletedEmpty,
+            FallbackFailureClassifier.ResolveLookupStatus(false, lookup.Evidence));
+    }
+
+    private static TidalDownloadService TidalWithPages(params string[] bodies)
+        => TidalWithHandler(new TidalPagingHandler(bodies));
+
+    private static TidalDownloadService TidalWithHandler(HttpMessageHandler handler)
+    {
+        var transport = new DeezSpoTag.Integrations.TargetApiTransport(
+            new HttpClient(handler)) { SkipPacing = true, MaxAttempts = 1 };
+        var catalog = new TidalCatalogClient(transport,
+            _ => Task.FromResult<TidalTargetCredentials?>(new TidalTargetCredentials("token", "US")));
+        return new TidalDownloadService(NullLogger<TidalDownloadService>.Instance,
+            new TidalApiProviderSource(new TidalRegistryStub()), new TidalTokenStub(),
+            new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance), catalog);
+    }
+
+    private sealed class TidalPagingHandler(params string[] bodies) : HttpMessageHandler
+    {
+        private int _index;
+        public int Calls => Volatile.Read(ref _index);
+        public List<string> Hosts { get; } = new();
+        private readonly HttpStatusCode[] _statuses = bodies.Select(_ => HttpStatusCode.OK).ToArray();
+
+        public TidalPagingHandler(string first, HttpStatusCode status, string error) : this(first)
+        {
+            _statuses[0] = status;
+            _error = error;
+        }
+
+        private string? _error;
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            lock (Hosts) Hosts.Add(request.RequestUri!.Host);
+            var index = Math.Min(_index++, bodies.Length - 1);
+            var content = index == 0 && _error is not null ? _error : bodies[index];
+            return Task.FromResult(new HttpResponseMessage(_statuses[index]) { Content = new StringContent(content) });
+        }
+    }
+
+    [Fact]
+    public async Task TidalNextLinkOnForeignHostIsNotFollowed()
+    {
+        var handler = new TidalPagingHandler(
+            """{"data":[],"meta":{"total":2},"links":{"next":"https://foreign.example/v2/tracks?offset=1"}}""",
+            """{"data":[{"type":"tracks","id":"1","attributes":{"title":"Next","artist":"A","isrc":"USABC1234567","duration":180}}]}""");
+        var service = TidalWithHandler(handler);
+
+        var lookup = await service.ResolveTrackIdentityLookupAsync(
+            "Song", "Artist", "USABC1234567", 180, CancellationToken.None);
+
+        Assert.Null(lookup.Value);
+        Assert.DoesNotContain("foreign.example", handler.Hosts);
+        Assert.All(lookup.Evidence.Where(route => route.RouteKey.StartsWith("tidal:v2-", StringComparison.Ordinal)),
+            route => Assert.False(route.Exhausted));
+    }
+
+    private static TidalDownloadService TidalWithRows(string body)
+    {
+        var transport = new DeezSpoTag.Integrations.TargetApiTransport(
+            new HttpClient(new TidalRowsHandler(body))) { SkipPacing = true, MaxAttempts = 1 };
+        var catalog = new TidalCatalogClient(transport,
+            _ => Task.FromResult<TidalTargetCredentials?>(new TidalTargetCredentials("token", "US")));
+        return new TidalDownloadService(NullLogger<TidalDownloadService>.Instance,
+            new TidalApiProviderSource(new TidalRegistryStub()), new TidalTokenStub(),
+            new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance), catalog);
+    }
+
+    private sealed class TidalRowsHandler(string body) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+            => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(body) });
+    }
+
+    private sealed class TidalTokenStub : ITidalAccessTokenProvider
+    {
+        public Task<string> GetAccessTokenAsync(CancellationToken ct) => Task.FromResult("token");
+        public Task<string> GetCountryCodeAsync(CancellationToken ct) => Task.FromResult("US");
+        public Task<bool> HasAuthenticatedSessionAsync(CancellationToken ct) => Task.FromResult(false);
+        public Task<bool> ValidateCredentialsAsync(CancellationToken ct) => Task.FromResult(true);
+        public void Invalidate() { }
+    }
+
+    private sealed class TidalRegistryStub : ITidalPublicProviderRegistry
+    {
+        public IReadOnlyList<TidalPublicProvider> Providers => [];
+        public Task<IReadOnlyList<TidalPublicProvider>> GetProvidersAsync(CancellationToken ct) => Task.FromResult<IReadOnlyList<TidalPublicProvider>>([]);
+        public Task<IReadOnlyList<TidalPublicProvider>> CheckEnabledProvidersAsync(CancellationToken ct) => GetProvidersAsync(ct);
+        public Task<TidalPublicProvider?> SetEnabledAsync(string id, bool enabled, CancellationToken ct) => Task.FromResult<TidalPublicProvider?>(null);
+        public Task RecordSuccessAsync(string endpoint, long ms, CancellationToken ct) => Task.CompletedTask;
+        public Task RecordFailureAsync(string endpoint, string category, long ms, CancellationToken ct) => Task.CompletedTask;
+        public Task RecordFailureAsync(string endpoint, string category, long ms, DateTimeOffset? until, CancellationToken ct) => Task.CompletedTask;
     }
 
     [Theory]
@@ -931,6 +1298,9 @@ public sealed class EngineFallbackCoordinatorProviderFailureTest : IDisposable
     [InlineData(true)]
     public async Task FailedProviderLookupAdvancesToLaterEnabledService(bool httpFailure)
     {
+        var settings = _settings.LoadSettings();
+        settings.FallbackSearch = true;
+        _settings.SaveSettings(settings);
         var payload = BuildPayload();
         await EnqueueAsync(payload);
         var coordinator = BuildCoordinator(new ThrowingAmazonResolver(httpFailure));
@@ -959,7 +1329,9 @@ public sealed class EngineFallbackCoordinatorProviderFailureTest : IDisposable
     [InlineData(true, true)]
     public async Task SavedPlanEnforcesSnapshotEngineAndQualityBeforeProviderLookup(bool engineEnabled, bool qualityEnabled)
     {
-        var settings = new DeezSpoTagSettings { Service = "custom", FallbackBitrate = true };
+        // The provider lookup is the step's enabled metadata search: it runs under the
+        // saved search preference, uniformly with every other engine's search branch.
+        var settings = new DeezSpoTagSettings { Service = "custom", FallbackBitrate = true, FallbackSearch = true };
         settings.DownloadEngineOrder.Enabled = true;
         var amazon = settings.DownloadEngineOrder.Engines.Find(engine => engine.Engine == "amazon")!;
         amazon.Enabled = engineEnabled;
@@ -985,6 +1357,9 @@ public sealed class EngineFallbackCoordinatorProviderFailureTest : IDisposable
     [Fact]
     public async Task CallerCancellationPropagates()
     {
+        var settings = _settings.LoadSettings();
+        settings.FallbackSearch = true;
+        _settings.SaveSettings(settings);
         var payload = BuildPayload();
         await EnqueueAsync(payload);
         using var cancellation = new CancellationTokenSource();
@@ -1031,15 +1406,17 @@ public sealed class EngineFallbackCoordinatorProviderFailureTest : IDisposable
             BuildFallbackSearchRequest("tidal", tidalId: "125064025"),
             CancellationToken.None);
 
+        // Nobody can be asked without the Tidal engine: a failed, unanswered route with
+        // the manifest cause - never a resolved identity and never absence.
         Assert.Null(result.ResolvedUrl);
-        Assert.Equal("unresolved", result.ResolutionSource);
+        Assert.Equal(EngineLookupStatus.Failed, result.Status);
+        Assert.Equal(FallbackFailureClassifier.ProviderManifestUnavailable, result.FailureClass);
     }
 
     [Theory]
-    [InlineData("")]
     [InlineData("0")]
     [InlineData("999999999999999999999999999999")]
-    public async Task MissingOrInvalidTidalIdRetainsMetadataResolutionPath(string tidalId)
+    public async Task InvalidTidalIdFailsOpenWhenNoEngineIsWired(string tidalId)
     {
         var service = BuildFallbackSearchService();
 
@@ -1047,7 +1424,26 @@ public sealed class EngineFallbackCoordinatorProviderFailureTest : IDisposable
             BuildFallbackSearchRequest("tidal", tidalId),
             CancellationToken.None);
 
+        // The metadata-resolution path stays reachable; with no Tidal engine wired the
+        // route fails open with its manifest cause instead of a generic unresolved.
         Assert.Null(result.ResolvedUrl);
+        Assert.Equal(EngineLookupStatus.Failed, result.Status);
+        Assert.Equal(FallbackFailureClassifier.ProviderManifestUnavailable, result.FailureClass);
+    }
+
+    [Fact]
+    public async Task EmptyTidalIdWithSearchDisabled_FallsThroughUnresolved()
+    {
+        var service = BuildFallbackSearchService();
+
+        var result = await service.ResolveAsync(
+            BuildFallbackSearchRequest("tidal", tidalId: ""),
+            CancellationToken.None);
+
+        // No saved identity and search disabled: the tidal branch never runs, and the
+        // walk records the legacy unresolved identity for the step.
+        Assert.Null(result.ResolvedUrl);
+        Assert.Equal(EngineLookupStatus.Resolved, result.Status);
         Assert.Equal("unresolved", result.ResolutionSource);
     }
 
@@ -1191,6 +1587,393 @@ public sealed class EngineFallbackCoordinatorProviderFailureTest : IDisposable
         UserCountry: "US",
         FallbackSearchEnabled: false);
 
+
+    /// <summary>
+    /// A conclusive Deezer answer closes only the saved step that produced it. The attempt
+    /// lands on the engine's own plan step (deezer/9), never on another engine's row, and
+    /// the item stays "failed" while saved work remains unanswered. Only when every enabled
+    /// saved step has answered conclusively does the shared reducer call it unavailable.
+    /// </summary>
+    [Fact]
+    public async Task ConclusiveDeezerAnswer_ClosesOnlyItsOwnSavedStep()
+    {
+        var payload = new DeezerQueueItem
+        {
+            Id = Guid.NewGuid().ToString("N"), Engine = "deezer", SourceService = "deezer",
+            SourceUrl = "https://www.deezer.com/track/123", Title = "Track", Artist = "Artist",
+            Album = "Album", Isrc = "USAAA1234567", DeezerId = "456", Quality = "9",
+            ContentType = "stereo", AutoIndex = 0,
+            FallbackPlan =
+            [
+                new("step-0", "qobuz", "7", [], "isrc"),
+                new("step-1", "deezer", "9", [], "direct_url"),
+                new("step-2", "deezer", "1", [], "direct_url")
+            ]
+        };
+        var message = "requested quality is unavailable on deezer for your account";
+        var errorClass = FallbackFailureClassifier.ClassifyConclusiveDeezerAnswer(null, message);
+
+        var recorded = EngineAudioPostDownloadHelper.RecordConclusiveStepAnswer(
+            payload, "deezer", payload.Quality, errorClass, message);
+
+        Assert.True(recorded);
+        var attempt = Assert.Single(payload.FallbackHistory);
+        Assert.Equal("step-1", attempt.StepId);
+        Assert.Equal(FallbackFailureClassifier.QualityBelowRequested, attempt.ErrorClass);
+        // The qobuz step and the second deezer quality have not answered.
+        Assert.False(FallbackFailureClassifier.IsPlanUnavailable(
+            payload.FallbackPlan, payload.FallbackHistory, payload.SourceSettingsSnapshot));
+        Assert.Equal("failed", EngineAudioPostDownloadHelper.ResolveTerminalDownloadStatus(
+            payload, payload.Id, message, NullLogger.Instance));
+
+        // Close the remaining saved steps with conclusive answers of their own.
+        EngineAudioPostDownloadHelper.RecordConclusiveStepAnswer(
+            payload, "qobuz", "7", FallbackFailureClassifier.Unavailable, "qobuz quality=7: recording absent");
+        EngineAudioPostDownloadHelper.RecordConclusiveStepAnswer(
+            payload, "deezer", "1", FallbackFailureClassifier.QualityBelowRequested, "deezer quality=1: below request");
+
+        Assert.True(FallbackFailureClassifier.IsPlanUnavailable(
+            payload.FallbackPlan, payload.FallbackHistory, payload.SourceSettingsSnapshot));
+        Assert.Equal("unavailable", EngineAudioPostDownloadHelper.ResolveTerminalDownloadStatus(
+            payload, payload.Id, message, NullLogger.Instance));
+    }
+
+
+    /// <summary>
+    /// An Apple catalogue outage during the fallback walk is an unanswered route with its
+    /// real cause, not an unresolved identity and never absence: the failed step records
+    /// its classified failure and the walk continues to the next saved engine.
+    /// </summary>
+    [Fact]
+    public async Task AppleCatalogOutage_FailsItsStepAndTheWalkContinues()
+    {
+        var settings = _settings.LoadSettings();
+        settings.FallbackSearch = true;
+        _settings.SaveSettings(settings);
+        var catalog = new AppleMusicCatalogService(new ThrowingHttpClientFactory(),
+            _settings, NullLogger<AppleMusicCatalogService>.Instance, new MemoryCache(new MemoryCacheOptions()));
+        var search = new EngineFallbackSearchService(catalog, NullLogger<EngineFallbackSearchService>.Instance);
+        var coordinator = new EngineFallbackCoordinator(
+            _repository, _settings,
+            new DeezerIsrcResolver(null!, NullLogger<DeezerIsrcResolver>.Instance),
+            search, new NullActivityLogWriter());
+        var payload = BuildPayload();
+        payload.FallbackPlan =
+        [
+            new("step-0", "qobuz", "27", [], "isrc"),
+            new("step-1", "apple", "ALAC", [], "isrc"),
+            new("step-2", "deezer", "9", [], "direct_url")
+        ];
+        payload.AutoIndex = 0;
+        payload.Isrc = "USAAA1234567";
+        await EnqueueAsync(payload);
+
+        // The Apple step fails its lookup and the walk advances to the Deezer step.
+        var advanced = await coordinator.TryAdvanceAsync(payload.Id, "qobuz", payload, CancellationToken.None);
+
+        Assert.True(advanced);
+        Assert.Equal("deezer", payload.Engine);
+        Assert.Equal(2, payload.AutoIndex);
+        var appleFailure = Assert.Single(payload.FallbackHistory,
+            attempt => attempt.StepId == "step-1");
+        Assert.Equal("skipped", appleFailure.Status);
+        Assert.NotEqual(FallbackFailureClassifier.Unavailable, appleFailure.ErrorClass);
+        Assert.NotEqual(FallbackFailureClassifier.QualityBelowRequested, appleFailure.ErrorClass);
+        Assert.NotEqual("unresolved", appleFailure.ErrorClass);
+        // A failed lookup is an unanswered route: the item is not unavailable.
+        Assert.False(FallbackFailureClassifier.IsPlanUnavailable(
+            payload.FallbackPlan, payload.FallbackHistory, payload.SourceSettingsSnapshot, payload.RetryGeneration));
+    }
+
+
+    /// <summary>
+    /// An unknown or missing Atmos capability check is an unanswered route - the provider
+    /// quality could not be established - and neither can contribute to an unavailable
+    /// verdict, while the walk continues to later saved steps.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]   // probe answered unknown (null)
+    [InlineData(false)]  // capability resolver not registered at all
+    public async Task AtmosCapabilityUnknownOrMissing_IsUnansweredAndNeverConclusive(bool resolverRegistered)
+    {
+        var settings = _settings.LoadSettings();
+        settings.FallbackSearch = true;
+        _settings.SaveSettings(settings);
+        var catalog = new AppleMusicCatalogService(new TokenAndSongHttpClientFactory(),
+            _settings, NullLogger<AppleMusicCatalogService>.Instance, new MemoryCache(new MemoryCacheOptions()));
+        var search = new EngineFallbackSearchService(catalog, NullLogger<EngineFallbackSearchService>.Instance,
+            appleAtmosCapabilityResolver: resolverRegistered ? new ExplicitNegativeAtmosResolver(answer: null) : null,
+            amazonFallbackTrackResolver: new ResolvingAmazonResolver());
+        var coordinator = new EngineFallbackCoordinator(
+            _repository, _settings,
+            new DeezerIsrcResolver(null!, NullLogger<DeezerIsrcResolver>.Instance),
+            search, new NullActivityLogWriter());
+        var payload = BuildPayload();
+        payload.FallbackPlan =
+        [
+            new("step-0", "tidal", "DOLBY_ATMOS", [], "isrc"),
+            new("step-1", "apple", "ATMOS", [], "isrc"),
+            new("step-2", "amazon", "DOLBY_ATMOS", [], "mapped_url")
+        ];
+        payload.AutoIndex = 0;
+        payload.Isrc = "USAAA1234567";
+        payload.ContentType = "atmos";
+        await EnqueueAsync(payload);
+
+        var advanced = await coordinator.TryAdvanceAsync(payload.Id, "tidal", payload, CancellationToken.None);
+
+        // The unanswered capability check does not stop the walk.
+        Assert.True(advanced);
+        Assert.Equal("amazon", payload.Engine);
+        var atmosStep = Assert.Single(payload.FallbackHistory, attempt =>
+            string.Equals(attempt.StepId, "step-1", StringComparison.OrdinalIgnoreCase));
+        Assert.NotEqual(FallbackFailureClassifier.QualityBelowRequested, atmosStep.ErrorClass);
+        Assert.NotEqual(FallbackFailureClassifier.Unavailable, atmosStep.ErrorClass);
+        Assert.False(FallbackFailureClassifier.IsPlanUnavailable(
+            payload.FallbackPlan, payload.FallbackHistory, payload.SourceSettingsSnapshot, payload.RetryGeneration));
+    }
+
+    /// <summary>
+    /// A positively available Atmos capability keeps the resolved identity: the step
+    /// advances with the resolved Apple identity exactly as before the tri-state change.
+    /// </summary>
+    [Fact]
+    public async Task AtmosCapabilityPositive_ResolvesTheIdentity()
+    {
+        var settings = _settings.LoadSettings();
+        settings.FallbackSearch = true;
+        _settings.SaveSettings(settings);
+        var catalog = new AppleMusicCatalogService(new TokenAndSongHttpClientFactory(),
+            _settings, NullLogger<AppleMusicCatalogService>.Instance, new MemoryCache(new MemoryCacheOptions()));
+        var search = new EngineFallbackSearchService(catalog, NullLogger<EngineFallbackSearchService>.Instance,
+            appleAtmosCapabilityResolver: new ExplicitNegativeAtmosResolver(answer: true));
+        var coordinator = new EngineFallbackCoordinator(
+            _repository, _settings,
+            new DeezerIsrcResolver(null!, NullLogger<DeezerIsrcResolver>.Instance),
+            search, new NullActivityLogWriter());
+        var payload = BuildPayload();
+        payload.FallbackPlan =
+        [
+            new("step-0", "tidal", "DOLBY_ATMOS", [], "isrc"),
+            new("step-1", "apple", "ATMOS", [], "isrc")
+        ];
+        payload.AutoIndex = 0;
+        payload.Isrc = "USAAA1234567";
+        payload.ContentType = "atmos";
+        await EnqueueAsync(payload);
+
+        var advanced = await coordinator.TryAdvanceAsync(payload.Id, "tidal", payload, CancellationToken.None);
+
+        Assert.True(advanced);
+        Assert.Equal("apple", payload.Engine);
+        Assert.DoesNotContain(payload.FallbackHistory, attempt =>
+            string.Equals(attempt.StepId, "step-1", StringComparison.OrdinalIgnoreCase));
+    }
+
+
+    /// <summary>
+    /// The saved search preference gates every metadata-search branch the same way: with
+    /// search disabled, no metadata search runs for any engine, while direct saved
+    /// identities keep resolving without it.
+    /// </summary>
+    [Fact]
+    public async Task DisabledSearchPreference_SkipsEveryMetadataSearchBranch()
+    {
+        var amazon = new ThrowingAmazonResolver(false);
+        var catalog = new AppleMusicCatalogService(new NotFoundHttpClientFactory(), _settings,
+            NullLogger<AppleMusicCatalogService>.Instance, new MemoryCache(new MemoryCacheOptions()));
+        var search = new EngineFallbackSearchService(catalog, NullLogger<EngineFallbackSearchService>.Instance,
+            amazonFallbackTrackResolver: amazon);
+        var request = new EngineFallbackSearchRequest(
+            "amazon", "", string.Empty, string.Empty, string.Empty, string.Empty, string.Empty, "USAAA1234567",
+            "Track", "Artist", "Album", 200000, string.Empty, "stereo", string.Empty, string.Empty,
+            string.Empty, null, string.Empty, false);
+
+        var disabled = await search.ResolveAsync(request, CancellationToken.None);
+        Assert.Equal(0, amazon.CallCount);
+
+        var enabledRequest = request with { FallbackSearchEnabled = true };
+        // With the preference on, the metadata search runs and this fake resolver answers
+        // with an operational failure - exactly the evidence the run was looking for.
+        await Assert.ThrowsAnyAsync<Exception>(() => search.ResolveAsync(enabledRequest, CancellationToken.None));
+        Assert.Equal(1, amazon.CallCount);
+
+        // A saved direct ID resolves without the search preference being consulted.
+        var directRequest = request with { AmazonId = "B0DIRECTID" };
+        var direct = await search.ResolveAsync(directRequest, CancellationToken.None);
+        Assert.Equal("https://music.amazon.com/tracks/B0DIRECTID", direct.ResolvedUrl);
+        Assert.Equal(1, amazon.CallCount);
+    }
+
+
+    /// <summary>
+    /// Plan filtering never renumbers persisted step IDs: an atmos/stereo normalization that
+    /// removes rows keeps every survivor's stored ID, so attempt history stays attached to
+    /// the steps that recorded it.
+    /// </summary>
+    [Fact]
+    public void PlanNormalization_PreservesStoredStepIdsThroughFiltering()
+    {
+        var plan = new List<FallbackPlanStep>
+        {
+            new("step-0", "qobuz", "27", [], "isrc"),
+            new("step-1", "tidal", "DOLBY_ATMOS", [], "isrc"),
+            new("step-2", "deezer", "9", [], "direct_url")
+        };
+
+        var atmosOnly = DownloadExecutionPlan.NormalizeForRequest(plan, "atmos", null);
+        var atmosStep = Assert.Single(atmosOnly);
+        Assert.Equal("step-1", atmosStep.StepId);
+
+        var stereoOnly = DownloadExecutionPlan.NormalizeForRequest(plan, "stereo", "27");
+        Assert.Equal(2, stereoOnly.Count);
+        Assert.Equal("step-0", stereoOnly[0].StepId);
+        Assert.Equal("step-2", stereoOnly[1].StepId);
+    }
+
+    /// <summary>
+    /// The walk attributes its attempts through the plan's stored step IDs: a plan whose
+    /// rows carry non-positional IDs keeps its failures on those rows, not on rebuilt
+    /// positional IDs that no history row ever used.
+    /// </summary>
+    [Fact]
+    public async Task FallbackWalk_AttemptsUseThePlansStoredStepIds()
+    {
+        var settings = _settings.LoadSettings();
+        settings.FallbackSearch = true;
+        _settings.SaveSettings(settings);
+        var catalog = new AppleMusicCatalogService(new ThrowingHttpClientFactory(),
+            _settings, NullLogger<AppleMusicCatalogService>.Instance, new MemoryCache(new MemoryCacheOptions()));
+        var search = new EngineFallbackSearchService(catalog, NullLogger<EngineFallbackSearchService>.Instance);
+        var coordinator = new EngineFallbackCoordinator(
+            _repository, _settings,
+            new DeezerIsrcResolver(null!, NullLogger<DeezerIsrcResolver>.Instance),
+            search, new NullActivityLogWriter());
+        var payload = BuildPayload();
+        payload.FallbackPlan =
+        [
+            new("step-0", "qobuz", "27", [], "isrc"),
+            new("step-5", "apple", "ALAC", [], "isrc"),
+            new("step-9", "deezer", "9", [], "direct_url")
+        ];
+        payload.AutoIndex = 0;
+        payload.Isrc = "USAAA1234567";
+        await EnqueueAsync(payload);
+
+        var advanced = await coordinator.TryAdvanceAsync(payload.Id, "qobuz", payload, CancellationToken.None);
+
+        Assert.True(advanced);
+        Assert.Equal("deezer", payload.Engine);
+        var appleFailure = Assert.Single(payload.FallbackHistory, attempt =>
+            !string.Equals(attempt.StepId, "step-0", StringComparison.OrdinalIgnoreCase));
+        Assert.Equal("step-5", appleFailure.StepId);
+        Assert.DoesNotContain(payload.FallbackHistory, attempt => attempt.StepId == "step-1");
+    }
+
+
+    /// <summary>
+    /// Explicit fallback-contract audit: the real coordinator advance and a real SQLite reload
+    /// preserve every accepted catalogue identity and both YouTube identities, and never turn
+    /// YouTube into a downloadable engine step.
+    /// </summary>
+    [Fact]
+    public async Task YouTubeIdentitySurvivesFallbackAdvanceAndRestartReconstruction()
+    {
+        var settings = _settings.LoadSettings();
+        settings.FallbackSearch = true;
+        _settings.SaveSettings(settings);
+        var catalog = new AppleMusicCatalogService(new NotFoundHttpClientFactory(),
+            _settings, NullLogger<AppleMusicCatalogService>.Instance, new MemoryCache(new MemoryCacheOptions()));
+        var search = new EngineFallbackSearchService(catalog, NullLogger<EngineFallbackSearchService>.Instance);
+        var coordinator = new EngineFallbackCoordinator(
+            _repository, _settings,
+            new DeezerIsrcResolver(null!, NullLogger<DeezerIsrcResolver>.Instance),
+            search, new NullActivityLogWriter());
+        var payload = BuildPayload();
+        payload.Engine = "qobuz";
+        payload.SourceService = "ytmusic";
+        payload.SourceUrl = "https://music.youtube.com/watch?v=dQw4w9WgXcQ";
+        payload.ResolvedSourceUrl = "https://www.deezer.com/track/456";
+        payload.YouTubeMusicId = "UJGZB2jS-6g";
+        payload.OriginalYouTubeMusicId = "dQw4w9WgXcQ";
+        payload.YouTubeMusicUrl = "https://music.youtube.com/watch?v=UJGZB2jS-6g";
+        payload.OriginalYouTubeMusicUrl = payload.SourceUrl;
+        payload.SpotifyId = "spotify-1";
+        payload.AppleId = "apple-1";
+        payload.QobuzId = "123";
+        payload.TidalId = "456";
+        payload.AmazonId = "B0DIRECTID";
+        payload.FallbackPlan =
+        [
+            new("step-0", "qobuz", "27", [], "isrc"),
+            new("step-1", "deezer", "9", [], "direct_url")
+        ];
+        payload.AutoIndex = 0;
+        await EnqueueAsync(payload);
+
+        Assert.True(await coordinator.TryAdvanceAsync(payload.Id, "qobuz", payload, CancellationToken.None));
+        var stored = await _repository.GetByUuidAsync(payload.Id, CancellationToken.None);
+        Assert.NotNull(stored);
+        var reloaded = System.Text.Json.JsonSerializer.Deserialize<QobuzQueueItem>(stored!.PayloadJson!)!;
+
+        Assert.Equal("UJGZB2jS-6g", reloaded.YouTubeMusicId);
+        Assert.Equal("https://music.youtube.com/watch?v=UJGZB2jS-6g", reloaded.YouTubeMusicUrl);
+        Assert.Equal("dQw4w9WgXcQ", reloaded.OriginalYouTubeMusicId);
+        Assert.True(string.IsNullOrWhiteSpace(reloaded.ResolvedSourceUrl) || string.Equals(reloaded.SourceUrl, reloaded.ResolvedSourceUrl, StringComparison.Ordinal));
+        Assert.Equal("spotify-1", reloaded.SpotifyId);
+        Assert.Equal("456", reloaded.DeezerId);
+        Assert.Equal("apple-1", reloaded.AppleId);
+        Assert.Equal("123", reloaded.QobuzId);
+        Assert.Equal("456", reloaded.TidalId);
+        Assert.Equal("B0DIRECTID", reloaded.AmazonId);
+        Assert.False(string.Equals("ytmusic", reloaded.Engine, StringComparison.OrdinalIgnoreCase));
+        Assert.False(string.Equals("ytmusic", reloaded.SourceService, StringComparison.OrdinalIgnoreCase));
+    }
+
+    /// <summary>
+    /// A resolved YouTube identity survives fallback advance and restart: the coordinator's
+    /// reconstruction reads the payload object it was given, the queue row persists it, and
+    /// a fresh reload keeps it alongside the original source URL. It never becomes an audio
+    /// engine step and never replaces the exact source video.
+    /// </summary>
+    [Fact]
+    public async Task YouTubeIdentity_SurvivesCoordinatorAdvanceAndRestart()
+    {
+        var settings = _settings.LoadSettings();
+        settings.FallbackSearch = true;
+        _settings.SaveSettings(settings);
+        var catalog = new AppleMusicCatalogService(new NotFoundHttpClientFactory(),
+            _settings, NullLogger<AppleMusicCatalogService>.Instance, new MemoryCache(new MemoryCacheOptions()));
+        var search = new EngineFallbackSearchService(catalog, NullLogger<EngineFallbackSearchService>.Instance);
+        var coordinator = new EngineFallbackCoordinator(
+            _repository, _settings,
+            new DeezerIsrcResolver(null!, NullLogger<DeezerIsrcResolver>.Instance),
+            search, new NullActivityLogWriter());
+        var payload = BuildPayload();
+        payload.SourceService = "ytmusic";
+        payload.SourceUrl = "https://music.youtube.com/watch?v=dQw4w9WgXcQ";
+        payload.YouTubeMusicId = "dQw4w9WgXcQ";
+        payload.YouTubeMusicUrl = "https://music.youtube.com/watch?v=dQw4w9WgXcQ";
+        await EnqueueAsync(payload);
+
+        var advanced = await coordinator.TryAdvanceAsync(payload.Id, "qobuz", payload, CancellationToken.None);
+
+        Assert.True(advanced);
+        Assert.Equal("deezer", payload.Engine);
+        // The advancing step legitimately repoints SourceUrl at the delivering engine; the
+        // resolved YouTube identity is exactly what the dedicated fields preserve.
+        Assert.Equal("dQw4w9WgXcQ", payload.YouTubeMusicId);
+        Assert.Equal("https://music.youtube.com/watch?v=dQw4w9WgXcQ", payload.YouTubeMusicUrl);
+        Assert.NotEqual("https://music.youtube.com/watch?v=dQw4w9WgXcQ", payload.SourceUrl);
+
+        // A restart reloads the persisted row: the identity is still there.
+        var stored = await _repository.GetByUuidAsync(payload.Id, CancellationToken.None);
+        Assert.NotNull(stored);
+        var reloaded = System.Text.Json.JsonSerializer.Deserialize<QobuzQueueItem>(stored!.PayloadJson!)!;
+        Assert.Equal("dQw4w9WgXcQ", reloaded.YouTubeMusicId);
+        Assert.Equal("https://music.youtube.com/watch?v=dQw4w9WgXcQ", reloaded.YouTubeMusicUrl);
+    }
+
     private static QobuzQueueItem BuildPayload() => new()
     {
         Id = Guid.NewGuid().ToString("N"), Engine = "qobuz", SourceService = "qobuz",
@@ -1251,6 +2034,231 @@ public sealed class EngineFallbackCoordinatorProviderFailureTest : IDisposable
         public Task<AmazonFallbackTrackResolution?> ResolveAmazonAtmosFallbackTrackAsync(
             string title, string artist, string? album, int? durationMs, string? isrc, string? amazonId, CancellationToken cancellationToken)
             => ResolveAmazonFallbackTrackAsync(title, artist, album, durationMs, isrc, cancellationToken);
+    }
+
+
+
+    /// <summary>
+    /// A cleanly completed Apple lookup that finds nothing is a conclusive scoped answer
+    /// for its saved step - not a generic unresolved identity: with the saved search
+    /// preference on, ISRC and metadata searches both answer empty and the step concludes.
+    /// </summary>
+    [Fact]
+    public async Task AppleCatalogCleanEmptySearch_IsACompletedLookupNotUnresolved()
+    {
+        var catalog = new AppleMusicCatalogService(new EmptyCatalogHttpClientFactory(),
+            _settings, NullLogger<AppleMusicCatalogService>.Instance, new MemoryCache(new MemoryCacheOptions()));
+        var search = new EngineFallbackSearchService(catalog, NullLogger<EngineFallbackSearchService>.Instance);
+        var request = new EngineFallbackSearchRequest(
+            "apple", "", string.Empty, string.Empty, string.Empty, string.Empty, string.Empty, "USAAA1234567",
+            "Track", "Artist", "Album", 200000, string.Empty, "stereo", string.Empty, "US",
+            "en-US", null, string.Empty, true);
+        var result = await search.ResolveAsync(request, CancellationToken.None);
+
+        Assert.Equal(EngineLookupStatus.CompletedEmpty, result.Status);
+        Assert.Null(result.ResolvedUrl);
+
+        // With the saved search preference off, the metadata search never ran: no absence
+        // may be concluded from the ISRC identity lookup alone.
+        var searchDisabled = await search.ResolveAsync(request with { FallbackSearchEnabled = false }, CancellationToken.None);
+        Assert.NotEqual(EngineLookupStatus.CompletedEmpty, searchDisabled.Status);
+
+        // The completed answer is a conclusive scoped step answer: alone it does not make
+        // the item unavailable, but with every other enabled step conclusive it does.
+        var payload = BuildPayload();
+        payload.FallbackPlan = [new("step-0", "apple", "ALAC", [], "isrc")];
+        payload.FallbackHistory = [new FallbackAttempt("step-0", "skipped",
+            FallbackFailureClassifier.Unavailable, "Enabled lookup completed without the recording.", 0)];
+        Assert.True(FallbackFailureClassifier.IsPlanUnavailable(
+            payload.FallbackPlan, payload.FallbackHistory, payload.SourceSettingsSnapshot, 0));
+    }
+
+
+    /// <summary>
+    /// RED (Task 1): a capability probe that explicitly establishes the Atmos variant is
+    /// absent is a quality-specific conclusive answer for its saved step - recorded with
+    /// the quality classifier class, never as generic unresolved, and the walk continues
+    /// to later saved steps.
+    /// </summary>
+    [Fact]
+    public async Task AtmosCapabilityExplicitNegative_IsAQualityAnswerNotUnresolved()
+    {
+        var settings = _settings.LoadSettings();
+        settings.FallbackSearch = true;
+        _settings.SaveSettings(settings);
+        var catalog = new AppleMusicCatalogService(new TokenAndSongHttpClientFactory(),
+            _settings, NullLogger<AppleMusicCatalogService>.Instance, new MemoryCache(new MemoryCacheOptions()));
+        var search = new EngineFallbackSearchService(catalog, NullLogger<EngineFallbackSearchService>.Instance,
+            appleAtmosCapabilityResolver: new ExplicitNegativeAtmosResolver(),
+            amazonFallbackTrackResolver: new ResolvingAmazonResolver());
+        var coordinator = new EngineFallbackCoordinator(
+            _repository, _settings,
+            new DeezerIsrcResolver(null!, NullLogger<DeezerIsrcResolver>.Instance),
+            search, new NullActivityLogWriter());
+        var payload = BuildPayload();
+        payload.FallbackPlan =
+        [
+            new("step-0", "tidal", "DOLBY_ATMOS", [], "isrc"),
+            new("step-1", "apple", "ATMOS", [], "isrc"),
+            new("step-2", "amazon", "DOLBY_ATMOS", [], "mapped_url")
+        ];
+        payload.AutoIndex = 0;
+        payload.Isrc = "USAAA1234567";
+        payload.ContentType = "atmos";
+        await EnqueueAsync(payload);
+
+        var advanced = await coordinator.TryAdvanceAsync(payload.Id, "tidal", payload, CancellationToken.None);
+
+        // The Atmos quality answer does not stop the walk: the later saved step ran.
+        Assert.True(advanced);
+        Assert.Equal("amazon", payload.Engine);
+        var atmosStep = Assert.Single(payload.FallbackHistory, attempt =>
+            string.Equals(attempt.StepId, "step-1", StringComparison.OrdinalIgnoreCase));
+        Assert.Equal(FallbackFailureClassifier.QualityBelowRequested, atmosStep.ErrorClass);
+        // The Atmos quality answer alone does not conclude the item.
+        Assert.False(FallbackFailureClassifier.IsPlanUnavailable(
+            payload.FallbackPlan, payload.FallbackHistory, payload.SourceSettingsSnapshot, payload.RetryGeneration));
+    }
+
+
+    /// <summary>
+    /// A missing SoundCloud or Tidal lookup dependency is a failed, unanswered route - never
+    /// a generic unresolved identity and never absence - while the saved walk continues.
+    /// </summary>
+    [Fact]
+    public async Task MissingSoundCloudAndTidalResolvers_AreFailedRoutesNotUnresolved()
+    {
+        var search = new EngineFallbackSearchService(null!, NullLogger<EngineFallbackSearchService>.Instance);
+        var soundCloudRequest = new EngineFallbackSearchRequest(
+            "soundcloud", "", string.Empty, string.Empty, string.Empty, string.Empty, string.Empty, null,
+            "Track", "Artist", "Album", 200000, string.Empty, "stereo", string.Empty, string.Empty,
+            string.Empty, null, string.Empty, true);
+        var soundCloud = await search.ResolveAsync(soundCloudRequest, CancellationToken.None);
+
+        Assert.Equal(EngineLookupStatus.Failed, soundCloud.Status);
+        Assert.Equal(FallbackFailureClassifier.ProviderManifestUnavailable, soundCloud.FailureClass);
+
+        var tidalRequest = new EngineFallbackSearchRequest(
+            "tidal", "", string.Empty, string.Empty, string.Empty, "12345", string.Empty, null,
+            "Track", "Artist", "Album", 200000, string.Empty, "LOSSLESS", "stereo", string.Empty, string.Empty,
+            null, string.Empty, true);
+        var tidal = await search.ResolveAsync(tidalRequest, CancellationToken.None);
+
+        Assert.Equal(EngineLookupStatus.Failed, tidal.Status);
+        Assert.Equal(FallbackFailureClassifier.ProviderManifestUnavailable, tidal.FailureClass);
+
+        // The failed route is an unanswered step: it contributes nothing to an unavailable
+        // verdict.
+        var payload = BuildPayload();
+        payload.FallbackPlan = [new("step-0", "soundcloud", "standard", [], "isrc")];
+        payload.FallbackHistory = [new FallbackAttempt("step-0", "skipped",
+            soundCloud.FailureClass!, soundCloud.FailureDetail!, 0)];
+        Assert.False(FallbackFailureClassifier.IsPlanUnavailable(
+            payload.FallbackPlan, payload.FallbackHistory, payload.SourceSettingsSnapshot, 0));
+    }
+
+    /// <summary>
+    /// A valid saved SoundCloud permalink is an identity the step reuses directly, even when
+    /// the metadata-search service is not registered: the permalink check precedes the
+    /// resolver guard.
+    /// </summary>
+    [Fact]
+    public async Task DirectSoundCloudPermalink_ResolvesWithoutTheSearchService()
+    {
+        var search = new EngineFallbackSearchService(null!, NullLogger<EngineFallbackSearchService>.Instance);
+        var request = new EngineFallbackSearchRequest(
+            "soundcloud", "", string.Empty, string.Empty, string.Empty, string.Empty, string.Empty, null,
+            "Track", "Artist", "Album", 200000, string.Empty, "stereo", string.Empty, string.Empty,
+            string.Empty, null, string.Empty, false,
+            SoundCloudUrl: "https://soundcloud.com/artist/track");
+
+        var result = await search.ResolveAsync(request, CancellationToken.None);
+
+        Assert.Equal(EngineLookupStatus.Resolved, result.Status);
+        Assert.Equal("https://soundcloud.com/artist/track", result.ResolvedUrl);
+    }
+
+
+    private sealed class ExplicitNegativeAtmosResolver(bool? answer = false) : IAppleAtmosCapabilityResolver
+    {
+        public Task<bool?> IsAtmosAvailableAsync(string appleUrl, CancellationToken cancellationToken)
+            => Task.FromResult(answer);
+    }
+
+    /// <summary>Serves the Apple token bootstrap and a one-song ISRC response.</summary>
+    private sealed class TokenAndSongHttpClientFactory : IHttpClientFactory
+    {
+        public HttpClient CreateClient(string name) => new(new TokenAndSongHandler());
+        private sealed class TokenAndSongHandler : HttpMessageHandler
+        {
+            protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+            {
+                var isCatalogLookup = request.RequestUri!.AbsolutePath.Contains("/catalog/", StringComparison.Ordinal)
+                    || request.RequestUri.AbsolutePath.Contains("/v1/", StringComparison.Ordinal);
+                var body = isCatalogLookup
+                    ? "{\"data\":[{\"id\":\"1234567890\"}]}"
+                    : "<html><script>var token = \"eyJhbGciOiJIUzI1NiJ9.e30.fake-signature-a\";</script></html>";
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(body)
+                });
+            }
+        }
+    }
+
+    private sealed class ResolvingAmazonResolver : IAmazonFallbackTrackResolver
+    {
+        public Task<AmazonFallbackTrackResolution?> ResolveAmazonCanonicalTrackAsync(
+            string amazonId, string title, string artist, string? album, int? durationMs,
+            string? isrc, CancellationToken cancellationToken)
+            => Task.FromResult<AmazonFallbackTrackResolution?>(null);
+
+        public Task<AmazonFallbackTrackResolution?> ResolveAmazonFallbackTrackAsync(
+            string title, string artist, string? album, int? durationMs,
+            string? isrc, CancellationToken cancellationToken)
+            => Task.FromResult<AmazonFallbackTrackResolution?>(new AmazonFallbackTrackResolution("B0ATMOSID1", "https://music.amazon.com/tracks/B0ATMOSID1"));
+
+        public Task<AmazonFallbackTrackResolution?> ResolveAmazonAtmosFallbackTrackAsync(
+            string title, string artist, string? album, int? durationMs,
+            string? isrc, string? amazonId, CancellationToken cancellationToken)
+            => Task.FromResult<AmazonFallbackTrackResolution?>(new AmazonFallbackTrackResolution("B0ATMOSID1", "https://music.amazon.com/tracks/B0ATMOSID1"));
+    }
+
+    private sealed class ThrowingHttpClientFactory : IHttpClientFactory
+    {
+        public HttpClient CreateClient(string name) => new(new ThrowingHandler());
+        private sealed class ThrowingHandler : HttpMessageHandler
+        {
+            protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+                => Task.FromResult(new HttpResponseMessage(HttpStatusCode.ServiceUnavailable)
+                {
+                    Content = new StringContent("catalog is unavailable")
+                });
+        }
+    }
+
+    /// <summary>
+    /// Serves the Apple token bootstrap (a page carrying a JWT) and then valid, completed,
+    /// empty catalogue responses for both lookup shapes.
+    /// </summary>
+    private sealed class EmptyCatalogHttpClientFactory : IHttpClientFactory
+    {
+        public HttpClient CreateClient(string name) => new(new EmptyCatalogHandler());
+        private sealed class EmptyCatalogHandler : HttpMessageHandler
+        {
+            protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+            {
+                var isCatalogLookup = request.RequestUri!.AbsolutePath.Contains("/catalog/", StringComparison.Ordinal)
+                    || request.RequestUri.AbsolutePath.Contains("/v1/", StringComparison.Ordinal);
+                var body = isCatalogLookup
+                    ? "{\"data\":[]}"
+                    : "<html><script>var token = \"eyJhbGciOiJIUzI1NiJ9.e30.fake-signature-a\";</script></html>";
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(body)
+                });
+            }
+        }
     }
 
     private sealed class NotFoundHttpClientFactory : IHttpClientFactory

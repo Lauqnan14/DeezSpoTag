@@ -201,7 +201,8 @@ public sealed class DownloadDedupeServiceGuardrailTest
     {
         var source = ReadSource("DeezSpoTag.Services", "Download", "Shared", "EngineAudioPostDownloadHelper.cs");
 
-        Assert.Contains("if (!IsFinalDestinationDedupeBlock(failureMessage))", source, StringComparison.Ordinal);
+        Assert.Contains("var finalDestinationDedupeBlock = IsFinalDestinationDedupeBlock(failureMessage)", source, StringComparison.Ordinal);
+        Assert.Contains("if (!finalDestinationDedupeBlock)", source, StringComparison.Ordinal);
         Assert.Contains("Skipped before download: final destination already contains", source, StringComparison.Ordinal);
         Assert.Contains("TryCompleteWatchlistFinalDestinationDedupeAsync", source, StringComparison.Ordinal);
         Assert.Contains("ResolvePlaylistWatchMissingTracksByQueueAsync", source, StringComparison.Ordinal);

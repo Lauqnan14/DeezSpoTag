@@ -66,6 +66,49 @@ public sealed class VerificationRetryService
         return sources.ToArray();
     }
 
+    /// <summary>
+    /// Whether the item's saved route (engine or any saved plan/identity step, in either casing)
+    /// actually mentions one of the freshly verified public providers. Parsing is intentionally
+    /// tolerant: legacy and loosely shaped saved plans must not fail closed into an unrelated
+    /// provider's verification being treated as relevant.
+    /// </summary>
+    private static bool MentionsProvider(DownloadQueueItem item, IReadOnlyCollection<string> providers)
+    {
+        if (PublicApiSessionVerificationStore.TryNormalizeSlug(item.Engine, out var engine)
+            && providers.Contains(engine, StringComparer.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        try
+        {
+            if (JsonNode.Parse(item.PayloadJson ?? "{}") is not JsonObject payload)
+            {
+                return false;
+            }
+
+            foreach (var key in new[] { "FallbackPlan", "fallbackPlan", "sources", "PublicApiSources", "DownloadEngineOrder" })
+            {
+                if (payload[key] is not JsonArray array) continue;
+                foreach (var node in array)
+                {
+                    var text = node is JsonObject obj
+                        ? (obj["Engine"] ?? obj["engine"] ?? obj["Source"] ?? obj["source"])?.ToString()
+                        : node?.ToString();
+                    if (string.IsNullOrWhiteSpace(text)) continue;
+                    if (PublicApiSessionVerificationStore.TryNormalizeSlug(text, out var source)
+                        && providers.Contains(source, StringComparer.OrdinalIgnoreCase))
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        catch (System.Text.Json.JsonException) { /* A missing/invalid plan cannot establish relevance. */ }
+
+        return false;
+    }
+
     public Task<int> OnSessionVerifiedAsync(string slug, Func<string, CancellationToken, Task<bool>> releaseItemAsync,
         CancellationToken cancellationToken = default)
         => OnSessionsVerifiedAsync(new[] { slug }, releaseItemAsync, cancellationToken);
@@ -80,7 +123,7 @@ public sealed class VerificationRetryService
         {
             var verifiedAt = DateTimeOffset.UtcNow;
             foreach (var provider in providers) _verificationStore.RecordVerified(provider, verifiedAt);
-            return await ReleaseFailedAsync(verifiedAt, releaseItemAsync, initialSweep: !HasCompletedInitialSweep(), cancellationToken);
+            return await ReleaseFailedAsync(verifiedAt, providers, releaseItemAsync, initialSweep: !HasCompletedInitialSweep(), cancellationToken);
         }
         finally { _releaseGate.Release(); }
     }
@@ -91,35 +134,86 @@ public sealed class VerificationRetryService
         await _releaseGate.WaitAsync(cancellationToken);
         try
         {
-            var latest = PublicApiSessionVerificationStore.PublicApiSlugs.Select(_verificationStore.GetLastVerifiedAtUtc).Max();
-            return latest.HasValue ? await ReleaseFailedAsync(latest.Value, releaseItemAsync, initialSweep: false, cancellationToken) : 0;
+            // No "latest verification across all providers" shortcut: each public provider has
+            // its own epoch, and an item is eligible only for a provider actually in its saved
+            // plan. Verifying Amazon must not reopen a Tidal-only item.
+            var released = 0;
+            foreach (var provider in PublicApiSessionVerificationStore.PublicApiSlugs)
+            {
+                var verifiedAt = _verificationStore.GetLastVerifiedAtUtc(provider);
+                if (!verifiedAt.HasValue) continue;
+                released += await ReleaseFailedAsync(verifiedAt.Value, new[] { provider }, releaseItemAsync,
+                    initialSweep: false, cancellationToken);
+            }
+
+            return released;
         }
         finally { _releaseGate.Release(); }
     }
 
-    private async Task<int> ReleaseFailedAsync(DateTimeOffset verifiedAt,
+    private async Task<int> ReleaseFailedAsync(DateTimeOffset verifiedAt, IReadOnlyCollection<string> relevantProviders,
         Func<string, CancellationToken, Task<bool>> releaseItemAsync, bool initialSweep, CancellationToken cancellationToken)
     {
-        var candidates = await _queueRepository.GetFailedForVerificationRetryAsync(!initialSweep, cancellationToken, verifiedAt);
+        var candidates = await _queueRepository.GetFailedForVerificationRetryAsync(!initialSweep, verifiedAt, cancellationToken);
         var released = 0;
         foreach (var uuid in candidates)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            try
+            if (!await ShouldReleaseFailedItemAsync(uuid, relevantProviders, initialSweep, cancellationToken))
             {
-                if (!await releaseItemAsync(uuid, cancellationToken)) continue;
-                // Consume this verification, retaining eligibility for a later verification if
-                // the new attempt fails. A download that fails later is picked up by the sweep.
-                await _queueRepository.MarkPublicApiVerificationRetryAttemptAsync(uuid, verifiedAt, cancellationToken);
-                released++;
+                continue;
             }
-            catch (Exception ex) when (ex is not OperationCanceledException)
+
+            if (await TryReleaseFailedItemAsync(uuid, verifiedAt, releaseItemAsync, cancellationToken))
             {
-                _logger.LogWarning(ex, "Verification recovery failed for {QueueUuid}.", DeezSpoTag.Core.Security.LogSanitizer.OneLine(uuid));
+                released++;
             }
         }
         if (initialSweep && candidates.Count > 0 && released == candidates.Count) MarkInitialSweepCompleted();
         if (released > 0) _activityLog.Info($"Verification retry released {released} failed item(s).");
         return released;
+    }
+
+    private async Task<bool> ShouldReleaseFailedItemAsync(
+        string uuid,
+        IReadOnlyCollection<string> relevantProviders,
+        bool initialSweep,
+        CancellationToken cancellationToken)
+    {
+        if (initialSweep)
+        {
+            return true;
+        }
+
+        var item = await _queueRepository.GetByUuidAsync(uuid, cancellationToken);
+        return item is not null && MentionsProvider(item, relevantProviders);
+    }
+
+    private async Task<bool> TryReleaseFailedItemAsync(
+        string uuid,
+        DateTimeOffset verifiedAt,
+        Func<string, CancellationToken, Task<bool>> releaseItemAsync,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            if (!await releaseItemAsync(uuid, cancellationToken))
+            {
+                return false;
+            }
+
+            // Consume this verification, retaining eligibility for a later verification if
+            // the new attempt fails. A download that fails later is picked up by the sweep.
+            await _queueRepository.MarkPublicApiVerificationRetryAttemptAsync(uuid, verifiedAt, cancellationToken);
+            return true;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            if (_logger.IsEnabled(LogLevel.Warning))
+            {
+                _logger.LogWarning(ex, "Verification recovery failed for {QueueUuid}.", DeezSpoTag.Core.Security.LogSanitizer.OneLine(uuid));
+            }
+            return false;
+        }
     }
 }

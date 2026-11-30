@@ -2,6 +2,8 @@ using System.Net.Http;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using DeezSpoTag.Services.Download.Shared;
+using DeezSpoTag.Services.Matching;
+using DeezSpoTag.Services.Download.Utils;
 
 namespace DeezSpoTag.Services.Download.Fallback;
 
@@ -22,22 +24,321 @@ public static class FallbackFailureClassifier
     public const string ProviderRateLimited = "provider_rate_limited";
     public const string ProviderVerificationRequired = "provider_verification_required";
     public const string ProviderManifestUnavailable = "provider_manifest_unavailable";
+    // An internal parser gave up on a large/adversarial document under a CPU budget. This is
+    // our own regex/manifest budget, never an upstream provider timeout or proof of absence.
+    public const string InternalParserFailure = "internal_parser_failure";
     public const string ProviderTransient = "provider_transient";
     public const string DownloadStreamFailed = "download_stream_failed";
     public const string DownloadFailed = "download_failed";
 
+    private const string ZarzErrorContractKey = "ZarzErrorContract";
+    private const string CatalogLookupFailedMessage = "catalog lookup failed";
+    private static readonly string[] AggregateFailurePriority =
+        [ProviderRateLimited, ProviderVerificationRequired, ProviderTimeout];
+
+    /// <summary>Additive attempt stages. Null means legacy evidence with no recorded stage.</summary>
+    public const string LookupStage = "lookup";
+    public const string AcquisitionStage = "acquisition";
+
+    /// <summary>
+    /// Maps provider lookup evidence to the shared outcome vocabulary. Only a truly
+    /// complete set of required, exhausted routes without failures can become
+    /// CompletedEmpty; missing or failed coverage stays Failed.
+    /// </summary>
+    public static EngineLookupStatus ResolveLookupStatus(
+        bool hasValidatedIdentity,
+        IReadOnlyList<DeezSpoTag.Services.Download.Identity.LookupRouteEvidence> evidence)
+    {
+        if (hasValidatedIdentity) return EngineLookupStatus.Resolved;
+        if (evidence is null || !evidence.Any(route => route.RequiredForNegative))
+        {
+            return EngineLookupStatus.Failed;
+        }
+        // A candidate that was returned but whose identity remains under-specified or
+        // ambiguous is not an absence. Route completion alone cannot override that.
+        if (evidence.Any(route => route.Candidates?.Any(candidate =>
+                candidate.Disposition == DeezSpoTag.Services.Download.Identity.LookupCandidateDisposition.Unresolved) == true))
+        {
+            return EngineLookupStatus.Failed;
+        }
+        foreach (var route in evidence)
+        {
+            if (route.RequiredForNegative
+                && (!route.Completed || !route.Exhausted || !string.IsNullOrWhiteSpace(route.FailureClass)))
+            {
+                return EngineLookupStatus.Failed;
+            }
+        }
+        return EngineLookupStatus.CompletedEmpty;
+    }
+
+    /// <summary>
+    /// Picks the single route that best explains a failed lookup without discarding the rest of
+    /// the evidence. Explicit failures outrank bare incompleteness; within failures the shared
+    /// operational priority applies, preserving native execution order inside each class.
+    /// </summary>
+    public static DeezSpoTag.Services.Download.Identity.LookupRouteEvidence? SelectLookupFailure(
+        IReadOnlyList<DeezSpoTag.Services.Download.Identity.LookupRouteEvidence>? evidence)
+    {
+        if (evidence is null)
+        {
+            return null;
+        }
+
+        static int Rank(DeezSpoTag.Services.Download.Identity.LookupRouteEvidence route)
+        {
+            if (string.IsNullOrWhiteSpace(route.FailureClass))
+            {
+                return 5;
+            }
+
+            return route.FailureClass switch
+            {
+                AuthenticationRequired or ProviderVerificationRequired => 0,
+                ProviderRateLimited => 1,
+                ProviderTimeout => 2,
+                IdentityUnresolved => 4,
+                _ => 3
+            };
+        }
+
+        return evidence
+            .Where(route => route.RequiredForNegative
+                && (!string.IsNullOrWhiteSpace(route.FailureClass) || !route.Completed || !route.Exhausted))
+            .OrderBy(Rank)
+            .FirstOrDefault();
+    }
+
+    /// <summary>One bounded, sanitized diagnosis string built from the same selected route.</summary>
+    public static string BuildLookupFailureDetail(
+        string engine,
+        string? quality,
+        IReadOnlyList<DeezSpoTag.Services.Download.Identity.LookupRouteEvidence>? evidence)
+    {
+        var selected = SelectLookupFailure(evidence);
+        var parts = new List<string> { string.IsNullOrWhiteSpace(quality) ? engine : $"{engine} quality={quality}" };
+        if (selected is not null)
+        {
+            if (!string.IsNullOrWhiteSpace(selected.FailureClass))
+            {
+                parts.Add(selected.FailureClass);
+            }
+            if (selected.HttpStatusCode.HasValue)
+            {
+                parts.Add($"HTTP {selected.HttpStatusCode.Value}");
+            }
+            var stage = selected.RouteKey.Contains(':')
+                ? selected.RouteKey[(selected.RouteKey.LastIndexOf(':') + 1)..]
+                : selected.RouteKey;
+            if (!string.IsNullOrWhiteSpace(stage))
+            {
+                parts.Add(stage);
+            }
+            if (!string.IsNullOrWhiteSpace(selected.Detail))
+            {
+                parts.Add(DeezSpoTag.Core.Security.LogSanitizer.OneLine(selected.Detail, 120));
+            }
+            if (selected.RetryAfterUtc.HasValue)
+            {
+                parts.Add($"retry after {selected.RetryAfterUtc.Value:O}");
+            }
+        }
+
+        return string.Join(": ", parts);
+    }
+
+    /// <summary>
+    /// Describes a validator rejection without ever changing acceptance. Only a complete,
+    /// authoritative contradiction makes a candidate definitively different; missing or
+    /// unreadable identity facts remain unresolved.
+    /// </summary>
+    public static DeezSpoTag.Services.Download.Identity.LookupCandidateDisposition ClassifyCandidateRejection(
+        TrackMatchSource source,
+        TrackMatchCandidate candidate,
+        TrackCandidateValidationResult validation,
+        bool hasCompleteNativeIdentity)
+    {
+        if (validation.Accepted)
+        {
+            return DeezSpoTag.Services.Download.Identity.LookupCandidateDisposition.Accepted;
+        }
+
+        if (string.Equals(validation.Reason, "isrc_mismatch", StringComparison.Ordinal))
+        {
+            return hasCompleteNativeIdentity
+                ? DeezSpoTag.Services.Download.Identity.LookupCandidateDisposition.DefinitivelyDifferent
+                : DeezSpoTag.Services.Download.Identity.LookupCandidateDisposition.Unresolved;
+        }
+
+        if (validation.Reason is "version_drift" or "title_mismatch" or "artist_mismatch" or "duration_mismatch")
+        {
+            return hasCompleteNativeIdentity
+                ? DeezSpoTag.Services.Download.Identity.LookupCandidateDisposition.DefinitivelyDifferent
+                : DeezSpoTag.Services.Download.Identity.LookupCandidateDisposition.Unresolved;
+        }
+
+        return DeezSpoTag.Services.Download.Identity.LookupCandidateDisposition.Unresolved;
+    }
+
+    /// <summary>
+    /// Product-level meaning for a Failed row: an unanswered lookup is Unresolved, while a
+    /// validated recording whose AUDIO acquisition actually failed stays Failed. The stage is
+    /// taken from the recorded attempt contract, never guessed from a provider error class:
+    /// a generic 404 from a catalog lookup must remain Unresolved even when acquisition can
+    /// emit the same class. Internal enum values remain unchanged for the scheduler.
+    /// </summary>
+    public static bool IsUnresolvedDisplayOutcome(
+        IReadOnlyList<FallbackAttempt>? attempts,
+        int? currentGeneration,
+        IReadOnlyDictionary<string, string>? acceptedAudioIdentities = null)
+    {
+        var current = CurrentGenerationAttempts(attempts ?? [], currentGeneration).ToList();
+        if (current.Count == 0)
+        {
+            // Legacy rows and rows whose current generation has not recorded an answer yet
+            // cannot prove an acquisition failure. Default to Unresolved, never to Failed
+            // or to an invented availability verdict.
+            return true;
+        }
+
+        static bool IsAcquisition(FallbackAttempt attempt)
+            => string.Equals(attempt.FailureStage, AcquisitionStage, StringComparison.OrdinalIgnoreCase)
+               // Legacy attempts have no stage. Keep their historical, conservative reading
+               // of the two explicit acquisition classes; provider_transient never qualifies.
+               || (string.IsNullOrWhiteSpace(attempt.FailureStage)
+                   && attempt.ErrorClass is DownloadFailed or DownloadStreamFailed);
+
+        static bool HasValidatedIdentity(FallbackAttempt attempt, IReadOnlyDictionary<string, string>? accepted)
+            => !string.IsNullOrWhiteSpace(attempt.ValidatedIdentity)
+               // Legacy attempts carry no identity field; only the caller's audio identity
+               // snapshot (never artwork/lyrics ids) can support the historical verdict.
+               || accepted?.Values.Any(value => !string.IsNullOrWhiteSpace(value)) == true;
+
+        // Failed is a known recording with a temporary ACQUISITION failure. Without a
+        // current-generation acquisition attempt backed by a validated audio identity there
+        // is no basis for that verdict: an operational catalogue error, a quality restriction
+        // or a legacy row stays Unresolved.
+        var hasAcquisitionEvidence = current.Any(attempt =>
+            IsAcquisition(attempt) && HasValidatedIdentity(attempt, acceptedAudioIdentities));
+        if (!hasAcquisitionEvidence)
+        {
+            return true;
+        }
+
+        // Unavailable is decided first by the whole-plan reducer. Even with a known-ID
+        // acquisition failure, any remaining unanswered lookup/identity/coverage step keeps
+        // the overall outcome Unresolved. Only when every current step has a conclusive
+        // answer may the acquisition failure be shown as Failed.
+        return current.Any(attempt =>
+        {
+            if (string.IsNullOrWhiteSpace(attempt.ErrorClass)) return true;
+            // The answered acquisition attempt is not a second, unanswered lookup step just
+            // because its upstream cause is a transient provider class.
+            if (IsAcquisition(attempt) && HasValidatedIdentity(attempt, acceptedAudioIdentities)) return false;
+            return attempt.ErrorClass is IdentityUnresolved
+                or Unresolved or ProviderQualityUnknown or CatalogLookupFailed
+                or ProviderTimeout or ProviderRateLimited or ProviderTransient
+                or ProviderManifestUnavailable or InternalParserFailure;
+        });
+    }
+
+    /// <summary>Shared exception data key for a provider-supplied retry-after instant.</summary>
+    public const string ProviderRetryAfterUtc = "ProviderRetryAfterUtc";
+
+    /// <summary>
+    /// Marks a provider deferral that happened BEFORE any HTTP request was dispatched (for
+    /// example an origin-wide cooldown). It is not a failed attempt and must not consume the
+    /// user's hard retry budget.
+    /// </summary>
+    public const string ProviderDeferredBeforeRequest = "ProviderDeferredBeforeRequest";
+
+    /// <summary>The cooldown instant when the exception was raised before any request.</summary>
+    public static DateTimeOffset? GetDeferredUntilUtc(Exception? exception)
+        => exception is not null && exception.Data[ProviderDeferredBeforeRequest] is true
+            ? GetRetryAfterUtc(exception)
+            : null;
+
+    /// <summary>
+    /// Traverses aggregates and inner exceptions for the controlled retry-after metadata key.
+    /// Provider prose is never parsed here; only the explicit typed value is returned.
+    /// </summary>
+    public static DateTimeOffset? GetRetryAfterUtc(Exception? exception)
+    {
+        if (exception is null)
+        {
+            return null;
+        }
+
+        if (exception.Data[ProviderRetryAfterUtc] is DateTimeOffset direct)
+        {
+            return direct;
+        }
+
+        if (exception is AggregateException aggregate)
+        {
+            foreach (var inner in aggregate.Flatten().InnerExceptions)
+            {
+                var found = GetRetryAfterUtc(inner);
+                if (found.HasValue)
+                {
+                    return found;
+                }
+            }
+        }
+
+        return GetRetryAfterUtc(exception.InnerException);
+    }
+
+    /// <summary>Upstream HTTP status carried by an exception, traversed through aggregates.</summary>
+    public static int? GetHttpStatusCode(Exception? exception)
+    {
+        if (exception is null) return null;
+        if (exception is HttpRequestException { StatusCode: { } status }) return (int)status;
+        foreach (var child in GetExceptionChildren(exception))
+        {
+            var found = GetHttpStatusCode(child);
+            if (found.HasValue) return found;
+        }
+        return null;
+    }
+
+    private static IEnumerable<Exception> GetExceptionChildren(Exception exception)
+    {
+        if (exception is AggregateException aggregate)
+        {
+            return aggregate.Flatten().InnerExceptions;
+        }
+
+        return exception.InnerException is { } inner
+            ? [inner]
+            : [];
+    }
+
+    /// <summary>
+    /// Provider error contract attached by the acquisition service, serialized without prose.
+    /// A generic upstream failure has no contract and must stay an unanswered provider cause.
+    /// </summary>
+    public static string? GetProviderContract(Exception? exception)
+    {
+        for (var current = exception; current is not null; current = current.InnerException)
+        {
+            if (current.Data[ZarzErrorContractKey] is ZarzErrorContract contract)
+            {
+                return JsonSerializer.Serialize(contract);
+            }
+        }
+        return null;
+    }
+
     public static bool IsTemporaryProviderClass(string? errorClass)
         => errorClass is ProviderTimeout or ProviderRateLimited or ProviderTransient
-            or ProviderManifestUnavailable or CatalogLookupFailed or DownloadStreamFailed;
+            or ProviderManifestUnavailable or InternalParserFailure or CatalogLookupFailed or DownloadStreamFailed;
 
     public static bool IsTemporaryProviderFailure(Exception exception)
         => IsTemporaryProviderClass(Classify(exception))
            || (exception is AggregateException aggregate
                ? aggregate.InnerExceptions.Any(IsTemporaryProviderFailure)
                : exception.InnerException is { } inner && IsTemporaryProviderFailure(inner));
-
-    public static bool IsPlanUnavailable(IReadOnlyList<FallbackPlanStep> plan, IReadOnlyList<FallbackAttempt> history)
-        => IsPlanUnavailable(plan, history, null);
 
     /// <summary>
     /// The only error classes that prove the catalogue cannot deliver the recording or the
@@ -46,6 +347,66 @@ public static class FallbackFailureClassifier
     /// </summary>
     public static bool IsConclusiveAbsenceClass(string? errorClass)
         => errorClass is Unavailable or QualityBelowRequested or CatalogQualityBelowRequested;
+
+    /// <summary>
+    /// Deezer's own bitrate/availability check has already answered definitively when these
+    /// error ids are returned. Unlike a generic lookup or an outage, they cannot be made to
+    /// succeed by a retry on the same saved route: the track is blocked for this account or
+    /// region, or the requested quality does not exist on Deezer's media endpoints.
+    /// </summary>
+    public static bool IsConclusiveDeezerUnavailability(string? errorId)
+        => errorId is BitrateSelector.ErrorMappedButGeoBlocked
+            or BitrateSelector.ErrorMappedButLicenseBlocked
+            or BitrateSelector.ErrorMappedButQualityUnavailable
+            or BitrateSelector.ErrorMappedButQualityUnavailable360;
+
+    /// <summary>Message-form of the same definitive Deezer answers, for result objects that
+    /// only carry text (the error id lives on the thrown DownloadException, not the result).</summary>
+    private const string DeezerRegionBlockedMessage = "blocked in the current deezer region";
+    private static readonly string[] DeezerQualityRestrictionMessages =
+    [
+        "cannot stream the requested quality",
+        "requested quality is unavailable on deezer",
+        "360/atmos quality is unavailable"
+    ];
+
+    public static bool IsConclusiveDeezerUnavailabilityMessage(string? message)
+    {
+        if (string.IsNullOrWhiteSpace(message)) return false;
+        var text = message.Trim().ToLowerInvariant();
+        return text.Contains(DeezerRegionBlockedMessage, StringComparison.Ordinal)
+            || DeezerQualityRestrictionMessages.Any(fragment => text.Contains(fragment, StringComparison.Ordinal));
+    }
+
+    /// <summary>
+    /// A conclusive Deezer answer classifies what it actually proved, and only that: a
+    /// quality restriction on this account is below-requested-quality evidence, while a
+    /// region or licence block is absence for this account. Either way the answer belongs
+    /// to the saved step that produced it - it never by itself decides the whole item.
+    /// </summary>
+    public static string ClassifyConclusiveDeezerAnswer(string? errorId, string message)
+    {
+        var isQualityRestriction = errorId is BitrateSelector.ErrorMappedButQualityUnavailable
+            or BitrateSelector.ErrorMappedButQualityUnavailable360;
+        if (!isQualityRestriction && !string.IsNullOrWhiteSpace(message))
+        {
+            var text = message.Trim().ToLowerInvariant();
+            isQualityRestriction = DeezerQualityRestrictionMessages.Any(fragment =>
+                text.Contains(fragment, StringComparison.Ordinal));
+        }
+        return isQualityRestriction ? QualityBelowRequested : Unavailable;
+    }
+
+    /// <summary>
+    /// A lookup that could not answer is not a failure of the saved selection. Only a
+    /// conclusive absence/quality answer may end the walk as unavailable; everything else
+    /// must keep the item retryable so a restored session or provider can still deliver it.
+    /// </summary>
+    public static bool IsLookupOnlyClass(string? errorClass)
+        => errorClass is CatalogLookupFailed or IdentityUnresolved or Unresolved
+            or ProviderQualityUnknown or InternalParserFailure or ProviderTimeout
+            or ProviderRateLimited or ProviderTransient or ProviderManifestUnavailable
+            or DownloadStreamFailed;
 
     /// <summary>
     /// The plan steps that were enabled in the item's saved selection. A null snapshot
@@ -73,30 +434,71 @@ public static class FallbackFailureClassifier
     ///     steps' evidence, and an enabled step without any outcome, with a completed outcome,
     ///     or with a timeout/identity/unknown-quality answer keeps the item recoverable.
     /// </summary>
+    public static bool IsPlanUnavailable(IReadOnlyList<FallbackPlanStep> plan, IReadOnlyList<FallbackAttempt> history)
+        => IsPlanUnavailable(plan, history, null, currentGeneration: null);
+
     public static bool IsPlanUnavailable(
         IReadOnlyList<FallbackPlanStep> plan,
         IReadOnlyList<FallbackAttempt> history,
         QueueSourceSettingsSnapshot? snapshot)
+        => IsPlanUnavailable(plan, history, snapshot, currentGeneration: null);
+
+    /// <summary>
+    /// One evidence rule for "this track is genuinely unavailable", judged from the retry
+    /// generation being executed: every enabled saved step must have a current-generation
+    /// attempt that conclusively proves absence. Terminal answers of a finished generation
+    /// are diagnostic history - they can never mark a retried item unavailable from stale
+    /// evidence, and a null generation judges the whole history (the legacy view).
+    /// </summary>
+    public static bool IsPlanUnavailable(
+        IReadOnlyList<FallbackPlanStep> plan,
+        IReadOnlyList<FallbackAttempt> history,
+        QueueSourceSettingsSnapshot? snapshot,
+        int? currentGeneration)
     {
-        if (plan.Count == 0 || history.Any(attempt => attempt is null)
-            || plan.Any(step => step is null || string.IsNullOrWhiteSpace(step.StepId))
-            || plan.Select(step => step.StepId).Distinct(StringComparer.OrdinalIgnoreCase).Count() != plan.Count)
+        if (!HasUsablePlanEvidence(plan, history))
+        {
             return false;
+        }
+
         var enabledSteps = EnabledSavedPlanSteps(plan, snapshot);
         if (enabledSteps.Count == 0)
+        {
             return false;
+        }
+
         return enabledSteps.All(step =>
         {
-            var outcome = history.LastOrDefault(attempt => string.Equals(attempt.StepId, step.StepId, StringComparison.OrdinalIgnoreCase));
+            var outcome = CurrentGenerationAttempts(history, currentGeneration)
+                .LastOrDefault(attempt => string.Equals(attempt.StepId, step.StepId, StringComparison.OrdinalIgnoreCase));
             return outcome is not null && outcome.Status is "failed" or "skipped" or "rejected"
                 && IsConclusiveAbsenceClass(outcome.ErrorClass);
         });
     }
 
+    private static bool HasUsablePlanEvidence(
+        IReadOnlyList<FallbackPlanStep> plan,
+        IReadOnlyList<FallbackAttempt> history)
+        => plan.Count > 0
+           && !history.Any(attempt => attempt is null)
+           && !plan.Any(step => step is null || string.IsNullOrWhiteSpace(step.StepId))
+           && plan.Select(step => step.StepId).Distinct(StringComparer.OrdinalIgnoreCase).Count() == plan.Count;
+
+    /// <summary>
+    /// Attempts of the generation being judged. A null generation is the whole-history
+    /// legacy view used for diagnostics.
+    /// </summary>
+    public static IEnumerable<FallbackAttempt> CurrentGenerationAttempts(
+        IReadOnlyList<FallbackAttempt> history,
+        int? currentGeneration)
+        => currentGeneration is null
+            ? history
+            : history.Where(attempt => attempt.Generation == currentGeneration.Value);
+
     public static void AttachProviderErrorContract(Exception exception, string body)
     {
         var contract = ReadProviderErrorContract(body);
-        if (contract is not null) exception.Data["ZarzErrorContract"] = contract;
+        if (contract is not null) exception.Data[ZarzErrorContractKey] = contract;
     }
 
     private static ZarzErrorContract? ReadProviderErrorContract(string message)
@@ -118,22 +520,55 @@ public static class FallbackFailureClassifier
 
     public static TimeSpan? MinimumRetryDelay(Exception exception)
     {
-        var seconds = exception is ZarzSessionRateLimitException rate ? rate.RetryAfterSeconds ?? 0 : 0;
-        var contract = exception.Data["ZarzErrorContract"] as ZarzErrorContract ?? ReadProviderErrorContract(exception.Message);
-        seconds = Math.Max(seconds, contract?.RetryAfterSeconds ?? 0);
-        var match = Regex.Match(exception.Message, @"retry[\s_-]*after(?:[\s_-]*seconds)?\s*[:=]?\s*(\d+)",
-            RegexOptions.IgnoreCase, TimeSpan.FromMilliseconds(250));
-        if (match.Success && int.TryParse(match.Groups[1].Value, out var advertised)) seconds = Math.Max(seconds, advertised);
-        var children = exception is AggregateException aggregate ? aggregate.InnerExceptions.AsEnumerable()
-            : exception.InnerException is { } inner ? new[] { inner } : Enumerable.Empty<Exception>();
-        foreach (var child in children)
+        // A native Retry-After instant takes precedence over prose parsing and class defaults.
+        var retryAfterUtc = GetRetryAfterUtc(exception);
+        if (retryAfterUtc.HasValue)
+        {
+            var native = retryAfterUtc.Value - DateTimeOffset.UtcNow;
+            if (native > TimeSpan.Zero)
+            {
+                return native;
+            }
+        }
+        var seconds = GetAdvertisedRetrySeconds(exception);
+        foreach (var child in GetExceptionChildren(exception))
         {
             var delay = MinimumRetryDelay(child);
             if (delay.HasValue) seconds = Math.Max(seconds, (int)delay.Value.TotalSeconds);
         }
         // Same default cooldown used by the public provider registries when no server delay is supplied.
-        return seconds > 0 ? TimeSpan.FromSeconds(seconds)
-            : Classify(exception) == ProviderRateLimited ? TimeSpan.FromMinutes(15) : null;
+        return ResolveDefaultRetryDelay(seconds, exception);
+    }
+
+    private static int GetAdvertisedRetrySeconds(Exception exception)
+    {
+        var seconds = 0;
+        if (exception is ZarzSessionRateLimitException rate)
+        {
+            seconds = rate.RetryAfterSeconds ?? 0;
+        }
+
+        var contract = exception.Data[ZarzErrorContractKey] as ZarzErrorContract
+            ?? ReadProviderErrorContract(exception.Message);
+        seconds = Math.Max(seconds, contract?.RetryAfterSeconds ?? 0);
+        var match = Regex.Match(exception.Message, @"retry[\s_-]*after(?:[\s_-]*seconds)?\s*[:=]?\s*(\d+)",
+            RegexOptions.IgnoreCase, TimeSpan.FromMilliseconds(250));
+        if (match.Success && int.TryParse(match.Groups[1].Value, out var advertised))
+        {
+            seconds = Math.Max(seconds, advertised);
+        }
+
+        return seconds;
+    }
+
+    private static TimeSpan? ResolveDefaultRetryDelay(int seconds, Exception exception)
+    {
+        if (seconds > 0)
+        {
+            return TimeSpan.FromSeconds(seconds);
+        }
+
+        return Classify(exception) == ProviderRateLimited ? TimeSpan.FromMinutes(15) : null;
     }
 
     public static bool IsRecoverableProviderFailure(Exception exception)
@@ -144,40 +579,80 @@ public static class FallbackFailureClassifier
                    DeezSpoTag.Core.Diagnostics.ExpectedExceptionPolicy.IsRecoverable));
 
     public static string Classify(Exception exception)
+        => exception is AggregateException aggregate
+            ? ClassifyAggregate(aggregate)
+            : ClassifySingle(exception);
+
+    private static string ClassifyAggregate(AggregateException aggregate)
     {
-        if (exception is AggregateException aggregate)
+        var failures = aggregate.Flatten().InnerExceptions;
+        var classes = failures.Select(Classify).ToList();
+        // These are anonymous public-catalog requests, not signed download-session requests.
+        // A rejected catalog app/edge request cannot establish that the user's session
+        // expired - for Qobuz and Amazon alike. The whole aggregate keeps its catalogue
+        // attribution only when every inner failure is itself a raw HTTP rejection of the
+        // anonymous request (401/403) with no richer provider contract behind it; any
+        // richer authentication evidence still classifies through the branches below.
+        if (aggregate.Message.Contains(CatalogLookupFailedMessage, StringComparison.OrdinalIgnoreCase)
+            && failures.Count > 0 && failures.All(failure => failure is HttpRequestException
+                { StatusCode: System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden }))
+            return CatalogLookupFailed;
+        var prioritizedClass = AggregateFailurePriority.FirstOrDefault(classes.Contains);
+        if (prioritizedClass is not null)
         {
-            var failures = aggregate.Flatten().InnerExceptions;
-            var classes = failures.Select(Classify).ToList();
-            // These are anonymous public-catalog requests, not signed download-session requests.
-            // A rejected catalog app/edge request cannot establish that the user's session expired.
-            if (aggregate.Message.StartsWith("Qobuz catalog lookup failed", StringComparison.OrdinalIgnoreCase)
-                && failures.Count > 0 && failures.All(failure => failure is HttpRequestException
-                    { StatusCode: System.Net.HttpStatusCode.Forbidden }))
-                return CatalogLookupFailed;
-            foreach (var failureClass in new[] { ProviderRateLimited, ProviderVerificationRequired, ProviderTimeout })
-            {
-                if (classes.Contains(failureClass)) return failureClass;
-            }
-            if (aggregate.Message.Contains("catalog lookup failed", StringComparison.OrdinalIgnoreCase))
-            {
-                return classes.Count > 0 && classes.All(static value => value == AuthenticationRequired)
-                    ? AuthenticationRequired
-                    : CatalogLookupFailed;
-            }
-            return classes.FirstOrDefault(static value => !IsTerminalErrorClass(value))
-                ?? classes.FirstOrDefault() ?? DownloadFailed;
+            return prioritizedClass;
         }
+
+        if (aggregate.Message.Contains(CatalogLookupFailedMessage, StringComparison.OrdinalIgnoreCase))
+        {
+            return classes.Count > 0 && classes.All(static value => value == AuthenticationRequired)
+                ? AuthenticationRequired
+                : CatalogLookupFailed;
+        }
+
+        return classes.FirstOrDefault(static value => !IsTerminalErrorClass(value))
+            ?? classes.FirstOrDefault() ?? DownloadFailed;
+    }
+
+    private static string ClassifySingle(Exception exception)
+    {
         if (exception.InnerException is HttpRequestException httpFailure)
         {
             var cause = Classify(httpFailure);
-            return exception.Message.Contains("catalog lookup failed", StringComparison.OrdinalIgnoreCase)
+            return exception.Message.Contains(CatalogLookupFailedMessage, StringComparison.OrdinalIgnoreCase)
                 && cause is ProviderTransient or DownloadFailed or ProviderManifestUnavailable
                     ? CatalogLookupFailed
                     : cause;
         }
         var message = exception.Message ?? string.Empty;
         var normalized = message.Trim().ToLowerInvariant();
+        var earlyClassification = ClassifyEarlyFailure(exception, normalized);
+        if (earlyClassification is not null)
+        {
+            return earlyClassification;
+        }
+
+        var providerError = exception.Data[ZarzErrorContractKey] as ZarzErrorContract
+            ?? ReadProviderErrorContract(message);
+        var absenceClassification = ClassifyProviderAbsence(exception, normalized, providerError);
+        if (absenceClassification is not null)
+        {
+            return absenceClassification;
+        }
+
+        return ClassifyIdentityFailure(normalized)
+            ?? ClassifyTransportFailure(exception, normalized)
+            ?? DownloadFailed;
+    }
+
+    private static string? ClassifyEarlyFailure(Exception exception, string normalized)
+    {
+        // Keep internal parser attribution. A local regex budget expiring while parsing a
+        // manifest is not an upstream provider timeout and never proves recording absence.
+        if (exception is RegexMatchTimeoutException)
+        {
+            return InternalParserFailure;
+        }
 
         if (exception is TimeoutException
             || exception is TaskCanceledException
@@ -205,6 +680,15 @@ public static class FallbackFailureClassifier
             return ProviderVerificationRequired;
         }
 
+        // A catalogue lookup is an anonymous request, not the user's signed download session.
+        // A 401/403 there is an operational catalogue failure and must never be recorded as a
+        // user verification/authentication verdict for the step.
+        if (normalized.Contains(CatalogLookupFailedMessage, StringComparison.Ordinal)
+            && !normalized.Contains("session", StringComparison.Ordinal))
+        {
+            return CatalogLookupFailed;
+        }
+
         if (exception is HttpRequestException { StatusCode: System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden }
             || normalized.Contains("http 401", StringComparison.Ordinal)
             || normalized.Contains("http 403", StringComparison.Ordinal)
@@ -214,23 +698,42 @@ public static class FallbackFailureClassifier
             return AuthenticationRequired;
         }
 
-        var providerError = exception.Data["ZarzErrorContract"] as ZarzErrorContract ?? ReadProviderErrorContract(message);
-        var absenceStatus = exception is HttpRequestException { StatusCode: System.Net.HttpStatusCode.NotFound or System.Net.HttpStatusCode.Gone or System.Net.HttpStatusCode.Conflict or System.Net.HttpStatusCode.UnprocessableEntity }
-            || normalized.Contains("http 404", StringComparison.Ordinal) || normalized.Contains("http 410", StringComparison.Ordinal)
-            || normalized.Contains("http 409", StringComparison.Ordinal) || normalized.Contains("http 422", StringComparison.Ordinal);
-        if (absenceStatus && providerError is { Retryable: false, RetryMode: "none" })
+        return null;
+    }
+
+    private static string? ClassifyProviderAbsence(
+        Exception exception,
+        string normalized,
+        ZarzErrorContract? providerError)
+    {
+        var absenceStatus = exception is HttpRequestException
+            { StatusCode: System.Net.HttpStatusCode.NotFound or System.Net.HttpStatusCode.Gone or System.Net.HttpStatusCode.Conflict or System.Net.HttpStatusCode.UnprocessableEntity }
+            || normalized.Contains("http 404", StringComparison.Ordinal)
+            || normalized.Contains("http 410", StringComparison.Ordinal)
+            || normalized.Contains("http 409", StringComparison.Ordinal)
+            || normalized.Contains("http 422", StringComparison.Ordinal);
+        if (!absenceStatus || providerError is not { Retryable: false, RetryMode: "none" })
         {
-            if (providerError.Code == "TRACK_UNAVAILABLE") return Unavailable;
-            if (providerError.Code == "QUALITY_UNAVAILABLE") return QualityBelowRequested;
+            return null;
         }
 
+        return providerError.Code switch
+        {
+            "TRACK_NOT_FOUND" or "TRACK_UNAVAILABLE" or "TRACK_NOT_AVAILABLE" => Unavailable,
+            "QUALITY_UNAVAILABLE" => QualityBelowRequested,
+            _ => null
+        };
+    }
+
+    private static string? ClassifyIdentityFailure(string normalized)
+    {
         if (normalized.Contains("public download session is invalid", StringComparison.Ordinal)
             || normalized.Contains("download verification session", StringComparison.Ordinal))
         {
             return ProviderVerificationRequired;
         }
 
-        if (normalized.Contains("catalog lookup failed", StringComparison.Ordinal))
+        if (normalized.Contains(CatalogLookupFailedMessage, StringComparison.Ordinal))
         {
             return CatalogLookupFailed;
         }
@@ -240,16 +743,25 @@ public static class FallbackFailureClassifier
             return IdentityUnresolved;
         }
 
+        // A completed search whose catalogue simply carries nothing for this recording is a
+        // conclusive scoped absence answer for the saved step that ran it.
+        if (normalized.Contains("completed_empty_search", StringComparison.Ordinal))
+        {
+            return Unavailable;
+        }
+
         if (normalized.Contains("quality_below_requested", StringComparison.Ordinal))
         {
             return QualityBelowRequested;
         }
 
-        if (normalized.Contains("provider_quality_unknown", StringComparison.Ordinal))
-        {
-            return ProviderQualityUnknown;
-        }
+        return normalized.Contains("provider_quality_unknown", StringComparison.Ordinal)
+            ? ProviderQualityUnknown
+            : null;
+    }
 
+    private static string? ClassifyTransportFailure(Exception exception, string normalized)
+    {
         if (normalized.Contains("manifest", StringComparison.Ordinal)
             || normalized.Contains("empty response", StringComparison.Ordinal)
             || normalized.Contains("no data", StringComparison.Ordinal)
@@ -293,7 +805,7 @@ public static class FallbackFailureClassifier
             return AuthenticationRequired;
         }
 
-        return DownloadFailed;
+        return null;
     }
 
     public static bool IsTerminal(FallbackAttempt attempt)
@@ -311,12 +823,14 @@ public static class FallbackFailureClassifier
         => (errorClass ?? string.Empty).Trim().ToLowerInvariant() switch
         {
             CatalogLookupFailed => false,
-            IdentityUnresolved => true,
+            // Lookup/identity misses are not failures: they are a non-answer that must keep
+            // every remaining saved step and every later retry available.
+            IdentityUnresolved => false,
+            Unresolved => false,
             ProviderQualityUnknown => false,
             CatalogQualityBelowRequested => true,
             QualityBelowRequested => true,
             SameEngineBlocked => true,
-            Unresolved => true,
             Unsupported => true,
             Unavailable => true,
             NotConfigured => true,
@@ -325,6 +839,7 @@ public static class FallbackFailureClassifier
             ProviderRateLimited => false,
             ProviderVerificationRequired => false,
             ProviderManifestUnavailable => false,
+            InternalParserFailure => false,
             ProviderTransient => false,
             DownloadStreamFailed => false,
             DownloadFailed => false,

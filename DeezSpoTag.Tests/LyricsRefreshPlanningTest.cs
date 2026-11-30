@@ -36,7 +36,7 @@ public sealed class LyricsRefreshPlanningTest
 
         Assert.Equal(shouldFetch, plan.ShouldFetchLyrics);
         Assert.Equal(
-            shouldFetch ? LyricsSidecarWorkKind.UpgradeLrcToWord : LyricsSidecarWorkKind.None,
+            shouldFetch ? LyricsSidecarWorkKinds.UpgradeLrcToWord : LyricsSidecarWorkKinds.None,
             plan.Work);
     }
 
@@ -49,7 +49,7 @@ public sealed class LyricsRefreshPlanningTest
         var plan = LyricsRefreshQueueService.PlanExistingLyrics(1, audioPath, LrcSettings(LrcTimingModes.Line), LyricsRefreshOptions.Default);
 
         Assert.True(plan.ShouldFetchLyrics);
-        Assert.Equal(LyricsSidecarWorkKind.FetchMissing, plan.Work);
+        Assert.Equal(LyricsSidecarWorkKinds.FetchMissing, plan.Work);
     }
 
     [Fact]
@@ -67,7 +67,7 @@ public sealed class LyricsRefreshPlanningTest
 
         Assert.False(plan.ShouldFetchLyrics);
         Assert.True(plan.NeedsLocalOnly);
-        Assert.Equal(LyricsSidecarWorkKind.RemoveLineSyncedTtml, plan.Work);
+        Assert.Equal(LyricsSidecarWorkKinds.RemoveLineSyncedTtml, plan.Work);
     }
 
     [Fact]
@@ -87,7 +87,7 @@ public sealed class LyricsRefreshPlanningTest
             new LyricsRefreshOptions(RefreshLyrics: false, RewriteLineSyncedTtml: true));
 
         Assert.True(plan.ShouldFetchLyrics);
-        Assert.Equal(LyricsSidecarWorkKind.RewriteTtmlToWord, plan.Work);
+        Assert.Equal(LyricsSidecarWorkKinds.RewriteTtmlToWord, plan.Work);
     }
 
     [Fact]

@@ -23,7 +23,8 @@ public sealed class ZzWalkProbeTest
     {
         var t = typeof(DeezSpoTag.Services.Download.Fallback.EngineFallbackCoordinator);
         var m = t.GetMethod("ShouldSkipStep", BindingFlags.NonPublic | BindingFlags.Static)!;
-        var step = ValueTuple.Create(stepSource, (string?)null);
+        // The production gate's step tuple also carries the plan row's stable step ID.
+        var step = ValueTuple.Create(stepSource, (string?)null, "step-0");
         return (bool)m.Invoke(null, new object?[] { step, currentEngine, fallbackBitrate })!;
     }
 

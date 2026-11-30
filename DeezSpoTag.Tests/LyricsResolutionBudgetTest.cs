@@ -150,7 +150,7 @@ public sealed class LyricsResolutionBudgetTest
         return await ((Task<LyricsResolutionResult>)method.Invoke(service,
             [CreateTrack(), settings, (LyricsProviderOptions?)null,
                 (Func<LyricsResolutionProgress, CancellationToken, ValueTask>?)null,
-                CancellationToken.None, totalBudget, providerBudget])!);
+                totalBudget, providerBudget, CancellationToken.None])!);
     }
 
     [Fact]
@@ -165,10 +165,10 @@ public sealed class LyricsResolutionBudgetTest
             partial.SetErrorMessage("Apple lyrics lookup deadline exceeded.");
             var calls = 0;
             Func<Task<LyricsBase?>> resolver = () => { calls++; return Task.FromResult<LyricsBase?>(partial); };
-            var method = typeof(LyricsService).GetMethod("ResolveCachedProviderLyricsAsync", BindingFlags.Instance | BindingFlags.NonPublic)!;
+            var method = typeof(LyricsService).GetMethod("ResolveCachedProviderLyricsAsync", BindingFlags.Static | BindingFlags.NonPublic)!;
             for (var attempt = 0; attempt < 2; attempt++)
             {
-                var result = await (Task<LyricsBase?>)method.Invoke(service, ["lrclib", track, CreateSettings(), resolver])!;
+                var result = await (Task<LyricsBase?>)method.Invoke(null, ["lrclib", track, CreateSettings(), resolver])!;
                 Assert.Equal(partial.UnsyncedLyrics, result!.UnsyncedLyrics);
                 Assert.Contains("deadline", result.ErrorMessage!);
             }

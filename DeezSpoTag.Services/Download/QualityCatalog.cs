@@ -26,18 +26,20 @@ public static class QualityCatalog
     private const string Deezer = "deezer";
     private const string Qobuz = "qobuz";
     private const string Tidal = "tidal";
+    private const string MaxHiRes192Label = "Max Hi-Res (24-bit/192kHz)";
+    private const string HiRes96Label = "Hi-Res (24-bit/96kHz)";
 
     private static readonly QualityTier[] LibraryFolderQualityTiers =
     [
         new(
             MaxHiRes192,
-            "Max Hi-Res (24-bit/192kHz)",
+            MaxHiRes192Label,
             LocalRank: 4,
             CanonicalRank: 120,
             [new(Qobuz, "27"), new(Tidal, "HI_RES_LOSSLESS")]),
         new(
             HiRes96,
-            "Hi-Res (24-bit/96kHz)",
+            HiRes96Label,
             LocalRank: 4,
             CanonicalRank: 100,
             [new(Qobuz, "7"), new(Tidal, "HI_RES")]),
@@ -85,73 +87,94 @@ public static class QualityCatalog
             [new(Tidal, "LOW")])
     ];
 
+    private static readonly QualityOption[] AppleQualityOptions =
+    [
+        new QualityOption("ALAC", "Apple Music ALAC (lossless)"),
+        new QualityOption("AAC", "Apple Music AAC"),
+    ];
+
+    private static readonly QualityOption[] DeezerQualityOptions =
+    [
+        new QualityOption("9", "Deezer FLAC"),
+        new QualityOption("3", "Deezer MP3 320kbps"),
+        new QualityOption("1", "Deezer MP3 128kbps"),
+    ];
+
+    private static readonly QualityOption[] AmazonQualityOptions =
+    [
+        new QualityOption("ULTRA_HD_FLAC", "Ultra HD FLAC"),
+        new QualityOption("HD_FLAC", "HD FLAC"),
+        new QualityOption("OPUS", "Opus"),
+        new QualityOption("DOLBY_ATMOS", "Dolby Atmos"),
+    ];
+
+    private static readonly QualityOption[] QobuzQualityOptions =
+    [
+        new QualityOption("27", MaxHiRes192Label),
+        new QualityOption("7", HiRes96Label),
+        new QualityOption("6", "CD Lossless (16-bit/44.1kHz)"),
+        new QualityOption("5", "MP3 (320kbps)"),
+    ];
+
+    private static readonly QualityOption[] TidalQualityOptions =
+    [
+        new QualityOption("HI_RES_LOSSLESS", MaxHiRes192Label),
+        new QualityOption("HI_RES", HiRes96Label),
+        new QualityOption("LOSSLESS", "CD Lossless (16-bit/44.1kHz)"),
+        new QualityOption("HIGH", "MP3 (320kbps)"),
+        new QualityOption("LOW", "Low (96kbps)"),
+    ];
+
+    private static readonly QualityOption[] SoulseekQualityOptions =
+    [
+        new QualityOption("FLAC_HI_RES_LOSSLESS", MaxHiRes192Label),
+        new QualityOption("FLAC_HI_RES", HiRes96Label),
+        new QualityOption("FLAC", "FLAC (16-bit/44.1kHz)"),
+        new QualityOption("LOSSLESS", "Lossless (FLAC, ALAC, WAV, APE)"),
+        new QualityOption("MP3_320", "MP3 320 kbps"),
+        new QualityOption("MP3_256", "MP3 256 kbps"),
+        new QualityOption("MP3_192", "MP3 192 kbps"),
+        new QualityOption("MP3_128", "MP3 128 kbps"),
+        new QualityOption("UNKNOWN", "Unknown quality"),
+    ];
+
+    private static readonly QualityOption[] SoundcloudQualityOptions =
+    [
+        new QualityOption("HQ", "SoundCloud HQ (256kbps)"),
+        new QualityOption("SQ", "SoundCloud Standard (128kbps)"),
+        new QualityOption("LQ", "SoundCloud Low (64kbps)"),
+    ];
+
     public static IReadOnlyDictionary<string, IReadOnlyList<QualityOption>> GetEngineQualityOptions()
     {
         return new Dictionary<string, IReadOnlyList<QualityOption>>(StringComparer.OrdinalIgnoreCase)
         {
-            ["apple"] = new[]
-            {
-                new QualityOption("ALAC", "Apple Music ALAC (lossless)"),
-                new QualityOption("AAC", "Apple Music AAC")
-            },
-            ["deezer"] = new[]
-            {
-                new QualityOption("9", "Deezer FLAC"),
-                new QualityOption("3", "Deezer MP3 320kbps"),
-                new QualityOption("1", "Deezer MP3 128kbps")
-            },
-            ["amazon"] = new[]
-            {
-                new QualityOption("ULTRA_HD_FLAC", "Ultra HD FLAC"),
-                new QualityOption("HD_FLAC", "HD FLAC"),
-                new QualityOption("OPUS", "Opus"),
-                new QualityOption("DOLBY_ATMOS", "Dolby Atmos")
-            },
-            ["qobuz"] = new[]
-            {
-                new QualityOption("27", "Max Hi-Res (24-bit/192kHz)"),
-                new QualityOption("7", "Hi-Res (24-bit/96kHz)"),
-                new QualityOption("6", "CD Lossless (16-bit/44.1kHz)"),
-                new QualityOption("5", "MP3 (320kbps)")
-            },
-            ["tidal"] = new[]
-            {
-                new QualityOption("HI_RES_LOSSLESS", "Max Hi-Res (24-bit/192kHz)"),
-                new QualityOption("HI_RES", "Hi-Res (24-bit/96kHz)"),
-                new QualityOption("LOSSLESS", "CD Lossless (16-bit/44.1kHz)"),
-                new QualityOption("HIGH", "MP3 (320kbps)"),
-                new QualityOption("LOW", "Low (96kbps)")
-            },
+            ["apple"] = AppleQualityOptions.ToArray(),
+
+            ["deezer"] = DeezerQualityOptions.ToArray(),
+
+            ["amazon"] = AmazonQualityOptions.ToArray(),
+
+            ["qobuz"] = QobuzQualityOptions.ToArray(),
+
+            ["tidal"] = TidalQualityOptions.ToArray(),
+
 
             // Soulseek reports raw codec and bitrate facts per file rather than tier-specific codes, so
             // these are the engine's own selectable quality codes. They are deliberately NOT added to
             // LibraryFolderQualityTiers.EngineValues: a Soulseek candidate is matched by its own band, and
             // SoulseekQuality performs the mapping using the per-file facts before reusing
             // GetLibraryFolderCanonicalRank for the rank.
-            ["soulseek"] = new[]
-            {
-                new QualityOption("FLAC_HI_RES_LOSSLESS", "Max Hi-Res (24-bit/192kHz)"),
-                new QualityOption("FLAC_HI_RES", "Hi-Res (24-bit/96kHz)"),
-                new QualityOption("FLAC", "FLAC (16-bit/44.1kHz)"),
-                new QualityOption("LOSSLESS", "Lossless (FLAC, ALAC, WAV, APE)"),
-                new QualityOption("MP3_320", "MP3 320 kbps"),
-                new QualityOption("MP3_256", "MP3 256 kbps"),
-                new QualityOption("MP3_192", "MP3 192 kbps"),
-                new QualityOption("MP3_128", "MP3 128 kbps"),
-                new QualityOption("UNKNOWN", "Unknown quality")
-            },
+            ["soulseek"] = SoulseekQualityOptions.ToArray(),
+
 
             // SoundCloud publishes three lossy MP3 tiers and never advertises lossless, Hi-Res, or Atmos, so
             // these are the engine's own codes rather than borrowed library tiers. Like Soulseek's, they are
             // deliberately NOT added to LibraryFolderQualityTiers.EngineValues: a SoundCloud candidate is
             // matched by its advertised label, and SoundCloudStereoQuality performs the mapping against the
             // delivered bitrate before reusing GetLibraryFolderCanonicalRank for the rank.
-            ["soundcloud"] = new[]
-            {
-                new QualityOption("HQ", "SoundCloud HQ (256kbps)"),
-                new QualityOption("SQ", "SoundCloud Standard (128kbps)"),
-                new QualityOption("LQ", "SoundCloud Low (64kbps)")
-            }
+            ["soundcloud"] = SoundcloudQualityOptions.ToArray(),
+
         };
     }
 

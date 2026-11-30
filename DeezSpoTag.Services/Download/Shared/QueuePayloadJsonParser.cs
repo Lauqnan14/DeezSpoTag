@@ -68,16 +68,9 @@ public static class QueuePayloadJsonParser
     /// real cover further down the key list still wins, and absent artwork stays absent.
     /// </summary>
     public static string? ReadCoverUrl(IReadOnlyDictionary<string, object> payload, params string[] keys)
-    {
-        foreach (var value in keys
-                     .Select(key => ReadValue(payload, key))
-                     .Where(candidate => candidate is not null && !IsCoverPlaceholder(candidate)))
-        {
-            return value;
-        }
-
-        return null;
-    }
+        => keys
+            .Select(key => ReadValue(payload, key))
+            .FirstOrDefault(candidate => candidate is not null && !IsCoverPlaceholder(candidate));
 
     public static bool IsCoverPlaceholder(string? value)
         => CoverPlaceholderPaths.Any(path =>

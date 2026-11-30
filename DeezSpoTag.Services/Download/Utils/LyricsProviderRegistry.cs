@@ -49,7 +49,7 @@ public static class LyricsProviderRegistry
         new(Peer, "Peer-supplied", true, true, false, false, false, ["peer-supplied", "soulseek"])
     ];
 
-    private static readonly IReadOnlyDictionary<string, LyricsProviderDescriptor> ProvidersById =
+    private static readonly Dictionary<string, LyricsProviderDescriptor> ProvidersById =
         Providers.ToDictionary(provider => provider.Id, StringComparer.OrdinalIgnoreCase);
 
     public static IReadOnlyList<LyricsProviderDescriptor> All => Providers;

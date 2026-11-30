@@ -16,13 +16,24 @@ public static class DownloadQueueRecoveryPolicy
     }
 
     public static bool IsWatchlistClaimOwnedByQueue(DownloadQueueItem? item, DateTimeOffset nowUtc)
+        => item is not null
+           && IsWatchlistClaimOwnedByQueue(
+               new WatchlistQueueState(
+                   item.QueueUuid,
+                   item.Status,
+                   item.EnrichmentStatus,
+                   item.FinalizationStatus,
+                   item.UpdatedAt),
+               nowUtc);
+
+    public static bool IsWatchlistClaimOwnedByQueue(WatchlistQueueState? state, DateTimeOffset nowUtc)
     {
-        if (item == null)
+        if (state == null)
         {
             return false;
         }
 
-        var queueStatus = Normalize(item.Status);
+        var queueStatus = Normalize(state.Status);
         if (queueStatus is "queued" or "resolving" or "preparing" or "prepared" or "inqueue" or "running" or "downloading" or "paused" or "retrying")
         {
             return true;
@@ -33,11 +44,11 @@ public static class DownloadQueueRecoveryPolicy
             return false;
         }
 
-        var enrichmentStatus = Normalize(item.EnrichmentStatus);
-        var finalizationStatus = Normalize(item.FinalizationStatus);
+        var enrichmentStatus = Normalize(state.EnrichmentStatus);
+        var finalizationStatus = Normalize(state.FinalizationStatus);
         if (enrichmentStatus == "running" || finalizationStatus == "running")
         {
-            return nowUtc - item.UpdatedAt <= PostDownloadPendingLease;
+            return nowUtc - state.UpdatedAt <= PostDownloadPendingLease;
         }
 
         if (enrichmentStatus != "pending" && finalizationStatus != "pending")
@@ -45,7 +56,7 @@ public static class DownloadQueueRecoveryPolicy
             return false;
         }
 
-        return nowUtc - item.UpdatedAt <= PostDownloadPendingLease;
+        return nowUtc - state.UpdatedAt <= PostDownloadPendingLease;
     }
 
     private static string Normalize(string? value)

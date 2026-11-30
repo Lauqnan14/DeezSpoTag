@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Reflection;
 using DeezSpoTag.Web.Services;
 using Xunit;
 
@@ -42,9 +43,23 @@ public sealed class MelodayBothModeSchedulingTest
         // "both" must be the only value that expands, and it must expand rather than
         // being passed through. A value that does not expand to a real mode would
         // repeat the original defect.
-        foreach (var mode in new[] { "", "  ", "nonsense", "anchor", "journey", null })
+        foreach (var mode in new string?[] { "", "  ", "nonsense", "anchor", "journey", null })
         {
-            var expanded = MelodayService.ResolveRunModes(mode);
+            string[] expanded;
+            if (mode is null)
+            {
+                // The runtime normalizer also receives a null configuration value. Its declared
+                // signature is non-nullable, so exercise that defensive path through reflection.
+                var resolveRunModes = typeof(MelodayService).GetMethod(
+                    "ResolveRunModes", BindingFlags.Static | BindingFlags.NonPublic);
+                Assert.NotNull(resolveRunModes);
+                expanded = Assert.IsType<string[]>(resolveRunModes.Invoke(null, [null]));
+            }
+            else
+            {
+                expanded = MelodayService.ResolveRunModes(mode);
+            }
+
             Assert.True(
                 expanded.Length >= 1,
                 $"mode '{mode}' must expand to at least one concrete mode.");

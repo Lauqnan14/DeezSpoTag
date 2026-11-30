@@ -6,6 +6,7 @@ public static class DownloadSourceCatalog
 {
     public const string Auto = "auto";
     public const string Custom = "custom";
+    public const string SoulseekSource = "soulseek";
 
     private static readonly DownloadSourceOption[] EngineOptions =
     [
@@ -14,7 +15,7 @@ public static class DownloadSourceCatalog
         new(DownloadTagSourceHelper.DeezerSource, "Deezer"),
         new(DownloadTagSourceHelper.QobuzSource, "Qobuz"),
         new("soundcloud", "SoundCloud"),
-        new("soulseek", "Soulseek"),
+        new(SoulseekSource, "Soulseek"),
         new(DownloadTagSourceHelper.TidalSource, "Tidal")
     ];
 
@@ -48,10 +49,10 @@ public static class DownloadSourceCatalog
         ["amazonmusic"] = DownloadTagSourceHelper.AmazonSource,
         ["amazon-music"] = DownloadTagSourceHelper.AmazonSource,
         ["amazon_music"] = DownloadTagSourceHelper.AmazonSource,
-        ["soulseeknt"] = "soulseek",
-        ["soulseek-net"] = "soulseek",
-        ["soulseek_net"] = "soulseek",
-        ["slskd"] = "soulseek"
+        ["soulseeknt"] = SoulseekSource,
+        ["soulseek-net"] = SoulseekSource,
+        ["soulseek_net"] = SoulseekSource,
+        ["slskd"] = SoulseekSource
     };
 
     /// <summary>

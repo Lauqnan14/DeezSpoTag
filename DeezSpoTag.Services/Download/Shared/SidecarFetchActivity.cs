@@ -7,7 +7,7 @@ public readonly record struct SidecarFetchWork(
     bool Lyrics);
 
 [Flags]
-public enum LyricsSidecarWorkKind
+public enum LyricsSidecarWorkKinds
 {
     None = 0,
     FetchMissing = 1,
@@ -45,18 +45,18 @@ public static class SidecarFetchActivity
         return JoinFetching(parts);
     }
 
-    public static string? DescribeLyricsWork(LyricsSidecarWorkKind work)
+    public static string? DescribeLyricsWork(LyricsSidecarWorkKinds work)
     {
-        if (work == LyricsSidecarWorkKind.None)
+        if (work == LyricsSidecarWorkKinds.None)
         {
             return null;
         }
 
-        var updatingLyrics = work.HasFlag(LyricsSidecarWorkKind.UpgradeLrcToWord);
-        var updatingTtml = work.HasFlag(LyricsSidecarWorkKind.RewriteTtmlToWord);
-        var removingTtml = work.HasFlag(LyricsSidecarWorkKind.RemoveLineSyncedTtml);
-        var fetching = work.HasFlag(LyricsSidecarWorkKind.FetchMissing)
-            || work.HasFlag(LyricsSidecarWorkKind.FetchUnsyncedTxt);
+        var updatingLyrics = work.HasFlag(LyricsSidecarWorkKinds.UpgradeLrcToWord);
+        var updatingTtml = work.HasFlag(LyricsSidecarWorkKinds.RewriteTtmlToWord);
+        var removingTtml = work.HasFlag(LyricsSidecarWorkKinds.RemoveLineSyncedTtml);
+        var fetching = work.HasFlag(LyricsSidecarWorkKinds.FetchMissing)
+            || work.HasFlag(LyricsSidecarWorkKinds.FetchUnsyncedTxt);
 
         if (updatingLyrics && updatingTtml)
         {
@@ -89,7 +89,7 @@ public static class SidecarFetchActivity
     public static string? DescribeEnhancement(
         bool albumArtwork,
         bool animatedArtwork,
-        LyricsSidecarWorkKind lyricsWork)
+        LyricsSidecarWorkKinds lyricsWork)
     {
         var lyricsPhrase = DescribeLyricsWork(lyricsWork);
         var artworkParts = new List<string>();
@@ -125,7 +125,7 @@ public static class SidecarFetchActivity
             : $"Fetching {string.Join(", ", artworkParts)} and {tail}";
     }
 
-    private static string? JoinFetching(IReadOnlyList<string> parts)
+    private static string? JoinFetching(List<string> parts)
         => parts.Count switch
         {
             0 => null,

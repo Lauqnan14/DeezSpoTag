@@ -40,9 +40,71 @@ public sealed record EngineFallbackSearchRequest(
     /// </remarks>
     string? SoundCloudUrl = null);
 
+/// <summary>
+/// What a fallback-step lookup actually established. A resolved URL is an identity that
+/// still requires the engine's own validation and acquisition guards - never proof of a
+/// successful download. A completed empty lookup is a conclusive scoped answer for its
+/// saved step, not for the item. A failed lookup is an unanswered route and must never
+/// be read as absence.
+/// </summary>
+public enum EngineLookupStatus
+{
+    /// <summary>An identity/URL was resolved; acquisition and delivered-quality checks still apply.</summary>
+    Resolved,
+
+    /// <summary>The step's enabled lookup finished and found nothing acceptable for this recording.</summary>
+    CompletedEmpty,
+
+    /// <summary>
+    /// The lookup completed and positively established the recording exists without the
+    /// requested quality variant: a quality-specific conclusive answer for its saved
+    /// step, recorded with the quality-below classifier class rather than absence.
+    /// </summary>
+    CompletedQualityUnavailable,
+
+    /// <summary>The lookup could not finish reliably; the route stays unanswered, never absent.</summary>
+    Failed
+}
+
 public sealed record EngineFallbackSearchResult(
     string? ResolvedUrl,
-    string ResolutionSource);
+    string ResolutionSource)
+{
+    public EngineLookupStatus Status { get; init; } = EngineLookupStatus.Resolved;
+
+    /// <summary>Classifier error class of a failed lookup, when the provider/transport cause is known.</summary>
+    public string? FailureClass { get; init; }
+
+    /// <summary>Human-readable cause of a failed lookup, sanitized by the caller that observed it.</summary>
+    public string? FailureDetail { get; init; }
+
+    /// <summary>Per-route completion evidence shared with the identity matrix, when available.</summary>
+    public IReadOnlyList<DeezSpoTag.Services.Download.Identity.LookupRouteEvidence>? LookupEvidence { get; init; }
+
+    public static EngineFallbackSearchResult ResolvedIdentity(string resolvedUrl, string resolutionSource)
+        => new(resolvedUrl, resolutionSource);
+
+    public static EngineFallbackSearchResult CompletedLookupWithoutMatch(string resolutionSource)
+        => new(null, resolutionSource) { Status = EngineLookupStatus.CompletedEmpty };
+
+    public static EngineFallbackSearchResult CompletedLookupWithoutRequestedQuality(string resolutionSource, string detail)
+        => new(null, resolutionSource)
+        {
+            Status = EngineLookupStatus.CompletedQualityUnavailable,
+            FailureDetail = detail
+        };
+
+    public static EngineFallbackSearchResult FailedLookup(
+        string resolutionSource,
+        string failureClass,
+        string failureDetail)
+        => new(null, resolutionSource)
+        {
+            Status = EngineLookupStatus.Failed,
+            FailureClass = failureClass,
+            FailureDetail = failureDetail
+        };
+}
 
 public sealed record AmazonFallbackTrackResolution(
     string Id,
@@ -77,7 +139,57 @@ public interface IAmazonFallbackTrackResolver
 
 public interface IAppleAtmosCapabilityResolver
 {
-    Task<bool> IsAtmosAvailableAsync(string appleUrl, CancellationToken cancellationToken);
+    /// <summary>
+    /// The Atmos capability answer for one Apple identity. True: the probe positively
+    /// established the Atmos variant exists. False: a completed probe positively
+    /// established it does not. Null: the probe could not establish either answer
+    /// (unknown, timed out, or a missing dependency) - never proof of absence.
+    /// </summary>
+    Task<bool?> IsAtmosAvailableAsync(string appleUrl, CancellationToken cancellationToken);
+}
+
+/// <summary>
+/// Deezer's native catalogue search for a fallback step without a saved Deezer ID: one
+/// metadata lookup that returns the track it found, or null when the completed search
+/// found nothing. Operational failures throw; they never read as a clean no-match.
+/// </summary>
+public interface IDeezerFallbackTrackResolver
+{
+    Task<DeezSpoTag.Core.Models.Deezer.ApiTrack?> ResolveTrackByMetadataAsync(
+        string title,
+        string artist,
+        string? album,
+        int? durationMs,
+        CancellationToken cancellationToken);
+}
+
+/// <summary>The production adapter over Deezer's existing native metadata search.</summary>
+public sealed class DeezerFallbackTrackResolver(DeezSpoTag.Integrations.Deezer.DeezerApiService deezerApi)
+    : IDeezerFallbackTrackResolver
+{
+    public async Task<DeezSpoTag.Core.Models.Deezer.ApiTrack?> ResolveTrackByMetadataAsync(
+        string title,
+        string artist,
+        string? album,
+        int? durationMs,
+        CancellationToken cancellationToken)
+    {
+        var trackId = await deezerApi.GetTrackIdFromMetadataAsync(
+            artist.Trim(),
+            title.Trim(),
+            album?.Trim() ?? string.Empty,
+            durationMs,
+            cancellationToken);
+        if (string.IsNullOrWhiteSpace(trackId) || trackId == "0")
+        {
+            return null;
+        }
+
+        var track = await deezerApi.GetTrackAsync(trackId, cancellationToken);
+        return track is not null && !string.IsNullOrWhiteSpace(track.Id) && track.Id != "0"
+            ? track
+            : null;
+    }
 }
 
 public sealed class EngineFallbackSearchService
@@ -89,6 +201,9 @@ public sealed class EngineFallbackSearchService
     private const string AmazonEngine = "amazon";
     private const string SoulseekEngine = "soulseek";
     private const string SoundCloudEngine = "soundcloud";
+    private const string AppleCatalogResolution = "apple-catalog";
+    private const string DeezerMetadataSearchResolution = "deezer-metadata-search";
+    private const string SoundCloudMetadataSearchResolution = "soundcloud-metadata-search";
 
     /// <summary>
     ///     Sentinel returned for a Soulseek fallback step.
@@ -111,6 +226,7 @@ public sealed class EngineFallbackSearchService
     private readonly IAmazonFallbackTrackResolver? _amazonFallbackTrackResolver;
     private readonly IAppleAtmosCapabilityResolver? _appleAtmosCapabilityResolver;
     private readonly SoundCloudDownloadService? _soundCloudDownloadService;
+    private readonly IDeezerFallbackTrackResolver? _deezerFallbackTrackResolver;
     private readonly ILogger<EngineFallbackSearchService> _logger;
 
     public EngineFallbackSearchService(
@@ -120,7 +236,8 @@ public sealed class EngineFallbackSearchService
         TidalDownloadService? tidalDownloadService = null,
         IAmazonFallbackTrackResolver? amazonFallbackTrackResolver = null,
         IAppleAtmosCapabilityResolver? appleAtmosCapabilityResolver = null,
-        SoundCloudDownloadService? soundCloudDownloadService = null)
+        SoundCloudDownloadService? soundCloudDownloadService = null,
+        IDeezerFallbackTrackResolver? deezerFallbackTrackResolver = null)
     {
         _appleCatalogService = appleCatalogService;
         _logger = logger;
@@ -128,15 +245,14 @@ public sealed class EngineFallbackSearchService
         _tidalDownloadService = tidalDownloadService;
         _amazonFallbackTrackResolver = amazonFallbackTrackResolver;
         _appleAtmosCapabilityResolver = appleAtmosCapabilityResolver;
-
-        // Optional so a host that registers this service without the SoundCloud engine still resolves it,
-        // and a SoundCloud step simply resolves to nothing rather than failing the whole fallback walk.
         _soundCloudDownloadService = soundCloudDownloadService;
+        _deezerFallbackTrackResolver = deezerFallbackTrackResolver;
     }
 
     public async Task<EngineFallbackSearchResult> ResolveAsync(
         EngineFallbackSearchRequest request,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        QobuzDiscoveryContext? sharedDiscovery = null)
     {
         if (!IsAtmosRequest(request)
             && !string.IsNullOrWhiteSpace(request.SourceUrl)
@@ -148,35 +264,22 @@ public sealed class EngineFallbackSearchService
             return new EngineFallbackSearchResult(request.SourceUrl, "same-engine-url");
         }
 
-        var normalizedDeezerId = NormalizeDeezerTrackId(request.DeezerId);
-        if (string.Equals(request.Engine, DeezerEngine, StringComparison.OrdinalIgnoreCase)
-            && !string.IsNullOrWhiteSpace(normalizedDeezerId))
+        var deezerResolution = await ResolveDeezerStepAsync(request, cancellationToken);
+        if (deezerResolution is not null)
         {
-            return new EngineFallbackSearchResult($"https://www.deezer.com/track/{normalizedDeezerId}", "deezer-id");
+            return deezerResolution;
         }
 
-        var qobuzId = EngineLinkParser.NormalizeNumericTrackId(request.QobuzId);
-        if (string.Equals(request.Engine, QobuzEngine, StringComparison.OrdinalIgnoreCase)
-            && !string.IsNullOrWhiteSpace(qobuzId))
+        var qobuzResolution = ResolveQobuzId(request);
+        if (qobuzResolution is not null)
         {
-            return new EngineFallbackSearchResult($"https://play.qobuz.com/track/{qobuzId}", "qobuz-id");
+            return qobuzResolution;
         }
 
-        var amazonId = EngineLinkParser.NormalizeAmazonTrackId(request.AmazonId);
-        if (!IsAtmosRequest(request)
-            && string.Equals(request.Engine, AmazonEngine, StringComparison.OrdinalIgnoreCase)
-            && !string.IsNullOrWhiteSpace(amazonId))
+        var amazonResolution = await ResolveAmazonStepAsync(request, cancellationToken);
+        if (amazonResolution is not null)
         {
-            return new EngineFallbackSearchResult($"https://music.amazon.com/tracks/{amazonId}", "amazon-id");
-        }
-
-        if (string.Equals(request.Engine, AmazonEngine, StringComparison.OrdinalIgnoreCase))
-        {
-            var amazonUrl = await ResolveAmazonUrlAsync(request, cancellationToken);
-            if (!string.IsNullOrWhiteSpace(amazonUrl))
-            {
-                return new EngineFallbackSearchResult(amazonUrl, "amazon-metadata-search");
-            }
+            return amazonResolution;
         }
 
         if (string.Equals(request.Engine, SoulseekEngine, StringComparison.OrdinalIgnoreCase))
@@ -184,47 +287,201 @@ public sealed class EngineFallbackSearchService
             return new EngineFallbackSearchResult(SoulseekResolutionSentinel, "soulseek-peer-search");
         }
 
-        if (string.Equals(request.Engine, SoundCloudEngine, StringComparison.OrdinalIgnoreCase))
+        var soundCloudResolution = await ResolveSoundCloudStepAsync(request, cancellationToken);
+        if (soundCloudResolution is not null)
         {
-            var soundCloudUrl = await ResolveSoundCloudUrlAsync(request, cancellationToken);
-            if (!string.IsNullOrWhiteSpace(soundCloudUrl))
-            {
-                return new EngineFallbackSearchResult(soundCloudUrl, "soundcloud-metadata-search");
-            }
+            return soundCloudResolution;
         }
 
-        var appleUrl = await TryBuildAppleFallbackUrlAsync(request, cancellationToken);
-        if (IsAtmosRequest(request)
-            && !string.IsNullOrWhiteSpace(appleUrl)
-            && (_appleAtmosCapabilityResolver == null
-                || !await _appleAtmosCapabilityResolver.IsAtmosAvailableAsync(appleUrl, cancellationToken)))
+        var appleStepResolution = await ResolveAppleStepAsync(request, cancellationToken);
+        if (appleStepResolution is not null)
         {
-            appleUrl = null;
+            return appleStepResolution;
         }
+
+        var qobuzSearchResolution = await ResolveQobuzStepAsync(request, cancellationToken, sharedDiscovery);
+        if (qobuzSearchResolution is not null)
+        {
+            return qobuzSearchResolution;
+        }
+
+        var tidalResolution = await ResolveTidalStepAsync(request, cancellationToken);
+        return tidalResolution ?? new EngineFallbackSearchResult(null, "unresolved");
+    }
+
+    private async Task<EngineFallbackSearchResult?> ResolveDeezerStepAsync(
+        EngineFallbackSearchRequest request,
+        CancellationToken cancellationToken)
+    {
+        if (!string.Equals(request.Engine, DeezerEngine, StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+
+        var normalizedDeezerId = NormalizeDeezerTrackId(request.DeezerId);
+        if (!string.IsNullOrWhiteSpace(normalizedDeezerId))
+        {
+            return new EngineFallbackSearchResult($"https://www.deezer.com/track/{normalizedDeezerId}", "deezer-id");
+        }
+
+        // A Deezer step without a saved ID searches Deezer's own catalogue through the
+        // existing native metadata search, with the shared candidate validator deciding
+        // whether the mapping is really this recording. No other engine depends on it.
+        return request.FallbackSearchEnabled
+            ? await ResolveDeezerUrlAsync(request, cancellationToken)
+            : null;
+    }
+
+    private static EngineFallbackSearchResult? ResolveQobuzId(EngineFallbackSearchRequest request)
+    {
+        if (!string.Equals(request.Engine, QobuzEngine, StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+
+        var qobuzId = EngineLinkParser.NormalizeNumericTrackId(request.QobuzId);
+        return string.IsNullOrWhiteSpace(qobuzId)
+            ? null
+            : new EngineFallbackSearchResult($"https://play.qobuz.com/track/{qobuzId}", "qobuz-id");
+    }
+
+    private async Task<EngineFallbackSearchResult?> ResolveAmazonStepAsync(
+        EngineFallbackSearchRequest request,
+        CancellationToken cancellationToken)
+    {
+        if (!string.Equals(request.Engine, AmazonEngine, StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+
+        var amazonId = EngineLinkParser.NormalizeAmazonTrackId(request.AmazonId);
+        if (!IsAtmosRequest(request) && !string.IsNullOrWhiteSpace(amazonId))
+        {
+            return new EngineFallbackSearchResult($"https://music.amazon.com/tracks/{amazonId}", "amazon-id");
+        }
+
+        return request.FallbackSearchEnabled
+            ? await ResolveAmazonUrlAsync(request, cancellationToken)
+            : null;
+    }
+
+    private async Task<EngineFallbackSearchResult?> ResolveSoundCloudStepAsync(
+        EngineFallbackSearchRequest request,
+        CancellationToken cancellationToken)
+        => string.Equals(request.Engine, SoundCloudEngine, StringComparison.OrdinalIgnoreCase)
+            ? await ResolveSoundCloudUrlAsync(request, cancellationToken)
+            : null;
+
+    private async Task<EngineFallbackSearchResult?> ResolveAppleStepAsync(
+        EngineFallbackSearchRequest request,
+        CancellationToken cancellationToken)
+    {
+        var appleResolution = await TryBuildAppleFallbackUrlAsync(request, cancellationToken);
+        var appleUrl = appleResolution.Url;
+        if (IsAtmosRequest(request) && !string.IsNullOrWhiteSpace(appleUrl))
+        {
+            return await ResolveAppleAtmosStepAsync(appleUrl, cancellationToken);
+        }
+
         if (!string.IsNullOrWhiteSpace(appleUrl))
         {
-            return new EngineFallbackSearchResult(appleUrl, "apple-catalog");
+            return EngineFallbackSearchResult.ResolvedIdentity(appleUrl, AppleCatalogResolution);
         }
 
-        if (string.Equals(request.Engine, QobuzEngine, StringComparison.OrdinalIgnoreCase))
+        if (appleResolution.Failure is not null)
         {
-            var qobuzUrl = await ResolveQobuzUrlAsync(request, cancellationToken);
-            if (!string.IsNullOrWhiteSpace(qobuzUrl))
-            {
-                return new EngineFallbackSearchResult(qobuzUrl, "qobuz-metadata-search");
-            }
+            // The Apple lookup could not finish; the saved route stays unanswered with its
+            // real cause instead of collapsing into a clean unresolved identity.
+            return EngineFallbackSearchResult.FailedLookup(
+                AppleCatalogResolution,
+                FallbackFailureClassifier.Classify(appleResolution.Failure),
+                appleResolution.Failure.Message);
         }
 
-        if (string.Equals(request.Engine, TidalEngine, StringComparison.OrdinalIgnoreCase))
+        if (appleResolution.SearchCompleted)
         {
-            var tidalUrl = await ResolveTidalUrlAsync(request, cancellationToken);
-            if (!string.IsNullOrWhiteSpace(tidalUrl))
-            {
-                return new EngineFallbackSearchResult(tidalUrl, "tidal-metadata-search");
-            }
+            // The enabled ISRC and metadata lookups both completed without a match: a
+            // conclusive scoped answer for this saved Apple step, never for the item.
+            return EngineFallbackSearchResult.CompletedLookupWithoutMatch(AppleCatalogResolution);
         }
 
-        return new EngineFallbackSearchResult(null, "unresolved");
+        return null;
+    }
+
+    private async Task<EngineFallbackSearchResult> ResolveAppleAtmosStepAsync(
+        string appleUrl,
+        CancellationToken cancellationToken)
+    {
+        // Only a completed probe that positively established the Atmos variant is
+        // absent may answer quality-unavailable. A missing resolver, an unknown or
+        // timed-out probe, or a probe failure is an unanswered capability check -
+        // never proof the quality does not exist.
+        if (_appleAtmosCapabilityResolver == null)
+        {
+            return EngineFallbackSearchResult.FailedLookup(
+                AppleCatalogResolution,
+                FallbackFailureClassifier.ProviderManifestUnavailable,
+                "The Apple Atmos capability check is not available for this step.");
+        }
+
+        try
+        {
+            var atmosAvailable = await _appleAtmosCapabilityResolver.IsAtmosAvailableAsync(
+                appleUrl, cancellationToken);
+            if (atmosAvailable == true)
+            {
+                return EngineFallbackSearchResult.ResolvedIdentity(appleUrl, AppleCatalogResolution);
+            }
+
+            if (atmosAvailable == false)
+            {
+                // The identity resolved but a completed probe established no Atmos
+                // variant: a quality-specific conclusive answer for this saved step.
+                return EngineFallbackSearchResult.CompletedLookupWithoutRequestedQuality(
+                    AppleCatalogResolution,
+                    "A completed Apple capability probe established no Atmos variant for this recording.");
+            }
+
+            return EngineFallbackSearchResult.FailedLookup(
+                AppleCatalogResolution,
+                FallbackFailureClassifier.ProviderQualityUnknown,
+                "The Apple Atmos capability probe could not establish whether the variant exists.");
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex) when (DeezSpoTag.Core.Diagnostics.ExpectedExceptionPolicy.IsRecoverable(ex))
+        {
+            return EngineFallbackSearchResult.FailedLookup(
+                AppleCatalogResolution,
+                FallbackFailureClassifier.Classify(ex),
+                ex.Message);
+        }
+    }
+
+    private async Task<EngineFallbackSearchResult?> ResolveQobuzStepAsync(
+        EngineFallbackSearchRequest request,
+        CancellationToken cancellationToken,
+        QobuzDiscoveryContext? sharedDiscovery)
+        => string.Equals(request.Engine, QobuzEngine, StringComparison.OrdinalIgnoreCase)
+           && request.FallbackSearchEnabled
+            ? await ResolveQobuzUrlAsync(request, cancellationToken, sharedDiscovery)
+            : null;
+
+    private async Task<EngineFallbackSearchResult?> ResolveTidalStepAsync(
+        EngineFallbackSearchRequest request,
+        CancellationToken cancellationToken)
+    {
+        // A saved Tidal ID keeps its native identity/quality resolution even when the
+        // item's search preference is off; only the title/artist catalogue search honours it.
+        if (!string.Equals(request.Engine, TidalEngine, StringComparison.OrdinalIgnoreCase)
+            || (string.IsNullOrWhiteSpace(request.TidalId) && !request.FallbackSearchEnabled))
+        {
+            return null;
+        }
+
+        return await ResolveTidalUrlAsync(request, cancellationToken);
     }
 
     /// <summary>
@@ -237,19 +494,89 @@ public sealed class EngineFallbackSearchService
     ///     A step with nothing acceptable resolves to null and is recorded as unresolved, so the coordinator
     ///     moves on rather than requeueing a track that will fail again.
     /// </remarks>
-    private async Task<string?> ResolveSoundCloudUrlAsync(
+    /// <summary>
+    ///     Resolves a Deezer fallback step from its own catalogue when no saved Deezer ID
+    ///     exists, reusing the native metadata search and the shared candidate validator.
+    /// </summary>
+    /// <remarks>
+    ///     A clean completed search that found nothing acceptable is a conclusive scoped
+    ///     answer for this saved step; operational failures propagate to the coordinator's
+    ///     shared resolution failure channel, which records the classified cause and
+    ///     continues the saved walk.
+    /// </remarks>
+    private async Task<EngineFallbackSearchResult?> ResolveDeezerUrlAsync(
         EngineFallbackSearchRequest request,
         CancellationToken cancellationToken)
     {
-        if (_soundCloudDownloadService == null)
+        if (_deezerFallbackTrackResolver == null)
+        {
+            // No Deezer engine is available at all: an unanswered route, never a match
+            // verdict a search never ran to produce.
+            return EngineFallbackSearchResult.FailedLookup(
+                DeezerMetadataSearchResolution,
+                FallbackFailureClassifier.ProviderManifestUnavailable,
+                "The Deezer catalogue engine is not available for this step.");
+        }
+
+        if (string.IsNullOrWhiteSpace(request.Title)
+            || string.IsNullOrWhiteSpace(request.Artist))
         {
             return null;
         }
 
+        var track = await _deezerFallbackTrackResolver.ResolveTrackByMetadataAsync(
+            request.Title.Trim(),
+            request.Artist.Trim(),
+            request.Album,
+            request.DurationMs,
+            cancellationToken);
+        if (track is null || string.IsNullOrWhiteSpace(track.Id) || track.Id == "0")
+        {
+            return EngineFallbackSearchResult.CompletedLookupWithoutMatch(DeezerMetadataSearchResolution);
+        }
+
+        // The search may only accept the recording it was asked for: the shared candidate
+        // validator decides from identity, duration and album evidence, never a near miss.
+        var validation = DeezSpoTag.Services.Matching.TrackCandidateValidator.Validate(
+            new DeezSpoTag.Services.Matching.TrackMatchSource(
+                Isrc: request.Isrc,
+                Title: request.Title,
+                Artist: request.Artist,
+                Album: request.Album,
+                DurationMs: request.DurationMs),
+            new DeezSpoTag.Services.Matching.TrackMatchCandidate(
+                ProviderId: track.Id,
+                Isrc: track.Isrc,
+                Title: track.Title,
+                Artist: track.Artist?.Name,
+                Album: track.Album?.Title,
+                DurationMs: track.Duration > 0 ? track.Duration * 1000 : null));
+
+        return validation.Accepted
+            ? EngineFallbackSearchResult.ResolvedIdentity($"https://www.deezer.com/track/{track.Id}", DeezerMetadataSearchResolution)
+            : EngineFallbackSearchResult.CompletedLookupWithoutMatch(DeezerMetadataSearchResolution);
+    }
+
+    private async Task<EngineFallbackSearchResult?> ResolveSoundCloudUrlAsync(
+        EngineFallbackSearchRequest request,
+        CancellationToken cancellationToken)
+    {
+        // A direct saved permalink is an identity: it is reused directly, before any
+        // dependency on the metadata-search service is even considered.
         if (!string.IsNullOrWhiteSpace(request.SoundCloudUrl)
             && SoundCloudHydrationParser.IsSoundCloudTrackUrl(request.SoundCloudUrl))
         {
-            return request.SoundCloudUrl.Trim();
+            return EngineFallbackSearchResult.ResolvedIdentity(request.SoundCloudUrl.Trim(), "soundcloud-direct-url");
+        }
+
+        if (_soundCloudDownloadService == null)
+        {
+            // The SoundCloud search engine is not wired for this host: a failed, unanswered
+            // route - never a generic unresolved identity and never absence.
+            return EngineFallbackSearchResult.FailedLookup(
+                SoundCloudMetadataSearchResolution,
+                FallbackFailureClassifier.ProviderManifestUnavailable,
+                "The SoundCloud metadata search service is not available for this step.");
         }
 
         if (string.IsNullOrWhiteSpace(request.Title) || string.IsNullOrWhiteSpace(request.Artist))
@@ -257,32 +584,79 @@ public sealed class EngineFallbackSearchService
             return null;
         }
 
+        if (!request.FallbackSearchEnabled)
+        {
+            // The saved selection disabled search for this item: the step keeps its direct
+            // permalink identity above and reports no search rather than searching anyway.
+            return null;
+        }
+
         var durationSeconds = request.DurationMs.HasValue && request.DurationMs.Value > 0
             ? (int)Math.Round(request.DurationMs.Value / 1000d)
             : 0;
 
-        var track = await _soundCloudDownloadService.ResolveTrackAsync(
-            request.Title,
-            request.Artist,
-            request.Album,
-            request.Isrc ?? string.Empty,
-            durationSeconds,
-            cancellationToken).ConfigureAwait(false);
+        SoundCloudTrack? track;
+        try
+        {
+            track = await _soundCloudDownloadService.ResolveTrackAsync(
+                request.Title,
+                request.Artist,
+                request.Album,
+                request.Isrc ?? string.Empty,
+                durationSeconds,
+                cancellationToken).ConfigureAwait(false);
+        }
+        catch (SoundCloudNoCandidateException)
+        {
+            // The search ran to completion and the shared validator accepted no candidate:
+            // a conclusive scoped answer for this saved step, never for the whole item.
+            return EngineFallbackSearchResult.CompletedLookupWithoutMatch(SoundCloudMetadataSearchResolution);
+        }
+        catch (SoundCloudException ex)
+        {
+            // Client, authentication, hydration and parser failures are unanswered lookups
+            // with their real cause; the saved walk continues to the remaining steps.
+            return EngineFallbackSearchResult.FailedLookup(
+                SoundCloudMetadataSearchResolution,
+                ClassifySoundCloudFailure(ex),
+                ex.Message);
+        }
 
         if (track is null || !SoundCloudHydrationParser.IsSoundCloudTrackUrl(track.PermalinkUrl))
         {
             return null;
         }
 
-        return track.PermalinkUrl;
+        return EngineFallbackSearchResult.ResolvedIdentity(track.PermalinkUrl, SoundCloudMetadataSearchResolution);
     }
 
-    private async Task<string?> ResolveAmazonUrlAsync(
+    /// <summary>
+    /// Maps SoundCloud's typed failures onto the shared classifier classes: client and
+    /// authentication problems are operational provider failures, never absence.
+    /// </summary>
+    private static string ClassifySoundCloudFailure(SoundCloudException failure)
+        => failure switch
+        {
+            SoundCloudUnavailableException => FallbackFailureClassifier.Unavailable,
+            SoundCloudAuthenticationException => FallbackFailureClassifier.ProviderVerificationRequired,
+            SoundCloudClientIdException => FallbackFailureClassifier.ProviderManifestUnavailable,
+            SoundCloudHydrationException => FallbackFailureClassifier.InternalParserFailure,
+            _ => FallbackFailureClassifier.ProviderTransient
+        };
+
+    private async Task<EngineFallbackSearchResult?> ResolveAmazonUrlAsync(
         EngineFallbackSearchRequest request,
         CancellationToken cancellationToken)
     {
-        if (_amazonFallbackTrackResolver == null
-            || string.IsNullOrWhiteSpace(request.Title)
+        if (_amazonFallbackTrackResolver == null)
+        {
+            return EngineFallbackSearchResult.FailedLookup(
+                "amazon-metadata-search",
+                FallbackFailureClassifier.ProviderManifestUnavailable,
+                "The Amazon catalogue resolver is not available for this step.");
+        }
+
+        if (string.IsNullOrWhiteSpace(request.Title)
             || string.IsNullOrWhiteSpace(request.Artist))
         {
             return null;
@@ -304,40 +678,73 @@ public sealed class EngineFallbackSearchService
                 request.DurationMs,
                 request.Isrc,
                 cancellationToken);
+        // The resolver throws its operational failures; a clean null is a completed search
+        // that found no acceptable recording - a conclusive answer for this saved step.
         return string.IsNullOrWhiteSpace(resolution?.Id)
-            ? null
-            : $"https://music.amazon.com/tracks/{resolution.Id}";
+            ? EngineFallbackSearchResult.CompletedLookupWithoutMatch("amazon-metadata-search")
+            : EngineFallbackSearchResult.ResolvedIdentity($"https://music.amazon.com/tracks/{resolution.Id}", "amazon-metadata-search");
     }
 
-    private async Task<string?> ResolveQobuzUrlAsync(
+    private async Task<EngineFallbackSearchResult?> ResolveQobuzUrlAsync(
         EngineFallbackSearchRequest request,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        QobuzDiscoveryContext? sharedDiscovery = null)
     {
-        if (_qobuzTrackResolver == null
-            || (string.IsNullOrWhiteSpace(request.Isrc)
-                && (string.IsNullOrWhiteSpace(request.Title) || string.IsNullOrWhiteSpace(request.Artist))))
+        if (_qobuzTrackResolver == null)
+        {
+            return EngineFallbackSearchResult.FailedLookup(
+                "qobuz-metadata-search",
+                FallbackFailureClassifier.ProviderManifestUnavailable,
+                "The Qobuz catalogue resolver is not available for this step.");
+        }
+
+        if (string.IsNullOrWhiteSpace(request.Isrc)
+            && (string.IsNullOrWhiteSpace(request.Title) || string.IsNullOrWhiteSpace(request.Artist)))
         {
             return null;
         }
 
+        var evidence = new List<DeezSpoTag.Services.Download.Identity.LookupRouteEvidence>();
         var resolution = await _qobuzTrackResolver.ResolveTrackAsync(
             request.Isrc,
             request.Title,
             request.Artist,
             request.Album,
             request.DurationMs,
-            cancellationToken);
+            cancellationToken,
+            evidence: evidence,
+            sharedDiscovery: sharedDiscovery,
+            fallbackSearchEnabled: request.FallbackSearchEnabled);
+        // The resolver throws its operational failures (including partial concurrent-source
+        // failures); a clean null is a completed search with no acceptable recording. The
+        // complete route evidence travels with the answer so later quality steps and the
+        // history projection judge the same completed set of required routes.
         return resolution?.Track.Id > 0
-            ? $"https://play.qobuz.com/track/{resolution.Track.Id}"
-            : null;
+            ? new EngineFallbackSearchResult(
+                $"https://play.qobuz.com/track/{resolution.Track.Id}", "qobuz-metadata-search")
+            { LookupEvidence = evidence }
+            : new EngineFallbackSearchResult(null, "qobuz-metadata-search")
+            {
+                Status = EngineLookupStatus.CompletedEmpty,
+                LookupEvidence = evidence
+            };
     }
 
-    private async Task<string?> ResolveTidalUrlAsync(
+    private async Task<EngineFallbackSearchResult?> ResolveTidalUrlAsync(
         EngineFallbackSearchRequest request,
         CancellationToken cancellationToken)
     {
-        if (_tidalDownloadService == null
-            || string.IsNullOrWhiteSpace(request.Title)
+        if (_tidalDownloadService == null)
+        {
+            // Native identity and quality resolution cannot run without the Tidal engine:
+            // a failed, unanswered route, never a generic unresolved identity.
+            return EngineFallbackSearchResult.FailedLookup(
+                "tidal-metadata-search",
+                FallbackFailureClassifier.ProviderManifestUnavailable,
+                "The Tidal resolution service is not available for this step.");
+        }
+
+        if (string.IsNullOrWhiteSpace(request.Title)
             || string.IsNullOrWhiteSpace(request.Artist))
         {
             return null;
@@ -356,18 +763,25 @@ public sealed class EngineFallbackSearchService
                 request.Isrc ?? string.Empty,
                 durationSeconds,
                 cancellationToken);
-            return atmosTrack?.Url;
+            var atmosUrl = atmosTrack?.Url;
+            return string.IsNullOrWhiteSpace(atmosUrl)
+                ? null
+                : EngineFallbackSearchResult.ResolvedIdentity(atmosUrl, "tidal-metadata-search");
         }
 
-        return await _tidalDownloadService.ResolveTrackUrlForQualityAsync(
-            !string.IsNullOrWhiteSpace(request.TidalId) ? request.TidalId : request.SourceUrl,
-            request.Title,
-            request.Artist,
-            request.Album,
-            request.Isrc ?? string.Empty,
-            durationSeconds,
-            request.Quality,
+        var resolvedUrl = await _tidalDownloadService.ResolveTrackUrlForQualityAsync(
+            new TidalTrackUrlResolutionRequest(
+                !string.IsNullOrWhiteSpace(request.TidalId) ? request.TidalId : request.SourceUrl,
+                request.Title,
+                request.Artist,
+                request.Album,
+                request.Isrc ?? string.Empty,
+                durationSeconds,
+                request.Quality),
             cancellationToken);
+        return string.IsNullOrWhiteSpace(resolvedUrl)
+            ? null
+            : EngineFallbackSearchResult.ResolvedIdentity(resolvedUrl, "tidal-metadata-search");
     }
 
     private static bool IsAtmosRequest(EngineFallbackSearchRequest request)
@@ -375,13 +789,13 @@ public sealed class EngineFallbackSearchService
            || string.Equals(request.Quality?.Trim(), "ATMOS", StringComparison.OrdinalIgnoreCase)
            || string.Equals(request.Quality?.Trim(), "DOLBY_ATMOS", StringComparison.OrdinalIgnoreCase);
 
-    private async Task<string?> TryBuildAppleFallbackUrlAsync(
+    private async Task<AppleFallbackResolution> TryBuildAppleFallbackUrlAsync(
         EngineFallbackSearchRequest request,
         CancellationToken cancellationToken)
     {
         if (!string.Equals(request.Engine, AppleEngine, StringComparison.OrdinalIgnoreCase))
         {
-            return null;
+            return AppleFallbackResolution.NotAttempted;
         }
 
         var appleId = ResolveSeedAppleId(request);
@@ -389,10 +803,11 @@ public sealed class EngineFallbackSearchService
             request.Storefront,
             request.MediaUserToken,
             cancellationToken);
+        Exception? lookupFailure = null;
 
         if (string.IsNullOrWhiteSpace(appleId))
         {
-            (appleId, storefront) = await ResolveAppleIdAcrossCandidatesAsync(
+            var isrcOutcome = await ResolveAppleIdAcrossCandidatesAsync(
                 storefront,
                 request.Language,
                 (_, candidateStorefront, candidateLanguage, token) => TryResolveAppleIdByIsrcAsync(
@@ -403,11 +818,14 @@ public sealed class EngineFallbackSearchService
                     token),
                 request,
                 cancellationToken);
+            appleId = isrcOutcome.AppleId;
+            storefront = isrcOutcome.Storefront;
+            lookupFailure = isrcOutcome.Failure;
         }
 
         if (string.IsNullOrWhiteSpace(appleId) && request.FallbackSearchEnabled)
         {
-            (appleId, storefront) = await ResolveAppleIdAcrossCandidatesAsync(
+            var searchOutcome = await ResolveAppleIdAcrossCandidatesAsync(
                 storefront,
                 request.Language,
                 (sourceRequest, candidateStorefront, candidateLanguage, token) => TryResolveAppleIdBySearchAsync(
@@ -419,9 +837,36 @@ public sealed class EngineFallbackSearchService
                     token),
                 request,
                 cancellationToken);
+            appleId = searchOutcome.AppleId;
+            storefront = searchOutcome.Storefront;
+            // The search is the broader attempt: its failure, when observed, is the cause
+            // that best describes why the lookup could not answer.
+            lookupFailure = searchOutcome.Failure ?? lookupFailure;
         }
 
-        return BuildAppleMediaUrl(appleId, storefront);
+        return new AppleFallbackResolution(
+            BuildAppleMediaUrl(appleId, storefront),
+            lookupFailure,
+            // Only a run-both-lookups completion may answer no-match; with the saved
+            // search preference off the metadata search never ran and absence cannot
+            // be concluded from the ISRC identity lookup alone.
+            SearchCompleted: request.FallbackSearchEnabled);
+    }
+
+    /// <summary>
+    /// The Apple fallback URL with the operational failure that prevented its lookup, when
+    /// one occurred. A null URL with no failure is a genuine empty lookup; a null URL with a
+    /// failure is an unanswered route and must never be recorded as a clean no-match.
+    /// </summary>
+    /// <summary>
+    /// The Apple fallback outcome. Url resolves an identity; Failure describes why the
+    /// lookup could not answer; SearchCompleted marks that the enabled ISRC and metadata
+    /// lookups both ran to completion and simply found nothing - a conclusive scoped
+    /// answer for the step, distinct from a lookup that never ran (search disabled).
+    /// </summary>
+    private sealed record AppleFallbackResolution(string? Url, Exception? Failure, bool SearchCompleted)
+    {
+        public static readonly AppleFallbackResolution NotAttempted = new(null, null, SearchCompleted: false);
     }
 
     private async Task<string> ResolveStorefrontOrDefaultAsync(
@@ -438,29 +883,38 @@ public sealed class EngineFallbackSearchService
             : resolvedStorefront;
     }
 
-    private static async Task<(string? AppleId, string Storefront)> ResolveAppleIdAcrossCandidatesAsync(
+    private static async Task<AppleLookupOutcome> ResolveAppleIdAcrossCandidatesAsync(
         string primaryStorefront,
         string language,
-        Func<EngineFallbackSearchRequest, string, string, CancellationToken, Task<string?>> resolver,
+        Func<EngineFallbackSearchRequest, string, string, CancellationToken, Task<AppleLookupOutcome>> resolver,
         EngineFallbackSearchRequest request,
         CancellationToken cancellationToken)
     {
+        Exception? lastFailure = null;
         foreach (var storefrontCandidate in BuildStorefrontCandidates(primaryStorefront))
         {
             foreach (var languageCandidate in BuildLanguageCandidates(language))
             {
-                var resolvedAppleId = await resolver(request, storefrontCandidate, languageCandidate, cancellationToken);
-                if (!string.IsNullOrWhiteSpace(resolvedAppleId))
+                var outcome = await resolver(request, storefrontCandidate, languageCandidate, cancellationToken);
+                if (!string.IsNullOrWhiteSpace(outcome.AppleId))
                 {
-                    return (resolvedAppleId, storefrontCandidate);
+                    return new AppleLookupOutcome(outcome.AppleId, storefrontCandidate, null);
                 }
+
+                lastFailure = outcome.Failure ?? lastFailure;
             }
         }
 
-        return (null, primaryStorefront);
+        return new AppleLookupOutcome(null, primaryStorefront, lastFailure);
     }
 
-    private async Task<string?> TryResolveAppleIdByIsrcAsync(
+    /// <summary>An Apple id resolution step: what it found, or the failure that stopped it.</summary>
+    private sealed record AppleLookupOutcome(string? AppleId, string Storefront, Exception? Failure)
+    {
+        public static AppleLookupOutcome Empty(string storefront) => new(null, storefront, null);
+    }
+
+    private async Task<AppleLookupOutcome> TryResolveAppleIdByIsrcAsync(
         string? isrc,
         string storefront,
         string language,
@@ -469,7 +923,7 @@ public sealed class EngineFallbackSearchService
     {
         if (string.IsNullOrWhiteSpace(isrc))
         {
-            return null;
+            return AppleLookupOutcome.Empty(storefront);
         }
 
         try
@@ -480,18 +934,20 @@ public sealed class EngineFallbackSearchService
                 language,
                 cancellationToken,
                 mediaUserToken);
-            return TryExtractAppleIdFromCatalog(doc.RootElement);
+            return new AppleLookupOutcome(TryExtractAppleIdFromCatalog(doc.RootElement), storefront, null);
         }
         catch (Exception ex) when (DeezSpoTag.Core.Diagnostics.ExpectedExceptionPolicy.IsRecoverable(ex))
         {
-            return null;
+            // The lookup could not answer; that is a failed route, never a clean no-match.
+            return new AppleLookupOutcome(null, storefront, ex);
         }
     }
 
-    private async Task<string?> TryResolveAppleIdBySearchAsync(
+    private async Task<AppleLookupOutcome> TryResolveAppleIdBySearchAsync(
         EngineFallbackSearchRequest request,
         CancellationToken cancellationToken)
     {
+        Exception? lastFailure = null;
         foreach (var term in BuildAppleSearchTerms(request.Title, request.Artist, request.Album))
         {
             try
@@ -508,7 +964,7 @@ public sealed class EngineFallbackSearchService
                 var id = TryExtractAppleSongIdFromSearch(doc.RootElement, request);
                 if (!string.IsNullOrWhiteSpace(id))
                 {
-                    return id;
+                    return new AppleLookupOutcome(id, request.Storefront, null);
                 }
             }
             catch (Exception ex) when (DeezSpoTag.Core.Diagnostics.ExpectedExceptionPolicy.IsRecoverable(ex))
@@ -517,10 +973,14 @@ public sealed class EngineFallbackSearchService
                 {
                     _logger.LogDebug(ex, "Apple fallback search failed for {Term}", DeezSpoTag.Core.Security.LogSanitizer.OneLine(term));
                 }
+
+                // Every search term answered with an operational failure: the lookup did
+                // not complete, so the empty result must not read as a clean no-match.
+                lastFailure = ex;
             }
         }
 
-        return null;
+        return new AppleLookupOutcome(null, request.Storefront, lastFailure);
     }
 
     private static string? TryExtractAppleSongIdFromSearch(JsonElement root, EngineFallbackSearchRequest request)

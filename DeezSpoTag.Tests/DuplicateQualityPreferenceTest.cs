@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Linq;
 using System.Threading.Tasks;
 using DeezSpoTag.Web.Services;
 using TagLib;
@@ -88,14 +89,34 @@ public sealed class DuplicateQualityPreferenceTest : IDisposable
         Assert.False(AudioCollisionDedupe.ShouldPreferIncoming(hiRes, cd));
     }
 
-    private static async Task CreateAudioAsync(string path, params string[] encodeArguments)
+    [Fact]
+    public async Task IsContentDuplicate_UsesDecodedAudioHashWhenFileBytesDiffer()
+    {
+        var first = Path.Join(_root, "same-a.flac");
+        var second = Path.Join(_root, "same-b.flac");
+        var different = Path.Join(_root, "different.flac");
+        await CreateAudioAsync(first, "-sample_fmt", "s16");
+        await CreateAudioAsync(second, "-sample_fmt", "s16");
+        await CreateToneAsync(different, 880, "-sample_fmt", "s16");
+        TagFile(first, tag => tag.Title = "First metadata");
+        TagFile(second, tag => tag.Title = "Second metadata");
+        Assert.False(System.IO.File.ReadAllBytes(first).SequenceEqual(System.IO.File.ReadAllBytes(second)));
+
+        Assert.True(AudioCollisionDedupe.IsContentDuplicate(first, second));
+        Assert.False(AudioCollisionDedupe.IsContentDuplicate(first, different));
+    }
+
+    private static Task CreateAudioAsync(string path, params string[] encodeArguments)
+        => CreateToneAsync(path, 440, encodeArguments);
+
+    private static async Task CreateToneAsync(string path, int frequency, params string[] encodeArguments)
     {
         string[] baseArguments =
         [
             "-loglevel", "error",
             "-y",
             "-f", "lavfi",
-            "-i", "sine=frequency=440:sample_rate=44100:duration=1",
+            "-i", $"sine=frequency={frequency}:sample_rate=44100:duration=1",
             "-ac", "2"
         ];
         await RunProcessAsync("ffmpeg", [.. baseArguments, .. encodeArguments, path]);

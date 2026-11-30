@@ -19,6 +19,35 @@ public sealed class DownloadIntent : MusicKeyAudioFeaturesBase
     public string AmazonId { get; set; } = "";
 
     /// <summary>
+    ///     The exact YouTube Music video identity for this recording, when one is known. The
+    ///     canonical source URL is authoritative: a conflicting browser-supplied video id never
+    ///     replaces the video the user actually chose.
+    /// </summary>
+    public string YouTubeMusicId { get; set; } = "";
+
+    /// <summary>Gets or sets the canonical music.youtube.com watch URL for the exact video.</summary>
+    public string YouTubeMusicUrl { get; set; } = "";
+    /// <summary>The exact selected item, retained as provenance while YouTubeMusicId is the resolved song.</summary>
+    public string OriginalYouTubeMusicId { get; set; } = "";
+    public string OriginalYouTubeMusicUrl { get; set; } = "";
+
+    /// <summary>
+    ///     The validated YouTube Music song/art-track entry that supplies this recording's title,
+    ///     artist, album and recording duration. Kept apart from the original selection so a music
+    ///     video can be resolved to its song without ever rewriting what the reader actually chose.
+    /// </summary>
+    public string ResolvedYouTubeSongId { get; set; } = "";
+    public string ResolvedYouTubeSongUrl { get; set; } = "";
+    public int? ResolvedYouTubeSongDurationMs { get; set; }
+
+    /// <summary>
+    ///     Only a trusted queue reconstruction sets this in-process marker. It is never serialized
+    ///     and never binder-populated, so a browser request cannot replay a saved song identity.
+    /// </summary>
+    [JsonIgnore]
+    public bool TrustPersistedYouTubeSongIdentity { get; set; }
+
+    /// <summary>
     ///     Gets or sets the SoundCloud track id, when the request carries one.
     /// </summary>
     /// <remarks>
@@ -50,6 +79,23 @@ public sealed class DownloadIntent : MusicKeyAudioFeaturesBase
     ///     presentation and must never be promoted to the base cover.
     /// </remarks>
     public string DisplayCoverUrl { get; set; } = "";
+
+    /// <summary>
+    ///     The validated recording this display artwork belongs to, written only when the application
+    ///     accepts catalogue artwork. A browser cannot supply a meaningful value through a fresh request:
+    ///     admission discards untrusted page artwork unless the intent comes from a trusted queue
+    ///     reconstruction. Keeping the recording beside the URL lets a later match replace an image that
+    ///     belongs to a different recording instead of treating any non-empty value as authoritative.
+    /// </summary>
+    public string DisplayCoverIdentityKey { get; set; } = "";
+
+    /// <summary>
+    ///     Set only while applying a match that invalidated a previously accepted image. It tells the
+    ///     queue payload update to write the cleared value instead of silently leaving the stale image.
+    ///     Never serialized and never binder-populated.
+    /// </summary>
+    [JsonIgnore]
+    public bool DisplayCoverInvalidatedByMatching { get; set; }
 
     /// <summary>
     ///     Gets or sets the Soulseek peer whose file the reader chose, when they chose one.

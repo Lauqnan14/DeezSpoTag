@@ -81,11 +81,11 @@ internal static class DeliveredAudioQualityGuard
         EngineQueueItemBase payload,
         DeliveredAudioQualityResult result)
     {
-        FallbackAttemptRecorder.RecordCurrent(
+        FallbackAttemptRecorder.RecordCurrent(new(
             payload,
             "rejected",
             "quality_below_requested",
-            result.Message);
+            result.Message));
     }
 
     private static string ResolveCurrentRequestedQuality(EngineQueueItemBase payload)
@@ -96,7 +96,7 @@ internal static class DeliveredAudioQualityGuard
             if (string.Equals(step.Engine, payload.Engine, StringComparison.OrdinalIgnoreCase)
                 && !string.IsNullOrWhiteSpace(step.Quality))
             {
-                return step.Quality!;
+                return step.Quality;
             }
         }
 
@@ -118,45 +118,57 @@ internal static class DeliveredAudioQualityGuard
 
         if (IsAmazonEngine(engine))
         {
-            return normalized switch
-            {
-                "ULTRA_HD_FLAC" => actual.IsLossless
-                    && actual.BitsPerSample >= 24
-                    && actual.SampleRate > 0,
-                "HD_FLAC" => actual.IsLossless
-                    && actual.BitsPerSample > 0
-                    && actual.SampleRate > 0,
-                "OPUS" => actual.IsLossless || actual.BitrateKbps >= MinOpusBitrateKbps,
-                _ => true
-            };
+            return AcceptsAmazonQuality(normalized, actual);
         }
 
         if (IsSoulseekEngine(engine))
         {
-            // Soulseek exposes explicit bitrate choices, not the broader MP3 classes used by other engines.
-            // Recheck the delivered bytes against the same floor used for peer-advertised search facts.
-            if (SoulseekQuality.LossyBitrateFloor(normalized) is { } bitrateFloor)
-            {
-                return actual.IsLossless || actual.BitrateKbps >= bitrateFloor;
-            }
-            // Soulseek requested quality codes are the engine's own. UNKNOWN is accepted because the user
-            // opted into unknown-quality candidates; the scoring service is what rejects them by default.
-            // The two FLAC bands carry the same depth and sample-rate floors Qobuz's "27" and "7" use.
-            return normalized switch
-            {
-                "UNKNOWN" => true,
-                "FLAC_HI_RES_LOSSLESS" => actual.IsLossless
-                    && actual.BitsPerSample >= 24
-                    && actual.SampleRate >= 192000,
-                "FLAC_HI_RES" => actual.IsLossless
-                    && actual.BitsPerSample >= 24
-                    && actual.SampleRate > 0,
-                "LOSSLESS" or "FLAC" => actual.IsLossless && actual.BitsPerSample > 0,
-                _ => true
-            };
+            return AcceptsSoulseekQuality(normalized, actual);
         }
 
+        return AcceptsCatalogQuality(normalized, actual);
+    }
+
+    private static bool AcceptsAmazonQuality(string normalized, ActualAudioQuality actual)
+        => normalized switch
+        {
+            "ULTRA_HD_FLAC" => actual.IsLossless
+                && actual.BitsPerSample >= 24
+                && actual.SampleRate > 0,
+            "HD_FLAC" => actual.IsLossless
+                && actual.BitsPerSample > 0
+                && actual.SampleRate > 0,
+            "OPUS" => actual.IsLossless || actual.BitrateKbps >= MinOpusBitrateKbps,
+            _ => true
+        };
+
+    private static bool AcceptsSoulseekQuality(string normalized, ActualAudioQuality actual)
+    {
+        // Soulseek exposes explicit bitrate choices, not the broader MP3 classes used by other engines.
+        // Recheck the delivered bytes against the same floor used for peer-advertised search facts.
+        if (SoulseekQuality.LossyBitrateFloor(normalized) is { } bitrateFloor)
+        {
+            return actual.IsLossless || actual.BitrateKbps >= bitrateFloor;
+        }
+        // Soulseek requested quality codes are the engine's own. UNKNOWN is accepted because the user
+        // opted into unknown-quality candidates; the scoring service is what rejects them by default.
+        // The two FLAC bands carry the same depth and sample-rate floors Qobuz's "27" and "7" use.
         return normalized switch
+        {
+            "UNKNOWN" => true,
+            "FLAC_HI_RES_LOSSLESS" => actual.IsLossless
+                && actual.BitsPerSample >= 24
+                && actual.SampleRate >= 192000,
+            "FLAC_HI_RES" => actual.IsLossless
+                && actual.BitsPerSample >= 24
+                && actual.SampleRate > 0,
+            "LOSSLESS" or "FLAC" => actual.IsLossless && actual.BitsPerSample > 0,
+            _ => true
+        };
+    }
+
+    private static bool AcceptsCatalogQuality(string normalized, ActualAudioQuality actual)
+        => normalized switch
         {
             "27" or "HI_RES_LOSSLESS" => actual.IsLossless
                 && actual.BitsPerSample >= 24
@@ -178,7 +190,6 @@ internal static class DeliveredAudioQualityGuard
             "LOW" => actual.IsLossless || actual.BitrateKbps >= MinLowestLossyBitrateKbps,
             _ => true
         };
-    }
 
     /// <summary>
     ///     Renders an engine quality code using the label the shared catalog already publishes for it.

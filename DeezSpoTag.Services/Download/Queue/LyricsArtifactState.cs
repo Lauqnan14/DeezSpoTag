@@ -149,16 +149,28 @@ public sealed class LyricsArtifactState
         }
         Error = result.Error;
         SuppressPlainWhenRichExists();
-        Status = result.Incomplete
-            ? "incomplete"
-            : ResolvedFormats.Count > 0 ? "resolved" : "unavailable";
+        if (result.Incomplete)
+        {
+            Status = "incomplete";
+        }
+        else
+        {
+            Status = ResolvedFormats.Count > 0 ? "resolved" : "unavailable";
+        }
         CurrentProvider = null;
         LookupGoal = null;
-        IncompleteReason = result.Incomplete
-            ? result.Error
-            : RemainingOutputs.Count > 0
-                ? $"Requested lyrics not found: {string.Join(", ", RemainingOutputs)}."
-                : null;
+        if (result.Incomplete)
+        {
+            IncompleteReason = result.Error;
+        }
+        else if (RemainingOutputs.Count > 0)
+        {
+            IncompleteReason = $"Requested lyrics not found: {string.Join(", ", RemainingOutputs)}.";
+        }
+        else
+        {
+            IncompleteReason = null;
+        }
     }
 
     public void ApplyProgress(LyricsResolutionProgress progress)
@@ -282,8 +294,8 @@ public sealed class LyricsArtifactState
         => format.Trim().ToLowerInvariant() is "ttml" or "lrc" or "txt";
 
     private static Dictionary<string, string> VerifyExistingFiles(
-        IReadOnlyDictionary<string, string>? filesByFormat,
-        IReadOnlyDictionary<string, string>? hashesByFormat)
+        Dictionary<string, string>? filesByFormat,
+        Dictionary<string, string>? hashesByFormat)
     {
         if (filesByFormat == null)
         {
@@ -293,42 +305,56 @@ public sealed class LyricsArtifactState
         var verified = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         foreach (var pair in filesByFormat)
         {
-            var format = pair.Key.Trim().ToLowerInvariant();
-            if (!IsSupportedFormat(format) || string.IsNullOrWhiteSpace(pair.Value))
+            if (VerifyExistingFile(pair.Key, pair.Value, hashesByFormat) is { } file)
             {
-                continue;
-            }
-
-            var path = DownloadPathResolver.ResolveIoPath(pair.Value);
-            if (!File.Exists(path)
-                || !string.Equals(
-                    Path.GetExtension(path),
-                    $".{format}",
-                    StringComparison.OrdinalIgnoreCase))
-            {
-                continue;
-            }
-
-            try
-            {
-                if (new FileInfo(path).Length > 0)
-                {
-                    var actualHash = ComputeFileHash(path);
-                    if (hashesByFormat?.TryGetValue(format, out var expectedHash) == true
-                        && !string.IsNullOrWhiteSpace(expectedHash)
-                        && !string.Equals(actualHash, expectedHash, StringComparison.OrdinalIgnoreCase))
-                    {
-                        continue;
-                    }
-                    verified[format] = DownloadPathResolver.NormalizeDisplayPath(path);
-                }
-            }
-            catch (Exception ex) when (DeezSpoTag.Core.Diagnostics.ExpectedExceptionPolicy.IsRecoverable(ex))
-            {
-                // Missing or unreadable artifacts are intentionally refetched.
+                verified[file.Format] = file.Path;
             }
         }
         return verified;
+    }
+
+    private static (string Format, string Path)? VerifyExistingFile(
+        string rawFormat,
+        string rawPath,
+        Dictionary<string, string>? hashesByFormat)
+    {
+        var format = rawFormat.Trim().ToLowerInvariant();
+        if (!IsSupportedFormat(format) || string.IsNullOrWhiteSpace(rawPath))
+        {
+            return null;
+        }
+
+        var path = DownloadPathResolver.ResolveIoPath(rawPath);
+        if (!File.Exists(path)
+            || !string.Equals(
+                Path.GetExtension(path),
+                $".{format}",
+                StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+
+        try
+        {
+            if (new FileInfo(path).Length <= 0)
+            {
+                return null;
+            }
+
+            var actualHash = ComputeFileHash(path);
+            if (hashesByFormat?.TryGetValue(format, out var expectedHash) == true
+                && !string.IsNullOrWhiteSpace(expectedHash)
+                && !string.Equals(actualHash, expectedHash, StringComparison.OrdinalIgnoreCase))
+            {
+                return null;
+            }
+            return (format, DownloadPathResolver.NormalizeDisplayPath(path));
+        }
+        catch (Exception ex) when (DeezSpoTag.Core.Diagnostics.ExpectedExceptionPolicy.IsRecoverable(ex))
+        {
+            // Missing or unreadable artifacts are intentionally refetched.
+            return null;
+        }
     }
 
     private static string BuildPlanFingerprint(LyricsResolutionPlan plan)

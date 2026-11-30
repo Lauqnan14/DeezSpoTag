@@ -182,7 +182,8 @@ public static class ArtworkFallbackHelper
                 track.MainArtist.Name,
                 track.Title,
                 albumConstraint ?? string.Empty,
-                durationMs);
+                durationMs,
+                cancellationToken);
 
             if (string.IsNullOrWhiteSpace(resolvedTrackId) || string.Equals(resolvedTrackId, "0", StringComparison.Ordinal))
             {
@@ -315,7 +316,7 @@ public static class ArtworkFallbackHelper
         var appleArtworkSize = AppleQueueHelpers.GetAppleArtworkSize(settings);
         var storefront = string.IsNullOrWhiteSpace(settings.AppleMusic?.Storefront)
             ? "us"
-            : settings.AppleMusic!.Storefront;
+            : settings.AppleMusic.Storefront;
 
         if (appleCatalog != null)
         {
@@ -469,7 +470,7 @@ public static class ArtworkFallbackHelper
 
         if (appleCatalog != null && !string.IsNullOrWhiteSpace(appleTrackId))
         {
-            var storefront = string.IsNullOrWhiteSpace(settings.AppleMusic?.Storefront) ? "us" : settings.AppleMusic!.Storefront;
+            var storefront = string.IsNullOrWhiteSpace(settings.AppleMusic?.Storefront) ? "us" : settings.AppleMusic.Storefront;
             var trackLinkedArtworkSize = AppleQueueHelpers.ArtistArtworkSize;
             var fromSong = await AppleQueueHelpers.ResolveAppleArtistImageFromSongAsync(
                 appleCatalog,

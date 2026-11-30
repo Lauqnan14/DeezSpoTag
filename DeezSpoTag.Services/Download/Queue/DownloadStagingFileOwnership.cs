@@ -424,17 +424,20 @@ public static class DownloadStagingFileOwnership
 
     private static bool TryGetPropertyIgnoreCase(JsonElement source, string propertyName, out JsonElement value)
     {
-        if (source.ValueKind == JsonValueKind.Object && source.TryGetProperty(propertyName, out value))
-        {
-            return true;
-        }
-
         if (source.ValueKind == JsonValueKind.Object)
         {
-            foreach (var property in source.EnumerateObject()
-                         .Where(candidate => string.Equals(candidate.Name, propertyName, StringComparison.OrdinalIgnoreCase)))
+            if (source.TryGetProperty(propertyName, out value))
             {
-                value = property.Value;
+                return true;
+            }
+
+            var matched = source.EnumerateObject()
+                .Where(candidate => string.Equals(candidate.Name, propertyName, StringComparison.OrdinalIgnoreCase))
+                .Select(candidate => (JsonElement?)candidate.Value)
+                .FirstOrDefault();
+            if (matched.HasValue)
+            {
+                value = matched.Value;
                 return true;
             }
         }
@@ -462,16 +465,20 @@ public static class DownloadStagingFileOwnership
     }
 
     private static bool TryReadBoolean(JsonElement source, params string[] names)
+        => names
+            .Select(name => TryReadBooleanProperty(source, name))
+            .FirstOrDefault(static value => value.HasValue)
+            ?? false;
+
+    private static bool? TryReadBooleanProperty(JsonElement source, string name)
     {
-        foreach (var name in names
-                     .Where(candidate => TryGetPropertyIgnoreCase(source, candidate, out var value)
-                         && value.ValueKind is JsonValueKind.True or JsonValueKind.False))
+        if (!TryGetPropertyIgnoreCase(source, name, out var value)
+            || value.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
         {
-            TryGetPropertyIgnoreCase(source, name, out var value);
-            return value.GetBoolean();
+            return null;
         }
 
-        return false;
+        return value.GetBoolean();
     }
 
     private static bool TryReadInt64(JsonElement source, string primary, string secondary, string tertiary, out long value)

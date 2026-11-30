@@ -75,20 +75,9 @@ internal static class ActualDownloadQualityLabel
             var bitrate = properties.AudioBitrate;
             var extension = System.IO.Path.GetExtension(ioPath);
             var codec = ResolveCodecText(properties);
-            if (IsFlac(extension, codec)
-                && (bitsPerSample <= 0 || sampleRate <= 0)
-                && TryReadFlacProperties(ioPath, out var flacBitsPerSample, out var flacSampleRate))
-            {
-                bitsPerSample = flacBitsPerSample;
-                sampleRate = flacSampleRate;
-            }
-
             var lossy = IsLossy(extension, codec);
-            var label = lossy
-                ? TryBuildLossyLabel(bitrate, extension, codec)
-                : amazon
-                    ? TryBuildAmazonLosslessLabel(bitsPerSample, sampleRate, extension, codec)
-                    : TryBuildLosslessLabel(bitsPerSample, sampleRate, extension, codec);
+            ApplyFlacStreamInfoFallback(ioPath, extension, codec, ref bitsPerSample, ref sampleRate);
+            var label = BuildQualityLabel(lossy, amazon, bitrate, bitsPerSample, sampleRate, extension, codec);
             return string.IsNullOrWhiteSpace(label)
                 ? null
                 : new ActualAudioQuality(label, bitsPerSample, sampleRate, bitrate, !lossy);
@@ -97,6 +86,41 @@ internal static class ActualDownloadQualityLabel
         {
             return null;
         }
+    }
+
+    private static void ApplyFlacStreamInfoFallback(
+        string filePath,
+        string extension,
+        string codec,
+        ref int bitsPerSample,
+        ref int sampleRate)
+    {
+        if (IsFlac(extension, codec)
+            && (bitsPerSample <= 0 || sampleRate <= 0)
+            && TryReadFlacProperties(filePath, out var flacBitsPerSample, out var flacSampleRate))
+        {
+            bitsPerSample = flacBitsPerSample;
+            sampleRate = flacSampleRate;
+        }
+    }
+
+    private static string? BuildQualityLabel(
+        bool lossy,
+        bool amazon,
+        int bitrate,
+        int bitsPerSample,
+        int sampleRate,
+        string extension,
+        string codec)
+    {
+        if (lossy)
+        {
+            return TryBuildLossyLabel(bitrate, extension, codec);
+        }
+
+        return amazon
+            ? TryBuildAmazonLosslessLabel(bitsPerSample, sampleRate, extension, codec)
+            : TryBuildLosslessLabel(bitsPerSample, sampleRate, extension, codec);
     }
 
     private static bool TryReadFlacProperties(

@@ -38,7 +38,8 @@ public class SearchFallbackService
             }
 
             // EXACT PORT: Use the API service's search method
-            var trackId = await deezerClient.Api.GetTrackIdFromMetadataAsync(artist, title, album);
+            var trackId = await deezerClient.Api.GetTrackIdFromMetadataAsync(
+                artist, title, album, durationMs: null, cancellationToken: cancellationToken);
 
             if (trackId != "0")
             {

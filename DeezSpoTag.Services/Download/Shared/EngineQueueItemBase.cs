@@ -60,6 +60,10 @@ public abstract class EngineQueueItemBase : MusicKeyAudioFeaturesBase
     public string Cover { get; set; } = "";
     /// <summary>Artwork for queue presentation only; never used as the tagging artwork source.</summary>
     public string DisplayCoverUrl { get; set; } = "";
+    /// <summary>The validated recording that supplied <see cref="DisplayCoverUrl"/>.</summary>
+    public string DisplayCoverIdentityKey { get; set; } = "";
+    /// <summary>True when a different validated recording replaced previously accepted artwork.</summary>
+    public bool DisplayCoverInvalidated { get; set; }
     public QueueSourceSettingsSnapshot SourceSettingsSnapshot { get; set; } = new();
     public int AutoIndex { get; set; }
     public string Quality { get; set; } = "";
@@ -79,6 +83,24 @@ public abstract class EngineQueueItemBase : MusicKeyAudioFeaturesBase
     public int SpotifyTotalTracks { get; set; }
     public bool UseAlbumTrackNumber { get; set; }
     public string SpotifyId { get; set; } = "";
+
+    /// <summary>
+    ///     The exact YouTube Music video id for this recording, when one is known. The
+    ///     canonical source URL is authoritative over any conflicting video id, and the field
+    ///     never turns YouTube into a downloadable audio engine: it persists identity only.
+    /// </summary>
+    public string YouTubeMusicId { get; set; } = "";
+
+    /// <summary>The canonical music.youtube.com watch URL for the exact video.</summary>
+    public string YouTubeMusicUrl { get; set; } = "";
+    /// <summary>The exact selected item, retained as provenance while YouTubeMusicId is the resolved song.</summary>
+    public string OriginalYouTubeMusicId { get; set; } = "";
+    public string OriginalYouTubeMusicUrl { get; set; } = "";
+
+    /// <summary>The resolved song/art-track entry, distinct from the originally selected video.</summary>
+    public string ResolvedYouTubeSongId { get; set; } = "";
+    public string ResolvedYouTubeSongUrl { get; set; } = "";
+    public int? ResolvedYouTubeSongDurationMs { get; set; }
     public string SpotifyArtistId { get; set; } = "";
     public string ArtistArtworkProvider { get; set; } = "";
     public string ArtistArtworkSourceUrl { get; set; } = "";
@@ -104,6 +126,13 @@ public abstract class EngineQueueItemBase : MusicKeyAudioFeaturesBase
     public long? DestinationFolderId { get; set; }
     public List<DeezSpoTag.Services.Download.Fallback.FallbackPlanStep> FallbackPlan { get; set; } = new();
     public List<DeezSpoTag.Services.Download.Fallback.FallbackAttempt> FallbackHistory { get; set; } = new();
+
+    /// <summary>
+    /// The retry generation this payload is currently executing. Each automatic retry
+    /// bumps it; fallback-attempt diagnostics of earlier generations are retained for
+    /// diagnosis while the current walk records and decides from its own generation only.
+    /// </summary>
+    public int RetryGeneration { get; set; }
     public string ResolutionStatus { get; set; } = "";
     public DateTimeOffset? ResolvedAtUtc { get; set; }
     public string ResolvedEngine { get; set; } = "";
@@ -143,6 +172,7 @@ public abstract class EngineQueueItemBase : MusicKeyAudioFeaturesBase
             ["autoIndex"] = AutoIndex,
             ["fallbackPlan"] = FallbackPlan,
             ["fallbackHistory"] = FallbackHistory,
+            ["retryGeneration"] = RetryGeneration,
             ["sourceSettingsSnapshot"] = SourceSettingsSnapshot,
             ["resolutionStatus"] = ResolutionStatus,
             ["resolvedAtUtc"] = ResolvedAtUtc,
@@ -157,6 +187,17 @@ public abstract class EngineQueueItemBase : MusicKeyAudioFeaturesBase
             ["appleArtistId"] = AppleArtistId,
             ["deezerArtistId"] = DeezerArtistId,
             ["spotifyArtistId"] = SpotifyArtistId,
+            // Presentation-only artwork. The existing queue-update event carries it so the browser can
+            // repaint the current row as soon as matching supplies validated catalogue artwork.
+            ["displayCoverUrl"] = DisplayCoverUrl,
+            ["displayCoverInvalidated"] = DisplayCoverInvalidated,
+            ["youtubeMusicId"] = YouTubeMusicId,
+            ["youtubeMusicUrl"] = YouTubeMusicUrl,
+            ["originalYouTubeMusicId"] = OriginalYouTubeMusicId,
+            ["originalYouTubeMusicUrl"] = OriginalYouTubeMusicUrl,
+            ["resolvedYouTubeSongId"] = ResolvedYouTubeSongId,
+            ["resolvedYouTubeSongUrl"] = ResolvedYouTubeSongUrl,
+            ["resolvedYouTubeSongDurationMs"] = ResolvedYouTubeSongDurationMs,
             ["appleAlbumId"] = AppleAlbumId,
             ["appleAlbumName"] = AppleAlbumName,
             ["appleArtistName"] = AppleArtistName,

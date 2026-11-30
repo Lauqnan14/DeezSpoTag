@@ -849,10 +849,15 @@ public sealed class LyricsServicePrivateHelpersTest
     [InlineData("both", "both")]
     [InlineData("richlyrics", "both")]
     [InlineData("unknown-format", "both")]
-    public void NormalizeLyricsOutputFormat_NormalizesExpectedValues(string value, string expected)
+    public void ParseLyricsOutputFormats_NormalizesExpectedValues(string value, string expected)
     {
-        var actual = InvokeStatic<string>("NormalizeLyricsOutputFormat", value);
-        Assert.Equal(expected, actual);
+        var actual = InvokeStatic<HashSet<string>>("ParseLyricsOutputFormats", value);
+        var expectedFormats = (expected == "both"
+            ? new[] { "lrc", "ttml" }
+            : expected.Split(',')).ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        Assert.Equal(expectedFormats.Count, actual.Count);
+        Assert.All(expectedFormats, format => Assert.Contains(format, actual));
     }
 
     [Fact]
@@ -2558,7 +2563,7 @@ public sealed class LyricsServicePrivateHelpersTest
         Assert.Equal("ke", await catalog.GetAccountStorefrontAsync(new string('t', 60), CancellationToken.None));
         Assert.Equal(active, await (Task<bool?>)method!.Invoke(catalog, [new string('t', 60), CancellationToken.None])!);
         Assert.Equal(active, await (Task<bool?>)method.Invoke(catalog, [new string('t', 60), CancellationToken.None])!);
-        Assert.Equal(1, factory.Requests.Count);
+        Assert.Single(factory.Requests);
     }
 
     [Theory]
@@ -2722,7 +2727,9 @@ public sealed class LyricsServicePrivateHelpersTest
         try
         {
             var result = await service.ResolveLyricsWithDetailsAsync(track, settings, null, null, CancellationToken.None);
-            Assert.Equal(expected, Assert.Single(result.ProviderOutcomes).Status);
+            var outcomes = result.ProviderOutcomes;
+            Assert.NotNull(outcomes);
+            Assert.Equal(expected, Assert.Single(outcomes).Status);
             if (status == 200)
             {
                 Assert.True(AppleLyricsService.IsWordSyncedTtml(result.Lyrics?.TtmlLyrics));

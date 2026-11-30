@@ -472,6 +472,50 @@ public sealed class DownloadEngineArtworkHelperTest
         }
     }
 
+    /// <summary>
+    /// With artwork fallback disabled only the first configured provider may be consulted: the
+    /// matched Spotify ID is used as-is, and the later Apple/Deezer providers receive no request
+    /// (their dependencies are intentionally null here).
+    /// </summary>
+    [Fact]
+    public async Task DisabledArtworkFallback_OnlyFirstProviderReceivesARequest()
+    {
+        const string cover = "https://open.spotify.com/image/spotify-cover.jpg";
+        var settings = new DeezSpoTagSettings
+        {
+            ArtworkFallbackEnabled = false,
+            ArtworkFallbackOrder = "spotify,apple,deezer"
+        };
+        var spotify = new TestSpotifyArtworkResolver { AlbumCoverUrl = cover };
+
+        var result = await DownloadEngineArtworkHelper.ResolveStandardAudioCoverUrlsAsync(
+            new DownloadEngineArtworkHelper.StandardAudioCoverResolveRequest(
+                settings,
+                AppleCatalog: null,
+                HttpClientFactory: null,
+                SpotifyArtworkResolver: spotify,
+                DeezerClient: null,
+                AppleId: "apple-1",
+                Title: "Song",
+                Artist: "Artist",
+                Album: "Album",
+                CollectionType: "track",
+                DeezerId: "3466216111",
+                PayloadCover: null,
+                Isrc: "USAAA1234567",
+                Logger: NullLogger.Instance)
+            {
+                SpotifyId = "spotify-1"
+            },
+            CancellationToken.None);
+
+        Assert.Equal(1, spotify.AlbumCoverCalls);
+        Assert.Equal("spotify-1", spotify.LastAlbumCoverTrackId);
+        Assert.Equal(0, spotify.ArtistIdCalls);
+        Assert.Equal(0, spotify.TrackCalls);
+        Assert.Contains(cover, result);
+    }
+
     private sealed class TestSpotifyArtworkResolver : ISpotifyArtworkResolver
     {
         public string? AlbumCoverUrl { get; init; }
@@ -481,13 +525,19 @@ public sealed class DownloadEngineArtworkHelperTest
         public int ArtistIdCalls { get; private set; }
         public int TrackCalls { get; private set; }
         public int NameCalls { get; private set; }
+        public int AlbumCoverCalls { get; private set; }
+        public string? LastAlbumCoverTrackId { get; private set; }
 
         public Task<string?> ResolveAlbumCoverUrlAsync(
             string? spotifyTrackId,
             CancellationToken cancellationToken,
             string? requestedAlbumTitle = null,
             bool rejectCompilationAlbumCandidate = false)
-            => Task.FromResult(AlbumCoverUrl);
+        {
+            AlbumCoverCalls++;
+            LastAlbumCoverTrackId = spotifyTrackId;
+            return Task.FromResult(AlbumCoverUrl);
+        }
 
         public Task<string?> ResolveArtistImageUrlAsync(string? spotifyTrackId, CancellationToken cancellationToken)
         {

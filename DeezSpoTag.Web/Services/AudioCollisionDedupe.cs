@@ -305,14 +305,7 @@ internal static class AudioCollisionDedupe
 
         try
         {
-            var startInfo = new ProcessStartInfo
-            {
-                FileName = FfmpegExecutablePath,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                UseShellExecute = false,
-                CreateNoWindow = true
-            };
+            var startInfo = FfmpegProcessFactory.CreateReadProcess(FfmpegExecutablePath);
             startInfo.ArgumentList.Add("-v");
             startInfo.ArgumentList.Add("error");
             startInfo.ArgumentList.Add("-i");

@@ -39,34 +39,16 @@ public static class EngineLinkParser
     }
 
     public static string? TryExtractQobuzTrackId(string? sourceUrl)
-    {
-        if (string.IsNullOrWhiteSpace(sourceUrl)
-            || !Uri.TryCreate(sourceUrl, UriKind.Absolute, out var parsed)
-            || !IsHostOrSubdomain(parsed.Host, "qobuz.com"))
-        {
-            return null;
-        }
-
-        var segments = parsed.AbsolutePath.Split('/', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-        for (var i = 0; i < segments.Length - 1; i++)
-        {
-            if (!segments[i].Equals("track", StringComparison.OrdinalIgnoreCase))
-            {
-                continue;
-            }
-
-            var candidate = Uri.UnescapeDataString(segments[i + 1]).Trim();
-            return string.IsNullOrWhiteSpace(candidate) ? null : candidate;
-        }
-
-        return null;
-    }
+        => ExtractTrackIdFromPath(sourceUrl, "qobuz.com", static candidate => !string.IsNullOrWhiteSpace(candidate));
 
     public static string? TryExtractTidalTrackId(string? sourceUrl)
+        => ExtractTrackIdFromPath(sourceUrl, "tidal.com", static candidate => candidate.All(char.IsDigit));
+
+    private static string? ExtractTrackIdFromPath(string? sourceUrl, string domain, Func<string, bool> isValid)
     {
         if (string.IsNullOrWhiteSpace(sourceUrl)
             || !Uri.TryCreate(sourceUrl, UriKind.Absolute, out var parsed)
-            || !IsHostOrSubdomain(parsed.Host, "tidal.com"))
+            || !IsHostOrSubdomain(parsed.Host, domain))
         {
             return null;
         }
@@ -80,7 +62,7 @@ public static class EngineLinkParser
             }
 
             var candidate = Uri.UnescapeDataString(segments[i + 1]).Trim();
-            return candidate.All(char.IsDigit) ? candidate : null;
+            return isValid(candidate) ? candidate : null;
         }
 
         return null;
@@ -128,59 +110,40 @@ public static class EngineLinkParser
             return null;
         }
 
-        foreach (var value in query.TrimStart('?').Split('&', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+        var value = query.TrimStart('?').Split('&', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
             .Select(part => part.Split('=', 2, StringSplitOptions.TrimEntries))
             .Where(pieces => pieces.Length == 2)
             .Select(pieces => (Key: Uri.UnescapeDataString(pieces[0]), Raw: pieces[1]))
             .Where(pair => pair.Key.Equals("trackAsin", StringComparison.OrdinalIgnoreCase)
                 || pair.Key.Equals("asin", StringComparison.OrdinalIgnoreCase))
-            .Select(pair => Uri.UnescapeDataString(pair.Raw).Trim()))
-        {
-            return string.IsNullOrWhiteSpace(value) ? null : value;
-        }
-
-        return null;
+            .Select(pair => Uri.UnescapeDataString(pair.Raw).Trim())
+            .FirstOrDefault();
+        return string.IsNullOrWhiteSpace(value) ? null : value;
     }
 
     private static string? TryExtractAmazonTrackIdFromPath(string path)
     {
         var segments = path.Split('/', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-        for (var i = 0; i < segments.Length - 1; i++)
-        {
-            if (segments[i].Equals("track", StringComparison.OrdinalIgnoreCase)
-                || segments[i].Equals("tracks", StringComparison.OrdinalIgnoreCase))
-            {
-                var value = Uri.UnescapeDataString(segments[i + 1]).Trim();
-                return string.IsNullOrWhiteSpace(value) ? null : value;
-            }
-        }
-
-        return null;
-    }
-
-    public static string? TryExtractDeezerTrackId(string? sourceUrl)
-    {
-        if (string.IsNullOrWhiteSpace(sourceUrl)
-            || !Uri.TryCreate(sourceUrl, UriKind.Absolute, out var parsed)
-            || !IsHostOrSubdomain(parsed.Host, "deezer.com"))
+        var track = segments
+            .Select((segment, index) => (Segment: (string?)segment, Index: index))
+            .FirstOrDefault(candidate => candidate.Index < segments.Length - 1
+                && IsTrackPathSegment(candidate.Segment));
+        if (!IsTrackPathSegment(track.Segment))
         {
             return null;
         }
 
-        var segments = parsed.AbsolutePath.Split('/', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-        for (var i = 0; i < segments.Length - 1; i++)
-        {
-            if (!segments[i].Equals("track", StringComparison.OrdinalIgnoreCase))
-            {
-                continue;
-            }
-
-            var candidate = Uri.UnescapeDataString(segments[i + 1]).Trim();
-            return candidate.All(char.IsDigit) && candidate != "0" ? candidate : null;
-        }
-
-        return null;
+        var value = Uri.UnescapeDataString(segments[track.Index + 1]).Trim();
+        return string.IsNullOrWhiteSpace(value) ? null : value;
     }
+
+    private static bool IsTrackPathSegment(string? segment)
+        => segment is not null
+            && (segment.Equals("track", StringComparison.OrdinalIgnoreCase)
+                || segment.Equals("tracks", StringComparison.OrdinalIgnoreCase));
+
+    public static string? TryExtractDeezerTrackId(string? sourceUrl)
+        => ExtractTrackIdFromPath(sourceUrl, "deezer.com", static candidate => candidate.All(char.IsDigit) && candidate != "0");
 
     private static bool IsHostOrSubdomain(string host, string domain)
         => host.Equals(domain, StringComparison.OrdinalIgnoreCase)

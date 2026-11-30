@@ -236,4 +236,70 @@ public sealed class QueuePreResolutionPayloadTest
         Assert.False(QueuePreResolutionPayload.IsFailedOnCooldown(payload, TimeSpan.FromSeconds(10), now));
     }
 
+    [Fact]
+    public void FailedResolution_PreservesAcceptedIdentityEvidenceWithoutResolvingAudio()
+    {
+        var payload = new JsonObject
+        {
+            ["Engine"] = "qobuz",
+            ["Quality"] = "7"
+        };
+        var result = new QueuePreResolutionPayload.ResolutionResult(
+            "qobuz", null, null, null, null, "audio unavailable",
+            Isrc: "QT3F22565438",
+            DeezerId: "359542303",
+            SpotifyId: "spotify-track",
+            AppleId: "386702322",
+            AppleAlbumName: "Come Over (Major Riddim)",
+            AppleArtistName: "Lutan Fyah",
+            AppleIsrc: "US4R31007646",
+            AppleDurationMs: 191797,
+            QobuzId: "123",
+            TidalId: "456",
+            AmazonId: "B0TEST1234");
+
+        // Exact failed-path operation order, with the shared identity-only writer added.
+        QueuePreResolutionPayload.ApplyIdentityEvidence(payload, result);
+        QueuePreResolutionPayload.ApplyHistory(payload, result);
+        QueuePreResolutionPayload.ApplyFailed(payload, result.Error!, DateTimeOffset.UtcNow);
+
+        Assert.Equal("386702322", payload["AppleId"]?.ToString());
+        Assert.Equal("386702322", payload["appleId"]?.ToString());
+        Assert.Equal("US4R31007646", payload["AppleIsrc"]?.ToString());
+        Assert.Equal("Come Over (Major Riddim)", payload["AppleAlbumName"]?.ToString());
+        Assert.Equal("191797", payload["AppleDurationMs"]?.ToString());
+        Assert.Equal("spotify-track", payload["SpotifyId"]?.ToString());
+        Assert.Equal("359542303", payload["DeezerId"]?.ToString());
+        Assert.Equal("123", payload["QobuzId"]?.ToString());
+        Assert.Equal("456", payload["TidalId"]?.ToString());
+        Assert.Equal("B0TEST1234", payload["AmazonId"]?.ToString());
+        Assert.Equal(QueuePreResolutionPayload.Failed, QueuePreResolutionPayload.ReadStatus(payload));
+        Assert.Equal("audio unavailable", payload["ResolutionError"]?.ToString());
+        Assert.Equal("qobuz", payload["Engine"]?.ToString());
+        Assert.Equal("7", payload["Quality"]?.ToString());
+        Assert.Null(QueuePreResolutionPayload.ReadResolvedAt(payload));
+    }
+
+    [Fact]
+    public void RepeatedGenerationsDoNotDeduplicateEachOther()
+    {
+        var payload = new JsonObject();
+        var previous = new FallbackAttempt("step-0", "skipped", "identity_unresolved",
+            "qobuz quality=7: qobuz-unresolved", Generation: 10);
+        var history = new List<FallbackAttempt> { previous };
+        payload["FallbackHistory"] = System.Text.Json.JsonSerializer.SerializeToNode(history);
+
+        var result = new QueuePreResolutionPayload.ResolutionResult(
+            "qobuz", null, null, null, null, "still missing",
+            FallbackHistory: [new FallbackAttempt("step-0", "skipped", "identity_unresolved",
+                "qobuz quality=7: qobuz-unresolved", Generation: 11)]);
+        QueuePreResolutionPayload.ApplyHistory(payload, result);
+
+        var persisted = System.Text.Json.JsonSerializer.Deserialize<List<FallbackAttempt>>(
+            payload["FallbackHistory"]!.ToJsonString())!;
+        Assert.Equal(2, persisted.Count);
+        Assert.Contains(persisted, attempt => attempt.Generation == 10);
+        Assert.Contains(persisted, attempt => attempt.Generation == 11);
+    }
+
 }

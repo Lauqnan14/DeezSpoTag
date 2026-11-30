@@ -1,9 +1,11 @@
 using DeezSpoTag.Services.Download.Soulseek;
 using DeezSpoTag.Services.Download.Queue;
 using DeezSpoTag.Services.Download.Shared;
+using DeezSpoTag.Services.Download.Shared.Models;
 using DeezSpoTag.Services.Download.Utils;
 using DeezSpoTag.Services.Library;
 using DeezSpoTag.Services.Runtime;
+using DeezSpoTag.Web.Services.Notifications;
 using DeezSpoTag.Services.Settings;
 using DeezSpoTag.Core.Models.Settings;
 using DeezSpoTag.Integrations.Plex;
@@ -223,6 +225,7 @@ public sealed class DownloadOrchestrationService : BackgroundService, IDownloadQ
     private readonly BackgroundWorkCoordinator _workCoordinator;
     private readonly DownloadQueueWakeSignal _queueWakeSignal;
     private readonly IConfiguration _configuration;
+    private readonly IDeezSpoTagListener _toastEvents;
     private readonly ILogger<DownloadOrchestrationService> _logger;
     private readonly string _enhancementSchedulePath;
     private readonly string _recentDownloadEnhancementStatePath;
@@ -273,6 +276,7 @@ public sealed class DownloadOrchestrationService : BackgroundService, IDownloadQ
     {
         _serviceProvider = serviceProvider;
         _notifications = serviceProvider.GetRequiredService<DeezSpoTag.Services.Download.Shared.Models.INotificationSink>();
+        _toastEvents = serviceProvider.GetRequiredService<IDeezSpoTagListener>();
         _queueRepository = serviceProvider.GetRequiredService<DownloadQueueRepository>();
         _queueRecoveryService = serviceProvider.GetRequiredService<DownloadQueueRecoveryService>();
         _cancellationRegistry = serviceProvider.GetRequiredService<DownloadCancellationRegistry>();
@@ -793,7 +797,7 @@ public sealed class DownloadOrchestrationService : BackgroundService, IDownloadQ
         }
         var deadlines = new List<DateTimeOffset>(3)
         {
-            now.Add(phase == OrchestrationPhase.Idle
+            now.Add(phase == OrchestrationPhase.Idle && !_retryScheduler.HasPendingRetries
                 ? IdleRecoveryRecheckDelay
                 : _orchestrationRecheckDelay)
         };
@@ -983,7 +987,10 @@ public sealed class DownloadOrchestrationService : BackgroundService, IDownloadQ
         _queueIdleSince ??= now;
     }
 
-    private async Task<bool> TryRunRetrySweepAsync(bool hasRunnableDownloads, CancellationToken cancellationToken)
+    private async Task<bool> TryRunRetrySweepAsync(
+        bool hasRunnableDownloads,
+        bool hasPendingPostDownloadEnrichment,
+        CancellationToken cancellationToken)
     {
         if (hasRunnableDownloads) return false;
         if (await PublicApiVerificationRetry.RecoverPendingAsync(_serviceProvider, cancellationToken) > 0)
@@ -994,11 +1001,14 @@ public sealed class DownloadOrchestrationService : BackgroundService, IDownloadQ
         }
         if (!await _retryScheduler.HasPendingRetriesAsync(cancellationToken)) return false;
 
-        _queueIdleSince = null;
-        SetPhase(OrchestrationPhase.RetrySweep);
+        // At the active-cycle boundary pending enrichment owns the idle countdown: tagging
+        // must complete before a later (deferred) retry cycle is admitted. A future due time
+        // is not active acquisition and must not reset the countdown or block enrichment.
+        if (_pipelineRequested && hasPendingPostDownloadEnrichment) return false;
+
         if (!await _pipelineLock.WaitAsync(0, cancellationToken))
         {
-            return true;
+            return false;
         }
 
         try
@@ -1011,8 +1021,9 @@ public sealed class DownloadOrchestrationService : BackgroundService, IDownloadQ
                 return true;
             }
 
-            _queueIdleSince = DateTimeOffset.UtcNow;
-            return true;
+            // Nothing was actually due: preserve idle-since and report no work so the
+            // orchestrator can proceed to the enrichment pipeline.
+            return false;
         }
         finally
         {
@@ -1211,14 +1222,16 @@ public sealed class DownloadOrchestrationService : BackgroundService, IDownloadQ
             DateTimeOffset.UtcNow,
             "info",
             $"Automation: resuming paused enhancement for folder(s): {string.Join(", ", resumeFolderIds)}."));
-        _notifications.Raise(
+        await _notifications.TryRaiseAsync(new NotificationRaiseContext(
             "run_resumed",
             "Enhancement run resumed",
-            $"The download pipeline settled; resuming enhancement for folder(s) {string.Join(", ", resumeFolderIds)}.",
-            "Info",
-            $"run_resumed:{string.Join(",", resumeFolderIds)}",
-            "folder",
-            resumeFolderIds.FirstOrDefault());
+            $"The download pipeline settled; resuming enhancement for folder(s) {string.Join(", ", resumeFolderIds)}.")
+        {
+            Severity = "Info",
+            DedupeKey = $"run_resumed:{string.Join(",", resumeFolderIds)}",
+            EntityType = "folder",
+            EntityId = resumeFolderIds.FirstOrDefault()
+        }, _logger);
 
         var pausedAgain = await RunEnhancementStageAsync(
             forceRunEvenIfNotDue: true,
@@ -1352,14 +1365,16 @@ public sealed class DownloadOrchestrationService : BackgroundService, IDownloadQ
                     DateTimeOffset.UtcNow,
                     WarningLogLevel,
                     $"Automation: completed download {item.QueueUuid} repeatedly lost its staging artifact ({attempts} sweep(s)); parked as blocked so the pipeline can settle."));
-                _notifications.Raise(
+                await _notifications.TryRaiseAsync(new NotificationRaiseContext(
                     "download_blocked",
                     "Download parked: staging artifact missing",
-                    $"Completed download {item.QueueUuid} lost its staging artifact before finalization and could not be recovered. It was parked as blocked.",
-                    "Warning",
-                    $"download_blocked:{item.QueueUuid}",
-                    "download",
-                    item.QueueUuid);
+                    $"Completed download {item.QueueUuid} lost its staging artifact before finalization and could not be recovered. It was parked as blocked.")
+                {
+                    Severity = "Warning",
+                    DedupeKey = $"download_blocked:{item.QueueUuid}",
+                    EntityType = "download",
+                    EntityId = item.QueueUuid
+                }, _logger);
             }
             else
             {

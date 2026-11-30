@@ -176,6 +176,18 @@ public sealed class SoundCloudIntentAndFallbackTest
     }
 
     [Fact]
+    public void TypedSoundCloudUnavailability_IsScopedConclusiveAbsence()
+    {
+        var method = typeof(EngineFallbackSearchService).GetMethod(
+            "ClassifySoundCloudFailure",
+            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!;
+
+        var classification = (string)method.Invoke(null, [new SoundCloudUnavailableException("track deleted")])!;
+
+        Assert.Equal(FallbackFailureClassifier.Unavailable, classification);
+    }
+
+    [Fact]
     public void FallbackRequestCarriesTheSoundCloudPermalinkWithoutBreakingExistingCallers()
     {
         // The new parameter is optional and trailing, so every existing construction still compiles. This

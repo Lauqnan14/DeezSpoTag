@@ -40,13 +40,20 @@ public sealed class LogForgingSanitizationTest
             => Messages.Add(formatter(state, exception) + (exception is null ? string.Empty : " :: " + exception.Message));
     }
 
-    private sealed class ProfileEnvironment(string root) : IWebHostEnvironment, DeezSpoTag.Web.Services.IAppDataRootOverride
+    private sealed class ProfileEnvironment : IWebHostEnvironment, DeezSpoTag.Web.Services.IAppDataRootOverride
     {
-        public string? AppDataRoot => root;
+        public ProfileEnvironment(string root)
+        {
+            AppDataRoot = root;
+            ContentRootPath = root;
+            WebRootPath = root;
+        }
+
+        public string? AppDataRoot { get; }
+        public string ContentRootPath { get; set; }
+        public string WebRootPath { get; set; }
         public string EnvironmentName { get; set; } = "Development";
         public string ApplicationName { get; set; } = "Tests";
-        public string ContentRootPath { get; set; } = root;
-        public string WebRootPath { get; set; } = root;
         public Microsoft.Extensions.FileProviders.IFileProvider ContentRootFileProvider { get; set; } = new Microsoft.Extensions.FileProviders.NullFileProvider();
         public Microsoft.Extensions.FileProviders.IFileProvider WebRootFileProvider { get; set; } = new Microsoft.Extensions.FileProviders.NullFileProvider();
     }

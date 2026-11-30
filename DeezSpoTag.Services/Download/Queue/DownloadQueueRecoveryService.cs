@@ -7,6 +7,8 @@ namespace DeezSpoTag.Services.Download.Queue;
 public sealed class DownloadQueueRecoveryService
 {
     private const string FailedStatus = "failed";
+    private const string CompletedStatus = "completed";
+    private const string UpdateQueueEvent = "updateQueue";
     private int _startupPipelineDemoteDone;
     private readonly DownloadQueueRepository _queueRepository;
     private readonly DownloadCancellationRegistry _cancellationRegistry;
@@ -108,16 +110,19 @@ public sealed class DownloadQueueRecoveryService
             await _queueRepository.UpdatePayloadAsync(item.QueueUuid, rewrittenPayload, cancellationToken);
         }
 
-        _logger.LogInformation(
-            "Recovered acquired download {QueueUuid} as completed pending post-download work for destination {DestinationFolderId}.",
-            item.QueueUuid,
-            destinationFolderId);
+        if (_logger.IsEnabled(LogLevel.Information))
+        {
+            _logger.LogInformation(
+                "Recovered acquired download {QueueUuid} as completed pending post-download work for destination {DestinationFolderId}.",
+                item.QueueUuid,
+                destinationFolderId);
+        }
         _runtime.ActivityLog.Info(
             $"Download recovered after restart: {item.QueueUuid} pending enrichment/move for destination {destinationFolderId}.");
-        _runtime.Listener.Send("updateQueue", new
+        _runtime.Listener.Send(UpdateQueueEvent, new
         {
             uuid = item.QueueUuid,
-            status = "completed",
+            status = CompletedStatus,
             error = default(string)
         });
         return true;
@@ -232,7 +237,7 @@ public sealed class DownloadQueueRecoveryService
             {
                 _cancellationRegistry.Cancel(item.QueueUuid);
                 _runtime.ActivityLog.Warn($"Download acquisition stalled (engine={engine}): {item.QueueUuid} {message}");
-                _runtime.Listener.Send("updateQueue", new
+                _runtime.Listener.Send(UpdateQueueEvent, new
                 {
                     uuid = item.QueueUuid,
                     error = message
@@ -292,17 +297,15 @@ public sealed class DownloadQueueRecoveryService
         }
     }
 
-    private sealed record AcquisitionSnapshot
-    {
-        public bool AudioAcquired { get; init; }
-        public double Progress { get; init; }
-        public int Downloaded { get; init; }
-        public double TotalSize { get; init; }
-        public string? FilePath { get; init; }
-        public string? AcquisitionStage { get; init; }
-        public string? AcquisitionProvider { get; init; }
-        public DateTimeOffset? AcquisitionStageUpdatedUtc { get; init; }
-    }
+    private sealed record AcquisitionSnapshot(
+        bool AudioAcquired,
+        double Progress,
+        int Downloaded,
+        double TotalSize,
+        string? FilePath,
+        string? AcquisitionStage,
+        string? AcquisitionProvider,
+        DateTimeOffset? AcquisitionStageUpdatedUtc);
 
     private async Task RecoverRunningItemsOlderThanAsync(
         TimeSpan age,
@@ -355,7 +358,7 @@ public sealed class DownloadQueueRecoveryService
             item.UpdatedAt);
         _runtime.ActivityLog.Warn($"Download stalled: {item.QueueUuid} engine={engine} progress={item.Progress ?? 0:0.#}");
         _cancellationRegistry.Cancel(item.QueueUuid);
-        _runtime.Listener.Send("updateQueue", new
+        _runtime.Listener.Send(UpdateQueueEvent, new
         {
             uuid = item.QueueUuid,
             error = message
@@ -383,7 +386,7 @@ public sealed class DownloadQueueRecoveryService
             FailedStatus,
             message,
             cancellationToken: CancellationToken.None);
-        _runtime.Listener.Send("updateQueue", new
+        _runtime.Listener.Send(UpdateQueueEvent, new
         {
             uuid = queueUuid,
             status = FailedStatus,

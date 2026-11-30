@@ -1,4 +1,5 @@
 using System.Collections.Generic;
+using DeezSpoTag.Services.Download.Fallback;
 
 namespace DeezSpoTag.Services.Download.Identity;
 
@@ -21,7 +22,24 @@ public sealed record TrackIdentityResolutionRequest(
     string? Language = null,
     string? MediaUserToken = null,
     string? PreferredReleaseType = null,
-    IReadOnlyCollection<string>? RequiredPlatforms = null);
+    IReadOnlyCollection<string>? RequiredPlatforms = null,
+    string? YouTubeMusicId = null,
+    string? YouTubeMusicUrl = null,
+    /// <summary>
+    ///     The YouTube Music SONG entry resolved for a selected video, carried separately from the
+    ///     original selection so retries and restarts can reuse a trusted saved answer.
+    /// </summary>
+    string? ResolvedYouTubeSongId = null,
+    string? ResolvedYouTubeSongUrl = null,
+    int? ResolvedYouTubeSongDurationMs = null,
+    /// <summary>
+    ///     Set only by trusted queue reconstruction. A browser-supplied download request never
+    ///     supplies this, so a forged song identity cannot be injected through the request body.
+    /// </summary>
+    bool TrustPersistedSongIdentity = false,
+    /// <summary>The exact item the reader selected; preserved as provenance, never as the matrix identity.</summary>
+    string? OriginalYouTubeMusicId = null,
+    string? OriginalYouTubeMusicUrl = null);
 
 public sealed record PlatformIdentityCandidate(
     string Platform,
@@ -31,7 +49,53 @@ public sealed record PlatformIdentityCandidate(
     bool Accepted,
     string? Reason = null,
     double Score = 0d,
-    string? CoverUrl = null);
+    string? CoverUrl = null,
+    /// <summary>
+    /// Shared classifier class of a failed lookup, when the operational cause is known. A
+    /// clean unresolved result keeps this null so absence verdicts can never borrow it.
+    /// </summary>
+    string? FailureClass = null,
+    /// <summary>The HTTP status the lookup observed, when a status was the cause.</summary>
+    int? HttpStatusCode = null,
+    /// <summary>The outcome of the provider lookup, when the adapter can establish it.</summary>
+    EngineLookupStatus? LookupStatus = null,
+    /// <summary>Per-route completion evidence; null means legacy/unknown, never completed absence.</summary>
+    IReadOnlyList<LookupRouteEvidence>? LookupEvidence = null);
+
+/// <summary>Why a returned candidate was not accepted, without changing acceptance rules.</summary>
+public enum LookupCandidateDisposition
+{
+    Accepted,
+    DefinitivelyDifferent,
+    Unresolved
+}
+
+/// <summary>A sanitized per-candidate verdict from an unchanged native recording validator.</summary>
+public sealed record LookupCandidateEvidence(
+    string RouteKey,
+    string? ProviderId,
+    LookupCandidateDisposition Disposition,
+    string Reason);
+
+/// <summary>Evidence for one native provider route within a single lookup invocation.</summary>
+public sealed record LookupRouteEvidence(
+    string RouteKey,
+    bool RequiredForNegative,
+    bool Completed,
+    bool Exhausted,
+    string? FailureClass = null,
+    int? HttpStatusCode = null,
+    string? Detail = null,
+    /// <summary>Provider-supplied retry-after instant, when the response carried one.</summary>
+    DateTimeOffset? RetryAfterUtc = null,
+    /// <summary>Per-candidate verdicts from the unchanged validator; never acceptance rules.</summary>
+    IReadOnlyList<LookupCandidateEvidence>? Candidates = null);
+
+/// <summary>A provider lookup result that carries value and per-route completion evidence together.</summary>
+public sealed record CatalogLookupResult<T>(
+    T? Value,
+    IReadOnlyList<LookupRouteEvidence> Evidence,
+    Exception? Failure = null) where T : class;
 
 public sealed record TrackIdentityResolution(
     string? Title,
@@ -56,7 +120,15 @@ public sealed record TrackIdentityResolution(
     string? TidalUrl,
     string? AmazonId,
     string? AmazonUrl,
-    IReadOnlyList<PlatformIdentityCandidate> Candidates)
+    IReadOnlyList<PlatformIdentityCandidate> Candidates,
+    string? YouTubeMusicId = null,
+    string? YouTubeMusicUrl = null,
+    /// <summary>The validated YouTube Music song/art-track entry used for this recording.</summary>
+    string? ResolvedYouTubeSongId = null,
+    string? ResolvedYouTubeSongUrl = null,
+    int? ResolvedYouTubeSongDurationMs = null,
+    string? OriginalYouTubeMusicId = null,
+    string? OriginalYouTubeMusicUrl = null)
 {
     public static TrackIdentityResolution Empty(TrackIdentityResolutionRequest request)
         => new(
@@ -82,7 +154,14 @@ public sealed record TrackIdentityResolution(
             null,
             request.AmazonId,
             null,
-            Array.Empty<PlatformIdentityCandidate>());
+            Array.Empty<PlatformIdentityCandidate>(),
+            request.YouTubeMusicId,
+            request.YouTubeMusicUrl,
+            request.ResolvedYouTubeSongId,
+            request.ResolvedYouTubeSongUrl,
+            request.ResolvedYouTubeSongDurationMs,
+            request.OriginalYouTubeMusicId,
+            request.OriginalYouTubeMusicUrl);
 }
 
 public interface ITrackIdentityResolver

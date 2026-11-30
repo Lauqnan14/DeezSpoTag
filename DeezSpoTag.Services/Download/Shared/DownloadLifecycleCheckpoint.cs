@@ -133,43 +133,48 @@ internal static class DownloadLifecycleCheckpoint
         await repository.UpdatePayloadAsync(queueUuid, JsonSerializer.Serialize(payload), cancellationToken);
     }
 
+    internal sealed record DownloadFinalizationFailureContext(
+        DownloadQueueRepository Repository,
+        DownloadRetryScheduler RetryScheduler,
+        IDeezSpoTagListener Listener,
+        string QueueUuid,
+        string Engine,
+        EngineQueueItemBase Payload,
+        DownloadFinalizationException Failure);
+
     public static async Task PersistFinalizationFailureAsync(
-        DownloadQueueRepository repository,
-        DownloadRetryScheduler retryScheduler,
-        IDeezSpoTagListener listener,
-        string queueUuid,
-        string engine,
-        EngineQueueItemBase payload,
-        DownloadFinalizationException failure,
+        DownloadFinalizationFailureContext context,
         CancellationToken cancellationToken)
     {
         var retryAt = DateTimeOffset.UtcNow.AddSeconds(15);
-        payload.FinalizationStage = failure.Stage;
-        payload.FinalizationError = failure.OriginalMessage;
-        payload.FinalizationInnerError = failure.GetBaseException().Message;
-        payload.FinalizationRetryAtUtc = retryAt;
-        if (string.Equals(failure.Stage, DownloadFinalizationStage.ArtworkPrefetch, StringComparison.Ordinal))
+        context.Payload.FinalizationStage = context.Failure.Stage;
+        context.Payload.FinalizationError = context.Failure.OriginalMessage;
+        context.Payload.FinalizationInnerError = context.Failure.GetBaseException().Message;
+        context.Payload.FinalizationRetryAtUtc = retryAt;
+        if (string.Equals(context.Failure.Stage, DownloadFinalizationStage.ArtworkPrefetch, StringComparison.Ordinal))
         {
-            payload.PrefetchedArtworkError = failure.OriginalMessage;
+            // Keep the artwork operation's immediate context while the general finalization
+            // fields retain the underlying cause used for diagnostics and resume decisions.
+            context.Payload.PrefetchedArtworkError = context.Failure.Message;
         }
 
-        await repository.UpdatePayloadAsync(queueUuid, JsonSerializer.Serialize(payload), cancellationToken);
-        var scheduled = await retryScheduler.ScheduleRetryAsync(queueUuid, engine, failure.UserMessage, cancellationToken);
+        await context.Repository.UpdatePayloadAsync(context.QueueUuid, JsonSerializer.Serialize(context.Payload), cancellationToken);
+        var scheduled = await context.RetryScheduler.ScheduleRetryAsync(context.QueueUuid, context.Engine, context.Failure.UserMessage, cancellationToken);
         if (!scheduled)
         {
-            await repository.UpdateStatusAsync(
-                queueUuid,
+            await context.Repository.UpdateStatusAsync(
+                context.QueueUuid,
                 "failed",
-                failure.UserMessage,
+                context.Failure.UserMessage,
                 cancellationToken: cancellationToken);
         }
-        listener.Send("updateQueue", new
+        context.Listener.Send("updateQueue", new
         {
-            uuid = queueUuid,
+            uuid = context.QueueUuid,
             status = scheduled ? "retry_waiting" : "failed",
-            error = failure.UserMessage,
-            audioAcquired = payload.AudioAcquired,
-            finalizationStage = failure.Stage,
+            error = context.Failure.UserMessage,
+            audioAcquired = context.Payload.AudioAcquired,
+            finalizationStage = context.Failure.Stage,
             finalizationRetryAtUtc = retryAt
         });
     }

@@ -384,7 +384,7 @@ public class LyricsCapabilityRoundTest
         => Invoke<bool>("IsRoundSatisfied", round, lyrics);
 
     private static IReadOnlyList<string> FilterRoundProviders(LyricsRoundPlan round, IReadOnlyCollection<string> attempted)
-        => Invoke<IReadOnlyList<string>>("FilterRoundProviders", round, attempted);
+        => Invoke<IReadOnlyList<string>>("FilterRoundProviders", round, attempted.ToList());
 
     private static TimeSpan ResolveTimeout(DeezSpoTagSettings settings)
         => Invoke<TimeSpan>("ResolvePublicLyricsTimeout", settings);
