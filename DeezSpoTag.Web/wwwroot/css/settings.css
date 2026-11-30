@@ -522,7 +522,8 @@
     cursor: pointer;
 }
 
-.checkbox-item input[type="checkbox"] {
+.checkbox-item input[type="checkbox"],
+.checkbox-item input[type="radio"] {
     width: 16px;
     height: 16px;
     margin: 0;
@@ -541,6 +542,11 @@
 .checkbox-item:hover {
     background: var(--bg-quaternary);
     border-color: var(--border-accent);
+}
+
+.checkbox-item:has(input[type="radio"]:checked) {
+    border-color: color-mix(in srgb, var(--primary-color) 55%, var(--border-secondary));
+    background: color-mix(in srgb, var(--primary-color) 12%, var(--bg-tertiary));
 }
 
 /* Daily Recommendations: one row per source, checkbox + track count together. */

@@ -143,17 +143,7 @@ public sealed class NavidromeApiClient
             libraryId: null,
             cancellationToken,
             throwOnFailure: true);
-        return page
-            .Where(static song => !string.IsNullOrWhiteSpace(song.Id))
-            .Select(song => new NavidromeAudioTrack(
-                song.Id!,
-                song.Title ?? string.Empty,
-                song.Artist ?? string.Empty,
-                song.Duration.HasValue ? (int)Math.Round(song.Duration.Value * 1000d) : null,
-                ResolveNativeSongPath(song.LibraryPath, song.Path),
-                song.LibraryId?.ToString(System.Globalization.CultureInfo.InvariantCulture),
-                song.Size))
-            .ToList();
+        return MapNativeSongsToAudioTracks(page);
     }
 
     public async Task<List<NavidromeAudioTrack>> GetLibraryTracksAsync(
@@ -178,7 +168,11 @@ public sealed class NavidromeApiClient
             libraryId: null,
             cancellationToken,
             throwOnFailure: true);
-        return page
+        return MapNativeSongsToAudioTracks(page);
+    }
+
+    private static List<NavidromeAudioTrack> MapNativeSongsToAudioTracks(IEnumerable<NavidromeNativeSong> page)
+        => page
             .Where(static song => !string.IsNullOrWhiteSpace(song.Id))
             .Select(song => new NavidromeAudioTrack(
                 song.Id!,
@@ -189,7 +183,6 @@ public sealed class NavidromeApiClient
                 song.LibraryId?.ToString(System.Globalization.CultureInfo.InvariantCulture),
                 song.Size))
             .ToList();
-    }
 
     public Task<List<NavidromeHistoryItem>> GetPlayHistoryAsync(
         string serverUrl,

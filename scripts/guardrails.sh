@@ -338,7 +338,7 @@ if [[ "$MODE" == "changed" ]]; then
       *Spotify*) add_tests_matching '^Spotify' ;;
       *Lyrics*|*lyrics*) add_tests_matching '(Lyrics|Lrc|Ttml)' ;;
       *Download/Queue/*|*VerificationRetry*|*PublicApiVerification*|*DownloadIntent*|*DownloadOrchestration*|*DownloadQueueEnqueue*|*DownloadApiController*)
-        add_tests_matching '(DownloadQueue|DownloadIntent|VerificationRetry|EngineFallback|PublicApiDownload|PublicDownloadProvider|LogForgingSanitization|DownloadFailureSummaryBuilder)' ;;
+        add_tests_matching '(DownloadQueue|DownloadIntent|VerificationRetry|EngineFallback|PublicApiDownload|PublicDownloadProvider|LogForgingSanitization|DownloadFailureSummaryBuilder|DownloadWorkloadWindow)' ;;
       *Download/Fallback/*) add_tests_matching '(Fallback|DownloadIntent)' ;;
       *Download/Apple/*) add_tests_matching '^Apple' ;;
       *Download/Tidal/*|*TidalCatalog*) add_tests_matching '^Tidal' ;;

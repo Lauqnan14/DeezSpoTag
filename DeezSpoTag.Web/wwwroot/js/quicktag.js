@@ -143,7 +143,6 @@
     const TAG_SOURCE_PROVIDERS = {
         spotify: "Spotify",
         deezer: "Deezer",
-        boomplay: "Boomplay",
         apple: "Apple Music",
         shazam: "Shazam",
         musicbrainz: "MusicBrainz",

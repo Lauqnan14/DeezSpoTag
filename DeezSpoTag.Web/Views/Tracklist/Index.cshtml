@@ -1025,20 +1025,7 @@
     opacity: 0.55;
 }
 
-.track-quick-download-btn {
-    width: 32px;
-    height: 32px;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    border-radius: 8px;
-    border: 1px solid color-mix(in srgb, var(--primary-color) 42%, transparent);
-    background: color-mix(in srgb, var(--primary-color) 12%, transparent);
-    color: var(--primary-color);
-    cursor: pointer;
-    transition: background-color 0.2s ease, border-color 0.2s ease, color 0.2s ease, opacity 0.2s ease;
-}
-
+    @await Html.PartialAsync("_TrackQuickDownloadStyles")
 .track-quick-download-btn .material-icons {
     font-size: 19px;
     line-height: 1;
@@ -1601,7 +1588,6 @@ const radioType = '@Html.Raw(ViewData["RadioType"] ?? "")';
 const radioValue = '@Html.Raw(ViewData["RadioValue"] ?? "")';
 const recommendationType = '@Html.Raw(ViewData["RecommendationType"] ?? "")';
 const recommendationValue = '@Html.Raw(ViewData["RecommendationValue"] ?? "")';
-const activitiesDownloadsTabHref = '/Activities?tab=downloads-content';
 const downloadActions = document.getElementById('download-actions');
 const stereoDestinationSelect = document.getElementById('downloadDestinationTracklist');
 const stereoDestinationLabel = document.getElementById('downloadDestinationStereoLabel');
@@ -4723,6 +4709,24 @@ function getTracklistPlaybackFacade() {
     return facade;
 }
 
+function appendCommonDurableResolveQuery(qs, current) {
+    if (current.title) {
+        qs.set('title', current.title);
+    }
+    if (current.artist) {
+        qs.set('artist', current.artist);
+    }
+    if (current.album) {
+        qs.set('album', current.album);
+    }
+    if (current.isrc) {
+        qs.set('isrc', current.isrc);
+    }
+    if (current.durationMs && Number.isFinite(current.durationMs) && current.durationMs > 0) {
+        qs.set('durationMs', String(current.durationMs));
+    }
+}
+
 function buildExternalDeezerResolveQuery(current, source) {
     const qs = new URLSearchParams();
     qs.set('url', current.link);
@@ -4741,21 +4745,7 @@ function buildExternalDeezerResolveQuery(current, source) {
     if (current.amazonId) {
         qs.set('amazonId', current.amazonId);
     }
-    if (current.title) {
-        qs.set('title', current.title);
-    }
-    if (current.artist) {
-        qs.set('artist', current.artist);
-    }
-    if (current.album) {
-        qs.set('album', current.album);
-    }
-    if (current.isrc) {
-        qs.set('isrc', current.isrc);
-    }
-    if (current.durationMs && Number.isFinite(current.durationMs) && current.durationMs > 0) {
-        qs.set('durationMs', String(current.durationMs));
-    }
+    appendCommonDurableResolveQuery(qs, current);
     return qs;
 }
 
@@ -4765,21 +4755,7 @@ function buildBoomplayDurableResolveQuery(current) {
     if (current.boomplayId) {
         qs.set('boomplayId', current.boomplayId);
     }
-    if (current.title) {
-        qs.set('title', current.title);
-    }
-    if (current.artist) {
-        qs.set('artist', current.artist);
-    }
-    if (current.album) {
-        qs.set('album', current.album);
-    }
-    if (current.isrc) {
-        qs.set('isrc', current.isrc);
-    }
-    if (current.durationMs && Number.isFinite(current.durationMs) && current.durationMs > 0) {
-        qs.set('durationMs', String(current.durationMs));
-    }
+    appendCommonDurableResolveQuery(qs, current);
     return qs;
 }
 
@@ -7518,6 +7494,22 @@ function showTracklistToast(message, type = 'info', options = {}) {
     window.DeezSpoTagDownload.showNotification(message, type, options);
 }
 
+// Pages only supply structured outcomes. Interpretation, counting, wording, severity and the
+// single View Downloads confirmation all belong to the shared download client.
+function presentTracklistQueueResults(downloader, outcomes, context = {}) {
+    const presenter = downloader?.presentQueueResults;
+    if (typeof presenter === 'function') {
+        presenter.call(downloader, outcomes, {
+            engine: context.engine || '',
+            sourceService: context.sourceService || context.engine || '',
+            linkType: context.linkType || context.engine || '',
+            url: context.url || ''
+        });
+        return;
+    }
+    showTracklistToast('No tracks were queued.', 'warning');
+}
+
 function formatTracklistDescription(text) {
     if (!text) {
         return '';
@@ -7709,9 +7701,7 @@ async function downloadEpisodeTracks(trackElements, triggerButton) {
             downloadButton.disabled = true;
         }
 
-        let success = 0;
-        let failed = 0;
-        let alreadyQueued = 0;
+        const outcomes = [];
 
         if (downloader?.addToQueue) {
             episodeRequests.forEach((request) => {
@@ -7733,14 +7723,10 @@ async function downloadEpisodeTracks(trackElements, triggerButton) {
                         skipPending: true,
                         metadata: request.metadata
                     });
-                    if (result?.alreadyQueued) {
-                        alreadyQueued++;
+                    outcomes.push(result && typeof result === 'object' ? result : {});
+                    if (result?.alreadyQueued || result?.success
+                        || (Array.isArray(result?.downloadIds) && result.downloadIds.length > 0)) {
                         downloader.removePendingQueueItem({ url, bitrate: 0, destinationFolderId });
-                    } else if (result?.success || result?.deferred) {
-                        success++;
-                        downloader.removePendingQueueItem({ url, bitrate: 0, destinationFolderId });
-                    } else {
-                        failed++;
                     }
                     continue;
                 }
@@ -7778,34 +7764,23 @@ async function downloadEpisodeTracks(trackElements, triggerButton) {
                     }
 
                     if (response.status === 400 && /already\s+queued|already\s+in\s+queue|matching\s+track\s+is\s+already\s+in\s+queue/i.test(message)) {
-                        alreadyQueued++;
+                        outcomes.push({ alreadyQueued: true, message });
                         continue;
                     }
-                    throw new Error(message || `HTTP error! status: ${response.status}`);
+                    outcomes.push({ failed: 1, message: message || `HTTP error! status: ${response.status}` });
+                    continue;
                 }
 
                 const result = await response.json();
-                if (result?.alreadyQueued) {
-                    alreadyQueued++;
-                } else if (result?.downloadId || (Array.isArray(result?.downloadIds) && result.downloadIds.length > 0)) {
-                    success++;
-                } else if (result?.deferred) {
-                    success++;
-                } else {
-                    failed++;
-                }
+                outcomes.push(result && typeof result === 'object' ? result : {});
             } catch (error) {
-                failed++;
+                outcomes.push({ failed: 1, message: error?.message || 'Unknown error' });
             }
         }
 
-        if (success > 0) {
-            showTracklistToast(`Queued ${success} episode(s)${alreadyQueued ? ` (${alreadyQueued} already queued)` : ''}${failed ? ` (${failed} failed)` : ''}`, failed ? 'warning' : 'success');
-        } else if (alreadyQueued > 0 && failed === 0) {
-            showTracklistToast(`All ${alreadyQueued} episode(s) already queued`, 'warning');
-        } else if (failed > 0) {
-            showTracklistToast('Failed to queue episodes', 'error');
-        }
+        presentTracklistQueueResults(downloader, outcomes, {
+            engine: 'deezer', sourceService: 'deezer', linkType: 'deezer'
+        });
     } catch (error) {
         showTracklistToast(error?.message || 'Failed to queue episodes', 'error');
     } finally {
@@ -7888,11 +7863,8 @@ async function downloadTracks(trackElements, triggerButton) {
             downloadButton.innerHTML = 'Adding to queue...';
             downloadButton.disabled = true;
         }
-        let successCount = 0;
-        let queuedItemCount = 0;
-        let deferredCount = 0;
-        let alreadyQueuedCount = 0;
-        let errorCount = 0;
+        const outcomes = [];
+        let queueContext = {};
         let lastMessage = '';
         const resolveReasonCodeMessage = (reasonCode) => {
             const normalized = String(reasonCode || '').trim();
@@ -7939,8 +7911,8 @@ async function downloadTracks(trackElements, triggerButton) {
 
         if (downloader?.addToQueue) {
             const source = resolveDownloadSourceForQueue(tracklistSource, trackElements);
+            queueContext = { engine: source, sourceService: source, linkType: source };
             const requests = [];
-            let boomplayUnmatchedCount = 0;
 
             for (const trackElement of trackElements) {
                 const sourceUrl = (trackElement.dataset.trackLink || '').trim();
@@ -7983,7 +7955,7 @@ async function downloadTracks(trackElements, triggerButton) {
                     if (spotifyUrl) {
                         requests.push({ url: spotifyUrl, metadata, destinationFolderId: stereoDestinationFolderId });
                     } else {
-                        errorCount++;
+                        outcomes.push({ failed: 1, message: 'No Spotify URL available to download.' });
                     }
                     continue;
                 }
@@ -8009,7 +7981,7 @@ async function downloadTracks(trackElements, triggerButton) {
                             }
                         });
                     } else {
-                        errorCount++;
+                        outcomes.push({ failed: 1, message: 'No Apple URL available to download.' });
                     }
                     continue;
                 }
@@ -8020,7 +7992,7 @@ async function downloadTracks(trackElements, triggerButton) {
                     } else if (isrc) {
                         requests.push({ url: `isrc:${isrc}`, destinationFolderId: stereoDestinationFolderId });
                     } else {
-                        errorCount++;
+                        outcomes.push({ failed: 1, message: 'No Qobuz URL or ISRC available to download.' });
                     }
                     continue;
                 }
@@ -8040,10 +8012,8 @@ async function downloadTracks(trackElements, triggerButton) {
                             }
                         });
                     } else {
-                        boomplayUnmatchedCount++;
-                        if (!lastMessage) {
-                            lastMessage = 'Some Boomplay tracks were skipped because they are not matched to Deezer yet.';
-                        }
+                        lastMessage = 'Some Boomplay tracks were skipped because they are not matched to Deezer yet.';
+                        outcomes.push({ skipped: 1, message: lastMessage });
                     }
                     continue;
                 }
@@ -8084,13 +8054,13 @@ async function downloadTracks(trackElements, triggerButton) {
                                 }
                         });
                     } else {
-                        errorCount++;
+                        outcomes.push({ failed: 1, message: 'No source URL available to download.' });
                     }
                     continue;
                 }
 
                 lastMessage = 'Download engine removed for this source.';
-                errorCount++;
+                outcomes.push({ failed: 1, message: lastMessage });
             }
 
             if (requests.length === 0) {
@@ -8123,66 +8093,29 @@ async function downloadTracks(trackElements, triggerButton) {
                             secondaryDestinationFolderId: request.secondaryDestinationFolderId
                         }
                     );
-                    if (result?.alreadyQueued) {
-                        alreadyQueuedCount++;
+                    outcomes.push(result && typeof result === 'object' ? result : {});
+                    if (result?.alreadyQueued || result?.success || result?.deferred
+                        || (Array.isArray(result?.downloadIds) && result.downloadIds.length > 0)) {
                         downloader.removePendingQueueItem({ url: request.url, bitrate: 0, destinationFolderId: requestDestinationFolderId });
-                    } else if (result?.deferred) {
-                        deferredCount++;
-                        downloader.removePendingQueueItem({ url: request.url, bitrate: 0, destinationFolderId: requestDestinationFolderId });
-                    } else if (result?.success) {
-                        successCount += 1;
-                        // A single request can expand into several persisted queue entries; report
-                        // those persisted entries, not the requests that succeeded.
-                        queuedItemCount += Array.isArray(result.downloadIds) && result.downloadIds.length > 0
-                            ? result.downloadIds.length
-                            : 1;
-                        downloader.removePendingQueueItem({ url: request.url, bitrate: 0, destinationFolderId: requestDestinationFolderId });
-                    } else {
-                        errorCount++;
-                        if (!lastMessage) {
-                            lastMessage = resolveFailureMessage(result, result?.errorMessage || '');
-                        }
+                    }
+                    if (!result?.success && !result?.alreadyQueued && !result?.deferred && !lastMessage) {
+                        lastMessage = resolveFailureMessage(result, result?.errorMessage || '');
                     }
                 } catch (error) {
-                    errorCount++;
+                    outcomes.push({ failed: 1, message: error?.message || 'Unknown error' });
                     if (!lastMessage) {
                         lastMessage = error?.message || '';
                     }
                 }
             }
 
-            if (successCount > 0) {
-                const message = `Added ${queuedItemCount || successCount} track(s) to the queue.` +
-                    `${deferredCount > 0 ? ` (${deferredCount} deferred)` : ''}` +
-                    `${alreadyQueuedCount > 0 ? ` (${alreadyQueuedCount} already queued)` : ''}` +
-                    `${boomplayUnmatchedCount > 0 ? ` (${boomplayUnmatchedCount} skipped: no Deezer match)` : ''}` +
-                    `${errorCount > 0 ? ` (${errorCount} failed)` : ''}`;
-                const hasWarningSignals = deferredCount > 0 || boomplayUnmatchedCount > 0 || errorCount > 0;
-                showTracklistToast(message, hasWarningSignals ? 'warning' : 'success', {
-                    action: { label: 'View', href: activitiesDownloadsTabHref }
-                });
-            } else if (deferredCount > 0) {
-                const message = `Status pending for ${deferredCount} download request(s). Check Downloads for the current status.` +
-                    `${alreadyQueuedCount > 0 ? ` (${alreadyQueuedCount} already queued)` : ''}` +
-                    `${boomplayUnmatchedCount > 0 ? ` (${boomplayUnmatchedCount} skipped: no Deezer match)` : ''}` +
-                    `${errorCount > 0 ? ` (${errorCount} failed)` : ''}`;
-                showTracklistToast(message, 'warning', {
-                    action: { label: 'View', href: activitiesDownloadsTabHref }
-                });
-            } else if (alreadyQueuedCount > 0 && errorCount === 0) {
-                showTracklistToast(`All ${alreadyQueuedCount} track(s) were already queued.`, 'warning');
-            } else {
-                const message = lastMessage
-                    || (boomplayUnmatchedCount > 0
-                        ? `${boomplayUnmatchedCount} Boomplay track(s) were skipped because they are not matched to Deezer yet.`
-                        : 'Failed to add tracks to download queue. Please try again.');
-                showTracklistToast(message, boomplayUnmatchedCount > 0 && errorCount === 0 ? 'warning' : 'error');
-            }
+            presentTracklistQueueResults(downloader, outcomes, queueContext);
             return;
         }
 
         // Apple fallback pipeline (used when downloader script is unavailable)
         if (tracklistSource === 'apple') {
+            queueContext = { engine: 'apple', sourceService: 'apple', linkType: 'apple' };
             const tracksPayload = trackElements.map(trackElement => {
                 const durationMs = parseInt(trackElement.dataset.trackDurationMs || '0', 10);
                 const hasAtmos = trackElement.dataset.trackHasAtmos === 'true'
@@ -8248,10 +8181,8 @@ async function downloadTracks(trackElements, triggerButton) {
                         .filter(intent => intent.sourceUrl);
 
                     if (intents.length === 0) {
-                        errorCount += audioTracks.length;
-                        if (!lastMessage) {
-                            lastMessage = 'No Apple audio tracks available to queue.';
-                        }
+                        lastMessage = 'No Apple audio tracks available to queue.';
+                        outcomes.push({ failed: audioTracks.length, message: lastMessage });
                     } else {
                         const response = await fetch(
                             '/api/download/intent',
@@ -8277,17 +8208,18 @@ async function downloadTracks(trackElements, triggerButton) {
                         }
 
                         if (!response.ok) {
-                            errorCount += audioTracks.length;
                             lastMessage = resolveFailureMessage(data, rawData) || lastMessage;
+                            outcomes.push({ failed: audioTracks.length, message: lastMessage });
                         } else {
                             const payload = (data && typeof data === 'object') ? data : {};
+                            outcomes.push(payload);
                             const queued = Array.isArray(payload?.queued) ? payload.queued.length : 0;
                             const deferred = Number.isFinite(payload?.deferredCount) ? payload.deferredCount : 0;
-                            const skipped = Number.isFinite(payload?.skipped) ? payload.skipped : 0;
-                            successCount += queued;
-                            deferredCount += deferred;
                             const processedCount = queued + deferred;
-                            errorCount += Math.max(0, audioTracks.length - processedCount) + skipped;
+                            const unaccounted = Math.max(0, audioTracks.length - processedCount);
+                            if (unaccounted > 0) {
+                                outcomes.push({ failed: unaccounted });
+                            }
                             if (!processedCount) {
                                 const maybeMessage = resolveFailureMessage(payload, '');
                                 if (maybeMessage) {
@@ -8319,13 +8251,16 @@ async function downloadTracks(trackElements, triggerButton) {
                         }
                     }
                     if (!response.ok) {
-                        errorCount += videoTracks.length;
                         lastMessage = resolveFailureMessage(data, rawData) || lastMessage;
+                        outcomes.push({ failed: videoTracks.length, message: lastMessage });
                     } else {
                         const payload = (data && typeof data === 'object') ? data : {};
+                        outcomes.push(payload);
                         const queued = Array.isArray(payload?.queued) ? payload.queued.length : 0;
-                        successCount += queued;
-                        errorCount += Math.max(0, videoTracks.length - queued) + (Number.isFinite(payload?.skipped) ? payload.skipped : 0);
+                        const unaccounted = Math.max(0, videoTracks.length - queued);
+                        if (unaccounted > 0) {
+                            outcomes.push({ failed: unaccounted });
+                        }
                         if (!queued) {
                             const maybeMessage = resolveFailureMessage(payload, '');
                             if (maybeMessage) {
@@ -8337,6 +8272,7 @@ async function downloadTracks(trackElements, triggerButton) {
             }
         } else {
             const downloadSource = normalizeDownloadSource(tracklistSource);
+            queueContext = { engine: downloadSource, sourceService: downloadSource, linkType: downloadSource };
             const tracksPayload = trackElements.map(trackElement => {
                 const sourceUrl = (trackElement.closest('tr')?.dataset.availabilityUrl || trackElement.dataset.trackLink || '').trim();
                 const durationMs = parseInt(trackElement.dataset.trackDurationMs || '0', 10);
@@ -8447,14 +8383,18 @@ async function downloadTracks(trackElements, triggerButton) {
                 }
             }
             if (!response.ok) {
-                errorCount = filtered.length;
                 lastMessage = resolveFailureMessage(data, rawData) || lastMessage;
+                outcomes.push({ failed: filtered.length, message: lastMessage });
             } else {
                 const payload = (data && typeof data === 'object') ? data : {};
-                successCount = payload?.queued?.length || 0;
-                deferredCount = payload?.deferredCount || 0;
-                const processedCount = successCount + deferredCount;
-                errorCount = filtered.length - processedCount + (payload?.skipped || 0);
+                outcomes.push(payload);
+                const queued = Array.isArray(payload?.queued) ? payload.queued.length : 0;
+                const deferred = Number.isFinite(payload?.deferredCount) ? payload.deferredCount : 0;
+                const processedCount = queued + deferred;
+                const unaccounted = Math.max(0, filtered.length - processedCount);
+                if (unaccounted > 0) {
+                    outcomes.push({ failed: unaccounted });
+                }
                 if (!processedCount) {
                     const maybeMessage = resolveFailureMessage(payload, '');
                     if (maybeMessage) {
@@ -8464,24 +8404,9 @@ async function downloadTracks(trackElements, triggerButton) {
             }
         }
 
-        // Show result
-        if (successCount > 0) {
-            const message = `Added ${successCount} track(s) to the queue.` +
-                `${deferredCount > 0 ? ` (${deferredCount} deferred)` : ''}` +
-                `${errorCount > 0 ? ` (${errorCount} failed)` : ''}`;
-            showTracklistToast(message, errorCount > 0 || deferredCount > 0 ? 'warning' : 'success', {
-                action: { label: 'View', href: activitiesDownloadsTabHref }
-            });
-        } else if (deferredCount > 0) {
-            const message = `Status pending for ${deferredCount} download request(s). Check Downloads for the current status.`;
-            showTracklistToast(message, 'warning', {
-                action: { label: 'View', href: activitiesDownloadsTabHref }
-            });
-        } else {
-            const message = lastMessage || 'Failed to add tracks to download queue. Please try again.';
-            showTracklistToast(message, 'error');
-        }
-        
+        // One shared presenter for every path through this function.
+        presentTracklistQueueResults(downloader, outcomes, queueContext);
+
     } catch (error) {
         console.error('Error downloading tracks:', error);
         showTracklistToast(error?.message || 'Error occurred while adding tracks to download queue', 'error');

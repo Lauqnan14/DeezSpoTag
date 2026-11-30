@@ -124,13 +124,22 @@ public sealed class ArtistMetadataAliasLookupTest
             NullLogger<ArtistArtworkCatalogService>.Instance,providerGate:gate,completionCache:cache));
     }
 
-    private sealed class AliasEnvironment(string root) : Microsoft.AspNetCore.Hosting.IWebHostEnvironment, IAppDataRootOverride
+    private sealed class AliasEnvironment : Microsoft.AspNetCore.Hosting.IWebHostEnvironment, IAppDataRootOverride
     {
-        public string? AppDataRoot => root;
+        private readonly string _root;
+
+        public AliasEnvironment(string root)
+        {
+            _root = root;
+            ContentRootPath = root;
+            WebRootPath = root;
+        }
+
+        public string? AppDataRoot => _root;
         public string EnvironmentName {get;set;}="Development";
         public string ApplicationName {get;set;}="Alias fixtures";
-        public string ContentRootPath {get;set;}=root;
-        public string WebRootPath {get;set;}=root;
+        public string ContentRootPath {get;set;}
+        public string WebRootPath {get;set;}
         public Microsoft.Extensions.FileProviders.IFileProvider ContentRootFileProvider {get;set;}=new Microsoft.Extensions.FileProviders.NullFileProvider();
         public Microsoft.Extensions.FileProviders.IFileProvider WebRootFileProvider {get;set;}=new Microsoft.Extensions.FileProviders.NullFileProvider();
     }
@@ -494,8 +503,12 @@ public sealed class ArtistMetadataAliasLookupTest
         await task;
         var candidates = (IList)task.GetType().GetProperty("Result")!.GetValue(task)!;
 
-        Assert.Equal(1, candidates.Count);
-        var identity = (string)candidates[0]!.GetType().GetProperty("Identity")!.GetValue(candidates[0])!;
+        Assert.Single(candidates);
+        var candidate = candidates[0]
+            ?? throw new InvalidOperationException("The Last.fm candidate was null.");
+        var identityProperty = candidate.GetType().GetProperty("Identity")
+            ?? throw new InvalidOperationException("The Last.fm candidate has no identity.");
+        var identity = Assert.IsType<string>(identityProperty.GetValue(candidate));
         Assert.StartsWith("lastfm:", identity, StringComparison.Ordinal);
     }
 
@@ -522,7 +535,7 @@ public sealed class ArtistMetadataAliasLookupTest
         await task;
         var candidates = (IList)task.GetType().GetProperty("Result")!.GetValue(task)!;
 
-        Assert.Equal(1, candidates.Count);
+        Assert.Single(candidates);
         Assert.Single(factory.Queries);
         Assert.Equal(Canonical, factory.Queries[0]);
     }

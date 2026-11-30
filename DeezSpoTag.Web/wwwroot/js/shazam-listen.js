@@ -1434,11 +1434,11 @@
 
     const loadSettings = async () => {
         try {
-            const response = await fetch('/api/settings');
-            if (!response.ok) {
+            const shared = globalThis.DeezSpoTagSharedSettings?.get?.();
+            const data = shared ? await shared : await (await fetch('/api/settings')).json();
+            if (!data) {
                 return;
             }
-            const data = await response.json();
             applySettings(data?.settings || {});
         } catch {
             // keep defaults

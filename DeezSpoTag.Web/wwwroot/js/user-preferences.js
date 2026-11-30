@@ -109,7 +109,11 @@ globalThis.UserPrefs = (function () {
             delete _data.tabSelections[storageKey];
         }
 
-        _scheduleSave();
+        // A tab choice is tiny and is often the last action before navigating
+        // away. The generic debounce can lose it on an immediate navigation,
+        // so mark dirty and persist this one straight away.
+        _dirty = true;
+        void _flush(true);
     }
 
     /**

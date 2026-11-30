@@ -144,7 +144,7 @@ public sealed class ArtistMetadataQueueRecoveryTest
             cancellation.Cancel();
             await Assert.ThrowsAnyAsync<OperationCanceledException>(()=>worker);
             Assert.Equal(before,File.ReadAllText(path));
-            Assert.Equal(1,((System.Collections.IDictionary)dictionary).Count);
+            Assert.Single((System.Collections.IDictionary)dictionary);
             Assert.Equal(0,itemType.GetProperty("Attempts")!.GetValue(item));
         }
         finally{Directory.Delete(root,true);}

@@ -23,6 +23,8 @@
         hlsLibraryPromise = new Promise((resolve, reject) => {
             const script = document.createElement('script');
             script.src = 'https://cdn.jsdelivr.net/npm/hls.js@1.5.17/dist/hls.min.js';
+            script.integrity = 'sha384-9v3HcdYrO3D+OPDTjZ40RXocgE4GtXVCd3/mCS62JsM93JXgI1afJVuwjFvsu6ni';
+            script.crossOrigin = 'anonymous';
             script.async = true;
             script.onload = () => resolve(global.Hls || null);
             script.onerror = () => reject(new Error('Failed to load HLS player.'));

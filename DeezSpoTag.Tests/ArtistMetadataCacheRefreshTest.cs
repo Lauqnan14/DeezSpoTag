@@ -959,13 +959,22 @@ INSERT INTO track_local(track_id,audio_file_id) VALUES(1,1);";
                 { Content = new System.Net.Http.StringContent(json) };
         }
     }
-    private sealed class ProfileEnvironment(string root) : Microsoft.AspNetCore.Hosting.IWebHostEnvironment, IAppDataRootOverride
+    private sealed class ProfileEnvironment : Microsoft.AspNetCore.Hosting.IWebHostEnvironment, IAppDataRootOverride
     {
-        public string? AppDataRoot => root;
+        private readonly string _root;
+
+        public ProfileEnvironment(string root)
+        {
+            _root = root;
+            ContentRootPath = root;
+            WebRootPath = root;
+        }
+
+        public string? AppDataRoot => _root;
         public string EnvironmentName {get;set;} = "Development";
         public string ApplicationName {get;set;} = "Tests";
-        public string ContentRootPath {get;set;} = root;
-        public string WebRootPath {get;set;} = root;
+        public string ContentRootPath {get;set;}
+        public string WebRootPath {get;set;}
         public Microsoft.Extensions.FileProviders.IFileProvider ContentRootFileProvider {get;set;} = new Microsoft.Extensions.FileProviders.NullFileProvider();
         public Microsoft.Extensions.FileProviders.IFileProvider WebRootFileProvider {get;set;} = new Microsoft.Extensions.FileProviders.NullFileProvider();
     }

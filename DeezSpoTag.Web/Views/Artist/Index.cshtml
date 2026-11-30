@@ -714,9 +714,10 @@ document.addEventListener('DOMContentLoaded', function() {
 });
 
 async function loadArtist(artistId) {
+    let cached = null;
     try {
         const perfStart = performance.now();
-        const cached = loadArtistPayloadFromCache(artistId, currentArtistSource);
+        cached = loadArtistPayloadFromCache(artistId, currentArtistSource);
 
         document.getElementById('artist-content').innerHTML = `
             <div class="loading-section">
@@ -730,10 +731,16 @@ async function loadArtist(artistId) {
             displayArtist(formattedArtistData);
         }
 
-        // Opening an external Spotify artist explicitly requests its Pathfinder page,
-        // including direct and previously saved links without a refresh query flag.
-        const refreshSpotify = currentArtistSource === 'spotify';
-        let response = await fetch(`/api/artist-page?id=${artistId}&source=${currentArtistSource}${refreshSpotify ? '&refresh=1' : ''}`);
+        // An ordinary visit renders the persisted catalogue. Only an explicit refresh
+        // intent (the existing update action) asks the provider for a new revision.
+        const wantsRefresh = new URLSearchParams(window.location.search).get('refresh') === '1';
+        let response = await fetch(`/api/artist-page?id=${artistId}&source=${currentArtistSource}${wantsRefresh ? '&refresh=1' : ''}`);
+        if (currentArtistSource === 'spotify' && !wantsRefresh && response.status === 404) {
+            // A similar artist may have a valid Spotify identity but no saved page yet.
+            // Initialize through the existing fetch/persist path once; cached visits and
+            // operational failures never trigger an automatic refresh.
+            response = await fetch(`/api/artist-page?id=${artistId}&source=spotify&refresh=1`);
+        }
         if (!response.ok) {
             throw new Error(`Failed to load artist: ${response.status}`);
         }
@@ -754,6 +761,13 @@ async function loadArtist(artistId) {
         console.log(`[artist] render ms=${(performance.now() - perfStart).toFixed(1)}`);
     } catch (error) {
         console.error('Error loading artist:', error);
+        if (cached) {
+            // Keep the already-rendered saved catalogue; report the failure in the existing
+            // status channel instead of replacing valid content with the error template.
+            showArtistToast(`Showing saved artist data; update failed: ${error.message}`, true);
+            return;
+        }
+
         document.getElementById('artist-content').innerHTML = `
             <div class="error-section">
                 <h3>Failed to Load Artist</h3>
@@ -1082,23 +1096,27 @@ function getArtistTopTrackMatcher() {
         buildRequest: buildSpotifyTrackResolveRequestFromArtistButton,
         fetchJson,
         onMatched: (button, deezerId) => {
-            if (window.DeezerPlaybackContext && typeof window.DeezerPlaybackContext.fetchContext === 'function') {
-                window.DeezerPlaybackContext.fetchContext(deezerId, {
-                    cache: artistDeezerPlaybackContextCache,
-                    requests: artistDeezerPlaybackContextRequests
-                }).then((context) => {
-                    if (context && typeof window.DeezerPlaybackContext.applyContextToElement === 'function') {
-                        window.DeezerPlaybackContext.applyContextToElement(button, context);
-                        button.dataset.mappingState = 'context-ready';
-                    }
-                }).catch(() => {
-                    // Best-effort context warmup only.
-                });
-            }
+            warmArtistDeezerPlaybackContext(button, deezerId);
         }
     });
     return artistTopTrackMatcher;
 }
+
+    function warmArtistDeezerPlaybackContext(button, deezerId) {
+        if (window.DeezerPlaybackContext && typeof window.DeezerPlaybackContext.fetchContext === 'function') {
+            window.DeezerPlaybackContext.fetchContext(deezerId, {
+                cache: artistDeezerPlaybackContextCache,
+                requests: artistDeezerPlaybackContextRequests
+            }).then((context) => {
+                if (context && typeof window.DeezerPlaybackContext.applyContextToElement === 'function') {
+                    window.DeezerPlaybackContext.applyContextToElement(button, context);
+                    button.dataset.mappingState = 'context-ready';
+                }
+            }).catch(() => {
+                // Playback context warmup is best-effort.
+            });
+        }
+    }
 
 async function startArtistTopTrackPlaylistStyleMatching(pending) {
     await getArtistTopTrackMatcher().start(pending);
@@ -1288,19 +1306,7 @@ async function resolveAmazonTopTrackDeezerIds() {
 
             button.dataset.deezerId = deezerId;
             button.dataset.mappingState = 'mapped';
-            if (window.DeezerPlaybackContext && typeof window.DeezerPlaybackContext.fetchContext === 'function') {
-                window.DeezerPlaybackContext.fetchContext(deezerId, {
-                    cache: artistDeezerPlaybackContextCache,
-                    requests: artistDeezerPlaybackContextRequests
-                }).then((context) => {
-                    if (context && typeof window.DeezerPlaybackContext.applyContextToElement === 'function') {
-                        window.DeezerPlaybackContext.applyContextToElement(button, context);
-                        button.dataset.mappingState = 'context-ready';
-                    }
-                }).catch(() => {
-                    // Playback context is optional after the Amazon ID has mapped.
-                });
-            }
+            warmArtistDeezerPlaybackContext(button, deezerId);
         });
         buttons.forEach((button) => {
             if (!/^\d+$/.test(String(button.dataset.deezerId || '').trim())) {
@@ -2425,10 +2431,14 @@ function loadArtistPayloadFromCache(artistId, source) {
             return null;
         }
 
-        const ageMs = Date.now() - Number(parsed.savedAtUtc);
-        if (!Number.isFinite(ageMs) || ageMs < 0 || ageMs > artistPageCacheTtlMs) {
-            localStorage.removeItem(key);
-            return null;
+        // Spotify's persistent server catalogue is authoritative even when old. Other
+        // sources keep their existing browser-cache expiry contract.
+        if (source !== 'spotify') {
+            const ageMs = Date.now() - Number(parsed.savedAtUtc);
+            if (!Number.isFinite(ageMs) || ageMs < 0 || ageMs > artistPageCacheTtlMs) {
+                localStorage.removeItem(key);
+                return null;
+            }
         }
 
         return parsed.payload;
@@ -2475,41 +2485,14 @@ function getReleaseCount(payload) {
 }
 
 function mergeArtistPayload(primary, fallback) {
-    if (!primary || typeof primary !== 'object') {
-        return fallback || primary;
-    }
-    if (!fallback || typeof fallback !== 'object') {
+    // A published server revision is authoritative, including a verified empty section.
+    // Browser content is used only when no usable server payload was received; merging old
+    // lists over a successful empty revision would resurrect stale discography.
+    if (primary && typeof primary === 'object') {
         return primary;
     }
 
-    const merged = { ...primary };
-    if (getReleaseCount(primary) === 0 && getReleaseCount(fallback) > 0) {
-        merged.releases = fallback.releases;
-    }
-
-    const primaryTopTracks = Array.isArray(primary.top_tracks) ? primary.top_tracks : [];
-    const fallbackTopTracks = Array.isArray(fallback.top_tracks) ? fallback.top_tracks : [];
-    if (primaryTopTracks.length === 0 && fallbackTopTracks.length > 0) {
-        merged.top_tracks = fallbackTopTracks;
-    }
-
-    const primaryRelated = Array.isArray(primary.related) ? primary.related : [];
-    const fallbackRelated = Array.isArray(fallback.related) ? fallback.related : [];
-    if (primaryRelated.length === 0 && fallbackRelated.length > 0) {
-        merged.related = fallbackRelated;
-    }
-
-    if (!merged.picture_xl && fallback.picture_xl) {
-        merged.picture_xl = fallback.picture_xl;
-    }
-    if (!merged.picture_big && fallback.picture_big) {
-        merged.picture_big = fallback.picture_big;
-    }
-    if (!merged.picture_medium && fallback.picture_medium) {
-        merged.picture_medium = fallback.picture_medium;
-    }
-
-    return merged;
+    return fallback && typeof fallback === 'object' ? fallback : primary;
 }
 
 function capitalizeFirst(str) {
@@ -2558,7 +2541,12 @@ async function downloadArtistTidalVideo(tidalUrl, tidalId = '', title = '', arti
         if (!response.ok || data?.success === false) {
             throw new Error(data?.error || data?.message || 'Download failed');
         }
-        window.DeezSpoTag?.ui?.showToast?.('Video download started');
+        const presenter = window.DeezSpoTagDownload?.presentQueueResults;
+        if (typeof presenter === 'function') {
+            presenter.call(window.DeezSpoTagDownload, [data && typeof data === 'object' ? data : {}], {
+                engine: 'tidal', sourceService: 'tidal', linkType: 'tidal', url: normalizedUrl
+            });
+        }
     } catch (err) {
         console.error('Tidal video download failed', err);
         window.DeezSpoTag?.ui?.showToast?.(err.message || 'Download failed', { type: 'error' });
@@ -2664,6 +2652,8 @@ async function downloadUsingApi(url, metadata = null) {
             return;
         }
 
+        const queueSource = String(payload?.intents?.[0]?.sourceService
+            || (String(endpoint).includes('/apple/') ? 'apple' : '')).trim().toLowerCase();
         const response = await fetch(endpoint, {
             method: 'POST',
             headers: {
@@ -2672,19 +2662,30 @@ async function downloadUsingApi(url, metadata = null) {
             body: JSON.stringify(payload)
         });
 
+        const presenter = window.DeezSpoTagDownload?.presentQueueResults;
         if (response.ok) {
             const result = await response.json();
-            const queued = result?.queued?.length || 0;
-            const deferred = result?.deferredCount || 0;
-            const message = queued > 0
-                ? `Queued ${queued} item(s).${deferred > 0 ? ` (${deferred} deferred)` : ''}`
-                : deferred > 0
-                    ? `Queued ${deferred} item(s) for background intent resolution.`
-                    : (result?.message || 'Nothing queued.');
-            DeezSpoTag.ui.alert(message, { title: 'Download Queue' });
+            if (typeof presenter === 'function') {
+                presenter.call(window.DeezSpoTagDownload, [result && typeof result === 'object' ? result : {}], {
+                    engine: queueSource,
+                    sourceService: queueSource,
+                    linkType: queueSource,
+                    url
+                });
+            }
         } else {
-            const error = await response.json();
-            DeezSpoTag.ui.alert(`Failed to add to queue: ${error.message || 'Unknown error'}`, { title: 'Download Queue' });
+            const error = await response.json().catch(() => ({}));
+            const detail = error?.message || error?.error || 'Unknown error';
+            if (typeof presenter === 'function') {
+                presenter.call(window.DeezSpoTagDownload, [{ failed: 1, message: detail }], {
+                    engine: queueSource,
+                    sourceService: queueSource,
+                    linkType: queueSource,
+                    url
+                });
+            } else {
+                DeezSpoTag.ui.alert(`Failed to add to queue: ${detail}`, { title: 'Download Queue' });
+            }
         }
     } catch (error) {
         console.error('Download error:', error);

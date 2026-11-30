@@ -787,6 +787,18 @@ public sealed partial class ArtistMetadataUpdaterService
         return tracked.UpdatedAtUtc == default ? null : tracked.UpdatedAtUtc;
     }
 
+    private static void ApplyOptionalPreferences(
+        MetadataUpdaterTrackedArtist tracked,
+        MetadataUpdaterRunRequest request)
+    {
+        if (request.IncludeAvatar.HasValue) tracked.IncludeAvatar = request.IncludeAvatar.Value;
+        if (request.IncludeBackground.HasValue) tracked.IncludeBackground = request.IncludeBackground.Value;
+        if (request.IncludeBio.HasValue) tracked.IncludeBio = request.IncludeBio.Value;
+        if (request.IncludePopularSongs.HasValue) tracked.IncludePopularSongs = request.IncludePopularSongs.Value;
+        if (request.OcrTextArtBlockingEnabled.HasValue) tracked.OcrTextArtBlockingEnabled = request.OcrTextArtBlockingEnabled.Value;
+        if (request.SaveArtistFolderImage.HasValue) tracked.SaveArtistFolderImage = request.SaveArtistFolderImage.Value;
+    }
+
     private static void ApplyRequestOverrides(
         MetadataUpdaterTrackedArtist tracked,
         MetadataUpdaterRunRequest request,
@@ -809,35 +821,7 @@ public sealed partial class ArtistMetadataUpdaterService
         }
 
         tracked.IntervalDays = effectiveIntervalDays;
-        if (request.IncludeAvatar.HasValue)
-        {
-            tracked.IncludeAvatar = request.IncludeAvatar.Value;
-        }
-
-        if (request.IncludeBackground.HasValue)
-        {
-            tracked.IncludeBackground = request.IncludeBackground.Value;
-        }
-
-        if (request.IncludeBio.HasValue)
-        {
-            tracked.IncludeBio = request.IncludeBio.Value;
-        }
-
-        if (request.IncludePopularSongs.HasValue)
-        {
-            tracked.IncludePopularSongs = request.IncludePopularSongs.Value;
-        }
-
-        if (request.OcrTextArtBlockingEnabled.HasValue)
-        {
-            tracked.OcrTextArtBlockingEnabled = request.OcrTextArtBlockingEnabled.Value;
-        }
-
-        if (request.SaveArtistFolderImage.HasValue)
-        {
-            tracked.SaveArtistFolderImage = request.SaveArtistFolderImage.Value;
-        }
+        ApplyOptionalPreferences(tracked, request);
     }
 
     private async Task<ArtistPushResult> PushTrackedArtistMetadataAsync(
@@ -2188,30 +2172,7 @@ public sealed partial class ArtistMetadataUpdaterService
             tracked.Target = target;
             tracked.Targets = targets.ToList();
             tracked.IntervalDays = intervalDays;
-            if (request.IncludeAvatar.HasValue)
-            {
-                tracked.IncludeAvatar = request.IncludeAvatar.Value;
-            }
-            if (request.IncludeBackground.HasValue)
-            {
-                tracked.IncludeBackground = request.IncludeBackground.Value;
-            }
-            if (request.IncludeBio.HasValue)
-            {
-                tracked.IncludeBio = request.IncludeBio.Value;
-            }
-            if (request.IncludePopularSongs.HasValue)
-            {
-                tracked.IncludePopularSongs = request.IncludePopularSongs.Value;
-            }
-            if (request.OcrTextArtBlockingEnabled.HasValue)
-            {
-                tracked.OcrTextArtBlockingEnabled = request.OcrTextArtBlockingEnabled.Value;
-            }
-            if (request.SaveArtistFolderImage.HasValue)
-            {
-                tracked.SaveArtistFolderImage = request.SaveArtistFolderImage.Value;
-            }
+            ApplyOptionalPreferences(tracked, request);
             tracked.UpdatedAtUtc = DateTimeOffset.UtcNow;
             tracked.PreferencesUpdatedAtUtc = tracked.UpdatedAtUtc;
         }

@@ -2382,33 +2382,7 @@ function setLoginTabsVisible(visible) {
     if (tabContent) {
         tabContent.hidden = !visible;
     }
-}
-
-function normalizeLoginPlatformId(id) {
-    const normalized = String(id || '').trim().toLowerCase().replace(/-login$/, '').replace(/[^a-z0-9]/g, '');
-    const aliases = {
-        applemusic: 'applemusic',
-        bpmsupreme: 'bpmsupreme',
-        lastfm: 'lastfm',
-    };
-    return aliases[normalized] || normalized;
-}
-
-function readDisabledLoginPlatforms() {
-    try {
-        const parsed = JSON.parse(localStorage.getItem(DISABLED_LOGIN_PLATFORMS_KEY) || '[]');
-        if (!Array.isArray(parsed)) {
-            return new Set();
-        }
-
-        return new Set(parsed
-            .map(normalizeLoginPlatformId)
-            .filter(id => id && !FIXED_LOGIN_PLATFORMS.has(id)));
-    } catch {
-        return new Set();
-    }
-}
-
+@await Html.PartialAsync("_LoginPlatformIdentityScripts")
 function getLoginPlatformForTab(tabId) {
     return LOGIN_TAB_PLATFORM_MAP[tabId] || '';
 }
@@ -4135,7 +4109,9 @@ async function startAllPublicDownloadVerifications() {
                 if (!response.ok) throw new Error(await getApiErrorMessage(response, 'Failed downloads could not be recovered.'));
                 const result = await response.json();
                 if (result.authenticated !== true) throw new Error('Verification expired before failed downloads could be recovered.');
-                if (result.releasedFailedItems > 0) showToast(`${result.releasedFailedItems} failed downloads queued.`, 'success');
+                if (result.releasedFailedItems > 0) {
+                    window.DeezSpoTagDownload?.presentRecoveryCount?.(result.releasedFailedItems);
+                }
             } catch (error) { failures.push(error.message); }
         }
     } finally {

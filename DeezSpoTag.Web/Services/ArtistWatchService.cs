@@ -824,15 +824,7 @@ public sealed class ArtistWatchService
                 + $"?countryCode={Uri.EscapeDataString(country)}{filterQuery}"
                 + $"&limit={limit.ToString(CultureInfo.InvariantCulture)}"
                 + $"&offset={offset.ToString(CultureInfo.InvariantCulture)}";
-            using var request = new HttpRequestMessage(HttpMethod.Get, url);
-            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
-            using var response = await _httpClientFactory.CreateClient().SendAsync(request, cancellationToken);
-            if (!response.IsSuccessStatusCode)
-            {
-                return null;
-            }
-
-            return JsonDocument.Parse(await response.Content.ReadAsStringAsync(cancellationToken));
+            return await FetchTidalJsonAsync(url, token, cancellationToken);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -927,15 +919,7 @@ public sealed class ArtistWatchService
 
             var url = $"https://api.tidal.com/v1/albums/{Uri.EscapeDataString(albumId)}/tracks"
                 + $"?countryCode={Uri.EscapeDataString(country)}&limit=100";
-            using var request = new HttpRequestMessage(HttpMethod.Get, url);
-            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
-            using var response = await _httpClientFactory.CreateClient().SendAsync(request, cancellationToken);
-            if (!response.IsSuccessStatusCode)
-            {
-                return null;
-            }
-
-            return JsonDocument.Parse(await response.Content.ReadAsStringAsync(cancellationToken));
+            return await FetchTidalJsonAsync(url, token, cancellationToken);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -1614,6 +1598,21 @@ public sealed class ArtistWatchService
             .Where(item => !string.IsNullOrWhiteSpace(item))
             .Select(item => item!.Trim())
             .ToList();
+    }
+
+    private async Task<JsonDocument?> FetchTidalJsonAsync(
+        string url,
+        string token,
+        CancellationToken cancellationToken)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Get, url);
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+        using var response = await _httpClientFactory.CreateClient().SendAsync(request, cancellationToken);
+        if (!response.IsSuccessStatusCode)
+        {
+            return null;
+        }
+        return JsonDocument.Parse(await response.Content.ReadAsStringAsync(cancellationToken));
     }
 
     private static string? ResolveAppleArtworkUrl(JsonElement attributes)

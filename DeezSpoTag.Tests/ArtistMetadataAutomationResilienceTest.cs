@@ -1000,13 +1000,22 @@ public sealed class ArtistMetadataAutomationResilienceTest
             NullLogger<ArtistMetadataAutomationCoordinator>.Instance);
     }
 
-    private sealed class SweepClockEnvironment(string root) : IWebHostEnvironment, IAppDataRootOverride
+    private sealed class SweepClockEnvironment : IWebHostEnvironment, IAppDataRootOverride
     {
-        public string? AppDataRoot => root;
+        private readonly string _root;
+
+        public SweepClockEnvironment(string root)
+        {
+            _root = root;
+            ContentRootPath = root;
+            WebRootPath = root;
+        }
+
+        public string? AppDataRoot => _root;
         public string EnvironmentName { get; set; } = "Development";
         public string ApplicationName { get; set; } = "Tests";
-        public string ContentRootPath { get; set; } = root;
-        public string WebRootPath { get; set; } = root;
+        public string ContentRootPath { get; set; }
+        public string WebRootPath { get; set; }
         public IFileProvider ContentRootFileProvider { get; set; } = new NullFileProvider();
         public IFileProvider WebRootFileProvider { get; set; } = new NullFileProvider();
     }

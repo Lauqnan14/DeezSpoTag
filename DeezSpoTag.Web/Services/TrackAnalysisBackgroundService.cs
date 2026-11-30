@@ -3486,14 +3486,7 @@ public sealed class TrackAnalysisBackgroundService : BackgroundService
         var targetBytes = sampleRate * seconds * channels * sizeof(short);
         try
         {
-            var startInfo = new ProcessStartInfo
-            {
-                FileName = FfmpegExecutablePath,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                UseShellExecute = false,
-                CreateNoWindow = true
-            };
+            var startInfo = FfmpegProcessFactory.CreateReadProcess(FfmpegExecutablePath);
             startInfo.ArgumentList.Add("-hide_banner");
             startInfo.ArgumentList.Add("-loglevel");
             startInfo.ArgumentList.Add("error");

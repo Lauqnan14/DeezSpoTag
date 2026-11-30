@@ -67,25 +67,10 @@ public sealed class LastFmCoverSource : ICoverSource
         {
             throw;
         }
-        catch (OperationCanceledException ex)
-        {
-            // Internal timeouts (the shared HttpClient's limit, provider budgets) also
-            // surface as OperationCanceledException. Only a real stop request may
-            // propagate; otherwise this source was simply unavailable for this query.
-            if (_logger.IsEnabled(LogLevel.Debug))
-            {
-                _logger.LogDebug(ex, "Cover source request timed out");
-            }
-
-            return Array.Empty<CoverCandidate>();
-        }
+        catch (OperationCanceledException ex) { return CoverSourceErrorPolicy.HandleTimeout(_logger, ex); }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            if (_logger.IsEnabled(LogLevel.Debug))
-            {
-                _logger.LogDebug(ex, "Last.fm cover search failed for {Artist} - {Album}", query.Artist, query.Album);
-            }
-            return Array.Empty<CoverCandidate>();
+            return CoverSourceErrorPolicy.HandleFailure(_logger, ex, "Last.fm cover search failed for {Artist} - {Album}", query.Artist, query.Album);
         }
     }
 

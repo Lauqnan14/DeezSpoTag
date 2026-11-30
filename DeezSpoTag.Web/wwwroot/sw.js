@@ -23,6 +23,10 @@ globalThis.addEventListener("activate", (event) => {
 });
 
 globalThis.addEventListener("message", (event) => {
+  // A message from another origin must never be able to trigger a notification.
+  if (event?.origin !== globalThis.location.origin) {
+    return;
+  }
   if (event?.data?.type !== SHOW_NOTIFICATION_MESSAGE) {
     return;
   }

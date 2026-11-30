@@ -70,54 +70,32 @@ public sealed class QobuzFavoritesService : IFavoritesProvider
     /// <summary>
     /// Qobuz serves every saved type from one endpoint, singular "favorite/", parameterized by type.
     /// </summary>
-    private async Task<List<FavoriteItem>> ReadFavoritesAsync(
+    private Task<List<FavoriteItem>> ReadFavoritesAsync(
         QobuzTargetCredentials credentials,
         string type,
         int limit,
         CancellationToken cancellationToken)
     {
         var uri = $"{ApiBase}/favorite/getUserFavorites?type={Uri.EscapeDataString(type)}&limit={PageSize}&offset=0";
-        using var request = new HttpRequestMessage(HttpMethod.Get, uri);
-        request.Headers.TryAddWithoutValidation("x-app-id", credentials.AppId);
-        request.Headers.TryAddWithoutValidation("X-User-Auth-Token", credentials.AuthToken);
-
-        using var response = await _httpClient.SendAsync(request, cancellationToken);
-        if (!response.IsSuccessStatusCode)
-        {
-            return new List<FavoriteItem>();
-        }
-
-        await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken);
-        using var doc = await JsonDocument.ParseAsync(stream, cancellationToken: cancellationToken);
-        if (!doc.RootElement.TryGetProperty("items", out var items) || items.ValueKind != JsonValueKind.Array)
-        {
-            return new List<FavoriteItem>();
-        }
-
-        var result = new List<FavoriteItem>();
-        foreach (var item in items.EnumerateArray())
-        {
-            if (result.Count >= limit)
-            {
-                break;
-            }
-
-            var mapped = MapItem(item, type, limit);
-            if (mapped is not null)
-            {
-                result.Add(mapped);
-            }
-        }
-
-        return result;
+        return ReadItemsAsync(uri, credentials, limit, item => MapItem(item, type, limit), cancellationToken);
     }
 
-    private async Task<List<FavoriteItem>> ReadUserPlaylistsAsync(
+    private Task<List<FavoriteItem>> ReadUserPlaylistsAsync(
         QobuzTargetCredentials credentials,
         int limit,
         CancellationToken cancellationToken)
     {
         var uri = $"{ApiBase}/playlist/getUserPlaylists?limit={PageSize}&offset=0";
+        return ReadItemsAsync(uri, credentials, limit, MapPlaylist, cancellationToken);
+    }
+
+    private async Task<List<FavoriteItem>> ReadItemsAsync(
+        string uri,
+        QobuzTargetCredentials credentials,
+        int limit,
+        Func<JsonElement, FavoriteItem?> mapItem,
+        CancellationToken cancellationToken)
+    {
         using var request = new HttpRequestMessage(HttpMethod.Get, uri);
         request.Headers.TryAddWithoutValidation("x-app-id", credentials.AppId);
         request.Headers.TryAddWithoutValidation("X-User-Auth-Token", credentials.AuthToken);
@@ -142,26 +120,32 @@ public sealed class QobuzFavoritesService : IFavoritesProvider
             {
                 break;
             }
-
-            var id = ReadInt(item, "id")?.ToString(System.Globalization.CultureInfo.InvariantCulture);
-            var name = ReadString(item, "name");
-            if (string.IsNullOrWhiteSpace(id) || string.IsNullOrWhiteSpace(name))
+            var mapped = mapItem(item);
+            if (mapped is not null)
             {
-                continue;
+                result.Add(mapped);
             }
-
-            var owner = ReadString(item, "owner", "name");
-            result.Add(new FavoriteItem(
-                id,
-                name,
-                "playlist",
-                $"https://open.qobuz.com/playlist/{id}",
-                ReadCoverUrl(item),
-                string.IsNullOrWhiteSpace(owner) ? "Qobuz" : owner,
-                null));
         }
-
         return result;
+    }
+
+    private static FavoriteItem? MapPlaylist(JsonElement item)
+    {
+        var id = ReadInt(item, "id")?.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        var name = ReadString(item, "name");
+        if (string.IsNullOrWhiteSpace(id) || string.IsNullOrWhiteSpace(name))
+        {
+            return null;
+        }
+        var owner = ReadString(item, "owner", "name");
+        return new FavoriteItem(
+            id,
+            name,
+            "playlist",
+            $"https://open.qobuz.com/playlist/{id}",
+            ReadCoverUrl(item),
+            string.IsNullOrWhiteSpace(owner) ? "Qobuz" : owner,
+            null);
     }
 
     private static FavoriteItem? MapItem(JsonElement item, string type, int limit)

@@ -72,14 +72,23 @@ public sealed class ArtistLocationResolverTest : IDisposable
         Assert.True(fixture.Handler.Calls>0);
     }
 
-    private sealed class OriginEnvironment(string root) : Microsoft.AspNetCore.Hosting.IWebHostEnvironment, DeezSpoTag.Web.Services.IAppDataRootOverride
+    private sealed class OriginEnvironment : Microsoft.AspNetCore.Hosting.IWebHostEnvironment, DeezSpoTag.Web.Services.IAppDataRootOverride
     {
-        public string? AppDataRoot=>root;
+        private readonly string _root;
+
+        public OriginEnvironment(string root)
+        {
+            _root = root;
+            ContentRootPath = root;
+            WebRootPath = root;
+        }
+
+        public string? AppDataRoot => _root;
         public string EnvironmentName {get;set;}="Development";
         public string ApplicationName {get;set;}="Tests";
-        public string ContentRootPath {get;set;}=root;
+        public string ContentRootPath {get;set;}
         public Microsoft.Extensions.FileProviders.IFileProvider ContentRootFileProvider {get;set;}=new Microsoft.Extensions.FileProviders.NullFileProvider();
-        public string WebRootPath {get;set;}=root;
+        public string WebRootPath {get;set;}
         public Microsoft.Extensions.FileProviders.IFileProvider WebRootFileProvider {get;set;}=new Microsoft.Extensions.FileProviders.NullFileProvider();
     }
 

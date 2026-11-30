@@ -803,9 +803,9 @@ public class ArtistMetadataResumeIntegrationTest : IDisposable
         Assert.Equal(1, failed.ActiveRun!.ConsecutiveFailures);
         Assert.Equal(1, failed.ActiveRun.TargetAttempts[ArtistMetadataPendingWork.Key(7, "plex")]);
         // A run-level failure must not consume the retained target attempt or lose its evidence.
-        Assert.Equal(1, ArtistMetadataOutcomeJournal.Read(
+        Assert.Single(ArtistMetadataOutcomeJournal.Read(
             Path.Combine(_root, "library-artist-images", "metadata-automation-outcomes.ndjson"),
-            failed.ActiveRun.RunId).Count);
+            failed.ActiveRun.RunId));
         Assert.Null(failed.LastTargetUpdateUtc);
     }
 
@@ -1053,13 +1053,22 @@ public class ArtistMetadataResumeIntegrationTest : IDisposable
         while (!condition()) await Task.Delay(10, timeout.Token);
     }
 
-    private sealed class TestEnvironment(string root) : IWebHostEnvironment, IAppDataRootOverride
+    private sealed class TestEnvironment : IWebHostEnvironment, IAppDataRootOverride
     {
-        public string? AppDataRoot => root;
+        private readonly string _root;
+
+        public TestEnvironment(string root)
+        {
+            _root = root;
+            ContentRootPath = root;
+            WebRootPath = root;
+        }
+
+        public string? AppDataRoot => _root;
         public string EnvironmentName { get; set; } = "Development";
         public string ApplicationName { get; set; } = "Tests";
-        public string ContentRootPath { get; set; } = root;
-        public string WebRootPath { get; set; } = root;
+        public string ContentRootPath { get; set; }
+        public string WebRootPath { get; set; }
         public IFileProvider ContentRootFileProvider { get; set; } = new NullFileProvider();
         public IFileProvider WebRootFileProvider { get; set; } = new NullFileProvider();
     }

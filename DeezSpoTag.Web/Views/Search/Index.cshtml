@@ -387,20 +387,7 @@
 /* The app's quick-download control, copied from Tracklist/Index.cshtml rather than imported: that rule
    lives in that view's own style block rather than a shared stylesheet, so it does not exist on this page
    and the button rendered unstyled at 22x27 with square corners. */
-.track-quick-download-btn {
-    width: 32px;
-    height: 32px;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    border-radius: 8px;
-    border: 1px solid color-mix(in srgb, var(--primary-color) 42%, transparent);
-    background: color-mix(in srgb, var(--primary-color) 12%, transparent);
-    color: var(--primary-color);
-    cursor: pointer;
-    transition: background-color 0.2s ease, border-color 0.2s ease, color 0.2s ease, opacity 0.2s ease;
-}
-
+    @await Html.PartialAsync("_TrackQuickDownloadStyles")
 .track-quick-download-btn .material-icons { font-size: 19px; line-height: 1; }
 
 .track-quick-download-btn:hover {
@@ -1651,17 +1638,13 @@ function restoreSearchPageState() {
             return { restored: false, expired: false };
         }
 
-        const activeSource = String(state.activeSource || '').trim().toLowerCase();
-        if (searchSources.includes(activeSource)) {
-            currentSearchSource = activeSource;
-        }
-
+        // Session state restores results and scroll position, not the selected
+        // tabs. The source and its result type come from the URL or from the
+        // user's remembered-tab preference, so a stale session cannot override
+        // an explicit choice or a saved preference.
         sourceTypeSelections = state.sourceTypeSelections && typeof state.sourceTypeSelections === 'object'
             ? state.sourceTypeSelections
             : {};
-
-        const activeType = String(state.activeType || sourceTypeSelections[currentSearchSource] || currentSearchType || '').trim().toLowerCase();
-        currentSearchType = normalizeTypeForSource(currentSearchSource, activeType);
         sourceTypeSelections[currentSearchSource] = currentSearchType;
 
         cachedResults = state.cachedResults && typeof state.cachedResults === 'object' ? state.cachedResults : null;
@@ -1747,6 +1730,36 @@ function persistRememberedSearchSource(source) {
     }
 
     window.TabPreferences?.write?.(getSearchSourcePreferenceKey(), target);
+}
+
+// Result-type filters behave like sub-tabs: they are buttons rather than
+// Bootstrap tab triggers, so the generic restorer cannot see them. Remember the
+// choice per source through TabPreferences, which is server-backed and therefore
+// survives restarts and app updates.
+function getSearchTypePreferenceKey(source) {
+    const normalized = String(source || '').trim().toLowerCase();
+    return window.TabPreferences?.keyFor?.('searchSourceTabs:type:' + normalized) || '';
+}
+
+function normalizeRememberedSearchType(value) {
+    const normalized = String(value || '').trim().toLowerCase().replace(/^#/, '');
+    return validSearchTypes.has(normalized) ? normalized : '';
+}
+
+function readRememberedSearchType(source) {
+    const key = getSearchTypePreferenceKey(source);
+    if (!key) {
+        return '';
+    }
+    return normalizeRememberedSearchType(window.TabPreferences?.read?.(key) || '');
+}
+
+function persistRememberedSearchType(source, type) {
+    const key = getSearchTypePreferenceKey(source);
+    const normalized = normalizeRememberedSearchType(type);
+    if (key && normalized && window.TabPreferences?.isEnabled?.() !== false) {
+        window.TabPreferences?.write?.(key, normalized);
+    }
 }
 
 function getActiveSearchSourceFromTabUi() {
@@ -2300,6 +2313,16 @@ document.addEventListener('DOMContentLoaded', function() {
         currentSearchSource = 'spotify';
     }
     initializeSoundtrackManualTab();
+    // An explicit ?type= wins. Otherwise the remembered type for this source is
+    // applied before session state is restored, so a fresh visit obeys the
+    // user's preference rather than falling back to "track".
+    const typeParam = (urlParams.get('type') || '').toLowerCase();
+    if (!normalizeRememberedSearchType(typeParam) && isRememberLastTabEnabled()) {
+        const rememberedType = readRememberedSearchType(currentSearchSource);
+        if (rememberedType) {
+            currentSearchType = normalizeTypeForSource(currentSearchSource, rememberedType);
+        }
+    }
     currentSearchType = normalizeTypeForSource(currentSearchSource, currentSearchType);
     sourceTypeSelections[currentSearchSource] = currentSearchType;
     const restoredState = restoreSearchPageState();
@@ -2347,6 +2370,7 @@ document.addEventListener('DOMContentLoaded', function() {
             const type = normalizeTypeForSource(currentSearchSource, this.dataset.type);
             currentSearchType = type;
             sourceTypeSelections[currentSearchSource] = type;
+            persistRememberedSearchType(currentSearchSource, type);
             updateActiveFilter(type);
             if (shouldRefetchSourceResults(currentSearchSource, currentSearchTerm, type)) {
                 performSearch(currentSearchTerm, type, { preferTyped: shouldUseTypedSearch(currentSearchSource, type) });

@@ -1115,6 +1115,13 @@
     border: 1px solid var(--warning);
 }
 
+/* UNRESOLVED is a terminal outcome badge: same blue as the Enhanced lyrics badge. */
+.downloads-tab .badge-unresolved {
+    background: rgba(59, 130, 246, 0.2);
+    color: #60a5fa;
+    border: 1px solid #60a5fa;
+}
+
 .downloads-tab .badge-quality {
     background: rgba(183, 68, 255, 0.2);
     color: var(--accent-purple);
@@ -4801,6 +4808,13 @@ function beginTaskAction(taskId, options) {
     if (!target
         || (target._actionInFlight && !(allowDuringRetry && target._retryInFlight))
         || (!allowDuringRetry && target._retryInFlight)) {
+        // Keep the guard, but never fail silently: a blocked click must be diagnosable.
+        console.warn('Queue action ignored:', {
+            taskId,
+            found: Boolean(target),
+            actionInFlight: Boolean(target?._actionInFlight),
+            retryInFlight: Boolean(target?._retryInFlight)
+        });
         return null;
     }
 
@@ -4817,14 +4831,17 @@ function endTaskAction(taskOrId) {
 
     if (taskId) {
         const current = getTaskById(taskId);
-        if (current && current._actionInFlight) {
+        if (current && (current._actionInFlight || current._retryInFlight)) {
             current._actionInFlight = false;
+            current._retryInFlight = false;
             changed = true;
         }
     }
 
-    if (taskOrId && typeof taskOrId === 'object' && taskOrId._actionInFlight) {
+    if (taskOrId && typeof taskOrId === 'object'
+        && (taskOrId._actionInFlight || taskOrId._retryInFlight)) {
         taskOrId._actionInFlight = false;
+        taskOrId._retryInFlight = false;
         changed = true;
     }
 
@@ -6208,6 +6225,25 @@ async function clearAllTasks() {
     }
 }
 
+// Only these three exact server values are product outcomes. Everything else is a normal
+// lifecycle status and is never classified from message text in the browser.
+function isQueueDisplayOutcome(value) {
+    return value === 'unavailable' || value === 'unresolved' || value === 'failed';
+}
+
+// Outcome labels are terminal badges, exactly like COMPLETED: they may only replace the badge
+// once the row has finished its run. A row that is queued, running, paused, retrying or waiting
+// between attempts keeps its in-progress lifecycle badge, so UNRESOLVED never appears mid-trial.
+function resolveQueueBadgeOutcome(statusForUi, displayOutcome) {
+    if (!isQueueDisplayOutcome(displayOutcome)) {
+        return null;
+    }
+    if (statusForUi !== 'failed' && statusForUi !== 'unavailable') {
+        return null;
+    }
+    return displayOutcome;
+}
+
 function getStatusIcon(status) {
     const icons = {
         complete: '✓',
@@ -6217,6 +6253,7 @@ function getStatusIcon(status) {
         waiting: '⏱',
         paused: '⏸',
         unavailable: '!',
+        unresolved: '?',
         failed: '✕',
         canceled: '○'
     };
@@ -6290,6 +6327,7 @@ async function clearCanceledTasks() {
 	        waiting: 'badge-status',
 	        paused: 'badge-status',
 	        unavailable: 'badge-failed',
+	        unresolved: 'badge-unresolved',
 	        failed: 'badge-failed',
 	        canceled: 'badge-status'
 	    };
@@ -6405,12 +6443,10 @@ async function clearCanceledTasks() {
 		            delete queueProgressTextAnimationByTask[taskId];
 		        }
 
-	        // Lyrics are an optional sidecar artifact: a missing or incomplete lyrics format must
-	        // never render as a download error. The reason stays on the payload for diagnostics.
-	        const displayedError = task.failureMessage;
-	        const errorHtml = displayedError && ['failed', 'unavailable', 'retrying'].includes(statusForUi)
-	            ? `<div class="error-message">⚠ ${escapeHtml(displayedError)}</div>`
-	            : '';
+	        // Outcomes are communicated only by the existing status badge. Provider diagnostics,
+	        // retry fields and route evidence stay in the API/in-memory payload for investigation
+	        // but are never rendered as card paragraphs, route rows or duplicate explanations.
+	        const badgeOutcome = resolveQueueBadgeOutcome(statusForUi, task.displayOutcome);
 	        const taskActionInFlight = Boolean(task._actionInFlight);
 	        const taskActionAttrs = taskActionInFlight ? ' disabled aria-disabled="true"' : '';
 
@@ -6497,14 +6533,14 @@ async function clearCanceledTasks() {
 		            <div class="task-card" data-task-id="${safeTaskIdAttr}" data-status="${safeStatus}">
 	                <div class="task-header">
 	                    <div class="task-index">${displayIndex}</div>
-	                    <div class="task-icon ${task.cover ? 'cover' : ''} ${statusForUi === 'running' ? 'running' : ''}" ${coverStyle}><span class="task-icon-fallback">${getStatusIcon(statusForUi)}</span>${runningOverlayHtml}</div>
+	                    <div class="task-icon ${task.cover ? 'cover' : ''} ${statusForUi === 'running' ? 'running' : ''}" ${coverStyle}><span class="task-icon-fallback">${getStatusIcon(badgeOutcome || statusForUi)}</span>${runningOverlayHtml}</div>
 	                    <div class="task-info">
 	                        <div class="task-title">${safeTitle}</div>
 	                        <div class="task-artist">${safeArtist}</div>
 	                        ${activityHtml}
 	                    </div>
 	                    <div class="task-badges">
-	                        <span class="badge ${getStatusBadgeClass(statusForUi)}">${safeStatus}</span>
+	                        <span class="badge ${getStatusBadgeClass(badgeOutcome || statusForUi)}">${badgeOutcome ? escapeHtml(badgeOutcome.charAt(0).toUpperCase() + badgeOutcome.slice(1)) : safeStatus}</span>
 	                        ${qualityBadge}
 	                        ${videoBadges.map(videoBadge => `<span class="badge ${videoBadge.className}">${videoBadge.label}</span>`).join('')}
 	                        <span class="badge badge-engine">${safeEngine}</span>
@@ -6531,7 +6567,6 @@ async function clearCanceledTasks() {
 	                    </div>
 	                </div>
                 ${progressHtml}
-                ${errorHtml}
                 ${taskActions}
             </div>
         `;
@@ -6920,8 +6955,10 @@ function mapQueueItem(item) {
         failed: normalizeQueueCounter(item.failed || item.Failed),
         engine: normalizeEngine(resolvedEngine || 'deezer'),
         error: item.error || null,
-        failureMessage: ['Session verification needed', 'Quality unavailable', 'Unavailable among the enabled services']
-            .includes(item.failureMessage) ? item.failureMessage : null,
+        // The server already sanitizes and bounds this diagnosis. A fixed three-string
+        // whitelist discarded specific provider/stage causes, so carry it through verbatim.
+        failureMessage: typeof item.failureMessage === 'string' && item.failureMessage.trim()
+            ? item.failureMessage.trim() : null,
         canPause: getQueueBoolFlag(item, 'canPause', 'CanPause'),
         canResume: getQueueBoolFlag(item, 'canResume', 'CanResume'),
         canCancel: getQueueBoolFlag(item, 'canCancel', 'CanCancel'),
@@ -6933,6 +6970,16 @@ function mapQueueItem(item) {
         artworkBadges,
         requestedQuality: readQueueItemText(item, ['requestedQuality', 'RequestedQuality']),
         deliveredQuality: readQueueItemText(item, ['deliveredQuality', 'DeliveredQuality']),
+        // Structured retry evidence is additive. Absent fields stay undefined so a merge into
+        // an existing task cannot erase details learned from an earlier response.
+        retryAttemptCount: item.retryAttemptCount !== undefined ? Number(item.retryAttemptCount) || 0 : undefined,
+        // null is an explicit "schedule cleared", not an absent field: preserve it so a
+        // normalized response can clear a stale due date on the visible task.
+        retryNextAtUtc: typeof item.retryNextAtUtc === 'string' || item.retryNextAtUtc === null
+            ? item.retryNextAtUtc : undefined,
+        retryExhausted: item.retryExhausted !== undefined ? item.retryExhausted === true : undefined,
+        failureDetails: Array.isArray(item.failureDetails) ? item.failureDetails : undefined,
+        displayOutcome: typeof item.displayOutcome === 'string' ? item.displayOutcome : undefined,
         cover: getCoverFromPayload(item)
     };
 }
@@ -7057,6 +7104,22 @@ function mergeQueueTask(existing, incoming) {
         error: incoming.error !== null && incoming.error !== undefined
             ? incoming.error
             : (mergedStatus === 'running' || mergedStatus === 'queued' ? null : existing.error),
+        // A realtime update with no diagnosis must not erase a newer full-load diagnosis.
+        failureMessage: incoming.failureMessage !== null && incoming.failureMessage !== undefined
+            ? incoming.failureMessage
+            : (mergedStatus === 'running' || mergedStatus === 'queued' || mergedStatus === 'complete'
+                ? null
+                : existing.failureMessage || null),
+        retryAttemptCount: incoming.retryAttemptCount !== undefined
+            ? incoming.retryAttemptCount : (existing.retryAttemptCount || 0),
+        retryNextAtUtc: incoming.retryNextAtUtc !== undefined
+            ? incoming.retryNextAtUtc : (existing.retryNextAtUtc || null),
+        retryExhausted: incoming.retryExhausted === true
+            || (incoming.retryExhausted === undefined && existing.retryExhausted === true),
+        failureDetails: incoming.failureDetails !== undefined
+            ? incoming.failureDetails : (existing.failureDetails || []),
+        displayOutcome: incoming.displayOutcome !== undefined
+            ? incoming.displayOutcome : existing.displayOutcome,
         lyricsRevision: incoming.lyricsRevision >= (existing.lyricsRevision || 0)
             ? incoming.lyricsRevision
             : existing.lyricsRevision,
@@ -7708,8 +7771,14 @@ function applyQueueRealtimeUpdate(payload) {
         taskChanged = true;
     }
     const nextCover = getCoverFromPayload(update);
+    const coverInvalidated = update?.displayCoverInvalidated === true || update?.DisplayCoverInvalidated === true;
     if (nextCover && task.cover !== nextCover) {
         task.cover = nextCover;
+        taskChanged = true;
+    } else if (coverInvalidated && !nextCover && task.cover) {
+        // A different validated recording replaced the old image. Only this explicit signal may
+        // clear a row; an empty image on an unchanged recording must leave the thumbnail alone.
+        task.cover = '';
         taskChanged = true;
     }
     const nextEngineRaw = resolveQueueDisplayEngine(update);
@@ -7781,6 +7850,58 @@ function applyQueueRealtimeUpdate(payload) {
     } else if ((status === 'running' || status === 'queued') && task.error) {
         task.error = null;
         taskChanged = true;
+    }
+    if (typeof update?.failureMessage === 'string') {
+        const nextFailureMessage = update.failureMessage.trim() || null;
+        if (task.failureMessage !== nextFailureMessage) {
+            task.failureMessage = nextFailureMessage;
+            taskChanged = true;
+        }
+    } else if ((status === 'running' || status === 'queued' || status === 'complete') && task.failureMessage) {
+        task.failureMessage = null;
+        taskChanged = true;
+    }
+    // Capture freshness and outcome BEFORE applying any incoming retry field. Overwriting the
+    // count first would make a stale event compare against its own value and silently win.
+    const previousOutcome = task.displayOutcome;
+    const knownRetryCount = Number(task.retryAttemptCount);
+    const eventRetryCount = Number(update?.retryAttemptCount);
+    const staleEvent = update?.retryAttemptCount !== undefined
+        && Number.isFinite(eventRetryCount) && Number.isFinite(knownRetryCount)
+        && eventRetryCount < knownRetryCount;
+    if (!staleEvent) {
+        for (const field of ['retryAttemptCount', 'retryNextAtUtc', 'retryExhausted', 'failureDetails']) {
+            if (update?.[field] !== undefined && JSON.stringify(task[field]) !== JSON.stringify(update[field])) {
+                task[field] = update[field];
+                taskChanged = true;
+            }
+        }
+    }
+    // The outcome is authoritative only when the server supplied one of the three exact
+    // product values. A stale event with a different outcome cannot overwrite a newer known
+    // one (there is no generation on the event): keep the current value and re-hydrate.
+    const incomingOutcome = isQueueDisplayOutcome(update?.displayOutcome) ? update.displayOutcome : null;
+    const outcomeState = status === 'failed' || status === 'unavailable'
+        || status === 'retrying' || status === 'waiting' || (mergedStatus && !status
+            && ['failed', 'unavailable', 'retrying', 'waiting'].includes(mergedStatus));
+    if (!outcomeState) {
+        // Requeue, run, completion and cancellation clear an obsolete outcome immediately.
+        if (previousOutcome !== null && previousOutcome !== undefined) {
+            task.displayOutcome = null;
+            taskChanged = true;
+        }
+    } else if (staleEvent) {
+        // Keep every current-generation field and ask the server for authoritative state.
+        scheduleQueueHydrationRefresh();
+    } else if (incomingOutcome) {
+        if (previousOutcome !== incomingOutcome) {
+            task.displayOutcome = incomingOutcome;
+            taskChanged = true;
+        }
+    } else if (!isQueueDisplayOutcome(previousOutcome)) {
+        // An event moved the row into an outcome state without projecting the outcome.
+        // Fetch the authoritative server projection instead of guessing from message prose.
+        scheduleQueueHydrationRefresh();
     }
     for (const field of ['finalizationStage', 'finalizationElapsedMs', 'audioAcquired']) {
         if (update?.[field] !== undefined && task[field] !== update[field]) {
@@ -8116,6 +8237,14 @@ function getCoverFromPayload(item) {
     }
     if (item.metadata?.image) {
         return item.metadata.image;
+    }
+    // Validated catalogue artwork chosen for queue presentation. It outranks generic thumbnails
+    // but never the file artwork fields above, which stay authoritative for downloaded files.
+    if (item.displayCoverUrl) {
+        return item.displayCoverUrl;
+    }
+    if (item.DisplayCoverUrl) {
+        return item.DisplayCoverUrl;
     }
     if (item.artwork) {
         return item.artwork;

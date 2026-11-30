@@ -283,8 +283,10 @@ public sealed class ArtistMetadataEnrichmentRoundTripTest
             var runner = new LocalAutoTagRunner(collaborators);
             var track = new AutoTagTrack { Artists = ["Artist"] };
             var method = typeof(LocalAutoTagRunner).GetMethod("PopulateArtistMetadataAsync")!;
-            Assert.Equal(5, method.GetParameters().Length);
-            await (Task)method.Invoke(runner, new object?[] { track, CancellationToken.None, "test", path, false })!;
+            var parameters = method.GetParameters();
+            Assert.Equal(5, parameters.Length);
+            Assert.Equal(typeof(CancellationToken), parameters[^1].ParameterType);
+            await (Task)method.Invoke(runner, new object?[] { track, "test", path, false, CancellationToken.None })!;
             Assert.Equal(LanguageMetadataScope.Artist, Assert.Single(track.ArtistMetadata!.Languages).Scope);
             Assert.Equal("audio-file", Assert.Single(track.ArtistMetadata.Languages).Source);
             Assert.Equal(LanguageMetadataScope.Track, Assert.Single(track.TrackLanguageEvidence!).Scope);

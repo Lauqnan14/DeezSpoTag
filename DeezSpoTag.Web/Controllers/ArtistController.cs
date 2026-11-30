@@ -2,6 +2,7 @@ using Microsoft.AspNetCore.Mvc;
 using DeezSpoTag.Services.Download;
 using DeezSpoTag.Services.Download.Shared.Models;
 using DeezSpoTag.Services.Settings;
+using DeezSpoTag.Services.Library;
 using DeezSpoTag.Web.Services;
 
 namespace DeezSpoTag.Web.Controllers;
@@ -12,19 +13,38 @@ public class ArtistController : Controller
     private readonly ILogger<ArtistController> _logger;
     private readonly DeezSpoTagSettingsService _settingsService;
     private readonly DownloadIntentService _intentService;
+    private readonly LibraryRepository _libraryRepository;
 
     public ArtistController(
         ILogger<ArtistController> logger,
         DeezSpoTagSettingsService settingsService,
-        DownloadIntentService intentService)
+        DownloadIntentService intentService,
+        LibraryRepository libraryRepository)
     {
         _logger = logger;
         _settingsService = settingsService;
         _intentService = intentService;
+        _libraryRepository = libraryRepository;
     }
 
-    public IActionResult Index(string id, string? source = null)
+    public async Task<IActionResult> Index(string id, string? source = null, CancellationToken cancellationToken = default)
     {
+        if (string.Equals(source, "spotify", StringComparison.OrdinalIgnoreCase)
+            && !string.IsNullOrWhiteSpace(id) && _libraryRepository.IsConfigured)
+        {
+            var localId = await _libraryRepository.GetArtistIdBySourceIdAsync("spotify", id, cancellationToken);
+            if (localId.HasValue)
+            {
+                var identities = await _libraryRepository.GetArtistSourceIdentitiesAsync(localId.Value, "spotify", cancellationToken);
+                var accepted = identities.Any(identity => identity.SourceId == id
+                    && identity.VerificationState is "verified" or "user_confirmed");
+                if (accepted && await _libraryRepository.GetArtistAsync(localId.Value, cancellationToken) != null)
+                {
+                    return Redirect($"/Library/Artist/{localId.Value}");
+                }
+            }
+        }
+
         ViewData["ArtistId"] = id ?? "";
         ViewData["Source"] = source ?? "deezer";
         return View();

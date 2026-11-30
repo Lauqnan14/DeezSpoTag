@@ -370,7 +370,7 @@ public sealed class ArtistMetadataUpdaterServicePlexPushTest : IDisposable
             await preparation;
             var prepared = preparation.GetType().GetProperty("Result")!.GetValue(preparation)!;
             Assert.Equal(await File.ReadAllBytesAsync(titled), await File.ReadAllBytesAsync(GetPreparedPath(prepared, "AvatarPath")!));
-            Assert.True((await repository.GetArtistArtworkCacheAsync(42)).Any(item => item.TextArtBlocked));
+            Assert.Contains(await repository.GetArtistArtworkCacheAsync(42), item => item.TextArtBlocked);
             await service.ApplyCatalogVisualsToSlotsAsync(42, "Artist", true, CancellationToken.None);
             var artist = await repository.GetArtistAsync(42);
             Assert.NotNull(artist);

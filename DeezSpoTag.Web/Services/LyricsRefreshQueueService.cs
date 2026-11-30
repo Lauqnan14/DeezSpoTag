@@ -253,7 +253,7 @@ public sealed class LyricsRefreshQueueService : BackgroundService
                 return new LyricsRefreshPlan(
                     trackId,
                     audioPath,
-                    LyricsSidecarWorkKind.RewriteTtmlToWord,
+                    LyricsSidecarWorkKinds.RewriteTtmlToWord,
                     badges,
                     null);
             }
@@ -263,7 +263,7 @@ public sealed class LyricsRefreshQueueService : BackgroundService
                 return new LyricsRefreshPlan(
                     trackId,
                     audioPath,
-                    LyricsSidecarWorkKind.RemoveLineSyncedTtml,
+                    LyricsSidecarWorkKinds.RemoveLineSyncedTtml,
                     badges,
                     null);
             }
@@ -271,7 +271,7 @@ public sealed class LyricsRefreshQueueService : BackgroundService
             return new LyricsRefreshPlan(
                 trackId,
                 audioPath,
-                LyricsSidecarWorkKind.None,
+                LyricsSidecarWorkKinds.None,
                 badges,
                 "Lyrics refresh was not selected for this file.");
         }
@@ -283,7 +283,7 @@ public sealed class LyricsRefreshQueueService : BackgroundService
                 return new LyricsRefreshPlan(
                     trackId,
                     audioPath,
-                    LyricsSidecarWorkKind.RemoveLineSyncedTtml,
+                    LyricsSidecarWorkKinds.RemoveLineSyncedTtml,
                     badges,
                     null);
             }
@@ -291,12 +291,12 @@ public sealed class LyricsRefreshQueueService : BackgroundService
             return new LyricsRefreshPlan(
                 trackId,
                 audioPath,
-                LyricsSidecarWorkKind.None,
+                LyricsSidecarWorkKinds.None,
                 badges,
                 "Lyrics fetching is disabled by the assigned profile.");
         }
 
-        var work = LyricsSidecarWorkKind.None;
+        var work = LyricsSidecarWorkKinds.None;
         var lrcPath = Path.ChangeExtension(audioPath, ".lrc");
         var lrcTiming = TryReadFile(lrcPath, out var lrc)
             ? LrcContent.ClassifyTiming(lrc)
@@ -306,11 +306,11 @@ public sealed class LyricsRefreshQueueService : BackgroundService
         {
             if (lrcTiming == LrcTimingKind.None)
             {
-                work |= LyricsSidecarWorkKind.FetchMissing;
+                work |= LyricsSidecarWorkKinds.FetchMissing;
             }
             else if (lrcTiming == LrcTimingKind.Line && LyricsSettingsPolicy.WantsEnhancedLrc(settings))
             {
-                work |= LyricsSidecarWorkKind.UpgradeLrcToWord;
+                work |= LyricsSidecarWorkKinds.UpgradeLrcToWord;
             }
         }
 
@@ -323,19 +323,19 @@ public sealed class LyricsRefreshQueueService : BackgroundService
         {
             if (hasTtmlFile)
             {
-                work |= LyricsSidecarWorkKind.RewriteTtmlToWord;
+                work |= LyricsSidecarWorkKinds.RewriteTtmlToWord;
             }
             else
             {
-                work |= LyricsSidecarWorkKind.FetchMissing;
+                work |= LyricsSidecarWorkKinds.FetchMissing;
             }
         }
 
         if (options.RemoveLineSyncedTtml
             && nonWordTtml
-            && !work.HasFlag(LyricsSidecarWorkKind.RewriteTtmlToWord))
+            && !work.HasFlag(LyricsSidecarWorkKinds.RewriteTtmlToWord))
         {
-            work |= LyricsSidecarWorkKind.RemoveLineSyncedTtml;
+            work |= LyricsSidecarWorkKinds.RemoveLineSyncedTtml;
         }
 
         var wantsTxt = LyricsSettingsPolicy.WantsUnsyncedTextOutput(settings);
@@ -345,7 +345,7 @@ public sealed class LyricsRefreshQueueService : BackgroundService
             || (TryReadFile(Path.ChangeExtension(audioPath, ".txt"), out var txt) && !string.IsNullOrWhiteSpace(txt));
         if (!txtSatisfied)
         {
-            work |= LyricsSidecarWorkKind.FetchUnsyncedTxt;
+            work |= LyricsSidecarWorkKinds.FetchUnsyncedTxt;
         }
 
         return new LyricsRefreshPlan(
@@ -353,7 +353,7 @@ public sealed class LyricsRefreshQueueService : BackgroundService
             audioPath,
             work,
             badges,
-            work == LyricsSidecarWorkKind.None ? "Existing lyrics satisfy the assigned profile." : null);
+            work == LyricsSidecarWorkKinds.None ? "Existing lyrics satisfy the assigned profile." : null);
     }
 
     private async Task<LyricsRefreshTrackResult> ProcessTrackLyricsRefreshAsync(
@@ -982,23 +982,23 @@ public sealed record LyricsRefreshOptions(
 public sealed record LyricsRefreshPlan(
     long TrackId,
     string? FilePath,
-    LyricsSidecarWorkKind Work,
+    LyricsSidecarWorkKinds Work,
     IReadOnlyList<string> CurrentBadges,
     string? SkipReason)
 {
     public bool ShouldFetchLyrics => NeedsNetwork;
 
-    public bool NeedsNetwork => Work.HasFlag(LyricsSidecarWorkKind.FetchMissing)
-        || Work.HasFlag(LyricsSidecarWorkKind.UpgradeLrcToWord)
-        || Work.HasFlag(LyricsSidecarWorkKind.RewriteTtmlToWord)
-        || Work.HasFlag(LyricsSidecarWorkKind.FetchUnsyncedTxt);
+    public bool NeedsNetwork => Work.HasFlag(LyricsSidecarWorkKinds.FetchMissing)
+        || Work.HasFlag(LyricsSidecarWorkKinds.UpgradeLrcToWord)
+        || Work.HasFlag(LyricsSidecarWorkKinds.RewriteTtmlToWord)
+        || Work.HasFlag(LyricsSidecarWorkKinds.FetchUnsyncedTxt);
 
-    public bool NeedsLocalOnly => Work.HasFlag(LyricsSidecarWorkKind.RemoveLineSyncedTtml) && !NeedsNetwork;
+    public bool NeedsLocalOnly => Work.HasFlag(LyricsSidecarWorkKinds.RemoveLineSyncedTtml) && !NeedsNetwork;
 
-    public bool HasAnyWork => Work != LyricsSidecarWorkKind.None;
+    public bool HasAnyWork => Work != LyricsSidecarWorkKinds.None;
 
     public static LyricsRefreshPlan Skip(long trackId, string? filePath, string reason)
-        => new(trackId, filePath, LyricsSidecarWorkKind.None, Array.Empty<string>(), reason);
+        => new(trackId, filePath, LyricsSidecarWorkKinds.None, Array.Empty<string>(), reason);
 }
 
 public sealed record LyricsRefreshEnqueueResult(string JobType, int Requested, int Enqueued, int Skipped);

@@ -1034,8 +1034,17 @@ globalThis.DeezSpoTag = {
         if (this.isLoginRoute()) {
             globalThis.setTimeout(() => this.loadConnectedPlatforms({ force: true, checkPublicApis: true, reason: 'login-init' }), 350);
         } else {
-            this.loadConnectedPlatforms({ force: true, checkPublicApis: true, reason: 'init' });
+            // Static credential state is cheap; the live public-provider probe
+            // does network I/O and must not hold up first paint.
+            this.loadConnectedPlatforms({ force: true, reason: 'init' });
             this.startConnectedPlatformsAutoRefresh();
+            const checkLiveStatus = () => this.loadConnectedPlatforms(
+                { force: true, checkPublicApis: true, reason: 'init-live-check' });
+            if (typeof globalThis.requestIdleCallback === 'function') {
+                globalThis.requestIdleCallback(checkLiveStatus, { timeout: 3000 });
+            } else {
+                globalThis.setTimeout(checkLiveStatus, 1500);
+            }
         }
         this.initializePwaInstallPrompt();
         console.log('DeezSpoTag initialized');
