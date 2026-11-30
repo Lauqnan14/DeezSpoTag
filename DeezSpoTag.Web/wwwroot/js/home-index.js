@@ -40,7 +40,7 @@ let homeLoadRequestSeq = 0;
 let spotifyHomeCategories = [];
 let homeAppleCategories = [];
 let homeYouTubeCategories = [];
-const homeCategoryStatus = { apple: 'loading', ytmusic: 'loading' };
+const homeCategoryStatus = { apple: 'loading', ytmusic: 'loading', spotify: 'loading' };
 let homeYouTubeSections = [];
 let homeYouTubeStatus = 'loading';
 let homeYouTubeBrowseStatus = 'loading';
@@ -54,8 +54,13 @@ const homeAppleRefresh = {
     timer: null
 };
 let homeSpotifyStatus = 'loading';
+let spotifyHomeSections = [];
+let homeSpotifyAccountKey = '';
+let homeSpotifyFeedStamp = 0;
+let homeDeezerExploreCategories = null;
 let homeTrendingProvider = 'spotify';
 let homeLatestSections = [];
+let homeBaseSections = [];
 let homeTrendingRenderEntry = null;
 const homeDeferredRowRenders = new Map();
 let homeDeferredRowSeq = 0;
@@ -1303,22 +1308,51 @@ async function fetchHomeSections(channel, refreshEnabled) {
         return sections;
     }
 
-    const exploreSections = await fetchHomeSections('channels/explore', refreshEnabled);
-    const categoriesSection = exploreSections.find(section =>
-        (section?.title || '').toString().trim().toLowerCase() === 'categories');
-    if (!categoriesSection) {
-        throw new Error('Deezer Explore response is missing its Categories section');
+    // Deezer Explore only enriches the already-rendered Categories row. Fetch it out of band so
+    // a slow or failed Explore response cannot hold the base feed (and Spotify rows) hostage.
+    if (typeof fetchDeezerExploreCategories === 'function') {
+        void fetchDeezerExploreCategories(refreshEnabled);
     }
-    const restoredCategories = { ...categoriesSection, pagePath: 'channels/explore' };
-    return sections.map(section =>
+    return sections;
+}
+
+async function fetchDeezerExploreCategories(refreshEnabled) {
+    const requestId = homeLoadRequestSeq;
+    try {
+        const exploreSections = await fetchHomeSections('channels/explore', refreshEnabled);
+        if (requestId !== homeLoadRequestSeq) return;
+        const categoriesSection = exploreSections.find(section =>
+            (section?.title || '').toString().trim().toLowerCase() === 'categories');
+        if (!categoriesSection) return;
+        homeDeezerExploreCategories = { ...categoriesSection, pagePath: 'channels/explore' };
+        applyDeezerExploreCategories();
+    } catch (error) {
+        if (requestId !== homeLoadRequestSeq) return;
+        console.warn('Deezer Explore categories unavailable:', error);
+    }
+}
+
+function applyDeezerExploreCategories() {
+    const restored = typeof homeDeezerExploreCategories === 'undefined' ? null : homeDeezerExploreCategories;
+    if (!restored) return;
+    const items = Array.isArray(restored.items) ? restored.items : [];
+    homeLatestSections = homeLatestSections.map(section =>
         (section?.title || '').toString().trim().toLowerCase() === 'explore'
-            ? restoredCategories
+            ? restored
             : section);
+    if (!items.length) return;
+    const row = document.querySelector('#home-categories [data-deezer-items]');
+    if (row) {
+        row.dataset.deezerItems = encodeURIComponent(JSON.stringify(items));
+        refreshHomeCategories();
+    }
 }
 
 function renderHomeSectionsWithLazyImages(sections) {
     homeLatestSections = sections;
     renderHomeSections(sections);
+    // Explore may have resolved before the base sections reached the page.
+    applyDeezerExploreCategories();
     observeLazyImages(document.getElementById('home-sections'));
     observeHomeDeferredRows(document.getElementById('home-sections'));
     syncHomeTrendingPlaybackFromSession();
@@ -1333,13 +1367,21 @@ async function loadHomeData() {
         const refreshEnabled = refresh === '1' || refresh === 'true' || refresh === 'yes';
 
         const spotifyPending = channel ? null : fetchSpotifyHomeEnhancements(refreshEnabled);
+        // A refresh must not replace visible rows with a loading state. Keep the last successful
+        // provider content until a new response is ready to take its place.
+        const hasVisibleContent = homeLatestSections.length > 0;
+        const retainedSections = hasVisibleContent ? homeLatestSections.slice() : [];
         homeLatestSections = [];
         if (!channel) {
-            homeAppleStatus = 'loading';
-            homeSpotifyStatus = 'loading';
-            homeAppleCategories = [];
-            homeYouTubeCategories = [];
-            homeCategoryStatus.apple = homeCategoryStatus.ytmusic = 'loading';
+            if (!hasVisibleContent) {
+                homeBaseSections = [];
+                spotifyHomeCategories = [];
+                homeAppleStatus = 'loading';
+                homeSpotifyStatus = 'loading';
+                homeAppleCategories = [];
+                homeYouTubeCategories = [];
+                homeCategoryStatus.apple = homeCategoryStatus.ytmusic = homeCategoryStatus.spotify = 'loading';
+            }
             void loadHomeCategories('apple', requestId);
             void loadHomeCategories('ytmusic', requestId);
             // Use the catalog cache on opening; explicit and scheduled refreshes revalidate it.
@@ -1348,23 +1390,60 @@ async function loadHomeData() {
             void loadYouTubeHomeSections(requestId);
         }
 
-        const sections = await fetchHomeSections(channel, refreshEnabled);
-        if (requestId !== homeLoadRequestSeq) {
-            return;
+        // A refresh must keep the previous rows on screen until a replacement is ready; never
+        // drop them into a blank or loading state while requests are in flight.
+        if (hasVisibleContent) {
+            renderHomeSectionsWithLazyImages(retainedSections);
         }
-        console.log('Home data received:', { sectionsCount: sections.length });
 
-        spotifyHomeCategories = [];
-        renderHomeSectionsWithLazyImages(sections);
+        // Spotify processing starts with the current base snapshot (possibly empty) so ready
+        // provider rows never wait for /api/home. Each completion merges against the live base.
+        const sections = homeBaseSections;
         if (spotifyPending) {
             void applySpotifyHomeEnhancements(spotifyPending, sections, requestId);
         }
+
+        // Base handling is isolated in its own block: its `sections` local is separate from the
+        // snapshot used by the early Spotify kickoff, and a base failure stays local to it.
+        {
+            try {
+                const sections = await fetchHomeSections(channel, refreshEnabled);
+                if (requestId !== homeLoadRequestSeq) {
+                    return;
+                }
+                homeBaseSections = sections;
+                console.log('Home data received:', { sectionsCount: sections.length });
+
+                const hasSpotifyRows = typeof spotifyHomeSections !== 'undefined'
+                    && Array.isArray(spotifyHomeSections) && spotifyHomeSections.length > 0;
+                if (hasSpotifyRows) {
+                    // Spotify may have already rendered while the base request was pending: merge
+                    // the late base response with those rows instead of replacing them.
+                    renderHomeSectionsWithLazyImages(mergeSpotifySectionsIntoHomeSections(sections, spotifyHomeSections));
+                } else {
+                    renderHomeSectionsWithLazyImages(sections);
+                }
+            } catch (error) {
+                if (requestId !== homeLoadRequestSeq) {
+                    return;
+                }
+                console.error('Error loading home data:', error);
+                const container = document.getElementById('home-sections');
+                const hasSpotifyRows = typeof spotifyHomeSections !== 'undefined'
+                    && Array.isArray(spotifyHomeSections) && spotifyHomeSections.length > 0;
+                const hasAppleRows = typeof homeAppleSections !== 'undefined'
+                    && Array.isArray(homeAppleSections) && homeAppleSections.length > 0;
+                const hasYouTubeRows = typeof homeYouTubeSections !== 'undefined'
+                    && Array.isArray(homeYouTubeSections) && homeYouTubeSections.length > 0;
+                if (container && !container.querySelector('.home-section')
+                    && !hasSpotifyRows && !hasAppleRows && !hasYouTubeRows) {
+                    // A base failure must not replace already successful provider content.
+                    container.innerHTML = '<div class="empty-section">Failed to load home sections</div>';
+                }
+            }
+        }
     } catch (error) {
         console.error('Error loading home data:', error);
-        const container = document.getElementById('home-sections');
-        if (container && !container.querySelector('.home-section')) {
-            container.innerHTML = '<div class="empty-section">Failed to load home sections</div>';
-        }
     }
 }
 
@@ -1586,7 +1665,14 @@ function renderEmptyHomeSections(container) {
 function renderHomeTrendingSectionContent() {
     if (homeTrendingProvider === 'ytmusic') return renderYouTubeHomeTrending();
     if (homeTrendingProvider === 'apple') return renderAppleHomeTrending();
-    return `<div class="empty-section">${homeSpotifyStatus === 'loading' ? 'Loading Spotify Trending Songs...' : homeSpotifyStatus === 'error' ? 'Spotify Trending Songs unavailable' : 'No Spotify Trending Songs available'}</div>`;
+    const placeholder = `<div class="empty-section">${homeSpotifyStatus === 'loading' ? 'Loading Spotify Trending Songs...' : homeSpotifyStatus === 'error' ? 'Spotify Trending Songs unavailable' : 'No Spotify Trending Songs available'}</div>`;
+    if (typeof spotifyHomeSections === 'undefined' || !Array.isArray(spotifyHomeSections) || spotifyHomeSections.length === 0) return placeholder;
+    const trending = spotifyHomeSections.find(section =>
+        (section?.title || '').toString().trim().toLowerCase() === 'trending songs') || spotifyHomeSections[0];
+    const items = Array.isArray(trending?.items)
+        ? trending.items
+        : spotifyHomeSections.flatMap(section => Array.isArray(section?.items) ? section.items : []);
+    return items.map(item => renderHomeTrendingSongItem(item)).join('') || placeholder;
 }
 
 function renderHomeTrendingProviders() {
@@ -1696,7 +1782,10 @@ function refreshHomeTrendingSection() {
         section.outerHTML = renderHomeSectionEntry(homeTrendingRenderEntry.entry, homeTrendingRenderEntry.index, false);
     } else {
         const items = homeTrendingProvider === 'ytmusic' ? renderYouTubeHomeTrending() : homeTrendingProvider === 'apple' ? renderAppleHomeTrending()
-            : `<div class="empty-section">${homeSpotifyStatus === 'loading' ? 'Loading Spotify Trending Songs...' : 'Spotify Trending Songs unavailable'}</div>`;
+            : (typeof spotifyHomeSections !== 'undefined' && Array.isArray(spotifyHomeSections) && spotifyHomeSections.length
+                ? ((spotifyHomeSections.find(section => (section?.title || '').toString().trim().toLowerCase() === 'trending songs') || spotifyHomeSections[0]).items || [])
+                    .map(item => renderHomeTrendingSongItem(item)).join('')
+                : `<div class="empty-section">${homeSpotifyStatus === 'loading' ? 'Loading Spotify Trending Songs...' : 'Spotify Trending Songs unavailable'}</div>`);
         section.innerHTML = `<div class="home-section-title">Trending Songs</div>${renderHomeTrendingProviders()}<div class="home-trending-grid">${items}</div>`;
     }
     const updated = document.getElementById('home-trending');
@@ -1743,17 +1832,46 @@ function fetchSpotifyHomeEnhancements(refreshEnabled) {
     sectionsUrl.searchParams.set('timeZone', getBrowserTimeZone());
     const browseUrl = new URL('/api/spotify/home-feed/browse', globalThis.location.origin);
     if (refreshEnabled) {
+        // Explicit refresh must revalidate both the personalized sections and the category catalog.
+        sectionsUrl.searchParams.set('refresh', 'true');
         browseUrl.searchParams.set('refresh', 'true');
     }
 
-    return Promise.allSettled([
-        fetchSpotifyHomeJson(sectionsUrl.toString()),
-        fetchSpotifyHomeJson(browseUrl.toString())
-    ]);
+    const sectionsPromise = fetchSpotifyHomeJson(sectionsUrl.toString());
+    const categoriesPromise = fetchSpotifyHomeJson(browseUrl.toString());
+    return {
+        sections: sectionsPromise,
+        categories: categoriesPromise,
+        // Combined settlement is exposed for callers that need completion notification, but
+        // section and category rendering never wait on each other.
+        settled: Promise.allSettled([sectionsPromise, categoriesPromise])
+    };
+}
+
+async function settleHomeEnhancement(promise) {
+    if (!promise) {
+        return { status: 'rejected', reason: new Error('Spotify enhancement unavailable') };
+    }
+    try {
+        return { status: 'fulfilled', value: await promise };
+    } catch (reason) {
+        return { status: 'rejected', reason };
+    }
 }
 
 async function applySpotifyHomeEnhancements(pending, baseSections, requestId) {
-    const [sectionsResult, categoriesResult] = await pending;
+    if (!pending) {
+        return;
+    }
+
+    // Categories own their own completion: start them before awaiting sections so a stalled
+    // sections response cannot delay a ready catalog. Both paths independently guard on
+    // homeLoadRequestSeq, and neither touches the other's rendered rows.
+    void applySpotifyHomeCategories(pending.categories, requestId);
+
+    // Sections render as soon as their own response is available. A slow or failed catalog
+    // request must never hold the songs behind a loading placeholder.
+    const sectionsResult = await settleHomeEnhancement(pending.sections);
     if (requestId !== homeLoadRequestSeq) {
         return;
     }
@@ -1761,25 +1879,80 @@ async function applySpotifyHomeEnhancements(pending, baseSections, requestId) {
     if (sectionsResult.status === 'rejected') {
         console.warn('Spotify Home sections could not be loaded:', sectionsResult.reason);
     }
-    if (categoriesResult.status === 'rejected') {
-        console.warn('Spotify Home categories could not be loaded:', categoriesResult.reason);
-    }
-
     const spotifySections = sectionsResult.status === 'fulfilled' && Array.isArray(sectionsResult.value?.sections)
         ? sectionsResult.value.sections
         : [];
-    spotifyHomeCategories = categoriesResult.status === 'fulfilled'
-        ? mapSpotifyHomeCategories(categoriesResult.value?.categories)
-        : [];
+    if (sectionsResult.status === 'fulfilled' && sectionsResult.value?.accountKey) {
+        homeSpotifyAccountKey = String(sectionsResult.value.accountKey);
+    }
+    if (spotifySections.length > 0) {
+        spotifyHomeSections = spotifySections;
+        homeSpotifyStatus = 'ready';
+        // Merge against the live base snapshot: the base response may have arrived while the
+        // sections request was in flight. The snapshot argument is only a cold-start fallback.
+        const liveBase = typeof homeBaseSections !== 'undefined' && Array.isArray(homeBaseSections) ? homeBaseSections : [];
+        const baseForMerge = liveBase.length ? liveBase : (Array.isArray(baseSections) ? baseSections : []);
+        renderHomeSectionsWithLazyImages(mergeSpotifySectionsIntoHomeSections(baseForMerge, spotifySections));
+    } else if (typeof spotifyHomeSections === 'undefined' || !spotifyHomeSections.length) {
+        // No usable content and no previous success: report the failure accurately.
+        homeSpotifyStatus = 'error';
+    }
+}
 
-    homeSpotifyStatus = sectionsResult.status === 'rejected' ? 'error' : 'ready';
-    if (spotifySections.length === 0 && spotifyHomeCategories.length === 0) {
-        renderHomeSectionsWithLazyImages(baseSections);
+async function applySpotifyHomeCategories(pending, requestId) {
+    const result = await settleHomeEnhancement(pending);
+    if (requestId !== homeLoadRequestSeq) {
         return;
     }
 
-    const mergedSections = mergeSpotifySectionsIntoHomeSections(baseSections, spotifySections);
-    renderHomeSectionsWithLazyImages(mergedSections);
+    if (result.status === 'rejected') {
+        console.warn('Spotify Home categories could not be loaded:', result.reason);
+        homeCategoryStatus.spotify = 'error';
+        // Keep the previously loaded categories and every successful song row untouched.
+        refreshHomeCategories();
+        return;
+    }
+
+    if (result.value?.accountKey) {
+        homeSpotifyAccountKey = String(result.value.accountKey);
+    }
+    spotifyHomeCategories = mapSpotifyHomeCategories(result.value?.categories);
+    homeCategoryStatus.spotify = spotifyHomeCategories.length ? 'ready' : 'error';
+    refreshHomeCategories();
+}
+
+function mergeSpotifySupplementalSections(payload) {
+    const accountKey = String(payload?.accountKey || '');
+    if (!accountKey || !homeSpotifyAccountKey || accountKey !== homeSpotifyAccountKey) {
+        return false;
+    }
+    const stamp = Number(payload?.fetchedAt || 0);
+    if (stamp && stamp < homeSpotifyFeedStamp) {
+        return false;
+    }
+    const incoming = Array.isArray(payload?.sections) ? payload.sections : [];
+    if (!incoming.length) {
+        return false;
+    }
+
+    const merged = incoming.slice();
+    const seen = new Set(merged.map(section => String(section?.title || '').trim().toLowerCase()));
+    for (const section of homeLatestSections) {
+        const title = String(section?.title || '').trim().toLowerCase();
+        if (title && !seen.has(title)) {
+            seen.add(title);
+            merged.push(section);
+        }
+    }
+    if (!merged.length) {
+        return false;
+    }
+
+    homeSpotifyFeedStamp = stamp || homeSpotifyFeedStamp;
+    // Reuse the existing renderer: it preserves the selected provider and restores playback
+    // state through syncHomeTrendingPlaybackFromSession.
+    renderHomeSectionsWithLazyImages(merged);
+    return true;
 }
 
 function dedupeExactHomeArtistItems(items, helpers) {
@@ -2000,7 +2173,7 @@ function renderHomeCategoryRows(deezerItems) {
     const labels = { deezer: 'Deezer', spotify: 'Spotify', apple: 'Apple Music', ytmusic: 'YouTube Music' };
     return selectHomeCategoryRows(deezerItems).map(({ source, items }) => {
         const count = source === 'ytmusic' ? 4 : 5;
-        const status = source === 'spotify' ? homeSpotifyStatus : homeCategoryStatus[source];
+        const status = source === 'spotify' ? (homeCategoryStatus.spotify || homeSpotifyStatus) : homeCategoryStatus[source];
         let cards = items.map(item => renderTopGenresItem(item)).join('');
         for (let index = items.length; index < count; index++) {
             cards += `<div class="top-genres-card top-genres-card--more home-category-status">${status === 'loading' ? `Loading ${labels[source]}…` : `${labels[source]} category unavailable`}</div>`;
@@ -3603,6 +3776,9 @@ async function attemptAutoLogin() {
 document.addEventListener('DOMContentLoaded', async function() {
     setHomeGreeting();
     document.addEventListener('visibilitychange', () => { void refreshAppleHomeSectionsIfDue(); });
+    globalThis.addEventListener?.('deezspotag:spotify-home-feed-updated', (event) => {
+        mergeSpotifySupplementalSections(event?.detail);
+    });
     globalThis.addEventListener?.('pageshow', () => { void refreshAppleHomeSectionsIfDue(); });
     // Start home render immediately; avoid blocking first paint on connect/auth checks.
     try {

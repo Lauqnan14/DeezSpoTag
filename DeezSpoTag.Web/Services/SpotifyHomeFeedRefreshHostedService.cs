@@ -26,6 +26,12 @@ public sealed class SpotifyHomeFeedRefreshHostedService : BackgroundService
         _logger = logger;
     }
 
+    public override Task StopAsync(CancellationToken cancellationToken)
+    {
+        SpotifyHomeFeedApiController.CancelSupplementalWorkOnShutdown();
+        return base.StopAsync(cancellationToken);
+    }
+
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         if (!BackgroundAutomationPolicy.IsEnabled(_configuration, "SpotifyHomeFeedRefresh"))

@@ -1,5 +1,7 @@
 using DeezSpoTag.Web.Controllers.Api;
+using DeezSpoTag.Web.Hubs;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.SignalR;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 
@@ -17,6 +19,7 @@ public sealed class SpotifyHomeFeedRuntimeService
     private readonly IWebHostEnvironment _hostEnvironment;
     private readonly ILoggerFactory _loggerFactory;
     private readonly ILogger<SpotifyHomeFeedRuntimeService> _logger;
+    private readonly IHubContext<CrossDeviceSyncHub>? _updateHub;
 
     public SpotifyHomeFeedRuntimeService(
         SpotifyHomeFeedCollaborators collaborators,
@@ -24,7 +27,8 @@ public sealed class SpotifyHomeFeedRuntimeService
         ISpotifyTracklistMatchStore matchStore,
         IWebHostEnvironment hostEnvironment,
         ILoggerFactory loggerFactory,
-        ILogger<SpotifyHomeFeedRuntimeService> logger)
+        ILogger<SpotifyHomeFeedRuntimeService> logger,
+        IHubContext<CrossDeviceSyncHub>? updateHub)
     {
         _collaborators = collaborators;
         _tracklistService = tracklistService;
@@ -32,6 +36,7 @@ public sealed class SpotifyHomeFeedRuntimeService
         _hostEnvironment = hostEnvironment;
         _loggerFactory = loggerFactory;
         _logger = logger;
+        _updateHub = updateHub;
     }
 
     public async Task<IReadOnlyList<object>> GetMappedSectionsAsync(
@@ -73,7 +78,11 @@ public sealed class SpotifyHomeFeedRuntimeService
     }
 
     private SpotifyHomeFeedApiController CreateController()
-        => new(_collaborators, _loggerFactory.CreateLogger<SpotifyHomeFeedApiController>(), _hostEnvironment);
+        => new(
+            _collaborators,
+            _loggerFactory.CreateLogger<SpotifyHomeFeedApiController>(),
+            _hostEnvironment,
+            _updateHub);
 
     private async Task<IReadOnlyList<object>> EnrichTrendingSectionAsync(
         IReadOnlyList<object> sections,

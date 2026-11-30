@@ -80,8 +80,9 @@ public sealed class RecommendationCacheServingTest : IAsyncLifetime
         // pool still holds replacement rows, so the frozen rewrite keeps all 60 tracks complete.
         var replaced = await Service(clock).RejectRecommendationTrackAsync(
             new(Folder.LibraryId.Value, Folder.Id, id, published[7], null, "Song " + published[7], "Artist " + published[7]))!;
+        Assert.NotNull(replaced);
         Assert.Equal("ready", replaced.Status);
-        Assert.Equal(60, replaced!.Tracks.Count);
+        Assert.Equal(60, replaced.Tracks.Count);
         Assert.DoesNotContain(replaced.Tracks, track => track.Id == published[7]);
         for (var index = 0; index < 60; index++)
             if (index != 7) Assert.Equal(published[index], replaced.Tracks[index].Id);
@@ -330,15 +331,17 @@ public sealed class RecommendationCacheServingTest : IAsyncLifetime
         var service = Service(clock);
         var id = key.StationId;
         var day = key.TargetDay;
+        var libraryId = Folder.LibraryId
+            ?? throw new InvalidOperationException("The recommendation fixture must belong to a library.");
         for (var reload = 0; reload < 3; reload++)
         {
-            var detail = (await service.GetRecommendationsAsync(Folder.LibraryId!.Value, id))!;
+            var detail = (await service.GetRecommendationsAsync(libraryId, id))!;
             Assert.Equal(60, detail.Tracks.Count);
             Assert.Equal("ready", detail.Status);
         }
         // A limited view is a prefix of the saved order.
-        Assert.Equal(10, (await service.GetRecommendationsAsync(Folder.LibraryId.Value, id, limit: 10))!.Tracks.Count);
-        Assert.Equal(60, Assert.Single((await service.GetStationsAsync(Folder.LibraryId.Value))
+        Assert.Equal(10, (await service.GetRecommendationsAsync(libraryId, id, limit: 10))!.Tracks.Count);
+        Assert.Equal(60, Assert.Single((await service.GetStationsAsync(libraryId))
             .Where(station => station.Id == id)).TrackCount);
         // The old five-minute maintenance equivalents and the daily schedule must not rewrite the day.
         await service.ReconcileRecommendationGenerationAsync(clock.GetLocalNow(), CancellationToken.None);
@@ -349,7 +352,7 @@ public sealed class RecommendationCacheServingTest : IAsyncLifetime
         var dated = (await Repository.GetPlaylistTrackCandidateCacheAsync(DailyPoolSource, id + $":day:{day:yyyyMMdd}"))!;
         Assert.Equal(payload, alias.CandidatesJson);
         Assert.Equal(payload, dated.CandidatesJson);
-        var state = (await Repository.GetRecommendationGenerationStateAsync(Folder.LibraryId!.Value, Folder.Id, id, day))!;
+        var state = (await Repository.GetRecommendationGenerationStateAsync(libraryId, Folder.Id, id, day))!;
         Assert.Equal("completed", state.Status);
         Assert.Equal(1, state.AttemptCount);
         Assert.Null(await Repository.GetPlaylistTrackCandidateCacheAsync(LibraryRepository.PreparedDailyPoolSource, id));

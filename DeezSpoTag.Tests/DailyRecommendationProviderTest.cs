@@ -151,10 +151,12 @@ public sealed class DailyRecommendationProviderTest
         },new RecommendationCacheServingTest.EnvironmentFixture(),Microsoft.Extensions.Logging.Abstractions.NullLogger<LibraryRecommendationService>.Instance);
         var failures=new Dictionary<string,string>();var raw=new Dictionary<string,int>();
         var method=typeof(LibraryRecommendationService).GetMethod("BuildStreamingDailyRecommendationsAsync",System.Reflection.BindingFlags.Instance|System.Reflection.BindingFlags.NonPublic)!;
-        var result=await (Task<IReadOnlyList<DeezSpoTag.Services.Library.RecommendationTrackDto>>)method.Invoke(service,
-            new object[]{"spotify",new DeezSpoTag.Services.Library.LibraryRecommendationSeedTrackDto[]{new(1,"Seed","Artist","Album",180000,null,"1")},60,
-                DeezSpoTag.Core.Models.Settings.DailyRecommendationAiFilterMode.Allow,new Dictionary<string,string?>(),(Action<string>)(_=>{}),
-                new Dictionary<string,int>(),raw,failures,CancellationToken.None,null})!;
+        object?[] arguments = {"spotify",new DeezSpoTag.Services.Library.LibraryRecommendationSeedTrackDto[]{new(1,"Seed","Artist","Album",180000,null,"1")},60,
+            DeezSpoTag.Core.Models.Settings.DailyRecommendationAiFilterMode.Allow,new Dictionary<string,string?>(),(Action<string>)(_=>{}),
+            new Dictionary<string,int>(),raw,failures,CancellationToken.None,null};
+        var invocation = method.Invoke(service, arguments)
+            ?? throw new InvalidOperationException("Daily recommendation invocation returned no task.");
+        var result = await (Task<IReadOnlyList<DeezSpoTag.Services.Library.RecommendationTrackDto>>)invocation;
         Assert.Empty(result);Assert.Equal("provider_unavailable",failures["spotify"]);Assert.Empty(raw);
     }
 

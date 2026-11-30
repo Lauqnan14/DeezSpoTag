@@ -1,6 +1,11 @@
 using DeezSpoTag.Services.Utils;
+using DeezSpoTag.Web.Hubs;
 using DeezSpoTag.Web.Services;
+using Microsoft.AspNetCore.SignalR;
+using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Linq;
+using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using Microsoft.AspNetCore.Mvc;
@@ -90,6 +95,7 @@ public sealed class SpotifyHomeFeedApiController : ControllerBase
     private readonly PlatformAuthService _platformAuthService;
     private readonly SpotifyUserAuthStore _userAuthStore;
     private readonly ISpotifyUserContextAccessor _userContext;
+    private readonly IHubContext<CrossDeviceSyncHub>? _updateHub;
     private readonly ILogger<SpotifyHomeFeedApiController> _logger;
     private readonly IWebHostEnvironment _hostEnvironment;
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, (DateTimeOffset Stamp, object Item)> BrowseCategoryCache
@@ -104,9 +110,39 @@ public sealed class SpotifyHomeFeedApiController : ControllerBase
     private static DateTimeOffset TrendingBackfillRetryAfterUtc = DateTimeOffset.MinValue;
     private static readonly Dictionary<string, (DateTimeOffset Stamp, string Greeting, List<object> Sections)> HomeFeedCache
         = new(StringComparer.OrdinalIgnoreCase);
+    // Refresh/backfill coordinators are keyed by the resolved (user/account) cache key so page
+    // requests and the scheduled worker share one refresh per account without ever borrowing
+    // another account's context.
+    private static readonly ConcurrentDictionary<string, HomeFeedRefreshCoordinator> HomeFeedRefreshCoordinators
+        = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly ConcurrentDictionary<string, TrendingBackfillCoordinator> TrendingBackfillCoordinators
+        = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly ConcurrentDictionary<string, SupplementalCoordinator> SupplementalCoordinators
+        = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly CancellationTokenSource SupplementalShutdownSource = new();
+    internal static CancellationToken SupplementalShutdownToken => SupplementalShutdownSource.Token;
+    internal static void CancelSupplementalWorkOnShutdown()
+    {
+        try
+        {
+            SupplementalShutdownSource.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+            // Shutdown already disposed the source; no background work can remain.
+        }
+    }
     private static readonly object PopularRadioCacheLock = new();
     private static (DateTimeOffset Stamp, object Section)? PopularRadioSectionCache;
     private static readonly TimeSpan DefaultHomeFeedCacheTtl = TimeSpan.FromMinutes(15);
+    private const int PersistedHomeFeedFormatVersion = 1;
+    private const string PersistedHomeFeedFilePrefix = "home-feed-persisted-";
+    private static readonly JsonSerializerOptions PersistedHomeFeedJsonOptions = new()
+    {
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        PropertyNameCaseInsensitive = true
+    };
+    private static volatile bool PersistedHomeFeedEnabled = true;
     private static readonly TimeSpan PopularRadioCacheTtl = TimeSpan.FromMinutes(20);
     private static readonly string[] PersonalSectionKeywords =
     {
@@ -128,7 +164,68 @@ public sealed class SpotifyHomeFeedApiController : ControllerBase
         List<object> Sections,
         int WebplayerCount,
         int FallbackCount,
-        JsonDocument? WebplayerDocument);
+        JsonDocument? WebplayerDocument,
+        DateTimeOffset AssembledAt);
+
+    private sealed class HomeFeedRefreshCoordinator
+    {
+        public Task<HomeFeedSelection>? RefreshTask { get; set; }
+    }
+
+    private sealed class TrendingBackfillCoordinator
+    {
+        public Task? BackfillTask { get; set; }
+    }
+
+    private sealed class SupplementalCoordinator
+    {
+        public Task? Task { get; set; }
+    }
+
+    // Property names intentionally match the reflection-based section/item readers below so a
+    // restored feed can be fed through the exact same mapping pipeline as a freshly built one.
+    private sealed class PersistedHomeFeedEnvelope
+    {
+        public int Version { get; set; }
+        public string CacheKey { get; set; } = string.Empty;
+        public DateTimeOffset FetchedAtUtc { get; set; }
+        public string Greeting { get; set; } = string.Empty;
+        public List<PersistedHomeSection> Sections { get; set; } = new();
+    }
+
+    private sealed class PersistedHomeSection
+    {
+        public string title { get; set; } = string.Empty;
+        public string uri { get; set; } = string.Empty;
+        public string layout { get; set; } = "row";
+        public string pagePath { get; set; } = string.Empty;
+        public bool hasMore { get; set; }
+        public bool preserveAllItems { get; set; }
+        public List<PersistedHomeItem> items { get; set; } = new();
+    }
+
+    private sealed class PersistedHomeItem
+    {
+        public string source { get; set; } = SpotifySource;
+        public string id { get; set; } = string.Empty;
+        public string uri { get; set; } = string.Empty;
+        public string type { get; set; } = string.Empty;
+        public string name { get; set; } = string.Empty;
+        public string? artists { get; set; }
+        public string? subtitle { get; set; }
+        public string? description { get; set; }
+        public string? coverUrl { get; set; }
+        public string? albumName { get; set; }
+        public int? durationMs { get; set; }
+        public string? sourceUrl { get; set; }
+        public string? isrc { get; set; }
+        public string? deezerId { get; set; }
+        public int? trackCount { get; set; }
+        public int? followers { get; set; }
+        public bool? @public { get; set; }
+        public bool collaborative { get; set; }
+        public string? image { get; set; }
+    }
 
     private sealed record BrowseCategoryPlaylistsResult(
         bool Success,
@@ -170,7 +267,8 @@ public sealed class SpotifyHomeFeedApiController : ControllerBase
     public SpotifyHomeFeedApiController(
         SpotifyHomeFeedCollaborators collaborators,
         ILogger<SpotifyHomeFeedApiController> logger,
-        IWebHostEnvironment hostEnvironment)
+        IWebHostEnvironment hostEnvironment,
+        IHubContext<CrossDeviceSyncHub>? updateHub)
     {
         _pathfinderClient = collaborators.PathfinderClient;
         _settingsService = collaborators.SettingsService;
@@ -178,6 +276,7 @@ public sealed class SpotifyHomeFeedApiController : ControllerBase
         _platformAuthService = collaborators.PlatformAuthService;
         _userAuthStore = collaborators.UserAuthStore;
         _userContext = collaborators.UserContextAccessor;
+        _updateHub = updateHub;
         _logger = logger;
         _hostEnvironment = hostEnvironment;
     }
@@ -187,22 +286,47 @@ public sealed class SpotifyHomeFeedApiController : ControllerBase
     {
         try
         {
+            var requestSw = Stopwatch.StartNew();
             _logger.LogInformation("Spotify home feed requested. tz=TimeZone");
+            var authSw = Stopwatch.StartNew();
             var cacheKey = await ResolveHomeFeedCacheKeyAsync();
+            LogFeedStage("account-context", authSw, "success", 1);
             var settings = _settingsService.LoadSettings();
+            PersistedHomeFeedEnabled = settings.SpotifyHomeFeedCacheEnabled;
+            var restoreSw = Stopwatch.StartNew();
+            var restored = settings.SpotifyHomeFeedCacheEnabled && RestoreHomeFeedIntoMemory(cacheKey);
+            LogFeedStage("cache-restore", restoreSw, restored ? "success" : "miss", restored ? 1 : 0);
+            var cacheTtl = ResolveHomeFeedCacheTtl(settings);
             if (settings.SpotifyHomeFeedCacheEnabled &&
-                TryGetFreshHomeFeedCache(cacheKey, ResolveHomeFeedCacheTtl(settings), out var cachedFeed))
+                TryGetFreshHomeFeedCache(cacheKey, cacheTtl, out var cachedFeed))
             {
-                var cachedSections = await EnsureTrendingSectionAsync(cacheKey, cachedFeed.Greeting, cachedFeed.Sections, cancellationToken);
+                var cachedSections = ServeCachedHomeFeed(cacheKey, cachedFeed);
+                LogFeedStage("initial-response", requestSw, "cached", cachedSections.Count);
                 return Ok(new
                 {
                     success = true,
                     greeting = cachedFeed.Greeting,
                     sections = cachedSections,
-                    cached = true
+                    cached = true,
+                    accountKey = cacheKey
                 });
             }
-            var homeFeed = await FetchSelectedHomeFeedAsync(timeZone, cancellationToken);
+            if (ShouldServeStaleWhileRefreshing(settings, cacheKey, out var staleFeed))
+            {
+                _ = CoordinateHomeFeedRefreshAsync(cacheKey, timeZone, settings.SpotifyHomeFeedCacheEnabled, CancellationToken.None);
+                var staleSections = ServeCachedHomeFeed(cacheKey, staleFeed);
+                LogFeedStage("initial-response", requestSw, "stale", staleSections.Count);
+                return Ok(new
+                {
+                    success = true,
+                    greeting = staleFeed.Greeting,
+                    sections = staleSections,
+                    cached = true,
+                    stale = true,
+                    accountKey = cacheKey
+                });
+            }
+            var homeFeed = await CoordinateHomeFeedRefreshAsync(cacheKey, timeZone, settings.SpotifyHomeFeedCacheEnabled, cancellationToken);
             var finalSections = homeFeed.Sections;
             var greeting = homeFeed.Greeting;
             var success = finalSections.Count > 0;
@@ -212,11 +336,13 @@ public sealed class SpotifyHomeFeedApiController : ControllerBase
                 StoreHomeFeedCache(cacheKey, greeting, finalSections);
             }
 
+            LogFeedStage("initial-response", requestSw, success ? "success" : "empty", finalSections.Count);
             var response = new
             {
                 success,
                 greeting,
                 sections = finalSections,
+                accountKey = cacheKey,
                 warning = success ? null : "Spotify web-player auth unavailable or returned empty feed.",
                 diagnostics = debug && homeFeed.WebplayerDocument != null ? BuildHomeFeedDiagnostics(homeFeed.WebplayerDocument) : null,
                 sectionDiagnostics = debug
@@ -241,25 +367,48 @@ public sealed class SpotifyHomeFeedApiController : ControllerBase
     {
         try
         {
+            var requestSw = Stopwatch.StartNew();
+            var authSw = Stopwatch.StartNew();
             var cacheKey = await ResolveHomeFeedCacheKeyAsync();
+            LogFeedStage("account-context", authSw, "success", 1);
             var settings = _settingsService.LoadSettings();
+            PersistedHomeFeedEnabled = settings.SpotifyHomeFeedCacheEnabled;
+            var restoreSw = Stopwatch.StartNew();
+            var restored = settings.SpotifyHomeFeedCacheEnabled && RestoreHomeFeedIntoMemory(cacheKey);
+            LogFeedStage("cache-restore", restoreSw, restored ? "success" : "miss", restored ? 1 : 0);
             if (!refresh && settings.SpotifyHomeFeedCacheEnabled &&
                 TryGetFreshHomeFeedCache(cacheKey, ResolveHomeFeedCacheTtl(settings), out var cachedFeed))
             {
-                var cachedSections = await EnsureTrendingSectionAsync(cacheKey, cachedFeed.Greeting, cachedFeed.Sections, cancellationToken);
+                var cachedSections = ServeCachedHomeFeed(cacheKey, cachedFeed);
                 var mapped = await MapHomeSectionsAsync(cachedSections, cancellationToken);
-                return Ok(new { success = mapped.Count > 0, sections = mapped, cached = true });
+                LogFeedStage("initial-response", requestSw, "cached", mapped.Count);
+                return Ok(new { success = mapped.Count > 0, sections = mapped, cached = true, accountKey = cacheKey });
+            }
+            if (!refresh && ShouldServeStaleWhileRefreshing(settings, cacheKey, out var staleFeed))
+            {
+                _ = CoordinateHomeFeedRefreshAsync(cacheKey, timeZone, settings.SpotifyHomeFeedCacheEnabled, CancellationToken.None);
+                var mappedStale = await MapHomeSectionsAsync(ServeCachedHomeFeed(cacheKey, staleFeed), cancellationToken);
+                LogFeedStage("initial-response", requestSw, "stale", mappedStale.Count);
+                return Ok(new { success = mappedStale.Count > 0, sections = mappedStale, cached = true, stale = true, accountKey = cacheKey });
             }
 
-            var homeFeed = await FetchSelectedHomeFeedAsync(timeZone, cancellationToken);
+            var homeFeed = await CoordinateHomeFeedRefreshAsync(cacheKey, timeZone, settings.SpotifyHomeFeedCacheEnabled, cancellationToken);
             var sections = homeFeed.Sections;
-            if (homeFeed.Success && settings.SpotifyHomeFeedCacheEnabled)
+            if (!homeFeed.Success || sections.Count == 0)
             {
-                StoreHomeFeedCache(cacheKey, homeFeed.Greeting, sections);
+                // Explicit revalidation must not clear useful content: fall back to the last
+                // successful feed while the browser waits for a replacement to succeed.
+                if (TryGetHomeFeedCache(cacheKey, out var fallback))
+                {
+                    var mappedFallback = await MapHomeSectionsAsync(fallback.Sections, cancellationToken);
+                    LogFeedStage("initial-response", requestSw, "fallback", mappedFallback.Count);
+                    return Ok(new { success = mappedFallback.Count > 0, sections = mappedFallback, cached = true, stale = true, accountKey = cacheKey });
+                }
             }
 
             var mappedSections = await MapHomeSectionsAsync(sections, cancellationToken);
-            return Ok(new { success = mappedSections.Count > 0, sections = mappedSections });
+            LogFeedStage("initial-response", requestSw, homeFeed.Success ? "success" : "empty", mappedSections.Count);
+            return Ok(new { success = mappedSections.Count > 0, sections = mappedSections, accountKey = cacheKey });
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -286,6 +435,9 @@ public sealed class SpotifyHomeFeedApiController : ControllerBase
         {
             HomeFeedCache.Clear();
         }
+
+        HomeFeedRefreshCoordinators.Clear();
+        TrendingBackfillCoordinators.Clear();
 
         BrowseCategoryCache.Clear();
         BrowseCategoryPlaylistsCache.Clear();
@@ -676,14 +828,174 @@ public sealed class SpotifyHomeFeedApiController : ControllerBase
 
     private static void StoreHomeFeedCache(
         string cacheKey,
-        string greeting,
+        string? greeting,
         List<object> sections)
+        => StoreHomeFeedCache(cacheKey, greeting, sections, DateTimeOffset.UtcNow);
+
+    private static void StoreHomeFeedCache(
+        string cacheKey,
+        string? greeting,
+        List<object> sections,
+        DateTimeOffset stamp)
     {
+        var normalizedGreeting = greeting ?? string.Empty;
         lock (FeedCacheLock)
         {
-            HomeFeedCache[cacheKey] = (DateTimeOffset.UtcNow, greeting ?? string.Empty, sections);
+            HomeFeedCache[cacheKey] = (stamp, normalizedGreeting, sections);
+        }
+
+        PersistHomeFeed(cacheKey, stamp, normalizedGreeting, sections);
+    }
+
+    private static bool RestoreHomeFeedIntoMemory(string cacheKey)
+    {
+        if (!TryRestorePersistedHomeFeed(cacheKey, out var restored))
+        {
+            return false;
+        }
+
+        lock (FeedCacheLock)
+        {
+            if (!HomeFeedCache.ContainsKey(cacheKey))
+            {
+                HomeFeedCache[cacheKey] = restored;
+            }
+        }
+
+        return true;
+    }
+
+    private static string ResolvePersistedHomeFeedPath(string cacheKey)
+    {
+        var directory = Path.Join(ResolveHomeFeedCacheRoot(), SpotifySource);
+        return Path.Join(directory, PersistedHomeFeedFilePrefix + SpotifyHomeFeedCacheKey.Sanitize("default", cacheKey) + ".json");
+    }
+
+    private static bool TryRestorePersistedHomeFeed(
+        string cacheKey,
+        out (DateTimeOffset Stamp, string Greeting, List<object> Sections) feed)
+    {
+        feed = default;
+        try
+        {
+            var path = ResolvePersistedHomeFeedPath(cacheKey);
+            if (!System.IO.File.Exists(path))
+            {
+                return false;
+            }
+
+            var envelope = JsonSerializer.Deserialize<PersistedHomeFeedEnvelope>(
+                System.IO.File.ReadAllText(path), PersistedHomeFeedJsonOptions);
+            if (envelope is null
+                || envelope.Version != PersistedHomeFeedFormatVersion
+                || !string.Equals(envelope.CacheKey, cacheKey, StringComparison.Ordinal)
+                || envelope.Sections is null
+                || envelope.Sections.Count == 0)
+            {
+                return false;
+            }
+
+            var sections = envelope.Sections.Cast<object>().ToList();
+            feed = (envelope.FetchedAtUtc, envelope.Greeting ?? string.Empty, sections);
+            return true;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            return false;
         }
     }
+
+    private static void PersistHomeFeed(
+        string cacheKey,
+        DateTimeOffset stamp,
+        string greeting,
+        IEnumerable<object> sections)
+    {
+        if (!PersistedHomeFeedEnabled)
+        {
+            return;
+        }
+
+        try
+        {
+            var envelope = new PersistedHomeFeedEnvelope
+            {
+                Version = PersistedHomeFeedFormatVersion,
+                CacheKey = cacheKey,
+                FetchedAtUtc = stamp,
+                Greeting = greeting ?? string.Empty,
+                Sections = sections.Select(ToPersistedSection)
+                    .Where(section => section.items.Count > 0)
+                    .ToList()
+            };
+            if (envelope.Sections.Count == 0)
+            {
+                return;
+            }
+
+            var path = ResolvePersistedHomeFeedPath(cacheKey);
+            var directory = Path.GetDirectoryName(path)!;
+            Directory.CreateDirectory(directory);
+            var json = JsonSerializer.Serialize(envelope, PersistedHomeFeedJsonOptions);
+            var temp = Path.Join(directory, $".{Path.GetFileName(path)}.{Guid.NewGuid():N}.tmp");
+            try
+            {
+                System.IO.File.WriteAllText(temp, json, new UTF8Encoding(false));
+                System.IO.File.Move(temp, path, overwrite: true);
+            }
+            finally
+            {
+                if (System.IO.File.Exists(temp))
+                {
+                    System.IO.File.Delete(temp);
+                }
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            // Persistence is best-effort: a corrupt or unwritable cache must never fail a request.
+        }
+    }
+
+    private static PersistedHomeSection ToPersistedSection(object section)
+    {
+        var items = TryGetAnonymousItems(section) ?? new List<object>();
+        return new PersistedHomeSection
+        {
+            title = TryGetAnonymousTitle(section) ?? string.Empty,
+            uri = TryGetAnonymousUri(section) ?? string.Empty,
+            layout = TryGetAnonymousString(section, "layout") ?? "row",
+            pagePath = TryGetAnonymousString(section, "pagePath") ?? string.Empty,
+            hasMore = TryGetAnonymousBool(section, "hasMore") ?? false,
+            preserveAllItems = TryGetAnonymousBool(section, "__preserveAllItems") == true
+                               || TryGetAnonymousBool(section, "preserveAllItems") == true,
+            items = items.Select(ToPersistedItem).Where(item => !string.IsNullOrWhiteSpace(item.name)).ToList()
+        };
+    }
+
+    private static PersistedHomeItem ToPersistedItem(object item)
+        => new()
+        {
+            source = TryGetAnonymousString(item, "source") ?? SpotifySource,
+            id = TryGetAnonymousString(item, IdKey) ?? string.Empty,
+            uri = TryGetAnonymousString(item, UriKey) ?? string.Empty,
+            type = TryGetAnonymousString(item, TypeKey) ?? string.Empty,
+            name = TryGetAnonymousString(item, NameKey) ?? TryGetAnonymousString(item, TitleKey) ?? string.Empty,
+            artists = TryGetAnonymousString(item, ArtistsKey),
+            subtitle = TryGetAnonymousString(item, SubtitleKey),
+            description = TryGetAnonymousString(item, DescriptionKey),
+            coverUrl = TryGetAnonymousString(item, "coverUrl"),
+            albumName = TryGetAnonymousString(item, "albumName"),
+            durationMs = TryGetAnonymousInt(item, "durationMs"),
+            sourceUrl = TryGetAnonymousString(item, "sourceUrl"),
+            isrc = TryGetAnonymousString(item, "isrc"),
+            deezerId = TryGetAnonymousString(item, "deezerId"),
+            trackCount = TryGetAnonymousInt(item, TrackCountKey),
+            followers = TryGetAnonymousInt(item, FollowersKey),
+            @public = TryGetAnonymousBool(item, PublicKey),
+            collaborative = TryGetAnonymousBool(item, CollaborativeKey) ?? false,
+            image = TryGetAnonymousString(item, "image")
+        };
 
     private static object BuildHomeFeedSectionDiagnostics(HomeFeedSelection homeFeed, List<object> finalSections)
     {
@@ -915,35 +1227,184 @@ public sealed class SpotifyHomeFeedApiController : ControllerBase
             };
     }
 
-    private async Task<HomeFeedSelection> FetchSelectedHomeFeedAsync(string? timeZone, CancellationToken cancellationToken)
+    private async Task<HomeFeedSelection> FetchSelectedHomeFeedAsync(
+        string? timeZone,
+        CancellationToken cancellationToken,
+        string cacheKey)
     {
+        // Only the two main feeds are on the initial-response critical path. Supplemental
+        // hydration keeps all of its existing logic but runs through the background coordinator.
+        var modernSw = Stopwatch.StartNew();
+        var legacySw = Stopwatch.StartNew();
         var blobTask = _pathfinderClient.FetchHomeFeedWithBlobAsync(timeZone, cancellationToken);
         var legacyTask = _pathfinderClient.FetchHomeFeedLegacyWithBlobAsync(timeZone, cancellationToken);
-        var trendingTask = TryFetchTrendingSongsSectionAsync(cancellationToken);
-        await Task.WhenAll(blobTask, legacyTask, trendingTask);
+        await Task.WhenAll(blobTask, legacyTask);
 
         var blobDoc = await blobTask;
+        var legacyDoc = await legacyTask;
+        LogFeedStage("modern-feed", modernSw, blobDoc is null ? "empty" : "success", blobDoc is null ? 0 : 1);
+        LogFeedStage("legacy-feed", legacySw, legacyDoc is null ? "empty" : "success", legacyDoc is null ? 0 : 1);
         var blobResult = blobDoc == null
             ? (Success: false, Greeting: string.Empty, Sections: new List<object>())
             : ParseHomeFeed(blobDoc);
-        var legacyDoc = await legacyTask;
         var legacyResult = legacyDoc == null
             ? (Success: false, Greeting: string.Empty, Sections: new List<object>())
             : ParseHomeFeed(legacyDoc);
         var selectedSections = blobResult.Sections.Count > 0 ? blobResult.Sections : legacyResult.Sections;
         selectedSections = MergeMissingPopularRadioSection(selectedSections, legacyResult.Sections);
-        selectedSections = await EnsurePopularRadioSectionAsync(selectedSections, timeZone, cancellationToken);
-        selectedSections = await EnsureMadeForYouSectionAsync(selectedSections, timeZone, cancellationToken);
         var greeting = !string.IsNullOrWhiteSpace(blobResult.Greeting) ? blobResult.Greeting : legacyResult.Greeting ?? string.Empty;
-        var finalSections = AddTrendingSection(selectedSections, await trendingTask);
+        var success = blobResult.Success || legacyResult.Success;
+        var baselineStamp = DateTimeOffset.UtcNow;
+
+        if (success && selectedSections.Count > 0)
+        {
+            ScheduleSupplementalHydration(cacheKey, timeZone, selectedSections, greeting ?? string.Empty, baselineStamp);
+        }
 
         return new HomeFeedSelection(
-            blobResult.Success || legacyResult.Success,
+            success,
             greeting ?? string.Empty,
-            finalSections,
+            selectedSections,
             blobResult.Sections.Count,
             legacyResult.Sections.Count,
-            blobDoc);
+            blobDoc,
+            baselineStamp);
+    }
+
+    private void LogFeedStage(string stage, Stopwatch stopwatch, string outcome, int count)
+    {
+        _logger.LogInformation(
+            "Spotify home feed stage={Stage} elapsedMs={ElapsedMs} outcome={Outcome} count={Count}",
+            stage,
+            stopwatch.ElapsedMilliseconds,
+            outcome,
+            count);
+    }
+
+    private void ScheduleSupplementalHydration(
+        string cacheKey,
+        string? timeZone,
+        IReadOnlyList<object> mainSections,
+        string greeting,
+        DateTimeOffset baselineStamp)
+    {
+        var coordinator = SupplementalCoordinators.GetOrAdd(cacheKey, _ => new SupplementalCoordinator());
+        lock (coordinator)
+        {
+            if (coordinator.Task is not null && !coordinator.Task.IsCompleted)
+            {
+                return;
+            }
+
+            coordinator.Task = RunSupplementalHydrationAsync(cacheKey, timeZone, mainSections.ToList(), greeting, baselineStamp, coordinator);
+        }
+    }
+
+    private async Task RunSupplementalHydrationAsync(
+        string cacheKey,
+        string? timeZone,
+        List<object> selectedSections,
+        string greeting,
+        DateTimeOffset baselineStamp,
+        SupplementalCoordinator coordinator)
+    {
+        var total = Stopwatch.StartNew();
+        try
+        {
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(SupplementalShutdownToken);
+            linked.CancelAfter(TimeSpan.FromMinutes(2));
+            var cancellationToken = linked.Token;
+
+            var trendingSw = Stopwatch.StartNew();
+            var trending = await TryFetchTrendingSongsSectionAsync(cancellationToken);
+            LogFeedStage("trending", trendingSw, trending is null ? "empty" : "success", trending is null ? 0 : 1);
+
+            var popularSw = Stopwatch.StartNew();
+            selectedSections = await EnsurePopularRadioSectionAsync(selectedSections, timeZone, cancellationToken);
+            LogFeedStage("popular-radio-hydration", popularSw, "success", selectedSections.Count);
+
+            var madeForYouSw = Stopwatch.StartNew();
+            var hydrated = await EnsureMadeForYouSectionAsync(selectedSections, timeZone, cancellationToken);
+            LogFeedStage("made-for-you-hydration", madeForYouSw, "success", hydrated.Count);
+
+            var finalSections = AddTrendingSection(hydrated, trending);
+            if (finalSections.Count == 0)
+            {
+                LogFeedStage("supplemental", total, "empty", 0);
+                return;
+            }
+
+            var stamp = MergeSupplementalIntoCache(cacheKey, finalSections, baselineStamp);
+            if (stamp.HasValue)
+            {
+                await PublishSupplementalUpdateAsync(cacheKey, finalSections);
+            }
+            LogFeedStage("supplemental", total, "success", finalSections.Count);
+        }
+        catch (OperationCanceledException)
+        {
+            LogFeedStage("supplemental", total, "cancelled", 0);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            LogFeedStage("supplemental", total, "failed", 0);
+            _logger.LogWarning(ex, "Spotify home feed supplemental hydration failed.");
+        }
+        finally
+        {
+            SupplementalCoordinators.TryRemove(
+                new KeyValuePair<string, SupplementalCoordinator>(cacheKey, coordinator));
+        }
+    }
+
+    private static DateTimeOffset? MergeSupplementalIntoCache(
+        string cacheKey,
+        List<object> sections,
+        DateTimeOffset baselineStamp)
+    {
+        DateTimeOffset stamp;
+        string greeting;
+        lock (FeedCacheLock)
+        {
+            if (!HomeFeedCache.TryGetValue(cacheKey, out var current) || current.Stamp > baselineStamp)
+            {
+                return null;
+            }
+
+            stamp = DateTimeOffset.UtcNow;
+            greeting = current.Greeting;
+            HomeFeedCache[cacheKey] = (stamp, greeting, sections);
+        }
+
+        PersistHomeFeed(cacheKey, stamp, greeting, sections);
+        return stamp;
+    }
+
+    private async Task PublishSupplementalUpdateAsync(string cacheKey, List<object> sections)
+    {
+        if (_updateHub is null)
+        {
+            return;
+        }
+
+        try
+        {
+            var mapped = await MapHomeSectionsAsync(sections, CancellationToken.None);
+            // Target the exact per-account group established by CrossDeviceSyncHub on connect.
+            // Another account's browser is never a recipient of this payload.
+            await _updateHub.Clients
+                .Group(CrossDeviceSyncHub.SpotifyHomeFeedGroupPrefix + cacheKey)
+                .SendAsync("spotifyHomeFeedUpdated", new
+                {
+                    accountKey = cacheKey,
+                    fetchedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                    sections = mapped
+                });
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogDebug(ex, "Spotify home feed update could not be published.");
+        }
     }
 
     private static List<object> MergeMissingPopularRadioSection(IReadOnlyList<object> primarySections, IReadOnlyList<object> legacySections)
@@ -1387,26 +1848,161 @@ public sealed class SpotifyHomeFeedApiController : ControllerBase
         return updated;
     }
 
-    private async Task<List<object>> EnsureTrendingSectionAsync(
+    private static bool ShouldServeStaleWhileRefreshing(
+        DeezSpoTag.Core.Models.Settings.DeezSpoTagSettings settings,
         string cacheKey,
-        string greeting,
-        List<object> sections,
-        CancellationToken cancellationToken)
+        out (DateTimeOffset Stamp, string Greeting, List<object> Sections) staleFeed)
+    {
+        // A disabled cache or disabled automatic refresh must not silently keep serving an
+        // expired feed; only the configured automatic-refresh path serves stale content.
+        if (!settings.SpotifyHomeFeedCacheEnabled || !settings.SpotifyHomeFeedAutoRefreshEnabled)
+        {
+            staleFeed = default;
+            return false;
+        }
+
+        return TryGetHomeFeedCache(cacheKey, out staleFeed);
+    }
+
+    private static bool TryGetHomeFeedCache(
+        string cacheKey,
+        out (DateTimeOffset Stamp, string Greeting, List<object> Sections) cache)
+    {
+        lock (FeedCacheLock)
+        {
+            return HomeFeedCache.TryGetValue(cacheKey, out cache);
+        }
+    }
+
+    private List<object> ServeCachedHomeFeed(
+        string cacheKey,
+        (DateTimeOffset Stamp, string Greeting, List<object> Sections) cachedFeed)
+    {
+        // Return the cached rows immediately. Filling a missing Trending Songs section uses the
+        // existing provider fetch and cooldown, but never holds up this response.
+        EnsureTrendingSectionInBackground(cacheKey, cachedFeed.Sections);
+        return cachedFeed.Sections.ToList();
+    }
+
+    private void EnsureTrendingSectionInBackground(
+        string cacheKey,
+        List<object> sections)
     {
         if (ContainsSectionTitle(sections, TrendingSongsTitle) || IsTrendingBackfillCoolingDown())
         {
-            return sections.ToList();
+            return;
         }
 
-        var updated = AddTrendingSection(sections, await TryFetchTrendingSongsSectionAsync(cancellationToken));
-        if (updated.Count != sections.Count)
+        var coordinator = TrendingBackfillCoordinators.GetOrAdd(cacheKey, _ => new TrendingBackfillCoordinator());
+        lock (coordinator)
         {
-            StoreHomeFeedCache(cacheKey, greeting, updated);
-            return updated;
+            if (coordinator.BackfillTask is not null && !coordinator.BackfillTask.IsCompleted)
+            {
+                return;
+            }
+
+            StartTrendingBackfillCooldown();
+            // An async method (not Task.Run) flows the caller's ExecutionContext, so the ambient
+            // per-request Spotify account context is preserved for this account's cache key only.
+            // Task.Yield makes the scheduling itself non-blocking for the HTTP response path.
+            coordinator.BackfillTask = RunTrendingBackfillAsync(cacheKey, coordinator);
+        }
+    }
+
+    private async Task RunTrendingBackfillAsync(string cacheKey, TrendingBackfillCoordinator coordinator)
+    {
+        try
+        {
+            await Task.Yield();
+            var trending = await TryFetchTrendingSongsSectionAsync(CancellationToken.None);
+            if (trending is not null)
+            {
+                MergeTrendingIntoCache(cacheKey, trending);
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogWarning(ex, "Spotify Trending Songs backfill failed.");
+        }
+        finally
+        {
+            TrendingBackfillCoordinators.TryRemove(
+                new KeyValuePair<string, TrendingBackfillCoordinator>(cacheKey, coordinator));
+        }
+    }
+
+    private static void MergeTrendingIntoCache(string cacheKey, object trendingSection)
+    {
+        lock (FeedCacheLock)
+        {
+            if (!HomeFeedCache.TryGetValue(cacheKey, out var current)
+                || ContainsSectionTitle(current.Sections, TrendingSongsTitle))
+            {
+                return;
+            }
+
+            HomeFeedCache[cacheKey] = (
+                DateTimeOffset.UtcNow,
+                current.Greeting,
+                AddTrendingSection(current.Sections, trendingSection));
+        }
+    }
+
+    private Task<HomeFeedSelection> CoordinateHomeFeedRefreshAsync(
+        string cacheKey,
+        string? timeZone,
+        bool cacheEnabled,
+        CancellationToken cancellationToken)
+    {
+        var coordinator = HomeFeedRefreshCoordinators.GetOrAdd(cacheKey, _ => new HomeFeedRefreshCoordinator());
+        lock (coordinator)
+        {
+            if (coordinator.RefreshTask is null || coordinator.RefreshTask.IsCompleted)
+            {
+                // The shared task uses CancellationToken.None so it survives the originating HTTP
+                // request; page requests and the worker await the same per-key task.
+                var refresh = FetchAndCacheHomeFeedAsync(cacheKey, timeZone, cacheEnabled);
+                coordinator.RefreshTask = refresh;
+                _ = CleanupHomeFeedRefreshAsync(cacheKey, coordinator, refresh);
+            }
+
+            return coordinator.RefreshTask.WaitAsync(cancellationToken);
+        }
+    }
+
+    private async Task<HomeFeedSelection> FetchAndCacheHomeFeedAsync(
+        string cacheKey,
+        string? timeZone,
+        bool cacheEnabled)
+    {
+        var feed = await FetchSelectedHomeFeedAsync(timeZone, CancellationToken.None, cacheKey);
+        // Failed or empty refreshes never replace useful cached content.
+        if (cacheEnabled && feed.Success && feed.Sections.Count > 0)
+        {
+            // Use the assembly stamp so deferred supplemental work can safely identify this
+            // exact feed generation when it merges its hydrated sections back into the cache.
+            StoreHomeFeedCache(cacheKey, feed.Greeting, feed.Sections, feed.AssembledAt);
         }
 
-        StartTrendingBackfillCooldown();
-        return updated;
+        return feed;
+    }
+
+    private async Task CleanupHomeFeedRefreshAsync(
+        string cacheKey,
+        HomeFeedRefreshCoordinator coordinator,
+        Task<HomeFeedSelection> refresh)
+    {
+        try
+        {
+            await refresh.ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogWarning(ex, "Spotify home feed refresh task faulted.");
+        }
+
+        HomeFeedRefreshCoordinators.TryRemove(
+            new KeyValuePair<string, HomeFeedRefreshCoordinator>(cacheKey, coordinator));
     }
 
     private static bool IsTrendingBackfillCoolingDown()
@@ -3132,7 +3728,8 @@ public sealed class SpotifyHomeFeedApiController : ControllerBase
                 return;
             }
 
-            foreach (var file in Directory.EnumerateFiles(spotifyDir, "home-feed-cache*.json"))
+            foreach (var file in Directory.EnumerateFiles(spotifyDir, "home-feed-cache*.json")
+                         .Concat(Directory.EnumerateFiles(spotifyDir, PersistedHomeFeedFilePrefix + "*.json")))
             {
                 try
                 {
