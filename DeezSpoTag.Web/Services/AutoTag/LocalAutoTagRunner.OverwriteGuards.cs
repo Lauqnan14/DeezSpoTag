@@ -106,6 +106,18 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
 
     private static bool ShouldOverwriteTag(AutoTagRunnerConfig config, SupportedTag tag)
     {
+        // A manual album-edition merge locks the winner's identity. Without this guard a
+        // provider match could rewrite album/album artist and undo the user's choice.
+        if (config.PreserveAlbumIdentity
+            && tag is SupportedTag.Album
+                or SupportedTag.AlbumArtist
+                or SupportedTag.AlbumArtistId
+                or SupportedTag.AlbumId
+                or SupportedTag.ReleaseId)
+        {
+            return false;
+        }
+
         if (config.Overwrite)
         {
             return true;
@@ -472,7 +484,9 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
             return false;
         }
 
-        if (config.Id3v24 && TagRawProbe.HasId3Raw(id3, "TDRC"))
+        // TagLib exposes legacy TYER/TDAT as a composite TDRC frame, so presence
+        // must be checked at TDRC for either configured ID3 version.
+        if (TagRawProbe.HasId3Raw(id3, "TDRC"))
         {
             return true;
         }
@@ -797,21 +811,7 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
         }
 
         var existingTitle = file.Tag.Title?.Trim();
-        if (effectiveTagSettings.Title
-            && !aliasOverwrite.ForcedTitle
-            && !string.IsNullOrWhiteSpace(existingTitle)
-            && !string.IsNullOrWhiteSpace(sourceTrack.Title))
-        {
-            var normalizedExistingTitle = AutoTagSimilarity.NormalizeText(existingTitle);
-            var normalizedIncomingTitle = AutoTagSimilarity.NormalizeText(sourceTrack.Title);
-            var titleSimilarity = AutoTagSimilarity.ComputeScore(normalizedExistingTitle, normalizedIncomingTitle);
-            if (!TrackTitleMatcher.HasCompatibleTitleIdentity(existingTitle, sourceTrack.Title)
-                || titleSimilarity < 0.90d)
-            {
-                sourceTrack.Title = existingTitle;
-                effectiveTagSettings.Title = false;
-            }
-        }
+        ApplyBoomplayTitleOverwriteGuard(effectiveTagSettings, sourceTrack, existingTitle, aliasOverwrite);
 
         var existingArtists = SplitArtistCredits(file.Tag.Performers?.Where(value => !IsWeakMetadataValue(value) && !IsVariousArtistsValue(value)).ToList()
             ?? new List<string>());
@@ -853,6 +853,31 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
                 sourceTrack.Album = existingAlbum;
                 effectiveTagSettings.Album = false;
             }
+        }
+    }
+
+    private static void ApplyBoomplayTitleOverwriteGuard(
+        TagSettings effectiveTagSettings,
+        AutoTagTrack sourceTrack,
+        string? existingTitle,
+        ArtistAliasOverwriteDecision aliasOverwrite)
+    {
+        if (!effectiveTagSettings.Title
+            || aliasOverwrite.ForcedTitle
+            || string.IsNullOrWhiteSpace(existingTitle)
+            || string.IsNullOrWhiteSpace(sourceTrack.Title))
+        {
+            return;
+        }
+
+        var normalizedExistingTitle = AutoTagSimilarity.NormalizeText(existingTitle);
+        var normalizedIncomingTitle = AutoTagSimilarity.NormalizeText(sourceTrack.Title);
+        var titleSimilarity = AutoTagSimilarity.ComputeScore(normalizedExistingTitle, normalizedIncomingTitle);
+        if (!TrackTitleMatcher.HasCompatibleTitleIdentity(existingTitle, sourceTrack.Title)
+            || titleSimilarity < 0.90d)
+        {
+            sourceTrack.Title = existingTitle;
+            effectiveTagSettings.Title = false;
         }
     }
 }

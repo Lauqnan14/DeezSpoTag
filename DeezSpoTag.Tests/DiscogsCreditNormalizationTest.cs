@@ -175,11 +175,6 @@ public sealed class DiscogsCreditNormalizationTest
         Assert.Equal("Court Clerk: Circuit Court, Official", track.Other["involvedPeople"][0]);
     }
 
-    private static class extensions
-    {
-        public static T[] AsArray<T>(IEnumerable<T> source) => source.ToArray();
-    }
-
     // -- tracks restriction ------------------------------------------------
 
     [Fact]

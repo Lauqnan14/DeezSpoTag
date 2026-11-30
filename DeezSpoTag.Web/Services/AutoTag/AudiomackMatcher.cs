@@ -33,6 +33,8 @@ public sealed class AudiomackMatcher
         "AUDIOMACK_URL"
     };
 
+    private static readonly string[] AudiomackUrlTagKeys = ["AUDIOMACK_URL"];
+
     private readonly AudiomackApiClient _apiClient;
     private readonly ILogger<AudiomackMatcher> _logger;
 
@@ -52,7 +54,10 @@ public sealed class AudiomackMatcher
         var resolvedConfig = NormalizeConfig(config);
         if (!TryGetCoherentTaggedIdentity(info, out var taggedTrackIds, out var taggedSongPaths, out var contradiction))
         {
-            _logger.LogDebug("Audiomack matching aborted: {Reason}", contradiction);
+            if (_logger.IsEnabled(LogLevel.Debug))
+            {
+                _logger.LogDebug("Audiomack matching aborted: {Reason}", contradiction);
+            }
             return null;
         }
 
@@ -69,7 +74,7 @@ public sealed class AudiomackMatcher
 
         if (resolvedConfig.MatchById)
         {
-            var byId = await TryMatchByIdAsync(info, resolvedConfig, cancellationToken, matchingConfig, taggedTrackIds, taggedSongPaths).ConfigureAwait(false);
+            var byId = await TryMatchByIdAsync(info, resolvedConfig, matchingConfig, taggedTrackIds, taggedSongPaths, cancellationToken).ConfigureAwait(false);
             if (byId != null)
             {
                 return byId;
@@ -82,10 +87,10 @@ public sealed class AudiomackMatcher
     private async Task<AutoTagMatchResult?> TryMatchByIdAsync(
         AutoTagAudioInfo info,
         AudiomackMatchConfig config,
-        CancellationToken cancellationToken,
         AutoTagMatchingConfig matchingConfig,
         IReadOnlyList<string> taggedTrackIds,
-        IReadOnlyList<string> taggedSongPaths)
+        IReadOnlyList<string> taggedSongPaths,
+        CancellationToken cancellationToken)
     {
         var trackIds = taggedTrackIds;
         var songPaths = taggedSongPaths;
@@ -102,34 +107,10 @@ public sealed class AudiomackMatcher
                 continue;
             }
 
-            var hydrated = await HydrateSelectedAsync(exact, cancellationToken, sourceInfo: info, matchingConfig: matchingConfig).ConfigureAwait(false);
-            if (hydrated == null || AudiomackTaxonomy.IsNonMusicCandidate(hydrated))
+            var hydrated = await HydrateSelectedAsync(exact, sourceInfo: info, matchingConfig: matchingConfig, cancellationToken: cancellationToken).ConfigureAwait(false);
+            if (hydrated is not null && AcceptHydratedIdMatch(hydrated, info, matchingConfig, trackIds, songPaths, "id") is { } idResult)
             {
-                continue;
-            }
-
-            if (!TagsCorroborate(hydrated, trackIds, songPaths))
-            {
-                _logger.LogDebug("Audiomack id-match rejected: hydrated identity contradicts the tagged identity");
-                continue;
-            }
-
-            if (!AudiomackIdNormalizer.TryGetSongIdentity(hydrated, out _, out _, out _))
-            {
-                _logger.LogDebug("Audiomack id-match rejected: incoherent-identity");
-                continue;
-            }
-
-            if (!EvaluateCandidate(info, hydrated, matchingConfig, out var reason))
-            {
-                _logger.LogDebug("Audiomack id-match rejected: {Reason}", reason);
-                continue;
-            }
-
-            var result = ToMatchResult(hydrated, accuracy: 1.0d, "id", info);
-            if (result != null)
-            {
-                return result;
+                return idResult;
             }
         }
 
@@ -142,38 +123,53 @@ public sealed class AudiomackMatcher
                 continue;
             }
 
-            var hydrated = await HydrateSelectedAsync(song, cancellationToken, alreadyFetchedSong: true, sourceInfo: info, matchingConfig: matchingConfig).ConfigureAwait(false);
-            if (hydrated == null || AudiomackTaxonomy.IsNonMusicCandidate(hydrated))
+            var hydrated = await HydrateSelectedAsync(song, alreadyFetchedSong: true, sourceInfo: info, matchingConfig: matchingConfig, cancellationToken: cancellationToken).ConfigureAwait(false);
+            if (hydrated is not null && AcceptHydratedIdMatch(hydrated, info, matchingConfig, trackIds, songPaths, "url") is { } urlResult)
             {
-                continue;
-            }
-
-            if (!TagsCorroborate(hydrated, trackIds, songPaths))
-            {
-                _logger.LogDebug("Audiomack url-match rejected: hydrated identity contradicts the tagged identity");
-                continue;
-            }
-
-            if (!AudiomackIdNormalizer.TryGetSongIdentity(hydrated, out _, out _, out _))
-            {
-                _logger.LogDebug("Audiomack url-match rejected: incoherent-identity");
-                continue;
-            }
-
-            if (!EvaluateCandidate(info, hydrated, matchingConfig, out var reason))
-            {
-                _logger.LogDebug("Audiomack url-match rejected: {Reason}", reason);
-                continue;
-            }
-
-            var result = ToMatchResult(hydrated, accuracy: 1.0d, "id", info);
-            if (result != null)
-            {
-                return result;
+                return urlResult;
             }
         }
 
         return null;
+    }
+
+    private AutoTagMatchResult? AcceptHydratedIdMatch(
+        AudiomackSongCandidate hydrated,
+        AutoTagAudioInfo info,
+        AutoTagMatchingConfig matchingConfig,
+        IReadOnlyList<string> trackIds,
+        IReadOnlyList<string> songPaths,
+        string matchKind)
+    {
+        if (AudiomackTaxonomy.IsNonMusicCandidate(hydrated))
+        {
+            return null;
+        }
+        if (!TagsCorroborate(hydrated, trackIds, songPaths))
+        {
+            if (_logger.IsEnabled(LogLevel.Debug))
+            {
+                _logger.LogDebug("Audiomack {Kind}-match rejected: hydrated identity contradicts the tagged identity", matchKind);
+            }
+            return null;
+        }
+        if (!AudiomackIdNormalizer.TryGetSongIdentity(hydrated, out _, out _, out _))
+        {
+            if (_logger.IsEnabled(LogLevel.Debug))
+            {
+                _logger.LogDebug("Audiomack {Kind}-match rejected: incoherent-identity", matchKind);
+            }
+            return null;
+        }
+        if (!EvaluateCandidate(info, hydrated, matchingConfig, out var reason))
+        {
+            if (_logger.IsEnabled(LogLevel.Debug))
+            {
+                _logger.LogDebug("Audiomack {Kind}-match rejected: {Reason}", matchKind, reason);
+            }
+            return null;
+        }
+        return ToMatchResult(hydrated, accuracy: 1.0d, "id");
     }
 
     private static bool TagsCorroborate(
@@ -263,13 +259,13 @@ public sealed class AudiomackMatcher
             .Cast<string>()
             .ToList();
 
-        var specificUrls = ReadTagValues(info, new[] { "AUDIOMACK_URL" });
+        var specificUrls = ReadTagValues(info, AudiomackUrlTagKeys);
         var genericUrls = ReadTagValues(info, UrlTagKeys.Where(key => !string.Equals(key, "AUDIOMACK_URL", StringComparison.OrdinalIgnoreCase)).ToArray());
         var usableUrls = specificUrls.Count > 0 ? specificUrls : genericUrls;
         songPaths = usableUrls
             .Select(url => AudiomackIdNormalizer.TryGetCanonicalSongPath(url, out var path) ? path : null)
             .Where(path => path is not null)
-            .Select(path => path!)
+            .OfType<string>()
             .Distinct(StringComparer.Ordinal)
             .ToList();
         if (trackIds.Count > 1)
@@ -293,72 +289,27 @@ public sealed class AudiomackMatcher
         AudiomackMatchConfig config,
         CancellationToken cancellationToken)
     {
-        var artist = OneTaggerMatching.CleanArtistSearching(
-            info.Artists.Count > 0 ? string.Join(" ", info.Artists) : info.Artist);
-        var query = $"{artist} {OneTaggerMatching.CleanTitle(info.Title)}".Trim();
-        if (query.Length == 0)
+        var queries = await BuildSearchQueriesAsync(info, cancellationToken).ConfigureAwait(false);
+        if (queries.Count == 0)
         {
             return null;
         }
 
-        var names = await ArtistAliasGateway.GetGroupNamesAsync(
-            info.Artists.FirstOrDefault() ?? info.Artist, cancellationToken).ConfigureAwait(false);
-        var queries = new[] { query }.Concat(names.Count > 1 ? names.Select(name =>
-            $"{OneTaggerMatching.CleanArtistSearching(name)} {OneTaggerMatching.CleanTitle(info.Title)}".Trim()) : Enumerable.Empty<string>())
-            .Where(value => value.Length > 0).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
-        var candidates = new List<AudiomackSongCandidate>();
-        foreach (var aliasQuery in queries)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            candidates.AddRange(await _apiClient.SearchSongsAsync(aliasQuery, Math.Max(config.SearchLimit, 5),
-                cancellationToken, strictErrors: queries.Count > 1).ConfigureAwait(false));
-        }
-        var comparisonInfo = CreateAliasComparisonInfo(info);
+        var candidates = await SearchCandidatesAsync(queries, config, cancellationToken).ConfigureAwait(false);
         if (candidates.Count == 0)
         {
             return null;
         }
 
-        // Cheap gates first: the uploader never substitutes for a recording artist,
-        // and each candidate must survive the source-recording evidence gate
-        // before it earns a hydration slot.
-        var usable = candidates
-            .Where(candidate => !AudiomackTaxonomy.IsNonMusicCandidate(candidate))
-            .Where(HasRecordingArtist)
-            .Select(candidate => (Candidate: candidate, Track: ToAutoTagTrack(candidate)))
-            .Where(pair => pair.Track != null)
-            .Select(pair => (pair.Candidate, Track: pair.Track!))
-            .Where(pair =>
-            {
-                if (EvaluateCandidate(info, pair.Candidate, matchingConfig, out var reason)) return true;
-                _logger.LogDebug("Audiomack candidate {TrackId} rejected: {Reason}", pair.Candidate.Id, reason);
-                return false;
-            })
-            .ToList();
+        var usable = FilterUsableCandidates(info, matchingConfig, candidates);
         if (usable.Count == 0)
         {
             return null;
         }
 
-        // Collapse repeated entries for the same Audiomack ID/path before ranking.
-        var unique = new List<(AudiomackSongCandidate Candidate, AutoTagTrack Track)>();
-        var seenIdentities = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var pair in usable)
-        {
-            var key = AudiomackIdNormalizer.NormalizeTrackId(pair.Candidate.Id)
-                ?? (AudiomackIdNormalizer.TryGetCanonicalSongPath(pair.Candidate.Url, out var path) ? path : pair.Candidate.UrlSlug);
-            if (key is null || seenIdentities.Add(key))
-            {
-                unique.Add(pair);
-            }
-        }
-
-        var selectors = new OneTaggerMatching.TrackSelectors<AutoTagTrack>(
-            track => ArtistAliasGateway.ResolveTitleCredit(track.Title),
-            _ => null,
-            track => CanonicalArtistCredits(track.Artists.Count > 0 ? track.Artists : track.AlbumArtists),
-            track => track.Duration,
-            track => track.ReleaseDate);
+        var unique = CollapseDuplicateCandidates(usable);
+        var comparisonInfo = CreateAliasComparisonInfo(info);
+        var selectors = CreateTrackSelectors();
         var ranked = OneTaggerMatching.MatchTrackRanked(
             comparisonInfo,
             unique.Select(pair => pair.Track).ToList(),
@@ -372,88 +323,25 @@ public sealed class AudiomackMatcher
 
         var byTrack = unique.ToDictionary(pair => pair.Track,
             (IEqualityComparer<AutoTagTrack>)ReferenceEqualityComparer.Instance);
-        // MatchTrackRanked can list the same track twice (exact fallback plus its
-        // fuzzy entry). Hydrate each Audiomack identity exactly once.
-        var ordered = new List<(OneTaggerMatching.MatchSelection<AutoTagTrack> Selection, (AudiomackSongCandidate Candidate, AutoTagTrack Track) Pair)>();
-        var queued = new HashSet<AutoTagTrack>(ReferenceEqualityComparer.Instance);
-        foreach (var selection in ranked)
-        {
-            if (!queued.Add(selection.Track))
-            {
-                continue;
-            }
-
-            ordered.Add((selection, byTrack[selection.Track]));
-        }
-
-        ordered = ordered
-            .OrderByDescending(entry => HasMatchingIsrc(info, entry.Pair.Candidate))
-            .ThenByDescending(entry => entry.Selection.Accuracy)
-            .ThenByDescending(entry => MatchesKnownAlbum(info, entry.Pair.Candidate))
-            .ToList();
-
-        var completed = new List<(AudiomackSongCandidate Candidate, AutoTagTrack Track)>();
-
-        foreach (var entry in ordered)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            var hydrated = await HydrateSelectedAsync(entry.Pair.Candidate, cancellationToken, sourceInfo: info, matchingConfig: matchingConfig).ConfigureAwait(false);
-            if (hydrated == null || AudiomackTaxonomy.IsNonMusicCandidate(hydrated))
-            {
-                continue;
-            }
-
-            // The completed metadata must still prove the selected recording and
-            // pass every source gate; the pre-hydration score is never reused.
-            if (!AudiomackIdNormalizer.TryGetSongIdentity(hydrated, out _, out _, out _))
-            {
-                _logger.LogDebug("Audiomack hydrated candidate rejected: incoherent-identity");
-                continue;
-            }
-
-            if (!AudiomackIdNormalizer.IsSameSong(entry.Pair.Candidate, hydrated, out _))
-            {
-                _logger.LogDebug("Audiomack hydrated candidate rejected: detail response conflicts with the selected identity");
-                continue;
-            }
-
-            if (!EvaluateCandidate(info, hydrated, matchingConfig, out var rejectionReason))
-            {
-                _logger.LogDebug("Audiomack hydrated candidate {TrackId} rejected: {Reason}; source ISRC {SourceIsrc}, provider ISRC {ProviderIsrc}",
-                    hydrated.Id, rejectionReason, info.Isrc, hydrated.Isrc);
-                continue;
-            }
-
-            var finalTrack = ToAutoTagTrack(hydrated);
-            if (finalTrack == null)
-            {
-                continue;
-            }
-
-            completed.Add((hydrated, finalTrack));
-        }
-
-        // Rank and resolve ambiguity using completed evidence, including identifiers
-        // and album information that were absent from the search response.
-        var completedByTrack = completed.ToDictionary(pair => pair.Track);
-        var finalRanked = OneTaggerMatching.MatchTrackRanked(
-                comparisonInfo, completed.Select(pair => pair.Track).ToList(), matchingConfig, selectors, matchArtist: true)
-            .DistinctBy(selection => selection.Track)
-            .OrderByDescending(selection => HasMatchingIsrc(info, completedByTrack[selection.Track].Candidate))
-            .ThenByDescending(selection => selection.Accuracy)
-            .ThenByDescending(selection => MatchesKnownAlbum(info, completedByTrack[selection.Track].Candidate))
-            .ToList();
+        var ordered = OrderCandidateSelections(ranked, byTrack, info);
+        var completed = await HydrateSearchCandidatesAsync(
+            ordered,
+            info,
+            matchingConfig,
+            cancellationToken).ConfigureAwait(false);
+        var finalRanked = RankCompletedCandidates(comparisonInfo, completed, matchingConfig, selectors, info);
         if (finalRanked.Count == 0)
         {
             return null;
         }
 
-        if (finalRanked.Count > 1 && matchingConfig.MultipleMatches == MultipleMatchesSort.Default
-            && IsEquallySupported(finalRanked[0], finalRanked[1], info,
-                completedByTrack[finalRanked[0].Track].Candidate, completedByTrack[finalRanked[1].Track].Candidate)
-            && !SameIdentity(completedByTrack[finalRanked[0].Track].Candidate, completedByTrack[finalRanked[1].Track].Candidate))
+        var completedByTrack = completed.ToDictionary(pair => pair.Track);
+        if (IsAmbiguousCompletedMatch(finalRanked, info, matchingConfig, completedByTrack))
         {
-            _logger.LogDebug("Audiomack completed text-match ambiguous: equally supported different recordings");
+            if (_logger.IsEnabled(LogLevel.Debug))
+            {
+                _logger.LogDebug("Audiomack completed text-match ambiguous: equally supported different recordings");
+            }
             return null;
         }
 
@@ -464,6 +352,227 @@ public sealed class AudiomackMatcher
             MatchStrategy = "text"
         };
     }
+
+    private static async Task<List<string>> BuildSearchQueriesAsync(
+        AutoTagAudioInfo info,
+        CancellationToken cancellationToken)
+    {
+        var artist = OneTaggerMatching.CleanArtistSearching(
+            info.Artists.Count > 0 ? string.Join(" ", info.Artists) : info.Artist);
+        var cleanTitle = OneTaggerMatching.CleanTitle(info.Title);
+        var query = $"{artist} {cleanTitle}".Trim();
+        if (query.Length == 0)
+        {
+            return [];
+        }
+
+        var names = await ArtistAliasGateway.GetGroupNamesAsync(
+            info.Artists.FirstOrDefault() ?? info.Artist, cancellationToken).ConfigureAwait(false);
+        var queries = new List<string> { query };
+        if (names.Count > 1)
+        {
+            queries.AddRange(names.Select(name =>
+                $"{OneTaggerMatching.CleanArtistSearching(name)} {cleanTitle}".Trim()));
+        }
+
+        return queries
+            .Where(value => value.Length > 0)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+    }
+
+    private async Task<List<AudiomackSongCandidate>> SearchCandidatesAsync(
+        List<string> queries,
+        AudiomackMatchConfig config,
+        CancellationToken cancellationToken)
+    {
+        var candidates = new List<AudiomackSongCandidate>();
+        foreach (var aliasQuery in queries)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            candidates.AddRange(await _apiClient.SearchSongsAsync(
+                aliasQuery,
+                Math.Max(config.SearchLimit, 5),
+                cancellationToken,
+                strictErrors: queries.Count > 1).ConfigureAwait(false));
+        }
+
+        return candidates;
+    }
+
+    private List<(AudiomackSongCandidate Candidate, AutoTagTrack Track)> FilterUsableCandidates(
+        AutoTagAudioInfo info,
+        AutoTagMatchingConfig matchingConfig,
+        IEnumerable<AudiomackSongCandidate> candidates)
+    {
+        var usable = new List<(AudiomackSongCandidate Candidate, AutoTagTrack Track)>();
+        foreach (var candidate in candidates)
+        {
+            if (AudiomackTaxonomy.IsNonMusicCandidate(candidate) || !HasRecordingArtist(candidate))
+            {
+                continue;
+            }
+
+            var track = ToAutoTagTrack(candidate);
+            if (track == null)
+            {
+                continue;
+            }
+
+            if (EvaluateCandidate(info, candidate, matchingConfig, out var reason))
+            {
+                usable.Add((candidate, track));
+                continue;
+            }
+
+            if (_logger.IsEnabled(LogLevel.Debug))
+            {
+                _logger.LogDebug("Audiomack candidate {TrackId} rejected: {Reason}", candidate.Id, reason);
+            }
+        }
+
+        return usable;
+    }
+
+    private static List<(AudiomackSongCandidate Candidate, AutoTagTrack Track)> CollapseDuplicateCandidates(
+        IEnumerable<(AudiomackSongCandidate Candidate, AutoTagTrack Track)> usable)
+    {
+        var unique = new List<(AudiomackSongCandidate Candidate, AutoTagTrack Track)>();
+        var seenIdentities = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var pair in usable)
+        {
+            var key = AudiomackIdNormalizer.NormalizeTrackId(pair.Candidate.Id)
+                ?? (AudiomackIdNormalizer.TryGetCanonicalSongPath(pair.Candidate.Url, out var path) ? path : pair.Candidate.UrlSlug);
+            if (key is null || seenIdentities.Add(key))
+            {
+                unique.Add(pair);
+            }
+        }
+
+        return unique;
+    }
+
+    private static OneTaggerMatching.TrackSelectors<AutoTagTrack> CreateTrackSelectors()
+        => new(
+            track => ArtistAliasGateway.ResolveTitleCredit(track.Title),
+            _ => null,
+            track => CanonicalArtistCredits(track.Artists.Count > 0 ? track.Artists : track.AlbumArtists),
+            track => track.Duration,
+            track => track.ReleaseDate);
+
+    private static List<(OneTaggerMatching.MatchSelection<AutoTagTrack> Selection, (AudiomackSongCandidate Candidate, AutoTagTrack Track) Pair)> OrderCandidateSelections(
+        List<OneTaggerMatching.MatchSelection<AutoTagTrack>> ranked,
+        Dictionary<AutoTagTrack, (AudiomackSongCandidate Candidate, AutoTagTrack Track)> byTrack,
+        AutoTagAudioInfo info)
+    {
+        // MatchTrackRanked can list the same track twice (exact fallback plus its
+        // fuzzy entry). Hydrate each Audiomack identity exactly once.
+        return ranked
+            .DistinctBy(static selection => selection.Track)
+            .Select(selection => (Selection: selection, Pair: byTrack[selection.Track]))
+            .OrderByDescending(entry => HasMatchingIsrc(info, entry.Pair.Candidate))
+            .ThenByDescending(entry => entry.Selection.Accuracy)
+            .ThenByDescending(entry => MatchesKnownAlbum(info, entry.Pair.Candidate))
+            .ToList();
+    }
+
+    private async Task<List<(AudiomackSongCandidate Candidate, AutoTagTrack Track)>> HydrateSearchCandidatesAsync(
+        List<(OneTaggerMatching.MatchSelection<AutoTagTrack> Selection, (AudiomackSongCandidate Candidate, AutoTagTrack Track) Pair)> ordered,
+        AutoTagAudioInfo info,
+        AutoTagMatchingConfig matchingConfig,
+        CancellationToken cancellationToken)
+    {
+        var completed = new List<(AudiomackSongCandidate Candidate, AutoTagTrack Track)>();
+        foreach (var entry in ordered)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var hydrated = await HydrateSelectedAsync(
+                entry.Pair.Candidate,
+                sourceInfo: info,
+                matchingConfig: matchingConfig,
+                cancellationToken: cancellationToken).ConfigureAwait(false);
+            if (hydrated == null || AudiomackTaxonomy.IsNonMusicCandidate(hydrated))
+            {
+                continue;
+            }
+
+            // The completed metadata must still prove the selected recording and
+            // pass every source gate; the pre-hydration score is never reused.
+            if (!AudiomackIdNormalizer.TryGetSongIdentity(hydrated, out _, out _, out _))
+            {
+                if (_logger.IsEnabled(LogLevel.Debug))
+                {
+                    _logger.LogDebug("Audiomack hydrated candidate rejected: incoherent-identity");
+                }
+                continue;
+            }
+
+            if (!AudiomackIdNormalizer.IsSameSong(entry.Pair.Candidate, hydrated, out _))
+            {
+                if (_logger.IsEnabled(LogLevel.Debug))
+                {
+                    _logger.LogDebug("Audiomack hydrated candidate rejected: detail response conflicts with the selected identity");
+                }
+                continue;
+            }
+
+            if (!EvaluateCandidate(info, hydrated, matchingConfig, out var rejectionReason))
+            {
+                if (_logger.IsEnabled(LogLevel.Debug))
+                {
+                    _logger.LogDebug("Audiomack hydrated candidate {TrackId} rejected: {Reason}; source ISRC {SourceIsrc}, provider ISRC {ProviderIsrc}",
+                        hydrated.Id, rejectionReason, info.Isrc, hydrated.Isrc);
+                }
+                continue;
+            }
+
+            var finalTrack = ToAutoTagTrack(hydrated);
+            if (finalTrack is not null)
+            {
+                completed.Add((hydrated, finalTrack));
+            }
+        }
+
+        return completed;
+    }
+
+    private static List<OneTaggerMatching.MatchSelection<AutoTagTrack>> RankCompletedCandidates(
+        AutoTagAudioInfo comparisonInfo,
+        List<(AudiomackSongCandidate Candidate, AutoTagTrack Track)> completed,
+        AutoTagMatchingConfig matchingConfig,
+        OneTaggerMatching.TrackSelectors<AutoTagTrack> selectors,
+        AutoTagAudioInfo sourceInfo)
+    {
+        var completedByTrack = completed.ToDictionary(pair => pair.Track);
+        return OneTaggerMatching.MatchTrackRanked(
+                comparisonInfo,
+                completed.Select(pair => pair.Track).ToList(),
+                matchingConfig,
+                selectors,
+                matchArtist: true)
+            .DistinctBy(selection => selection.Track)
+            .OrderByDescending(selection => HasMatchingIsrc(sourceInfo, completedByTrack[selection.Track].Candidate))
+            .ThenByDescending(selection => selection.Accuracy)
+            .ThenByDescending(selection => MatchesKnownAlbum(sourceInfo, completedByTrack[selection.Track].Candidate))
+            .ToList();
+    }
+
+    private static bool IsAmbiguousCompletedMatch(
+        List<OneTaggerMatching.MatchSelection<AutoTagTrack>> finalRanked,
+        AutoTagAudioInfo info,
+        AutoTagMatchingConfig matchingConfig,
+        Dictionary<AutoTagTrack, (AudiomackSongCandidate Candidate, AutoTagTrack Track)> completedByTrack)
+        => finalRanked.Count > 1
+           && matchingConfig.MultipleMatches == MultipleMatchesSort.Default
+           && IsEquallySupported(
+               finalRanked[0],
+               finalRanked[1],
+               info,
+               completedByTrack[finalRanked[0].Track].Candidate,
+               completedByTrack[finalRanked[1].Track].Candidate)
+           && !SameIdentity(
+               completedByTrack[finalRanked[0].Track].Candidate,
+               completedByTrack[finalRanked[1].Track].Candidate);
 
     private static bool HasRecordingArtist(AudiomackSongCandidate candidate)
         => !string.IsNullOrWhiteSpace(candidate.Artist)
@@ -497,8 +606,7 @@ public sealed class AudiomackMatcher
     private static AutoTagMatchResult? ToMatchResult(
         AudiomackSongCandidate song,
         double accuracy,
-        string strategy,
-        AutoTagAudioInfo info)
+        string strategy)
     {
         var track = ToAutoTagTrack(song);
         if (track == null)
@@ -525,14 +633,15 @@ public sealed class AudiomackMatcher
         var genres = AudiomackTaxonomy.CollectGenres(song, promoteStylesWhenEmpty: true, titleCase: true);
         var styles = AudiomackTaxonomy.CollectStyles(song, titleCase: true);
         var moods = AudiomackTaxonomy.CollectMoods(song, titleCase: true);
+        TimeSpan? duration = song.DurationSeconds is > 0
+            ? TimeSpan.FromSeconds(song.DurationSeconds.Value)
+            : null;
         var track = new AutoTagTrack
         {
             Title = song.Title.Trim(),
             Artists = artists,
             Album = string.IsNullOrWhiteSpace(song.Album) ? null : song.Album.Trim(),
-            Duration = song.DurationSeconds is > 0
-                ? TimeSpan.FromSeconds(song.DurationSeconds.Value)
-                : null,
+            Duration = duration,
             Genres = genres.ToList(),
             Styles = styles.ToList(),
             Mood = moods.Count == 0 ? null : string.Join(", ", moods),
@@ -567,69 +676,83 @@ public sealed class AudiomackMatcher
 
     private async Task<AudiomackSongCandidate?> HydrateSelectedAsync(
         AudiomackSongCandidate song,
-        CancellationToken cancellationToken,
         bool alreadyFetchedSong = false,
-        AutoTagAudioInfo? sourceInfo = null, AutoTagMatchingConfig? matchingConfig = null)
+        AutoTagAudioInfo? sourceInfo = null,
+        AutoTagMatchingConfig? matchingConfig = null,
+        CancellationToken cancellationToken = default)
     {
-        var current = song;
-        if (!TryResolveSlugs(current, out var artistSlug, out var songSlug))
+        if (!TryResolveSlugs(song, out var artistSlug, out var songSlug))
         {
-            return current;
+            return song;
         }
 
-        if (!alreadyFetchedSong)
+        var detailed = await HydrateFromDetailAsync(
+            song,
+            artistSlug,
+            songSlug,
+            alreadyFetchedSong,
+            sourceInfo,
+            matchingConfig,
+            cancellationToken).ConfigureAwait(false);
+        if (detailed is null)
         {
-            try
-            {
-                var detailed = await _apiClient.GetSongAsync(artistSlug, songSlug, cancellationToken).ConfigureAwait(false);
-                if (detailed != null)
-                {
-                    if (HasDurationConflict(detailed, sourceInfo, matchingConfig)) return null;
-                    if (AudiomackTaxonomy.TryMerge(current, detailed, out var merged, out var reason))
-                    {
-                        current = merged;
-                    }
-                    else
-                    {
-                        // The detail response describes a different song than the
-                        // selected candidate: this candidate must not survive
-                        // hydration, and the pre-hydration score is never reused.
-                        _logger.LogDebug("Audiomack detail overlay rejected: {Reason}", reason);
-                        return null;
-                    }
-                }
-            }
-            catch (OperationCanceledException)
-            {
-                throw;
-            }
-            catch (Exception ex) when (ex is not OperationCanceledException)
-            {
-                _logger.LogDebug(ex, "Audiomack selected song hydration failed ({ArtistSlug}/{SongSlug})", artistSlug, songSlug);
-            }
+            return null;
         }
 
-        if (AudiomackTaxonomy.HasPageTaxonomy(current)
-            && AudiomackTaxonomy.CollectMoods(current).Count > 0)
+        if (AudiomackTaxonomy.HasPageTaxonomy(detailed)
+            && AudiomackTaxonomy.CollectMoods(detailed).Count > 0)
         {
-            return current;
+            return detailed;
+        }
+
+        return await HydrateFromPublicPageAsync(
+            detailed,
+            artistSlug,
+            songSlug,
+            sourceInfo,
+            matchingConfig,
+            cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task<AudiomackSongCandidate?> HydrateFromDetailAsync(
+        AudiomackSongCandidate song,
+        string artistSlug,
+        string songSlug,
+        bool alreadyFetchedSong,
+        AutoTagAudioInfo? sourceInfo,
+        AutoTagMatchingConfig? matchingConfig,
+        CancellationToken cancellationToken)
+    {
+        if (alreadyFetchedSong)
+        {
+            return song;
         }
 
         try
         {
-            var page = await _apiClient.GetPublicPageSongAsync(current, cancellationToken).ConfigureAwait(false);
-            if (page != null)
+            var detailed = await _apiClient.GetSongAsync(artistSlug, songSlug, cancellationToken).ConfigureAwait(false);
+            if (detailed is null)
             {
-                if (HasDurationConflict(page, sourceInfo, matchingConfig)) return null;
-                if (AudiomackTaxonomy.TryMerge(current, page, out var merged, out var reason))
-                {
-                    current = merged;
-                }
-                else
-                {
-                    _logger.LogDebug("Audiomack page overlay rejected: {Reason}", reason);
-                }
+                return song;
             }
+
+            if (HasDurationConflict(detailed, sourceInfo, matchingConfig))
+            {
+                return null;
+            }
+
+            if (AudiomackTaxonomy.TryMerge(song, detailed, out var merged, out var reason))
+            {
+                return merged;
+            }
+
+            // The detail response describes a different song than the selected
+            // candidate: this candidate must not survive hydration.
+            if (_logger.IsEnabled(LogLevel.Debug))
+            {
+                _logger.LogDebug("Audiomack detail overlay rejected: {Reason}", reason);
+            }
+            return null;
         }
         catch (OperationCanceledException)
         {
@@ -637,10 +760,58 @@ public sealed class AudiomackMatcher
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            _logger.LogDebug(ex, "Audiomack public page hydration failed ({ArtistSlug}/{SongSlug})", artistSlug, songSlug);
+            if (_logger.IsEnabled(LogLevel.Debug))
+            {
+                _logger.LogDebug(ex, "Audiomack selected song hydration failed ({ArtistSlug}/{SongSlug})", artistSlug, songSlug);
+            }
+            return song;
         }
+    }
 
-        return current;
+    private async Task<AudiomackSongCandidate?> HydrateFromPublicPageAsync(
+        AudiomackSongCandidate song,
+        string artistSlug,
+        string songSlug,
+        AutoTagAudioInfo? sourceInfo,
+        AutoTagMatchingConfig? matchingConfig,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            var page = await _apiClient.GetPublicPageSongAsync(song, cancellationToken).ConfigureAwait(false);
+            if (page is null)
+            {
+                return song;
+            }
+
+            if (HasDurationConflict(page, sourceInfo, matchingConfig))
+            {
+                return null;
+            }
+
+            if (AudiomackTaxonomy.TryMerge(song, page, out var merged, out var reason))
+            {
+                return merged;
+            }
+
+            if (_logger.IsEnabled(LogLevel.Debug))
+            {
+                _logger.LogDebug("Audiomack page overlay rejected: {Reason}", reason);
+            }
+            return song;
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            if (_logger.IsEnabled(LogLevel.Debug))
+            {
+                _logger.LogDebug(ex, "Audiomack public page hydration failed ({ArtistSlug}/{SongSlug})", artistSlug, songSlug);
+            }
+            return song;
+        }
     }
 
     private bool HasDurationConflict(AudiomackSongCandidate candidate, AutoTagAudioInfo? source, AutoTagMatchingConfig? config)
@@ -736,12 +907,20 @@ public sealed class AudiomackMatcher
         AutoTagMatchingConfig config,
         out string? rejectionReason)
     {
-        var sourceIsrc = AudiomackIdNormalizer.NormalizeIsrc(info.Isrc);
-        var candidateIsrc = AudiomackIdNormalizer.NormalizeIsrc(candidate.Isrc);
-        // A different ISRC is not a different recording. Spotify and the other taggers
-        // accept that when the title, artist, and version already agree. A matching ISRC
-        // still ranks higher. An introduced guest still has to prove itself below.
+        if (!EvaluateRecordingEvidence(info, candidate, config, out rejectionReason))
+        {
+            return false;
+        }
 
+        return EvaluateGuestEvidence(info, candidate, out rejectionReason);
+    }
+
+    private static bool EvaluateRecordingEvidence(
+        AutoTagAudioInfo info,
+        AudiomackSongCandidate candidate,
+        AutoTagMatchingConfig config,
+        out string? rejectionReason)
+    {
         if (string.IsNullOrWhiteSpace(candidate.Title))
         {
             rejectionReason = "missing-recording-title";
@@ -769,27 +948,59 @@ public sealed class AudiomackMatcher
             return false;
         }
 
-        var sourceArtists = info.Artists.Count > 0 ? info.Artists
-            : string.IsNullOrWhiteSpace(info.Artist) ? new List<string>() : new List<string> { info.Artist };
-        if (sourceArtists.Count > 0 && !OneTaggerMatching.MatchArtist(CanonicalArtistCredits(sourceArtists), CanonicalArtistCredits(CollectArtists(candidate)), config.Strictness))
+        List<string> sourceArtists;
+        if (info.Artists.Count > 0)
+        {
+            sourceArtists = info.Artists;
+        }
+        else
+        {
+            sourceArtists = string.IsNullOrWhiteSpace(info.Artist)
+                ? new List<string>()
+                : new List<string> { info.Artist };
+        }
+
+        if (sourceArtists.Count > 0 && !OneTaggerMatching.MatchArtist(
+                CanonicalArtistCredits(sourceArtists),
+                CanonicalArtistCredits(CollectArtists(candidate)),
+                config.Strictness))
         {
             rejectionReason = "recording-artist-mismatch";
             return false;
         }
 
-        if (!string.IsNullOrWhiteSpace(info.Title))
+        if (!string.IsNullOrWhiteSpace(info.Title)
+            && !MatchesRecordingTitle(info, candidate, config))
         {
-            var track = ToAutoTagTrack(candidate)!;
-            var selectors = new OneTaggerMatching.TrackSelectors<AutoTagTrack>(
-                value => ArtistAliasGateway.ResolveTitleCredit(value.Title), _ => null, value => CanonicalArtistCredits(value.Artists),
-                value => value.Duration, value => value.ReleaseDate);
-            if (OneTaggerMatching.MatchTrack(CreateAliasComparisonInfo(info), new[] { track }, config, selectors, matchArtist: true) == null)
-            {
-                rejectionReason = "recording-title-mismatch";
-                return false;
-            }
+            rejectionReason = "recording-title-mismatch";
+            return false;
         }
 
+        rejectionReason = null;
+        return true;
+    }
+
+    private static bool MatchesRecordingTitle(
+        AutoTagAudioInfo info,
+        AudiomackSongCandidate candidate,
+        AutoTagMatchingConfig config)
+    {
+        var track = ToAutoTagTrack(candidate);
+        return track is null || OneTaggerMatching.MatchTrack(
+            CreateAliasComparisonInfo(info),
+            [track],
+            config,
+            CreateTrackSelectors(),
+            matchArtist: true) is not null;
+    }
+
+    private static bool EvaluateGuestEvidence(
+        AutoTagAudioInfo info,
+        AudiomackSongCandidate candidate,
+        out string? rejectionReason)
+    {
+        var sourceIsrc = AudiomackIdNormalizer.NormalizeIsrc(info.Isrc);
+        var candidateIsrc = AudiomackIdNormalizer.NormalizeIsrc(candidate.Isrc);
         var sourceGuests = ParseSourceGuests(info);
         var candidateGuests = ParseCandidateGuests(candidate);
         if (sourceGuests.Count > 0 && candidateGuests.Count > 0 && !sourceGuests.Overlaps(candidateGuests))
@@ -892,7 +1103,7 @@ public sealed class AudiomackMatcher
         }
     }
 
-    private static IReadOnlyList<string> ReadTagValues(AutoTagAudioInfo info, string[] tagKeys)
+    private static List<string> ReadTagValues(AutoTagAudioInfo info, string[] tagKeys)
     {
         return tagKeys
             .SelectMany(key => info.Tags.TryGetValue(key, out var tagged) && tagged is { Count: > 0 }

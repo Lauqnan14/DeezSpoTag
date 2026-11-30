@@ -158,16 +158,12 @@ internal static class AutoTagIdentityTags
         }
 
         var normalizedTagName = tagName.Trim();
-        foreach (var provider in KnownProviders
-            .Where(provider => Enum.GetValues<ProviderIdentityField>()
+        var provider = KnownProviders.FirstOrDefault(provider =>
+            Enum.GetValues<ProviderIdentityField>()
                 .Any(field => ResolveFamily(provider, field).CleanupNames.Contains(
                     normalizedTagName,
-                    StringComparer.OrdinalIgnoreCase))))
-        {
-            return NormalizeProviderId(provider);
-        }
-
-        return null;
+                    StringComparer.OrdinalIgnoreCase)));
+        return provider is null ? null : NormalizeProviderId(provider);
     }
 
     private static ProviderIdentityTagFamily ResolveMusicBrainzFamily(ProviderIdentityField field) => field switch

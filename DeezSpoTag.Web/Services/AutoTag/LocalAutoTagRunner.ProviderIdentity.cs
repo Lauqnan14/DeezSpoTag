@@ -159,7 +159,7 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
 
     /// <summary>Maps the configured tag selection onto the provider identity fields this
     /// pass is allowed to write.</summary>
-    private static IReadOnlySet<ProviderIdentityField> ResolveEnabledProviderIdentityFields(AutoTagRunnerConfig config)
+    private static HashSet<ProviderIdentityField> ResolveEnabledProviderIdentityFields(AutoTagRunnerConfig config)
     {
         var configured = BuildConfiguredTagSet(config.Tags);
         var fields = new HashSet<ProviderIdentityField>();
@@ -282,74 +282,7 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
             try
             {
                 using var session = ProviderIdentityTagSession.Open(filePath, backend, file);
-                foreach (var field in ProviderIdentityFieldOrder)
-                {
-                    if (!enabledFields.Contains(field))
-                    {
-                        continue;
-                    }
-
-                    var values = IdentityValuesFor(payload, field);
-                    if (values.Count == 0)
-                    {
-                        continue;
-                    }
-
-                    var family = AutoTagIdentityTags.ResolveFamily(payload.ProviderId, field);
-                    try
-                    {
-                        if (payload.ForceOverwrite || ShouldOverwriteIdentityField(config, field, family.SupportedTag))
-                        {
-                            foreach (var alias in family.CleanupNames)
-                            {
-                                session.Remove(alias);
-                            }
-                        }
-                        else if (family.CleanupNames.Any(session.Has))
-                        {
-                            // A missing authoritative value (or a retained existing one) leaves
-                            // the aliases untouched — never delete what we are not overwriting.
-                            continue;
-                        }
-
-                        var persisted = true;
-                        foreach (var writeName in family.WriteNames)
-                        {
-                            persisted &= values.Count == 1
-                                ? session.Write(writeName, values[0])
-                                : session.WriteValues(writeName, values);
-                        }
-
-                        if (persisted
-                            && field == ProviderIdentityField.TrackId
-                            && string.Equals(payload.ProviderId, "musicbrainz", StringComparison.OrdinalIgnoreCase)
-                            && !string.IsNullOrWhiteSpace(payload.MediumTrackId))
-                        {
-                            persisted &= session.Write("MUSICBRAINZ_TRACKID", payload.MediumTrackId.Trim());
-                        }
-
-                        if (!persisted)
-                        {
-                            failures.Add(new ProviderIdentityPersistenceFailure(
-                                format,
-                                payload.ProviderId,
-                                field,
-                                "the container cannot persist the provider identity field"));
-                            continue;
-                        }
-
-                        written.Add((field, values[0]));
-                    }
-                    catch (Exception ex) when (ex is not OperationCanceledException)
-                    {
-                        failures.Add(new ProviderIdentityPersistenceFailure(
-                            format,
-                            payload.ProviderId,
-                            field,
-                            ex.GetType().Name + ": " + ex.Message));
-                    }
-                }
-
+                PersistProviderIdentityFields(session, payload, config, enabledFields, format, written, failures);
                 session.Save();
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
@@ -363,6 +296,113 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
             }
         }
 
+        VerifyProviderIdentityWrites(filePath, payload, config, format, written, attempted, failures);
+        var genericAfter = CaptureGenericIdentityCompatibilityFields(filePath);
+        VerifyGenericIdentityCompatibility(genericBefore, genericAfter, payload, format, failures);
+        return Task.FromResult(new ProviderIdentityWriteResult(attempted, failures));
+    }
+
+    private static void PersistProviderIdentityFields(
+        ProviderIdentityTagSession session,
+        ProviderIdentityPayload payload,
+        AutoTagRunnerConfig config,
+        IReadOnlySet<ProviderIdentityField> enabledFields,
+        string format,
+        List<(ProviderIdentityField Field, string Value)> written,
+        List<ProviderIdentityPersistenceFailure> failures)
+    {
+        foreach (var field in ProviderIdentityFieldOrder)
+        {
+            if (!enabledFields.Contains(field))
+            {
+                continue;
+            }
+
+            var values = IdentityValuesFor(payload, field);
+            if (values.Count == 0)
+            {
+                continue;
+            }
+
+            try
+            {
+                if (WriteProviderIdentityField(session, payload, config, field, values, format, failures))
+                {
+                    written.Add((field, values[0]));
+                }
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                failures.Add(new ProviderIdentityPersistenceFailure(
+                    format,
+                    payload.ProviderId,
+                    field,
+                    ex.GetType().Name + ": " + ex.Message));
+            }
+        }
+    }
+
+    private static bool WriteProviderIdentityField(
+        ProviderIdentityTagSession session,
+        ProviderIdentityPayload payload,
+        AutoTagRunnerConfig config,
+        ProviderIdentityField field,
+        List<string> values,
+        string format,
+        List<ProviderIdentityPersistenceFailure> failures)
+    {
+        var family = AutoTagIdentityTags.ResolveFamily(payload.ProviderId, field);
+        if (payload.ForceOverwrite || ShouldOverwriteIdentityField(config, field, family.SupportedTag))
+        {
+            foreach (var alias in family.CleanupNames)
+            {
+                session.Remove(alias);
+            }
+        }
+        else if (family.CleanupNames.Any(session.Has))
+        {
+            // A missing authoritative value (or a retained existing one) leaves
+            // the aliases untouched — never delete what we are not overwriting.
+            return false;
+        }
+
+        var persisted = true;
+        foreach (var writeName in family.WriteNames)
+        {
+            persisted &= values.Count == 1
+                ? session.Write(writeName, values[0])
+                : session.WriteValues(writeName, values);
+        }
+
+        if (persisted
+            && field == ProviderIdentityField.TrackId
+            && string.Equals(payload.ProviderId, "musicbrainz", StringComparison.OrdinalIgnoreCase)
+            && !string.IsNullOrWhiteSpace(payload.MediumTrackId))
+        {
+            persisted &= session.Write("MUSICBRAINZ_TRACKID", payload.MediumTrackId.Trim());
+        }
+
+        if (!persisted)
+        {
+            failures.Add(new ProviderIdentityPersistenceFailure(
+                format,
+                payload.ProviderId,
+                field,
+                "the container cannot persist the provider identity field"));
+        }
+
+        return persisted;
+    }
+
+    private static void VerifyProviderIdentityWrites(
+        string filePath,
+        ProviderIdentityPayload payload,
+        AutoTagRunnerConfig config,
+        string format,
+        List<(ProviderIdentityField Field, string Value)> written,
+        HashSet<SupportedTag> attempted,
+        List<ProviderIdentityPersistenceFailure> failures)
+    {
         foreach (var (field, value) in written)
         {
             var family = AutoTagIdentityTags.ResolveFamily(payload.ProviderId, field);
@@ -386,13 +426,20 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
                 attempted.Add(SupportedTag.RecordingId);
             }
         }
+    }
 
-        var genericAfter = CaptureGenericIdentityCompatibilityFields(filePath);
+    private static void VerifyGenericIdentityCompatibility(
+        Dictionary<string, string?> genericBefore,
+        Dictionary<string, string?> genericAfter,
+        ProviderIdentityPayload payload,
+        string format,
+        List<ProviderIdentityPersistenceFailure> failures)
+    {
         foreach (var name in GenericIdentityCompatibilityFields
-            .Where(name => !string.Equals(
-                genericBefore.GetValueOrDefault(name),
-                genericAfter.GetValueOrDefault(name),
-                StringComparison.Ordinal)))
+                     .Where(name => !string.Equals(
+                         genericBefore.GetValueOrDefault(name),
+                         genericAfter.GetValueOrDefault(name),
+                         StringComparison.Ordinal)))
         {
             failures.Add(new ProviderIdentityPersistenceFailure(
                 format,
@@ -400,15 +447,13 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
                 ProviderIdentityField.Url,
                 $"generic compatibility field {name} changed during the provider identity pass"));
         }
-
-        return Task.FromResult(new ProviderIdentityWriteResult(attempted, failures));
     }
 
     /// <summary>
     /// The identity slot stays the first value. MusicBrainz artist fields may carry every
     /// credited MBID after that first one. Other fields stay a single value.
     /// </summary>
-    private static IReadOnlyList<string> IdentityValuesFor(ProviderIdentityPayload payload, ProviderIdentityField field)
+    private static List<string> IdentityValuesFor(ProviderIdentityPayload payload, ProviderIdentityField field)
     {
         var single = payload.ValueFor(field)?.Trim();
         IReadOnlyList<string>? listed = field switch
@@ -440,6 +485,68 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
     /// One open tag handle for a provider identity pass. Every backend implements the
     /// same presence/read/write/remove/save operations so they cannot disagree.
     /// </summary>
+    /// <summary>
+    /// Writes the confirmed winner album ID for one provider using that family's format-aware
+    /// writer and removes only that family's legacy aliases. Recording/track-specific values
+    /// and other provider namespaces are never touched.
+    /// </summary>
+    internal static void WriteReviewedAlbumIdentity(
+        string filePath, string providerId, string value)
+    {
+        if (string.IsNullOrWhiteSpace(filePath) || string.IsNullOrWhiteSpace(providerId)
+            || string.IsNullOrWhiteSpace(value))
+        {
+            return;
+        }
+
+        var family = AutoTagIdentityTags.ResolveFamily(providerId, ProviderIdentityField.AlbumId);
+        var backend = ResolveProviderIdentityBackend(filePath, null);
+        using var session = ProviderIdentityTagSession.Open(filePath, backend, null);
+        foreach (var name in family.WriteNames)
+        {
+            session.Write(name, value.Trim());
+        }
+
+        foreach (var alias in family.CleanupNames)
+        {
+            if (!family.WriteNames.Contains(alias, StringComparer.OrdinalIgnoreCase))
+            {
+                session.Remove(alias);
+            }
+        }
+
+        session.Save();
+    }
+
+    /// <summary>
+    /// Restores a captured raw before-image. A null/empty value clears the exact raw field;
+    /// no other alias or provider namespace is touched.
+    /// </summary>
+    internal static void RestoreRawIdentityValues(
+        string filePath, IReadOnlyDictionary<string, string>? before)
+    {
+        if (before is null || before.Count == 0)
+        {
+            return;
+        }
+
+        var backend = ResolveProviderIdentityBackend(filePath, null);
+        using var session = ProviderIdentityTagSession.Open(filePath, backend, null);
+        foreach (var (name, value) in before)
+        {
+            if (string.IsNullOrEmpty(value))
+            {
+                session.Remove(name);
+            }
+            else
+            {
+                session.Write(name, value);
+            }
+        }
+
+        session.Save();
+    }
+
     private sealed class ProviderIdentityTagSession : IDisposable
     {
         private readonly ProviderIdentityPersistenceBackend _backend;
@@ -545,7 +652,7 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
                 case ProviderIdentityPersistenceBackend.Xiph:
                 {
                     var xiph = XiphTag(create: true)!;
-                    xiph.SetField(name, [value]);
+                    xiph.SetField(name, value);
                     return true;
                 }
                 case ProviderIdentityPersistenceBackend.Mp4:

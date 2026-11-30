@@ -94,8 +94,8 @@ public partial class AutoTagService
         AppendPlatformSummary(job);
         SaveJob(job);
         AppendActivityLog(job.Id, $"autotag finished: status={job.Status}");
-        NotifyRunFinished(job);
-        NotifyRunStopped(job, job.Status, job.Error ?? string.Empty);
+        await NotifyRunFinished(job);
+        await NotifyRunStopped(job, job.Status, job.Error ?? string.Empty);
     }
 
     private static void RegisterStageRuntimeConfigPaths(HashSet<string> runtimeConfigPaths, IReadOnlyList<AutoTagStageConfig> stages)
@@ -145,7 +145,7 @@ public partial class AutoTagService
         job.ResumeFromJobId = null;
         SaveJob(job);
         AppendActivityLog(job.Id, "autotag failed: no stages configured");
-        NotifyRunFinished(job);
+        await NotifyRunFinished(job);
         return true;
     }
 
@@ -202,15 +202,16 @@ public partial class AutoTagService
         {
             await ReplayPendingEnhancementBatchAsync(job, stage.ConfigPath, cancellationToken);
             var result = await _autoTagRunner.RunAsync(
-                job.Id,
-                path,
-                stage.ConfigPath,
-                status => UpdateStatus(job, status, stage.Name, stage.ConfigHash, stageIndex, totalStages, fileOutcomes),
-                line => AppendLog(job, line),
-                IsEnhancementRunIntent(job.RunIntent)
-                    ? (batch, token) => RunCoordinatedEnhancementBatchAsync(job, stage.ConfigPath, batch, token)
-                    : null,
-                resumeCursor,
+                new AutoTagRunRequest(
+                    job.Id,
+                    path,
+                    stage.ConfigPath,
+                    status => UpdateStatus(job, status, stage.Name, stage.ConfigHash, stageIndex, totalStages, fileOutcomes),
+                    line => AppendLog(job, line),
+                    IsEnhancementRunIntent(job.RunIntent)
+                        ? (batch, token) => RunCoordinatedEnhancementBatchAsync(job, stage.ConfigPath, batch, token)
+                        : null,
+                    resumeCursor),
                 cancellationToken);
             if (result.Outcome == AutoTagRunOutcome.Stopped)
             {

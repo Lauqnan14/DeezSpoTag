@@ -145,6 +145,7 @@ public partial class AutoTagService
             AutoTagLiterals.RunIntentEnhancementOnly => true,
             AutoTagLiterals.RunIntentEnhancementRecentDownloads => true,
             AutoTagLiterals.RunIntentAliasMerge => true,
+            AutoTagLiterals.RunIntentAlbumMerge => true,
             _ => false
         };
     }

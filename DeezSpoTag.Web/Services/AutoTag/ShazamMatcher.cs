@@ -386,6 +386,13 @@ public sealed class ShazamMatcher
         track.Art = ResolveArtwork(recognized, config);
     }
 
+    /// <summary>
+    /// Adds Shazam identity and descriptive fields without promoting ambiguous evidence.
+    /// </summary>
+    /// <remarks>
+    /// Shazam's Language/Lang value is not proven to be the recording's language, so it
+    /// remains Unknown-scope evidence rather than qualifying as Track language.
+    /// </remarks>
     private static void AddShazamOtherFields(AutoTagTrack track, ShazamRecognitionInfo recognized)
     {
         AddOtherIfNotEmpty(track, "SHAZAM_URL", recognized.Url);
@@ -403,8 +410,6 @@ public sealed class ShazamMatcher
         AddOtherIfNotEmpty(track, "SHAZAM_LYRICIST", recognized.Lyricist);
         AddOtherIfNotEmpty(track, "SHAZAM_PUBLISHER", recognized.Publisher);
         AddOtherIfNotEmpty(track, "language", recognized.Language);
-        // Shazam's Language/Lang value is not proven to be the recording's language;
-        // keep it as Unknown-scope evidence rather than qualifying it as Track language.
         if (!string.IsNullOrWhiteSpace(recognized.Language))
         {
             var existing = track.TrackLanguageEvidence?.ToList() ?? new List<DeezSpoTag.Core.Models.LanguageMetadataEvidence>();

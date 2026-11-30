@@ -552,6 +552,35 @@ public sealed class AutoTagEnrichmentTagSelectionTest
         Assert.Equal(ExpectedReleaseDateOnly, actual);
     }
 
+    [Fact]
+    public void AuthRequiredProvider_UsesDescriptorAuthFlagAndStoredCredentials()
+    {
+        var capabilityType = typeof(AutoTagService).GetNestedType("PlatformTagCapabilities", BindingFlags.NonPublic)!;
+        var capabilities = Activator.CreateInstance(typeof(Dictionary<,>).MakeGenericType(typeof(string), capabilityType))!;
+        var add = capabilities.GetType().GetMethod("Add")!;
+        object MakeCaps(bool requiresAuth) => Activator.CreateInstance(
+            capabilityType,
+            [new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "artist" }, requiresAuth])!;
+        add.Invoke(capabilities, ["download-only-provider", MakeCaps(true)]);
+        add.Invoke(capabilities, ["writable-provider", MakeCaps(false)]);
+
+        var requires = typeof(AutoTagService).GetMethod("RequiresPlatformAuth", BindingFlags.NonPublic | BindingFlags.Static)!;
+        Assert.True(Assert.IsType<bool>(requires.Invoke(null, ["download-only-provider", capabilities])));
+        Assert.False(Assert.IsType<bool>(requires.Invoke(null, ["writable-provider", capabilities])));
+        // Providers absent from the descriptor map keep their existing auth rules.
+        Assert.True(Assert.IsType<bool>(requires.Invoke(null, ["spotify", capabilities])));
+        Assert.False(Assert.IsType<bool>(requires.Invoke(null, ["itunes", capabilities])));
+
+        var authenticated = typeof(AutoTagService).GetMethod("IsPlatformAuthenticated", BindingFlags.NonPublic | BindingFlags.Static)!;
+        var withCredentials = new PlatformAuthState
+        {
+            Spotify = new SpotifyConfig { ClientId = "client", ClientSecret = "secret" }
+        };
+        Assert.True(Assert.IsType<bool>(authenticated.Invoke(null, ["spotify", withCredentials])));
+        Assert.False(Assert.IsType<bool>(authenticated.Invoke(null, ["spotify", new PlatformAuthState()])));
+        Assert.False(Assert.IsType<bool>(authenticated.Invoke(null, ["writable-provider", withCredentials])));
+    }
+
     private static string FindRepoRoot()
     {
         var dir = AppContext.BaseDirectory;

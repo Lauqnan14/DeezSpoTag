@@ -46,43 +46,74 @@ public sealed class DeezerMatcher
             var existingTrackId = AutoTagTagValueReader.ReadFirstTagValue(effectiveInfo, TrackIdTagKeys);
             if (long.TryParse(existingTrackId, out var trackIdFromTag) && trackIdFromTag > 0)
             {
-                var byId = await TryMatchByTrackIdAsync(trackIdFromTag, deezerConfig, cancellationToken);
-                if (IsPreferredRelease(byId, config))
+                var idSelection = ClassifyReleaseMatch(
+                    await TryMatchByTrackIdAsync(trackIdFromTag, deezerConfig, cancellationToken),
+                    config,
+                    "id");
+                if (idSelection.Preferred != null)
                 {
-                    byId!.MatchStrategy = "id";
-                    return byId;
+                    return idSelection.Preferred;
                 }
-                if (config.PreferAvailableRelease) availableRelease ??= byId;
+
+                availableRelease ??= idSelection.Available;
             }
         }
 
-        if (!string.IsNullOrWhiteSpace(effectiveInfo.Isrc))
+        var isrc = effectiveInfo.Isrc;
+        if (!string.IsNullOrWhiteSpace(isrc))
         {
-            var byIsrc = await TryMatchByIsrcAsync(effectiveInfo, effectiveInfo.Isrc!, config, deezerConfig, cancellationToken);
-            if (IsPreferredRelease(byIsrc, config))
+            var isrcSelection = ClassifyReleaseMatch(
+                await TryMatchByIsrcAsync(effectiveInfo, isrc, config, deezerConfig, cancellationToken),
+                config,
+                "isrc");
+            if (isrcSelection.Preferred != null)
             {
-                byIsrc!.MatchStrategy = "isrc";
-                return byIsrc;
+                return isrcSelection.Preferred;
             }
-            if (config.PreferAvailableRelease) availableRelease ??= byIsrc;
+
+            availableRelease ??= isrcSelection.Available;
         }
 
-        var byMetadata = await TryMatchByMetadataAsync(effectiveInfo, config, deezerConfig, cancellationToken);
-        if (IsPreferredRelease(byMetadata, config))
+        var metadataSelection = ClassifyReleaseMatch(
+            await TryMatchByMetadataAsync(effectiveInfo, config, deezerConfig, cancellationToken),
+            config,
+            "text");
+        if (metadataSelection.Preferred != null)
         {
-            byMetadata!.MatchStrategy = "text";
-            return byMetadata;
+            return metadataSelection.Preferred;
         }
-        if (config.PreferAvailableRelease) availableRelease ??= byMetadata;
 
-        var bySearch = await TryMatchBySearchAsync(effectiveInfo, config, deezerConfig, cancellationToken);
-        if (!IsPreferredRelease(bySearch, config))
+        availableRelease ??= metadataSelection.Available;
+
+        var searchSelection = ClassifyReleaseMatch(
+            await TryMatchBySearchAsync(effectiveInfo, config, deezerConfig, cancellationToken),
+            config,
+            "text");
+        if (searchSelection.Preferred != null)
         {
-            return config.PreferAvailableRelease ? availableRelease ?? bySearch : null;
+            return searchSelection.Preferred;
         }
 
-        bySearch!.MatchStrategy = "text";
-        return bySearch;
+        return config.PreferAvailableRelease ? availableRelease ?? searchSelection.Available : null;
+    }
+
+    private static (AutoTagMatchResult? Preferred, AutoTagMatchResult? Available) ClassifyReleaseMatch(
+        AutoTagMatchResult? match,
+        AutoTagMatchingConfig config,
+        string matchStrategy)
+    {
+        if (match == null)
+        {
+            return (null, null);
+        }
+
+        if (IsPreferredRelease(match, config))
+        {
+            match.MatchStrategy = matchStrategy;
+            return (match, null);
+        }
+
+        return (null, config.PreferAvailableRelease ? match : null);
     }
 
     private static bool IsPreferredRelease(AutoTagMatchResult? match, AutoTagMatchingConfig config)
@@ -689,6 +720,7 @@ public sealed class DeezerMatcher
     {
         var normalized = values
             .Select(Normalize)
+            .OfType<string>()
             .Where(value => !string.IsNullOrWhiteSpace(value))
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToList();
@@ -697,7 +729,7 @@ public sealed class DeezerMatcher
             return;
         }
 
-        other[key] = normalized!;
+        other[key] = normalized;
     }
 
     private static string? Normalize(string? value)

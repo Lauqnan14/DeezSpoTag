@@ -34,17 +34,13 @@ namespace DeezSpoTag.Web.Services.AutoTag;
 
 public sealed partial class LocalAutoTagRunner : IAutoTagRunner
 {
+    private static readonly string[] LyricsRowCoverFileNames = ["cover.jpg", "cover.png", "folder.jpg", "folder.png"];
 
     private async Task PopulatePlatformLyricsAsync(
-        string platform,
-        string filePath,
-        AutoTagTrack track,
-        AutoTagRunnerConfig config,
-        DeezSpoTagSettings settings,
-        CancellationToken token,
-        string? providerTrackId = null,
-        ProviderIdentityPayload? confirmedIdentity = null)
+        PlatformLyricsContext context,
+        CancellationToken token)
     {
+        var (platform, filePath, track, config, settings, providerTrackId, confirmedIdentity) = context;
         var provider = NormalizeLyricsLookupSource(platform.Trim().ToLowerInvariant());
         if (!LyricsProviderRegistry.IsRegistered(provider))
         {
@@ -470,7 +466,7 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
         return flags.WantsSynced || flags.WantsUnsynced || flags.WantsTtml;
     }
 
-    private static List<string> ResolveLyricsTimingBadges(string filePath, AutoTagRunnerConfig config, DeezSpoTagSettings settings)
+    private static List<string> ResolveLyricsTimingBadges(string filePath)
         => LyricsSidecarTimingBadges.FromAudioPath(filePath).ToList();
 
     private static string? ResolveLyricsRowCoverUrl(string filePath)
@@ -481,14 +477,12 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
             return null;
         }
 
-        foreach (var candidate in new[] { "cover.jpg", "cover.png", "folder.jpg", "folder.png" }
+        var candidate = LyricsRowCoverFileNames
             .Select(name => Path.Join(directory, name))
-            .Where(candidate => IOFile.Exists(candidate)))
-        {
-            return $"/api/library/image?path={Uri.EscapeDataString(candidate)}&size=240";
-        }
-
-        return null;
+            .FirstOrDefault(IOFile.Exists);
+        return candidate is null
+            ? null
+            : $"/api/library/image?path={Uri.EscapeDataString(candidate)}&size=240";
     }
 
     private static bool ShouldRequestAnyLyrics(AutoTagRunnerConfig config, DeezSpoTagSettings settings)
@@ -602,8 +596,8 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
     private static List<string> ResolveLyricsProviderOrder(AutoTagRunnerConfig config)
         => config.Platforms
             .Select(platform => platform?.Trim())
-            .Where(platform => !string.IsNullOrWhiteSpace(platform) && IsLyricsOnlyPlatform(platform!))
-            .Select(platform => platform!)
+            .OfType<string>()
+            .Where(platform => platform.Length > 0 && IsLyricsOnlyPlatform(platform))
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToList();
 

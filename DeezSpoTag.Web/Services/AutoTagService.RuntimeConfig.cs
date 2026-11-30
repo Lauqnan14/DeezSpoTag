@@ -751,6 +751,7 @@ public partial class AutoTagService
             AutoTagLiterals.RunIntentManualEnrichment => AutoTagLiterals.RunIntentManualEnrichment,
             AutoTagLiterals.RunIntentSoulseekEnrichment => AutoTagLiterals.RunIntentSoulseekEnrichment,
             AutoTagLiterals.RunIntentAliasMerge => AutoTagLiterals.RunIntentAliasMerge,
+            AutoTagLiterals.RunIntentAlbumMerge => AutoTagLiterals.RunIntentAlbumMerge,
             _ => AutoTagLiterals.RunIntentDefault
         };
     }

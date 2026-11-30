@@ -12,6 +12,10 @@ public sealed class DiscogsMatcher
         @"(?:\s+[-–—:]\s+|\s+)(?<value>(?:instrumental|a\s*cappella|acapella|acappella|dub|clean|dirty|explicit|radio\s+(?:edit|version)|extended(?:\s+(?:mix|version|edit))?|club\s+(?:mix|version)|remix|live|acoustic|demo)(?:\s+(?:mix|version|edit))?)$",
         RegexOptions.Compiled | RegexOptions.CultureInvariant | RegexOptions.IgnoreCase,
         RegexTimeout);
+    private static readonly Regex RestrictionRangeRegex = new(
+        @"^(.+?)\s+to\s+(.+)$",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant | RegexOptions.IgnoreCase,
+        TimeSpan.FromMilliseconds(100));
     private static readonly (string Key, Regex Pattern)[] VariantPatterns =
     [
         ("instrumental", CreateVariantRegex(@"\binstrumental\b")),
@@ -314,7 +318,7 @@ public sealed class DiscogsMatcher
 
         var position = track.Position;
         var (discNumber, trackNumber) = ResolveTrackPosition(position, trackIndex, config.TrackNumberInt);
-        var other = BuildOtherFields(release, position);
+        var other = BuildOtherFields(position);
         var media = BuildMediaFormats(release);
         var credits = BuildCreditFields((track.ExtraArtists ?? new List<DiscogsExtraArtist>())
             .Concat(release.ExtraArtists ?? new List<DiscogsExtraArtist>())
@@ -388,7 +392,7 @@ public sealed class DiscogsMatcher
         return (discNumber, trackNumber);
     }
 
-    private static List<(string Key, List<string> Values)> BuildOtherFields(DiscogsRelease release, string position)
+    private static List<(string Key, List<string> Values)> BuildOtherFields(string position)
     {
         var other = new List<(string Key, List<string> Values)>
         {
@@ -427,12 +431,13 @@ public sealed class DiscogsMatcher
     /// </summary>
     private static DiscogsCreditFields BuildCreditFields(IEnumerable<DiscogsExtraArtist>? extraArtists)
     {
-        var composers = new List<string>();
-        var lyricists = new List<string>();
-        var publishers = new List<string>();
-        var remixers = new List<string>();
-        var songwriters = new List<string>();
-        var involvedPeople = new List<string>();
+        var fields = new DiscogsCreditFields(
+            new List<string>(),
+            new List<string>(),
+            new List<string>(),
+            new List<string>(),
+            new List<string>(),
+            new List<string>());
 
         foreach (var credit in extraArtists ?? Enumerable.Empty<DiscogsExtraArtist>())
         {
@@ -443,53 +448,55 @@ public sealed class DiscogsMatcher
                 continue;
             }
 
-            var normalizedRoles = SupportedTagCreditMappings.NormalizeRoles(role);
-            foreach (var normalized in normalizedRoles)
-            {
-                if (string.IsNullOrWhiteSpace(normalized.Key))
-                {
-                    involvedPeople.Add($"{normalized.OriginalLabel}: {credited}");
-                    continue;
-                }
-
-                switch (normalized.Key)
-                {
-                    case "composer":
-                        composers.Add(credited);
-                        break;
-                    case "lyricist":
-                        lyricists.Add(credited);
-                        break;
-                    case "remixer":
-                        remixers.Add(credited);
-                        break;
-                    case "publisher":
-                        publishers.Add(credited);
-                        break;
-                    case "songwriter":
-                        songwriters.Add(credited);
-                        break;
-                    default:
-                        // Combined entries keep the original label text so
-                        // qualifiers and formatting survive losslessly, e.g.
-                        // "Instrument [Piano]: name" or "Mastered by: name".
-                        var label = normalizedRoles.Count(candidate => candidate.OriginalLabel == normalized.OriginalLabel) > 1
-                            && SupportedTagCreditMappings.TryGetRole(normalized.Key, out var definition)
-                            ? definition.DisplayName
-                            : normalized.OriginalLabel;
-                        involvedPeople.Add($"{label}: {credited}");
-                        break;
-                }
-            }
+            AddNormalizedCredit(fields, credited, SupportedTagCreditMappings.NormalizeRoles(role));
         }
 
         return new DiscogsCreditFields(
-            Dedupe(composers),
-            Dedupe(lyricists),
-            Dedupe(publishers),
-            Dedupe(remixers),
-            Dedupe(involvedPeople),
-            Dedupe(songwriters));
+            Dedupe(fields.Composers),
+            Dedupe(fields.Lyricists),
+            Dedupe(fields.Publishers),
+            Dedupe(fields.Remixers),
+            Dedupe(fields.InvolvedPeople),
+            Dedupe(fields.Songwriters));
+    }
+
+    private static void AddNormalizedCredit(
+        DiscogsCreditFields fields,
+        string credited,
+        IReadOnlyList<NormalizedCreditRole> normalizedRoles)
+    {
+        foreach (var normalized in normalizedRoles)
+        {
+            if (string.IsNullOrWhiteSpace(normalized.Key))
+            {
+                fields.InvolvedPeople.Add($"{normalized.OriginalLabel}: {credited}");
+                continue;
+            }
+
+            var target = normalized.Key switch
+            {
+                "composer" => fields.Composers,
+                "lyricist" => fields.Lyricists,
+                "remixer" => fields.Remixers,
+                "publisher" => fields.Publishers,
+                "songwriter" => fields.Songwriters,
+                _ => null
+            };
+            if (target != null)
+            {
+                target.Add(credited);
+                continue;
+            }
+
+            // Combined entries keep the original label text so
+            // qualifiers and formatting survive losslessly, e.g.
+            // "Instrument [Piano]: name" or "Mastered by: name".
+            var label = normalizedRoles.Count(candidate => candidate.OriginalLabel == normalized.OriginalLabel) > 1
+                && SupportedTagCreditMappings.TryGetRole(normalized.Key, out var definition)
+                ? definition.DisplayName
+                : normalized.OriginalLabel;
+            fields.InvolvedPeople.Add($"{label}: {credited}");
+        }
     }
 
     /// <summary>
@@ -536,50 +543,51 @@ public sealed class DiscogsMatcher
                 return false;
             }
 
-            var exact = FindPosition(item);
+            var exact = FindTrackPosition(release, item);
             if (exact >= 0)
             {
                 covered.Add(exact);
                 continue;
             }
 
-            var range = System.Text.RegularExpressions.Regex.Match(
-                item, @"^(.+?)\s+to\s+(.+)$",
-                System.Text.RegularExpressions.RegexOptions.IgnoreCase |
-                System.Text.RegularExpressions.RegexOptions.CultureInvariant,
-                TimeSpan.FromMilliseconds(100));
-            var separators = range.Success
-                ? new[] { (range.Groups[1].Value.Trim(), range.Groups[2].Value.Trim()) }
-                : item.Select((ch, i) => (ch, i))
-                    .Where(pair => pair.ch == '-' && pair.i > 0 && pair.i < item.Length - 1)
-                    .Select(pair => (item[..pair.i].Trim(), item[(pair.i + 1)..].Trim()))
-                    .ToArray();
-            var resolved = separators
-                .Select(pair => (Start: FindPosition(pair.Item1), End: FindPosition(pair.Item2)))
-                .Where(pair => pair.Start >= 0 && pair.End >= pair.Start)
-                .Distinct()
-                .ToArray();
-            if (resolved.Length != 1)
+            if (ResolveRestrictionRange(release, item) is not { } resolved)
             {
                 return false;
             }
 
-            for (var index = resolved[0].Start; index <= resolved[0].End; index++)
+            for (var index = resolved.Start; index <= resolved.End; index++)
             {
                 covered.Add(index);
             }
         }
 
         return covered.Contains(trackIndex);
+    }
 
-        int FindPosition(string position)
-        {
-            var matches = release.Tracks.Select((track, index) => (track, index))
-                .Where(pair => string.Equals(pair.track.Position?.Trim(), position, StringComparison.OrdinalIgnoreCase))
-                .Select(pair => pair.index)
+    private static (int Start, int End)? ResolveRestrictionRange(DiscogsRelease release, string item)
+    {
+        var range = RestrictionRangeRegex.Match(item);
+        var separators = range.Success
+            ? new[] { (range.Groups[1].Value.Trim(), range.Groups[2].Value.Trim()) }
+            : item.Select((ch, i) => (ch, i))
+                .Where(pair => pair.ch == '-' && pair.i > 0 && pair.i < item.Length - 1)
+                .Select(pair => (item[..pair.i].Trim(), item[(pair.i + 1)..].Trim()))
                 .ToArray();
-            return matches.Length == 1 ? matches[0] : -1;
-        }
+        var resolved = separators
+            .Select(pair => (Start: FindTrackPosition(release, pair.Item1), End: FindTrackPosition(release, pair.Item2)))
+            .Where(pair => pair.Start >= 0 && pair.End >= pair.Start)
+            .Distinct()
+            .ToArray();
+        return resolved.Length == 1 ? resolved[0] : null;
+    }
+
+    private static int FindTrackPosition(DiscogsRelease release, string position)
+    {
+        var matches = release.Tracks.Select((track, index) => (track, index))
+            .Where(pair => string.Equals(pair.track.Position?.Trim(), position, StringComparison.OrdinalIgnoreCase))
+            .Select(pair => pair.index)
+            .ToArray();
+        return matches.Length == 1 ? matches[0] : -1;
     }
 
     private static List<string> Dedupe(IEnumerable<string> values)

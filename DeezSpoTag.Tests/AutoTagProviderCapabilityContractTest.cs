@@ -4,7 +4,9 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Text.Json;
+using System.Threading.Tasks;
 using DeezSpoTag.Web.Services;
 using DeezSpoTag.Web.Services.Audiomack;
 using DeezSpoTag.Web.Services.AutoTag;
@@ -796,6 +798,222 @@ public sealed class AutoTagProviderCapabilityContractTest
         Assert.Contains("LyricsProviderRegistry.IsRegistered(provider)", source, StringComparison.Ordinal);
         Assert.Contains("LyricsProviderRegistry.YouLyPlus", source, StringComparison.Ordinal);
         Assert.Contains("LyricsProviderRegistry.BetterLyrics", source, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task ServiceEffectiveCapability_UsesDescriptorWritesWithoutDownloadOnlyTags()
+    {
+        var environment = new StubWebHostEnvironment();
+        var writable = new CapabilityDescriptorPlatform(
+            "writable-provider",
+            [SupportedTag.Title, SupportedTag.Artist, SupportedTag.AlbumArt,
+                SupportedTag.SyncedLyrics, SupportedTag.UnsyncedLyrics, SupportedTag.TtmlLyrics],
+            ["title", "artist", "cover", "syncedLyrics", "unsyncedLyrics", "ttmlLyrics", "syllableLyrics", "mysteryTag"],
+            requiresAuth: false);
+        var downloadOnly = new CapabilityDescriptorPlatform(
+            "download-only-provider",
+            [SupportedTag.Title],
+            ["title", "cover", "ttmlLyrics", "syllableLyrics", "mysteryTag"],
+            requiresAuth: true);
+        var caps = await LoadPlatformCapabilitiesAsync(
+            CreateAutoTagService(writable, downloadOnly, new MusixmatchPlatform(environment)));
+
+        var writableTags = CapabilityTags(caps["writable-provider"]!);
+        foreach (var expected in new[] { "title", "artist", "albumArt", "syncedLyrics", "unsyncedLyrics", "ttmlLyrics" })
+        {
+            Assert.Contains(expected, writableTags);
+        }
+        Assert.DoesNotContain("syllableLyrics", writableTags);
+        Assert.DoesNotContain("mysteryTag", writableTags);
+        Assert.False(CapabilityRequiresAuth(caps["writable-provider"]!));
+
+        // Everything this provider offers as an AutoTag write is its descriptor write list;
+        // cover/synced/unsynced/ttml are download aliases of those same writes, not extra writes.
+        Assert.Equal(
+            new[] { "albumArt", "artist", "syncedLyrics", "title", "ttmlLyrics", "unsyncedLyrics" },
+            writableTags.OrderBy(tag => tag, StringComparer.Ordinal).ToArray());
+
+        var downloadTags = CapabilityTags(caps["download-only-provider"]!);
+        Assert.Equal(new[] { "title" }, downloadTags);
+        Assert.DoesNotContain("albumArt", downloadTags);
+        Assert.DoesNotContain("ttmlLyrics", downloadTags);
+        Assert.DoesNotContain("syllableLyrics", downloadTags);
+        Assert.DoesNotContain("mysteryTag", downloadTags);
+        Assert.True(CapabilityRequiresAuth(caps["download-only-provider"]!));
+
+        // A lyrics/TTML provider still advertises every write it can execute.
+        var lyricsTags = CapabilityTags(caps["musixmatch"]!);
+        Assert.Contains("syncedLyrics", lyricsTags);
+        Assert.Contains("unsyncedLyrics", lyricsTags);
+        Assert.Contains("ttmlLyrics", lyricsTags);
+        Assert.False(caps.Contains("boomplay"));
+    }
+
+    [Fact]
+    public void RunnerEligibleWrites_ExcludeDownloadOnlyUnknownAndUnselectedTags()
+    {
+        var environment = new StubWebHostEnvironment();
+        var writable = new CapabilityDescriptorPlatform(
+            "writable-provider",
+            [SupportedTag.Title, SupportedTag.Artist, SupportedTag.AlbumArt,
+                SupportedTag.SyncedLyrics, SupportedTag.UnsyncedLyrics, SupportedTag.TtmlLyrics],
+            ["title", "artist", "cover", "syncedLyrics", "unsyncedLyrics", "ttmlLyrics", "syllableLyrics", "mysteryTag"],
+            requiresAuth: false);
+        var downloadOnly = new CapabilityDescriptorPlatform(
+            "download-only-provider",
+            [SupportedTag.Title],
+            ["title", "cover", "ttmlLyrics", "syllableLyrics", "mysteryTag"],
+            requiresAuth: true);
+        var registry = new PortedPlatformRegistry(
+            [writable, downloadOnly, new MusixmatchPlatform(environment)]);
+
+        var supported = BuildRunnerPlatformTags(registry);
+        Assert.Equal(new[] { SupportedTag.Title }, supported["download-only-provider"]);
+        Assert.Contains(SupportedTag.TtmlLyrics, supported["writable-provider"]);
+        Assert.Contains(SupportedTag.SyncedLyrics, supported["musixmatch"]);
+        Assert.Contains(SupportedTag.UnsyncedLyrics, supported["musixmatch"]);
+        Assert.Contains(SupportedTag.TtmlLyrics, supported["musixmatch"]);
+        Assert.False(supported.ContainsKey("boomplay"));
+
+        var eligible = RunnerEligibleTags(
+            registry,
+            "download-only-provider",
+            ["title", "cover", "ttmlLyrics", "syllableLyrics", "mysteryTag"]);
+        Assert.Equal(new[] { SupportedTag.Title }, eligible);
+
+        // Selected descriptor writes remain eligible; an unselected but supported write does not.
+        eligible = RunnerEligibleTags(registry, "writable-provider", ["title", "ttmlLyrics", "mysteryTag"]);
+        Assert.Equal(new[] { SupportedTag.Title, SupportedTag.TtmlLyrics }, eligible.OrderBy(tag => tag.ToString()).ToArray());
+        eligible = RunnerEligibleTags(registry, "writable-provider", ["artist", "albumArt"]);
+        Assert.DoesNotContain(SupportedTag.Title, eligible);
+        Assert.Equal(new[] { SupportedTag.AlbumArt, SupportedTag.Artist }, eligible.OrderBy(tag => tag.ToString()).ToArray());
+    }
+
+    [Fact]
+    public async Task RegisteredProviderWriteCapabilities_AgreeBetweenServiceAndRunner()
+    {
+        var environment = new StubWebHostEnvironment();
+        var platforms = CreateAllPlatforms().Where(platform => platform.Describe().Id != "boomplay").ToList();
+        var caps = await LoadPlatformCapabilitiesAsync(CreateAutoTagService(platforms.ToArray()));
+        var runnerTags = BuildRunnerPlatformTags(new PortedPlatformRegistry(platforms));
+
+        Assert.Equal(platforms.Count, caps.Count);
+        foreach (var descriptor in platforms.Select(platform => platform.Describe()))
+        {
+            Assert.True(runnerTags.TryGetValue(descriptor.Id, out var writable));
+            Assert.True(caps.Contains(descriptor.Id));
+            foreach (var tag in writable!)
+            {
+                Assert.True(CapabilityTags(caps[descriptor.Id]!).Contains(ToUiTagKey(tag)),
+                    $"{descriptor.Id} runner write '{tag}' missing from service capabilities: "
+                    + string.Join(",", CapabilityTags(caps[descriptor.Id]!).OrderBy(value => value)));
+            }
+
+            foreach (var advertised in CapabilityTags(caps[descriptor.Id]!))
+            {
+                Assert.True(writable!.Select(ToUiTagKey).Contains(advertised),
+                    $"{descriptor.Id} advertises '{advertised}' as an AutoTag write it cannot execute");
+            }
+        }
+    }
+
+    private static AutoTagService CreateAutoTagService(params IAutoTagPlatform[] platforms)
+    {
+        var service = (AutoTagService)RuntimeHelpers.GetUninitializedObject(typeof(AutoTagService));
+        var metadata = new AutoTagMetadataService(
+            new PortedPlatformRegistry(platforms),
+            NullLogger<AutoTagMetadataService>.Instance);
+        void Set(string name, object value) => typeof(AutoTagService)
+            .GetField(name, BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(service, value);
+        Set("_metadataService", metadata);
+        Set("_logger", NullLogger<AutoTagService>.Instance);
+        return service;
+    }
+
+    private static async Task<System.Collections.IDictionary> LoadPlatformCapabilitiesAsync(AutoTagService service)
+    {
+        var task = (Task)typeof(AutoTagService)
+            .GetMethod("LoadPlatformCapabilitiesAsync", BindingFlags.NonPublic | BindingFlags.Instance)!
+            .Invoke(service, null)!;
+        await task;
+        return Assert.IsAssignableFrom<System.Collections.IDictionary>(
+            task.GetType().GetProperty("Result")!.GetValue(task)!);
+    }
+
+    private static HashSet<string> CapabilityTags(object capability)
+    {
+        var type = capability.GetType();
+        return Assert.IsAssignableFrom<HashSet<string>>(
+            type.GetProperty("SupportedTags")!.GetValue(capability)!);
+    }
+
+    private static bool CapabilityRequiresAuth(object capability)
+        => Assert.IsType<bool>(capability.GetType().GetProperty("RequiresAuth")!.GetValue(capability));
+
+    private static Dictionary<string, HashSet<SupportedTag>> BuildRunnerPlatformTags(PortedPlatformRegistry registry)
+    {
+        var runner = (LocalAutoTagRunner)RuntimeHelpers.GetUninitializedObject(typeof(LocalAutoTagRunner));
+        typeof(LocalAutoTagRunner)
+            .GetField("_platformRegistry", BindingFlags.NonPublic | BindingFlags.Instance)!
+            .SetValue(runner, registry);
+        return Assert.IsType<Dictionary<string, HashSet<SupportedTag>>>(typeof(LocalAutoTagRunner)
+            .GetMethod("BuildPlatformSupportedTags", BindingFlags.NonPublic | BindingFlags.Instance)!
+            .Invoke(runner, null)!);
+    }
+
+    private static HashSet<SupportedTag> RunnerEligibleTags(
+        PortedPlatformRegistry registry,
+        string platform,
+        IEnumerable<string> configTags)
+    {
+        var runnerType = typeof(LocalAutoTagRunner);
+        var configType = runnerType.GetNestedType("AutoTagRunnerConfig", BindingFlags.NonPublic)!;
+        var planType = runnerType.GetNestedType("AutoTagRunPlan", BindingFlags.NonPublic)!;
+        var contextType = runnerType.GetNestedType("AutoTagFileRunContext", BindingFlags.NonPublic)!;
+        var cacheType = runnerType.GetNestedType("JobMatchCacheState", BindingFlags.NonPublic)!;
+
+        var config = Activator.CreateInstance(configType, nonPublic: true)!;
+        configType.GetProperty("Tags")!.SetValue(config, configTags.ToList());
+        var plan = Activator.CreateInstance(planType, nonPublic: true)!;
+        planType.GetProperty("Config")!.SetValue(plan, config);
+        planType.GetProperty("PlatformSupportedTags")!.SetValue(plan, BuildRunnerPlatformTags(registry));
+        var context = Activator.CreateInstance(contextType, nonPublic: true)!;
+        contextType.GetProperty("Plan")!.SetValue(context, plan);
+        contextType.GetProperty("Platform")!.SetValue(context, platform);
+        contextType.GetProperty("JobMatchCache")!.SetValue(context, Activator.CreateInstance(cacheType, nonPublic: true)!);
+
+        var resolve = runnerType.GetMethod("ResolveConfiguredProviderTags", BindingFlags.NonPublic | BindingFlags.Static)!;
+        return Assert.IsType<HashSet<SupportedTag>>(resolve.Invoke(null, [context])!);
+    }
+
+    private sealed class CapabilityDescriptorPlatform : IAutoTagPlatform
+    {
+        private readonly AutoTagPlatformDescriptor _descriptor;
+
+        public CapabilityDescriptorPlatform(
+            string id,
+            IEnumerable<SupportedTag> supportedTags,
+            IEnumerable<string> downloadTags,
+            bool requiresAuth)
+        {
+            var info = new PlatformInfo
+            {
+                Id = id,
+                RequiresAuth = requiresAuth,
+                SupportedTags = supportedTags.ToList(),
+                DownloadTags = downloadTags.ToList()
+            };
+            _descriptor = new AutoTagPlatformDescriptor
+            {
+                Id = id,
+                RequiresAuth = requiresAuth,
+                Platform = info,
+                SupportedTags = info.SupportedTags,
+                DownloadTags = info.DownloadTags
+            };
+        }
+
+        public AutoTagPlatformDescriptor Describe() => _descriptor;
     }
 
     private static void AssertContainsAll(AutoTagPlatformDescriptor descriptor, params SupportedTag[] tags)

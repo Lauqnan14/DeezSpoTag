@@ -107,15 +107,18 @@ public sealed class SoundcloudMatcher
         // A URN or numeric id is resolved through the api-v2 batch endpoint, because a permalink cannot be
         // reconstructed from an id: SoundCloud permalinks are /user/slug, not /{id}.
         var track = string.IsNullOrWhiteSpace(seededId)
-            ? await _client.ResolveTrackAsync(seededUrl!, cancellationToken).ConfigureAwait(false)
-            : await _client.ResolveTrackByIdAsync(seededId!, cancellationToken).ConfigureAwait(false);
+            ? await _client.ResolveTrackAsync(seededUrl ?? throw new InvalidOperationException("SoundCloud URL identity is missing."), cancellationToken).ConfigureAwait(false)
+            : await _client.ResolveTrackByIdAsync(seededId, cancellationToken).ConfigureAwait(false);
 
         if (track is null || !IsTrackResource(track))
         {
             return null;
         }
 
-        _logger.LogDebug("soundcloud: resolved track urn={Urn}", track.Urn);
+        if (_logger.IsEnabled(LogLevel.Debug))
+        {
+            _logger.LogDebug("soundcloud: resolved track urn={Urn}", track.Urn);
+        }
 
         return new AutoTagMatchResult
         {
@@ -166,21 +169,27 @@ public sealed class SoundcloudMatcher
         var selection = SelectBestCandidate(info, dedupedCandidates, matchingConfig);
         if (selection is null)
         {
-            _logger.LogDebug("soundcloud: autotag no acceptable candidate for query {Query}", query);
+            if (_logger.IsEnabled(LogLevel.Debug))
+            {
+                _logger.LogDebug("soundcloud: autotag no acceptable candidate for query {Query}", query);
+            }
             return null;
         }
 
         var chosen = selection.Track;
         var strategy = chosen.Authority == IsrcAuthority ? "isrc" : "text";
-        _logger.LogDebug(
-            "soundcloud: autotag match strategy={Strategy} accuracy={Accuracy:0.###} urn={Urn} "
-            + "localIsrc={LocalIsrc} candidates={CandidateCount} query={Query}",
-            strategy,
-            selection.Accuracy,
-            chosen.Urn,
-            string.IsNullOrWhiteSpace(info.Isrc) ? "(none)" : info.Isrc,
-            dedupedCandidates.Count,
-            query);
+        if (_logger.IsEnabled(LogLevel.Debug))
+        {
+            _logger.LogDebug(
+                "soundcloud: autotag match strategy={Strategy} accuracy={Accuracy:0.###} urn={Urn} "
+                + "localIsrc={LocalIsrc} candidates={CandidateCount} query={Query}",
+                strategy,
+                selection.Accuracy,
+                chosen.Urn,
+                string.IsNullOrWhiteSpace(info.Isrc) ? "(none)" : info.Isrc,
+                dedupedCandidates.Count,
+                query);
+        }
 
         return new AutoTagMatchResult
         {
@@ -290,7 +299,7 @@ public sealed class SoundcloudMatcher
 
         if (mapped.Artists.Count == 0 && !string.IsNullOrWhiteSpace(local?.Artist))
         {
-            mapped.Artists.Add(local!.Artist);
+            mapped.Artists.Add(local.Artist);
         }
 
         return mapped;
@@ -301,27 +310,16 @@ public sealed class SoundcloudMatcher
            && track.Urn.StartsWith("soundcloud:tracks:", StringComparison.OrdinalIgnoreCase);
 
     private static string? TryResolveSoundCloudUrl(AutoTagAudioInfo info)
-    {
-        foreach (var url in TrackIdTagKeys
-                     .Select(key => NormalizeToUrl(AutoTagTagValueReader.ReadFirstTagValue(info, [key])))
-                     .Where(url => url is not null))
-        {
-            return url;
-        }
-
-        foreach (var url in TrackUrlTagKeys
-                     .Select(key => NormalizeToUrl(AutoTagTagValueReader.ReadFirstTagValue(info, [key])))
-                     .Where(url => url is not null))
-        {
-            return url;
-        }
-
-        return null;
-    }
+        => TrackIdTagKeys
+            .Select(key => NormalizeToUrl(AutoTagTagValueReader.ReadFirstTagValue(info, key)))
+            .FirstOrDefault(url => url is not null)
+            ?? TrackUrlTagKeys
+                .Select(key => NormalizeToUrl(AutoTagTagValueReader.ReadFirstTagValue(info, key)))
+                .FirstOrDefault(url => url is not null);
 
     private static bool HasEmbeddedIdentity(AutoTagAudioInfo info)
         => TrackIdTagKeys.Concat(TrackUrlTagKeys)
-            .Any(key => !string.IsNullOrWhiteSpace(AutoTagTagValueReader.ReadFirstTagValue(info, [key])));
+            .Any(key => !string.IsNullOrWhiteSpace(AutoTagTagValueReader.ReadFirstTagValue(info, key)));
 
     /// <summary>
     ///     Turns a stored identity value into a resolvable URL.
@@ -350,16 +348,10 @@ public sealed class SoundcloudMatcher
     ///     Reads a stored URN or numeric id, which is the form <c>SOUNDCLOUD_TRACK_ID</c> is written in.
     /// </summary>
     private static string? TryResolveSoundCloudId(AutoTagAudioInfo info)
-    {
-        foreach (var value in TrackIdTagKeys
-                     .Select(key => AutoTagTagValueReader.ReadFirstTagValue(info, [key]))
-                     .Where(value => !string.IsNullOrWhiteSpace(value) && NormalizeToUrl(value) is null))
-        {
-            return value!.Trim();
-        }
-
-        return null;
-    }
+        => TrackIdTagKeys
+            .Select(key => AutoTagTagValueReader.ReadFirstTagValue(info, key))
+            .FirstOrDefault(value => !string.IsNullOrWhiteSpace(value) && NormalizeToUrl(value) is null)
+            ?.Trim();
 
     private static string NormalizeIsrc(string? value)
         => TrackCandidateValidator.NormalizeIsrc(value);

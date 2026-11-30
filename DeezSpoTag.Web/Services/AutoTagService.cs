@@ -70,6 +70,7 @@ internal static class AutoTagLiterals
     /// </remarks>
     internal const string RunIntentSoulseekEnrichment = "soulseek_enrichment";
     internal const string RunIntentAliasMerge = "artist_alias_merge";
+    internal const string RunIntentAlbumMerge = "album_edition_merge";
     internal const string CanceledStatus = "canceled";
     internal const string InterruptedStatus = "interrupted";
     internal const string PausedStatus = "paused";

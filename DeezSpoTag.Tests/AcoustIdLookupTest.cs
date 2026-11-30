@@ -1,3 +1,4 @@
+using System.Collections.Generic;
 using System.Text.Json;
 using DeezSpoTag.Web.Services.AutoTag;
 using Xunit;
@@ -34,17 +35,24 @@ public sealed class AcoustIdLookupTest
         }
         """;
 
-        var response = JsonSerializer.Deserialize<AcoustIdLookupResponse>(
+        var response = Assert.IsType<AcoustIdLookupResponse>(JsonSerializer.Deserialize<AcoustIdLookupResponse>(
             json,
-            new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
+            new JsonSerializerOptions { PropertyNameCaseInsensitive = true }));
+        var results = Assert.IsType<List<AcoustIdResult>>(response.Results);
+        var recordings = Assert.IsType<List<AcoustIdRecording>>(results[0].Recordings);
+        Assert.NotEmpty(recordings);
+        var recording = recordings[0];
+        var releases = Assert.IsType<List<AcoustIdRelease>>(recording.Releases);
+        Assert.NotEmpty(releases);
+        var release = releases[0];
+        var releaseDate = Assert.IsType<AcoustIdReleaseDate>(release.Date);
 
-        Assert.NotNull(response);
-        Assert.Equal("ok", response!.Status);
-        Assert.Equal(2, response.Results!.Count);
-        Assert.Equal(0.93, response.Results[0].Score);
-        Assert.Equal("rec-1", response.Results[0].Recordings![0].Id);
-        Assert.Equal("Album A", response.Results[0].Recordings[0].Releases![0].Title);
-        Assert.Equal("2020", response.Results[0].Recordings[0].Releases[0].Date!.Year);
+        Assert.Equal("ok", response.Status);
+        Assert.Equal(2, results.Count);
+        Assert.Equal(0.93, results[0].Score);
+        Assert.Equal("rec-1", recording.Id);
+        Assert.Equal("Album A", release.Title);
+        Assert.Equal("2020", releaseDate.Year);
     }
 
     [Fact]

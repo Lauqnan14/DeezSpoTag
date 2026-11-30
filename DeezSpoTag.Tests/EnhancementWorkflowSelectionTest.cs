@@ -56,6 +56,140 @@ public sealed class EnhancementWorkflowSelectionTest
         Assert.Empty(config["gapFillTags"]!.AsArray());
     }
 
+
+    public static TheoryData<string> CoverActionKeys => new()
+    {
+        "replaceMissingEmbeddedCovers",
+        "syncExternalCovers",
+        "queueAnimatedArtwork",
+        "overwriteExistingAnimatedArtwork",
+        "removeOldAnimatedArtwork",
+        "upgradeLowResolutionCovers"
+    };
+
+    [Theory]
+    [MemberData(nameof(CoverActionKeys))]
+    public void CoverMaintenanceOptions_ReadTheStoredSettingNames(string key)
+    {
+        var options = ReadCoverOptions($$"""{ "coverMaintenance": { "enabled": true, "{{key}}": true } }""");
+
+        Assert.NotNull(options);
+        Assert.True((bool)OptionsProperty(options!, MappedPropertyName(key)).GetValue(options!)!,
+            $"stored action '{key}' stayed disabled");
+    }
+
+    [Fact]
+    public void CoverMaintenanceOptions_CombineEveryStoredAction()
+    {
+        var options = ReadCoverOptions("""
+            { "coverMaintenance": {
+                "enabled": true,
+                "replaceMissingEmbeddedCovers": true,
+                "syncExternalCovers": true,
+                "queueAnimatedArtwork": true,
+                "removeOldAnimatedArtwork": true,
+                "upgradeLowResolutionCovers": true
+            } }
+            """);
+
+        Assert.NotNull(options);
+        foreach (var property in OptionsProperties())
+        {
+            if (property.Name is "RenameExistingAnimatedArtwork" or "OverwriteExistingAnimatedArtwork")
+            {
+                Assert.False((bool)property.GetValue(options!)!);
+            }
+            else
+            {
+                Assert.True((bool)property.GetValue(options!)!);
+            }
+        }
+    }
+
+    [Fact]
+    public void CoverMaintenanceOptions_RenameKeyIsReadOnceTheWorkflowGatePasses()
+    {
+        // The committed workflow gate treats rename-only as not explicit: renaming existing
+        // animated artwork accompanies another action. Once any gate-opening action is set,
+        // the stored rename key must be honoured.
+        var renameOnly = ReadCoverOptions(
+            """{ "coverMaintenance": { "enabled": true, "renameExistingAnimatedArtwork": true } }""");
+        Assert.Null(renameOnly);
+
+        var paired = ReadCoverOptions("""
+            { "coverMaintenance": {
+                "enabled": true,
+                "queueAnimatedArtwork": true,
+                "renameExistingAnimatedArtwork": true
+            } }
+            """);
+        Assert.NotNull(paired);
+        Assert.True((bool)OptionsProperty(paired!, "RenameExistingAnimatedArtwork").GetValue(paired!)!);
+    }
+
+    [Fact]
+    public void CoverMaintenanceOptions_ConflictingAnimatedArtworkPairEnablesNeither()
+    {
+        var options = ReadCoverOptions("""
+            { "coverMaintenance": {
+                "enabled": true,
+                "renameExistingAnimatedArtwork": true,
+                "overwriteExistingAnimatedArtwork": true,
+                "syncExternalCovers": true
+            } }
+            """);
+
+        Assert.NotNull(options);
+        Assert.False((bool)OptionsProperty(options!, "RenameExistingAnimatedArtwork").GetValue(options!)!);
+        Assert.False((bool)OptionsProperty(options!, "OverwriteExistingAnimatedArtwork").GetValue(options!)!);
+        Assert.True((bool)OptionsProperty(options!, "SyncExternalCovers").GetValue(options!)!);
+    }
+
+    [Fact]
+    public void CoverMaintenanceOptions_IgnoredWhenNoStoredActionIsEnabled()
+    {
+        var options = ReadCoverOptions("""{ "coverMaintenance": { "enabled": true } }""");
+
+        Assert.Null(options);
+    }
+
+    private static object? ReadCoverOptions(string enhancementJson)
+    {
+        var optionsType = typeof(AutoTagService).GetNestedType(
+            "CoverMaintenanceOptions", System.Reflection.BindingFlags.NonPublic);
+        Assert.NotNull(optionsType);
+        var tryRead = optionsType!.GetMethod("TryRead", System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Static);
+        Assert.NotNull(tryRead);
+        var enhancement = Parse(enhancementJson);
+        var arguments = new object?[] { enhancement, null };
+        tryRead!.Invoke(null, arguments);
+        return arguments[1];
+    }
+
+    private static string MappedPropertyName(string key)
+        => key switch
+        {
+            "replaceMissingEmbeddedCovers" => "ReplaceMissingEmbedded",
+            "syncExternalCovers" => "SyncExternalCovers",
+            "queueAnimatedArtwork" => "QueueAnimatedArtwork",
+            "renameExistingAnimatedArtwork" => "RenameExistingAnimatedArtwork",
+            "overwriteExistingAnimatedArtwork" => "OverwriteExistingAnimatedArtwork",
+            "removeOldAnimatedArtwork" => "RemoveOldAnimatedArtwork",
+            "upgradeLowResolutionCovers" => "UpgradeLowResolution",
+            _ => throw new ArgumentException($"Unknown cover action key '{key}'.", nameof(key))
+        };
+
+    private static System.Reflection.PropertyInfo OptionsProperty(object options, string name)
+    {
+        var property = options.GetType().GetProperty(name);
+        Assert.NotNull(property);
+        return property!;
+    }
+
+    private static System.Reflection.PropertyInfo[] OptionsProperties()
+        => ReadCoverOptions("""{ "coverMaintenance": { "enabled": true, "syncExternalCovers": true } }""")!
+            .GetType().GetProperties();
+
     [Fact]
     public void QualityChecksRun_KeepsTheProfilesSectionsAndLeavesTheLegacyFlagUntouched()
     {

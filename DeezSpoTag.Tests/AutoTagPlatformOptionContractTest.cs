@@ -73,6 +73,57 @@ public sealed class AutoTagPlatformOptionContractTest
         Assert.True(new DeezSpoTag.Core.Models.Settings.MusixmatchOptions().RequireLyrics);
     }
 
+    [Fact]
+    public void SharedMatchOptions_DeclareExactLabelsBoundsAndSlider()
+    {
+        var environment = new StubWebEnvironment();
+        var audiomack = new AudiomackPlatform(environment).Describe().Platform.CustomOptions!.Options;
+        var boomplay = new BoomplayPlatform(environment).Describe().Platform.CustomOptions!.Options;
+
+        foreach (var (options, platformName) in new[] { (audiomack, "Audiomack"), (boomplay, "Boomplay") })
+        {
+            var matchById = Assert.Single(options, option => option.Id == "match_by_id");
+            Assert.Equal($"Match by existing {platformName} ID/URL tag first", matchById.Label);
+            var matchValue = Assert.IsType<PlatformCustomOptionBoolean>(matchById.Value);
+            Assert.False(matchValue.Value);
+
+            var searchLimit = Assert.Single(options, option => option.Id == "search_limit");
+            Assert.Equal("Search candidates to evaluate", searchLimit.Label);
+            var number = Assert.IsType<PlatformCustomOptionNumber>(searchLimit.Value);
+            Assert.Equal(5, number.Min);
+            Assert.Equal(30, number.Max);
+            Assert.Equal(1, number.Step);
+            Assert.Equal(12, number.Value);
+            Assert.True(number.Slider);
+        }
+    }
+
+    [Fact]
+    public void MusixmatchCard_DeclaresEveryNumericOptionAndTooltip()
+    {
+        var options = DeclaredOptions(typeof(MusixmatchPlatform));
+        var expected = new[]
+        {
+            ("duration_tolerance_seconds", 0, 60, 10),
+            ("search_page_size", 1, 100, 10),
+            ("richsync_max_deviation_seconds", 0, 60, 10),
+            ("subtitle_max_deviation_seconds", 0, 60, 10)
+        };
+
+        foreach (var (id, min, max, value) in expected)
+        {
+            var option = Assert.Single(options, item => item.Id == id);
+            Assert.False(string.IsNullOrWhiteSpace(option.Label));
+            Assert.False(string.IsNullOrWhiteSpace(option.Tooltip));
+            var number = Assert.IsType<PlatformCustomOptionNumber>(option.Value);
+            Assert.Equal(min, number.Min);
+            Assert.Equal(max, number.Max);
+            Assert.Equal(1, number.Step);
+            Assert.Equal(value, number.Value);
+            Assert.True(number.Slider);
+        }
+    }
+
     /// <summary>
     /// Config properties that intentionally have no UI control. Kept explicit so that adding a new
     /// unattached property is a deliberate, reviewed act rather than a silent drift.

@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Diagnostics.CodeAnalysis;
 using System.Runtime.InteropServices;
 using System.Text.Json;
 using DeezSpoTag.Core.Security;
@@ -52,7 +53,7 @@ public sealed class AcoustIdFingerprintService
             };
             startInfo.ArgumentList.Add("-json");
             startInfo.ArgumentList.Add("-length");
-            startInfo.ArgumentList.Add("120");
+            startInfo.ArgumentList.Add(DefaultAnalysisLengthSeconds);
             startInfo.ArgumentList.Add(filePath);
 
             using var process = new Process { StartInfo = startInfo };
@@ -109,17 +110,17 @@ public sealed class AcoustIdFingerprintService
         return candidate;
     }
 
-    private string? ResolveExecutableUncached(string? configuredPath)
+    private static string? ResolveExecutableUncached(string? configuredPath)
     {
         if (IsUsableExecutable(configuredPath))
         {
-            return Path.GetFullPath(configuredPath!);
+            return Path.GetFullPath(configuredPath);
         }
 
         var environmentPath = Environment.GetEnvironmentVariable("DEEZSPOTAG_FPCALC_PATH");
         if (IsUsableExecutable(environmentPath))
         {
-            return Path.GetFullPath(environmentPath!);
+            return Path.GetFullPath(environmentPath);
         }
 
         return GetCandidates().FirstOrDefault(IsUsableExecutable);
@@ -159,7 +160,7 @@ public sealed class AcoustIdFingerprintService
         {
             using var document = JsonDocument.Parse(output);
             var hasDuration = document.RootElement.TryGetProperty("duration", out var durationElement)
-                && durationElement.TryGetInt32(out var parsedDuration);
+                && durationElement.TryGetInt32(out _);
             var fingerprint = document.RootElement.TryGetProperty("fingerprint", out var fingerprintElement)
                 && fingerprintElement.ValueKind == JsonValueKind.String
                 ? fingerprintElement.GetString()
@@ -179,7 +180,7 @@ public sealed class AcoustIdFingerprintService
         }
     }
 
-    private static bool IsUsableExecutable(string? path)
+    private static bool IsUsableExecutable([NotNullWhen(true)] string? path)
     {
         if (string.IsNullOrWhiteSpace(path))
         {

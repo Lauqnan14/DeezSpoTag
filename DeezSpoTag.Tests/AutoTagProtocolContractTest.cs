@@ -1,5 +1,7 @@
 using System;
 using System.IO;
+using System.Reflection;
+using System.Threading;
 using DeezSpoTag.Web.Services.AutoTag;
 using Xunit;
 
@@ -14,6 +16,37 @@ namespace DeezSpoTag.Tests;
 /// </summary>
 public sealed class AutoTagProtocolContractTest
 {
+    [Fact]
+    public void RunnerContract_GroupsInputsAndKeepsCancellationTokenLast()
+    {
+        var method = typeof(IAutoTagRunner).GetMethod(nameof(IAutoTagRunner.RunAsync))
+            ?? throw new InvalidOperationException("IAutoTagRunner.RunAsync not found.");
+        var parameters = method.GetParameters();
+
+        Assert.Equal(2, parameters.Length);
+        Assert.Equal(typeof(AutoTagRunRequest), parameters[0].ParameterType);
+        Assert.Equal(typeof(CancellationToken), parameters[1].ParameterType);
+        Assert.False(parameters[1].IsOptional);
+    }
+
+    [Fact]
+    public void TagFileReflectionContract_AcceptsTypedRequestAndTrailingCancellationToken()
+    {
+        var method = typeof(LocalAutoTagRunner).GetMethod(
+            "TagFileAsync",
+            BindingFlags.NonPublic | BindingFlags.Instance)
+            ?? throw new InvalidOperationException("LocalAutoTagRunner.TagFileAsync not found.");
+        var parameters = method.GetParameters();
+
+        Assert.Equal(2, parameters.Length);
+        Assert.Equal(typeof(LocalAutoTagRunner.TagFileWriteRequest), parameters[0].ParameterType);
+        Assert.Equal(typeof(CancellationToken), parameters[1].ParameterType);
+
+        var cli = ReadSource("Tools", "AutoTagRunnerCli", "Program.cs");
+        Assert.Contains("tagFileAsync.Invoke(runner, [request, token])", cli, StringComparison.Ordinal);
+        Assert.Contains("buildTagSettings.Invoke(null, [config, settings])", cli, StringComparison.Ordinal);
+    }
+
     [Theory]
     [InlineData(AutoTagRunOutcome.Completed, true)]
     [InlineData(AutoTagRunOutcome.Stopped, false)]

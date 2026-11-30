@@ -23,7 +23,7 @@ public sealed class BeatportMatcher
 
         if (!string.IsNullOrWhiteSpace(info.Isrc))
         {
-            var isrcMatch = await MatchByIsrcAsync(info.Isrc!, beatportConfig, includeReleaseMeta, cancellationToken);
+            var isrcMatch = await MatchByIsrcAsync(info.Isrc, beatportConfig, includeReleaseMeta, cancellationToken);
             if (isrcMatch != null)
             {
                 return isrcMatch;

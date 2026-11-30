@@ -92,7 +92,8 @@ public partial class AutoTagService
         }
 
         if (await ShouldSkipForActiveDownloadsAsync()
-            && !string.Equals(normalizedRunIntent, AutoTagLiterals.RunIntentAliasMerge, StringComparison.OrdinalIgnoreCase))
+            && !string.Equals(normalizedRunIntent, AutoTagLiterals.RunIntentAliasMerge, StringComparison.OrdinalIgnoreCase)
+            && !string.Equals(normalizedRunIntent, AutoTagLiterals.RunIntentAlbumMerge, StringComparison.OrdinalIgnoreCase))
         {
             _logger.LogInformation("AutoTag skipped: downloads active.");
             return null;
@@ -202,7 +203,7 @@ public partial class AutoTagService
         }
         catch (OperationCanceledException)
         {
-            HandleRunJobCanceled(job);
+            await HandleRunJobCanceled(job);
             NotifyCompleted(job);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
@@ -260,7 +261,7 @@ public partial class AutoTagService
             string.Equals(stage.Name, AutoTagLiterals.EnhancementStage, StringComparison.OrdinalIgnoreCase));
         var includesEnhancementWorkflows = ShouldRunIntegratedEnhancementWorkflows(job, configPath);
         RegisterStageRuntimeConfigPaths(runtimeConfigPaths, stages);
-        if (TryMarkNoStagesConfigured(job, stages, includesEnhancementWorkflows))
+        if (await TryMarkNoStagesConfigured(job, stages, includesEnhancementWorkflows))
         {
             return;
         }
@@ -269,7 +270,7 @@ public partial class AutoTagService
         var execution = await ExecuteStagesAsync(job, stages, path, configPath, fileOutcomes, cancellationToken);
         if (!execution.Success || IsTerminalStopStatus(job.Status))
         {
-            FinalizeStageExecution(job, execution.Success);
+            await FinalizeStageExecution(job, execution.Success);
             return;
         }
 
@@ -285,7 +286,7 @@ public partial class AutoTagService
                 FileOutcomes = fileOutcomes
             },
             cancellationToken);
-        FinalizeStageExecution(job, success: true);
+        await FinalizeStageExecution(job, success: true);
     }
 
     private async Task RunSuccessPostProcessingAsync(

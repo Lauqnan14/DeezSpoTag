@@ -90,7 +90,7 @@ public partial class AutoTagService
             AppendActivityLog(
                 job.Id,
                 BuildStopActivityLog(stopStatus, normalizedStopReason));
-            NotifyRunStopped(job, stopStatus, normalizedStopReason);
+            await NotifyRunStopped(job, stopStatus, normalizedStopReason);
             return new StopJobOutcome(true, job.Status);
         }
 
@@ -120,7 +120,7 @@ public partial class AutoTagService
         job.ExitCode = 1;
         job.FinishedAt = DateTimeOffset.UtcNow;
         SaveJob(job);
-        NotifyRunStopped(job, job.Status, job.Error);
+        await NotifyRunStopped(job, job.Status, job.Error);
     }
 
     private async Task HandleRunJobFailureAsync(
@@ -137,7 +137,7 @@ public partial class AutoTagService
         AppendPlatformSummary(job);
         SaveJob(job);
         AppendActivityLog(job.Id, $"autotag failed: {job.Error ?? "unknown error"}");
-        NotifyRunFinished(job);
+        await NotifyRunFinished(job);
 
         if (IsExternalFileEnrichmentRunIntent(job.RunIntent) && job.AutoMoveSummary != null)
         {

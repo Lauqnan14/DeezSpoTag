@@ -93,7 +93,8 @@ public sealed class MusicBrainzClient
             }
         }
 
-        if (combined != null && combined.ReleaseCount > combined.Releases.Count)
+        if (combined != null && combined.ReleaseCount > combined.Releases.Count
+            && _logger.IsEnabled(LogLevel.Information))
         {
             _logger.LogInformation(
                 "MusicBrainz release browse stopped after {Pages} pages ({Loaded} of {Total}) for recording {RecordingId}. Ranking the loaded releases.",
@@ -156,7 +157,11 @@ public sealed class MusicBrainzClient
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            _logger.LogDebug(ex, "Cover Art Archive front lookup failed for {ReleaseId}.", releaseId);
+            if (_logger.IsEnabled(LogLevel.Debug))
+            {
+                _logger.LogDebug(ex, "Cover Art Archive front lookup failed for {ReleaseId}.", releaseId);
+            }
+
             return null;
         }
     }

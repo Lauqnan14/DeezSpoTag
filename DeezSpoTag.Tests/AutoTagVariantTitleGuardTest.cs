@@ -271,7 +271,7 @@ public sealed class AutoTagVariantTitleGuardTest
         Assert.Contains("AlbumFolderIdentities.TryGetValue(folderKey, out var establishedFolder)", runner, StringComparison.Ordinal);
 
         // Same edition → adopt the folder's established album wording.
-        var folderBody = ExtractMethodBody(runner, "private void ApplyFolderAlbumIdentity(");
+        var folderBody = ExtractMethodBody(runner, "private static void ApplyFolderAlbumIdentity(");
         var applyFolderBody = ExtractMethodBody(runner, "private static void ApplyEstablishedFolderIdentity(");
         Assert.Contains("track.Album = establishedFolder.AlbumTitle", applyFolderBody, StringComparison.Ordinal);
         Assert.Contains("ApplyEstablishedAlbumIdentity(track, establishedFolder.Identity, platform)", applyFolderBody, StringComparison.Ordinal);
@@ -285,7 +285,7 @@ public sealed class AutoTagVariantTitleGuardTest
     {
         var runner = PartialSourceReader.ReadTypeSource("DeezSpoTag.Web", "Services", "AutoTag", "LocalAutoTagRunner.cs");
 
-        var consensusBody = ExtractMethodBody(runner, "private void ApplyAlbumIdentityConsensus(");
+        var consensusBody = ExtractMethodBody(runner, "private static void ApplyAlbumIdentityConsensus(");
         Assert.Contains("BuildAlbumIdentityCandidate(track, payload)", consensusBody, StringComparison.Ordinal);
 
         var readBody = ExtractMethodBody(runner, "private static AlbumIdentity ReadAlbumIdentityFromDirectory(");

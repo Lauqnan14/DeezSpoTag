@@ -307,7 +307,7 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
         catch (TimeoutException)
         {
             context.Token.ThrowIfCancellationRequested();
-            timeoutSource.Cancel();
+            await timeoutSource.CancelAsync().ConfigureAwait(false);
             ObserveBackgroundTask(stepTask);
             context.LogCallback(
                 $"onetagger_autotag: {context.Platform} {stepName} timed out after {timeout.TotalSeconds:0}s; continuing");
@@ -389,15 +389,15 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
         }
     }
 
-    public Task<bool> StopAsync(string jobId, CancellationToken cancellationToken)
+    public async Task<bool> StopAsync(string jobId, CancellationToken cancellationToken)
     {
         if (_jobTokens.TryGetValue(jobId, out var cts))
         {
-            cts.Cancel();
-            return Task.FromResult(true);
+            await cts.CancelAsync().ConfigureAwait(false);
+            return true;
         }
 
-        return Task.FromResult(false);
+        return false;
     }
 
     private DeezSpoTagSettings LoadRuntimeSettings(TechnicalTagSettings? technical, AutoTagRunnerConfig config)

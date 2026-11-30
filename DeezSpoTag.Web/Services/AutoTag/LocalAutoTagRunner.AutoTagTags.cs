@@ -160,8 +160,11 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
         }
 
         foreach (var field in DeezSpoTag.Core.Models.ArtistEnrichmentFields.RawNames
-                     .Where(candidate => candidate.Key != LanguageTag))
-            Add(field.Key, GetArtistFieldValues(track, field.Key).Count > 0);
+                     .Where(candidate => candidate.Key != LanguageTag)
+                     .Select(candidate => candidate.Key))
+        {
+            Add(field, GetArtistFieldValues(track, field).Count > 0);
+        }
         AddAutoTagMetadataTags(track, Add);
         AddAutoTagFeatureTags(track, Add);
         AddAutoTagNumericAndDateTags(track, Add);

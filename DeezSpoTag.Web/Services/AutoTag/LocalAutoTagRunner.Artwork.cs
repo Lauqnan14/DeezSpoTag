@@ -57,6 +57,11 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
             return;
         }
 
+        if (_logger.IsEnabled(LogLevel.Debug))
+        {
+            _logger.LogDebug("Ensuring manual artist artwork for {File}.", SanitizeLogValue(identity.FilePath));
+        }
+
         var coreTrack = BuildCoreTrack(
             track,
             ResolveArtistSeparator(context.Plan.Config, context.File),
@@ -106,11 +111,14 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
             return;
         }
 
-        _logger.LogInformation(
-            "Artist artwork resolved from {Provider} using {ResolutionMethod} for {Artist}",
-            artistArtwork.Provider,
-            artistArtwork.ResolutionMethod,
-            artist);
+        if (_logger.IsEnabled(LogLevel.Information))
+        {
+            _logger.LogInformation(
+                "Artist artwork resolved from {Provider} using {ResolutionMethod} for {Artist}",
+                artistArtwork.Provider,
+                artistArtwork.ResolutionMethod,
+                artist);
+        }
 
         _ = await DownloadEngineArtworkHelper.SaveArtistArtworkAsync(
             new DownloadEngineArtworkHelper.SaveArtistArtworkRequest(
@@ -147,49 +155,12 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
         foreach (var platform in providerOrder
             .Select(ResolveArtworkFallbackPlatform)
             .Where(platform => !string.IsNullOrWhiteSpace(platform)
-                && !string.Equals(platform, context.Platform, StringComparison.OrdinalIgnoreCase)))
+                && !string.Equals(platform, context.Platform, StringComparison.OrdinalIgnoreCase))
+            .OfType<string>())
         {
-            AutoTagMatchResult? fallbackMatch;
-            try
-            {
-                if (context.Plan.ExternalMatchResults.TryGetValue((context.FileIndex, platform!), out var preparedArtworkMatch))
-                {
-                    fallbackMatch = preparedArtworkMatch;
-                }
-                else if (IsManualEnrichment(context.Plan.Config)) continue;
-                else fallbackMatch = await MatchPlatformAsync(
-                    platform!,
-                    info,
-                    new PlatformMatchContext
-                    {
-                        FilePath = context.File,
-                        Config = context.Plan.Config,
-                        Settings = context.Plan.Settings,
-                        MatchingConfig = context.Plan.MatchingConfig,
-                        ShazamCache = context.Plan.ShazamCache,
-                        IsManualEnrichment = IsManualEnrichment(context.Plan.Config)
-                    },
-                    token);
-            }
-            catch (Exception ex) when (ex is not OperationCanceledException)
-            {
-                LogArtworkFallbackMatchFailure(ex, context.File, platform!);
-                continue;
-            }
-
+            var fallbackMatch = await ResolveArtworkFallbackMatchAsync(context, info, platform, token).ConfigureAwait(false);
             var fallbackArt = fallbackMatch?.Track?.Art;
-            if (string.IsNullOrWhiteSpace(fallbackArt))
-            {
-                continue;
-            }
-            if (IsManualEnrichment(context.Plan.Config)
-                && (!AutoTagReleaseCategory.MatchesPreference(
-                        fallbackMatch!.Track.ReleaseType,
-                        fallbackMatch.Track.TrackTotal,
-                        context.Plan.FrozenManualReleases.TryGetValue(context.FileIndex, out var chosenRelease)
-                            ? chosenRelease.ReleaseType : context.Plan.Config.ManualReleasePreference)
-                    || (context.Plan.FrozenManualReleases.TryGetValue(context.FileIndex, out var frozenRelease)
-                        && !AlbumsReferToSameRelease(frozenRelease.Album, fallbackMatch.Track.Album))))
+            if (string.IsNullOrWhiteSpace(fallbackArt) || !IsCompatibleArtworkFallbackMatch(context, fallbackMatch))
             {
                 continue;
             }
@@ -202,6 +173,54 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
 
             return;
         }
+    }
+
+    private async Task<AutoTagMatchResult?> ResolveArtworkFallbackMatchAsync(
+        AutoTagFileRunContext context,
+        AutoTagAudioInfo info,
+        string platform,
+        CancellationToken token)
+    {
+        try
+        {
+            if (context.Plan.ExternalMatchResults.TryGetValue((context.FileIndex, platform), out var preparedArtworkMatch))
+            {
+                return preparedArtworkMatch;
+            }
+            if (IsManualEnrichment(context.Plan.Config)) return null;
+            return await MatchPlatformAsync(
+                platform,
+                info,
+                new PlatformMatchContext
+                {
+                    FilePath = context.File,
+                    Config = context.Plan.Config,
+                    Settings = context.Plan.Settings,
+                    MatchingConfig = context.Plan.MatchingConfig,
+                    ShazamCache = context.Plan.ShazamCache
+                },
+                token);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            LogArtworkFallbackMatchFailure(ex, context.File, platform);
+            return null;
+        }
+    }
+
+    private static bool IsCompatibleArtworkFallbackMatch(AutoTagFileRunContext context, AutoTagMatchResult? fallbackMatch)
+    {
+        if (fallbackMatch?.Track is not { } fallbackTrack || !IsManualEnrichment(context.Plan.Config))
+        {
+            return true;
+        }
+
+        context.Plan.FrozenManualReleases.TryGetValue(context.FileIndex, out var chosenRelease);
+        return AutoTagReleaseCategory.MatchesPreference(
+                   fallbackTrack.ReleaseType,
+                   fallbackTrack.TrackTotal,
+                   chosenRelease?.ReleaseType ?? context.Plan.Config.ManualReleasePreference)
+               && (chosenRelease is null || AlbumsReferToSameRelease(chosenRelease.Album, fallbackTrack.Album));
     }
 
     private void LogArtworkFallbackMatchFailure(Exception ex, string filePath, string platform)

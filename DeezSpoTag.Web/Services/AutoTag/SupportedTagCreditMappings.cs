@@ -35,6 +35,10 @@ public sealed record NormalizedCreditRole(string Key, string OriginalLabel);
 /// </summary>
 public static class SupportedTagCreditMappings
 {
+    private const string ProducerRole = "producer";
+    private const string EngineerRole = "engineer";
+    private const string PerformerRole = "performer";
+
     /// <summary>
     /// Roles historically written through INVOLVEDPEOPLE. Deezer's writer,
     /// author and lyricist contributors were included there, so a legacy
@@ -45,12 +49,12 @@ public static class SupportedTagCreditMappings
     [
         "songwriter",
         "lyricist",
-        "producer",
+        ProducerRole,
         "executiveProducer",
         "coProducer",
         "additionalProducer",
         "vocalProducer",
-        "engineer",
+        EngineerRole,
         "recordingEngineer",
         "mixingEngineer",
         "masteringEngineer",
@@ -58,7 +62,7 @@ public static class SupportedTagCreditMappings
         "arranger",
         "orchestrator",
         "conductor",
-        "performer",
+        PerformerRole,
         "djMixer",
         "director"
     ];
@@ -72,8 +76,8 @@ public static class SupportedTagCreditMappings
             "composer", "composers", "composed by", "composed-by", "composedby", "composed", "composition", "music by", "musicby"),
         new("lyricist", "Lyricist", "LYRICIST",
             "lyricist", "lyricists", "lyrics by", "lyrics-by", "lyricsby", "lyrics", "librettist", "text by"),
-        new("producer", "Producer", "PRODUCER",
-            "producer", "producers", "produced by", "producedby", "production"),
+        new(ProducerRole, "Producer", "PRODUCER",
+            ProducerRole, "producers", "produced by", "producedby", "production"),
         new("executiveProducer", "Executive Producer", "EXECUTIVEPRODUCER",
             "executive producer", "executive-producer", "executiveproducer"),
         new("coProducer", "Co-Producer", "COPRODUCER",
@@ -82,8 +86,8 @@ public static class SupportedTagCreditMappings
             "additional producer", "additional-producer", "additionalproducer"),
         new("vocalProducer", "Vocal Producer", "VOCALPRODUCER",
             "vocal producer", "vocal-producer", "vocalproducer", "vocal production"),
-        new("engineer", "Engineer", "ENGINEER",
-            "engineer", "engineers", "engineered by", "engineering", "sound engineer", "studio engineer"),
+        new(EngineerRole, "Engineer", "ENGINEER",
+            EngineerRole, "engineers", "engineered by", "engineering", "sound engineer", "studio engineer"),
         new("recordingEngineer", "Recording Engineer", "RECORDINGENGINEER",
             "recording engineer", "recording-engineer", "recordingengineer", "recorded by"),
         new("mixingEngineer", "Mixing Engineer", "MIXINGENGINEER",
@@ -98,8 +102,8 @@ public static class SupportedTagCreditMappings
             "orchestrator", "orchestrators", "orchestrated by", "orchestration"),
         new("conductor", "Conductor", "CONDUCTOR",
             "conductor", "conductors", "conducted by", "conductedby"),
-        new("performer", "Performer", "PERFORMER",
-            "performer", "performers", "performed by", "vocals", "vocal", "singer", "leading vocals",
+        new(PerformerRole, "Performer", "PERFORMER",
+            PerformerRole, "performers", "performed by", "vocals", "vocal", "singer", "leading vocals",
             "lead vocals", "background vocals", "instrument", "instruments", "guitar", "bass", "drums",
             "keyboard", "keyboards", "piano", "saxophone", "trumpet", "synthesizer", "programming"),
         new("remixer", "Remixer", "REMIXER",
@@ -112,9 +116,9 @@ public static class SupportedTagCreditMappings
             "director", "directors", "directed by", "directedby", "video director", "music video director")
     ];
 
-    private static readonly IReadOnlyDictionary<string, CreditRoleDefinition> AliasLookup = BuildAliasLookup();
+    private static readonly Dictionary<string, CreditRoleDefinition> AliasLookup = BuildAliasLookup();
 
-    private static IReadOnlyDictionary<string, CreditRoleDefinition> BuildAliasLookup()
+    private static Dictionary<string, CreditRoleDefinition> BuildAliasLookup()
     {
         var lookup = new Dictionary<string, CreditRoleDefinition>(StringComparer.OrdinalIgnoreCase);
         foreach (var role in Roles)
@@ -196,7 +200,7 @@ public static class SupportedTagCreditMappings
     /// qualifier at this stage would destroy the qualifier's structure; the
     /// bracket content is resolved by <see cref="NormalizeToken"/>.
     /// </summary>
-    private static IEnumerable<string> SplitTopLevelSegments(string role)
+    private static List<string> SplitTopLevelSegments(string role)
     {
         var segments = new List<string>();
         var builder = new StringBuilder();
@@ -284,14 +288,14 @@ public static class SupportedTagCreditMappings
     /// Specializations that subsume their generic parent label when the
     /// qualifier listing resolves entirely within the family.
     /// </summary>
-    private static readonly IReadOnlyDictionary<string, IReadOnlySet<string>> NarrowerRoles =
+    private static readonly Dictionary<string, IReadOnlySet<string>> NarrowerRoles =
         new Dictionary<string, IReadOnlySet<string>>(StringComparer.Ordinal)
         {
-            ["engineer"] = new HashSet<string>(StringComparer.Ordinal)
+            [EngineerRole] = new HashSet<string>(StringComparer.Ordinal)
             {
                 "recordingEngineer", "mixingEngineer", "masteringEngineer", "assistantEngineer"
             },
-            ["producer"] = new HashSet<string>(StringComparer.Ordinal)
+            [ProducerRole] = new HashSet<string>(StringComparer.Ordinal)
             {
                 "executiveProducer", "coProducer", "additionalProducer", "vocalProducer"
             }
@@ -388,26 +392,11 @@ public static class SupportedTagCreditMappings
         {
             if (string.Equals(label, "involvedPeople", StringComparison.OrdinalIgnoreCase))
             {
-                foreach (var entry in names)
-                {
-                    var separator = entry.IndexOf(':');
-                    if (separator <= 0) continue;
-                    var originalLabel = entry[..separator].Trim();
-                    var name = entry[(separator + 1)..].Trim();
-                    if (name.Length == 0) continue;
-                    foreach (var role in NormalizeRoles(originalLabel).Where(role => role.Key.Length > 0))
-                    {
-                        var creditedName = role.Key == "performer"
-                            && !string.Equals(originalLabel, "performer", StringComparison.OrdinalIgnoreCase)
-                            ? $"{name} [{originalLabel}]" : name;
-                        additions.Add((role.Key, creditedName));
-                    }
-                }
+                AddCombinedCreditAdditions(names, additions);
             }
             else if (TryGetRole(label, out var role))
             {
-                foreach (var name in names.Where(value => !string.IsNullOrWhiteSpace(value)))
-                    additions.Add((role.Key, name));
+                AddRoleCreditAdditions(role, names, additions);
             }
         }
 
@@ -417,6 +406,36 @@ public static class SupportedTagCreditMappings
                 track.Other[key] = names = new List<string>();
             if (!names.Contains(name, StringComparer.Ordinal)) names.Add(name);
         }
+    }
+
+    private static void AddCombinedCreditAdditions(IEnumerable<string> entries, List<(string Key, string Name)> additions)
+    {
+        foreach (var entry in entries)
+        {
+            var separator = entry.IndexOf(':');
+            if (separator <= 0) continue;
+            var originalLabel = entry[..separator].Trim();
+            var name = entry[(separator + 1)..].Trim();
+            if (name.Length == 0) continue;
+            foreach (var roleKey in NormalizeRoles(originalLabel)
+                         .Where(role => role.Key.Length > 0)
+                         .Select(role => role.Key))
+            {
+                var creditedName = roleKey == PerformerRole
+                    && !string.Equals(originalLabel, PerformerRole, StringComparison.OrdinalIgnoreCase)
+                    ? $"{name} [{originalLabel}]" : name;
+                additions.Add((roleKey, creditedName));
+            }
+        }
+    }
+
+    private static void AddRoleCreditAdditions(
+        CreditRoleDefinition role,
+        IEnumerable<string> names,
+        List<(string Key, string Name)> additions)
+    {
+        foreach (var name in names.Where(value => !string.IsNullOrWhiteSpace(value)))
+            additions.Add((role.Key, name));
     }
 
     /// <summary>
@@ -439,13 +458,12 @@ public static class SupportedTagCreditMappings
     private static bool TryResolveEnumTag(CreditRoleDefinition role, out SupportedTag tag)
     {
         var upper = role.RawTag;
-        foreach (var name in Enum.GetNames<SupportedTag>())
+        var name = Enum.GetNames<SupportedTag>()
+            .FirstOrDefault(candidate => candidate.Equals(upper, StringComparison.OrdinalIgnoreCase));
+        if (name is not null)
         {
-            if (name.Equals(upper, StringComparison.OrdinalIgnoreCase))
-            {
-                tag = (SupportedTag)Enum.Parse(typeof(SupportedTag), name);
-                return true;
-            }
+            tag = Enum.Parse<SupportedTag>(name);
+            return true;
         }
 
         tag = default;

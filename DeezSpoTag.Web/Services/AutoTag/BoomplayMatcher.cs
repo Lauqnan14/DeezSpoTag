@@ -94,7 +94,7 @@ public sealed class BoomplayMatcher
 
         if (!string.IsNullOrWhiteSpace(info.Isrc))
         {
-            var byIsrc = await TryMatchByIsrcAsync(info, config, info.Isrc!, searchLimit, cancellationToken);
+            var byIsrc = await TryMatchByIsrcAsync(info, config, info.Isrc, searchLimit, cancellationToken);
             if (byIsrc != null)
             {
                 return byIsrc;
@@ -252,8 +252,7 @@ public sealed class BoomplayMatcher
         var candidateIds = new List<string>();
         candidateIds.AddRange(ReadTagValues(info, TrackIdTagKeys)
             .Select(value => TryExtractSongId(value, out var parsed) ? parsed : null)
-            .Where(static id => !string.IsNullOrWhiteSpace(id))
-            .Select(static id => id!));
+            .OfType<string>());
         AppendIdsFromUrlTags(info, candidateIds);
 
         return candidateIds.Distinct(StringComparer.Ordinal).ToList();
@@ -848,7 +847,7 @@ public sealed class BoomplayMatcher
                 .Select(Normalize)
                 .Where(static normalized => !string.IsNullOrWhiteSpace(normalized)))
             {
-                yield return normalized!;
+                yield return normalized;
             }
         }
     }

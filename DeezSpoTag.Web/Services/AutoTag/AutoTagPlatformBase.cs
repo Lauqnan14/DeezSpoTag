@@ -79,6 +79,12 @@ public abstract class AutoTagPlatformBase : IAutoTagPlatform
         };
     }
 
+    protected static PlatformCustomOption MatchByIdOption(string platformName)
+        => BooleanOption("match_by_id", $"Match by existing {platformName} ID/URL tag first", false);
+
+    protected static PlatformCustomOption SearchLimitOption()
+        => NumberOption("search_limit", "Search candidates to evaluate", new(5, 30, 1, 12, Slider: true));
+
     protected static PlatformCustomOption BooleanOption(
         string id,
         string label,

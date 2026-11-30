@@ -341,6 +341,33 @@ public partial class AutoTagService
     private string GetEnhancementManifestPath(string jobId)
         => Path.Join(_runtimeConfigDir, $"autotag-{jobId}-manifest.json");
 
+    /// <summary>
+    /// Folder uniformity physically relocates files after gap filling recorded their enhanced
+    /// paths. Post-processing ingests the paths on the job, so a moved file has to be retargeted
+    /// here or its final path would never reach known-file ingestion.
+    /// </summary>
+    private static void RetargetEnhancedFilePaths(
+        AutoTagJob job,
+        IReadOnlyDictionary<string, string> moves)
+    {
+        if (moves.Count == 0)
+        {
+            return;
+        }
+
+        for (var index = 0; index < job.EnhancedFilePaths.Count; index++)
+        {
+            var current = NormalizePathForJob(job.EnhancedFilePaths[index]);
+            if (!moves.TryGetValue(current, out var destination)
+                || string.Equals(current, destination, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            job.EnhancedFilePaths[index] = NormalizePathForJob(destination);
+        }
+    }
+
     private void UpdateManifestPathsFromReports(
         AutoTagJob job,
         IReadOnlyList<AutoTagLibraryOrganizer.AutoTagOrganizerReport> reports)
@@ -1553,7 +1580,7 @@ public partial class AutoTagService
         bool NeedsLyrics,
         bool HasLocalOnlyWork,
         bool HasLocalOnlyLyricsWork = false,
-        LyricsSidecarWorkKind LyricsWork = LyricsSidecarWorkKind.None)
+        LyricsSidecarWorkKinds LyricsWork = LyricsSidecarWorkKinds.None)
     {
         public bool RequiresFetch => NeedsStillArtwork || NeedsAnimatedArtwork || NeedsLyrics;
 
@@ -1575,7 +1602,7 @@ public partial class AutoTagService
             NeedsLyrics: handlesLyrics && lyricsPlan?.NeedsNetwork == true,
             HasLocalOnlyWork: ownsAlbumArtwork && coverPlan?.HasLocalOnlyWork == true,
             HasLocalOnlyLyricsWork: handlesLyrics && lyricsPlan?.NeedsLocalOnly == true,
-            LyricsWork: handlesLyrics ? lyricsPlan?.Work ?? LyricsSidecarWorkKind.None : LyricsSidecarWorkKind.None);
+            LyricsWork: handlesLyrics ? lyricsPlan?.Work ?? LyricsSidecarWorkKinds.None : LyricsSidecarWorkKinds.None);
 
     /// <summary>
     /// Lyrics verdicts stay separate: only a real negative from the configured sources is
@@ -1875,7 +1902,7 @@ public partial class AutoTagService
         SidecarCardState card,
         bool albumArtwork,
         bool animatedArtwork,
-        LyricsSidecarWorkKind lyricsWork,
+        LyricsSidecarWorkKinds lyricsWork,
         int processed,
         int total)
     {
@@ -2523,6 +2550,7 @@ public partial class AutoTagService
                 static move => NormalizePathForJob(move.Source!),
                 static move => NormalizePathForJob(move.Destination!),
                 StringComparer.OrdinalIgnoreCase);
+        RetargetEnhancedFilePaths(job, moveMap);
         var processedInBatch = 0;
         foreach (var normalizedSource in successfulBatchFiles.Select(NormalizePathForJob))
         {
@@ -2871,6 +2899,7 @@ public partial class AutoTagService
                             static move => NormalizePathForJob(move.Source!),
                             static move => NormalizePathForJob(move.Destination!),
                             StringComparer.OrdinalIgnoreCase);
+                    RetargetEnhancedFilePaths(job, resolvedBySource);
                     if (options.GenerateReconciliationReport)
                     {
                         foreach (var entry in batch.Report.Entries)
@@ -3046,38 +3075,11 @@ public partial class AutoTagService
         bool suppressFetchActivity = false,
         Func<CancellationToken, ValueTask>? onWritePhaseStarted = null)
     {
-        if (!EnhancementWorkflowSelection.HasExplicitCoverActions(enhancementRoot)
+        if (!CoverMaintenanceOptions.TryRead(enhancementRoot, out var options)
+            || options is null
             || enhancementRoot["coverMaintenance"] is not JsonObject coverMaintenance)
         {
             return EnhancementWorkflowOutcome.Skipped("cover maintenance is not configured.");
-        }
-
-        var replaceMissingEmbedded = ReadBool(coverMaintenance, "replaceMissingEmbeddedCovers") == true;
-        var syncExternalCovers = ReadBool(coverMaintenance, "syncExternalCovers") == true;
-        var queueAnimatedArtwork = ReadBool(coverMaintenance, "queueAnimatedArtwork") == true;
-        var renameExistingAnimatedArtwork = ReadBool(coverMaintenance, "renameExistingAnimatedArtwork") == true;
-        var overwriteExistingAnimatedArtwork = ReadBool(coverMaintenance, "overwriteExistingAnimatedArtwork") == true;
-        var removeOldAnimatedArtwork = ReadBool(coverMaintenance, "removeOldAnimatedArtwork") == true;
-        var upgradeLowResolution = ReadBool(coverMaintenance, "upgradeLowResolutionCovers") == true;
-
-        // Conflicting sidecar toggles are mutually exclusive: at most one of a pair may
-        // be active. A stored configuration that still holds both (legacy data) enables
-        // neither; the user must explicitly re-enable exactly one in the UI.
-        if (renameExistingAnimatedArtwork && overwriteExistingAnimatedArtwork)
-        {
-            renameExistingAnimatedArtwork = false;
-            overwriteExistingAnimatedArtwork = false;
-        }
-
-        if (!replaceMissingEmbedded
-            && !syncExternalCovers
-            && !queueAnimatedArtwork
-            && !renameExistingAnimatedArtwork
-            && !overwriteExistingAnimatedArtwork
-            && !removeOldAnimatedArtwork
-            && !upgradeLowResolution)
-        {
-            return EnhancementWorkflowOutcome.Skipped("no cover maintenance actions are enabled.");
         }
 
         var rootPaths = ResolveRootPathsForWorkflow(rootPath, coverMaintenance, enabledFolders);
@@ -3092,9 +3094,9 @@ public partial class AutoTagService
         ApplyProfileArtworkExtras(configRoot, settings);
         var enabledSources = ResolveProfileCoverSources(settings);
         if (ShouldSkipCoverMaintenanceForMissingStillArtworkSource(
-                replaceMissingEmbedded,
-                syncExternalCovers,
-                upgradeLowResolution,
+                options.ReplaceMissingEmbedded,
+                options.SyncExternalCovers,
+                options.UpgradeLowResolution,
                 enabledSources.Count))
         {
             AppendLog(job, "enhancement workflow: cover maintenance skipped (assigned profile has no compatible still-artwork source enabled).");
@@ -3171,13 +3173,13 @@ public partial class AutoTagService
             var request = BuildCoverMaintenanceRequest(
                 rootPaths,
                 batch,
-                replaceMissingEmbedded,
-                syncExternalCovers,
-                queueAnimatedArtwork,
-                renameExistingAnimatedArtwork,
-                overwriteExistingAnimatedArtwork,
-                removeOldAnimatedArtwork,
-                upgradeLowResolution,
+                options.ReplaceMissingEmbedded,
+                options.SyncExternalCovers,
+                options.QueueAnimatedArtwork,
+                options.RenameExistingAnimatedArtwork,
+                options.OverwriteExistingAnimatedArtwork,
+                options.RemoveOldAnimatedArtwork,
+                options.UpgradeLowResolution,
                 minResolution,
                 targetResolution,
                 enabledSources,
@@ -3352,32 +3354,9 @@ public partial class AutoTagService
         IReadOnlyList<FolderDto> enabledFolders,
         CancellationToken cancellationToken)
     {
-        if (!EnhancementWorkflowSelection.HasExplicitCoverActions(enhancementRoot)
+        if (!CoverMaintenanceOptions.TryRead(enhancementRoot, out var options)
+            || options is null
             || enhancementRoot["coverMaintenance"] is not JsonObject coverMaintenance)
-        {
-            return null;
-        }
-
-        var replaceMissingEmbedded = ReadBool(coverMaintenance, "replaceMissingEmbeddedCovers") == true;
-        var syncExternalCovers = ReadBool(coverMaintenance, "syncExternalCovers") == true;
-        var queueAnimatedArtwork = ReadBool(coverMaintenance, "queueAnimatedArtwork") == true;
-        var renameExistingAnimatedArtwork = ReadBool(coverMaintenance, "renameExistingAnimatedArtwork") == true;
-        var overwriteExistingAnimatedArtwork = ReadBool(coverMaintenance, "overwriteExistingAnimatedArtwork") == true;
-        var removeOldAnimatedArtwork = ReadBool(coverMaintenance, "removeOldAnimatedArtwork") == true;
-        var upgradeLowResolution = ReadBool(coverMaintenance, "upgradeLowResolutionCovers") == true;
-        if (renameExistingAnimatedArtwork && overwriteExistingAnimatedArtwork)
-        {
-            renameExistingAnimatedArtwork = false;
-            overwriteExistingAnimatedArtwork = false;
-        }
-
-        if (!replaceMissingEmbedded
-            && !syncExternalCovers
-            && !queueAnimatedArtwork
-            && !renameExistingAnimatedArtwork
-            && !overwriteExistingAnimatedArtwork
-            && !removeOldAnimatedArtwork
-            && !upgradeLowResolution)
         {
             return null;
         }
@@ -3393,9 +3372,9 @@ public partial class AutoTagService
         ApplyProfileArtworkExtras(configRoot, settings);
         var enabledSources = ResolveProfileCoverSources(settings);
         if (ShouldSkipCoverMaintenanceForMissingStillArtworkSource(
-                replaceMissingEmbedded,
-                syncExternalCovers,
-                upgradeLowResolution,
+                options.ReplaceMissingEmbedded,
+                options.SyncExternalCovers,
+                options.UpgradeLowResolution,
                 enabledSources.Count))
         {
             return null;
@@ -3404,13 +3383,13 @@ public partial class AutoTagService
         var request = BuildCoverMaintenanceRequest(
             rootPaths,
             [filePath],
-            replaceMissingEmbedded,
-            syncExternalCovers,
-            queueAnimatedArtwork,
-            renameExistingAnimatedArtwork,
-            overwriteExistingAnimatedArtwork,
-            removeOldAnimatedArtwork,
-            upgradeLowResolution,
+            options.ReplaceMissingEmbedded,
+            options.SyncExternalCovers,
+            options.QueueAnimatedArtwork,
+            options.RenameExistingAnimatedArtwork,
+            options.OverwriteExistingAnimatedArtwork,
+            options.RemoveOldAnimatedArtwork,
+            options.UpgradeLowResolution,
             minResolution,
             ResolveProfileCoverResolution(configRoot, settings, Math.Max(minResolution, 1200)),
             enabledSources,
@@ -4302,5 +4281,45 @@ public partial class AutoTagService
         return Directory.Exists(normalizedRoot)
             ? new List<string> { normalizedRoot }
             : new List<string>();
+    }
+
+    private sealed record CoverMaintenanceOptions(
+        bool ReplaceMissingEmbedded,
+        bool SyncExternalCovers,
+        bool QueueAnimatedArtwork,
+        bool RenameExistingAnimatedArtwork,
+        bool OverwriteExistingAnimatedArtwork,
+        bool RemoveOldAnimatedArtwork,
+        bool UpgradeLowResolution)
+    {
+        public static bool TryRead(JsonObject enhancementRoot, out CoverMaintenanceOptions? options)
+        {
+            options = null;
+            if (!EnhancementWorkflowSelection.HasExplicitCoverActions(enhancementRoot)
+                || enhancementRoot["coverMaintenance"] is not JsonObject maintenance)
+            {
+                return false;
+            }
+            // The stored keys are the legacy cover-maintenance setting names; anything else
+            // silently disables the action it was meant to enable.
+            var rename = ReadBool(maintenance, "renameExistingAnimatedArtwork") == true;
+            var overwrite = ReadBool(maintenance, "overwriteExistingAnimatedArtwork") == true;
+            if (rename && overwrite)
+            {
+                rename = false;
+                overwrite = false;
+            }
+            options = new CoverMaintenanceOptions(
+                ReadBool(maintenance, "replaceMissingEmbeddedCovers") == true,
+                ReadBool(maintenance, "syncExternalCovers") == true,
+                ReadBool(maintenance, "queueAnimatedArtwork") == true,
+                rename,
+                overwrite,
+                ReadBool(maintenance, "removeOldAnimatedArtwork") == true,
+                ReadBool(maintenance, "upgradeLowResolutionCovers") == true);
+            return options.ReplaceMissingEmbedded || options.SyncExternalCovers || options.QueueAnimatedArtwork
+                || options.RenameExistingAnimatedArtwork || options.OverwriteExistingAnimatedArtwork
+                || options.RemoveOldAnimatedArtwork || options.UpgradeLowResolution;
+        }
     }
 }

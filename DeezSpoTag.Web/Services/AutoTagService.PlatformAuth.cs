@@ -65,21 +65,17 @@ public partial class AutoTagService
                 }
 
                 var supportedTags = ReadPlatformList(node, "supportedTags");
-                var downloadTags = ReadPlatformList(node, AutoTagLiterals.DownloadTagsKey);
                 var requiresAuth = ReadPlatformRequiresAuth(node);
 
+                // Only the descriptor's supportedTags are AutoTag writes: the runner gates
+                // eligible writes by that same list. DownloadTags describe download/output
+                // fields (and aliases such as cover/year/artists); treating them as writes
+                // advertises capabilities that the runner cannot execute.
                 var normalizedSupported = supportedTags
                     .Select(NormalizeSupportedTagKey)
                     .Where(tag => !string.IsNullOrWhiteSpace(tag))
                     .Select(tag => tag!)
                     .ToHashSet(StringComparer.OrdinalIgnoreCase);
-                foreach (var tag in downloadTags
-                             .Select(NormalizeSupportedTagKey)
-                             .Where(tag => !string.IsNullOrWhiteSpace(tag))
-                             .Select(tag => tag!))
-                {
-                    normalizedSupported.Add(tag);
-                }
 
                 result[id.Trim()] = new PlatformTagCapabilities(normalizedSupported, requiresAuth);
             }

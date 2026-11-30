@@ -9,6 +9,7 @@ using System.Threading.Tasks;
 using DeezSpoTag.Core.Models.Settings;
 using DeezSpoTag.Web.Services;
 using DeezSpoTag.Web.Services.AutoTag;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using Xunit;
 
@@ -281,8 +282,9 @@ public sealed class AutoTagSharedSongDetailsTest
             Set(context, "PlatformIndex", 0); Set(context, "Token", CancellationToken.None);
             Set(context, "StatusCallback", (Action<TaggingStatusWrap>)statuses.Add); Set(context, "LogCallback", (Action<string>)(_ => {}));
             await (Task)Method("ProcessPlatformFileAsync").Invoke(runner, [context])!;
-            Assert.Contains(statuses, status => status.Status.Status == "tagged" && status.Status.WrittenTags.Contains("melodicness"));
-            Assert.DoesNotContain(statuses, status => status.Status.Status is "review" or "error");
+            Assert.Contains(statuses, status => status.Status is { Status: "tagged" } taggedStatus
+                && taggedStatus.WrittenTags.Contains("melodicness"));
+            Assert.DoesNotContain(statuses, status => status.Status is { Status: "review" or "error" });
             using var saved = TagLib.File.Create(file);
             string? Read(string key) => (string?)typeof(AutoTagCreditRoleFileRoundTripTest)
                 .GetMethod("ReadOne", BindingFlags.NonPublic | BindingFlags.Static)!.Invoke(null, [saved, extension, key]);
@@ -297,7 +299,11 @@ public sealed class AutoTagSharedSongDetailsTest
             else
                 Assert.Null(LocalAutoTagRunner.ReadRawIdentityValue(file, "SHAZAM_TRACK_ID"));
             // AutoTag's diff snapshot uses this same disk dump without a library-path gate.
-            var dump = new QuickTagService(NullLogger<QuickTagService>.Instance, null!, null!, null!)
+            var dump = new QuickTagService(
+                    NullLogger<QuickTagService>.Instance,
+                    null!,
+                    null!,
+                    new Microsoft.Extensions.DependencyInjection.ServiceCollection().BuildServiceProvider())
                 .Dump(file, includeArtworkData: false, enforceLibraryPathCheck: false);
             Assert.Contains(dump.Tags, pair => pair.Key.EndsWith("MELODICNESS", StringComparison.OrdinalIgnoreCase)
                 && pair.Value.Contains("0.98"));

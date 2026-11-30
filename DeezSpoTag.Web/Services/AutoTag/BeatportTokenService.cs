@@ -12,8 +12,9 @@ public sealed record BeatportAuthorizationRequest(string AuthorizationUrl, strin
 
 public sealed class BeatportTokenService
 {
-    private const string AuthorizeUrl = "https://api.beatport.com/v4/auth/o/authorize/";
-    private const string TokenUrl = "https://api.beatport.com/v4/auth/o/token/";
+    private const string BeatportApiHost = "api.beatport.com";
+    private const string AuthorizePath = "/v4/auth/o/authorize/";
+    private const string TokenPath = "/v4/auth/o/token/";
     private readonly HttpClient _httpClient;
     private readonly PlatformAuthService _authService;
     private static readonly SemaphoreSlim RefreshLock = new(1, 1);
@@ -38,7 +39,7 @@ public sealed class BeatportTokenService
             ["redirect_uri"] = auth.RedirectUri.Trim(), ["code_challenge"] = challenge,
             ["code_challenge_method"] = "S256", ["scope"] = auth.Scope?.Trim()
         };
-        return new(BuildUrl(AuthorizeUrl, query), state);
+        return new(BuildUrl(BuildApiUri(AuthorizePath).AbsoluteUri, query), state);
     }
 
     public async Task CompleteAuthorizationAsync(string code, string state, CancellationToken cancellationToken)
@@ -99,7 +100,7 @@ public sealed class BeatportTokenService
 
     private async Task<string> ExchangeAndSaveAsync(BeatportAuth auth, Dictionary<string, string> fields, CancellationToken cancellationToken)
     {
-        using var request = new HttpRequestMessage(HttpMethod.Post, TokenUrl) { Content = new FormUrlEncodedContent(fields) };
+        using var request = new HttpRequestMessage(HttpMethod.Post, BuildApiUri(TokenPath)) { Content = new FormUrlEncodedContent(fields) };
         if (!string.IsNullOrWhiteSpace(auth.ClientSecret))
             request.Headers.Authorization = new AuthenticationHeaderValue("Basic",
                 Convert.ToBase64String(Encoding.UTF8.GetBytes($"{auth.ClientId}:{auth.ClientSecret}")));
@@ -120,8 +121,21 @@ public sealed class BeatportTokenService
         return token.AccessToken;
     }
 
+    private static Uri BuildApiUri(string path)
+        => new UriBuilder(Uri.UriSchemeHttps, BeatportApiHost) { Path = path }.Uri;
+
     private static string Base64Url(byte[] bytes) => Convert.ToBase64String(bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_');
     private static string BuildUrl(string url, IReadOnlyDictionary<string, string?> values)
-        => url + "?" + string.Join("&", values.Where(x => !string.IsNullOrWhiteSpace(x.Value))
-            .Select(x => $"{Uri.EscapeDataString(x.Key)}={Uri.EscapeDataString(x.Value!)}"));
+    {
+        var parameters = new List<string>();
+        foreach (var (key, value) in values)
+        {
+            if (!string.IsNullOrWhiteSpace(value))
+            {
+                parameters.Add($"{Uri.EscapeDataString(key)}={Uri.EscapeDataString(value)}");
+            }
+        }
+
+        return url + "?" + string.Join("&", parameters);
+    }
 }

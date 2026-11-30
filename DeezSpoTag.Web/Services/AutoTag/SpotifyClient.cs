@@ -33,9 +33,9 @@ public sealed class SpotifyClient
             hydrateTimeout.CancelAfter(TimeSpan.FromSeconds(8));
             summaries = await _metadataService.HydrateTrackIsrcsAsync(summaries, hydrateTimeout.Token);
         }
-        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        catch (OperationCanceledException ex) when (!cancellationToken.IsCancellationRequested)
         {
-            _logger.LogDebug("Spotify track ISRC hydration timed out; continuing with search results.");
+            _logger.LogDebug(ex, "Spotify track ISRC hydration timed out; continuing with search results.");
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -97,7 +97,7 @@ public sealed class SpotifyClient
             Url = summary.SourceUrl,
             TrackId = summary.Id,
             ReleaseId = summary.AlbumId ?? string.Empty,
-            ArtistId = summary.ArtistIds?.FirstOrDefault() ?? string.Empty,
+            ArtistId = summary.ArtistIds is { Count: > 0 } ? summary.ArtistIds[0] : string.Empty,
             AlbumArtistId = ResolveAlbumArtistId(summary, artists),
             Duration = summary.DurationMs.HasValue ? TimeSpan.FromMilliseconds(summary.DurationMs.Value) : TimeSpan.Zero,
             Art = summary.ImageUrl,
@@ -121,7 +121,7 @@ public sealed class SpotifyClient
             .ToList() ?? new List<string>();
     }
 
-    private static string ResolveAlbumArtistId(SpotifyTrackSummary summary, IReadOnlyList<string> artists)
+    private static string ResolveAlbumArtistId(SpotifyTrackSummary summary, List<string> artists)
     {
         if (string.IsNullOrWhiteSpace(summary.AlbumArtist) || summary.ArtistIds == null)
         {

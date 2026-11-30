@@ -176,7 +176,7 @@ internal static class OneTaggerMatching
     /// the next-ranked candidate when the best one fails a downstream gate instead of
     /// dropping the platform for that file.
     /// </summary>
-    public static IReadOnlyList<MatchSelection<T>> MatchTrackRanked<T>(
+    public static List<MatchSelection<T>> MatchTrackRanked<T>(
         AutoTagAudioInfo info,
         IReadOnlyList<T> tracks,
         AutoTagMatchingConfig config,
@@ -192,8 +192,44 @@ internal static class OneTaggerMatching
         }
 
         var cleanTitle = CleanTitleMatching(info.Title);
-        var fuzzy = new List<(double Score, T Track)>();
+        var fuzzy = RankFuzzyTracks(info, tracks, config, selectors, cleanTitle, requireArtistMatch);
 
+        if (fuzzy.Count > 0)
+        {
+            fuzzy.Sort((a, b) => b.Score.CompareTo(a.Score));
+            // Emit best-first: ties at each score level keep the MultipleMatches order.
+            var index = 0;
+            while (index < fuzzy.Count)
+            {
+                var runEnd = index + 1;
+                while (runEnd < fuzzy.Count && ScoresEqual(fuzzy[runEnd].Score, fuzzy[index].Score))
+                {
+                    runEnd++;
+                }
+
+                var run = fuzzy[index..runEnd];
+                SortTracks(run, config.MultipleMatches, selectors.GetReleaseDate);
+                foreach (var item in run)
+                {
+                    ranked.Add(new MatchSelection<T>(item.Score, item.Track));
+                }
+
+                index = runEnd;
+            }
+        }
+
+        return ranked;
+    }
+
+    private static List<(double Score, T Track)> RankFuzzyTracks<T>(
+        AutoTagAudioInfo info,
+        IReadOnlyList<T> tracks,
+        AutoTagMatchingConfig config,
+        TrackSelectors<T> selectors,
+        string cleanTitle,
+        bool requireArtistMatch)
+    {
+        var fuzzy = new List<(double Score, T Track)>();
         foreach (var track in tracks)
         {
             if (requireArtistMatch && !MatchArtist(info.Artists, selectors.GetArtists(track), config.Strictness))
@@ -226,31 +262,7 @@ internal static class OneTaggerMatching
             }
         }
 
-        if (fuzzy.Count > 0)
-        {
-            fuzzy.Sort((a, b) => b.Score.CompareTo(a.Score));
-            // Emit best-first: ties at each score level keep the MultipleMatches order.
-            var index = 0;
-            while (index < fuzzy.Count)
-            {
-                var runEnd = index + 1;
-                while (runEnd < fuzzy.Count && ScoresEqual(fuzzy[runEnd].Score, fuzzy[index].Score))
-                {
-                    runEnd++;
-                }
-
-                var run = fuzzy[index..runEnd];
-                SortTracks(run, config.MultipleMatches, selectors.GetReleaseDate);
-                foreach (var item in run)
-                {
-                    ranked.Add(new MatchSelection<T>(item.Score, item.Track));
-                }
-
-                index = runEnd;
-            }
-        }
-
-        return ranked;
+        return fuzzy;
     }
 
     private static double ApplyEvidenceCaps(
@@ -301,35 +313,49 @@ internal static class OneTaggerMatching
             return output;
         }
 
+        (bool Matches, TimeSpan? Duration) EvaluateExactFallbackCandidate(
+            T track,
+            string cleanTitle,
+            int stepCount)
+        {
+            var trackDuration = selectors.GetDuration(track);
+            if (!MatchDuration(info.DurationSeconds, trackDuration, config))
+            {
+                return (false, null);
+            }
+
+            var trackTitle = FullTitle(selectors.GetTitle(track), selectors.GetVersion(track));
+            if (!TrackTitleMatcher.HasCompatibleTitleIdentity(info.Title, trackTitle))
+            {
+                return (false, null);
+            }
+
+            if (!string.Equals(cleanTitle, ApplySteps(trackTitle, stepCount), StringComparison.Ordinal))
+            {
+                return (false, null);
+            }
+
+            if (requireArtistMatch && !MatchArtist(info.Artists, selectors.GetArtists(track), config.Strictness))
+            {
+                return (false, null);
+            }
+
+            return (true, trackDuration);
+        }
+
         for (var stepCount = 0; stepCount < steps.Length; stepCount++)
         {
             var cleanTitle = ApplySteps(info.Title, stepCount);
             foreach (var track in tracks)
             {
-                var trackDuration = selectors.GetDuration(track);
-                if (!MatchDuration(info.DurationSeconds, trackDuration, config))
-                {
-                    continue;
-                }
-
-                var trackTitle = FullTitle(selectors.GetTitle(track), selectors.GetVersion(track));
-                if (!TrackTitleMatcher.HasCompatibleTitleIdentity(info.Title, trackTitle))
-                {
-                    continue;
-                }
-
-                if (!string.Equals(cleanTitle, ApplySteps(trackTitle, stepCount), StringComparison.Ordinal))
-                {
-                    continue;
-                }
-
-                if (requireArtistMatch && !MatchArtist(info.Artists, selectors.GetArtists(track), config.Strictness))
+                var candidate = EvaluateExactFallbackCandidate(track, cleanTitle, stepCount);
+                if (!candidate.Matches)
                 {
                     continue;
                 }
 
                 return new MatchSelection<T>(
-                    ComputeExactFallbackScore(info, trackDuration, stepCount, requireArtistMatch),
+                    ComputeExactFallbackScore(info, candidate.Duration, stepCount, requireArtistMatch),
                     track);
             }
         }

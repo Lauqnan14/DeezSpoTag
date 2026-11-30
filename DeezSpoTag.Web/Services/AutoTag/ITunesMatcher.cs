@@ -10,32 +10,11 @@ public sealed class ItunesMatcher
 
     public async Task<AutoTagMatchResult?> MatchAsync(AutoTagAudioInfo info, AutoTagMatchingConfig config, ItunesMatchConfig itunesConfig, CancellationToken cancellationToken)
     {
-        var authoritativeLookupMiss = false;
-        ItunesTrackInfo? availableIdRelease = null;
-        if (itunesConfig.MatchById)
+        var (idMatch, availableIdRelease, authoritativeLookupMiss) = await TryMatchByIdAsync(
+            info, config, itunesConfig, cancellationToken);
+        if (idMatch != null)
         {
-            var existingTrackId = AutoTagIdentityTags.ReadAppleTrackId(info);
-            if (long.TryParse(existingTrackId, out var numericTrackId) && numericTrackId > 0)
-            {
-                var lookup = await _client.LookupTrackAsync(existingTrackId, itunesConfig.Country, cancellationToken, required: config.PreferAvailableRelease);
-                var lookupTrack = lookup?.ToTrackInfo(itunesConfig);
-                if (lookupTrack != null
-                    && AutoTagReleaseCategory.MatchesPreference(
-                        lookupTrack.ReleaseType,
-                        lookupTrack.TrackTotal,
-                        config.PreferredReleaseType))
-                {
-                    return new AutoTagMatchResult
-                    {
-                        Accuracy = 1.0,
-                        Track = ToAutoTagTrack(lookupTrack),
-                        MatchStrategy = "id"
-                    };
-                }
-
-                if (config.PreferAvailableRelease) availableIdRelease = lookupTrack;
-                authoritativeLookupMiss = lookupTrack is null;
-            }
+            return idMatch;
         }
 
         var query = $"{info.Artist} {OneTaggerMatching.CleanTitle(info.Title)}";
@@ -48,8 +27,7 @@ public sealed class ItunesMatcher
 
         var candidates = results.Results
             .Select(r => r.ToTrackInfo(itunesConfig))
-            .Where(r => r != null)
-            .Select(r => r!)
+            .OfType<ItunesTrackInfo>()
             .ToList();
         if (availableIdRelease is not null) candidates.Add(availableIdRelease);
         if (candidates.Count == 0)
@@ -85,6 +63,42 @@ public sealed class ItunesMatcher
         }
 
         return match;
+    }
+
+    private async Task<(AutoTagMatchResult? IdMatch, ItunesTrackInfo? AvailableIdRelease, bool AuthoritativeLookupMiss)> TryMatchByIdAsync(
+        AutoTagAudioInfo info,
+        AutoTagMatchingConfig config,
+        ItunesMatchConfig itunesConfig,
+        CancellationToken cancellationToken)
+    {
+        if (!itunesConfig.MatchById)
+        {
+            return (null, null, false);
+        }
+
+        var existingTrackId = AutoTagIdentityTags.ReadAppleTrackId(info);
+        if (!long.TryParse(existingTrackId, out var numericTrackId) || numericTrackId <= 0)
+        {
+            return (null, null, false);
+        }
+
+        var lookup = await _client.LookupTrackAsync(existingTrackId, itunesConfig.Country, cancellationToken, required: config.PreferAvailableRelease);
+        var lookupTrack = lookup?.ToTrackInfo(itunesConfig);
+        if (lookupTrack != null
+            && AutoTagReleaseCategory.MatchesPreference(
+                lookupTrack.ReleaseType,
+                lookupTrack.TrackTotal,
+                config.PreferredReleaseType))
+        {
+            return (new AutoTagMatchResult
+            {
+                Accuracy = 1.0,
+                Track = ToAutoTagTrack(lookupTrack),
+                MatchStrategy = "id"
+            }, null, false);
+        }
+
+        return (null, config.PreferAvailableRelease ? lookupTrack : null, lookupTrack is null);
     }
 
     private static AutoTagTrack ToAutoTagTrack(ItunesTrackInfo track)

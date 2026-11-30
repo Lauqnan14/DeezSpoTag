@@ -100,19 +100,27 @@ public sealed class ManualEnrichmentTemplateApplicationGuardrailTest
     {
         var source = PartialSourceReader.ReadTypeSource("DeezSpoTag.Web", "Services", "AutoTag", "LocalAutoTagRunner.cs");
         var applyMethod = ExtractMethod(source, "private async Task ApplyResolvedMatchAsync");
+        var prepareMethod = ExtractMethod(source, "private async Task<(string OriginalFile, HashSet<SupportedTag> PresentBefore)> PrepareResolvedMatchForWriteAsync");
+        var optionalDetailsMethod = ExtractMethod(source, "private async Task PopulateResolvedMatchOptionalDetailsAsync");
+        var writeMethod = ExtractMethod(source, "private async Task<HashSet<SupportedTag>> WriteAndVerifyResolvedMatchAsync");
 
         Assert.Contains("public bool? MaterializeToTemplatePath { get; set; }", source, StringComparison.Ordinal);
         Assert.Contains("MaterializeToTemplatePath = raw.MaterializeToTemplatePath", source, StringComparison.Ordinal);
         Assert.Contains("private static string MaterializeFileToTemplatePath", source, StringComparison.Ordinal);
         Assert.Contains("FileMoveFallbackHelper.MoveWithFallback(sourcePath, destinationPath)", source, StringComparison.Ordinal);
         Assert.Contains("public required string File { get; set; }", source, StringComparison.Ordinal);
-        Assert.Contains("context.Plan.Files[context.FileIndex] = context.File", applyMethod, StringComparison.Ordinal);
+        Assert.Contains("context.Plan.Files[context.FileIndex] = context.File", prepareMethod, StringComparison.Ordinal);
         Assert.True(
-            applyMethod.IndexOf("MaterializeFileToTemplatePath(", StringComparison.Ordinal)
-                < applyMethod.IndexOf("PopulatePlatformLyricsAsync", StringComparison.Ordinal));
+            prepareMethod.IndexOf("MaterializeFileToTemplatePath(", StringComparison.Ordinal)
+                < prepareMethod.IndexOf("context.Plan.Files[context.FileIndex] = context.File", StringComparison.Ordinal));
+        Assert.Contains("PopulatePlatformLyricsAsync", optionalDetailsMethod, StringComparison.Ordinal);
+        Assert.Contains("TagFileAsync", writeMethod, StringComparison.Ordinal);
         Assert.True(
-            applyMethod.IndexOf("MaterializeFileToTemplatePath(", StringComparison.Ordinal)
-                < applyMethod.IndexOf("TagFileAsync", StringComparison.Ordinal));
+            applyMethod.IndexOf("PrepareResolvedMatchForWriteAsync(", StringComparison.Ordinal)
+                < applyMethod.IndexOf("PopulateResolvedMatchOptionalDetailsAsync(", StringComparison.Ordinal));
+        Assert.True(
+            applyMethod.IndexOf("PopulateResolvedMatchOptionalDetailsAsync(", StringComparison.Ordinal)
+                < applyMethod.IndexOf("WriteAndVerifyResolvedMatchAsync(", StringComparison.Ordinal));
     }
 
     private static string ReadSource(params string[] pathParts)

@@ -15,6 +15,7 @@ public sealed class AcoustIdClient
     // (MusicBrainz Picard, picard/const: ACOUSTID_KEY). Client keys identify the
     // application, not a user account.
     private const string ClientKey = "v8pQ6oyB";
+    private const string AcoustIdHost = "api.acoustid.org";
     private static readonly TimeSpan MinRequestDelay = TimeSpan.FromMilliseconds(333);
 
     private readonly HttpClient _httpClient;
@@ -32,7 +33,7 @@ public sealed class AcoustIdClient
         _logger = logger;
         if (_httpClient.BaseAddress == null)
         {
-            _httpClient.BaseAddress = new Uri("https://api.acoustid.org");
+            _httpClient.BaseAddress = new UriBuilder(Uri.UriSchemeHttps, AcoustIdHost).Uri;
         }
     }
 

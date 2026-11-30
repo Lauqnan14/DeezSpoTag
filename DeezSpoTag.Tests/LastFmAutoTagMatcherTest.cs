@@ -324,7 +324,7 @@ public sealed class LastFmAutoTagMatcherTest
         }
     }
 
-    private sealed class TestEnvironment : IWebHostEnvironment
+    private sealed class TestEnvironment : IWebHostEnvironment, IAppDataRootOverride
     {
         public string ApplicationName { get; set; } = "DeezSpoTag.Tests";
         public IFileProvider WebRootFileProvider { get; set; } = new NullFileProvider();
@@ -332,5 +332,10 @@ public sealed class LastFmAutoTagMatcherTest
         public string EnvironmentName { get; set; } = "Development";
         public string ContentRootPath { get; set; } = string.Empty;
         public IFileProvider ContentRootFileProvider { get; set; } = new NullFileProvider();
+
+        // Own the data root explicitly: TestConfigRootScope in other suites sets the
+        // process-wide config/data env vars, so an ambient root can point at another
+        // fixture's temp directory (which it may delete mid-test).
+        public string? AppDataRoot => ContentRootPath;
     }
 }

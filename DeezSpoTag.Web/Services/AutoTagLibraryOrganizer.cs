@@ -775,7 +775,7 @@ public class AutoTagLibraryOrganizer
         }
 
         var track = BuildTrackFromTag(
-            tag,
+            tagFile,
             context.FullPath,
             context.UsePrimaryArtistFolders,
             context.Settings.Tags?.MultiArtistSeparator);
@@ -2158,11 +2158,12 @@ public class AutoTagLibraryOrganizer
     }
 
     private static Track BuildTrackFromTag(
-        Tag tag,
+        TagLib.File tagFile,
         string fullPath,
         bool usePrimaryArtistFolders,
         string? multiArtistSeparator)
     {
+        var tag = tagFile.Tag;
         var rawTitle = string.IsNullOrWhiteSpace(tag.Title)
             ? Path.GetFileNameWithoutExtension(fullPath)
             : tag.Title.Trim();
@@ -2215,7 +2216,7 @@ public class AutoTagLibraryOrganizer
             MainArtist = mainArtist,
             TrackTotal = (int)tag.TrackCount,
             DiscTotal = tag.DiscCount > 0 ? (int)tag.DiscCount : 1,
-            Label = tag.Publisher ?? string.Empty
+            Label = ResolveReconstructionLabel(tagFile, fullPath)
         };
         album.Artists = track.Artists.ToList();
         album.Artist[MainArtistRole] = usePrimaryArtistFolders
@@ -2241,6 +2242,44 @@ public class AutoTagLibraryOrganizer
         track.GenerateMainFeatStrings();
 
         return track;
+    }
+
+    /// <summary>
+    /// Resolves the label used when reconstructing a track from a file.
+    /// </summary>
+    /// <remarks>
+    /// An explicit LABEL field is the only verified label evidence. TPUB and
+    /// PUBLISHER are retained as compatibility/display fallbacks for files
+    /// written by earlier versions; on their own they only let an old file load
+    /// and never establish verified label authority for semantic inference.
+    /// The generic Tag.Publisher field is deliberately not used here: for Vorbis
+    /// containers it resolves to ORGANIZATION, which is a music-publisher credit
+    /// and must not be reclassified as a label. The raw reads mirror the library
+    /// scanner, so reconstruction and indexing agree without rewriting the file.
+    /// </remarks>
+    private static string ResolveReconstructionLabel(TagLib.File file, string fullPath)
+    {
+        try
+        {
+            var extension = Path.GetExtension(fullPath);
+            foreach (var field in new[] { "LABEL", "PUBLISHER", "TPUB" })
+            {
+                var value = AutoTag.LocalAutoTagRunner.ReadRawTagValues(file, extension, field)
+                    .FirstOrDefault(candidate => !string.IsNullOrWhiteSpace(candidate));
+                if (!string.IsNullOrWhiteSpace(value))
+                {
+                    return value!.Trim();
+                }
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException
+                                   && DeezSpoTag.Core.Diagnostics.ExpectedExceptionPolicy.IsRecoverable(ex))
+        {
+            // An unreadable raw field leaves the reconstruction label empty
+            // rather than guessing from a publisher credit.
+        }
+
+        return string.Empty;
     }
 
     private static Track? BuildTrackFromPathFallback(

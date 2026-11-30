@@ -35,17 +35,18 @@ public sealed record AutoTagCompletedBatch(
     int BatchCount,
     IReadOnlyList<string> Files);
 
+public sealed record AutoTagRunRequest(
+    string JobId,
+    string RootPath,
+    string ConfigPath,
+    Action<TaggingStatusWrap> StatusCallback,
+    Action<string> LogCallback,
+    Func<AutoTagCompletedBatch, CancellationToken, Task>? BatchCompletedCallback = null,
+    AutoTagResumeCursor? ResumeCursor = null);
+
 public interface IAutoTagRunner
 {
-    Task<AutoTagRunResult> RunAsync(
-        string jobId,
-        string rootPath,
-        string configPath,
-        Action<TaggingStatusWrap> statusCallback,
-        Action<string> logCallback,
-        Func<AutoTagCompletedBatch, CancellationToken, Task>? batchCompletedCallback,
-        AutoTagResumeCursor? resumeCursor,
-        CancellationToken cancellationToken);
+    Task<AutoTagRunResult> RunAsync(AutoTagRunRequest request, CancellationToken cancellationToken);
 
     Task<bool> StopAsync(string jobId, CancellationToken cancellationToken);
 }

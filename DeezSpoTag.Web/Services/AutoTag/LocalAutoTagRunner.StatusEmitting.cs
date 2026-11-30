@@ -35,6 +35,20 @@ namespace DeezSpoTag.Web.Services.AutoTag;
 public sealed partial class LocalAutoTagRunner : IAutoTagRunner
 {
 
+    private sealed record StatusEmissionDetails
+    {
+        public string? Message { get; init; }
+        public double? Accuracy { get; init; }
+        public bool UsedShazam { get; init; }
+        public AutoTagReviewMetadata? Review { get; init; }
+        public string? Outcome { get; init; }
+        public ProviderTagPlan? TagPlan { get; init; }
+        public AutoTagMatchResult? Match { get; init; }
+        public IReadOnlyCollection<SupportedTag>? ReturnedTags { get; init; }
+        public IReadOnlyCollection<SupportedTag>? WrittenTags { get; init; }
+        public IReadOnlyCollection<SupportedTag>? MissingTags { get; init; }
+    }
+
     private static void HandleRejectedManualRelease(
         AutoTagFileRunContext context,
         AutoTagAudioInfo source,
@@ -69,7 +83,15 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
         ProviderTagPlan? tagPlan = null,
         AutoTagMatchResult? match = null)
     {
-        EmitStatus(context, "skipped", message, null, usedShazam, outcome: outcome, tagPlan: tagPlan, match: match);
+        EmitStatus(context, "skipped", new StatusEmissionDetails
+        {
+            Message = message,
+            Accuracy = null,
+            UsedShazam = usedShazam,
+            Outcome = outcome,
+            TagPlan = tagPlan,
+            Match = match
+        });
     }
 
     private static void EmitErrorStatus(
@@ -80,7 +102,14 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
         ProviderTagPlan? tagPlan = null,
         AutoTagMatchResult? match = null)
     {
-        EmitStatus(context, "error", message, null, usedShazam, outcome: outcome, tagPlan: tagPlan, match: match);
+        EmitStatus(context, "error", new StatusEmissionDetails
+        {
+            Message = message,
+            UsedShazam = usedShazam,
+            Outcome = outcome,
+            TagPlan = tagPlan,
+            Match = match
+        });
     }
 
     private static void EmitReviewStatus(
@@ -92,53 +121,46 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
         ProviderTagPlan? tagPlan = null,
         AutoTagMatchResult? match = null)
     {
-        EmitStatus(context, "review", message, null, usedShazam, review, outcome, tagPlan, match);
+        EmitStatus(context, "review", new StatusEmissionDetails
+        {
+            Message = message,
+            UsedShazam = usedShazam,
+            Review = review,
+            Outcome = outcome,
+            TagPlan = tagPlan,
+            Match = match
+        });
     }
 
     private static void EmitTaggingStatus(AutoTagFileRunContext context, double? accuracy, bool usedShazam)
     {
-        EmitStatus(context, "tagging", null, accuracy, usedShazam);
+        EmitStatus(context, "tagging", new StatusEmissionDetails
+        {
+            Accuracy = accuracy,
+            UsedShazam = usedShazam
+        });
     }
 
     private static void EmitTaggedStatus(
         AutoTagFileRunContext context,
-        double? accuracy,
-        bool usedShazam,
-        string? outcome = null,
-        ProviderTagPlan? tagPlan = null,
-        AutoTagMatchResult? match = null,
-        IReadOnlyCollection<SupportedTag>? returnedTags = null,
-        IReadOnlyCollection<SupportedTag>? writtenTags = null,
-        IReadOnlyCollection<SupportedTag>? missingTags = null)
-    {
-        EmitStatus(
-            context,
-            "tagged",
-            outcome == "matched_no_changes" ? "provider matched but supplied no new eligible values" : null,
-            accuracy,
-            usedShazam,
-            outcome: outcome,
-            tagPlan: tagPlan,
-            match: match,
-            returnedTags: returnedTags,
-            writtenTags: writtenTags,
-            missingTags: missingTags);
-    }
+        StatusEmissionDetails details)
+        => EmitStatus(context, "tagged", details);
 
     private static void EmitStatus(
         AutoTagFileRunContext context,
         string status,
-        string? message,
-        double? accuracy,
-        bool usedShazam,
-        AutoTagReviewMetadata? review = null,
-        string? outcome = null,
-        ProviderTagPlan? tagPlan = null,
-        AutoTagMatchResult? match = null,
-        IReadOnlyCollection<SupportedTag>? returnedTags = null,
-        IReadOnlyCollection<SupportedTag>? writtenTags = null,
-        IReadOnlyCollection<SupportedTag>? missingTags = null)
+        StatusEmissionDetails details)
     {
+        var message = details.Message;
+        var accuracy = details.Accuracy;
+        var usedShazam = details.UsedShazam;
+        var review = details.Review;
+        var outcome = details.Outcome;
+        var tagPlan = details.TagPlan;
+        var match = details.Match;
+        var returnedTags = details.ReturnedTags;
+        var writtenTags = details.WrittenTags;
+        var missingTags = details.MissingTags;
         var isLyricsPlatform = string.Equals(context.Platform, LyricsPlatform, StringComparison.OrdinalIgnoreCase);
         context.StatusCallback(new TaggingStatusWrap
         {
@@ -170,7 +192,7 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
                 MissingTags = (missingTags?.AsEnumerable() ?? tagPlan?.Eligible.AsEnumerable() ?? Enumerable.Empty<SupportedTag>()).Select(ToTagKey).OrderBy(tag => tag, StringComparer.Ordinal).ToList(),
                 ReviewReason = review?.Reason ?? message,
                 LyricsBadges = isLyricsPlatform
-                    ? ResolveLyricsTimingBadges(context.File, context.Plan.Config, context.Plan.Settings)
+                    ? ResolveLyricsTimingBadges(context.File)
                     : new List<string>(),
                 ArtworkBadges = ResolveAnimatedArtworkBadges(context.File, context.Plan.Settings),
                 LyricsCoverUrl = isLyricsPlatform ? ResolveLyricsRowCoverUrl(context.File) : null,

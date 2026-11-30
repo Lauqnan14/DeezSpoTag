@@ -34,6 +34,7 @@ namespace DeezSpoTag.Web.Services.AutoTag;
 
 public sealed partial class LocalAutoTagRunner : IAutoTagRunner
 {
+    private const string ShazamTrackIdRawTag = "SHAZAM_TRACK_ID";
 
     private static HashSet<string> SharedSongDetailKeys => SupportedTagFeatureMappings.ShazamSongDetailsKeys;
 
@@ -113,9 +114,9 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
             track.Other[role.Key] = new List<string>(values);
             added.Add(role.Key);
         }
-        if (eligible.Contains("involvedPeople") && !track.Other.ContainsKey("involvedPeople")
-            && details.Other.TryGetValue("involvedPeople", out var legacy))
-        { track.Other["involvedPeople"] = new List<string>(legacy); added.Add("involvedPeople"); }
+        if (eligible.Contains(InvolvedPeopleTag) && !track.Other.ContainsKey(InvolvedPeopleTag)
+            && details.Other.TryGetValue(InvolvedPeopleTag, out var legacy))
+        { track.Other[InvolvedPeopleTag] = new List<string>(legacy); added.Add(InvolvedPeopleTag); }
         return added;
     }
 
@@ -160,7 +161,6 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
         string filePath,
         AutoTagAudioInfo info,
         AutoTagRunnerConfig config,
-        DeezSpoTagSettings settings,
         AutoTagMatchingConfig matchingConfig,
         IDictionary<string, ShazamRecognitionInfo?> shazamCache,
         CancellationToken token)
@@ -265,7 +265,7 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
         if (string.IsNullOrWhiteSpace(recognized.TrackId)) return;
         var recording = new AutoTagTrack
         {
-            Title = recognized.Title,
+            Title = recognized.Title ?? string.Empty,
             Artists = ResolveShazamArtists(recognized),
             Isrc = recognized.Isrc,
             Duration = recognized.DurationMs is > 0 ? TimeSpan.FromMilliseconds(recognized.DurationMs.Value) : null
@@ -274,7 +274,7 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
         // identity can be attached. Keep the original core metadata and provider IDs.
         if (!SameSharedDetailsRecording(match.Track, recording)) return;
         match.Track.TrackId = recognized.TrackId.Trim();
-        match.Track.Other["SHAZAM_TRACK_ID"] = [match.Track.TrackId];
+        match.Track.Other[ShazamTrackIdRawTag] = [match.Track.TrackId];
         match.Track.Url = ShazamOwnedUrl(recognized.Url);
         match.ProviderIdentity = CaptureProviderIdentity(ShazamPlatform, match);
     }
@@ -290,7 +290,7 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
         match.Track.Other["SHAZAM_MATCH_PROVIDER"] = new List<string> { provider.ToUpperInvariant() };
         match.MatchStrategy = "id_first";
 
-        var shazamTrackId = ReadFirstTagValue(sourceInfo.Tags, "SHAZAM_TRACK_ID", "SHAZAM_TRACK_KEY");
+        var shazamTrackId = ReadFirstTagValue(sourceInfo.Tags, ShazamTrackIdRawTag, "SHAZAM_TRACK_KEY");
         var shazamUrl = ReadFirstTagValue(sourceInfo.Tags, "SHAZAM_URL");
         match.Track.Url = string.IsNullOrWhiteSpace(shazamUrl) ? null : shazamUrl.Trim();
         match.Track.ReleaseId = null;
@@ -301,22 +301,17 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
         else
         {
             match.Track.TrackId = shazamTrackId.Trim();
-            match.Track.Other["SHAZAM_TRACK_ID"] = [match.Track.TrackId];
+            match.Track.Other[ShazamTrackIdRawTag] = [match.Track.TrackId];
         }
 
         return match;
     }
 
     private ShazamEnrichmentResult TryApplyShazam(
-        string filePath,
-        AutoTagAudioInfo info,
-        AutoTagRunnerConfig config,
-        bool enableShazamFallback,
-        bool forceShazamMatch,
-        Dictionary<string, ShazamRecognitionInfo?> cache,
-        Action<string> logCallback,
+        ShazamEnrichmentContext context,
         CancellationToken token)
     {
+        var (filePath, info, config, enableShazamFallback, forceShazamMatch, cache, logCallback) = context;
         var identityIsTrusted = IsTrustedSourceIdentity(info, filePath, config);
         if (!ShouldAttemptShazam(info, enableShazamFallback, forceShazamMatch, identityIsTrusted))
         {
@@ -557,7 +552,7 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
         var preferredArtwork = config.PreferHqArtwork
             ? FirstNonEmpty(payload.ArtworkHqUrl, payload.ArtworkUrl)
             : FirstNonEmpty(payload.ArtworkUrl, payload.ArtworkHqUrl);
-        SetShazamTag(info, "SHAZAM_TRACK_ID", payload.TrackId);
+        SetShazamTag(info, ShazamTrackIdRawTag, payload.TrackId);
         SetShazamTag(info, "SHAZAM_TRACK_KEY", payload.TrackId);
         SetShazamTag(info, "SHAZAM_URL", payload.Url);
         SetShazamTag(info, "SHAZAM_TITLE", payload.Title);

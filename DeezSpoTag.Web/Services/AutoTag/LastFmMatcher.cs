@@ -59,43 +59,122 @@ public sealed class LastFmMatcher
         {
             cancellationToken.ThrowIfCancellationRequested();
             var cacheKey = $"{NormalizeKey(lookupName)}:{NormalizeKey(title)}:{Math.Clamp(config.MaxTags, 1, 50)}:{Math.Max(0, config.MinTagCount)}:{NormalizeRelativeWeight(config.MinRelativeWeight, config.MinRelativeWeightUnit):R}";
-            if (_cache.TryGetValue(cacheKey, out var cached) && cached.ExpiresAt > DateTimeOffset.UtcNow)
+            var lookup = await TryLookupAliasAsync(apiKey, info, lookupName, title, config, cacheKey, cancellationToken);
+            if (lookup.Stop)
             {
-                var result = BuildResult(info, cached.Tags);
-                if (result is not null) return result;
-                continue;
+                return null;
             }
 
-            var response = await FetchTrackTagsAsync(apiKey, lookupName, title, cancellationToken);
-            if (response?.Error is 6 or 7)
+            if (lookup.Match != null)
             {
-                _logger.LogInformation("Last.fm track lookup missed {Artist} - {Title}; checking remaining saved names.", lookupName, title);
-                SetCache(cacheKey, Array.Empty<ClassifiedTag>(), NegativeCacheTtl);
-                continue;
+                return lookup.Match;
             }
-            // Errors/outages must not cause requests under every saved alias.
-            if (response is null || response.Error.HasValue) return null;
-            if (!IdentityMatches(response.Toptags?.Attributes, lookupName, title))
-            {
-                _logger.LogInformation("Last.fm returned no verified recording identity for {Artist} - {Title}.", lookupName, title);
-                continue;
-            }
-
-            var tags = ClassifyTags(response.Toptags!.Tag, config);
-            if (tags.Length == 0)
-            {
-                // Retain the existing artist-tag path only after the track's identity is verified.
-                var artistResponse = await FetchArtistTagsAsync(apiKey, lookupName, cancellationToken);
-                if (artistResponse is null || artistResponse.Error is not (null or 6 or 7)) return null;
-                if (!artistResponse.Error.HasValue && ArtistNamesMatch(artistResponse.Toptags?.Attributes?.Artist, lookupName))
-                    tags = ClassifyTags(artistResponse.Toptags?.Tag, config);
-            }
-
-            SetCache(cacheKey, tags, tags.Length > 0 ? CacheTtl : NegativeCacheTtl);
-            if (tags.Length > 0) return BuildResult(info, tags);
-            _logger.LogInformation("Last.fm verified {Artist} - {Title}, but returned no tags passing the configured filters.", lookupName, title);
         }
+
         return null;
+    }
+
+    private async Task<(AutoTagMatchResult? Match, bool Stop)> TryLookupAliasAsync(
+        string apiKey,
+        AutoTagAudioInfo info,
+        string lookupName,
+        string title,
+        LastFmConfig config,
+        string cacheKey,
+        CancellationToken cancellationToken)
+    {
+        if (_cache.TryGetValue(cacheKey, out var cached) && cached.ExpiresAt > DateTimeOffset.UtcNow)
+        {
+            var result = BuildResult(info, cached.Tags);
+            return result is null ? (null, false) : (result, false);
+        }
+
+        var response = await FetchTrackTagsAsync(apiKey, lookupName, title, cancellationToken);
+        if (response?.Error is 6 or 7)
+        {
+            LogTrackLookupMiss(lookupName, title);
+            SetCache(cacheKey, Array.Empty<ClassifiedTag>(), NegativeCacheTtl);
+            return (null, false);
+        }
+
+        // Errors/outages must not cause requests under every saved alias.
+        if (response is null || response.Error.HasValue)
+        {
+            return (null, true);
+        }
+
+        if (!IdentityMatches(response.Toptags?.Attributes, lookupName, title))
+        {
+            LogIdentityMiss(lookupName, title);
+            return (null, false);
+        }
+
+        var classified = await ClassifyResponseTagsAsync(apiKey, lookupName, response, config, cancellationToken);
+        if (classified.Stop)
+        {
+            return (null, true);
+        }
+
+        SetCache(cacheKey, classified.Tags, classified.Tags.Length > 0 ? CacheTtl : NegativeCacheTtl);
+        if (classified.Tags.Length > 0)
+        {
+            return (BuildResult(info, classified.Tags), false);
+        }
+
+        LogNoFilteredTags(lookupName, title);
+        return (null, false);
+    }
+
+    private void LogTrackLookupMiss(string artist, string title)
+    {
+        if (_logger.IsEnabled(LogLevel.Information))
+        {
+            _logger.LogInformation("Last.fm track lookup missed {Artist} - {Title}; checking remaining saved names.", artist, title);
+        }
+    }
+
+    private void LogIdentityMiss(string artist, string title)
+    {
+        if (_logger.IsEnabled(LogLevel.Information))
+        {
+            _logger.LogInformation("Last.fm returned no verified recording identity for {Artist} - {Title}.", artist, title);
+        }
+    }
+
+    private void LogNoFilteredTags(string artist, string title)
+    {
+        if (_logger.IsEnabled(LogLevel.Information))
+        {
+            _logger.LogInformation("Last.fm verified {Artist} - {Title}, but returned no tags passing the configured filters.", artist, title);
+        }
+    }
+
+    private async Task<(ClassifiedTag[] Tags, bool Stop)> ClassifyResponseTagsAsync(
+        string apiKey,
+        string lookupName,
+        LastFmTopTagsResponse response,
+        LastFmConfig config,
+        CancellationToken cancellationToken)
+    {
+        var tags = ClassifyTags(response.Toptags?.Tag, config);
+        if (tags.Length > 0)
+        {
+            return (tags, false);
+        }
+
+        // Retain the existing artist-tag path only after the track's identity is verified.
+        var artistResponse = await FetchArtistTagsAsync(apiKey, lookupName, cancellationToken);
+        if (artistResponse is null || artistResponse.Error is not (null or 6 or 7))
+        {
+            return (Array.Empty<ClassifiedTag>(), true);
+        }
+
+        if (!artistResponse.Error.HasValue && ArtistNamesMatch(artistResponse.Toptags?.Attributes?.Artist, lookupName))
+        {
+            return (ClassifyTags(artistResponse.Toptags?.Tag, config), false);
+        }
+
+        return (Array.Empty<ClassifiedTag>(), false);
     }
 
     private async Task<LastFmTopTagsResponse?> FetchTrackTagsAsync(string apiKey, string artist, string title, CancellationToken token)
@@ -143,8 +222,7 @@ public sealed class LastFmMatcher
             .Where(tag => tag.Count >= Math.Max(0, config.MinTagCount))
             .Where(tag => leading <= 0 || tag.Count / (double)leading >= minRelativeWeight)
             .Select(Classify)
-            .Where(tag => tag != null)
-            .Select(tag => tag!)
+            .OfType<ClassifiedTag>()
             .DistinctBy(tag => $"{tag.Kind}:{tag.Value}", StringComparer.OrdinalIgnoreCase)
             .Take(Math.Clamp(config.MaxTags, 1, 50))
             .ToArray();

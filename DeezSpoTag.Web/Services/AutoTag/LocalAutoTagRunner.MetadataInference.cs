@@ -87,12 +87,8 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
             return null;
         }
 
-        foreach (var albumRoot in albumRoots.Where(albumRoot => !string.IsNullOrWhiteSpace(albumRoot)))
-        {
-            return albumRoot;
-        }
-
-        return string.IsNullOrWhiteSpace(fallback) ? null : fallback;
+        return albumRoots.FirstOrDefault(albumRoot => !string.IsNullOrWhiteSpace(albumRoot))
+            ?? (string.IsNullOrWhiteSpace(fallback) ? null : fallback);
     }
 
     private static HashSet<string> BuildNormalizedPathSet(IEnumerable<string>? paths)

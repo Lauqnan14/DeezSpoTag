@@ -64,7 +64,7 @@ public sealed class SoundCloudAutoTagProviderTest
     {
         // The file declares which track it is. Tagging it from a title search would write a different track's
         // identity onto it, so the run reports no match instead.
-        var client = new StubClient { Track = Track(), ResolveReturnsNull = true };
+        var client = new StubClient { Track = Track(), ResolveByIdReturnsNull = true };
         var matcher = Build(client);
 
         var result = await matcher.MatchAsync(
@@ -433,7 +433,7 @@ public sealed class SoundCloudAutoTagProviderTest
 
         public IReadOnlyList<SoundCloudTrack> SearchResults { get; init; } = Array.Empty<SoundCloudTrack>();
 
-        public bool ResolveReturnsNull { get; init; }
+        public bool ResolveByIdReturnsNull { get; init; }
 
         public string? ResolvedUrl { get; private set; }
 
@@ -444,13 +444,13 @@ public sealed class SoundCloudAutoTagProviderTest
         public Task<SoundCloudTrack?> ResolveTrackByIdAsync(string idOrUrn, CancellationToken cancellationToken)
         {
             ResolvedId = idOrUrn;
-            return Task.FromResult(ResolveReturnsNull ? null : Track);
+            return Task.FromResult(ResolveByIdReturnsNull ? null : Track);
         }
 
-        public Task<SoundCloudTrack?> ResolveTrackAsync(string url, CancellationToken cancellationToken)
+        public Task<SoundCloudTrack> ResolveTrackAsync(string url, CancellationToken cancellationToken)
         {
             ResolvedUrl = url;
-            return Task.FromResult(ResolveReturnsNull ? null : Track);
+            return Task.FromResult(Track);
         }
 
         public Task<SoundCloudSet> ResolveSetAsync(string url, CancellationToken cancellationToken)

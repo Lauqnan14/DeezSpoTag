@@ -222,7 +222,7 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
         return clone;
     }
 
-    private static IReadOnlyList<string> AllKnownProviderReleaseAliasNames()
+    private static string[] AllKnownProviderReleaseAliasNames()
         => AutoTagIdentityTags.KnownProviders
             .SelectMany(provider => AutoTagIdentityTags.ResolveFamily(provider, ProviderIdentityField.ReleaseId).CleanupNames)
             .Distinct(StringComparer.OrdinalIgnoreCase)
@@ -233,7 +233,7 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
            || reviewedFiles.Contains(filePath)
            || !IOFile.Exists(filePath);
 
-    private async Task ReconcileBatchAlbumIdentitiesAsync(
+    private static async Task ReconcileBatchAlbumIdentitiesAsync(
         AutoTagRunPlan plan,
         int batchStart,
         int batchEnd,
@@ -241,9 +241,6 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
         CancellationToken token)
     {
         var enabled = BuildConfiguredTagSet(plan.Config.Tags);
-        var releaseIdEnabled = enabled.Contains(ReleaseIdTag);
-        var albumIdEnabled = enabled.Contains(AlbumIdTag);
-        var albumArtistIdEnabled = enabled.Contains(AlbumArtistIdTag);
         for (var fileIndex = Math.Max(0, batchStart); fileIndex < Math.Min(batchEnd, plan.FileCount); fileIndex++)
         {
             token.ThrowIfCancellationRequested();
@@ -261,11 +258,30 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
                 continue;
             }
 
-            var extension = Path.GetExtension(filePath);
             try
             {
-            using (var file = TagLib.File.Create(filePath))
+                await ReconcileAlbumIdentityFileAsync(plan, filePath, identity, enabled, token).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException
+                                       && (ex is FileNotFoundException
+                                           || ex is DirectoryNotFoundException
+                                           || !IOFile.Exists(filePath)))
             {
+                logCallback($"{AutoTagProtocol.LogMarker} skipped album-identity reconcile for missing file {filePath}: {ex.Message}");
+            }
+        }
+    }
+
+    private static async Task ReconcileAlbumIdentityFileAsync(
+        AutoTagRunPlan plan,
+        string filePath,
+        AlbumIdentity identity,
+        HashSet<string> enabled,
+        CancellationToken token)
+    {
+        var extension = Path.GetExtension(filePath);
+        using (var file = TagLib.File.Create(filePath))
+        {
             var writeContext = new TagWriteContext(
                 file,
                 extension,
@@ -289,21 +305,25 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
             {
                 // The stored release identity may retain a provider's native artist name.
                 // Final reconciliation must preserve the user's preferred credit too.
-                file.Tag.AlbumArtists = [ArtistAliasGateway.ResolveCredit(identity.CanonicalAlbumArtist)];
+                file.Tag.AlbumArtists = [await ArtistAliasGateway.ResolveCreditAsync(
+                    identity.CanonicalAlbumArtist,
+                    token).ConfigureAwait(false)];
             }
 
             if (enabled.Contains(ReleaseDateTag)
                 && AlbumIdentity.ParseReleaseDate(identity.ReleaseDate) is { } releaseDate)
             {
-                WriteDate(
+                WriteDate(new DateWriteContext(
                     file,
                     extension,
                     ReleaseDateTag,
                     releaseDate,
                     SupportedTag.ReleaseDate,
                     plan.Config,
-                    plan.TagSettings.UseNullSeparator,
-                    forceOverwrite: true);
+                    plan.TagSettings.UseNullSeparator)
+                {
+                    ForceOverwrite = true
+                });
             }
 
             WriteReconciledRawIdentity(writeContext, enabled, ReleaseStatusTag, ReleaseStatusRawTag, SupportedTag.ReleaseStatus, identity.ReleaseStatus);
@@ -313,75 +333,72 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
             WriteReconciledRawIdentity(writeContext, enabled, ReleaseGroupIdTag, ReleaseGroupIdRawTag, SupportedTag.ReleaseGroupId, identity.ReleaseGroupId);
             WriteReconciledRawIdentity(writeContext, enabled, ReleaseGroupIdTag, "MUSICBRAINZ_RELEASEGROUPID", SupportedTag.ReleaseGroupId, identity.ReleaseGroupId);
 
-                file.Save();
-            }
+            file.Save();
+        }
 
-            // Every confirmed provider identity travels through the single central writer,
-            // synthesized from album-scoped fields only: no track id, artist id or URL is
-            // ever propagated to a sibling track.
-            var identityProviders = (identity.ProviderIdentities?.Keys ?? Array.Empty<string>())
-                .Concat(plan.EffectivePlatforms)
-                .Distinct(StringComparer.OrdinalIgnoreCase);
-            foreach (var providerId in identityProviders.Select(AlbumIdentity.NormalizeProviderId))
+        // Every confirmed provider identity travels through the single central writer,
+        // synthesized from album-scoped fields only: no track id, artist id or URL is
+        // ever propagated to a sibling track.
+        var identityProviders = (identity.ProviderIdentities?.Keys ?? Array.Empty<string>())
+            .Concat(plan.EffectivePlatforms)
+            .Distinct(StringComparer.OrdinalIgnoreCase);
+        foreach (var providerId in identityProviders.Select(AlbumIdentity.NormalizeProviderId))
+        {
+            var providerIdentity = identity.GetProviderIdentity(providerId);
+            if (providerIdentity is null || providerIdentity.IsEmpty)
             {
-                var providerIdentity = identity.GetProviderIdentity(providerId);
-                if (providerIdentity is null || providerIdentity.IsEmpty)
-                {
-                    continue;
-                }
-
-                var fields = new HashSet<ProviderIdentityField>();
-                if (albumIdEnabled)
-                {
-                    fields.Add(ProviderIdentityField.AlbumId);
-                }
-
-                if (releaseIdEnabled)
-                {
-                    fields.Add(ProviderIdentityField.ReleaseId);
-                }
-
-                if (albumArtistIdEnabled)
-                {
-                    fields.Add(ProviderIdentityField.AlbumArtistId);
-                }
-
-                if (fields.Count == 0)
-                {
-                    continue;
-                }
-
-                var payload = new ProviderIdentityPayload(
-                    providerId,
-                    TrackId: null,
-                    providerIdentity.AlbumId,
-                    providerIdentity.ReleaseId,
-                    ArtistId: null,
-                    providerIdentity.AlbumArtistId,
-                    Url: null,
-                    IsNativeProviderResult: true);
-                var result = await WriteProviderIdentityAsync(
-                    filePath,
-                    payload with { ForceOverwrite = true },
-                    plan.Config,
-                    fields,
-                    token);
-                if (result.Failures.Count > 0)
-                {
-                    var failure = result.Failures[0];
-                    throw new IOException(
-                        $"Provider identity persistence failed: format={failure.Format}, provider={failure.Provider}, field={failure.Field}, reason={failure.Reason}.");
-                }
+                continue;
             }
-            }
-            catch (Exception ex) when (ex is not OperationCanceledException
-                                       && (ex is FileNotFoundException
-                                           || ex is DirectoryNotFoundException
-                                           || !IOFile.Exists(filePath)))
+
+            var fields = ResolveReconciledProviderIdentityFields(enabled);
+            if (fields.Count == 0)
             {
-                logCallback($"{AutoTagProtocol.LogMarker} skipped album-identity reconcile for missing file {filePath}: {ex.Message}");
+                continue;
+            }
+
+            var payload = new ProviderIdentityPayload(
+                providerId,
+                TrackId: null,
+                providerIdentity.AlbumId,
+                providerIdentity.ReleaseId,
+                ArtistId: null,
+                providerIdentity.AlbumArtistId,
+                Url: null,
+                IsNativeProviderResult: true);
+            var result = await WriteProviderIdentityAsync(
+                filePath,
+                payload with { ForceOverwrite = true },
+                plan.Config,
+                fields,
+                token).ConfigureAwait(false);
+            if (result.Failures.Count > 0)
+            {
+                var failure = result.Failures[0];
+                throw new IOException(
+                    $"Provider identity persistence failed: format={failure.Format}, provider={failure.Provider}, field={failure.Field}, reason={failure.Reason}.");
             }
         }
+    }
+
+    private static HashSet<ProviderIdentityField> ResolveReconciledProviderIdentityFields(HashSet<string> enabled)
+    {
+        var fields = new HashSet<ProviderIdentityField>();
+        if (enabled.Contains(AlbumIdTag))
+        {
+            fields.Add(ProviderIdentityField.AlbumId);
+        }
+
+        if (enabled.Contains(ReleaseIdTag))
+        {
+            fields.Add(ProviderIdentityField.ReleaseId);
+        }
+
+        if (enabled.Contains(AlbumArtistIdTag))
+        {
+            fields.Add(ProviderIdentityField.AlbumArtistId);
+        }
+
+        return fields;
     }
 
     private static void WriteReconciledRawIdentity(
@@ -483,7 +500,7 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
     /// album ids — no matter which platform matched it. This is what keeps
     /// Navidrome-visible tags identical across files, platforms and sessions.
     /// </summary>
-    private void ApplyAlbumIdentityConsensus(
+    private static void ApplyAlbumIdentityConsensus(
         AutoTagFileRunContext context,
         AutoTagAudioInfo sourceInfo,
         AutoTagTrack track,
@@ -500,11 +517,10 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
         var albumArtist = track.AlbumArtists.FirstOrDefault(name => !string.IsNullOrWhiteSpace(name))
             ?? track.Artists.FirstOrDefault(name => !string.IsNullOrWhiteSpace(name));
         context.Plan.AlbumReleaseContexts.TryGetValue(context.FileIndex, out var releaseContext);
-        var sameKnownEdition = releaseContext is not null
-            && AlbumTitleNormalizer.IsSameEdition(releaseContext.AlbumTitle, track.Album);
-        if (sameKnownEdition)
+        if (releaseContext is not null
+            && AlbumTitleNormalizer.IsSameEdition(releaseContext.AlbumTitle, track.Album))
         {
-            track.Album = releaseContext!.AlbumTitle;
+            track.Album = releaseContext.AlbumTitle;
             if (!string.IsNullOrWhiteSpace(releaseContext.AlbumArtist))
             {
                 albumArtist = releaseContext.AlbumArtist;
@@ -512,30 +528,11 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
             }
         }
 
-        var currentAlbumRoot = ResolveAlbumRootDirectory(context.File, null);
-        var belongsToConfiguredDestination = (context.Plan.Config.DestinationFolderScopes ?? [])
-            .Select(scope => TryGetFullPath(scope.RootPath))
-            .Any(root => root is not null && IsPathWithin(root, context.File));
-        var useProspectiveAlbumRoot = context.Plan.Config.ManualDestinationFolderId is > 0
-            && !belongsToConfiguredDestination;
-        var albumRoot = useProspectiveAlbumRoot
-            ? ResolveAlbumRootDirectory(context.File, TryResolveProspectiveAlbumDirectory(context, track))
-                ?? currentAlbumRoot
-            : currentAlbumRoot;
-        albumRoot ??= releaseContext?.AlbumRoot;
-        var destination = albumRoot is null
-            ? default
-            : ResolveDestinationLibraryScope(context, albumRoot);
-        var albumRelativePath = albumRoot is null
-            ? null
-            : BuildAlbumRelativePath(destination.RootPath, albumRoot);
-        var folderKey = AlbumIdentity.BuildFolderScopedKey(destination.Scope, albumRelativePath);
-        // External files may contain stale album tags or several unrelated releases in
-        // one staging directory. Consensus must follow the verified selected release.
-        var externalRelease = IsManualEnrichment(context.Plan.Config);
-        var key = externalRelease
-            ? AlbumIdentity.BuildScopedEditionAwareKey(context.Plan.TargetPath, albumArtist, track.Album)
-            : folderKey ?? releaseContext?.ReleaseKey;
+        var (key, albumRoot, albumRelativePath, externalRelease) = ResolveAlbumConsensusLocation(
+            context,
+            track,
+            albumArtist,
+            releaseContext);
         if (key is null)
         {
             return;
@@ -544,9 +541,7 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
         AlbumIdentity? seed = null;
         if (context.Plan.SeededAlbumIdentityKeys.Add(key) && !externalRelease)
         {
-            seed = TryReadAlbumIdentityFromFolder(
-                context.File,
-                albumRoot);
+            seed = TryReadAlbumIdentityFromFolder(context.File, albumRoot);
         }
 
         var candidate = BuildAlbumIdentityCandidate(track, payload) with
@@ -580,13 +575,46 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
         ApplyFolderAlbumIdentity(context, sourceInfo, track, albumArtist, established);
     }
 
+    private static (string? Key, string? AlbumRoot, string? AlbumRelativePath, bool ExternalRelease) ResolveAlbumConsensusLocation(
+        AutoTagFileRunContext context,
+        AutoTagTrack track,
+        string? albumArtist,
+        AlbumReleaseContext? releaseContext)
+    {
+        var currentAlbumRoot = ResolveAlbumRootDirectory(context.File, null);
+        var belongsToConfiguredDestination = (context.Plan.Config.DestinationFolderScopes ?? [])
+            .Select(scope => TryGetFullPath(scope.RootPath))
+            .Any(root => root is not null && IsPathWithin(root, context.File));
+        var useProspectiveAlbumRoot = context.Plan.Config.ManualDestinationFolderId is > 0
+            && !belongsToConfiguredDestination;
+        var albumRoot = useProspectiveAlbumRoot
+            ? ResolveAlbumRootDirectory(context.File, TryResolveProspectiveAlbumDirectory(context, track))
+                ?? currentAlbumRoot
+            : currentAlbumRoot;
+        albumRoot ??= releaseContext?.AlbumRoot;
+        var destination = albumRoot is null
+            ? default
+            : ResolveDestinationLibraryScope(context, albumRoot);
+        var albumRelativePath = albumRoot is null
+            ? null
+            : BuildAlbumRelativePath(destination.RootPath, albumRoot);
+        var folderKey = AlbumIdentity.BuildFolderScopedKey(destination.Scope, albumRelativePath);
+        // External files may contain stale album tags or several unrelated releases in
+        // one staging directory. Consensus must follow the verified selected release.
+        var externalRelease = IsManualEnrichment(context.Plan.Config);
+        var key = externalRelease
+            ? AlbumIdentity.BuildScopedEditionAwareKey(context.Plan.TargetPath, albumArtist, track.Album)
+            : folderKey ?? releaseContext?.ReleaseKey;
+        return (key, albumRoot, albumRelativePath, externalRelease);
+    }
+
     /// <summary>
     /// Folder-level flattening: once one platform establishes the album wording for a
     /// folder, every later platform pass for files in that folder adopts it (same
     /// core + edition), so the last-matching platform can no longer vary the album
     /// title, album artist or date per file.
     /// </summary>
-    private void ApplyFolderAlbumIdentity(
+    private static void ApplyFolderAlbumIdentity(
         AutoTagFileRunContext context,
         AutoTagAudioInfo sourceInfo,
         AutoTagTrack track,
@@ -669,10 +697,12 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
                     .Concat(ResolveOtherValues(track, "MUSICBRAINZ_RELEASE_GROUP_ID"))
                     .Append(track.ReleaseGroupId))
             : null;
-        var releaseId = !string.IsNullOrWhiteSpace(payload.ReleaseId)
-            && IsPlatformReleaseIdShapeValid(providerId, payload.ReleaseId!)
-                ? payload.ReleaseId!.Trim()
-                : null;
+        string? releaseId = null;
+        if (!string.IsNullOrWhiteSpace(payload.ReleaseId)
+            && IsPlatformReleaseIdShapeValid(providerId, payload.ReleaseId))
+        {
+            releaseId = payload.ReleaseId.Trim();
+        }
 
         var providerIdentity = new ProviderAlbumIdentity(albumId, releaseId, albumArtistId);
         var identity = NormalizeSharedAlbumIdentity(new AlbumIdentity(
@@ -881,7 +911,7 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
         return BuildMajorityAlbumIdentity(identities);
     }
 
-    private static AlbumIdentity BuildMajorityAlbumIdentity(IReadOnlyList<AlbumIdentity> identities)
+    private static AlbumIdentity BuildMajorityAlbumIdentity(List<AlbumIdentity> identities)
     {
         if (identities.Count == 0)
         {
@@ -904,8 +934,8 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
     /// Majority vote per provider and album-scoped field. Providers never mix: a value
     /// confirmed for one provider only ever lands in that provider's entry.
     /// </summary>
-    private static IReadOnlyDictionary<string, ProviderAlbumIdentity>? BuildMajorityProviderIdentities(
-        IReadOnlyList<AlbumIdentity> identities)
+    private static Dictionary<string, ProviderAlbumIdentity>? BuildMajorityProviderIdentities(
+        List<AlbumIdentity> identities)
     {
         var providers = identities
             .SelectMany(identity => identity.ProviderIdentities?.Keys ?? Array.Empty<string>())
@@ -946,8 +976,9 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
     private static string? SelectMajority(IEnumerable<string?> values)
     {
         return values
+            .Select(value => value?.Trim())
             .Where(value => !string.IsNullOrWhiteSpace(value))
-            .Select(value => value!.Trim())
+            .OfType<string>()
             .GroupBy(value => value, StringComparer.OrdinalIgnoreCase)
             .OrderByDescending(group => group.Count())
             .ThenBy(group => group.Key, StringComparer.Ordinal)
@@ -960,7 +991,7 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
     /// numeric/opaque shape contract is applied on intake, so a foreign platform's id can
     /// never re-seed its own namespace.
     /// </summary>
-    private static IReadOnlyDictionary<string, ProviderAlbumIdentity>? ReadProviderIdentities(
+    private static Dictionary<string, ProviderAlbumIdentity>? ReadProviderIdentities(
         TagLib.File file,
         string extension)
     {
@@ -971,12 +1002,12 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
             var releaseId = family.CleanupNames
                 .Select(rawName => ReadRawTagValuesAny(file, extension, rawName).FirstOrDefault())
                 .FirstOrDefault(value => !string.IsNullOrWhiteSpace(value));
-            if (string.IsNullOrWhiteSpace(releaseId) || !IsPlatformReleaseIdShapeValid(provider, releaseId!))
+            if (string.IsNullOrWhiteSpace(releaseId) || !IsPlatformReleaseIdShapeValid(provider, releaseId))
             {
                 continue;
             }
 
-            values[provider] = new ProviderAlbumIdentity(null, releaseId!.Trim(), null);
+            values[provider] = new ProviderAlbumIdentity(null, releaseId.Trim(), null);
         }
 
         return values.Count == 0 ? null : values;

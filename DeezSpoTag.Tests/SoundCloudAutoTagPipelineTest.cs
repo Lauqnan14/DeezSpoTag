@@ -271,13 +271,7 @@ public sealed class SoundCloudAutoTagPipelineTest
 
         var logs = new List<string>();
         var outcome = await runner.RunAsync(
-            "job",
-            directory,
-            configPath,
-            _ => { },
-            logs.Add,
-            null,
-            null,
+            new AutoTagRunRequest("job", directory, configPath, _ => { }, logs.Add),
             CancellationToken.None);
 
         Assert.NotNull(outcome);
@@ -412,13 +406,11 @@ public sealed class SoundCloudAutoTagPipelineTest
 
         public IReadOnlyList<SoundCloudTrack> SearchResults { get; init; } = Array.Empty<SoundCloudTrack>();
 
-        public bool ResolveReturnsNull { get; init; }
-
-        public Task<SoundCloudTrack?> ResolveTrackAsync(string url, CancellationToken cancellationToken)
-            => Task.FromResult<SoundCloudTrack?>(ResolveReturnsNull ? null : Track() with { Title = ProviderTitle });
+        public Task<SoundCloudTrack> ResolveTrackAsync(string url, CancellationToken cancellationToken)
+            => Task.FromResult(Track() with { Title = ProviderTitle });
 
         public Task<SoundCloudTrack?> ResolveTrackByIdAsync(string idOrUrn, CancellationToken cancellationToken)
-            => Task.FromResult<SoundCloudTrack?>(ResolveReturnsNull ? null : Track() with { Title = ProviderTitle });
+            => Task.FromResult<SoundCloudTrack?>(Track() with { Title = ProviderTitle });
 
         public Task<SoundCloudSet> ResolveSetAsync(string url, CancellationToken cancellationToken)
             => Task.FromResult(new SoundCloudSet());

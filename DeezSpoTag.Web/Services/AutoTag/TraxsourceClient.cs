@@ -35,9 +35,9 @@ public sealed class TraxsourceClient
         var tracks = new List<TraxsourceTrackInfo>();
         foreach (var track in rows
             .Select(row => TryParseTrackRow(row, out var track) ? track : null)
-            .Where(track => track is not null))
+            .OfType<TraxsourceTrackInfo>())
         {
-            tracks.Add(track!);
+            tracks.Add(track);
         }
 
         return tracks;
@@ -80,6 +80,11 @@ public sealed class TraxsourceClient
             return;
         }
 
+        await ApplyAlbumMetadataAsync(track, albumUrl, cancellationToken);
+    }
+
+    private async Task ApplyAlbumMetadataAsync(TraxsourceTrackInfo track, string albumUrl, CancellationToken cancellationToken)
+    {
         var albumHtml = await _httpClient.GetStringAsync($"https://www.traxsource.com{albumUrl}", cancellationToken);
         var albumDoc = new HtmlDocument();
         albumDoc.LoadHtml(albumHtml);
