@@ -65,6 +65,10 @@ const libraryState = {
     discographyTypeFilter: 'popular',
     discographyTypeTouched: false,
     discographyAvailabilityFilter: 'all',
+    albumMergeSelection: [],
+    albumMergeSelecting: false,
+    albumMergePendingPair: null,
+    albumMergePairToken: 0,
     artistDataReady: { local: false, spotify: false },
     appleExtras: {
         term: '',
@@ -4896,14 +4900,14 @@ function renderSpotifyRelatedArtists(artists) {
 
             const spotifyId = button.dataset.spotifyId;
             if (spotifyId) {
-                globalThis.location.href = `/Artist?id=${encodeURIComponent(spotifyId)}&source=spotify&refresh=1`;
+                globalThis.location.href = `/Artist?id=${encodeURIComponent(spotifyId)}&source=spotify`;
                 return;
             }
 
             const spotifyUrl = button.dataset.spotifyUrl;
             const parsed = spotifyUrlHelpers.parseSpotifyUrl(spotifyUrl || '');
             if (parsed?.type === 'artist' && parsed.id) {
-                globalThis.location.href = `/Artist?id=${encodeURIComponent(parsed.id)}&source=spotify&refresh=1`;
+                globalThis.location.href = `/Artist?id=${encodeURIComponent(parsed.id)}&source=spotify`;
                 return;
             }
 
@@ -7670,6 +7674,131 @@ function resolveDiscographyTypeFilter(albums, currentTypeFilter, availabilityFil
     return currentTypeFilter || 'popular';
 }
 
+function visibleDiscographyAlbums() {
+    const availabilityFilter = libraryState.discographyAvailabilityFilter || 'all';
+    const albums = libraryState.discography || [];
+    const typeFilter = resolveDiscographyTypeFilter(
+        albums, libraryState.discographyTypeFilter || 'popular', availabilityFilter);
+    const filtered = albums.filter((album) => {
+        const section = normalizeDiscographySection(album.discographySection, album.albumGroup, album.releaseType, album.totalTracks || 0);
+        const isPopular = Boolean(album.isPopular) || section === 'popular';
+        const matchesType = typeFilter === 'all'
+            || (typeFilter === 'popular' && isPopular)
+            || (typeFilter === 'albums' && section === 'albums')
+            || (typeFilter === 'singles-eps' && section === 'singles_eps');
+        return matchesType && matchesDiscographyAvailability(album, availabilityFilter);
+    });
+    return { availabilityFilter, typeFilter, albums: filtered };
+}
+
+function albumMergeSelectionContext() {
+    return [albumMergeArtistId(), libraryState.currentFolderId || '',
+        libraryState.discographyAvailabilityFilter || 'all',
+        libraryState.discographyTypeFilter || ''].join('|');
+}
+
+function albumMergeEligibleIds() {
+    const visible = visibleDiscographyAlbums();
+    if (visible.availabilityFilter !== 'in-library') {
+        return new Set();
+    }
+    return new Set(visible.albums
+        .filter(album => album.inLibrary && album.localId
+            && matchesDiscographyAvailability(album, 'in-library'))
+        .map(album => String(album.localId)));
+}
+
+function clearAlbumMergeSelection() {
+    libraryState.albumMergeSelection = [];
+    libraryState.albumMergeSelecting = false;
+    libraryState.albumMergePendingPair = null;
+    libraryState.albumMergePairToken += 1;
+    libraryState.albumMergeOptions = null;
+    libraryState.albumMergePreview = null;
+    updateAlbumMergeToolbar();
+    const modal = document.getElementById('albumMergeModal');
+    if (modal && !modal.classList.contains('hidden')) {
+        closeAlbumMergeModal();
+    }
+}
+
+function reconcileAlbumMergeSelection() {
+    const eligible = albumMergeEligibleIds();
+    const kept = libraryState.albumMergeSelection.filter(id => eligible.has(String(id))).slice(0, 2);
+    if (kept.length !== libraryState.albumMergeSelection.length) {
+        clearAlbumMergeSelection();
+        return;
+    }
+    libraryState.albumMergeSelection = kept;
+    updateAlbumMergeToolbar();
+}
+
+function updateAlbumMergeToolbar() {
+    const button = document.getElementById('albumMergeOpenSelected');
+    if (!button) {
+        return;
+    }
+    const active = (libraryState.discographyAvailabilityFilter || 'all') === 'in-library';
+    const ready = active && libraryState.albumMergeSelection.length === 2;
+    button.hidden = !ready;
+    button.setAttribute('aria-disabled', ready ? 'false' : 'true');
+    document.documentElement.classList.toggle(
+        'album-merge-selecting', Boolean(libraryState.albumMergeSelecting));
+    document.querySelectorAll('[data-album-merge-id]').forEach(control => {
+        const selected = libraryState.albumMergeSelection.includes(String(control.dataset.albumMergeId));
+        control.setAttribute('aria-pressed', selected ? 'true' : 'false');
+        control.classList.toggle('available', Boolean(libraryState.albumMergeSelecting));
+        control.textContent = '✓';
+        const card = control.closest('.album-card');
+        if (card) {
+            card.classList.toggle('is-merge-selected', selected);
+        }
+    });
+}
+
+function toggleAlbumMergeSelection(id) {
+    if ((libraryState.discographyAvailabilityFilter || 'all') !== 'in-library') {
+        return;
+    }
+    const value = String(id);
+    if (!albumMergeEligibleIds().has(value)) {
+        return;
+    }
+    const current = libraryState.albumMergeSelection;
+    if (current.includes(value)) {
+        libraryState.albumMergeSelection = current.filter(entry => entry !== value);
+    } else if (current.length < 2) {
+        libraryState.albumMergeSelection = [...current, value];
+    } else {
+        return;
+    }
+    libraryState.albumMergeSelecting = libraryState.albumMergeSelection.length > 0;
+    libraryState.albumMergePendingPair = null;
+    libraryState.albumMergePairToken += 1;
+    libraryState.albumMergeOptions = null;
+    libraryState.albumMergePreview = null;
+    updateAlbumMergeToolbar();
+}
+
+function openSelectedAlbumMerge() {
+    if (libraryState.albumMergeSelection.length !== 2
+        || (libraryState.discographyAvailabilityFilter || 'all') !== 'in-library') {
+        return;
+    }
+    libraryState.albumMergePendingPair = {
+        context: albumMergeSelectionContext(),
+        ids: [...libraryState.albumMergeSelection],
+        token: ++libraryState.albumMergePairToken
+    };
+    const modal = document.getElementById('albumMergeModal');
+    if (modal) {
+        modal.classList.remove('hidden');
+        modal.setAttribute('aria-hidden', 'false');
+        syncAppModalOpenState();
+    }
+    loadAlbumMergeOptions();
+}
+
 function renderDiscography(filter) {
     if (typeof filter === 'string') {
         // Backward compatibility with previous single-filter calls.
@@ -7680,20 +7809,8 @@ function renderDiscography(filter) {
         return;
     }
 
-    const availabilityFilter = libraryState.discographyAvailabilityFilter || 'all';
-    const albums = libraryState.discography || [];
-    const typeFilter = resolveDiscographyTypeFilter(albums, libraryState.discographyTypeFilter || 'popular', availabilityFilter);
+    const { availabilityFilter, typeFilter, albums: filtered } = visibleDiscographyAlbums();
     libraryState.discographyTypeFilter = typeFilter;
-    const filtered = albums.filter((album) => {
-        const section = normalizeDiscographySection(album.discographySection, album.albumGroup, album.releaseType, album.totalTracks || 0);
-        const isPopular = Boolean(album.isPopular) || section === 'popular';
-        const matchesType = typeFilter === 'all'
-            || (typeFilter === 'popular' && isPopular)
-            || (typeFilter === 'albums' && section === 'albums')
-            || (typeFilter === 'singles-eps' && section === 'singles_eps');
-        const matchesAvailability = matchesDiscographyAvailability(album, availabilityFilter);
-        return matchesType && matchesAvailability;
-    });
 
     if (!filtered.length) {
         const msg = (typeFilter === 'all' || typeFilter === 'popular') && availabilityFilter === 'all'
@@ -7706,6 +7823,15 @@ function renderDiscography(filter) {
     grid.innerHTML = filtered
         .map((album) => renderDiscographyAlbumCard(album, availabilityFilter))
         .join('');
+
+    reconcileAlbumMergeSelection();
+    grid.querySelectorAll('[data-album-merge-id]').forEach(control => {
+        control.addEventListener('click', (event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            toggleAlbumMergeSelection(control.dataset.albumMergeId);
+        });
+    });
 
     grid.querySelectorAll('[data-album-id]').forEach(card => {
         card.addEventListener('click', () => {
@@ -7790,11 +7916,16 @@ function renderDiscographyAlbumCard(album, availabilityFilter) {
     const subtitleParts = [releaseLabel, year ? String(year) : ''].filter(Boolean);
     const subtitleMarkup = subtitleParts.length ? `<div class="album-subtitle">${escapeHtml(subtitleParts.join(' • '))}</div>` : '';
     const dataAttrs = buildDiscographyCardDataAttrs(album, availabilityFilter, isPartiallyDownloaded);
+    const mergeSelectable = availabilityFilter === 'in-library' && album.inLibrary && Boolean(album.localId);
+    const mergeControl = mergeSelectable ? `
+                <button type="button" class="album-merge-select" data-album-merge-id="${escapeHtml(String(album.localId))}"
+                    aria-label="Select ${escapeHtml(album.title)} for album edition merge" aria-pressed="false">✓</button>` : '';
     return `
         <div class="album-card ds-tile${album.inLibrary ? ' in-library' : ''}"${dataAttrs}>
             <div class="album-card__artwork">
                 ${coverMarkup}
                 ${badgeMarkup}
+                ${mergeControl}
             </div>
             ${titleMarkup}
             ${subtitleMarkup}
@@ -7831,6 +7962,7 @@ function initDiscographyFilters() {
         }
         const group = chip.dataset.filterGroup || 'type';
         const value = chip.dataset.filter || 'all';
+        clearAlbumMergeSelection();
         if (group === 'availability') {
             libraryState.discographyAvailabilityFilter = value;
         } else {
@@ -7881,17 +8013,27 @@ async function queueAlbumDownloads(tracks) {
     const destinationFolderId = destinationRaw ? Number(destinationRaw) : null;
 
     const { intents, linkedTrackCount } = collectAlbumQueueIntents(tracks);
-    const counts = await requestAlbumQueueIntents(intents, destinationFolderId);
+    const result = await requestAlbumQueueIntents(intents, destinationFolderId);
     const unsupported = Math.max(0, tracks.length - linkedTrackCount);
-    const summary = buildAlbumQueueSummary(counts, unsupported);
 
-    if (!summary) {
+    // Pages supply structured results only. The shared client interprets them, counts queue items,
+    // chooses the wording/severity and owns the single View Downloads confirmation.
+    const presenter = globalThis.DeezSpoTagDownload?.presentQueueResults;
+    if (typeof presenter !== 'function') {
         showToast('No tracks were queued.', true);
         return;
     }
-    // The summary owns the action's severity: an outcome where nothing was actually queued is a
-    // warning, not a success, and matches the shared client's policy for all-skipped batches.
-    showToast(summary, counts.queuedCount <= 0);
+    const outcome = result && typeof result === 'object' ? { ...result } : {};
+    if (unsupported > 0) {
+        outcome.skipped = (Number(outcome.skipped) || 0) + unsupported;
+    }
+    // Carry the source so Apple's off/merged preference can gate the shared message.
+    const source = String(intents?.[0]?.sourceService || '').trim().toLowerCase();
+    presenter.call(globalThis.DeezSpoTagDownload, [outcome], {
+        engine: source,
+        sourceService: source,
+        linkType: source
+    });
 }
 
 function collectAlbumQueueIntents(tracks) {
@@ -7911,9 +8053,9 @@ function collectAlbumQueueIntents(tracks) {
 
 async function requestAlbumQueueIntents(intents, destinationFolderId) {
     if (!Array.isArray(intents) || intents.length === 0) {
-        return { queuedCount: 0, deferredCount: 0, skippedCount: 0 };
+        return {};
     }
-    const result = await fetchJson('/api/download/intent', {
+    return fetchJson('/api/download/intent', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -7922,20 +8064,6 @@ async function requestAlbumQueueIntents(intents, destinationFolderId) {
             intents
         })
     });
-    return {
-        queuedCount: Array.isArray(result?.queued) ? result.queued.length : 0,
-        deferredCount: Number.isFinite(result?.deferredCount) ? result.deferredCount : 0,
-        skippedCount: Number.isFinite(result?.skipped) ? result.skipped : 0
-    };
-}
-
-function buildAlbumQueueSummary({ queuedCount, deferredCount, skippedCount }, unsupported) {
-    return [
-        queuedCount > 0 ? `Queued ${queuedCount}` : null,
-        deferredCount > 0 ? `deferred ${deferredCount}` : null,
-        skippedCount > 0 ? `skipped ${skippedCount}` : null,
-        unsupported > 0 ? `unlinked ${unsupported}` : null
-    ].filter(Boolean).join(' | ');
 }
 
 function buildAlbumTrackBaseIntent(track) {
@@ -11683,3 +11811,395 @@ function startLibraryRefreshIntervals(shouldLoadAnalysis, shouldLoadScanStatus) 
         scheduleScanStatusPoll(policy.scanStatusActiveMs);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Manual album-edition merge (Artist's Library page)
+// ---------------------------------------------------------------------------
+
+function albumMergeArtistId() {
+    return document.querySelector('[data-artist-id]')?.dataset.artistId || '';
+}
+
+function albumMergeSelectedChannel() {
+    const checked = document.querySelector('input[name="albumMergeChannel"]:checked');
+    return checked?.value === 'atmos' ? 'atmos' : 'stereo';
+}
+
+function albumMergeSetStatus(message, isError) {
+    const status = document.getElementById('albumMergeStatus');
+    if (!status) {
+        return;
+    }
+    status.textContent = message || '';
+    status.style.color = isError ? 'var(--danger-color, #f87171)' : '';
+}
+
+function openAlbumMergeModal() {
+    const modal = document.getElementById('albumMergeModal');
+    if (!modal) {
+        return;
+    }
+    modal.classList.remove('hidden');
+    modal.setAttribute('aria-hidden', 'false');
+    syncAppModalOpenState();
+    if (!libraryState.albumMergeOptions) {
+        loadAlbumMergeOptions();
+    }
+}
+
+function closeAlbumMergeModal() {
+    const modal = document.getElementById('albumMergeModal');
+    if (!modal) {
+        return;
+    }
+    modal.classList.add('hidden');
+    modal.setAttribute('aria-hidden', 'true');
+    syncAppModalOpenState();
+}
+
+async function loadAlbumMergeOptions() {
+    const artistId = albumMergeArtistId();
+    const pending = libraryState.albumMergePendingPair;
+    if (!artistId || !pending || pending.context !== albumMergeSelectionContext()) {
+        albumMergeSetStatus('Select two local editions under In Library first.', true);
+        return;
+    }
+    const token = libraryState.albumMergePairToken;
+    albumMergeSetStatus('Loading local editions…');
+    try {
+        const folderId = resolveLibraryScopeFolderIdForNavigation();
+        const options = await fetchJson(`/api/library/album-merge/${encodeURIComponent(artistId)}/options${folderId ? `?folderId=${encodeURIComponent(folderId)}` : ''}`);
+        // A delayed response after deselection, filter change or navigation is discarded.
+        if (token !== libraryState.albumMergePairToken
+            || pending.context !== albumMergeSelectionContext()
+            || !libraryState.albumMergePendingPair) {
+            return;
+        }
+        libraryState.albumMergeOptions = options;
+        renderAlbumMergeSelects(options);
+        const [firstId, secondId] = pending.ids.map(Number);
+        const pair = (options.suggestedPairs || []).find(candidate =>
+            (Number(candidate.firstAlbumId) === firstId && Number(candidate.secondAlbumId) === secondId)
+            || (Number(candidate.firstAlbumId) === secondId && Number(candidate.secondAlbumId) === firstId));
+        const winnerId = pair?.recommendedWinnerAlbumId || Number(pending.ids[0]);
+        const sourceId = winnerId === Number(pending.ids[0]) ? Number(pending.ids[1]) : Number(pending.ids[0]);
+        setSelectValue('albumMergeWinner', winnerId);
+        setSelectValue('albumMergeSource', sourceId);
+        updateAlbumMergeRecommendation();
+        albumMergeSetStatus('');
+    } catch (error) {
+        if (token !== libraryState.albumMergePairToken) {
+            return;
+        }
+        libraryState.albumMergeOptions = { albums: [], suggestedPairs: [] };
+        renderAlbumMergeSelects(libraryState.albumMergeOptions);
+        albumMergeSetStatus(error?.message || 'Could not load album editions.', true);
+    }
+}
+
+function setSelectValue(id, value) {
+    const select = document.getElementById(id);
+    if (select && value != null && String(value)) {
+        select.value = String(value);
+    }
+}
+
+function albumMergeOptionLabel(album) {
+    const official = album.officialTrackCount != null
+        ? `${album.officialTrackCount} official tracks`
+        : 'official total unknown';
+    return `${album.title} — ${official} · ${album.localStereoTrackCount} stereo / ${album.localAtmosTrackCount} Atmos local`;
+}
+
+function renderAlbumMergeSelects(options) {
+    const winner = document.getElementById('albumMergeWinner');
+    const source = document.getElementById('albumMergeSource');
+    if (!winner || !source) {
+        return;
+    }
+    const pending = libraryState.albumMergePendingPair;
+    const pairIds = pending && pending.context === albumMergeSelectionContext()
+        ? pending.ids.map(Number) : null;
+    const albums = (options?.albums || []).filter(album =>
+        !pairIds || pairIds.includes(Number(album.albumId)));
+    const markup = albums.map(album =>
+        `<option value="${escapeHtml(String(album.albumId))}">${escapeHtml(albumMergeOptionLabel(album))}</option>`
+    ).join('');
+    winner.innerHTML = markup;
+    source.innerHTML = markup;
+}
+
+function updateAlbumMergeRecommendation() {
+    const target = document.getElementById('albumMergeRecommendation');
+    if (!target) {
+        return;
+    }
+    const options = libraryState.albumMergeOptions;
+    const winnerId = Number(document.getElementById('albumMergeWinner')?.value || 0);
+    const sourceId = Number(document.getElementById('albumMergeSource')?.value || 0);
+    if (!options || !winnerId || !sourceId) {
+        target.textContent = 'Select two local editions to merge.';
+        return;
+    }
+    const pair = (options.suggestedPairs || []).find(candidate =>
+        (candidate.firstAlbumId === winnerId && candidate.secondAlbumId === sourceId)
+        || (candidate.firstAlbumId === sourceId && candidate.secondAlbumId === winnerId));
+    const winner = (options.albums || []).find(album => album.albumId === winnerId);
+    const channel = albumMergeSelectedChannel();
+    let message = `Keeping: ${winner?.title || 'selected edition'} (${channel}). Only ${channel} files are moved.`;
+    if (pair?.recommendedWinnerAlbumId && pair.recommendedWinnerAlbumId !== winnerId) {
+        const suggested = (options.albums || []).find(album => album.albumId === pair.recommendedWinnerAlbumId);
+        message += ` Suggested by official track count: ${suggested?.title || 'other edition'}. ${pair.recommendationReason || ''}`;
+    } else if (pair?.recommendationReason) {
+        message += ` ${pair.recommendationReason}`;
+    }
+    target.textContent = message;
+}
+
+function buildAlbumMergeSelection() {
+    const selection = {
+        artistId: Number(albumMergeArtistId()),
+        winnerAlbumId: Number(document.getElementById('albumMergeWinner')?.value || 0),
+        sourceAlbumId: Number(document.getElementById('albumMergeSource')?.value || 0),
+        channel: albumMergeSelectedChannel(),
+        overlapPolicy: document.getElementById('albumMergeOverlap')?.value || 'keep-both'
+    };
+    const folderId = resolveLibraryScopeFolderIdForNavigation();
+    if (folderId) selection.folderId = folderId;
+    return selection;
+}
+
+async function previewAlbumMerge() {
+    const selection = buildAlbumMergeSelection();
+    if (!selection.artistId || !selection.winnerAlbumId || !selection.sourceAlbumId
+        || selection.winnerAlbumId === selection.sourceAlbumId) {
+        albumMergeSetStatus('Select two different editions.', true);
+        return;
+    }
+    const pending = libraryState.albumMergePendingPair;
+    if (!pending || pending.context !== albumMergeSelectionContext()
+        || pending.ids.map(Number).sort().join(',')
+            !== [selection.winnerAlbumId, selection.sourceAlbumId].sort().join(',')) {
+        albumMergeSetStatus('The selected pair changed. Select two editions again.', true);
+        return;
+    }
+    const token = libraryState.albumMergePairToken;
+    updateAlbumMergeRecommendation();
+    albumMergeSetStatus('Building merge preview…');
+    try {
+        const preview = await fetchJson('/api/library/album-merge/preview', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(selection)
+        });
+        if (token !== libraryState.albumMergePairToken
+            || pending.context !== albumMergeSelectionContext()
+            || !libraryState.albumMergePendingPair) {
+            return;
+        }
+        libraryState.albumMergePreview = preview;
+        renderAlbumMergePreview(preview);
+        const apply = document.getElementById('applyAlbumMerge');
+        if (apply) {
+            apply.disabled = !preview.canApply;
+        }
+        albumMergeSetStatus(preview.canApply
+            ? `Preview ready: ${preview.moves.length} track(s) to move, ${preview.overlaps.length} Dedupe decision(s).`
+            : 'This merge cannot be applied yet.', !preview.canApply);
+    } catch (error) {
+        if (token !== libraryState.albumMergePairToken) {
+            return;
+        }
+        libraryState.albumMergePreview = null;
+        renderAlbumMergePreview(null);
+        albumMergeSetStatus(error?.message || 'Could not build the merge preview.', true);
+    }
+}
+
+function renderAlbumMergePreview(preview) {
+    const container = document.getElementById('albumMergePreview');
+    if (!container) {
+        return;
+    }
+    if (!preview) {
+        container.innerHTML = '';
+        return;
+    }
+    const blocks = [];
+    if (preview.blockers?.length) {
+        blocks.push(`<details class="album-merge-blockers"><summary>Merge blocked (${preview.blockers.length})</summary><ul>${preview.blockers.map(blocker => `<li>${escapeHtml(blocker)}</li>`).join('')}</ul></details>`);
+    }
+    if (preview.winnerOverridden) {
+        blocks.push('<p class="album-merge-recommendation">You chose an edition other than the one with more official tracks.</p>');
+    }
+
+    // Two aligned edition columns: every matched recording shows the source value beside
+    // the intended kept-edition value. Only readable names are shown here; absolute paths
+    // stay in the technical move/exclusion details below.
+    if (preview.comparisons?.length) {
+        const editionCell = (side, row) => `
+            <strong>${escapeHtml(side === 'source' ? row.sourceTitle : row.keptTitle)}</strong>
+            <small>${escapeHtml(side === 'source' ? row.sourceFileLabel : row.keptFileLabel)}</small>
+            <small>disc ${escapeHtml(side === 'source' ? row.sourceDisc ?? 1 : row.keptDisc ?? 1)}, track ${escapeHtml(side === 'source' ? row.sourceTrackNo ?? 0 : row.keptTrackNo ?? 0)}</small>
+            <small>Album: ${escapeHtml(side === 'source' ? row.sourceAlbum : row.keptAlbum)}</small>
+            <small>Artist: ${escapeHtml(side === 'source' ? row.sourceArtist : row.keptArtist)}</small>
+            <small>Album IDs: ${escapeHtml(side === 'source' ? row.sourceAlbumIds : row.keptAlbumIds)}</small>
+            <small>Release: ${escapeHtml(side === 'source' ? row.sourceRelease : row.keptRelease)}</small>
+            <small>Totals: ${escapeHtml(side === 'source' ? row.sourceTotals : row.keptTotals)}</small>
+            <small>Artwork: ${escapeHtml(side === 'source' ? row.sourceArtwork : row.keptArtwork)}</small>
+            ${side === 'kept' ? `<small>Intended: ${escapeHtml(row.intendedFolder)} / ${escapeHtml(row.intendedFilename)}</small>` : ''}`;
+        const rows = preview.comparisons.map(row => `
+            <tr>
+                <td>${editionCell('source', row)}</td>
+                <td>${editionCell('kept', row)}</td>
+            </tr>`).join('');
+        blocks.push(`<details class="album-merge-columns" open><summary>Reviewed edition comparison</summary>
+            <table class="album-merge-comparison"><thead><tr><th>Source</th><th>Kept</th></tr></thead>
+            <tbody>${rows}</tbody></table></details>`);
+    }
+    if (preview.unverifiedRecordings?.length) {
+        blocks.push(`<details><summary>Recordings without a validated kept-edition position (${preview.unverifiedRecordings.length})</summary><ul>${preview.unverifiedRecordings.map(title =>
+            `<li>${escapeHtml(title)}</li>`
+        ).join('')}</ul></details>`);
+    }
+    if (preview.moves.length) {
+        blocks.push(`<details><summary>Files to move (${preview.moves.length})</summary><ul>${preview.moves.map(move =>
+            `<li><strong>${escapeHtml(move.title)}</strong><small>${escapeHtml(move.sourcePath)} → ${escapeHtml(move.destinationPath)}${move.assignedTrackNo && move.assignedTrackNo !== move.trackNo ? ` · track ${move.assignedTrackNo}` : ''}</small></li>`
+        ).join('')}</ul></details>`);
+    }
+    if (preview.overlaps.length) {
+        blocks.push(`<details><summary>Dedupe decisions (${preview.overlaps.length})</summary><ul>${preview.overlaps.map(overlap =>
+            `<li><strong>${escapeHtml(overlap.title)}</strong><small>${escapeHtml(overlap.resolution)}</small></li>`
+        ).join('')}</ul></details>`);
+    }
+    if (preview.exclusions.length) {
+        blocks.push(`<details><summary>Excluded files (${preview.exclusions.length})</summary><ul>${preview.exclusions.map(exclusion =>
+            `<li>${escapeHtml(exclusion.reason)}<small>${escapeHtml(exclusion.path)}</small></li>`
+        ).join('')}</ul></details>`);
+    }
+    container.innerHTML = blocks.join('');
+}
+
+async function applyAlbumMerge() {
+    const preview = libraryState.albumMergePreview;
+    if (!preview?.fingerprint || !preview.canApply) {
+        albumMergeSetStatus('Preview the merge before applying it.', true);
+        return;
+    }
+    const pending = libraryState.albumMergePendingPair;
+    if (!pending || pending.context !== albumMergeSelectionContext()
+        || pending.token !== libraryState.albumMergePairToken) {
+        albumMergeSetStatus('The selected pair changed. Preview the merge again.', true);
+        libraryState.albumMergePreview = null;
+        renderAlbumMergePreview(null);
+        return;
+    }
+    albumMergeSetStatus('Applying merge…');
+    try {
+        const result = await fetchJson('/api/library/album-merge/apply', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ preview: buildAlbumMergeSelection(), fingerprint: preview.fingerprint })
+        });
+        libraryState.albumMergeOperationId = result.operationId;
+        const retry = document.getElementById('retryAlbumMergeEnhancement');
+        if (retry) {
+            retry.hidden = false;
+        }
+        const recover = document.getElementById('recoverAlbumMerge');
+        if (recover) {
+            recover.hidden = result.phase !== 'recovery_required' && result.status !== 'recovery_required';
+        }
+        const apply = document.getElementById('applyAlbumMerge');
+        if (apply) {
+            apply.disabled = true;
+        }
+        const jobs = result.enhancementJobIds || [];
+        const phaseNote = result.phase === 'recovery_required'
+            ? ' The operation needs recovery before it is complete.'
+            : '';
+        albumMergeSetStatus(`Moved ${result.filesMoved} track(s). ${jobs.length ? `Enhancement started (${jobs.length} job(s)).` : 'Enhancement was not submitted.'}${result.errors?.length ? ` ${result.errors.length} issue(s) reported.` : ''}${phaseNote}`);
+        showToast(result.phase === 'recovery_required' ? 'Album merge needs recovery.' : 'Album editions merged.', result.phase === 'recovery_required');
+        const artistId = albumMergeArtistId();
+        if (artistId) {
+            await loadAlbums(artistId);
+        }
+        libraryState.albumMergeOptions = null;
+        libraryState.albumMergePreview = null;
+    } catch (error) {
+        albumMergeSetStatus(error?.message || 'The merge could not be applied.', true);
+    }
+}
+
+async function retryAlbumMergeEnhancement() {
+    const operationId = libraryState.albumMergeOperationId;
+    if (!operationId) {
+        return;
+    }
+    albumMergeSetStatus('Retrying enhancement…');
+    try {
+        const result = await fetchJson(`/api/library/album-merge/${encodeURIComponent(operationId)}/retry-enhancement`, {
+            method: 'POST'
+        });
+        albumMergeSetStatus(`Enhancement retry submitted ${result.enhancementJobIds?.length || 0} job(s).`);
+    } catch (error) {
+        albumMergeSetStatus(error?.message || 'Enhancement retry failed.', true);
+    }
+}
+
+async function recoverAlbumMerge() {
+    const operationId = libraryState.albumMergeOperationId;
+    if (!operationId) {
+        return;
+    }
+    albumMergeSetStatus('Resuming the reviewed merge plan…');
+    try {
+        const result = await fetchJson(`/api/library/album-merge/${encodeURIComponent(operationId)}/recover`, {
+            method: 'POST'
+        });
+        libraryState.albumMergeOperationId = result.operationId;
+        const recover = document.getElementById('recoverAlbumMerge');
+        if (recover) {
+            recover.hidden = result.phase !== 'recovery_required' && result.status !== 'recovery_required';
+        }
+        albumMergeSetStatus(result.phase === 'recovery_required'
+            ? `Recovery is still required: ${(result.errors || []).join(' ') || 'conflicting files remain.'}`
+            : `Recovery complete. ${result.filesMoved} track(s) at the reviewed destination.`);
+        const artistId = albumMergeArtistId();
+        if (artistId) {
+            await loadAlbums(artistId);
+        }
+    } catch (error) {
+        albumMergeSetStatus(error?.message || 'Recovery failed.', true);
+    }
+}
+
+function initAlbumMergeUI() {
+    const open = document.getElementById('albumMergeOpenSelected');
+    if (!open || open.dataset.bound === 'true') {
+        return;
+    }
+    open.dataset.bound = 'true';
+    open.addEventListener('click', openSelectedAlbumMerge);
+    document.querySelectorAll('[data-close-album-merge]').forEach(element => {
+        element.addEventListener('click', closeAlbumMergeModal);
+    });
+    ['albumMergeWinner', 'albumMergeSource', 'albumMergeOverlap'].forEach(id => {
+        document.getElementById(id)?.addEventListener('change', updateAlbumMergeRecommendation);
+    });
+    document.querySelectorAll('input[name="albumMergeChannel"]').forEach(input => {
+        input.addEventListener('change', updateAlbumMergeRecommendation);
+    });
+    document.getElementById('previewAlbumMerge')?.addEventListener('click', previewAlbumMerge);
+    document.getElementById('applyAlbumMerge')?.addEventListener('click', applyAlbumMerge);
+    document.getElementById('retryAlbumMergeEnhancement')?.addEventListener('click', retryAlbumMergeEnhancement);
+    document.getElementById('recoverAlbumMerge')?.addEventListener('click', recoverAlbumMerge);
+}
+
+(function bindAlbumMergeOnLoad() {
+    if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', initAlbumMergeUI, { once: true });
+    } else {
+        initAlbumMergeUI();
+    }
+})();

@@ -74,6 +74,37 @@ public sealed class EnhancementMultiSectionRunTest
     }
 
     [Fact]
+    public void AlbumMergeEnhancement_IsScopedAndFullyOverwritesParticipatingFiles()
+    {
+        var root = AppContext.BaseDirectory;
+        string Read(string relative) => File.ReadAllText(Path.Combine(root, "../../../../DeezSpoTag.Web/" + relative));
+
+        var launcher = Read("Services/AutoTagAliasEnhancementLauncher.cs");
+        Assert.Contains("StartForAlbumMergeAsync", launcher, StringComparison.Ordinal);
+        Assert.Contains("RunIntentAlbumMerge", launcher, StringComparison.Ordinal);
+        Assert.Contains("configNode[AutoTagLiterals.OverwriteKey] = true", launcher, StringComparison.Ordinal);
+        Assert.Contains("configNode[\"saveArtwork\"] = true", launcher, StringComparison.Ordinal);
+        Assert.Contains("LocalAutoTagRunner.AllSupportedTagKeys()", launcher, StringComparison.Ordinal);
+        Assert.DoesNotContain("configNode[\"preserveAlbumIdentity\"] = true", launcher, StringComparison.Ordinal);
+        Assert.Contains("mergeFolderUniformity[\"runDedupe\"] = false", launcher, StringComparison.Ordinal);
+        Assert.Contains("mergeFolderUniformity[\"keepBothOnUnresolvedConflicts\"] = true", launcher, StringComparison.Ordinal);
+        Assert.Contains("RequiredMergeFeatures", launcher, StringComparison.Ordinal);
+
+        var tags = Read("Services/AutoTag/LocalAutoTagRunner.AutoTagTags.cs");
+        Assert.Contains("AllSupportedTagKeys()", tags, StringComparison.Ordinal);
+
+        var jobLifecycle = Read("Services/AutoTagService.JobLifecycle.cs");
+        Assert.Contains("RunIntentAlbumMerge", jobLifecycle, StringComparison.Ordinal);
+        var runIntent = Read("Services/AutoTagService.RunIntent.cs");
+        Assert.Contains("AutoTagLiterals.RunIntentAlbumMerge => true", runIntent, StringComparison.Ordinal);
+        var guards = Read("Services/AutoTag/LocalAutoTagRunner.OverwriteGuards.cs");
+        Assert.Contains("config.PreserveAlbumIdentity", guards, StringComparison.Ordinal);
+        Assert.Contains("SupportedTag.Album", guards, StringComparison.Ordinal);
+        var nested = Read("Services/AutoTag/LocalAutoTagRunner.NestedTypes.cs");
+        Assert.Contains("public bool PreserveAlbumIdentity { get; set; }", nested, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void EnhancementStart_AcceptsMoreThanOneSection()
     {
         var source = ReadController();
@@ -987,7 +1018,10 @@ public sealed class EnhancementMultiSectionRunTest
         Assert.Contains("activityState: \"fetchingSidecars\"", workflows, StringComparison.Ordinal);
         Assert.Contains("_coverMaintenanceService.PlanAsync", workflows, StringComparison.Ordinal);
         Assert.Contains("lock (job)", workflows, StringComparison.Ordinal);
-        Assert.Contains("updateTrackIndex: false", autoTagService, StringComparison.Ordinal);
+        // The broad post-enhancement refresh must never fan out to Plex automatically; the
+        // committed route refreshes non-Plex services only and leaves Plex to the durable
+        // destination-scoped outbox.
+        Assert.Contains("!string.Equals(service, \"plex\", StringComparison.OrdinalIgnoreCase)", autoTagService, StringComparison.Ordinal);
         Assert.DoesNotContain("job.TotalItems = job.TargetUsable;\n        }", workflows, StringComparison.Ordinal);
     }
 

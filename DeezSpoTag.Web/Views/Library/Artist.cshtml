@@ -239,6 +239,7 @@
                                 <button class="filter-chip" data-filter-group="availability" data-filter="in-library" type="button">In Library</button>
                                 <button class="filter-chip" data-filter-group="availability" data-filter="missing" type="button">Missing</button>
                             </div>
+                            <button type="button" class="action-btn action-btn-sm" id="albumMergeOpenSelected" hidden>Merge</button>
                         </div>
                     </div>
                     <div class="album-grid neo-grid strip wrap-grid artist-grid-7" id="discographyGrid"></div>
@@ -303,6 +304,97 @@
         </section>
     </main>
 
+</div>
+
+<style>
+    .album-card__artwork { position: relative; }
+    .album-card__artwork { position: relative; }
+    .album-merge-select { position: absolute; top: 8px; left: 8px; z-index: 3; width: 28px; height: 28px; padding: 0; border-radius: 50%; border: 2px solid var(--border-color, #334155); background: rgba(15,23,42,.85); color: transparent; font-size: 15px; line-height: 1; font-weight: 700; display: grid; place-items: center; cursor: pointer; opacity: 0; pointer-events: none; }
+    .album-card:hover .album-merge-select, .album-merge-select:hover, .album-merge-select:focus-visible, .album-merge-select.available, .album-merge-select[aria-pressed="true"] { opacity: 1; pointer-events: auto; }
+    .album-merge-select:focus-visible { outline: 2px solid var(--accent-color, #60a5fa); outline-offset: 2px; }
+    .album-merge-select[aria-pressed="true"] { background: var(--accent-color, #2563eb); border-color: var(--accent-color, #2563eb); color: #fff; }
+    .album-card.is-merge-selected { border-color: var(--accent-color, #2563eb); box-shadow: inset 0 0 0 1px var(--accent-color, #2563eb); }
+    @@media (hover: none) { .album-merge-select { opacity: 1; pointer-events: auto; } }
+    /* Watchlist owns the panel/section styling; merge only adds review-specific layout. */
+    .app-modal-dialog.album-merge-settings-modal { grid-template-rows: auto minmax(0, 1fr) auto; overflow: hidden; }
+    .album-merge-settings-modal .app-modal-body { min-width: 0; }
+    .album-merge-field { display: grid; gap: 6px; min-width: 0; }
+    .album-merge-field .form-control { width: 100%; min-width: 0; }
+    .album-merge-recommendation { margin: 0; font-size: 0.85rem; overflow-wrap: anywhere; }
+    .album-merge-channels { display: flex; flex-wrap: wrap; gap: 18px; }
+    .album-merge-channels label { display: flex; align-items: center; gap: 8px; }
+    .album-merge-preview { display: grid; gap: 10px; min-width: 0; }
+    .album-merge-preview:empty, .album-merge-status:empty { display: none; }
+    .album-merge-preview summary { cursor: pointer; font-weight: 600; }
+    .album-merge-preview ul { margin: 10px 0 0; padding-left: 20px; }
+    .album-merge-preview li { margin-bottom: 8px; overflow-wrap: anywhere; }
+    .album-merge-preview small { display: block; color: var(--text-muted); overflow-wrap: anywhere; }
+    .album-merge-comparison { width: 100%; border-collapse: collapse; margin-top: 8px; }
+    .album-merge-comparison th, .album-merge-comparison td { padding: 8px 10px; vertical-align: top; text-align: left; border-bottom: 1px solid var(--border-color, #333); }
+    .album-merge-comparison th { font-weight: 600; }
+    .album-merge-comparison td:first-child { width: 50%; }
+    .album-merge-comparison small { margin-top: 2px; }
+    .album-merge-blockers > summary { color: var(--danger-color, #f87171); }
+    .album-merge-footer { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 10px; }
+    .album-merge-status { font-size: 0.85rem; overflow-wrap: anywhere; }
+
+</style>
+
+<div id="albumMergeModal" class="app-modal hidden">
+    <div class="app-modal-backdrop" data-close-album-merge></div>
+    <div class="app-modal-dialog playlist-settings-modal album-merge-settings-modal" role="dialog" aria-modal="true" aria-labelledby="albumMergeTitle">
+        <div class="app-modal-header">
+            <h3 id="albumMergeTitle" class="app-modal-title">Merge album editions</h3>
+            <button type="button" class="app-modal-close" data-close-album-merge aria-label="Close">×</button>
+        </div>
+        <div class="app-modal-body">
+            <div class="playlist-settings-panel watchlist-playlist-settings">
+                <section class="playlist-settings-section">
+                    <div class="playlist-settings-section-title">Selected editions</div>
+                    <div class="album-merge-field">
+                        <label for="albumMergeWinner">Edition to keep</label>
+                        <select class="form-control" id="albumMergeWinner"></select>
+                    </div>
+                    <div class="album-merge-field">
+                        <label for="albumMergeSource">Edition to merge from</label>
+                        <select class="form-control" id="albumMergeSource"></select>
+                    </div>
+                    <p id="albumMergeRecommendation" class="album-merge-recommendation">Loading local editions…</p>
+                </section>
+                <section class="playlist-settings-section">
+                    <div class="playlist-settings-section-title">Audio channel</div>
+                    <div class="album-merge-channels">
+                        <label><input type="radio" name="albumMergeChannel" value="stereo" checked /> Stereo</label>
+                        <label><input type="radio" name="albumMergeChannel" value="atmos" /> Atmos</label>
+                    </div>
+                    <div class="playlist-settings-intro">Only files in the selected audio channel are moved.</div>
+                </section>
+                <section class="playlist-settings-section">
+                    <div class="album-merge-field">
+                        <label for="albumMergeOverlap">Dedupe</label>
+                        <select class="form-control" id="albumMergeOverlap" aria-describedby="albumMergeDedupeHelp">
+                            <option value="keep-both">Keep both copies</option>
+                            <option value="skip-loser">Keep the kept edition’s copy</option>
+                        </select>
+                    </div>
+                    <div id="albumMergeDedupeHelp" class="playlist-settings-intro">Matching copies are left in place. Only unique tracks are moved; nothing is deleted. Review each Dedupe decision in the preview.</div>
+                </section>
+                <section class="playlist-settings-section">
+                    <div class="playlist-settings-section-title">Review</div>
+                    <div class="playlist-settings-intro">Files share the kept edition’s reviewed album identity and per-disc numbering. Recording IDs, ISRCs, titles and credits stay with each recording.</div>
+                    <div class="playlist-settings-intro">Apply saves the reviewed changes, then runs scoped enhancement and media-server refresh.</div>
+                    <div id="albumMergeStatus" class="album-merge-status" role="status" aria-live="polite"></div>
+                    <div id="albumMergePreview" class="album-merge-preview"></div>
+                </section>
+            </div>
+        </div>
+        <div class="album-merge-footer">
+            <button type="button" class="btn-secondary action-btn action-btn-sm" id="previewAlbumMerge">Preview merge</button>
+            <button type="button" class="btn-primary action-btn action-btn-sm" id="applyAlbumMerge" disabled>Apply merge</button>
+            <button type="button" class="btn-secondary action-btn action-btn-sm" id="retryAlbumMergeEnhancement" hidden>Retry enhancement</button>
+            <button type="button" class="btn-secondary action-btn action-btn-sm" id="recoverAlbumMerge" hidden>Recover merge</button>
+        </div>
+    </div>
 </div>
 
 <script src="@AssetUrl.Versioned(ViewContext, Url, "~/js/library-artist-hero.js")"></script>

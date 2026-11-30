@@ -6,6 +6,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using DeezSpoTag.Services.Library;
 using DeezSpoTag.Web.Controllers.Api;
+using DeezSpoTag.Web.Services.AutoTag;
 using Microsoft.Extensions.Logging;
 using System.Text.Json.Nodes;
 
@@ -50,8 +51,40 @@ public sealed class AutoTagAliasEnhancementLauncher
     }
 
     /// <summary>Starts one enhancement job per affected profile. Returns started job ids.</summary>
-    public async Task<IReadOnlyList<string>> StartForFilesAsync(
+    public Task<IReadOnlyList<string>> StartForFilesAsync(
         IReadOnlyList<string> affectedFilePaths,
+        CancellationToken cancellationToken, ICollection<string>? errors = null)
+        => StartCoreAsync(
+            affectedFilePaths,
+            AutoTagLiterals.RunIntentAliasMerge,
+            preserveAlbumTitle: null,
+            preserveAlbumArtist: null,
+            cancellationToken,
+            errors);
+
+    /// <summary>
+    /// Starts the targeted enhancement after a manual album-edition merge. The runner is
+    /// told to keep the winner's album identity so gap filling cannot undo the user's
+    /// choice; folder uniformity still runs in batch scope on the exact affected files.
+    /// </summary>
+    public Task<IReadOnlyList<string>> StartForAlbumMergeAsync(
+        IReadOnlyList<string> affectedFilePaths,
+        string preserveAlbumTitle,
+        string? preserveAlbumArtist,
+        CancellationToken cancellationToken, ICollection<string>? errors = null)
+        => StartCoreAsync(
+            affectedFilePaths,
+            AutoTagLiterals.RunIntentAlbumMerge,
+            preserveAlbumTitle,
+            preserveAlbumArtist,
+            cancellationToken,
+            errors);
+
+    private async Task<IReadOnlyList<string>> StartCoreAsync(
+        IReadOnlyList<string> affectedFilePaths,
+        string runIntent,
+        string? preserveAlbumTitle,
+        string? preserveAlbumArtist,
         CancellationToken cancellationToken, ICollection<string>? errors = null)
     {
         var requestedPaths = (affectedFilePaths ?? Array.Empty<string>())
@@ -178,6 +211,34 @@ public sealed class AutoTagAliasEnhancementLauncher
                     features,
                     new[] { folderId },
                     targetFiles);
+                if (string.Equals(runIntent, AutoTagLiterals.RunIntentAlbumMerge, StringComparison.Ordinal))
+                {
+                    // A manual album-edition merge is a reviewed override: fully enhance every
+                    // participating file, overwriting all supported fields (including embedded
+                    // artwork) from the kept edition's validated values. This is scoped to this
+                    // job only - ordinary AutoTag profiles/settings are untouched. The old
+                    // preserveAlbumIdentity branch could not repair stale IDs or guarantee
+                    // numbering, so the reviewed target values are authoritative instead.
+                    configNode[AutoTagLiterals.OverwriteKey] = true;
+                    configNode["saveArtwork"] = true;
+                    var allTags = new JsonArray();
+                    foreach (var tagKey in LocalAutoTagRunner.AllSupportedTagKeys())
+                    {
+                        allTags.Add(tagKey);
+                    }
+
+                    configNode["tags"] = allTags;
+                    configNode[AutoTagLiterals.OverwriteTagsKey] = new JsonArray(allTags.Select(static node => node?.DeepClone()).ToArray());
+                    if (configNode[AutoTagLiterals.EnhancementStage] is JsonObject mergeEnhancement
+                        && mergeEnhancement["folderUniformity"] is JsonObject mergeFolderUniformity)
+                    {
+                        // The merge preview already resolved overlaps with the user. Dedupe
+                        // must not quarantine or overwrite the copies they chose to keep.
+                        mergeFolderUniformity["runDedupe"] = false;
+                        mergeFolderUniformity["keepBothOnUnresolvedConflicts"] = true;
+                    }
+                }
+
                 configNode["path"] = rootPath;
 
                 var job = await _autoTagService.StartJob(
@@ -189,7 +250,7 @@ public sealed class AutoTagAliasEnhancementLauncher
                         Trigger: AutoTagLiterals.ManualTrigger,
                         ProfileId: profile.Id,
                         ProfileName: profile.Name,
-                        RunIntent: AutoTagLiterals.RunIntentAliasMerge,
+                        RunIntent: runIntent,
                         FolderStructureOverride: profile.FolderStructure));
                 if (job == null)
                 {

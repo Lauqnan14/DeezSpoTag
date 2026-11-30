@@ -35,6 +35,11 @@ namespace DeezSpoTag.Web.Services.AutoTag;
 public sealed partial class LocalAutoTagRunner : IAutoTagRunner
 {
 
+    /// <summary>All canonical config tag keys this runner can write. Used by the reviewed
+    /// album-merge job to enable full overwrite without changing ordinary profiles.</summary>
+    internal static IReadOnlyList<string> AllSupportedTagKeys()
+        => CreateSupportedTagMap().Keys.OrderBy(key => key, StringComparer.OrdinalIgnoreCase).ToList();
+
     private static string ToTagKey(SupportedTag tag)
     {
         return tag switch
