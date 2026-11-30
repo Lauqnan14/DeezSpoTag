@@ -11,6 +11,8 @@ using DeezSpoTag.Services.Settings;
 using DeezSpoTag.Services.Library;
 using DeezSpoTag.Services.Runtime;
 using DeezSpoTag.Services.Download.Queue;
+using DeezSpoTag.Services.Download.Shared.Models;
+using DeezSpoTag.Web.Services.Notifications;
 
 namespace DeezSpoTag.Web.Services;
 

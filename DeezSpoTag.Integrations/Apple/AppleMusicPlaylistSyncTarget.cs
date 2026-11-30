@@ -41,7 +41,7 @@ public sealed record AppleTargetCredentials(string AuthorizationToken, string Me
 /// "needs a subscription" so the user is not told to reconnect a session that is perfectly valid.</item>
 /// </list>
 /// </summary>
-public sealed class AppleMusicPlaylistSyncTarget : IPlaylistSyncTarget
+public sealed class AppleMusicPlaylistSyncTarget : PlatformPlaylistSyncTargetBase<AppleTargetCredentials>, IPlaylistSyncTarget
 {
     /// <summary>
     /// The web player's API. Deliberately not <c>api.music.apple.com</c>: that is the catalog
@@ -55,20 +55,13 @@ public sealed class AppleMusicPlaylistSyncTarget : IPlaylistSyncTarget
     /// </summary>
     private const int CloudLibraryDeniedCode = 40015;
 
-    private readonly TargetApiTransport _transport;
-    private readonly Func<CancellationToken, Task<AppleTargetCredentials?>> _credentials;
 
     public AppleMusicPlaylistSyncTarget(
         TargetApiTransport transport,
         Func<CancellationToken, Task<AppleTargetCredentials?>> credentials)
-    {
-        _transport = transport;
-        _credentials = credentials;
-    }
+        : base(transport, credentials) { }
 
     public string TargetId => "applemusic";
-
-    public PlaylistTargetKind TargetKind => PlaylistTargetKind.Platform;
 
     public async Task<PlaylistMetadataWriteResult> WriteMetadataAsync(PlaylistMetadataWrite write, CancellationToken cancellationToken)
     {
@@ -82,7 +75,7 @@ public sealed class AppleMusicPlaylistSyncTarget : IPlaylistSyncTarget
             if (!AppleTargetCredentials.IsUsable(credentials))
                 return PlaylistMetadataWriteResult.Failed(write, "Apple Music is not connected.");
             var body = JsonBody(new Dictionary<string, object> { ["attributes"] = new { description = write.Description } });
-            var response = await _transport.SendAsync(System.Net.Http.HttpMethod.Patch,
+            var response = await Transport.SendAsync(System.Net.Http.HttpMethod.Patch,
                 $"{AmpApiBase}/me/library/playlists/{Uri.EscapeDataString(write.PlaylistId)}",
                 request => request.Content = new System.Net.Http.StringContent(body.GetRawText(), System.Text.Encoding.UTF8, "application/json"),
                 Headers(credentials!), cancellationToken).ConfigureAwait(false);
@@ -117,7 +110,7 @@ public sealed class AppleMusicPlaylistSyncTarget : IPlaylistSyncTarget
     private async Task<TargetPlaylistLookup<string>> FindPlaylistByIdAsync(
         string playlistId, AppleTargetCredentials credentials, CancellationToken cancellationToken)
     {
-        var byId = await _transport.GetAsync(
+        var byId = await Transport.GetAsync(
             $"{AmpApiBase}/me/library/playlists/{Uri.EscapeDataString(playlistId)}",
             headers: Headers(credentials),
             cancellationToken: cancellationToken);
@@ -151,7 +144,7 @@ public sealed class AppleMusicPlaylistSyncTarget : IPlaylistSyncTarget
         var total = int.MaxValue;
         while (offset < total)
         {
-            var page = await _transport.GetAsync(
+            var page = await Transport.GetAsync(
                 $"{AmpApiBase}/me/library/playlists?limit=100&offset={offset}&extend=tags",
                 headers: Headers(credentials),
                 cancellationToken: cancellationToken);
@@ -212,7 +205,7 @@ public sealed class AppleMusicPlaylistSyncTarget : IPlaylistSyncTarget
             attributes["description"] = description;
         }
 
-        var created = await _transport.PostAsync(
+        var created = await Transport.PostAsync(
             $"{AmpApiBase}/me/library/playlists",
             jsonBody: JsonBody(new Dictionary<string, object>(StringComparer.Ordinal) { ["attributes"] = attributes }),
             headers: Headers(credentials!),
@@ -260,7 +253,7 @@ public sealed class AppleMusicPlaylistSyncTarget : IPlaylistSyncTarget
 
         while (offset < total)
         {
-            var page = await _transport.GetAsync(
+            var page = await Transport.GetAsync(
                 $"{AmpApiBase}/me/library/playlists/{Uri.EscapeDataString(playlistId)}/tracks?limit=100&offset={offset}",
                 headers: Headers(credentials!),
                 cancellationToken: cancellationToken);
@@ -376,7 +369,7 @@ public sealed class AppleMusicPlaylistSyncTarget : IPlaylistSyncTarget
                 continue;
             }
 
-            var response = await _transport.PostAsync(
+            var response = await Transport.PostAsync(
                 tracksUrl,
                 jsonBody: JsonBody(new Dictionary<string, object>(StringComparer.Ordinal)
                 {
@@ -422,7 +415,7 @@ public sealed class AppleMusicPlaylistSyncTarget : IPlaylistSyncTarget
                      entry.CatalogSongId is { Length: > 0 }
                      && !write.OrderedItemIds.Contains(entry.CatalogSongId, StringComparer.Ordinal)))
         {
-            var removed = await _transport.DeleteAsync(
+            var removed = await Transport.DeleteAsync(
                 $"{tracksUrl}?ids[library-songs]={Uri.EscapeDataString(entry.LibrarySongId)}&mode=all",
                 headers,
                 cancellationToken);
@@ -484,9 +477,6 @@ public sealed class AppleMusicPlaylistSyncTarget : IPlaylistSyncTarget
                 CloudLibraryDeniedCode.ToString(),
                 StringComparison.Ordinal));
     }
-
-    private async Task<AppleTargetCredentials?> ResolveAsync(CancellationToken cancellationToken)
-        => await _credentials(cancellationToken);
 
     /// <summary>Whether both Apple Music tokens are stored, answered from the store alone.</summary>
     public async Task<bool> IsConnectedAsync(CancellationToken cancellationToken)

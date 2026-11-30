@@ -190,23 +190,7 @@ public sealed class JellyfinPlaylistSyncTarget : IPlaylistSyncTarget
         IReadOnlyList<JellyfinPlaylistEntry> entries,
         CancellationToken cancellationToken)
     {
-        var expected = write.OrderedItemIds
-            .Where(static value => !string.IsNullOrWhiteSpace(value))
-            .ToHashSet(StringComparer.OrdinalIgnoreCase);
-        var retained = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var staleEntryIds = new List<string>();
-        foreach (var entry in entries)
-        {
-            if (string.IsNullOrWhiteSpace(entry.PlaylistEntryId))
-            {
-                continue;
-            }
-
-            if (!expected.Contains(entry.ItemId) || !retained.Add(entry.ItemId))
-            {
-                staleEntryIds.Add(entry.PlaylistEntryId);
-            }
-        }
+        var (retained, staleEntryIds) = JellyfinPlaylistEntryDiff.Split(write.OrderedItemIds, entries);
 
         var pending = write.OrderedItemIds
             .Where(trackId => !string.IsNullOrWhiteSpace(trackId) && !retained.Contains(trackId))

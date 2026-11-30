@@ -783,15 +783,9 @@
                         description: description.value
                     })
                 });
-            const failed = (response?.targets || []).filter((t) => !t.success);
-            if (failed.length === 0) {
-                showSyncMessage(response.message || 'Playlist synced.');
-            } else {
-                const names = failed.map((t) => t.displayName || t.target).join(', ');
-                showSyncMessage(`${response.message} Failed: ${names}.`, true);
-            }
+            reportSyncOutcome(response);
         } catch (error) {
-            showSyncMessage(error?.message || 'Playlist sync failed.', true);
+            reportSyncError(error);
         }
     };
 
@@ -800,6 +794,18 @@
     /// themselves live in the modal the watchlist already uses. The classes are the app's own, so
     /// this reads as the same menu as the one on a watchlist playlist card.
     /// </summary>
+    const reportSyncOutcome = (response) => {
+        const failed = (response?.targets || []).filter((t) => !t.success);
+        if (failed.length === 0) {
+            showSyncMessage(response.message || 'Playlist synced.');
+            return;
+        }
+        const names = failed.map((t) => t.displayName || t.target).join(', ');
+        showSyncMessage(`${response.message} Failed: ${names}.`, true);
+    };
+
+    const reportSyncError = (error) => showSyncMessage(error?.message || 'Playlist sync failed.', true);
+
     const renderSyncMenu = (playlist, libraryTargets, platformTargets) => {
         const wrapper = document.createElement('div');
         wrapper.className = 'watchlist-action-menu watchlist-action-menu--hover library-playlist-actions';
@@ -892,15 +898,9 @@
                     // hand-triggered run.
                     body: JSON.stringify({ targets: targets.map((t) => t.value) })
                 });
-            const failed = (response?.targets || []).filter((t) => !t.success);
-            if (failed.length === 0) {
-                showSyncMessage(response.message || 'Playlist synced.');
-            } else {
-                const names = failed.map((t) => t.displayName || t.target).join(', ');
-                showSyncMessage(`${response.message} Failed: ${names}.`, true);
-            }
+            reportSyncOutcome(response);
         } catch (error) {
-            showSyncMessage(error?.message || 'Playlist sync failed.', true);
+            reportSyncError(error);
         }
     };
 

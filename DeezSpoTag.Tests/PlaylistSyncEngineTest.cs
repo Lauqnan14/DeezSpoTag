@@ -18,7 +18,7 @@ public sealed class PlaylistSyncEngineTest
     private static readonly PlaylistSyncBinding Binding = new("plex", "source-pl");
 
     private static PlaylistSyncEngine EngineWithBaseline(
-        IPlaylistSyncTarget target, int? baseline, List<(string Service, string PlaylistId)>? bindings = null)
+        IPlaylistSyncTarget target, int? baseline, List<(string Service, string? PlaylistId)>? bindings = null)
         => new(
             new PlaylistSyncTargetRegistry(new[] { target }),
             (_, _, _) => Task.FromResult<string?>(null),
@@ -308,10 +308,10 @@ public sealed class PlaylistSyncEngineTest
             "spotify", "Road", "Description", new[] { "a" }, false, Binding, "pl-1"));
     }
 
-    private static (PlaylistSyncEngine Engine, List<(string Service, string PlaylistId)> Bindings) Build(
+    private static (PlaylistSyncEngine Engine, List<(string Service, string? PlaylistId)> Bindings) Build(
         params IPlaylistSyncTarget[] targets)
     {
-        var bindings = new List<(string, string)>();
+        var bindings = new List<(string, string?)>();
         var engine = new PlaylistSyncEngine(
             new PlaylistSyncTargetRegistry(targets),
             (_, _, _) => Task.FromResult<string?>(null),

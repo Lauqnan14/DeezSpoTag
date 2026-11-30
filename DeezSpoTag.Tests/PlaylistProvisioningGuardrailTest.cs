@@ -31,8 +31,28 @@ public sealed class PlaylistProvisioningGuardrailTest
             "private async Task<object?> SaveSinglePreferenceAsync(",
             StringComparison.Ordinal);
         Assert.True(saveMethodStart >= 0, "SaveSinglePreferenceAsync method not found.");
-        var saveMethodBody = controllerSource.Substring(saveMethodStart, 3200);
+        var saveMethodBody = ExtractMethod(controllerSource, saveMethodStart);
         Assert.Contains("await _playlistSyncService.EnsureTargetPlaylistContainersAsync(", saveMethodBody, StringComparison.Ordinal);
+    }
+
+    private static string ExtractMethod(string source, int start)
+    {
+        var open = source.IndexOf('{', start);
+        Assert.True(open >= 0, "SaveSinglePreferenceAsync body not found.");
+        var depth = 0;
+        for (var index = open; index < source.Length; index++)
+        {
+            if (source[index] == '{')
+            {
+                depth++;
+            }
+            else if (source[index] == '}' && --depth == 0)
+            {
+                return source[start..(index + 1)];
+            }
+        }
+
+        throw new InvalidOperationException("SaveSinglePreferenceAsync body is unterminated.");
     }
 
     [Fact]

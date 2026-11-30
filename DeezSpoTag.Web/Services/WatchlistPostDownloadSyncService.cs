@@ -787,6 +787,13 @@ public sealed class WatchlistPostDownloadSyncService : IWatchlistPostDownloadSyn
                 return SyncAttemptOutcome.Obsolete("Target server is no longer selected.");
             }
 
+            var playlistSync = scope.ServiceProvider.GetRequiredService<PlaylistSyncService>();
+            var connectedTargets = await playlistSync.GetConfiguredTargetServicesAsync(cancellationToken);
+            if (!connectedTargets.Contains(request.TargetService, StringComparer.OrdinalIgnoreCase))
+            {
+                return SyncAttemptOutcome.Obsolete("Target server is not logged in; sync is disabled.");
+            }
+
             // Target calls wait for the existing server-id fetch to store an id. An empty track
             // list, or a library track that is not yet indexed, must not create or update a playlist.
             if (!await repository.PlaylistHasStoredTargetIdentityAsync(

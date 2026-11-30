@@ -326,7 +326,7 @@ public sealed class WatchlistSettingsBehaviorTest : IDisposable
         Assert.Contains("/routing-rules/apply-globally", watchlistScriptSource, StringComparison.Ordinal);
         Assert.Contains("data-artist-engine", watchlistScriptSource, StringComparison.Ordinal);
         Assert.Contains("data-artist-routing-rules", watchlistScriptSource, StringComparison.Ordinal);
-        Assert.Contains("fetchJson('/api/library/playlists')", watchlistScriptSource, StringComparison.Ordinal);
+        Assert.Contains("fetchJson('/api/library/playlists', { signal })", watchlistScriptSource, StringComparison.Ordinal);
         Assert.DoesNotContain("/api/library/playlists?refreshFromSource=true", watchlistScriptSource, StringComparison.Ordinal);
         Assert.Contains("PreferredEngine", artistWatchSource, StringComparison.Ordinal);
         Assert.Contains("RoutingRules", artistWatchSource, StringComparison.Ordinal);
@@ -1127,6 +1127,18 @@ public sealed class WatchlistSettingsBehaviorTest : IDisposable
         Assert.DoesNotContain("[HttpGet(\"presentation-summaries\")]", playlistController, StringComparison.Ordinal);
         Assert.DoesNotContain("fetchJson('/api/library/playlists/presentation-summaries')", watchlistScript, StringComparison.Ordinal);
         Assert.Contains("renderPlaylistWatchlistPresentationBadges(item)", watchlistScript, StringComparison.Ordinal);
+
+        var runtimeLoad = ExtractMethodBody(playlistController, "private async Task<IActionResult> GetWatchRuntimeMeasuredCore");
+        Assert.DoesNotContain("GetTasksAsync", getAll, StringComparison.Ordinal);
+        Assert.DoesNotContain("GetTasksAsync", runtimeLoad, StringComparison.Ordinal);
+        Assert.Contains("LoadQueueStatesAsync", getAll, StringComparison.Ordinal);
+        Assert.Contains("LoadQueueStatesAsync", runtimeLoad, StringComparison.Ordinal);
+        Assert.Contains("playlists,", runtimeLoad, StringComparison.Ordinal);
+        Assert.Contains("queueStatusAvailable", runtimeLoad, StringComparison.Ordinal);
+
+        var blockedLoad = ExtractMethodBody(watchlistScript, "async function loadPlaylistBlockedRulesCore");
+        Assert.Contains("/api/library/playlists/blocked-track-details", blockedLoad, StringComparison.Ordinal);
+        Assert.DoesNotContain("/ignore-details", blockedLoad, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -1341,6 +1353,8 @@ public sealed class WatchlistSettingsBehaviorTest : IDisposable
 
         Assert.DoesNotContain("manual-unavailable", watchlistController, StringComparison.Ordinal);
         Assert.Contains("~/api/library/playlists/manual-unavailable", activitiesController, StringComparison.Ordinal);
+        Assert.Contains("~/api/library/playlists/manual-unavailable/summary", activitiesController, StringComparison.Ordinal);
+        Assert.Contains("GetManualUnavailableCountAsync", activitiesController, StringComparison.Ordinal);
         Assert.Contains("~/api/library/playlists/manual-unavailable/tracklist", activitiesController, StringComparison.Ordinal);
         Assert.Contains("~/api/library/playlists/manual-unavailable/{id:long}", activitiesController, StringComparison.Ordinal);
     }

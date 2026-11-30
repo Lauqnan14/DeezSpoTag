@@ -42,7 +42,7 @@ public sealed record TidalTargetCredentials(string AccessToken, string? CountryC
 /// A write carries an idempotency key, so a retried request cannot append the same track twice.
 /// </para>
 /// </summary>
-public sealed class TidalPlaylistSyncTarget : IPlaylistSyncTarget
+public sealed class TidalPlaylistSyncTarget : PlatformPlaylistSyncTargetBase<TidalTargetCredentials>, IPlaylistSyncTarget
 {
     private const string ApiBase = "https://openapi.tidal.com/v2";
 
@@ -58,7 +58,6 @@ public sealed class TidalPlaylistSyncTarget : IPlaylistSyncTarget
     /// </summary>
     private const int MaxPlaylistPages = 1000;
 
-    private readonly TargetApiTransport _transport;
 
     /// <summary>
     /// Supplies a current TIDAL access token, and says so when there is no usable session.
@@ -69,19 +68,13 @@ public sealed class TidalPlaylistSyncTarget : IPlaylistSyncTarget
     /// the destination asks for a token through that rather than reading the stored value itself.
     /// </para>
     /// </summary>
-    private readonly Func<CancellationToken, Task<TidalTargetCredentials?>> _credentials;
 
     public TidalPlaylistSyncTarget(
         TargetApiTransport transport,
         Func<CancellationToken, Task<TidalTargetCredentials?>> credentials)
-    {
-        _transport = transport;
-        _credentials = credentials;
-    }
+        : base(transport, credentials) { }
 
     public string TargetId => "tidal";
-
-    public PlaylistTargetKind TargetKind => PlaylistTargetKind.Platform;
 
     public async Task<PlaylistMetadataWriteResult> WriteMetadataAsync(PlaylistMetadataWrite write, CancellationToken cancellationToken)
     {
@@ -98,7 +91,7 @@ public sealed class TidalPlaylistSyncTarget : IPlaylistSyncTarget
             {
                 ["data"] = new { type = "playlists", id = write.PlaylistId, attributes = new { description = write.Description } }
             });
-            var response = await _transport.SendAsync(System.Net.Http.HttpMethod.Patch,
+            var response = await Transport.SendAsync(System.Net.Http.HttpMethod.Patch,
                 $"{ApiBase}/playlists/{Uri.EscapeDataString(write.PlaylistId)}",
                 request => request.Content = new System.Net.Http.StringContent(body.GetRawText(), System.Text.Encoding.UTF8, "application/vnd.api+json"),
                 Headers(credentials!), cancellationToken).ConfigureAwait(false);
@@ -119,13 +112,8 @@ public sealed class TidalPlaylistSyncTarget : IPlaylistSyncTarget
         {
             return TargetPlaylistLookup<string>.Unavailable();
         }
-
-        if (!string.IsNullOrWhiteSpace(playlistId))
-        {
-            return await FindPlaylistByIdAsync(playlistId, credentials!, cancellationToken);
-        }
-
-        return await FindPlaylistByNameAsync(name, credentials!, cancellationToken);
+        return await FindPlaylistCoreAsync(playlistId, name, credentials!,
+            FindPlaylistByIdAsync, FindPlaylistByNameAsync, cancellationToken);
     }
 
     private async Task<TargetPlaylistLookup<string>> FindPlaylistByIdAsync(
@@ -134,7 +122,7 @@ public sealed class TidalPlaylistSyncTarget : IPlaylistSyncTarget
         var headers = Headers(credentials);
         // The single-resource route is not owner-filtered, so it also reaches a playlist the
         // account can read but does not own.
-        var byId = await _transport.GetAsync(
+        var byId = await Transport.GetAsync(
             $"{ApiBase}/playlists/{Uri.EscapeDataString(playlistId)}?countryCode={credentials.Country}",
             headers,
             cancellationToken);
@@ -167,7 +155,7 @@ public sealed class TidalPlaylistSyncTarget : IPlaylistSyncTarget
 
         while (!string.IsNullOrWhiteSpace(url))
         {
-            var page = await _transport.GetAsync(url, headers, cancellationToken);
+            var page = await Transport.GetAsync(url, headers, cancellationToken);
             if (!page.Reached)
             {
                 return TargetPlaylistLookup<string>.Unavailable(page.Status == 0 ? null : page.Status);
@@ -213,7 +201,7 @@ public sealed class TidalPlaylistSyncTarget : IPlaylistSyncTarget
             attributes["description"] = description;
         }
 
-        var created = await _transport.PostAsync(
+        var created = await Transport.PostAsync(
             $"{ApiBase}/playlists?countryCode={credentials!.Country}",
             jsonBody: JsonBody(new Dictionary<string, object>(StringComparer.Ordinal)
             {
@@ -242,21 +230,18 @@ public sealed class TidalPlaylistSyncTarget : IPlaylistSyncTarget
         CancellationToken cancellationToken)
     {
         var credentials = await ResolveAsync(cancellationToken);
-        if (!TidalTargetCredentials.IsUsable(credentials))
+        var guard = await GuardMembershipWriteAsync(
+            TidalTargetCredentials.IsUsable(credentials), "TIDAL is not authorized. Reconnect it in Login.",
+            token => write.AppendMissingOnly
+                ? Task.FromResult<PlaylistMembershipWriteResult?>(null)
+                : RemoveStaleItemsAsync(write, credentials!, token),
+            cancellationToken);
+        if (guard is not null)
         {
-            return PlaylistMembershipWriteResult.Failed("TIDAL is not authorized. Reconnect it in Login.");
+            return guard;
         }
 
         var headers = Headers(credentials!);
-
-        if (!write.AppendMissingOnly)
-        {
-            var removalFailure = await RemoveStaleItemsAsync(write, credentials!, cancellationToken);
-            if (removalFailure is not null)
-            {
-                return removalFailure;
-            }
-        }
 
         // One request per track, in order. TIDAL appends with its own added-at stamp and offers no
         // positional insert, so a batched or continued-after-failure write would invert the order
@@ -274,7 +259,7 @@ public sealed class TidalPlaylistSyncTarget : IPlaylistSyncTarget
                 continue;
             }
 
-            var response = await _transport.PostAsync(
+            var response = await Transport.PostAsync(
                 $"{ApiBase}/playlists/{Uri.EscapeDataString(write.PlaylistId)}/relationships/items"
                 + $"?countryCode={credentials!.Country}",
                 jsonBody: JsonBody(new Dictionary<string, object>(StringComparer.Ordinal)
@@ -330,7 +315,7 @@ public sealed class TidalPlaylistSyncTarget : IPlaylistSyncTarget
                     + "wanted, so nothing was written.");
             }
 
-            var removed = await _transport.DeleteAsync(
+            var removed = await Transport.DeleteAsync(
                 $"{ApiBase}/playlists/{Uri.EscapeDataString(write.PlaylistId)}/relationships/items"
                 + $"?countryCode={credentials.Country}",
                 headers: WithIdempotencyKey(headers),
@@ -413,7 +398,7 @@ public sealed class TidalPlaylistSyncTarget : IPlaylistSyncTarget
                 return (null, true);
             }
 
-            var page = await _transport.GetAsync(url, headers, cancellationToken);
+            var page = await Transport.GetAsync(url, headers, cancellationToken);
             if (!page.Reached)
             {
                 return (null, true);
@@ -469,9 +454,6 @@ public sealed class TidalPlaylistSyncTarget : IPlaylistSyncTarget
 
         return true;
     }
-
-    private async Task<TidalTargetCredentials?> ResolveAsync(CancellationToken cancellationToken)
-        => await _credentials(cancellationToken);
 
     /// <summary>Whether a usable TIDAL token is stored, answered from the store alone.</summary>
     public async Task<bool> IsConnectedAsync(CancellationToken cancellationToken)

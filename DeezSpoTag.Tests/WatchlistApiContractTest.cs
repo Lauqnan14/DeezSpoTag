@@ -5,6 +5,8 @@ using System.Linq;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
+using DeezSpoTag.Services.Download;
+using DeezSpoTag.Services.Download.Queue;
 using DeezSpoTag.Services.Library;
 using DeezSpoTag.Web.Controllers.Api;
 using DeezSpoTag.Web.Services;
@@ -29,6 +31,27 @@ public sealed class WatchlistApiContractTest : IAsyncLifetime
     private LibraryRepository _repository = default!;
     private LibraryConfigStore _configStore = default!;
     private PlaylistVisualService _playlistVisualService = default!;
+    private PlatformAuthService _auth = default!;
+    private PlaylistSyncService _sync = default!;
+
+    [Fact]
+    public void TrackStatusIgnoresLoggedOutTargetsWithoutHidingConnectedFailures()
+    {
+        var status = new PlaylistWatchTrackStatusDto("track", null, "completed", DateTimeOffset.UtcNow,
+            null, null, null, null, null, LocalTrackId: 1,
+            TargetService: "plex, jellyfin, navidrome", SyncStatus: "pending",
+            SyncedTargetServices: "plex, navidrome", MissingTargetServices: "jellyfin");
+        var connected = WatchlistApiController.ApplyConnectedTargetStatus(status, ["plex", "navidrome"]);
+        Assert.Equal("playlist_synced", connected.SyncStatus);
+        Assert.Equal(string.Empty, connected.MissingTargetServices);
+        Assert.DoesNotContain("jellyfin", connected.TargetService);
+        var missing = WatchlistApiController.ApplyConnectedTargetStatus(status with
+        {
+            SyncedTargetServices = "plex", MissingTargetServices = "jellyfin, navidrome"
+        }, ["plex", "navidrome"]);
+        Assert.NotEqual("playlist_synced", missing.SyncStatus);
+        Assert.Equal("navidrome", missing.MissingTargetServices);
+    }
 
     [Fact]
     public async Task QueuePresentationMeasurement_EmptyEndpointKeepsResponseAndReportsElapsedTime()
@@ -48,6 +71,8 @@ public sealed class WatchlistApiContractTest : IAsyncLifetime
         Assert.Equal("completed", summary["outcome"]);
         Assert.True(Convert.ToInt64(summary["total_elapsed_ms"]) >= 0);
         Assert.False(summary.ContainsKey("queue_tasks_read"));
+        Assert.False(summary.ContainsKey("queue_states_read"));
+        Assert.False(summary.ContainsKey("claims_read"));
     }
 
     [Fact]
@@ -62,9 +87,41 @@ public sealed class WatchlistApiContractTest : IAsyncLifetime
             Id: 0, QueueUuid: "measurement-queue", Engine: "test", ArtistName: "Fixture", TrackTitle: "Synthetic",
             Isrc: null, DeezerTrackId: null, DeezerAlbumId: null, DeezerArtistId: null, SpotifyTrackId: null,
             SpotifyAlbumId: null, SpotifyArtistId: null, AppleTrackId: null, AppleAlbumId: null, AppleArtistId: null,
-            DurationMs: null, DestinationFolderId: null, QualityRank: null, QueueOrder: null, Status: "queued",
+            DurationMs: null, DestinationFolderId: null, QualityRank: null, QueueOrder: null,
+            ContentType: "stereo", FinalizationStatus: null, EnrichmentStatus: null, Status: "queued",
             PayloadJson: "{}", Progress: 0, Downloaded: 0, Failed: 0, Error: null, CreatedAt: now, UpdatedAt: now);
         await queue.EnqueueAsync(item, skipDuplicateCheck: true);
+        await queue.EnqueueAsync(new DownloadQueueItem(
+            Id: 0,
+            QueueUuid: "unrelated-completed",
+            Engine: "test",
+            ArtistName: "Fixture",
+            TrackTitle: "Unrelated completed item",
+            Isrc: null,
+            DeezerTrackId: null,
+            DeezerAlbumId: null,
+            DeezerArtistId: null,
+            SpotifyTrackId: null,
+            SpotifyAlbumId: null,
+            SpotifyArtistId: null,
+            AppleTrackId: null,
+            AppleAlbumId: null,
+            AppleArtistId: null,
+            DurationMs: null,
+            DestinationFolderId: null,
+            QualityRank: null,
+            QueueOrder: null,
+            ContentType: "stereo",
+            FinalizationStatus: "moved",
+            EnrichmentStatus: "completed",
+            Status: "completed",
+            PayloadJson: new string('x', 8192),
+            Progress: 100,
+            Downloaded: 1,
+            Failed: 0,
+            Error: null,
+            CreatedAt: now,
+            UpdatedAt: now), skipDuplicateCheck: true);
         await _repository.AddPlaylistWatchlistAsync("spotify", "measurement-playlist", new PlaylistWatchlistMetadataInput("Synthetic", null, null, null));
         await _repository.UpsertPlaylistWatchDownloadClaimsAsync("spotify", "measurement-playlist", "track", new[] { item.QueueUuid }, null);
         var logger = new PerformanceLogger();
@@ -72,15 +129,126 @@ public sealed class WatchlistApiContractTest : IAsyncLifetime
         using var services = new ServiceCollection().AddSingleton<Microsoft.Extensions.Logging.ILogger<WatchlistApiController>>(logger).BuildServiceProvider();
         controller.ControllerContext = new ControllerContext { HttpContext = new Microsoft.AspNetCore.Http.DefaultHttpContext { RequestServices = services } };
         var response = Assert.IsType<OkObjectResult>(await controller.GetAll(CancellationToken.None));
-        Assert.Single(Assert.IsAssignableFrom<IReadOnlyList<PlaylistWatchlistDto>>(response.Value));
+        var playlist = Assert.Single(Assert.IsAssignableFrom<IReadOnlyList<PlaylistWatchlistDto>>(response.Value));
+        Assert.Equal(1, playlist.QueuedTrackCount);
+        Assert.Equal(0, playlist.DownloadingTrackCount);
         var fields = Assert.Single(logger.Summaries);
-        Assert.Equal(1L, fields["queue_tasks_read"]);
+        Assert.False(fields.ContainsKey("queue_tasks_read"));
+        Assert.Equal(1L, fields["queue_states_read"]);
         Assert.Equal(1L, fields["claims_read"]);
         Assert.True(Convert.ToInt64(fields["queue_lookup_ms"]) >= 0);
         using var cancellation = new CancellationTokenSource();
         cancellation.Cancel();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => controller.GetAll(cancellation.Token));
         Assert.Equal("cancelled", logger.Summaries.Last()["outcome"]);
+    }
+
+    [Fact]
+    public async Task QueuePresentationCounts_UseOnlyActiveClaimedQueueStates()
+    {
+        var config = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["ConnectionStrings:Queue"] = $"Data Source={Path.Join(_tempRoot, "queue-counts.db")}"
+            })
+            .Build();
+        var queue = new DownloadQueueRepository(config, NullLogger<DownloadQueueRepository>.Instance);
+        var now = DateTimeOffset.UtcNow;
+        foreach (var (uuid, status) in new[]
+                 {
+                     ("count-queued", "queued"),
+                     ("count-running", "running"),
+                     ("count-completed", "completed")
+                 })
+        {
+            await queue.EnqueueAsync(CreateQueueItem(uuid, status, now), skipDuplicateCheck: true);
+        }
+        await _repository.AddPlaylistWatchlistAsync(
+            "spotify",
+            "count-playlist",
+            new PlaylistWatchlistMetadataInput("Counts", null, null, 3));
+        await _repository.UpsertPlaylistWatchDownloadClaimsAsync(
+            "spotify",
+            "count-playlist",
+            "track-queued",
+            ["count-queued"],
+            null);
+        await _repository.UpsertPlaylistWatchDownloadClaimsAsync(
+            "spotify",
+            "count-playlist",
+            "track-running",
+            ["count-running"],
+            null);
+        await _repository.UpsertPlaylistWatchDownloadClaimsAsync(
+            "spotify",
+            "count-playlist",
+            "track-completed",
+            ["count-completed"],
+            null);
+        await _repository.UpsertPlaylistWatchDownloadClaimsAsync(
+            "spotify",
+            "count-playlist",
+            "track-missing",
+            ["count-missing"],
+            null);
+
+        var controller = CreatePlaylistWatchlistController(queueRepository: queue);
+        var result = Assert.IsType<OkObjectResult>(await controller.GetAll(CancellationToken.None));
+        var playlist = Assert.Single(Assert.IsAssignableFrom<IReadOnlyList<PlaylistWatchlistDto>>(result.Value));
+
+        Assert.Equal(1, playlist.QueuedTrackCount);
+        Assert.Equal(1, playlist.DownloadingTrackCount);
+    }
+
+    [Fact]
+    public async Task QueuePresentationMeasurement_CanBeSkippedForLightweightPlaylistLists()
+    {
+        await _repository.AddPlaylistWatchlistAsync(
+            "spotify",
+            "lightweight-playlist",
+            new PlaylistWatchlistMetadataInput("Lightweight", null, null, null));
+        var logger = new PerformanceLogger();
+        var controller = CreatePlaylistWatchlistController();
+        using var services = new ServiceCollection()
+            .AddSingleton<Microsoft.Extensions.Logging.ILogger<WatchlistApiController>>(logger)
+            .BuildServiceProvider();
+        controller.ControllerContext = new ControllerContext
+        {
+            HttpContext = new Microsoft.AspNetCore.Http.DefaultHttpContext { RequestServices = services }
+        };
+
+        var response = Assert.IsType<OkObjectResult>(await controller.GetAll(
+            CancellationToken.None,
+            includeQueueCounts: false));
+
+        Assert.Single(Assert.IsAssignableFrom<IReadOnlyList<PlaylistWatchlistDto>>(response.Value));
+        var fields = Assert.Single(logger.Summaries);
+        Assert.False(fields.ContainsKey("claims_read"));
+        Assert.False(fields.ContainsKey("queue_states_read"));
+        Assert.False(fields.ContainsKey("queue_tasks_read"));
+    }
+
+    [Fact]
+    public async Task WatchlistRuntime_QueueFailureDegradesWithoutLosingPlaylists()
+    {
+        await _repository.AddPlaylistWatchlistAsync(
+            "spotify",
+            "degraded-playlist",
+            new PlaylistWatchlistMetadataInput("Degraded", null, null, 1));
+        await _repository.UpsertPlaylistWatchDownloadClaimsAsync(
+            "spotify",
+            "degraded-playlist",
+            "track",
+            ["missing-queue"],
+            null);
+        var controller = CreatePlaylistWatchlistController();
+
+        var result = Assert.IsType<OkObjectResult>(await controller.GetWatchRuntime(CancellationToken.None));
+        var payload = System.Text.Json.JsonSerializer.SerializeToElement(result.Value);
+
+        Assert.False(payload.GetProperty("queueStatusAvailable").GetBoolean());
+        Assert.Equal(1, payload.GetProperty("playlists").GetArrayLength());
+        Assert.Equal(JsonValueKind.Null, payload.GetProperty("claims").GetProperty("orphanedPending").ValueKind);
     }
 
     [Fact]
@@ -125,6 +293,22 @@ public sealed class WatchlistApiContractTest : IAsyncLifetime
         await dbService.EnsureSchemaAsync();
 
         _repository = new LibraryRepository(configuration, NullLogger<LibraryRepository>.Instance);
+        _auth = new PlatformAuthService(new StubWebHostEnvironment(_tempRoot),
+            NullLogger<PlatformAuthService>.Instance, DataProtectionProvider.Create(new DirectoryInfo(_tempRoot)));
+        await _auth.SaveAsync(new PlatformAuthState
+        {
+            Plex = new PlexAuth { Url = "http://plex.test", Token = "token", MachineIdentifier = "machine" },
+            Jellyfin = new JellyfinAuth { Url = "http://jellyfin.test", ApiKey = "key", UserId = "user" },
+            Navidrome = new NavidromeAuth { Url = "http://navidrome.test", Username = "user", Password = "password" }
+        });
+        _sync = new PlaylistSyncService(new PlaylistSyncService.PlaylistSyncDependencies
+        {
+            LibraryRepository = _repository, AuthService = _auth,
+            LocalIdentityResolver = null!, SpotifyMetadataService = null!, PlexApiClient = null!,
+            JellyfinApiClient = null!, NavidromeApiClient = null!, PlaylistVisualService = null!,
+            MediaServerRefreshService = null!, MediaServerRefreshOutboxService = null!,
+            SharedIdentityResolver = null!, Logger = NullLogger<PlaylistSyncService>.Instance
+        });
         _configStore = new LibraryConfigStore(
             _repository,
             NullLogger<LibraryConfigStore>.Instance,
@@ -370,7 +554,7 @@ public sealed class WatchlistApiContractTest : IAsyncLifetime
     }
 
     [Fact]
-    public async Task TargetSyncDiagnostics_DoNotTreatAPlaylistBindingAsCompletedMembership()
+    public async Task TargetSyncDiagnostics_MissingMembershipWithoutJobsIsIncompleteNotWaiting()
     {
         await _repository.AddPlaylistWatchlistAsync(
             "spotify",
@@ -404,7 +588,99 @@ public sealed class WatchlistApiContractTest : IAsyncLifetime
         using var document = JsonDocument.Parse(JsonSerializer.Serialize(ok.Value));
         var plex = Assert.Single(document.RootElement.EnumerateArray());
 
+        // No sync job exists, so there is no pending work to wait on. The membership is
+        // simply incomplete; presenting Waiting here hides the missing producer transition.
+        Assert.Equal("incomplete", GetStringProperty(plex, "state"));
+    }
+
+    [Fact]
+    public async Task TargetSyncDiagnostics_PendingIdentityWorkWithoutSyncJobIsWaiting()
+    {
+        await SeedBoundIncompletePlaylistAsync("identity-pending", 77);
+        for (var index = 2; index <= 5; index++)
+        {
+            await _repository.AddPlaylistWatchTracksAsync(
+                "spotify", "identity-pending",
+                [new PlaylistWatchTrackInsert($"track-{index}", $"ISRC0000000{index}")]);
+            await _repository.UpdatePlaylistWatchTrackVerificationAsync(
+                "spotify", "identity-pending",
+                new PlaylistWatchTrackVerification($"track-{index}", 76 + index, "identity_verified"));
+        }
+        await _repository.EnqueueMediaServerRefreshAsync(
+            1, "plex", ["/synthetic/identity-pending.flac"], [77, 78, 79, 80, 81],
+            coalescingDelay: TimeSpan.FromSeconds(-1));
+
+        var result = await CreatePlaylistWatchlistController().GetTargetSyncJobs(
+            "spotify", "identity-pending", CancellationToken.None);
+        var ok = Assert.IsType<OkObjectResult>(result);
+        using var document = JsonDocument.Parse(JsonSerializer.Serialize(ok.Value));
+        var plex = Assert.Single(document.RootElement.EnumerateArray());
+
         Assert.Equal("waiting", GetStringProperty(plex, "state"));
+        Assert.Empty(GetPropertyCaseInsensitive(plex, "jobs").EnumerateArray());
+    }
+
+    [Fact]
+    public async Task TargetSyncDiagnostics_FailedIdentityWorkWithoutSyncJobIsFailed()
+    {
+        await SeedBoundIncompletePlaylistAsync("identity-failed", 78);
+        await _repository.EnqueueMediaServerRefreshAsync(
+            1, "plex", ["/synthetic/identity-failed.flac"], [78],
+            coalescingDelay: TimeSpan.FromSeconds(-1));
+        var claimed = Assert.Single(await _repository.ClaimDueMediaServerRefreshesAsync(
+            1, TimeSpan.FromMinutes(1), "identity-test-worker"));
+        Assert.True(await _repository.FailMediaServerRefreshAsync(
+            claimed.Id, "identity-test-worker", "Synthetic identity import deadline expired."));
+
+        var result = await CreatePlaylistWatchlistController().GetTargetSyncJobs(
+            "spotify", "identity-failed", CancellationToken.None);
+        var ok = Assert.IsType<OkObjectResult>(result);
+        using var document = JsonDocument.Parse(JsonSerializer.Serialize(ok.Value));
+        var plex = Assert.Single(document.RootElement.EnumerateArray());
+
+        Assert.Equal("failed", GetStringProperty(plex, "state"));
+        Assert.Empty(GetPropertyCaseInsensitive(plex, "jobs").EnumerateArray());
+    }
+
+    [Fact]
+    public async Task TargetSyncDiagnostics_VerifiedMembershipWinsOverHistoricalFailedIdentityWork()
+    {
+        await SeedBoundIncompletePlaylistAsync("identity-verified", 80);
+        await _repository.EnqueueMediaServerRefreshAsync(
+            1, "plex", ["/synthetic/identity-verified.flac"], [80],
+            coalescingDelay: TimeSpan.FromSeconds(-1));
+        var claimed = Assert.Single(await _repository.ClaimDueMediaServerRefreshesAsync(
+            1, TimeSpan.FromMinutes(1), "identity-test-worker"));
+        Assert.True(await _repository.FailMediaServerRefreshAsync(
+            claimed.Id, "identity-test-worker", "Historical synthetic failure."));
+        await _repository.ReplacePlaylistWatchTargetMembershipAsync(
+            "spotify", "identity-verified", "plex", "plex-playlist-1",
+            [new PlaylistWatchTargetMembership("track-1", 80, "plex-item-1")]);
+
+        var result = await CreatePlaylistWatchlistController().GetTargetSyncJobs(
+            "spotify", "identity-verified", CancellationToken.None);
+        var ok = Assert.IsType<OkObjectResult>(result);
+        using var document = JsonDocument.Parse(JsonSerializer.Serialize(ok.Value));
+        var plex = Assert.Single(document.RootElement.EnumerateArray());
+
+        Assert.Equal("completed", GetStringProperty(plex, "state"));
+    }
+
+    [Fact]
+    public async Task TargetSyncDiagnostics_UnrelatedIdentityWorkDoesNotHideMissingMembership()
+    {
+        await SeedBoundIncompletePlaylistAsync("identity-unrelated", 79);
+        await _repository.EnqueueMediaServerRefreshAsync(
+            1, "plex", ["/synthetic/unrelated.flac"], [999],
+            coalescingDelay: TimeSpan.FromSeconds(-1));
+
+        var result = await CreatePlaylistWatchlistController().GetTargetSyncJobs(
+            "spotify", "identity-unrelated", CancellationToken.None);
+        var ok = Assert.IsType<OkObjectResult>(result);
+        using var document = JsonDocument.Parse(JsonSerializer.Serialize(ok.Value));
+        var plex = Assert.Single(document.RootElement.EnumerateArray());
+
+        Assert.Equal("incomplete", GetStringProperty(plex, "state"));
     }
 
     [Fact]
@@ -426,7 +702,17 @@ public sealed class WatchlistApiContractTest : IAsyncLifetime
     }
 
     [Fact]
-    public async Task PlaylistWatchPreferences_Save_PersistsMultipleSyncTargets()
+    public async Task PlaylistWatchPreferences_Save_DropsLoggedOutServerSelections()
+    {
+        await _auth.SaveAsync(new PlatformAuthState());
+        await PlaylistWatchPreferences_Save_PersistsMultipleSyncTargetsCore(expectConnected: false);
+    }
+
+    [Fact]
+    public Task PlaylistWatchPreferences_Save_PersistsMultipleSyncTargets()
+        => PlaylistWatchPreferences_Save_PersistsMultipleSyncTargetsCore(expectConnected: true);
+
+    private async Task PlaylistWatchPreferences_Save_PersistsMultipleSyncTargetsCore(bool expectConnected)
     {
         var controller = CreatePlaylistWatchlistController();
         var result = await controller.SavePreferences(
@@ -454,8 +740,15 @@ public sealed class WatchlistApiContractTest : IAsyncLifetime
             "pl-sync-targets",
             CancellationToken.None);
         Assert.NotNull(preference);
-        Assert.Equal("plex", preference!.Service);
-        Assert.Equal(new[] { "plex", "navidrome" }, preference.SyncTargets);
+        Assert.Equal(expectConnected ? "plex" : "none", preference!.Service);
+        if (expectConnected)
+        {
+            Assert.Equal(new[] { "plex", "navidrome" }, preference.SyncTargets);
+        }
+        else
+        {
+            Assert.Null(preference.SyncTargets); // The repository stores no selections as NULL.
+        }
     }
 
     [Fact]
@@ -710,13 +1003,73 @@ public sealed class WatchlistApiContractTest : IAsyncLifetime
             NullLogger<AutoTagProfileResolutionService>.Instance);
     }
 
+    private async Task SeedBoundIncompletePlaylistAsync(string playlistId, long localTrackId)
+    {
+        await _repository.AddPlaylistWatchlistAsync(
+            "spotify", playlistId, new PlaylistWatchlistMetadataInput(playlistId, null, null, 1));
+        await _repository.UpsertPlaylistWatchPreferenceAsync(
+            new LibraryRepository.PlaylistWatchPreferenceUpsertInput(
+                Source: "spotify",
+                SourceId: playlistId,
+                DestinationFolderId: 1,
+                Service: "plex",
+                SyncTargets: ["plex"],
+                PreferredEngine: null,
+                DownloadEngineOrder: null,
+                DownloadVariantMode: null,
+                SyncMode: "mirror",
+                UpdateArtwork: false,
+                ReuseSavedArtwork: false));
+        await _repository.UpdatePlaylistWatchTargetPlaylistIdAsync(
+            "spotify", playlistId, "plex", "plex-playlist-1");
+        await _repository.AddPlaylistWatchTracksAsync(
+            "spotify", playlistId,
+            [new PlaylistWatchTrackInsert("track-1", "ISRC00000001")]);
+        await _repository.UpdatePlaylistWatchTrackVerificationAsync(
+            "spotify", playlistId,
+            new PlaylistWatchTrackVerification("track-1", localTrackId, "identity_verified"));
+    }
+
+    private static DownloadQueueItem CreateQueueItem(string queueUuid, string status, DateTimeOffset now)
+        => new(
+            Id: 0,
+            QueueUuid: queueUuid,
+            Engine: "test",
+            ArtistName: "Fixture",
+            TrackTitle: queueUuid,
+            Isrc: null,
+            DeezerTrackId: null,
+            DeezerAlbumId: null,
+            DeezerArtistId: null,
+            SpotifyTrackId: null,
+            SpotifyAlbumId: null,
+            SpotifyArtistId: null,
+            AppleTrackId: null,
+            AppleAlbumId: null,
+            AppleArtistId: null,
+            DurationMs: null,
+            DestinationFolderId: null,
+            QualityRank: null,
+            QueueOrder: null,
+            ContentType: "stereo",
+            FinalizationStatus: null,
+            EnrichmentStatus: null,
+            Status: status,
+            PayloadJson: "{}",
+            Progress: 0,
+            Downloaded: 0,
+            Failed: 0,
+            Error: null,
+            CreatedAt: now,
+            UpdatedAt: now);
+
     private WatchlistApiController CreatePlaylistWatchlistController(BoomplayMetadataService? boomplayMetadataService = null, DeezSpoTag.Services.Download.Queue.DownloadQueueRepository? queueRepository = null)
         => new(new LibraryPlaylistWatchlistDependencies
         {
             Repository = _repository,
             ConfigStore = _configStore,
             PlaylistWatchReconciler = null!,
-            PlaylistSyncService = null!,
+            PlaylistSyncService = _sync,
             PlaylistVisualService = _playlistVisualService,
             QueueRepository = queueRepository!,
             ProfileResolutionService = CreateProfileResolutionService(),
@@ -768,6 +1121,10 @@ public sealed class WatchlistApiContractTest : IAsyncLifetime
                 Content = new StringContent(responseBody)
             });
     }
+
+    private static JsonElement GetPropertyCaseInsensitive(JsonElement element, string propertyName)
+        => element.EnumerateObject().Single(property =>
+            string.Equals(property.Name, propertyName, StringComparison.OrdinalIgnoreCase)).Value;
 
     private static string? GetStringProperty(JsonElement element, string propertyName)
     {

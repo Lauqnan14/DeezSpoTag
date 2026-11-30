@@ -408,7 +408,7 @@ public sealed class WatchlistQueueCoordinationGuardrailTest
             ? "unavailable"
             : "failed";
 
-        Assert.Equal(resolverStampedStatus, "failed");
+        Assert.Equal("failed", resolverStampedStatus);
         Assert.Equal(expectedPersistedStatus, classified);
     }
 
@@ -1012,7 +1012,7 @@ public sealed class WatchlistQueueCoordinationGuardrailTest
         // (a manual origin would clear the cancellation if a cancel lands between the
         // status check and the retry).
         Assert.Contains(
-            "app.RetryDownloadAsync(track.QueueUuid, cancellationToken, origin: QueueRequeueOrigin.Monitoring)",
+            "app.RetryDownloadAsync(track.QueueUuid, origin: QueueRequeueOrigin.Monitoring, cancellationToken: cancellationToken)",
             retryServiceSource, StringComparison.Ordinal);
         Assert.Contains("IsCanceledStatus(existing.Status)", retryServiceSource, StringComparison.Ordinal);
     }

@@ -654,26 +654,7 @@ internal sealed class WatchlistEngine : IWatchlistTrackCandidateSource
                     && string.IsNullOrWhiteSpace(liveSnapshot.ImageUrl),
                 cancellationToken);
 
-            var activeVisual = _playlistVisualService.GetStoredVisual(source, sourceId);
-            if (activeVisual?.Url is { Length: > 0 })
-            {
-                currentPlaylist = currentPlaylist with { ImageUrl = activeVisual.Url };
-            }
-
-            await WatchlistPerformanceMeasurement.TimeAsync("ledger_mutation", () => _libraryRepository.UpsertPlaylistWatchArtworkStateAsync(
-                new PlaylistWatchArtworkStateDto(
-                    source,
-                    sourceId,
-                    artworkInspection.RemoteIdentity,
-                    artworkInspection.StillContentHash,
-                    artworkInspection.Still?.FilePath,
-                    artworkInspection.AnimatedContentHash,
-                    artworkInspection.Animated?.FilePath,
-                    artworkInspection.Status.ToString().ToLowerInvariant(),
-                    artworkInspection.Error,
-                    DateTimeOffset.UtcNow,
-                    artworkInspection.Revision),
-                cancellationToken));
+            currentPlaylist = await ApplyArtworkInspectionAsync(currentPlaylist, source, sourceId, artworkInspection, cancellationToken);
 
         }
 
@@ -695,26 +676,7 @@ internal sealed class WatchlistEngine : IWatchlistTrackCandidateSource
                 activateChangedArtwork: preference?.ReuseSavedArtwork != true,
                 authoritativeRemoval: false,
                 cancellationToken);
-            var activeVisual = _playlistVisualService.GetStoredVisual(source, sourceId);
-            if (activeVisual?.Url is { Length: > 0 })
-            {
-                currentPlaylist = currentPlaylist with { ImageUrl = activeVisual.Url };
-            }
-
-            await WatchlistPerformanceMeasurement.TimeAsync("ledger_mutation", () => _libraryRepository.UpsertPlaylistWatchArtworkStateAsync(
-                new PlaylistWatchArtworkStateDto(
-                    source,
-                    sourceId,
-                    artworkInspection.RemoteIdentity,
-                    artworkInspection.StillContentHash,
-                    artworkInspection.Still?.FilePath,
-                    artworkInspection.AnimatedContentHash,
-                    artworkInspection.Animated?.FilePath,
-                    artworkInspection.Status.ToString().ToLowerInvariant(),
-                    artworkInspection.Error,
-                    DateTimeOffset.UtcNow,
-                    artworkInspection.Revision),
-                cancellationToken));
+            currentPlaylist = await ApplyArtworkInspectionAsync(currentPlaylist, source, sourceId, artworkInspection, cancellationToken);
         }
 
         // A snapshot truncated at the configured ceiling is an intentional, bounded result rather
@@ -1203,24 +1165,7 @@ internal sealed class WatchlistEngine : IWatchlistTrackCandidateSource
         }
 
         GrantAdmissionOverflow(selectedRows.Count);
-        var playlistRows = selectedRows
-            .Where(static row => !IsArtistWatchContainerKey(row.SourceId))
-            .ToList();
-        var artistRows = selectedRows
-            .Where(static row => IsArtistWatchContainerKey(row.SourceId))
-            .ToList();
-        var results = new List<PlaylistReconciliationResult>();
-        if (playlistRows.Count > 0 && playlists.Count > 0)
-        {
-            results.AddRange(await AdmitDueMissingTrackRowsAsync(playlists, playlistRows, cancellationToken));
-        }
-
-        if (artistRows.Count > 0)
-        {
-            results.AddRange(await AdmitArtistWatchMissingTrackRowsAsync(artistRows, artistsById, cancellationToken));
-        }
-
-        return results;
+        return await DispatchAdmissionRowsAsync(selectedRows, playlists, artistsById, cancellationToken);
     }
 
     private DateTimeOffset _lastLedgerOwnershipReconcileUtc = DateTimeOffset.MinValue;
@@ -1321,24 +1266,7 @@ internal sealed class WatchlistEngine : IWatchlistTrackCandidateSource
         }
 
         GrantAdmissionOverflow(selectedRows.Count);
-        var playlistRows = selectedRows
-            .Where(static row => !IsArtistWatchContainerKey(row.SourceId))
-            .ToList();
-        var artistRows = selectedRows
-            .Where(static row => IsArtistWatchContainerKey(row.SourceId))
-            .ToList();
-        var results = new List<PlaylistReconciliationResult>();
-        if (playlistRows.Count > 0 && playlists.Count > 0)
-        {
-            results.AddRange(await AdmitDueMissingTrackRowsAsync(playlists, playlistRows, cancellationToken));
-        }
-
-        if (artistRows.Count > 0)
-        {
-            results.AddRange(await AdmitArtistWatchMissingTrackRowsAsync(artistRows, artistsById, cancellationToken));
-        }
-
-        return results;
+        return await DispatchAdmissionRowsAsync(selectedRows, playlists, artistsById, cancellationToken);
     }
 
     /// <summary>
@@ -1599,6 +1527,59 @@ internal sealed class WatchlistEngine : IWatchlistTrackCandidateSource
         }
     }
 
+    private async Task<PlaylistWatchlistDto> ApplyArtworkInspectionAsync(
+        PlaylistWatchlistDto currentPlaylist,
+        string source,
+        string sourceId,
+        PlaylistVisualService.PlaylistArtworkInspectionResult inspection,
+        CancellationToken cancellationToken)
+    {
+        var activeVisual = _playlistVisualService!.GetStoredVisual(source, sourceId);
+        if (activeVisual?.Url is { Length: > 0 })
+        {
+            currentPlaylist = currentPlaylist with { ImageUrl = activeVisual.Url };
+        }
+        await WatchlistPerformanceMeasurement.TimeAsync("ledger_mutation", () => _libraryRepository.UpsertPlaylistWatchArtworkStateAsync(
+            new PlaylistWatchArtworkStateDto(
+                source,
+                sourceId,
+                inspection.RemoteIdentity,
+                inspection.StillContentHash,
+                inspection.Still?.FilePath,
+                inspection.AnimatedContentHash,
+                inspection.Animated?.FilePath,
+                inspection.Status.ToString().ToLowerInvariant(),
+                inspection.Error,
+                DateTimeOffset.UtcNow,
+                inspection.Revision),
+            cancellationToken));
+        return currentPlaylist;
+    }
+
+    private async Task<List<PlaylistReconciliationResult>> DispatchAdmissionRowsAsync(
+        IReadOnlyList<PlaylistWatchMissingTrackDto> selectedRows,
+        IReadOnlyList<PlaylistWatchlistDto> playlists,
+        Dictionary<long, WatchlistArtistDto> artistsById,
+        CancellationToken cancellationToken)
+    {
+        var playlistRows = selectedRows
+            .Where(static row => !IsArtistWatchContainerKey(row.SourceId))
+            .ToList();
+        var artistRows = selectedRows
+            .Where(static row => IsArtistWatchContainerKey(row.SourceId))
+            .ToList();
+        var results = new List<PlaylistReconciliationResult>();
+        if (playlistRows.Count > 0 && playlists.Count > 0)
+        {
+            results.AddRange(await AdmitDueMissingTrackRowsAsync(playlists, playlistRows, cancellationToken));
+        }
+        if (artistRows.Count > 0)
+        {
+            results.AddRange(await AdmitArtistWatchMissingTrackRowsAsync(artistRows, artistsById, cancellationToken));
+        }
+        return results;
+    }
+
     private async Task<Dictionary<long, WatchlistArtistDto>> LoadArtistWatchByIdAsync(
         CancellationToken cancellationToken)
     {
@@ -1848,7 +1829,7 @@ internal sealed class WatchlistEngine : IWatchlistTrackCandidateSource
             localTrackStatuses);
         var playlistSync = _serviceProvider.GetRequiredService<PlaylistSyncService>();
         var requestedTargetSync = false;
-        foreach (var target in ResolveConfiguredPlaylistSyncTargets(preference))
+        foreach (var target in await playlistSync.ResolveTargetServicesAsync(preference, cancellationToken))
         {
             var targetResult = await playlistSync.SyncAvailablePlaylistTracksAsync(
                 playlist,
@@ -1970,6 +1951,9 @@ internal sealed class WatchlistEngine : IWatchlistTrackCandidateSource
             return;
         }
 
+        var playlistSync = _serviceProvider.GetRequiredService<PlaylistSyncService>();
+        var connectedTargets = await playlistSync.ResolveTargetServicesAsync(preference, cancellationToken);
+        readyTargets.RemoveAll(target => !connectedTargets.Contains(target, StringComparer.OrdinalIgnoreCase));
         var jobs = new List<WatchlistSyncJobDto>();
         foreach (var target in readyTargets)
         {
@@ -1984,17 +1968,13 @@ internal sealed class WatchlistEngine : IWatchlistTrackCandidateSource
                     cancellationToken)));
         }
 
-        var playlistSync = _serviceProvider.GetService<PlaylistSyncService>();
-        if (playlistSync != null)
+        foreach (var target in readyTargets)
         {
-            foreach (var target in readyTargets)
-            {
-                await playlistSync.ScheduleArtworkForTargetAsync(
-                    playlist.Source,
-                    playlist.SourceId,
-                    target,
-                    cancellationToken);
-            }
+            await playlistSync.ScheduleArtworkForTargetAsync(
+                playlist.Source,
+                playlist.SourceId,
+                target,
+                cancellationToken);
         }
 
         if (jobs.Count > 0)
@@ -2053,25 +2033,7 @@ internal sealed class WatchlistEngine : IWatchlistTrackCandidateSource
                     && HasTrustedLivePlaylistMetadata(source, liveSnapshot)
                     && string.IsNullOrWhiteSpace(liveSnapshot.ImageUrl),
                 cancellationToken);
-            var activeVisual = _playlistVisualService.GetStoredVisual(source, sourceId);
-            if (activeVisual?.Url is { Length: > 0 })
-            {
-                currentPlaylist = currentPlaylist with { ImageUrl = activeVisual.Url };
-            }
-            await WatchlistPerformanceMeasurement.TimeAsync("ledger_mutation", () => _libraryRepository.UpsertPlaylistWatchArtworkStateAsync(
-                new PlaylistWatchArtworkStateDto(
-                    source,
-                    sourceId,
-                    inspection.RemoteIdentity,
-                    inspection.StillContentHash,
-                    inspection.Still?.FilePath,
-                    inspection.AnimatedContentHash,
-                    inspection.Animated?.FilePath,
-                    inspection.Status.ToString().ToLowerInvariant(),
-                    inspection.Error,
-                    DateTimeOffset.UtcNow,
-                    inspection.Revision),
-                cancellationToken));
+            currentPlaylist = await ApplyArtworkInspectionAsync(currentPlaylist, source, sourceId, inspection, cancellationToken);
 
         }
 
@@ -6246,7 +6208,7 @@ private async Task<ApplePlaylistWatchData?> GetApplePlaylistWatchDataAsync(
             entityId);
     }
 
-    private void NotifyWatchContentQueued(QueueWatchOptions options, int queuedCount)
+    private async ValueTask NotifyWatchContentQueued(QueueWatchOptions options, int queuedCount)
     {
         var notification = BuildWatchContentNotification(
             queuedCount,
@@ -6257,14 +6219,16 @@ private async Task<ApplePlaylistWatchData?> GetApplePlaylistWatchDataAsync(
             return;
         }
 
-        _notifications.Raise(
+        await _notifications.TryRaiseAsync(new NotificationRaiseContext(
             notification.Kind,
             notification.Title,
-            notification.Body,
-            "Info",
-            notification.DedupeKey,
-            notification.EntityType,
-            notification.EntityId);
+            notification.Body)
+        {
+            Severity = "Info",
+            DedupeKey = notification.DedupeKey,
+            EntityType = notification.EntityType,
+            EntityId = notification.EntityId
+        }, _logger);
     }
 
     private async Task<QueueWatchResult> QueueWatchIntentTracksAsync(
@@ -6414,7 +6378,7 @@ private async Task<ApplePlaylistWatchData?> GetApplePlaylistWatchDataAsync(
             stopReason = ResolveCompletedStopReason(failedCount, queuedCount);
         }
 
-        NotifyWatchContentQueued(options, queuedCount);
+        await NotifyWatchContentQueued(options, queuedCount);
 
         return new QueueWatchResult(
             queuedCount,
@@ -7686,6 +7650,45 @@ public sealed class PlaylistWatchReconciler
         string sourceId,
         CancellationToken cancellationToken)
         => _engine.GetCachedPlaylistTrackCandidatesAsync(source, sourceId, cancellationToken);
+
+    public async Task<IReadOnlyList<PlaylistWatchBlockedTrackDto>> GetBlockedTrackDetailsAsync(
+        IReadOnlyList<PlaylistWatchIgnoredTrackDto> ignoredTracks,
+        CancellationToken cancellationToken)
+    {
+        if (ignoredTracks.Count == 0)
+        {
+            return Array.Empty<PlaylistWatchBlockedTrackDto>();
+        }
+
+        var rows = new List<PlaylistWatchBlockedTrackDto>(ignoredTracks.Count);
+        foreach (var group in ignoredTracks.GroupBy(
+                     static item => $"{item.Source}:{item.SourceId}",
+                     StringComparer.OrdinalIgnoreCase))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var first = group.First();
+            var candidates = (await _engine.GetCachedPlaylistTrackCandidatesAsync(
+                    first.Source,
+                    first.SourceId,
+                    cancellationToken))
+                .ToDictionary(static candidate => candidate.TrackSourceId, StringComparer.OrdinalIgnoreCase);
+            foreach (var ignored in group)
+            {
+                candidates.TryGetValue(ignored.TrackSourceId, out var candidate);
+                rows.Add(new PlaylistWatchBlockedTrackDto(
+                    ignored.Source,
+                    ignored.SourceId,
+                    ignored.PlaylistName,
+                    ignored.TrackSourceId,
+                    string.IsNullOrWhiteSpace(candidate?.Title) ? ignored.TrackSourceId : candidate.Title,
+                    candidate?.Artist ?? string.Empty,
+                    candidate?.Album ?? string.Empty,
+                    candidate?.Isrc ?? ignored.Isrc ?? string.Empty));
+            }
+        }
+
+        return rows;
+    }
 
     public Task<int> RecoverInvalidPendingWatchClaimsAsync(CancellationToken cancellationToken = default)
         => _engine.RecoverInvalidPendingWatchClaimsAsync(cancellationToken);

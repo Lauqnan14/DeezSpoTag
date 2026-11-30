@@ -37,24 +37,17 @@ public sealed record QobuzTargetCredentials(string AppId, string AuthToken, stri
 /// into "cannot sync there" instead of deleting a user's playlist.
 /// </para>
 /// </summary>
-public sealed class QobuzPlaylistSyncTarget : IPlaylistSyncTarget
+public sealed class QobuzPlaylistSyncTarget : PlatformPlaylistSyncTargetBase<QobuzTargetCredentials>, IPlaylistSyncTarget
 {
     private const string ApiBase = "https://www.qobuz.com/api.json/0.2";
 
-    private readonly TargetApiTransport _transport;
-    private readonly Func<CancellationToken, Task<QobuzTargetCredentials?>> _credentials;
 
     public QobuzPlaylistSyncTarget(
         TargetApiTransport transport,
         Func<CancellationToken, Task<QobuzTargetCredentials?>> credentials)
-    {
-        _transport = transport;
-        _credentials = credentials;
-    }
+        : base(transport, credentials) { }
 
     public string TargetId => "qobuz";
-
-    public PlaylistTargetKind TargetKind => PlaylistTargetKind.Platform;
 
     public async Task<PlaylistMetadataWriteResult> WriteMetadataAsync(PlaylistMetadataWrite write, CancellationToken cancellationToken)
     {
@@ -67,7 +60,7 @@ public sealed class QobuzPlaylistSyncTarget : IPlaylistSyncTarget
             var credentials = await ResolveAsync(cancellationToken).ConfigureAwait(false);
             if (!QobuzTargetCredentials.IsUsable(credentials))
                 return PlaylistMetadataWriteResult.Failed(write, "Qobuz is not connected.");
-            var response = await _transport.PostAsync($"{ApiBase}/playlist/update",
+            var response = await Transport.PostAsync($"{ApiBase}/playlist/update",
                 formFields: new Dictionary<string, string> { ["playlist_id"] = write.PlaylistId, ["description"] = write.Description },
                 headers: Headers(credentials!), cancellationToken: cancellationToken).ConfigureAwait(false);
             var id = response.TryParseJson()?.ReadString("id");
@@ -87,13 +80,8 @@ public sealed class QobuzPlaylistSyncTarget : IPlaylistSyncTarget
         {
             return TargetPlaylistLookup<string>.Unavailable();
         }
-
-        if (!string.IsNullOrWhiteSpace(playlistId))
-        {
-            return await FindPlaylistByIdAsync(playlistId, credentials!, cancellationToken);
-        }
-
-        return await FindPlaylistByNameAsync(name, credentials!, cancellationToken);
+        return await FindPlaylistCoreAsync(playlistId, name, credentials!,
+            FindPlaylistByIdAsync, FindPlaylistByNameAsync, cancellationToken);
     }
 
     private async Task<TargetPlaylistLookup<string>> FindPlaylistByIdAsync(
@@ -102,7 +90,7 @@ public sealed class QobuzPlaylistSyncTarget : IPlaylistSyncTarget
         var headers = Headers(credentials);
         // playlist/get is not scoped to the caller's own playlists, so one call answers both
         // "is it there" and "what is it called".
-        var byId = await _transport.GetAsync(
+        var byId = await Transport.GetAsync(
             $"{ApiBase}/playlist/get?playlist_id={Uri.EscapeDataString(playlistId)}&extra=tracks",
             headers,
             cancellationToken);
@@ -139,7 +127,7 @@ public sealed class QobuzPlaylistSyncTarget : IPlaylistSyncTarget
             var userClause = string.IsNullOrWhiteSpace(credentials.UserId)
                 ? string.Empty
                 : $"&user_id={Uri.EscapeDataString(credentials.UserId)}";
-            var page = await _transport.GetAsync(
+            var page = await Transport.GetAsync(
                 $"{ApiBase}/playlist/getUserPlaylists?limit=100&offset={offset}{userClause}",
                 headers,
                 cancellationToken);
@@ -196,7 +184,7 @@ public sealed class QobuzPlaylistSyncTarget : IPlaylistSyncTarget
             fields["description"] = description;
         }
 
-        var created = await _transport.PostAsync(
+        var created = await Transport.PostAsync(
             $"{ApiBase}/playlist/create",
             formFields: fields,
             headers: Headers(credentials!),
@@ -219,7 +207,7 @@ public sealed class QobuzPlaylistSyncTarget : IPlaylistSyncTarget
 
         while (offset < total)
         {
-            var page = await _transport.GetAsync(
+            var page = await Transport.GetAsync(
                 $"{ApiBase}/playlist/get?playlist_id={Uri.EscapeDataString(playlistId)}"
                 + $"&extra=tracks&limit=100&offset={offset}",
                 Headers(credentials!),
@@ -270,21 +258,18 @@ public sealed class QobuzPlaylistSyncTarget : IPlaylistSyncTarget
         CancellationToken cancellationToken)
     {
         var credentials = await ResolveAsync(cancellationToken);
-        if (!QobuzTargetCredentials.IsUsable(credentials))
+        var guard = await GuardMembershipWriteAsync(
+            QobuzTargetCredentials.IsUsable(credentials), "Qobuz is not authorized. Reconnect it in Login.",
+            token => write.AppendMissingOnly
+                ? Task.FromResult<PlaylistMembershipWriteResult?>(null)
+                : RemoveStaleItemsAsync(write, credentials!, token),
+            cancellationToken);
+        if (guard is not null)
         {
-            return PlaylistMembershipWriteResult.Failed("Qobuz is not authorized. Reconnect it in Login.");
+            return guard;
         }
 
         var headers = Headers(credentials!);
-
-        if (!write.AppendMissingOnly)
-        {
-            var removalFailure = await RemoveStaleItemsAsync(write, credentials!, cancellationToken);
-            if (removalFailure is not null)
-            {
-                return removalFailure;
-            }
-        }
 
         // Only what is actually missing, in append mode AND in mirror mode. Re-sending ids the
         // playlist already holds is what a batch does: although no_duplicate stops the insert, the
@@ -302,7 +287,7 @@ public sealed class QobuzPlaylistSyncTarget : IPlaylistSyncTarget
                 continue;
             }
 
-            var response = await _transport.PostAsync(
+            var response = await Transport.PostAsync(
                 $"{ApiBase}/playlist/addTracks",
                 formFields: new Dictionary<string, string>
                 {
@@ -347,7 +332,7 @@ public sealed class QobuzPlaylistSyncTarget : IPlaylistSyncTarget
 
         foreach (var stale in entries.Where(entry => !wanted.Contains(entry.CatalogTrackId)))
         {
-            var removed = await _transport.PostAsync(
+            var removed = await Transport.PostAsync(
                 $"{ApiBase}/playlist/deleteTracks",
                 formFields: new Dictionary<string, string>
                 {
@@ -386,7 +371,7 @@ public sealed class QobuzPlaylistSyncTarget : IPlaylistSyncTarget
 
         while (offset < total)
         {
-            var page = await _transport.GetAsync(
+            var page = await Transport.GetAsync(
                 $"{ApiBase}/playlist/get?playlist_id={Uri.EscapeDataString(playlistId)}"
                 + $"&extra=tracks&limit=100&offset={offset}",
                 Headers(credentials),
@@ -439,9 +424,6 @@ public sealed class QobuzPlaylistSyncTarget : IPlaylistSyncTarget
         => container.ReadString("total") is { Length: > 0 } text
             && int.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out var total)
                 ? total : currentTotal;
-
-    private async Task<QobuzTargetCredentials?> ResolveAsync(CancellationToken cancellationToken)
-        => await _credentials(cancellationToken);
 
     /// <summary>Whether a usable Qobuz credential pair is stored, answered from the store alone.</summary>
     public async Task<bool> IsConnectedAsync(CancellationToken cancellationToken)

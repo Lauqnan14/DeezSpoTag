@@ -8,6 +8,43 @@ namespace DeezSpoTag.Tests;
 public sealed class MonitoredPlaylistPresentationGuardrailTest
 {
     [Fact]
+    public void WatchlistServerPickerOffersOnlyLoggedInServers()
+    {
+        var script = File.ReadAllText(FindSourceFile("DeezSpoTag.Web", "wwwroot", "js", "library-watchlists.js"));
+        var start = script.IndexOf("function createPlaylistSyncTargetsSection(", StringComparison.Ordinal);
+        var end = script.IndexOf("\nfunction collectPlaylistSyncTargets(", start, StringComparison.Ordinal);
+        if (start >= 6 && script[(start - 6)..start] == "async ") start -= 6;
+        var harness = """
+            const assert = require('node:assert/strict');
+            const document = {createElement: () => ({children: [], dataset: {}, appendChild(v){this.children.push(v)}})};
+            const normalizePlaylistSyncTargets = v => v || [];
+            const playlistSyncTargetOptions = [{value:'plex'},{value:'jellyfin'},{value:'navidrome'}];
+            let targets = [{value:'plex',label:'Plex'},{value:'spotify',label:'Spotify'}];
+            async function loadMergeTargetServers(){return targets;}
+            """ + script[start..end] + """
+            (async () => {
+              let section = await createPlaylistSyncTargetsSection('spotify','test',['plex','jellyfin']);
+              let inputs = section.children[1].children.map(row => row.children[0]);
+              assert.deepEqual(inputs.map(i=>i.value),['plex']);
+              assert.equal(inputs[0].checked,true);
+              targets = [];
+              section = await createPlaylistSyncTargetsSection('spotify','test',['jellyfin']);
+              assert.equal(section.children[1].children.length,0);
+            })().catch(e=>{console.error(e);process.exitCode=1});
+            """;
+        var info = new System.Diagnostics.ProcessStartInfo("node")
+        {
+            RedirectStandardInput = true, RedirectStandardError = true,
+            RedirectStandardOutput = true, UseShellExecute = false
+        };
+        using var node = System.Diagnostics.Process.Start(info)!;
+        node.StandardInput.Write(harness);
+        node.StandardInput.Close();
+        Assert.True(node.WaitForExit(30000));
+        Assert.True(node.ExitCode == 0, node.StandardError.ReadToEnd());
+    }
+
+    [Fact]
     public void Incomplete_candidate_cache_is_refreshed_even_when_snapshot_is_unchanged()
     {
         var source = File.ReadAllText(FindSourceFile(
@@ -271,16 +308,17 @@ public sealed class MonitoredPlaylistPresentationGuardrailTest
             globalThis.renderSharedPlaylistActions = ()=>'';
             globalThis.bindPlaylistWatchlistDragOrdering = ()=>{};
             globalThis.tryOpenPendingPlaylistSettings = ()=>{};
-            const runtime = {utcNow:'2026-11-13T22:29:42Z',runtime:{workerState:'waiting',isRunning:false},
+            const runtime = {utcNow:'2026-11-13T22:29:42Z',queueStatusAvailable:true,runtime:{workerState:'waiting',isRunning:false},
                 scheduler:{activeSource:'boomplay',activeSourceId:'fixture'},
                 circuits:[{source:'boomplay',isOpen:true,openUntilUtc:'2026-11-13T20:30:37Z',reason:'Empty snapshot'}]};
             const item = {source:'boomplay',sourceId:'fixture',name:'Fixture',trackCount:74,syncedTrackCount:72,
                 incompleteTrackCount:2,snapshotStatus:'complete',mappingRetryCount:2,lastRunStatus:'completed',lastRunMessage:'Sync scheduled <unsafe>'};
+            runtime.playlists = [item];
             globalThis.fetchJson = async(url,options)=>{
-                assert.equal(options,undefined,'Rendering must not mutate the queue or scheduler');
+                assert.equal(options?.signal?.aborted,false,'Rendering must not mutate the queue or scheduler');
                 if(url==='/api/library/playlists/watch-runtime') return runtime;
                 if(url==='/api/library/playlists') return [item];
-                if(url==='/api/library/playlists/manual-unavailable') return {tracks:[]};
+                if(url==='/api/library/playlists/manual-unavailable/summary') return {count:0,imageUrl:'/images/unavailable/unavailable.jpg'};
                 throw new Error('Unexpected request '+url);
             };
             (async()=>{
@@ -304,8 +342,144 @@ public sealed class MonitoredPlaylistPresentationGuardrailTest
                 assert.ok(container.innerHTML.includes('Last check: source failure'),container.innerHTML);
                 assert.ok(container.innerHTML.includes('Source cooling down'),container.innerHTML);
                 assert.ok(container.innerHTML.includes('checking playlist'),container.innerHTML);
+                delete runtime.playlists;
+                await loadPlaylistWatchlist();
+                assert.equal(container.dataset.loadState,'ready',container.innerHTML);
+                assert.ok(container.innerHTML.includes('Fixture'),container.innerHTML);
             })().catch(error=>{console.error(error);process.exitCode=1;});
             """);
+    }
+
+    [Fact]
+    public async System.Threading.Tasks.Task Watchlist_loaders_coalesce_concurrent_requests_and_blocked_details_are_bulk()
+    {
+        await RunFullWatchlistHarnessAsync("""
+            const assert = require('node:assert/strict');
+            const calls = [];
+            let releaseRuntime;
+            const runtimeGate = new Promise(resolve => { releaseRuntime = resolve; });
+            const playlistContainer = {dataset:{},innerHTML:'',querySelectorAll:()=>[]};
+            const blockedContainer = {dataset:{},innerHTML:'',querySelectorAll:()=>[]};
+            let playlistVisible = true;
+            let blockedVisible = true;
+            const watchlistPane = {classList:{contains:()=>true}};
+            const playlistPane = {classList:{contains:()=>playlistVisible}};
+            const blockedPane = {classList:{contains:()=>blockedVisible}};
+            globalThis.document = {
+                getElementById:id => id==='playlistWatchlistContainer' ? playlistContainer
+                    : id==='blockedWatchlistContainer' ? blockedContainer
+                    : id==='watchlist-content' ? watchlistPane
+                    : id==='watchlist-playlists-content' ? playlistPane
+                    : id==='watchlist-blocked-content' ? blockedPane : null,
+                addEventListener:()=>{}
+            };
+            globalThis.libraryState = {folders:[{id:1}]};
+            globalThis.hydratePlaylistPreferences = async()=>({});
+            globalThis.fetchJson = async url => {
+                calls.push(url);
+                if (url==='/api/library/playlists/watch-runtime') {
+                    await runtimeGate;
+                    return {playlists:[],queueStatusAvailable:true};
+                }
+                if (url==='/api/library/playlists/manual-unavailable/summary') return {count:0};
+                if (url==='/api/library/playlists?includeQueueCounts=false') return [];
+                if (url==='/api/library/blocklist') return [];
+                if (url==='/api/library/playlists/blocked-track-details') return [{
+                    source:'spotify',sourceId:'pl-1',playlistName:'Fixture',trackSourceId:'track-1',
+                    title:'Track',artist:'Artist',album:'Album',isrc:''
+                }];
+                throw new Error('Unexpected request '+url);
+            };
+            (async()=>{
+                const first = loadPlaylistWatchlist();
+                const second = loadPlaylistWatchlist();
+                assert.equal(first, second, 'Concurrent playlist loads must share one promise');
+                assert.equal(calls.filter(url=>url==='/api/library/playlists/watch-runtime').length,1);
+                releaseRuntime();
+                await Promise.all([first,second]);
+                await new Promise(resolve=>setImmediate(resolve));
+                assert.equal(calls.filter(url=>url==='/api/library/playlists/watch-runtime').length,2,
+                    'A refresh requested while loading may queue at most one follow-up');
+
+                const blockedFirst = loadPlaylistBlockedRules();
+                const blockedSecond = loadPlaylistBlockedRules();
+                assert.equal(blockedFirst, blockedSecond, 'Concurrent blocked loads must share one promise');
+                await Promise.all([blockedFirst,blockedSecond]);
+                await new Promise(resolve=>setImmediate(resolve));
+                assert.equal(calls.filter(url=>url==='/api/library/playlists/blocked-track-details').length,2,
+                    'A refresh requested while loading may queue at most one follow-up');
+                assert.equal(calls.some(url=>url.includes('/ignore-details')),false);
+                assert.ok(blockedContainer.innerHTML.includes('Fixture'),blockedContainer.innerHTML);
+
+                playlistVisible = false;
+                blockedVisible = false;
+                const hiddenPlaylistFirst = loadPlaylistWatchlist();
+                const runtimeCallsAfterHiddenStart = calls.filter(url=>url==='/api/library/playlists/watch-runtime').length;
+                await Promise.all([hiddenPlaylistFirst,loadPlaylistWatchlist()]);
+                await new Promise(resolve=>setImmediate(resolve));
+                assert.equal(calls.filter(url=>url==='/api/library/playlists/watch-runtime').length,runtimeCallsAfterHiddenStart,
+                    'Hidden playlists must not run a queued follow-up');
+                assert.equal(playlistContainer.dataset.stale,'true');
+
+                const hiddenBlockedFirst = loadPlaylistBlockedRules();
+                const blockedCallsAfterHiddenStart = calls.filter(url=>url==='/api/library/playlists/blocked-track-details').length;
+                await Promise.all([hiddenBlockedFirst,loadPlaylistBlockedRules()]);
+                await new Promise(resolve=>setImmediate(resolve));
+                assert.equal(calls.filter(url=>url==='/api/library/playlists/blocked-track-details').length,blockedCallsAfterHiddenStart,
+                    'Hidden blocked items must not run a queued follow-up');
+                assert.equal(blockedContainer.dataset.stale,'true');
+            })().catch(error=>{console.error(error);process.exitCode=1;});
+            """);
+    }
+
+    [Fact]
+    public async System.Threading.Tasks.Task Watchlist_pagehide_aborts_active_pane_loads_without_error_ui()
+    {
+        await RunFullWatchlistHarnessAsync("""
+            const assert = require('node:assert/strict');
+            const playlistContainer = {dataset:{},innerHTML:'',querySelectorAll:()=>[]};
+            const blockedContainer = {dataset:{},innerHTML:'',querySelectorAll:()=>[]};
+            globalThis.document = {
+                getElementById:id => id==='playlistWatchlistContainer' ? playlistContainer
+                    : id==='blockedWatchlistContainer' ? blockedContainer : null,
+                addEventListener:()=>{}
+            };
+            globalThis.libraryState = {folders:[{id:1}]};
+            globalThis.fetchJson = (url,options) => new Promise((resolve,reject) => {
+                options.signal.addEventListener('abort', () => reject(new Error('aborted')), {once:true});
+            });
+            (async()=>{
+                const playlistLoad = loadPlaylistWatchlist();
+                globalThis.__pagehideHandlers.forEach(handler=>handler());
+                await playlistLoad;
+                assert.notEqual(playlistContainer.dataset.loadState,'error');
+
+                const blockedLoad = loadPlaylistBlockedRules();
+                globalThis.__pagehideHandlers.forEach(handler=>handler());
+                await blockedLoad;
+                assert.notEqual(blockedContainer.dataset.loadState,'error');
+            })().catch(error=>{console.error(error);process.exitCode=1;});
+            """);
+    }
+
+    private static async System.Threading.Tasks.Task RunFullWatchlistHarnessAsync(string assertions)
+    {
+        var source = File.ReadAllText(FindSourceFile("DeezSpoTag.Web", "wwwroot", "js", "library-watchlists.js"));
+        const string bootstrap =
+            "globalThis.document = { addEventListener:()=>{} };\n" +
+            "globalThis.__pagehideHandlers = [];\n" +
+            "globalThis.addEventListener = (type, handler) => { if (type === 'pagehide') globalThis.__pagehideHandlers.push(handler); };\n";
+        var info = new System.Diagnostics.ProcessStartInfo("node")
+        {
+            RedirectStandardInput = true, RedirectStandardError = true,
+            RedirectStandardOutput = true, UseShellExecute = false
+        };
+        using var process = System.Diagnostics.Process.Start(info)!;
+        await process.StandardInput.WriteAsync(bootstrap + source + "\n" + assertions);
+        process.StandardInput.Close();
+        var error = await process.StandardError.ReadToEndAsync();
+        await process.WaitForExitAsync();
+        Assert.True(process.ExitCode == 0, error);
     }
 
     private static async System.Threading.Tasks.Task RunMessageHarnessAsync(string assertions)
@@ -315,7 +489,7 @@ public sealed class MonitoredPlaylistPresentationGuardrailTest
         var healthEnd = source.IndexOf("\nfunction ", healthStart + 10, StringComparison.Ordinal);
         var cardsStart = source.IndexOf("function toNonNegativeCount(", StringComparison.Ordinal);
         var cardsEnd = source.IndexOf("function renderPlaylistWatchlistPresentationBadges(", cardsStart, StringComparison.Ordinal);
-        var loaderStart = source.IndexOf("async function loadPlaylistWatchlist(", StringComparison.Ordinal);
+        var loaderStart = source.IndexOf("let playlistWatchlistLoadPromise", StringComparison.Ordinal);
         var loaderEnd = source.IndexOf("\nglobalThis.loadPlaylistWatchlist", loaderStart, StringComparison.Ordinal);
         var harness = "const assert = require('node:assert/strict'); function formatRelativeTime(v){return String(v); }\n"
             + source[healthStart..healthEnd] + "\n" + source[cardsStart..cardsEnd]

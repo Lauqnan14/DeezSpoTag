@@ -4,6 +4,7 @@ using DeezSpoTag.Integrations.Tidal;
 using DeezSpoTag.Services.Download;
 using DeezSpoTag.Services.Download.Amazon;
 using DeezSpoTag.Services.Download.Qobuz;
+using DeezSpoTag.Services.Download.Shared.Models;
 using DeezSpoTag.Services.Download.Tidal;
 using DeezSpoTag.Services.Settings;
 
@@ -30,6 +31,7 @@ public sealed class WatchlistPublicApiReadinessService
     private readonly IAmazonDownloadService _amazonDownloads;
     private readonly IQobuzDownloadService _qobuzDownloads;
     private readonly TidalDownloadService _tidalDownloads;
+    private readonly ILogger _logger;
 
     public WatchlistPublicApiReadinessService(
         DeezSpoTagSettingsService settingsService,
@@ -39,9 +41,11 @@ public sealed class WatchlistPublicApiReadinessService
         IAmazonDownloadService amazonDownloads,
         IQobuzDownloadService qobuzDownloads,
         TidalDownloadService tidalDownloads,
-        DeezSpoTag.Services.Download.Shared.Models.INotificationSink? notifications = null)
+        DeezSpoTag.Services.Download.Shared.Models.INotificationSink? notifications = null,
+        ILogger<WatchlistPublicApiReadinessService>? logger = null)
     {
         _notifications = notifications ?? DeezSpoTag.Services.Download.Shared.Models.NullNotificationSink.Instance;
+        _logger = logger ?? (ILogger)Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance;
         _settingsService = settingsService;
         _amazonProviders = amazonProviders;
         _qobuzProviders = qobuzProviders;
@@ -114,7 +118,7 @@ public sealed class WatchlistPublicApiReadinessService
         var requiresVerification = providers.Any(static provider => provider.RequiresVerification);
         var sessionValid = requiresVerification
                            && await _amazonDownloads.HasPublicDownloadSessionAsync(cancellationToken);
-        NotifyVerificationRequired("Amazon Music", "amazon", requiresVerification, sessionValid);
+        await NotifyVerificationRequired("Amazon Music", "amazon", requiresVerification, sessionValid);
         return providers.Any(provider => IsProviderUsable(
             provider.Enabled,
             provider.Status,
@@ -136,7 +140,7 @@ public sealed class WatchlistPublicApiReadinessService
         var requiresVerification = providers.Any(static provider => provider.RequiresVerification);
         var sessionValid = requiresVerification
                            && await _qobuzDownloads.HasPublicDownloadSessionAsync(cancellationToken);
-        NotifyVerificationRequired("Qobuz", "qobuz", requiresVerification, sessionValid);
+        await NotifyVerificationRequired("Qobuz", "qobuz", requiresVerification, sessionValid);
         return providers.Any(provider => IsProviderUsable(
             provider.Enabled,
             provider.Status,
@@ -158,7 +162,7 @@ public sealed class WatchlistPublicApiReadinessService
         var requiresVerification = providers.Any(static provider => provider.RequiresVerification);
         var sessionValid = requiresVerification
                            && await _tidalDownloads.HasPublicDownloadSessionAsync(cancellationToken);
-        NotifyVerificationRequired("Tidal", "tidal", requiresVerification, sessionValid);
+        await NotifyVerificationRequired("Tidal", "tidal", requiresVerification, sessionValid);
         return providers.Any(provider => IsProviderUsable(
             provider.Enabled,
             provider.Status,

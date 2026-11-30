@@ -621,8 +621,10 @@ public sealed class PlaylistPlatformSnapshotTest
             var settings = fixture.MeasurementTestServices.GetRequiredService<DeezSpoTagSettingsService>();
             var coordinator = new PlaylistPlatformSnapshotCoordinator(fixture.MeasurementTestServices, settings, logger);
             var repository = fixture.MeasurementTestServices.GetRequiredService<LibraryRepository>();
-            var first = await repository.AddPlaylistWatchlistAsync("tidal", "12345678-1234-1234-1234-123456789abc", new PlaylistWatchlistMetadataInput("One", null, null, null));
-            var second = await repository.AddPlaylistWatchlistAsync("tidal", "12345678-1234-1234-1234-123456789abd", new PlaylistWatchlistMetadataInput("Two", null, null, null));
+            var first = await repository.AddPlaylistWatchlistAsync("tidal", "12345678-1234-1234-1234-123456789abc", new PlaylistWatchlistMetadataInput("One", null, null, null))
+                ?? throw new InvalidOperationException("The first playlist was not persisted.");
+            var second = await repository.AddPlaylistWatchlistAsync("tidal", "12345678-1234-1234-1234-123456789abd", new PlaylistWatchlistMetadataInput("Two", null, null, null))
+                ?? throw new InvalidOperationException("The second playlist was not persisted.");
             using var cancellation = new System.Threading.CancellationTokenSource(System.TimeSpan.FromSeconds(10));
             var discovery = coordinator.DiscoverHeadsAsync(new[] { first, second }, null, cancellation.Token);
             await ready.Task.WaitAsync(cancellation.Token);

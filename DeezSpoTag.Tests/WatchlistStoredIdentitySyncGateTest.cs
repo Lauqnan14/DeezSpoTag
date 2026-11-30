@@ -106,6 +106,18 @@ public sealed class WatchlistStoredIdentitySyncGateTest : IAsyncLifetime
     }
 
     [Fact]
+    public async Task DisconnectedTargetsRemoveOldJobsWithoutWaitingForServerIds()
+    {
+        await SeedPlaylistAsync("spotify", "logged-out", localTrackId: 42);
+        await _repository.EnqueueWatchlistPlaylistSyncJobsAsync("spotify", "logged-out", "snap-out");
+        var calls = new TargetCallCounter();
+        Assert.Equal(3, await ProcessDueJobsAsync(calls, loggedIn: false));
+        var jobs = await _repository.GetWatchlistSyncJobsAsync("spotify", "logged-out");
+        Assert.Empty(jobs);
+        Assert.Equal(0, calls.Count);
+    }
+
+    [Fact]
     public async Task StoringServerIdCreatesExactlyOneDueSyncJob()
     {
         await SeedPlaylistAsync("spotify", "after-id", localTrackId: 77);
@@ -290,11 +302,28 @@ public sealed class WatchlistStoredIdentitySyncGateTest : IAsyncLifetime
             UpdateArtwork: false,
             ReuseSavedArtwork: false);
 
-    private async Task<int> ProcessDueJobsAsync(TargetCallCounter calls)
+    private async Task<int> ProcessDueJobsAsync(TargetCallCounter calls, bool loggedIn = true)
     {
         var services = new ServiceCollection();
         services.AddSingleton(_repository);
-        services.AddSingleton(calls.Reject<PlaylistSyncService>());
+        var auth = new PlatformAuthService(new IsolatedWebHost(_tempRoot),
+            NullLogger<PlatformAuthService>.Instance,
+            Microsoft.AspNetCore.DataProtection.DataProtectionProvider.Create(new DirectoryInfo(_tempRoot)));
+        await auth.SaveAsync(loggedIn ? new PlatformAuthState
+        {
+            Plex = new PlexAuth { Url = "http://plex.test", Token = "token", MachineIdentifier = "machine" },
+            Jellyfin = new JellyfinAuth { Url = "http://jellyfin.test", ApiKey = "key", UserId = "user" },
+            Navidrome = new NavidromeAuth { Url = "http://navidrome.test", Username = "user", Password = "password" }
+        } : new PlatformAuthState());
+        services.AddSingleton(new PlaylistSyncService(new PlaylistSyncService.PlaylistSyncDependencies
+        {
+            LibraryRepository = _repository, AuthService = auth,
+            LocalIdentityResolver = null!, SpotifyMetadataService = null!,
+            PlexApiClient = null!, JellyfinApiClient = null!, NavidromeApiClient = null!,
+            PlaylistVisualService = null!, MediaServerRefreshService = null!,
+            MediaServerRefreshOutboxService = null!, SharedIdentityResolver = null!,
+            Logger = NullLogger<PlaylistSyncService>.Instance
+        }));
         services.AddSingleton(calls.Reject<PlexApiClient>());
         services.AddSingleton(calls.Reject<JellyfinApiClient>());
         services.AddSingleton(calls.Reject<NavidromeApiClient>());
@@ -377,15 +406,22 @@ public sealed class WatchlistStoredIdentitySyncGateTest : IAsyncLifetime
             });
     }
 
-    private sealed class IsolatedWebHost(string root) : IWebHostEnvironment, IAppDataRootOverride
+    private sealed class IsolatedWebHost : IWebHostEnvironment, IAppDataRootOverride
     {
-        public string WebRootPath { get; set; } = root;
+        public IsolatedWebHost(string root)
+        {
+            WebRootPath = root;
+            ContentRootPath = root;
+            AppDataRoot = root;
+        }
+
+        public string WebRootPath { get; set; }
         public IFileProvider WebRootFileProvider { get; set; } = new NullFileProvider();
         public string ApplicationName { get; set; } = "DeezSpoTag.Tests";
         public IFileProvider ContentRootFileProvider { get; set; } = new NullFileProvider();
-        public string ContentRootPath { get; set; } = root;
+        public string ContentRootPath { get; set; }
         public string EnvironmentName { get; set; } = Environments.Development;
-        public string? AppDataRoot => root;
+        public string? AppDataRoot { get; set; }
     }
 
     private sealed class TargetCallCounter

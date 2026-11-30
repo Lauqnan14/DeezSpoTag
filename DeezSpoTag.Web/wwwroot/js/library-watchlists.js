@@ -35,6 +35,9 @@ function buildWatchlistRuntimeHealthSummary(runtime) {
     const runtimeHealth = runtime?.runtime || {};
     const claimHealth = runtime?.claims || {};
     const syncJobHealth = runtime?.targetSyncJobs || {};
+    if (runtime?.queueStatusAvailable === false) {
+        parts.push('Queue status unavailable; showing persisted counts');
+    }
     const workerState = String(runtimeHealth.workerState || '').trim().toLowerCase();
     if (workerState === 'failed') {
         parts.push(`Watchlist worker failed${runtimeHealth.workerFailureStage ? ` (${runtimeHealth.workerFailureStage})` : ''}`);
@@ -432,51 +435,81 @@ function normalizeBlocklistField(field) {
     return '';
 }
 
-async function loadPlaylistBlockedRules() {
+function isPlaylistBlockedPaneActiveForRefresh() {
+    const watchlistPane = document.getElementById('watchlist-content');
+    const blockedPane = document.getElementById('watchlist-blocked-content');
+    return Boolean(
+        blockedPane
+        && (blockedPane.classList.contains('active') || blockedPane.classList.contains('show'))
+        && (!watchlistPane || watchlistPane.classList.contains('active') || watchlistPane.classList.contains('show')));
+}
+
+let playlistBlockedLoadPromise = null;
+let playlistBlockedRefreshQueued = false;
+let playlistBlockedAbortController = null;
+
+if (typeof globalThis.addEventListener === 'function') {
+    globalThis.addEventListener('pagehide', () => {
+        playlistBlockedAbortController?.abort();
+    });
+}
+
+function loadPlaylistBlockedRules() {
+    if (playlistBlockedLoadPromise) {
+        playlistBlockedRefreshQueued = true;
+        return playlistBlockedLoadPromise;
+    }
+
+    playlistBlockedAbortController = new AbortController();
+    const signal = playlistBlockedAbortController.signal;
+    playlistBlockedLoadPromise = loadPlaylistBlockedRulesCore(signal).finally(() => {
+        playlistBlockedLoadPromise = null;
+        playlistBlockedAbortController = null;
+        if (playlistBlockedRefreshQueued) {
+            playlistBlockedRefreshQueued = false;
+            const container = document.getElementById('blockedWatchlistContainer');
+            if (isPlaylistBlockedPaneActiveForRefresh()) {
+                void loadPlaylistBlockedRules();
+            } else if (container) {
+                container.dataset.stale = 'true';
+            }
+        }
+    });
+    return playlistBlockedLoadPromise;
+}
+
+async function loadPlaylistBlockedRulesCore(signal) {
     const container = document.getElementById('blockedWatchlistContainer');
     if (!container) {
         return;
     }
+    container.dataset.loadState = 'loading';
     try {
-        const [itemsRaw, blocklistRaw, playlistPrefs] = await Promise.all([
-            fetchJson('/api/library/playlists').catch(() => []),
-            fetchJson('/api/library/blocklist').catch(() => []),
-            hydratePlaylistPreferences().catch(() => ({}))
+        const [blocklistRaw, playlistPrefs, blockedRowsRaw] = await Promise.all([
+            fetchJson('/api/library/blocklist', { signal }).catch(() => []),
+            hydratePlaylistPreferences().catch(() => ({})),
+            fetchJson('/api/library/playlists/blocked-track-details', { signal }).catch(() => [])
         ]);
+        if (signal.aborted) return;
 
-        const items = Array.isArray(itemsRaw) ? itemsRaw : [];
-        const trackRows = [];
-        if (items.length > 0) {
-            const blockedTrackResults = await Promise.all(items.map(async item => {
-                const ignoredRaw = await fetchJson(`/api/library/playlists/${encodeURIComponent(item.source)}/${encodeURIComponent(item.sourceId)}/ignore-details`).catch(() => []);
-                const ignoredRows = Array.isArray(ignoredRaw) ? ignoredRaw : [];
-                return ignoredRows
-                    .map(entry => {
-                        const trackSourceId = String(entry?.trackSourceId || '').trim();
-                        if (!trackSourceId) {
-                            return null;
-                        }
-
-                        return {
-                            source: item.source,
-                            sourceId: item.sourceId,
-                            playlistName: item.name || 'Playlist',
-                            trackSourceId,
-                            title: String(entry?.title || trackSourceId).trim(),
-                            artist: String(entry?.artist || '').trim(),
-                            album: String(entry?.album || '').trim(),
-                            isrc: String(entry?.isrc || '').trim()
-                        };
-                    })
-                    .filter(Boolean);
-            }));
-
-            blockedTrackResults.forEach(rows => {
-                rows.forEach(row => {
-                    trackRows.push(row);
-                });
-            });
-        }
+        const trackRows = (Array.isArray(blockedRowsRaw) ? blockedRowsRaw : [])
+            .map(entry => {
+                const trackSourceId = String(entry?.trackSourceId || '').trim();
+                if (!trackSourceId) {
+                    return null;
+                }
+                return {
+                    source: String(entry?.source || '').trim(),
+                    sourceId: String(entry?.sourceId || '').trim(),
+                    playlistName: String(entry?.playlistName || 'Playlist').trim(),
+                    trackSourceId,
+                    title: String(entry?.title || trackSourceId).trim(),
+                    artist: String(entry?.artist || '').trim(),
+                    album: String(entry?.album || '').trim(),
+                    isrc: String(entry?.isrc || '').trim()
+                };
+            })
+            .filter(Boolean);
 
         const blocklistEntries = Array.isArray(blocklistRaw) ? blocklistRaw : [];
         const uniqueByField = {
@@ -635,6 +668,7 @@ async function loadPlaylistBlockedRules() {
         container.dataset.stale = 'false';
         container.dataset.loadState = 'ready';
     } catch (error) {
+        if (signal.aborted) return;
         container.dataset.loadState = 'error';
         container.innerHTML = `<div class="watchlist-empty-state">Failed to load blocked items: ${escapeHtml(error?.message || 'Unknown error')}</div>`;
     }
@@ -1092,7 +1126,7 @@ function getPrimaryPlaylistSyncTarget(syncTargets) {
     return targets.length ? targets[0] : 'none';
 }
 
-function createPlaylistSyncTargetsSection(source, sourceId, selectedTargets) {
+async function createPlaylistSyncTargetsSection(source, sourceId, selectedTargets) {
     const section = document.createElement('div');
     section.className = 'playlist-settings-section playlist-sync-targets-section';
     const title = document.createElement('div');
@@ -1102,7 +1136,8 @@ function createPlaylistSyncTargetsSection(source, sourceId, selectedTargets) {
     grid.className = 'playlist-sync-target-grid';
     const selected = new Set(normalizePlaylistSyncTargets(selectedTargets));
 
-    playlistSyncTargetOptions.forEach(option => {
+    const connectedTargets = await loadMergeTargetServers();
+    connectedTargets.filter(option => playlistSyncTargetOptions.some(server => server.value === option.value)).forEach(option => {
         const row = document.createElement('label');
         row.className = 'checkbox-group playlist-sync-target-option';
         const input = document.createElement('input');
@@ -1796,8 +1831,42 @@ function bindPlaylistWatchlistDragOrdering(container) {
     };
 }
 
+let playlistWatchlistLoadPromise = null;
+let playlistWatchlistRefreshQueued = false;
+let playlistWatchlistAbortController = null;
+
+if (typeof globalThis.addEventListener === 'function') {
+    globalThis.addEventListener('pagehide', () => {
+        playlistWatchlistAbortController?.abort();
+    });
+}
+
+function loadPlaylistWatchlist() {
+    if (playlistWatchlistLoadPromise) {
+        playlistWatchlistRefreshQueued = true;
+        return playlistWatchlistLoadPromise;
+    }
+
+    playlistWatchlistAbortController = new AbortController();
+    const signal = playlistWatchlistAbortController.signal;
+    playlistWatchlistLoadPromise = loadPlaylistWatchlistCore(signal).finally(() => {
+        playlistWatchlistLoadPromise = null;
+        playlistWatchlistAbortController = null;
+        if (playlistWatchlistRefreshQueued) {
+            playlistWatchlistRefreshQueued = false;
+            const container = document.getElementById('playlistWatchlistContainer');
+            if (isPlaylistWatchlistPaneActiveForRefresh()) {
+                void loadPlaylistWatchlist();
+            } else if (container) {
+                container.dataset.stale = 'true';
+            }
+        }
+    });
+    return playlistWatchlistLoadPromise;
+}
+
 // NOSONAR - preserves end-to-end watchlist rendering/binding flow in one place to avoid UI wiring regressions.
-async function loadPlaylistWatchlist() {
+async function loadPlaylistWatchlistCore(signal) {
     const container = document.getElementById('playlistWatchlistContainer');
     if (!container) return;
     container.dataset.loadState = 'loading';
@@ -1816,7 +1885,7 @@ async function loadPlaylistWatchlist() {
     try {
         if (!Array.isArray(libraryState.folders) || !libraryState.folders.length) {
             try {
-                const folders = await fetchJson('/api/library/folders?downloadOnly=true&contentType=music');
+                const folders = await fetchJson('/api/library/folders?downloadOnly=true&contentType=music', { signal });
                 libraryState.folders = Array.isArray(folders)
                     ? folders.map(normalizeFolderConversionState)
                     : [];
@@ -1824,14 +1893,25 @@ async function loadPlaylistWatchlist() {
                 libraryState.folders = [];
             }
         }
-        const [itemsRaw, runtime, manualUnavailable] = await Promise.all([
-            fetchJson('/api/library/playlists'),
-            fetchJson('/api/library/playlists/watch-runtime').catch(() => null),
-            fetchJson('/api/library/playlists/manual-unavailable').catch(() => ({ count: 0, tracks: [] }))
+        if (signal.aborted) return;
+        const [runtime, manualUnavailable] = await Promise.all([
+            fetchJson('/api/library/playlists/watch-runtime', { signal }).catch(() => null),
+            fetchJson('/api/library/playlists/manual-unavailable/summary', { signal }).catch(() => null)
         ]);
-        const items = Array.isArray(itemsRaw) ? itemsRaw : [];
-        const manualUnavailableTracks = Array.isArray(manualUnavailable?.tracks) ? manualUnavailable.tracks : [];
-        const hasManualUnavailable = manualUnavailableTracks.length > 0;
+        if (signal.aborted) return;
+        let items = Array.isArray(runtime?.playlists) ? runtime.playlists : null;
+        if (items === null) {
+            const itemsRaw = await fetchJson('/api/library/playlists', { signal }).catch(() => []);
+            items = Array.isArray(itemsRaw) ? itemsRaw : [];
+        }
+        let manualUnavailableCount = Number(manualUnavailable?.count);
+        if (!Number.isFinite(manualUnavailableCount)) {
+            const fullManualUnavailable = await fetchJson('/api/library/playlists/manual-unavailable', { signal }).catch(() => null);
+            const tracks = Array.isArray(fullManualUnavailable?.tracks) ? fullManualUnavailable.tracks : [];
+            manualUnavailableCount = Number(fullManualUnavailable?.count ?? tracks.length);
+            manualUnavailable = fullManualUnavailable;
+        }
+        const hasManualUnavailable = manualUnavailableCount > 0;
         if (items.length === 0 && !hasManualUnavailable) {
             container.innerHTML = '<div class="watchlist-empty-state">No monitored playlists yet.</div>';
             container.dataset.loadState = 'ready';
@@ -1888,7 +1968,7 @@ async function loadPlaylistWatchlist() {
         const playlistPrefsPromise = hydratePlaylistPreferences();
 
         const manualUnavailableCard = hasManualUnavailable
-            ? renderManualUnavailablePlaylistCard(manualUnavailableTracks, manualUnavailable?.imageUrl)
+            ? renderManualUnavailablePlaylistCard(manualUnavailableCount, manualUnavailable?.imageUrl)
             : '';
 
         container.innerHTML = runtimeHealthHtml + items.map((item, index) => {
@@ -2181,6 +2261,7 @@ async function loadPlaylistWatchlist() {
         container.dataset.stale = 'false';
         container.dataset.loadState = 'ready';
     } catch (error) {
+        if (signal.aborted) return;
         container.dataset.loadState = 'error';
         container.innerHTML = `<div class="watchlist-empty-state">Failed to load playlists: ${escapeHtml(error?.message || 'Unknown error')}</div>`;
     }
@@ -2188,14 +2269,14 @@ async function loadPlaylistWatchlist() {
 
 globalThis.loadPlaylistWatchlist = loadPlaylistWatchlist;
 
-function renderManualUnavailablePlaylistCard(tracks, imageUrl) {
-    const count = Array.isArray(tracks) ? tracks.length : 0;
-    if (count <= 0) {
+function renderManualUnavailablePlaylistCard(count, imageUrl) {
+    const normalizedCount = Math.max(0, Number(count) || 0);
+    if (normalizedCount <= 0) {
         return '';
     }
 
     const safeImageUrl = toSafeHttpUrl(imageUrl || '/images/unavailable/unavailable.jpg') || '/images/unavailable/unavailable.jpg';
-    const trackLabel = `${count} unavailable track${count === 1 ? '' : 's'}`;
+    const trackLabel = `${normalizedCount} unavailable track${normalizedCount === 1 ? '' : 's'}`;
     return `<div class="watchlist-playlist-card-v2 watchlist-playlist-card-v2--manual-unavailable" data-manual-unavailable-card="true">
         <button class="watchlist-card-art" type="button" data-manual-unavailable-open="true">
             <img src="${escapeHtml(safeImageUrl)}" alt="Unavailable Tracks" />
@@ -3175,7 +3256,7 @@ async function openPlaylistSettingsPanel(source, sourceId, playlistName, playlis
     atmosFolderSection.appendChild(atmosFolderHint);
     panel.appendChild(atmosFolderSection);
 
-    panel.appendChild(createPlaylistSyncTargetsSection(source, sourceId, stored.syncTargets));
+    panel.appendChild(await createPlaylistSyncTargetsSection(source, sourceId, stored.syncTargets));
 
     const playlistEngine = createPlaylistSettingsSelectSection({
         title: 'Download engine',

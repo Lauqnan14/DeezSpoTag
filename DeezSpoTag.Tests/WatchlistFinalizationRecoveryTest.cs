@@ -1072,4 +1072,27 @@ FROM watchlist_finalization_outbox WHERE queue_uuid=@queueUuid LIMIT 1;";
         public void Log<TState>(LogLevel level, EventId id, TState state, Exception? error,
             Func<TState, Exception?, string> formatter) => OnLog?.Invoke(formatter(state, error));
     }
+
+    [Fact]
+    public async Task DueFinalizationClaims_TakeTheOldestRowsFirst()
+    {
+        await using var connection = new SqliteConnection($"Data Source={_dbPath}");
+        await connection.OpenAsync();
+        await using var seed = connection.CreateCommand();
+        // Mixed pending/retry rows, seeded deliberately out of due order.
+        seed.CommandText = """
+            INSERT INTO watchlist_finalization_outbox (queue_uuid,payload_json,final_file_paths_json,status,attempt_count,next_attempt_utc)
+            VALUES
+                ('newest-pending', NULL, '[]', 'pending', 0, datetime('now','-1 minute')),
+                ('oldest-retry',   NULL, '[]', 'retry',  2, datetime('now','-3 hours')),
+                ('middle-pending', NULL, '[]', 'pending', 0, datetime('now','-2 hours'));
+            """;
+        await seed.ExecuteNonQueryAsync();
+
+        var claimed = await _repository.ClaimDueWatchlistFinalizationOutboxAsync(
+            2, TimeSpan.FromMinutes(5), "order-worker", cancellationToken: CancellationToken.None);
+
+        Assert.Equal(["oldest-retry", "middle-pending"], claimed.Select(static row => row.QueueUuid));
+    }
+
 }

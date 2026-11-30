@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using DeezSpoTag.Web.Services;
+using Microsoft.Extensions.DependencyInjection;
 using Xunit;
 
 namespace DeezSpoTag.Tests;
@@ -50,7 +51,10 @@ public sealed class WatchlistPlatformProgressTest
     [Fact]
     public void StreamedHeadsAccumulateCountsAndWorkTime()
     {
-        var coordinator = new WatchlistRunCoordinator(null!, Microsoft.Extensions.Logging.Abstractions.NullLogger<WatchlistRunCoordinator>.Instance);
+        var coordinator = new WatchlistRunCoordinator(
+            new ServiceCollection().AddSingleton<DeezSpoTag.Services.Download.Shared.Models.IDeezSpoTagListener>(
+                new DeezSpoTag.Services.Download.Shared.Models.DeezSpoTagListener()).BuildServiceProvider(),
+            Microsoft.Extensions.Logging.Abstractions.NullLogger<WatchlistRunCoordinator>.Instance);
         var flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
         typeof(WatchlistRunCoordinator).GetField("_runtimeHealth", flags)!.SetValue(coordinator,
             new WatchlistRuntimeHealth(true, false, null, null, null, 0,
@@ -68,7 +72,10 @@ public sealed class WatchlistPlatformProgressTest
     [Fact]
     public void ReconciliationProgress_UsesWallTimeAndFinishesOnlyAfterEveryPlaylistSettles()
     {
-        var coordinator = new WatchlistRunCoordinator(null!, Microsoft.Extensions.Logging.Abstractions.NullLogger<WatchlistRunCoordinator>.Instance);
+        var coordinator = new WatchlistRunCoordinator(
+            new ServiceCollection().AddSingleton<DeezSpoTag.Services.Download.Shared.Models.IDeezSpoTagListener>(
+                new DeezSpoTag.Services.Download.Shared.Models.DeezSpoTagListener()).BuildServiceProvider(),
+            Microsoft.Extensions.Logging.Abstractions.NullLogger<WatchlistRunCoordinator>.Instance);
         var flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
         var runtime = typeof(WatchlistRunCoordinator).GetField("_runtimeHealth", flags)!;
         runtime.SetValue(coordinator, new WatchlistRuntimeHealth(true, false, null, null, null, 0,

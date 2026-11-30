@@ -298,6 +298,8 @@ public sealed class WatchlistRunCoordinatorHardeningTest : IAsyncLifetime
         SetPrivateField(intent, "_dedupeService", dedupe);
         SetPrivateField(intent, "_apiHealthTracker", new DeezSpoTag.Services.Download.DownloadApiHealthTracker());
         var services = new ServiceCollection();
+        services.AddSingleton<DeezSpoTag.Services.Download.Shared.Models.IDeezSpoTagListener>(
+            new DeezSpoTag.Services.Download.Shared.Models.DeezSpoTagListener());
         services.AddSingleton(_settingsService); services.AddSingleton(_repository); services.AddSingleton(_queueRepository);
         services.AddSingleton(engine); services.AddSingleton(reconciler); services.AddSingleton(queueAdmission);
         services.AddSingleton(artist); services.AddSingleton(profiles); services.AddSingleton(intent); services.AddSingleton(dedupe);
@@ -1017,12 +1019,14 @@ public sealed class WatchlistRunCoordinatorHardeningTest : IAsyncLifetime
 
         // Shutdown during the backoff must end the graceful path: ExecuteTask is
         // completed (not faulted), and the worker state reads stopped, never failed.
-        Assert.True(hosted.ExecuteTask.IsCompleted);
-        Assert.False(hosted.ExecuteTask.IsFaulted);
+        var executeTask = Assert.IsAssignableFrom<Task>(hosted.ExecuteTask);
+        Assert.True(executeTask.IsCompleted);
+        Assert.False(executeTask.IsFaulted);
         var stopped = hosted.GetRuntimeHealth();
         Assert.Equal("stopped", stopped.WorkerState);
         // The historical failure stays separately identifiable after shutdown.
         Assert.Equal("scheduler-wait", stopped.WorkerFailureStage);
+        Assert.NotNull(stopped.WorkerLastError);
         Assert.Contains("recurring recoverable failure", stopped.WorkerLastError, StringComparison.OrdinalIgnoreCase);
     }
 
@@ -1284,6 +1288,8 @@ public sealed class WatchlistRunCoordinatorHardeningTest : IAsyncLifetime
             NullLogger<ArtistWatchService>.Instance);
 
         var services = new ServiceCollection();
+        services.AddSingleton<DeezSpoTag.Services.Download.Shared.Models.IDeezSpoTagListener>(
+            new DeezSpoTag.Services.Download.Shared.Models.DeezSpoTagListener());
         services.AddSingleton(_settingsService);
         services.AddSingleton(_repository);
         services.AddSingleton(_queueRepository);
@@ -2056,6 +2062,68 @@ public sealed class WatchlistRunCoordinatorHardeningTest : IAsyncLifetime
         var result = await controller.GetWatchRuntime(CancellationToken.None);
         var ok = Assert.IsType<OkObjectResult>(result);
         Assert.NotNull(ok.Value);
+        var payload = System.Text.Json.JsonSerializer.SerializeToElement(ok.Value);
+        Assert.False(payload.GetProperty("queueStatusAvailable").GetBoolean());
+        Assert.Equal(1, payload.GetProperty("playlists").GetArrayLength());
+    }
+
+    [Fact]
+    public async Task BlockedTrackDetails_ReturnsEveryMonitoredPlaylistInOneBulkResponse()
+    {
+        await _repository.AddPlaylistWatchlistAsync(
+            "spotify",
+            "blocked-one",
+            new PlaylistWatchlistMetadataInput("Blocked One", null, null, 1));
+        await _repository.AddPlaylistWatchlistAsync(
+            "spotify",
+            "blocked-two",
+            new PlaylistWatchlistMetadataInput("Blocked Two", null, null, 1));
+        await _repository.AddPlaylistWatchIgnoredTracksAsync(
+            "spotify",
+            "blocked-one",
+            [new PlaylistWatchIgnoreInsert("track-one", "ISRC00000001")]);
+        await _repository.AddPlaylistWatchIgnoredTracksAsync(
+            "spotify",
+            "blocked-two",
+            [new PlaylistWatchIgnoreInsert("track-two", null)]);
+
+        var engine = _provider.GetRequiredService<WatchlistEngine>();
+        var revisionMethod = typeof(WatchlistEngine).GetMethod(
+            "BuildProviderReadinessRevisionAsync",
+            BindingFlags.NonPublic | BindingFlags.Instance)!;
+        var revision = await (Task<string>)revisionMethod.Invoke(engine, new object[] { "spotify" })!;
+        var candidate = new PlaylistTrackCandidate(
+            "track-one",
+            "ISRC00000001",
+            "Blocked Track",
+            "Blocked Artist",
+            "Blocked Album",
+            null,
+            180000,
+            null,
+            Array.Empty<string>());
+        await _repository.UpsertPlaylistTrackCandidateCacheAsync(
+            "spotify",
+            "blocked-one",
+            "snapshot-one",
+            System.Text.Json.JsonSerializer.Serialize(new[] { candidate }),
+            PlaylistCandidateContract.CurrentCacheSchemaVersion,
+            PlaylistCandidateContract.BuildIdentityRevision("spotify", [candidate]),
+            revision,
+            true);
+
+        var controller = CreatePlaylistWatchlistController(engine);
+        var result = Assert.IsType<OkObjectResult>(await controller.GetBlockedTrackDetails(CancellationToken.None));
+        var payload = System.Text.Json.JsonSerializer.SerializeToElement(result.Value);
+        var rows = payload.EnumerateArray().ToDictionary(
+            static row => row.GetProperty("SourceId").GetString()!,
+            static row => row);
+
+        Assert.Equal(2, rows.Count);
+        Assert.Equal("Blocked Track", rows["blocked-one"].GetProperty("Title").GetString());
+        Assert.Equal("Blocked Artist", rows["blocked-one"].GetProperty("Artist").GetString());
+        Assert.Equal("Blocked Two", rows["blocked-two"].GetProperty("PlaylistName").GetString());
+        Assert.Equal("track-two", rows["blocked-two"].GetProperty("Title").GetString());
     }
 
     [Fact]

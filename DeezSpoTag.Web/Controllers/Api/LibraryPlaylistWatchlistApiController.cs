@@ -119,10 +119,16 @@ public partial class WatchlistApiController : ControllerBase
     }
 
     [HttpGet]
-    public Task<IActionResult> GetAll(CancellationToken cancellationToken, [FromQuery] bool refreshFromSource = false)
-        => MeasureEndpointAsync("GetAll", () => GetAllMeasuredCore(cancellationToken, refreshFromSource));
+    public Task<IActionResult> GetAll(
+        CancellationToken cancellationToken,
+        [FromQuery] bool refreshFromSource = false,
+        [FromQuery] bool includeQueueCounts = true)
+        => MeasureEndpointAsync("GetAll", () => GetAllMeasuredCore(cancellationToken, refreshFromSource, includeQueueCounts));
 
-    private async Task<IActionResult> GetAllMeasuredCore(CancellationToken cancellationToken, bool refreshFromSource = false)
+    private async Task<IActionResult> GetAllMeasuredCore(
+        CancellationToken cancellationToken,
+        bool refreshFromSource = false,
+        bool includeQueueCounts = true)
     {
         if (!_repository.IsConfigured)
         {
@@ -135,8 +141,14 @@ public partial class WatchlistApiController : ControllerBase
         }
 
         var items = await _repository.GetPlaylistWatchlistAsync(cancellationToken);
-        var summarized = await HydrateQueuePresentationSummaryAsync(items, cancellationToken);
-        var hydrated = summarized.Select(HydratePlaylistVisual).ToList();
+        if (includeQueueCounts && items.Count > 0)
+        {
+            var claims = await LoadPendingClaimsAsync(cancellationToken);
+            var (queueByUuid, queueStatusAvailable) = await LoadQueueStatesAsync(claims, cancellationToken);
+            items = ApplyQueuePresentationCounts(items, claims, queueByUuid, queueStatusAvailable);
+        }
+
+        var hydrated = items.Select(HydratePlaylistVisual).ToList();
         return Ok(hydrated);
     }
 
@@ -160,26 +172,61 @@ public partial class WatchlistApiController : ControllerBase
         catch (Exception ex) when (ex is not OutOfMemoryException) { measurement.SetOutcome("failed"); measurement.SetFailure(ex); throw; }
     }
 
-    private async Task<IReadOnlyList<PlaylistWatchlistDto>> HydrateQueuePresentationSummaryAsync(
-        IReadOnlyList<PlaylistWatchlistDto> playlists,
+    private async Task<IReadOnlyList<PlaylistWatchDownloadClaimDto>> LoadPendingClaimsAsync(
         CancellationToken cancellationToken)
     {
-        using var hydrationTimer = WatchlistPerformanceMeasurement.Current?.Measure("queue_presentation");
-        if (playlists.Count == 0)
-        {
-            return playlists;
-        }
+        var claims = await WatchlistPerformanceMeasurement.TimeAsync(
+            "claims_lookup",
+            () => _repository.GetAllPlaylistWatchDownloadClaimsAsync("pending", cancellationToken));
+        WatchlistPerformanceMeasurement.Current?.Increment("claims_read", claims.Count);
+        return claims;
+    }
 
+    private async Task<(IReadOnlyDictionary<string, WatchlistQueueState> QueueByUuid, bool Available)> LoadQueueStatesAsync(
+        IReadOnlyList<PlaylistWatchDownloadClaimDto> claims,
+        CancellationToken cancellationToken)
+    {
         if (_queueRepository == null)
         {
-            return playlists;
+            return (new Dictionary<string, WatchlistQueueState>(StringComparer.OrdinalIgnoreCase), false);
         }
 
-        var claims = await WatchlistPerformanceMeasurement.TimeAsync("claims_lookup", () => _repository.GetAllPlaylistWatchDownloadClaimsAsync("pending", cancellationToken));
-        WatchlistPerformanceMeasurement.Current?.Increment("claims_read", claims.Count);
-        var queueItems = await WatchlistPerformanceMeasurement.TimeAsync("queue_lookup", () => _queueRepository.GetTasksAsync(cancellationToken: cancellationToken));
-        if (_queueRepository != null) WatchlistPerformanceMeasurement.Current?.Increment("queue_tasks_read", queueItems.Count);
-        var queueByUuid = queueItems.ToDictionary(item => item.QueueUuid, StringComparer.OrdinalIgnoreCase);
+        var queueUuids = claims
+            .Select(static claim => claim.QueueUuid)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+        try
+        {
+            var queueByUuid = await WatchlistPerformanceMeasurement.TimeAsync(
+                "queue_lookup",
+                () => _queueRepository.GetWatchlistQueueStatesAsync(queueUuids, cancellationToken));
+            WatchlistPerformanceMeasurement.Current?.Increment("queue_states_read", queueUuids.Length);
+            return (queueByUuid, true);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex) when (DeezSpoTag.Core.Diagnostics.ExpectedExceptionPolicy.IsRecoverable(ex))
+        {
+            HttpContext?.RequestServices?.GetService<ILogger<WatchlistApiController>>()?.LogWarning(
+                ex,
+                "Watchlist queue telemetry is unavailable; preserving persisted playlist counts.");
+            return (new Dictionary<string, WatchlistQueueState>(StringComparer.OrdinalIgnoreCase), false);
+        }
+    }
+
+    private static IReadOnlyList<PlaylistWatchlistDto> ApplyQueuePresentationCounts(
+        IReadOnlyList<PlaylistWatchlistDto> playlists,
+        IReadOnlyList<PlaylistWatchDownloadClaimDto> claims,
+        IReadOnlyDictionary<string, WatchlistQueueState> queueByUuid,
+        bool queueStatusAvailable)
+    {
+        if (!queueStatusAvailable)
+        {
+            return playlists.Select(static item => item with { DownloadingTrackCount = 0 }).ToList();
+        }
+
         var claimsByPlaylist = claims.GroupBy(
             claim => $"{claim.Source}:{claim.SourceId}",
             StringComparer.OrdinalIgnoreCase);
@@ -188,16 +235,20 @@ public partial class WatchlistApiController : ControllerBase
             group =>
             {
                 var active = group
-                    .Select(claim => new { claim.TrackSourceId, Task = queueByUuid.GetValueOrDefault(claim.QueueUuid) })
-                    .Where(entry => entry.Task != null)
+                    .Select(claim => new
+                    {
+                        claim.TrackSourceId,
+                        State = queueByUuid.GetValueOrDefault(claim.QueueUuid)
+                    })
+                    .Where(entry => entry.State != null)
                     .ToList();
                 var downloading = active
-                    .Where(entry => NormalizeStatusText(entry.Task!.Status) is "running" or "downloading")
+                    .Where(entry => NormalizeStatusText(entry.State!.Status) is "running" or "downloading")
                     .Select(entry => entry.TrackSourceId)
                     .Distinct(StringComparer.OrdinalIgnoreCase)
                     .Count();
                 var queued = active
-                    .Where(entry => NormalizeStatusText(entry.Task!.Status) is "queued" or "inqueue" or "pending" or "paused" or "retrying")
+                    .Where(entry => NormalizeStatusText(entry.State!.Status) is "queued" or "inqueue" or "pending" or "paused" or "retrying")
                     .Select(entry => entry.TrackSourceId)
                     .Distinct(StringComparer.OrdinalIgnoreCase)
                     .Count();
@@ -224,16 +275,17 @@ public partial class WatchlistApiController : ControllerBase
         }
 
         var scheduler = await _repository.GetWatchlistSchedulerStateAsync(PlaylistWatchType, cancellationToken);
-        var pendingClaims = await WatchlistPerformanceMeasurement.TimeAsync("claims_lookup", () => _repository.GetAllPlaylistWatchDownloadClaimsAsync("pending", cancellationToken));
-        WatchlistPerformanceMeasurement.Current?.Increment("claims_read", pendingClaims.Count);
-        var queueItems = _queueRepository == null
-            ? []
-            : await WatchlistPerformanceMeasurement.TimeAsync("queue_lookup", () => _queueRepository.GetTasksAsync(cancellationToken: cancellationToken));
-        if (_queueRepository != null) WatchlistPerformanceMeasurement.Current?.Increment("queue_tasks_read", queueItems.Count);
-        var queueByUuid = queueItems.ToDictionary(item => item.QueueUuid, StringComparer.OrdinalIgnoreCase);
-        var orphanedPendingClaims = pendingClaims.Count(claim =>
-            !queueByUuid.TryGetValue(claim.QueueUuid, out var queueItem)
-            || !DownloadQueueRecoveryPolicy.IsWatchlistClaimOwnedByQueue(queueItem, DateTimeOffset.UtcNow));
+        var playlists = await _repository.GetPlaylistWatchlistAsync(cancellationToken);
+        var pendingClaims = await LoadPendingClaimsAsync(cancellationToken);
+        var (queueByUuid, queueStatusAvailable) = await LoadQueueStatesAsync(pendingClaims, cancellationToken);
+        var orphanedPendingClaims = queueStatusAvailable
+            ? pendingClaims.Count(claim =>
+                !queueByUuid.TryGetValue(claim.QueueUuid, out var queueState)
+                || !DownloadQueueRecoveryPolicy.IsWatchlistClaimOwnedByQueue(queueState, DateTimeOffset.UtcNow))
+            : (int?)null;
+        playlists = ApplyQueuePresentationCounts(playlists, pendingClaims, queueByUuid, queueStatusAvailable)
+            .Select(HydratePlaylistVisual)
+            .ToList();
         var syncJobs = await _repository.GetWatchlistSyncJobStatusCountsAsync(cancellationToken);
         var pendingReconciliationRequests = await _repository.GetWatchlistReconciliationRequestCountAsync(cancellationToken);
         var finalizationBacklog = await _repository.GetWatchlistFinalizationBacklogCountsAsync(cancellationToken);
@@ -242,9 +294,6 @@ public partial class WatchlistApiController : ControllerBase
         {
             runtime = runtime with { PendingReconciliationRequests = pendingReconciliationRequests };
         }
-        var playlists = await HydrateQueuePresentationSummaryAsync(
-            await _repository.GetPlaylistWatchlistAsync(cancellationToken),
-            cancellationToken);
         var sources = playlists
             .Select(item => WatchlistPreferenceNormalizer.PlaylistSource(item.Source))
             .Where(source => !string.IsNullOrWhiteSpace(source))
@@ -299,6 +348,8 @@ public partial class WatchlistApiController : ControllerBase
 
         return Ok(new
         {
+            playlists,
+            queueStatusAvailable,
             scheduler = scheduler == null
                 ? null
                 : new
@@ -468,44 +519,92 @@ public partial class WatchlistApiController : ControllerBase
                     job.LastError
                 }).ToList(),
                 StringComparer.OrdinalIgnoreCase);
-        var configuredTargets = preference?.SyncTargets is { Count: > 0 }
-            ? preference.SyncTargets
-            : string.IsNullOrWhiteSpace(preference?.Service)
-                ? []
-                : [preference.Service];
+        var configuredTargets = await _playlistSyncService.ResolveTargetServicesAsync(preference, cancellationToken);
 
-        return Ok(configuredTargets
+        var targets = configuredTargets
             .Select(target => target.Trim().ToLowerInvariant())
             .Where(target => target is "plex" or "jellyfin" or "navidrome")
             .Distinct(StringComparer.OrdinalIgnoreCase)
-            .Select(target => new
+            .ToList();
+        var identityWork = new Dictionary<string, (bool Pending, bool Failed)>(StringComparer.OrdinalIgnoreCase);
+        foreach (var target in targets)
+        {
+            identityWork[target] = await _repository.GetPlaylistWatchTargetIdentityWorkStateAsync(
+                normalizedSource, sourceId, target, cancellationToken);
+        }
+
+        return Ok(targets.Select(target =>
+        {
+            var playlistId = target switch
+            {
+                "plex" => preference?.PlexPlaylistId,
+                "jellyfin" => preference?.JellyfinPlaylistId,
+                "navidrome" => preference?.NavidromePlaylistId,
+                _ => null
+            };
+            var targetJobs = jobsByTarget.GetValueOrDefault(target, []);
+            var targetIdentityWork = identityWork[target];
+            return new
             {
                 Target = target,
-                PlaylistId = target switch
-                {
-                    "plex" => preference?.PlexPlaylistId,
-                    "jellyfin" => preference?.JellyfinPlaylistId,
-                    "navidrome" => preference?.NavidromePlaylistId,
-                    _ => null
-                },
-                State = jobsByTarget.TryGetValue(target, out var targetJobs)
-                    ? targetJobs.Any(job => string.Equals(job.Status, "processing", StringComparison.OrdinalIgnoreCase))
-                        ? "processing"
-                        : targetJobs.Any(job => string.Equals(job.Status, "blocked", StringComparison.OrdinalIgnoreCase))
-                            ? "blocked"
-                            : "waiting"
-                    : incompleteTargets.Contains(target)
-                        ? "waiting"
-                        : target switch
-                    {
-                        "plex" when !string.IsNullOrWhiteSpace(preference?.PlexPlaylistId) => "completed",
-                        "jellyfin" when !string.IsNullOrWhiteSpace(preference?.JellyfinPlaylistId) => "completed",
-                        "navidrome" when !string.IsNullOrWhiteSpace(preference?.NavidromePlaylistId) => "completed",
-                        _ => "not_scheduled"
-                    },
-                Jobs = jobsByTarget.GetValueOrDefault(target, [])
-            })
-            .ToList());
+                PlaylistId = playlistId,
+                State = ResolveTargetSyncState(
+                    targetJobs.Select(job => job.Status),
+                    incompleteTargets.Contains(target),
+                    !string.IsNullOrWhiteSpace(playlistId),
+                    targetIdentityWork.Pending,
+                    targetIdentityWork.Failed),
+                Jobs = targetJobs
+            };
+        }).ToList());
+    }
+
+    private static string ResolveTargetSyncState(
+        IEnumerable<string> jobStatuses,
+        bool membershipIncomplete,
+        bool hasPlaylistBinding,
+        bool identityWorkPending,
+        bool identityWorkFailed)
+    {
+        var statuses = jobStatuses.Select(status => status ?? string.Empty).ToList();
+        if (statuses.Any(status => string.Equals(status, "processing", StringComparison.OrdinalIgnoreCase)))
+        {
+            return "processing";
+        }
+        if (statuses.Any(status => string.Equals(status, "blocked", StringComparison.OrdinalIgnoreCase)))
+        {
+            return "blocked";
+        }
+        // Waiting represents queued/retrying work only. A completed/failed job or a missing
+        // membership with no job at all is not work in progress and must not be shown as Waiting.
+        if (statuses.Any(status =>
+                string.Equals(status, "pending", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(status, "retry", StringComparison.OrdinalIgnoreCase)))
+        {
+            return "waiting";
+        }
+        if (membershipIncomplete)
+        {
+            if (identityWorkPending)
+            {
+                return "waiting";
+            }
+            return statuses.Any(status =>
+                string.Equals(status, "failed", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(status, "cancelled", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(status, "canceled", StringComparison.OrdinalIgnoreCase))
+                || identityWorkFailed
+                ? "failed"
+                : "incomplete";
+        }
+        if (statuses.Any(status =>
+                string.Equals(status, "failed", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(status, "cancelled", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(status, "canceled", StringComparison.OrdinalIgnoreCase)))
+        {
+            return "failed";
+        }
+        return hasPlaylistBinding ? "completed" : "not_scheduled";
     }
 
     public sealed record PlaylistWatchlistRequest(
@@ -816,7 +915,9 @@ public partial class WatchlistApiController : ControllerBase
         var downloadEngineOrder = string.Equals(preferredEngine, DownloadSourceCatalog.Custom, StringComparison.Ordinal)
             ? NormalizePlaylistDownloadEngineOrder(request.DownloadEngineOrder ?? existing?.DownloadEngineOrder)
             : null;
-        var syncTargets = NormalizePlaylistSyncTargets(request.SyncTargets, request.Service, existing);
+        var connectedTargets = await _playlistSyncService.GetConfiguredTargetServicesAsync(cancellationToken);
+        var syncTargets = NormalizePlaylistSyncTargets(request.SyncTargets, request.Service, existing)
+            .Where(target => connectedTargets.Contains(target, StringComparer.OrdinalIgnoreCase)).ToList();
         var legacyService = syncTargets.Count > 0
             ? syncTargets[0]
             : "none";
@@ -1781,6 +1882,8 @@ public partial class WatchlistApiController : ControllerBase
         }
 
         var persistedStatuses = await _repository.GetPlaylistWatchTrackStatusesAsync(normalizedSource, normalizedSourceId, cancellationToken);
+        var connectedTargets = await _playlistSyncService.GetConfiguredTargetServicesAsync(cancellationToken);
+        persistedStatuses = persistedStatuses.Select(status => ApplyConnectedTargetStatus(status, connectedTargets)).ToList();
         var statusByTrackId = persistedStatuses
             .Where(static item => !string.IsNullOrWhiteSpace(item.TrackSourceId))
             .GroupBy(static item => item.TrackSourceId, StringComparer.OrdinalIgnoreCase)
@@ -1842,6 +1945,25 @@ public partial class WatchlistApiController : ControllerBase
                 WatchStatus = queueTask?.Status ?? string.Empty
             };
         }).ToList());
+    }
+
+    internal static PlaylistWatchTrackStatusDto ApplyConnectedTargetStatus(
+        PlaylistWatchTrackStatusDto status, IReadOnlyList<string> connectedTargets)
+    {
+        string Filter(string? value) => string.Join(", ", (value ?? string.Empty)
+            .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Where(target => connectedTargets.Contains(target, StringComparer.OrdinalIgnoreCase)));
+        var synced = Filter(status.SyncedTargetServices);
+        var missing = Filter(status.MissingTargetServices);
+        return status with
+        {
+            TargetService = Filter(status.TargetService),
+            SyncedTargetServices = synced,
+            MissingTargetServices = missing,
+            SyncStatus = missing.Length == 0
+                ? (synced.Length > 0 ? "playlist_synced" : null)
+                : status.SyncStatus
+        };
     }
 
     internal static PlaylistTrackLocationStatus ResolvePlaylistTrackLocationStatus(
@@ -2083,6 +2205,19 @@ public partial class WatchlistApiController : ControllerBase
         var normalizedSource = WatchlistPreferenceNormalizer.PlaylistSource(source);
         var ignored = await _repository.GetPlaylistWatchIgnoredTrackIdsAsync(normalizedSource, sourceId, cancellationToken);
         return Ok(ignored);
+    }
+
+    [HttpGet("blocked-track-details")]
+    public async Task<IActionResult> GetBlockedTrackDetails(CancellationToken cancellationToken)
+    {
+        if (!_repository.IsConfigured)
+        {
+            return DatabaseNotConfigured();
+        }
+
+        var ignoredTracks = await _repository.GetPlaylistWatchIgnoredTracksAsync(cancellationToken);
+        var rows = await _playlistWatchReconciler.GetBlockedTrackDetailsAsync(ignoredTracks, cancellationToken);
+        return Ok(rows);
     }
 
     [HttpGet("{source}/{sourceId}/ignore-details")]

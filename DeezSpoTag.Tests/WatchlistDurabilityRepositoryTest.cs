@@ -2094,6 +2094,77 @@ VALUES
     }
 
     [Fact]
+    public async Task WatchlistQueueStateLookup_ReturnsOnlyRequestedMinimalOwnershipState()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var queued = CreateQueueItem("queue-queued", "queued") with
+        {
+            PayloadJson = new string('x', 4096),
+            UpdatedAt = now
+        };
+        var completedPending = CreateQueueItem("queue-completed-pending", "completed") with
+        {
+            FinalizationStatus = "pending",
+            EnrichmentStatus = "pending",
+            PayloadJson = new string('y', 4096),
+            UpdatedAt = now
+        };
+        await _queueRepository.EnqueueAsync(queued, skipDuplicateCheck: true);
+        await _queueRepository.EnqueueAsync(completedPending, skipDuplicateCheck: true);
+        await _queueRepository.EnqueueAsync(
+            CreateQueueItem("queue-unrelated", "completed"),
+            skipDuplicateCheck: true);
+
+        var states = await _queueRepository.GetWatchlistQueueStatesAsync(
+            ["QUEUE-QUEUED", "queue-completed-pending", "queue-missing"]);
+
+        Assert.Equal(2, states.Count);
+        Assert.Equal("queued", states["queue-queued"].Status);
+        Assert.Equal("completed", states["queue-completed-pending"].Status);
+        Assert.Equal("pending", states["queue-completed-pending"].EnrichmentStatus);
+        Assert.Equal("pending", states["queue-completed-pending"].FinalizationStatus);
+        Assert.False(states.ContainsKey("queue-unrelated"));
+        Assert.False(states.ContainsKey("queue-missing"));
+        Assert.Empty(await _queueRepository.GetWatchlistQueueStatesAsync([]));
+    }
+
+    [Fact]
+    public async Task WatchlistQueueStateLookup_HonorsCancellation()
+    {
+        using var cancellation = new CancellationTokenSource();
+        cancellation.Cancel();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            _queueRepository.GetWatchlistQueueStatesAsync(["queue-cancelled"], cancellation.Token));
+    }
+
+    [Fact]
+    public void WatchlistClaimOwnership_LightweightStateMatchesFullQueueItemPolicy()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var item = CreateQueueItem("queue-policy", "completed") with
+        {
+            FinalizationStatus = "pending",
+            EnrichmentStatus = "running",
+            UpdatedAt = now
+        };
+        var state = new WatchlistQueueState(
+            item.QueueUuid,
+            item.Status,
+            item.EnrichmentStatus,
+            item.FinalizationStatus,
+            item.UpdatedAt);
+
+        Assert.Equal(
+            DownloadQueueRecoveryPolicy.IsWatchlistClaimOwnedByQueue(item, now),
+            DownloadQueueRecoveryPolicy.IsWatchlistClaimOwnedByQueue(state, now));
+        Assert.True(DownloadQueueRecoveryPolicy.IsWatchlistClaimOwnedByQueue(state, now));
+        Assert.False(DownloadQueueRecoveryPolicy.IsWatchlistClaimOwnedByQueue(
+            state,
+            now.AddMinutes(DownloadQueueRecoveryPolicy.PostDownloadPendingLease.TotalMinutes + 1)));
+    }
+
+    [Fact]
     public async Task StaleLedgerQueueOwnership_ReopensAgainstLiveQueueEvidence()
     {
         await AddPlaylistWithTargetsAsync("ownership-live", ["plex"]);

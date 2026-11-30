@@ -660,6 +660,49 @@ public sealed class PlaylistSyncService
             artworkSynced);
     }
 
+    private Task<PlaylistSyncResult> CompleteNoMatchesAsync(
+        PlaylistWatchlistDto playlist,
+        string service,
+        string? targetPlaylistId,
+        SyncMatchSummary matchSummary,
+        IReadOnlyList<SyncTrackSummary> tracks,
+        IReadOnlyList<long> orderedTrackIds,
+        string successBaseMessage,
+        CancellationToken cancellationToken)
+        => CompleteTargetMembershipAsync(
+            playlist, service, targetPlaylistId, matchSummary,
+            Array.Empty<PlaylistWatchTargetMembership>(), tracks, orderedTrackIds,
+            writeComplete: true, successBaseMessage: successBaseMessage,
+            extraSuccessSuffix: null, cancellationToken);
+
+    private static string? FindGeneratedPlaylistId<TPlaylist>(
+        IReadOnlyList<TPlaylist> playlists,
+        GeneratedLocalPlaylistSyncRequest request,
+        string service,
+        Func<TPlaylist, string?> idSelector,
+        Func<TPlaylist, string?> nameSelector)
+    {
+        var storedId = ResolveExistingGeneratedPlaylistId(request, service);
+        if (!string.IsNullOrWhiteSpace(storedId)
+            && playlists.Any(playlist => string.Equals(idSelector(playlist), storedId, StringComparison.OrdinalIgnoreCase)))
+        {
+            return storedId;
+        }
+
+        var stableTitlePrefix = request.StableTitlePrefix.Trim();
+        if (!string.IsNullOrWhiteSpace(stableTitlePrefix))
+        {
+            var existing = playlists.FirstOrDefault(playlist => !string.IsNullOrWhiteSpace(idSelector(playlist))
+                && !string.IsNullOrWhiteSpace(nameSelector(playlist))
+                && nameSelector(playlist)!.StartsWith(stableTitlePrefix, StringComparison.OrdinalIgnoreCase));
+            if (existing is not null && !string.IsNullOrWhiteSpace(idSelector(existing)))
+            {
+                return idSelector(existing);
+            }
+        }
+        return null;
+    }
+
     private static string? ResolveExistingGeneratedPlaylistId(
         GeneratedLocalPlaylistSyncRequest request,
         string service)
@@ -689,24 +732,8 @@ public sealed class PlaylistSyncService
             jellyfin.ApiKey,
             jellyfin.UserId,
             cancellationToken);
-        var storedId = ResolveExistingGeneratedPlaylistId(request, JellyfinService);
-        if (!string.IsNullOrWhiteSpace(storedId)
-            && playlists.Any(playlist => string.Equals(playlist.Id, storedId, StringComparison.OrdinalIgnoreCase)))
-        {
-            return storedId;
-        }
-
-        var stableTitlePrefix = request.StableTitlePrefix.Trim();
-        if (!string.IsNullOrWhiteSpace(stableTitlePrefix))
-        {
-            var existing = playlists.FirstOrDefault(playlist => !string.IsNullOrWhiteSpace(playlist.Id)
-                    && !string.IsNullOrWhiteSpace(playlist.Name)
-                    && playlist.Name.StartsWith(stableTitlePrefix, StringComparison.OrdinalIgnoreCase));
-            if (!string.IsNullOrWhiteSpace(existing?.Id))
-            {
-                return existing.Id;
-            }
-        }
+        var storedMatch = FindGeneratedPlaylistId(playlists, request, JellyfinService, p => p.Id, p => p.Name);
+        if (storedMatch is not null) return storedMatch;
 
         return await _jellyfinApiClient.FindPlaylistIdByNameAsync(
             jellyfin.Url,
@@ -726,24 +753,8 @@ public sealed class PlaylistSyncService
             navidrome.Username,
             navidrome.Password,
             cancellationToken);
-        var storedId = ResolveExistingGeneratedPlaylistId(request, NavidromeService);
-        if (!string.IsNullOrWhiteSpace(storedId)
-            && playlists.Any(playlist => string.Equals(playlist.Id, storedId, StringComparison.OrdinalIgnoreCase)))
-        {
-            return storedId;
-        }
-
-        var stableTitlePrefix = request.StableTitlePrefix.Trim();
-        if (!string.IsNullOrWhiteSpace(stableTitlePrefix))
-        {
-            var existing = playlists.FirstOrDefault(playlist => !string.IsNullOrWhiteSpace(playlist.Id)
-                    && !string.IsNullOrWhiteSpace(playlist.Name)
-                    && playlist.Name.StartsWith(stableTitlePrefix, StringComparison.OrdinalIgnoreCase));
-            if (!string.IsNullOrWhiteSpace(existing?.Id))
-            {
-                return existing.Id;
-            }
-        }
+        var storedMatch = FindGeneratedPlaylistId(playlists, request, NavidromeService, p => p.Id, p => p.Name);
+        if (storedMatch is not null) return storedMatch;
 
         return await _navidromeApiClient.FindPlaylistIdByNameAsync(
             navidrome.Url,
@@ -2824,18 +2835,8 @@ public sealed class PlaylistSyncService
                 matchSummary.LocalMatches,
                 matchSummary.MissingTracks);
 
-            return await CompleteTargetMembershipAsync(
-                playlist,
-                PlexService,
-                existingPlaylistId,
-                matchSummary,
-                Array.Empty<PlaylistWatchTargetMembership>(),
-                tracks,
-                orderedTrackIds,
-                writeComplete: true,
-                successBaseMessage: "No Plex matches found for this playlist.",
-                extraSuccessSuffix: null,
-                cancellationToken);
+            return await CompleteNoMatchesAsync(playlist, PlexService, existingPlaylistId,
+                matchSummary, tracks, orderedTrackIds, "No Plex matches found for this playlist.", cancellationToken);
         }
 
         var syncMode = NormalizeSyncMode(preference?.SyncMode);
@@ -2849,32 +2850,18 @@ public sealed class PlaylistSyncService
         // The engine owns resolving the destination playlist, the removal-safety rails, the write,
         // and recording the binding. A partial identity gap also forces add-only: an unresolved
         // target identity would otherwise read as a track the destination should lose.
+        var appendOnly = string.Equals(syncMode, SyncModeAppend, StringComparison.OrdinalIgnoreCase);
+        var binding = new PlaylistSyncBinding(playlist.Source, playlist.SourceId);
         var outcome = await _playlistSyncEngine.SyncAsync(
-            PlexService,
-            playlistName,
-            playlist.Description,
-            matchSummary.TargetIds,
-            appendMissingOnly: string.Equals(syncMode, SyncModeAppend, StringComparison.OrdinalIgnoreCase),
-            new PlaylistSyncBinding(playlist.Source, playlist.SourceId),
-            existingPlaylistId,
-            forceAppendReason: partialIdentityGap
-                ? "some target identities are still unresolved"
-                : null,
+            PlexService, playlistName, playlist.Description, matchSummary.TargetIds,
+            appendMissingOnly: appendOnly, binding, existingPlaylistId,
+            forceAppendReason: partialIdentityGap ? "some target identities are still unresolved" : null,
             cancellationToken);
-
-        if (!outcome.Success)
+        var (playlistId, syncFailure) = ProcessPlaylistSyncOutcome(outcome, "Failed to create or update Plex playlist.", matchSummary);
+        if (syncFailure is not null || string.IsNullOrWhiteSpace(playlistId))
         {
-            return PlaylistSyncResult.Failed(
-                outcome.Message ?? "Failed to create or update Plex playlist.",
-                outcome.Retryable ? PlaylistSyncResultKind.Retry : PlaylistSyncResultKind.Blocked);
-        }
-
-        var playlistId = outcome.PlaylistId;
-        if (string.IsNullOrWhiteSpace(playlistId))
-        {
-            return BuildWriteFailureResult(
-                BuildSyncMessage("Failed to create or update Plex playlist.", matchSummary),
-                matchSummary);
+            return syncFailure ?? BuildWriteFailureResult(
+                BuildSyncMessage("Failed to create or update Plex playlist.", matchSummary), matchSummary);
         }
 
         // Plex keeps its title and summary on the playlist itself, which the upsert does not set.
@@ -2890,7 +2877,7 @@ public sealed class PlaylistSyncService
                 cancellationToken);
         }
 
-        var appendMissingOnly = string.Equals(syncMode, SyncModeAppend, StringComparison.OrdinalIgnoreCase)
+        var appendMissingOnly = appendOnly
             || partialIdentityGap
             || outcome.Message?.Contains("looked incomplete", StringComparison.Ordinal) == true;
 
@@ -3009,18 +2996,8 @@ public sealed class PlaylistSyncService
                 playlistName,
                 existingPlaylistId,
                 cancellationToken);
-            return await CompleteTargetMembershipAsync(
-                playlist,
-                JellyfinService,
-                emptyPlaylistId,
-                matchSummary,
-                Array.Empty<PlaylistWatchTargetMembership>(),
-                tracks,
-                orderedTrackIds,
-                writeComplete: true,
-                successBaseMessage: "No Jellyfin matches found for this playlist.",
-                extraSuccessSuffix: null,
-                cancellationToken);
+            return await CompleteNoMatchesAsync(playlist, JellyfinService, emptyPlaylistId,
+                matchSummary, tracks, orderedTrackIds, "No Jellyfin matches found for this playlist.", cancellationToken);
         }
 
         var syncMode = NormalizeSyncMode(preference?.SyncMode);
@@ -3033,35 +3010,21 @@ public sealed class PlaylistSyncService
         // The engine owns the lookup, the removal-safety rails, the entry-level add/remove, and
         // the binding. A partial identity gap still forces add-only, because an unresolved target
         // identity would otherwise read as a track the destination should lose.
+        var appendOnly = string.Equals(syncMode, SyncModeAppend, StringComparison.OrdinalIgnoreCase);
+        var binding = new PlaylistSyncBinding(playlist.Source, playlist.SourceId);
         var outcome = await _playlistSyncEngine.SyncAsync(
-            JellyfinService,
-            playlistName,
-            playlist.Description,
-            itemIds,
-            appendMissingOnly: string.Equals(syncMode, SyncModeAppend, StringComparison.OrdinalIgnoreCase),
-            new PlaylistSyncBinding(playlist.Source, playlist.SourceId),
-            existingPlaylistId,
-            forceAppendReason: partialIdentityGap
-                ? "some target identities are still unresolved"
-                : null,
+            JellyfinService, playlistName, playlist.Description, itemIds,
+            appendMissingOnly: appendOnly, binding, existingPlaylistId,
+            forceAppendReason: partialIdentityGap ? "some target identities are still unresolved" : null,
             cancellationToken);
-
-        if (!outcome.Success)
+        var (playlistId, syncFailure) = ProcessPlaylistSyncOutcome(outcome, "Failed to sync Jellyfin playlist.", matchSummary);
+        if (syncFailure is not null || string.IsNullOrWhiteSpace(playlistId))
         {
-            return PlaylistSyncResult.Failed(
-                outcome.Message ?? "Failed to sync Jellyfin playlist.",
-                outcome.Retryable ? PlaylistSyncResultKind.Retry : PlaylistSyncResultKind.Blocked);
+            return syncFailure ?? BuildWriteFailureResult(
+                BuildSyncMessage("Failed to sync Jellyfin playlist.", matchSummary), matchSummary);
         }
 
-        var playlistId = outcome.PlaylistId;
-        if (string.IsNullOrWhiteSpace(playlistId))
-        {
-            return BuildWriteFailureResult(
-                BuildSyncMessage("Failed to create Jellyfin playlist.", matchSummary),
-                matchSummary);
-        }
-
-        var appendMissingOnly = string.Equals(syncMode, SyncModeAppend, StringComparison.OrdinalIgnoreCase)
+        var appendMissingOnly = appendOnly
             || partialIdentityGap
             || outcome.Message?.Contains("looked incomplete", StringComparison.Ordinal) == true;
 
@@ -3182,18 +3145,8 @@ public sealed class PlaylistSyncService
                 preference,
                 existingPlaylistId,
                 cancellationToken);
-            return await CompleteTargetMembershipAsync(
-                playlist,
-                NavidromeService,
-                emptyPlaylistId,
-                matchSummary,
-                Array.Empty<PlaylistWatchTargetMembership>(),
-                tracks,
-                orderedTrackIds,
-                writeComplete: true,
-                successBaseMessage: "No Navidrome matches found for this playlist.",
-                extraSuccessSuffix: null,
-                cancellationToken);
+            return await CompleteNoMatchesAsync(playlist, NavidromeService, emptyPlaylistId,
+                matchSummary, tracks, orderedTrackIds, "No Navidrome matches found for this playlist.", cancellationToken);
         }
 
         var syncMode = NormalizeSyncMode(preference?.SyncMode);
@@ -3208,35 +3161,21 @@ public sealed class PlaylistSyncService
         // target currently holds. The engine owns that check now: it reads the destination, and
         // a read that comes back collapsed against the recorded baseline downgrades the pass to
         // add-only rather than deleting real tracks.
+        var appendOnly = string.Equals(syncMode, SyncModeAppend, StringComparison.OrdinalIgnoreCase);
+        var binding = new PlaylistSyncBinding(playlist.Source, playlist.SourceId);
         var outcome = await _playlistSyncEngine.SyncAsync(
-            NavidromeService,
-            playlistName,
-            playlist.Description,
-            itemIds,
-            appendMissingOnly: string.Equals(syncMode, SyncModeAppend, StringComparison.OrdinalIgnoreCase),
-            new PlaylistSyncBinding(playlist.Source, playlist.SourceId),
-            existingPlaylistId,
-            forceAppendReason: partialIdentityGap
-                ? "some target identities are still unresolved"
-                : null,
+            NavidromeService, playlistName, playlist.Description, itemIds,
+            appendMissingOnly: appendOnly, binding, existingPlaylistId,
+            forceAppendReason: partialIdentityGap ? "some target identities are still unresolved" : null,
             cancellationToken);
-
-        if (!outcome.Success)
+        var (playlistId, syncFailure) = ProcessPlaylistSyncOutcome(outcome, "Failed to create or update the Navidrome playlist.", matchSummary);
+        if (syncFailure is not null || string.IsNullOrWhiteSpace(playlistId))
         {
-            return PlaylistSyncResult.Failed(
-                outcome.Message ?? "Failed to create or update the Navidrome playlist.",
-                outcome.Retryable ? PlaylistSyncResultKind.Retry : PlaylistSyncResultKind.Blocked);
+            return syncFailure ?? BuildWriteFailureResult(
+                BuildSyncMessage("Failed to create or update the Navidrome playlist.", matchSummary), matchSummary);
         }
 
-        var playlistId = outcome.PlaylistId;
-        if (string.IsNullOrWhiteSpace(playlistId))
-        {
-            return BuildWriteFailureResult(
-                BuildSyncMessage("Failed to create or update the Navidrome playlist.", matchSummary),
-                matchSummary);
-        }
-
-        var appendMissingOnly = string.Equals(syncMode, SyncModeAppend, StringComparison.OrdinalIgnoreCase)
+        var appendMissingOnly = appendOnly
             || partialIdentityGap
             || outcome.Message?.Contains("looked incomplete", StringComparison.Ordinal) == true;
 
@@ -3956,23 +3895,7 @@ public sealed class PlaylistSyncService
         List<JellyfinPlaylistEntry> entries,
         CancellationToken cancellationToken)
     {
-        var expected = itemIds
-            .Where(static value => !string.IsNullOrWhiteSpace(value))
-            .ToHashSet(StringComparer.OrdinalIgnoreCase);
-        var retained = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var staleEntryIds = new List<string>();
-        foreach (var entry in entries)
-        {
-            if (string.IsNullOrWhiteSpace(entry.PlaylistEntryId))
-            {
-                continue;
-            }
-
-            if (!expected.Contains(entry.ItemId) || !retained.Add(entry.ItemId))
-            {
-                staleEntryIds.Add(entry.PlaylistEntryId);
-            }
-        }
+        var (retained, staleEntryIds) = JellyfinPlaylistEntryDiff.Split(itemIds, entries);
 
         var pending = itemIds
             .Where(trackId => !string.IsNullOrWhiteSpace(trackId) && !retained.Contains(trackId))
@@ -4913,19 +4836,15 @@ public sealed class PlaylistSyncService
         return string.Empty;
     }
 
-    private async Task<IReadOnlyList<string>> ResolveTargetServicesAsync(
+    public async Task<IReadOnlyList<string>> ResolveTargetServicesAsync(
         PlaylistWatchPreferenceDto? preference,
         CancellationToken cancellationToken)
     {
-        if (preference?.SyncTargets is not null)
-        {
-            return NormalizeTargetServices(preference.SyncTargets);
-        }
-
-        var service = await ResolveTargetServiceAsync(preference, cancellationToken);
-        return string.IsNullOrWhiteSpace(service)
-            ? []
-            : [service];
+        var selected = preference?.SyncTargets is not null
+            ? NormalizeTargetServices(preference.SyncTargets)
+            : NormalizeTargetServices([await ResolveTargetServiceAsync(preference, cancellationToken)]);
+        var connected = await GetConfiguredTargetServicesAsync(cancellationToken);
+        return selected.Where(target => connected.Contains(target, StringComparer.OrdinalIgnoreCase)).ToList();
     }
 
     private static IReadOnlyList<string> NormalizeTargetServices(IEnumerable<string>? services)
@@ -5907,6 +5826,25 @@ public sealed class PlaylistSyncService
             matchSummary.MissingTracks,
             matchSummary.MetadataMatches,
             matchSummary.SearchMatches);
+
+    private static (string? PlaylistId, PlaylistSyncResult? Failure) ProcessPlaylistSyncOutcome(
+        PlaylistSyncTargetOutcome outcome,
+        string failureMessage,
+        SyncMatchSummary matchSummary)
+    {
+        if (!outcome.Success)
+        {
+            return (null, PlaylistSyncResult.Failed(
+                outcome.Message ?? failureMessage,
+                outcome.Retryable ? PlaylistSyncResultKind.Retry : PlaylistSyncResultKind.Blocked));
+        }
+        if (string.IsNullOrWhiteSpace(outcome.PlaylistId))
+        {
+            return (null, BuildWriteFailureResult(
+                BuildSyncMessage(failureMessage, matchSummary), matchSummary));
+        }
+        return (outcome.PlaylistId, null);
+    }
 
     private static PlaylistSyncResult BuildWriteFailureResult(
         string message,

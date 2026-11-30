@@ -437,14 +437,22 @@ public sealed class PlaylistSyncReadinessTest : IAsyncLifetime
             => Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.NotFound));
     }
 
-    private sealed class StubWebHostEnvironment(string contentRootPath) : IWebHostEnvironment, IAppDataRootOverride
+    private sealed class StubWebHostEnvironment : IWebHostEnvironment, IAppDataRootOverride
     {
-        public string WebRootPath { get; set; } = contentRootPath;
+        public StubWebHostEnvironment(string contentRootPath)
+        {
+            WebRootPath = contentRootPath;
+            ContentRootFileProvider = new PhysicalFileProvider(contentRootPath);
+            ContentRootPath = contentRootPath;
+            AppDataRoot = contentRootPath;
+        }
+
+        public string WebRootPath { get; set; }
         public IFileProvider WebRootFileProvider { get; set; } = new NullFileProvider();
         public string ApplicationName { get; set; } = "DeezSpoTag.Tests";
-        public IFileProvider ContentRootFileProvider { get; set; } = new PhysicalFileProvider(contentRootPath);
-        public string ContentRootPath { get; set; } = contentRootPath;
+        public IFileProvider ContentRootFileProvider { get; set; }
+        public string ContentRootPath { get; set; }
         public string EnvironmentName { get; set; } = Environments.Development;
-        public string? AppDataRoot => contentRootPath;
+        public string? AppDataRoot { get; }
     }
 }
