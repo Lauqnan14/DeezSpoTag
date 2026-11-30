@@ -146,6 +146,8 @@ public sealed class MediaServerRefreshOutboxService : BackgroundService
             }
         }
         await QueueMissingFolderIdentitiesAsync(cancellationToken);
+        var configuredServices = await _refreshService.GetConfiguredServicesAsync();
+        await QueueMissingPlaylistIdentitiesAsync(configuredServices, cancellationToken);
         while (!cancellationToken.IsCancellationRequested)
         {
             var jobs = await _repository.ClaimDueMediaServerRefreshesAsync(
@@ -234,6 +236,58 @@ public sealed class MediaServerRefreshOutboxService : BackgroundService
                 }
 
                 await EnqueueTargetAsync(folder.Id, service, paths, cancellationToken);
+            }
+        }
+    }
+
+    internal async Task QueueMissingPlaylistIdentitiesAsync(
+        IReadOnlyCollection<string> targetServices,
+        CancellationToken cancellationToken)
+    {
+        if (!_repository.IsConfigured || targetServices.Count == 0)
+        {
+            return;
+        }
+
+        var existing = await _repository.GetMediaServerRefreshOutboxSummariesAsync(cancellationToken);
+        var busy = existing
+            .Where(static row => row.Status is "pending" or "retry" or "processing")
+            .Select(static row => $"{row.FolderId}:{row.Service}")
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var recentlyFailed = existing
+            .Where(row => row.Status == "failed" && DateTimeOffset.UtcNow < row.UpdatedAt.Add(IdentityImportDeadline))
+            .Select(static row => $"{row.FolderId}:{row.Service}")
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var targetService in targetServices
+                     .Where(static service => !string.IsNullOrWhiteSpace(service))
+                     .Select(static service => service.Trim().ToLowerInvariant())
+                     .Distinct(StringComparer.Ordinal)
+                     .Where(static service => service is "plex" or "jellyfin" or "navidrome"))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var trackIds = await _repository.GetPlaylistWatchTrackIdsMissingTargetIdentityAsync(
+                targetService, cancellationToken);
+            if (trackIds.Count == 0)
+            {
+                continue;
+            }
+
+            var refreshFiles = await _repository.GetMediaServerIdentityRefreshFilesAsync(
+                trackIds, targetService, cancellationToken);
+            foreach (var folder in refreshFiles.GroupBy(static file => file.FolderId))
+            {
+                var key = $"{folder.Key}:{targetService}";
+                if (busy.Contains(key) || recentlyFailed.Contains(key))
+                {
+                    continue;
+                }
+
+                await EnqueueTargetAsync(
+                    folder.Key,
+                    targetService,
+                    folder.Select(static file => file.FilePath).ToList(),
+                    cancellationToken);
             }
         }
     }

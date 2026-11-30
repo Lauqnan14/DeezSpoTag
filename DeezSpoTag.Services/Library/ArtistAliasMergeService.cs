@@ -447,35 +447,8 @@ DELETE FROM artist_biography_cache WHERE artist_id IN ({absorbed}) AND rowid NOT
  SELECT MIN(rowid) FROM artist_biography_cache WHERE artist_id IN ({absorbed}) GROUP BY source,source_id);
 ", preferredArtistId, absorbedArtistIds, cancellationToken).ConfigureAwait(false);
 
-        await ExecuteMergeAsync(connection, transaction, $@"
-UPDATE artist_biography_cache
-SET biography = CASE
-        WHEN biography IS NULL OR TRIM(biography) = '' THEN COALESCE((
-            SELECT absorbed.biography
-            FROM artist_biography_cache absorbed
-            WHERE absorbed.artist_id IN ({absorbed})
-              AND absorbed.source = artist_biography_cache.source
-              AND absorbed.source_id = artist_biography_cache.source_id
-              AND absorbed.biography IS NOT NULL
-              AND TRIM(absorbed.biography) <> ''
-            LIMIT 1), biography)
-        ELSE biography
-    END,
-    native_name = COALESCE(native_name, (
-        SELECT absorbed.native_name
-        FROM artist_biography_cache absorbed
-        WHERE absorbed.artist_id IN ({absorbed})
-          AND absorbed.source = artist_biography_cache.source
-          AND absorbed.source_id = artist_biography_cache.source_id
-        LIMIT 1)),
-    alias_name = COALESCE(alias_name, (
-        SELECT absorbed.alias_name
-        FROM artist_biography_cache absorbed
-        WHERE absorbed.artist_id IN ({absorbed})
-          AND absorbed.source = artist_biography_cache.source
-          AND absorbed.source_id = artist_biography_cache.source_id
-        LIMIT 1))
-WHERE artist_id = $preferred;", preferredArtistId, absorbedArtistIds, cancellationToken).ConfigureAwait(false);
+        await ExecuteMergeAsync(connection, transaction, BuildBiographyMergeSql(absorbed),
+            preferredArtistId, absorbedArtistIds, cancellationToken).ConfigureAwait(false);
 
         await ExecuteMergeAsync(connection, transaction, $@"
 DELETE FROM artist_biography_cache
@@ -492,27 +465,8 @@ UPDATE artist_biography_cache
 SET artist_id = $preferred
 WHERE artist_id IN ({absorbed});", preferredArtistId, absorbedArtistIds, cancellationToken).ConfigureAwait(false);
 
-        await ExecuteMergeAsync(connection, transaction, $@"
-UPDATE artist_artwork_cache
-SET user_blocked = CASE
-        WHEN user_blocked = 1 OR EXISTS (
-            SELECT 1 FROM artist_artwork_cache absorbed
-            WHERE absorbed.artist_id IN ({absorbed})
-              AND absorbed.role = artist_artwork_cache.role
-              AND absorbed.identity = artist_artwork_cache.identity
-              AND absorbed.user_blocked = 1) THEN 1
-        ELSE user_blocked
-    END,
-    text_art_blocked = CASE
-        WHEN text_art_blocked = 1 OR EXISTS (
-            SELECT 1 FROM artist_artwork_cache absorbed
-            WHERE absorbed.artist_id IN ({absorbed})
-              AND absorbed.role = artist_artwork_cache.role
-              AND absorbed.identity = artist_artwork_cache.identity
-              AND absorbed.text_art_blocked = 1) THEN 1
-        ELSE text_art_blocked
-    END
-WHERE artist_id = $preferred OR artist_id IN ({absorbed});", preferredArtistId, absorbedArtistIds, cancellationToken).ConfigureAwait(false);
+        await ExecuteMergeAsync(connection, transaction, BuildFlagMergeSql("artist_artwork_cache", "role", "identity", "user_blocked", "text_art_blocked", absorbed),
+            preferredArtistId, absorbedArtistIds, cancellationToken).ConfigureAwait(false);
 
         await ExecuteMergeAsync(connection, transaction, $@"
 DELETE FROM artist_artwork_cache
@@ -599,10 +553,10 @@ WHERE artist_id IN ({absorbed});", preferredArtistId, absorbedArtistIds, cancell
         await using (var readCursors = connection.CreateCommand())
         {
             readCursors.Transaction = transaction;
-            readCursors.CommandText = $@"SELECT profile_cursors_json FROM artist_biography_rotation
-WHERE artist_id=$preferred OR artist_id IN ({absorbed}) ORDER BY used_at DESC,artist_id DESC;";
+            readCursors.CommandText = @"SELECT profile_cursors_json FROM artist_biography_rotation
+WHERE artist_id=$preferred OR artist_id IN (SELECT value FROM json_each(@absorbedJson)) ORDER BY used_at DESC,artist_id DESC;";
             readCursors.Parameters.AddWithValue("$preferred", preferredArtistId);
-            for (var index=0; index<absorbedArtistIds.Count; index++) readCursors.Parameters.AddWithValue($"$a{index}", absorbedArtistIds[index]);
+            readCursors.Parameters.AddWithValue("@absorbedJson", JsonSerializer.Serialize(absorbedArtistIds));
             await using var reader = await readCursors.ExecuteReaderAsync(cancellationToken);
             while (await reader.ReadAsync(cancellationToken))
             {
@@ -1270,4 +1224,63 @@ WHERE " + conditions + ";";
 
         return builder.ToString();
     }
+
+    private static string BuildBiographyMergeSql(string absorbed) => $@"
+UPDATE artist_biography_cache
+SET biography = CASE
+        WHEN biography IS NULL OR TRIM(biography) = '' THEN COALESCE((
+            SELECT absorbed.biography
+            FROM artist_biography_cache absorbed
+            WHERE absorbed.artist_id IN ({absorbed})
+              AND absorbed.source = artist_biography_cache.source
+              AND absorbed.source_id = artist_biography_cache.source_id
+              AND absorbed.biography IS NOT NULL
+              AND TRIM(absorbed.biography) <> ''
+            LIMIT 1), biography)
+        ELSE biography
+    END,
+    native_name = COALESCE(native_name, (
+        SELECT absorbed.native_name
+        FROM artist_biography_cache absorbed
+        WHERE absorbed.artist_id IN ({absorbed})
+          AND absorbed.source = artist_biography_cache.source
+          AND absorbed.source_id = artist_biography_cache.source_id
+        LIMIT 1)),
+    alias_name = COALESCE(alias_name, (
+        SELECT absorbed.alias_name
+        FROM artist_biography_cache absorbed
+        WHERE absorbed.artist_id IN ({absorbed})
+          AND absorbed.source = artist_biography_cache.source
+          AND absorbed.source_id = artist_biography_cache.source_id
+        LIMIT 1))
+WHERE artist_id = $preferred;";
+
+    private static string BuildFlagMergeSql(
+        string table,
+        string identityOne,
+        string identityTwo,
+        string firstFlag,
+        string secondFlag,
+        string absorbed)
+        => $@"
+UPDATE {table}
+SET {firstFlag} = CASE
+        WHEN {firstFlag} = 1 OR EXISTS (
+            SELECT 1 FROM {table} absorbed
+            WHERE absorbed.artist_id IN ({absorbed})
+              AND absorbed.{identityOne} = {table}.{identityOne}
+              AND absorbed.{identityTwo} = {table}.{identityTwo}
+              AND absorbed.{firstFlag} = 1) THEN 1
+        ELSE {firstFlag}
+    END,
+    {secondFlag} = CASE
+        WHEN {secondFlag} = 1 OR EXISTS (
+            SELECT 1 FROM {table} absorbed
+            WHERE absorbed.artist_id IN ({absorbed})
+              AND absorbed.{identityOne} = {table}.{identityOne}
+              AND absorbed.{identityTwo} = {table}.{identityTwo}
+              AND absorbed.{secondFlag} = 1) THEN 1
+        ELSE {secondFlag}
+    END
+WHERE artist_id = $preferred OR artist_id IN ({absorbed});";
 }

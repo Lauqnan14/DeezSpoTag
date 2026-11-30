@@ -31,7 +31,7 @@ public sealed class QualityScannerService
     private CancellationTokenSource? _cts;
     private Task _currentRunTask = Task.CompletedTask;
     private QualityScannerState _state = QualityScannerState.Idle();
-    private sealed record TrackActionOutcome(string LastAction, DateTimeOffset? LastQueuedAtUtc, string? LastError, bool IncrementDuplicateCount)
+    internal sealed record TrackActionOutcome(string LastAction, DateTimeOffset? LastQueuedAtUtc, string? LastError, bool IncrementDuplicateCount)
     {
         public static TrackActionOutcome NoChange(string action) => new(action, null, null, false);
         public static TrackActionOutcome Queued(string action, DateTimeOffset queuedAtUtc) => new(action, queuedAtUtc, null, false);
@@ -436,45 +436,59 @@ public sealed class QualityScannerService
         DownloadIntentService downloadIntentService,
         CancellationToken cancellationToken)
     {
+        await ProcessTrackGroupsAsync(
+            runId, tracks, options, "Scanning: ", 0,
+            async (track, token) =>
+            {
+                await TryRunTrackAnalysisAsync(track.TrackId, token);
+                return await ProcessQualityUpgradeTrackAsync(
+                    runId, track, options, settings, downloadIntentService, DateTimeOffset.UtcNow, token);
+            },
+            markAtmosQueue: false,
+            cancellationToken);
+    }
+
+    private async Task ProcessTrackGroupsAsync(
+        long runId,
+        IReadOnlyList<QualityScanTrackDto> tracks,
+        QualityScannerRunOptions options,
+        string phasePrefix,
+        int progressWhenEmpty,
+        Func<QualityScanTrackDto, CancellationToken, Task<TrackActionOutcome>> processTrack,
+        bool markAtmosQueue,
+        CancellationToken cancellationToken)
+    {
         var admitted = 0;
-        var orderedGroups = BuildAlbumGroups(tracks);
         var processed = 0;
-        foreach (var group in orderedGroups)
+        foreach (var group in BuildAlbumGroups(tracks))
         {
             var completeAlbum = IsVerifiedCompleteAlbum(group);
             if (admitted >= options.EnhancementAdmissionLimit)
             {
                 break;
             }
-
             foreach (var track in group)
             {
                 if (!completeAlbum && admitted >= options.EnhancementAdmissionLimit)
                 {
                     break;
                 }
-
                 cancellationToken.ThrowIfCancellationRequested();
                 processed++;
                 UpdateState(state => state with
                 {
                     Processed = processed,
-                    Progress = tracks.Count == 0 ? 0 : processed * 100d / tracks.Count,
-                    Phase = $"Scanning: {track.ArtistName} - {track.Title}"
+                    Progress = tracks.Count == 0 ? progressWhenEmpty : processed * 100d / tracks.Count,
+                    Phase = $"{phasePrefix}{track.ArtistName} - {track.Title}"
                 });
-
-                await TryRunTrackAnalysisAsync(track.TrackId, cancellationToken);
-                var outcome = await ProcessQualityUpgradeTrackAsync(
-                    runId,
-                    track,
-                    options,
-                    settings,
-                    downloadIntentService,
-                    DateTimeOffset.UtcNow,
-                    cancellationToken);
+                var outcome = await processTrack(track, cancellationToken);
                 if (outcome.LastQueuedAtUtc.HasValue)
                 {
                     admitted++;
+                }
+                if (outcome.IncrementDuplicateCount)
+                {
+                    UpdateState(state => state with { DuplicateSkipped = state.DuplicateSkipped + 1 });
                 }
                 await TryUpdateTrackStateAsync(
                     new QualityScannerTrackStateUpdateDto(
@@ -483,8 +497,8 @@ public sealed class QualityScannerService
                         BestQualityRank: track.BestQualityRank,
                         DesiredQualityRank: track.DesiredQualityRank,
                         LastAction: outcome.LastAction,
-                        LastUpgradeQueuedUtc: outcome.LastQueuedAtUtc,
-                        LastAtmosQueuedUtc: null,
+                        LastUpgradeQueuedUtc: markAtmosQueue ? null : outcome.LastQueuedAtUtc,
+                        LastAtmosQueuedUtc: markAtmosQueue ? outcome.LastQueuedAtUtc : null,
                         LastError: outcome.LastError),
                     cancellationToken);
                 await PersistRunProgressAsync(runId, cancellationToken);
@@ -814,59 +828,13 @@ public sealed class QualityScannerService
         });
         await PersistRunProgressAsync(runId, cancellationToken);
 
-        var admitted = 0;
-        var processed = 0;
-        foreach (var group in BuildAlbumGroups(tracks))
-        {
-            var completeAlbum = IsVerifiedCompleteAlbum(group);
-            if (admitted >= options.EnhancementAdmissionLimit)
-            {
-                break;
-            }
-
-            foreach (var track in group)
-            {
-                if (!completeAlbum && admitted >= options.EnhancementAdmissionLimit)
-                {
-                    break;
-                }
-
-                cancellationToken.ThrowIfCancellationRequested();
-                processed++;
-                UpdateState(state => state with
-                {
-                    Processed = processed,
-                    Progress = tracks.Count == 0 ? 100 : processed * 100d / tracks.Count,
-                    Phase = $"Enhancement stage: {track.ArtistName} - {track.Title}"
-                });
-
-                var outcome = MapAtmosTrackOutcome(
-                    await QueueAtmosAlternativeAsync(track, options, downloadIntentService, folderSnapshot, cancellationToken),
-                    DateTimeOffset.UtcNow);
-                if (outcome.LastQueuedAtUtc.HasValue)
-                {
-                    admitted++;
-                }
-                if (outcome.IncrementDuplicateCount)
-                {
-                    UpdateState(state => state with { DuplicateSkipped = state.DuplicateSkipped + 1 });
-                }
-
-                await TryUpdateTrackStateAsync(
-                    new QualityScannerTrackStateUpdateDto(
-                        TrackId: track.TrackId,
-                        RunId: runId > 0 ? runId : null,
-                        BestQualityRank: track.BestQualityRank,
-                        DesiredQualityRank: track.DesiredQualityRank,
-                        LastAction: outcome.LastAction,
-                        LastUpgradeQueuedUtc: null,
-                        LastAtmosQueuedUtc: outcome.LastQueuedAtUtc,
-                        LastError: outcome.LastError),
-                    cancellationToken);
-
-                await PersistRunProgressAsync(runId, cancellationToken);
-            }
-        }
+        await ProcessTrackGroupsAsync(
+            runId, tracks, options, "Enhancement stage: ", 100,
+            async (track, token) => MapAtmosTrackOutcome(
+                await QueueAtmosAlternativeAsync(track, options, downloadIntentService, folderSnapshot, token),
+                DateTimeOffset.UtcNow),
+            markAtmosQueue: true,
+            cancellationToken);
     }
 
     private static TrackActionOutcome MapAtmosTrackOutcome(AtmosQueueResult atmosResult, DateTimeOffset nowUtc)

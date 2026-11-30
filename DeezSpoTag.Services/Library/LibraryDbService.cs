@@ -352,6 +352,7 @@ public sealed class LibraryDbService
 
     private static async Task ApplyMigrationsAsync(SqliteConnection connection, CancellationToken cancellationToken)
     {
+        await MigrateTrackSourceMembershipAsync(connection, cancellationToken);
         await EnsureTableAsync(connection, "DROP VIEW IF EXISTS playlist_watch_track_presentation_status;", cancellationToken);
         await EnsureTableAsync(connection, "DROP VIEW IF EXISTS playlist_watch_track_sync_progress;", cancellationToken);
         await EnsureTableAsync(connection, "DROP VIEW IF EXISTS playlist_watch_configured_sync_targets;", cancellationToken);
@@ -1893,6 +1894,35 @@ ON CONFLICT(migration_id) DO UPDATE SET completed_at_utc = excluded.completed_at
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
+    private static async Task MigrateTrackSourceMembershipAsync(
+        SqliteConnection connection, CancellationToken cancellationToken)
+    {
+        // Unlike artist/album identities, a recording can occur on several local editions.
+        // Inspect native indexes, including old autoindexes; do not reset existing mappings.
+        const string uniqueRecordingIndex = @"
+SELECT COUNT(*) FROM pragma_index_list('track_source') AS indexes
+WHERE indexes.[unique] = 1 AND indexes.origin <> 'pk'
+ AND (SELECT group_concat(name, ',') FROM pragma_index_info(indexes.name)) = 'source,source_id';";
+        await using var check = new SqliteCommand(uniqueRecordingIndex, connection);
+        if (Convert.ToInt64(await check.ExecuteScalarAsync(cancellationToken)) > 0)
+        {
+            await RebuildTableIdentityAsync(connection,
+                @"CREATE TABLE track_source_membership (
+    track_id BIGINT NOT NULL REFERENCES track(id) ON DELETE CASCADE,
+    source TEXT NOT NULL, source_id TEXT NOT NULL, url TEXT, data TEXT,
+    PRIMARY KEY (track_id, source));",
+                "INSERT INTO track_source_membership (track_id,source,source_id,url,data) SELECT track_id,source,source_id,url,data FROM track_source;",
+                "DROP TABLE track_source;", "ALTER TABLE track_source_membership RENAME TO track_source;",
+                "CREATE INDEX idx_track_source_recording ON track_source(source,source_id);",
+                cancellationToken);
+        }
+        else
+        {
+            await using var index = new SqliteCommand("CREATE INDEX IF NOT EXISTS idx_track_source_recording ON track_source(source,source_id);", connection);
+            await index.ExecuteNonQueryAsync(cancellationToken);
+        }
+    }
+
     private static async Task MigrateCanonicalArtistIdentitiesAsync(
         SqliteConnection connection,
         CancellationToken cancellationToken)
@@ -1946,15 +1976,35 @@ ON CONFLICT(migration_id) DO UPDATE SET completed_at_utc = excluded.completed_at
         return sql.Contains("PRIMARY KEY (artist_id, source, source_id)", StringComparison.OrdinalIgnoreCase);
     }
 
-    private static async Task RebuildArtistSourceIdentityAsync(
-        SqliteConnection connection,
-        CancellationToken cancellationToken)
+    /// <summary>
+    /// Column projection for an identity-table rebuild. An optional column is copied verbatim
+    /// when the legacy table has it (including explicit NULLs); a domain default is used only
+    /// when the column is genuinely absent from the legacy schema.
+    /// </summary>
+    private static string LegacyColumn(string column, string fallback, ISet<string> legacyColumns)
+        => legacyColumns.Contains(column) ? column : fallback;
+
+    private static async Task RebuildArtistSourceIdentityAsync(SqliteConnection connection, CancellationToken cancellationToken)
     {
-        await using var disableForeignKeys = new SqliteCommand("PRAGMA foreign_keys=OFF;", connection);
-        await disableForeignKeys.ExecuteNonQueryAsync(cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
-        await using (var create = new SqliteCommand(@"
-CREATE TABLE artist_source_identity (
+        var legacy = await SqliteSchemaUtils.ReadColumnNamesAsync(connection, "artist_source", cancellationToken);
+        var copySql = $@"
+INSERT INTO artist_source_identity (
+    artist_id, source, source_id, url, data, native_name, alias_name, is_primary, verification_state, evidence, verified_at)
+SELECT artist_id,
+       source,
+       source_id,
+       {LegacyColumn("url", "NULL", legacy)},
+       {LegacyColumn("data", "NULL", legacy)},
+       {LegacyColumn("native_name", "NULL", legacy)},
+       {LegacyColumn("alias_name", "NULL", legacy)},
+       {LegacyColumn("is_primary", "1", legacy)},
+       {LegacyColumn("verification_state", "'verified'", legacy)},
+       {LegacyColumn("evidence", "NULL", legacy)},
+       {LegacyColumn("verified_at", "NULL", legacy)}
+FROM artist_source;";
+
+        await RebuildTableIdentityAsync(connection,
+            @"CREATE TABLE artist_source_identity (
     artist_id BIGINT NOT NULL REFERENCES artist(id) ON DELETE CASCADE,
     source TEXT NOT NULL,
     source_id TEXT NOT NULL,
@@ -1967,55 +2017,46 @@ CREATE TABLE artist_source_identity (
     evidence TEXT,
     verified_at TEXT,
     PRIMARY KEY (source, source_id)
-);", connection, (SqliteTransaction)transaction))
-        {
-            await create.ExecuteNonQueryAsync(cancellationToken);
-        }
-
-        await using (var copy = new SqliteCommand(@"
-INSERT INTO artist_source_identity (
-    artist_id, source, source_id, url, data, native_name, alias_name, is_primary, verification_state, evidence, verified_at)
-SELECT artist_id, source, source_id, url, data, NULL, NULL, 1, 'verified', NULL, CURRENT_TIMESTAMP
-FROM artist_source;", connection, (SqliteTransaction)transaction))
-        {
-            await copy.ExecuteNonQueryAsync(cancellationToken);
-        }
-
-        await using (var drop = new SqliteCommand("DROP TABLE artist_source;", connection, (SqliteTransaction)transaction))
-        {
-            await drop.ExecuteNonQueryAsync(cancellationToken);
-        }
-
-        await using (var rename = new SqliteCommand(
-            "ALTER TABLE artist_source_identity RENAME TO artist_source;",
-            connection,
-            (SqliteTransaction)transaction))
-        {
-            await rename.ExecuteNonQueryAsync(cancellationToken);
-        }
-
-        await using (var index = new SqliteCommand(
+);",
+            copySql,
+            "DROP TABLE artist_source;", "ALTER TABLE artist_source_identity RENAME TO artist_source;",
             "CREATE INDEX IF NOT EXISTS idx_artist_source_artist_provider ON artist_source (artist_id, source);",
-            connection,
-            (SqliteTransaction)transaction))
-        {
-            await index.ExecuteNonQueryAsync(cancellationToken);
-        }
-
-        await transaction.CommitAsync(cancellationToken);
-        await using var enableForeignKeys = new SqliteCommand("PRAGMA foreign_keys=ON;", connection);
-        await enableForeignKeys.ExecuteNonQueryAsync(cancellationToken);
+            cancellationToken);
     }
 
-    private static async Task RebuildArtistBiographyIdentityAsync(
-        SqliteConnection connection,
-        CancellationToken cancellationToken)
+    private static async Task RebuildArtistBiographyIdentityAsync(SqliteConnection connection, CancellationToken cancellationToken)
     {
-        await using var disableForeignKeys = new SqliteCommand("PRAGMA foreign_keys=OFF;", connection);
-        await disableForeignKeys.ExecuteNonQueryAsync(cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
-        await using (var create = new SqliteCommand(@"
-CREATE TABLE artist_biography_cache_identity (
+        var legacy = await SqliteSchemaUtils.ReadColumnNamesAsync(connection, "artist_biography_cache", cancellationToken);
+        // A legacy biography without its own source_id still needs one for the new key; only in
+        // that case do we derive it from an existing artist_source row. When the column exists,
+        // its stored value is authoritative and must never be replaced by another identity.
+        var sourceId = legacy.Contains("source_id")
+            ? "source_id"
+            : @"COALESCE((
+                SELECT source_id
+                FROM artist_source
+                WHERE artist_source.artist_id = artist_biography_cache.artist_id
+                  AND artist_source.source = artist_biography_cache.source
+                ORDER BY is_primary DESC, source_id
+                LIMIT 1
+            ), '')";
+        var copySql = $@"
+INSERT INTO artist_biography_cache_identity (
+    artist_id, source, source_id, biography, language, selected, fetched_at, native_name, alias_name, diagnostic)
+SELECT artist_id,
+       source,
+       {sourceId},
+       {LegacyColumn("biography", "NULL", legacy)},
+       {LegacyColumn("language", "NULL", legacy)},
+       {LegacyColumn("selected", "0", legacy)},
+       {LegacyColumn("fetched_at", "CURRENT_TIMESTAMP", legacy)},
+       {LegacyColumn("native_name", "NULL", legacy)},
+       {LegacyColumn("alias_name", "NULL", legacy)},
+       {LegacyColumn("diagnostic", "NULL", legacy)}
+FROM artist_biography_cache;";
+
+        await RebuildTableIdentityAsync(connection,
+            @"CREATE TABLE artist_biography_cache_identity (
     artist_id BIGINT NOT NULL REFERENCES artist(id) ON DELETE CASCADE,
     source TEXT NOT NULL,
     source_id TEXT NOT NULL DEFAULT '',
@@ -2027,52 +2068,69 @@ CREATE TABLE artist_biography_cache_identity (
     alias_name TEXT,
     diagnostic TEXT,
     PRIMARY KEY (artist_id, source, source_id)
-);", connection, (SqliteTransaction)transaction))
-        {
-            await create.ExecuteNonQueryAsync(cancellationToken);
-        }
+);",
+            copySql,
+            "DROP TABLE artist_biography_cache;", "ALTER TABLE artist_biography_cache_identity RENAME TO artist_biography_cache;",
+            indexSql: null,
+            cancellationToken);
+    }
 
-        await using (var copy = new SqliteCommand(@"
-INSERT INTO artist_biography_cache_identity (
-    artist_id, source, source_id, biography, language, selected, fetched_at, native_name, alias_name, diagnostic)
-SELECT artist_id,
-       source,
-       COALESCE((
-           SELECT source_id
-           FROM artist_source
-           WHERE artist_source.artist_id = artist_biography_cache.artist_id
-             AND artist_source.source = artist_biography_cache.source
-           ORDER BY is_primary DESC, source_id
-           LIMIT 1
-       ), ''),
-       biography,
-       language,
-       selected,
-       fetched_at,
-       NULL,
-       NULL,
-       NULL
-FROM artist_biography_cache;", connection, (SqliteTransaction)transaction))
+    private static async Task RebuildTableIdentityAsync(
+        SqliteConnection connection,
+        string createSql,
+        string copySql,
+        string dropTableSql,
+        string renameTableSql,
+        string? indexSql,
+        CancellationToken cancellationToken)
+    {
+        await using var readForeignKeys = new SqliteCommand("PRAGMA foreign_keys;", connection);
+        var foreignKeysWereEnabled = Convert.ToInt64(
+            await readForeignKeys.ExecuteScalarAsync(cancellationToken)) != 0;
+        try
         {
-            await copy.ExecuteNonQueryAsync(cancellationToken);
-        }
+            if (foreignKeysWereEnabled)
+            {
+                await using var disableForeignKeys = new SqliteCommand("PRAGMA foreign_keys=OFF;", connection);
+                await disableForeignKeys.ExecuteNonQueryAsync(cancellationToken);
+            }
 
-        await using (var drop = new SqliteCommand("DROP TABLE artist_biography_cache;", connection, (SqliteTransaction)transaction))
+            await using (var transaction = (SqliteTransaction)await connection.BeginTransactionAsync(cancellationToken))
+            {
+                await using (var create = new SqliteCommand(createSql, connection, transaction))
+                {
+                    await create.ExecuteNonQueryAsync(cancellationToken);
+                }
+                await using (var copy = new SqliteCommand(copySql, connection, transaction))
+                {
+                    await copy.ExecuteNonQueryAsync(cancellationToken);
+                }
+                await using (var drop = new SqliteCommand(dropTableSql, connection, transaction))
+                {
+                    await drop.ExecuteNonQueryAsync(cancellationToken);
+                }
+                await using (var rename = new SqliteCommand(renameTableSql, connection, transaction))
+                {
+                    await rename.ExecuteNonQueryAsync(cancellationToken);
+                }
+                if (indexSql is not null)
+                {
+                    await using var index = new SqliteCommand(indexSql, connection, transaction);
+                    await index.ExecuteNonQueryAsync(cancellationToken);
+                }
+                await transaction.CommitAsync(cancellationToken);
+            }
+        }
+        finally
         {
-            await drop.ExecuteNonQueryAsync(cancellationToken);
+            if (foreignKeysWereEnabled)
+            {
+                // Cancellation must not strand this connection with referential checks disabled.
+                // The transaction scope above has already disposed (and rolled back on failure).
+                await using var enableForeignKeys = new SqliteCommand("PRAGMA foreign_keys=ON;", connection);
+                await enableForeignKeys.ExecuteNonQueryAsync(CancellationToken.None);
+            }
         }
-
-        await using (var rename = new SqliteCommand(
-            "ALTER TABLE artist_biography_cache_identity RENAME TO artist_biography_cache;",
-            connection,
-            (SqliteTransaction)transaction))
-        {
-            await rename.ExecuteNonQueryAsync(cancellationToken);
-        }
-
-        await transaction.CommitAsync(cancellationToken);
-        await using var enableForeignKeys = new SqliteCommand("PRAGMA foreign_keys=ON;", connection);
-        await enableForeignKeys.ExecuteNonQueryAsync(cancellationToken);
     }
 
     private static async Task EnsureTableAsync(

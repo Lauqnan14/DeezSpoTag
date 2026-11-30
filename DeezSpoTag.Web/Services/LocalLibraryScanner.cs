@@ -8,6 +8,7 @@ using System.Threading;
 using DeezSpoTag.Core.Utils;
 using DeezSpoTag.Services.Library;
 using DeezSpoTag.Services.Settings;
+using DeezSpoTag.Web.Services.AutoTag;
 using TagLib;
 using Microsoft.Extensions.Logging;
 
@@ -121,6 +122,10 @@ public sealed class LocalLibraryScanner
 
     private static readonly Regex SyncedLyricsRegex = new(
         @"\[\d{1,2}:\d{2}([.:]\d{1,2})?\]",
+        RegexOptions.Compiled,
+        TimeSpan.FromMilliseconds(250));
+    private static readonly Regex DateTimestampRegex = new(
+        @"^\s*(?<date>\d{4}(?:-\d{2}(?:-\d{2})?)?)[T ]\d{1,2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\s*$",
         RegexOptions.Compiled,
         TimeSpan.FromMilliseconds(250));
     private static readonly Regex FileNameTrackPrefixRegex = new(
@@ -689,8 +694,8 @@ public sealed class LocalLibraryScanner
         trackData.TagTrackNo = PositiveOrNull(tag.Track);
         trackData.TagDisc = PositiveOrNull(tag.Disc);
         trackData.TagGenre = JoinTagValues(tag.Genres);
-        trackData.TagReleaseDate = NormalizeTagValue(GetCustomValue(tagFile, "RELEASEDATE") ?? GetCustomValue(tagFile, "RELEASE_DATE"));
-        trackData.TagPublishDate = NormalizeTagValue(GetCustomValue(tagFile, "PUBLISHDATE") ?? GetCustomValue(tagFile, "PUBLISH_DATE"));
+        trackData.TagReleaseDate = ResolveIndexedReleaseDate(tagFile);
+        trackData.TagPublishDate = ResolveIndexedPublishDate(tagFile);
         trackData.TagUrl = NormalizeTagValue(GetCustomValue(tagFile, "URL"));
         trackData.TagReleaseId = NormalizeTagValue(GetCustomValue(tagFile, "RELEASE_ID") ?? GetCustomValue(tagFile, "RELEASEID") ?? GetCustomValue(tagFile, "MUSICBRAINZ_RELEASEID") ?? GetCustomValue(tagFile, "MUSICBRAINZ_RELEASE_ID"));
         trackData.TagTrackId = NormalizeTagValue(
@@ -711,6 +716,245 @@ public sealed class LocalLibraryScanner
         {
             trackData.Disc = (int)tag.Disc;
         }
+    }
+
+    /// <summary>
+    /// Reads the recording date the app actually writes: DATE for Vorbis comments, TDRC (or
+    /// TYER+TDAT for ID3v2.3) for ID3, and the native day / DATE custom field for MP4. A legacy
+    /// RELEASEDATE alias is only consulted when no usable primary value exists.
+    /// </summary>
+    private static string? ResolveIndexedReleaseDate(TagLib.File tagFile)
+    {
+        var extension = Path.GetExtension(tagFile.Name) ?? string.Empty;
+        if (extension.Equals(".mp3", StringComparison.OrdinalIgnoreCase))
+        {
+            var tdrc = FirstUsableIndexedDate(tagFile, extension, "TDRC");
+            var tyer = FirstUsableIndexedDate(tagFile, extension, "TYER");
+            var dayMonth = FirstRawTagValue(tagFile, extension, "TDAT");
+
+            // A full TDRC is authoritative. ID3v2.3 splits the same value across TYER/TDAT,
+            // so recombine that pair instead of keeping only the year part.
+            if (tdrc is { Length: > 4 })
+            {
+                return tdrc;
+            }
+
+            if (tyer is not null && TryCombineId3v23Date(tyer, dayMonth, out var combined))
+            {
+                return combined;
+            }
+
+            if (tdrc is not null)
+            {
+                return tdrc;
+            }
+
+            if (tyer is not null)
+            {
+                return tyer;
+            }
+        }
+        else if (IsMp4DateExtension(extension))
+        {
+            var nativeDay = FirstUsableIndexedDate(tagFile, extension, "©day");
+            if (nativeDay is not null)
+            {
+                return nativeDay;
+            }
+
+            var customDate = FirstUsableIndexedDate(tagFile, extension, "DATE");
+            if (customDate is not null)
+            {
+                return customDate;
+            }
+        }
+        else
+        {
+            var date = FirstUsableIndexedDate(tagFile, extension, "DATE");
+            if (date is not null)
+            {
+                return date;
+            }
+
+            var tdrc = FirstUsableIndexedDate(tagFile, extension, "TDRC");
+            if (tdrc is not null)
+            {
+                return tdrc;
+            }
+        }
+
+        return FirstUsableIndexedDate(tagFile, extension, "RELEASEDATE", "RELEASE_DATE");
+    }
+
+    /// <summary>
+    /// Reads the publish / original-release date from the app's physical field (ORIGINALDATE
+    /// for Vorbis and MP4, TDRL for ID3), falling back to a legacy alias only when needed.
+    /// This never consumes a recording date or a separately retained first-release field.
+    /// </summary>
+    private static string? ResolveIndexedPublishDate(TagLib.File tagFile)
+    {
+        var extension = Path.GetExtension(tagFile.Name) ?? string.Empty;
+        var primary = extension.Equals(".mp3", StringComparison.OrdinalIgnoreCase)
+            ? FirstUsableIndexedDate(tagFile, extension, "TDRL")
+            : FirstUsableIndexedDate(tagFile, extension, "ORIGINALDATE", "TDRL");
+        return primary ?? FirstUsableIndexedDate(tagFile, extension, "PUBLISHDATE", "PUBLISH_DATE");
+    }
+
+    private static bool IsMp4DateExtension(string extension)
+        => extension.Equals(".m4a", StringComparison.OrdinalIgnoreCase)
+            || extension.Equals(".m4b", StringComparison.OrdinalIgnoreCase)
+            || extension.Equals(".mp4", StringComparison.OrdinalIgnoreCase)
+            || extension.Equals(".aac", StringComparison.OrdinalIgnoreCase);
+
+    private static string? FirstUsableIndexedDate(TagLib.File tagFile, string extension, params string[] names)
+    {
+        foreach (var name in names)
+        {
+            var normalized = NormalizeIndexedDate(FirstRawTagValue(tagFile, extension, name));
+            if (normalized is not null)
+            {
+                return normalized;
+            }
+        }
+
+        return null;
+    }
+
+    private static string? FirstRawTagValue(TagLib.File tagFile, string extension, string name)
+    {
+        try
+        {
+            foreach (var value in LocalAutoTagRunner.ReadRawTagValues(tagFile, extension, name))
+            {
+                var normalized = NormalizeTagValue(value);
+                if (normalized is not null)
+                {
+                    return normalized;
+                }
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            // Fall through to the container-agnostic reader below.
+        }
+
+        return NormalizeTagValue(GetCustomValue(tagFile, name));
+    }
+
+    private static string? NormalizeIndexedDate(string? raw)
+    {
+        var value = NormalizeTagValue(raw);
+        if (value is null)
+        {
+            return null;
+        }
+
+        var timestamp = DateTimestampRegex.Match(value);
+        if (timestamp.Success)
+        {
+            value = timestamp.Groups["date"].Value;
+        }
+
+        return IsDateOnlyValue(value) ? value : null;
+    }
+
+    private static bool IsDateOnlyValue(string value)
+    {
+        if (value.Length is < 4 or > 10)
+        {
+            return false;
+        }
+
+        for (var index = 0; index < 4; index++)
+        {
+            if (!char.IsDigit(value[index]))
+            {
+                return false;
+            }
+        }
+
+        // Some container readers surface DateTime.MinValue as "0001-01-01" when no date
+        // exists. That is a sentinel, not recording evidence.
+        if (!TryReadDatePart(value, 0, 4, out var year) || year < 1000)
+        {
+            return false;
+        }
+
+        if (value.Length == 4)
+        {
+            return true;
+        }
+
+        if (value.Length is not (7 or 10) || value[4] != '-')
+        {
+            return false;
+        }
+
+        if (!TryReadDatePart(value, 5, 2, out var month) || month is < 1 or > 12)
+        {
+            return false;
+        }
+
+        if (value.Length == 7)
+        {
+            return true;
+        }
+
+        if (value[7] != '-' || !TryReadDatePart(value, 8, 2, out var day))
+        {
+            return false;
+        }
+
+        return day >= 1 && day <= DateTime.DaysInMonth(year, month);
+    }
+
+    private static bool TryReadDatePart(string value, int start, int length, out int parsed)
+    {
+        parsed = 0;
+        for (var index = start; index < start + length; index++)
+        {
+            if (!char.IsDigit(value[index]))
+            {
+                return false;
+            }
+        }
+
+        return int.TryParse(value.AsSpan(start, length), NumberStyles.None, CultureInfo.InvariantCulture, out parsed);
+    }
+
+    private static bool TryCombineId3v23Date(string year, string? dayMonth, out string combined)
+    {
+        combined = string.Empty;
+        if (!IsDateOnlyValue(year) || year.Length != 4)
+        {
+            return false;
+        }
+
+        var raw = NormalizeTagValue(dayMonth);
+        if (raw is null || raw.Length != 4 || !raw.All(char.IsDigit))
+        {
+            return false;
+        }
+
+        if (!TryReadDatePart(raw, 2, 2, out var month) || month is < 1 or > 12
+            || !TryReadDatePart(raw, 0, 2, out var day))
+        {
+            return false;
+        }
+
+        var yearValue = int.Parse(year, NumberStyles.None, CultureInfo.InvariantCulture);
+        if (day < 1 || day > DateTime.DaysInMonth(yearValue, month))
+        {
+            return false;
+        }
+
+        combined = string.Concat(
+            year,
+            "-",
+            month.ToString("00", CultureInfo.InvariantCulture),
+            "-",
+            day.ToString("00", CultureInfo.InvariantCulture));
+        return true;
     }
 
     private static void ApplyAudioProperties(TagLib.File tagFile, TrackScanData trackData)
@@ -962,7 +1206,6 @@ public sealed class LocalLibraryScanner
         trackData.TagArtist ??= artistName;
         trackData.TagAlbum ??= albumTitle;
         trackData.TagAlbumArtist = string.IsNullOrWhiteSpace(trackData.TagAlbumArtist) ? trackData.TagArtist : trackData.TagAlbumArtist;
-        trackData.TagReleaseDate ??= trackData.TagYear.HasValue ? trackData.TagYear.Value.ToString(CultureInfo.InvariantCulture) : null;
         trackData.TagGenre ??= trackData.TagGenres.FirstOrDefault();
     }
 

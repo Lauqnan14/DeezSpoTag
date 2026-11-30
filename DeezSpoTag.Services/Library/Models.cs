@@ -840,6 +840,23 @@ public sealed record PlaylistWatchlistDto(
     int? FailedTrackCount = null,
     string? SnapshotStatus = null);
 
+public sealed record PlaylistWatchIgnoredTrackDto(
+    string Source,
+    string SourceId,
+    string PlaylistName,
+    string TrackSourceId,
+    string? Isrc);
+
+public sealed record PlaylistWatchBlockedTrackDto(
+    string Source,
+    string SourceId,
+    string PlaylistName,
+    string TrackSourceId,
+    string Title,
+    string Artist,
+    string Album,
+    string Isrc);
+
 public sealed record PlaylistWatchlistMetadataInput(
     string? Name,
     string? ImageUrl,

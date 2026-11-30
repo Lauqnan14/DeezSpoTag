@@ -45,6 +45,19 @@ public sealed class MediaServerLibraryRefreshService
     private readonly ILogger<MediaServerLibraryRefreshService> _logger;
     private readonly ConcurrentDictionary<string, SemaphoreSlim> _identityRefreshGates = new(StringComparer.OrdinalIgnoreCase);
 
+    private static void EnsurePageAdvances(
+        IEnumerable<string> pageIds,
+        HashSet<string> pageIdsSeen,
+        string repeatedPageMessage)
+    {
+        var ids = pageIds.ToHashSet(StringComparer.OrdinalIgnoreCase);
+        if (ids.All(pageIdsSeen.Contains))
+        {
+            throw new InvalidOperationException(repeatedPageMessage);
+        }
+        pageIdsSeen.UnionWith(ids);
+    }
+
     private sealed record TargetTrackIdentityCandidate(
         string TargetItemId,
         string FilePath,
@@ -1483,10 +1496,7 @@ public sealed class MediaServerLibraryRefreshService
                         break;
                     }
 
-                    var pageIds = page.Select(track => track.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
-                    if (pageIds.All(pageIdsSeen.Contains))
-                        throw new InvalidOperationException("Jellyfin track listing repeated a page without advancing.");
-                    pageIdsSeen.UnionWith(pageIds);
+                    EnsurePageAdvances(page.Select(track => track.Id), pageIdsSeen, "Jellyfin track listing repeated a page without advancing.");
                     localIndex.ObservedTargetItemIds.UnionWith(page.Select(track => track.Id).Where(static id => !string.IsNullOrWhiteSpace(id))!);
 
                     var tracks = page
@@ -1586,10 +1596,7 @@ public sealed class MediaServerLibraryRefreshService
                     break;
                 }
 
-                var pageIds = page.Select(track => track.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
-                if (pageIds.All(pageIdsSeen.Contains))
-                    throw new InvalidOperationException("Navidrome track listing repeated a page without advancing.");
-                pageIdsSeen.UnionWith(pageIds);
+                EnsurePageAdvances(page.Select(track => track.Id), pageIdsSeen, "Navidrome track listing repeated a page without advancing.");
                 localIndex.ObservedTargetItemIds.UnionWith(page.Select(track => track.Id).Where(static id => !string.IsNullOrWhiteSpace(id))!);
 
                 var tracks = page

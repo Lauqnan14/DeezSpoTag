@@ -6,6 +6,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using DeezSpoTag.Services.Download;
 using DeezSpoTag.Services.Download.Queue;
@@ -625,6 +626,34 @@ ORDER BY service;";
         var file = Assert.Single(files);
         Assert.Equal(missingTrackId, file.TrackId);
         Assert.Equal(seeded.TrackPathsByTitle["Missing Song"], file.FilePath);
+    }
+
+    [Fact]
+    public async Task AudioFileVersions_JsonPathLookupPreservesTrimEmptyCaseAndCancellation()
+    {
+        var seeded = await SeedLibraryAsync(("Versioned Song", "dz-versioned", "sp-versioned", "ap-versioned"));
+        var path = seeded.TrackPathsByTitle["Versioned Song"];
+        await using (var connection = new SqliteConnection($"Data Source={_dbPath}"))
+        {
+            await connection.OpenAsync();
+            await using var update = connection.CreateCommand();
+            update.CommandText = "UPDATE audio_file SET size=1234, mtime='2026-01-02 03:04:05' WHERE path=@path;";
+            update.Parameters.AddWithValue("@path", path);
+            await update.ExecuteNonQueryAsync();
+        }
+
+        var versions = await _repository.GetAudioFileVersionsByPathsAsync(
+            [null!, string.Empty, "   ", "  " + path + "  ", path]);
+
+        var version = Assert.Single(versions);
+        Assert.Equal(path, version.Key);
+        Assert.Equal("1234|2026-01-02 03:04:05", version.Value);
+        Assert.Empty(await _repository.GetAudioFileVersionsByPathsAsync([path.ToUpperInvariant()]));
+
+        using var cancellation = new CancellationTokenSource();
+        cancellation.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            _repository.GetAudioFileVersionsByPathsAsync([path], cancellation.Token));
     }
 
     [Fact]
@@ -2780,6 +2809,24 @@ CREATE TABLE track_shazam_cache (
         Assert.Equal(localPath, result.LocalPath);
         Assert.Equal(640, result.Width);
         Assert.Equal(640, result.Height);
+    }
+
+    [Fact]
+    public async Task SharedRecordingSourceLookup_DoesNotChooseAnArbitraryEqualQualityMembership()
+    {
+        var seeded=await SeedLibraryAsync(("Recording A","da","sa","aa"),("Recording B","db","sb","ab"));
+        var first=seeded.TrackIdsByTitle["Recording A"];var second=seeded.TrackIdsByTitle["Recording B"];
+        await _repository.UpsertTrackSourceLinkAsync(first,"spotify","same-recording",null);
+        await _repository.UpsertTrackSourceLinkAsync(second,"spotify","same-recording",null);
+        Assert.Equal("same-recording",(await _repository.GetTrackSourceLinksAsync(first)).SpotifyTrackId);
+        Assert.Equal("same-recording",(await _repository.GetTrackSourceLinksAsync(second)).SpotifyTrackId);
+        var mapping=await _repository.GetTrackIdsBySourceIdsAsync("spotify",new[]{"same-recording"});
+        Assert.Empty(mapping);
+        await using var connection=new SqliteConnection($"Data Source={_dbPath}");await connection.OpenAsync();
+        await using var quality=connection.CreateCommand();quality.CommandText=$"UPDATE audio_file SET quality_rank=9 WHERE id IN (SELECT audio_file_id FROM track_local WHERE track_id={second});";
+        await quality.ExecuteNonQueryAsync();
+        mapping=await _repository.GetTrackIdsBySourceIdsAsync("spotify",new[]{"same-recording"});
+        Assert.Equal(second,mapping["same-recording"]);
     }
 
     private async Task<SeededLibrary> SeedLibraryAsync(params (string Title, string DeezerTrackId, string SpotifyTrackId, string AppleTrackId)[] tracks)

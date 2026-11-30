@@ -43,6 +43,471 @@ public sealed class ActivitiesControllerContractTest
         Assert.True(process.ExitCode == 0, error);
     }
 
+    [Fact]
+    public async System.Threading.Tasks.Task QueueRenderer_KeepsDetailedProviderFailureMessage()
+    {
+        var html = File.ReadAllText(Path.Combine(AppContext.BaseDirectory,
+            "../../../../DeezSpoTag.Web/Views/Activities/Index.cshtml"));
+        static string Extract(string source, string marker)
+        {
+            var start = source.IndexOf("function " + marker + "(", StringComparison.Ordinal);
+            Assert.True(start >= 0, marker);
+            var end = source.IndexOf("\nfunction ", start + 1, StringComparison.Ordinal);
+            return source[start..end];
+        }
+
+        var script = """
+            const assert = require('node:assert/strict');
+            const vm = require('node:vm');
+            const html = %VIEW%;
+            const stubs = `
+              function resolveQueueDisplayEngine(item){ return item.engine || 'qobuz'; }
+              function resolveQueueItemTitle(item){ return item.title || ''; }
+              function resolveQueueItemArtist(item){ return item.artist || ''; }
+              function normalizeEngine(e){ return e || 'qobuz'; }
+              function readQueueItemText(item, keys){ for (const k of keys) if (item[k]) return item[k]; return ''; }
+              function resolveQueueRawQuality(item){ return '27'; }
+              function mapBitrate(q,e){ return q; }
+              function updateTaskPrefetchStatus(task,item){ return task; }
+              function mapStatus(s){ return s || 'failed'; }
+              function resolveLyricsBadgesForQueueItem(item){ return []; }
+              function getLyricsArtifactActivity(){ return ''; }
+              function getLyricsArtifactRevision(){ return 0; }
+              function resolveArtworkBadgesForQueueItem(){ return []; }
+              function resolveVideoBadges(){ return []; }
+              function getCoverFromPayload(){ return null; }
+              function normalizeQueueProgressPercent(v){ return v || 0; }
+              function normalizeQueueCounter(v){ return v || 0; }
+              function getQueueBoolFlag(){ return false; }
+              function isQueueResetStatus(){ return false; }
+              function resolveQueueTaskText(a,b){ return b || a; }
+              function resolveMergedQueueProgress(a,b){ return b || 0; }
+              function resolveMergedQueueStatus(a,b,p){ return b || a; }
+            `;
+            const mapFn = %MAP%;
+            const mergeFn = %MERGE%;
+            const context = vm.createContext({});
+            vm.runInContext(stubs + '\n' + mapFn + '\n' + mergeFn, context);
+            const detailed = 'qobuz: provider_rate_limited HTTP 429 throttled (official-isrc)';
+            const details = [{stepId:'step-0', engine:'qobuz', quality:'7', routeKey:'qobuz:official-isrc',
+              failureClass:'provider_rate_limited', httpStatusCode:429, detail:'throttled'}];
+            const item = JSON.stringify({uuid:'u1', title:'T', artist:'A', status:'failed',
+              engine:'qobuz', failureMessage:detailed, retryAttemptCount:3, retryNextAtUtc:'2026-11-23T10:00:00Z',
+              retryExhausted:true, failureDetails:details, displayOutcome:'unresolved'});
+            const mapped = vm.runInContext('mapQueueItem(' + item + ')', context);
+            assert.equal(mapped.failureMessage, detailed);
+            assert.equal(mapped.retryAttemptCount, 3);
+            assert.equal(mapped.retryNextAtUtc, '2026-11-23T10:00:00Z');
+            assert.equal(mapped.retryExhausted, true);
+            assert.equal(mapped.failureDetails.length, 1);
+            assert.equal(mapped.failureDetails[0].routeKey, 'qobuz:official-isrc');
+            assert.equal(mapped.displayOutcome, 'unresolved');
+            const existing = JSON.stringify({taskId:'u1', status:'failed', failureMessage:detailed, progress:0,
+              retryAttemptCount:3, retryExhausted:true, failureDetails:details});
+            const incoming = JSON.stringify({taskId:'u1', status:'failed', progress:0});
+            const merged = vm.runInContext('mergeQueueTask(' + existing + ', ' + incoming + ')', context);
+            assert.equal(merged.failureMessage, detailed);
+            assert.equal(merged.retryAttemptCount, 3);
+            assert.equal(merged.retryExhausted, true);
+            assert.equal(merged.failureDetails.length, 1);
+
+            // The real load sequence normalizes the incoming API item first. A partial
+            // response must not erase retry details already held on the visible task.
+            const partial = vm.runInContext('mapQueueItem(' + JSON.stringify({
+              uuid:'u1', title:'T', artist:'A', status:'failed', engine:'qobuz', failureMessage:detailed
+            }) + ')', context);
+            const afterPartial = vm.runInContext('mergeQueueTask(' + existing + ', ' + JSON.stringify(partial) + ')', context);
+            assert.equal(afterPartial.retryAttemptCount, 3);
+            assert.equal(afterPartial.retryExhausted, true);
+            assert.equal(afterPartial.failureDetails.length, 1);
+
+            // An explicit null due date means the schedule was cleared; it must clear the
+            // previously known date rather than being treated as an absent field.
+            const cleared = vm.runInContext('mapQueueItem(' + JSON.stringify({
+              uuid:'u1', title:'T', artist:'A', status:'failed', engine:'qobuz', failureMessage:detailed,
+              retryAttemptCount:0, retryNextAtUtc:null, retryExhausted:false, failureDetails:[]
+            }) + ')', context);
+            const afterClear = vm.runInContext('mergeQueueTask(' + existing + ', ' + JSON.stringify(cleared) + ')', context);
+            assert.equal(afterClear.retryNextAtUtc, null);
+            assert.equal(afterClear.retryAttemptCount, 0);
+            assert.equal(afterClear.retryExhausted, false);
+            assert.equal(afterClear.failureDetails.length, 0);
+            """.Replace("%VIEW%", System.Text.Json.JsonSerializer.Serialize(html))
+                 .Replace("%MAP%", Extract(html, "mapQueueItem"))
+                 .Replace("%MERGE%", Extract(html, "mergeQueueTask"));
+
+        var info = new System.Diagnostics.ProcessStartInfo("node")
+        {
+            RedirectStandardInput = true, RedirectStandardOutput = true,
+            RedirectStandardError = true, UseShellExecute = false
+        };
+        using var process = System.Diagnostics.Process.Start(info)!;
+        await process.StandardInput.WriteAsync(script);
+        process.StandardInput.Close();
+        var error = await process.StandardError.ReadToEndAsync();
+        await process.WaitForExitAsync();
+        Assert.True(process.ExitCode == 0, error);
+    }
+
+    [Fact]
+    public async System.Threading.Tasks.Task RealtimeUpdate_CarriesAndClearsRetryEvidence()
+    {
+        var html = File.ReadAllText(Path.Combine(AppContext.BaseDirectory,
+            "../../../../DeezSpoTag.Web/Views/Activities/Index.cshtml"));
+        var script = """
+            const vm=require('vm'),assert=require('node:assert/strict');
+            const source=%VIEW%;
+            const extract=(name)=>{const i=source.indexOf('function '+name+'(');assert(i>=0,name);return source.slice(i,source.indexOf('\n}',i)+2);};
+            const context={console,setTimeout:()=>0,clearTimeout:()=>{}};vm.createContext(context);
+            const task={taskId:'u1',status:'failed',progress:0,downloaded:0,failed:0,error:null,failureMessage:null,
+              retryAttemptCount:0,retryNextAtUtc:null,retryExhausted:false,failureDetails:[],displayOutcome:'failed'};
+            const tasks=[task];const noop=()=>{};const falseFn=()=>false;const zeroFn=()=>0;
+            Object.assign(context,{
+              tasks,normalizeQueueEventUuid:(p)=>p&&(p.uuid||p.id||''),
+              updateTaskPrefetchStatus:falseFn,scheduleRenderTasks:noop,mapStatus:(s)=>s||'',
+              scheduleQueueHydrationRefresh:()=>{context.hydrationCalls=(context.hydrationCalls||0)+1;},parseQueueRealtimeProgressValue:(v)=>Number.isFinite(Number(v))?Number(v):null,
+              resolveMergedQueueStatus:(s,t)=>t||s,resetQueueProgressCache:noop,clearTaskPrefetchStatus:noop,
+              normalizeQueueProgressPercent:(v)=>v,resolveQueueItemTitle:()=>'',resolveQueueItemArtist:()=>'',
+              resolveQueueDisplayEngine:()=>'',normalizeEngine:(v)=>v,readQueueItemText:()=>'',
+              resolveQueueRawQuality:()=>'',mapBitrate:()=>'',resolveVideoBadges:()=>[],
+              areSameBadgeSet:()=>false,normalizeQueueCounter:(v)=>v||0,getLyricsArtifactRevision:zeroFn,
+              getLyricsBadgesFromRealtimeUpdate:()=>null,resolveArtworkBadgesForQueueItem:()=>[],
+              setTaskActivity:noop,hasActivePrefetchStatus:falseFn,clearTaskActivity:noop,
+              taskNeedsMetadataHydration:falseFn,refreshQueueViewState:noop,
+              getCoverFromPayload:()=>null,resolveVideoBadgesForUpdate:()=>[],
+              parseLyricsArtifacts:()=>null,getLyricsArtifactActivity:()=>'',
+              resolveQueueBadges:()=>[],applyPrefetchArtworkStatus:noop
+            });
+            vm.runInContext(extract('isQueueDisplayOutcome'),context);
+            vm.runInContext(extract('applyQueueRealtimeUpdate'),context);
+
+            context.applyQueueRealtimeUpdate({uuid:'u1',status:'failed',retryAttemptCount:3,
+              retryNextAtUtc:'2026-11-23T10:00:00Z',retryExhausted:true,
+              failureDetails:[{routeKey:'qobuz:official-isrc',failureClass:'provider_rate_limited'}],
+              displayOutcome:'unresolved'});
+            assert.equal(task.retryAttemptCount,3);
+            assert.equal(task.retryNextAtUtc,'2026-11-23T10:00:00Z');
+            assert.equal(task.retryExhausted,true);
+            assert.equal(task.failureDetails.length,1);
+            assert.equal(task.displayOutcome,'unresolved');
+
+            context.applyQueueRealtimeUpdate({uuid:'u1',status:'failed',retryNextAtUtc:null});
+            assert.equal(task.retryNextAtUtc,null,'explicit null clears a stale due date');
+            assert.equal(tasks.length,1);
+
+            // A bad server value or an unknown status string must not become an outcome.
+            context.applyQueueRealtimeUpdate({uuid:'u1',status:'failed',displayOutcome:'lookup failed'});
+            assert.equal(task.displayOutcome,'unresolved','invalid values are ignored');
+            const hydrationBefore = context.hydrationCalls || 0;
+            context.applyQueueRealtimeUpdate({uuid:'u1',status:'failed'});
+            assert.equal(task.displayOutcome,'unresolved');
+            assert.equal(context.hydrationCalls||0, hydrationBefore,
+                'an already known outcome does not need rehydration');
+
+            // Requeue clears the obsolete outcome immediately; a later failure without a
+            // projected outcome asks for authoritative hydration instead of guessing.
+            context.applyQueueRealtimeUpdate({uuid:'u1',status:'queued'});
+            assert.equal(task.displayOutcome,null,'requeue clears the outcome badge');
+            const beforeMissing = context.hydrationCalls || 0;
+            context.applyQueueRealtimeUpdate({uuid:'u1',status:'failed'});
+            assert.equal(task.displayOutcome,null,'no outcome is invented from status alone');
+            assert.equal(context.hydrationCalls||0, beforeMissing+1,
+                'outcome state without a projection triggers queue hydration');
+
+            // A stale event must not overwrite the current retry count first and then compare
+            // against that overwritten value: count 3 / Unresolved must survive count 1 /
+            // Unavailable, and authoritative state must be re-fetched.
+            task.retryAttemptCount = 3;
+            task.displayOutcome = 'unresolved';
+            task.failureDetails = [{routeKey:'current:route'}];
+            const beforeStale = context.hydrationCalls || 0;
+            context.applyQueueRealtimeUpdate({uuid:'u1',status:'failed',retryAttemptCount:1,
+              displayOutcome:'unavailable',failureDetails:[{routeKey:'old:route'}]});
+            assert.equal(task.retryAttemptCount,3,'stale event cannot lower the retry count');
+            assert.equal(task.displayOutcome,'unresolved','stale event cannot replace the outcome');
+            assert.equal(task.failureDetails[0].routeKey,'current:route','stale event cannot replace current evidence');
+            assert.equal(context.hydrationCalls||0, beforeStale+1,
+                'stale event triggers authoritative hydration');
+            """.Replace("%VIEW%", System.Text.Json.JsonSerializer.Serialize(html));
+        var info = new System.Diagnostics.ProcessStartInfo("node")
+        {
+            RedirectStandardInput = true, RedirectStandardOutput = true,
+            RedirectStandardError = true, UseShellExecute = false
+        };
+        using var process = System.Diagnostics.Process.Start(info)!;
+        await process.StandardInput.WriteAsync(script);
+        process.StandardInput.Close();
+        var error = await process.StandardError.ReadToEndAsync();
+        await process.WaitForExitAsync();
+        Assert.True(process.ExitCode == 0, error);
+    }
+
+    /// <summary>
+    /// Executes the REAL Activities view renderer against a minimal fake DOM. This is the
+    /// screenshot regression: many Qobuz 429 route details and missing/zero retry metadata must
+    /// produce one outcome badge and no diagnostic panels, retry lines or raw provider text.
+    /// </summary>
+    [Fact]
+    public async System.Threading.Tasks.Task QueueRenderer_ExecutesRealCardMarkup()
+    {
+        var html = File.ReadAllText(Path.Combine(AppContext.BaseDirectory,
+            "../../../../DeezSpoTag.Web/Views/Activities/Index.cshtml"));
+        var script = """
+            const assert = require('node:assert/strict');
+            const vm = require('node:vm');
+            const src = %VIEW%;
+
+            // Brace-balanced function extraction: skips strings, comments and template
+            // interpolation so whole function bodies (not duplicated formatters) are executed.
+            function extract(name) {
+              const needle = 'function ' + name + '(';
+              const i = src.indexOf(needle);
+              assert(i >= 0, 'missing function ' + name);
+              let depth = 0, started = false, state = 'code', quote = '';
+              for (let p = i; p < src.length; p++) {
+                const c = src[p], n = src[p + 1];
+                if (state === 'code') {
+                  if (c === '/' && n === '/') { state = 'line'; p++; continue; }
+                  if (c === '/' && n === '*') { state = 'block'; p++; continue; }
+                  if (c === "'" || c === '"' || c === '`') { state = 'str'; quote = c; continue; }
+                  if (c === '{') { depth++; started = true; }
+                  else if (c === '}') { depth--; if (started && depth === 0) return src.slice(i, p + 1); }
+                } else if (state === 'line') {
+                  if (c === '\n') state = 'code';
+                } else if (state === 'block') {
+                  if (c === '*' && n === '/') { state = 'code'; p++; }
+                } else if (state === 'str') {
+                  if (c === '\\') { p++; continue; }
+                  if (c === quote) state = 'code';
+                }
+              }
+              throw new Error('unbalanced function ' + name);
+            }
+
+            const names = ['isQueueDisplayOutcome', 'resolveQueueBadgeOutcome', 'getStatusIcon',
+              'getTaskById', 'endTaskAction',
+              'getStatusBadgeClass', 'renderQualityBadge', 'normalizeTaskQualityLabel',
+              'formatQueueProgressPercent', 'clampQueueProgressPercent', 'renderTasks',
+              'smoothQueueProgressBars', 'mapQueueItem', 'getQueueBoolFlag',
+              'normalizeQueueCounter', 'isQueueResetStatus', 'resolveQueueTaskText',
+              'mergeQueueTask', 'applyQueueRealtimeUpdate'];
+            const code = names.map(extract).join('\n');
+
+            const cardList = { innerHTML: '', querySelector: () => null };
+            const noop = () => {};
+            const falseFn = () => false;
+            const zeroFn = () => 0;
+            const context = {
+              console, setTimeout: () => 0, clearTimeout: noop,
+              requestAnimationFrame: () => 0, cancelAnimationFrame: noop,
+              document: {
+                getElementById: (id) => id === 'tasksList' ? cardList : null,
+                querySelectorAll: () => []
+              },
+              tasks: [], queueProgressCache: {}, queueProgressTextAnimationByTask: {},
+              lastAutoScrollTaskId: null,
+              isQueueTailVisible: () => true,
+              resolveAutoScrollTask: () => null,
+              escapeJsString: (s) => String(s || '').replace(/'/g, "\\'"),
+              escapeHtml: (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;'),
+              escapeCssUrl: (s) => String(s || ''), escapeCssSelectorValue: (s) => String(s || ''),
+              getTaskActivityText: () => '', mapStatus: (s) => s || 'queued',
+              mapBitrate: (q) => q, activityActionIconSvg: () => '<i></i>',
+              scheduleRenderTasks: noop, scheduleQueueHydrationRefresh: noop,
+              normalizeQueueEventUuid: (p) => p && (p.uuid || p.id || ''),
+              updateTaskPrefetchStatus: falseFn, parseQueueRealtimeProgressValue: (v) =>
+                Number.isFinite(Number(v)) ? Number(v) : null,
+              resolveMergedQueueStatus: (s, t) => t || s,
+              resolveMergedQueueProgress: (a, b) => b || 0,
+              resetQueueProgressCache: noop, clearTaskPrefetchStatus: noop,
+              normalizeQueueProgressPercent: (v) => Number(v) || 0,
+              resolveQueueItemTitle: (i) => i && i.title, resolveQueueItemArtist: (i) => i && i.artist,
+              resolveQueueDisplayEngine: (i) => i && i.engine, normalizeEngine: (v) => v,
+              readQueueItemText: () => '', resolveQueueRawQuality: (i) => i && i.rawQuality,
+              resolveVideoBadges: () => [], areSameBadgeSet: () => false,
+              getLyricsArtifactRevision: zeroFn, getLyricsBadgesFromRealtimeUpdate: () => null,
+              resolveLyricsBadgesForQueueItem: (i) => (i && i.lyricsBadges) || [],
+              resolveArtworkBadgesForQueueItem: (i) => (i && i.artworkBadges) || [],
+              setTaskActivity: noop, hasActivePrefetchStatus: falseFn, clearTaskActivity: noop,
+              taskNeedsMetadataHydration: falseFn, refreshQueueViewState: noop,
+              getCoverFromPayload: () => null, resolveVideoBadgesForUpdate: () => [],
+              parseLyricsArtifacts: () => null, getLyricsArtifactActivity: () => '',
+              resolveQueueBadges: () => [], applyPrefetchArtworkStatus: noop
+            };
+            vm.createContext(context);
+            vm.runInContext(code, context);
+
+            function render(items) {
+              context.tasks = items.map((item) =>
+                vm.runInContext('mapQueueItem(' + JSON.stringify(item) + ')', context));
+              vm.runInContext('renderTasks()', context);
+              return cardList.innerHTML;
+            }
+            const detail = (i) => ({stepId: 'step-' + i, engine: 'qobuz', quality: '7',
+              routeKey: 'qobuz:official-isrc', failureClass: 'provider_rate_limited',
+              httpStatusCode: 429, detail: 'throttled at official-isrc'});
+            const base = {uuid: 'u1', title: 'Screenshot Song', artist: 'Screenshot Artist',
+              status: 'failed', engine: 'qobuz', rawQuality: '7',
+              failureMessage: 'qobuz: provider_rate_limited HTTP 429 throttled (official-isrc)',
+              retryAttemptCount: 0, retryNextAtUtc: null, retryExhausted: false,
+              displayOutcome: 'unresolved'};
+
+            // 1. Supplied screenshot: eight Qobuz 429 details, no retry metadata.
+            let out = render([{...base, failureDetails: Array.from({length: 8}, (_, i) => detail(i))}]);
+            assert.equal((out.match(/>Unresolved</g) || []).length, 1, 'exactly one outcome badge');
+            assert(!out.includes('error-message'), 'no diagnostic panels');
+            assert(!out.includes('Retry 0'), 'no invented retry count');
+            assert(!out.includes('provider_rate_limited'), 'no internal failure class');
+            assert(!out.includes('HTTP 429'), 'no raw HTTP status');
+            assert(!out.includes('qobuz:official-isrc'), 'no internal route name');
+            assert(!out.includes('throttled at official-isrc'), 'no raw provider message');
+            assert(out.includes('badge-engine') && out.includes('qobuz'), 'engine badge retained');
+            assert(out.includes('badge-quality'), 'quality badge retained');
+            assert(out.includes('>Retry</span>') && out.includes('>Delete</span>'),
+              'permitted actions retained');
+
+            // 1b. UNRESOLVED is a terminal badge, never a mid-trial one. A row that is
+            // retrying or waiting between attempts keeps its in-progress lifecycle badge.
+            for (const midTrial of ['retrying', 'waiting', 'running', 'queued', 'paused']) {
+              out = render([{...base, status: midTrial, displayOutcome: 'unresolved', failureDetails: []}]);
+              assert(!out.includes('>Unresolved<'), 'no UNRESOLVED badge while ' + midTrial);
+              assert(out.includes('badge-status'), 'lifecycle badge retained while ' + midTrial);
+            }
+
+            // 1c. The terminal UNRESOLVED badge uses the same blue as Enhanced lyrics.
+            const view = %VIEW%;
+            assert(/\.downloads-tab \.badge-unresolved\s*\{[^}]*rgba\(59, 130, 246, 0\.2\)[^}]*#60a5fa/s.test(view),
+              'UNRESOLVED uses the Enhanced lyrics blue');
+
+            // 1d. A full queue reload replaces the task object while a retry is in flight.
+            // Ending the action must clear both flags on the CURRENT object, otherwise the
+            // replaced card keeps a permanently disabled/unresponsive Retry button.
+            const stale = {taskId: 'u-stale', _actionInFlight: true, _retryInFlight: true};
+            context.tasks = [stale];
+            vm.runInContext("endTaskAction('u-stale')", context);
+            assert(context.tasks[0]._actionInFlight === false && context.tasks[0]._retryInFlight === false,
+              'action end clears both in-flight flags on the current task object');
+            assert(stale._retryInFlight === false, 'the original object is cleared as well');
+            context.tasks = [];
+
+            // 2. Distinct Unavailable and Failed badges from the same card structure.
+            out = render([
+              {...base, uuid: 'u-un', status: 'unavailable', displayOutcome: 'unavailable', failureDetails: []},
+              {...base, uuid: 'u-fail', displayOutcome: 'failed', failureMessage: 'accepted id; timeout', failureDetails: []}
+            ]);
+            assert(out.includes('>Unavailable<') && out.includes('>Failed<'));
+            assert(!out.includes('error-message'));
+
+            // 3. Normalized partial load then a realtime update, re-rendered from real HTML.
+            context.tasks = [vm.runInContext('mapQueueItem(' + JSON.stringify({
+              ...base, failureDetails: Array.from({length: 6}, (_, i) => detail(i))
+            }) + ')', context)];
+            vm.runInContext('applyQueueRealtimeUpdate({uuid:"u1",status:"failed",displayOutcome:"failed",failureDetails:[]})', context);
+            vm.runInContext('renderTasks()', context);
+            out = cardList.innerHTML;
+            assert(out.includes('>Failed<'), 'realtime outcome reaches the badge');
+            assert(!out.includes('>Unresolved<'));
+            assert(!out.includes('error-message'));
+
+            // 4. Terminal and active rows ignore stale evidence and keep lifecycle badges.
+            out = render([
+              {...base, uuid: 'u-done', status: 'complete', displayOutcome: 'failed',
+                failureDetails: Array.from({length: 4}, (_, i) => detail(i))},
+              {...base, uuid: 'u-cancel', status: 'canceled', displayOutcome: 'unresolved'},
+              {...base, uuid: 'u-queue', status: 'queued', progress: 0, lyricsBadges: ['synced'],
+                artworkBadges: ['animated-artwork']},
+              {...base, uuid: 'u-run', status: 'running', progress: 45, lyricsBadges: ['synced']}
+            ]);
+            assert(/<(span)[^>]*>complete</i.test(out), 'completed row keeps its lifecycle badge');
+            assert(/<(span)[^>]*>canceled</i.test(out), 'cancelled row keeps its lifecycle badge');
+            assert(!out.includes('>Failed<') && !out.includes('>Unresolved<'),
+              'stale outcomes never label terminal rows');
+            assert(out.includes('badge-lyrics-synced') && out.includes('badge-artwork-animated'));
+            assert(out.includes('progress-bar'), 'running progress unchanged');
+            assert(!out.includes('error-message'));
+
+            // 5. Hostile provider text is absent, not merely escaped into a visible panel.
+            out = render([{...base, uuid: 'u-hostile',
+              failureMessage: '<script>alert(1)</script><img src=x onerror=alert(1)>',
+              failureDetails: [{...detail(0), detail: '<script>alert(1)</script>'}]}]);
+            assert(!out.includes('<script') && !out.includes('alert(1)'),
+              'raw provider markup never reaches card HTML');
+
+            // 6. Two cards with different outcomes; updating one does not leak into the other.
+            out = render([
+              {...base, uuid: 'a', displayOutcome: 'unresolved', failureDetails: [detail(0)]},
+              {...base, uuid: 'b', status: 'unavailable', displayOutcome: 'unavailable', failureDetails: [detail(1)]}
+            ]);
+            assert(out.includes('>Unresolved<') && out.includes('>Unavailable<'));
+            context.applyQueueRealtimeUpdate({uuid: 'a', status: 'failed', displayOutcome: 'failed', failureDetails: []});
+            vm.runInContext('renderTasks()', context);
+            out = cardList.innerHTML;
+            assert(out.includes('>Failed<') && out.includes('>Unavailable<'));
+            assert(!out.includes('>Unresolved<'), 'updated card has no duplicate/stale badge');
+            const badges = out.match(/badge (badge-failed|badge-unresolved)">(Unresolved|Unavailable|Failed)</g) || [];
+            assert.equal(badges.length, 2, 'exactly one outcome badge per outcome card');
+            """.Replace("%VIEW%", System.Text.Json.JsonSerializer.Serialize(html));
+        var info = new System.Diagnostics.ProcessStartInfo("node")
+        {
+            RedirectStandardInput = true, RedirectStandardOutput = true,
+            RedirectStandardError = true, UseShellExecute = false
+        };
+        using var process = System.Diagnostics.Process.Start(info)!;
+        await process.StandardInput.WriteAsync(script);
+        process.StandardInput.Close();
+        var error = await process.StandardError.ReadToEndAsync();
+        await process.WaitForExitAsync();
+        Assert.True(process.ExitCode == 0, error);
+    }
+
+    /// <summary>
+    /// A retried item judges its card from the generation it is executing: a finished
+    /// generation's terminal answers are diagnostics, never the current attempt's verdict.
+    /// The card must not say "Unavailable among the enabled services" while the retried walk
+    /// has not answered a single step yet.
+    /// </summary>
+    [Fact]
+    public void DownloadFailureMessage_RetriedGenerationDoesNotInheritStaleVerdicts()
+    {
+        var json = System.Text.Json.JsonSerializer.Serialize(new
+        {
+            RetryGeneration = 1,
+            FallbackPlan = new[]
+            {
+                new { StepId = "step-0", Engine = "qobuz", Quality = "7", RequiredInputs = Array.Empty<string>(), ResolutionStrategy = "isrc" },
+                new { StepId = "step-1", Engine = "tidal", Quality = "LOSSLESS", RequiredInputs = Array.Empty<string>(), ResolutionStrategy = "isrc" }
+            },
+            FallbackHistory = new[]
+            {
+                new { StepId = "step-0", Status = "failed", ErrorClass = "unavailable", Detail = "prior generation", Generation = 0 },
+                new { StepId = "step-1", Status = "failed", ErrorClass = "unavailable", Detail = "prior generation", Generation = 0 }
+            }
+        });
+        var method = typeof(ActivitiesController).GetMethod("BuildDownloadFailureMessage", BindingFlags.NonPublic | BindingFlags.Static);
+        Assert.NotNull(method);
+
+        Assert.Null(method.Invoke(null, [json, "failed", "retry started", null, null, null, null]));
+
+        // The legacy view (no generation bump on the payload) keeps its original meaning:
+        // the same attempts still conclude for the payload they belong to.
+        var legacyJson = System.Text.Json.JsonSerializer.Serialize(new
+        {
+            FallbackPlan = new[]
+            {
+                new { StepId = "step-0", Engine = "qobuz", Quality = "7", RequiredInputs = Array.Empty<string>(), ResolutionStrategy = "isrc" },
+                new { StepId = "step-1", Engine = "tidal", Quality = "LOSSLESS", RequiredInputs = Array.Empty<string>(), ResolutionStrategy = "isrc" }
+            },
+            FallbackHistory = new[]
+            {
+                new { StepId = "step-0", Status = "failed", ErrorClass = "unavailable", Detail = "same generation", Generation = 0 },
+                new { StepId = "step-1", Status = "failed", ErrorClass = "unavailable", Detail = "same generation", Generation = 0 }
+            }
+        });
+        Assert.Equal("Unavailable among the enabled services",
+            method.Invoke(null, [legacyJson, "failed", "conclusive", null, null, null, null]));
+    }
+
     [Theory]
     [InlineData("provider_verification_required", "Session verification needed")]
     [InlineData("authentication_required", "Session verification needed")]
@@ -76,8 +541,12 @@ public sealed class ActivitiesControllerContractTest
         Assert.Null(method.Invoke(null, ["not json", "failed", "HTTP 503", null, null, null, null]));
         var source = File.ReadAllText(Path.Combine(AppContext.BaseDirectory,
             "../../../../DeezSpoTag.Web/Views/Activities/Index.cshtml"));
-        Assert.Contains("const displayedError = task.failureMessage;", source, StringComparison.Ordinal);
-        Assert.DoesNotContain("const displayedError = task.error;", source, StringComparison.Ordinal);
+        // Presentation is badge-only: no red diagnostic panel, retry line or route rows.
+        Assert.DoesNotContain("const displayedError =", source, StringComparison.Ordinal);
+        Assert.DoesNotContain("const retryLine =", source, StringComparison.Ordinal);
+        Assert.DoesNotContain("const detailLines =", source, StringComparison.Ordinal);
+        Assert.DoesNotContain("const errorHtml =", source, StringComparison.Ordinal);
+        Assert.DoesNotContain("${errorHtml}", source, StringComparison.Ordinal);
     }
 
     [Theory]
@@ -447,6 +916,229 @@ public sealed class ActivitiesControllerContractTest
         FinalizationStatus: null, EnrichmentStatus: null, Status: status,
         PayloadJson: payloadJson, Progress: 0, Downloaded: 0, Failed: 0,
         Error: error, CreatedAt: DateTimeOffset.UtcNow, UpdatedAt: DateTimeOffset.UtcNow);
+
+    // An accepted recording id whose acquisition failed temporarily: this is the only
+    // evidence that may produce the Failed product outcome.
+    private const string AcceptedIdAcquisitionFailurePayload = """
+        {
+          "FallbackPlan": [
+            {"StepId": "step-0", "Engine": "qobuz", "Quality": "27", "RequiredInputs": [], "ResolutionStrategy": "isrc"}
+          ],
+          "FallbackHistory": [
+            {"StepId": "step-0", "Status": "failed", "ErrorClass": "download_failed",
+             "Detail": "accepted recording id; acquisition timed out", "Generation": 4}
+          ],
+          "RetryGeneration": 4,
+          "QobuzTrackId": "qobuz-native-id"
+        }
+        """;
+
+    [Fact]
+    public void BuildQueuePayload_UnresolvedLookupIsNotAnAcquisitionFailure()
+    {
+        var method = typeof(ActivitiesController).GetMethod("BuildQueuePayload", BindingFlags.NonPublic | BindingFlags.Static);
+        Assert.NotNull(method);
+        var unresolved = (Dictionary<string, object>)method!.Invoke(
+            null, [FailureItem("failed", "identity_unresolved", InconclusiveEvidencePayload),
+                new DeezSpoTagSettings(), null, null, null])!;
+        Assert.Equal("unresolved", unresolved["displayOutcome"]);
+
+        var operational = (Dictionary<string, object>)method.Invoke(
+            null, [FailureItem("failed", "download failed", AcceptedIdAcquisitionFailurePayload),
+                new DeezSpoTagSettings(), null, null, null])!;
+        Assert.Equal("failed", operational["displayOutcome"]);
+    }
+
+    [Fact]
+    public void BuildQueuePayload_KnownIdAcquisitionTransientIsFailedButCatalogueTransientIsUnresolved()
+    {
+        const string payload = """
+            {
+              "FallbackPlan":[
+                {"StepId":"step-0","Engine":"qobuz","Quality":"7"},
+                {"StepId":"step-2","Engine":"amazon","Quality":"HD_FLAC"}
+              ],
+              "FallbackHistory":[
+                {"StepId":"step-0","Status":"skipped","ErrorClass":"unavailable","Detail":"absent","Generation":9,"FailureStage":"lookup"},
+                {"StepId":"step-2","Status":"failed","ErrorClass":"provider_transient","Detail":"HTTP 404 upstream","Generation":9,
+                 "FailureStage":"acquisition","ValidatedIdentity":"B09B93HVG2","HttpStatusCode":404}
+              ],
+              "RetryGeneration":9,"AmazonId":"B09B93HVG2"
+            }
+            """;
+        var method = typeof(ActivitiesController).GetMethod("BuildQueuePayload", BindingFlags.NonPublic | BindingFlags.Static);
+        Assert.NotNull(method);
+        var failed = (Dictionary<string, object>)method!.Invoke(
+            null, [FailureItem("failed", "temporarily unavailable", payload), new DeezSpoTagSettings(), null, null, null])!;
+        Assert.Equal("failed", failed["displayOutcome"]);
+
+        var catalogue = payload
+            .Replace("\"FailureStage\":\"acquisition\"", "\"FailureStage\":\"lookup\"")
+            .Replace("\"ValidatedIdentity\":\"B09B93HVG2\",", string.Empty);
+        var unresolved = (Dictionary<string, object>)method.Invoke(
+            null, [FailureItem("failed", "temporarily unavailable", catalogue), new DeezSpoTagSettings(), null, null, null])!;
+        Assert.Equal("unresolved", unresolved["displayOutcome"]);
+    }
+
+    [Fact]
+    public void BuildQueuePayload_ConclusiveWholePlanEvidenceProjectsUnavailable()
+    {
+        const string payload = """
+            {
+              "FallbackPlan": [
+                {"StepId":"step-0","Engine":"qobuz","Quality":"7","RequiredInputs":[],"ResolutionStrategy":"isrc"},
+                {"StepId":"step-1","Engine":"qobuz","Quality":"27","RequiredInputs":[],"ResolutionStrategy":"isrc"}
+              ],
+              "FallbackHistory": [
+                {"StepId":"step-0","Status":"skipped","ErrorClass":"unavailable","Detail":"recording absent","Generation":2},
+                {"StepId":"step-1","Status":"skipped","ErrorClass":"unavailable","Detail":"recording absent","Generation":2}
+              ],
+              "RetryGeneration":2
+            }
+            """;
+        var method = typeof(ActivitiesController).GetMethod("BuildQueuePayload", BindingFlags.NonPublic | BindingFlags.Static);
+        var result = (Dictionary<string, object>)method!.Invoke(
+            null, [FailureItem("failed", "mixed", payload), new DeezSpoTagSettings(), null, null, null])!;
+        Assert.Equal("unavailable", result["displayOutcome"]);
+        // The raw lifecycle status and action flags are not mutated by the outcome projection.
+        Assert.Equal("failed", result["rawStatus"]);
+    }
+
+    [Fact]
+    public void BuildQueuePayload_AcceptedIdFailureWithAnotherUnansweredStepStaysUnresolved()
+    {
+        const string payload = """
+            {
+              "FallbackPlan": [
+                {"StepId":"step-0","Engine":"qobuz","Quality":"27","RequiredInputs":[],"ResolutionStrategy":"isrc"},
+                {"StepId":"step-1","Engine":"tidal","Quality":"HI_RES","RequiredInputs":[],"ResolutionStrategy":"isrc"}
+              ],
+              "FallbackHistory": [
+                {"StepId":"step-0","Status":"failed","ErrorClass":"download_failed","Detail":"accepted id; timeout","Generation":5},
+                {"StepId":"step-1","Status":"skipped","ErrorClass":"identity_unresolved","Detail":"lookup unanswered","Generation":5}
+              ],
+              "RetryGeneration":5
+            }
+            """;
+        var method = typeof(ActivitiesController).GetMethod("BuildQueuePayload", BindingFlags.NonPublic | BindingFlags.Static);
+        var result = (Dictionary<string, object>)method!.Invoke(
+            null, [FailureItem("failed", "mixed", payload), new DeezSpoTagSettings(), null, null, null])!;
+        Assert.Equal("unresolved", result["displayOutcome"]);
+    }
+
+    [Fact]
+    public void BuildQueuePayload_LegacyMissingEvidenceDefaultsToUnresolved()
+    {
+        var method = typeof(ActivitiesController).GetMethod("BuildQueuePayload", BindingFlags.NonPublic | BindingFlags.Static);
+        const string noHistory = """{"FallbackPlan":[{"StepId":"step-0","Engine":"qobuz","Quality":"27"}]}""";
+        var result = (Dictionary<string, object>)method!.Invoke(
+            null, [FailureItem("failed", "download failed", noHistory), new DeezSpoTagSettings(), null, null, null])!;
+        Assert.Equal("unresolved", result["displayOutcome"]);
+    }
+
+    [Theory]
+    [InlineData("queued")]
+    [InlineData("running")]
+    [InlineData("paused")]
+    [InlineData("complete")]
+    [InlineData("canceled")]
+    public void BuildQueuePayload_NormalLifecycleHasNoDisplayOutcome(string status)
+    {
+        var method = typeof(ActivitiesController).GetMethod("BuildQueuePayload", BindingFlags.NonPublic | BindingFlags.Static);
+        var result = (Dictionary<string, object>)method!.Invoke(
+            null, [FailureItem(status, "stale failure", InconclusiveEvidencePayload),
+                new DeezSpoTagSettings(), null, null, null])!;
+        Assert.Null(result["displayOutcome"]);
+    }
+
+    [Fact]
+    public void BuildQueuePayload_QualityRestrictionCannotHideUnansweredStep()
+    {
+        const string payload = """
+            {
+              "FallbackPlan": [
+                {"StepId":"step-0","Engine":"qobuz","Quality":"7","RequiredInputs":[],"ResolutionStrategy":"isrc"},
+                {"StepId":"step-1","Engine":"tidal","Quality":"HI_RES","RequiredInputs":[],"ResolutionStrategy":"isrc"}
+              ],
+              "FallbackHistory": [
+                {"StepId":"step-0","Status":"skipped","ErrorClass":"quality_below_requested","Detail":"only 16-bit","Generation":3},
+                {"StepId":"step-1","Status":"skipped","ErrorClass":"identity_unresolved","Detail":"missing facts","Generation":3}
+              ],
+              "RetryGeneration":3
+            }
+            """;
+        var method = typeof(ActivitiesController).GetMethod("BuildQueuePayload", BindingFlags.NonPublic | BindingFlags.Static);
+        Assert.NotNull(method);
+        var result = (Dictionary<string, object>)method!.Invoke(
+            null, [FailureItem("failed", "mixed", payload), new DeezSpoTagSettings(), null, null, null])!;
+
+        Assert.Equal("unresolved", result["displayOutcome"]);
+    }
+
+    [Fact]
+    public void BuildQueuePayload_MixedUnansweredAndNegativeStepsStayUnresolved()
+    {
+        const string payload = """
+            {
+              "FallbackPlan": [
+                {"StepId":"step-0","Engine":"qobuz","Quality":"7","RequiredInputs":[],"ResolutionStrategy":"isrc"},
+                {"StepId":"step-1","Engine":"tidal","Quality":"HI_RES","RequiredInputs":[],"ResolutionStrategy":"isrc"}
+              ],
+              "FallbackHistory": [
+                {"StepId":"step-0","Status":"skipped","ErrorClass":"unavailable","Detail":"absent","Generation":3},
+                {"StepId":"step-1","Status":"skipped","ErrorClass":"identity_unresolved","Detail":"missing facts","Generation":3}
+              ],
+              "RetryGeneration":3
+            }
+            """;
+        var method = typeof(ActivitiesController).GetMethod("BuildQueuePayload", BindingFlags.NonPublic | BindingFlags.Static);
+        Assert.NotNull(method);
+        var result = (Dictionary<string, object>)method!.Invoke(
+            null, [FailureItem("failed", "mixed", payload), new DeezSpoTagSettings(), null, null, null])!;
+
+        Assert.Equal("unresolved", result["displayOutcome"]);
+    }
+
+    [Fact]
+    public void BuildQueuePayload_ExposesPersistedRetryStateAndRouteDetails()
+    {
+        const string payload = """
+            {
+              "FallbackPlan": [
+                {"StepId":"step-0","Engine":"qobuz","Quality":"27","RequiredInputs":[],"ResolutionStrategy":"isrc"}
+              ],
+              "FallbackHistory": [
+                {"StepId":"step-0","Status":"skipped","ErrorClass":"provider_rate_limited",
+                 "Detail":"qobuz rate limited","Generation":2,
+                 "LookupEvidence":[{"RouteKey":"qobuz:official-isrc","RequiredForNegative":true,
+                   "Completed":false,"Exhausted":false,"FailureClass":"provider_rate_limited",
+                   "HttpStatusCode":429,"Detail":"throttled"}]}
+              ],
+              "RetryGeneration":2
+            }
+            """;
+        var due = DateTimeOffset.UtcNow.AddMinutes(2);
+        var item = FailureItem("failed", "provider throttled", payload) with
+        {
+            RetryAttemptCount = 3,
+            RetryNextAtUtc = due,
+            RetryReason = "provider_rate_limited"
+        };
+        var method = typeof(ActivitiesController).GetMethod("BuildQueuePayload", BindingFlags.NonPublic | BindingFlags.Static);
+        Assert.NotNull(method);
+
+        var result = (Dictionary<string, object>)method!.Invoke(
+            null, [item, new DeezSpoTagSettings { MaxRetries = 3 }, null, null, null])!;
+
+        Assert.Equal(3, result["retryAttemptCount"]);
+        Assert.Equal(due.ToString("O", System.Globalization.CultureInfo.InvariantCulture), result["retryNextAtUtc"]);
+        Assert.Equal(true, result["retryExhausted"]);
+        var details = Assert.IsAssignableFrom<IReadOnlyList<Dictionary<string, object?>>>(result["failureDetails"]);
+        Assert.Contains(details, row =>
+            Equals(row["stepId"], "step-0") && Equals(row["engine"], "qobuz")
+            && Equals(row["routeKey"], "qobuz:official-isrc")
+            && Equals(row["httpStatusCode"], 429));
+    }
 
     [Fact]
     public void FailedItemWithUnavailableSubstringError_IsNotMonitorableWithoutEvidence()

@@ -241,6 +241,50 @@ public sealed class LibraryArtistsApiControllerTest : IAsyncLifetime
             logger: NullLogger<LibraryArtistSourceMetadataApiController>.Instance);
     }
 
+    [Theory]
+    [InlineData(true, "verified", true)]
+    [InlineData(true, "user_confirmed", true)]
+    [InlineData(true, "rejected", true)]
+    [InlineData(true, "verified", false)]
+    [InlineData(false, "verified", false)]
+    public async Task SimilarSpotifyArtist_UsesSavedIdentityForLocalRouting(
+        bool hasIdentity, string verificationState, bool hasLocalAudio)
+    {
+        const string spotifyId = "similarSpotifyIdentity";
+        long? localId = null;
+        if (hasIdentity)
+        {
+            localId = await SeedLocalArtistAsync("Personal artist spelling");
+            await _repository.UpsertArtistSourceIdAsync(localId.Value, "spotify", spotifyId, CancellationToken.None);
+            await using var connection = new SqliteConnection($"Data Source={_dbPath}");
+            await connection.OpenAsync();
+            await using var command = connection.CreateCommand();
+            command.CommandText = "UPDATE artist_source SET verification_state = $state WHERE source_id = $id;";
+            command.Parameters.AddWithValue("$state", verificationState);
+            command.Parameters.AddWithValue("$id", spotifyId);
+            await command.ExecuteNonQueryAsync();
+            if (!hasLocalAudio)
+            {
+                command.CommandText = "DELETE FROM track_local;";
+                await command.ExecuteNonQueryAsync();
+            }
+        }
+        var controller = new DeezSpoTag.Web.Controllers.ArtistController(
+            NullLogger<DeezSpoTag.Web.Controllers.ArtistController>.Instance, null!, null!, _repository);
+        var result = await controller.Index(spotifyId, "spotify", CancellationToken.None);
+        if (hasIdentity && hasLocalAudio && verificationState != "rejected")
+        {
+            var redirect = Assert.IsType<RedirectResult>(result);
+            Assert.Equal($"/Library/Artist/{localId}", redirect.Url);
+        }
+        else
+        {
+            Assert.IsType<ViewResult>(result);
+            Assert.Equal(spotifyId, controller.ViewData["ArtistId"]);
+            Assert.Equal("spotify", controller.ViewData["Source"]);
+        }
+    }
+
     private async Task<long> SeedLocalArtistAsync(string artistName)
     {
         await using var connection = new SqliteConnection($"Data Source={_dbPath}");

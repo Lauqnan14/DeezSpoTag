@@ -5436,13 +5436,25 @@ WHERE lower(source) = lower(@source)
         command.Parameters.AddWithValue("sourceIdsJson", SerializeJsonArray(sourceIds));
 
         var mapping = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
-        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-        while (await reader.ReadAsync(cancellationToken))
+        var candidates = new Dictionary<string, List<long>>(StringComparer.OrdinalIgnoreCase);
+        await using (var reader = await command.ExecuteReaderAsync(cancellationToken))
         {
-            var sourceId = reader.GetString(0);
-            if (!mapping.ContainsKey(sourceId))
+            while (await reader.ReadAsync(cancellationToken))
             {
-                mapping[sourceId] = reader.GetInt64(1);
+                var sourceId = reader.GetString(0);
+                if (!candidates.TryGetValue(sourceId, out var ids)) candidates[sourceId] = ids = new List<long>();
+                ids.Add(reader.GetInt64(1));
+            }
+        }
+        foreach (var (sourceId, ids) in candidates)
+        {
+            if (ids.Count == 1) mapping[sourceId] = ids[0];
+            else
+            {
+                // Several album memberships can represent this recording. Use the same
+                // quality/ambiguity reducer as ordinary local identity lookup, never row order.
+                var resolved = await FindExactLocalTrackIdAsync(connection, source, sourceId, null, null, null, cancellationToken);
+                if (resolved?.LocalTrackId is long id) mapping[sourceId] = id;
             }
         }
 
@@ -5455,7 +5467,7 @@ WHERE lower(source) = lower(@source)
         CancellationToken cancellationToken = default)
     {
         const string sql = @"
-SELECT t.album_id
+SELECT MIN(t.album_id)
 FROM track_source ts
 JOIN track t ON t.id = ts.track_id
 WHERE ts.source = @source
@@ -5465,8 +5477,7 @@ WHERE ts.source = @source
       FROM track_local tl
       WHERE tl.track_id = t.id
   )
-ORDER BY t.id DESC
-LIMIT 1;";
+HAVING COUNT(DISTINCT t.album_id) = 1;";
         return await QueryNullableLongBySourceIdAsync(source, sourceId, sql, cancellationToken);
     }
 
@@ -21921,10 +21932,9 @@ WHERE track_id = @entityId
   AND source_id <> @sourceId;",
                 UpdateBySourceIdSql: @"
 UPDATE track_source
-SET track_id = @entityId,
-    url = COALESCE(NULLIF(@url, ''), track_source.url),
+SET url = COALESCE(NULLIF(@url, ''), track_source.url),
     data = COALESCE(NULLIF(@data, ''), track_source.data)
-WHERE source = @source
+WHERE track_id = @entityId AND source = @source
   AND source_id = @sourceId;",
                 UpdateByEntitySql: @"
 UPDATE track_source

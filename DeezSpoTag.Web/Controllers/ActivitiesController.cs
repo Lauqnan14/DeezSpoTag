@@ -11,6 +11,7 @@ using DeezSpoTag.Services.Library;
 using System.Linq;
 using System.Globalization;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using DeezSpoTag.Core.Security;
 using DeezSpoTag.Services.Download.Fallback;
 
@@ -100,6 +101,19 @@ public class ActivitiesController : Controller
 
         var tracks = await repository.GetManualUnavailableTracksAsync(cancellationToken);
         return Ok(new { imageUrl = ManualUnavailableImageUrl, count = tracks.Count, tracks });
+    }
+
+    [HttpGet("~/api/library/playlists/manual-unavailable/summary")]
+    public async Task<IActionResult> GetManualUnavailableSummary(CancellationToken cancellationToken)
+    {
+        var repository = _serviceProvider.GetRequiredService<LibraryRepository>();
+        if (!repository.IsConfigured)
+        {
+            return StatusCode(StatusCodes.Status503ServiceUnavailable, "Library database is not configured.");
+        }
+
+        var count = await repository.GetManualUnavailableCountAsync(cancellationToken);
+        return Ok(new { imageUrl = ManualUnavailableImageUrl, count });
     }
 
     [HttpGet("~/api/library/playlists/manual-unavailable/tracklist")]
@@ -552,7 +566,7 @@ public class ActivitiesController : Controller
                 return BadRequest("Only failed, unavailable, canceled, or partially failed completed downloads can be retried");
             }
 
-            var retryQueued = await GetDeezSpoTagApp().RetryDownloadAsync(request.Uuid, HttpContext.RequestAborted);
+            var retryQueued = await GetDeezSpoTagApp().RetryDownloadAsync(request.Uuid, cancellationToken: HttpContext.RequestAborted);
             if (!retryQueued)
             {
                 return BadRequest("Retry blocked: this download does not have a valid queue payload.");
@@ -731,7 +745,7 @@ public class ActivitiesController : Controller
             }
         }
 
-        var queue = new Dictionary<string, Dictionary<string, object>>();
+        var queue = new Dictionary<string, Dictionary<string, object?>>();
         var queueOrder = new List<string>();
 
         foreach (var item in selectedItems)
@@ -889,21 +903,26 @@ public class ActivitiesController : Controller
         }
 
         return FallbackFailureClassifier.IsPlanUnavailable(
-            plan, history, QueueSourceSettingsSnapshot.ReadFromPayload(payload));
+            plan, history, QueueSourceSettingsSnapshot.ReadFromPayload(payload),
+            QueueSourceSettingsSnapshot.ReadRetryGeneration(payload));
     }
 
     private DeezSpoTag.Services.Download.Shared.DeezSpoTagApp GetDeezSpoTagApp()
         => _serviceProvider.GetRequiredService<DeezSpoTag.Services.Download.Shared.DeezSpoTagApp>();
 
-    private static Dictionary<string, object> BuildQueuePayload(
+    private static Dictionary<string, object?> BuildQueuePayload(
         DownloadQueueItem item,
         DeezSpoTag.Core.Models.Settings.DeezSpoTagSettings settings,
         IReadOnlySet<string>? monitoredUnavailableQueueUuids = null,
         IReadOnlyDictionary<string, DateTimeOffset?>? verifiedAtBySlug = null,
         IReadOnlySet<string>? usableSlugs = null)
     {
-        var payload = ParsePayload(item.PayloadJson);
-        NormalizePayloadKeys(payload);
+        var parsedPayload = ParsePayload(item.PayloadJson);
+        NormalizePayloadKeys(parsedPayload);
+        var payload = parsedPayload.ToDictionary(
+            entry => entry.Key,
+            entry => (object?)entry.Value,
+            parsedPayload.Comparer);
         payload["rawStatus"] = item.Status;
         payload["status"] = IsMonitorableUnavailableActivityItem(item)
             ? UnavailableStatus
@@ -919,18 +938,170 @@ public class ActivitiesController : Controller
         payload["canRetry"] = CanRetryActivityItem(item);
         payload["canDelete"] = CanDeleteActivityItem(item);
         payload["canClear"] = CanClearActivityItem(item);
-        payload["canMonitorUnavailable"] = CanMonitorUnavailableItem(item, payload, monitoredUnavailableQueueUuids);
+        payload["canMonitorUnavailable"] = CanMonitorUnavailableItem(item, parsedPayload, monitoredUnavailableQueueUuids);
         if (!string.IsNullOrWhiteSpace(item.Error))
         {
             payload["error"] = item.Error;
         }
         payload["failureMessage"] = BuildDownloadFailureMessage(
-            item.PayloadJson, item.Status, item.Error, item.UpdatedAt, verifiedAtBySlug, usableSlugs, item.Engine)!;
+            item.PayloadJson, item.Status, item.Error, item.UpdatedAt, verifiedAtBySlug, usableSlugs, item.Engine);
+        // Additive retry state comes from persisted scheduler columns, never from message prose.
+        payload["retryAttemptCount"] = item.RetryAttemptCount;
+        payload["retryNextAtUtc"] = item.RetryNextAtUtc?.ToString("O", System.Globalization.CultureInfo.InvariantCulture);
+        payload["retryExhausted"] = string.Equals(item.Status, FailedStatus, StringComparison.OrdinalIgnoreCase)
+            && settings.MaxRetries > 0 && item.RetryAttemptCount >= settings.MaxRetries;
+        payload["failureDetails"] = BuildFailureDetails(item.PayloadJson);
+        payload["displayOutcome"] = ResolveQueueDisplayOutcome(item);
         if (!payload.TryGetValue("quality", out var quality) || quality is null || string.IsNullOrWhiteSpace(quality.ToString()))
         {
             payload["quality"] = ResolveSourceQuality(item.Engine, settings);
         }
         return payload;
+    }
+
+    /// <summary>
+    /// The badge-only plan's additive outcome projection for one queue row. Kept as a thin
+    /// adapter so callers use the item's persisted evidence without re-parsing it themselves.
+    /// </summary>
+    private static string? ResolveQueueDisplayOutcome(DownloadQueueItem item)
+        => ResolveDisplayOutcome(item.PayloadJson, item.Status);
+
+    /// <summary>
+    /// Audio identities only. Artwork, lyrics and artist ids are deliberately excluded so a
+    /// saved presentation id can never masquerade as validated audio acquisition identity.
+    /// </summary>
+    private static IReadOnlyDictionary<string, string> ReadAcceptedAudioIdentities(JsonObject payload)
+    {
+        var ids = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        static string? Read(JsonObject payload, string canonical, string legacy)
+        {
+            foreach (var key in new[] { canonical, legacy })
+            {
+                if (payload[key] is JsonValue value && value.TryGetValue<string>(out var text)
+                    && !string.IsNullOrWhiteSpace(text))
+                {
+                    return text.Trim();
+                }
+            }
+            return null;
+        }
+
+        void Add(string canonical, string legacy)
+        {
+            var value = Read(payload, canonical, legacy);
+            if (!string.IsNullOrWhiteSpace(value)) ids[canonical] = value;
+        }
+
+        Add("AmazonId", "amazonId");
+        Add("QobuzId", "qobuzId");
+        Add("QobuzTrackId", "qobuzTrackId");
+        Add("TidalId", "tidalId");
+        Add("DeezerId", "deezerId");
+        Add("AppleId", "appleId");
+        Add("SpotifyId", "spotifyId");
+        Add("SoundCloudId", "soundcloudId");
+        return ids;
+    }
+
+    /// <summary>
+    /// Project the stored row into the product outcome shown by the existing badge. This is
+    /// display semantics only: the raw lifecycle status, action flags and scheduler columns
+    /// are carried unchanged by BuildQueuePayload. Normal lifecycle states have no outcome.
+    /// </summary>
+    private static string? ResolveDisplayOutcome(string? payloadJson, string status)
+    {
+        var activityStatus = GetActivityStatus(status);
+        if (activityStatus is ActivityStatus.Queued or ActivityStatus.Running or ActivityStatus.Paused
+            or ActivityStatus.Complete or ActivityStatus.Canceled)
+        {
+            return null;
+        }
+
+        var payload = QueuePreResolutionPayload.ParseOrEmpty(payloadJson);
+        List<DeezSpoTag.Services.Download.Fallback.FallbackAttempt> history;
+        try
+        {
+            history = (payload["FallbackHistory"] ?? payload["fallbackHistory"])
+                ?.Deserialize<List<DeezSpoTag.Services.Download.Fallback.FallbackAttempt>>() ?? [];
+        }
+        catch (JsonException)
+        {
+            return activityStatus == ActivityStatus.Unavailable ? UnavailableStatus : FailedStatus;
+        }
+
+        var generation = QueueSourceSettingsSnapshot.ReadRetryGeneration(payload);
+        var snapshot = QueueSourceSettingsSnapshot.ReadFromPayload(payload);
+
+        // Unavailable is considered FIRST, and only through the existing whole-plan reducer:
+        // every enabled saved step needs a conclusive current-generation answer.
+        if ((activityStatus is ActivityStatus.Failed or ActivityStatus.Unavailable)
+            && DeezSpoTag.Services.Download.Fallback.FallbackFailureClassifier.IsPlanUnavailable(
+                DownloadExecutionPlan.Read(payload), history, snapshot, generation))
+        {
+            return UnavailableStatus;
+        }
+
+        // An unanswered lookup/identity/coverage step keeps the row Unresolved even when
+        // another step recorded a known-ID acquisition failure.
+        if (DeezSpoTag.Services.Download.Fallback.FallbackFailureClassifier.IsUnresolvedDisplayOutcome(
+                history, generation, ReadAcceptedAudioIdentities(payload)))
+        {
+            return "unresolved";
+        }
+
+        return activityStatus == ActivityStatus.Unavailable ? UnavailableStatus : FailedStatus;
+    }
+
+    /// <summary>
+    /// Current-generation route evidence for the client, without credentials, bodies or secrets.
+    /// Legacy attempts with no evidence simply contribute no rows.
+    /// </summary>
+    private static IReadOnlyList<Dictionary<string, object?>> BuildFailureDetails(string? payloadJson)
+    {
+        var payload = QueuePreResolutionPayload.ParseOrEmpty(payloadJson);
+        var generation = QueueSourceSettingsSnapshot.ReadRetryGeneration(payload);
+        List<DeezSpoTag.Services.Download.Fallback.FallbackAttempt> history;
+        try
+        {
+            history = (payload["FallbackHistory"] ?? payload["fallbackHistory"])
+                ?.Deserialize<List<DeezSpoTag.Services.Download.Fallback.FallbackAttempt>>() ?? [];
+        }
+        catch (JsonException)
+        {
+            return [];
+        }
+
+        var steps = DownloadExecutionPlan.Read(payload)
+            .ToDictionary(step => step.StepId, StringComparer.OrdinalIgnoreCase);
+        var rows = new List<Dictionary<string, object?>>();
+        foreach (var attempt in DeezSpoTag.Services.Download.Fallback.FallbackFailureClassifier
+            .CurrentGenerationAttempts(history, generation))
+        {
+            steps.TryGetValue(attempt.StepId, out var step);
+            foreach (var route in attempt.LookupEvidence ?? [])
+            {
+                rows.Add(new Dictionary<string, object?>
+                {
+                    ["stepId"] = attempt.StepId,
+                    ["engine"] = step?.Engine,
+                    ["quality"] = step?.Quality,
+                    ["routeKey"] = route.RouteKey,
+                    ["failureClass"] = route.FailureClass,
+                    ["httpStatusCode"] = route.HttpStatusCode,
+                    ["attemptStage"] = attempt.FailureStage,
+                    ["attemptHttpStatusCode"] = attempt.HttpStatusCode,
+                    ["providerContract"] = string.IsNullOrWhiteSpace(attempt.ProviderContract)
+                        ? null
+                        : DeezSpoTag.Core.Security.LogSanitizer.OneLine(attempt.ProviderContract, 160),
+                    ["detail"] = string.IsNullOrWhiteSpace(route.Detail)
+                        ? null
+                        : DeezSpoTag.Core.Security.LogSanitizer.OneLine(route.Detail, 160),
+                    ["retryAfterUtc"] = route.RetryAfterUtc?.ToString("O", System.Globalization.CultureInfo.InvariantCulture)
+                });
+            }
+        }
+
+        return rows;
     }
 
     private static string? BuildDownloadFailureMessage(
@@ -947,11 +1118,17 @@ public class ActivitiesController : Controller
 
         var payload = QueuePreResolutionPayload.ParseOrEmpty(payloadJson ?? string.Empty);
         var plan = DownloadExecutionPlan.Read(payload);
+        // The card judges the walk the item is actually executing: attempts of the current
+        // retry generation. Earlier generations stay in the stored history and logs as
+        // diagnostics - a finished generation's terminal answer is not this attempt's verdict.
+        var retryGeneration = QueueSourceSettingsSnapshot.ReadRetryGeneration(payload);
         List<FallbackAttempt> history;
         try
         {
-            history = (payload["FallbackHistory"] ?? payload["fallbackHistory"])
-                ?.Deserialize<List<FallbackAttempt>>() ?? [];
+            history = FallbackFailureClassifier.CurrentGenerationAttempts(
+                (payload["FallbackHistory"] ?? payload["fallbackHistory"])
+                    ?.Deserialize<List<FallbackAttempt>>() ?? [],
+                retryGeneration).ToList();
             var snapshot = (payload["SourceSettingsSnapshot"] ?? payload["sourceSettingsSnapshot"])
                 ?.Deserialize<QueueSourceSettingsSnapshot>();
             if (snapshot is not null)
@@ -986,7 +1163,7 @@ public class ActivitiesController : Controller
             && !verificationRecovered)
             return "Session verification needed";
 
-        if (FallbackFailureClassifier.IsPlanUnavailable(plan, history))
+        if (FallbackFailureClassifier.IsPlanUnavailable(plan, history, snapshot: null, retryGeneration))
             return outcomes.Any(attempt => attempt?.ErrorClass == FallbackFailureClassifier.QualityBelowRequested)
                 ? "Quality unavailable" : "Unavailable among the enabled services";
 

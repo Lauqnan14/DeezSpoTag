@@ -366,7 +366,11 @@ internal static partial class SqliteSchemaUtils
         string pragma,
         CancellationToken cancellationToken)
     {
-        var sql = "PRAGMA " + ValidateIdentifier(pragma, nameof(pragma)) + ";";
+        var sql = pragma switch
+        {
+            "foreign_keys" => "PRAGMA foreign_keys;",
+            _ => throw new ArgumentOutOfRangeException(nameof(pragma), pragma, "Unsupported pragma.")
+        };
         await using var command = new SqliteCommand(sql, connection);
         var result = await command.ExecuteScalarAsync(cancellationToken);
         return result is null or DBNull ? 0 : Convert.ToInt64(result, System.Globalization.CultureInfo.InvariantCulture);

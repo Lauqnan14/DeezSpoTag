@@ -302,6 +302,90 @@ INSERT INTO track_local(track_id,audio_file_id) VALUES(1902,1),(1902,2),(1902,3)
     }
 
     [Fact]
+    public async Task MonitoredPlaylistMissingIdentity_ProducesScopedRefreshThenMembershipJobWithoutPriorDelivery()
+    {
+        await SeedRefreshLibraryAsync();
+        await _repository.UpsertMediaServerPathMappingAsync("plex", "/music", "/music", CancellationToken.None);
+        await _repository.AddPlaylistWatchlistAsync(
+            "spotify", "playlist-recovery", new PlaylistWatchlistMetadataInput("Playlist recovery", null, null, 1));
+        await _repository.UpsertPlaylistWatchPreferenceAsync(
+            new LibraryRepository.PlaylistWatchPreferenceUpsertInput(
+                Source: "spotify",
+                SourceId: "playlist-recovery",
+                DestinationFolderId: 7,
+                Service: "plex",
+                SyncTargets: ["plex"],
+                PreferredEngine: null,
+                DownloadEngineOrder: null,
+                DownloadVariantMode: null,
+                SyncMode: "mirror",
+                UpdateArtwork: false,
+                ReuseSavedArtwork: false));
+        await _repository.UpdatePlaylistWatchTargetPlaylistIdAsync(
+            "spotify", "playlist-recovery", "plex", "plex-playlist-1");
+        await _repository.AddPlaylistWatchTracksAsync(
+            "spotify", "playlist-recovery",
+            [new PlaylistWatchTrackInsert("track-1", "ISRC00000001")]);
+        await _repository.UpdatePlaylistWatchTrackVerificationAsync(
+            "spotify", "playlist-recovery",
+            new PlaylistWatchTrackVerification("track-1", 1, "identity_verified"));
+        Assert.Empty(await _repository.GetWatchlistSyncJobsAsync("spotify", "playlist-recovery"));
+        Assert.Empty(await _repository.GetMediaServerRefreshOutboxSummariesAsync());
+
+        var auth = await CreatePlexAuthAsync();
+        using var handler = new ScopedPlexHandler();
+        var service = new MediaServerLibraryRefreshService(auth,
+            new PlexApiClient(NullLogger<PlexApiClient>.Instance, new HttpClient(handler)),
+            null!, null!, _repository, NullLogger<MediaServerLibraryRefreshService>.Instance);
+        var outbox = new MediaServerRefreshOutboxService(_repository, service,
+            NullLogger<MediaServerRefreshOutboxService>.Instance);
+
+        await outbox.QueueMissingPlaylistIdentitiesAsync(["plex"], CancellationToken.None);
+
+        var refresh = Assert.Single(await _repository.GetMediaServerRefreshOutboxSummariesAsync());
+        Assert.Equal("plex", refresh.Service);
+        Assert.Equal("pending", refresh.Status);
+        await using (var connection = new SqliteConnection($"Data Source={_dbPath}"))
+        {
+            await connection.OpenAsync();
+            await using var command = connection.CreateCommand();
+            command.CommandText = "UPDATE media_server_refresh_outbox SET next_attempt_utc=datetime('now','-1 second');";
+            await command.ExecuteNonQueryAsync();
+        }
+        var owner = (string)typeof(MediaServerRefreshOutboxService).GetField(
+            "_leaseOwner", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(outbox)!;
+        var process = typeof(MediaServerRefreshOutboxService).GetMethod(
+            "ProcessJobAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        var job = Assert.Single(await _repository.ClaimDueMediaServerRefreshesAsync(
+            1, TimeSpan.FromMinutes(5), owner));
+        await (Task)process.Invoke(outbox, [job, CancellationToken.None])!;
+        Assert.Equal(1, handler.RefreshCount);
+
+        await using (var connection = new SqliteConnection($"Data Source={_dbPath}"))
+        {
+            await connection.OpenAsync();
+            await using var command = connection.CreateCommand();
+            command.CommandText = "UPDATE media_server_refresh_outbox SET next_attempt_utc=datetime('now','-1 second');";
+            await command.ExecuteNonQueryAsync();
+        }
+        var identityJob = Assert.Single(await _repository.ClaimDueMediaServerRefreshesAsync(
+            1, TimeSpan.FromMinutes(5), owner));
+        await (Task)process.Invoke(outbox, [identityJob, CancellationToken.None])!;
+
+        Assert.Equal("completed", (await _repository.GetMediaServerRefreshOutboxAsync(job.Id))!.Status);
+        Assert.Equal("plex-track-1", (await _repository.GetMediaServerItemIdsByTrackIdsAsync("plex", [1]))[1]);
+        var syncJob = Assert.Single(await _repository.GetWatchlistSyncJobsAsync("spotify", "playlist-recovery"));
+        Assert.Equal("plex", syncJob.TargetService);
+        Assert.Equal("pending", syncJob.Status);
+
+        await _repository.ReplacePlaylistWatchTargetMembershipAsync(
+            "spotify", "playlist-recovery", "plex", "plex-playlist-1",
+            [new PlaylistWatchTargetMembership("track-1", 1, "plex-track-1")]);
+        var status = Assert.Single(await _repository.GetPlaylistWatchTrackStatusesAsync("spotify", "playlist-recovery"));
+        Assert.True(string.IsNullOrWhiteSpace(status.MissingTargetServices));
+    }
+
+    [Fact]
     public async Task PlexDeliveredFileNotification_StillScansDestinationAndImportsIdsAfterIdleSweep()
     {
         await SeedRefreshLibraryAsync();
@@ -1547,15 +1631,22 @@ INSERT INTO track_local(track_id,audio_file_id) VALUES(1902,1),(1902,2),(1902,3)
         return auth;
     }
 
-    private sealed class TestEnvironment(string root) : IWebHostEnvironment,IAppDataRootOverride
+    private sealed class TestEnvironment : IWebHostEnvironment, IAppDataRootOverride
     {
-        public string ApplicationName {get;set;} = "DeezSpoTag.Tests";
-        public string EnvironmentName {get;set;} = "Development";
-        public string ContentRootPath {get;set;} = root;
-        public string WebRootPath {get;set;} = root;
-        public IFileProvider ContentRootFileProvider {get;set;} = new NullFileProvider();
-        public IFileProvider WebRootFileProvider {get;set;} = new NullFileProvider();
-        public string? AppDataRoot => root;
+        public TestEnvironment(string root)
+        {
+            ContentRootPath = root;
+            WebRootPath = root;
+            AppDataRoot = root;
+        }
+
+        public string ApplicationName { get; set; } = "DeezSpoTag.Tests";
+        public string EnvironmentName { get; set; } = "Development";
+        public string ContentRootPath { get; set; }
+        public string WebRootPath { get; set; }
+        public IFileProvider ContentRootFileProvider { get; set; } = new NullFileProvider();
+        public IFileProvider WebRootFileProvider { get; set; } = new NullFileProvider();
+        public string? AppDataRoot { get; }
     }
 
     private async Task SeedIdAsync(long trackId, string targetId)

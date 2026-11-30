@@ -174,9 +174,10 @@ CREATE TABLE IF NOT EXISTS track_source (
     source_id TEXT NOT NULL,
     url TEXT,
     data TEXT,
-    PRIMARY KEY (track_id, source),
-    UNIQUE (source, source_id)
+    PRIMARY KEY (track_id, source)
 );
+-- The same recording may have local memberships on different album editions.
+CREATE INDEX IF NOT EXISTS idx_track_source_recording ON track_source (source, source_id);
 
 CREATE TABLE IF NOT EXISTS library (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
