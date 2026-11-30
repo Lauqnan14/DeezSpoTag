@@ -27,14 +27,8 @@ public sealed class NullSoulseekSidecarFetcher : ISoulseekTransferService
 
     /// <inheritdoc />
     public Task<SoulseekCompletedFile?> WaitForCompletionAsync(
-        string username,
-        Guid transferId,
-        string expectedPath,
-        string queueUuid,
-        string? completedDownloadsRoot = null,
-        Func<double, double, Task>? progress = null,
-        CancellationToken cancellationToken = default,
-        CancellationToken hostStoppingToken = default)
+        SoulseekTransferCompletionRequest request,
+        CancellationToken cancellationToken = default)
         => Task.FromResult<SoulseekCompletedFile?>(null);
 
     /// <inheritdoc />

@@ -287,30 +287,7 @@ public static class SoulseekShareConfiguration
         // lines inside that span belong to the list being replaced, so they go with it.
         var listEnd = directoriesKey.Value + 1;
         var entryIndent = listIndent + 2;
-        while (listEnd < lines.Count)
-        {
-            var line = lines[listEnd];
-            if (string.IsNullOrWhiteSpace(line))
-            {
-                listEnd++;
-                continue;
-            }
-
-            var indent = IndentOf(line);
-            if (indent <= listIndent)
-            {
-                break;
-            }
-
-            if (line.TrimStart().StartsWith('-'))
-            {
-                // Keep whatever column the author already used for the sequence, so rewriting a share does
-                // not reindent their file.
-                entryIndent = indent;
-            }
-
-            listEnd++;
-        }
+        (listEnd, entryIndent) = FindDirectoryListSpan(lines, listEnd, listIndent, entryIndent);
 
         lines.RemoveRange(directoriesKey.Value + 1, listEnd - directoriesKey.Value - 1);
 
@@ -352,8 +329,17 @@ public static class SoulseekShareConfiguration
         }
 
         var listIndent = IndentOf(lines[directoriesKey.Value]);
+        return ReadDirectoryEntries(lines, directoriesKey.Value + 1, blockEnd, listIndent);
+    }
+
+    private static IReadOnlyList<string> ReadDirectoryEntries(
+        string[] lines,
+        int start,
+        int end,
+        int listIndent)
+    {
         var found = new List<string>();
-        for (var i = directoriesKey.Value + 1; i < lines.Length && i < blockEnd; i++)
+        for (var i = start; i < lines.Length && i < end; i++)
         {
             var line = lines[i];
             if (string.IsNullOrWhiteSpace(line) || line.TrimStart().StartsWith('#'))
@@ -387,6 +373,42 @@ public static class SoulseekShareConfiguration
         }
 
         return found;
+    }
+
+    /// <summary>Finds the replaceable list span while preserving the author's sequence indentation.</summary>
+    private static (int End, int EntryIndent) FindDirectoryListSpan(
+        List<string> lines,
+        int start,
+        int listIndent,
+        int entryIndent)
+    {
+        var end = start;
+        while (end < lines.Count)
+        {
+            var line = lines[end];
+            if (string.IsNullOrWhiteSpace(line))
+            {
+                end++;
+                continue;
+            }
+
+            var indent = IndentOf(line);
+            if (indent <= listIndent)
+            {
+                break;
+            }
+
+            if (line.TrimStart().StartsWith('-'))
+            {
+                // Keep whatever column the author already used for the sequence, so rewriting a share does
+                // not reindent their file.
+                entryIndent = indent;
+            }
+
+            end++;
+        }
+
+        return (end, entryIndent);
     }
 
     private static IEnumerable<string> RenderDirectories(IReadOnlyList<string> directories)

@@ -22,11 +22,11 @@ public interface ISoulseekResultScoringService
     /// <param name="allowUnknownQuality">
     ///     Overrides the persisted setting. Unknown quality is never accepted unless this is explicitly on.
     /// </param>
-    /// <param name="cancellationToken">Cancellation token.</param>
     /// <param name="requiredQualityCode">
     ///     The quality code this particular search must satisfy, when the caller knows it - the queue's current
     ///     ladder step. Null adds no minimum; Source-enabled qualities still apply.
     /// </param>
+    /// <param name="cancellationToken">Cancellation token.</param>
     /// <returns>The scored candidates, best first, each marked accepted or rejected with a reason.</returns>
     Task<IReadOnlyList<SoulseekCandidate>> ScoreAsync(
         SoulseekSearchTarget target,
@@ -34,8 +34,8 @@ public interface ISoulseekResultScoringService
         SoulseekSearchMode mode = SoulseekSearchMode.Manual,
         IReadOnlyList<string>? allowedQualities = null,
         bool? allowUnknownQuality = null,
-        CancellationToken cancellationToken = default,
-        string? requiredQualityCode = null);
+        string? requiredQualityCode = null,
+        CancellationToken cancellationToken = default);
 
     /// <summary>
     ///     Picks the best accepted candidate.

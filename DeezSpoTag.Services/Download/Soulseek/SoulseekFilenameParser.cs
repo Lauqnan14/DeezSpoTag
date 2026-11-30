@@ -148,42 +148,9 @@ public static partial class SoulseekFilenameParser
             return new SoulseekFilenameFacts(leaf, DurationMs: durationMs, IsNoise: true, NoiseReasons: ["no_filename"]);
         }
 
-        var noiseReasons = new List<string>();
-        var isJunk = false;
-        var haystack = stem.ToLowerInvariant();
-
-        if (NonAudioTokens.Any(token => ContainsToken(haystack, token)))
-        {
-            noiseReasons.Add("non_audio_file");
-            isJunk = true;
-        }
-
-        if (JunkTokens.Any(token => ContainsToken(haystack, token)))
-        {
-            noiseReasons.Add("promotional_junk");
-            isJunk = true;
-        }
-
-        if (CosmeticNoiseTokens.Any(token => ContainsToken(haystack, token)))
-        {
-            noiseReasons.Add("cosmetic_noise");
-        }
-
-        // A run of brackets is the classic sign of a scene release, not a tagged release.
-        if (stem.Count(character => character is '(' or '[') >= 3)
-        {
-            noiseReasons.Add("excessive_bracketing");
-        }
-
-        // Treat only conventional digest lengths as hash-like. Short hex words and all-numeric titles
-        // are not evidence of a hash and must retain their identity for the shared matcher.
-        if (stem.Length is 16 or 32 or 40 or 64
-            && stem.Any(character => char.IsLetter(character))
-            && stem.All(character => Uri.IsHexDigit(character)))
-        {
-            noiseReasons.Add("hash_filename");
-            isJunk = true;
-        }
+        var noise = DetectNoise(stem);
+        var noiseReasons = noise.Reasons;
+        var isJunk = noise.IsJunk;
 
         var working = DurationMarker().Replace(stem, " ");
         working = TrackNumberPrefix().Replace(working, " ");
@@ -221,6 +188,49 @@ public static partial class SoulseekFilenameParser
             noiseReasons.Count > 0,
             isJunk,
             noiseReasons);
+    }
+
+    /// <summary>Collects filename-noise evidence in the same fixed order used by scoring.</summary>
+    private static (List<string> Reasons, bool IsJunk) DetectNoise(string stem)
+    {
+        var reasons = new List<string>();
+        var isJunk = false;
+        var haystack = stem.ToLowerInvariant();
+
+        if (NonAudioTokens.Any(token => ContainsToken(haystack, token)))
+        {
+            reasons.Add("non_audio_file");
+            isJunk = true;
+        }
+
+        if (JunkTokens.Any(token => ContainsToken(haystack, token)))
+        {
+            reasons.Add("promotional_junk");
+            isJunk = true;
+        }
+
+        if (CosmeticNoiseTokens.Any(token => ContainsToken(haystack, token)))
+        {
+            reasons.Add("cosmetic_noise");
+        }
+
+        // A run of brackets is the classic sign of a scene release, not a tagged release.
+        if (stem.Count(character => character is '(' or '[') >= 3)
+        {
+            reasons.Add("excessive_bracketing");
+        }
+
+        // Treat only conventional digest lengths as hash-like. Short hex words and all-numeric titles
+        // are not evidence of a hash and must retain their identity for the shared matcher.
+        if (stem.Length is 16 or 32 or 40 or 64
+            && stem.Any(character => char.IsLetter(character))
+            && stem.All(character => Uri.IsHexDigit(character)))
+        {
+            reasons.Add("hash_filename");
+            isJunk = true;
+        }
+
+        return (reasons, isJunk);
     }
 
     /// <summary>

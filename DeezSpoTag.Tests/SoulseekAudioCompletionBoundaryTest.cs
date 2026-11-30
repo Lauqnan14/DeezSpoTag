@@ -51,7 +51,7 @@ public sealed class SoulseekAudioCompletionBoundaryTest
         var helper = ReadService("Download", "Shared", "EngineQueueProcessorHelper.cs");
 
         // The handoff is opt-in and lives before the tag-writing call.
-        var defer = helper.IndexOf("if (DefersToEnrichmentStage(workContext))", StringComparison.Ordinal);
+        var defer = helper.IndexOf("if (workContext.Callbacks.CompleteAudioOnlyAsync is { } completeAudioOnly)", StringComparison.Ordinal);
         var tagWrite = helper.IndexOf("outputPath = await ApplyPostDownloadSettingsAsync(", StringComparison.Ordinal);
         Assert.True(defer > 0, "The audio-only completion branch was not found.");
         Assert.True(
@@ -64,7 +64,7 @@ public sealed class SoulseekAudioCompletionBoundaryTest
         Assert.Contains("return;", branch, StringComparison.Ordinal);
 
         // Opt-in, so every other engine keeps its current behaviour.
-        Assert.Contains("workContext.Callbacks.CompleteAudioOnlyAsync is not null", helper, StringComparison.Ordinal);
+        Assert.Contains("workContext.Callbacks.CompleteAudioOnlyAsync is { } completeAudioOnly", helper, StringComparison.Ordinal);
         Assert.Contains(
             "Func<TPayload, string, CancellationToken, Task>? CompleteAudioOnlyAsync = null",
             helper,
@@ -205,11 +205,11 @@ public sealed class SoulseekAudioCompletionBoundaryTest
     public void ADeferredDownloadStillRunsTheCompletionBookkeeping()
     {
         var helper = ReadService("Download", "Shared", "EngineQueueProcessorHelper.cs");
-        var start = helper.IndexOf("private static async Task ExecutePipelineAsync", StringComparison.Ordinal);
+        var start = helper.IndexOf("private static async Task ExecutePipelineAsync<TPayload>", StringComparison.Ordinal);
         Assert.True(start > 0);
         var method = helper[start..];
 
-        var defer = method.IndexOf("if (DefersToEnrichmentStage(workContext))", StringComparison.Ordinal);
+        var defer = method.IndexOf("if (workContext.Callbacks.CompleteAudioOnlyAsync is { } completeAudioOnly)", StringComparison.Ordinal);
         var branch = method[defer..];
         branch = branch[..branch.IndexOf("outputPath = await ApplyPostDownloadSettingsAsync(", StringComparison.Ordinal)];
 
@@ -241,13 +241,13 @@ public sealed class SoulseekAudioCompletionBoundaryTest
     public void VerificationStillRunsBeforeTheHandoff()
     {
         var helper = ReadService("Download", "Shared", "EngineQueueProcessorHelper.cs");
-        var start = helper.IndexOf("private static async Task ExecutePipelineAsync", StringComparison.Ordinal);
+        var start = helper.IndexOf("private static async Task ExecutePipelineAsync<TPayload>", StringComparison.Ordinal);
         Assert.True(start > 0);
         var method = helper[start..];
 
         var qualityGuard = method.IndexOf("DeliveredAudioQualityGuard.EnsurePlanStepSatisfiedAsync", StringComparison.Ordinal);
         var acquire = method.IndexOf("DownloadLifecycleCheckpoint.PersistAcquiredAsync", StringComparison.Ordinal);
-        var defer = method.IndexOf("if (DefersToEnrichmentStage(workContext))", StringComparison.Ordinal);
+        var defer = method.IndexOf("if (workContext.Callbacks.CompleteAudioOnlyAsync is { } completeAudioOnly)", StringComparison.Ordinal);
 
         Assert.True(qualityGuard > 0 && acquire > 0 && defer > 0);
         Assert.True(qualityGuard < defer, "The delivered-quality step must still run before the handoff.");
@@ -266,9 +266,9 @@ public sealed class SoulseekAudioCompletionBoundaryTest
     public void TheHandoffNeverSubstitutesAPeerOrAQuality()
     {
         var helper = ReadService("Download", "Shared", "EngineQueueProcessorHelper.cs");
-        var start = helper.IndexOf("private static async Task ExecutePipelineAsync", StringComparison.Ordinal);
+        var start = helper.IndexOf("private static async Task ExecutePipelineAsync<TPayload>", StringComparison.Ordinal);
         var method = helper[start..];
-        var branch = method[method.IndexOf("if (DefersToEnrichmentStage(workContext))", StringComparison.Ordinal)..];
+        var branch = method[method.IndexOf("if (workContext.Callbacks.CompleteAudioOnlyAsync is { } completeAudioOnly)", StringComparison.Ordinal)..];
         branch = branch[..branch.IndexOf("outputPath = await ApplyPostDownloadSettingsAsync(", StringComparison.Ordinal)];
 
         // The handoff only records what was already verified; it decides nothing.

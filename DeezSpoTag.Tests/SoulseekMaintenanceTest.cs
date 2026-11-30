@@ -285,16 +285,16 @@ public sealed class SoulseekMaintenanceTest : IDisposable
             string searchText,
             SoulseekSearchMode mode,
             string? queueUuid,
-            CancellationToken cancellationToken = default,
-            string? requiredQualityCode = null)
+            string? requiredQualityCode = null,
+            CancellationToken cancellationToken = default)
             => Task.FromResult(new SoulseekSearchOutcome(Guid.NewGuid(), searchText, [], null, true, false, 0, queueUuid));
 
         public Task<SoulseekSearchOutcome> SearchAsync(
             SoulseekSearchTarget target,
             SoulseekSearchMode mode = SoulseekSearchMode.Manual,
             string? queueUuid = null,
-            CancellationToken cancellationToken = default,
-            string? requiredQualityCode = null)
+            string? requiredQualityCode = null,
+            CancellationToken cancellationToken = default)
             => Task.FromResult(new SoulseekSearchOutcome(Guid.NewGuid(), "text", []));
 
         public Task<IReadOnlyList<SlskdDirectory>> BrowseAsync(string username, string? directory = null, CancellationToken cancellationToken = default)
@@ -329,14 +329,8 @@ public sealed class SoulseekMaintenanceTest : IDisposable
             => Task.FromResult<SoulseekTransferStatus?>(null);
 
         public Task<SoulseekCompletedFile?> WaitForCompletionAsync(
-            string username,
-            Guid transferId,
-            string expectedPath,
-            string queueUuid,
-            string? completedDownloadsRoot = null,
-            Func<double, double, Task>? progress = null,
-            CancellationToken cancellationToken = default,
-            CancellationToken hostStoppingToken = default)
+            SoulseekTransferCompletionRequest request,
+            CancellationToken cancellationToken = default)
             => Task.FromResult<SoulseekCompletedFile?>(null);
 
         public Task CancelAsync(string username, Guid transferId, bool remove = false, CancellationToken cancellationToken = default)

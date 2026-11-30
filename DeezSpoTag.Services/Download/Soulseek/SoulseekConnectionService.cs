@@ -247,6 +247,34 @@ public sealed class SoulseekConnectionService : ISoulseekConnectionService
         }
     }
 
+    /// <summary>Builds the reader-facing state without collapsing the three reachable cases.</summary>
+    private static SoulseekConnectionStatus BuildConnectionStatus(
+        SlskdServerState state,
+        bool connected,
+        double responseTimeMs)
+    {
+        string message;
+        if (connected)
+        {
+            message = "slskd is connected to Soulseek.";
+        }
+        else if (state.IsConnected)
+        {
+            message = "slskd is connected but not logged in to Soulseek.";
+        }
+        else
+        {
+            message = "slskd is not connected to Soulseek.";
+        }
+
+        return new SoulseekConnectionStatus(
+            connected ? SoulseekConnectionState.Connected : SoulseekConnectionState.Disconnected,
+            message,
+            string.IsNullOrWhiteSpace(state.Username) ? null : state.Username,
+            CheckedAtUtc: DateTimeOffset.UtcNow,
+            ResponseTimeMs: responseTimeMs);
+    }
+
     private async Task<SoulseekConnectionStatus> ProbeAsync(CancellationToken cancellationToken)
     {
         var credentials = await _credentialProvider.GetCredentialsAsync(cancellationToken).ConfigureAwait(false);
@@ -264,20 +292,7 @@ public sealed class SoulseekConnectionService : ISoulseekConnectionService
             var state = await _client.GetServerStateAsync(credentials, cancellationToken).ConfigureAwait(false);
             var responseTimeMs = (DateTimeOffset.UtcNow - startedAt).TotalMilliseconds;
             var connected = state.IsConnected && state.IsLoggedIn;
-
-            // The three inactive-but-reachable cases are reported separately. "Connected to slskd's server but
-            // not logged in to Soulseek" and "not connected at all" send the reader to different places, and
-            // collapsing them into one sentence is how a source ends up looking ready when it is not.
-            return new SoulseekConnectionStatus(
-                connected ? SoulseekConnectionState.Connected : SoulseekConnectionState.Disconnected,
-                connected
-                    ? "slskd is connected to Soulseek."
-                    : state.IsConnected
-                        ? "slskd is connected but not logged in to Soulseek."
-                        : "slskd is not connected to Soulseek.",
-                string.IsNullOrWhiteSpace(state.Username) ? null : state.Username,
-                CheckedAtUtc: DateTimeOffset.UtcNow,
-                ResponseTimeMs: responseTimeMs);
+            return BuildConnectionStatus(state, connected, responseTimeMs);
         }
         catch (SlskdApiException ex)
         {

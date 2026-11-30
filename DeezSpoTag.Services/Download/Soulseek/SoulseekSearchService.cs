@@ -148,8 +148,8 @@ public sealed class SoulseekSearchService : ISoulseekSearchService
         SoulseekSearchTarget target,
         IEnumerable<SoulseekRawCandidate> raw,
         SoulseekSearchMode mode,
-        CancellationToken cancellationToken,
-        string? requiredQualityCode = null)
+        string? requiredQualityCode = null,
+        CancellationToken cancellationToken = default)
     {
         // The whole accumulated set is scored every tick, so the live ordering is always exactly what the
         // scorer would produce for that set. No merge logic that could disagree with the final ranking.
@@ -159,8 +159,8 @@ public sealed class SoulseekSearchService : ISoulseekSearchService
                 mode,
                 allowedQualities: null,
                 allowUnknownQuality: null,
-                cancellationToken,
-                requiredQualityCode)
+                requiredQualityCode,
+                cancellationToken)
             .ConfigureAwait(false);
 
         return candidates;
@@ -177,25 +177,57 @@ public sealed class SoulseekSearchService : ISoulseekSearchService
     private readonly ISoulseekRealtimePublisher _realtime;
     private readonly ILogger<SoulseekSearchService> _logger;
 
-    /// <summary>Initializes a new instance of the <see cref="SoulseekSearchService"/> class.</summary>
-    public SoulseekSearchService(
-        ISlskdClient client,
-        ISoulseekCredentialProvider credentials,
-        ISoulseekConnectionService connection,
-        ISoulseekResultScoringService scoring,
-        SoulseekSettingsService settings,
-        SoulseekRepository repository,
-        ILogger<SoulseekSearchService> logger,
-        ISoulseekRealtimePublisher? realtime = null)
+    /// <summary>The services required to run and record Soulseek searches.</summary>
+    public sealed class Dependencies
     {
-        _client = client;
-        _credentials = credentials;
-        _connection = connection;
-        _scoring = scoring;
-        _settings = settings;
-        _repository = repository;
-        _logger = logger;
-        _realtime = realtime ?? NullSoulseekRealtimePublisher.Instance;
+        public required ISlskdClient Client { get; init; }
+        public required ISoulseekCredentialProvider Credentials { get; init; }
+        public required ISoulseekConnectionService Connection { get; init; }
+        public required ISoulseekResultScoringService Scoring { get; init; }
+        public required SoulseekSettingsService Settings { get; init; }
+        public required SoulseekRepository Repository { get; init; }
+        public required ILogger<SoulseekSearchService> Logger { get; init; }
+        public ISoulseekRealtimePublisher? Realtime { get; init; }
+    }
+
+    /// <summary>Initializes a new instance of the <see cref="SoulseekSearchService"/> class.</summary>
+    public SoulseekSearchService(Dependencies dependencies)
+    {
+        ArgumentNullException.ThrowIfNull(dependencies);
+
+        _client = dependencies.Client;
+        _credentials = dependencies.Credentials;
+        _connection = dependencies.Connection;
+        _scoring = dependencies.Scoring;
+        _settings = dependencies.Settings;
+        _repository = dependencies.Repository;
+        _logger = dependencies.Logger;
+        _realtime = dependencies.Realtime ?? NullSoulseekRealtimePublisher.Instance;
+    }
+
+    private sealed class SearchObservationState(
+        SoulseekSearchTarget target,
+        Guid searchId,
+        string searchText,
+        SoulseekSearchMode mode,
+        string? queueUuid,
+        string? requiredQualityCode,
+        DateTimeOffset startedAt)
+    {
+        public SoulseekSearchTarget Target { get; } = target;
+        public Guid SearchId { get; } = searchId;
+        public string SearchText { get; } = searchText;
+        public SoulseekSearchMode Mode { get; } = mode;
+        public string? QueueUuid { get; } = queueUuid;
+        public string? RequiredQualityCode { get; } = requiredQualityCode;
+        public DateTimeOffset StartedAt { get; } = startedAt;
+        public Dictionary<string, SoulseekRawCandidate> Collected { get; } = new(StringComparer.Ordinal);
+        public SlskdCredentials? Credentials { get; set; }
+        public int ResponseCount { get; set; }
+        public int LastFileCount { get; set; }
+        public bool Completed { get; set; }
+        public bool RemoteSearchRemovable { get; set; }
+        public bool SearchVanished { get; set; }
     }
 
     /// <inheritdoc />
@@ -203,8 +235,8 @@ public sealed class SoulseekSearchService : ISoulseekSearchService
         SoulseekSearchTarget target,
         SoulseekSearchMode mode = SoulseekSearchMode.Manual,
         string? queueUuid = null,
-        CancellationToken cancellationToken = default,
-        string? requiredQualityCode = null)
+        string? requiredQualityCode = null,
+        CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(target);
 
@@ -269,7 +301,7 @@ public sealed class SoulseekSearchService : ISoulseekSearchService
                 throw new SoulseekUnavailableException("slskd did not return a search identifier.");
             }
 
-            last = await ObserveAsync(target, search.Id, queries[index], mode, queueUuid, cancellationToken, requiredQualityCode)
+            last = await ObserveAsync(target, search.Id, queries[index], mode, queueUuid, requiredQualityCode, cancellationToken)
                 .ConfigureAwait(false);
 
             // A search whose responses could not be read ends the sequence here. Relaxing the query would mean
@@ -328,321 +360,295 @@ public sealed class SoulseekSearchService : ISoulseekSearchService
         string searchText,
         SoulseekSearchMode mode,
         string? queueUuid,
-        CancellationToken cancellationToken,
-        string? requiredQualityCode = null)
+        string? requiredQualityCode = null,
+        CancellationToken cancellationToken = default)
     {
-        SlskdCredentials? credentials = null;
-        var startedAt = DateTimeOffset.UtcNow;
+        var state = new SearchObservationState(
+            target, searchId, searchText, mode, queueUuid, requiredQualityCode, DateTimeOffset.UtcNow);
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        ActiveSearches[searchId] = linked;
 
-        // Accumulated across the whole search, keyed by username+filename, which is the identity the
-        // candidate record already uses. Local to this invocation, so concurrent searches cannot mix.
-            var collected = new Dictionary<string, SoulseekRawCandidate>(StringComparer.Ordinal);
-            var responseCount = 0;
-            var lastFileCount = 0;
-            var completed = false;
-            var remoteSearchRemovable = false;
+        // Register before the first poll so an immediate results request sees the live view, not a 404.
+        LiveResults[searchId] = [];
+        LiveCounts[searchId] = (0, 0);
+        try
+        {
+            return await ObserveToCompletionAsync(state, linked.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            // slskd's side is handled in the finally; this keeps the row from reading as in-flight forever.
+            await RecordSearchInterruptedAsync(state, SearchCancelledCode, SearchCancelledMessage)
+                .ConfigureAwait(false);
+            throw;
+        }
+        catch (Exception observationFailure) when (observationFailure is not OperationCanceledException)
+        {
+            if (_logger.IsEnabled(LogLevel.Debug))
+            {
+                _logger.LogDebug(observationFailure, "Soulseek search {SearchId} was interrupted.", searchId);
+            }
 
-            using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            ActiveSearches[searchId] = linked;
+            await RecordSearchInterruptedAsync(state, SearchObservationFailedCode, SearchObservationFailedMessage)
+                .ConfigureAwait(false);
+            throw;
+        }
+        finally
+        {
+            ActiveSearches.TryRemove(searchId, out _);
+            LiveResults.TryRemove(searchId, out _);
+            LiveCounts.TryRemove(searchId, out _);
 
-            // Registered before the first poll so a client that asks for results straight away is served the
-            // live view rather than a 404 for a search that is plainly running.
-            LiveResults[searchId] = [];
-            LiveCounts[searchId] = (0, 0);
+            // Completed, timed-out and cancelled searches are removed only after their responses were read,
+            // except cancellation deliberately abandons them. Retrieval failures keep the only remote copy.
+            if (state.Credentials is not null && (state.RemoteSearchRemovable || linked.IsCancellationRequested))
+            {
+                await TryDeleteSearchAsync(state.Credentials, searchId, CancellationToken.None).ConfigureAwait(false);
+            }
+            else if (_logger.IsEnabled(LogLevel.Warning))
+            {
+                _logger.LogWarning(
+                    "Soulseek search {SearchId} was left in slskd because its responses were never captured.",
+                    searchId);
+            }
+        }
+    }
 
-            // False when slskd itself lost the search - expired, restarted - rather than the search finishing
-            // or the local deadline firing. That distinction decides what the record says below.
-            var searchVanished = false;
+    private async Task<SoulseekSearchOutcome> ObserveToCompletionAsync(
+        SearchObservationState state,
+        CancellationToken cancellationToken)
+    {
+        // Include the initial write in the lifecycle finally, including cancellation during that write.
+        await _repository.RecordSearchStartedAsync(
+                state.SearchId, state.SearchText, state.Mode, state.QueueUuid, cancellationToken)
+            .ConfigureAwait(false);
+        var credentials = await RequireCredentialsAsync(cancellationToken).ConfigureAwait(false);
+        state.Credentials = credentials;
+        var settings = _settings.GetSettings();
+        var remoteTimeout = TimeSpan.FromSeconds(Math.Clamp(settings.SearchTimeoutSeconds, 5, 600));
+        _realtime.PublishSearchUpdate(new SoulseekSearchProgress(
+            state.SearchId, state.QueueUuid, state.SearchText, SoulseekSearchStage.Searching));
 
+        await PollSearchAsync(state, credentials, ResolvePollTimeout(remoteTimeout), cancellationToken)
+            .ConfigureAwait(false);
+        if (state.SearchVanished)
+        {
+            throw new SoulseekUnavailableException("slskd no longer has the search being observed.");
+        }
+
+        if (!state.Completed)
+        {
+            // The local deadline passed first. Cancel the remote search and wait for slskd to finalize it,
+            // so the responses remain readable.
+            var stopped = await PollUntilCompleteAsync(
+                    credentials, state.SearchId, TimeSpan.Zero, cancellationToken)
+                .ConfigureAwait(false);
+            state.LastFileCount = Math.Max(state.LastFileCount, stopped.FileCount);
+        }
+
+        if (!await CaptureResponsesAsync(state, credentials, cancellationToken).ConfigureAwait(false))
+        {
+            return await RecordRetrievalFailureOutcomeAsync(state).ConfigureAwait(false);
+        }
+
+        return await RecordCompletedSearchAsync(state).ConfigureAwait(false);
+    }
+
+    private async Task PollSearchAsync(
+        SearchObservationState state,
+        SlskdCredentials credentials,
+        TimeSpan pollTimeout,
+        CancellationToken cancellationToken)
+    {
+        var deadline = DateTimeOffset.UtcNow + pollTimeout;
+        while (true)
+        {
+            // Only the lightweight status is read while the search runs. slskd holds response objects in
+            // memory until finalization; the live counts are enough for progress and the arrival histogram.
             try
             {
-                // Include the initial write in the lifecycle finally, including cancellation during that write.
-                await _repository.RecordSearchStartedAsync(searchId, searchText, mode, queueUuid, linked.Token)
+                var remote = await _client
+                    .GetSearchAsync(credentials, state.SearchId, includeResponses: false, cancellationToken)
                     .ConfigureAwait(false);
-                credentials = await RequireCredentialsAsync(linked.Token).ConfigureAwait(false);
-                var settings = _settings.GetSettings();
-                var remoteTimeout = TimeSpan.FromSeconds(Math.Clamp(settings.SearchTimeoutSeconds, 5, 600));
-                var pollTimeout = ResolvePollTimeout(remoteTimeout);
-                _realtime.PublishSearchUpdate(new SoulseekSearchProgress(searchId, queueUuid, searchText, SoulseekSearchStage.Searching));
-                var deadline = DateTimeOffset.UtcNow + pollTimeout;
-
-                while (true)
+                if (remote is not null)
                 {
-                    // While the search runs, only the lightweight status object is read. slskd holds the
-                    // SearchResponse objects in memory during the search and writes them into the persisted
-                    // search only when it finalizes, so GET /searches/{id}/responses returns an empty list
-                    // until then. Polling it every tick therefore re-fetched and re-deserialized an empty set
-                    // some forty times per search, and reported nothing. The counts on the status object are
-                    // live, so they are what the live view and the arrival histogram are built from.
-                    try
+                    state.LastFileCount = Math.Max(state.LastFileCount, remote.FileCount);
+                    state.ResponseCount = Math.Max(state.ResponseCount, remote.ResponseCount);
+                    LiveCounts[state.SearchId] = (remote.ResponseCount, remote.FileCount);
+                    if (_logger.IsEnabled(LogLevel.Debug))
                     {
-                        var remote = await _client.GetSearchAsync(credentials, searchId, includeResponses: false, linked.Token).ConfigureAwait(false);
-                        if (remote is not null)
-                        {
-                            lastFileCount = Math.Max(lastFileCount, remote.FileCount);
-                            responseCount = Math.Max(responseCount, remote.ResponseCount);
-                            LiveCounts[searchId] = (remote.ResponseCount, remote.FileCount);
-
-                            if (_logger.IsEnabled(LogLevel.Debug))
-                            {
-                                _logger.LogDebug(
-                                    "Soulseek search {SearchId} progress: {ResponseCount} peer(s), {FileCount} file(s).",
-                                    searchId,
-                                    remote.ResponseCount,
-                                    remote.FileCount);
-                            }
-                        }
-
-                        // Published on every tick regardless of whether anything new arrived: these events
-                        // are what tell the page the search is alive and moving.
-                        _realtime.PublishSearchUpdate(new SoulseekSearchProgress(
-                            searchId,
-                            queueUuid,
-                            searchText,
-                            linked.IsCancellationRequested ? SoulseekSearchStage.Cancelled : SoulseekSearchStage.Searching,
-                            false,
-                            false,
-                            responseCount,
-                            (DateTimeOffset.UtcNow - startedAt).TotalSeconds,
-                            LiveResults.TryGetValue(searchId, out var live) ? live : []));
-
-                        if (IsSearchFinished(remote))
-                        {
-                            completed = remote is not null;
-                            searchVanished = remote is null;
-                            break;
-                        }
-                    }
-                    catch (OperationCanceledException) when (linked.IsCancellationRequested)
-                    {
-                        throw;
-                    }
-                    catch (Exception ex) when (ex is not OperationCanceledException)
-                    {
-                        // One bad read must not abandon a search that is still returning results.
-                        if (_logger.IsEnabled(LogLevel.Debug))
-                        {
-                            _logger.LogDebug(ex, "Soulseek search {SearchId} could not be read this tick.", searchId);
-                        }
-                    }
-
-                    if (DateTimeOffset.UtcNow >= deadline)
-                    {
-                        break;
-                    }
-
-                    await Task.Delay(PollInterval, linked.Token).ConfigureAwait(false);
-                }
-
-                if (searchVanished)
-                {
-                    throw new SoulseekUnavailableException("slskd no longer has the search being observed.");
-                }
-
-                if (!completed)
-                {
-                    // The local deadline passed first. Cancel the remote search and wait for slskd to bring it
-                    // to a terminal state, so the responses are still finalized and readable.
-                    var stopped = await PollUntilCompleteAsync(credentials, searchId, TimeSpan.Zero, linked.Token).ConfigureAwait(false);
-                    lastFileCount = Math.Max(lastFileCount, stopped.FileCount);
-                }
-
-                // The single response read of the search. If this throws, the remote search is deliberately
-                // left in place: it is the only copy of the results, and deleting it in a finally block would
-                // destroy the very thing a retry would need.
-                var responsesCaptured = false;
-                var responseFilesCaptured = false;
-                try
-                {
-                    var finalResponses = await FetchResponsesAsync(credentials, searchId, linked.Token).ConfigureAwait(false);
-                    if (!finalResponses.Any(response => response.Files.Count > 0) && lastFileCount > 0)
-                    {
-                        // The polling counts say peers answered, but the finalized list came back empty. That
-                        // is the retrieval anomaly, not a clean empty result: slskd attaches responses during
-                        // finalisation, so one bounded second chance is taken before the outcome is decided.
-                        finalResponses = await FetchResponsesAsync(credentials, searchId, ResponseSecondChanceGrace, linked.Token)
-                            .ConfigureAwait(false);
-                    }
-
-                    responsesCaptured = true;
-                    responseFilesCaptured = finalResponses.Any(response => response.Files.Count > 0);
-
-                    // The outcome counts the responses this process actually holds, which is what was scored
-                    // and persisted. The live figure slskd reported during the search was already published on
-                    // every tick, so it is not re-applied here - except that no rung below goes through when
-                    // the counts say results were reported and never arrived, which is the failure case below.
-                    foreach (var raw in Flatten(finalResponses)) collected[raw.Identity] = raw;
-                    // Keep observed counts on retrieval failure; do not rewrite real answers as network silence.
-                    if (lastFileCount == 0 || responseFilesCaptured)
-                    {
-                        responseCount = finalResponses.Count;
+                        _logger.LogDebug(
+                            "Soulseek search {SearchId} progress: {ResponseCount} peer(s), {FileCount} file(s).",
+                            state.SearchId,
+                            remote.ResponseCount,
+                            remote.FileCount);
                     }
                 }
-                catch (OperationCanceledException) when (linked.IsCancellationRequested)
-                {
-                    throw;
-                }
-                catch (Exception ex) when (ex is not OperationCanceledException)
-                {
-                    if (_logger.IsEnabled(LogLevel.Error))
-                    {
-                        _logger.LogError(
-                            ex,
-                            "Soulseek search {SearchId} could not read its finalized responses; the remote search is kept so the results remain recoverable.",
-                            searchId);
-                    }
-                }
-
-                // A vanished search whose finalized list still came back readable-but-empty is the same loss:
-                // the search that produced them is gone from slskd, so nothing that was answered is on hand.
-                var peersAnsweredButResultsMissing =
-                    responsesCaptured && !responseFilesCaptured && lastFileCount > 0;
-
-                // Peers answered and their files were never retrieved. That is not an empty result set, and the
-                // difference is the whole point: an empty set is scored, published as a completed search, and the
-                // caller relaxes the query looking for something better. Carrying on here would score the
-                // candidates collected during polling, publish a final "searched, found nothing" event, and
-                // overwrite a real record of peers and files with a successful search that never happened.
-                //
-                // The observed counts are kept. They are the only record that this was a genuine search with real
-                // answers, and losing them is what turns a retrieval failure into "no peers responded" on reload.
-                if (!responsesCaptured || peersAnsweredButResultsMissing)
-                {
-                    if (peersAnsweredButResultsMissing)
-                    {
-                        // The read "succeeded", so without this the dead search would be recorded as a clean
-                        // completed-empty result and deleted. Keeping the record honest beats tidy remote side.
-                        remoteSearchRemovable = false;
-                    }
-
-                    await RecordRetrievalFailureAsync(
-                            searchId,
-                            searchText,
-                            queueUuid,
-                            lastFileCount,
-                            responseCount,
-                            startedAt,
-                            CancellationToken.None)
-                        .ConfigureAwait(false);
-
-                    return new SoulseekSearchOutcome(
-                        searchId,
-                        searchText,
-                        [],
-                        Best: null,
-                        Completed: false,
-                        TimedOut: false,
-                        responseCount,
-                        queueUuid,
-                        ResponseRetrievalFailedCode,
-                        ResponseRetrievalFailedMessage);
-                }
-
-                var candidates = await RankAsync(target, collected.Values, mode, CancellationToken.None, requiredQualityCode)
-                    .ConfigureAwait(false);
-                var best = _scoring.SelectBest(candidates);
-
-                await _repository.ReplaceCandidatesAsync(searchId, candidates, CancellationToken.None).ConfigureAwait(false);
-                await _repository.RecordSearchCompletedAsync(
-                        searchId,
-                        new SoulseekSearchCompletion(
-                            completed,
-                            !completed,
-                            lastFileCount,
-                            responseCount,
-                            candidates.Count,
-                            best is null ? null : candidates.ToList().IndexOf(best)),
-                        CancellationToken.None)
-                    .ConfigureAwait(false);
-
-                remoteSearchRemovable = true;
-
-                var outcome = new SoulseekSearchOutcome(
-                    searchId,
-                    searchText,
-                    candidates,
-                    best,
-                    completed,
-                    TimedOut: !completed,
-                    responseCount,
-                    queueUuid);
 
                 _realtime.PublishSearchUpdate(new SoulseekSearchProgress(
-                    searchId,
-                    queueUuid,
-                    searchText,
-                    completed ? SoulseekSearchStage.Completed : SoulseekSearchStage.TimedOut,
-                    outcome.Completed,
-                    outcome.TimedOut,
-                    responseCount,
-                    (DateTimeOffset.UtcNow - startedAt).TotalSeconds,
-                    candidates,
-                    Final: true));
-                _realtime.PublishSearchResult(outcome);
-
-                return outcome;
+                    state.SearchId,
+                    state.QueueUuid,
+                    state.SearchText,
+                    cancellationToken.IsCancellationRequested ? SoulseekSearchStage.Cancelled : SoulseekSearchStage.Searching,
+                    false,
+                    false,
+                    state.ResponseCount,
+                    (DateTimeOffset.UtcNow - state.StartedAt).TotalSeconds,
+                    LiveResults.TryGetValue(state.SearchId, out var live) ? live : []));
+                if (IsSearchFinished(remote))
+                {
+                    state.Completed = remote is not null;
+                    state.SearchVanished = remote is null;
+                    return;
+                }
             }
-            catch (OperationCanceledException)
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
-                // The user cancelled, or the item that owned the search did. slskd's side of the search is
-                // handled in the finally; this record is what keeps the row from reading as "in flight"
-                // forever once nothing will ever advance it.
-                await RecordSearchInterruptedAsync(
-                        searchId,
-                        searchText,
-                        queueUuid,
-                        startedAt,
-                        lastFileCount,
-                        responseCount,
-                        SearchCancelledCode,
-                        SearchCancelledMessage)
-                    .ConfigureAwait(false);
                 throw;
             }
-            catch (Exception observationFailure) when (observationFailure is not OperationCanceledException)
+            catch (Exception ex) when (ex is not OperationCanceledException)
             {
-                // A throw that escaped the observation loop would otherwise leave the record sitting at
-                // "started", unreachable by the terminal-only cleanup and unreadable as anything but a hang.
-                // The message is fixed text because it is rendered in the panel; the cause is in the log.
+                // One bad read must not abandon a search that is still returning results.
                 if (_logger.IsEnabled(LogLevel.Debug))
                 {
-                    _logger.LogDebug(observationFailure, "Soulseek search {SearchId} was interrupted.", searchId);
+                    _logger.LogDebug(ex, "Soulseek search {SearchId} could not be read this tick.", state.SearchId);
                 }
-
-                await RecordSearchInterruptedAsync(
-                        searchId,
-                        searchText,
-                        queueUuid,
-                        startedAt,
-                        lastFileCount,
-                        responseCount,
-                        SearchObservationFailedCode,
-                        SearchObservationFailedMessage)
-                    .ConfigureAwait(false);
-                throw;
             }
-            finally
+
+            if (DateTimeOffset.UtcNow >= deadline)
             {
-                ActiveSearches.TryRemove(searchId, out _);
-                LiveResults.TryRemove(searchId, out _);
-                LiveCounts.TryRemove(searchId, out _);
-
-                // The remote search is removed on completion, timeout or cancel, but only once its responses
-                // have actually been read. A cancelled search is the one exception: the user asked to stop, so
-                // the results are abandoned deliberately and the search must not be left behind in slskd. When
-                // the read merely failed, the search is left where it is, because deleting it would throw away
-                // the only copy of the results.
-                if (credentials is not null && (remoteSearchRemovable || linked.IsCancellationRequested))
-                {
-                    await TryDeleteSearchAsync(credentials, searchId, CancellationToken.None).ConfigureAwait(false);
-                }
-                else if (_logger.IsEnabled(LogLevel.Warning))
-                {
-                    _logger.LogWarning(
-                        "Soulseek search {SearchId} was left in slskd because its responses were never captured.",
-                        searchId);
-                }
+                return;
             }
+
+            await Task.Delay(PollInterval, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    private async Task<bool> CaptureResponsesAsync(
+        SearchObservationState state,
+        SlskdCredentials credentials,
+        CancellationToken cancellationToken)
+    {
+        // A failed read deliberately leaves the remote search in place: it is the only recoverable copy.
+        var responsesCaptured = false;
+        var responseFilesCaptured = false;
+        try
+        {
+            var finalResponses = await FetchResponsesAsync(credentials, state.SearchId, cancellationToken)
+                .ConfigureAwait(false);
+            if (!finalResponses.Any(response => response.Files.Count > 0) && state.LastFileCount > 0)
+            {
+                finalResponses = await FetchResponsesAsync(
+                        credentials, state.SearchId, ResponseSecondChanceGrace, cancellationToken)
+                    .ConfigureAwait(false);
+            }
+
+            responsesCaptured = true;
+            responseFilesCaptured = finalResponses.Any(response => response.Files.Count > 0);
+            foreach (var raw in Flatten(finalResponses))
+            {
+                state.Collected[raw.Identity] = raw;
+            }
+
+            // Keep observed counts on retrieval failure; do not rewrite real answers as network silence.
+            if (state.LastFileCount == 0 || responseFilesCaptured)
+            {
+                state.ResponseCount = finalResponses.Count;
+            }
+
+            return responseFilesCaptured || state.LastFileCount == 0;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            if (_logger.IsEnabled(LogLevel.Error))
+            {
+                _logger.LogError(
+                    ex,
+                    "Soulseek search {SearchId} could not read its finalized responses; the remote search is kept so the results remain recoverable.",
+                    state.SearchId);
+            }
+
+            return responsesCaptured && (responseFilesCaptured || state.LastFileCount == 0);
+        }
+    }
+
+    private async Task<SoulseekSearchOutcome> RecordRetrievalFailureOutcomeAsync(SearchObservationState state)
+    {
+        // Peers answered and their files were never retrieved. That is not an empty result set, and carrying
+        // on would overwrite a real record of peers and files with a successful search that never happened.
+        if (state.LastFileCount > 0)
+        {
+            state.RemoteSearchRemovable = false;
+        }
+
+        await RecordRetrievalFailureAsync(
+                state.SearchId,
+                state.SearchText,
+                state.QueueUuid,
+                state.LastFileCount,
+                state.ResponseCount,
+                state.StartedAt,
+                CancellationToken.None)
+            .ConfigureAwait(false);
+        return new SoulseekSearchOutcome(
+            state.SearchId,
+            state.SearchText,
+            [],
+            Best: null,
+            Completed: false,
+            TimedOut: false,
+            state.ResponseCount,
+            state.QueueUuid,
+            ResponseRetrievalFailedCode,
+            ResponseRetrievalFailedMessage);
+    }
+
+    private async Task<SoulseekSearchOutcome> RecordCompletedSearchAsync(SearchObservationState state)
+    {
+        var candidates = await RankAsync(
+                state.Target, state.Collected.Values, state.Mode, state.RequiredQualityCode, CancellationToken.None)
+            .ConfigureAwait(false);
+        var best = _scoring.SelectBest(candidates);
+        await _repository.ReplaceCandidatesAsync(state.SearchId, candidates, CancellationToken.None).ConfigureAwait(false);
+        await _repository.RecordSearchCompletedAsync(
+                state.SearchId,
+                new SoulseekSearchCompletion(
+                    state.Completed,
+                    !state.Completed,
+                    state.LastFileCount,
+                    state.ResponseCount,
+                    candidates.Count,
+                    best is null ? null : candidates.ToList().IndexOf(best)),
+                CancellationToken.None)
+            .ConfigureAwait(false);
+        state.RemoteSearchRemovable = true;
+
+        var outcome = new SoulseekSearchOutcome(
+            state.SearchId,
+            state.SearchText,
+            candidates,
+            best,
+            state.Completed,
+            TimedOut: !state.Completed,
+            state.ResponseCount,
+            state.QueueUuid);
+        _realtime.PublishSearchUpdate(new SoulseekSearchProgress(
+            state.SearchId,
+            state.QueueUuid,
+            state.SearchText,
+            state.Completed ? SoulseekSearchStage.Completed : SoulseekSearchStage.TimedOut,
+            outcome.Completed,
+            outcome.TimedOut,
+            state.ResponseCount,
+            (DateTimeOffset.UtcNow - state.StartedAt).TotalSeconds,
+            candidates,
+            Final: true));
+        _realtime.PublishSearchResult(outcome);
+        return outcome;
     }
 
     /// <inheritdoc />
@@ -743,7 +749,10 @@ public sealed class SoulseekSearchService : ISoulseekSearchService
     ///     querying differently from one that iterates the sequence.
     /// </remarks>
     public static string BuildSearchText(SoulseekSearchTarget target)
-        => BuildSearchTexts(target).FirstOrDefault() ?? string.Empty;
+    {
+        var queries = BuildSearchTexts(target);
+        return queries.Count > 0 ? queries[0] : string.Empty;
+    }
 
     /// <summary>
     ///     The code carried by a search that ended because it was cancelled or could not finish being watched.
@@ -770,30 +779,26 @@ public sealed class SoulseekSearchService : ISoulseekSearchService
     ///     mask the original exception, so anything it raises is logged and dropped.
     /// </remarks>
     private async Task RecordSearchInterruptedAsync(
-        Guid searchId,
-        string searchText,
-        string? queueUuid,
-        DateTimeOffset startedAt,
-        int fileCount,
-        int responseCount,
+        SearchObservationState state,
         string code,
         string message)
     {
         try
         {
             await _repository
-                .RecordSearchFailedAsync(searchId, fileCount, responseCount, code, message, CancellationToken.None)
+                .RecordSearchFailedAsync(
+                    state.SearchId, state.LastFileCount, state.ResponseCount, code, message, CancellationToken.None)
                 .ConfigureAwait(false);
 
             _realtime.PublishSearchUpdate(new SoulseekSearchProgress(
-                searchId,
-                queueUuid,
-                searchText,
+                state.SearchId,
+                state.QueueUuid,
+                state.SearchText,
                 code == SearchCancelledCode ? SoulseekSearchStage.Cancelled : SoulseekSearchStage.Failed,
                 Completed: false,
                 TimedOut: false,
-                responseCount,
-                (DateTimeOffset.UtcNow - startedAt).TotalSeconds,
+                state.ResponseCount,
+                (DateTimeOffset.UtcNow - state.StartedAt).TotalSeconds,
                 Results: null,
                 Final: true,
                 ErrorCode: code,
@@ -806,7 +811,7 @@ public sealed class SoulseekSearchService : ISoulseekSearchService
                 _logger.LogWarning(
                     interruptionRecording,
                     "Could not record the interrupted Soulseek search {SearchId}.",
-                    searchId);
+                    state.SearchId);
             }
         }
     }
@@ -833,6 +838,28 @@ public sealed class SoulseekSearchService : ISoulseekSearchService
         CancellationToken cancellationToken)
         => await FetchResponsesAsync(credentials, searchId, ResponseCollectionGrace, cancellationToken).ConfigureAwait(false);
 
+    private async Task<IReadOnlyList<SlskdSearchResponse>> ReadResponsesOnceAsync(
+        SlskdCredentials credentials,
+        Guid searchId,
+        CancellationToken windowToken,
+        IReadOnlyList<SlskdSearchResponse>? lastResponses,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await _client.GetSearchResponsesAsync(credentials, searchId, windowToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            if (lastResponses is not null)
+            {
+                return lastResponses;
+            }
+
+            throw new SoulseekUnavailableException("slskd response collection timed out.");
+        }
+    }
+
     private async Task<IReadOnlyList<SlskdSearchResponse>> FetchResponsesAsync(
         SlskdCredentials credentials,
         Guid searchId,
@@ -847,15 +874,9 @@ public sealed class SoulseekSearchService : ISoulseekSearchService
         while (true)
         {
             IReadOnlyList<SlskdSearchResponse> responses;
-            try
-            {
-                responses = await _client.GetSearchResponsesAsync(credentials, searchId, window.Token).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
-            {
-                if (lastResponses is not null) return lastResponses;
-                throw new SoulseekUnavailableException("slskd response collection timed out.");
-            }
+            responses = await ReadResponsesOnceAsync(
+                    credentials, searchId, window.Token, lastResponses, cancellationToken)
+                .ConfigureAwait(false);
             lastResponses = responses;
             if (responses.Count > 0 || DateTimeOffset.UtcNow >= deadline)
             {
@@ -923,7 +944,7 @@ public sealed class SoulseekSearchService : ISoulseekSearchService
     ///     A locked file is one the peer will not release, so it can never be downloaded. Carrying peer health
     ///     onto each candidate is what lets the scorer compare peers without re-reading the response.
     /// </remarks>
-    private static IReadOnlyList<SoulseekRawCandidate> Flatten(IReadOnlyList<SlskdSearchResponse> responses)
+    private static List<SoulseekRawCandidate> Flatten(IReadOnlyList<SlskdSearchResponse> responses)
     {
         var candidates = new List<SoulseekRawCandidate>();
 

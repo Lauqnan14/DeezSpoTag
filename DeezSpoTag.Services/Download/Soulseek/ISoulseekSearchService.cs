@@ -13,7 +13,6 @@ public interface ISoulseekSearchService
     ///     Whether a person or automation is driving the search. Automated searches apply stricter
     ///     matching than manual ones.
     /// </param>
-    /// <param name="cancellationToken">Cancellation token.</param>
     /// <param name="queueUuid">
     ///     The download queue item the search is for, when there is one. It is recorded and published so
     ///     progress can be attributed to a download instead of floating unassociated.
@@ -22,12 +21,13 @@ public interface ISoulseekSearchService
     ///     The quality this search must satisfy, when the caller knows it - the queue's current ladder step.
     ///     Null adds no minimum; the Source-enabled Soulseek qualities still apply.
     /// </param>
+    /// <param name="cancellationToken">Cancellation token.</param>
     Task<SoulseekSearchOutcome> SearchAsync(
         SoulseekSearchTarget target,
         SoulseekSearchMode mode = SoulseekSearchMode.Manual,
         string? queueUuid = null,
-        CancellationToken cancellationToken = default,
-        string? requiredQualityCode = null);
+        string? requiredQualityCode = null,
+        CancellationToken cancellationToken = default);
 
     /// <summary>
     ///     Reads a peer's directory listing.
@@ -46,14 +46,15 @@ public interface ISoulseekSearchService
     ///     The quality this search must satisfy, when the caller knows it. Carried through to ranking for the
     ///     same reason as on <see cref="SearchAsync" />.
     /// </param>
+    /// <param name="cancellationToken">Cancellation token.</param>
     Task<SoulseekSearchOutcome> ObserveAsync(
         SoulseekSearchTarget target,
         Guid searchId,
         string searchText,
         SoulseekSearchMode mode,
         string? queueUuid,
-        CancellationToken cancellationToken = default,
-        string? requiredQualityCode = null);
+        string? requiredQualityCode = null,
+        CancellationToken cancellationToken = default);
 
     Task<IReadOnlyList<DeezSpoTag.Integrations.Soulseek.SlskdDirectory>> BrowseAsync(
         string username,

@@ -247,7 +247,7 @@ public sealed class SoulseekStagedSidecarDeliveryTest
     /// <summary>
     ///     The staged lyrics lookup is planned and executed through the file, not a library row.
     /// </summary>
-    /// <Fact]
+    [Fact]
     public void StagedLyricsArePlannedAndWrittenThroughTheFile()
     {
         var workflows = ReadSource("AutoTagService.EnhancementWorkflows.cs");

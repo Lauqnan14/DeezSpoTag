@@ -235,6 +235,28 @@ public sealed record SoulseekCompletedFile(
     string LocalPath,
     long Size);
 
+/// <summary>The transfer and local destinations to watch until a completed file is verified.</summary>
+/// <param name="Username">The peer being downloaded from.</param>
+/// <param name="TransferId">The slskd transfer identifier.</param>
+/// <param name="ExpectedPath">Where the completed file is expected to land, normally the staging output path.</param>
+/// <param name="QueueUuid">The queue item this transfer serves, used to attribute progress and ownership.</param>
+/// <param name="CompletedDownloadsRoot">
+/// The host directory slskd writes completed downloads into when it does not write straight to
+/// <paramref name="ExpectedPath" />. Null means the two share the staging path.
+/// </param>
+/// <param name="Progress">Optional progress reporter, called with percentage and bytes per second.</param>
+/// <param name="HostStoppingToken">
+/// The host's shutdown signal. Cancelling it preserves the remote transfer for a later run to resume.
+/// </param>
+public sealed record SoulseekTransferCompletionRequest(
+    string Username,
+    Guid TransferId,
+    string ExpectedPath,
+    string QueueUuid,
+    string? CompletedDownloadsRoot = null,
+    Func<double, double, Task>? Progress = null,
+    CancellationToken HostStoppingToken = default);
+
 /// <summary>Why a peer was accepted or rejected.</summary>
 /// <param name="Accepted">Whether the peer may be downloaded from.</param>
 /// <param name="Reason">A short reason code or message, when rejected or noteworthy.</param>

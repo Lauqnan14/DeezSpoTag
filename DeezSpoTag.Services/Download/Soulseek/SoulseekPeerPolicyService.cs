@@ -44,11 +44,11 @@ public sealed class SoulseekPeerPolicyService : ISoulseekPeerPolicyService
     }
 
     /// <inheritdoc />
-    public Task<SoulseekPeerDecision> EvaluateAsync(
+    public async Task<SoulseekPeerDecision> EvaluateAsync(
         SoulseekRawCandidate candidate,
         IReadOnlyList<(string Username, DateTimeOffset CooldownExpiresUtc)> cooldownsInEffect,
         CancellationToken cancellationToken = default)
-        => Task.FromResult(Evaluate(candidate, cooldownsInEffect));
+        => await Task.FromResult(Evaluate(candidate, cooldownsInEffect)).ConfigureAwait(false);
 
     /// <summary>
     ///     The decision itself, which needs no I/O once the cooldowns are in hand.

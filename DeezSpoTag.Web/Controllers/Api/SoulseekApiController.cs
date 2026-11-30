@@ -287,7 +287,7 @@ public sealed class SoulseekApiController : ControllerBase
             _logger.LogInformation("Soulseek live observation starting for search {SearchId}.", searchId);
             try
             {
-                await _search.ObserveAsync(target, searchId, searchText, mode, queueUuid: null, CancellationToken.None)
+                await _search.ObserveAsync(target, searchId, searchText, mode, queueUuid: null, cancellationToken: CancellationToken.None)
                     .ConfigureAwait(false);
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
@@ -991,7 +991,7 @@ public sealed class SoulseekApiController : ControllerBase
             return Conflict(new { error = "Only a failed, cancelled, unavailable, or paused download can be retried." });
         }
 
-        if (!await app.RetryDownloadAsync(record.QueueUuid, cancellationToken).ConfigureAwait(false))
+        if (!await app.RetryDownloadAsync(record.QueueUuid, cancellationToken: cancellationToken).ConfigureAwait(false))
         {
             return Conflict(new { error = "That download could not be requeued." });
         }

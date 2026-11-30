@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
 using DeezSpoTag.Core.Models.Soulseek;
@@ -185,20 +186,26 @@ public sealed class SoulseekDownloadServiceRecoveryTest : IDisposable
     }
 
     [Fact]
-    public async Task TheConfiguredSlskdRootReachesTheTransferService()
+    public async Task TheConfiguredSlskdRootAndCancellationTokensReachTheTransferService()
     {
         // The request builder reads the setting; this is where it has to arrive, because the transfer service is
-        // what looks in that directory.
+        // what looks in that directory. Item cancellation and host shutdown must also stay distinct all the way
+        // through the typed completion request.
         var started = Guid.NewGuid();
         _transfer.EnqueueResult = started;
         _transfer.CompletedFile = new SoulseekCompletedFile(Peer, RemotePath, "/tmp/isabella.mp3", RemoteSize);
 
+        using var cancellation = new CancellationTokenSource();
+        using var hostStopping = new CancellationTokenSource();
         var request = Request();
         request.CompletedDownloadsRoot = "/home/user/slskd/downloads";
+        request.HostStoppingToken = hostStopping.Token;
         await CreateService().DownloadAsync(
-            request, "queue-root", Path.Join(_stagingDir, "expected.flac"), null, CancellationToken.None);
+            request, "queue-root", Path.Join(_stagingDir, "expected.flac"), null, cancellation.Token);
 
         Assert.Equal("/home/user/slskd/downloads", _transfer.RequestedRoot);
+        Assert.Equal(cancellation.Token, _transfer.LastCancellationToken);
+        Assert.Equal(hostStopping.Token, _transfer.LastHostStoppingToken);
     }
 
     /// <summary>
@@ -461,14 +468,7 @@ public sealed class SoulseekDownloadServiceRecoveryTest : IDisposable
         // A second service over the same repository, as an app restart is. It must find the row the first one
         // left behind and watch that transfer. Enqueueing again would be a second slskd download of one file.
         var search = new StubSearchService();
-        var second = new SoulseekDownloadService(
-            search,
-            _transfer,
-            new StubCredentials(new SlskdCredentials("http://localhost:5030", "key")),
-            new AllowingPeerPolicy(),
-            new ScoreFirstScoring(),
-            CreateRepository(),
-            NullLogger<SoulseekDownloadService>.Instance);
+        var second = new SoulseekDownloadService(CreateDependencies(search));
 
         _transfer.Reset();
         _transfer.CompletedFile = new SoulseekCompletedFile(
@@ -719,15 +719,10 @@ public sealed class SoulseekDownloadServiceRecoveryTest : IDisposable
         var connection = new StubConnectionService(SoulseekConnectionState.Disconnected);
         var peerPolicy = new RecordingPeerPolicy();
 
-        var service = new SoulseekDownloadService(
+        var service = new SoulseekDownloadService(CreateDependencies(
             new StubSearchService(),
-            _transfer,
-            new StubCredentials(new SlskdCredentials("http://localhost:5030", "key")),
-            peerPolicy,
-            new ScoreFirstScoring(),
-            CreateRepository(),
-            NullLogger<SoulseekDownloadService>.Instance,
-            connection);
+            connection: connection,
+            peerPolicy: peerPolicy));
 
         await Assert.ThrowsAsync<SoulseekLoginRequiredException>(() => service.DownloadAsync(
             Request(), "queue-peer-clean", Path.Join(_stagingDir, "expected.flac"), null, CancellationToken.None));
@@ -804,7 +799,10 @@ public sealed class SoulseekDownloadServiceRecoveryTest : IDisposable
     {
         var method = typeof(SoulseekDownloadService).GetMethod(
             "CopyThenPublish",
-            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)
+            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance,
+            binder: null,
+            types: [typeof(string), typeof(string), typeof(int?)],
+            modifiers: null)
             ?? throw new InvalidOperationException("CopyThenPublish is gone; the cross-filesystem promotion path has moved.");
 
         try
@@ -1133,18 +1131,27 @@ public sealed class SoulseekDownloadServiceRecoveryTest : IDisposable
         QueueUuid = "queue-recover"
     };
 
+    private SoulseekDownloadService.Dependencies CreateDependencies(
+        ISoulseekSearchService? search = null,
+        ISoulseekConnectionService? connection = null,
+        ISoulseekPeerPolicyService? peerPolicy = null)
+        => new()
+        {
+            Search = search ?? new StubSearchService(),
+            Transfer = _transfer,
+            Credentials = new StubCredentials(new SlskdCredentials("http://localhost:5030", "key")),
+            PeerPolicy = peerPolicy ?? new AllowingPeerPolicy(),
+            Scoring = new ScoreFirstScoring(),
+            Repository = CreateRepository(),
+            Logger = NullLogger<SoulseekDownloadService>.Instance,
+            Connection = connection
+        };
+
     private SoulseekDownloadService CreateService(
         ISoulseekSearchService? search = null,
         ISoulseekConnectionService? connection = null,
-        ISoulseekPeerPolicyService? peerPolicy = null) => new(
-        search ?? new StubSearchService(),
-        _transfer,
-        new StubCredentials(new SlskdCredentials("http://localhost:5030", "key")),
-        peerPolicy ?? new AllowingPeerPolicy(),
-        new ScoreFirstScoring(),
-        CreateRepository(),
-        NullLogger<SoulseekDownloadService>.Instance,
-        connection);
+        ISoulseekPeerPolicyService? peerPolicy = null)
+        => new(CreateDependencies(search, connection, peerPolicy));
 
     private sealed class StubConnectionService(SoulseekConnectionState state) : ISoulseekConnectionService
     {
@@ -1201,6 +1208,103 @@ public sealed class SoulseekDownloadServiceRecoveryTest : IDisposable
         PlaceInQueue: 0,
         Progress: 50);
 
+
+    /// <summary>
+    /// An unfinished search is an unanswered question: a timed-out or errored search must
+    /// surface as an operational failure, never as "nobody has this track". Only a search
+    /// that ran to completion may answer no-match for its scope.
+    /// </summary>
+    [Theory]
+    [InlineData(false, true, "")]     // timed out
+    [InlineData(false, false, "")]    // errored before completion
+    public async Task UnfinishedSearch_IsAnOperationalFailureNotANoMatch(bool completed, bool timedOut, string error)
+    {
+        var search = new ConfigurableSearchService(completed, timedOut, error);
+        var service = new SoulseekDownloadService(CreateDependencies(search));
+        var request = new SoulseekDownloadRequest
+        {
+            TrackName = "Track",
+            ArtistName = "Artist",
+            Automation = true,
+            Target = new SoulseekSearchTarget("Artist", "Track")
+        };
+        var resolve = typeof(SoulseekDownloadService).GetMethod(
+            "ResolveCandidateAsync", BindingFlags.Instance | BindingFlags.NonPublic)!;
+
+        await Assert.ThrowsAsync<SoulseekUnavailableException>(async () =>
+        {
+            var invocation = resolve.Invoke(service,
+                [request, false, new HashSet<string>(), CancellationToken.None])
+                ?? throw new InvalidOperationException("ResolveCandidateAsync did not return a task.");
+            await (Task)invocation;
+        });
+    }
+
+    [Fact]
+    public async Task CompletedSearchWithoutCandidates_AnswersNoMatch()
+    {
+        var search = new ConfigurableSearchService(Completed: true, TimedOut: false, Error: "");
+        var service = new SoulseekDownloadService(CreateDependencies(search));
+        var request = new SoulseekDownloadRequest
+        {
+            TrackName = "Track",
+            ArtistName = "Artist",
+            Automation = true,
+            Target = new SoulseekSearchTarget("Artist", "Track")
+        };
+        var resolve = typeof(SoulseekDownloadService).GetMethod(
+            "ResolveCandidateAsync", BindingFlags.Instance | BindingFlags.NonPublic)!;
+
+        await Assert.ThrowsAsync<SoulseekNoMatchException>(async () =>
+        {
+            var invocation = resolve.Invoke(service,
+                [request, false, new HashSet<string>(), CancellationToken.None])
+                ?? throw new InvalidOperationException("ResolveCandidateAsync did not return a task.");
+            await (Task)invocation;
+        });
+    }
+
+    private sealed class ConfigurableSearchService(bool Completed, bool TimedOut, string Error) : ISoulseekSearchService
+    {
+        public Task<SoulseekSearchOutcome> SearchAsync(
+            SoulseekSearchTarget target,
+            SoulseekSearchMode mode = SoulseekSearchMode.Manual,
+            string? queueUuid = null,
+            string? requiredQualityCode = null,
+            CancellationToken cancellationToken = default)
+            => Task.FromResult(new SoulseekSearchOutcome(
+                SearchId: Guid.NewGuid(),
+                SearchText: "Artist Track",
+                Candidates: [],
+                Best: null,
+                Completed: Completed,
+                TimedOut: TimedOut,
+                ResponseCount: 0,
+                QueueUuid: queueUuid,
+                ErrorCode: string.IsNullOrWhiteSpace(Error) ? null : "search_error",
+                Error: string.IsNullOrWhiteSpace(Error) ? null : Error));
+
+        public Task<SoulseekSearchOutcome> ObserveAsync(
+            SoulseekSearchTarget target,
+            Guid searchId,
+            string searchText,
+            SoulseekSearchMode mode,
+            string? queueUuid,
+            string? requiredQualityCode = null,
+            CancellationToken cancellationToken = default)
+            => Task.FromResult(new SoulseekSearchOutcome(
+                searchId, searchText, [], null, Completed, TimedOut, 0, queueUuid));
+
+        public Task<IReadOnlyList<SlskdDirectory>> BrowseAsync(
+            string username,
+            string? directory = null,
+            CancellationToken cancellationToken = default)
+            => Task.FromResult<IReadOnlyList<SlskdDirectory>>([]);
+
+        public Task<int> CleanupStaleSearchesAsync(TimeSpan olderThan, CancellationToken cancellationToken = default)
+            => Task.FromResult(0);
+    }
+
     private sealed class StubSearchService : ISoulseekSearchService
     {
         /// <summary>The quality the last search was asked to satisfy, so a test can see the step's rung arrive.</summary>
@@ -1213,8 +1317,8 @@ public sealed class SoulseekDownloadServiceRecoveryTest : IDisposable
             SoulseekSearchTarget target,
             SoulseekSearchMode mode = SoulseekSearchMode.Manual,
             string? queueUuid = null,
-            CancellationToken cancellationToken = default,
-            string? requiredQualityCode = null)
+            string? requiredQualityCode = null,
+            CancellationToken cancellationToken = default)
         {
             LastRequiredQualityCode = requiredQualityCode;
             SearchCalls++;
@@ -1227,8 +1331,8 @@ public sealed class SoulseekDownloadServiceRecoveryTest : IDisposable
             string searchText,
             SoulseekSearchMode mode,
             string? queueUuid,
-            CancellationToken cancellationToken = default,
-            string? requiredQualityCode = null)
+            string? requiredQualityCode = null,
+            CancellationToken cancellationToken = default)
             => Task.FromResult(Outcome());
 
         public Task<IReadOnlyList<SlskdDirectory>> BrowseAsync(
@@ -1291,6 +1395,9 @@ public sealed class SoulseekDownloadServiceRecoveryTest : IDisposable
         /// <summary>The host token the engine threaded through, so shutdown can be told from cancellation.</summary>
         public CancellationToken LastHostStoppingToken { get; private set; }
 
+        /// <summary>The item token the engine threaded through to transfer monitoring.</summary>
+        public CancellationToken LastCancellationToken { get; private set; }
+
         /// <summary>Puts the counters back to zero so a second service can be observed on its own.</summary>
         public void Reset()
         {
@@ -1300,6 +1407,8 @@ public sealed class SoulseekDownloadServiceRecoveryTest : IDisposable
             GetStatusCalls.Clear();
             Enqueued.Clear();
             AttachedFor.Clear();
+            LastHostStoppingToken = default;
+            LastCancellationToken = default;
             OnWait = null;
         }
 
@@ -1337,21 +1446,16 @@ public sealed class SoulseekDownloadServiceRecoveryTest : IDisposable
         }
 
         public Task<SoulseekCompletedFile?> WaitForCompletionAsync(
-            string username,
-            Guid transferId,
-            string expectedPath,
-            string queueUuid,
-            string? completedDownloadsRoot = null,
-            Func<double, double, Task>? progress = null,
-            CancellationToken cancellationToken = default,
-            CancellationToken hostStoppingToken = default)
+            SoulseekTransferCompletionRequest request,
+            CancellationToken cancellationToken = default)
         {
-            WaitedForIds.Add(transferId);
-            RequestedRoot = completedDownloadsRoot;
-            LastHostStoppingToken = hostStoppingToken;
+            WaitedForIds.Add(request.TransferId);
+            RequestedRoot = request.CompletedDownloadsRoot;
+            LastHostStoppingToken = request.HostStoppingToken;
+            LastCancellationToken = cancellationToken;
             return OnWait is null
                 ? Task.FromResult(CompletedFile)
-                : OnWait(queueUuid).ContinueWith(_ => CompletedFile, TaskScheduler.Default);
+                : OnWait(request.QueueUuid).ContinueWith(_ => CompletedFile, TaskScheduler.Default);
         }
 
         public Task CancelAsync(string username, Guid transferId, bool remove = false, CancellationToken cancellationToken = default)
@@ -1407,8 +1511,8 @@ public sealed class SoulseekDownloadServiceRecoveryTest : IDisposable
             SoulseekSearchMode mode = SoulseekSearchMode.Manual,
             IReadOnlyList<string>? allowedQualities = null,
             bool? allowUnknownQuality = null,
-            CancellationToken cancellationToken = default,
-            string? requiredQualityCode = null)
+            string? requiredQualityCode = null,
+            CancellationToken cancellationToken = default)
             => throw new NotSupportedException();
 
         public SoulseekCandidate? SelectBest(IReadOnlyList<SoulseekCandidate> candidates)

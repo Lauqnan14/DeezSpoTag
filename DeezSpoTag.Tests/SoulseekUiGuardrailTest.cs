@@ -2335,7 +2335,7 @@ public sealed class SoulseekUiGuardrailTest
     {
         var catalog = ReadRepoFile("DeezSpoTag.Services", "Download", "DownloadSourceCatalog.cs");
 
-        Assert.Contains("new(\"soulseek\", \"Soulseek\")", catalog, System.StringComparison.Ordinal);
+        Assert.Contains("new(SoulseekSource, \"Soulseek\")", catalog, System.StringComparison.Ordinal);
     }
 
     /// <summary>

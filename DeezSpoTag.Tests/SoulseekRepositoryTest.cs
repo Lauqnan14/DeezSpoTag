@@ -555,13 +555,13 @@ public sealed class SoulseekRepositoryTest : IDisposable
 
         Assert.Null(await repository.GetShareScanStateAsync(TestContext()));
 
-        await repository.RecordShareScanStartedAsync(TestContext());
+        await repository.RecordShareScanStartedAsync(cancellationToken: TestContext());
         var running = await repository.GetShareScanStateAsync(TestContext());
         Assert.NotNull(running);
         Assert.True(running!.IsRunning);
         Assert.Null(running.CompletedAtUtc);
 
-        await repository.RecordShareScanCompletedAsync(3, 1234, error: null, TestContext());
+        await repository.RecordShareScanCompletedAsync(3, 1234, error: null, cancellationToken: TestContext());
         var done = await repository.GetShareScanStateAsync(TestContext());
         Assert.NotNull(done);
         Assert.False(done!.IsRunning);
@@ -575,7 +575,7 @@ public sealed class SoulseekRepositoryTest : IDisposable
     {
         var repository = CreateRepository();
 
-        await repository.RecordShareScanCompletedAsync(0, 0, "slskd is unavailable.", TestContext());
+        await repository.RecordShareScanCompletedAsync(0, 0, "slskd is unavailable.", cancellationToken: TestContext());
 
         var state = await repository.GetShareScanStateAsync(TestContext());
         Assert.NotNull(state);

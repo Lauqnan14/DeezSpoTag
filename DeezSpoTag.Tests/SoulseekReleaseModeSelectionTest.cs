@@ -69,7 +69,7 @@ public sealed class SoulseekReleaseModeSelectionTest
     /// <summary>
     ///     A saved value that is not a release mode is not honoured as one.
     /// </summary>
-    /// <Theory]
+    [Theory]
     [InlineData("EP")]
     [InlineData("compilation")]
     [InlineData("ALBUM!")]

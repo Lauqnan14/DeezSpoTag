@@ -113,16 +113,17 @@ public sealed class SoulseekPinnedCandidateIntentTest
             var insert = typeof(DownloadIntentService).GetMethod("InsertQueueItemAsync", BindingFlags.NonPublic | BindingFlags.Instance)!
                 .MakeGenericMethod(typeof(DeezSpoTag.Services.Download.Shared.EngineQueueItemBase));
             await (System.Threading.Tasks.Task)insert.Invoke(service, [payload, context, "queued", System.Threading.CancellationToken.None])!;
-            var stored = await repository.GetByUuidAsync(payload.Id);
-            Assert.NotNull(stored);
-            var revived = JsonSerializer.Deserialize<SoulseekQueueItem>(stored!.PayloadJson)!;
+            var stored = Assert.IsType<DownloadQueueItem>(await repository.GetByUuidAsync(payload.Id));
+            var payloadJson = Assert.IsType<string>(stored.PayloadJson);
+            var revived = Assert.IsType<SoulseekQueueItem>(JsonSerializer.Deserialize<SoulseekQueueItem>(payloadJson, ClientOptions));
             Assert.Equal(payload.SoulseekUsername, revived.SoulseekUsername);
             Assert.Equal(payload.SoulseekRemotePath, revived.SoulseekRemotePath);
             Assert.Equal(payload.SoulseekRemoteSizeBytes, revived.SoulseekRemoteSizeBytes);
             Assert.Equal("FLAC", revived.SoulseekQualityCode);
             Assert.Equal(releaseCategory, revived.SoulseekReleaseCategory);
             Assert.True(SoulseekPinnedCandidatePolicy.IsManualSelection(revived));
-            Assert.True(QueuePreResolutionPayload.IsResolved(JsonNode.Parse(stored.PayloadJson)!.AsObject()));
+            var payloadNode = Assert.IsType<JsonObject>(JsonNode.Parse(payloadJson));
+            Assert.True(QueuePreResolutionPayload.IsResolved(payloadNode));
             Assert.Equal("FLAC", Assert.Single(revived.FallbackPlan).Quality);
         }
         finally { System.IO.Directory.Delete(root, true); }
@@ -171,13 +172,13 @@ public sealed class SoulseekPinnedCandidateIntentTest
     {
         var intent = new DownloadIntent
         {
-            SourceService = sourceService,
+            SourceService = sourceService ?? string.Empty,
             PreferredEngine = "soulseek",
             Title = "Music Is Math",
             Artist = "Boards of Canada",
             ContentType = "stereo",
-            SoulseekUsername = pinned ? "kungfool" : null,
-            SoulseekRemotePath = path,
+            SoulseekUsername = pinned ? "kungfool" : string.Empty,
+            SoulseekRemotePath = path ?? string.Empty,
             SoulseekRemoteSizeBytes = size ?? 0
         };
 

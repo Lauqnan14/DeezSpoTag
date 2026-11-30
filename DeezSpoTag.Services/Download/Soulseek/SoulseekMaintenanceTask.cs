@@ -21,7 +21,6 @@ public sealed class SoulseekMaintenanceTask : IQueueMaintenanceTask
 {
     private static readonly TimeSpan MinimumInterval = TimeSpan.FromMinutes(15);
 
-    private readonly ISoulseekCredentialProvider _credentials;
     private readonly ISoulseekPeerPolicyService _peerPolicy;
     private readonly ISoulseekSearchService _search;
     private readonly ISoulseekTransferService _transfer;
@@ -40,7 +39,9 @@ public sealed class SoulseekMaintenanceTask : IQueueMaintenanceTask
         SoulseekSettingsService settings,
         ILogger<SoulseekMaintenanceTask> logger)
     {
-        _credentials = credentials;
+        // Kept in the construction contract for existing hosts. Each cleanup service performs its own
+        // credential check, so an unconfigured install still prunes local state without a network call.
+        _ = credentials;
         _peerPolicy = peerPolicy;
         _search = search;
         _transfer = transfer;

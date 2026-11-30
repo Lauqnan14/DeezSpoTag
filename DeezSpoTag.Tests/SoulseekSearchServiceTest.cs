@@ -111,7 +111,7 @@ public sealed class SoulseekSearchServiceTest : IDisposable
         var client = new LifecycleClient { Vanish = true };
         var id = Guid.NewGuid();
         await Assert.ThrowsAsync<SoulseekUnavailableException>(() => CreateService(CreateSettings(30), client)
-            .ObserveAsync(Target(), id, "artist title", SoulseekSearchMode.Manual, null, CancellationToken.None));
+            .ObserveAsync(Target(), id, "artist title", SoulseekSearchMode.Manual, null, cancellationToken: CancellationToken.None));
         var record = await CreateRepository().GetSearchAsync(id);
         Assert.Equal(SoulseekSearchService.SearchObservationFailedCode, record!.ErrorCode);
         Assert.NotNull(record.EndedAtUtc);
@@ -127,7 +127,7 @@ public sealed class SoulseekSearchServiceTest : IDisposable
         var id = Guid.NewGuid();
         var realtime = new RecordingSearchPublisher();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => CreateService(CreateSettings(30), client, new StubScoringService(), realtime)
-            .ObserveAsync(Target(), id, "artist title", SoulseekSearchMode.Manual, null, cancellation.Token));
+            .ObserveAsync(Target(), id, "artist title", SoulseekSearchMode.Manual, null, cancellationToken: cancellation.Token));
         var record = await CreateRepository().GetSearchAsync(id);
         Assert.Equal(SoulseekSearchService.SearchCancelledCode, record!.ErrorCode);
         Assert.NotNull(record.EndedAtUtc);
@@ -148,7 +148,7 @@ public sealed class SoulseekSearchServiceTest : IDisposable
         await trigger.ExecuteNonQueryAsync();
         var id = Guid.NewGuid();
         await Assert.ThrowsAsync<SqliteException>(() => CreateService(CreateSettings(30), new LifecycleClient())
-            .ObserveAsync(Target(), id, "artist title", SoulseekSearchMode.Manual, null, CancellationToken.None));
+            .ObserveAsync(Target(), id, "artist title", SoulseekSearchMode.Manual, null, cancellationToken: CancellationToken.None));
         Assert.False(SoulseekSearchService.ActiveSearches.ContainsKey(id));
         Assert.False(SoulseekSearchService.LiveResults.ContainsKey(id));
         Assert.False(SoulseekSearchService.LiveCounts.ContainsKey(id));
@@ -244,14 +244,17 @@ public sealed class SoulseekSearchServiceTest : IDisposable
         ISoulseekResultScoringService scoring,
         ISoulseekRealtimePublisher? realtime)
         => new(
-            client,
-            new StubCredentialProvider(new SlskdCredentials("http://127.0.0.1:5030", string.Empty)),
-            new StubConnectionService(),
-            scoring,
-            settings,
-            CreateRepository(),
-            NullLogger<SoulseekSearchService>.Instance,
-            realtime);
+            new SoulseekSearchService.Dependencies
+            {
+                Client = client,
+                Credentials = new StubCredentialProvider(new SlskdCredentials("http://127.0.0.1:5030", string.Empty)),
+                Connection = new StubConnectionService(),
+                Scoring = scoring,
+                Settings = settings,
+                Repository = CreateRepository(),
+                Logger = NullLogger<SoulseekSearchService>.Instance,
+                Realtime = realtime
+            });
 
     /// <summary>
     ///     The quality of the step being attempted has to arrive at the scorer.
@@ -273,8 +276,8 @@ public sealed class SoulseekSearchServiceTest : IDisposable
             "artist - title",
             SoulseekSearchMode.Automated,
             queueUuid: "queue-1",
-            CancellationToken.None,
-            requiredQualityCode: "FLAC");
+            requiredQualityCode: "FLAC",
+            cancellationToken: CancellationToken.None);
 
         Assert.Equal("FLAC", scoring.LastRequiredQualityCode);
     }
@@ -291,7 +294,7 @@ public sealed class SoulseekSearchServiceTest : IDisposable
             "artist - title",
             SoulseekSearchMode.Manual,
             queueUuid: null,
-            CancellationToken.None);
+            cancellationToken: CancellationToken.None);
 
         Assert.Null(scoring.LastRequiredQualityCode);
     }
@@ -317,7 +320,7 @@ public sealed class SoulseekSearchServiceTest : IDisposable
             "artist - title",
             SoulseekSearchMode.Manual,
             queueUuid: null,
-            CancellationToken.None);
+            cancellationToken: CancellationToken.None);
 
         Assert.True(client.StatusPolls > 1, "The search was never polled more than once, so nothing was proven.");
         Assert.Equal(1, client.ResponseFetches);
@@ -343,7 +346,7 @@ public sealed class SoulseekSearchServiceTest : IDisposable
             "artist - title",
             SoulseekSearchMode.Manual,
             queueUuid: null,
-            CancellationToken.None);
+            cancellationToken: CancellationToken.None);
 
         Assert.Empty(outcome.Candidates);
         Assert.Equal(0, client.DeleteCalls);
@@ -377,7 +380,7 @@ public sealed class SoulseekSearchServiceTest : IDisposable
             "artist - title",
             SoulseekSearchMode.Manual,
             queueUuid: "queue-failed",
-            CancellationToken.None);
+            cancellationToken: CancellationToken.None);
 
         Assert.True(outcome.Failed);
         Assert.Equal(SoulseekSearchService.ResponseRetrievalFailedCode, outcome.ErrorCode);
@@ -416,7 +419,7 @@ public sealed class SoulseekSearchServiceTest : IDisposable
         await repository.ReplaceCandidatesAsync(searchId, [candidate]);
         var client = new CountingTickClient(ticksBeforeComplete: 0) { ResponsesThrow = true };
         var outcome = await CreateService(CreateSettings(30), client).ObserveAsync(
-            Target(), searchId, "artist - title", SoulseekSearchMode.Manual, "queue-retained", CancellationToken.None);
+            Target(), searchId, "artist - title", SoulseekSearchMode.Manual, "queue-retained", cancellationToken: CancellationToken.None);
         Assert.True(outcome.Failed);
         Assert.Equal(candidate.Filename, Assert.Single(await repository.GetCandidatesAsync(searchId)).Filename);
         Assert.Equal(0, client.DeleteCalls);
@@ -442,7 +445,7 @@ public sealed class SoulseekSearchServiceTest : IDisposable
             "artist - title",
             SoulseekSearchMode.Manual,
             queueUuid: "queue-failed",
-            CancellationToken.None);
+            cancellationToken: CancellationToken.None);
 
         var final = Assert.Single(realtime.Progresses.Where(progress => progress.Final));
         Assert.Equal(SoulseekSearchStage.Failed, final.Stage);
@@ -472,7 +475,7 @@ public sealed class SoulseekSearchServiceTest : IDisposable
             Target(),
             SoulseekSearchMode.Automated,
             "queue-automated",
-            CancellationToken.None));
+            cancellationToken: CancellationToken.None));
 
         // Exactly one query was issued. A second one would be the relaxed title-only search.
         Assert.Equal(1, client.StartSearchCalls);
@@ -493,7 +496,7 @@ public sealed class SoulseekSearchServiceTest : IDisposable
             "artist - title",
             SoulseekSearchMode.Manual,
             queueUuid: null,
-            CancellationToken.None);
+            cancellationToken: CancellationToken.None);
 
         Assert.Equal(1, client.DeleteCalls);
     }
@@ -519,7 +522,7 @@ public sealed class SoulseekSearchServiceTest : IDisposable
             "artist - title",
             SoulseekSearchMode.Manual,
             queueUuid: null,
-            CancellationToken.None);
+            cancellationToken: CancellationToken.None);
 
         var sawRunning = false;
         for (var i = 0; i < 40 && !observing.IsCompleted; i++)
@@ -550,10 +553,16 @@ public sealed class SoulseekSearchServiceTest : IDisposable
     public async Task DeadlineCancelsRemoteSearchAndWaitsForFinalization()
     {
         var client = new CancelFinalizingClient();
-        var service = new SoulseekSearchService(client,
-            new StubCredentialProvider(new SlskdCredentials("http://localhost:5030", "")),
-            new StubConnectionService(), new StubScoringService(), CreateSettings(30),
-            CreateRepository(), NullLogger<SoulseekSearchService>.Instance);
+        var service = new SoulseekSearchService(new SoulseekSearchService.Dependencies
+        {
+            Client = client,
+            Credentials = new StubCredentialProvider(new SlskdCredentials("http://localhost:5030", "")),
+            Connection = new StubConnectionService(),
+            Scoring = new StubScoringService(),
+            Settings = CreateSettings(30),
+            Repository = CreateRepository(),
+            Logger = NullLogger<SoulseekSearchService>.Instance
+        });
         var method = typeof(SoulseekSearchService).GetMethod("PollUntilCompleteAsync",
             System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
         var task = (Task<(bool Completed, int FileCount)>)method.Invoke(service,
@@ -569,12 +578,18 @@ public sealed class SoulseekSearchServiceTest : IDisposable
     public async Task ObserveReadsFinalResponsesBeforeDeletingSearch()
     {
         var client = new FinalResponsesClient();
-        var service = new SoulseekSearchService(client,
-            new StubCredentialProvider(new SlskdCredentials("http://localhost:5030", "")),
-            new StubConnectionService(), new StubScoringService(), CreateSettings(30),
-            CreateRepository(), NullLogger<SoulseekSearchService>.Instance);
+        var service = new SoulseekSearchService(new SoulseekSearchService.Dependencies
+        {
+            Client = client,
+            Credentials = new StubCredentialProvider(new SlskdCredentials("http://localhost:5030", "")),
+            Connection = new StubConnectionService(),
+            Scoring = new StubScoringService(),
+            Settings = CreateSettings(30),
+            Repository = CreateRepository(),
+            Logger = NullLogger<SoulseekSearchService>.Instance
+        });
         var outcome = await service.ObserveAsync(new SoulseekSearchTarget("", "nora dean"),
-            Guid.NewGuid(), "nora dean", SoulseekSearchMode.Manual, null, CancellationToken.None);
+            Guid.NewGuid(), "nora dean", SoulseekSearchMode.Manual, null, cancellationToken: CancellationToken.None);
         Assert.Equal(1, outcome.ResponseCount);
         Assert.True(client.DeletedAfterFinalRead);
     }
@@ -622,7 +637,7 @@ public sealed class SoulseekSearchServiceTest : IDisposable
             new SoulseekSearchTarget("Boards of Canada", "Roygbiv"),
             SoulseekSearchMode.Manual,
             queueUuid: null,
-            CancellationToken.None);
+            cancellationToken: CancellationToken.None);
 
         // The first request is the subject here; a search that finds nothing is followed by the bounded
         // title-only query, which carries the same timeout.
@@ -649,7 +664,7 @@ public sealed class SoulseekSearchServiceTest : IDisposable
             new SoulseekSearchTarget("Boards of Canada", "Roygbiv"),
             SoulseekSearchMode.Manual,
             queueUuid: null,
-            CancellationToken.None);
+            cancellationToken: CancellationToken.None);
 
         // Plain words, and no separator: a peer indexes words, so "Boards of Canada - Roygbiv" asks for a
         // phrase almost none of them store.
@@ -684,7 +699,7 @@ public sealed class SoulseekSearchServiceTest : IDisposable
             new SoulseekSearchTarget("Boards of Canada", "Roygbiv"),
             SoulseekSearchMode.Manual,
             queueUuid: null,
-            CancellationToken.None);
+            cancellationToken: CancellationToken.None);
 
         // The first request is the one that matters: this is about the value on the wire, and a search that finds
         // nothing is followed by the bounded title-only query, which sends the same timeout.
@@ -708,20 +723,22 @@ public sealed class SoulseekSearchServiceTest : IDisposable
     {
         // 5 seconds is the lowest the settings clamp allows, so this is the cheapest faithful reproduction.
         var client = new SlowFinalizingSlskdClient(fileCount: 497);
-        var service = new SoulseekSearchService(
-            client,
-            new StubCredentialProvider(new SlskdCredentials("http://127.0.0.1:5030", string.Empty)),
-            new StubConnectionService(),
-            new StubScoringService(),
-            CreateSettings(searchTimeoutSeconds: 5),
-            CreateRepository(),
-            NullLogger<SoulseekSearchService>.Instance);
+        var service = new SoulseekSearchService(new SoulseekSearchService.Dependencies
+        {
+            Client = client,
+            Credentials = new StubCredentialProvider(new SlskdCredentials("http://127.0.0.1:5030", string.Empty)),
+            Connection = new StubConnectionService(),
+            Scoring = new StubScoringService(),
+            Settings = CreateSettings(searchTimeoutSeconds: 5),
+            Repository = CreateRepository(),
+            Logger = NullLogger<SoulseekSearchService>.Instance
+        });
 
         var outcome = await service.SearchAsync(
             new SoulseekSearchTarget("Nora Dean", "Tempo"),
             SoulseekSearchMode.Manual,
             queueUuid: null,
-            CancellationToken.None);
+            cancellationToken: CancellationToken.None);
 
         // slskd finished at its own timeout; the responses must still be there when we ask.
         Assert.False(outcome.TimedOut, "The search was recorded as timed out even though slskd completed it.");
@@ -749,20 +766,22 @@ public sealed class SoulseekSearchServiceTest : IDisposable
     public async Task ResponsesThatLagTheCompletionSignalAreStillCollected()
     {
         var client = new LateResponsesSlskdClient(responseDelay: TimeSpan.FromSeconds(2));
-        var service = new SoulseekSearchService(
-            client,
-            new StubCredentialProvider(new SlskdCredentials("http://192.0.2.10:5030", string.Empty)),
-            new StubConnectionService(),
-            new StubScoringService(),
-            CreateSettings(searchTimeoutSeconds: 5),
-            CreateRepository(),
-            NullLogger<SoulseekSearchService>.Instance);
+        var service = new SoulseekSearchService(new SoulseekSearchService.Dependencies
+        {
+            Client = client,
+            Credentials = new StubCredentialProvider(new SlskdCredentials("http://192.0.2.10:5030", string.Empty)),
+            Connection = new StubConnectionService(),
+            Scoring = new StubScoringService(),
+            Settings = CreateSettings(searchTimeoutSeconds: 5),
+            Repository = CreateRepository(),
+            Logger = NullLogger<SoulseekSearchService>.Instance
+        });
 
         var outcome = await service.SearchAsync(
             new SoulseekSearchTarget("Nora Dean", "Tempo"),
             SoulseekSearchMode.Manual,
             queueUuid: null,
-            CancellationToken.None);
+            cancellationToken: CancellationToken.None);
 
         Assert.True(client.EmptyReadsBeforeResponses > 0, "The empty first read was never exercised.");
         Assert.Equal(1, outcome.ResponseCount);
@@ -1245,8 +1264,8 @@ public sealed class SoulseekSearchServiceTest : IDisposable
             new SoulseekSearchTarget("Nick Drake", "Time Has Told Me"),
             SoulseekSearchMode.Automated,
             queueUuid: "87c643923d264bd69d4aefbec28b902f",
-            CancellationToken.None,
-            requiredQualityCode: "FLAC");
+            requiredQualityCode: "FLAC",
+            cancellationToken: CancellationToken.None);
 
         // Two searches, in the order the sequence fixes: the words first, then the title alone.
         Assert.Equal(["Nick Drake Time Has Told Me", "Time Has Told Me"], client.StartedSearchTexts);
@@ -1269,8 +1288,8 @@ public sealed class SoulseekSearchServiceTest : IDisposable
             new SoulseekSearchTarget("Nick Drake", "Time Has Told Me"),
             SoulseekSearchMode.Automated,
             queueUuid: "87c643923d264bd69d4aefbec28b902f",
-            CancellationToken.None,
-            requiredQualityCode: "FLAC");
+            requiredQualityCode: "FLAC",
+            cancellationToken: CancellationToken.None);
 
         Assert.Single(client.StartedSearchTexts);
         Assert.NotNull(outcome.Best);
@@ -1294,7 +1313,7 @@ public sealed class SoulseekSearchServiceTest : IDisposable
             new SoulseekSearchTarget(string.Empty, string.Empty),
             SoulseekSearchMode.Manual,
             queueUuid: null,
-            CancellationToken.None));
+            cancellationToken: CancellationToken.None));
 
         Assert.Empty(client.StartedSearchTexts);
     }
@@ -1362,8 +1381,8 @@ public sealed class SoulseekSearchServiceTest : IDisposable
             SoulseekSearchMode mode,
             IReadOnlyList<string>? allowedQualities = null,
             bool? allowUnknownQuality = null,
-            CancellationToken cancellationToken = default,
-            string? requiredQualityCode = null)
+            string? requiredQualityCode = null,
+            CancellationToken cancellationToken = default)
         {
             RequiredQualityCodes.Add(requiredQualityCode);
             return Task.FromResult<IReadOnlyList<SoulseekCandidate>>(
@@ -1417,8 +1436,8 @@ public sealed class SoulseekSearchServiceTest : IDisposable
             SoulseekSearchMode mode,
             IReadOnlyList<string>? allowedQualities = null,
             bool? allowUnknownQuality = null,
-            CancellationToken cancellationToken = default,
-            string? requiredQualityCode = null)
+            string? requiredQualityCode = null,
+            CancellationToken cancellationToken = default)
         {
             LastRequiredQualityCode = requiredQualityCode;
             return Task.FromResult<IReadOnlyList<SoulseekCandidate>>(

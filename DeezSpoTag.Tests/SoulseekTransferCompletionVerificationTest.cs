@@ -99,7 +99,7 @@ public sealed class SoulseekTransferCompletionVerificationTest : IDisposable
             "completed", true, true, 512, 512, 0, null, 100), "queue-legacy", path, true);
         var service = new SoulseekTransferService(_client, new StubCredentials(null), CreateRepository(),
             NullLogger<SoulseekTransferService>.Instance);
-        var result = await service.WaitForCompletionAsync("listener", transferId, path, "queue-legacy");
+        var result = await service.WaitForCompletionAsync(CompletionRequest("listener", transferId, path, "queue-legacy"));
         Assert.NotNull(result);
         Assert.Equal(path, result!.LocalPath);
     }
@@ -112,8 +112,18 @@ public sealed class SoulseekTransferCompletionVerificationTest : IDisposable
         await CreateRepository().UpsertTransferAsync(RunningStatus(transferId, 512, "legacy.flac"),
             "queue-legacy", path, false);
         await Assert.ThrowsAsync<SoulseekTransferMonitoringException>(() => CreateService()
-            .WaitForCompletionAsync("listener", transferId, path, "queue-legacy"));
+            .WaitForCompletionAsync(CompletionRequest("listener", transferId, path, "queue-legacy")));
     }
+
+    private static SoulseekTransferCompletionRequest CompletionRequest(
+        string username,
+        Guid transferId,
+        string expectedPath,
+        string queueUuid,
+        string? completedDownloadsRoot = null,
+        Func<double, double, Task>? progress = null,
+        CancellationToken hostStoppingToken = default)
+        => new(username, transferId, expectedPath, queueUuid, completedDownloadsRoot, progress, hostStoppingToken);
 
     private SoulseekTransferService CreateService(ISoulseekRealtimePublisher? realtime = null) => new(
         _client,
@@ -138,7 +148,7 @@ public sealed class SoulseekTransferCompletionVerificationTest : IDisposable
         var transferId = _client.Transfer.Id!.Value;
         var path = await ClaimedPathAsync(transferId, "queue-verify", "track.flac", 30_000, remoteFilename: "track.flac");
 
-        var result = await CreateService().WaitForCompletionAsync("listener", transferId, path, "queue-verify");
+        var result = await CreateService().WaitForCompletionAsync(CompletionRequest("listener", transferId, path, "queue-verify"));
 
         Assert.NotNull(result);
         Assert.Equal(path, result!.LocalPath);
@@ -165,7 +175,7 @@ public sealed class SoulseekTransferCompletionVerificationTest : IDisposable
         // at this path when the transfer reported completion.
         var path = await ClaimedPathAsync(transferId, "queue-unclaimed", "track.flac", 30_000, claim: false, remoteFilename: "track.flac");
 
-        var result = await CreateService().WaitForCompletionAsync("listener", transferId, path, "queue-unclaimed");
+        var result = await CreateService().WaitForCompletionAsync(CompletionRequest("listener", transferId, path, "queue-unclaimed"));
 
         Assert.Null(result);
     }
@@ -191,7 +201,7 @@ public sealed class SoulseekTransferCompletionVerificationTest : IDisposable
             username: "a-different-peer",
             remoteFilename: "track.flac");
 
-        var result = await CreateService().WaitForCompletionAsync("listener", transferId, path, "queue-other-peer");
+        var result = await CreateService().WaitForCompletionAsync(CompletionRequest("listener", transferId, path, "queue-other-peer"));
 
         Assert.Null(result);
     }
@@ -203,7 +213,7 @@ public sealed class SoulseekTransferCompletionVerificationTest : IDisposable
         _client.Transfer = CompletedTransfer(size: 30_000);
 
         var transferId = _client.Transfer.Id!.Value;
-        var result = await CreateService().WaitForCompletionAsync("listener", transferId, path, "queue-verify");
+        var result = await CreateService().WaitForCompletionAsync(CompletionRequest("listener", transferId, path, "queue-verify"));
 
         Assert.Null(result);
     }
@@ -241,7 +251,7 @@ public sealed class SoulseekTransferCompletionVerificationTest : IDisposable
         _client.ThrowAfterFirstPoll = true;
 
         var result = await CreateService().WaitForCompletionAsync(
-            "listener", transferId, path, "queue-timeout", cancellationToken: TestTimeout());
+            CompletionRequest("listener", transferId, path, "queue-timeout"), cancellationToken: TestTimeout());
 
         Assert.NotNull(result);
         Assert.Equal(path, result!.LocalPath);
@@ -275,7 +285,7 @@ public sealed class SoulseekTransferCompletionVerificationTest : IDisposable
         _client.ThrowImmediately = true;
 
         var result = await CreateService().WaitForCompletionAsync(
-            "listener", transferId, path, "queue-persisted", cancellationToken: TestTimeout());
+            CompletionRequest("listener", transferId, path, "queue-persisted"), cancellationToken: TestTimeout());
 
         Assert.NotNull(result);
         Assert.Equal(path, result!.LocalPath);
@@ -309,7 +319,7 @@ public sealed class SoulseekTransferCompletionVerificationTest : IDisposable
         using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(4));
 
         await Assert.ThrowsAsync<SoulseekTransferMonitoringException>(() => CreateService().WaitForCompletionAsync(
-            "listener", transferId, path, "queue-mine", cancellationToken: stop.Token));
+            CompletionRequest("listener", transferId, path, "queue-mine"), cancellationToken: stop.Token));
         var row = await CreateRepository().GetTransferAsync(transferId);
         Assert.Equal("a-different-queue", row!.QueueUuid);
         Assert.Equal("somebody-elses.flac", row.Filename);
@@ -334,7 +344,7 @@ public sealed class SoulseekTransferCompletionVerificationTest : IDisposable
         _client.ThrowImmediately = true;
 
         var result = await CreateService().WaitForCompletionAsync(
-            "listener", transferId, path, "queue-no-answer", cancellationToken: TestTimeout());
+            CompletionRequest("listener", transferId, path, "queue-no-answer"), cancellationToken: TestTimeout());
 
         Assert.NotNull(result);
         Assert.Equal(0, _client.Polls);
@@ -369,7 +379,7 @@ public sealed class SoulseekTransferCompletionVerificationTest : IDisposable
             NullLogger<SoulseekTransferService>.Instance);
 
         var result = await service.WaitForCompletionAsync(
-            "listener", transferId, path, "queue-logout", cancellationToken: TestTimeout());
+            CompletionRequest("listener", transferId, path, "queue-logout"), cancellationToken: TestTimeout());
 
         Assert.NotNull(result);
         Assert.Equal(path, result!.LocalPath);
@@ -405,7 +415,7 @@ public sealed class SoulseekTransferCompletionVerificationTest : IDisposable
             NullLogger<SoulseekTransferService>.Instance);
 
         await Assert.ThrowsAsync<SoulseekUnavailableException>(() => service.WaitForCompletionAsync(
-            "listener", transferId, path, "queue-logout-missing", cancellationToken: TestTimeout()));
+            CompletionRequest("listener", transferId, path, "queue-logout-missing"), cancellationToken: TestTimeout()));
 
         // slskd was never asked: there were no credentials to ask it with.
         Assert.Equal(0, _client.Polls);
@@ -436,7 +446,7 @@ public sealed class SoulseekTransferCompletionVerificationTest : IDisposable
 
         using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(3));
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => CreateService().WaitForCompletionAsync(
-            "listener", transferId, path, "queue-short", cancellationToken: stop.Token));
+            CompletionRequest("listener", transferId, path, "queue-short"), cancellationToken: stop.Token));
     }
 
     [Fact]
@@ -455,7 +465,7 @@ public sealed class SoulseekTransferCompletionVerificationTest : IDisposable
         _client.ForgetAfterFirstPoll = true;
 
         var result = await CreateService().WaitForCompletionAsync(
-            "listener", transferId, path, "queue-early", cancellationToken: TestTimeout());
+            CompletionRequest("listener", transferId, path, "queue-early"), cancellationToken: TestTimeout());
 
         Assert.NotNull(result);
         Assert.Equal(path, result!.LocalPath);
@@ -478,7 +488,7 @@ public sealed class SoulseekTransferCompletionVerificationTest : IDisposable
 
         using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(3));
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => CreateService().WaitForCompletionAsync(
-            "listener", transferId, path, "queue-unknown", cancellationToken: stop.Token));
+            CompletionRequest("listener", transferId, path, "queue-unknown"), cancellationToken: stop.Token));
     }
 
     /// <summary>
@@ -506,7 +516,8 @@ public sealed class SoulseekTransferCompletionVerificationTest : IDisposable
         _client.Transfer = RunningTransfer(transferId, size: 30_000);
 
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => CreateService().WaitForCompletionAsync(
-            "listener", transferId, path, "queue-shutdown", cancellationToken: item.Token, hostStoppingToken: host.Token));
+            CompletionRequest("listener", transferId, path, "queue-shutdown", hostStoppingToken: host.Token),
+            cancellationToken: item.Token));
 
         // slskd keeps fetching, so nothing was cancelled at the far end...
         Assert.Empty(_client.Cancelled);
@@ -539,7 +550,7 @@ public sealed class SoulseekTransferCompletionVerificationTest : IDisposable
         _client.Transfer = RunningTransfer(transferId, size: 30_000);
 
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => CreateService().WaitForCompletionAsync(
-            "listener", transferId, path, "queue-cancelled", cancellationToken: item.Token));
+            CompletionRequest("listener", transferId, path, "queue-cancelled"), cancellationToken: item.Token));
 
         // The reader gave up, so the transfer is stopped at the far end rather than left running unwatched.
         Assert.Contains(transferId, _client.Cancelled);
@@ -559,7 +570,7 @@ public sealed class SoulseekTransferCompletionVerificationTest : IDisposable
         _client.StatusError = new SlskdApiException(401, null, "slskd rejected authentication.");
 
         var error = await Assert.ThrowsAsync<SoulseekTransferMonitoringException>(() =>
-            CreateService().WaitForCompletionAsync("listener", id, path, "queue-monitor-error"));
+            CreateService().WaitForCompletionAsync(CompletionRequest("listener", id, path, "queue-monitor-error")));
 
         Assert.IsType<SlskdApiException>(error.InnerException);
         Assert.False(SoulseekPinnedCandidatePolicy.ShouldSearchAgain(error));
@@ -579,8 +590,9 @@ public sealed class SoulseekTransferCompletionVerificationTest : IDisposable
         var events = new RecordingPublisher();
         _client.Transfer = CompletedTransfer(30_000);
         var result = await CreateService(events).WaitForCompletionAsync(
-            "listener", _client.Transfer.Id!.Value,
-            Path.Join(_stagingDir, "missing.flac"), "queue-remote-success");
+            CompletionRequest(
+                "listener", _client.Transfer.Id!.Value,
+                Path.Join(_stagingDir, "missing.flac"), "queue-remote-success"));
 
         Assert.Null(result);
         Assert.DoesNotContain(events.Downloads, p => p.Stage == SoulseekDownloadStage.Completed);
@@ -616,7 +628,7 @@ public sealed class SoulseekTransferCompletionVerificationTest : IDisposable
         var landing = LandFileAsync();
 
         var result = await CreateService().WaitForCompletionAsync(
-            "listener", transfer.Id.Value, path, "queue-settle");
+            CompletionRequest("listener", transfer.Id.Value, path, "queue-settle"));
         await landing;
 
         Assert.NotNull(result);
@@ -641,7 +653,7 @@ public sealed class SoulseekTransferCompletionVerificationTest : IDisposable
         _client.Transfer = transfer;
 
         var result = await CreateService().WaitForCompletionAsync(
-            "listener", transfer.Id.Value, path, "queue-refused");
+            CompletionRequest("listener", transfer.Id.Value, path, "queue-refused"));
 
         Assert.Null(result);
         Assert.Empty(await CreateRepository().GetSourceClaimsForTransferAsync(transfer.Id.Value));
@@ -654,7 +666,7 @@ public sealed class SoulseekTransferCompletionVerificationTest : IDisposable
         _client.Transfer = RunningTransfer(Guid.NewGuid(), 30_000);
         var path = await ClaimedPathAsync(_client.Transfer.Id!.Value, "queue-active-success", "active-success.flac", 30_000);
         var result = await CreateService(events).WaitForCompletionAsync(
-            "listener", _client.Transfer.Id!.Value, path, "queue-active-success");
+            CompletionRequest("listener", _client.Transfer.Id!.Value, path, "queue-active-success"));
 
         Assert.NotNull(result);
         Assert.Equal(SoulseekDownloadStage.Completed, events.Downloads.Last().Stage);
@@ -704,7 +716,7 @@ public sealed class SoulseekTransferCompletionVerificationTest : IDisposable
         _client.Transfer = CompletedTransfer(size: 30_000);
 
         var transferId = _client.Transfer.Id!.Value;
-        var result = await CreateService().WaitForCompletionAsync("listener", transferId, path, "queue-verify");
+        var result = await CreateService().WaitForCompletionAsync(CompletionRequest("listener", transferId, path, "queue-verify"));
 
         Assert.Null(result);
     }
@@ -718,7 +730,7 @@ public sealed class SoulseekTransferCompletionVerificationTest : IDisposable
         _client.Transfer = CompletedTransfer(size: 30_000_000);
 
         var transferId = _client.Transfer.Id!.Value;
-        var result = await CreateService().WaitForCompletionAsync("listener", transferId, path, "queue-verify");
+        var result = await CreateService().WaitForCompletionAsync(CompletionRequest("listener", transferId, path, "queue-verify"));
 
         Assert.Null(result);
     }
@@ -731,7 +743,7 @@ public sealed class SoulseekTransferCompletionVerificationTest : IDisposable
 
         var transferId = _client.Transfer.Id!.Value;
         var path = await ClaimedPathAsync(transferId, "queue-verify", "slightly-short.flac", 29_800_000, remoteFilename: "track.flac");
-        var result = await CreateService().WaitForCompletionAsync("listener", transferId, path, "queue-verify");
+        var result = await CreateService().WaitForCompletionAsync(CompletionRequest("listener", transferId, path, "queue-verify"));
 
         Assert.NotNull(result);
     }
@@ -754,7 +766,7 @@ public sealed class SoulseekTransferCompletionVerificationTest : IDisposable
 
         var transferId = _client.Transfer.Id!.Value;
         var path = await ClaimedPathAsync(transferId, "queue-verify", "recovered.flac", 30_000, remoteFilename: "recovered.flac");
-        var result = await CreateService().WaitForCompletionAsync("listener", transferId, path, "queue-verify");
+        var result = await CreateService().WaitForCompletionAsync(CompletionRequest("listener", transferId, path, "queue-verify"));
 
         Assert.NotNull(result);
     }
@@ -769,7 +781,7 @@ public sealed class SoulseekTransferCompletionVerificationTest : IDisposable
         _client.Transfer = transfer;
 
         var result = await CreateService()
-            .WaitForCompletionAsync("listener", transfer.Id!.Value, path, "queue-verify");
+            .WaitForCompletionAsync(CompletionRequest("listener", transfer.Id!.Value, path, "queue-verify"));
         Assert.Null(result);
 
         var recorded = await CreateRepository().GetTransferAsync(transfer.Id!.Value, CancellationToken.None);
@@ -785,7 +797,7 @@ public sealed class SoulseekTransferCompletionVerificationTest : IDisposable
         _client.Transfer = transfer;
 
         var path = await ClaimedPathAsync(transfer.Id!.Value, "queue-success", "recorded.flac", 30_000, remoteFilename: "track.flac");
-        await CreateService().WaitForCompletionAsync("listener", transfer.Id!.Value, path, "queue-success");
+        await CreateService().WaitForCompletionAsync(CompletionRequest("listener", transfer.Id!.Value, path, "queue-success"));
 
         var recorded = await CreateRepository().GetTransferAsync(transfer.Id!.Value, CancellationToken.None);
         Assert.NotNull(recorded);
@@ -865,7 +877,7 @@ public sealed class SoulseekTransferCompletionVerificationTest : IDisposable
 
         var transferId = _client.Transfer.Id!.Value;
         var result = await CreateService().WaitForCompletionAsync(
-            "listener", transferId, Path.Join(_stagingDir, "never-arrived.flac"), "queue-vanished");
+            CompletionRequest("listener", transferId, Path.Join(_stagingDir, "never-arrived.flac"), "queue-vanished"));
 
         Assert.Null(result);
 
@@ -899,7 +911,7 @@ public sealed class SoulseekTransferCompletionVerificationTest : IDisposable
         _client.ForgetAfterFirstPoll = true;
 
         var result = await CreateService().WaitForCompletionAsync(
-            "listener", transferId, arrived, "queue-vanished-success");
+            CompletionRequest("listener", transferId, arrived, "queue-vanished-success"));
 
         Assert.NotNull(result);
         var recorded = await CreateRepository().GetTransferAsync(transferId, CancellationToken.None);
@@ -929,7 +941,7 @@ public sealed class SoulseekTransferCompletionVerificationTest : IDisposable
         _client.ThrowAfterFirstPoll = true;
 
         await Assert.ThrowsAnyAsync<Exception>(() => CreateService().WaitForCompletionAsync(
-            "listener", transferId, Path.Join(_stagingDir, "never.flac"), "queue-unresponsive"));
+            CompletionRequest("listener", transferId, Path.Join(_stagingDir, "never.flac"), "queue-unresponsive")));
 
         var recorded = await CreateRepository().GetTransferAsync(transferId, CancellationToken.None);
         Assert.NotNull(recorded);
@@ -970,13 +982,12 @@ public sealed class SoulseekTransferCompletionVerificationTest : IDisposable
         await cancellation.CancelAsync();
 
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => CreateService().WaitForCompletionAsync(
-            "listener",
-            transfer.Id!.Value,
-            Path.Join(_stagingDir, "never-arrived.flac"),
-            "queue-stalled",
-            null,
-            null,
-            cancellation.Token));
+            CompletionRequest(
+                "listener",
+                transfer.Id!.Value,
+                Path.Join(_stagingDir, "never-arrived.flac"),
+                "queue-stalled"),
+            cancellationToken: cancellation.Token));
 
         var recorded = await CreateRepository().GetTransferAsync(transfer.Id!.Value, CancellationToken.None);
         Assert.NotNull(recorded);
@@ -1012,13 +1023,12 @@ public sealed class SoulseekTransferCompletionVerificationTest : IDisposable
         await cancellation.CancelAsync();
 
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => CreateService().WaitForCompletionAsync(
-            "listener",
-            transfer.Id!.Value,
-            arrived,
-            "queue-stalled-success",
-            null,
-            null,
-            cancellation.Token));
+            CompletionRequest(
+                "listener",
+                transfer.Id!.Value,
+                arrived,
+                "queue-stalled-success"),
+            cancellationToken: cancellation.Token));
 
         var recorded = await CreateRepository().GetTransferAsync(transfer.Id!.Value, CancellationToken.None);
         Assert.NotNull(recorded);
@@ -1213,7 +1223,7 @@ public sealed class SoulseekTransferCompletionVerificationTest : IDisposable
         var expected = Path.Join(_stagingDir, "Isabella.flac");
 
         var result = await CreateService().WaitForCompletionAsync(
-            "peer", _client.Transfer.Id!.Value, expected, "queue-root", root);
+            CompletionRequest("peer", _client.Transfer.Id!.Value, expected, "queue-root", root));
 
         Assert.NotNull(result);
         Assert.Equal(actual, result!.LocalPath);
@@ -1229,7 +1239,7 @@ public sealed class SoulseekTransferCompletionVerificationTest : IDisposable
         var actual = CreateUnder(root, "loose.flac", 30_000);
 
         var result = await CreateService().WaitForCompletionAsync(
-            "peer", _client.Transfer.Id!.Value, Path.Join(_stagingDir, "Isabella.flac"), "queue-root", root);
+            CompletionRequest("peer", _client.Transfer.Id!.Value, Path.Join(_stagingDir, "Isabella.flac"), "queue-root", root));
 
         Assert.NotNull(result);
         Assert.Equal(actual, result!.LocalPath);
@@ -1243,7 +1253,7 @@ public sealed class SoulseekTransferCompletionVerificationTest : IDisposable
         _client.Transfer = TransferFor(@"@@peer\Music\incomplete\track.flac", 30_000);
 
         var result = await CreateService().WaitForCompletionAsync(
-            "peer", _client.Transfer.Id!.Value, Path.Join(_stagingDir, "track.flac"), "queue-incomplete", root);
+            CompletionRequest("peer", _client.Transfer.Id!.Value, Path.Join(_stagingDir, "track.flac"), "queue-incomplete", root));
 
         Assert.Null(result);
         Assert.True(File.Exists(incomplete));
@@ -1260,7 +1270,7 @@ public sealed class SoulseekTransferCompletionVerificationTest : IDisposable
             username: "peer", remoteFilename: @"@@peer\Music\Album\shared-mount.flac");
 
         var result = await CreateService().WaitForCompletionAsync(
-            "peer", _client.Transfer.Id!.Value, expected, "queue-shared");
+            CompletionRequest("peer", _client.Transfer.Id!.Value, expected, "queue-shared"));
 
         Assert.NotNull(result);
         Assert.Equal(expected, result!.LocalPath);
@@ -1281,7 +1291,7 @@ public sealed class SoulseekTransferCompletionVerificationTest : IDisposable
         _client.Transfer = TransferFor(remotePath, 30_000);
 
         var result = await CreateService().WaitForCompletionAsync(
-            "peer", _client.Transfer.Id!.Value, Path.Join(_stagingDir, "Isabella.flac"), "queue-escape", root);
+            CompletionRequest("peer", _client.Transfer.Id!.Value, Path.Join(_stagingDir, "Isabella.flac"), "queue-escape", root));
 
         Assert.Null(result);
         Assert.True(File.Exists(decoy), $"The decoy at {decoy} must be left untouched.");
@@ -1305,7 +1315,7 @@ public sealed class SoulseekTransferCompletionVerificationTest : IDisposable
         _client.Transfer = TransferFor(@"@@peer\Album\01 track.flac", 30_000);
 
         var result = await CreateService().WaitForCompletionAsync(
-            "peer", _client.Transfer.Id!.Value, Path.Join(_stagingDir, "Isabella.flac"), "queue-dir", root);
+            CompletionRequest("peer", _client.Transfer.Id!.Value, Path.Join(_stagingDir, "Isabella.flac"), "queue-dir", root));
 
         Assert.Null(result);
     }
@@ -1318,7 +1328,7 @@ public sealed class SoulseekTransferCompletionVerificationTest : IDisposable
         _client.Transfer = TransferFor(@"@@peer\Album\01 track.flac", 30_000);
 
         var result = await CreateService().WaitForCompletionAsync(
-            "peer", _client.Transfer.Id!.Value, Path.Join(_stagingDir, "Isabella.flac"), "queue-unconfigured");
+            CompletionRequest("peer", _client.Transfer.Id!.Value, Path.Join(_stagingDir, "Isabella.flac"), "queue-unconfigured"));
 
         Assert.Null(result);
     }
@@ -1333,7 +1343,7 @@ public sealed class SoulseekTransferCompletionVerificationTest : IDisposable
         _client.Transfer = TransferFor(@"@@peer\Album\short.flac", 30_000_000);
 
         var result = await CreateService().WaitForCompletionAsync(
-            "peer", _client.Transfer.Id!.Value, Path.Join(_stagingDir, "Isabella.flac"), "queue-short", root);
+            CompletionRequest("peer", _client.Transfer.Id!.Value, Path.Join(_stagingDir, "Isabella.flac"), "queue-short", root));
 
         Assert.Null(result);
     }
@@ -1346,7 +1356,7 @@ public sealed class SoulseekTransferCompletionVerificationTest : IDisposable
         _client.Transfer = TransferFor(@"@@peer\Album\empty.flac", 30_000);
 
         var result = await CreateService().WaitForCompletionAsync(
-            "peer", _client.Transfer.Id!.Value, Path.Join(_stagingDir, "Isabella.flac"), "queue-empty", root);
+            CompletionRequest("peer", _client.Transfer.Id!.Value, Path.Join(_stagingDir, "Isabella.flac"), "queue-empty", root));
 
         Assert.Null(result);
     }

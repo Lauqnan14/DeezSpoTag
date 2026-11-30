@@ -209,6 +209,9 @@ public sealed class SoulseekRepository
     // Every write path opens its statement the same way. The leading newline is
     // part of the fragment so each statement below still reads as one block.
     private const string InsertStatementPreamble = "\nINSERT INTO ";
+    private const string UpdateStatementPreamble = "\nUPDATE ";
+    private const string DeleteStatementPreamble = "DELETE FROM ";
+    private const string DeleteBlockStatementPreamble = "\nDELETE FROM ";
 
     /// <summary>
     ///     The claim table's path column, collated to match how the platform compares file names.
@@ -318,8 +321,7 @@ ON CONFLICT(search_id) DO UPDATE SET
         CancellationToken cancellationToken = default)
     {
         await using var connection = await OpenConnectionAsync(cancellationToken);
-        const string sql = @"
-UPDATE " + SearchTable + @"
+        const string sql = UpdateStatementPreamble + SearchTable + @"
 SET is_completed = @completed,
     is_timed_out = @timedOut,
     file_count = @fileCount,
@@ -365,8 +367,7 @@ WHERE search_id = @searchId;";
         CancellationToken cancellationToken = default)
     {
         await using var connection = await OpenConnectionAsync(cancellationToken);
-        const string sql = @"
-UPDATE " + SearchTable + @"
+        const string sql = UpdateStatementPreamble + SearchTable + @"
 SET is_completed = 0,
     is_timed_out = 0,
     file_count = @fileCount,
@@ -438,14 +439,14 @@ ORDER BY started_at_utc DESC;";
         // Failure rows have neither completion nor timeout set; ended_at_utc is common to all terminal paths.
         const string terminal = "ended_at_utc IS NOT NULL AND ended_at_utc < @cutoff";
         await using (var candidates = new SqliteCommand(
-            "DELETE FROM " + CandidateTable + " WHERE search_id IN (SELECT search_id FROM "
+            DeleteStatementPreamble + CandidateTable + " WHERE search_id IN (SELECT search_id FROM "
             + SearchTable + " WHERE " + terminal + ");", connection, transaction))
         {
             candidates.Parameters.AddWithValue("cutoff", Format(olderThanUtc));
             await candidates.ExecuteNonQueryAsync(cancellationToken);
         }
         await using var searches = new SqliteCommand(
-            "DELETE FROM " + SearchTable + " WHERE " + terminal + ";", connection, transaction);
+            DeleteStatementPreamble + SearchTable + " WHERE " + terminal + ";", connection, transaction);
         searches.Parameters.AddWithValue("cutoff", Format(olderThanUtc));
         var deleted = await searches.ExecuteNonQueryAsync(cancellationToken);
         await transaction.CommitAsync(cancellationToken);
@@ -468,7 +469,7 @@ ORDER BY started_at_utc DESC;";
             .BeginTransactionAsync(cancellationToken)
             .ConfigureAwait(false);
 
-        await using (var delete = new SqliteCommand("DELETE FROM " + CandidateTable + " WHERE search_id = @searchId;", connection, transaction))
+        await using (var delete = new SqliteCommand(DeleteStatementPreamble + CandidateTable + " WHERE search_id = @searchId;", connection, transaction))
         {
             delete.Parameters.AddWithValue("searchId", searchId.ToString("D"));
             await delete.ExecuteNonQueryAsync(cancellationToken);
@@ -676,8 +677,7 @@ ORDER BY updated_at_utc DESC;";
         CancellationToken cancellationToken = default)
     {
         await using var connection = await OpenConnectionAsync(cancellationToken);
-        const string sql = @"
-DELETE FROM " + TransferTable + @"
+        const string sql = DeleteBlockStatementPreamble + TransferTable + @"
 WHERE is_terminal = 1
   AND updated_at_utc < @cutoff;";
         await using var command = new SqliteCommand(sql, connection);
@@ -704,8 +704,7 @@ WHERE is_terminal = 1
     public async Task<bool> DeleteTerminalTransferAsync(Guid transferId, CancellationToken cancellationToken = default)
     {
         await using var connection = await OpenConnectionAsync(cancellationToken);
-        const string sql = @"
-DELETE FROM " + TransferTable + @"
+        const string sql = DeleteBlockStatementPreamble + TransferTable + @"
 WHERE transfer_id = @transferId
   AND is_terminal = 1;";
 
@@ -767,8 +766,7 @@ WHERE transfer_id = @transferId
             // operation; the reservation belongs to the operation, so re-taking it is a no-op rather than a
             // conflict. A claim held by any other owner is a real collision and stops everything.
             await using (var reassert = new SqliteCommand(
-                @"
-UPDATE " + SourceClaimTable + @"
+                UpdateStatementPreamble + SourceClaimTable + @"
 SET queue_uuid = @queueUuid,
     username = @username,
     filename = @filename
@@ -881,7 +879,7 @@ VALUES (@path, @ownershipId, @queueUuid, @username, @filename, NULL);",
     public async Task ReleaseSourceClaimsAsync(Guid ownershipId, CancellationToken cancellationToken = default)
     {
         await using var connection = await OpenConnectionAsync(cancellationToken);
-        const string sql = "DELETE FROM " + SourceClaimTable + " WHERE ownership_id = @ownershipId;";
+        const string sql = DeleteStatementPreamble + SourceClaimTable + " WHERE ownership_id = @ownershipId;";
 
         await using var command = new SqliteCommand(sql, connection);
         command.Parameters.AddWithValue("ownershipId", ownershipId.ToString("D"));
@@ -1174,8 +1172,7 @@ ORDER BY cooldown_expires_utc ASC;";
     public async Task<int> DeleteExpiredCooldownsAsync(CancellationToken cancellationToken = default)
     {
         await using var connection = await OpenConnectionAsync(cancellationToken);
-        const string sql = @"
-UPDATE " + PeerStatTable + @"
+        const string sql = UpdateStatementPreamble + PeerStatTable + @"
 SET cooldown_expires_utc = NULL,
     last_failure_reason = NULL,
     updated_at_utc = @now
@@ -1195,7 +1192,9 @@ WHERE cooldown_expires_utc IS NOT NULL
     ///     The claim is one statement so two concurrent requests cannot both start: only a caller whose
     ///     upsert actually lands may rescan, and the running scan's row keeps the outcome it will record.
     /// </remarks>
-    public async Task<bool> RecordShareScanStartedAsync(CancellationToken cancellationToken = default, DateTimeOffset? startedAtUtc = null)
+    public async Task<bool> RecordShareScanStartedAsync(
+        DateTimeOffset? startedAtUtc = null,
+        CancellationToken cancellationToken = default)
     {
         await using var connection = await OpenConnectionAsync(cancellationToken);
         const string sql = InsertStatementPreamble + ShareScanTable + @" (id, is_running, share_count, file_count, started_at_utc)
@@ -1218,8 +1217,8 @@ RETURNING id;";
         int shareCount,
         long fileCount,
         string? error,
-        CancellationToken cancellationToken = default,
-        DateTimeOffset? expectedStartedAtUtc = null)
+        DateTimeOffset? expectedStartedAtUtc = null,
+        CancellationToken cancellationToken = default)
     {
         await using var connection = await OpenConnectionAsync(cancellationToken);
         const string sql = InsertStatementPreamble + ShareScanTable + @" (id, is_running, share_count, file_count, error, started_at_utc, completed_at_utc)

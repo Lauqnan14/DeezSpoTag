@@ -72,85 +72,20 @@ public static class SoulseekQueryMatcher
             return NoMatch;
         }
 
-        var best = NoMatch;
-        foreach (var fieldTokens in new[] { facts.Artist, facts.Title, facts.Album }.Select(Tokens).Where(fieldTokens => fieldTokens.Length != 0))
+        var best = ScoreIdentityFields(queryTokens, facts);
+        if (best == Exact)
         {
-            if (fieldTokens.AsSpan().SequenceEqual(queryTokens))
-            {
-                return Exact;
-            }
+            return Exact;
+        }
 
-            if (ContainsSequence(queryTokens, fieldTokens))
-            {
-                best = Math.Max(best, FieldInsideQuery);
-            }
-
-            if (fieldTokens.Length > queryTokens.Length && ContainsSequence(fieldTokens, queryTokens))
-            {
-                best = Math.Max(best, QueryInsideField);
-            }
-
-            var overlap = OverlapRatio(queryTokens, fieldTokens);
-            if (overlap >= 1.0)
-            {
-                best = Math.Max(best, AllTokensPresent);
-            }
-            else if (overlap >= TokenOverlapFloor)
-            {
-                best = Math.Max(best, Math.Min(TokenOverlapBase + (TokenOverlapSpan * overlap), AllTokensPresent));
-            }
+        if (best == NoMatch)
+        {
+            best = ScoreFolders(queryTokens, filename);
         }
 
         if (best > NoMatch)
         {
             return Math.Round(best, 4);
-        }
-
-        // A Soulseek path is a series of folders around the file, and the common layout puts the artist and
-        // the album in those folders rather than in the filename:
-        //
-        //     @@akkia\Massive Attack - Mezzanine (20th Anniversary Deluxe Edition) (Remastered 2018)\CD 1\03 - Teardrop.flac
-        //
-        // The parser reads only the filename, so it recovers the title "Teardrop" and nothing else, and the
-        // query "Massive Attack Mezzanine" scored 0 against it. That folder is plainly about Massive Attack
-        // and plainly about Mezzanine, and the file is plainly the right one - so the whole release was
-        // reported as one match in eleven. Peers who repeat the artist and album inside every filename were
-        // unaffected, which is why the same album scored 19/19 on one peer and 1/11 on another.
-        //
-        // So the folders are graded on the same ladder as the names. Exact is deliberately not awarded here:
-        // a folder that happens to equal the query is good evidence, but it is not a recovered identity the
-        // way a parsed artist or title is, and nothing downstream should treat it as one.
-        foreach (var folderTokens in FoldersOf(filename).Select(Tokens))
-        {
-            if (folderTokens.Length == 0)
-            {
-                continue;
-            }
-
-            if (ContainsSequence(queryTokens, folderTokens))
-            {
-                best = Math.Max(best, FieldInsideQuery);
-            }
-
-            if (folderTokens.Length > queryTokens.Length && ContainsSequence(folderTokens, queryTokens))
-            {
-                best = Math.Max(best, QueryInsideField);
-            }
-
-            var folderOverlap = OverlapRatio(queryTokens, folderTokens);
-            if (folderOverlap >= 1.0)
-            {
-                best = Math.Max(best, AllTokensPresent);
-            }
-            else if (folderOverlap >= TokenOverlapFloor)
-            {
-                best = Math.Max(best, Math.Min(TokenOverlapBase + (TokenOverlapSpan * folderOverlap), AllTokensPresent));
-            }
-
-            if (best >= AllTokensPresent)
-            {
-                break;
-            }
         }
 
         if (best > NoMatch)
@@ -167,6 +102,79 @@ public static class SoulseekQueryMatcher
         }
 
         return NoMatch;
+    }
+
+    /// <summary>Grades the parsed artist, title and album, returning early only for an exact identity.</summary>
+    private static double ScoreIdentityFields(string[] queryTokens, SoulseekFilenameFacts facts)
+    {
+        var best = NoMatch;
+        foreach (var fieldTokens in new[] { facts.Artist, facts.Title, facts.Album }
+                     .Select(Tokens)
+                     .Where(fieldTokens => fieldTokens.Length != 0))
+        {
+            if (fieldTokens.AsSpan().SequenceEqual(queryTokens))
+            {
+                return Exact;
+            }
+
+            best = Math.Max(best, ScorePartialTokens(queryTokens, fieldTokens));
+        }
+
+        return best;
+    }
+
+    /// <summary>
+    ///     Grades the folders around a file when no parsed identity matched.
+    /// </summary>
+    /// <remarks>
+    ///     A common share layout puts the artist and album in folders rather than in the filename. Exact is
+    ///     deliberately not awarded here: a folder is useful evidence, but it is not a recovered identity.
+    /// </remarks>
+    private static double ScoreFolders(string[] queryTokens, string? filename)
+    {
+        var best = NoMatch;
+        foreach (var folderTokens in FoldersOf(filename).Select(Tokens))
+        {
+            if (folderTokens.Length == 0)
+            {
+                continue;
+            }
+
+            best = Math.Max(best, ScorePartialTokens(queryTokens, folderTokens));
+            if (best >= AllTokensPresent)
+            {
+                break;
+            }
+        }
+
+        return best;
+    }
+
+    /// <summary>The shared non-exact grading ladder for a parsed field or a parent folder.</summary>
+    private static double ScorePartialTokens(string[] queryTokens, string[] fieldTokens)
+    {
+        var best = NoMatch;
+        if (ContainsSequence(queryTokens, fieldTokens))
+        {
+            best = FieldInsideQuery;
+        }
+
+        if (fieldTokens.Length > queryTokens.Length && ContainsSequence(fieldTokens, queryTokens))
+        {
+            best = Math.Max(best, QueryInsideField);
+        }
+
+        var overlap = OverlapRatio(queryTokens, fieldTokens);
+        if (overlap >= 1.0)
+        {
+            best = Math.Max(best, AllTokensPresent);
+        }
+        else if (overlap >= TokenOverlapFloor)
+        {
+            best = Math.Max(best, Math.Min(TokenOverlapBase + (TokenOverlapSpan * overlap), AllTokensPresent));
+        }
+
+        return best;
     }
 
     /// <summary>

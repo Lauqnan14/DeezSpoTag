@@ -42,9 +42,6 @@ public sealed class SoulseekResultScoringService : ISoulseekResultScoringService
     /// <summary>Noise that is merely untidy rather than disqualifying, scored but not rejected.</summary>
     private const double SoftNoiseScorePenalty = 0.04;
 
-    /// <summary>Noise that disqualifies an automated download outright.</summary>
-    private const double AutomatedNoiseScoreCeiling = 0.5;
-
     /// <summary>Minimum score an automated candidate must reach.</summary>
     private const double AutomatedMinimumScore = 0.55;
 
@@ -66,8 +63,8 @@ public sealed class SoulseekResultScoringService : ISoulseekResultScoringService
         SoulseekSearchMode mode = SoulseekSearchMode.Manual,
         IReadOnlyList<string>? allowedQualities = null,
         bool? allowUnknownQuality = null,
-        CancellationToken cancellationToken = default,
-        string? requiredQualityCode = null)
+        string? requiredQualityCode = null,
+        CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(target);
         ArgumentNullException.ThrowIfNull(raw);
@@ -95,7 +92,12 @@ public sealed class SoulseekResultScoringService : ISoulseekResultScoringService
         // files costs ten database reads, and re-scoring the accumulated set on every poll tick multiplies
         // that by the number of ticks.
         var cooldowns = await _peerPolicy.GetCooldownsAsync(cancellationToken).ConfigureAwait(false);
-
+        var context = new ScoringContext(
+            permittedQualities,
+            unknownAllowed,
+            requestedCode,
+            settings,
+            cooldowns);
         var results = new List<SoulseekCandidate>(raw.Count);
 
         foreach (var candidate in raw)
@@ -105,15 +107,20 @@ public sealed class SoulseekResultScoringService : ISoulseekResultScoringService
                 target,
                 candidate,
                 mode,
-                permittedQualities,
-                unknownAllowed,
-                requestedCode,
-                settings,
-                cooldowns,
+                context,
                 cancellationToken).ConfigureAwait(false));
         }
 
-        return OrderPeersWithinQualities(results).ToList();
+        var ordered = OrderPeersWithinQualities(results).ToList();
+        if (_logger.IsEnabled(LogLevel.Debug))
+        {
+            _logger.LogDebug(
+                "Scored {CandidateCount} Soulseek candidate(s) in {Mode} mode.",
+                ordered.Count,
+                mode);
+        }
+
+        return ordered;
     }
 
     private static IEnumerable<SoulseekCandidate> OrderPeersWithinQualities(IEnumerable<SoulseekCandidate> candidates)
@@ -143,11 +150,7 @@ public sealed class SoulseekResultScoringService : ISoulseekResultScoringService
         SoulseekSearchTarget target,
         SoulseekRawCandidate raw,
         SoulseekSearchMode mode,
-        IReadOnlySet<string> permittedQualities,
-        bool unknownAllowed,
-        string requestedCode,
-        SoulseekDownloadSettings settings,
-        IReadOnlyList<(string Username, DateTimeOffset CooldownExpiresUtc)> cooldowns,
+        ScoringContext context,
         CancellationToken cancellationToken)
     {
         var quality = SoulseekQuality.Normalize(
@@ -160,7 +163,7 @@ public sealed class SoulseekResultScoringService : ISoulseekResultScoringService
         SoulseekCandidate Reject(string reason, double score = 0)
             => new(raw, quality.Code, quality.Label, quality.TierValue, quality.CanonicalRank, score, 0, false, reason);
 
-        if (SoulseekPeerPolicyService.IsBlockedUser(raw.Username, settings))
+        if (SoulseekPeerPolicyService.IsBlockedUser(raw.Username, context.Settings))
         {
             return Reject("blocked_user");
         }
@@ -184,30 +187,19 @@ public sealed class SoulseekResultScoringService : ISoulseekResultScoringService
             return Reject("filename_noise");
         }
 
-        var peerDecision = await _peerPolicy.EvaluateAsync(raw, cooldowns, cancellationToken).ConfigureAwait(false);
+        var peerDecision = await _peerPolicy.EvaluateAsync(raw, context.Cooldowns, cancellationToken).ConfigureAwait(false);
         if (!peerDecision.Accepted)
         {
             return Reject(peerDecision.Reason ?? "peer_rejected");
         }
 
-        if (quality.IsUnknown && !unknownAllowed)
+        var qualityRejection = QualityRejectionReason(quality, context);
+        if (qualityRejection is not null)
         {
-            return Reject("unknown_quality");
+            return Reject(qualityRejection);
         }
 
-        if (!quality.IsUnknown
-            && !permittedQualities.Contains(quality.Code, StringComparer.OrdinalIgnoreCase))
-        {
-            return Reject("quality_not_allowed");
-        }
-
-        if (quality.IsUnknown && unknownAllowed
-            && !permittedQualities.Contains(SoulseekQualityInfo.UnknownCode, StringComparer.OrdinalIgnoreCase))
-        {
-            return Reject("quality_not_allowed");
-        }
-
-        if (!SatisfiesRequestedQuality(quality, requestedCode, raw.BitrateKbps))
+        if (!SatisfiesRequestedQuality(quality, context.RequestedCode, raw.BitrateKbps))
         {
             return Reject("below_requested_quality");
         }
@@ -218,7 +210,7 @@ public sealed class SoulseekResultScoringService : ISoulseekResultScoringService
             return Reject(identity.Reason);
         }
 
-        var score = ComputeScore(identity.Score, quality, raw, facts, mode, unknownAllowed);
+        var score = ComputeScore(identity.Score, quality, raw, facts, mode, context.UnknownAllowed);
 
         if (mode == SoulseekSearchMode.Automated && score < AutomatedMinimumScore)
         {
@@ -234,6 +226,35 @@ public sealed class SoulseekResultScoringService : ISoulseekResultScoringService
             score,
             SoulseekFilenameParser.IdentityConfidence(facts),
             Accepted: true);
+    }
+
+    private sealed record ScoringContext(
+        IReadOnlySet<string> PermittedQualities,
+        bool UnknownAllowed,
+        string RequestedCode,
+        SoulseekDownloadSettings Settings,
+        IReadOnlyList<(string Username, DateTimeOffset CooldownExpiresUtc)> Cooldowns);
+
+    private static string? QualityRejectionReason(SoulseekQualityInfo quality, ScoringContext context)
+    {
+        if (quality.IsUnknown && !context.UnknownAllowed)
+        {
+            return "unknown_quality";
+        }
+
+        if (!quality.IsUnknown
+            && !context.PermittedQualities.Contains(quality.Code, StringComparer.OrdinalIgnoreCase))
+        {
+            return "quality_not_allowed";
+        }
+
+        if (quality.IsUnknown
+            && !context.PermittedQualities.Contains(SoulseekQualityInfo.UnknownCode, StringComparer.OrdinalIgnoreCase))
+        {
+            return "quality_not_allowed";
+        }
+
+        return null;
     }
 
     /// <summary>

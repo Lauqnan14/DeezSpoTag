@@ -67,6 +67,14 @@ public static class SoulseekQuality
     private const int Mp3AcceptableBitrateThresholdKbps = 128;
     private const int HiResBitDepth = 24;
 
+    private const string FlacHiResLosslessCode = "FLAC_HI_RES_LOSSLESS";
+    private const string FlacHiResCode = "FLAC_HI_RES";
+    private const string FlacCode = "FLAC";
+    private const string Mp3320Code = "MP3_320";
+    private const string Mp3256Code = "MP3_256";
+    private const string Mp3192Code = "MP3_192";
+    private const string Mp3128Code = "MP3_128";
+
     /// <summary>
     ///     The Soulseek code for lossless, and the label shown when nothing could be determined.
     /// </summary>
@@ -90,10 +98,10 @@ public static class SoulseekQuality
     /// </remarks>
     public static int? LossyBitrateFloor(string? code) => NormalizeCode(code) switch
     {
-        "MP3_320" => 320,
-        "MP3_256" => 256,
-        "MP3_192" => 192,
-        "MP3_128" => 128,
+        Mp3320Code => 320,
+        Mp3256Code => 256,
+        Mp3192Code => 192,
+        Mp3128Code => 128,
         _ => null
     };
 
@@ -110,14 +118,14 @@ public static class SoulseekQuality
     public static IReadOnlyList<string> KnownCodes { get; } =
     [
         SoulseekQualityInfo.UnknownCode,
-        "FLAC_HI_RES_LOSSLESS",
-        "FLAC_HI_RES",
-        "FLAC",
+        FlacHiResLosslessCode,
+        FlacHiResCode,
+        FlacCode,
         LosslessCode,
-        "MP3_320",
-        "MP3_256",
-        "MP3_192",
-        "MP3_128"
+        Mp3320Code,
+        Mp3256Code,
+        Mp3192Code,
+        Mp3128Code
     ];
 
     /// <summary>
@@ -189,14 +197,14 @@ public static class SoulseekQuality
 
         return normalized switch
         {
-            "FLAC_HI_RES_LOSSLESS" => Tiered("FLAC_HI_RES_LOSSLESS", "Max Hi-Res (24-bit/192kHz)", QualityCatalog.MaxHiRes192),
-            "FLAC_HI_RES" => Tiered("FLAC_HI_RES", "Hi-Res (24-bit/96kHz)", QualityCatalog.HiRes96),
-            "FLAC" => Tiered("FLAC", "FLAC", QualityCatalog.Flac),
+            FlacHiResLosslessCode => Tiered(FlacHiResLosslessCode, "Max Hi-Res (24-bit/192kHz)", QualityCatalog.MaxHiRes192),
+            FlacHiResCode => Tiered(FlacHiResCode, "Hi-Res (24-bit/96kHz)", QualityCatalog.HiRes96),
+            FlacCode => Tiered(FlacCode, "FLAC", QualityCatalog.Flac),
             LosslessCode => Lossless(".flac", bitDepth, sampleRateHz),
-            "MP3_320" => Mp3Tiered("MP3_320", "MP3 320 kbps", QualityCatalog.Mp3_320),
-            "MP3_256" => Mp3Tiered("MP3_256", "MP3 256 kbps", QualityCatalog.Mp3_320),
-            "MP3_192" => Mp3Tiered("MP3_192", "MP3 192 kbps", QualityCatalog.Mp3_320),
-            "MP3_128" => Mp3Tiered("MP3_128", "MP3 128 kbps", QualityCatalog.Mp3_128),
+            Mp3320Code => Mp3Tiered(Mp3320Code, "MP3 320 kbps", QualityCatalog.Mp3_320),
+            Mp3256Code => Mp3Tiered(Mp3256Code, "MP3 256 kbps", QualityCatalog.Mp3_320),
+            Mp3192Code => Mp3Tiered(Mp3192Code, "MP3 192 kbps", QualityCatalog.Mp3_320),
+            Mp3128Code => Mp3Tiered(Mp3128Code, "MP3 128 kbps", QualityCatalog.Mp3_128),
             _ => Unknown()
         };
     }
@@ -226,14 +234,14 @@ public static class SoulseekQuality
 
         return tier.Value switch
         {
-            QualityCatalog.MaxHiRes192 => "FLAC_HI_RES_LOSSLESS",
-            QualityCatalog.HiRes96 => "FLAC_HI_RES",
-            QualityCatalog.CdLossless or QualityCatalog.Flac => "FLAC",
+            QualityCatalog.MaxHiRes192 => FlacHiResLosslessCode,
+            QualityCatalog.HiRes96 => FlacHiResCode,
+            QualityCatalog.CdLossless or QualityCatalog.Flac => FlacCode,
 
             // ALAC is lossless here, so it asks for the same generic code WAV and APE ask for.
             QualityCatalog.Alac => LosslessCode,
-            QualityCatalog.Mp3_320 or QualityCatalog.Mp3_96 => "MP3_320",
-            QualityCatalog.Mp3_128 => "MP3_128",
+            QualityCatalog.Mp3_320 or QualityCatalog.Mp3_96 => Mp3320Code,
+            QualityCatalog.Mp3_128 => Mp3128Code,
             _ => null
         };
     }
@@ -242,7 +250,7 @@ public static class SoulseekQuality
     ///     Returns a value indicating whether the code is a lossless request.
     /// </summary>
     public static bool IsLosslessCode(string? code)
-        => NormalizeCode(code) is "FLAC_HI_RES_LOSSLESS" or "FLAC_HI_RES" or "FLAC" or LosslessCode;
+        => NormalizeCode(code) is FlacHiResLosslessCode or FlacHiResCode or FlacCode or LosslessCode;
 
     /// <summary>
     ///     Returns a value indicating whether the code names an explicitly unknown quality.
@@ -263,9 +271,9 @@ public static class SoulseekQuality
             ? LosslessCode
             : hiResTier switch
             {
-                QualityCatalog.MaxHiRes192 => "FLAC_HI_RES_LOSSLESS",
-                QualityCatalog.HiRes96 => "FLAC_HI_RES",
-                _ => "FLAC"
+                QualityCatalog.MaxHiRes192 => FlacHiResLosslessCode,
+                QualityCatalog.HiRes96 => FlacHiResCode,
+                _ => FlacCode
             };
 
         string tier;
@@ -326,9 +334,9 @@ public static class SoulseekQuality
         {
             return code switch
             {
-                "FLAC" => "FLAC",
-                "FLAC_HI_RES" => "Hi-Res FLAC",
-                "FLAC_HI_RES_LOSSLESS" => "Max Hi-Res FLAC",
+                FlacCode => "FLAC",
+                FlacHiResCode => "Hi-Res FLAC",
+                FlacHiResLosslessCode => "Max Hi-Res FLAC",
                 _ => "Lossless"
             };
         }
@@ -353,13 +361,28 @@ public static class SoulseekQuality
             return Unknown();
         }
 
-        var (code, tier) = kbps >= Mp3HighBitrateThresholdKbps
-            ? ("MP3_320", QualityCatalog.Mp3_320)
-            : kbps >= Mp3MediumBitrateThresholdKbps
-                ? ("MP3_256", QualityCatalog.Mp3_320)
-                : kbps >= Mp3LowBitrateThresholdKbps
-                    ? ("MP3_192", QualityCatalog.Mp3_320)
-                    : ("MP3_128", QualityCatalog.Mp3_128);
+        string code;
+        string tier;
+        if (kbps >= Mp3HighBitrateThresholdKbps)
+        {
+            code = Mp3320Code;
+            tier = QualityCatalog.Mp3_320;
+        }
+        else if (kbps >= Mp3MediumBitrateThresholdKbps)
+        {
+            code = Mp3256Code;
+            tier = QualityCatalog.Mp3_320;
+        }
+        else if (kbps >= Mp3LowBitrateThresholdKbps)
+        {
+            code = Mp3192Code;
+            tier = QualityCatalog.Mp3_320;
+        }
+        else
+        {
+            code = Mp3128Code;
+            tier = QualityCatalog.Mp3_128;
+        }
 
         return Mp3Tiered(code, $"MP3 {kbps} kbps", tier);
     }

@@ -56,16 +56,30 @@ public static class SoulseekServiceExtensions
         services.AddSingleton<ISoulseekPeerPolicyService, SoulseekPeerPolicyService>();
         services.AddSingleton<ISoulseekResultScoringService, SoulseekResultScoringService>();
         services.AddSingleton<ISoulseekSearchService>(sp => new SoulseekSearchService(
-            sp.GetRequiredService<ISlskdClient>(),
-            sp.GetRequiredService<ISoulseekCredentialProvider>(),
-            sp.GetRequiredService<ISoulseekConnectionService>(),
-            sp.GetRequiredService<ISoulseekResultScoringService>(),
-            sp.GetRequiredService<SoulseekSettingsService>(),
-            sp.GetRequiredService<SoulseekRepository>(),
-            sp.GetRequiredService<ILogger<SoulseekSearchService>>(),
-            sp.GetRequiredService<ISoulseekRealtimePublisher>()));
+            new SoulseekSearchService.Dependencies
+            {
+                Client = sp.GetRequiredService<ISlskdClient>(),
+                Credentials = sp.GetRequiredService<ISoulseekCredentialProvider>(),
+                Connection = sp.GetRequiredService<ISoulseekConnectionService>(),
+                Scoring = sp.GetRequiredService<ISoulseekResultScoringService>(),
+                Settings = sp.GetRequiredService<SoulseekSettingsService>(),
+                Repository = sp.GetRequiredService<SoulseekRepository>(),
+                Logger = sp.GetRequiredService<ILogger<SoulseekSearchService>>(),
+                Realtime = sp.GetRequiredService<ISoulseekRealtimePublisher>()
+            }));
         services.AddSingleton<ISoulseekTransferService, SoulseekTransferService>();
-        services.AddSingleton<ISoulseekDownloadService, SoulseekDownloadService>();
+        services.AddSingleton<ISoulseekDownloadService>(sp => new SoulseekDownloadService(
+            new SoulseekDownloadService.Dependencies
+            {
+                Search = sp.GetRequiredService<ISoulseekSearchService>(),
+                Transfer = sp.GetRequiredService<ISoulseekTransferService>(),
+                Credentials = sp.GetRequiredService<ISoulseekCredentialProvider>(),
+                PeerPolicy = sp.GetRequiredService<ISoulseekPeerPolicyService>(),
+                Scoring = sp.GetRequiredService<ISoulseekResultScoringService>(),
+                Repository = sp.GetRequiredService<SoulseekRepository>(),
+                Logger = sp.GetRequiredService<ILogger<SoulseekDownloadService>>(),
+                Connection = sp.GetRequiredService<ISoulseekConnectionService>()
+            }));
         services.AddSingleton<ISoulseekShareService, SoulseekShareService>();
 
         // Housekeeping rides the existing queue loop through the generic maintenance hook, so no per-engine

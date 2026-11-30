@@ -56,7 +56,6 @@
         resultFilter: '',
         resultSort: 'match',
         batchBusy: false,
-        batchOutcome: null,
 
         // Where a queued file should land. A Soulseek candidate is not a library track until the reader says
         // where it goes, and the destinations are the app's own stereo folders rather than a path typed here,
@@ -655,7 +654,6 @@
         // asked about.
         releaseRowById.clear();
         state.batchBusy = false;
-        state.batchOutcome = null;
         // The previous search's artwork belongs to the previous search. Leaving it up would caption a new
         // release with the old one's cover, which is worse than showing the placeholder.
         state.coverUrl = '';
@@ -1518,11 +1516,6 @@
                 : `${sidecars.length} file${sidecars.length === 1 ? '' : 's'} selected`;
             setText('soulseek-selection-summary', `${trackText}${releaseText}${peerText}`);
         }
-
-        const outcome = state.batchOutcome;
-        setText('soulseek-batch-outcome', outcome
-            ? `${outcome.queued} queued · ${outcome.skipped} skipped · ${outcome.failed} failed${outcome.message ? ` · ${outcome.message}` : ''}`
-            : '');
     }
 
     /**
@@ -1875,7 +1868,6 @@
             if (checked) selection.add(String(file.id));
             else selection.delete(String(file.id));
         }
-        state.batchOutcome = null;
         renderGroups();
         renderPanel();
     }
@@ -1890,7 +1882,6 @@
         const selection = currentSelection();
         if (checked) selection.add(String(file.id));
         else selection.delete(String(file.id));
-        state.batchOutcome = null;
         renderGroups();
         renderPanel();
     }
@@ -2612,6 +2603,70 @@
      *     panel deliberately shows no progress of its own, so it never becomes a second source of truth.
      * </p>
      */
+    // One queue-outcome message system for the whole tab: structured results go to the shared
+    // presenter and nothing here classifies or words a queue outcome of its own.
+    function presentSoulseekQueueResults(outcomes) {
+        const client = global.DeezSpoTagDownload;
+        if (client && typeof client.presentQueueResults === 'function') {
+            client.presentQueueResults(outcomes, {
+                engine: 'soulseek',
+                sourceService: 'soulseek',
+                linkType: 'soulseek'
+            });
+        }
+    }
+    function soulseekBatchOutcomes(response, results) {
+        const entries = Array.isArray(results) ? results : [];
+        const outcomes = [];
+        entries.forEach((entry) => {
+            if (!entry || typeof entry !== 'object') return;
+            if (entry.status === 'queued') {
+                // Only the queue UUIDs returned by the server confirm admission. A status flag on
+                // its own is not an identifier and must not be turned into a fabricated one.
+                const uuids = Array.isArray(entry.queueUuids)
+                    ? entry.queueUuids
+                    : (Array.isArray(entry.queued) ? entry.queued : []);
+                const valid = uuids.filter((id) => typeof id === 'string' && id.trim().length > 0);
+                if (valid.length > 0) {
+                    outcomes.push({ queued: valid });
+                } else {
+                    outcomes.push({ pending: 1, message: 'Queue admission was not confirmed.' });
+                }
+                return;
+            }
+            if (entry.status === 'skipped') {
+                outcomes.push({
+                    skipped: 1,
+                    reasonCodes: entry.reasonCodes || [],
+                    message: entry.message || ''
+                });
+                return;
+            }
+            outcomes.push({
+                failed: 1,
+                reasonCodes: entry.reasonCodes || [],
+                message: entry.message || ''
+            });
+        });
+        if (outcomes.length > 0) {
+            return outcomes;
+        }
+
+        // No per-file results: a sidecar-only selection admits no audio item, and a counter-only
+        // response has no identifiers to confirm admission, so it is reported as pending.
+        const queuedCount = Math.max(0, Number(response && response.queued) || 0);
+        const skippedCount = Math.max(0, Number(response && response.skipped) || 0);
+        const failedCount = Math.max(0, Number(response && response.failed) || 0);
+        if (queuedCount + skippedCount + failedCount === 0) {
+            return [{ skipped: 1, message: 'No audio file was queued.' }];
+        }
+        return [{
+            pending: queuedCount,
+            skipped: skippedCount,
+            failed: failedCount
+        }];
+    }
+
     async function queueCandidate(encodedId) {
         const candidate = state.byId.get(decodeURIComponent(encodedId));
         if (!candidate || candidate.accepted === false || !isCandidateEnabled(candidate)) return;
@@ -2700,9 +2755,8 @@
                 }
             });
 
-            state.statusText = result && result.success
-                ? `Queued ${artist} - ${title} from ${candidate.username || 'a peer'}. Progress appears in the Downloads tab.`
-                : ((result && result.message) || 'Download was not queued.');
+            // The shared client already presented the queue outcome. This panel keeps only its own
+            // search/selection state, never a second queue-confirmation message.
         } catch (error) {
             state.statusText = error.message;
             notifier.notify(error.message || 'Download failed', 'error');
@@ -2761,7 +2815,6 @@
         }
 
         state.batchBusy = true;
-        state.batchOutcome = null;
         renderPanel();
         try {
             const response = await request('/downloads/queue-batch', {
@@ -2793,16 +2846,11 @@
                 // reader can see it and retry rather than silently losing the pick.
                 selection.delete(String(file.id));
             }
-
-            const firstFailure = responseResults.find((result) => result.status !== 'queued' && result.message);
-            state.batchOutcome = {
-                queued: accepted ? 1 : 0,
-                skipped: accepted ? 0 : 1,
-                failed: accepted ? 0 : 1,
-                message: firstFailure ? String(firstFailure.message) : ''
-            };
+            // A single sidecar-only submission still has one audio-queue answer from the server; the
+            // sidecar itself is never counted as an audio queue item.
+            presentSoulseekQueueResults(soulseekBatchOutcomes(response, responseResults));
         } catch (error) {
-            state.batchOutcome = { queued: 0, skipped: 0, failed: 1, message: error.message || '' };
+            presentSoulseekQueueResults([{ failed: 1, message: error.message || '' }]);
             state.statusText = error.message;
             renderStatus();
         } finally {
@@ -2823,14 +2871,12 @@
         if (releases.length === 0 || (files.length === 0 && sidecars.length === 0) || !destinationFolderId) return;
 
         state.batchBusy = true;
-        state.batchOutcome = null;
         renderPanel();
 
         // One request per release, because the endpoint names exactly one peer and one remote directory and
         // re-checks every path against the folder that was actually browsed. A selection spanning two peers
         // is therefore two requests, and a release that fails does not abandon the ones after it.
-        const totals = { queued: 0, skipped: 0, failed: 0 };
-        let firstMessage = '';
+        const outcomes = [];
         try {
             for (const release of releases) {
                 const selection = state.albumSelections.get(release.key);
@@ -2887,27 +2933,25 @@
                         }
                     }
 
-                    totals.queued += Number(response && response.queued) || 0;
-                    totals.skipped += Number(response && response.skipped) || 0;
-                    totals.failed += Number(response && response.failed) || 0;
-                    if (!firstMessage) {
-                        const failure = responseResults.find((result) => result.status !== 'queued' && result.message);
-                        if (failure) firstMessage = String(failure.message);
-                    }
+                    // Only per-file results count as audio queue entries; a ticked cover or lyrics
+                    // sidecar never inflates the audio count.
+                    outcomes.push(...soulseekBatchOutcomes(response, responseResults));
                 } catch (releaseError) {
                     // One release failing is reported and the rest still go, rather than stranding the picks
                     // the reader made for other albums behind it. A release that held only a ticked cover or
                     // lyrics file is counted by what was actually ticked, so a failure there does not report
                     // itself as "0 failed".
                     const tickedHere = release.files.length + (release.sidecars || []).length;
-                    totals.failed += Math.max(tickedHere, 1);
-                    if (!firstMessage) firstMessage = releaseError.message || '';
+                    outcomes.push({ failed: Math.max(tickedHere, 1), message: releaseError.message || '' });
                 }
             }
 
-            state.batchOutcome = { ...totals, message: firstMessage };
+            presentSoulseekQueueResults(outcomes);
         } catch (error) {
-            state.batchOutcome = { queued: 0, skipped: 0, failed: Math.max(files.length + sidecars.length, 1), message: error.message || '' };
+            presentSoulseekQueueResults([{
+                failed: Math.max(files.length + sidecars.length, 1),
+                message: error.message || ''
+            }]);
             state.statusText = error.message;
             renderStatus();
         } finally {

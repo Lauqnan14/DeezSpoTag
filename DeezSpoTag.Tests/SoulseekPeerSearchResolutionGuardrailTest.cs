@@ -1,5 +1,6 @@
 using System;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
 using DeezSpoTag.Services.Apple;
@@ -37,9 +38,9 @@ public sealed class SoulseekPeerSearchResolutionGuardrailTest
     [Fact]
     public void ThePeerSearchSentinelIsSoulseeksOwnResolution()
     {
-        var matches = (bool)IsServiceUrlMatchMethod.Invoke(
+        var matches = Assert.IsType<bool>(IsServiceUrlMatchMethod.Invoke(
             null,
-            [SoulseekQueueItem.PeerSearchResolutionSentinel, SoulseekQueueItem.EngineId])!;
+            [SoulseekQueueItem.PeerSearchResolutionSentinel, SoulseekQueueItem.EngineId]));
 
         Assert.True(
             matches,
@@ -48,11 +49,11 @@ public sealed class SoulseekPeerSearchResolutionGuardrailTest
     }
 
     [Fact]
-    public void TheSentinelIsTheOneTheFallbackServiceActuallyReturns()
+    public async Task TheSentinelIsTheOneTheFallbackServiceActuallyReturns()
     {
         // If the two ever drift, the sentinel stops matching again and Soulseek items go unavailable. The
         // fallback service's own constant is private, so it is compared through the value it produces.
-        var produced = ResolveSoulseekFallbackUrl();
+        var produced = await ResolveSoulseekFallbackUrl();
 
         Assert.Equal(SoulseekQueueItem.PeerSearchResolutionSentinel, produced);
     }
@@ -65,35 +66,36 @@ public sealed class SoulseekPeerSearchResolutionGuardrailTest
     [InlineData("qobuz")]
     public void TheSoulseekSentinelIsNotAnotherEnginesStoreUrl(string engine)
     {
-        var matches = (bool)IsServiceUrlMatchMethod.Invoke(
+        var matches = Assert.IsType<bool>(IsServiceUrlMatchMethod.Invoke(
             null,
-            [SoulseekQueueItem.PeerSearchResolutionSentinel, engine])!;
+            [SoulseekQueueItem.PeerSearchResolutionSentinel, engine]));
 
         Assert.False(matches, "A peer-search sentinel is not a store URL for any catalogue engine.");
     }
 
-    private static string ResolveSoulseekFallbackUrl()
+    private static async Task<string> ResolveSoulseekFallbackUrl()
     {
-        // A Soulseek step is answered before any catalogue is consulted, so the service is built with nothing
-        // injected: if it reaches for a catalogue at all to answer this engine, the test fails loudly.
+        // A Soulseek step is answered before any catalogue is consulted, so the service is built with an
+        // uninitialized catalogue: if it reaches for that dependency, the test fails loudly.
+        var appleCatalog = (AppleMusicCatalogService)RuntimeHelpers.GetUninitializedObject(typeof(AppleMusicCatalogService));
         var service = new EngineFallbackSearchService(
-            new AppleMusicCatalogService(null!, null!, null!, null!),
+            appleCatalog,
             Microsoft.Extensions.Logging.Abstractions.NullLogger<EngineFallbackSearchService>.Instance);
 
-        var result = service.ResolveAsync(new EngineFallbackSearchRequest(
+        var result = await service.ResolveAsync(new EngineFallbackSearchRequest(
             Engine: SoulseekQueueItem.EngineId,
             SourceUrl: string.Empty,
-            SpotifyId: null,
-            AppleId: null,
-            QobuzId: null,
-            TidalId: null,
-            AmazonId: null,
+            SpotifyId: string.Empty,
+            AppleId: string.Empty,
+            QobuzId: string.Empty,
+            TidalId: string.Empty,
+            AmazonId: string.Empty,
             Isrc: null,
             Title: "Roygbiv",
             Artist: "Boards of Canada",
             Album: string.Empty,
             DurationMs: null,
-            DeezerId: null,
+            DeezerId: string.Empty,
             Quality: "FLAC",
             ContentType: "stereo",
             Storefront: "us",
@@ -101,7 +103,7 @@ public sealed class SoulseekPeerSearchResolutionGuardrailTest
             MediaUserToken: null,
             UserCountry: "us",
             FallbackSearchEnabled: true),
-            CancellationToken.None).GetAwaiter().GetResult();
+            CancellationToken.None);
 
         return result.ResolvedUrl ?? string.Empty;
     }

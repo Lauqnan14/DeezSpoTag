@@ -64,28 +64,35 @@ public sealed class SoulseekDownloadService : ISoulseekDownloadService
     private readonly ISoulseekConnectionService? _connection;
     private readonly ILogger<SoulseekDownloadService> _logger;
 
-    /// <summary>Initializes a new instance of the <see cref="SoulseekDownloadService"/> class.</summary>
-    public SoulseekDownloadService(
-        ISoulseekSearchService search,
-        ISoulseekTransferService transfer,
-        ISoulseekCredentialProvider credentials,
-        ISoulseekPeerPolicyService peerPolicy,
-        ISoulseekResultScoringService scoring,
-        SoulseekRepository repository,
-        ILogger<SoulseekDownloadService> logger,
-        ISoulseekConnectionService? connection = null)
+    /// <summary>The services required to search for, transfer and verify a Soulseek download.</summary>
+    public sealed class Dependencies
     {
-        _search = search;
-        _transfer = transfer;
-        _credentials = credentials;
-        _peerPolicy = peerPolicy;
-        _scoring = scoring;
-        _repository = repository;
-        _logger = logger;
+        public required ISoulseekSearchService Search { get; init; }
+        public required ISoulseekTransferService Transfer { get; init; }
+        public required ISoulseekCredentialProvider Credentials { get; init; }
+        public required ISoulseekPeerPolicyService PeerPolicy { get; init; }
+        public required ISoulseekResultScoringService Scoring { get; init; }
+        public required SoulseekRepository Repository { get; init; }
+        public required ILogger<SoulseekDownloadService> Logger { get; init; }
+        public ISoulseekConnectionService? Connection { get; init; }
+    }
+
+    /// <summary>Initializes a new instance of the <see cref="SoulseekDownloadService"/> class.</summary>
+    public SoulseekDownloadService(Dependencies dependencies)
+    {
+        ArgumentNullException.ThrowIfNull(dependencies);
+
+        _search = dependencies.Search;
+        _transfer = dependencies.Transfer;
+        _credentials = dependencies.Credentials;
+        _peerPolicy = dependencies.PeerPolicy;
+        _scoring = dependencies.Scoring;
+        _repository = dependencies.Repository;
+        _logger = dependencies.Logger;
 
         // Optional so a host that registers the engine without the Soulseek network still resolves it. Absent
         // means no eligibility answer, and then the gate below is skipped rather than guessed at.
-        _connection = connection;
+        _connection = dependencies.Connection;
     }
 
     /// <inheritdoc />
@@ -110,6 +117,14 @@ public sealed class SoulseekDownloadService : ISoulseekDownloadService
         // attempt would make the second attempt collide with the first one's own reservation and refuse the download
         // for a reason that has nothing to do with the peer.
         var ownershipId = Guid.NewGuid();
+        var attemptContext = new SoulseekDownloadAttemptContext(
+            request,
+            queueUuid,
+            expectedPath,
+            progress,
+            failedPeers,
+            ownershipId,
+            cancellationToken);
 
         // Only unpinned track requests may search again after a peer failure. A file the reader selected
         // is attempted once; its original failure is returned without substituting another peer or file.
@@ -122,16 +137,7 @@ public sealed class SoulseekDownloadService : ISoulseekDownloadService
             var pinned = requestIsPinned;
             try
             {
-                return await AttemptAsync(
-                        request,
-                        queueUuid,
-                        expectedPath,
-                        progress,
-                        pinned,
-                        failedPeers,
-                        ownershipId,
-                        cancellationToken)
-                    .ConfigureAwait(false);
+                return await AttemptAsync(pinned, attemptContext).ConfigureAwait(false);
             }
             catch (Exception ex) when (!requestIsPinned && SoulseekPinnedCandidatePolicy.ShouldSearchAgain(ex))
             {
@@ -165,29 +171,44 @@ public sealed class SoulseekDownloadService : ISoulseekDownloadService
             }
         }
 
+        throw CreateDeliveryFailure(lastFailure, queueUuid, maximumAttempts, failedPeers);
+    }
+
+    private Exception CreateDeliveryFailure(
+        Exception? lastFailure,
+        string queueUuid,
+        int maximumAttempts,
+        IReadOnlySet<string> failedPeers)
+    {
         // A monitoring failure says the app lost the transfer, not that the network could not supply it. Its
         // message is the diagnosis, so it travels as itself rather than being flattened into the generic line
         // below, which claims every peer was tried and none of them delivered.
         if (lastFailure is SoulseekTransferMonitoringException monitoringFailure)
         {
-            _logger.LogError(
-                monitoringFailure,
-                "Soulseek lost track of the transfer for queue {QueueUuid}.",
-                queueUuid);
-            throw monitoringFailure;
+            if (_logger.IsEnabled(LogLevel.Error))
+            {
+                _logger.LogError(
+                    monitoringFailure,
+                    "Soulseek lost track of the transfer for queue {QueueUuid}.",
+                    queueUuid);
+            }
+            return monitoringFailure;
         }
 
         // The item's error is one line under its title, so it gets one short sentence and no internals. The
         // peers and the transport's words are the diagnosis, so they go to the log here and stay on the item's
         // history, where a reader with a log open can use them.
-        _logger.LogError(
-            lastFailure,
-            "Soulseek could not deliver the file for queue {QueueUuid} after {Attempts} peer attempt(s); peers={Peers}.",
-            queueUuid,
-            maximumAttempts,
-            failedPeers.Count == 0 ? "none identified" : string.Join(", ", failedPeers));
+        if (_logger.IsEnabled(LogLevel.Error))
+        {
+            _logger.LogError(
+                lastFailure,
+                "Soulseek could not deliver the file for queue {QueueUuid} after {Attempts} peer attempt(s); peers={Peers}.",
+                queueUuid,
+                maximumAttempts,
+                failedPeers.Count == 0 ? "none identified" : string.Join(", ", failedPeers));
+        }
 
-        throw new InvalidOperationException("Soulseek could not deliver the file.", lastFailure);
+        return new InvalidOperationException("Soulseek could not deliver the file.", lastFailure);
     }
 
     /// <summary>
@@ -199,6 +220,24 @@ public sealed class SoulseekDownloadService : ISoulseekDownloadService
     ///     into a long search.
     /// </remarks>
     private const int MaxPeerAttempts = 3;
+
+    private sealed record SoulseekDownloadAttemptContext(
+        SoulseekDownloadRequest Request,
+        string QueueUuid,
+        string ExpectedPath,
+        Func<double, double, Task>? Progress,
+        IReadOnlySet<string> ExcludedPeers,
+        Guid OwnershipId,
+        CancellationToken CancellationToken);
+
+    private sealed record SoulseekDownloadCandidate(string Username, string RemotePath, long Size);
+
+    private sealed record SoulseekTransferOwnership(
+        Guid OwnershipId,
+        string QueueUuid,
+        Guid TransferId,
+        SoulseekDownloadCandidate Candidate,
+        string ExpectedPath);
 
     /// <summary>
     ///     The peer named in a transfer failure, so the next attempt knows to avoid it.
@@ -214,220 +253,239 @@ public sealed class SoulseekDownloadService : ISoulseekDownloadService
     ///     One download attempt: resolve a candidate - the reader's file, or a fresh search - and transfer it.
     /// </summary>
     private async Task<SoulseekCompletedFile> AttemptAsync(
-        SoulseekDownloadRequest request,
-        string queueUuid,
-        string expectedPath,
-        Func<double, double, Task>? progress,
         bool pinned,
-        IReadOnlySet<string> excludedPeers,
-        Guid ownershipId,
-        CancellationToken cancellationToken)
+        SoulseekDownloadAttemptContext attempt)
     {
         // Before anything touches the network. A transfer this queue already owns is still running in slskd,
         // or finished and left a file nobody collected, and in both cases the right move is to watch that
         // transfer rather than to search again and start a second one for the same track.
-        var recovered = await FindRecoverableTransferAsync(request, queueUuid, cancellationToken).ConfigureAwait(false);
+        var recovered = await FindRecoverableTransferAsync(
+                attempt.Request, attempt.QueueUuid, attempt.CancellationToken)
+            .ConfigureAwait(false);
         if (recovered is not null)
         {
-            _logger.LogInformation(
-                "Resuming recorded Soulseek transfer {TransferId} for queue {QueueUuid} ({Username}/{Filename}) instead of enqueueing again.",
-                recovered.TransferId,
-                queueUuid,
-                recovered.Username,
-                recovered.Filename);
+            if (_logger.IsEnabled(LogLevel.Information))
+            {
+                _logger.LogInformation(
+                    "Resuming recorded Soulseek transfer {TransferId} for queue {QueueUuid} ({Username}/{Filename}) instead of enqueueing again.",
+                    recovered.TransferId,
+                    attempt.QueueUuid,
+                    recovered.Username,
+                    recovered.Filename);
+            }
 
             return await WatchRecoveredTransferAsync(
-                    request,
-                    queueUuid,
+                    attempt.Request,
+                    attempt.QueueUuid,
                     recovered,
-                    expectedPath,
-                    progress,
-                    cancellationToken)
+                    attempt.ExpectedPath,
+                    attempt.Progress,
+                    attempt.CancellationToken)
                 .ConfigureAwait(false);
         }
 
-        var (username, remotePath, remoteSize) = await ResolveCandidateAsync(
-                request,
-                queueUuid,
+        var candidate = await ResolveCandidateForAttemptAsync(attempt, pinned).ConfigureAwait(false);
+        var transferId = await StartTransferAsync(attempt, candidate).ConfigureAwait(false);
+        return await WaitForTransferAsync(attempt, candidate, transferId).ConfigureAwait(false);
+    }
+
+    private async Task<SoulseekDownloadCandidate> ResolveCandidateForAttemptAsync(
+        SoulseekDownloadAttemptContext attempt,
+        bool pinned)
+    {
+        var candidate = await ResolveCandidateAsync(
+                attempt.Request,
                 ignorePinnedCandidate: !pinned,
-                excludedPeers,
-                cancellationToken)
+                attempt.ExcludedPeers,
+                attempt.CancellationToken)
             .ConfigureAwait(false);
 
         // Re-read durable policy for every new enqueue, including a selection that sat in the queue.
-        // Recovery above is deliberately exempt: it monitors a transfer we already own, not new work.
-        var policy = await _peerPolicy.EvaluateBeforeTransferAsync(username, cancellationToken).ConfigureAwait(false);
-        if (!policy.Accepted || _peerPolicy.IsBlockedFilename(remotePath))
+        // Recovery is deliberately exempt: it monitors a transfer we already own, not new work.
+        var policy = await _peerPolicy
+            .EvaluateBeforeTransferAsync(candidate.Username, attempt.CancellationToken)
+            .ConfigureAwait(false);
+        if (!policy.Accepted || _peerPolicy.IsBlockedFilename(candidate.RemotePath))
         {
             throw new SoulseekTransferException(
-                $"The peer policy refused the transfer: {policy.Reason ?? "blocked_filename_pattern"}.", username);
+                $"The peer policy refused the transfer: {policy.Reason ?? "blocked_filename_pattern"}.", candidate.Username);
         }
 
-        _ = await _credentials.GetCredentialsAsync(cancellationToken).ConfigureAwait(false)
+        _ = await _credentials.GetCredentialsAsync(attempt.CancellationToken).ConfigureAwait(false)
             ?? throw new SoulseekUnavailableException("Soulseek is not configured.");
 
-        // Re-checked here, immediately before the one call that makes slskd fetch something new.
-        //
-        // Reaching this point means no recorded transfer was adopted, so there is nothing to keep monitoring and
-        // no file on disk that this attempt is responsible for. That is what makes it safe to refuse: refusing
-        // here costs nothing that recovery would have saved. Refusing any earlier - before the recovery read, or
-        // in the monitoring loop - would throw away a transfer that is already running.
+        // Re-checked here, immediately before the one call that makes slskd fetch something new. Refusing
+        // earlier would throw away a transfer recovery could have saved; at this point none is owned yet.
         var eligibility = _connection is null
             ? null
-            : await _connection.GetEligibilityAsync(cancellationToken).ConfigureAwait(false);
+            : await _connection.GetEligibilityAsync(attempt.CancellationToken).ConfigureAwait(false);
         if (eligibility is { IsUsable: false })
         {
-            _logger.LogInformation(
-                "Not starting a new Soulseek transfer for queue {QueueUuid}: {Reason}",
-                queueUuid,
-                eligibility.Message);
+            if (_logger.IsEnabled(LogLevel.Information))
+            {
+                _logger.LogInformation(
+                    "Not starting a new Soulseek transfer for queue {QueueUuid}: {Reason}",
+                    attempt.QueueUuid,
+                    eligibility.Message);
+            }
 
             throw new SoulseekLoginRequiredException(eligibility.Message);
         }
 
-        // The ownership id was minted once for the whole operation, so a later peer attempt reserves
-        // the same paths as the same owner rather than colliding with its own earlier reservation.
+        return candidate;
+    }
 
+    private async Task<Guid> StartTransferAsync(
+        SoulseekDownloadAttemptContext attempt,
+        SoulseekDownloadCandidate candidate)
+    {
         // Reserved before anything is asked of the network. The peer file maps to one canonical path under the
-        // shared root, and this attempt may only accept a file at a path it holds: a path that already holds an
-        // unrelated file, or that another operation is filling, is refused here rather than being verified later.
-        var claims = await ReserveSourcePathsAsync(
-                ownershipId,
-                queueUuid,
-                username,
-                remotePath,
-                request.CompletedDownloadsRoot,
-                expectedPath,
-                cancellationToken)
+        // shared root, and this attempt may only accept a file at a path it holds.
+        var claims = await ReserveSourcePathsAsync(attempt, candidate, attempt.CancellationToken)
             .ConfigureAwait(false);
 
-        // Repeated immediately before the one call that makes slskd fetch something new. The first reservation
-        // protects concurrent app attempts, while another process can still put a file here. Checking again
-        // narrows that window, because the reservation
-        // is only worth anything if the path was genuinely empty when the peer was asked to fill it.
-        if (!await PathsAreStillReservableAsync(claims, cancellationToken).ConfigureAwait(false))
+        // The first reservation protects concurrent app attempts; another process can still put a file here.
+        if (!await PathsAreStillReservableAsync(claims, attempt.CancellationToken).ConfigureAwait(false))
         {
-            await ReleaseClaimsAsync(ownershipId, queueUuid, username, remotePath, cancellationToken).ConfigureAwait(false);
+            await ReleaseClaimsAsync(
+                    attempt.OwnershipId, attempt.QueueUuid, candidate.Username, candidate.RemotePath,
+                    attempt.CancellationToken)
+                .ConfigureAwait(false);
             throw new SoulseekTransferMonitoringException(
-                $"Soulseek did not start a transfer for \"{remotePath}\" from {username} on queue {queueUuid}: its destination path was taken before the download could be enqueued.");
+                $"Soulseek did not start a transfer for \"{candidate.RemotePath}\" from {candidate.Username} on queue {attempt.QueueUuid}: its destination path was taken before the download could be enqueued.");
         }
 
-        // slskd answers the enqueue request after a short internal wait, and a slow peer makes it miss that
-        // wait. It then says nothing useful in either of two ways: a server error, or a plain success whose
-        // answer carries no transfer in it. Neither is a refusal - the transfer it created keeps running - so
-        // both converge on the same recovery: read the transfer list and adopt the transfer that is really in
-        // flight. That is what lets the download watch it, report its progress and verify it.
-        Guid? transferId;
+        var transferId = await EnqueueAndAdoptAsync(attempt, candidate).ConfigureAwait(false);
+        if (transferId is null)
+        {
+            // A file at the reserved path cannot be attributed from existence alone. Keep the claim so a
+            // transfer slskd may have started is not duplicated by another attempt.
+            if (_logger.IsEnabled(LogLevel.Warning))
+            {
+                _logger.LogWarning(
+                    "slskd started no identifiable transfer for \"{RemotePath}\" from {Username} on queue {QueueUuid}; keeping the reserved paths so the transfer it may have started is not duplicated.",
+                    candidate.RemotePath,
+                    candidate.Username,
+                    attempt.QueueUuid);
+            }
+
+            throw new SoulseekTransferMonitoringException(
+                $"slskd did not report which transfer was started for \"{candidate.RemotePath}\" from {candidate.Username}, so the reserved paths cannot be safely attached or released.");
+        }
+
+        if (_logger.IsEnabled(LogLevel.Information))
+        {
+            _logger.LogInformation(
+                "Soulseek transfer {TransferId} started for queue {QueueUuid}: {Username}/{RemotePath}.",
+                transferId.Value,
+                attempt.QueueUuid,
+                candidate.Username,
+                candidate.RemotePath);
+        }
+
+        // Attach claims and record ownership before waiting, so completion has evidence from its first poll
+        // and an interrupted run has a transfer row it can resume.
+        var ownership = new SoulseekTransferOwnership(
+            attempt.OwnershipId,
+            attempt.QueueUuid,
+            transferId.Value,
+            candidate,
+            attempt.ExpectedPath);
+        await AttachClaimsAsync(ownership, attempt.CancellationToken).ConfigureAwait(false);
+        await RecordOwnershipAsync(attempt.Request, ownership, attempt.CancellationToken).ConfigureAwait(false);
+        return transferId.Value;
+    }
+
+    private async Task<Guid?> EnqueueAndAdoptAsync(
+        SoulseekDownloadAttemptContext attempt,
+        SoulseekDownloadCandidate candidate)
+    {
+        // slskd can create a transfer and then miss its short enqueue wait. Both a server error and a plain
+        // success without an id therefore converge on adopting the transfer that is really in flight.
         try
         {
-            transferId = await _transfer
-                .EnqueueAsync(username, remotePath, remoteSize, cancellationToken)
+            var transferId = await _transfer
+                .EnqueueAsync(candidate.Username, candidate.RemotePath, candidate.Size, attempt.CancellationToken)
                 .ConfigureAwait(false);
+            if (transferId is not null)
+            {
+                return transferId;
+            }
 
-            if (transferId is null)
+            if (_logger.IsEnabled(LogLevel.Information))
             {
                 _logger.LogInformation(
                     "slskd enqueued \"{RemotePath}\" from {Username} for queue {QueueUuid} without reporting a transfer; looking for one it already started.",
-                    remotePath,
-                    username,
-                    queueUuid);
-
-                transferId = await AdoptStartedTransferAsync(username, remotePath, queueUuid, cancellationToken)
-                    .ConfigureAwait(false);
+                    candidate.RemotePath,
+                    candidate.Username,
+                    attempt.QueueUuid);
             }
+
+            return await AdoptStartedTransferAsync(
+                    candidate.Username, candidate.RemotePath, attempt.QueueUuid, attempt.CancellationToken)
+                .ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is not OperationCanceledException and not SoulseekUnavailableException)
         {
-            _logger.LogWarning(
-                ex,
-                "slskd could not confirm a transfer for queue {QueueUuid}; looking for one it already started.",
-                queueUuid);
+            if (_logger.IsEnabled(LogLevel.Warning))
+            {
+                _logger.LogWarning(
+                    ex,
+                    "slskd could not confirm a transfer for queue {QueueUuid}; looking for one it already started.",
+                    attempt.QueueUuid);
+            }
 
-            transferId = await AdoptStartedTransferAsync(username, remotePath, queueUuid, cancellationToken)
+            var adopted = await AdoptStartedTransferAsync(
+                    candidate.Username, candidate.RemotePath, attempt.QueueUuid, attempt.CancellationToken)
                 .ConfigureAwait(false);
-            if (transferId is null)
+            if (adopted is null)
             {
                 if (ex is SoulseekTransferException) throw;
                 throw new SoulseekTransferMonitoringException(
                     "slskd could not confirm the enqueue outcome; source paths remain reserved and no new transfer was started.", ex);
             }
+
+            return adopted;
         }
+    }
 
-        if (transferId is null)
-        {
-            // There is deliberately no disk check here any more. A file at the reserved path cannot be attributed
-            // to this attempt from its existence alone - the peer id slskd refused to confirm is the only link - so
-            // accepting one would let an unrelated download be consumed as this one. The claim is kept: the
-            // transfer slskd may have started is still unaccounted for, and releasing the path here would let a
-            // second attempt fetch the same file while that one runs.
-            _logger.LogWarning(
-                "slskd started no identifiable transfer for \"{RemotePath}\" from {Username} on queue {QueueUuid}; keeping the reserved paths so the transfer it may have started is not duplicated.",
-                remotePath,
-                username,
-                queueUuid);
-
-            throw new SoulseekTransferMonitoringException(
-                $"slskd did not report which transfer was started for \"{remotePath}\" from {username}, so the reserved paths cannot be safely attached or released.");
-        }
-
-        _logger.LogInformation(
-            "Soulseek transfer {TransferId} started for queue {QueueUuid}: {Username}/{RemotePath}.",
-            transferId.Value,
-            queueUuid,
-            username,
-            remotePath);
-
-        // The claims are attached to this transfer before anything is waited on, so the completion check has
-        // ownership evidence from its first poll rather than from the moment it happens to notice a file.
-        await AttachClaimsAsync(ownershipId, transferId.Value, queueUuid, username, remotePath, cancellationToken)
-            .ConfigureAwait(false);
-
-        // Ownership is recorded here, before anything is waited on. A transfer is otherwise only written at a
-        // terminal outcome, so an app that stops mid-transfer leaves slskd downloading a file that no row in this
-        // app mentions: nothing to resume, nothing to clean up, and the next attempt starts a second transfer for
-        // a file that is already arriving. This row is what a later run reads to pick the transfer back up.
-        await RecordOwnershipAsync(request, queueUuid, transferId.Value, username, remotePath, remoteSize, expectedPath, cancellationToken)
-            .ConfigureAwait(false);
-
+    private async Task<SoulseekCompletedFile> WaitForTransferAsync(
+        SoulseekDownloadAttemptContext attempt,
+        SoulseekDownloadCandidate candidate,
+        Guid transferId)
+    {
         // A success clears any earlier penalty; a failure sets one. This is what makes cooldowns reflect
         // reality rather than a fixed guess about a peer.
         try
         {
             var completed = await _transfer
                 .WaitForCompletionAsync(
-                    username,
-                    transferId.Value,
-                    expectedPath,
-                    queueUuid,
-                    request.CompletedDownloadsRoot,
-                    progress,
-                    cancellationToken,
-                    request.HostStoppingToken)
+                    new SoulseekTransferCompletionRequest(
+                        candidate.Username,
+                        transferId,
+                        attempt.ExpectedPath,
+                        attempt.QueueUuid,
+                        attempt.Request.CompletedDownloadsRoot,
+                        attempt.Progress,
+                        attempt.Request.HostStoppingToken),
+                    attempt.CancellationToken)
                 .ConfigureAwait(false);
 
             if (completed is null)
             {
-                // The transfer service already recorded the unverified outcome, so all that is left here is to
-                // penalise the peer and say what actually happened. "Reported as complete but no file" is only
-                // one of the ways this ends, and it is the least likely: a transfer that stalls at a third of
-                // the file is the common one, so the last known state is read back and reported as it was.
-                await _peerPolicy.RecordFailureAsync(username, "unverified_transfer", CancellationToken.None)
+                await _peerPolicy.RecordFailureAsync(candidate.Username, "unverified_transfer", CancellationToken.None)
                     .ConfigureAwait(false);
-
                 var last = await _transfer
-                    .GetStatusAsync(username, transferId.Value, CancellationToken.None)
+                    .GetStatusAsync(candidate.Username, transferId, CancellationToken.None)
                     .ConfigureAwait(false);
-
-                throw new SoulseekTransferException(
-                    DescribeUnverifiedTransfer(last),
-                    username);
+                throw new SoulseekTransferException(DescribeUnverifiedTransfer(last), candidate.Username);
             }
 
             // Tie the verified row to the queue item so the download history can be read back by uuid.
             await _repository.UpsertTransferAsync(
                     new SoulseekTransferStatus(
                         transferId,
-                        username,
+                        candidate.Username,
                         completed.Filename,
                         "completed",
                         IsTerminal: true,
@@ -437,24 +495,23 @@ public sealed class SoulseekDownloadService : ISoulseekDownloadService
                         0,
                         PlaceInQueue: null,
                         Progress: 100),
-                    queueUuid,
-                    expectedPath,
+                    attempt.QueueUuid,
+                    attempt.ExpectedPath,
                     verified: true,
-                    cancellationToken)
+                    attempt.CancellationToken)
                 .ConfigureAwait(false);
 
-            await _peerPolicy.RecordSuccessAsync(username, cancellationToken).ConfigureAwait(false);
+            await _peerPolicy.RecordSuccessAsync(candidate.Username, attempt.CancellationToken).ConfigureAwait(false);
             return completed;
         }
         catch (Exception ex) when (ex is not OperationCanceledException and not SoulseekUnavailableException)
         {
             // Losing hold of a transfer is this app's problem, not the peer's. Charging the peer for it would
-            // cool down a volunteer that is sending the file perfectly well. A login refusal never reaches here
-            // at all: it is thrown before this try block, so there is nothing here to exclude.
+            // cool down a volunteer that is sending the file perfectly well.
             if (ex is not SoulseekTransferMonitoringException)
             {
                 await _peerPolicy
-                    .RecordFailureAsync(username, ex.GetType().Name, CancellationToken.None)
+                    .RecordFailureAsync(candidate.Username, ex.GetType().Name, CancellationToken.None)
                     .ConfigureAwait(false);
             }
 
@@ -541,6 +598,15 @@ public sealed class SoulseekDownloadService : ISoulseekDownloadService
     ///         production passes it.
     ///     </para>
     /// </remarks>
+    private void CopyThenPublish(string source, string destination)
+    {
+        var published = CopyThenPublish(source, destination, truncateTo: null);
+        if (!PathsEqual(published, destination))
+        {
+            throw new IOException($"The verified copy was not published at the expected path: {destination}");
+        }
+    }
+
     private string CopyThenPublish(string source, string destination, int? truncateTo = null)
     {
         var directory = Path.GetDirectoryName(destination)!;
@@ -736,16 +802,15 @@ public sealed class SoulseekDownloadService : ISoulseekDownloadService
     /// <summary>
     ///     Returns the peer and filename to download, searching when nothing was pre-selected.
     /// </summary>
-    private async Task<(string Username, string RemotePath, long Size)> ResolveCandidateAsync(
+    private async Task<SoulseekDownloadCandidate> ResolveCandidateAsync(
         SoulseekDownloadRequest request,
-        string queueUuid,
         bool ignorePinnedCandidate,
         IReadOnlySet<string> excludedPeers,
         CancellationToken cancellationToken)
     {
         if (!ignorePinnedCandidate && HasPinnedCandidate(request))
         {
-            return (request.Username, request.RemotePath, request.RemoteSizeBytes);
+            return new SoulseekDownloadCandidate(request.Username, request.RemotePath, request.RemoteSizeBytes);
         }
 
         // Automated queueing always searches in strict mode; a person driving the item gets the looser one so
@@ -757,7 +822,7 @@ public sealed class SoulseekDownloadService : ISoulseekDownloadService
         // The step's own quality travels with the search, so a FLAC rung cannot be satisfied by an MP3 that
         // happens to be the best-scoring file on the network.
         var outcome = await _search
-            .SearchAsync(request.Target, mode, request.QueueUuid, cancellationToken, request.SoulseekQuality)
+            .SearchAsync(request.Target, mode, request.QueueUuid, request.SoulseekQuality, cancellationToken)
             .ConfigureAwait(false);
 
         // A peer that already failed this item is not asked again: the next attempt exists precisely to find
@@ -769,15 +834,31 @@ public sealed class SoulseekDownloadService : ISoulseekDownloadService
 
         if (usable is null)
         {
-            _logger.LogWarning(
-                "{Diagnosis} Queue {QueueUuid}.",
-                BuildNoMatchDiagnosis(request, outcome, excludedPeers),
-                request.QueueUuid);
+            if (_logger.IsEnabled(LogLevel.Warning))
+            {
+                _logger.LogWarning(
+                    "{Diagnosis} Queue {QueueUuid}.",
+                    BuildNoMatchDiagnosis(request, outcome, excludedPeers),
+                    request.QueueUuid);
+            }
+
+            // An unfinished search is an unanswered question: no usable peer from a
+            // timed-out or errored search can never be read as "nobody has this track".
+            // Only a search that ran to completion may say the scoped network had no
+            // matching copy, and even that stays monitorable rather than permanent.
+            if (!outcome.Completed)
+            {
+                var errorSuffix = string.IsNullOrWhiteSpace(outcome.Error) ? "." : $": {outcome.Error}.";
+                var message = outcome.TimedOut
+                    ? "Soulseek search timed out before the network answered."
+                    : $"Soulseek search did not complete{errorSuffix}";
+                throw new SoulseekUnavailableException(message);
+            }
 
             throw new SoulseekNoMatchException("Soulseek had no matching copy.");
         }
 
-        return (usable.Username, usable.Filename, usable.Raw.Size);
+        return new SoulseekDownloadCandidate(usable.Username, usable.Filename, usable.Raw.Size);
     }
 
     /// <summary>
@@ -867,10 +948,13 @@ public sealed class SoulseekDownloadService : ISoulseekDownloadService
             var started = await _transfer.FindTransferAsync(username, remotePath, cancellationToken).ConfigureAwait(false);
             if (started?.TransferId is { } id)
             {
-                _logger.LogInformation(
-                    "Adopted Soulseek transfer {TransferId} for queue {QueueUuid} that slskd had already started.",
-                    id,
-                    queueUuid);
+                if (_logger.IsEnabled(LogLevel.Information))
+                {
+                    _logger.LogInformation(
+                        "Adopted Soulseek transfer {TransferId} for queue {QueueUuid} that slskd had already started.",
+                        id,
+                        queueUuid);
+                }
                 return started;
             }
 
@@ -911,14 +995,15 @@ public sealed class SoulseekDownloadService : ISoulseekDownloadService
 
         var completed = await _transfer
             .WaitForCompletionAsync(
-                recovered.Username,
-                recovered.TransferId,
-                recovered.ExpectedPath,
-                queueUuid,
-                request.CompletedDownloadsRoot,
-                progress,
-                cancellationToken,
-                request.HostStoppingToken)
+                new SoulseekTransferCompletionRequest(
+                    recovered.Username,
+                    recovered.TransferId,
+                    recovered.ExpectedPath,
+                    queueUuid,
+                    request.CompletedDownloadsRoot,
+                    progress,
+                    request.HostStoppingToken),
+                cancellationToken)
             .ConfigureAwait(false);
 
         if (completed is not null)
@@ -981,14 +1066,16 @@ public sealed class SoulseekDownloadService : ISoulseekDownloadService
     ///     </para>
     /// </remarks>
     private async Task<SoulseekReservedPaths> ReserveSourcePathsAsync(
-        Guid ownershipId,
-        string queueUuid,
-        string username,
-        string remotePath,
-        string? completedDownloadsRoot,
-        string expectedPath,
+        SoulseekDownloadAttemptContext attempt,
+        SoulseekDownloadCandidate candidate,
         CancellationToken cancellationToken)
     {
+        var ownershipId = attempt.OwnershipId;
+        var queueUuid = attempt.QueueUuid;
+        var username = candidate.Username;
+        var remotePath = candidate.RemotePath;
+        var completedDownloadsRoot = attempt.Request.CompletedDownloadsRoot;
+        var expectedPath = attempt.ExpectedPath;
         var paths = new List<string>();
 
         if (!string.IsNullOrWhiteSpace(expectedPath))
@@ -1029,23 +1116,29 @@ public sealed class SoulseekDownloadService : ISoulseekDownloadService
 
         if (!reserved)
         {
-            _logger.LogInformation(
-                "Soulseek did not reserve {Paths} for \"{RemotePath}\" from {Username} on queue {QueueUuid}: the path is already taken or already holds a file.",
-                string.Join(", ", paths),
-                remotePath,
-                username,
-                queueUuid);
+            if (_logger.IsEnabled(LogLevel.Information))
+            {
+                _logger.LogInformation(
+                    "Soulseek did not reserve {Paths} for \"{RemotePath}\" from {Username} on queue {QueueUuid}: the path is already taken or already holds a file.",
+                    string.Join(", ", paths),
+                    remotePath,
+                    username,
+                    queueUuid);
+            }
 
             throw new SoulseekTransferMonitoringException(
                 $"The Soulseek download destination for \"{remotePath}\" from {username} is already in use, so this download was not started.");
         }
 
-        _logger.LogInformation(
-            "Reserved Soulseek download path(s) {Paths} for queue {QueueUuid}: {Username}/{RemotePath}.",
-            string.Join(", ", paths),
-            queueUuid,
-            username,
-            remotePath);
+        if (_logger.IsEnabled(LogLevel.Information))
+        {
+            _logger.LogInformation(
+                "Reserved Soulseek download path(s) {Paths} for queue {QueueUuid}: {Username}/{RemotePath}.",
+                string.Join(", ", paths),
+                queueUuid,
+                username,
+                remotePath);
+        }
 
         return new SoulseekReservedPaths(paths);
     }
@@ -1073,13 +1166,14 @@ public sealed class SoulseekDownloadService : ISoulseekDownloadService
     ///     monitoring at this transfer - two operations then reading each other's file.
     /// </remarks>
     private async Task AttachClaimsAsync(
-        Guid ownershipId,
-        Guid transferId,
-        string queueUuid,
-        string username,
-        string remotePath,
+        SoulseekTransferOwnership ownership,
         CancellationToken cancellationToken)
     {
+        var ownershipId = ownership.OwnershipId;
+        var transferId = ownership.TransferId;
+        var queueUuid = ownership.QueueUuid;
+        var username = ownership.Candidate.Username;
+        var remotePath = ownership.Candidate.RemotePath;
         IReadOnlyList<SoulseekSourcePathClaim> claims;
         try
         {
@@ -1159,23 +1253,22 @@ public sealed class SoulseekDownloadService : ISoulseekDownloadService
     /// </remarks>
     private async Task RecordOwnershipAsync(
         SoulseekDownloadRequest request,
-        string queueUuid,
-        Guid transferId,
-        string username,
-        string remotePath,
-        long remoteSize,
-        string expectedPath,
+        SoulseekTransferOwnership ownership,
         CancellationToken cancellationToken)
     {
+        var transferId = ownership.TransferId;
+        var queueUuid = ownership.QueueUuid;
+        var candidate = ownership.Candidate;
+        var expectedPath = ownership.ExpectedPath;
         var association = new SoulseekTransferStatus(
             transferId,
-            username,
-            remotePath,
+            candidate.Username,
+            candidate.RemotePath,
             "enqueued",
             IsTerminal: false,
             IsSuccessful: false,
             0,
-            remoteSize,
+            candidate.Size,
             0,
             PlaceInQueue: null,
             Progress: 0);
@@ -1267,70 +1360,16 @@ public sealed class SoulseekDownloadService : ISoulseekDownloadService
         }
 
         var claims = await _repository.GetSourceClaimsForQueueAsync(queueUuid, cancellationToken).ConfigureAwait(false);
-        var reservation = claims.FirstOrDefault(claim =>
-        {
-            var matchesPinnedSource = !pinned
-                || (string.Equals(claim.Username, request.Username, StringComparison.OrdinalIgnoreCase)
-                    && SoulseekRemotePath.AreEqual(claim.Filename, request.RemotePath));
-            var isUnrecorded = claim.TransferId is null
-                || !recorded.Any(row => row.TransferId == claim.TransferId);
-            return matchesPinnedSource && isUnrecorded;
-        });
+        var reservation = claims.FirstOrDefault(claim => IsRecoverableReservation(claim, recorded, request, pinned));
         if (reservation is null)
         {
             return null;
         }
 
-        var started = await FindStartedTransferAsync(reservation.Username, reservation.Filename, queueUuid, cancellationToken)
+        var started = await AdoptReservedTransferAsync(
+                request, queueUuid, claims, reservation, pinned, cancellationToken)
             .ConfigureAwait(false);
-        if (started is null && reservation.TransferId is null)
-        {
-            // Keep the original ownership and peer/file identity. slskd serializes enqueue per peer
-            // and rejects an already-active filename, so repeating this exact request cannot create
-            // a concurrent transfer. Never search for a substitute or release an uncertain claim.
-            var size = pinned && request.RemoteSizeBytes > 0 ? request.RemoteSizeBytes : 0;
-            if (size == 0)
-            {
-                foreach (var search in await _repository.GetSearchesForQueueAsync(queueUuid, cancellationToken).ConfigureAwait(false))
-                {
-                    var candidates = await _repository.GetCandidatesAsync(search.SearchId, cancellationToken).ConfigureAwait(false);
-                    var original = candidates.FirstOrDefault(candidate => candidate.Accepted && candidate.Size > 0
-                        && string.Equals(candidate.Username, reservation.Username, StringComparison.OrdinalIgnoreCase)
-                        && SoulseekRemotePath.AreEqual(candidate.Filename, reservation.Filename));
-                    if (original is not null) { size = original.Size; break; }
-                }
-            }
-            if (size > 0)
-            {
-                var ownedPaths = claims.Where(claim => claim.OwnershipId == reservation.OwnershipId).ToList();
-                if (ownedPaths.Any(claim => File.Exists(claim.Path) || Directory.Exists(claim.Path)))
-                    throw new SoulseekTransferMonitoringException("The unconfirmed Soulseek transfer has an occupied reserved path; no replacement transfer was started.");
-                var policy = await _peerPolicy.EvaluateBeforeTransferAsync(reservation.Username, cancellationToken).ConfigureAwait(false);
-                var eligibility = _connection is null ? null : await _connection.GetEligibilityAsync(cancellationToken).ConfigureAwait(false);
-                if (!policy.Accepted || _peerPolicy.IsBlockedFilename(reservation.Filename) || eligibility is { IsUsable: false })
-                    throw new SoulseekTransferMonitoringException("The reserved Soulseek file cannot be retried under the current connection or peer policy.");
-                try
-                {
-                    var id = await _transfer.EnqueueAsync(reservation.Username, reservation.Filename, size, cancellationToken).ConfigureAwait(false);
-                    started = id is null
-                        ? await FindStartedTransferAsync(reservation.Username, reservation.Filename, queueUuid, cancellationToken).ConfigureAwait(false)
-                        : new SoulseekTransferStatus(id, reservation.Username, reservation.Filename, "queued", false, false, 0, size, 0, null, 0);
-                }
-                catch (Exception ex) when (ex is not OperationCanceledException)
-                {
-                    started = await FindStartedTransferAsync(reservation.Username, reservation.Filename, queueUuid, cancellationToken).ConfigureAwait(false);
-                    if (started is null) throw new SoulseekTransferMonitoringException("The exact reserved Soulseek file still has no confirmed transfer; ownership was retained.", ex);
-                }
-            }
-        }
-        if (started?.TransferId is not { } adoptedId
-            || (reservation.TransferId is { } attachedId && attachedId != adoptedId)
-            || !string.Equals(started.Username, reservation.Username, StringComparison.OrdinalIgnoreCase)
-            || !SoulseekRemotePath.AreEqual(started.Filename, reservation.Filename))
-        {
-            throw new SoulseekTransferMonitoringException(
-                "A previous Soulseek attempt still owns its download paths, but its transfer identity could not be established. No new transfer was started.");
-        }
+        var (adoptedId, adoptedSize) = RequireMatchingStartedTransfer(started, reservation);
 
         var mine = claims.Where(claim => claim.OwnershipId == reservation.OwnershipId).ToList();
         var sourcePath = SoulseekTransferService.ResolveSourcePath(reservation.Filename, request.CompletedDownloadsRoot);
@@ -1340,11 +1379,157 @@ public sealed class SoulseekDownloadService : ISoulseekDownloadService
         if (string.IsNullOrWhiteSpace(recordedExpectedPath))
             throw new SoulseekTransferMonitoringException("The reserved Soulseek staging path could not be identified.");
 
-        await AttachClaimsAsync(reservation.OwnershipId, adoptedId, queueUuid, reservation.Username, reservation.Filename, cancellationToken)
-            .ConfigureAwait(false);
-        await RecordOwnershipAsync(request, queueUuid, adoptedId, reservation.Username, reservation.Filename, started.Size,
-            recordedExpectedPath, cancellationToken).ConfigureAwait(false);
+        var ownership = new SoulseekTransferOwnership(
+            reservation.OwnershipId,
+            queueUuid,
+            adoptedId,
+            new SoulseekDownloadCandidate(reservation.Username, reservation.Filename, adoptedSize),
+            recordedExpectedPath);
+        await AttachClaimsAsync(ownership, cancellationToken).ConfigureAwait(false);
+        await RecordOwnershipAsync(request, ownership, cancellationToken).ConfigureAwait(false);
         return await _repository.GetTransferAsync(adoptedId, cancellationToken).ConfigureAwait(false);
+    }
+
+    private static bool IsRecoverableReservation(
+        SoulseekSourcePathClaim claim,
+        IReadOnlyList<SoulseekTransferRecord> recorded,
+        SoulseekDownloadRequest request,
+        bool pinned)
+    {
+        var matchesPinnedSource = !pinned
+            || (string.Equals(claim.Username, request.Username, StringComparison.OrdinalIgnoreCase)
+                && SoulseekRemotePath.AreEqual(claim.Filename, request.RemotePath));
+        var isUnrecorded = claim.TransferId is null
+            || !recorded.Any(row => row.TransferId == claim.TransferId);
+        return matchesPinnedSource && isUnrecorded;
+    }
+
+    private async Task<SoulseekTransferStatus?> AdoptReservedTransferAsync(
+        SoulseekDownloadRequest request,
+        string queueUuid,
+        IReadOnlyList<SoulseekSourcePathClaim> claims,
+        SoulseekSourcePathClaim reservation,
+        bool pinned,
+        CancellationToken cancellationToken)
+    {
+        var started = await FindStartedTransferAsync(
+                reservation.Username, reservation.Filename, queueUuid, cancellationToken)
+            .ConfigureAwait(false);
+        if (started is null && reservation.TransferId is null)
+        {
+            // Keep the original ownership and peer/file identity. slskd serializes enqueue per peer and
+            // rejects an already-active filename, so repeating this exact request cannot create a concurrent
+            // transfer. Never search for a substitute or release an uncertain claim.
+            var size = await FindReservedTransferSizeAsync(request, reservation, pinned, queueUuid, cancellationToken)
+                .ConfigureAwait(false);
+            if (size > 0)
+            {
+                await EnsureReservedRetryAllowedAsync(claims, reservation, cancellationToken).ConfigureAwait(false);
+                started = await RetryReservedTransferAsync(reservation, size, queueUuid, cancellationToken)
+                    .ConfigureAwait(false);
+            }
+        }
+
+        return started;
+    }
+
+    private async Task<long> FindReservedTransferSizeAsync(
+        SoulseekDownloadRequest request,
+        SoulseekSourcePathClaim reservation,
+        bool pinned,
+        string queueUuid,
+        CancellationToken cancellationToken)
+    {
+        var size = pinned && request.RemoteSizeBytes > 0 ? request.RemoteSizeBytes : 0;
+        if (size > 0)
+        {
+            return size;
+        }
+
+        foreach (var search in await _repository.GetSearchesForQueueAsync(queueUuid, cancellationToken).ConfigureAwait(false))
+        {
+            var candidates = await _repository.GetCandidatesAsync(search.SearchId, cancellationToken).ConfigureAwait(false);
+            var original = candidates.FirstOrDefault(candidate => candidate.Accepted && candidate.Size > 0
+                && string.Equals(candidate.Username, reservation.Username, StringComparison.OrdinalIgnoreCase)
+                && SoulseekRemotePath.AreEqual(candidate.Filename, reservation.Filename));
+            if (original is not null)
+            {
+                return original.Size;
+            }
+        }
+
+        return 0;
+    }
+
+    private async Task EnsureReservedRetryAllowedAsync(
+        IReadOnlyList<SoulseekSourcePathClaim> claims,
+        SoulseekSourcePathClaim reservation,
+        CancellationToken cancellationToken)
+    {
+        var ownedPaths = claims.Where(claim => claim.OwnershipId == reservation.OwnershipId).ToList();
+        if (ownedPaths.Any(claim => File.Exists(claim.Path) || Directory.Exists(claim.Path)))
+        {
+            throw new SoulseekTransferMonitoringException(
+                "The unconfirmed Soulseek transfer has an occupied reserved path; no replacement transfer was started.");
+        }
+
+        var policy = await _peerPolicy.EvaluateBeforeTransferAsync(reservation.Username, cancellationToken).ConfigureAwait(false);
+        var eligibility = _connection is null
+            ? null
+            : await _connection.GetEligibilityAsync(cancellationToken).ConfigureAwait(false);
+        if (!policy.Accepted || _peerPolicy.IsBlockedFilename(reservation.Filename) || eligibility is { IsUsable: false })
+        {
+            throw new SoulseekTransferMonitoringException(
+                "The reserved Soulseek file cannot be retried under the current connection or peer policy.");
+        }
+    }
+
+    private async Task<SoulseekTransferStatus?> RetryReservedTransferAsync(
+        SoulseekSourcePathClaim reservation,
+        long size,
+        string queueUuid,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            var id = await _transfer
+                .EnqueueAsync(reservation.Username, reservation.Filename, size, cancellationToken)
+                .ConfigureAwait(false);
+            return id is null
+                ? await FindStartedTransferAsync(reservation.Username, reservation.Filename, queueUuid, cancellationToken)
+                    .ConfigureAwait(false)
+                : new SoulseekTransferStatus(
+                    id, reservation.Username, reservation.Filename, "queued", false, false, 0, size, 0, null, 0);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            var started = await FindStartedTransferAsync(
+                    reservation.Username, reservation.Filename, queueUuid, cancellationToken)
+                .ConfigureAwait(false);
+            if (started is null)
+            {
+                throw new SoulseekTransferMonitoringException(
+                    "The exact reserved Soulseek file still has no confirmed transfer; ownership was retained.", ex);
+            }
+
+            return started;
+        }
+    }
+
+    private static (Guid Id, long Size) RequireMatchingStartedTransfer(
+        SoulseekTransferStatus? started,
+        SoulseekSourcePathClaim reservation)
+    {
+        if (started?.TransferId is not { } adoptedId
+            || (reservation.TransferId is { } attachedId && attachedId != adoptedId)
+            || !string.Equals(started.Username, reservation.Username, StringComparison.OrdinalIgnoreCase)
+            || !SoulseekRemotePath.AreEqual(started.Filename, reservation.Filename))
+        {
+            throw new SoulseekTransferMonitoringException(
+                "A previous Soulseek attempt still owns its download paths, but its transfer identity could not be established. No new transfer was started.");
+        }
+
+        return (adoptedId, started.Size);
     }
 
     /// <summary>Whether a recorded transfer is the exact peer file a reader chose.</summary>

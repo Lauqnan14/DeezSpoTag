@@ -1,3 +1,4 @@
+using DeezSpoTag.Core.Models.Soulseek;
 using DeezSpoTag.Integrations.Soulseek;
 using Microsoft.Extensions.Logging;
 
@@ -144,7 +145,7 @@ public sealed class SoulseekShareService : ISoulseekShareService
         // running keeps its own record: this call simply reports that it did not - and did not need to -
         // start one.
         var startedAt = DateTimeOffset.UtcNow;
-        if (!await _repository.RecordShareScanStartedAsync(cancellationToken, startedAt).ConfigureAwait(false))
+        if (!await _repository.RecordShareScanStartedAsync(startedAt, cancellationToken).ConfigureAwait(false))
         {
             if (_logger.IsEnabled(LogLevel.Debug))
             {
@@ -156,12 +157,23 @@ public sealed class SoulseekShareService : ISoulseekShareService
 
         using var scanTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         scanTimeout.CancelAfter(TimeSpan.FromMinutes(2));
+        return await RunShareRescanAsync(credentials, startedAt, cancellationToken, scanTimeout.Token)
+            .ConfigureAwait(false);
+    }
+
+    private async Task<bool> RunShareRescanAsync(
+        SlskdCredentials credentials,
+        DateTimeOffset startedAt,
+        CancellationToken cancellationToken,
+        CancellationToken scanToken)
+    {
         try
         {
-            await _client.RescanSharesAsync(credentials, scanTimeout.Token).ConfigureAwait(false);
-            var shares = await _client.ListSharesAsync(credentials, scanTimeout.Token).ConfigureAwait(false);
+            await _client.RescanSharesAsync(credentials, scanToken).ConfigureAwait(false);
+            var shares = await _client.ListSharesAsync(credentials, scanToken).ConfigureAwait(false);
             var fileCount = shares.Sum(share => (long)(share.Files ?? 0));
-            await _repository.RecordShareScanCompletedAsync(shares.Count, fileCount, error: null, scanTimeout.Token, startedAt)
+            await _repository.RecordShareScanCompletedAsync(
+                    shares.Count, fileCount, error: null, startedAt, scanToken)
                 .ConfigureAwait(false);
             return true;
         }
@@ -208,7 +220,7 @@ public sealed class SoulseekShareService : ISoulseekShareService
         try
         {
             using var cleanup = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-            await _repository.RecordShareScanCompletedAsync(0, 0, message, cleanup.Token, startedAt).ConfigureAwait(false);
+            await _repository.RecordShareScanCompletedAsync(0, 0, message, startedAt, cleanup.Token).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {

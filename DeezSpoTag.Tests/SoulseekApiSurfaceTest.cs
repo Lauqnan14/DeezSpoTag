@@ -160,7 +160,7 @@ public sealed class SoulseekApiSurfaceTest
         // for an engine that cannot run would park the item on a step nothing will ever attempt while claiming
         // the fallback succeeded. `false` is what carries the walk on to the next source.
         Assert.Contains("return false;", step[check..], System.StringComparison.Ordinal);
-        var advancedOnSkip = step[check..step.IndexOf("string? resolvedUrl;", System.StringComparison.Ordinal)];
+        var advancedOnSkip = step[check..step.IndexOf("var resolvedUrl = resolution", System.StringComparison.Ordinal)];
         Assert.DoesNotContain("return true;", advancedOnSkip, System.StringComparison.Ordinal);
 
         // And the skip is recorded, so the history explains why the ladder moved past this engine.
@@ -212,7 +212,7 @@ public sealed class SoulseekApiSurfaceTest
         // the project's own guardrail against unexplained catch-alls forbids. The catch now names
         // why totality is the intent, so the rule is asserted as the shape rather than as one
         // spelling: a catch over the base exception type that no exception filter excludes.
-        Assert.Contains("catch (Exception ex) when (ProbeFailureMeansUnverified(ex))", resolve, StringComparison.Ordinal);
+        Assert.Contains("catch (Exception) when (ProbeFailureMeansUnverified())", resolve, StringComparison.Ordinal);
         Assert.DoesNotContain("return true;", resolve, StringComparison.Ordinal);
 
         // And the predicate really is total. If it ever started filtering, an unexpected failure
@@ -419,14 +419,65 @@ public sealed class SoulseekApiSurfaceTest
         var publisher = ReadRepoFile("DeezSpoTag.Services", "Download", "Soulseek", "ISoulseekRealtimePublisher.cs");
         Assert.Contains("NullSoulseekRealtimePublisher", publisher);
 
-        // Every service takes the publisher as an optional parameter and falls back to the no-op, so the
-        // background worker needs no registration for progress reporting to work.
-        foreach (var service in new[] { "SoulseekSearchService.cs", "SoulseekTransferService.cs", "SoulseekShareService.cs" })
+        // Transfer and share services still take the publisher directly. Search groups its dependencies, but
+        // the publisher remains optional there and falls back to the same no-op.
+        foreach (var service in new[] { "SoulseekTransferService.cs", "SoulseekShareService.cs" })
         {
             var source = ReadRepoFile("DeezSpoTag.Services", "Download", "Soulseek", service);
             Assert.Contains("ISoulseekRealtimePublisher? realtime = null", source);
             Assert.Contains("realtime ?? NullSoulseekRealtimePublisher.Instance", source);
         }
+
+        var search = ReadRepoFile("DeezSpoTag.Services", "Download", "Soulseek", "SoulseekSearchService.cs");
+        Assert.Contains("public ISoulseekRealtimePublisher? Realtime { get; init; }", search);
+        Assert.Contains("dependencies.Realtime ?? NullSoulseekRealtimePublisher.Instance", search);
+    }
+
+    [Fact]
+    public void SoulseekContractsKeepCancellationLastAndUseTypedContextsForLargeInputs()
+    {
+        AssertCancellationTokenIsLast(typeof(ISoulseekResultScoringService), nameof(ISoulseekResultScoringService.ScoreAsync));
+        AssertCancellationTokenIsLast(typeof(ISoulseekSearchService), nameof(ISoulseekSearchService.SearchAsync));
+        AssertCancellationTokenIsLast(typeof(ISoulseekSearchService), nameof(ISoulseekSearchService.ObserveAsync));
+        AssertCancellationTokenIsLast(typeof(ISoulseekTransferService), nameof(ISoulseekTransferService.WaitForCompletionAsync));
+
+        var completion = typeof(ISoulseekTransferService).GetMethod(nameof(ISoulseekTransferService.WaitForCompletionAsync));
+        Assert.NotNull(completion);
+        Assert.Equal(
+            new[] { typeof(SoulseekTransferCompletionRequest), typeof(CancellationToken) },
+            completion.GetParameters().Select(parameter => parameter.ParameterType).ToArray());
+
+        AssertTypedConstructor(typeof(SoulseekDownloadService), typeof(SoulseekDownloadService.Dependencies));
+        AssertTypedConstructor(typeof(SoulseekSearchService), typeof(SoulseekSearchService.Dependencies));
+
+        var reserve = typeof(SoulseekDownloadService).GetMethod(
+            "ReserveSourcePathsAsync",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+        var attach = typeof(SoulseekDownloadService).GetMethod(
+            "AttachClaimsAsync",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+        Assert.NotNull(reserve);
+        Assert.NotNull(attach);
+        Assert.Equal(3, reserve.GetParameters().Length);
+        Assert.Equal(2, attach.GetParameters().Length);
+        Assert.Equal(typeof(CancellationToken), reserve.GetParameters()[^1].ParameterType);
+        Assert.Equal(typeof(CancellationToken), attach.GetParameters()[^1].ParameterType);
+    }
+
+    private static void AssertCancellationTokenIsLast(Type contract, string methodName)
+    {
+        var method = contract.GetMethod(methodName);
+        Assert.NotNull(method);
+        var parameters = method.GetParameters();
+        Assert.NotEmpty(parameters);
+        Assert.Equal(typeof(CancellationToken), parameters[^1].ParameterType);
+    }
+
+    private static void AssertTypedConstructor(Type service, Type dependencies)
+    {
+        var constructor = Assert.Single(service.GetConstructors());
+        var parameter = Assert.Single(constructor.GetParameters());
+        Assert.Equal(dependencies, parameter.ParameterType);
     }
 
     [Fact]
@@ -541,7 +592,7 @@ public sealed class SoulseekApiSurfaceTest
         var catalog = ReadRepoFile("DeezSpoTag.Services", "Download", "DownloadSourceCatalog.cs");
         var order = ReadRepoFile("DeezSpoTag.Services", "Download", "DownloadSourceOrder.cs");
 
-        Assert.Contains("new(\"soulseek\", \"Soulseek\")", catalog);
+        Assert.Contains("new(SoulseekSource, \"Soulseek\")", catalog);
 
         // The stereo ladder is the single hand-written list, and Soulseek is woven into it at its per-tier
         // position rather than appended as a block at the bottom.
@@ -701,8 +752,8 @@ public sealed class SoulseekBrowseEndpointBehaviorTest : IDisposable
     }
 
     private readonly string _tempRoot;
-    private readonly string _previousConfigDir;
-    private readonly string _previousDataDir;
+    private readonly string? _previousConfigDir;
+    private readonly string? _previousDataDir;
     private readonly StubSoulseekSearchService _search = new();
 
     public SoulseekBrowseEndpointBehaviorTest()
@@ -1338,8 +1389,8 @@ public sealed class SoulseekBrowseEndpointBehaviorTest : IDisposable
             SoulseekSearchTarget target,
             SoulseekSearchMode mode = SoulseekSearchMode.Manual,
             string? queueUuid = null,
-            CancellationToken cancellationToken = default,
-            string? requiredQualityCode = null)
+            string? requiredQualityCode = null,
+            CancellationToken cancellationToken = default)
             => throw new NotSupportedException();
 
         public Task<SoulseekSearchOutcome> ObserveAsync(
@@ -1348,8 +1399,8 @@ public sealed class SoulseekBrowseEndpointBehaviorTest : IDisposable
             string searchText,
             SoulseekSearchMode mode,
             string? queueUuid,
-            CancellationToken cancellationToken = default,
-            string? requiredQualityCode = null)
+            string? requiredQualityCode = null,
+            CancellationToken cancellationToken = default)
             => throw new NotSupportedException();
 
         public Task<int> CleanupStaleSearchesAsync(TimeSpan olderThan, CancellationToken cancellationToken = default)
@@ -1412,14 +1463,8 @@ public sealed class SoulseekBrowseEndpointBehaviorTest : IDisposable
             => throw new NotSupportedException();
 
         public Task<SoulseekCompletedFile?> WaitForCompletionAsync(
-            string username,
-            Guid transferId,
-            string expectedPath,
-            string queueUuid,
-            string? completedDownloadsRoot = null,
-            Func<double, double, Task>? progress = null,
-            CancellationToken cancellationToken = default,
-            CancellationToken hostStoppingToken = default)
+            SoulseekTransferCompletionRequest request,
+            CancellationToken cancellationToken = default)
             => throw new NotSupportedException();
 
         public Task CancelAsync(string username, Guid transferId, bool remove = false, CancellationToken cancellationToken = default)

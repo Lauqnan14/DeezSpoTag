@@ -48,6 +48,29 @@ public sealed class SoulseekTransferService : ISoulseekTransferService
     private readonly ISoulseekRealtimePublisher _realtime;
     private readonly ILogger<SoulseekTransferService> _logger;
 
+    private sealed class TransferMonitoringState
+    {
+        public required Guid TransferId { get; init; }
+        public required string Username { get; init; }
+        public required string ExpectedPath { get; init; }
+        public required string QueueUuid { get; init; }
+        public required string? CompletedDownloadsRoot { get; init; }
+        public required Func<double, double, Task>? Progress { get; init; }
+        public required CancellationToken MonitoringToken { get; init; }
+        public SlskdCredentials Credentials { get; set; } = new(string.Empty, string.Empty);
+        public bool CredentialsAvailable { get; set; } = true;
+        public IReadOnlySet<string> OwnedPaths { get; set; } = new HashSet<string>(StringComparer.Ordinal);
+        public SoulseekTransferStatus? LastSeen { get; set; }
+        public long ReportedSize { get; set; }
+        public string RemoteFilename { get; set; } = string.Empty;
+        public int ConsecutiveTransportFailures { get; set; }
+    }
+
+    private readonly record struct TransferReadResult(
+        SlskdTransfer? Transfer,
+        SoulseekCompletedFile? Completed,
+        bool Retry);
+
     /// <summary>Initializes a new instance of the <see cref="SoulseekTransferService"/> class.</summary>
     public SoulseekTransferService(
         ISlskdClient client,
@@ -82,7 +105,7 @@ public sealed class SoulseekTransferService : ISoulseekTransferService
                 cancellationToken)
             .ConfigureAwait(false);
 
-        return transfers.FirstOrDefault()?.Id;
+        return transfers.Count > 0 ? transfers[0].Id : null;
     }
 
     /// <summary>
@@ -128,118 +151,125 @@ public sealed class SoulseekTransferService : ISoulseekTransferService
         foreach (var remotePath in remotePaths)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var normalized = SoulseekRemotePath.Normalize(remotePath);
-            if (normalized.Length == 0)
+            var localPath = await FetchSidecarAsync(
+                    username, remotePath, outputDirectory, credentials, downloadRoot, cancellationToken)
+                .ConfigureAwait(false);
+            if (localPath is not null)
             {
-                continue;
-            }
-
-            // Each sidecar is its own operation with its own ownership id, so two sidecars that resolve to the same
-            // path - or one that collides with a path an audio claim already holds - are separate claims rather than
-            // a shared one that either could release out from under the other.
-            var ownershipId = Guid.NewGuid();
-
-            try
-            {
-                var leaf = SoulseekRemotePath.GetLeaf(normalized);
-                var expected = Path.Join(outputDirectory, leaf);
-                Directory.CreateDirectory(outputDirectory);
-
-                // Reserved before the enqueue, for the same reason the audio path is: a file already sitting at the
-                // sidecar's destination, or one another operation is filling, is not this sidecar's to collect.
-                var claimed = await TryClaimSidecarAsync(ownershipId, username, normalized, expected, downloadRoot, cancellationToken)
-                    .ConfigureAwait(false);
-                if (!claimed)
-                {
-                    if (_logger.IsEnabled(LogLevel.Information))
-                    {
-                        _logger.LogInformation(
-                            "Not taking the Soulseek sidecar {RemotePath} from {Username}: {Path} is already taken or already present.",
-                            normalized,
-                            username,
-                            expected);
-                    }
-
-                    continue;
-                }
-
-                var enqueued = await _client
-                    .EnqueueDownloadsAsync(
-                        credentials,
-                        username,
-                        [new SlskdQueueDownload { Filename = normalized, Size = 0 }],
-                        cancellationToken)
-                    .ConfigureAwait(false);
-
-                var transferId = enqueued.FirstOrDefault()?.Id;
-                if (transferId is null)
-                {
-                    if (_logger.IsEnabled(LogLevel.Debug))
-                    {
-                        _logger.LogDebug(
-                            "slskd enqueued no transfer for the sidecar {RemotePath} from {Username}; skipping it.",
-                            normalized,
-                            username);
-                    }
-
-                    continue;
-                }
-
-                // Attached before monitoring, so the completion check has the same ownership evidence the audio
-                // route requires rather than relying on the path being private to this call.
-                await _repository.AttachSourceClaimsAsync(ownershipId, transferId.Value, cancellationToken)
-                    .ConfigureAwait(false);
-
-                var completed = await WaitForCompletionAsync(
-                        username,
-                        transferId.Value,
-                        expected,
-                        queueUuid: string.Empty,
-                        completedDownloadsRoot: downloadRoot,
-                        progress: null,
-                        cancellationToken: cancellationToken)
-                    .ConfigureAwait(false);
-
-                if (completed is not null)
-                {
-                    fetched[normalized] = completed.LocalPath;
-
-                    // The decoration has been delivered, so its path is free again. Releasing only here keeps a
-                    // failed or cancelled sidecar reserved, and a delivered file is deliberately left in place.
-                    await _repository.ReleaseSourceClaimsAsync(ownershipId, CancellationToken.None).ConfigureAwait(false);
-                }
-            }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-            {
-                throw;
-            }
-            catch (Exception ex) when (ex is SlskdApiException
-                                       or HttpRequestException
-                                       or IOException
-                                       or UnauthorizedAccessException
-                                       or SoulseekUnavailableException
-                                       or SoulseekTransferMonitoringException
-                                       or ArgumentException
-                                       or NotSupportedException)
-            {
-                // Deliberately enumerated rather than catching everything. These are the failures a peer or a
-                // disk can actually produce while fetching a cover image, and every one of them means the same
-                // thing here: this sidecar did not arrive, so carry on without it. Catching everything would
-                // also swallow a null dereference in this code, which is a bug worth seeing rather than a
-                // stranger's missing jpeg worth hiding.
-                if (_logger.IsEnabled(LogLevel.Warning))
-                {
-                    _logger.LogWarning(
-                        ex,
-                        "Could not take the Soulseek sidecar {RemotePath} from {Username}; continuing without it.",
-                        normalized,
-                        username);
-                }
+                fetched[SoulseekRemotePath.Normalize(remotePath)] = localPath;
             }
         }
 
         return fetched;
     }
+
+    private async Task<string?> FetchSidecarAsync(
+        string username,
+        string remotePath,
+        string outputDirectory,
+        SlskdCredentials credentials,
+        string? downloadRoot,
+        CancellationToken cancellationToken)
+    {
+        var normalized = SoulseekRemotePath.Normalize(remotePath);
+        if (normalized.Length == 0)
+        {
+            return null;
+        }
+
+        // Each sidecar owns its claim separately, even when two resolve to the same path.
+        var ownershipId = Guid.NewGuid();
+        try
+        {
+            var leaf = SoulseekRemotePath.GetLeaf(normalized);
+            var expected = Path.Join(outputDirectory, leaf);
+            Directory.CreateDirectory(outputDirectory);
+            var claimed = await TryClaimSidecarAsync(
+                    ownershipId, username, normalized, expected, downloadRoot, cancellationToken)
+                .ConfigureAwait(false);
+            if (!claimed)
+            {
+                if (_logger.IsEnabled(LogLevel.Information))
+                {
+                    _logger.LogInformation(
+                        "Not taking the Soulseek sidecar {RemotePath} from {Username}: {Path} is already taken or already present.",
+                        normalized,
+                        username,
+                        expected);
+                }
+
+                return null;
+            }
+
+            var enqueued = await _client
+                .EnqueueDownloadsAsync(
+                    credentials,
+                    username,
+                    [new SlskdQueueDownload { Filename = normalized, Size = 0 }],
+                    cancellationToken)
+                .ConfigureAwait(false);
+            var transferId = enqueued.Count > 0 ? enqueued[0].Id : null;
+            if (transferId is null)
+            {
+                if (_logger.IsEnabled(LogLevel.Debug))
+                {
+                    _logger.LogDebug(
+                        "slskd enqueued no transfer for the sidecar {RemotePath} from {Username}; skipping it.",
+                        normalized,
+                        username);
+                }
+
+                return null;
+            }
+
+            await _repository.AttachSourceClaimsAsync(ownershipId, transferId.Value, cancellationToken)
+                .ConfigureAwait(false);
+            var completed = await WaitForCompletionAsync(
+                    new SoulseekTransferCompletionRequest(
+                        username,
+                        transferId.Value,
+                        expected,
+                        QueueUuid: string.Empty,
+                        CompletedDownloadsRoot: downloadRoot),
+                    cancellationToken)
+                .ConfigureAwait(false);
+            if (completed is not null)
+            {
+                // Releasing only after delivery keeps failed or cancelled sidecars reserved.
+                await _repository.ReleaseSourceClaimsAsync(ownershipId, CancellationToken.None).ConfigureAwait(false);
+                return completed.LocalPath;
+            }
+
+            return null;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex) when (IsRecoverableSidecarFailure(ex))
+        {
+            if (_logger.IsEnabled(LogLevel.Warning))
+            {
+                _logger.LogWarning(
+                    ex,
+                    "Could not take the Soulseek sidecar {RemotePath} from {Username}; continuing without it.",
+                    normalized,
+                    username);
+            }
+
+            return null;
+        }
+    }
+
+    private static bool IsRecoverableSidecarFailure(Exception ex)
+        => ex is SlskdApiException
+            or HttpRequestException
+            or IOException
+            or UnauthorizedAccessException
+            or SoulseekUnavailableException
+            or SoulseekTransferMonitoringException
+            or ArgumentException
+            or NotSupportedException;
 
     /// <inheritdoc />
     public async Task<SoulseekTransferStatus?> FindTransferAsync(
@@ -287,270 +317,369 @@ public sealed class SoulseekTransferService : ISoulseekTransferService
 
     /// <inheritdoc />
     public async Task<SoulseekCompletedFile?> WaitForCompletionAsync(
-        string username,
-        Guid transferId,
-        string expectedPath,
-        string queueUuid,
-        string? completedDownloadsRoot = null,
-        Func<double, double, Task>? progress = null,
-        CancellationToken cancellationToken = default,
-        CancellationToken hostStoppingToken = default)
+        SoulseekTransferCompletionRequest request,
+        CancellationToken cancellationToken = default)
     {
-        if (string.IsNullOrWhiteSpace(username) || string.IsNullOrWhiteSpace(expectedPath))
+        ArgumentNullException.ThrowIfNull(request);
+
+        if (string.IsNullOrWhiteSpace(request.Username) || string.IsNullOrWhiteSpace(request.ExpectedPath))
         {
             return null;
         }
 
-        using var monitoring = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, hostStoppingToken);
-        var monitoringToken = monitoring.Token;
-
-        // Credentials exist independently of the terminal state. The user can log out after the transfer has
-        // already written its bytes, and refusing to open monitor then throws away a completed download. Reading
-        // them up-front and refusing before any disk check is exactly that.
-        var credentialsAvailable = true;
-        SlskdCredentials credentials;
-        try
+        using var monitoring = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, request.HostStoppingToken);
+        var state = new TransferMonitoringState
         {
-            credentials = await RequireCredentialsAsync(CancellationToken.None).ConfigureAwait(false);
-        }
-        catch (Exception ex) when (ex is SoulseekUnavailableException or OperationCanceledException)
+            TransferId = request.TransferId,
+            Username = request.Username,
+            ExpectedPath = request.ExpectedPath,
+            QueueUuid = request.QueueUuid,
+            CompletedDownloadsRoot = request.CompletedDownloadsRoot,
+            Progress = request.Progress,
+            MonitoringToken = monitoring.Token
+        };
+        var alreadyVerified = await InitializeMonitoringAsync(state).ConfigureAwait(false);
+        if (alreadyVerified is not null)
         {
-            _logger.LogInformation(ex, "Soulseek credentials are unavailable for monitoring; answering from disk.");
-            credentialsAvailable = false;
-            credentials = new SlskdCredentials(string.Empty, string.Empty);
-        }
-
-        var persisted = await ReadPersistedIdentityAsync(transferId, queueUuid, username, CancellationToken.None)
-            .ConfigureAwait(false);
-        var ownedPaths = await ReadClaimedPathsAsync(transferId, queueUuid, username, persisted?.Filename, CancellationToken.None)
-            .ConfigureAwait(false);
-        if (persisted is { Verified: true, IsSuccessful: true, Size: > 0 }
-            && !string.IsNullOrWhiteSpace(persisted.Filename)
-            && !string.IsNullOrWhiteSpace(persisted.ExpectedPath)
-            && PathsMatch(persisted.ExpectedPath, expectedPath)
-            && File.Exists(expectedPath) && new FileInfo(expectedPath).Length == persisted.Size)
-        {
-            // Already verified staging audio is owned evidence even on installs predating claims.
-            return new SoulseekCompletedFile(username, persisted.Filename, expectedPath, persisted.Size);
-        }
-        if (persisted is { Verified: false } && ownedPaths.Count == 0)
-            throw new SoulseekTransferMonitoringException("The recorded Soulseek transfer has no source-path ownership evidence.");
-
-        SoulseekTransferStatus? lastSeen = persisted is null ? null : new SoulseekTransferStatus(
-            transferId, username, persisted.Filename, persisted.State,
-            persisted.IsTerminal, persisted.IsSuccessful, persisted.BytesTransferred, persisted.Size,
-            0, null, persisted.Size > 0 ? Math.Clamp(persisted.BytesTransferred * 100d / persisted.Size, 0, 100) : 0,
-            persisted.Error);
-        var reportedSize = persisted?.Size ?? 0;
-        var remoteFilename = persisted?.Filename ?? string.Empty;
-        var consecutiveTransportFailures = 0;
-
-        SoulseekCompletedFile? VerifyActive() => VerifyWhileActive(
-            expectedPath, username, remoteFilename, reportedSize, completedDownloadsRoot, ownedPaths);
-
-        async Task<SoulseekCompletedFile> CompleteVerifiedAsync(SoulseekCompletedFile file)
-        {
-            var status = lastSeen ?? new SoulseekTransferStatus(
-                transferId, username, remoteFilename, "completed", true, true,
-                file.Size, file.Size, 0, null, 100);
-            await RecordTerminalAsync(status, transferId, expectedPath, queueUuid, file, CancellationToken.None)
-                .ConfigureAwait(false);
-            _realtime.PublishDownloadUpdate(new SoulseekDownloadProgress(
-                queueUuid, username, file.Filename, SoulseekDownloadStage.Completed,
-                100, file.Size, file.Size, 0, Verified: true));
-            return file;
+            return alreadyVerified;
         }
 
         try
         {
-            while (true)
-            {
-                monitoringToken.ThrowIfCancellationRequested();
-                if (VerifyActive() is { } onDisk)
-                {
-                    return await CompleteVerifiedAsync(onDisk).ConfigureAwait(false);
-                }
-
-                SlskdTransfer? transfer;
-                if (!credentialsAvailable)
-                {
-                    // Nobody to ask. The transfer will only be found on disk if it has finished; the monitor
-                    // must report that outcome rather than failing silently into the continuity branch.
-                    var byDisk = VerifyActive();
-                    if (byDisk is not null)
-                    {
-                        return await CompleteVerifiedAsync(byDisk).ConfigureAwait(false);
-                    }
-
-                    throw new SoulseekUnavailableException("Soulseek is not configured.");
-                }
-
-                try
-                {
-                    transfer = await _client.GetDownloadAsync(credentials, username, transferId, monitoringToken)
-                        .ConfigureAwait(false);
-                    consecutiveTransportFailures = 0;
-                }
-                catch (Exception ex) when (IsTransient(ex)
-                    || (ex is OperationCanceledException && !monitoringToken.IsCancellationRequested))
-                {
-                    monitoringToken.ThrowIfCancellationRequested();
-                    // A file may have arrived while the lookup was timing out.
-                    if (VerifyActive() is { } arrived)
-                    {
-                        return await CompleteVerifiedAsync(arrived).ConfigureAwait(false);
-                    }
-
-                    consecutiveTransportFailures++;
-                    if (consecutiveTransportFailures > MaxConsecutiveTransportFailures)
-                    {
-                        throw new SoulseekTransferMonitoringException(
-                            $"slskd stopped answering for transfer {transferId}: {ex.Message}", ex);
-                    }
-
-                    await PersistObservedAsync(lastSeen is null ? null : lastSeen with { Error = ex.Message },
-                        transferId, expectedPath, queueUuid, CancellationToken.None).ConfigureAwait(false);
-                    await Task.Delay(PollInterval, monitoringToken).ConfigureAwait(false);
-                    continue;
-                }
-
-                monitoringToken.ThrowIfCancellationRequested();
-                if (transfer is null)
-                {
-                    var verified = VerifyActive();
-                    if (verified is not null)
-                    {
-                        return await CompleteVerifiedAsync(verified).ConfigureAwait(false);
-                    }
-
-                    var missing = Forgotten(transferId, username, remoteFilename, reportedSize);
-                    await RecordTerminalAsync(missing, transferId, expectedPath, queueUuid, null, CancellationToken.None)
-                        .ConfigureAwait(false);
-                    _realtime.PublishDownloadUpdate(new SoulseekDownloadProgress(
-                        queueUuid, username, remoteFilename, SoulseekDownloadStage.Failed, Error: missing.Error));
-                    await ReleaseUnusedClaimsAsync(transferId, queueUuid, username, CancellationToken.None).ConfigureAwait(false);
-                    return null;
-                }
-
-                if (transfer.Id != transferId
-                    || (!string.IsNullOrWhiteSpace(transfer.Username)
-                        && !string.Equals(transfer.Username, username, StringComparison.OrdinalIgnoreCase)))
-                    throw new SoulseekTransferMonitoringException("slskd returned a different transfer identity.");
-                ownedPaths = await ReadClaimedPathsAsync(transferId, queueUuid, username, transfer.Filename, monitoringToken)
-                    .ConfigureAwait(false);
-                lastSeen = ToStatus(transfer);
-                reportedSize = transfer.Size;
-                remoteFilename = transfer.Filename ?? string.Empty;
-                await PersistObservedAsync(lastSeen, transferId, expectedPath, queueUuid, CancellationToken.None)
-                    .ConfigureAwait(false);
-                if (progress is not null)
-                {
-                    await progress(lastSeen.Progress, lastSeen.AverageSpeed).ConfigureAwait(false);
-                }
-
-                _realtime.PublishDownloadUpdate(new SoulseekDownloadProgress(
-                    queueUuid, lastSeen.Username, lastSeen.Filename, ToStage(lastSeen),
-                    lastSeen.Progress, lastSeen.BytesTransferred, lastSeen.Size, lastSeen.AverageSpeed));
-
-                monitoringToken.ThrowIfCancellationRequested();
-                var completed = lastSeen.IsTerminal
-                    ? Verify(expectedPath, username, remoteFilename, reportedSize, completedDownloadsRoot, ownedPaths)
-                    : VerifyActive();
-                if (completed is null && lastSeen.IsTerminal && lastSeen.IsSuccessful)
-                {
-                    // slskd reports the transfer finished before it renames the file out of its incomplete
-                    // directory. Failing on that first look rejects a complete download and then blocks every
-                    // later peer, because the claim is kept once the file appears.
-                    completed = await WaitForSettledFileAsync(
-                            expectedPath,
-                            username,
-                            remoteFilename,
-                            reportedSize,
-                            completedDownloadsRoot,
-                            ownedPaths,
-                            monitoringToken)
-                        .ConfigureAwait(false);
-                }
-
-                if (completed is not null)
-                {
-                    return await CompleteVerifiedAsync(completed).ConfigureAwait(false);
-                }
-
-                if (lastSeen.IsTerminal)
-                {
-                    await RecordTerminalAsync(lastSeen, transferId, expectedPath, queueUuid, null, CancellationToken.None)
-                        .ConfigureAwait(false);
-                    _realtime.PublishDownloadUpdate(new SoulseekDownloadProgress(
-                        queueUuid, username, remoteFilename, SoulseekDownloadStage.Failed,
-                        lastSeen.Progress, lastSeen.BytesTransferred, lastSeen.Size, lastSeen.AverageSpeed,
-                        Error: lastSeen.Error ?? "slskd finished without a verified file on disk."));
-                    // The file, if it exists, was refused. Keeping its claim would stop the next similar-quality
-                    // peer from reserving this item's staging path.
-                    await ReleaseUnusedClaimsAsync(
-                            transferId,
-                            queueUuid,
-                            username,
-                            CancellationToken.None,
-                            releaseOccupiedPaths: true)
-                        .ConfigureAwait(false);
-                    return null;
-                }
-
-                await Task.Delay(PollInterval, monitoringToken).ConfigureAwait(false);
-            }
+            return await RunMonitoringLoopAsync(state).ConfigureAwait(false);
         }
-        catch (OperationCanceledException) when (hostStoppingToken.IsCancellationRequested)
+        catch (OperationCanceledException) when (request.HostStoppingToken.IsCancellationRequested)
         {
             // The item's linked token is also cancelled during shutdown. slskd keeps the transfer running.
-            if (VerifyActive() is { } completed)
-            {
-                await CompleteVerifiedAsync(completed).ConfigureAwait(false);
-            }
-            else
-            {
-                await PersistObservedAsync(lastSeen, transferId, expectedPath, queueUuid, CancellationToken.None)
-                    .ConfigureAwait(false);
-            }
+            await HandleHostStoppingAsync(state).ConfigureAwait(false);
             throw;
         }
         catch (OperationCanceledException)
         {
-            var verified = Verify(expectedPath, username, remoteFilename, reportedSize, completedDownloadsRoot, ownedPaths);
-            var abandoned = lastSeen is null
-                ? Abandoned(transferId, username, remoteFilename, reportedSize)
-                : lastSeen with { IsTerminal = true, IsSuccessful = verified is not null };
-            await RecordTerminalAsync(abandoned, transferId, expectedPath, queueUuid, verified, CancellationToken.None)
-                .ConfigureAwait(false);
-            if (await TryCancelAsync(credentials, username, transferId, CancellationToken.None).ConfigureAwait(false)
-                && verified is null)
-                await ReleaseUnusedClaimsAsync(transferId, queueUuid, username, CancellationToken.None).ConfigureAwait(false);
+            await HandleItemCancellationAsync(state).ConfigureAwait(false);
             throw;
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            monitoringToken.ThrowIfCancellationRequested();
-            if (VerifyActive() is { } completed)
+            state.MonitoringToken.ThrowIfCancellationRequested();
+            var recovered = await TryRecoverMonitoringFailureAsync(state, ex).ConfigureAwait(false);
+            if (recovered is not null)
             {
-                return await CompleteVerifiedAsync(completed).ConfigureAwait(false);
+                return recovered;
             }
 
-            // A monitoring error leaves ownership recoverable and cannot authorise another peer download.
-            var recoverable = (lastSeen ?? Forgotten(transferId, username, remoteFilename, reportedSize)) with
-            {
-                IsTerminal = false,
-                IsSuccessful = false,
-                Error = ex.Message
-            };
-            await PersistObservedAsync(recoverable, transferId, expectedPath, queueUuid, CancellationToken.None)
-                .ConfigureAwait(false);
             if (ex is SoulseekTransferMonitoringException or SoulseekUnavailableException)
             {
                 throw;
             }
+
             throw new SoulseekTransferMonitoringException(
-                $"DeezSpoTag could not monitor slskd transfer {transferId}: {ex.Message}", ex);
+                $"DeezSpoTag could not monitor slskd transfer {request.TransferId}: {ex.Message}", ex);
         }
+    }
+
+    private async Task<SoulseekCompletedFile?> InitializeMonitoringAsync(TransferMonitoringState state)
+    {
+        // Credentials exist independently of the terminal state. A logout after the bytes landed must not
+        // throw away a completed download, so credential loss falls back to disk evidence.
+        try
+        {
+            state.Credentials = await RequireCredentialsAsync(CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is SoulseekUnavailableException or OperationCanceledException)
+        {
+            if (_logger.IsEnabled(LogLevel.Information))
+            {
+                _logger.LogInformation(ex, "Soulseek credentials are unavailable for monitoring; answering from disk.");
+            }
+            state.CredentialsAvailable = false;
+        }
+
+        var persisted = await ReadPersistedIdentityAsync(
+                state.TransferId, state.QueueUuid, state.Username, CancellationToken.None)
+            .ConfigureAwait(false);
+        state.OwnedPaths = await ReadClaimedPathsAsync(
+                state.TransferId, state.QueueUuid, state.Username, persisted?.Filename, CancellationToken.None)
+            .ConfigureAwait(false);
+        if (persisted is { Verified: true, IsSuccessful: true, Size: > 0 }
+            && !string.IsNullOrWhiteSpace(persisted.Filename)
+            && !string.IsNullOrWhiteSpace(persisted.ExpectedPath)
+            && PathsMatch(persisted.ExpectedPath, state.ExpectedPath)
+            && File.Exists(state.ExpectedPath)
+            && new FileInfo(state.ExpectedPath).Length == persisted.Size)
+        {
+            // Already verified staging audio is owned evidence even on installs predating claims.
+            return new SoulseekCompletedFile(state.Username, persisted.Filename, state.ExpectedPath, persisted.Size);
+        }
+
+        if (persisted is { Verified: false } && state.OwnedPaths.Count == 0)
+        {
+            throw new SoulseekTransferMonitoringException(
+                "The recorded Soulseek transfer has no source-path ownership evidence.");
+        }
+
+        state.LastSeen = persisted is null ? null : new SoulseekTransferStatus(
+            state.TransferId, state.Username, persisted.Filename, persisted.State,
+            persisted.IsTerminal, persisted.IsSuccessful, persisted.BytesTransferred, persisted.Size,
+            0, null, persisted.Size > 0
+                ? Math.Clamp(persisted.BytesTransferred * 100d / persisted.Size, 0, 100)
+                : 0,
+            persisted.Error);
+        state.ReportedSize = persisted?.Size ?? 0;
+        state.RemoteFilename = persisted?.Filename ?? string.Empty;
+        return null;
+    }
+
+    private async Task<SoulseekCompletedFile?> RunMonitoringLoopAsync(TransferMonitoringState state)
+    {
+        while (true)
+        {
+            state.MonitoringToken.ThrowIfCancellationRequested();
+            if (VerifyActive(state) is { } onDisk)
+            {
+                return await CompleteVerifiedAsync(state, onDisk).ConfigureAwait(false);
+            }
+
+            if (!state.CredentialsAvailable)
+            {
+                // Nobody to ask. The transfer can only be found on disk once it has finished.
+                if (VerifyActive(state) is { } byDisk)
+                {
+                    return await CompleteVerifiedAsync(state, byDisk).ConfigureAwait(false);
+                }
+
+                throw new SoulseekUnavailableException("Soulseek is not configured.");
+            }
+
+            var read = await ReadTransferWithRetryAsync(state).ConfigureAwait(false);
+            if (read.Retry)
+            {
+                continue;
+            }
+            if (read.Completed is { } arrived)
+            {
+                return await CompleteVerifiedAsync(state, arrived).ConfigureAwait(false);
+            }
+            state.MonitoringToken.ThrowIfCancellationRequested();
+            if (read.Transfer is null)
+            {
+                return await HandleMissingTransferAsync(state).ConfigureAwait(false);
+            }
+
+            var lastSeen = await ObserveTransferAsync(state, read.Transfer).ConfigureAwait(false);
+            var completed = lastSeen.IsTerminal
+                ? Verify(state.ExpectedPath, state.Username, state.RemoteFilename, state.ReportedSize,
+                    state.CompletedDownloadsRoot, state.OwnedPaths)
+                : VerifyActive(state);
+            if (completed is null && lastSeen.IsTerminal && lastSeen.IsSuccessful)
+            {
+                // slskd can report completion before renaming the file out of its incomplete directory.
+                completed = await WaitForSettledFileAsync(
+                        state.ExpectedPath,
+                        state.Username,
+                        state.RemoteFilename,
+                        state.ReportedSize,
+                        state.CompletedDownloadsRoot,
+                        state.OwnedPaths,
+                        state.MonitoringToken)
+                    .ConfigureAwait(false);
+            }
+
+            if (completed is not null)
+            {
+                return await CompleteVerifiedAsync(state, completed).ConfigureAwait(false);
+            }
+            if (lastSeen.IsTerminal)
+            {
+                return await HandleTerminalWithoutFileAsync(state, lastSeen).ConfigureAwait(false);
+            }
+
+            await Task.Delay(PollInterval, state.MonitoringToken).ConfigureAwait(false);
+        }
+    }
+
+    private async Task<TransferReadResult> ReadTransferWithRetryAsync(TransferMonitoringState state)
+    {
+        try
+        {
+            var transfer = await _client
+                .GetDownloadAsync(state.Credentials, state.Username, state.TransferId, state.MonitoringToken)
+                .ConfigureAwait(false);
+            state.ConsecutiveTransportFailures = 0;
+            return new TransferReadResult(transfer, null, false);
+        }
+        catch (Exception ex) when (IsTransient(ex)
+            || (ex is OperationCanceledException && !state.MonitoringToken.IsCancellationRequested))
+        {
+            state.MonitoringToken.ThrowIfCancellationRequested();
+            if (VerifyActive(state) is { } arrived)
+            {
+                return new TransferReadResult(null, arrived, false);
+            }
+
+            state.ConsecutiveTransportFailures++;
+            if (state.ConsecutiveTransportFailures > MaxConsecutiveTransportFailures)
+            {
+                throw new SoulseekTransferMonitoringException(
+                    $"slskd stopped answering for transfer {state.TransferId}: {ex.Message}", ex);
+            }
+
+            await PersistObservedAsync(
+                    state.LastSeen is null ? null : state.LastSeen with { Error = ex.Message },
+                    state.TransferId, state.ExpectedPath, state.QueueUuid, CancellationToken.None)
+                .ConfigureAwait(false);
+            await Task.Delay(PollInterval, state.MonitoringToken).ConfigureAwait(false);
+            return new TransferReadResult(null, null, true);
+        }
+    }
+
+    private async Task<SoulseekTransferStatus> ObserveTransferAsync(TransferMonitoringState state, SlskdTransfer transfer)
+    {
+        if (transfer.Id != state.TransferId
+            || (!string.IsNullOrWhiteSpace(transfer.Username)
+                && !string.Equals(transfer.Username, state.Username, StringComparison.OrdinalIgnoreCase)))
+        {
+            throw new SoulseekTransferMonitoringException("slskd returned a different transfer identity.");
+        }
+
+        state.OwnedPaths = await ReadClaimedPathsAsync(
+                state.TransferId, state.QueueUuid, state.Username, transfer.Filename, state.MonitoringToken)
+            .ConfigureAwait(false);
+        var lastSeen = ToStatus(transfer);
+        state.LastSeen = lastSeen;
+        state.ReportedSize = transfer.Size;
+        state.RemoteFilename = transfer.Filename ?? string.Empty;
+        await PersistObservedAsync(
+                lastSeen, state.TransferId, state.ExpectedPath, state.QueueUuid, CancellationToken.None)
+            .ConfigureAwait(false);
+        if (state.Progress is not null)
+        {
+            await state.Progress(lastSeen.Progress, lastSeen.AverageSpeed).ConfigureAwait(false);
+        }
+
+        _realtime.PublishDownloadUpdate(new SoulseekDownloadProgress(
+            state.QueueUuid, lastSeen.Username, lastSeen.Filename, ToStage(lastSeen),
+            lastSeen.Progress, lastSeen.BytesTransferred, lastSeen.Size, lastSeen.AverageSpeed));
+        state.MonitoringToken.ThrowIfCancellationRequested();
+        return lastSeen;
+    }
+
+    private SoulseekCompletedFile? VerifyActive(TransferMonitoringState state)
+        => VerifyWhileActive(
+            state.ExpectedPath, state.Username, state.RemoteFilename, state.ReportedSize,
+            state.CompletedDownloadsRoot, state.OwnedPaths);
+
+    private async Task<SoulseekCompletedFile> CompleteVerifiedAsync(
+        TransferMonitoringState state,
+        SoulseekCompletedFile file)
+    {
+        var status = state.LastSeen ?? new SoulseekTransferStatus(
+            state.TransferId, state.Username, state.RemoteFilename, "completed", true, true,
+            file.Size, file.Size, 0, null, 100);
+        await RecordTerminalAsync(
+                status, state.TransferId, state.ExpectedPath, state.QueueUuid, file, CancellationToken.None)
+            .ConfigureAwait(false);
+        _realtime.PublishDownloadUpdate(new SoulseekDownloadProgress(
+            state.QueueUuid, state.Username, file.Filename, SoulseekDownloadStage.Completed,
+            100, file.Size, file.Size, 0, Verified: true));
+        return file;
+    }
+
+    private async Task<SoulseekCompletedFile?> HandleMissingTransferAsync(TransferMonitoringState state)
+    {
+        if (VerifyActive(state) is { } verified)
+        {
+            return await CompleteVerifiedAsync(state, verified).ConfigureAwait(false);
+        }
+
+        var missing = Forgotten(
+            state.TransferId, state.Username, state.RemoteFilename, state.ReportedSize);
+        await RecordTerminalAsync(
+                missing, state.TransferId, state.ExpectedPath, state.QueueUuid, null, CancellationToken.None)
+            .ConfigureAwait(false);
+        _realtime.PublishDownloadUpdate(new SoulseekDownloadProgress(
+            state.QueueUuid, state.Username, state.RemoteFilename, SoulseekDownloadStage.Failed,
+            Error: missing.Error));
+        await ReleaseUnusedClaimsAsync(
+                state.TransferId, state.QueueUuid, state.Username, CancellationToken.None)
+            .ConfigureAwait(false);
+        return null;
+    }
+
+    private async Task<SoulseekCompletedFile?> HandleTerminalWithoutFileAsync(
+        TransferMonitoringState state,
+        SoulseekTransferStatus lastSeen)
+    {
+        await RecordTerminalAsync(
+                lastSeen, state.TransferId, state.ExpectedPath, state.QueueUuid, null, CancellationToken.None)
+            .ConfigureAwait(false);
+        _realtime.PublishDownloadUpdate(new SoulseekDownloadProgress(
+            state.QueueUuid, state.Username, state.RemoteFilename, SoulseekDownloadStage.Failed,
+            lastSeen.Progress, lastSeen.BytesTransferred, lastSeen.Size, lastSeen.AverageSpeed,
+            Error: lastSeen.Error ?? "slskd finished without a verified file on disk."));
+        // The refused file must not keep blocking the next peer's reservation of this staging path.
+        await ReleaseUnusedClaimsAsync(
+                state.TransferId, state.QueueUuid, state.Username, CancellationToken.None,
+                releaseOccupiedPaths: true)
+            .ConfigureAwait(false);
+        return null;
+    }
+
+    private async Task HandleHostStoppingAsync(TransferMonitoringState state)
+    {
+        if (VerifyActive(state) is { } completed)
+        {
+            await CompleteVerifiedAsync(state, completed).ConfigureAwait(false);
+        }
+        else
+        {
+            await PersistObservedAsync(
+                    state.LastSeen, state.TransferId, state.ExpectedPath, state.QueueUuid, CancellationToken.None)
+                .ConfigureAwait(false);
+        }
+    }
+
+    private async Task HandleItemCancellationAsync(TransferMonitoringState state)
+    {
+        var verified = Verify(
+            state.ExpectedPath, state.Username, state.RemoteFilename, state.ReportedSize,
+            state.CompletedDownloadsRoot, state.OwnedPaths);
+        var abandoned = state.LastSeen is null
+            ? Abandoned(state.TransferId, state.Username, state.RemoteFilename, state.ReportedSize)
+            : state.LastSeen with { IsTerminal = true, IsSuccessful = verified is not null };
+        await RecordTerminalAsync(
+                abandoned, state.TransferId, state.ExpectedPath, state.QueueUuid, verified, CancellationToken.None)
+            .ConfigureAwait(false);
+        if (await TryCancelAsync(state.Credentials, state.Username, state.TransferId).ConfigureAwait(false)
+            && verified is null)
+        {
+            await ReleaseUnusedClaimsAsync(
+                    state.TransferId, state.QueueUuid, state.Username, CancellationToken.None)
+                .ConfigureAwait(false);
+        }
+    }
+
+    private async Task<SoulseekCompletedFile?> TryRecoverMonitoringFailureAsync(
+        TransferMonitoringState state,
+        Exception failure)
+    {
+        if (VerifyActive(state) is { } completed)
+        {
+            return await CompleteVerifiedAsync(state, completed).ConfigureAwait(false);
+        }
+
+        // A monitoring error leaves ownership recoverable and cannot authorise another peer download.
+        var recoverable = (state.LastSeen
+                ?? Forgotten(state.TransferId, state.Username, state.RemoteFilename, state.ReportedSize)) with
+        {
+            IsTerminal = false,
+            IsSuccessful = false,
+            Error = failure.Message
+        };
+        await PersistObservedAsync(
+                recoverable, state.TransferId, state.ExpectedPath, state.QueueUuid, CancellationToken.None)
+            .ConfigureAwait(false);
+        return null;
     }
 
     /// <summary>
@@ -600,12 +729,15 @@ public sealed class SoulseekTransferService : ISoulseekTransferService
         {
             // Another item's or another peer's transfer. Its filename and size would point verification at a file
             // this item never asked for, which is how a wrong file gets accepted as this download.
-            _logger.LogInformation(
-                "Ignoring Soulseek transfer {TransferId} while monitoring queue {QueueUuid}: it is recorded for queue {RecordedQueue} and peer {RecordedPeer}.",
-                transferId,
-                queueUuid,
-                record.QueueUuid ?? "none",
-                record.Username);
+            if (_logger.IsEnabled(LogLevel.Information))
+            {
+                _logger.LogInformation(
+                    "Ignoring Soulseek transfer {TransferId} while monitoring queue {QueueUuid}: it is recorded for queue {RecordedQueue} and peer {RecordedPeer}.",
+                    transferId,
+                    queueUuid,
+                    record.QueueUuid ?? "none",
+                    record.Username);
+            }
             throw new SoulseekTransferMonitoringException("The recorded Soulseek transfer belongs to another queue item or peer.");
         }
 
@@ -854,23 +986,48 @@ public sealed class SoulseekTransferService : ISoulseekTransferService
         // an unrelated existing file would be adopted, so ownership is required on this route too.
         if (!IsClaimedPath(actual, claimedPaths))
         {
-            // Worth a warning either way, and the wording differs deliberately: no claims at all means this transfer
-            // has no reservation on record, which is a different problem from a file at a path reserved for something
-            // else.
-            if (_logger.IsEnabled(LogLevel.Warning))
-            {
-                _logger.LogWarning(
-                    claimedPaths.Count == 0
-                        ? "Soulseek reported {Filename} from {Username} as transferred, but no path claim records this transfer, so {Path} is not accepted as its download."
-                        : "Soulseek reported {Filename} from {Username} as transferred, but {Path} is not claimed by this transfer, so it is not accepted as this download.",
-                    filename,
-                    username,
-                    actual);
-            }
-
+            LogUnclaimedPathWarning(actual, filename, username, claimedPaths.Count == 0);
             return null;
         }
 
+        return TryReadVerifiedFile(actual, username, filename, reportedSize);
+    }
+
+    private void LogUnclaimedPathWarning(
+        string actual,
+        string filename,
+        string username,
+        bool noClaims)
+    {
+        if (!_logger.IsEnabled(LogLevel.Warning))
+        {
+            return;
+        }
+
+        if (noClaims)
+        {
+            _logger.LogWarning(
+                "Soulseek reported {Filename} from {Username} as transferred, but no path claim records this transfer, so {Path} is not accepted as its download.",
+                filename,
+                username,
+                actual);
+        }
+        else
+        {
+            _logger.LogWarning(
+                "Soulseek reported {Filename} from {Username} as transferred, but {Path} is not claimed by this transfer, so it is not accepted as this download.",
+                filename,
+                username,
+                actual);
+        }
+    }
+
+    private SoulseekCompletedFile? TryReadVerifiedFile(
+        string actual,
+        string username,
+        string filename,
+        long reportedSize)
+    {
         try
         {
             var info = new FileInfo(actual);
@@ -1198,15 +1355,23 @@ public sealed class SoulseekTransferService : ISoulseekTransferService
 
         // When slskd reported a failure but the file is good, the verified outcome wins, so the stored record
         // reflects what the user actually got.
-        var recorded = verified is null
-            ? status with
+        SoulseekTransferStatus recorded;
+        if (verified is null)
+        {
+            var error = status.Error;
+            if (error is null && status.IsSuccessful)
+            {
+                error = "slskd finished without a verified file on disk.";
+            }
+            recorded = status with
             {
                 IsSuccessful = false,
-                Error = status.Error ?? (status.IsSuccessful
-                    ? "slskd finished without a verified file on disk."
-                    : null)
-            }
-            : status with
+                Error = error
+            };
+        }
+        else
+        {
+            recorded = status with
             {
                 State = "completed",
                 IsTerminal = true,
@@ -1216,6 +1381,7 @@ public sealed class SoulseekTransferService : ISoulseekTransferService
                 Size = verified.Size,
                 Progress = 100
             };
+        }
 
         try
         {
@@ -1270,7 +1436,7 @@ public sealed class SoulseekTransferService : ISoulseekTransferService
             await _repository.ReleaseSourceClaimsAsync(owner, token).ConfigureAwait(false);
     }
 
-    private async Task<bool> TryCancelAsync(SlskdCredentials credentials, string username, Guid transferId, CancellationToken cancellationToken)
+    private async Task<bool> TryCancelAsync(SlskdCredentials credentials, string username, Guid transferId)
     {
         try
         {

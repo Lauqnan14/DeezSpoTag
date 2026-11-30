@@ -1,4 +1,3 @@
-using System.Linq;
 using DeezSpoTag.Services.Download.Soulseek;
 using Xunit;
 
@@ -121,7 +120,7 @@ public sealed class SoulseekFolderPathTest
         // wrong release under the name the reader chose.
         const string requested = "music\\Massive Attack\\Mezzanine";
 
-        Assert.False(published.Any(path => SoulseekFolderPath.IsSameFolder(path, requested)));
-        Assert.True(published.Any(path => SoulseekFolderPath.IsSameFolder(path, "music\\Massive Attack/Mezzanine (1998)")));
+        Assert.DoesNotContain(published, path => SoulseekFolderPath.IsSameFolder(path, requested));
+        Assert.Contains(published, path => SoulseekFolderPath.IsSameFolder(path, "music\\Massive Attack/Mezzanine (1998)"));
     }
 }

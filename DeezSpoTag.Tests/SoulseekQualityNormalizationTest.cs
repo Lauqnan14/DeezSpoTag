@@ -533,9 +533,10 @@ public sealed class SoulseekQualityNormalizationTest
             "Shared",
             "DeliveredAudioQualityGuard.cs"));
 
-        var start = guardSource.IndexOf("if (IsSoulseekEngine(engine))", StringComparison.Ordinal);
-        Assert.True(start > 0, "The Soulseek arm of the guard was not found.");
-        var end = guardSource.IndexOf("};", start, StringComparison.Ordinal);
+        var start = guardSource.IndexOf("private static bool AcceptsSoulseekQuality", StringComparison.Ordinal);
+        Assert.True(start > 0, "The Soulseek quality guard was not found.");
+        var end = guardSource.IndexOf("\n    private static bool AcceptsCatalogQuality", start, StringComparison.Ordinal);
+        Assert.True(end > start, "The Soulseek quality guard boundary was not found.");
         var soulseekArm = guardSource.Substring(start, end - start);
 
         Assert.Contains("\"FLAC_HI_RES_LOSSLESS\"", soulseekArm, StringComparison.Ordinal);

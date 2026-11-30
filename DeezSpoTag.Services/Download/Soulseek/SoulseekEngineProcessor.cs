@@ -271,38 +271,47 @@ public sealed class SoulseekEngineProcessor : QueueEngineProcessorBase
         {
             // Apply only peer artwork, after ownership and audio-quality verification. Enrichment
             // continues to use its existing preservation/overwrite rules.
-            try
-            {
-                var source = payload.SoulseekPeerArtworkPath;
-                var prepared = await ArtworkAssetProcessor.PrepareAsync(new ArtworkAssetRequest(
-                    await File.ReadAllBytesAsync(source, cancellationToken), settings.LocalArtworkFormat,
-                    settings.LocalArtworkSize, settings.EmbeddedArtworkSize, settings.EmbedMaxQualityCover,
-                    settings.JpegImageQuality, Path.GetExtension(promoted)), cancellationToken);
-                if (settings.Tags?.Cover == true) EmbeddedArtworkWriter.WriteAndVerify(promoted, prepared.Embedded);
-                var savedSidecars = new HashSet<string>(StringComparer.Ordinal);
-                if (settings.SaveArtwork)
-                {
-                    var name = PathTemplateGenerator.GenerateAlbumName(settings.CoverImageTemplate,
-                        new DeezSpoTag.Core.Models.Album(payload.Album) { MainArtist = new DeezSpoTag.Core.Models.Artist(payload.Artist) }, settings, null);
-                    foreach (var variant in prepared.Sidecars.Values)
-                    {
-                        var destination = Path.Join(Path.GetDirectoryName(promoted)!, name + "." + variant.Extension);
-                        await File.WriteAllBytesAsync(destination, variant.Bytes, cancellationToken);
-                        payload.SoulseekPeerArtworkPath = destination;
-                        savedSidecars.Add(destination);
-                    }
-                }
-                else payload.SoulseekPeerArtworkPath = string.Empty;
-                if (!savedSidecars.Contains(source) && File.Exists(source)) File.Delete(source);
-            }
-            catch (Exception ex) when (ex is not OperationCanceledException
-                && (DeezSpoTag.Core.Diagnostics.ExpectedExceptionPolicy.IsRecoverable(ex)
-                    || ex is SixLabors.ImageSharp.ImageFormatException))
-            {
-                _logger.LogWarning(ex, "Could not apply Soulseek peer artwork for {QueueUuid}; retaining verified audio.", payload.Id);
-            }
+            await ApplyPeerArtworkAsync(payload, promoted, settings, cancellationToken);
         }
         return promoted;
+    }
+
+    private async Task ApplyPeerArtworkAsync(
+        SoulseekQueueItem payload,
+        string promoted,
+        DeezSpoTagSettings settings,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            var source = payload.SoulseekPeerArtworkPath;
+            var prepared = await ArtworkAssetProcessor.PrepareAsync(new ArtworkAssetRequest(
+                await File.ReadAllBytesAsync(source, cancellationToken), settings.LocalArtworkFormat,
+                settings.LocalArtworkSize, settings.EmbeddedArtworkSize, settings.EmbedMaxQualityCover,
+                settings.JpegImageQuality, Path.GetExtension(promoted)), cancellationToken);
+            if (settings.Tags?.Cover == true) EmbeddedArtworkWriter.WriteAndVerify(promoted, prepared.Embedded);
+            var savedSidecars = new HashSet<string>(StringComparer.Ordinal);
+            if (settings.SaveArtwork)
+            {
+                var name = PathTemplateGenerator.GenerateAlbumName(settings.CoverImageTemplate,
+                    new DeezSpoTag.Core.Models.Album(payload.Album) { MainArtist = new DeezSpoTag.Core.Models.Artist(payload.Artist) }, settings, null);
+                foreach (var variant in prepared.Sidecars.Values)
+                {
+                    var destination = Path.Join(Path.GetDirectoryName(promoted)!, name + "." + variant.Extension);
+                    await File.WriteAllBytesAsync(destination, variant.Bytes, cancellationToken);
+                    payload.SoulseekPeerArtworkPath = destination;
+                    savedSidecars.Add(destination);
+                }
+            }
+            else payload.SoulseekPeerArtworkPath = string.Empty;
+            if (!savedSidecars.Contains(source) && File.Exists(source)) File.Delete(source);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException
+            && (DeezSpoTag.Core.Diagnostics.ExpectedExceptionPolicy.IsRecoverable(ex)
+                || ex is SixLabors.ImageSharp.ImageFormatException))
+        {
+            _logger.LogWarning(ex, "Could not apply Soulseek peer artwork for {QueueUuid}; retaining verified audio.", payload.Id);
+        }
     }
 
     /// <summary>
@@ -320,8 +329,9 @@ public sealed class SoulseekEngineProcessor : QueueEngineProcessorBase
         DeezSpoTagSettings settings,
         CancellationToken cancellationToken)
     {
+        var search = _search;
         if (!SoulseekSidecarPolicy.UsesPeerSidecars(payload)
-            || string.IsNullOrWhiteSpace(payload.SoulseekUsername) || _search is null)
+            || string.IsNullOrWhiteSpace(payload.SoulseekUsername) || search is null)
             return;
         var peer = settings.Soulseek ?? new SoulseekDownloadSettings();
         var artwork = peer.UsePeerArtwork && (settings.SaveArtwork || settings.Tags?.Cover == true);
@@ -330,43 +340,21 @@ public sealed class SoulseekEngineProcessor : QueueEngineProcessorBase
 
         try
         {
-            var directory = SoulseekRemotePath.GetDirectory(completed.Filename);
-            var listing = await _search.BrowseAsync(completed.Username, directory, cancellationToken).ConfigureAwait(false);
-            var paths = listing.SelectMany(entry => entry.Files
-                .Where(file => !file.IsLocked)
-                .Select(file => SoulseekBrowseFilePolicy.Evaluate(completed.Username, file, peer, Array.Empty<string>(), entry.Directory).Filename));
-            payload.SoulseekSidecarRemotePaths = SoulseekSidecarPolicy.SelectForTrack(
-                completed.Filename, payload.Title, payload.Artist, paths, artwork, lyrics).ToList();
-            if (payload.SoulseekSidecarRemotePaths.Count == 0) return;
-
-            var audioPath = ResolveExpectedPath(payload);
-            var extension = Path.GetExtension(completed.LocalPath);
-            if (!string.Equals(Path.GetExtension(audioPath), extension, StringComparison.OrdinalIgnoreCase)) audioPath += extension;
-            var output = Path.GetDirectoryName(audioPath)!;
-            var fetched = await _sidecars.FetchSidecarsAsync(completed.Username,
-                payload.SoulseekSidecarRemotePaths, output, cancellationToken).ConfigureAwait(false);
-            foreach (var remote in payload.SoulseekSidecarRemotePaths)
+            var remotePaths = await CollectPeerSidecarsAsync(
+                    completed, payload, peer, artwork, lyrics, search, cancellationToken)
+                .ConfigureAwait(false);
+            if (remotePaths.Count == 0)
             {
-                if (!fetched.TryGetValue(remote, out var local) || !File.Exists(local)) continue;
-                var role = SoulseekSidecarPolicy.Classify(remote);
-                if (role == SoulseekSidecarPolicy.Cover)
-                {
-                    payload.SoulseekPeerArtworkPath = local;
-                }
-                else if (role == SoulseekSidecarPolicy.Lyrics)
-                {
-                    var destination = Path.ChangeExtension(audioPath, Path.GetExtension(local));
-                    // Enrichment owns overwrite/upgrade decisions. Acquisition never replaces existing lyrics.
-                    if (!File.Exists(destination)) File.Move(local, destination, overwrite: false);
-                    payload.SoulseekPeerLyricsPath = destination;
-                }
+                return;
             }
 
-            if (_logger.IsEnabled(LogLevel.Debug) && fetched.Count > 0)
+            var fetchedCount = await ApplyPeerSidecarsAsync(payload, completed, remotePaths, cancellationToken)
+                .ConfigureAwait(false);
+            if (_logger.IsEnabled(LogLevel.Debug) && fetchedCount > 0)
             {
                 _logger.LogDebug(
                     "Took {Count} peer sidecar file(s) with the Soulseek download for {QueueUuid}.",
-                    fetched.Count,
+                    fetchedCount,
                     payload.Id);
             }
         }
@@ -391,6 +379,70 @@ public sealed class SoulseekEngineProcessor : QueueEngineProcessorBase
             }
         }
     }
+    private async Task<IReadOnlyList<string>> CollectPeerSidecarsAsync(
+        SoulseekCompletedFile completed,
+        SoulseekQueueItem payload,
+        SoulseekDownloadSettings peer,
+        bool artwork,
+        bool lyrics,
+        ISoulseekSearchService search,
+        CancellationToken cancellationToken)
+    {
+        var directory = SoulseekRemotePath.GetDirectory(completed.Filename);
+        var listing = await search.BrowseAsync(completed.Username, directory, cancellationToken).ConfigureAwait(false);
+        var paths = listing.SelectMany(entry => entry.Files
+            .Where(file => !file.IsLocked)
+            .Select(file => SoulseekBrowseFilePolicy.Evaluate(
+                completed.Username, file, peer, Array.Empty<string>(), entry.Directory).Filename));
+        payload.SoulseekSidecarRemotePaths = SoulseekSidecarPolicy.SelectForTrack(
+            completed.Filename, payload.Title, payload.Artist, paths, artwork, lyrics).ToList();
+        return payload.SoulseekSidecarRemotePaths;
+    }
+
+    private async Task<int> ApplyPeerSidecarsAsync(
+        SoulseekQueueItem payload,
+        SoulseekCompletedFile completed,
+        IReadOnlyList<string> remotePaths,
+        CancellationToken cancellationToken)
+    {
+        var audioPath = ResolveExpectedPath(payload);
+        var extension = Path.GetExtension(completed.LocalPath);
+        if (!string.Equals(Path.GetExtension(audioPath), extension, StringComparison.OrdinalIgnoreCase))
+        {
+            audioPath += extension;
+        }
+
+        var output = Path.GetDirectoryName(audioPath)!;
+        var fetched = await _sidecars
+            .FetchSidecarsAsync(completed.Username, remotePaths, output, cancellationToken)
+            .ConfigureAwait(false);
+        foreach (var remote in remotePaths)
+        {
+            if (!fetched.TryGetValue(remote, out var local) || !File.Exists(local))
+            {
+                continue;
+            }
+
+            var role = SoulseekSidecarPolicy.Classify(remote);
+            if (role == SoulseekSidecarPolicy.Cover)
+            {
+                payload.SoulseekPeerArtworkPath = local;
+            }
+            else if (role == SoulseekSidecarPolicy.Lyrics)
+            {
+                var destination = Path.ChangeExtension(audioPath, Path.GetExtension(local));
+                // Enrichment owns overwrite/upgrade decisions. Acquisition never replaces existing lyrics.
+                if (!File.Exists(destination))
+                {
+                    File.Move(local, destination, overwrite: false);
+                }
+                payload.SoulseekPeerLyricsPath = destination;
+            }
+        }
+
+        return fetched.Count;
+    }
+
     private Task RejectAcquiredAudioAsync(SoulseekQueueItem payload, string rejectedPath, CancellationToken cancellationToken)
         => _downloader.DeleteRejectedStagingAudio(payload, rejectedPath, cancellationToken);
 

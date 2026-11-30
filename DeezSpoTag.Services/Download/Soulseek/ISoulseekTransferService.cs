@@ -63,35 +63,19 @@ public interface ISoulseekTransferService
     ///         failure is classified. A completed file therefore survives a transport that stopped answering.
     ///     </para>
     /// </remarks>
-    /// <param name="username">The peer being downloaded from.</param>
-    /// <param name="transferId">The slskd transfer identifier.</param>
-    /// <param name="expectedPath">
-    ///     Where the completed file is expected to land, normally the engine's staging output path.
+    /// <param name="request">
+    ///     The peer transfer, expected staging path, queue attribution, download root, progress reporter and
+    ///     host-shutdown signal for this completion wait.
     /// </param>
-    /// <param name="queueUuid">
-    ///     The download queue item this transfer serves. Progress events carry it so a client can attribute a
-    ///     transfer to a download instead of seeing an orphaned progress bar.
-    /// </param>
-    /// <param name="completedDownloadsRoot">
-    ///     The host directory slskd writes completed downloads into, for when it does not write straight to
-    ///     <paramref name="expectedPath" />. Null means the two share the staging path.
-    /// </param>
-    /// <param name="progress">Optional progress reporter, called with percentage and bytes per second.</param>
     /// <param name="cancellationToken">Cancellation token. Cancelling asks slskd to cancel the transfer.</param>
     /// <returns>
     ///     The verified file, or <see langword="null"/> when the transfer finished without a usable file on
     ///     disk. A finished transfer whose file is missing must be treated as a failure, not a success. The
-    ///     path returned is where the file really is, which is not necessarily <paramref name="expectedPath" />.
+    ///     returned path is where the file really is, which can differ from the requested expected path.
     /// </returns>
     Task<SoulseekCompletedFile?> WaitForCompletionAsync(
-        string username,
-        Guid transferId,
-        string expectedPath,
-        string queueUuid,
-        string? completedDownloadsRoot = null,
-        Func<double, double, Task>? progress = null,
-        CancellationToken cancellationToken = default,
-        CancellationToken hostStoppingToken = default);
+        SoulseekTransferCompletionRequest request,
+        CancellationToken cancellationToken = default);
 
     /// <summary>
     ///     Takes the non-audio files a peer is sharing alongside the audio, such as a cover image or a cue

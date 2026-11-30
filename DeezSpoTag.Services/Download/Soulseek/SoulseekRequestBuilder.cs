@@ -123,11 +123,7 @@ public static class SoulseekRequestBuilder
         request.RemoteSizeBytes = item.SoulseekRemoteSizeBytes;
         // A pinned candidate is what the reader chose, so the ladder must not be asked for a better one. The
         // requested code is left empty and the quality travels as the pinned file's own.
-        request.SoulseekQuality = HasPinnedCandidate(item)
-            ? item.SoulseekQualityCode
-            : (string.IsNullOrWhiteSpace(item.SoulseekQualityCode)
-                ? ResolveRequestedCode(item)
-                : item.SoulseekQualityCode);
+        request.SoulseekQuality = ResolveRequestedQuality(item);
         request.QueueUuid = item.Id;
         request.Automation = soulseek.AutomationEnabled;
         request.CompletedDownloadsRoot = NormalizeRoot(DownloadPathResolver.ResolveIoPath(settings.DownloadLocation));
@@ -171,6 +167,19 @@ public static class SoulseekRequestBuilder
     /// <summary>Whether the reader pinned the exact peer file this item is for.</summary>
     private static bool HasPinnedCandidate(SoulseekQueueItem item)
         => !string.IsNullOrWhiteSpace(item.SoulseekUsername) && !string.IsNullOrWhiteSpace(item.SoulseekRemotePath);
+
+    /// <summary>Resolves the quality code without replacing a reader-pinned candidate's own quality.</summary>
+    private static string ResolveRequestedQuality(SoulseekQueueItem item)
+    {
+        if (HasPinnedCandidate(item))
+        {
+            return item.SoulseekQualityCode;
+        }
+
+        return string.IsNullOrWhiteSpace(item.SoulseekQualityCode)
+            ? ResolveRequestedCode(item)
+            : item.SoulseekQualityCode;
+    }
 
     /// <summary>
     ///     Resolves the Soulseek quality code this item should satisfy.
