@@ -76,26 +76,11 @@ public sealed partial class MetadataAgentApiController(
         [FromQuery] int count,
         CancellationToken cancellationToken)
     {
-        var artistId = await ResolveArtistIdAsync(id, name, cancellationToken);
-        if (artistId is null)
+        var artistPage = await ResolveCachedArtistPageAsync(id, name, cancellationToken);
+        if (artistPage is null)
         {
             return NoContent();
         }
-
-        var spotifyId = await libraryRepository.GetArtistSourceIdAsync(
-            artistId.Value,
-            SpotifySource,
-            cancellationToken);
-        if (string.IsNullOrWhiteSpace(spotifyId))
-        {
-            return NoContent();
-        }
-
-        var artistPage = await spotifyArtistService.TryGetCachedArtistPageAsync(
-            spotifyId,
-            name?.Trim() ?? string.Empty,
-            allowStale: true,
-            cancellationToken);
         if (artistPage?.TopTracks is not { Count: > 0 })
         {
             return NoContent();
@@ -141,26 +126,11 @@ public sealed partial class MetadataAgentApiController(
         [FromQuery] int count,
         CancellationToken cancellationToken)
     {
-        var artistId = await ResolveArtistIdAsync(id, name, cancellationToken);
-        if (artistId is null)
+        var artistPage = await ResolveCachedArtistPageAsync(id, name, cancellationToken);
+        if (artistPage is null)
         {
             return NoContent();
         }
-
-        var spotifyId = await libraryRepository.GetArtistSourceIdAsync(
-            artistId.Value,
-            SpotifySource,
-            cancellationToken);
-        if (string.IsNullOrWhiteSpace(spotifyId))
-        {
-            return NoContent();
-        }
-
-        var artistPage = await spotifyArtistService.TryGetCachedArtistPageAsync(
-            spotifyId,
-            name?.Trim() ?? string.Empty,
-            allowStale: true,
-            cancellationToken);
         if (artistPage?.RelatedArtists is not { Count: > 0 })
         {
             return NoContent();
@@ -216,6 +186,26 @@ public sealed partial class MetadataAgentApiController(
             NavidromeSource,
             cancellationToken);
         return string.IsNullOrWhiteSpace(navidromeId) ? null : navidromeId;
+    }
+
+    private async Task<SpotifyArtistPageResult?> ResolveCachedArtistPageAsync(
+        string? id,
+        string? name,
+        CancellationToken cancellationToken)
+    {
+        var artistId = await ResolveArtistIdAsync(id, name, cancellationToken);
+        if (artistId is null)
+        {
+            return null;
+        }
+        var spotifyId = await libraryRepository.GetArtistSourceIdAsync(
+            artistId.Value, SpotifySource, cancellationToken);
+        if (string.IsNullOrWhiteSpace(spotifyId))
+        {
+            return null;
+        }
+        return await spotifyArtistService.TryGetCachedArtistPageAsync(
+            spotifyId, name?.Trim() ?? string.Empty, allowStale: true, cancellationToken);
     }
 
     private async Task<long?> ResolveArtistIdAsync(string? navidromeId, string? name, CancellationToken cancellationToken)

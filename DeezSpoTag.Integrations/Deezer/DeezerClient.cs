@@ -132,13 +132,16 @@ public sealed class DeezerClient : IDisposable
 
     #region Consolidated API Methods (from DeezerApiService)
 
-    private async Task<T> CallAsync<T>(string endpoint, Dictionary<string, object>? args = null) where T : class
+    private async Task<T> CallAsync<T>(
+        string endpoint,
+        Dictionary<string, object>? args = null,
+        CancellationToken cancellationToken = default) where T : class
     {
-        return await RequireSessionManager().PublicApiCallAsync<T>(endpoint, args);
+        return await RequireSessionManager().PublicApiCallAsync<T>(endpoint, args, cancellationToken);
     }
 
-    private Task<T> GetEntityAsync<T>(string entityType, string id) where T : class
-        => CallAsync<T>($"{entityType}/{id}");
+    private Task<T> GetEntityAsync<T>(string entityType, string id, CancellationToken cancellationToken = default) where T : class
+        => CallAsync<T>($"{entityType}/{id}", cancellationToken: cancellationToken);
 
     private static Dictionary<string, object> CreatePagedArgs(int limit, int index)
     {
@@ -196,6 +199,9 @@ public sealed class DeezerClient : IDisposable
 
     public Task<ApiTrack> GetTrack(string trackId) => GetEntityAsync<ApiTrack>(TrackEntity, trackId);
 
+    public Task<ApiTrack> GetTrack(string trackId, CancellationToken cancellationToken)
+        => GetEntityAsync<ApiTrack>(TrackEntity, trackId, cancellationToken);
+
     public async Task<Dictionary<string, object>?> GetTrackAsync(string trackId, CancellationToken cancellationToken)
     {
         return await GetGwEntityDictionaryAsync(
@@ -212,6 +218,17 @@ public sealed class DeezerClient : IDisposable
     {
         EnsureLoggedIn("get track data");
         return await GetTrack(trackId);
+    }
+
+    /// <summary>
+    /// Cancellation-aware track hydration through the public API: the token stops the
+    /// request, the response body read and the retries. Distinctly named because the
+    /// gateway dictionary lookup already occupies GetTrackAsync(string, token).
+    /// </summary>
+    public async Task<ApiTrack> GetPublicTrackAsync(string trackId, CancellationToken cancellationToken)
+    {
+        EnsureLoggedIn("get track data");
+        return await GetTrack(trackId, cancellationToken);
     }
 
     public Task<ApiTrack> GetTrackByIsrcAsync(string isrc) => GetTrackAsync($"isrc:{isrc}");
@@ -310,8 +327,9 @@ public sealed class DeezerClient : IDisposable
     private Task<DeezerSearchResult> SearchEndpointForCountryAsync(
         string endpoint,
         Dictionary<string, object> args,
-        string country)
-        => RequireSessionManager().PublicApiCallForCountryAsync<DeezerSearchResult>(endpoint, args, country);
+        string country,
+        CancellationToken cancellationToken = default)
+        => RequireSessionManager().PublicApiCallForCountryAsync<DeezerSearchResult>(endpoint, args, country, cancellationToken);
 
     public Task<DeezerSearchResult> SearchAsync(string query, ApiOptions? options = null)
         => SearchEndpointAsync("search", query, options);
@@ -352,7 +370,8 @@ public sealed class DeezerClient : IDisposable
         string query,
         int limit,
         string country,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        Action<bool>? malformedRowsObserved = null)
     {
         var options = new ApiOptions { Limit = limit };
         var result = await SearchEndpointForCountryAsync(
@@ -360,7 +379,9 @@ public sealed class DeezerClient : IDisposable
                 GenerateSearchArgs(query, options),
                 country)
             .WaitAsync(cancellationToken);
-        return ConvertSearchResultTracks(result.Data);
+        var tracks = ConvertSearchResultTracksWithMalformedFlag(result.Data, out var hadMalformedRows);
+        malformedRowsObserved?.Invoke(hadMalformedRows);
+        return tracks;
     }
 
     public Task<DeezerSearchResult> GetUserPlaylistsRawAsync(string userId, int limit = 50, int index = 0)
@@ -382,17 +403,31 @@ public sealed class DeezerClient : IDisposable
     /// Advanced search with metadata - EXACT PORT from deezspotag api.ts get_track_id_from_metadata
     /// </summary>
     public async Task<string> GetTrackIdFromMetadataAsync(string artist, string track, string album, int? durationMs = null)
+        => await GetTrackIdFromMetadataAsync(artist, track, album, durationMs, CancellationToken.None);
+
+    /// <summary>
+    /// Cancellation-aware metadata search: the token governs the country loop, every
+    /// search request and the response body reads. A cancelled search stops before the
+    /// next country or attempt begins.
+    /// </summary>
+    public async Task<string> GetTrackIdFromMetadataAsync(
+        string artist,
+        string track,
+        string album,
+        int? durationMs,
+        CancellationToken cancellationToken)
     {
         var searchInput = CreateMetadataSearchInput(artist, track, album, durationMs);
         var attempts = BuildMetadataSearchAttempts(searchInput).ToArray();
         var countries = CountryCandidates;
+        var observedFailure = (Exception?)null;
         for (var countryIndex = 0; countryIndex < countries.Count; countryIndex++)
         {
             try
             {
                 foreach (var attempt in attempts)
                 {
-                    var match = await SearchMetadataAttemptAsync(attempt, searchInput, countries[countryIndex]);
+                    var match = await SearchMetadataAttemptAsync(attempt, searchInput, countries[countryIndex], cancellationToken);
                     if (!string.IsNullOrWhiteSpace(match))
                     {
                         return match;
@@ -401,10 +436,19 @@ public sealed class DeezerClient : IDisposable
             }
             catch (Exception ex) when (ex is not OperationCanceledException && countryIndex + 1 < countries.Count)
             {
+                observedFailure = ex;
                 _logger.LogInformation(
                     ex,
                     "Configured-country Deezer metadata resolution failed; retrying authenticated country.");
             }
+        }
+
+        // A search that saw any country fail is an unanswered lookup, not proof the
+        // recording is absent: the failure surfaces so callers can record the real cause
+        // instead of reading a partial sweep as a completed empty match.
+        if (observedFailure is not null)
+        {
+            throw new AggregateException("Deezer catalog lookup failed for at least one country.", observedFailure);
         }
 
         return "0";
@@ -461,7 +505,11 @@ public sealed class DeezerClient : IDisposable
     }
 
     private static List<Track> ConvertSearchResultTracks(object[]? data)
+        => ConvertSearchResultTracksWithMalformedFlag(data, out _);
+
+    private static List<Track> ConvertSearchResultTracksWithMalformedFlag(object[]? data, out bool hadMalformedRows)
     {
+        hadMalformedRows = false;
         if (data == null || data.Length == 0)
         {
             return new List<Track>();
@@ -477,10 +525,16 @@ public sealed class DeezerClient : IDisposable
                 {
                     tracks.Add(track);
                 }
+                else
+                {
+                    hadMalformedRows = true;
+                }
             }
             catch (JsonException)
             {
-                // Ignore malformed candidates without discarding valid search rows.
+                // Preserve valid search rows, but tell identity callers that this page also
+                // contained malformed data so it cannot prove a clean empty answer.
+                hadMalformedRows = true;
             }
         }
 
@@ -636,12 +690,14 @@ public sealed class DeezerClient : IDisposable
     private async Task<string?> SearchMetadataAttemptAsync(
         MetadataSearchAttempt attempt,
         MetadataSearchInput input,
-        string country)
+        string country,
+        CancellationToken cancellationToken)
     {
         var result = await SearchEndpointForCountryAsync(
             TrackSearchEndpoint,
             GenerateSearchArgs(attempt.Query, new ApiOptions { Limit = attempt.Limit, Strict = attempt.Strict }),
-            country);
+            country,
+            cancellationToken);
         return SelectBestMetadataMatch(result.Data, input.Artist, attempt.MatchTrack, attempt.MatchAlbum, input.DurationSeconds);
     }
 

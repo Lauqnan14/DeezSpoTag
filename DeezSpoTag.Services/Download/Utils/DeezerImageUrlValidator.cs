@@ -28,15 +28,24 @@ public static class DeezerImageUrlValidator
         sample.Mutate(x => x.Resize(16, 16, KnownResamplers.Triangle));
         double error = 0;
         for (var y = 0; y < 16; y++)
-        for (var x = 0; x < 16; x++)
         {
-            var pixel = sample[x, y];
-            if (Math.Max(pixel.R, Math.Max(pixel.G, pixel.B)) - Math.Min(pixel.R, Math.Min(pixel.G, pixel.B)) > 12)
-                return false;
-            var luminance = pixel.R * 0.299 + pixel.G * 0.587 + pixel.B * 0.114;
-            var difference = Math.Abs(luminance - ArtistPlaceholder[y * 16 + x]);
-            if (difference > 6) return false;
-            error += difference;
+            for (var x = 0; x < 16; x++)
+            {
+                var pixel = sample[x, y];
+                if (Math.Max(pixel.R, Math.Max(pixel.G, pixel.B)) - Math.Min(pixel.R, Math.Min(pixel.G, pixel.B)) > 12)
+                {
+                    return false;
+                }
+
+                var luminance = pixel.R * 0.299 + pixel.G * 0.587 + pixel.B * 0.114;
+                var difference = Math.Abs(luminance - ArtistPlaceholder[y * 16 + x]);
+                if (difference > 6)
+                {
+                    return false;
+                }
+
+                error += difference;
+            }
         }
         return error / ArtistPlaceholder.Length <= 1.5;
     }

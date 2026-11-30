@@ -19,19 +19,17 @@ namespace DeezSpoTag.Services.Download.Amazon;
 
 public sealed class AmazonDownloadService : IAmazonDownloadService
 {
-    private const string ZarzBaseUrl = "https://api.zarz.moe/v2";
+    private static readonly string ZarzBaseUrl = new UriBuilder(Uri.UriSchemeHttps, "api.zarz.moe")
+    {
+        Path = "v2"
+    }.Uri.AbsoluteUri;
     private const string ZarzDownloadPath = "/dl/amazeamazeamaze";
-    private const string ZarzTicketPath = "/tickets";
-    private const string ZarzBootstrapPath = "/bootstrap";
-    private const string ZarzChallengePath = "/challenge";
-    private const string ZarzExchangePath = "/session/exchange";
     private const string ZarzAppVersion = "amzn@2.2.0";
-    private const string ZarzPlatform = ZarzSignedSessionContract.Platform;
-    private const string ZarzScheme = ZarzSignedSessionContract.SchemeLabel;
-    private const string ZarzRefreshPath = ZarzSignedSessionContract.RefreshPath;
-    private const int ZarzTimeWindowSeconds = ZarzSignedSessionContract.TimeWindowSeconds;
     private const string FlacExtension = ".flac";
     private const string ErrorLogLevel = "error";
+    private const string TransientFailureCategory = "transient";
+    private const string TimeoutFailureCategory = "timeout";
+    private const string EmptyResponseFailureCategory = "empty_response";
     private static readonly string[] FfmpegExecutableNamesWindows = ["ffmpeg.exe", "ffmpeg"];
     private static readonly string[] FfmpegExecutableNamesUnix = ["ffmpeg"];
     private static readonly string[] FfprobeExecutableNamesWindows = ["ffprobe.exe", "ffprobe"];
@@ -55,8 +53,8 @@ public sealed class AmazonDownloadService : IAmazonDownloadService
     private readonly ILogger<AmazonDownloadService> _logger;
     private readonly IAmazonPublicProviderRegistry _publicProviderRegistry;
     private readonly HttpClient _client;
-    private readonly ZarzSignedSessionCoordinator _zarzSessions;
     private readonly IAmazonFallbackTrackResolver? _catalogResolver;
+    private readonly ZarzSessionClient _zarz;
     public AmazonDownloadService(
         ILogger<AmazonDownloadService> logger,
         IAmazonPublicProviderRegistry publicProviderRegistry,
@@ -65,12 +63,19 @@ public sealed class AmazonDownloadService : IAmazonDownloadService
     {
         _logger = logger;
         _publicProviderRegistry = publicProviderRegistry;
-        _zarzSessions = zarzSessions;
         _catalogResolver = catalogResolver;
         _client = new HttpClient
         {
             Timeout = TimeSpan.FromMinutes(2)
         };
+        _zarz = new ZarzSessionClient(
+            new ZarzSessionClientOptions(
+                AmazonSource, "Amazon", ZarzAppVersion, ZarzBaseUrl, ZarzDownloadPath, "amazeamazeamaze",
+                ZarzSignedSessionContract.BuildBootstrapQuery,
+                ZarzSignedSessionContract.ResolveVerificationUrl,
+                ZarzSignedSessionContract.ExchangeGrantAsync,
+                ZarzSignedSessionContract.RefreshPath),
+            () => _client, zarzSessions);
     }
 
     public async Task<string> DownloadAsync(
@@ -182,7 +187,14 @@ public sealed class AmazonDownloadService : IAmazonDownloadService
             throw new InvalidOperationException("Amazon download requires a valid Amazon ASIN.");
         }
 
-        var codec = ResolveAmazonCodec(quality);
+        var state = new AmazonAcquisitionState(
+            asin,
+            ResolveAmazonCodec(quality),
+            quality,
+            outputDir,
+            progressCallback,
+            recording,
+            cancellationToken);
         var providers = (await _publicProviderRegistry.GetProvidersAsync(cancellationToken))
             .Where(static provider => provider.Enabled)
             .ToArray();
@@ -192,114 +204,223 @@ public sealed class AmazonDownloadService : IAmazonDownloadService
         }
 
         Exception? lastError = null;
-        var catalogChecked = false;
-        foreach (var provider in providers)
+        foreach (var providerId in providers.Select(provider => provider.Id))
         {
             var stopwatch = Stopwatch.StartNew();
             using var resolutionDeadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             resolutionDeadline.CancelAfter(TimeSpan.FromSeconds(60));
-            var resolutionToken = resolutionDeadline.Token;
-            try
+            var attempt = await TryDownloadFromProviderAsync(
+                    state, providerId, stopwatch, resolutionDeadline)
+                .ConfigureAwait(false);
+            if (attempt.Succeeded)
             {
-                using var originalResponse = await SendZarzDownloadRequestAsync(asin, codec, resolutionToken);
-                var response = originalResponse;
-                var body = await response.Content.ReadAsStringAsync(resolutionToken);
-                if (!catalogChecked && recording is not null && _catalogResolver is not null
-                    && IsTerminalTrackNotFound(response.StatusCode, body))
-                {
-                    catalogChecked = true;
-                    resolutionToken.ThrowIfCancellationRequested();
-                    var canonical = await _catalogResolver.ResolveAmazonCanonicalTrackAsync(asin,
-                        recording.TrackName, recording.ArtistName, recording.AlbumName,
-                        recording.DurationSeconds > 0 ? checked(recording.DurationSeconds * 1000) : null,
-                        recording.Isrc, resolutionToken);
-                    if (canonical is not null && ExtractAmazonAsin(canonical.Id) == canonical.Id
-                        && !string.Equals(canonical.Id, asin, StringComparison.OrdinalIgnoreCase))
-                    {
-                        asin = canonical.Id;
-                        using var renewed = await SendZarzDownloadRequestAsync(asin, codec, resolutionToken);
-                        body = await renewed.Content.ReadAsStringAsync(resolutionToken);
-                        // Detach the small descriptor response from its request lifetime.
-                        response = new HttpResponseMessage(renewed.StatusCode) { Content = new StringContent(body) };
-                        foreach (var header in renewed.Headers)
-                            response.Headers.TryAddWithoutValidation(header.Key, header.Value);
-                    }
-                }
-                using var recoveredResponse = ReferenceEquals(response, originalResponse) ? null : response;
-                resolutionToken.ThrowIfCancellationRequested();
-                // The resolution deadline covers descriptors and canonical-ID recovery,
-                // not the subsequent audio transfer.
-                resolutionDeadline.CancelAfter(Timeout.InfiniteTimeSpan);
-                stopwatch.Stop();
-                if (!response.IsSuccessStatusCode)
-                {
-                    var category = ClassifyDownloadFailure(response.StatusCode);
-                    await _publicProviderRegistry.RecordFailureAsync(provider.Id, category, stopwatch.ElapsedMilliseconds, cancellationToken);
-                    lastError = new HttpRequestException(BuildZarzFailure("Amazon download API", response, body), null, response.StatusCode);
-                    FallbackFailureClassifier.AttachProviderErrorContract(lastError, body);
-                    continue;
-                }
+                return attempt.Path;
+            }
 
-                var media = DeserializeZarzMedia(body);
-                if (string.IsNullOrWhiteSpace(media?.Audio?.Url))
-                {
-                    await _publicProviderRegistry.RecordFailureAsync(provider.Id, "empty_response", stopwatch.ElapsedMilliseconds, cancellationToken);
-                    lastError = new InvalidOperationException("Amazon download URL not available.");
-                    continue;
-                }
-
-                await _publicProviderRegistry.RecordSuccessAsync(provider.Id, stopwatch.ElapsedMilliseconds, cancellationToken);
-                var extension = ResolveAmazonExtension(codec, media.Audio.Codec, media.Audio.Url);
-                var encryptedPath = BuildAcquisitionPath(outputDir, asin, codec, media.Audio.Key, extension, recording);
-                await DownloadFileAsync(media.Audio.Url, encryptedPath, progressCallback, cancellationToken);
-                return string.IsNullOrWhiteSpace(media.Audio.Key)
-                    ? encryptedPath
-                    : await DecryptAmazonMediaAsync(encryptedPath, media.Audio.Key, outputDir, cancellationToken);
-            }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-            {
-                throw;
-            }
-            catch (OperationCanceledException ex) when (resolutionDeadline.IsCancellationRequested)
-            {
-                stopwatch.Stop();
-                await _publicProviderRegistry.RecordFailureAsync(provider.Id, "timeout", stopwatch.ElapsedMilliseconds, cancellationToken);
-                lastError = new TimeoutException("Amazon stream resolution timed out.", ex);
-            }
-            catch (HttpRequestException ex)
-            {
-                stopwatch.Stop();
-                _logger.LogDebug(ex, "Amazon public provider download failed for {ProviderId}.", provider.Id);
-                await _publicProviderRegistry.RecordFailureAsync(provider.Id, "transient", stopwatch.ElapsedMilliseconds, cancellationToken);
-                lastError = ex;
-            }
-            catch (JsonException ex)
-            {
-                stopwatch.Stop();
-                _logger.LogDebug(ex, "Amazon public provider returned invalid JSON for {ProviderId}.", provider.Id);
-                await _publicProviderRegistry.RecordFailureAsync(provider.Id, "empty_response", stopwatch.ElapsedMilliseconds, cancellationToken);
-                lastError = new InvalidOperationException("Amazon download API returned invalid media metadata.", ex);
-            }
-            catch (IOException ex)
-            {
-                stopwatch.Stop();
-                _logger.LogDebug(ex, "Amazon public provider download IO failed for {ProviderId}.", provider.Id);
-                await _publicProviderRegistry.RecordFailureAsync(provider.Id, "transient", stopwatch.ElapsedMilliseconds, cancellationToken);
-                lastError = ex;
-            }
-            catch (InvalidOperationException ex)
-            {
-                stopwatch.Stop();
-                _logger.LogDebug(ex, "Amazon public provider download failed for {ProviderId}.", provider.Id);
-                await _publicProviderRegistry.RecordFailureAsync(provider.Id, "transient", stopwatch.ElapsedMilliseconds, cancellationToken);
-                lastError = ex;
-            }
+            lastError = attempt.Failure;
         }
 
         throw lastError ?? new InvalidOperationException("Amazon download URL not available.");
     }
 
-    private static bool IsTerminalTrackNotFound(System.Net.HttpStatusCode status, string body)
+    private async Task<AmazonProviderDownloadResult> TryDownloadFromProviderAsync(
+        AmazonAcquisitionState state,
+        string providerId,
+        Stopwatch stopwatch,
+        CancellationTokenSource resolutionDeadline)
+    {
+        try
+        {
+            return await DownloadFromProviderAsync(state, providerId, stopwatch, resolutionDeadline)
+                .ConfigureAwait(false);
+        }
+        catch (OperationCanceledException ex) when (resolutionDeadline.Token.IsCancellationRequested
+            && !state.CancellationToken.IsCancellationRequested)
+        {
+            stopwatch.Stop();
+            await RecordProviderFailureAsync(
+                    providerId, TimeoutFailureCategory, stopwatch.ElapsedMilliseconds, state.CancellationToken)
+                .ConfigureAwait(false);
+            return new AmazonProviderDownloadResult(
+                false, string.Empty, new TimeoutException("Amazon stream resolution timed out.", ex), state.Asin);
+        }
+        catch (OperationCanceledException) when (state.CancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (HttpRequestException ex)
+        {
+            stopwatch.Stop();
+            LogProviderFailure(ex, providerId);
+            await RecordProviderFailureAsync(
+                    providerId, TransientFailureCategory, stopwatch.ElapsedMilliseconds, state.CancellationToken)
+                .ConfigureAwait(false);
+            return new AmazonProviderDownloadResult(false, string.Empty, ex, state.Asin);
+        }
+        catch (JsonException ex)
+        {
+            stopwatch.Stop();
+            LogProviderFailure(ex, providerId);
+            await RecordProviderFailureAsync(
+                    providerId, EmptyResponseFailureCategory, stopwatch.ElapsedMilliseconds, state.CancellationToken)
+                .ConfigureAwait(false);
+            return new AmazonProviderDownloadResult(
+                false, string.Empty, new InvalidOperationException("Amazon download API returned invalid media metadata.", ex), state.Asin);
+        }
+        catch (IOException ex)
+        {
+            stopwatch.Stop();
+            LogProviderFailure(ex, providerId);
+            await RecordProviderFailureAsync(
+                    providerId, TransientFailureCategory, stopwatch.ElapsedMilliseconds, state.CancellationToken)
+                .ConfigureAwait(false);
+            return new AmazonProviderDownloadResult(false, string.Empty, ex, state.Asin);
+        }
+        catch (InvalidOperationException ex)
+        {
+            stopwatch.Stop();
+            LogProviderFailure(ex, providerId);
+            await RecordProviderFailureAsync(
+                    providerId, TransientFailureCategory, stopwatch.ElapsedMilliseconds, state.CancellationToken)
+                .ConfigureAwait(false);
+            return new AmazonProviderDownloadResult(false, string.Empty, ex, state.Asin);
+        }
+    }
+
+    private async Task<AmazonProviderDownloadResult> DownloadFromProviderAsync(
+        AmazonAcquisitionState state,
+        string providerId,
+        Stopwatch stopwatch,
+        CancellationTokenSource resolutionDeadline)
+    {
+        using var originalResponse = await SendZarzDownloadRequestAsync(
+                state.Asin, state.Codec, resolutionDeadline.Token)
+            .ConfigureAwait(false);
+        var response = originalResponse;
+        var body = await response.Content.ReadAsStringAsync(resolutionDeadline.Token).ConfigureAwait(false);
+        LogAcquisitionTrace(state, response, body);
+
+        if (!state.CatalogChecked && state.Recording is not null && _catalogResolver is not null
+            && ShouldRecoverCatalogAsinFrom404(response.StatusCode, body))
+        {
+            state.CatalogChecked = true;
+            resolutionDeadline.Token.ThrowIfCancellationRequested();
+            var canonical = await _catalogResolver.ResolveAmazonCanonicalTrackAsync(
+                    state.Asin, state.Recording.TrackName, state.Recording.ArtistName, state.Recording.AlbumName,
+                    state.Recording.DurationSeconds > 0 ? checked(state.Recording.DurationSeconds * 1000) : null,
+                    state.Recording.Isrc, resolutionDeadline.Token)
+                .ConfigureAwait(false);
+            if (_logger.IsEnabled(LogLevel.Debug))
+            {
+                _logger.LogDebug(
+                    "Amazon canonical ASIN recovery: requested={Requested} resolved={Resolved}",
+                    state.Asin, canonical?.Id ?? "(none)");
+            }
+
+            if (canonical is not null && ExtractAmazonAsin(canonical.Id) == canonical.Id
+                && !string.Equals(canonical.Id, state.Asin, StringComparison.OrdinalIgnoreCase))
+            {
+                state.Asin = canonical.Id;
+                using var renewed = await SendZarzDownloadRequestAsync(
+                        state.Asin, state.Codec, resolutionDeadline.Token)
+                    .ConfigureAwait(false);
+                body = await renewed.Content.ReadAsStringAsync(resolutionDeadline.Token).ConfigureAwait(false);
+                // Detach the small descriptor response from its request lifetime.
+                response = new HttpResponseMessage(renewed.StatusCode) { Content = new StringContent(body) };
+                foreach (var header in renewed.Headers)
+                {
+                    response.Headers.TryAddWithoutValidation(header.Key, header.Value);
+                }
+            }
+        }
+
+        using var recoveredResponse = ReferenceEquals(response, originalResponse) ? null : response;
+        resolutionDeadline.Token.ThrowIfCancellationRequested();
+        // The resolution deadline covers descriptors and canonical-ID recovery, not the audio transfer.
+        resolutionDeadline.CancelAfter(Timeout.InfiniteTimeSpan);
+        stopwatch.Stop();
+        if (!response.IsSuccessStatusCode)
+        {
+            var category = IsTerminalTrackNotFound(response.StatusCode, body)
+                ? "offline"
+                : ClassifyDownloadFailure(response.StatusCode);
+            await _publicProviderRegistry.RecordFailureAsync(
+                    providerId, category, stopwatch.ElapsedMilliseconds, state.CancellationToken)
+                .ConfigureAwait(false);
+            var failure = new HttpRequestException(
+                ZarzSessionClient.BuildFailure("Amazon download API", response, body), null, response.StatusCode);
+            FallbackFailureClassifier.AttachProviderErrorContract(failure, body);
+            return new AmazonProviderDownloadResult(false, string.Empty, failure, state.Asin);
+        }
+
+        var media = DeserializeZarzMedia(body);
+        if (string.IsNullOrWhiteSpace(media?.Audio?.Url))
+        {
+            await _publicProviderRegistry.RecordFailureAsync(
+                    providerId, EmptyResponseFailureCategory, stopwatch.ElapsedMilliseconds, state.CancellationToken)
+                .ConfigureAwait(false);
+            return new AmazonProviderDownloadResult(
+                false, string.Empty, new InvalidOperationException("Amazon download URL not available."), state.Asin);
+        }
+
+        await _publicProviderRegistry.RecordSuccessAsync(providerId, stopwatch.ElapsedMilliseconds, state.CancellationToken)
+            .ConfigureAwait(false);
+        var extension = ResolveAmazonExtension(state.Codec, media.Audio.Codec, media.Audio.Url);
+        var encryptedPath = BuildAcquisitionPath(
+            state.OutputDir, state.Asin, state.Codec, media.Audio.Key, extension, state.Recording);
+        await DownloadFileAsync(
+                media.Audio.Url, encryptedPath, state.ProgressCallback, state.CancellationToken)
+            .ConfigureAwait(false);
+        var path = string.IsNullOrWhiteSpace(media.Audio.Key)
+            ? encryptedPath
+            : await DecryptAmazonMediaAsync(encryptedPath, media.Audio.Key, state.OutputDir, state.CancellationToken)
+                .ConfigureAwait(false);
+        return new AmazonProviderDownloadResult(true, path, null, state.Asin);
+    }
+
+    private void LogAcquisitionTrace(
+        AmazonAcquisitionState state,
+        HttpResponseMessage response,
+        string body)
+    {
+        if (!_logger.IsEnabled(LogLevel.Debug))
+        {
+            return;
+        }
+
+        // Sanitized acquisition trace: no ticket, token, header or media URL is logged.
+        _logger.LogDebug(
+            "Amazon acquisition trace: asin={Asin} codec={Codec} quality={Quality} path={Path} status={Status} body={Body}",
+            state.Asin, state.Codec, string.IsNullOrWhiteSpace(state.Quality) ? "(default)" : state.Quality,
+            ZarzDownloadPath, (int)response.StatusCode,
+            DeezSpoTag.Core.Security.LogSanitizer.OneLine(body));
+    }
+
+    private void LogProviderFailure(Exception exception, string providerId)
+    {
+        if (_logger.IsEnabled(LogLevel.Debug))
+        {
+            _logger.LogDebug(exception, "Amazon public provider download failed for {ProviderId}.", providerId);
+        }
+    }
+
+    private Task RecordProviderFailureAsync(
+        string providerId,
+        string category,
+        long elapsedMilliseconds,
+        CancellationToken cancellationToken)
+        => _publicProviderRegistry.RecordFailureAsync(providerId, category, elapsedMilliseconds, cancellationToken);
+
+
+    /// <summary>
+    /// A 404 from the acquisition endpoint can mean the saved ASIN is stale for this market even
+    /// when the provider gave no machine-readable absence contract. Ported from the upstream
+    /// extension: perform ONE bounded canonical-ASIN lookup on any non-retryable, non-verification
+    /// 404 and retry with a validated different ASIN if one is found. This is NOT an absence
+    /// verdict — a contract-less 404 stays non-terminal — and it never searches for a different
+    /// recording or changes the requested quality.
+    /// </summary>
+    internal static bool ShouldRecoverCatalogAsinFrom404(System.Net.HttpStatusCode status, string body)
     {
         if (status != System.Net.HttpStatusCode.NotFound) return false;
         try
@@ -307,11 +428,41 @@ public sealed class AmazonDownloadService : IAmazonDownloadService
             using var document = JsonDocument.Parse(body);
             if (document.RootElement.ValueKind != JsonValueKind.Object) return false;
             var contract = ZarzSignedSessionCoordinator.ParseContract(body);
-            return !contract.Retryable && contract.Action is "" or "none"
-                && contract.Origin is "" or "provider"
-                && contract.Code is "" or "TRACK_NOT_FOUND" or "TRACK_UNAVAILABLE" or "TRACK_NOT_AVAILABLE";
+            if (contract.Retryable) return false;
+            if (string.Equals(contract.Code, "VERIFY_REQUIRED", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(contract.Action, "verify", StringComparison.OrdinalIgnoreCase)) return false;
+            return string.IsNullOrWhiteSpace(contract.Code)
+                || contract.Code is "TRACK_NOT_FOUND" or "TRACK_UNAVAILABLE" or "TRACK_NOT_AVAILABLE";
         }
         catch (JsonException) { return false; }
+    }
+
+    private static bool IsTerminalTrackNotFound(System.Net.HttpStatusCode status, string body)
+    {
+        if (status != System.Net.HttpStatusCode.NotFound)
+        {
+            return false;
+        }
+
+        try
+        {
+            using var document = JsonDocument.Parse(body);
+            if (document.RootElement.ValueKind != JsonValueKind.Object)
+            {
+                return false;
+            }
+
+            var contract = ZarzSignedSessionCoordinator.ParseContract(body);
+            return !contract.Retryable
+                && contract.RetryMode is "none"
+                && contract.Action is "none" or ""
+                && contract.Origin is "provider" or "catalog" or ""
+                && contract.Code is "TRACK_NOT_FOUND" or "TRACK_UNAVAILABLE" or "TRACK_NOT_AVAILABLE";
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
     }
 
     private static string BuildAcquisitionPath(string outputDir, string asin, string codec, string? key,
@@ -331,294 +482,37 @@ public sealed class AmazonDownloadService : IAmazonDownloadService
     {
         var payload = JsonSerializer.SerializeToUtf8Bytes(new { asin, codec });
         return await ZarzSignedSessionContract.SendTicketedDownloadAsync(
-            token => RequestZarzTicketAsync(asin, token),
-            (ticket, token) => SendZarzSignedRequestAsync(
+            token => _zarz.RequestTicketAsync(asin, token),
+            (ticket, token) => _zarz.SendSignedRequestAsync(
                 HttpMethod.Post, ZarzDownloadPath, payload,
                 new Dictionary<string, string> { ["X-Zarz-Ticket"] = ticket }, token),
             cancellationToken);
     }
 
-    private async Task<string> RequestZarzTicketAsync(string asin, CancellationToken cancellationToken)
-    {
-        var resourceHash = Convert.ToHexString(SHA256.HashData(
-            Encoding.UTF8.GetBytes($"amazeamazeamaze:track:{asin.ToLowerInvariant()}")))
-            .ToLowerInvariant();
-        var payload = JsonSerializer.SerializeToUtf8Bytes(new
-        {
-            capability = "download_ticket",
-            provider = "amazeamazeamaze",
-            resource_hash = resourceHash
-        });
-        using var response = await SendZarzSignedRequestAsync(
-            HttpMethod.Post,
-            ZarzTicketPath,
-            payload,
-            null,
-            cancellationToken);
-        var body = await response.Content.ReadAsStringAsync(cancellationToken);
-        if (!response.IsSuccessStatusCode)
-        {
-            throw new InvalidOperationException(BuildZarzFailure("Amazon ticket provider", response, body));
-        }
-
-        var ticket = JsonSerializer.Deserialize<ZarzTicketResponse>(body, SerializerOptions);
-        var value = !string.IsNullOrWhiteSpace(ticket?.TicketId) ? ticket.TicketId : ticket?.Ticket;
-        return !string.IsNullOrWhiteSpace(value)
-            ? value
-            : throw new InvalidOperationException("Amazon ticket provider did not return a ticket.");
-    }
-
-    private async Task<HttpResponseMessage> SendZarzSignedRequestAsync(
-        HttpMethod method,
-        string path,
-        byte[] body,
-        IReadOnlyDictionary<string, string>? headers,
-        CancellationToken cancellationToken,
-        bool allowSessionRetry = true,
-        bool allowSessionRefresh = true)
-    {
-        var session = await _zarzSessions.EnsureSessionAsync(
-            AmazonSource,
-            BootstrapZarzSessionAsync,
-            allowSessionRefresh ? RefreshZarzSessionAsync : null,
-            cancellationToken);
-        var uri = BuildZarzUri(path);
-        var timestamp = DateTimeOffset.UtcNow;
-        var timestampValue = timestamp.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", CultureInfo.InvariantCulture);
-        var nonce = Convert.ToHexString(RandomNumberGenerator.GetBytes(12)).ToLowerInvariant();
-        var bodyHash = Convert.ToHexString(SHA256.HashData(body)).ToLowerInvariant();
-        var window = timestamp.ToUnixTimeSeconds() / ZarzTimeWindowSeconds;
-        var rollingInput = $"{window}:{session.SessionId}";
-        var rollingKey = Base64UrlNoPadding(HMACSHA256.HashData(
-            Encoding.UTF8.GetBytes(session.SessionSecret),
-            Encoding.UTF8.GetBytes(rollingInput)));
-        var escapedPath = uri.GetComponents(UriComponents.Path, UriFormat.UriEscaped);
-        var canonical = string.Join('\n',
-            ZarzScheme,
-            method.Method.ToUpperInvariant(),
-            "/" + escapedPath.TrimStart('/'),
-            string.Empty,
-            bodyHash,
-            timestampValue,
-            nonce,
-            session.SessionId,
-            ZarzAppVersion,
-            ZarzPlatform);
-        var signature = Base64UrlNoPadding(HMACSHA256.HashData(
-            Encoding.UTF8.GetBytes(rollingKey),
-            Encoding.UTF8.GetBytes(canonical)));
-
-        using var request = new HttpRequestMessage(method, uri);
-        request.Headers.TryAddWithoutValidation("Accept", "application/json");
-        request.Headers.TryAddWithoutValidation("User-Agent", $"SpotiFLAC-Mobile/{ZarzAppVersion}");
-        request.Headers.TryAddWithoutValidation("X-Zarz-Session", session.SessionId);
-        request.Headers.TryAddWithoutValidation("X-Zarz-Timestamp", timestampValue);
-        request.Headers.TryAddWithoutValidation("X-Zarz-Nonce", nonce);
-        request.Headers.TryAddWithoutValidation("X-Zarz-Body-SHA256", bodyHash);
-        request.Headers.TryAddWithoutValidation("X-Zarz-Signature", signature);
-        request.Headers.TryAddWithoutValidation("X-Zarz-App-Version", ZarzAppVersion);
-        request.Headers.TryAddWithoutValidation("X-Zarz-Platform", ZarzPlatform);
-        if (body.Length > 0)
-        {
-            request.Content = new ByteArrayContent(body);
-            request.Content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/json");
-        }
-        if (headers is not null)
-        {
-            foreach (var header in headers)
-            {
-                request.Headers.TryAddWithoutValidation(header.Key, header.Value);
-            }
-        }
-
-        var response = await _client.SendAsync(request, cancellationToken);
-        if (!response.IsSuccessStatusCode)
-        {
-            var responseBody = await response.Content.ReadAsStringAsync(cancellationToken);
-            var disposition = await _zarzSessions.ProcessResponseAsync(
-                AmazonSource,
-                session,
-                response.StatusCode,
-                responseBody,
-                cancellationToken);
-            if (allowSessionRetry && disposition is (ZarzResponseDisposition.SessionInvalid or ZarzResponseDisposition.RetryWithCurrentSession))
-            {
-                response.Dispose();
-                return await SendZarzSignedRequestAsync(
-                    method,
-                    path,
-                    body,
-                    headers,
-                    cancellationToken,
-                    allowSessionRetry: false,
-                    allowSessionRefresh: allowSessionRefresh);
-            }
-            if (disposition == ZarzResponseDisposition.VerificationRequired)
-            {
-                response.Dispose();
-                throw new InvalidOperationException("Amazon public download verification is required.");
-            }
-            if (disposition == ZarzResponseDisposition.SessionInvalid)
-            {
-                response.Dispose();
-                throw new InvalidOperationException("Amazon public download session is invalid and must be renewed.");
-            }
-        }
-        return response;
-    }
-
     public Task<bool> HasPublicDownloadSessionAsync(CancellationToken cancellationToken)
-        => _zarzSessions.HasUsableSessionAsync(AmazonSource, cancellationToken);
+        => _zarz.HasUsableSessionAsync(cancellationToken);
 
     public Task<bool> PeekPublicDownloadSessionAsync(CancellationToken cancellationToken)
-        => _zarzSessions.PeekUsableSessionAsync(AmazonSource, cancellationToken);
+        => _zarz.PeekUsableSessionAsync(cancellationToken);
 
     public Task<string?> BeginPublicDownloadVerificationAsync(
         CancellationToken cancellationToken,
         string? publicAppBaseUrl = null)
-        => _zarzSessions.BeginVerificationAsync(
-            AmazonSource,
-            (current, token) => BootstrapZarzSessionAsync(current, publicAppBaseUrl, token),
-            cancellationToken);
+        => _zarz.BeginVerificationAsync(cancellationToken, publicAppBaseUrl);
 
-    public async Task CompletePublicDownloadVerificationAsync(string grant, CancellationToken cancellationToken)
-    {
-        if (string.IsNullOrWhiteSpace(grant))
-        {
-            throw new ArgumentException("Amazon public download grant is required.", nameof(grant));
-        }
+    public Task CompletePublicDownloadVerificationAsync(string grant, CancellationToken cancellationToken)
+        => _zarz.CompleteVerificationAsync(grant, cancellationToken);
 
-        await _zarzSessions.CompleteVerificationAsync(
-            AmazonSource,
-            grant.Trim(),
-            async (record, verificationGrant, token) =>
-            {
-                var body = await ZarzSignedSessionContract.ExchangeGrantAsync(
-                    _client,
-                    BuildZarzUri(ZarzExchangePath),
-                    $"SpotiFLAC-Mobile/{ZarzAppVersion}",
-                    verificationGrant,
-                    record.InstallId,
-                    ZarzAppVersion,
-                    token);
-                var exchanged = JsonSerializer.Deserialize<ZarzBootstrapResponse>(body, SerializerOptions);
-                return new ZarzSignedSession
-                {
-                    InstallId = record.InstallId,
-                    SessionId = exchanged?.SessionId ?? string.Empty,
-                    SessionSecret = exchanged?.SessionSecret ?? string.Empty,
-                    ExpiresAt = ParseZarzExpiry(exchanged?.ExpiresAt)
-                };
-            },
-            cancellationToken);
-    }
-
-    private Task<ZarzSessionBootstrapResult> BootstrapZarzSessionAsync(
-        ZarzSignedSession? current,
-        CancellationToken cancellationToken)
-        => BootstrapZarzSessionAsync(current, publicAppBaseUrl: null, cancellationToken);
-
-    private async Task<ZarzSessionBootstrapResult> BootstrapZarzSessionAsync(
-        ZarzSignedSession? current,
-        string? publicAppBaseUrl,
-        CancellationToken cancellationToken)
-    {
-        var installId = string.IsNullOrWhiteSpace(current?.InstallId)
-            ? Convert.ToHexString(RandomNumberGenerator.GetBytes(16)).ToLowerInvariant()
-            : current.InstallId;
-        var builder = new UriBuilder(BuildZarzUri(ZarzBootstrapPath))
-        {
-            Query = ZarzSignedSessionContract.BuildBootstrapQuery(installId, ZarzAppVersion)
-        };
-        using var request = new HttpRequestMessage(HttpMethod.Get, builder.Uri);
-        request.Headers.TryAddWithoutValidation("Accept", "application/json");
-        request.Headers.TryAddWithoutValidation("User-Agent", $"SpotiFLAC-Mobile/{ZarzAppVersion}");
-        using var response = await _client.SendAsync(request, cancellationToken);
-        var body = await response.Content.ReadAsStringAsync(cancellationToken);
-        if (!response.IsSuccessStatusCode)
-        {
-            var rateLimit = ZarzSessionRateLimitException.TryCreate(
-                "Amazon session bootstrap",
-                response.StatusCode,
-                body,
-                response);
-            if (rateLimit is not null)
-            {
-                throw rateLimit;
-            }
-
-            throw new InvalidOperationException(BuildZarzFailure("Amazon session bootstrap", response, body));
-        }
-
-        var payload = JsonSerializer.Deserialize<ZarzBootstrapResponse>(body, SerializerOptions);
-        var record = new ZarzSignedSession
-        {
-            InstallId = installId,
-            SessionId = payload?.SessionId ?? string.Empty,
-            SessionSecret = payload?.SessionSecret ?? string.Empty,
-            ExpiresAt = ParseZarzExpiry(payload?.ExpiresAt)
-        };
-        var verificationUrl = ZarzSignedSessionContract.ResolveVerificationUrl(
-            payload?.AuthUrl,
-            payload?.ChallengeUrl,
-            payload?.ChallengeId,
-            ZarzBaseUrl,
-            ZarzChallengePath,
-            installId,
-            publicAppBaseUrl);
-        if (!record.IsUsable && string.IsNullOrWhiteSpace(verificationUrl))
-        {
-            throw new InvalidOperationException("Amazon session bootstrap did not return a verification challenge.");
-        }
-        return new(record, string.IsNullOrWhiteSpace(verificationUrl) ? null : verificationUrl);
-    }
-
-    private async Task<ZarzSignedSession> RefreshZarzSessionAsync(
-        ZarzSignedSession current,
-        CancellationToken cancellationToken)
-    {
-        var bodyBytes = JsonSerializer.SerializeToUtf8Bytes(new { install_id = current.InstallId });
-        using var response = await SendZarzSignedRequestAsync(
-            HttpMethod.Post,
-            ZarzRefreshPath,
-            bodyBytes,
-            null,
-            cancellationToken,
-            allowSessionRetry: false,
-            allowSessionRefresh: false);
-        var body = await response.Content.ReadAsStringAsync(cancellationToken);
-        if (!response.IsSuccessStatusCode)
-        {
-            throw new InvalidOperationException(BuildZarzFailure("Amazon session refresh", response, body));
-        }
-
-        var refreshed = JsonSerializer.Deserialize<ZarzBootstrapResponse>(body, SerializerOptions);
-        return new ZarzSignedSession
-        {
-            InstallId = current.InstallId,
-            SessionId = string.IsNullOrWhiteSpace(refreshed?.SessionId) ? current.SessionId : refreshed.SessionId,
-            SessionSecret = string.IsNullOrWhiteSpace(refreshed?.SessionSecret) ? current.SessionSecret : refreshed.SessionSecret,
-            ExpiresAt = ParseZarzExpiry(refreshed?.ExpiresAt) ?? current.ExpiresAt
-        };
-    }
-
-    private static Uri BuildZarzUri(string path) => new($"{ZarzBaseUrl.TrimEnd('/')}/{path.TrimStart('/')}");
-
-    private static string BuildZarzFailure(string name, HttpResponseMessage response, string body)
-        => $"{name} failed with HTTP {(int)response.StatusCode}: {body.Trim()}";
-
-    private static DateTimeOffset? ParseZarzExpiry(string? value)
-        => DateTimeOffset.TryParse(value, out var parsed) ? parsed : null;
-
-    private static string Base64UrlNoPadding(byte[] value)
-        => Convert.ToBase64String(value).TrimEnd('=').Replace('+', '-').Replace('/', '_');
 
     private static string ClassifyDownloadFailure(System.Net.HttpStatusCode statusCode)
-        => statusCode == System.Net.HttpStatusCode.TooManyRequests
-            ? "rate_limited"
-            : (int)statusCode >= 500
-                ? "transient"
-                : "offline";
+    {
+        if (statusCode == System.Net.HttpStatusCode.TooManyRequests)
+        {
+            return "rate_limited";
+        }
+
+        return (int)statusCode >= 500 ? "transient" : "offline";
+    }
 
     private static string ResolveAmazonCodec(string? quality)
         => (quality ?? string.Empty).Trim().ToUpperInvariant() switch
@@ -929,6 +823,31 @@ public sealed class AmazonDownloadService : IAmazonDownloadService
                $"Chrome/{rand.Next(80, 105)}.0.{rand.Next(3000, 4500)}.{rand.Next(60, 130)} Safari/{rand.Next(530, 537)}.{rand.Next(30, 37)}";
     }
 
+    private sealed class AmazonAcquisitionState(
+        string asin,
+        string codec,
+        string quality,
+        string outputDir,
+        Func<double, double, Task>? progressCallback,
+        AmazonDownloadRequest? recording,
+        CancellationToken cancellationToken)
+    {
+        public string Asin { get; set; } = asin;
+        public string Codec { get; } = codec;
+        public string Quality { get; } = quality;
+        public string OutputDir { get; } = outputDir;
+        public Func<double, double, Task>? ProgressCallback { get; } = progressCallback;
+        public AmazonDownloadRequest? Recording { get; } = recording;
+        public CancellationToken CancellationToken { get; } = cancellationToken;
+        public bool CatalogChecked { get; set; }
+    }
+
+    private sealed record AmazonProviderDownloadResult(
+        bool Succeeded,
+        string Path,
+        Exception? Failure,
+        string Asin);
+
     private sealed record RenameAndTagRequest(
         string FilePath,
         string OutputDir,
@@ -953,36 +872,6 @@ public sealed class AmazonDownloadService : IAmazonDownloadService
     {
         [JsonPropertyName("audio")]
         public ZarzAudioResponse? Audio { get; set; }
-    }
-
-    private sealed class ZarzBootstrapResponse
-    {
-        [JsonPropertyName("auth_url")]
-        public string? AuthUrl { get; set; }
-
-        [JsonPropertyName("challenge_url")]
-        public string? ChallengeUrl { get; set; }
-
-        [JsonPropertyName("session_id")]
-        public string? SessionId { get; set; }
-
-        [JsonPropertyName("session_secret")]
-        public string? SessionSecret { get; set; }
-
-        [JsonPropertyName("expires_at")]
-        public string? ExpiresAt { get; set; }
-
-        [JsonPropertyName("challenge_id")]
-        public string? ChallengeId { get; set; }
-    }
-
-    private sealed class ZarzTicketResponse
-    {
-        [JsonPropertyName("ticket_id")]
-        public string? TicketId { get; set; }
-
-        [JsonPropertyName("ticket")]
-        public string? Ticket { get; set; }
     }
 
     private sealed class ZarzAudioResponse

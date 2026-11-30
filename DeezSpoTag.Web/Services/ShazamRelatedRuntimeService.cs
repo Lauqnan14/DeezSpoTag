@@ -67,6 +67,33 @@ public sealed class ShazamRelatedRuntimeService(IWebHostEnvironment environment,
             _slots.Release();
         }
     }
+    private static string ResolveNodeExecutable()
+    {
+        var directories = (Environment.GetEnvironmentVariable("PATH") ?? string.Empty)
+            .Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries);
+        var executableName = OperatingSystem.IsWindows() ? "node.exe" : "node";
+        foreach (var directory in directories)
+        {
+            var candidate = Path.Combine(directory, executableName);
+            if (!File.Exists(candidate))
+            {
+                continue;
+            }
+
+            if (!OperatingSystem.IsWindows())
+            {
+                const UnixFileMode executeMask = UnixFileMode.UserExecute | UnixFileMode.GroupExecute | UnixFileMode.OtherExecute;
+                if ((File.GetUnixFileMode(candidate) & executeMask) == 0)
+                {
+                    continue;
+                }
+            }
+
+            return Path.GetFullPath(candidate);
+        }
+        throw new FileNotFoundException("Node.js executable was not found on PATH.");
+    }
+
     private Session GetSession()
     {
         lock (_gate)
@@ -76,7 +103,7 @@ public sealed class ShazamRelatedRuntimeService(IWebHostEnvironment environment,
             var script = Path.Join(environment.ContentRootPath, "Tools", "shazam_related", "runtime.mjs");
             if (!File.Exists(script)) script = Path.Join(AppContext.BaseDirectory, "Tools", "shazam_related", "runtime.mjs");
             if (!File.Exists(script)) throw new HttpRequestException("shazam_helper_missing");
-            var start = new ProcessStartInfo("node") { UseShellExecute = false, RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true, CreateNoWindow = true };
+            var start = new ProcessStartInfo(ResolveNodeExecutable()) { UseShellExecute = false, RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true, CreateNoWindow = true };
             start.ArgumentList.Add(script);
             start.Environment["NODE_USE_ENV_PROXY"] = "1";
             var process = new Process { StartInfo = start };

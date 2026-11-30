@@ -1928,6 +1928,7 @@ public abstract class SpotifyCredentialsApiControllerCore : ControllerBase
         TryDeleteDirectory(Path.Join(spotifyRoot, "auth"), "Spotify auth root");
         TryDeleteDirectory(Path.Join(spotifyRoot, "blobs"), "Spotify legacy blob root");
         TryDeleteFilesByPattern(spotifyRoot, "home-feed-cache*.json");
+        TryDeleteFilesByPattern(spotifyRoot, "home-feed-persisted-*.json");
         TryDeleteFile(Path.Join(spotifyRoot, "browse-categories-cache.json"), "Spotify browse cache");
         TryDeleteFile(Path.Join(spotifyRoot, "spotify-deezer-track-map.json"), "Spotify track map cache");
     }

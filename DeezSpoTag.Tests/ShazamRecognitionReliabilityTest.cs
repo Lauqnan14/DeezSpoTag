@@ -218,6 +218,89 @@ public sealed class ShazamRecognitionReliabilityTest
         Assert.Equal("NoMatch", State(await Run(service, CancellationToken.None)));
     }
 
+    [Theory]
+    [InlineData("repeat", "100")]
+    [InlineData("conflict", null)]
+    [InlineData("error-then-match", "100")]
+    public async Task PublicRecognizeAsync_AppliesExtractedResilienceSelection(string scenario, string? expectedTrackId)
+    {
+        using var env = new EnvironmentFixture();
+        WriteRecognitionScript(env, scenario);
+        using var service = CreateService(env);
+        var audio = Path.Join(env.ContentRootPath, "audio.flac");
+        await File.WriteAllTextAsync(audio, "fixture");
+
+        var result = await service.RecognizeAsync(audio, CancellationToken.None);
+
+        if (expectedTrackId is null)
+        {
+            Assert.Null(result);
+        }
+        else
+        {
+            Assert.NotNull(result);
+            Assert.Equal(expectedTrackId, result!.TrackId);
+            Assert.Equal("Song " + expectedTrackId, result.Title);
+        }
+    }
+
+    [Fact]
+    public async Task ResilienceResult_RetainsFirstRecognizerFailureWhenNoWindowMatches()
+    {
+        using var env = new EnvironmentFixture();
+        WriteRecognitionScript(env, "errors");
+        using var service = CreateService(env);
+        var audio = Path.Join(env.ContentRootPath, "audio.flac");
+        await File.WriteAllTextAsync(audio, "fixture");
+        var method = typeof(ShazamRecognitionService).GetMethod(
+            "RecognizeWithResilienceAsync", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        var task = (Task)method.Invoke(service, [audio, CancellationToken.None])!;
+        await task;
+        var attempt = task.GetType().GetProperty("Result")!.GetValue(task)!;
+
+        Assert.Equal("first failure", attempt.GetType().GetProperty("Error")!.GetValue(attempt));
+        Assert.Equal("RecognizerError", attempt.GetType().GetProperty("Outcome")!.GetValue(attempt)!.ToString());
+    }
+
+    [Fact]
+    public async Task SyncAndAsyncRecognition_ShareTheSameFingerprintSelection()
+    {
+        using var env = new EnvironmentFixture();
+        WriteRecognitionScript(env, "repeat");
+        using var service = CreateService(env);
+        var audio = Path.Join(env.ContentRootPath, "audio.flac");
+        await File.WriteAllTextAsync(audio, "fixture");
+
+        var sync = service.Recognize(audio, CancellationToken.None);
+        var asyncResult = await service.RecognizeAsync(audio, CancellationToken.None);
+
+        Assert.NotNull(sync);
+        Assert.NotNull(asyncResult);
+        Assert.Equal(sync!.TrackId, asyncResult!.TrackId);
+        Assert.Equal(sync.Title, asyncResult.Title);
+    }
+
+    private static void WriteRecognitionScript(EnvironmentFixture env, string scenario)
+    {
+        var script = Path.Join(env.ContentRootPath, "Tools", "shazam_port", "recognize.py");
+        Directory.CreateDirectory(Path.GetDirectoryName(script)!);
+        File.WriteAllText(script, """
+            import json,sys
+            window=int(sys.argv[sys.argv.index('--signature-seconds')+1])
+            scenario='__SCENARIO__'
+            if scenario=='errors' or (scenario=='error-then-match' and window==10):
+                error='first failure' if window==10 else 'second failure'
+                print(json.dumps({'ok':False,'matched':False,'error':error}))
+            elif scenario=='conflict':
+                track='100' if window==10 else '200'
+                print(json.dumps({'ok':True,'matched':True,'summary':{'trackId':track,'title':'Song '+track,'artist':'Artist'}}))
+            elif scenario=='error-then-match' or scenario=='repeat':
+                print(json.dumps({'ok':True,'matched':True,'summary':{'trackId':'100','title':'Song 100','artist':'Artist'}}))
+            else:
+                print(json.dumps({'ok':True,'matched':False}))
+            """.Replace("__SCENARIO__", scenario, StringComparison.Ordinal));
+    }
+
     private static ShazamRecognitionService CreateService(EnvironmentFixture env) => new(env, null!, NullLogger<ShazamRecognitionService>.Instance);
     private static void ApplyProbe(ShazamRecognitionService service, bool available, bool timedOut, string? error)
     {

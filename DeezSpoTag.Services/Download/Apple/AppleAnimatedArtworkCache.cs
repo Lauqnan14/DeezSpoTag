@@ -5,8 +5,16 @@ namespace DeezSpoTag.Services.Download.Apple;
 
 internal static class AppleAnimatedArtworkCache
 {
+    private const string CheckedUtcParameter = "checkedUtc";
     private static readonly SemaphoreSlim SchemaGate = new(1, 1);
     private static readonly HashSet<string> SchemaReadyConnections = new(StringComparer.Ordinal);
+
+    public sealed record ArtworkCacheResource(
+        string CacheKey,
+        string ResourceType,
+        string ResourceId,
+        string Storefront,
+        int MaxResolution);
 
     public static async Task<(string? SquareUrl, string? TallUrl, string Status)?> TryGetAsync(
         string cacheKey,
@@ -37,11 +45,7 @@ WHERE cache_key = @cacheKey
     }
 
     public static async Task SaveNoArtworkAsync(
-        string cacheKey,
-        string resourceType,
-        string resourceId,
-        string storefront,
-        int maxResolution,
+        ArtworkCacheResource resource,
         CancellationToken cancellationToken)
     {
         await using var connection = await OpenAsync(cancellationToken);
@@ -59,12 +63,12 @@ ON CONFLICT(cache_key) DO UPDATE SET
     expires_utc = excluded.expires_utc;
 """;
         await using var command = new SqliteCommand(sql, connection);
-        command.Parameters.AddWithValue("cacheKey", cacheKey);
-        command.Parameters.AddWithValue("resourceType", resourceType);
-        command.Parameters.AddWithValue("resourceId", resourceId);
-        command.Parameters.AddWithValue("storefront", storefront);
-        command.Parameters.AddWithValue("maxResolution", maxResolution);
-        command.Parameters.AddWithValue("checkedUtc", DateTimeOffset.UtcNow.ToString("O"));
+        command.Parameters.AddWithValue("cacheKey", resource.CacheKey);
+        command.Parameters.AddWithValue("resourceType", resource.ResourceType);
+        command.Parameters.AddWithValue("resourceId", resource.ResourceId);
+        command.Parameters.AddWithValue("storefront", resource.Storefront);
+        command.Parameters.AddWithValue("maxResolution", resource.MaxResolution);
+        command.Parameters.AddWithValue(CheckedUtcParameter, DateTimeOffset.UtcNow.ToString("O"));
         command.Parameters.AddWithValue("expiresUtc", DateTimeOffset.UtcNow.AddDays(30).ToString("O"));
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
@@ -102,11 +106,7 @@ ON CONFLICT(file_path) DO UPDATE SET
     }
 
     public static async Task SaveStatusAsync(
-        string cacheKey,
-        string resourceType,
-        string resourceId,
-        string storefront,
-        int maxResolution,
+        ArtworkCacheResource resource,
         string status,
         TimeSpan lifetime,
         CancellationToken cancellationToken)
@@ -124,13 +124,13 @@ ON CONFLICT(cache_key) DO UPDATE SET
     expires_utc = excluded.expires_utc;
 """;
         await using var command = new SqliteCommand(sql, connection);
-        command.Parameters.AddWithValue("cacheKey", cacheKey);
-        command.Parameters.AddWithValue("resourceType", resourceType);
-        command.Parameters.AddWithValue("resourceId", resourceId);
-        command.Parameters.AddWithValue("storefront", storefront);
-        command.Parameters.AddWithValue("maxResolution", maxResolution);
+        command.Parameters.AddWithValue("cacheKey", resource.CacheKey);
+        command.Parameters.AddWithValue("resourceType", resource.ResourceType);
+        command.Parameters.AddWithValue("resourceId", resource.ResourceId);
+        command.Parameters.AddWithValue("storefront", resource.Storefront);
+        command.Parameters.AddWithValue("maxResolution", resource.MaxResolution);
         command.Parameters.AddWithValue("status", status);
-        command.Parameters.AddWithValue("checkedUtc", DateTimeOffset.UtcNow.ToString("O"));
+        command.Parameters.AddWithValue(CheckedUtcParameter, DateTimeOffset.UtcNow.ToString("O"));
         command.Parameters.AddWithValue("expiresUtc", DateTimeOffset.UtcNow.Add(lifetime).ToString("O"));
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
@@ -154,7 +154,7 @@ WHERE resource_type = @resourceType
 """;
         await using var command = new SqliteCommand(sql, connection);
         command.Parameters.AddWithValue("staticArtworkUrl", staticArtworkUrl);
-        command.Parameters.AddWithValue("checkedUtc", DateTimeOffset.UtcNow.ToString("O"));
+        command.Parameters.AddWithValue(CheckedUtcParameter, DateTimeOffset.UtcNow.ToString("O"));
         command.Parameters.AddWithValue("resourceType", resourceType);
         command.Parameters.AddWithValue("resourceId", resourceId);
         command.Parameters.AddWithValue("storefront", storefront);
@@ -162,11 +162,7 @@ WHERE resource_type = @resourceType
     }
 
     public static async Task SaveResolvedAsync(
-        string cacheKey,
-        string resourceType,
-        string resourceId,
-        string storefront,
-        int maxResolution,
+        ArtworkCacheResource resource,
         string? squareUrl,
         string? tallUrl,
         CancellationToken cancellationToken)
@@ -190,14 +186,14 @@ ON CONFLICT(cache_key) DO UPDATE SET
     expires_utc = excluded.expires_utc;
 """;
         await using var command = new SqliteCommand(sql, connection);
-        command.Parameters.AddWithValue("cacheKey", cacheKey);
-        command.Parameters.AddWithValue("resourceType", resourceType);
-        command.Parameters.AddWithValue("resourceId", resourceId);
-        command.Parameters.AddWithValue("storefront", storefront);
-        command.Parameters.AddWithValue("maxResolution", maxResolution);
+        command.Parameters.AddWithValue("cacheKey", resource.CacheKey);
+        command.Parameters.AddWithValue("resourceType", resource.ResourceType);
+        command.Parameters.AddWithValue("resourceId", resource.ResourceId);
+        command.Parameters.AddWithValue("storefront", resource.Storefront);
+        command.Parameters.AddWithValue("maxResolution", resource.MaxResolution);
         command.Parameters.AddWithValue("squareUrl", (object?)squareUrl ?? DBNull.Value);
         command.Parameters.AddWithValue("tallUrl", (object?)tallUrl ?? DBNull.Value);
-        command.Parameters.AddWithValue("checkedUtc", DateTimeOffset.UtcNow.ToString("O"));
+        command.Parameters.AddWithValue(CheckedUtcParameter, DateTimeOffset.UtcNow.ToString("O"));
         command.Parameters.AddWithValue("expiresUtc", DateTimeOffset.UtcNow.AddDays(7).ToString("O"));
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
@@ -278,12 +274,4 @@ CREATE INDEX IF NOT EXISTS ix_apple_animated_artwork_artifact_cache
             SchemaGate.Release();
         }
     }
-
-    private static async Task EnsureColumnAsync(
-        SqliteConnection connection,
-        string table,
-        string column,
-        string definition,
-        CancellationToken cancellationToken)
-        => await SqliteSchemaUtils.EnsureColumnAsync(connection, table, column, definition, cancellationToken);
 }

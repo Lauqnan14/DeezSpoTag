@@ -85,6 +85,7 @@ public sealed class TidalStereoQualitySeparationTest
         var directory = Path.Combine(Path.GetTempPath(), $"tidal-retained-live-{Guid.NewGuid():N}");
         Directory.CreateDirectory(directory);
         var previous = Environment.GetEnvironmentVariable("DEEZSPOTAG_FFMPEG_PATH");
+        using var config = new TestConfigRootScope(directory);
         try
         {
             var fixture = Path.Combine(directory, "fixture.flac");
@@ -110,10 +111,7 @@ public sealed class TidalStereoQualitySeparationTest
                 { manifest = Convert.ToBase64String(Encoding.UTF8.GetBytes(manifest)) })) };
             }));
             var authentication = new UnauthenticatedTidalAccessTokenProvider { SessionToken = "local-fixture" };
-            var service = new TidalDownloadService(NullLogger<TidalDownloadService>.Instance,
-                new TidalApiProviderSource(new EmptyTidalPublicProviderRegistry()), authentication,
-                new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance));
-            typeof(TidalDownloadService).GetField("_client", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(service, client);
+            var service = await CreateSignedDownloadServiceAsync(client, authentication);
             var method = typeof(TidalDownloadService).GetMethod("DownloadByUrlAsync", BindingFlags.Instance | BindingFlags.NonPublic)!;
             var request = new TidalDownloadRequest { TidalId = "123456788", OutputDir = directory, TrackName = "Retained", ArtistName = "Fixture", AlbumName = "Fixture", Quality = "LOSSLESS", DurationSeconds = 1 };
             Task<string> Download() => (Task<string>)method.Invoke(service,
@@ -149,6 +147,7 @@ public sealed class TidalStereoQualitySeparationTest
     {
         var directory = Path.Combine(Path.GetTempPath(), $"tidal-expiry-{Guid.NewGuid():N}");
         Directory.CreateDirectory(directory);
+        using var config = new TestConfigRootScope(directory);
         try
         {
             var fixture = Path.Combine(directory, "fixture.flac");
@@ -160,8 +159,7 @@ public sealed class TidalStereoQualitySeparationTest
             using var client = new HttpClient(new ManifestRefreshHandler(request =>
             {
                 requests++;
-                Assert.Contains("/tracks/123456789/playbackinfopostpaywall", request.RequestUri!.AbsolutePath);
-                Assert.Contains("audioquality=LOSSLESS", request.RequestUri.Query);
+                Assert.Equal("/v2/dl/tid", request.RequestUri!.AbsolutePath);
                 var manifest = System.Text.Json.JsonSerializer.Serialize(new
                 {
                     mimeType = "audio/flac", codecs = "flac", encryptionType = "NONE",
@@ -172,12 +170,9 @@ public sealed class TidalStereoQualitySeparationTest
                     Content = new StringContent(System.Text.Json.JsonSerializer.Serialize(new
                     { manifest = Convert.ToBase64String(Encoding.UTF8.GetBytes(manifest)) }))
                 };
-            }));
-            var service = new TidalDownloadService(NullLogger<TidalDownloadService>.Instance,
-                new TidalApiProviderSource(new EmptyTidalPublicProviderRegistry()),
-                new UnauthenticatedTidalAccessTokenProvider { SessionToken = "local-fixture" },
-                new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance));
-            typeof(TidalDownloadService).GetField("_client", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(service, client);
+            }, "123456789"));
+            var service = await CreateSignedDownloadServiceAsync(client,
+                new UnauthenticatedTidalAccessTokenProvider { SessionToken = "local-fixture" });
             var method = typeof(TidalDownloadService).GetMethod("DownloadByUrlAsync", BindingFlags.Instance | BindingFlags.NonPublic)!;
             var download = (Task<string>)method.Invoke(service, [new TidalDownloadRequest
             { OutputDir = directory, TrackName = "Fixture", ArtistName = "Fixture", AlbumName = "Fixture", Quality = "LOSSLESS", DurationSeconds = 1 },
@@ -189,12 +184,37 @@ public sealed class TidalStereoQualitySeparationTest
         finally { Directory.Delete(directory, true); }
     }
 
-    private sealed class ManifestRefreshHandler(Func<HttpRequestMessage, HttpResponseMessage> manifest) : DelegatingHandler(new HttpClientHandler())
+    private static async Task<TidalDownloadService> CreateSignedDownloadServiceAsync(HttpClient http, ITidalAccessTokenProvider authentication)
     {
-        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
-            => request.RequestUri!.Host == "api.tidal.com"
-                ? Task.FromResult(manifest(request))
-                : base.SendAsync(request, cancellationToken);
+        var coordinator = new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance);
+        await coordinator.EnsureSessionAsync("tidal", (_, _) => Task.FromResult(new ZarzSessionBootstrapResult(
+            new ZarzSignedSession { InstallId = "fixture", SessionId = "fixture", SessionSecret = "fixture-secret", ExpiresAt = DateTimeOffset.UtcNow.AddHours(3) }, null)), CancellationToken.None);
+        var registry = new EmptyTidalPublicProviderRegistry { Providers = [new TidalPublicProvider(
+            "fixture-" + Guid.NewGuid().ToString("N"), "zarz", "zarz", "https://api.zarz.moe/v2/dl/tid", null, null, true, "online", null, null, null, null, null, null,
+            true, new TidalPublicProviderCapabilities(false, true, true, true, true))] };
+        var service = new TidalDownloadService(NullLogger<TidalDownloadService>.Instance,
+            new TidalApiProviderSource(registry), authentication, coordinator);
+        typeof(TidalDownloadService).GetField("_client", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(service, http);
+        return service;
+    }
+
+    private sealed class ManifestRefreshHandler(Func<HttpRequestMessage, HttpResponseMessage> manifest, string? expectedTrackId = null) : DelegatingHandler(new HttpClientHandler())
+    {
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            if (request.RequestUri!.Host == "api.zarz.moe")
+            {
+                Assert.True(request.Headers.Contains("X-Zarz-Signature"));
+                if (request.RequestUri.AbsolutePath.EndsWith("/tickets", StringComparison.Ordinal))
+                    return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{\"ticket\":\"fixture-ticket\"}") };
+                Assert.Contains("fixture-ticket", request.Headers.GetValues("X-Zarz-Ticket"));
+                using var payload = System.Text.Json.JsonDocument.Parse(await request.Content!.ReadAsStringAsync(cancellationToken));
+                Assert.Equal("LOSSLESS", payload.RootElement.GetProperty("quality").GetString());
+                if (expectedTrackId is not null) Assert.Equal(expectedTrackId, payload.RootElement.GetProperty("id").GetString());
+                return manifest(request);
+            }
+            return request.RequestUri.Host == "api.tidal.com" ? manifest(request) : await base.SendAsync(request, cancellationToken);
+        }
     }
 
     [Fact]
@@ -255,8 +275,9 @@ public sealed class TidalStereoQualitySeparationTest
         if (discoveryOnly)
             Assert.Null(await service.ResolveTrackUrlAsync("An Entirely Different Song", "Artist", "USGZ20930467", 178, CancellationToken.None));
         else
-            await Assert.ThrowsAsync<InvalidOperationException>(() => service.ResolveTrackUrlForQualityAsync(null,
-                "An Entirely Different Song", "Artist", "Album", "USGZ20930467", 178, "LOSSLESS", CancellationToken.None));
+            await Assert.ThrowsAsync<InvalidOperationException>(() => service.ResolveTrackUrlForQualityAsync(
+                new TidalTrackUrlResolutionRequest(null, "An Entirely Different Song", "Artist", "Album",
+                    "USGZ20930467", 178, "LOSSLESS"), CancellationToken.None));
     }
 
     [Theory]
@@ -268,7 +289,7 @@ public sealed class TidalStereoQualitySeparationTest
         using var handler = new RegionalCatalogHandler(found);
         var service = CreateRegionalService(handler, configured);
         var method = typeof(TidalDownloadService).GetMethod("SearchTracksByIsrcAsync", BindingFlags.Instance | BindingFlags.NonPublic)!;
-        var task = (Task)method.Invoke(service, new object[] { "USGZ20930467", 25, CancellationToken.None })!;
+        var task = (Task)method.Invoke(service, new object?[] { "USGZ20930467", 25, CancellationToken.None, null })!;
         await task;
         Assert.Equal(expected.Split(','), handler.Countries);
         Assert.Single((System.Collections.IEnumerable)task.GetType().GetProperty("Result")!.GetValue(task)!);
@@ -280,7 +301,8 @@ public sealed class TidalStereoQualitySeparationTest
         using var handler = new RegionalCatalogHandler("ZA");
         var service = CreateRegionalService(handler, "US");
         var failure = await Assert.ThrowsAsync<InvalidOperationException>(() => service.ResolveTrackUrlForQualityAsync(
-            null, "Song", "Artist", "Album", "USGZ20930467", 178, "HI_RES_LOSSLESS", CancellationToken.None));
+            new TidalTrackUrlResolutionRequest(null, "Song", "Artist", "Album", "USGZ20930467", 178, "HI_RES_LOSSLESS"),
+            CancellationToken.None));
         Assert.Contains("quality_below_requested", failure.Message);
     }
 
@@ -290,7 +312,7 @@ public sealed class TidalStereoQualitySeparationTest
         using var handler = new RegionalCatalogHandler("DE");
         var service = CreateRegionalService(handler, "US");
         var method = typeof(TidalDownloadService).GetMethod("SearchTracksByIsrcAsync", BindingFlags.Instance | BindingFlags.NonPublic)!;
-        var task = (Task)method.Invoke(service, new object[] { "USGZ20930467", 25, CancellationToken.None })!;
+        var task = (Task)method.Invoke(service, new object?[] { "USGZ20930467", 25, CancellationToken.None, null })!;
         await task;
         Assert.Empty((System.Collections.IEnumerable)task.GetType().GetProperty("Result")!.GetValue(task)!);
         Assert.Equal(new[] { "US", "ZA", "GB", "FR" }, handler.Countries);
@@ -302,7 +324,8 @@ public sealed class TidalStereoQualitySeparationTest
         using var handler = new RegionalCatalogHandler("ZA", HttpStatusCode.Forbidden);
         var service = CreateRegionalService(handler, "US");
         await Assert.ThrowsAsync<HttpRequestException>(() => service.ResolveTrackUrlForQualityAsync(
-            null, "Song", "Artist", "Album", "USGZ20930467", 178, "LOSSLESS", CancellationToken.None));
+            new TidalTrackUrlResolutionRequest(null, "Song", "Artist", "Album", "USGZ20930467", 178, "LOSSLESS"),
+            CancellationToken.None));
         Assert.Equal(new[] { "US" }, handler.Countries);
     }
 
@@ -325,6 +348,213 @@ public sealed class TidalStereoQualitySeparationTest
             new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance));
         typeof(TidalDownloadService).GetField("_client", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(service, new HttpClient(handler, false));
         return service;
+    }
+
+
+    /// <summary>
+    /// Native quality details may only speak for the candidate they were fetched for: a
+    /// native answer whose ISRC or duration contradicts the search candidate belongs to a
+    /// different recording, and its quality is never borrowed onto the candidate.
+    /// </summary>
+    [Fact]
+    public async Task NativeQualityIsNotBorrowedWhenTheNativeDetailsContradictTheCandidate()
+    {
+        var handler = new ConflictingNativeHandler();
+        var service = CreateRegionalService(handler, "US");
+        var trackType = typeof(TidalDownloadService).GetNestedType(
+            "TidalTrack", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        object CreateTrack(long id, string isrc, int duration)
+        {
+            var track = System.Activator.CreateInstance(trackType)!;
+            trackType.GetProperty("Id")!.SetValue(track, id);
+            trackType.GetProperty("Isrc")!.SetValue(track, isrc);
+            trackType.GetProperty("Duration")!.SetValue(track, duration);
+            trackType.GetProperty("Title")!.SetValue(track, "Track " + id);
+            return track;
+        }
+        var listType = typeof(List<>).MakeGenericType(trackType);
+        var tracks = (System.Collections.IList)System.Activator.CreateInstance(listType)!;
+        tracks.Add(CreateTrack(999, "USAAA1234567", 200));
+        tracks.Add(CreateTrack(888, "USAAA1234567", 200));
+        var hydrate = typeof(TidalDownloadService).GetMethod(
+            "HydrateCatalogQualityAsync", BindingFlags.Instance | BindingFlags.NonPublic)!;
+
+        await (Task)hydrate.Invoke(service, [tracks, CancellationToken.None])!;
+
+        var agreeing = tracks.Cast<object>().First(track => (long)trackType.GetProperty("Id")!.GetValue(track)! == 999);
+        var conflicting = tracks.Cast<object>().First(track => (long)trackType.GetProperty("Id")!.GetValue(track)! == 888);
+        Assert.Equal("LOSSLESS", trackType.GetProperty("AudioQuality")!.GetValue(agreeing) as string);
+        Assert.Null(trackType.GetProperty("CatalogQualityFailure")!.GetValue(agreeing));
+        // The contradictory native answer was recorded, and the candidate's tier stayed unknown.
+        Assert.Equal("", trackType.GetProperty("AudioQuality")!.GetValue(conflicting) as string);
+        Assert.NotNull(trackType.GetProperty("CatalogQualityFailure")!.GetValue(conflicting));
+    }
+
+
+    /// <summary>
+    /// Eight is a batch/work bound, not a permanent exclusion: candidates beyond the first
+    /// batch still earn their native quality tier, and only a deadline the caller enforces
+    /// decides how far the hydration reaches.
+    /// </summary>
+    [Fact]
+    public async Task CandidatesBeyondTheFirstHydrationBatch_StillEarnTheirNativeQuality()
+    {
+        var handler = new SequentialNativeHandler();
+        var service = CreateRegionalService(handler, "US");
+        var trackType = typeof(TidalDownloadService).GetNestedType(
+            "TidalTrack", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        var listType = typeof(List<>).MakeGenericType(trackType);
+        var tracks = (System.Collections.IList)System.Activator.CreateInstance(listType)!;
+        for (var id = 900L; id < 910; id++)
+        {
+            var track = System.Activator.CreateInstance(trackType)!;
+            trackType.GetProperty("Id")!.SetValue(track, id);
+            trackType.GetProperty("Isrc")!.SetValue(track, "USAAA1234567");
+            trackType.GetProperty("Duration")!.SetValue(track, 200);
+            trackType.GetProperty("Title")!.SetValue(track, "Track " + id);
+            tracks.Add(track);
+        }
+        var hydrate = typeof(TidalDownloadService).GetMethod(
+            "HydrateCatalogQualityAsync", BindingFlags.Instance | BindingFlags.NonPublic)!;
+
+        await (Task)hydrate.Invoke(service, [tracks, CancellationToken.None])!;
+
+        foreach (var track in tracks.Cast<object>())
+        {
+            Assert.Equal("LOSSLESS", trackType.GetProperty("AudioQuality")!.GetValue(track) as string);
+            Assert.Null(trackType.GetProperty("CatalogQualityFailure")!.GetValue(track));
+        }
+    }
+
+    private sealed class SequentialNativeHandler : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+        {
+            if (!request.RequestUri!.AbsolutePath.Contains("/tracks/", StringComparison.Ordinal))
+            {
+                return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+                    { Content = new StringContent("{}") });
+            }
+
+            var id = request.RequestUri.AbsolutePath[(request.RequestUri.AbsolutePath.LastIndexOf('/') + 1)..];
+            var body = "{\"id\":" + id + ",\"title\":\"Track " + id + "\",\"isrc\":\"USAAA1234567\",\"duration\":200,\"audioQuality\":\"LOSSLESS\"}";
+            return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+                { Content = new StringContent(body) });
+        }
+    }
+
+
+    /// <summary>
+    /// Eight is a hydration batch bound, not a permanent exclusion: through the full
+    /// metadata lookup, a quality-compatible candidate beyond the first batch is still
+    /// hydrated and selected within the same search.
+    /// </summary>
+    [Fact]
+    public async Task FullLookup_SelectsAQualityCandidateBeyondTheFirstHydrationBatch()
+    {
+        var entries = new List<string>();
+        for (var index = 1; index <= 10; index++)
+        {
+            entries.Add("{\"type\":\"tracks\",\"id\":\"" + index + "\",\"attributes\":{\"title\":\"Pop Bottles\",\"isrc\":\"USCM50700260\",\"duration\":205}}");
+        }
+        var catalogBody = "{\"data\":[" + string.Join(",", entries) + "]}";
+        var nativeRequests = new List<long>();
+        var nativeHandler = new StubHttpMessageHandler(request =>
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            var id = long.Parse(path[(path.LastIndexOf('/') + 1)..]);
+            lock (nativeRequests)
+            {
+                nativeRequests.Add(id);
+            }
+            // The first nine candidates are below the requested tier; only the tenth
+            // carries the LOSSLESS answer the request needs.
+            var quality = id == 10 ? "LOSSLESS" : "HIGH";
+            var body = "{\"id\":" + id + ",\"title\":\"Pop Bottles\",\"artist\":{\"name\":\"Birdman\"},"
+                + "\"album\":{\"id\":509,\"title\":\"5 * Stunna\"},\"isrc\":\"USCM50700260\",\"duration\":205,"
+                + "\"audioQuality\":\"" + quality + "\",\"audioModes\":[\"STEREO\"]}";
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(body) };
+        });
+        var v2Handler = new StubHttpMessageHandler(_ =>
+            new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(catalogBody) });
+        var catalog = new DeezSpoTag.Integrations.Tidal.TidalCatalogClient(
+            new DeezSpoTag.Integrations.TargetApiTransport(new HttpClient(v2Handler)) { SkipPacing = true, MaxAttempts = 1 },
+            _ => Task.FromResult<DeezSpoTag.Integrations.Tidal.TidalTargetCredentials?>(
+                new DeezSpoTag.Integrations.Tidal.TidalTargetCredentials("app-token", "US")));
+        var service = new TidalDownloadService(
+            NullLogger<TidalDownloadService>.Instance,
+            new TidalApiProviderSource(new EmptyTidalPublicProviderRegistry()),
+            new UnauthenticatedTidalAccessTokenProvider { SessionToken = "local-fixture" },
+            new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance),
+            catalog);
+        typeof(TidalDownloadService).GetField("_client", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .SetValue(service, new HttpClient(nativeHandler, false));
+
+        var search = typeof(TidalDownloadService).GetMethod(
+            "SearchTrackByMetadataWithIsrcForQualityAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        var task = (Task)search.Invoke(service,
+            ["Pop Bottles", "Birdman", "5 * Stunna", "USCM50700260", 205, "LOSSLESS", CancellationToken.None])!;
+        await task;
+        var track = task.GetType().GetProperty("Result")!.GetValue(task)!;
+
+        Assert.Equal(10L, (long)track.GetType().GetProperty("Id")!.GetValue(track)!);
+        Assert.Contains(10L, nativeRequests);
+    }
+
+
+    /// <summary>
+    /// A completed Tidal catalogue search whose catalogue carries nothing for the
+    /// recording is a conclusive scoped absence answer, distinct from identity rejection
+    /// and never a provider outage: the shared classifier reads it as unavailability for
+    /// the saved step that ran the search.
+    /// </summary>
+    [Fact]
+    public async Task CompletedEmptyCatalogSearch_ClassifiesAsScopedUnavailability()
+    {
+        var v2Handler = new StubHttpMessageHandler(_ =>
+            new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{\"data\":[]}") });
+        var catalog = new DeezSpoTag.Integrations.Tidal.TidalCatalogClient(
+            new DeezSpoTag.Integrations.TargetApiTransport(new HttpClient(v2Handler)) { SkipPacing = true, MaxAttempts = 1 },
+            _ => Task.FromResult<DeezSpoTag.Integrations.Tidal.TidalTargetCredentials?>(
+                new DeezSpoTag.Integrations.Tidal.TidalTargetCredentials("app-token", "US")));
+        var service = new TidalDownloadService(
+            NullLogger<TidalDownloadService>.Instance,
+            new TidalApiProviderSource(new EmptyTidalPublicProviderRegistry()),
+            new UnauthenticatedTidalAccessTokenProvider { SessionToken = "local-fixture" },
+            new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance),
+            catalog);
+        typeof(TidalDownloadService).GetField("_client", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .SetValue(service, new HttpClient(new StubHttpMessageHandler(_ =>
+                new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{}") }), false));
+
+        var failure = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            service.ResolveTrackUrlForQualityAsync(
+                new TidalTrackUrlResolutionRequest(null, "Absent Song", "Absent Artist", "Album",
+                    "USXXX9999999", 200, "LOSSLESS"), CancellationToken.None));
+
+        Assert.Contains("completed_empty_search", failure.Message, StringComparison.Ordinal);
+        Assert.Equal(
+            DeezSpoTag.Services.Download.Fallback.FallbackFailureClassifier.Unavailable,
+            DeezSpoTag.Services.Download.Fallback.FallbackFailureClassifier.Classify(failure));
+    }
+
+    private sealed class ConflictingNativeHandler : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            if (!path.Contains("/tracks/", StringComparison.Ordinal))
+            {
+                return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+                    { Content = new StringContent("{}") });
+            }
+
+            var body = path.EndsWith("/tracks/999", StringComparison.Ordinal)
+                ? "{\"id\":999,\"title\":\"Track 999\",\"isrc\":\"USAAA1234567\",\"duration\":200,\"audioQuality\":\"LOSSLESS\"}"
+                : "{\"id\":888,\"title\":\"A Different Recording\",\"isrc\":\"XXOTHER00000\",\"duration\":250,\"audioQuality\":\"HIRES_LOSSLESS\"}";
+            return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+                { Content = new StringContent(body) });
+        }
     }
 
     private sealed class RegionalCatalogHandler(string found, HttpStatusCode? error = null) : HttpMessageHandler
@@ -353,7 +583,9 @@ public sealed class TidalStereoQualitySeparationTest
             new TidalApiProviderSource(new EmptyTidalPublicProviderRegistry()), new UnauthenticatedTidalAccessTokenProvider(),
             new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance));
         typeof(TidalDownloadService).GetField("_client", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(service, client);
-        var result = await service.ResolveTrackUrlForQualityAsync(null, "Song", "Artist", "Album", "USGZ20930467", 178, "LOSSLESS", CancellationToken.None);
+        var result = await service.ResolveTrackUrlForQualityAsync(
+            new TidalTrackUrlResolutionRequest(null, "Song", "Artist", "Album", "USGZ20930467", 178, "LOSSLESS"),
+            CancellationToken.None);
         Assert.Equal("https://listen.tidal.com/track/39565351", result);
         Assert.Equal(1, handler.Searches);
     }
@@ -418,8 +650,9 @@ public sealed class TidalStereoQualitySeparationTest
             new TidalApiProviderSource(new EmptyTidalPublicProviderRegistry()),
             new UnauthenticatedTidalAccessTokenProvider(), new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance));
         typeof(TidalDownloadService).GetField("_client", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(service, client);
-        var task = service.ResolveTrackUrlForQualityAsync("157768510", "Song", "Artist", "Album",
-            "USGZ20930467", 178, "LOSSLESS", CancellationToken.None);
+        var task = service.ResolveTrackUrlForQualityAsync(
+            new TidalTrackUrlResolutionRequest("157768510", "Song", "Artist", "Album",
+                "USGZ20930467", 178, "LOSSLESS"), CancellationToken.None);
         if (succeeds)
         {
             Assert.Equal("https://listen.tidal.com/track/39565351", await task);
@@ -733,42 +966,18 @@ public sealed class TidalStereoQualitySeparationTest
     }
 
     [Fact]
-    public void TidalManifestRouting_UsesAuthenticatedSessionOtherwisePublicProviderRegistry()
+    public void TidalManifestRouting_UsesOnlyEnabledPublicProvidersForAudio()
     {
-        var source = File.ReadAllText(Path.Join(
-            FindRepoRoot(),
-            "DeezSpoTag.Services",
-            "Download",
-            "Tidal",
-            "TidalDownloadService.cs"));
-        var methodStart = source.IndexOf(
-            "private async Task<IReadOnlyList<string>> GetDownloadUrlCandidatesAsync(",
-            StringComparison.Ordinal);
-        var authenticatedBranch = source.IndexOf(
-            "if (await _accessTokenProvider.HasAuthenticatedSessionAsync(cancellationToken))",
-            methodStart,
-            StringComparison.Ordinal);
-        var authenticatedFetch = source.IndexOf(
-            "FetchManifestFromAuthenticatedApiAsync(",
-            authenticatedBranch,
-            StringComparison.Ordinal);
-        var publicProviderRegistry = source.IndexOf(
-            "_providerSource.GetRotatedProviderRecordsAsync(cancellationToken)",
-            authenticatedFetch,
-            StringComparison.Ordinal);
-        var nextMethod = source.IndexOf(
-            "private async Task<string> FetchManifestFromAuthenticatedApiAsync(",
-            publicProviderRegistry,
-            StringComparison.Ordinal);
-
-        Assert.True(methodStart >= 0);
-        Assert.True(authenticatedBranch > methodStart);
-        Assert.True(authenticatedFetch > authenticatedBranch);
-        Assert.True(publicProviderRegistry > authenticatedFetch);
-        Assert.True(nextMethod > publicProviderRegistry);
-
-        var routingMethod = source[methodStart..nextMethod];
-        Assert.DoesNotContain("Zarz", routingMethod, StringComparison.OrdinalIgnoreCase);
+        var source = File.ReadAllText(Path.Join(FindRepoRoot(), "DeezSpoTag.Services", "Download", "Tidal", "TidalDownloadService.cs"));
+        var start = source.IndexOf("private async Task<IReadOnlyList<string>> GetDownloadUrlCandidatesAsync(", StringComparison.Ordinal);
+        var end = source.IndexOf("private static string BuildProviderManifestCacheKey", start, StringComparison.Ordinal);
+        Assert.True(start >= 0 && end > start);
+        var routing = source[start..end];
+        Assert.Contains("_providerSource.GetRotatedProviderRecordsAsync(cancellationToken)", routing, StringComparison.Ordinal);
+        Assert.Contains("FetchManifestFromProviderAsync(provider, trackId, quality, cancellationToken)", routing, StringComparison.Ordinal);
+        Assert.Contains("adapter.AcquireManifestAsync", source, StringComparison.Ordinal);
+        Assert.DoesNotContain("HasAuthenticatedSessionAsync", routing, StringComparison.Ordinal);
+        Assert.DoesNotContain("FetchManifestFromAuthenticatedApiAsync", source, StringComparison.Ordinal);
         Assert.DoesNotContain("TryFetchManifestFromCredentialApiAsync", source, StringComparison.Ordinal);
     }
 
@@ -1058,6 +1267,285 @@ public sealed class TidalStereoQualitySeparationTest
         return System.Text.Json.JsonSerializer.Deserialize(json, trackType)!;
     }
 
+    /// <summary>
+    /// The v2 catalogue mapper must carry the recording's quality tier (and audio modes) into the
+    /// candidate. Dropping them left AudioQuality empty and the gate rejected every tier - the
+    /// regression that stranded all Tidal candidates during identity resolution.
+    /// </summary>
+    [Theory]
+    [InlineData("HI_RES_LOSSLESS", "HI_RES_LOSSLESS", true)]
+    [InlineData("HI_RES_LOSSLESS", "HI_RES", true)]
+    [InlineData("HI_RES_LOSSLESS", "LOSSLESS", true)]
+    [InlineData("LOSSLESS", "LOSSLESS", true)]
+    [InlineData("LOSSLESS", "HIGH", true)]
+    [InlineData("LOSSLESS", "HI_RES", false)]
+    [InlineData("HIGH", "HIGH", true)]
+    [InlineData("HIGH", "LOSSLESS", false)]
+    [InlineData("LOW", "LOW", true)]
+    [InlineData("LOW", "HIGH", false)]
+    public void CatalogMappedTrackRetainsItsQualityTierForTheGate(
+        string catalogAudioQuality,
+        string requestedQuality,
+        bool expected)
+    {
+        var catalogTrack = new TidalCatalogTrack(
+            "34354727", "Pop Bottles", "Birdman", "5 _ Stunna", 260000, "USCM50700260",
+            AudioQuality: catalogAudioQuality,
+            AudioModes: ["STEREO"]);
+        var mapper = typeof(TidalDownloadService).GetMethod(
+            "FromCatalogTrack", BindingFlags.NonPublic | BindingFlags.Static)!;
+        var mapped = mapper.Invoke(null, [catalogTrack])!;
+        var gate = typeof(TidalDownloadService).GetMethod(
+            "TidalTrackCanSatisfyQuality", BindingFlags.NonPublic | BindingFlags.Static)!;
+
+        Assert.Equal(expected, (bool)gate.Invoke(null, [mapped, requestedQuality])!);
+    }
+
+    [Fact]
+    public void CatalogMappedTrackRetainsItsAtmosMode()
+    {
+        var catalogTrack = new TidalCatalogTrack(
+            "1275886", "Pop Bottles", "Birdman", "5 _ Stunna", 260000, "USCM50700260",
+            AudioQuality: "HI_RES_LOSSLESS",
+            AudioModes: ["DOLBY_ATMOS"]);
+        var mapper = typeof(TidalDownloadService).GetMethod(
+            "FromCatalogTrack", BindingFlags.NonPublic | BindingFlags.Static)!;
+        var mapped = mapper.Invoke(null, [catalogTrack])!;
+        var gate = typeof(TidalDownloadService).GetMethod(
+            "TidalTrackCanSatisfyQuality", BindingFlags.NonPublic | BindingFlags.Static)!;
+
+        Assert.True((bool)gate.Invoke(null, [mapped, "DOLBY_ATMOS"])!);
+        Assert.False((bool)gate.Invoke(null, [mapped, "LOSSLESS"])!);
+    }
+
+    /// <summary>
+    /// The live v2 catalogue carries no audioQuality/audioModes, so the mapper alone cannot
+    /// answer the gate. This reproduces the exact regression: a v2 ISRC response with no
+    /// quality attributes plus a native details answer of LOSSLESS must yield a candidate the
+    /// quality gate accepts for a LOSSLESS request - not the false "quality below requested"
+    /// verdict that stranded every Tidal candidate.
+    /// </summary>
+    [Fact]
+    public async Task CatalogCandidatesHydrateQualityFromNativeDetailsBeforeTheGate()
+    {
+        const string v2IsrcResponse = """
+            {"data":[{"type":"tracks","id":"1275886","attributes":{"title":"Pop Bottles (Main)","isrc":"USCM50700260","duration":205}},
+                     {"type":"tracks","id":"34354727","attributes":{"title":"Pop Bottles","isrc":"USCM50700260","duration":205}}]}
+            """;
+        const string nativeDetailsResponse = """
+            {"id":1275886,"title":"Pop Bottles (Main)","artist":{"name":"Birdman"},"artists":[{"name":"Birdman"},{"name":"Lil Wayne"}],
+             "album":{"id":509,"title":"5 * Stunna"},"isrc":"USCM50700260","duration":205,
+             "audioQuality":"LOSSLESS","audioModes":["STEREO"],"mediaMetadata":{"tags":["LOSSLESS"]}}
+            """;
+
+        var nativeRequests = 0;
+        var nativeHandler = new StubHttpMessageHandler(_ =>
+        {
+            Interlocked.Increment(ref nativeRequests);
+            return new HttpResponseMessage(HttpStatusCode.OK)
+                { Content = new StringContent(nativeDetailsResponse) };
+        });
+        var v2Handler = new StubHttpMessageHandler(_ =>
+            new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(v2IsrcResponse) });
+
+        var catalog = new DeezSpoTag.Integrations.Tidal.TidalCatalogClient(
+            new DeezSpoTag.Integrations.TargetApiTransport(new HttpClient(v2Handler)) { SkipPacing = true, MaxAttempts = 1 },
+            _ => Task.FromResult<DeezSpoTag.Integrations.Tidal.TidalTargetCredentials?>(
+                new DeezSpoTag.Integrations.Tidal.TidalTargetCredentials("app-token", "US")));
+
+        var service = new TidalDownloadService(
+            NullLogger<TidalDownloadService>.Instance,
+            new TidalApiProviderSource(new EmptyTidalPublicProviderRegistry()),
+            new UnauthenticatedTidalAccessTokenProvider { SessionToken = "local-fixture" },
+            new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance),
+            catalog);
+        typeof(TidalDownloadService).GetField("_client", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .SetValue(service, new HttpClient(nativeHandler));
+
+        var search = typeof(TidalDownloadService).GetMethod(
+            "SearchTrackByMetadataWithIsrcForQualityAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        var task = (Task)search.Invoke(service,
+            ["Pop Bottles", "Birdman", "5 * Stunna", "USCM50700260", 205, "LOSSLESS", CancellationToken.None])!;
+        await task;
+        var track = task.GetType().GetProperty("Result")!.GetValue(task)!;
+        Assert.True(nativeRequests > 0, "quality must be hydrated before the requested-quality gate");
+        var gate = typeof(TidalDownloadService).GetMethod("TidalTrackCanSatisfyQuality", BindingFlags.NonPublic | BindingFlags.Static)!;
+        Assert.Equal("LOSSLESS", track.GetType().GetProperty("AudioQuality")!.GetValue(track));
+        Assert.True((bool)gate.Invoke(null, [track, "LOSSLESS"])!);
+
+    }
+
+    [Fact]
+    public async Task RecordingLookupDoesNotSpendItsDeadlineHydratingUnrelatedQualityCandidates()
+    {
+        const string catalogBody = """
+            {"data":[{"type":"tracks","id":"812345679994","attributes":{"title":"Unrelated","isrc":"USCM50700261","duration":178}},
+                     {"type":"tracks","id":"812345679993","attributes":{"title":"Song","isrc":"USCM50700260","duration":178}}]}
+            """;
+        using var http = new HttpClient(new SelectiveNativeDetailsHandler());
+        var catalog = new DeezSpoTag.Integrations.Tidal.TidalCatalogClient(
+            new DeezSpoTag.Integrations.TargetApiTransport(new HttpClient(new StubHttpMessageHandler(_ =>
+                new(HttpStatusCode.OK) { Content = new StringContent(catalogBody) }))) { SkipPacing = true, MaxAttempts = 1 },
+            _ => Task.FromResult<TidalTargetCredentials?>(new("app", "US")));
+        var service = new TidalDownloadService(NullLogger<TidalDownloadService>.Instance,
+            new TidalApiProviderSource(new EmptyTidalPublicProviderRegistry()), new UnauthenticatedTidalAccessTokenProvider(),
+            new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance), catalog);
+        typeof(TidalDownloadService).GetField("_client", BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(service, http);
+        var resolver = new DeezSpoTag.Web.Services.TrackIdentityResolver(
+            null!, null!, service, null!, null!, null!, null!, null!, null,
+            NullLogger<DeezSpoTag.Web.Services.TrackIdentityResolver>.Instance);
+        var request = new DeezSpoTag.Services.Download.Identity.TrackIdentityResolutionRequest(
+            "shazam", null, "Song", "Artist", "Album", "USCM50700260", 178000,
+            TargetPlatforms: ["tidal"], RequiredPlatforms: ["tidal"]);
+        var result = await resolver.ResolveAsync(request, CancellationToken.None);
+        Assert.Equal("812345679993", result.TidalId);
+        Assert.Contains(result.Candidates, candidate => candidate.Accepted && candidate.Platform == "tidal");
+    }
+
+    private sealed class SelectiveNativeDetailsHandler : HttpMessageHandler
+    {
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+        {
+            if (!request.RequestUri!.AbsolutePath.EndsWith("/812345679993", StringComparison.Ordinal))
+                await Task.Delay(Timeout.InfiniteTimeSpan, token);
+            return new(HttpStatusCode.OK) { Content = new StringContent("""
+                {"id":812345679993,"title":"Song","isrc":"USCM50700260","duration":178,
+                 "artist":{"name":"Artist"},"artists":[{"name":"Artist"}],"album":{"title":"Album"},"audioQuality":"LOSSLESS","audioModes":["STEREO"]}
+                """) };
+        }
+    }
+
+    [Fact]
+    public async Task CatalogQualityLookupFailureDoesNotProveUnavailableQuality()
+    {
+        const string body = """
+            {"data":[{"type":"tracks","id":"812345679991","attributes":{"title":"Song","isrc":"USCM50700260","duration":205}}]}
+            """;
+        using var nativeHttp = new HttpClient(new StubHttpMessageHandler(_ => new(HttpStatusCode.Forbidden)));
+        var catalog = new DeezSpoTag.Integrations.Tidal.TidalCatalogClient(
+            new DeezSpoTag.Integrations.TargetApiTransport(new HttpClient(new StubHttpMessageHandler(_ =>
+                new(HttpStatusCode.OK) { Content = new StringContent(body) }))) { SkipPacing = true, MaxAttempts = 1 },
+            _ => Task.FromResult<TidalTargetCredentials?>(new("app-token", "US")));
+        var service = new TidalDownloadService(NullLogger<TidalDownloadService>.Instance,
+            new TidalApiProviderSource(new EmptyTidalPublicProviderRegistry()),
+            new UnauthenticatedTidalAccessTokenProvider(),
+            new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance), catalog);
+        typeof(TidalDownloadService).GetField("_client", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .SetValue(service, nativeHttp);
+        var method = typeof(TidalDownloadService).GetMethod("SearchTrackByMetadataWithIsrcForQualityAsync",
+            BindingFlags.NonPublic | BindingFlags.Instance)!;
+        var error = await Assert.ThrowsAnyAsync<Exception>(() => (Task)method.Invoke(service,
+            ["Song", "Artist", "Album", "USCM50700260", 205, "LOSSLESS", CancellationToken.None])!);
+        Assert.DoesNotContain("quality_below_requested", error.Message, StringComparison.Ordinal);
+        Assert.Contains("catalog lookup failed", error.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(HttpStatusCode.Forbidden, Assert.IsType<HttpRequestException>(error).StatusCode);
+    }
+
+    [Fact]
+    public async Task PublicAcquisitionDoesNotUsePersonalTidalPlayback()
+    {
+        var credentials = new UnauthenticatedTidalAccessTokenProvider { SessionToken = "personal-token" };
+        var service = new TidalDownloadService(NullLogger<TidalDownloadService>.Instance,
+            new TidalApiProviderSource(new EmptyTidalPublicProviderRegistry()), credentials,
+            new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance));
+        using var http = new HttpClient(new StubHttpMessageHandler(_ => new(HttpStatusCode.Unauthorized)));
+        typeof(TidalDownloadService).GetField("_client", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(service, http);
+        var method = typeof(TidalDownloadService).GetMethod("GetDownloadUrlCandidatesAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => (Task)method.Invoke(service,
+            [812345679992L, new TidalDownloadRequest { Quality = "LOSSLESS" }, CancellationToken.None])!);
+        Assert.Contains("pool is empty", error.Message);
+        Assert.Equal(0, credentials.AuthenticationRequests);
+    }
+
+    private sealed class StubHttpMessageHandler(Func<HttpRequestMessage, HttpResponseMessage> responder)
+        : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+            => Task.FromResult(responder(request));
+    }
+
+    /// <summary>
+    /// The live defect: the request says "Pop Bottles (feat. Lil Wayne)" and Tidal names the
+    /// same recording "Pop Bottles (Main)" (same ISRC, artists and duration, LOSSLESS). The
+    /// strict recording-title guard must accept an exact-ISRC candidate whose only difference
+    /// is that neutral primary-edit label - while still rejecting a genuinely different edit.
+    /// </summary>
+    [Fact]
+    public async Task ExactIsrcCandidateWithNeutralMainLabelIsAcceptedAndRemixStillRejected()
+    {
+        const string v2IsrcResponse = """
+            {"data":[{"type":"tracks","id":"1275886","attributes":{"title":"Pop Bottles (Main)","isrc":"USCM50700260","duration":205}},
+                     {"type":"tracks","id":"3672640","attributes":{"title":"Pop Bottles (Remix)","isrc":"USCM50700260","duration":205}}]}
+            """;
+        const string nativeMain = """
+            {"id":1275886,"title":"Pop Bottles (Main)","artist":{"name":"Birdman"},"artists":[{"name":"Birdman"},{"name":"Lil Wayne"}],
+             "album":{"id":509,"title":"5 * Stunna"},"isrc":"USCM50700260","duration":205,
+             "audioQuality":"LOSSLESS","audioModes":["STEREO"],"mediaMetadata":{"tags":["LOSSLESS"]}}
+            """;
+
+        HttpResponseMessage Respond(HttpRequestMessage request)
+        {
+            var body = request.RequestUri!.AbsolutePath.Contains("/v2/")
+                ? v2IsrcResponse
+                : nativeMain;
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(body) };
+        }
+
+        var catalog = new DeezSpoTag.Integrations.Tidal.TidalCatalogClient(
+            new DeezSpoTag.Integrations.TargetApiTransport(new HttpClient(new StubHttpMessageHandler(Respond)))
+                { SkipPacing = true, MaxAttempts = 1 },
+            _ => Task.FromResult<DeezSpoTag.Integrations.Tidal.TidalTargetCredentials?>(
+                new DeezSpoTag.Integrations.Tidal.TidalTargetCredentials("app-token", "US")));
+
+        var service = new TidalDownloadService(
+            NullLogger<TidalDownloadService>.Instance,
+            new TidalApiProviderSource(new EmptyTidalPublicProviderRegistry()),
+            new UnauthenticatedTidalAccessTokenProvider { SessionToken = "local-fixture" },
+            new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance),
+            catalog);
+        typeof(TidalDownloadService).GetField("_client", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .SetValue(service, new HttpClient(new StubHttpMessageHandler(Respond)));
+
+        var resolveForQuality = typeof(TidalDownloadService).GetMethod(
+            "SearchTrackByMetadataWithIsrcForQualityAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        var task = (Task)resolveForQuality.Invoke(service,
+            ["Pop Bottles (feat. Lil Wayne)", "Birdman", "5 * Stunna", "USCM50700260", 205, "LOSSLESS", CancellationToken.None])!;
+        await task;
+        var matched = task.GetType().GetProperty("Result")!.GetValue(task)!;
+        var trackType = typeof(TidalDownloadService).GetNestedType("TidalTrack", BindingFlags.NonPublic)!;
+
+        Assert.Equal(1275886L, (long)trackType.GetProperty("Id")!.GetValue(matched)!);
+
+        // Control: the same ISRC but the catalogue offers only a "(Live)" edit - a genuinely
+        // different recording. The strict variant guard must still reject it.
+        const string v2LiveOnly = """
+            {"data":[{"type":"tracks","id":"3672640","attributes":{"title":"Pop Bottles (Live)","isrc":"USCM50700260","duration":205}}]}
+            """;
+        HttpResponseMessage RespondLive(HttpRequestMessage request)
+            => new HttpResponseMessage(HttpStatusCode.OK)
+                { Content = new StringContent(request.RequestUri!.AbsolutePath.Contains("/v2/") ? v2LiveOnly : nativeMain) };
+        var liveOnlyService = new TidalDownloadService(
+            NullLogger<TidalDownloadService>.Instance,
+            new TidalApiProviderSource(new EmptyTidalPublicProviderRegistry()),
+            new UnauthenticatedTidalAccessTokenProvider { SessionToken = "local-fixture" },
+            new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance),
+            new DeezSpoTag.Integrations.Tidal.TidalCatalogClient(
+                new DeezSpoTag.Integrations.TargetApiTransport(new HttpClient(new StubHttpMessageHandler(RespondLive)))
+                    { SkipPacing = true, MaxAttempts = 1 },
+                _ => Task.FromResult<DeezSpoTag.Integrations.Tidal.TidalTargetCredentials?>(
+                    new DeezSpoTag.Integrations.Tidal.TidalTargetCredentials("app-token", "US"))));
+        typeof(TidalDownloadService).GetField("_client", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .SetValue(liveOnlyService, new HttpClient(new StubHttpMessageHandler(RespondLive)));
+
+        var rejected = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+        {
+            var liveTask = (Task)resolveForQuality.Invoke(liveOnlyService,
+                ["Pop Bottles (feat. Lil Wayne)", "Birdman", "5 * Stunna", "USCM50700260", 205, "LOSSLESS", CancellationToken.None])!;
+            return liveTask;
+        });
+        Assert.Contains("identity_unresolved", rejected.Message, StringComparison.Ordinal);
+    }
+
     private static string BuildDashManifestCandidate(
         string mimeType,
         string codec,
@@ -1342,8 +1830,9 @@ public sealed class TidalStereoQualitySeparationTest
 
     private sealed class EmptyTidalPublicProviderRegistry : ITidalPublicProviderRegistry
     {
+        public IReadOnlyList<TidalPublicProvider> Providers { get; init; } = [];
         public Task<IReadOnlyList<TidalPublicProvider>> GetProvidersAsync(CancellationToken cancellationToken)
-            => Task.FromResult<IReadOnlyList<TidalPublicProvider>>([]);
+            => Task.FromResult(Providers);
 
         public Task<IReadOnlyList<TidalPublicProvider>> CheckEnabledProvidersAsync(CancellationToken cancellationToken)
             => GetProvidersAsync(cancellationToken);

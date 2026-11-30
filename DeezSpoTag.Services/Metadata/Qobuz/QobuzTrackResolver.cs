@@ -3,6 +3,8 @@ using System.Text.RegularExpressions;
 using DeezSpoTag.Core.Models.Qobuz;
 using DeezSpoTag.Core.Utils;
 using DeezSpoTag.Integrations.Qobuz;
+using DeezSpoTag.Services.Download.Fallback;
+using DeezSpoTag.Services.Download.Identity;
 using DeezSpoTag.Services.Matching;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
@@ -38,15 +40,39 @@ public sealed class QobuzTrackResolver
         _logger = logger;
     }
 
+    /// <summary>
+    /// Identity/validation facts that make two discovery questions equivalent. Quality is
+    /// deliberately absent: a track identity is the same question at every saved quality.
+    /// </summary>
+    internal static string IdentitySignature(string? isrc, string? title, string? artist, string? album, int? durationMs)
+        => string.Join('\u001f',
+            isrc?.Trim() ?? string.Empty,
+            title?.Trim() ?? string.Empty,
+            artist?.Trim() ?? string.Empty,
+            album?.Trim() ?? string.Empty,
+            durationMs?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? string.Empty);
+
+
     public async Task<QobuzTrackResolution?> ResolveTrackAsync(
         string? isrc,
         string? title,
         string? artist,
         string? album,
         int? durationMs,
-        CancellationToken cancellationToken, bool rejectAmbiguous = false, string? conversionQuery = null)
+        CancellationToken cancellationToken, bool rejectAmbiguous = false, string? conversionQuery = null,
+        List<DeezSpoTag.Services.Download.Identity.LookupRouteEvidence>? evidence = null,
+        List<DeezSpoTag.Services.Download.Identity.LookupCandidateEvidence>? candidateEvidence = null,
+        QobuzDiscoveryContext? sharedDiscovery = null,
+        bool fallbackSearchEnabled = false)
     {
         var failures = new List<Exception>();
+        // A caller-supplied context is scoped to one saved-plan walk (one retry generation) and
+        // shared by equivalent quality steps. Falling back to a fresh scope keeps every existing
+        // standalone caller's behaviour: discovery is per-invocation unless explicitly shared.
+        var scope = sharedDiscovery?.For(IdentitySignature(isrc, title, artist, album, durationMs));
+        var queryCache = scope?.TrackQueries
+            ?? new Dictionary<string, Task<List<QobuzTrack>>>(StringComparer.Ordinal);
+        candidateEvidence ??= new List<DeezSpoTag.Services.Download.Identity.LookupCandidateEvidence>();
         QobuzTrackResolution? PreserveFailureIfUnresolved(QobuzTrackResolution? result)
         {
             if (result == null && failures.Count > 0)
@@ -63,19 +89,28 @@ public sealed class QobuzTrackResolver
 
         if (!string.IsNullOrWhiteSpace(conversionQuery))
         {
-            var links = await SearchTracksSafeAsync(conversionQuery, cancellationToken, failures);
+            var links = await SearchTracksSafeAsync(conversionQuery, cancellationToken, failures, evidence, queryCache, scope: scope);
+            var distinctLinks = links.DistinctBy(static track => track.Id).ToList();
+            if (distinctLinks.Count > 4)
+            {
+                // The conversion work bound is not a statement that the remaining candidates
+                // were examined; keep the route unanswered for completeness.
+                evidence?.Add(new DeezSpoTag.Services.Download.Identity.LookupRouteEvidence(
+                    "qobuz:conversion-window", true, true, false, null, null,
+                    $"{distinctLinks.Count - 4} returned candidates were outside the work window"));
+            }
             var verified = new List<QobuzTrack>();
             var albumPages = new Dictionary<string, Task<List<QobuzTrack>>>(StringComparer.Ordinal);
-            foreach (var link in links.DistinctBy(static track => track.Id).Take(4))
+            foreach (var link in distinctLinks.Take(4))
             {
-                var candidate = await VerifySearchCandidateAsync(link, albumPages, cancellationToken);
+                var candidate = await VerifySearchCandidateAsync(link, albumPages, cancellationToken, evidence: evidence);
                 if (candidate?.Id == link.Id
-                    && PickBestCandidate([candidate], isrc, title, artist, album, expectedDurationSec, rejectAmbiguous) is not null)
+                    && PickBestCandidate([candidate], isrc, title, artist, album, expectedDurationSec, rejectAmbiguous, candidateEvidence) is not null)
                     verified.Add(candidate);
             }
             var converted = DeezSpoTag.Integrations.YouTube.YouTubeMusicSearchClient.ConvertCandidate(verified, conversionQuery,
                 item => item.Title ?? "", GetTrackArtist, item => item.Id.ToString());
-            return PreserveFailureIfUnresolved(converted is null ? null : PickBestCandidate([converted], isrc, title, artist, album, expectedDurationSec, rejectAmbiguous));
+            return PreserveFailureIfUnresolved(converted is null ? null : PickBestCandidate([converted], isrc, title, artist, album, expectedDurationSec, rejectAmbiguous, candidateEvidence));
         }
 
         if (!string.IsNullOrWhiteSpace(isrc))
@@ -86,21 +121,64 @@ public sealed class QobuzTrackResolver
             var metadataFailures = new List<Exception>();
             using var lookupCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             var lookupToken = lookupCancellation.Token;
+            // Keep the authoritative ISRC route evidence in a single-writer snapshot. Metadata
+            // discovery writes to the shared sink concurrently; waiting for the whole shared
+            // list before deciding an ISRC negative lets a slow sibling consume the deadline.
+            var exactEvidence = new List<DeezSpoTag.Services.Download.Identity.LookupRouteEvidence>();
+            static bool ConclusiveIsrcNegative(
+                IReadOnlyList<DeezSpoTag.Services.Download.Identity.LookupRouteEvidence> rows)
+                => rows.Any(static route => route.RouteKey == "qobuz:official-isrc"
+                    && route.RequiredForNegative && route.Completed && route.Exhausted)
+                && rows.Any(static route => route.RouteKey == "qobuz:catalog-isrc"
+                    && route.RequiredForNegative && route.Completed && route.Exhausted)
+                && rows.Where(static route => route.RequiredForNegative)
+                    .All(static route => route.Completed && route.Exhausted
+                        && string.IsNullOrWhiteSpace(route.FailureClass));
+
+            // A saved preference that allows fallback search makes metadata discovery a
+            // required route, not an optional race. An ISRC-only negative cannot prove that
+            // no equivalent recording is reachable through those permitted routes, so the
+            // early negative must wait for them. A disabled preference permits the approved
+            // ISRC-only negative and must never silently start extra search work.
+            static bool IsRequiredMetadataRoute(
+                DeezSpoTag.Services.Download.Identity.LookupRouteEvidence route)
+                => route.RequiredForNegative
+                   && route.RouteKey is "qobuz:official-search" or "qobuz:catalog-search";
+
+            bool MetadataDiscoveryComplete(
+                IEnumerable<DeezSpoTag.Services.Download.Identity.LookupRouteEvidence> rows)
+            {
+                if (!fallbackSearchEnabled || string.IsNullOrWhiteSpace(metadataQuery)) return true;
+                var metadata = rows.Where(IsRequiredMetadataRoute).ToList();
+                return metadata.Count > 0 && metadata.All(route =>
+                    route.Completed && route.Exhausted && string.IsNullOrWhiteSpace(route.FailureClass));
+            }
 
             async Task<QobuzTrackResolution?> ResolveExactAsync()
             {
-                var exact = await TryFindTrackByISRCAsync(isrc, lookupToken, exactFailures);
-                return exact != null && IsExactIsrcMatch(exact, isrc)
-                    && !HasContradictoryMetadata(exact, title, artist, expectedDurationSec)
-                    ? BuildResolution(exact, "isrc", Math.Max(ScoreCandidate(exact, title, artist, album, expectedDurationSec, preferHiRes: true), 20))
+                var exact = await TryFindTrackByISRCAsync(isrc, lookupToken, exactFailures, exactEvidence, scope);
+                if (exact is null)
+                {
+                    return null;
+                }
+
+                var selected = PickBestCandidate([exact], isrc, title, artist, album,
+                    expectedDurationSec, rejectAmbiguous, candidateEvidence);
+                return selected is not null && IsExactIsrcMatch(selected.Track, isrc)
+                    && !HasContradictoryMetadata(selected.Track, title, artist, expectedDurationSec)
+                    ? BuildResolution(selected.Track, "isrc", Math.Max(selected.Score, 20))
                     : null;
             }
 
             async Task<QobuzTrackResolution?> ResolveMetadataAsync()
-                => PickBestCandidate(await SearchTracksSafeAsync(metadataQuery, lookupToken, metadataFailures),
-                    isrc, title, artist, album, expectedDurationSec, rejectAmbiguous);
+            {
+                var tracks = await SearchTracksSafeAsync(metadataQuery, lookupToken, metadataFailures, evidence, queryCache,
+                    items => items.Any(track => IsValidatedPositive(track, isrc, title, artist, expectedDurationSec)), scope: scope);
+                return PickBestCandidate(tracks, isrc, title, artist, album, expectedDurationSec, rejectAmbiguous, candidateEvidence);
+            }
 
             var exactTask = ResolveExactAsync();
+            Task<QobuzTrackResolution?>? metadataTask = null;
             var pending = new List<Task<QobuzTrackResolution?>> { exactTask };
             try
             {
@@ -112,9 +190,22 @@ public sealed class QobuzTrackResolver
                     var exact = await exactTask;
                     cancellationToken.ThrowIfCancellationRequested();
                     if (exact is not null) return exact;
+                    // A cached/synchronous ISRC answer can already be conclusive before the
+                    // metadata route is started only when the saved preference does not require
+                    // that route. With fallback search enabled the required discovery must run.
+                    if (exactFailures.Count == 0 && metadataFailures.Count == 0
+                        && ConclusiveIsrcNegative(exactEvidence)
+                        && MetadataDiscoveryComplete(exactEvidence))
+                    {
+                        return null;
+                    }
                     pending.Clear();
                 }
-                if (!string.IsNullOrWhiteSpace(metadataQuery)) pending.Add(ResolveMetadataAsync());
+                if (!string.IsNullOrWhiteSpace(metadataQuery))
+                {
+                    metadataTask = ResolveMetadataAsync();
+                    pending.Add(metadataTask);
+                }
                 _ = Task.WhenAll(pending).ContinueWith(static task => { _ = task.Exception; },
                     CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
                     TaskScheduler.Default);
@@ -125,20 +216,56 @@ public sealed class QobuzTrackResolver
                     var result = await completed;
                     cancellationToken.ThrowIfCancellationRequested();
                     if (result is not null) return result;
+                    // Both authoritative ISRC routes have answered exhaustively with no match
+                    // and no operational failure. Title/album discovery cannot add an identity
+                    // with the same ISRC, so waiting for it would only turn a conclusive
+                    // negative into a bare deadline timeout. Cancel only the internal lookup;
+                    // the caller's cancellation and resolution deadline stay authoritative.
+                    if (ReferenceEquals(completed, exactTask)
+                        && exactFailures.Count == 0 && metadataFailures.Count == 0
+                        && ConclusiveIsrcNegative(exactEvidence)
+                        // The required metadata answer for THIS step must already have finished
+                        // negatively. A completed positive answer is handled by the pending loop;
+                        // a still-pending route must never be skipped just to beat a deadline.
+                        && (!fallbackSearchEnabled || string.IsNullOrWhiteSpace(metadataQuery)
+                            || metadataTask?.IsCompletedSuccessfully == true && metadataTask.Result is null)
+                        && MetadataDiscoveryComplete(evidence ?? []))
+                    {
+                        return null;
+                    }
                 }
             }
-            finally { lookupCancellation.Cancel(); }
+            finally
+            {
+                lookupCancellation.Cancel();
+                if (exactEvidence.Count > 0) evidence?.AddRange(exactEvidence);
+            }
             failures.AddRange(exactFailures);
             failures.AddRange(metadataFailures);
+
+            // Every authoritative route has now answered exhaustively and none was accepted.
+            // Album and title-only discovery cannot add evidence to that negative; continuing
+            // only spends requests and can expire the identity deadline before a verdict is
+            // recorded. Stop here so the conclusive negative is returned in full, not as a
+            // bare timeout. Incomplete coverage never takes this branch.
+            if (failures.Count == 0
+                && evidence is not null
+                && evidence.Any(static route => route.RequiredForNegative)
+                && evidence.Where(static route => route.RequiredForNegative)
+                    .All(static route => route.Completed && route.Exhausted)
+                && MetadataDiscoveryComplete(evidence))
+            {
+                return null;
+            }
 
             if (string.IsNullOrWhiteSpace(metadataQuery)) return PreserveFailureIfUnresolved(null);
             var albumVariant = BuildAlbumTitleVariants(album).OrderBy(static value => value.Length).FirstOrDefault();
             var albumQuery = string.Join(' ', new[] { albumVariant, artist }
                 .Where(static value => !string.IsNullOrWhiteSpace(value)));
             if (string.IsNullOrWhiteSpace(albumQuery)) return PreserveFailureIfUnresolved(null);
-            var albumCandidates = await SearchAlbumTracksSafeAsync(albumQuery, cancellationToken, failures);
+            var albumCandidates = await SearchAlbumTracksSafeAsync(albumQuery, cancellationToken, failures, album, artist, evidence, scope);
             var albumMatch = PickBestCandidate(albumCandidates,
-                isrc, title, artist, album, expectedDurationSec, rejectAmbiguous);
+                isrc, title, artist, album, expectedDurationSec, rejectAmbiguous, candidateEvidence);
             if (albumMatch is not null) return albumMatch;
             // A title-only query can expose catalog results hidden by artist tokenization.
             // It is discovery only; require exact ISRC plus independently verified identity.
@@ -151,29 +278,95 @@ public sealed class QobuzTrackResolver
                 && track.Duration > 0 && Math.Abs((long)track.Duration - expectedDurationSec) <= 2
                 && TrackTitleMatcher.StrictArtistsMatch(artist, GetTrackArtist(track))
                 && TrackTitleMatcher.RecordingTitlesMatch(title, GetTrackMatchTitle(track));
-            var alternate = await SearchTracksSafeAsync(title.Trim(), cancellationToken, failures);
+            var alternate = await SearchTracksSafeAsync(title.Trim(), cancellationToken, failures, evidence, queryCache, scope: scope);
             var verified = new List<QobuzTrack>();
             var albumPages = new Dictionary<string, Task<List<QobuzTrack>>>(StringComparer.Ordinal);
             foreach (var link in alternate.Where(SameRecording).DistinctBy(track => track.Id).Take(4))
             {
-                var details = await VerifySearchCandidateAsync(link, albumPages, cancellationToken, failures);
+                var details = await VerifySearchCandidateAsync(link, albumPages, cancellationToken, failures, evidence);
                 if (AccessBlocked()) return PreserveFailureIfUnresolved(null);
                 if (details?.Id == link.Id && SameRecording(details)) verified.Add(details);
             }
             return PreserveFailureIfUnresolved(PickBestCandidate(verified,
-                isrc, title, artist, album, expectedDurationSec, rejectAmbiguous: true));
+                isrc, title, artist, album, expectedDurationSec, rejectAmbiguous: true, candidateEvidence));
         }
 
         var candidates = new Dictionary<int, QobuzTrack>();
-        await CollectAlbumCandidatesAsync(candidates, title, artist, album, cancellationToken, failures);
-        await CollectCandidatesAsync(candidates, title, artist, album, requireArtist: !string.IsNullOrWhiteSpace(isrc), cancellationToken, failures);
+        await CollectAlbumCandidatesAsync(candidates, title, artist, album, cancellationToken, failures, evidence, scope);
+        await CollectCandidatesAsync(candidates, title, artist, album, requireArtist: !string.IsNullOrWhiteSpace(isrc), cancellationToken, failures, evidence, queryCache, candidateEvidence);
 
-        var best = PickBestCandidate(candidates.Values, isrc, title, artist, album, expectedDurationSec, rejectAmbiguous);
+        var best = PickBestCandidate(candidates.Values, isrc, title, artist, album, expectedDurationSec, rejectAmbiguous, candidateEvidence);
         return PreserveFailureIfUnresolved(best);
     }
 
+    /// <summary>
+    /// Typed counterpart of <see cref="ResolveTrackAsync"/> used by the identity matrix.
+    /// The existing algorithm and validator remain authoritative. This method carries the
+    /// native routes' real completion evidence; a null result is a completed absence only
+    /// when those required routes all answered, otherwise it stays unanswered.
+    /// </summary>
+    public async Task<CatalogLookupResult<QobuzTrackResolution>> ResolveLookupAsync(
+        string? isrc,
+        string? title,
+        string? artist,
+        string? album,
+        int? durationMs,
+        CancellationToken cancellationToken,
+        bool rejectAmbiguous = false,
+        string? conversionQuery = null,
+        QobuzDiscoveryContext? sharedDiscovery = null,
+        List<LookupRouteEvidence>? evidenceSink = null,
+        bool fallbackSearchEnabled = false)
+    {
+        // A caller-supplied sink keeps partial route evidence even when its own deadline cancels
+        // the awaited task: completion and failure must be distinguishable from an unanswered run.
+        var evidence = evidenceSink ?? new List<LookupRouteEvidence>();
+        var candidateEvidence = new List<DeezSpoTag.Services.Download.Identity.LookupCandidateEvidence>();
+        try
+        {
+            var value = await ResolveTrackAsync(isrc, title, artist, album, durationMs,
+                cancellationToken, rejectAmbiguous, conversionQuery, evidence, candidateEvidence,
+                sharedDiscovery, fallbackSearchEnabled);
+            if (candidateEvidence.Count > 0)
+            {
+                if (evidence.Count > 0)
+                {
+                    evidence[^1] = evidence[^1] with { Candidates = candidateEvidence };
+                }
+                else
+                {
+                    evidence.Add(new LookupRouteEvidence("qobuz:candidate", false, true, true,
+                        Candidates: candidateEvidence));
+                }
+            }
+            if (value is null && evidence.Count == 0)
+            {
+                // No native route ran (e.g. blank inputs). An unanswered lookup is never absence.
+                evidence.Add(new LookupRouteEvidence("qobuz:track-search", true, false, false,
+                    FallbackFailureClassifier.IdentityUnresolved));
+            }
+
+            return new CatalogLookupResult<QobuzTrackResolution>(value, evidence);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            if (evidence.Count == 0)
+            {
+                evidence.Add(new LookupRouteEvidence("qobuz:track-search", true, false, false,
+                    FallbackFailureClassifier.Classify(ex),
+                    ex is System.Net.Http.HttpRequestException { StatusCode: { } status } ? (int)status : null,
+                    Core.Security.LogSanitizer.OneLine(ex.Message),
+                    FallbackFailureClassifier.GetRetryAfterUtc(ex)));
+            }
+
+            return new CatalogLookupResult<QobuzTrackResolution>(null, evidence, ex);
+        }
+    }
+
     private async Task<QobuzTrack?> VerifySearchCandidateAsync(QobuzTrack link,
-        Dictionary<string, Task<List<QobuzTrack>>> albumPages, CancellationToken cancellationToken, ICollection<Exception>? failures = null)
+        Dictionary<string, Task<List<QobuzTrack>>> albumPages, CancellationToken cancellationToken,
+        ICollection<Exception>? failures = null,
+        List<DeezSpoTag.Services.Download.Identity.LookupRouteEvidence>? evidence = null)
     {
         try
         {
@@ -203,6 +396,15 @@ public sealed class QobuzTrackResolver
                 }
                 var tracks = await pageTask;
                 var native = tracks.SingleOrDefault(track => track.Id == link.Id);
+                if (native is null)
+                {
+                    // A plausible track candidate whose album page did not confirm that same
+                    // id stays REQUIRED and UNANSWERED. It must never close a negative.
+                    evidence?.Add(new DeezSpoTag.Services.Download.Identity.LookupRouteEvidence(
+                        $"qobuz:album-verify:{link.Id}", true, false, false,
+                        FallbackFailureClassifier.IdentityUnresolved, null,
+                        "album page did not confirm the candidate track id"));
+                }
                 // Bind the page to the search recording before preserving search-only ISRC/artwork.
                 if (native is null || string.IsNullOrWhiteSpace(link.Title)
                     || string.IsNullOrWhiteSpace(GetTrackArtist(link)) || link.Duration <= 0
@@ -293,11 +495,14 @@ public sealed class QobuzTrackResolver
         string? album,
         bool requireArtist,
         CancellationToken cancellationToken,
-        ICollection<Exception>? failures = null)
+        ICollection<Exception>? failures = null,
+        List<DeezSpoTag.Services.Download.Identity.LookupRouteEvidence>? evidence = null,
+        IDictionary<string, Task<List<QobuzTrack>>>? queryCache = null,
+        List<DeezSpoTag.Services.Download.Identity.LookupCandidateEvidence>? candidateEvidence = null)
     {
         foreach (var query in BuildQueries(title, artist, album, requireArtist))
         {
-            await CollectQueryAsync(candidates, query, cancellationToken, failures);
+            await CollectQueryAsync(candidates, query, cancellationToken, failures, evidence, queryCache, candidateEvidence);
 
             if (requireArtist)
             {
@@ -307,6 +512,13 @@ public sealed class QobuzTrackResolver
             foreach (var store in ResolveStores())
             {
                 var autosuggest = await SearchAutosuggestSafeAsync(query, store, cancellationToken, failures);
+                foreach (var track in autosuggest.Where(static t => t.Id <= 0))
+                {
+                    candidateEvidence?.Add(new DeezSpoTag.Services.Download.Identity.LookupCandidateEvidence(
+                        "qobuz:candidate", null,
+                        DeezSpoTag.Services.Download.Identity.LookupCandidateDisposition.Unresolved,
+                        "missing_candidate_id"));
+                }
                 foreach (var track in autosuggest.Where(static t => t.Id > 0))
                 {
                     candidates[track.Id] = track;
@@ -321,11 +533,13 @@ public sealed class QobuzTrackResolver
         string? artist,
         string? album,
         CancellationToken cancellationToken,
-        ICollection<Exception>? failures = null)
+        ICollection<Exception>? failures = null,
+        List<DeezSpoTag.Services.Download.Identity.LookupRouteEvidence>? evidence = null,
+        QobuzDiscoveryContext.DiscoveryScope? scope = null)
     {
         foreach (var query in BuildAlbumQueries(title, artist, album))
         {
-            var albumTracks = await SearchAlbumTracksSafeAsync(query, cancellationToken, failures);
+            var albumTracks = await SearchAlbumTracksSafeAsync(query, cancellationToken, failures, album, artist, evidence, scope);
             foreach (var track in albumTracks.Where(static track => track.Id > 0))
             {
                 candidates[track.Id] = track;
@@ -334,11 +548,31 @@ public sealed class QobuzTrackResolver
     }
 
     private async Task<QobuzTrack?> TryFindTrackByISRCAsync(string isrc, CancellationToken cancellationToken,
-        ICollection<Exception>? failures = null)
+        ICollection<Exception>? failures = null,
+        List<DeezSpoTag.Services.Download.Identity.LookupRouteEvidence>? evidence = null,
+        QobuzDiscoveryContext.DiscoveryScope? scope = null)
     {
         try
         {
-            return await _metadataService.FindTrackByISRC(isrc, cancellationToken);
+            var normalizedIsrc = isrc.Trim();
+            var isrcKey = "isrc|" + normalizedIsrc;
+            var lookup = scope is null
+                ? await _metadataService.FindTrackByIsrcLookupAsync(isrc, cancellationToken)
+                : await scope.Isrc(normalizedIsrc, async () =>
+                {
+                    var result = await _metadataService.FindTrackByIsrcLookupAsync(isrc, cancellationToken);
+                    scope.RememberEvidence(isrcKey, result.Evidence);
+                    return result;
+                });
+            if (evidence is not null)
+            {
+                evidence.AddRange(scope is null ? lookup.Evidence : scope.EvidenceFor(isrcKey) ?? []);
+            }
+            if (lookup.Failure is not null)
+            {
+                throw lookup.Failure;
+            }
+            return lookup.Value;
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -383,9 +617,19 @@ public sealed class QobuzTrackResolver
         Dictionary<int, QobuzTrack> candidates,
         string query,
         CancellationToken cancellationToken,
-        ICollection<Exception>? failures = null)
+        ICollection<Exception>? failures = null,
+        List<DeezSpoTag.Services.Download.Identity.LookupRouteEvidence>? evidence = null,
+        IDictionary<string, Task<List<QobuzTrack>>>? queryCache = null,
+        List<DeezSpoTag.Services.Download.Identity.LookupCandidateEvidence>? candidateEvidence = null)
     {
-        var results = await SearchTracksSafeAsync(query, cancellationToken, failures);
+        var results = await SearchTracksSafeAsync(query, cancellationToken, failures, evidence, queryCache);
+        foreach (var track in results.Where(static t => t.Id <= 0))
+        {
+            candidateEvidence?.Add(new DeezSpoTag.Services.Download.Identity.LookupCandidateEvidence(
+                "qobuz:candidate", null,
+                DeezSpoTag.Services.Download.Identity.LookupCandidateDisposition.Unresolved,
+                "missing_candidate_id"));
+        }
         foreach (var track in results.Where(static t => t.Id > 0))
         {
             candidates[track.Id] = track;
@@ -393,11 +637,97 @@ public sealed class QobuzTrackResolver
     }
 
     private async Task<List<QobuzTrack>> SearchTracksSafeAsync(string query, CancellationToken cancellationToken,
-        ICollection<Exception>? failures = null)
+        ICollection<Exception>? failures = null,
+        List<DeezSpoTag.Services.Download.Identity.LookupRouteEvidence>? evidence = null,
+        IDictionary<string, Task<List<QobuzTrack>>>? queryCache = null,
+        Func<IReadOnlyList<QobuzTrack>, bool>? stopWhen = null,
+        QobuzDiscoveryContext.DiscoveryScope? scope = null)
+    {
+        // The same native question is issued once within a generation. Different queries,
+        // versions and pages stay independent; no result is reused in a new retry generation.
+        // An early-stop lookup has different (deliberately smaller) coverage, so it never shares
+        // cache credit with a full-coverage lookup.
+        var cacheKey = (stopWhen is null ? "track|" : "track-stop|") + query.Trim().ToLowerInvariant();
+        if (queryCache is null)
+        {
+            return await SearchTracksOnceAsync(query, cancellationToken, failures, evidence, stopWhen);
+        }
+
+        // A cache hit still needs the original route evidence: every quality step must carry its
+        // own completion record even though the native work is shared.
+        var captured = scope is null ? evidence : new List<LookupRouteEvidence>();
+        var pending = GetOrAddQuery(queryCache, cacheKey, async () =>
+        {
+            var tracks = await SearchTracksOnceAsync(query, cancellationToken, failures, captured, stopWhen);
+            scope?.RememberEvidence(cacheKey, captured ?? (IReadOnlyList<LookupRouteEvidence>)[]);
+            return tracks;
+        });
+        var result = await pending;
+        if (scope is not null)
+        {
+            evidence?.AddRange(scope.EvidenceFor(cacheKey) ?? []);
+        }
+        return result;
+    }
+
+    /// <summary>Atomic for a shared cache so equivalent concurrent requests collapse onto one task.</summary>
+    private static Task<List<QobuzTrack>> GetOrAddQuery(
+        IDictionary<string, Task<List<QobuzTrack>>> cache, string key,
+        Func<Task<List<QobuzTrack>>> factory)
+    {
+        lock (cache)
+        {
+            if (cache.TryGetValue(key, out var existing))
+            {
+                return existing;
+            }
+
+            var task = factory();
+            cache[key] = task;
+            // Register after insertion so an already-faulted task evicts itself reliably.
+            _ = task.ContinueWith(static (completed, state) =>
+            {
+                if (completed.IsFaulted || completed.IsCanceled)
+                {
+                    var (dictionary, cacheKey) = ((IDictionary<string, Task<List<QobuzTrack>>>, string))state!;
+                    lock (dictionary)
+                    {
+                        if (dictionary.TryGetValue(cacheKey, out var cached) && ReferenceEquals(cached, completed))
+                        {
+                            dictionary.Remove(cacheKey);
+                        }
+                    }
+                }
+            }, (cache, key), CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+            return task;
+        }
+    }
+
+    private async Task<List<QobuzTrack>> SearchTracksOnceAsync(string query, CancellationToken cancellationToken,
+        ICollection<Exception>? failures,
+        List<DeezSpoTag.Services.Download.Identity.LookupRouteEvidence>? evidence,
+        Func<IReadOnlyList<QobuzTrack>, bool>? stopWhen = null)
     {
         try
         {
-            return await _metadataService.SearchTracks(query, cancellationToken);
+            var lookup = await _metadataService.SearchTracksLookupWithStopAsync(query, cancellationToken, stopWhen);
+            if (evidence is not null)
+            {
+                evidence.AddRange(lookup.Evidence);
+            }
+            // A sibling source failure never discards candidates returned by another source.
+            // The caller validates every returned row; only when there is no usable value is
+            // the operational failure kept as unanswered evidence.
+            if (lookup.Value is { Count: > 0 })
+            {
+                return lookup.Value;
+            }
+            if (lookup.Failure is not null)
+            {
+                failures?.Add(lookup.Failure);
+            }
+            return lookup.Value ?? new List<QobuzTrack>();
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -417,11 +747,36 @@ public sealed class QobuzTrackResolver
     }
 
     private async Task<List<QobuzTrack>> SearchAlbumTracksSafeAsync(string query, CancellationToken cancellationToken,
-        ICollection<Exception>? failures = null)
+        ICollection<Exception>? failures = null, string? expectedAlbum = null, string? expectedArtist = null,
+        List<DeezSpoTag.Services.Download.Identity.LookupRouteEvidence>? evidence = null,
+        QobuzDiscoveryContext.DiscoveryScope? scope = null)
     {
         try
         {
-            return await _metadataService.SearchAlbumTracks(query, cancellationToken);
+            var albumKey = query.Trim().ToLowerInvariant() + "|"
+                + (expectedAlbum ?? string.Empty).Trim().ToLowerInvariant() + "|"
+                + (expectedArtist ?? string.Empty).Trim().ToLowerInvariant();
+            var albumCacheKey = "album|" + albumKey;
+            var lookup = scope is null
+                ? await _metadataService.SearchAlbumTracksLookupAsync(query, cancellationToken, expectedAlbum, expectedArtist)
+                : await scope.Album(albumKey, async () =>
+                {
+                    var result = await _metadataService.SearchAlbumTracksLookupAsync(query, cancellationToken, expectedAlbum, expectedArtist);
+                    scope.RememberEvidence(albumCacheKey, result.Evidence);
+                    return result;
+                });
+            if (evidence is not null)
+            {
+                evidence.AddRange(scope is null ? lookup.Evidence : scope.EvidenceFor(albumCacheKey) ?? []);
+            }
+            foreach (var route in lookup.Evidence.Where(static route =>
+                route.RequiredForNegative
+                && !string.IsNullOrWhiteSpace(route.FailureClass)
+                && !route.RouteKey.StartsWith("qobuz:legacy-", StringComparison.Ordinal)))
+            {
+                failures?.Add(new InvalidOperationException($"{route.RouteKey}: {route.Detail} ({route.FailureClass})"));
+            }
+            return lookup.Value ?? new List<QobuzTrack>();
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -477,11 +832,18 @@ public sealed class QobuzTrackResolver
         string? expectedTitle,
         string? expectedArtist,
         string? expectedAlbum,
-        int expectedDurationSec, bool rejectAmbiguous = false)
+        int expectedDurationSec, bool rejectAmbiguous = false,
+        List<DeezSpoTag.Services.Download.Identity.LookupCandidateEvidence>? candidateEvidence = null)
     {
         var acceptedRecordings = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         QobuzTrack? bestTrack = null;
         var bestScore = int.MinValue;
+        void Record(QobuzTrack item, string routeKey,
+            DeezSpoTag.Services.Download.Identity.LookupCandidateDisposition disposition, string reason)
+            => candidateEvidence?.Add(new DeezSpoTag.Services.Download.Identity.LookupCandidateEvidence(
+                routeKey, item.Id > 0
+                    ? item.Id.ToString(System.Globalization.CultureInfo.InvariantCulture)
+                    : null, disposition, reason));
 
         foreach (var candidate in candidates)
         {
@@ -489,18 +851,32 @@ public sealed class QobuzTrackResolver
                 && !string.IsNullOrWhiteSpace(candidate.ISRC)
                 && !IsExactIsrcMatch(candidate, expectedIsrc))
             {
+                Record(candidate, "qobuz:candidate",
+                    DeezSpoTag.Services.Download.Identity.LookupCandidateDisposition.DefinitivelyDifferent, "isrc_mismatch");
                 continue;
             }
 
-            if (!string.IsNullOrWhiteSpace(expectedTitle)
-                && !TrackTitleMatcher.RecordingTitlesMatch(expectedTitle, GetTrackMatchTitle(candidate)))
+            var candidateTitle = GetTrackMatchTitle(candidate);
+            if (string.IsNullOrWhiteSpace(candidateTitle))
             {
+                // A row without a usable title cannot be contradicted by one; it is unresolved.
+                Record(candidate, "qobuz:candidate",
+                    DeezSpoTag.Services.Download.Identity.LookupCandidateDisposition.Unresolved, "missing_candidate_title");
+                continue;
+            }
+            if (!string.IsNullOrWhiteSpace(expectedTitle)
+                && !TrackTitleMatcher.RecordingTitlesMatch(expectedTitle, candidateTitle))
+            {
+                Record(candidate, "qobuz:candidate",
+                    DeezSpoTag.Services.Download.Identity.LookupCandidateDisposition.DefinitivelyDifferent, "title_mismatch");
                 continue;
             }
 
             if (!string.IsNullOrWhiteSpace(expectedIsrc) && IsExactIsrcMatch(candidate, expectedIsrc)
                 && HasContradictoryMetadata(candidate, expectedTitle, expectedArtist, expectedDurationSec))
             {
+                Record(candidate, "qobuz:candidate",
+                    DeezSpoTag.Services.Download.Identity.LookupCandidateDisposition.DefinitivelyDifferent, "contradictory_metadata");
                 continue;
             }
 
@@ -521,6 +897,16 @@ public sealed class QobuzTrackResolver
                     MaxMetadataDurationDifferenceMs: 8_000));
             if (!validation.Accepted)
             {
+                Record(candidate, "qobuz:candidate",
+                    DeezSpoTag.Services.Download.Fallback.FallbackFailureClassifier.ClassifyCandidateRejection(
+                        new DeezSpoTag.Services.Matching.TrackMatchSource(
+                            expectedIsrc, expectedTitle, expectedArtist, expectedAlbum,
+                            expectedDurationSec > 0 ? expectedDurationSec * 1000 : (int?)null),
+                        BuildTrackMatchCandidate(candidate), validation,
+                        !string.IsNullOrWhiteSpace(candidate.ISRC)
+                            && !string.IsNullOrWhiteSpace(candidate.Title)
+                            && candidate.Duration > 0),
+                    validation.Reason ?? "unknown");
                 if (_logger.IsEnabled(LogLevel.Debug))
                 {
                     _logger.LogDebug(
@@ -542,6 +928,13 @@ public sealed class QobuzTrackResolver
 
         if (bestTrack == null || (rejectAmbiguous && acceptedRecordings.Count > 1))
         {
+            if (rejectAmbiguous && acceptedRecordings.Count > 1)
+            {
+                candidateEvidence?.Add(new DeezSpoTag.Services.Download.Identity.LookupCandidateEvidence(
+                    "qobuz:candidate", null,
+                    DeezSpoTag.Services.Download.Identity.LookupCandidateDisposition.Unresolved,
+                    "ambiguous_recordings"));
+            }
             return null;
         }
 
@@ -672,6 +1065,27 @@ public sealed class QobuzTrackResolver
         {
             yield return store;
         }
+    }
+
+    /// <summary>
+    /// Conservative, evidence-free check used only to stop further discovery. It requires the
+    /// same identity facts the validator uses; it never accepts a raw search row by itself.
+    /// </summary>
+    private static bool IsValidatedPositive(
+        QobuzTrack track, string? isrc, string? title, string? artist, int expectedDurationSec)
+    {
+        if (track.Id <= 0 || HasContradictoryMetadata(track, title, artist, expectedDurationSec))
+        {
+            return false;
+        }
+        if (!string.IsNullOrWhiteSpace(isrc))
+        {
+            return IsExactIsrcMatch(track, isrc);
+        }
+        return !string.IsNullOrWhiteSpace(title)
+            && !string.IsNullOrWhiteSpace(artist)
+            && TrackTitleMatcher.RecordingTitlesMatch(title, GetTrackMatchTitle(track))
+            && ExactIsrcArtistsCompatible(artist, title, track);
     }
 
     private static bool IsExactIsrcMatch(QobuzTrack track, string isrc)

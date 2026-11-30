@@ -601,4 +601,60 @@ public sealed class YouTubeBrowseTest
             return new HttpResponseMessage(Fail?HttpStatusCode.BadGateway:HttpStatusCode.OK){Content=new StringContent(payload.ToJsonString())};
         }
     }
+
+
+    /// <summary>
+    /// The real download-client code path for a pasted YouTube Music link posts exactly one
+    /// download-intent request: canonical ytmusic origin and exact video URL, the saved
+    /// engine/quality selection, and no playback or guest-session/stream route at all.
+    /// </summary>
+    [Fact]
+    public void DownloadAction_PostsCanonicalIntent_WithoutTouchingPlayback()
+    {
+        var root = new DirectoryInfo(AppContext.BaseDirectory);
+        while (root is not null && !File.Exists(Path.Join(root.FullName, "DeezSpoTag.Web", "wwwroot", "js", "download-client.js"))) root = root.Parent;
+        Assert.NotNull(root);
+        const string script = """
+        const fs=require('fs'),vm=require('vm'),assert=require('assert'),root=process.argv[1];
+        const ctx={console,URL,URLSearchParams,AbortController,setTimeout,clearTimeout,
+          document:{addEventListener:()=>{}},localStorage:{getItem:()=>null,setItem:()=>{}}};
+        ctx.globalThis=ctx;vm.createContext(ctx);
+        vm.runInContext(fs.readFileSync(root+'/DeezSpoTag.Web/wwwroot/js/download-client.js','utf8'),ctx);
+        const client=ctx.DeezSpoTagDownload;assert(client,'download client not exported');
+        client.ensureSettingsLoaded=async()=>{};
+        client.getDestinationFolderId=()=>17;
+        client.validateQueueInput=()=>null;
+        client.addPendingQueueIfNeeded=()=>{};
+        client.removePendingQueueIfNeeded=()=>{};
+        client.getPreferredEngineFromUi=()=> 'qobuz';
+        client.getPreferredQualityForEngine=()=> '27';
+        client.createQueueNotifier=()=>({notify:()=>{},notifyQueue:()=>{}});
+        client.presentSingleOutcome=()=>{};
+        client.logDownloadEvent=()=>{};
+        const calls=[];
+        client.apiFetch=async(path,options)=>{calls.push({path,method:options.method,body:JSON.parse(options.body)});return {ok:true,json:async()=>({queued:['download-id']})};};
+        (async()=>{
+          const result=await client.addToQueue('https://music.youtube.com/watch?v=dQw4w9WgXcQ',0,17,{metadata:{title:'Song',artist:'Artist'}});
+          assert.equal(result.success,true,JSON.stringify(result));
+          assert.deepEqual(calls.map(call=>call.path),['/api/download/intent']);
+          assert.equal(calls[0].method,'POST');
+          assert.equal(calls[0].body.resolveImmediately,true);
+          const intent=calls[0].body.intents[0];
+          assert.equal(intent.sourceService,'ytmusic');
+          assert.equal(intent.sourceUrl,'https://music.youtube.com/watch?v=dQw4w9WgXcQ');
+          assert.equal(intent.preferredEngine,'qobuz');
+          assert.equal(intent.quality,'27');
+          assert.equal(intent.qobuzId,undefined);
+          assert(!calls.some(call=>call.path.includes('playback')||call.path.includes('stream')||call.path.includes('session')));
+        })().catch(error=>{console.error(error);process.exitCode=1});
+        """;
+        var start = new System.Diagnostics.ProcessStartInfo("node") { RedirectStandardError = true };
+        start.ArgumentList.Add("-e");
+        start.ArgumentList.Add(script);
+        start.ArgumentList.Add(root!.FullName);
+        using var process = System.Diagnostics.Process.Start(start)!;
+        var error = process.StandardError.ReadToEnd();
+        process.WaitForExit();
+        Assert.True(process.ExitCode == 0, error);
+    }
 }

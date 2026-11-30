@@ -58,7 +58,7 @@ public sealed class DeezerAuthenticationPathGuardrailTest
         var resolver = ReadSource("DeezSpoTag.Web", "Services", "TrackIdentityResolver.cs");
 
         Assert.Contains("var countries = CountryCandidates", client, StringComparison.Ordinal);
-        Assert.Contains("SearchMetadataAttemptAsync(attempt, searchInput, countries[countryIndex])", client, StringComparison.Ordinal);
+        Assert.Contains("SearchMetadataAttemptAsync(attempt, searchInput, countries[countryIndex], cancellationToken)", client, StringComparison.Ordinal);
         Assert.Contains("GetCountryCandidates()", session, StringComparison.Ordinal);
         Assert.Contains("GetTracksUrlWithStatusAsync", session, StringComparison.Ordinal);
         Assert.Contains("var countries = _deezerClient.CountryCandidates", resolver, StringComparison.Ordinal);

@@ -135,25 +135,17 @@ public sealed class SoundCloudDownloadService
             Quality = SoundCloudStereoQuality.Standard
         };
 
-        try
-        {
-            return await SearchValidatedTrackAsync(request, cancellationToken).ConfigureAwait(false);
-        }
-        catch (InvalidOperationException ex)
-        {
-            if (_logger.IsEnabled(LogLevel.Debug))
-            {
-                _logger.LogDebug(ex, "SoundCloud candidate resolution found no acceptable track.");
-            }
-
-            return null;
-        }
+        // A genuine no-candidate outcome is the only swallowable result here: the search
+        // ran to completion and the shared validator accepted none of it. Client,
+        // authentication, hydration/parser and stream failures propagate so the caller can
+        // record an unanswered lookup instead of reading it as a clean no-match.
+        return await SearchValidatedTrackAsync(request, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
     ///     Promotes a verified acquired file to the canonical destination the pipeline expects.
     /// </summary>
-    public Task<string> PromoteAcceptedAudioAsync(
+    public static Task<string> PromoteAcceptedAudioAsync(
         SoundCloudQueueItem payload,
         string acquiredPath,
         CancellationToken cancellationToken)
@@ -180,7 +172,7 @@ public sealed class SoundCloudDownloadService
     /// <summary>
     ///     Deletes an acquired file that failed verification, so it cannot be mistaken for a good download.
     /// </summary>
-    public void DeleteRejectedStagingAudio(SoundCloudQueueItem payload, string rejectedPath)
+    public static void DeleteRejectedStagingAudio(SoundCloudQueueItem payload, string rejectedPath)
     {
         if (!IsAcquiredStagingPath(rejectedPath))
         {
@@ -314,19 +306,18 @@ public sealed class SoundCloudDownloadService
         return normalized.Equals("Unknown Album", StringComparison.OrdinalIgnoreCase) ? null : normalized;
     }
 
-    private static string ResolveTrackUrl(SoundCloudDownloadRequest request)
-    {
-        foreach (var candidate in new[] { request.SoundCloudTrackUrl, request.ServiceUrl }
-                     .Where(value => !string.IsNullOrWhiteSpace(value)
-                         && SoundCloudHydrationParser.IsSoundCloudTrackUrl(value)))
-        {
-            return candidate.Trim();
-        }
+    private static string? ResolveTrackUrl(SoundCloudDownloadRequest request)
+        => ResolveFirstTrackUrl(request.SoundCloudTrackUrl)
+           ?? ResolveFirstTrackUrl(request.ServiceUrl)
+           ?? string.Empty;
 
-        return string.Empty;
-    }
+    private static string? ResolveFirstTrackUrl(string? candidate)
+        => !string.IsNullOrWhiteSpace(candidate)
+           && SoundCloudHydrationParser.IsSoundCloudTrackUrl(candidate)
+            ? candidate.Trim()
+            : null;
 
-    private async Task<string> BuildOutputPathAsync(SoundCloudDownloadRequest request, CancellationToken cancellationToken)
+    private static async Task<string> BuildOutputPathAsync(SoundCloudDownloadRequest request, CancellationToken cancellationToken)
     {
         var context = new AudioFilePathHelper.AudioPathContext
         {
@@ -364,7 +355,7 @@ public sealed class SoundCloudDownloadService
     ///     Fetches the media playlist, downloads its segments concurrently, decrypts, and assembles them in
     ///     playlist order into <paramref name="outputPath"/>.
     /// </summary>
-    private Task DownloadPlaylistAsync(
+    private Task<SoundCloudHlsDownloadResult> DownloadPlaylistAsync(
         string playlistUrl,
         string outputPath,
         Func<double, double, Task>? progressCallback,
@@ -372,25 +363,13 @@ public sealed class SoundCloudDownloadService
         => _hlsDownloader.DownloadAsync(playlistUrl, outputPath, progressCallback, cancellationToken);
 
     private static string BuildAcquiredStagingPath(string canonicalPath)
-    {
-        var extension = Path.GetExtension(canonicalPath);
-        return Path.Join(
-            Path.GetDirectoryName(canonicalPath) ?? string.Empty,
-            Path.GetFileNameWithoutExtension(canonicalPath) + AcquiredStagingMarker + extension);
-    }
+        => AcquiredStagingPaths.Build(canonicalPath, AcquiredStagingMarker);
 
     private static bool IsAcquiredStagingPath(string path)
-        => Path.GetFileNameWithoutExtension(path).EndsWith(AcquiredStagingMarker, StringComparison.Ordinal);
+        => AcquiredStagingPaths.IsStaging(path, AcquiredStagingMarker);
 
     private static string ResolveCanonicalPath(string stagingPath)
-    {
-        var extension = Path.GetExtension(stagingPath);
-        var stem = Path.GetFileNameWithoutExtension(stagingPath);
-        return Path.Join(
-            Path.GetDirectoryName(stagingPath) ?? string.Empty,
-            stem[..^AcquiredStagingMarker.Length] + extension);
-    }
-
+        => AcquiredStagingPaths.ResolveCanonical(stagingPath, AcquiredStagingMarker);
 }
 
 /// <summary>

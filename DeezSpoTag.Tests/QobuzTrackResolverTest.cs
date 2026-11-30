@@ -1,9 +1,13 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
+using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
 using DeezSpoTag.Core.Models.Qobuz;
 using DeezSpoTag.Integrations.Qobuz;
+using DeezSpoTag.Services.Download.Fallback;
+using DeezSpoTag.Services.Download.Identity;
 using DeezSpoTag.Services.Metadata.Qobuz;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
@@ -27,7 +31,7 @@ public sealed class QobuzTrackResolverTest
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task RequiredDownloadLookupCanCompleteBeyondTheOptionalEnrichmentDeadline(bool required)
+    public async Task QobuzLookupUsesTheNativeCatalogBudgetForRequiredAndOptionalTargets(bool required)
     {
         var track = new QobuzTrack { Id = 1234, Title = "Signal", ISRC = "USABC1234567", Duration = 180,
             Performer = new QobuzArtist { Name = "Artist" }, Album = new QobuzAlbum { Title = "Album" } };
@@ -44,16 +48,10 @@ public sealed class QobuzTrackResolverTest
             "shazam", null, "Signal", "Artist", "Album", "USABC1234567", 180000,
             TargetPlatforms: ["qobuz"], RequiredPlatforms: required ? ["qobuz"] : null);
         var result = await resolver.ResolveAsync(request, CancellationToken.None);
-        if (required)
-        {
-            Assert.Equal("1234", result.QobuzId);
-            Assert.Contains(result.Candidates, candidate => candidate.Accepted && candidate.Platform == "qobuz");
-        }
-        else
-        {
-            Assert.Null(result.QobuzId);
-            Assert.Contains(result.Candidates, candidate => candidate.Reason == "qobuz-timeout");
-        }
+        // A 4 s native-style response must be usable for a download plan whether or not the
+        // caller marked Qobuz required; a 3 s optional budget could not examine the catalogues.
+        Assert.Equal("1234", result.QobuzId);
+        Assert.Contains(result.Candidates, candidate => candidate.Accepted && candidate.Platform == "qobuz");
     }
 
     [Fact]
@@ -68,6 +66,42 @@ public sealed class QobuzTrackResolverTest
         Assert.Equal(1234, result?.Track.Id);
         Assert.Contains("album:race [deluxe edition] Artist", metadata.Queries);
         Assert.DoesNotContain("album:race", metadata.Queries);
+    }
+
+    [Fact]
+    public async Task SharedDiscoveryCarriesRouteEvidenceToEveryQualityStep()
+    {
+        var track = new QobuzTrack
+        {
+            Id = 1234, Title = "Signal", ISRC = "USABC1234567", Duration = 180,
+            Performer = new QobuzArtist { Name = "Artist" }, Album = new QobuzAlbum { Title = "Album" }
+        };
+        var routeEvidence = new[]
+        {
+            new LookupRouteEvidence("qobuz:official-isrc", true, true, true)
+        };
+        var stub = new StubQobuzMetadataService
+        {
+            IsrcResult = track,
+            IsrcEvidence = routeEvidence,
+            SearchHandler = _ => [track],
+            TrackSearchEvidence = routeEvidence
+        };
+        var resolver = CreateResolver(stub);
+        var context = new QobuzDiscoveryContext("us-en");
+        var first = new List<LookupRouteEvidence>();
+        var second = new List<LookupRouteEvidence>();
+
+        await resolver.ResolveTrackAsync("USABC1234567", "Signal", "Artist", "Album", 180000,
+            CancellationToken.None, evidence: first, sharedDiscovery: context);
+        await resolver.ResolveTrackAsync("USABC1234567", "Signal", "Artist", "Album", 180000,
+            CancellationToken.None, evidence: second, sharedDiscovery: context);
+
+        Assert.NotEmpty(first);
+        // A cache hit must replay the original route evidence; otherwise the second quality step
+        // loses its completion record and can no longer reach a conclusive whole-plan verdict.
+        Assert.Contains(second, route => route.RouteKey == "qobuz:official-isrc" && route.Completed);
+        Assert.Equal(1, stub.IsrcCalls);
     }
 
     [Fact]
@@ -99,7 +133,7 @@ public sealed class QobuzTrackResolverTest
             SearchHandler = query => query == "Signal" ? [candidate] : [] };
         var result = await CreateResolver(metadata).ResolveTrackAsync("USABC1234567", "Signal", "Artist", null, 180000, CancellationToken.None);
         Assert.Equal(accepted ? 1234 : (int?)null, result?.Track.Id);
-        Assert.Equal(1, metadata.Queries.FindAll(query => query == "Signal").Count);
+        Assert.Single(metadata.Queries, query => query == "Signal");
         Assert.Equal(accepted ? 1 : 0, metadata.DetailCalls);
     }
 
@@ -218,10 +252,12 @@ public sealed class QobuzTrackResolverTest
         if (youtube) stateType.GetProperty("ConversionQuery")!.SetValue(state, "Song Artist");
         var candidates = new List<DeezSpoTag.Services.Download.Identity.PlatformIdentityCandidate>();
         var method = typeof(DeezSpoTag.Web.Services.TrackIdentityResolver).GetMethod("ResolveQobuzAsync", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
-        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+        // Qobuz uses the existing required-catalog budget for both optional and mandatory
+        // targets: native requests take ~1 s each and a 3 s optional budget expired before any
+        // route was examined. Allow the full budget plus margin in this fixture.
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(14));
         await (Task)method.Invoke(resolver, [state, candidates, deadline.Token, false])!;
         Assert.Equal(expected, candidates.Exists(candidate => candidate.Accepted));
-        if (!youtube) Assert.Contains(candidates, candidate => candidate.Reason == "qobuz-timeout");
     }
 
     [Theory]
@@ -740,11 +776,446 @@ public sealed class QobuzTrackResolverTest
             NullLogger<QobuzTrackResolver>.Instance);
     }
 
+    [Fact]
+    public async Task ExhaustedAuthoritativeNegativesReachCompletedEmpty()
+    {
+        var stub = new StubQobuzMetadataService
+        {
+            IsrcEvidence = [new LookupRouteEvidence("qobuz:official-isrc", true, true, true)],
+            TrackSearchEvidence =
+            [
+                new LookupRouteEvidence("qobuz:official-search", true, true, true),
+                new LookupRouteEvidence("qobuz:catalog-search", true, true, true),
+                new LookupRouteEvidence("qobuz:autosuggest-search", false, true, false)
+            ]
+        };
+        var resolver = CreateResolver(stub);
+
+        var lookup = await resolver.ResolveLookupAsync(
+            "USZZZ9999999", "Other", "Artist", null, 180000, CancellationToken.None);
+
+        Assert.Null(lookup.Value);
+        Assert.Equal(EngineLookupStatus.CompletedEmpty,
+            FallbackFailureClassifier.ResolveLookupStatus(false, lookup.Evidence));
+    }
+
+    [Fact]
+    public async Task UnresolvedCandidatePreventsCompletedEmpty()
+    {
+        var evidence = new LookupRouteEvidence("qobuz:official-search", true, true, true,
+            Candidates:
+            [
+                new LookupCandidateEvidence("qobuz:official-search", "123",
+                    LookupCandidateDisposition.Unresolved, "missing_candidate_artist")
+            ]);
+        var stub = new StubQobuzMetadataService
+        {
+            IsrcEvidence = [new LookupRouteEvidence("qobuz:official-isrc", true, true, true)],
+            TrackSearchEvidence = [evidence]
+        };
+        var resolver = CreateResolver(stub);
+
+        var lookup = await resolver.ResolveLookupAsync(
+            "USZZZ9999999", "Other", "Artist", null, 180000, CancellationToken.None);
+
+        Assert.Equal(EngineLookupStatus.Failed,
+            FallbackFailureClassifier.ResolveLookupStatus(false, lookup.Evidence));
+    }
+
+    [Fact]
+    public async Task MissingCandidateTitleStaysUnresolved()
+    {
+        var stub = new StubQobuzMetadataService
+        {
+            SearchHandler = _ =>
+            [
+                new QobuzTrack { Id = 424242, ISRC = "USZZZ9999999", Title = null, Duration = 180 }
+            ]
+        };
+        var resolver = CreateResolver(stub);
+
+        var lookup = await resolver.ResolveLookupAsync(
+            null, "Song Without Catalog Title", "Artist", null, 180000, CancellationToken.None);
+
+        Assert.Null(lookup.Value);
+        Assert.Contains(lookup.Evidence.SelectMany(route => route.Candidates ?? []),
+            candidate => candidate.Disposition == LookupCandidateDisposition.Unresolved
+                && candidate.Reason == "missing_candidate_title");
+    }
+
+    [Fact]
+    public async Task OptionalAutosuggestFailureDoesNotBlockCompletedNegative()
+    {
+        var stub = new StubQobuzMetadataService
+        {
+            IsrcEvidence = [new LookupRouteEvidence("qobuz:official-isrc", true, true, true)],
+            TrackSearchEvidence =
+            [
+                new LookupRouteEvidence("qobuz:official-search", true, true, true),
+                new LookupRouteEvidence("qobuz:catalog-search", true, true, true),
+                new LookupRouteEvidence("qobuz:autosuggest-search", false, false, false,
+                    "provider_rate_limited", 429, "throttled")
+            ]
+        };
+        var resolver = CreateResolver(stub);
+
+        var lookup = await resolver.ResolveLookupAsync(
+            "USZZZ9999999", "Other", "Artist", null, 180000, CancellationToken.None);
+
+        Assert.Null(lookup.Value);
+        Assert.Equal(EngineLookupStatus.CompletedEmpty,
+            FallbackFailureClassifier.ResolveLookupStatus(false, lookup.Evidence));
+        Assert.Null(FallbackFailureClassifier.SelectLookupFailure(lookup.Evidence));
+    }
+
+    [Fact]
+    public async Task TruncatedRequiredCoverageStaysUnanswered()
+    {
+        var stub = new StubQobuzMetadataService
+        {
+            IsrcEvidence = [new LookupRouteEvidence("qobuz:official-isrc", true, true, true)],
+            TrackSearchEvidence =
+            [
+                new LookupRouteEvidence("qobuz:official-search", true, true, false),
+                new LookupRouteEvidence("qobuz:catalog-search", true, true, true),
+                new LookupRouteEvidence("qobuz:autosuggest-search", false, true, false)
+            ]
+        };
+        var resolver = CreateResolver(stub);
+
+        var lookup = await resolver.ResolveLookupAsync(
+            "USZZZ9999999", "Other", "Artist", null, 180000, CancellationToken.None);
+
+        Assert.Equal(EngineLookupStatus.Failed,
+            FallbackFailureClassifier.ResolveLookupStatus(false, lookup.Evidence));
+    }
+
+    [Fact]
+    public async Task SiblingFailureDoesNotDiscardValidatedPositive()
+    {
+        var track = new QobuzTrack
+        {
+            Id = 987654321, ISRC = "USABC1234567", Title = "Song", Duration = 180,
+            Performer = new QobuzArtist { Name = "Artist" }, Album = new QobuzAlbum { Title = "Album" }
+        };
+        var stub = new StubQobuzMetadataService
+        {
+            IsrcResult = track,
+            TrackSearchEvidence =
+            [
+                new LookupRouteEvidence("qobuz:official-search", true, true, true),
+                new LookupRouteEvidence("qobuz:catalog-search", false, false, false,
+                    "provider_rate_limited", 429, "throttled")
+            ]
+        };
+        var resolver = CreateResolver(stub);
+
+        var result = await resolver.ResolveLookupAsync(
+            "USABC1234567", "Song", "Artist", "Album", 180000, CancellationToken.None);
+
+        Assert.NotNull(result.Value);
+        Assert.Equal(track.Id, result.Value.Track.Id);
+    }
+
+    [Fact]
+    public async Task RepeatedNativeQuestionIsRequestedOncePerInvocation()
+    {
+        var stub = new StubQobuzMetadataService();
+        var resolver = CreateResolver(stub);
+        var method = typeof(QobuzTrackResolver).GetMethod("SearchTracksSafeAsync",
+            BindingFlags.Instance | BindingFlags.NonPublic);
+        Assert.NotNull(method);
+        var cache = new Dictionary<string, Task<List<QobuzTrack>>>(StringComparer.Ordinal);
+        object?[] args = ["Song Artist", CancellationToken.None, null, null, cache, null, null];
+
+        await (Task<List<QobuzTrack>>)method!.Invoke(resolver, args)!;
+        await (Task<List<QobuzTrack>>)method.Invoke(resolver, args)!;
+
+        Assert.Single(stub.Queries, query => query == "Song Artist");
+    }
+
+    private static QobuzTrack MatchedTrack(int id, string isrc) => new()
+    {
+        Id = id,
+        ISRC = isrc,
+        Title = "Signal",
+        Duration = 180,
+        Performer = new QobuzArtist { Name = "Artist" },
+        Album = new QobuzAlbum { Title = "Album" }
+    };
+
+    [Fact]
+    public async Task ConclusiveAuthoritativeNegativeSkipsAlbumAndTitleDiscovery()
+    {
+        var stub = new StubQobuzMetadataService
+        {
+            IsrcEvidence = [new LookupRouteEvidence("qobuz:official-isrc", true, true, true)],
+            TrackSearchEvidence = [new LookupRouteEvidence("qobuz:official-search", true, true, true)],
+            AlbumSearchEvidence = [new LookupRouteEvidence("qobuz:album-search", true, true, true)]
+        };
+        var resolver = CreateResolver(stub);
+        var evidence = new List<LookupRouteEvidence>();
+
+        var result = await resolver.ResolveTrackAsync(
+            "USABC1234567", "Signal", "Artist", "Album", 180000, CancellationToken.None, evidence: evidence);
+
+        Assert.Null(result);
+        Assert.DoesNotContain(stub.Queries, query => query.StartsWith("album:", StringComparison.Ordinal));
+        Assert.All(evidence.Where(route => route.RequiredForNegative), route => Assert.True(route.Exhausted));
+    }
+
+    [Fact]
+    public async Task SharedDiscoveryDoesNotReuseAnOperationalFailure()
+    {
+        var stub = new StubQobuzMetadataService
+        {
+            IsrcFailure = new System.Net.Http.HttpRequestException(
+                "throttled", null, System.Net.HttpStatusCode.TooManyRequests)
+        };
+        var resolver = CreateResolver(stub);
+        var context = new QobuzDiscoveryContext("us-en");
+
+        for (var attempt = 0; attempt < 2; attempt++)
+        {
+            try
+            {
+                await resolver.ResolveTrackAsync("USABC1234567", "Signal", "Artist", "Album", 180000,
+                    CancellationToken.None, sharedDiscovery: context);
+            }
+            catch (AggregateException)
+            {
+                // A failed lookup is surfaced as an operational failure; both steps still retry.
+            }
+        }
+
+        // A failed lookup is not a completed absence and must be retried by the next quality step.
+        Assert.Equal(2, stub.IsrcCalls);
+    }
+
+    [Fact]
+    public async Task WithoutSharedContextQualityStepsEachIssueTheirOwnDiscovery()
+    {
+        var track = MatchedTrack(320, "USABC1234567");
+        var stub = new StubQobuzMetadataService
+        {
+            IsrcResult = track,
+            IsrcEvidence = [new LookupRouteEvidence("qobuz:official-isrc", true, true, true)]
+        };
+        var resolver = CreateResolver(stub);
+
+        // Baseline: no shared context (the prior behaviour). Two equivalent quality steps issue
+        // the identical ISRC discovery twice.
+        await resolver.ResolveTrackAsync("USABC1234567", "Signal", "Artist", "Album", 180000,
+            CancellationToken.None);
+        await resolver.ResolveTrackAsync("USABC1234567", "Signal", "Artist", "Album", 180000,
+            CancellationToken.None);
+
+        Assert.Equal(2, stub.IsrcCalls);
+    }
+
+    [Fact]
+    public async Task EquivalentQualityStepsReuseExactIsrcDiscovery()
+    {
+        var track = MatchedTrack(321, "USABC1234567");
+        var stub = new StubQobuzMetadataService
+        {
+            IsrcResult = track,
+            IsrcEvidence = [new LookupRouteEvidence("qobuz:official-isrc", true, true, true)]
+        };
+        var resolver = CreateResolver(stub);
+        var context = new QobuzDiscoveryContext("us-en|KE");
+
+        var hiRes = await resolver.ResolveTrackAsync("USABC1234567", "Signal", "Artist", "Album", 180000,
+            CancellationToken.None, sharedDiscovery: context);
+        var lossless = await resolver.ResolveTrackAsync("USABC1234567", "Signal", "Artist", "Album", 180000,
+            CancellationToken.None, sharedDiscovery: context);
+
+        Assert.NotNull(hiRes);
+        Assert.NotNull(lossless);
+        Assert.Equal(track.Id, hiRes!.Track.Id);
+        Assert.Equal(track.Id, lossless!.Track.Id);
+        // The two saved qualities share one discovery context; the identical ISRC question is
+        // issued once, not once per quality step.
+        Assert.Equal(1, stub.IsrcCalls);
+    }
+
+    [Fact]
+    public async Task EquivalentQualityStepsReuseMetadataDiscovery()
+    {
+        var track = MatchedTrack(322, "USABC1234567");
+        var stub = new StubQobuzMetadataService
+        {
+            IsrcEvidence = [new LookupRouteEvidence("qobuz:official-isrc", true, true, true)],
+            SearchHandler = _ => [track],
+            TrackSearchEvidence = [new LookupRouteEvidence("qobuz:official-search", true, true, true)]
+        };
+        var resolver = CreateResolver(stub);
+        var context = new QobuzDiscoveryContext("us-en|KE");
+
+        var hiRes = await resolver.ResolveTrackAsync("USABC1234567", "Signal", "Artist", "Album", 180000,
+            CancellationToken.None, sharedDiscovery: context);
+        var lossless = await resolver.ResolveTrackAsync("USABC1234567", "Signal", "Artist", "Album", 180000,
+            CancellationToken.None, sharedDiscovery: context);
+
+        Assert.NotNull(hiRes);
+        Assert.NotNull(lossless);
+        Assert.Single(stub.Queries, query => query == "Signal Artist");
+    }
+
+    [Fact]
+    public async Task DifferentRecordingDoesNotReuseDiscovery()
+    {
+        var stub = new StubQobuzMetadataService
+        {
+            IsrcResult = MatchedTrack(323, "USABC1234567"),
+            IsrcEvidence = [new LookupRouteEvidence("qobuz:official-isrc", true, true, true)]
+        };
+        var resolver = CreateResolver(stub);
+        var context = new QobuzDiscoveryContext("us-en|KE");
+
+        await resolver.ResolveTrackAsync("USABC1234567", "Signal", "Artist", "Album", 180000,
+            CancellationToken.None, sharedDiscovery: context);
+        await resolver.ResolveTrackAsync("USXYZ9999999", "Signal", "Artist", "Album", 180000,
+            CancellationToken.None, sharedDiscovery: context);
+
+        Assert.Equal(2, stub.IsrcCalls);
+    }
+
+    [Fact]
+    public async Task ConcurrentEquivalentLookupsIssueOneDiscovery()
+    {
+        var track = MatchedTrack(324, "USABC1234567");
+        var stub = new StubQobuzMetadataService
+        {
+            IsrcEvidence = [new LookupRouteEvidence("qobuz:official-isrc", true, true, true)],
+            SearchHandler = _ => [track],
+            SearchDelay = TimeSpan.FromMilliseconds(200)
+        };
+        var resolver = CreateResolver(stub);
+        var context = new QobuzDiscoveryContext("us-en|KE");
+
+        var first = resolver.ResolveTrackAsync("USABC1234567", "Signal", "Artist", "Album", 180000,
+            CancellationToken.None, sharedDiscovery: context);
+        var second = resolver.ResolveTrackAsync("USABC1234567", "Signal", "Artist", "Album", 180000,
+            CancellationToken.None, sharedDiscovery: context);
+        var results = await Task.WhenAll(first, second);
+
+        Assert.All(results, result => Assert.NotNull(result));
+        Assert.Single(stub.Queries, query => query == "Signal Artist");
+    }
+
+    [Fact]
+    public async Task FailedDiscoveryIsEvictedSoItIsRetried()
+    {
+        var scope = new QobuzDiscoveryContext.DiscoveryScope();
+        var calls = 0;
+        Task<CatalogLookupResult<QobuzTrack>> Factory()
+        {
+            calls++;
+            return calls == 1
+                ? Task.FromException<CatalogLookupResult<QobuzTrack>>(
+                    new System.Net.Http.HttpRequestException("throttled"))
+                : Task.FromResult(new CatalogLookupResult<QobuzTrack>(MatchedTrack(325, "ISRC"), []));
+        }
+
+        await Assert.ThrowsAsync<System.Net.Http.HttpRequestException>(() => scope.Isrc("isrc", Factory));
+        var retry = await scope.Isrc("isrc", Factory);
+
+        Assert.Equal(2, calls);
+        Assert.Equal(325, retry.Value!.Id);
+    }
+
+    [Fact]
+    public async Task SharedDiscoveryDoesNotCacheTheResolutionDecision()
+    {
+        var firstTrack = MatchedTrack(326, "USAAA1111111");
+        var secondTrack = MatchedTrack(327, "USBBB2222222");
+        var stub = new StubQobuzMetadataService { SearchHandler = _ => [firstTrack, secondTrack] };
+        var resolver = CreateResolver(stub);
+        var context = new QobuzDiscoveryContext("us-en|KE");
+
+        var accepted = await resolver.ResolveTrackAsync(null, "Signal", "Artist", "Album", 180000,
+            CancellationToken.None, rejectAmbiguous: false, sharedDiscovery: context);
+        var rejected = await resolver.ResolveTrackAsync(null, "Signal", "Artist", "Album", 180000,
+            CancellationToken.None, rejectAmbiguous: true, sharedDiscovery: context);
+
+        Assert.NotNull(accepted);
+        Assert.Null(rejected);
+        Assert.Single(stub.Queries, query => query == "Artist Signal");
+    }
+
+    [Fact]
+    public async Task OptionalAlbum403DoesNotOverrideCompletedNativeNegative()
+    {
+        var stub = new StubQobuzMetadataService
+        {
+            IsrcEvidence = [new LookupRouteEvidence("qobuz:official-isrc", true, true, true)],
+            TrackSearchEvidence = [new LookupRouteEvidence("qobuz:track-search", true, true, true)],
+            AlbumSearchEvidence =
+            [
+                new LookupRouteEvidence("qobuz:album-page:unrelated", false, false, false,
+                    "authentication_required", 403, "html access denied")
+            ]
+        };
+        var resolver = CreateResolver(stub);
+
+        var lookup = await resolver.ResolveLookupAsync(
+            "USZZZ9999999", "Other", "Artist", null, 180000, CancellationToken.None);
+
+        Assert.Null(lookup.Value);
+        Assert.Equal(EngineLookupStatus.CompletedEmpty,
+            FallbackFailureClassifier.ResolveLookupStatus(false, lookup.Evidence));
+    }
+
+    [Fact]
+    public async Task ResolveLookupAsync_CompletedNativeRoutesYieldCompletedEmpty()
+    {
+        var stub = new StubQobuzMetadataService
+        {
+            IsrcEvidence = [new LookupRouteEvidence("qobuz:official-isrc", true, true, true)],
+            TrackSearchEvidence = [new LookupRouteEvidence("qobuz:track-search", true, true, true)],
+            AlbumSearchEvidence = [new LookupRouteEvidence("qobuz:album-search", true, true, true)]
+        };
+        var resolver = CreateResolver(stub);
+
+        var lookup = await resolver.ResolveLookupAsync(
+            "USCGH1697037", "Title", "Artist", null, 180000, CancellationToken.None);
+
+        Assert.Null(lookup.Value);
+        Assert.NotEmpty(lookup.Evidence);
+        Assert.All(lookup.Evidence.Where(e => e.RequiredForNegative), e => Assert.True(e.Completed && e.Exhausted));
+        Assert.Equal(EngineLookupStatus.CompletedEmpty, FallbackFailureClassifier.ResolveLookupStatus(false, lookup.Evidence));
+    }
+
+    [Fact]
+    public async Task ResolveLookupAsync_FailedRequiredRouteStaysUnanswered()
+    {
+        var stub = new StubQobuzMetadataService
+        {
+            IsrcEvidence =
+            [
+                new LookupRouteEvidence("qobuz:official-isrc", true, false, false,
+                    "provider_rate_limited", 429, "throttled")
+            ],
+            TrackSearchEvidence = [new LookupRouteEvidence("qobuz:track-search", true, true, true)],
+            AlbumSearchEvidence = [new LookupRouteEvidence("qobuz:album-search", true, true, true)]
+        };
+        var resolver = CreateResolver(stub);
+
+        var lookup = await resolver.ResolveLookupAsync(
+            "USCGH1697037", "Title", "Artist", null, 180000, CancellationToken.None);
+
+        Assert.Null(lookup.Value);
+        Assert.Contains(lookup.Evidence, e => e.RouteKey == "qobuz:official-isrc" && e.HttpStatusCode == 429);
+        Assert.Equal(EngineLookupStatus.Failed, FallbackFailureClassifier.ResolveLookupStatus(false, lookup.Evidence));
+    }
+
     private sealed class StubQobuzMetadataService : IQobuzMetadataService
     {
         public Exception? IsrcFailure { get; init; }
         public Task<QobuzTrack?>? PendingIsrc { get; init; }
         public QobuzTrack? IsrcResult { get; init; }
+        public int IsrcCalls { get; private set; }
         public QobuzTrack? TrackResult { get; init; }
         public Func<int, QobuzTrack?>? TrackHandler { get; init; }
         public List<QobuzTrack> PageTracks { get; init; } = [];
@@ -762,6 +1233,30 @@ public sealed class QobuzTrackResolverTest
         public Func<string, List<QobuzTrack>> SearchHandler { get; set; } = _ => new List<QobuzTrack>();
         public Func<string, List<QobuzTrack>> AlbumSearchHandler { get; set; } = _ => new List<QobuzTrack>();
         public List<string> Queries { get; } = new();
+        public IReadOnlyList<LookupRouteEvidence>? IsrcEvidence { get; init; }
+        public IReadOnlyList<LookupRouteEvidence>? TrackSearchEvidence { get; init; }
+        public IReadOnlyList<LookupRouteEvidence>? AlbumSearchEvidence { get; init; }
+
+        public async Task<CatalogLookupResult<QobuzTrack>> FindTrackByIsrcLookupAsync(string isrc, CancellationToken ct)
+        {
+            IsrcCalls++;
+            try
+            {
+                var value = await FindTrackByISRC(isrc, ct);
+                return new CatalogLookupResult<QobuzTrack>(value, IsrcEvidence ?? Array.Empty<LookupRouteEvidence>());
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                return new CatalogLookupResult<QobuzTrack>(null, IsrcEvidence ?? Array.Empty<LookupRouteEvidence>(), ex);
+            }
+        }
+
+        public async Task<CatalogLookupResult<List<QobuzTrack>>> SearchTracksLookupAsync(string query, CancellationToken ct)
+            => new(await SearchTracks(query, ct), TrackSearchEvidence ?? Array.Empty<LookupRouteEvidence>());
+
+        public async Task<CatalogLookupResult<List<QobuzTrack>>> SearchAlbumTracksLookupAsync(
+            string query, CancellationToken ct, string? expectedAlbum = null, string? expectedArtist = null)
+            => new(await SearchAlbumTracks(query, ct), AlbumSearchEvidence ?? Array.Empty<LookupRouteEvidence>());
 
         public Task<QobuzTrack?> FindTrackByISRC(string isrc, CancellationToken ct)
         {

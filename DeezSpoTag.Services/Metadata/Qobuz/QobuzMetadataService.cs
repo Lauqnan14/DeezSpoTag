@@ -1,5 +1,7 @@
 using DeezSpoTag.Core.Models.Qobuz;
 using DeezSpoTag.Integrations.Qobuz;
+using DeezSpoTag.Services.Download.Fallback;
+using DeezSpoTag.Services.Download.Identity;
 using Microsoft.Extensions.Options;
 namespace DeezSpoTag.Services.Metadata.Qobuz;
 
@@ -16,7 +18,26 @@ public sealed class QobuzMetadataService : IQobuzMetadataService
         _config = options.Value;
     }
 
-    public async Task<QobuzTrack?> FindTrackByISRC(string isrc, CancellationToken ct)
+    public Task<QobuzTrack?> FindTrackByISRC(string isrc, CancellationToken ct)
+        => FindTrackByIsrcCoreAsync(isrc, ct, null);
+
+    public async Task<CatalogLookupResult<QobuzTrack>> FindTrackByIsrcLookupAsync(
+        string isrc, CancellationToken ct)
+    {
+        var evidence = new List<LookupRouteEvidence>();
+        try
+        {
+            var value = await FindTrackByIsrcCoreAsync(isrc, ct, evidence);
+            return new CatalogLookupResult<QobuzTrack>(value, evidence);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            return new CatalogLookupResult<QobuzTrack>(null, evidence, ex);
+        }
+    }
+
+    private async Task<QobuzTrack?> FindTrackByIsrcCoreAsync(
+        string isrc, CancellationToken ct, List<LookupRouteEvidence>? evidence)
     {
         if (string.IsNullOrWhiteSpace(isrc))
         {
@@ -26,14 +47,14 @@ public sealed class QobuzMetadataService : IQobuzMetadataService
         var normalizedIsrc = isrc.Trim();
         using var lookupCancellation = CancellationTokenSource.CreateLinkedTokenSource(ct);
         var token = lookupCancellation.Token;
-        var tasks = new List<Task<QobuzTrack?>>
+        var tasks = new List<(string Key, bool Required, Task<(QobuzTrack? Track, bool Exhaustive, IReadOnlyList<LookupCandidateEvidence> Candidates)> Task)>
         {
-            FindExactIsrcFromOfficialSearchAsync($"isrc:{normalizedIsrc}", normalizedIsrc, token),
-            FindExactIsrcFromCatalogSearchAsync(normalizedIsrc, normalizedIsrc, token),
-            FindExactIsrcFromAutosuggestAsync(normalizedIsrc, normalizedIsrc, token)
+            ("qobuz:official-isrc", true, FindExactIsrcFromOfficialSearchAsync(normalizedIsrc, normalizedIsrc, token)),
+            ("qobuz:catalog-isrc", true, FindExactIsrcFromCatalogSearchAsync(normalizedIsrc, normalizedIsrc, token)),
+            ("qobuz:autosuggest-isrc", false, FindExactIsrcFromAutosuggestAsync(normalizedIsrc, normalizedIsrc, token))
         };
         // Observe sibling failures even when an exact result lets us return early.
-        _ = Task.WhenAll(tasks).ContinueWith(static task => { _ = task.Exception; },
+        _ = Task.WhenAll(tasks.Select(entry => entry.Task)).ContinueWith(static task => { _ = task.Exception; },
             CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
             TaskScheduler.Default);
         var failures = new List<Exception>();
@@ -42,20 +63,26 @@ public sealed class QobuzMetadataService : IQobuzMetadataService
         {
             while (tasks.Count > 0)
             {
-                var completed = await Task.WhenAny(tasks).WaitAsync(ct);
-                tasks.Remove(completed);
+                var completed = await Task.WhenAny(tasks.Select(entry => entry.Task)).WaitAsync(ct);
+                var entry = tasks.First(item => item.Task == completed);
+                tasks.Remove(entry);
                 try
                 {
-                    var track = await completed;
+                    var page = await completed;
                     ct.ThrowIfCancellationRequested();
                     succeeded = true;
-                    if (track != null) return track;
+                    evidence?.Add(new LookupRouteEvidence(entry.Key, entry.Required, true, page.Exhaustive,
+                        Candidates: page.Candidates));
+                    if (page.Track != null) return page.Track;
                 }
                 catch (OperationCanceledException) { throw; }
                 catch (Exception ex) when (ex is not OperationCanceledException
                     && DeezSpoTag.Core.Diagnostics.ExpectedExceptionPolicy.IsRecoverable(ex))
                 {
                     failures.Add(ex);
+                    evidence?.Add(new LookupRouteEvidence(entry.Key, entry.Required, false, false,
+                        FallbackFailureClassifier.Classify(ex), FindHttpStatus(ex), Core.Security.LogSanitizer.OneLine(ex.Message),
+                        FallbackFailureClassifier.GetRetryAfterUtc(ex)));
                 }
             }
             if (!succeeded) throw new AggregateException("Qobuz catalog lookup failed for every search source.", failures);
@@ -113,6 +140,210 @@ public sealed class QobuzMetadataService : IQobuzMetadataService
         return merged.Values.ToList();
     }
 
+    /// <summary>
+    /// Raw track discovery carrying each native source's completion or failure. A successful
+    /// source (including an empty page) answers its route; a failed source stays unanswered.
+    /// </summary>
+    public Task<CatalogLookupResult<List<QobuzTrack>>> SearchTracksLookupAsync(string query, CancellationToken ct)
+        => SearchTracksLookupWithStopAsync(query, ct, null);
+
+    public async Task<CatalogLookupResult<List<QobuzTrack>>> SearchTracksLookupWithStopAsync(
+        string query, CancellationToken ct, Func<IReadOnlyList<QobuzTrack>, bool>? stopWhen)
+    {
+        if (string.IsNullOrWhiteSpace(query))
+        {
+            return new CatalogLookupResult<List<QobuzTrack>>(new List<QobuzTrack>(), []);
+        }
+
+        var evidence = new List<LookupRouteEvidence>();
+        var results = new List<QobuzTrack>();
+        Exception? failure = null;
+
+        // With no validated-positive predicate, keep the existing concurrent discovery so a
+        // complete negative does not pay three sequential latencies. When a caller can recognise
+        // a usable identity, stage the authoritative source first and start siblings only if it
+        // did not already answer: a first-page positive must not enumerate the whole catalogue.
+        var stages = new (string Key, bool Required, Func<CancellationToken, Task<NativePages<QobuzTrack>>> Start)[]
+        {
+            ("qobuz:official-search", true, token => SearchOfficialPageAsync(query, token, stopWhen)),
+            ("qobuz:catalog-search", true, token => SearchCatalogPageAsync(query, token, stopWhen)),
+            ("qobuz:autosuggest-search", false, token => SearchAutosuggestPageAsync(query, token))
+        };
+        if (stopWhen is null)
+        {
+            var pending = stages.Select(stage => (stage, Task: stage.Start(ct))).ToArray();
+            foreach (var (stage, task) in pending)
+            {
+                failure ??= (await RecordStageAsync(stage.Key, stage.Required, task, results, evidence, ct)).Failure;
+            }
+            return new CatalogLookupResult<List<QobuzTrack>>(results, evidence, failure);
+        }
+
+        foreach (var stage in stages)
+        {
+            ct.ThrowIfCancellationRequested();
+            var recorded = await RecordStageAsync(stage.Key, stage.Required, stage.Start(ct), results, evidence, ct);
+            failure ??= recorded.Failure;
+            // A real provider throttle means the origin is cooling down. Do not launch further
+            // pages or sibling routes against it; local deferrals are recorded separately and
+            // never manufacture provider-response evidence.
+            if (recorded.Page.Failure is not null
+                && string.Equals(FallbackFailureClassifier.Classify(recorded.Page.Failure),
+                    FallbackFailureClassifier.ProviderRateLimited, StringComparison.OrdinalIgnoreCase))
+            {
+                break;
+            }
+            if (recorded.Page.StoppedEarly)
+            {
+                break;
+            }
+        }
+        return new CatalogLookupResult<List<QobuzTrack>>(results, evidence, failure);
+    }
+
+    private static async Task<(NativePages<QobuzTrack> Page, Exception? Failure)> RecordStageAsync(
+        string routeKey, bool required, Task<NativePages<QobuzTrack>> task,
+        List<QobuzTrack> results, List<LookupRouteEvidence> evidence, CancellationToken ct)
+    {
+        try
+        {
+            var page = await task.WaitAsync(ct);
+            // Candidates read before a later page failed are preserved; only completion is
+            // downgraded. An early stop means coverage is intentionally incomplete in favour
+            // of an already accepted identity, never a false absence.
+            results.AddRange(page.Items);
+            evidence.Add(page.Failure is not null
+                ? new LookupRouteEvidence(routeKey, required, false, false,
+                    FallbackFailureClassifier.Classify(page.Failure), FindHttpStatus(page.Failure),
+                    Core.Security.LogSanitizer.OneLine(page.Failure.Message),
+                    FallbackFailureClassifier.GetRetryAfterUtc(page.Failure))
+                : new LookupRouteEvidence(routeKey, required, true, page.Exhaustive));
+            return (page, required ? page.Failure : null);
+        }
+        catch (OperationCanceledException) { throw; }
+        catch (Exception ex) when (ex is not OperationCanceledException
+            && DeezSpoTag.Core.Diagnostics.ExpectedExceptionPolicy.IsRecoverable(ex))
+        {
+            evidence.Add(new LookupRouteEvidence(routeKey, required, false, false,
+                FallbackFailureClassifier.Classify(ex), FindHttpStatus(ex), Core.Security.LogSanitizer.OneLine(ex.Message),
+                FallbackFailureClassifier.GetRetryAfterUtc(ex)));
+            return (new NativePages<QobuzTrack>(new List<QobuzTrack>(), false, ex), required ? ex : null);
+        }
+    }
+
+    private static bool IsExhaustive<T>(QobuzSearchList<T> list)
+        => list.TotalSpecified && list.Total <= list.Offset + list.Items.Count;
+
+    // Safety net only: every real walk ends on a native total, an answered short page or a
+    // cancellation. Hitting this cap means bounded work, never proven coverage.
+    private const int MaxNativePages = 20;
+
+    /// <summary>Partial native coverage plus the precise reason it could not be completed.</summary>
+    private sealed record NativePages<T>(
+        List<T> Items, bool Exhaustive, Exception? Failure, bool StoppedEarly = false);
+
+    /// <summary>
+    /// Walks contiguous native pages of a Qobuz search. The next offset advances by the raw
+    /// consumed window (items actually returned), never by a filtered or validated count.
+    /// Exhaustion is asserted only from an authoritative native total accounting for every
+    /// consumed row. A missing/inconsistent total, a non-progressing page, a failed page or the
+    /// safety cap leaves coverage unproved; successfully read candidates are still returned with
+    /// the failure so a validated positive can win and the exact cause survives in evidence.
+    /// Cancellation is never swallowed.
+    /// </summary>
+    private static async Task<NativePages<T>> CollectNativePagesAsync<T>(
+        Func<int, CancellationToken, Task<QobuzSearchList<T>?>> fetchPage,
+        string routeKey,
+        CancellationToken ct,
+        Func<IReadOnlyList<T>, bool>? stopWhen = null)
+    {
+        var items = new List<T>();
+        var offset = 0;
+        int? firstTotal = null;
+        for (var page = 0; page < MaxNativePages; page++)
+        {
+            ct.ThrowIfCancellationRequested();
+            QobuzSearchList<T>? list;
+            try
+            {
+                list = RequireValidSearchList(await fetchPage(offset, ct), routeKey);
+            }
+            catch (OperationCanceledException ex)
+            {
+                // A deadline cancellation is an incomplete route, not an absent recording. Keep
+                // every page already read and the reason so the matrix records an unanswered
+                // route instead of no evidence at all. User cancellation is still observed by the
+                // higher resolver, which checks the caller's own token and rethrows.
+                return new NativePages<T>(items, false, ex);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                return new NativePages<T>(items, false, ex);
+            }
+
+            if (list.Offset != offset)
+            {
+                // The page did not answer the requested native window (or the provider ignored
+                // offset). Keep what was read, but never claim coverage of unexamined rows.
+                return new NativePages<T>(items, false, null);
+            }
+            if (firstTotal is null)
+            {
+                firstTotal = list.TotalSpecified ? list.Total : null;
+            }
+            else if (!list.TotalSpecified || list.Total != firstTotal.Value)
+            {
+                // A total that disappears or changes mid-walk cannot establish coverage.
+                return new NativePages<T>(items, false, null);
+            }
+
+            items.AddRange(list.Items);
+            // A validated positive already answers the identity question: do not spend further
+            // requests enumerating pages (or sibling routes) that cannot improve that answer.
+            if (stopWhen is not null && stopWhen(items))
+            {
+                return new NativePages<T>(items, false, null, StoppedEarly: true);
+            }
+            if (IsExhaustive(list))
+            {
+                return new NativePages<T>(items, true, null);
+            }
+            if (!list.TotalSpecified)
+            {
+                return new NativePages<T>(items, false, null);
+            }
+
+            var next = offset + list.Items.Count;
+            if (next <= offset)
+            {
+                return new NativePages<T>(items, false, null);
+            }
+            offset = next;
+        }
+        return new NativePages<T>(items, false, null);
+    }
+
+    private Task<NativePages<QobuzTrack>> SearchOfficialPageAsync(
+        string query, CancellationToken ct, Func<IReadOnlyList<QobuzTrack>, bool>? stopWhen = null)
+        => CollectNativePagesAsync(
+            async (offset, token) => (await _apiClient.SearchTracksAsync(query, limit: 50, offset: offset, token))?.Tracks,
+            "qobuz:official-search", ct, stopWhen);
+
+    private Task<NativePages<QobuzTrack>> SearchCatalogPageAsync(
+        string query, CancellationToken ct, Func<IReadOnlyList<QobuzTrack>, bool>? stopWhen = null)
+        => CollectNativePagesAsync(
+            async (offset, token) => (await _apiClient.SearchCatalogAsync(query, limit: 20, offset: offset, token))?.Tracks,
+            "qobuz:catalog-search", ct, stopWhen);
+
+    private async Task<NativePages<QobuzTrack>> SearchAutosuggestPageAsync(
+        string query, CancellationToken ct)
+    {
+        // Autosuggest returns a raw JSON array with no total; it can answer but never prove
+        // that every matching row was examined.
+        var tracks = await SearchTracksAutosuggest(query, _config.DefaultStore, ct);
+        return new NativePages<QobuzTrack>(tracks, false, null);
+    }
+
     private async Task<List<QobuzTrack>> SearchOfficialTracksAsync(string query, CancellationToken ct)
     {
         var response = await _apiClient.SearchTracksAsync(query, limit: 50, offset: 0, ct);
@@ -150,31 +381,68 @@ public sealed class QobuzMetadataService : IQobuzMetadataService
         return results;
     }
 
-    private async Task<QobuzTrack?> FindExactIsrcFromOfficialSearchAsync(
+    private async Task<(QobuzTrack? Track, bool Exhaustive, IReadOnlyList<LookupCandidateEvidence> Candidates)> FindExactIsrcFromOfficialSearchAsync(
         string query,
         string isrc,
         CancellationToken cancellationToken)
     {
-        var response = await _apiClient.SearchTracksAsync(query, limit: 20, offset: 0, cancellationToken);
-        return FindExactIsrc(response?.Tracks?.Items, isrc);
+        var page = await CollectNativePagesAsync(
+            async (offset, token) => (await _apiClient.SearchTracksAsync(query, limit: 20, offset: offset, token))?.Tracks,
+            "qobuz:official-isrc", cancellationToken,
+            items => FindExactIsrc(items, isrc) is not null);
+        var track = FindExactIsrc(page.Items, isrc);
+        var candidates = BuildIsrcCandidateEvidence(page.Items, isrc, "qobuz:official-isrc");
+        if (track is not null) return (track, page.Exhaustive, candidates);
+        if (page.Failure is not null) throw page.Failure;
+        return (null, page.Exhaustive, candidates);
     }
 
-    private async Task<QobuzTrack?> FindExactIsrcFromCatalogSearchAsync(
+    private async Task<(QobuzTrack? Track, bool Exhaustive, IReadOnlyList<LookupCandidateEvidence> Candidates)> FindExactIsrcFromCatalogSearchAsync(
         string query,
         string isrc,
         CancellationToken cancellationToken)
     {
-        var response = await _apiClient.SearchCatalogAsync(query, limit: 20, offset: 0, cancellationToken);
-        return FindExactIsrc(response?.Tracks?.Items, isrc);
+        var page = await CollectNativePagesAsync(
+            async (offset, token) => (await _apiClient.SearchCatalogAsync(query, limit: 20, offset: offset, token))?.Tracks,
+            "qobuz:catalog-isrc", cancellationToken,
+            items => FindExactIsrc(items, isrc) is not null);
+        var track = FindExactIsrc(page.Items, isrc);
+        var candidates = BuildIsrcCandidateEvidence(page.Items, isrc, "qobuz:catalog-isrc");
+        if (track is not null) return (track, page.Exhaustive, candidates);
+        if (page.Failure is not null) throw page.Failure;
+        return (null, page.Exhaustive, candidates);
     }
 
-    private async Task<QobuzTrack?> FindExactIsrcFromAutosuggestAsync(
+    private async Task<(QobuzTrack? Track, bool Exhaustive, IReadOnlyList<LookupCandidateEvidence> Candidates)> FindExactIsrcFromAutosuggestAsync(
         string query,
         string isrc,
         CancellationToken cancellationToken)
     {
         var tracks = await SearchTracksAutosuggest(query, _config.DefaultStore, cancellationToken);
-        return FindExactIsrc(tracks, isrc);
+        return (FindExactIsrc(tracks, isrc), false, BuildIsrcCandidateEvidence(tracks, isrc, "qobuz:autosuggest-isrc"));
+    }
+
+    private static IReadOnlyList<LookupCandidateEvidence> BuildIsrcCandidateEvidence(
+        IReadOnlyList<QobuzTrack> tracks,
+        string isrc,
+        string routeKey)
+    {
+        var source = new DeezSpoTag.Services.Matching.TrackMatchSource(isrc, null, null, null, null);
+        return tracks.Select(track =>
+        {
+            var candidate = new DeezSpoTag.Services.Matching.TrackMatchCandidate(
+                track.Id > 0 ? track.Id.ToString(System.Globalization.CultureInfo.InvariantCulture) : null,
+                track.ISRC, track.Title, track.Performer?.Name ?? track.Album?.Artists.FirstOrDefault()?.Name,
+                track.Album?.Title, track.Duration > 0 ? track.Duration * 1000 : null);
+            var validation = DeezSpoTag.Services.Matching.TrackCandidateValidator.Validate(source, candidate);
+            var complete = track.Id > 0 && !string.IsNullOrWhiteSpace(track.ISRC)
+                && !string.IsNullOrWhiteSpace(track.Title) && track.Duration > 0;
+            return new LookupCandidateEvidence(
+                routeKey,
+                candidate.ProviderId,
+                FallbackFailureClassifier.ClassifyCandidateRejection(source, candidate, validation, complete),
+                validation.Reason);
+        }).ToList();
     }
 
     private static QobuzTrack? FindExactIsrc(IEnumerable<QobuzTrack>? tracks, string isrc)
@@ -184,38 +452,115 @@ public sealed class QobuzMetadataService : IQobuzMetadataService
             && string.Equals(track.ISRC, isrc, StringComparison.OrdinalIgnoreCase));
 
     public async Task<List<QobuzTrack>> SearchAlbumTracks(string query, CancellationToken ct)
+        => (await SearchAlbumTracksLookupAsync(query, ct)).Value ?? new List<QobuzTrack>();
+
+    public async Task<CatalogLookupResult<List<QobuzTrack>>> SearchAlbumTracksLookupAsync(
+        string query, CancellationToken ct, string? expectedAlbum = null, string? expectedArtist = null)
     {
         if (string.IsNullOrWhiteSpace(query))
         {
-            return new List<QobuzTrack>();
+            return new CatalogLookupResult<List<QobuzTrack>>(new List<QobuzTrack>(), []);
         }
 
-        var response = await _apiClient.SearchAlbumsAsync(query, limit: 10, offset: 0, ct);
-        var albums = response?.Albums?.Items ?? new List<QobuzAlbum>();
+        NativePages<QobuzAlbum> albumPages;
+        try
+        {
+            albumPages = await CollectNativePagesAsync(
+                async (offset, token) => (await _apiClient.SearchAlbumsAsync(query, limit: 10, offset: offset, token))?.Albums,
+                "qobuz:album-search", ct);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            return new CatalogLookupResult<List<QobuzTrack>>(null,
+                [new LookupRouteEvidence("qobuz:album-search", true, false, false,
+                    FallbackFailureClassifier.Classify(ex), FindHttpStatus(ex), Core.Security.LogSanitizer.OneLine(ex.Message),
+                        FallbackFailureClassifier.GetRetryAfterUtc(ex))], ex);
+        }
+        if (albumPages.Failure is not null)
+        {
+            var ex = albumPages.Failure;
+            return new CatalogLookupResult<List<QobuzTrack>>(null,
+                [new LookupRouteEvidence("qobuz:album-search", true, false, false,
+                    FallbackFailureClassifier.Classify(ex), FindHttpStatus(ex), Core.Security.LogSanitizer.OneLine(ex.Message),
+                        FallbackFailureClassifier.GetRetryAfterUtc(ex))], ex);
+        }
+        var albums = albumPages.Items;
+        var albumExhaustive = albumPages.Exhaustive;
         if (albums.Count == 0)
         {
-            return new List<QobuzTrack>();
+            return new CatalogLookupResult<List<QobuzTrack>>(new List<QobuzTrack>(),
+                [new LookupRouteEvidence("qobuz:album-search", true, true, albumExhaustive)]);
         }
 
         var results = new Dictionary<int, QobuzTrack>();
+        var evidence = new List<LookupRouteEvidence>
+        {
+            new("qobuz:album-search", true, true, albumExhaustive)
+        };
         foreach (var album in albums.Where(static album => !string.IsNullOrWhiteSpace(album.Url)))
         {
-            var singleTrackAlbum = await BuildSingleTrackAlbumCandidateAsync(album, ct);
-            if (singleTrackAlbum?.Id > 0)
+            try
             {
-                results.TryAdd(singleTrackAlbum.Id, singleTrackAlbum);
-                continue;
-            }
+                var singleTrackAlbum = await BuildSingleTrackAlbumCandidateAsync(album, ct);
+                if (singleTrackAlbum?.Id > 0)
+                {
+                    results.TryAdd(singleTrackAlbum.Id, singleTrackAlbum);
+                    continue;
+                }
 
-            var pageTracks = await _apiClient.GetAlbumPageTracksAsync(album.Url!, ct);
-            foreach (var track in pageTracks.Where(static track => track.Id > 0))
+                var pageTracks = await _apiClient.GetAlbumPageTracksAsync(album.Url!, ct);
+                foreach (var track in pageTracks.Where(static track => track.Id > 0))
+                {
+                    MergeAlbumMetadata(track, album);
+                    results.TryAdd(track.Id, track);
+                }
+                // Exploratory HTML album pages have no native total/paging metadata and are
+                // supplemental discovery. They must never become an impossible required
+                // exhaustion obligation; a plausible track that still needs verification is
+                // recorded separately by VerifySearchCandidateAsync as required/unanswered.
+                evidence.Add(new LookupRouteEvidence($"qobuz:album-page:{album.Id}", false, true, false));
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
             {
-                MergeAlbumMetadata(track, album);
-                results.TryAdd(track.Id, track);
+                // One inaccessible album/page must not hide valid later candidates. Keep the
+                // route as unanswered evidence for the terminal availability decision.
+                evidence.Add(new LookupRouteEvidence($"qobuz:album-page:{album.Id}", false, false, false,
+                    FallbackFailureClassifier.Classify(ex), FindHttpStatus(ex), Core.Security.LogSanitizer.OneLine(ex.Message),
+                        FallbackFailureClassifier.GetRetryAfterUtc(ex)));
             }
         }
 
-        return results.Values.ToList();
+        return new CatalogLookupResult<List<QobuzTrack>>(results.Values.ToList(), evidence);
+    }
+
+    private static int? FindHttpStatus(Exception exception)
+        => exception is System.Net.Http.HttpRequestException { StatusCode: { } status } ? (int)status : null;
+
+    /// <summary>
+    /// An HTTP 200 is only an answer when the body actually carries a usable result page. A
+    /// missing root, a null/malformed items shape or a provider claiming rows it did not
+    /// return leaves the route unanswered; only a valid page (including a genuinely empty one)
+    /// may contribute to a completed negative.
+    /// </summary>
+    private static QobuzSearchList<T> RequireValidSearchList<T>(QobuzSearchList<T>? list, string routeKey)
+    {
+        if (list is null)
+        {
+            throw new InvalidOperationException($"{routeKey}: response omitted the required results list.");
+        }
+
+        if (!list.ItemsSpecified || list.Items is null)
+        {
+            throw new InvalidOperationException($"{routeKey}: response omitted a valid items array.");
+        }
+
+        // A provider that reports matches but returns an empty page did not answer the query.
+        if (list.Total > 0 && list.Items.Count == 0)
+        {
+            throw new InvalidOperationException($"{routeKey}: provider reported results but returned no page items.");
+        }
+
+        return list;
     }
 
     public async Task<List<QobuzTrack>> SearchTracksAutosuggest(string query, string? store, CancellationToken ct)
@@ -227,9 +572,12 @@ public sealed class QobuzMetadataService : IQobuzMetadataService
 
         var resolvedStore = string.IsNullOrWhiteSpace(store) ? _config.DefaultStore : store;
         var response = await _apiClient.SearchAutosuggestAsync(resolvedStore, query, ct);
-        if (response == null || response.Tracks.ValueKind == System.Text.Json.JsonValueKind.Undefined)
+        // A missing document or a missing tracks member is not an empty catalogue: the route
+        // did not answer and must stay unanswered for the terminal availability decision.
+        if (response is null || response.Tracks.ValueKind == System.Text.Json.JsonValueKind.Undefined
+            || response.Tracks.ValueKind == System.Text.Json.JsonValueKind.Null)
         {
-            return new List<QobuzTrack>();
+            throw new InvalidOperationException("qobuz:autosuggest-isrc: response omitted the tracks list.");
         }
 
         return ParseAutosuggestTracks(response.Tracks);

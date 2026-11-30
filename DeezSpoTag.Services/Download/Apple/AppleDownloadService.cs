@@ -149,14 +149,13 @@ public sealed class AppleDownloadService : IAppleDownloadService
             cancellationToken);
         appleId = manifestResolution.AppleId;
         var manifestUrl = manifestResolution.ManifestUrl;
-        var missingManifestResult = await TryHandleMissingManifestAsync(request, appleId, manifestUrl, cancellationToken);
-        if (missingManifestResult != null)
+        if (string.IsNullOrWhiteSpace(manifestUrl))
         {
-            return missingManifestResult;
+            return AppleDownloadResult.Fail("Apple manifest URL missing for the requested quality.");
         }
 
         LogManifestResolved(appleId);
-        var resolvedManifestUrl = manifestUrl!;
+        var resolvedManifestUrl = manifestUrl;
 
         var variantSelection = await SelectManifestVariantAsync(resolvedManifestUrl, request, cancellationToken);
         if (variantSelection == null)
@@ -200,20 +199,6 @@ public sealed class AppleDownloadService : IAppleDownloadService
                 "Widevine key acquisition failed.",
                 "mp4decrypt failed."),
             cancellationToken);
-    }
-
-    private async Task<AppleDownloadResult?> TryHandleMissingManifestAsync(
-        AppleDownloadRequest request,
-        string appleId,
-        string? manifestUrl,
-        CancellationToken cancellationToken)
-    {
-        if (!string.IsNullOrWhiteSpace(manifestUrl))
-        {
-            return null;
-        }
-
-        return AppleDownloadResult.Fail("Apple manifest URL missing for the requested quality.");
     }
 
     private void LogManifestResolved(string appleId)

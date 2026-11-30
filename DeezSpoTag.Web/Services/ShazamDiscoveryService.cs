@@ -134,7 +134,8 @@ public sealed partial class ShazamDiscoveryService
         {
             for (var attempt = 0; attempt < 2; attempt++)
             {
-                var slug = string.Join("-", System.Text.RegularExpressions.Regex.Matches(expected.Title.ToLowerInvariant(), @"[\p{L}\p{N}]+")
+                var slug = string.Join("-", System.Text.RegularExpressions.Regex.Matches(expected.Title.ToLowerInvariant(), @"[\p{L}\p{N}]+",
+                        System.Text.RegularExpressions.RegexOptions.None, TimeSpan.FromMilliseconds(250))
                     .Select(match => match.Value));
                 using var request = new HttpRequestMessage(HttpMethod.Get, $"https://www.shazam.com/song/{pageId}/{Uri.EscapeDataString(slug)}");
                 request.Headers.TryAddWithoutValidation("User-Agent", "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36");
@@ -224,7 +225,8 @@ public sealed partial class ShazamDiscoveryService
         }
         else if (!uri.Host.Equals("www.shazam.com", StringComparison.OrdinalIgnoreCase)
             && !uri.Host.Equals("shazam.com", StringComparison.OrdinalIgnoreCase)) return null;
-        var match = System.Text.RegularExpressions.Regex.Match(uri.AbsolutePath, @"/song/(\d+)(?:/|$)");
+        var match = System.Text.RegularExpressions.Regex.Match(uri.AbsolutePath, @"/song/(\d+)(?:/|$)",
+            System.Text.RegularExpressions.RegexOptions.None, TimeSpan.FromMilliseconds(250));
         return match.Success && NumericDetailsId(match.Groups[1].Value) ? match.Groups[1].Value : null;
     }
 

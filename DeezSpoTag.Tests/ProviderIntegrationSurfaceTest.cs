@@ -231,7 +231,8 @@ public sealed class ProviderIntegrationSurfaceTest
     [Theory]
     [InlineData("", "auth-token")]
     [InlineData("app-secret", "")]
-    public async Task QobuzOfficialStreamResolution_SkipsOfficialPath_WhenPersonalCredentialsAreMissing(
+    [InlineData("app-secret", "auth-token")]
+    public async Task QobuzPublicResolution_UsesRegistryRegardlessOfPersonalCredentials(
         string appSecret,
         string authToken)
     {
@@ -241,15 +242,14 @@ public sealed class ProviderIntegrationSurfaceTest
             credentialProvider: new StubQobuzCredentialProvider(authToken: authToken, appSecret: appSecret),
             zarzSessions: new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance),
             publicProviderRegistry: new StubQobuzProviderRegistry());
-        var method = typeof(QobuzDownloadService).GetMethod(
-            "TryGetOfficialQobuzStreamUrlAsync",
-            BindingFlags.NonPublic | BindingFlags.Instance);
+        // A registry with enabled and disabled entries must be used for acquisition even
+        // when personal lookup credentials are available. The production public resolver
+        // must not expose the removed personal-acquisition helper.
+        Assert.Null(typeof(QobuzDownloadService).GetMethod("TryGetOfficialQobuzStreamUrlAsync", BindingFlags.NonPublic | BindingFlags.Instance));
+        using var cancellation = new CancellationTokenSource();
+        cancellation.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => service.ResolveQualityAsync(123, "6", cancellation.Token));
 
-        Assert.NotNull(method);
-
-        var result = await Assert.IsAssignableFrom<Task<string?>>(method!.Invoke(service, [123L, "6", CancellationToken.None]));
-
-        Assert.Null(result);
     }
 
     [Fact]

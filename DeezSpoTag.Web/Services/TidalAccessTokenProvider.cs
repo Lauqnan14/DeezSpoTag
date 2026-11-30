@@ -31,6 +31,9 @@ public sealed class TidalAccessTokenProvider : ITidalAccessTokenProvider
     private readonly SemaphoreSlim _tokenGate = new(1, 1);
     private string _cachedAccessToken = string.Empty;
     private DateTimeOffset _cachedAccessTokenExpiresUtc = DateTimeOffset.MinValue;
+    private string _catalogAccessToken = string.Empty;
+    private DateTimeOffset _catalogAccessTokenExpiresUtc = DateTimeOffset.MinValue;
+    private string _rejectedPersonalToken = string.Empty;
 
     public TidalAccessTokenProvider(IHttpClientFactory httpClientFactory, ITidalCredentialProvider credentialProvider)
     {
@@ -38,62 +41,133 @@ public sealed class TidalAccessTokenProvider : ITidalAccessTokenProvider
         _credentialProvider = credentialProvider;
     }
 
-    public async Task<string> GetAccessTokenAsync(CancellationToken cancellationToken)
-    {
-        if (IsCachedTokenValid())
-        {
-            return _cachedAccessToken;
-        }
+    public Task<string> GetAccessTokenAsync(CancellationToken cancellationToken)
+        => GetTokenAsync(applicationOnly: false, cancellationToken);
 
+    // Catalogue application grants must not reuse or replace the user's playback/session token.
+    public Task<string> GetCatalogAccessTokenAsync(CancellationToken cancellationToken)
+        => GetTokenAsync(applicationOnly: true, cancellationToken);
+
+    private async Task<string> GetTokenAsync(bool applicationOnly, CancellationToken cancellationToken)
+    {
+        // Keep the existing cache fast path: a slow refresh of one credential role
+        // must not hold up a still-usable token for the other role.
+        var cached = applicationOnly ? _catalogAccessToken : _cachedAccessToken;
+        var expiry = applicationOnly ? _catalogAccessTokenExpiresUtc : _cachedAccessTokenExpiresUtc;
+        if (!string.IsNullOrWhiteSpace(cached) && expiry > DateTimeOffset.UtcNow.AddSeconds(60))
+        {
+            return cached;
+        }
         await _tokenGate.WaitAsync(cancellationToken);
         try
         {
-            if (IsCachedTokenValid())
+            return await GetTokenUnderLockAsync(applicationOnly, cancellationToken);
+        }
+        finally
+        {
+            _tokenGate.Release();
+        }
+    }
+
+    private async Task<string> GetTokenUnderLockAsync(bool applicationOnly, CancellationToken cancellationToken)
+    {
+        var cached = applicationOnly ? _catalogAccessToken : _cachedAccessToken;
+        var expiry = applicationOnly ? _catalogAccessTokenExpiresUtc : _cachedAccessTokenExpiresUtc;
+        if (!string.IsNullOrWhiteSpace(cached) && expiry > DateTimeOffset.UtcNow.AddSeconds(60))
+        {
+            return cached;
+        }
+
+        var credentials = await _credentialProvider.GetCredentialsAsync(cancellationToken);
+        if (applicationOnly)
+        {
+            credentials = credentials with { AccessToken = string.Empty, RefreshToken = string.Empty };
+        }
+        if (!string.IsNullOrWhiteSpace(credentials.AccessToken) && string.IsNullOrWhiteSpace(credentials.RefreshToken))
+        {
+            if (string.Equals(credentials.AccessToken, _rejectedPersonalToken, StringComparison.Ordinal))
             {
-                return _cachedAccessToken;
+                throw new HttpRequestException("Tidal personal access token was rejected and cannot be refreshed without a refresh token.",
+                    null, System.Net.HttpStatusCode.Unauthorized);
             }
-
-            var credentials = await _credentialProvider.GetCredentialsAsync(cancellationToken);
-            if (!string.IsNullOrWhiteSpace(credentials.AccessToken)
-                && string.IsNullOrWhiteSpace(credentials.RefreshToken))
-            {
-                _cachedAccessToken = credentials.AccessToken;
-                _cachedAccessTokenExpiresUtc = ReadJwtExpiry(credentials.AccessToken)
-                    ?? DateTimeOffset.UtcNow.AddMinutes(1);
-                return _cachedAccessToken;
-            }
-
-            var (defaultClientId, defaultPartnerKey) = DecodePartnerCredentials();
-            var clientId = string.IsNullOrWhiteSpace(credentials.ClientId) ? defaultClientId : credentials.ClientId;
-            var partnerKey = string.IsNullOrWhiteSpace(credentials.ClientSecret) ? defaultPartnerKey : credentials.ClientSecret;
-            var authValue = Convert.ToBase64String(Encoding.UTF8.GetBytes($"{clientId}:{partnerKey}"));
-            var authUrl = new UriBuilder(Uri.UriSchemeHttps, AuthHost) { Path = AuthPath }.Uri;
-
-            using var request = new HttpRequestMessage(HttpMethod.Post, authUrl)
-            {
-                Content = new FormUrlEncodedContent(BuildTokenRequestFields(credentials, clientId))
-            };
-            request.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Basic", authValue);
-
-            var client = _httpClientFactory.CreateClient();
-            using var response = await client.SendAsync(request, cancellationToken);
-            if (!response.IsSuccessStatusCode)
-            {
-                throw new InvalidOperationException($"Tidal auth failed with status {(int)response.StatusCode}.");
-            }
-
-            await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken);
-            using var doc = await JsonDocument.ParseAsync(stream, cancellationToken: cancellationToken);
-            var token = ReadString(doc.RootElement, "access_token");
-            if (string.IsNullOrWhiteSpace(token))
-            {
-                throw new InvalidOperationException("Tidal auth did not return an access token.");
-            }
-
-            var expiresIn = ReadInt(doc.RootElement, "expires_in");
-            _cachedAccessToken = token;
-            _cachedAccessTokenExpiresUtc = DateTimeOffset.UtcNow.AddSeconds(expiresIn > 0 ? expiresIn : 300);
+            _cachedAccessToken = credentials.AccessToken;
+            _cachedAccessTokenExpiresUtc = ReadJwtExpiry(credentials.AccessToken) ?? DateTimeOffset.UtcNow.AddMinutes(1);
             return _cachedAccessToken;
+        }
+
+        var (defaultClientId, defaultPartnerKey) = DecodePartnerCredentials();
+        var clientId = string.IsNullOrWhiteSpace(credentials.ClientId) ? defaultClientId : credentials.ClientId;
+        var partnerKey = string.IsNullOrWhiteSpace(credentials.ClientSecret) ? defaultPartnerKey : credentials.ClientSecret;
+        var authValue = Convert.ToBase64String(Encoding.UTF8.GetBytes($"{clientId}:{partnerKey}"));
+        var authUrl = new UriBuilder(Uri.UriSchemeHttps, AuthHost) { Path = AuthPath }.Uri;
+        using var request = new HttpRequestMessage(HttpMethod.Post, authUrl)
+        {
+            Content = new FormUrlEncodedContent(BuildTokenRequestFields(credentials, clientId))
+        };
+        request.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Basic", authValue);
+        using var response = await _httpClientFactory.CreateClient().SendAsync(request, cancellationToken);
+        response.EnsureSuccessStatusCode();
+        await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken);
+        using var doc = await JsonDocument.ParseAsync(stream, cancellationToken: cancellationToken);
+        var token = ReadString(doc.RootElement, "access_token");
+        if (string.IsNullOrWhiteSpace(token))
+        {
+            throw new InvalidOperationException("Tidal auth did not return an access token.");
+        }
+        var expiresIn = ReadInt(doc.RootElement, "expires_in");
+        var expires = DateTimeOffset.UtcNow.AddSeconds(expiresIn > 0 ? expiresIn : 300);
+        if (applicationOnly)
+        {
+            _catalogAccessToken = token;
+            _catalogAccessTokenExpiresUtc = expires;
+        }
+        else
+        {
+            _cachedAccessToken = token;
+            _cachedAccessTokenExpiresUtc = expires;
+        }
+        return token;
+    }
+
+    public async Task<bool> RefreshRejectedTokenAsync(string rejectedToken, CancellationToken cancellationToken)
+    {
+        await _tokenGate.WaitAsync(cancellationToken);
+        try
+        {
+            var applicationOnly = string.Equals(_catalogAccessToken, rejectedToken, StringComparison.Ordinal)
+                && !string.IsNullOrWhiteSpace(rejectedToken);
+            var personal = string.Equals(_cachedAccessToken, rejectedToken, StringComparison.Ordinal)
+                && !string.IsNullOrWhiteSpace(rejectedToken);
+            if (!applicationOnly && !personal)
+            {
+                // A request using an older token completed after another request refreshed it.
+                return !string.IsNullOrWhiteSpace(_catalogAccessToken) || !string.IsNullOrWhiteSpace(_cachedAccessToken);
+            }
+            if (applicationOnly)
+            {
+                _catalogAccessToken = string.Empty;
+                _catalogAccessTokenExpiresUtc = DateTimeOffset.MinValue;
+            }
+            else
+            {
+                _cachedAccessToken = string.Empty;
+                _cachedAccessTokenExpiresUtc = DateTimeOffset.MinValue;
+                _rejectedPersonalToken = rejectedToken;
+                var credentials = await _credentialProvider.GetCredentialsAsync(cancellationToken);
+                if (string.Equals(credentials.AccessToken, rejectedToken, StringComparison.Ordinal)
+                    && string.IsNullOrWhiteSpace(credentials.RefreshToken))
+                {
+                    return false;
+                }
+            }
+            var refreshed = await GetTokenUnderLockAsync(applicationOnly, cancellationToken);
+            if (string.Equals(refreshed, rejectedToken, StringComparison.Ordinal))
+            {
+                if (applicationOnly) _catalogAccessToken = string.Empty;
+                else _cachedAccessToken = string.Empty;
+                return false;
+            }
+            return true;
         }
         finally
         {
@@ -118,13 +192,25 @@ public sealed class TidalAccessTokenProvider : ITidalAccessTokenProvider
         using var request = new HttpRequestMessage(HttpMethod.Get, url);
         request.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", token);
         using var response = await _httpClientFactory.CreateClient().SendAsync(request, cancellationToken);
+        if (response.StatusCode == System.Net.HttpStatusCode.Unauthorized
+            && await RefreshRejectedTokenAsync(token, cancellationToken))
+        {
+            using var retry = new HttpRequestMessage(HttpMethod.Get, url);
+            retry.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", await GetAccessTokenAsync(cancellationToken));
+            using var retried = await _httpClientFactory.CreateClient().SendAsync(retry, cancellationToken);
+            return retried.IsSuccessStatusCode;
+        }
         return response.IsSuccessStatusCode;
     }
 
     public void Invalidate()
     {
+        // Explicit configuration changes retain the existing synchronous invalidation
+        // contract. Request failures use the conditional asynchronous refresh above.
         _cachedAccessToken = string.Empty;
         _cachedAccessTokenExpiresUtc = DateTimeOffset.MinValue;
+        _catalogAccessToken = string.Empty;
+        _catalogAccessTokenExpiresUtc = DateTimeOffset.MinValue;
     }
 
     private static DateTimeOffset? ReadJwtExpiry(string token)
@@ -152,10 +238,6 @@ public sealed class TidalAccessTokenProvider : ITidalAccessTokenProvider
             return null;
         }
     }
-
-    private bool IsCachedTokenValid()
-        => !string.IsNullOrWhiteSpace(_cachedAccessToken)
-           && _cachedAccessTokenExpiresUtc > DateTimeOffset.UtcNow.AddSeconds(60);
 
     private static (string ClientId, string PartnerKey) DecodePartnerCredentials()
     {

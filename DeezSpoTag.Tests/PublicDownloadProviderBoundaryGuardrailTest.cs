@@ -58,23 +58,15 @@ public sealed class PublicDownloadProviderBoundaryGuardrailTest
         Assert.DoesNotContain("CheckProviderHealthEndpointAsync", tidalService, StringComparison.Ordinal);
 
         var candidatePathIndex = tidalService.IndexOf("private async Task<IReadOnlyList<string>> GetDownloadUrlCandidatesAsync", StringComparison.Ordinal);
-        var authenticatedSessionIndex = tidalService.IndexOf(
-            "_accessTokenProvider.HasAuthenticatedSessionAsync",
-            candidatePathIndex,
-            StringComparison.Ordinal);
-        var authenticatedManifestIndex = tidalService.IndexOf(
-            "FetchManifestFromAuthenticatedApiAsync",
-            authenticatedSessionIndex,
-            StringComparison.Ordinal);
-        var providerIndex = tidalService.IndexOf(
-            "_providerSource.GetRotatedProviderRecordsAsync",
-            authenticatedManifestIndex,
-            StringComparison.Ordinal);
-
+        var providerIndex = tidalService.IndexOf("_providerSource.GetRotatedProviderRecordsAsync", candidatePathIndex, StringComparison.Ordinal);
+        var end = tidalService.IndexOf("private static string BuildProviderManifestCacheKey", candidatePathIndex, StringComparison.Ordinal);
         Assert.True(candidatePathIndex >= 0);
-        Assert.True(authenticatedSessionIndex > candidatePathIndex);
-        Assert.True(authenticatedManifestIndex > authenticatedSessionIndex);
-        Assert.True(providerIndex > authenticatedManifestIndex);
+        Assert.True(providerIndex > candidatePathIndex && end > providerIndex);
+        var routing = tidalService[candidatePathIndex..end];
+        Assert.DoesNotContain("HasAuthenticatedSessionAsync", routing, StringComparison.Ordinal);
+        Assert.DoesNotContain("FetchManifestFromAuthenticatedApiAsync", tidalService, StringComparison.Ordinal);
+        Assert.Contains("FetchManifestFromProviderAsync(provider, trackId, quality, cancellationToken)", routing, StringComparison.Ordinal);
+        Assert.Contains("adapter.AcquireManifestAsync", tidalService, StringComparison.Ordinal);
     }
 
     [Fact]

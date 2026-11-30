@@ -305,11 +305,14 @@ public static class AppleQueueHelpers
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            logger.LogDebug(
-                ex,
-                "Apple collection cover lookup failed for {CollectionType}:{CollectionId}.",
-                LogSanitizer.OneLine(collectionType),
-                LogSanitizer.OneLine(collectionId));
+            if (logger.IsEnabled(LogLevel.Debug))
+            {
+                logger.LogDebug(
+                    ex,
+                    "Apple collection cover lookup failed for {CollectionType}:{CollectionId}.",
+                    LogSanitizer.OneLine(collectionType),
+                    LogSanitizer.OneLine(collectionId));
+            }
             return null;
         }
     }
@@ -698,8 +701,8 @@ public static class AppleQueueHelpers
                 url,
                 normalizedArtist,
                 size,
-                cancellationToken,
-                allowArtistPageScrape);
+                allowArtistPageScrape,
+                cancellationToken);
             if (!string.IsNullOrWhiteSpace(pageArtwork))
             {
                 CacheArtistArtwork(cacheKey, pageArtwork);
@@ -731,8 +734,8 @@ public static class AppleQueueHelpers
         string searchUrl,
         string normalizedArtist,
         int size,
-        CancellationToken cancellationToken,
-        bool allowArtistPageScrape)
+        bool allowArtistPageScrape,
+        CancellationToken cancellationToken)
     {
         using var response = await client.GetAsync(searchUrl, cancellationToken);
         if (!response.IsSuccessStatusCode)
@@ -848,7 +851,7 @@ public static class AppleQueueHelpers
                 try
                 {
                     using var data = AppleMusicCatalogService.ParseBrowsePage(html);
-                    var portrait = FindArtistPortrait(data.RootElement, artistId!);
+                    var portrait = FindArtistPortrait(data.RootElement, artistId);
                     if (!string.IsNullOrWhiteSpace(portrait)) return portrait;
                 }
                 catch (JsonException) { /* Pages without structured artist data can still provide their own social image. */ }
@@ -858,8 +861,13 @@ public static class AppleQueueHelpers
         // Older pages expose a square rendition of the social portrait. Bind it to that exact
         // image asset; scanning unrelated artist cards is how another artist's face was selected.
         var separator = socialArtwork.LastIndexOf('/');
-        if (separator < 0) return null;
-        var socialAsset = socialArtwork[..(separator + 1)];
+        return separator < 0
+            ? null
+            : TryFindMatchingSquareAppleArtistArtwork(html, socialArtwork[..(separator + 1)]);
+    }
+
+    private static string? TryFindMatchingSquareAppleArtistArtwork(string html, string socialAsset)
+    {
         var matches = Regex.Matches(
             html,
             "https://[^\\\"'\\s]+/image/thumb/AMCArtistImages[^\\\"'\\s]+/(?<width>\\d{2,5})x(?<height>\\d{2,5})[^\\\"'\\s]*\\.(?:jpg|jpeg|png|webp)",
@@ -884,35 +892,64 @@ public static class AppleQueueHelpers
     }
 
     private static string? FindArtistPortrait(JsonElement node, string artistId)
+        => node.ValueKind switch
+        {
+            JsonValueKind.Object => FindArtistPortraitInObject(node, artistId),
+            JsonValueKind.Array => FindArtistPortraitInArray(node, artistId),
+            _ => null
+        };
+
+    private static string? FindArtistPortraitInObject(JsonElement node, string artistId)
     {
-        if (node.ValueKind == JsonValueKind.Object)
+        var portrait = TryReadArtistPortrait(node, artistId);
+        if (!string.IsNullOrWhiteSpace(portrait))
         {
-            if (TryReadItunesString(node, "id") == artistId
-                && node.TryGetProperty("contentDescriptor", out var descriptor)
-                && TryReadItunesString(descriptor, "kind") == "artist")
+            return portrait;
+        }
+
+        foreach (var property in node.EnumerateObject())
+        {
+            portrait = FindArtistPortrait(property.Value, artistId);
+            if (!string.IsNullOrWhiteSpace(portrait))
             {
-                foreach (var property in new[] { "circleArtwork", "artwork" })
-                {
-                    if (!node.TryGetProperty(property, out var artwork)) continue;
-                    if (artwork.TryGetProperty("dictionary", out var dictionary)) artwork = dictionary;
-                    var url = TryReadItunesString(artwork, "url");
-                    if (!string.IsNullOrWhiteSpace(url)) return url;
-                }
-            }
-            foreach (var property in node.EnumerateObject())
-            {
-                var portrait = FindArtistPortrait(property.Value, artistId);
-                if (!string.IsNullOrWhiteSpace(portrait)) return portrait;
+                return portrait;
             }
         }
-        else if (node.ValueKind == JsonValueKind.Array)
+
+        return null;
+    }
+
+    private static string? TryReadArtistPortrait(JsonElement node, string artistId)
+    {
+        if (TryReadItunesString(node, "id") != artistId
+            || !node.TryGetProperty("contentDescriptor", out var descriptor)
+            || TryReadItunesString(descriptor, "kind") != "artist")
         {
-            foreach (var item in node.EnumerateArray())
+            return null;
+        }
+
+        foreach (var property in new[] { "circleArtwork", "artwork" })
+        {
+            if (!node.TryGetProperty(property, out var artwork)) continue;
+            if (artwork.TryGetProperty("dictionary", out var dictionary)) artwork = dictionary;
+            var url = TryReadItunesString(artwork, "url");
+            if (!string.IsNullOrWhiteSpace(url)) return url;
+        }
+
+        return null;
+    }
+
+    private static string? FindArtistPortraitInArray(JsonElement node, string artistId)
+    {
+        foreach (var item in node.EnumerateArray())
+        {
+            var portrait = FindArtistPortrait(item, artistId);
+            if (!string.IsNullOrWhiteSpace(portrait))
             {
-                var portrait = FindArtistPortrait(item, artistId);
-                if (!string.IsNullOrWhiteSpace(portrait)) return portrait;
+                return portrait;
             }
         }
+
         return null;
     }
 
@@ -1589,34 +1626,18 @@ public static class AppleQueueHelpers
         }
 
         Directory.CreateDirectory(outputDir);
-        var savedPaths = new List<string>(existingPaths);
         var stems = ResolveAnimatedArtworkStems(request);
         var outputFormats = ResolveAnimatedArtworkFormats(request.OutputFormats);
         var maxSizeBytes = ResolveAnimatedArtworkMaxSizeBytes(request);
-
-        if (request.SaveSquareVariant && !string.IsNullOrWhiteSpace(motion.SquareUrl))
-        {
-            savedPaths.AddRange(await SaveAnimatedArtworkVariantAsync(
-                motion.SquareUrl,
-                Path.Join(outputDir, stems.Square),
-                outputFormats,
-                maxSizeBytes,
-                request.Logger,
-                cancellationToken,
-                request.OverwriteExisting));
-        }
-
-        if (request.SaveTallVariant && !string.IsNullOrWhiteSpace(motion.TallUrl))
-        {
-            savedPaths.AddRange(await SaveAnimatedArtworkVariantAsync(
-                motion.TallUrl,
-                Path.Join(outputDir, stems.Tall),
-                outputFormats,
-                maxSizeBytes,
-                request.Logger,
-                cancellationToken,
-                request.OverwriteExisting));
-        }
+        var resolvedPaths = await SaveResolvedAnimatedArtworkVariantsAsync(
+            request,
+            motion,
+            stems,
+            outputFormats,
+            maxSizeBytes,
+            cancellationToken);
+        var savedPaths = new List<string>(existingPaths);
+        savedPaths.AddRange(resolvedPaths);
 
         var distinctSavedPaths = savedPaths
             .Where(static path => !string.IsNullOrWhiteSpace(path))
@@ -1646,7 +1667,7 @@ public static class AppleQueueHelpers
             return !IsValidAnimatedArtworkOutput(
                 path,
                 format,
-                ResolveAnimatedArtworkOutputMaxSizeBytes(request, path));
+                ResolveAnimatedArtworkOutputMaxSizeBytes(request));
         });
         return new AnimatedArtworkSaveResult(
             distinctSavedPaths,
@@ -1654,6 +1675,43 @@ public static class AppleQueueHelpers
             conversionFailed
                 ? "One or more requested animated artwork variants could not be converted."
                 : "Animated artwork was resolved and saved.");
+    }
+
+    private static async Task<List<string>> SaveResolvedAnimatedArtworkVariantsAsync(
+        AnimatedArtworkSaveRequest request,
+        AnimatedArtworkUrls motion,
+        (string Square, string Tall) stems,
+        IReadOnlyList<string> outputFormats,
+        long maxSizeBytes,
+        CancellationToken cancellationToken)
+    {
+        var savedPaths = new List<string>();
+        var outputDir = request.OutputDir;
+        if (request.SaveSquareVariant && !string.IsNullOrWhiteSpace(motion.SquareUrl))
+        {
+            savedPaths.AddRange(await SaveAnimatedArtworkVariantAsync(
+                motion.SquareUrl,
+                Path.Join(outputDir, stems.Square),
+                outputFormats,
+                maxSizeBytes,
+                request.Logger,
+                cancellationToken,
+                request.OverwriteExisting));
+        }
+
+        if (request.SaveTallVariant && !string.IsNullOrWhiteSpace(motion.TallUrl))
+        {
+            savedPaths.AddRange(await SaveAnimatedArtworkVariantAsync(
+                motion.TallUrl,
+                Path.Join(outputDir, stems.Tall),
+                outputFormats,
+                maxSizeBytes,
+                request.Logger,
+                cancellationToken,
+                request.OverwriteExisting));
+        }
+
+        return savedPaths;
     }
 
     private static async Task RegisterAnimatedArtworkArtifactsAsync(
@@ -1675,7 +1733,7 @@ public static class AppleQueueHelpers
                 return IsValidAnimatedArtworkOutput(
                     path,
                     format,
-                    ResolveAnimatedArtworkOutputMaxSizeBytes(request, path));
+                    ResolveAnimatedArtworkOutputMaxSizeBytes(request));
             })
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToArray();
@@ -1729,11 +1787,12 @@ public static class AppleQueueHelpers
         try
         {
             await AppleAnimatedArtworkCache.SaveStatusAsync(
-                cacheKey,
-                request.CollectionType,
-                request.CollectionId,
-                request.Storefront,
-                request.MaxResolution,
+                new AppleAnimatedArtworkCache.ArtworkCacheResource(
+                    cacheKey,
+                    request.CollectionType,
+                    request.CollectionId,
+                    request.Storefront,
+                    request.MaxResolution),
                 "conversion_failure",
                 TimeSpan.FromMinutes(15),
                 cancellationToken);
@@ -1798,15 +1857,12 @@ public static class AppleQueueHelpers
         var savedPaths = new List<string>();
         foreach (var variant in new[] { AnimatedArtworkSquareVariant, AnimatedArtworkTallVariant })
         {
-            var variantEnabled = variant == AnimatedArtworkSquareVariant
-                ? request.SaveSquareVariant
-                : request.SaveTallVariant;
-            if (!variantEnabled)
+            if (!IsAnimatedArtworkVariantEnabled(request, variant))
             {
                 continue;
             }
 
-            var outputBase = Path.Join(outputDir, variant == AnimatedArtworkSquareVariant ? stems.Square : stems.Tall);
+            var outputBase = Path.Join(outputDir, ResolveAnimatedArtworkVariantStem(variant, stems));
             if (request.RenameExistingArtwork)
             {
                 RenameRecognizedAnimatedArtworkFiles(
@@ -1819,39 +1875,12 @@ public static class AppleQueueHelpers
                     logger);
             }
 
-            var maxSizeBytes = ResolveAnimatedArtworkMaxSizeBytes(request);
-            var existingMp4 = $"{outputBase}.{AnimatedArtworkMp4}";
-            if (File.Exists(existingMp4))
-            {
-                if (IsValidAnimatedArtworkOutput(existingMp4, AnimatedArtworkMp4, 0))
-                {
-                    savedPaths.AddRange(await SaveAnimatedArtworkVariantAsync(
-                        existingMp4,
-                        outputBase,
-                        outputFormats,
-                        maxSizeBytes,
-                        logger,
-                        cancellationToken,
-                        overwrite: false));
-                }
-                else
-                {
-                    DeleteFileIfExists(existingMp4);
-                }
-            }
-
-            foreach (var format in outputFormats)
-            {
-                var existingOutput = $"{outputBase}.{format}";
-                if (IsValidAnimatedArtworkOutput(existingOutput, format, maxSizeBytes))
-                {
-                    savedPaths.Add(existingOutput);
-                }
-                else if (File.Exists(existingOutput))
-                {
-                    DeleteAnimatedArtworkOutput(existingOutput);
-                }
-            }
+            savedPaths.AddRange(await SaveExistingAnimatedArtworkVariantOutputsAsync(
+                outputBase,
+                outputFormats,
+                ResolveAnimatedArtworkMaxSizeBytes(request),
+                logger,
+                cancellationToken));
         }
 
         RemoveOldAnimatedArtworkFiles(request);
@@ -1859,6 +1888,58 @@ public static class AppleQueueHelpers
             .Where(static path => !string.IsNullOrWhiteSpace(path))
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToList();
+    }
+
+    private static bool IsAnimatedArtworkVariantEnabled(AnimatedArtworkSaveRequest request, string variant)
+        => variant == AnimatedArtworkSquareVariant
+            ? request.SaveSquareVariant
+            : request.SaveTallVariant;
+
+    private static string ResolveAnimatedArtworkVariantStem(string variant, (string Square, string Tall) stems)
+        => variant == AnimatedArtworkSquareVariant ? stems.Square : stems.Tall;
+
+    private static async Task<IReadOnlyList<string>> SaveExistingAnimatedArtworkVariantOutputsAsync(
+        string outputBase,
+        IReadOnlyList<string> outputFormats,
+        long maxSizeBytes,
+        ILogger logger,
+        CancellationToken cancellationToken)
+    {
+        var savedPaths = new List<string>();
+        var existingMp4 = $"{outputBase}.{AnimatedArtworkMp4}";
+        if (File.Exists(existingMp4))
+        {
+            if (IsValidAnimatedArtworkOutput(existingMp4, AnimatedArtworkMp4, 0))
+            {
+                savedPaths.AddRange(await SaveAnimatedArtworkVariantAsync(
+                    existingMp4,
+                    outputBase,
+                    outputFormats,
+                    maxSizeBytes,
+                    logger,
+                    cancellationToken,
+                    overwrite: false));
+            }
+            else
+            {
+                DeleteFileIfExists(existingMp4);
+            }
+        }
+
+        foreach (var format in outputFormats)
+        {
+            var existingOutput = $"{outputBase}.{format}";
+            if (IsValidAnimatedArtworkOutput(existingOutput, format, maxSizeBytes))
+            {
+                savedPaths.Add(existingOutput);
+            }
+            else if (File.Exists(existingOutput))
+            {
+                DeleteAnimatedArtworkOutput(existingOutput);
+            }
+        }
+
+        return savedPaths;
     }
 
     private static void RenameRecognizedAnimatedArtworkFiles(
@@ -1897,29 +1978,38 @@ public static class AppleQueueHelpers
                 continue;
             }
 
-            if (File.Exists(destinationPath))
-            {
-                if (FilesHaveSameContent(sourcePath, destinationPath)
-                    || overwriteExisting)
-                {
-                    if (overwriteExisting && !FilesHaveSameContent(sourcePath, destinationPath))
-                    {
-                        File.Copy(sourcePath, destinationPath, overwrite: true);
-                    }
+            RenameOrReplaceAnimatedArtworkFile(sourcePath, destinationPath, overwriteExisting, logger);
+        }
+    }
 
-                    File.Delete(sourcePath);
-                    continue;
+    private static void RenameOrReplaceAnimatedArtworkFile(
+        string sourcePath,
+        string destinationPath,
+        bool overwriteExisting,
+        ILogger logger)
+    {
+        if (File.Exists(destinationPath))
+        {
+            if (FilesHaveSameContent(sourcePath, destinationPath)
+                || overwriteExisting)
+            {
+                if (overwriteExisting && !FilesHaveSameContent(sourcePath, destinationPath))
+                {
+                    File.Copy(sourcePath, destinationPath, overwrite: true);
                 }
 
-                logger.LogWarning(
-                    "Animated artwork rename skipped because destination already exists: {SourcePath} -> {DestinationPath}",
-                    LogSanitizer.OneLine(sourcePath),
-                    LogSanitizer.OneLine(destinationPath));
-                continue;
+                File.Delete(sourcePath);
+                return;
             }
 
-            File.Move(sourcePath, destinationPath);
+            logger.LogWarning(
+                "Animated artwork rename skipped because destination already exists: {SourcePath} -> {DestinationPath}",
+                LogSanitizer.OneLine(sourcePath),
+                LogSanitizer.OneLine(destinationPath));
+            return;
         }
+
+        File.Move(sourcePath, destinationPath);
     }
 
     private static bool FilesHaveSameContent(string leftPath, string rightPath)
@@ -1945,7 +2035,7 @@ public static class AppleQueueHelpers
     private static long ResolveAnimatedArtworkMaxSizeBytes(AnimatedArtworkSaveRequest request)
         => (long)NormalizeAnimatedArtworkMaxSizeMb(request.MaxSizeMb) * 1024L * 1024L;
 
-    private static long ResolveAnimatedArtworkOutputMaxSizeBytes(AnimatedArtworkSaveRequest request, string path)
+    private static long ResolveAnimatedArtworkOutputMaxSizeBytes(AnimatedArtworkSaveRequest request)
         // Square and tall variants share the same configured size budget.
         => ResolveAnimatedArtworkMaxSizeBytes(request);
 
@@ -1953,7 +2043,7 @@ public static class AppleQueueHelpers
         => ResolveAnimatedArtworkFormats((settings.AnimatedArtworkFormats ?? string.Empty)
             .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries));
 
-    private static IReadOnlyList<string> ResolveAnimatedArtworkFormats(IReadOnlyCollection<string>? formats)
+    private static List<string> ResolveAnimatedArtworkFormats(IReadOnlyCollection<string>? formats)
     {
         var resolved = (formats ?? Array.Empty<string>())
             .Select(NormalizeAnimatedArtworkFormat)
@@ -1995,59 +2085,84 @@ public static class AppleQueueHelpers
         foreach (var format in outputFormats)
         {
             var outputPath = $"{outputPathWithoutExtension}.{format}";
-            if (File.Exists(outputPath) && !overwrite)
-            {
-                if (IsValidAnimatedArtworkOutput(outputPath, format, maxSizeBytes))
-                {
-                    DeleteAnimatedArtworkBudgetMarker(outputPath);
-                    savedPaths.Add(outputPath);
-                    continue;
-                }
-
-                DeleteAnimatedArtworkOutput(outputPath);
-            }
-
-            if (format.Equals(AnimatedArtworkMp4, StringComparison.OrdinalIgnoreCase)
-                && TryCopyAnimatedArtworkMp4(inputPath, outputPath, maxSizeBytes, logger, overwrite))
-            {
-                savedPaths.Add(outputPath);
-                continue;
-            }
-
-            if (overwrite && File.Exists(outputPath))
-            {
-                try
-                {
-                    File.Delete(outputPath);
-                    DeleteAnimatedArtworkBudgetMarker(outputPath);
-                }
-                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-                {
-                    logger.LogDebug(ex, "Animated artwork overwrite delete failed for {Path}.", LogSanitizer.OneLine(outputPath));
-                }
-            }
-
-            var converted = await RunAnimatedArtworkConversionCoalescedAsync(
+            var savedPath = await SaveAnimatedArtworkVariantFormatAsync(
                 inputPath,
                 outputPath,
                 format,
                 maxSizeBytes,
                 logger,
+                overwrite,
                 cancellationToken);
-            if (!string.IsNullOrWhiteSpace(converted))
+            if (!string.IsNullOrWhiteSpace(savedPath))
             {
-                if (IsValidAnimatedArtworkOutput(converted, format, maxSizeBytes))
-                {
-                    savedPaths.Add(converted);
-                }
-                else
-                {
-                    DeleteAnimatedArtworkOutput(converted);
-                }
+                savedPaths.Add(savedPath);
             }
         }
 
         return savedPaths;
+    }
+
+    private static async Task<string?> SaveAnimatedArtworkVariantFormatAsync(
+        string inputPath,
+        string outputPath,
+        string format,
+        long maxSizeBytes,
+        ILogger logger,
+        bool overwrite,
+        CancellationToken cancellationToken)
+    {
+        if (File.Exists(outputPath) && !overwrite)
+        {
+            if (IsValidAnimatedArtworkOutput(outputPath, format, maxSizeBytes))
+            {
+                DeleteAnimatedArtworkBudgetMarker(outputPath);
+                return outputPath;
+            }
+
+            DeleteAnimatedArtworkOutput(outputPath);
+        }
+
+        if (format.Equals(AnimatedArtworkMp4, StringComparison.OrdinalIgnoreCase)
+            && TryCopyAnimatedArtworkMp4(inputPath, outputPath, maxSizeBytes, logger, overwrite))
+        {
+            return outputPath;
+        }
+
+        if (overwrite && File.Exists(outputPath))
+        {
+            try
+            {
+                File.Delete(outputPath);
+                DeleteAnimatedArtworkBudgetMarker(outputPath);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                if (logger.IsEnabled(LogLevel.Debug))
+                {
+                    logger.LogDebug(ex, "Animated artwork overwrite delete failed for {Path}.", LogSanitizer.OneLine(outputPath));
+                }
+            }
+        }
+
+        var converted = await RunAnimatedArtworkConversionCoalescedAsync(
+            inputPath,
+            outputPath,
+            format,
+            maxSizeBytes,
+            logger,
+            cancellationToken);
+        if (string.IsNullOrWhiteSpace(converted))
+        {
+            return null;
+        }
+
+        if (IsValidAnimatedArtworkOutput(converted, format, maxSizeBytes))
+        {
+            return converted;
+        }
+
+        DeleteAnimatedArtworkOutput(converted);
+        return null;
     }
 
     private static bool TryCopyAnimatedArtworkMp4(
@@ -2078,11 +2193,14 @@ public static class AppleQueueHelpers
 
             if (maxSizeBytes > 0 && new FileInfo(inputPath).Length > maxSizeBytes)
             {
-                logger.LogInformation(
-                    "Animated artwork {Output} is {ActualBytes} bytes and exceeds the {BudgetBytes} byte budget.",
-                    LogSanitizer.OneLine(Path.GetFileName(outputPath)),
-                    new FileInfo(inputPath).Length,
-                    maxSizeBytes);
+                if (logger.IsEnabled(LogLevel.Information))
+                {
+                    logger.LogInformation(
+                        "Animated artwork {Output} is {ActualBytes} bytes and exceeds the {BudgetBytes} byte budget.",
+                        LogSanitizer.OneLine(Path.GetFileName(outputPath)),
+                        new FileInfo(inputPath).Length,
+                        maxSizeBytes);
+                }
                 return false;
             }
 
@@ -2107,8 +2225,8 @@ public static class AppleQueueHelpers
     {
         var lazy = AnimatedArtworkConversions.GetOrAdd(
             outputPath,
-            _ => new Lazy<Task<string?>>(
-                () => RunFfmpegAnimatedArtworkAsync(inputPath, outputPath, format, maxSizeBytes, logger, cancellationToken),
+            conversionOutputPath => new Lazy<Task<string?>>(
+                () => RunFfmpegAnimatedArtworkAsync(inputPath, conversionOutputPath, format, maxSizeBytes, logger, cancellationToken),
                 LazyThreadSafetyMode.ExecutionAndPublication));
         try
         {
@@ -2264,24 +2382,20 @@ public static class AppleQueueHelpers
             CacheArtworkValue(cacheKey, motion, TimeSpan.FromMinutes(30));
             try
             {
+                var resource = new AppleAnimatedArtworkCache.ArtworkCacheResource(
+                    cacheKey,
+                    collectionType,
+                    collectionId,
+                    storefront,
+                    maxResolution);
                 if (motion.NoArtwork)
                 {
-                    await AppleAnimatedArtworkCache.SaveNoArtworkAsync(
-                        cacheKey,
-                        collectionType,
-                        collectionId,
-                        storefront,
-                        maxResolution,
-                        cancellationToken);
+                    await AppleAnimatedArtworkCache.SaveNoArtworkAsync(resource, cancellationToken);
                 }
                 else
                 {
                     await AppleAnimatedArtworkCache.SaveResolvedAsync(
-                        cacheKey,
-                        collectionType,
-                        collectionId,
-                        storefront,
-                        maxResolution,
+                        resource,
                         motion.SquareUrl,
                         motion.TallUrl,
                         cancellationToken);
@@ -2609,24 +2723,6 @@ public static class AppleQueueHelpers
         });
     }
 
-    private static bool TryGetRelationshipsObject(JsonElement root, out JsonElement rel)
-    {
-        rel = default;
-        if (!root.TryGetProperty("data", out var dataArr) || dataArr.ValueKind != JsonValueKind.Array || dataArr.GetArrayLength() == 0)
-        {
-            return false;
-        }
-
-        var data = dataArr[0];
-        if (!data.TryGetProperty("relationships", out rel) || rel.ValueKind != JsonValueKind.Object)
-        {
-            rel = default;
-            return false;
-        }
-
-        return true;
-    }
-
     private static string? TryExtractNestedVideo(JsonElement attrs, string containerProperty, string nestedProperty)
     {
         if (!attrs.TryGetProperty(containerProperty, out var container) || container.ValueKind != JsonValueKind.Object)
@@ -2675,33 +2771,11 @@ public static class AppleQueueHelpers
 
             using (doc)
             {
-                if (!doc.RootElement.TryGetProperty("data", out var dataArr)
-                    || dataArr.ValueKind != JsonValueKind.Array
-                    || dataArr.GetArrayLength() == 0)
-                {
-                    return null;
-                }
-
-                var data = dataArr[0];
-                if (!data.TryGetProperty(AttributesKey, out var attrs) || attrs.ValueKind != JsonValueKind.Object)
-                {
-                    return null;
-                }
-
-                var (squareVideo, tallVideo) = ExtractMotionVideosFromAttributes(attrs);
-                if (string.IsNullOrWhiteSpace(squareVideo) && string.IsNullOrWhiteSpace(tallVideo))
-                {
-                    return new AnimatedArtworkUrls(null, null, NoArtwork: true);
-                }
-
-                var squareUrl = await ExtractMotionVariantAsync(httpClientFactory, squareVideo, request.MaxResolution, cancellationToken);
-                var tallUrl = await ExtractMotionVariantAsync(httpClientFactory, tallVideo, request.MaxResolution, cancellationToken);
-                if (string.IsNullOrWhiteSpace(squareUrl) && string.IsNullOrWhiteSpace(tallUrl))
-                {
-                    return null;
-                }
-
-                return new AnimatedArtworkUrls(squareUrl, tallUrl);
+                return await ResolveMotionFromCollectionDocumentAsync(
+                    doc,
+                    httpClientFactory,
+                    request.MaxResolution,
+                    cancellationToken);
             }
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
@@ -2717,11 +2791,12 @@ public static class AppleQueueHelpers
             try
             {
                 await AppleAnimatedArtworkCache.SaveStatusAsync(
-                    cacheKey,
-                    request.CollectionType,
-                    request.CollectionId,
-                    request.Storefront,
-                    request.MaxResolution,
+                    new AppleAnimatedArtworkCache.ArtworkCacheResource(
+                        cacheKey,
+                        request.CollectionType,
+                        request.CollectionId,
+                        request.Storefront,
+                        request.MaxResolution),
                     status,
                     lifetime,
                     cancellationToken);
@@ -2732,6 +2807,38 @@ public static class AppleQueueHelpers
             }
             return null;
         }
+    }
+
+    private static async Task<AnimatedArtworkUrls?> ResolveMotionFromCollectionDocumentAsync(
+        JsonDocument doc,
+        IHttpClientFactory httpClientFactory,
+        int maxResolution,
+        CancellationToken cancellationToken)
+    {
+        if (!doc.RootElement.TryGetProperty("data", out var dataArr)
+            || dataArr.ValueKind != JsonValueKind.Array
+            || dataArr.GetArrayLength() == 0)
+        {
+            return null;
+        }
+
+        var data = dataArr[0];
+        if (!data.TryGetProperty(AttributesKey, out var attrs) || attrs.ValueKind != JsonValueKind.Object)
+        {
+            return null;
+        }
+
+        var (squareVideo, tallVideo) = ExtractMotionVideosFromAttributes(attrs);
+        if (string.IsNullOrWhiteSpace(squareVideo) && string.IsNullOrWhiteSpace(tallVideo))
+        {
+            return new AnimatedArtworkUrls(null, null, NoArtwork: true);
+        }
+
+        var squareUrl = await ExtractMotionVariantAsync(httpClientFactory, squareVideo, maxResolution, cancellationToken);
+        var tallUrl = await ExtractMotionVariantAsync(httpClientFactory, tallVideo, maxResolution, cancellationToken);
+        return string.IsNullOrWhiteSpace(squareUrl) && string.IsNullOrWhiteSpace(tallUrl)
+            ? null
+            : new AnimatedArtworkUrls(squareUrl, tallUrl);
     }
 
     private static async Task<string?> ExtractMotionVariantAsync(
@@ -2818,10 +2925,7 @@ public static class AppleQueueHelpers
         var ladder = GetAnimatedArtworkEncodeLadder(format, maxSizeBytes);
         var probeContext = new AnimatedArtworkProbeContext(inputUrl, logger);
         var probesRemaining = AnimatedArtworkMaxEncodeProbes;
-        string? bestFittingPath = null;
-        var bestFittingLength = -1L;
-        string? bestEffortPath = null;
-        var bestEffortLength = long.MaxValue;
+        var candidates = new AnimatedArtworkProbeCandidates();
         try
         {
             for (var index = 0; index < ladder.Count && probesRemaining > 0; index++)
@@ -2832,93 +2936,25 @@ public static class AppleQueueHelpers
                     format,
                     ladder[index],
                     maxSizeBytes,
-                    logger,
-                    cancellationToken,
-                    probesRemaining);
+                    probesRemaining,
+                    cancellationToken);
                 probesRemaining -= probe.ProbeCount;
-
-                if (!string.IsNullOrWhiteSpace(probe.FittingPath))
-                {
-                    if (probe.FittingLength > bestFittingLength)
-                    {
-                        DeleteFileIfExists(bestFittingPath);
-                        bestFittingPath = probe.FittingPath;
-                        bestFittingLength = probe.FittingLength;
-                    }
-                    else
-                    {
-                        DeleteFileIfExists(probe.FittingPath);
-                    }
-                }
-
-                if (!string.IsNullOrWhiteSpace(probe.OversizePath))
-                {
-                    if (probe.OversizeLength < bestEffortLength)
-                    {
-                        DeleteFileIfExists(bestEffortPath);
-                        bestEffortPath = probe.OversizePath;
-                        bestEffortLength = probe.OversizeLength;
-                    }
-                    else
-                    {
-                        DeleteFileIfExists(probe.OversizePath);
-                    }
-                }
+                ConsiderAnimatedArtworkProbe(candidates, probe);
 
                 // The first geometry whose quality search fits the budget wins; the search
                 // already maximized the encoder quality for that geometry.
-                if (bestFittingPath != null)
+                if (candidates.BestFittingPath != null)
                 {
                     break;
                 }
             }
 
-            if (bestFittingPath == null && bestEffortPath == null)
-            {
-                return null;
-            }
-
-            if (File.Exists(outputPath))
-            {
-                if (IsValidAnimatedArtworkOutput(outputPath, format, maxSizeBytes))
-                {
-                    return outputPath;
-                }
-
-                DeleteAnimatedArtworkOutput(outputPath);
-                return null;
-            }
-
-            string chosenPath;
-            if (bestFittingPath != null)
-            {
-                chosenPath = bestFittingPath;
-                bestFittingPath = null;
-                DeleteAnimatedArtworkBudgetMarker(outputPath);
-                File.Move(chosenPath, outputPath);
-            }
-            else
-            {
-                // Best-effort: no encode step could satisfy the budget, so keep the closest
-                // attempt and record the budget it was produced against.
-                chosenPath = bestEffortPath!;
-                bestEffortPath = null;
-                logger.LogInformation(
-                    "Animated artwork {Output} could not be encoded within the {BudgetBytes} byte budget; keeping the closest attempt at {ActualBytes} bytes.",
-                    LogSanitizer.OneLine(Path.GetFileName(outputPath)),
-                    bestEffortLength,
-                    maxSizeBytes);
-                File.Move(chosenPath, outputPath);
-                WriteAnimatedArtworkBudgetMarker(outputPath, maxSizeBytes);
-            }
-
-            if (IsValidAnimatedArtworkOutput(outputPath, format, maxSizeBytes))
-            {
-                return outputPath;
-            }
-
-            DeleteAnimatedArtworkOutput(outputPath);
-            return null;
+            return FinalizeAnimatedArtworkConversion(
+                outputPath,
+                format,
+                maxSizeBytes,
+                candidates,
+                logger);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -2927,9 +2963,108 @@ public static class AppleQueueHelpers
         }
         finally
         {
-            DeleteFileIfExists(bestFittingPath);
-            DeleteFileIfExists(bestEffortPath);
+            DeleteFileIfExists(candidates.BestFittingPath);
+            DeleteFileIfExists(candidates.BestEffortPath);
         }
+    }
+
+    private sealed class AnimatedArtworkProbeCandidates
+    {
+        public string? BestFittingPath { get; set; }
+        public long BestFittingLength { get; set; } = -1L;
+        public string? BestEffortPath { get; set; }
+        public long BestEffortLength { get; set; } = long.MaxValue;
+    }
+
+    private static void ConsiderAnimatedArtworkProbe(
+        AnimatedArtworkProbeCandidates candidates,
+        AnimatedArtworkRungEncodeResult probe)
+    {
+        if (!string.IsNullOrWhiteSpace(probe.FittingPath))
+        {
+            var bestFittingLength = candidates.BestFittingLength;
+            if (probe.FittingLength > bestFittingLength)
+            {
+                DeleteFileIfExists(candidates.BestFittingPath);
+                candidates.BestFittingPath = probe.FittingPath;
+                candidates.BestFittingLength = probe.FittingLength;
+            }
+            else
+            {
+                DeleteFileIfExists(probe.FittingPath);
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(probe.OversizePath))
+        {
+            var bestEffortLength = candidates.BestEffortLength;
+            if (probe.OversizeLength < bestEffortLength)
+            {
+                DeleteFileIfExists(candidates.BestEffortPath);
+                candidates.BestEffortPath = probe.OversizePath;
+                candidates.BestEffortLength = probe.OversizeLength;
+            }
+            else
+            {
+                DeleteFileIfExists(probe.OversizePath);
+            }
+        }
+    }
+
+    private static string? FinalizeAnimatedArtworkConversion(
+        string outputPath,
+        string format,
+        long maxSizeBytes,
+        AnimatedArtworkProbeCandidates candidates,
+        ILogger logger)
+    {
+        var chosenPath = candidates.BestFittingPath ?? candidates.BestEffortPath;
+        if (chosenPath == null)
+        {
+            return null;
+        }
+
+        if (File.Exists(outputPath))
+        {
+            if (IsValidAnimatedArtworkOutput(outputPath, format, maxSizeBytes))
+            {
+                return outputPath;
+            }
+
+            DeleteAnimatedArtworkOutput(outputPath);
+            return null;
+        }
+
+        if (candidates.BestFittingPath != null)
+        {
+            candidates.BestFittingPath = null;
+            DeleteAnimatedArtworkBudgetMarker(outputPath);
+            File.Move(chosenPath, outputPath);
+        }
+        else
+        {
+            // Best-effort: no encode step could satisfy the budget, so keep the closest
+            // attempt and record the budget it was produced against.
+            candidates.BestEffortPath = null;
+            if (logger.IsEnabled(LogLevel.Information))
+            {
+                logger.LogInformation(
+                    "Animated artwork {Output} could not be encoded within the {BudgetBytes} byte budget; keeping the closest attempt at {ActualBytes} bytes.",
+                    LogSanitizer.OneLine(Path.GetFileName(outputPath)),
+                    candidates.BestEffortLength,
+                    maxSizeBytes);
+            }
+            File.Move(chosenPath, outputPath);
+            WriteAnimatedArtworkBudgetMarker(outputPath, maxSizeBytes);
+        }
+
+        if (IsValidAnimatedArtworkOutput(outputPath, format, maxSizeBytes))
+        {
+            return outputPath;
+        }
+
+        DeleteAnimatedArtworkOutput(outputPath);
+        return null;
     }
 
     private static void DeleteFileIfExists(string? path)
@@ -3051,52 +3186,54 @@ public static class AppleQueueHelpers
 
     private static bool IsLikelyMp4Container(string path)
     {
-        try
-        {
-            if (IsHlsManifestFile(path))
-            {
-                return false;
-            }
-
-            Span<byte> buffer = stackalloc byte[12];
-            using var stream = File.OpenRead(path);
-            var read = stream.Read(buffer);
-            if (read < 12)
-            {
-                return false;
-            }
-
-            return buffer[4] == (byte)'f'
-                && buffer[5] == (byte)'t'
-                && buffer[6] == (byte)'y'
-                && buffer[7] == (byte)'p';
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        if (IsHlsManifestFile(path) || !TryReadFileHeader(path, 12, out var header))
         {
             return false;
         }
+
+        return header[4] == (byte)'f'
+            && header[5] == (byte)'t'
+            && header[6] == (byte)'y'
+            && header[7] == (byte)'p';
     }
 
     private static bool IsLikelyWebp(string path)
     {
+        if (!TryReadFileHeader(path, 12, out var header))
+        {
+            return false;
+        }
+
+        return header[0] == (byte)'R'
+            && header[1] == (byte)'I'
+            && header[2] == (byte)'F'
+            && header[3] == (byte)'F'
+            && header[8] == (byte)'W'
+            && header[9] == (byte)'E'
+            && header[10] == (byte)'B'
+            && header[11] == (byte)'P';
+    }
+
+    private static bool IsLikelyGif(string path)
+    {
+        if (!TryReadFileHeader(path, 6, out var header))
+        {
+            return false;
+        }
+
+        var signature = System.Text.Encoding.ASCII.GetString(header);
+        return signature.Equals("GIF87a", StringComparison.Ordinal)
+            || signature.Equals("GIF89a", StringComparison.Ordinal);
+    }
+
+    private static bool TryReadFileHeader(string path, int length, out byte[] header)
+    {
+        header = new byte[length];
         try
         {
-            Span<byte> buffer = stackalloc byte[12];
             using var stream = File.OpenRead(path);
-            var read = stream.Read(buffer);
-            if (read < 12)
-            {
-                return false;
-            }
-
-            return buffer[0] == (byte)'R'
-                && buffer[1] == (byte)'I'
-                && buffer[2] == (byte)'F'
-                && buffer[3] == (byte)'F'
-                && buffer[8] == (byte)'W'
-                && buffer[9] == (byte)'E'
-                && buffer[10] == (byte)'B'
-                && buffer[11] == (byte)'P';
+            var read = stream.Read(header);
+            return read >= length;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
         {
@@ -3104,26 +3241,31 @@ public static class AppleQueueHelpers
         }
     }
 
-    private static bool IsLikelyGif(string path)
+    private static ProcessStartInfo CreateAnimatedArtworkFfmpegStartInfo(string inputUrl)
     {
-        try
+        var startInfo = new ProcessStartInfo
         {
-            Span<byte> buffer = stackalloc byte[6];
-            using var stream = File.OpenRead(path);
-            var read = stream.Read(buffer);
-            if (read < 6)
-            {
-                return false;
-            }
-
-            var header = System.Text.Encoding.ASCII.GetString(buffer);
-            return header.Equals("GIF87a", StringComparison.Ordinal)
-                || header.Equals("GIF89a", StringComparison.Ordinal);
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
-        {
-            return false;
-        }
+            FileName = FfmpegExecutable,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+            CreateNoWindow = true
+        };
+        startInfo.ArgumentList.Add("-loglevel");
+        startInfo.ArgumentList.Add("error");
+        startInfo.ArgumentList.Add("-nostdin");
+        startInfo.ArgumentList.Add("-threads");
+        startInfo.ArgumentList.Add("1");
+        startInfo.ArgumentList.Add("-y");
+        startInfo.ArgumentList.Add("-i");
+        startInfo.ArgumentList.Add(inputUrl);
+        startInfo.ArgumentList.Add("-t");
+        startInfo.ArgumentList.Add(AnimatedArtworkEncodeDurationSeconds.ToString(CultureInfo.InvariantCulture));
+        startInfo.ArgumentList.Add("-map");
+        startInfo.ArgumentList.Add("0:v:0");
+        startInfo.ArgumentList.Add("-sn");
+        startInfo.ArgumentList.Add("-dn");
+        return startInfo;
     }
 
     private sealed record AnimatedArtworkRungEncodeResult(
@@ -3144,9 +3286,8 @@ public static class AppleQueueHelpers
         string format,
         AnimatedArtworkEncodeRung rung,
         long maxSizeBytes,
-        ILogger logger,
-        CancellationToken cancellationToken,
-        int probeBudget)
+        int probeBudget,
+        CancellationToken cancellationToken)
     {
         var probes = 0;
 
@@ -3155,75 +3296,97 @@ public static class AppleQueueHelpers
         {
             // Stream-copy rung: a single probe, there is no quality knob to search.
             var (copyPath, copyLength) = await EncodeAnimatedArtworkProbeAsync(
-                probeContext, outputPath, format, rung, logger, cancellationToken);
+                probeContext, outputPath, format, rung, cancellationToken);
             probes++;
             return ClassifyAnimatedArtworkProbe(copyPath, copyLength, maxSizeBytes, probes);
         }
 
-        if (format.Equals(AnimatedArtworkMp4, StringComparison.OrdinalIgnoreCase))
+        return format.Equals(AnimatedArtworkMp4, StringComparison.OrdinalIgnoreCase)
+            ? await EncodeMp4AnimatedArtworkRungAsync(
+                probeContext, outputPath, rung, maxSizeBytes, probeBudget, cancellationToken)
+            : await EncodeQualityAnimatedArtworkRungAsync(
+                probeContext, outputPath, format, rung, maxSizeBytes, probeBudget, cancellationToken);
+    }
+
+    private static async Task<AnimatedArtworkRungEncodeResult> EncodeMp4AnimatedArtworkRungAsync(
+        AnimatedArtworkProbeContext probeContext,
+        string outputPath,
+        AnimatedArtworkEncodeRung rung,
+        long maxSizeBytes,
+        int probeBudget,
+        CancellationToken cancellationToken)
+    {
+        // Larger CRF values produce smaller files, so search upward from the best CRF.
+        var probes = 0;
+        var crfBest = rung.Quality;
+        var crfSmallest = rung.Quality + AnimatedArtworkMp4CrfSpan;
+        var (bestPath, bestLength) = await EncodeAnimatedArtworkProbeAsync(
+            probeContext, outputPath, AnimatedArtworkMp4, rung, cancellationToken);
+        probes++;
+        if (bestPath != null && (maxSizeBytes <= 0 || bestLength <= maxSizeBytes))
         {
-            // Larger CRF values produce smaller files, so search upward from the best CRF.
-            var crfBest = rung.Quality;
-            var crfSmallest = rung.Quality + AnimatedArtworkMp4CrfSpan;
-            var (bestPath, bestLength) = await EncodeAnimatedArtworkProbeAsync(
-                probeContext, outputPath, format, rung, logger, cancellationToken);
-            probes++;
-            if (bestPath != null && (maxSizeBytes <= 0 || bestLength <= maxSizeBytes))
-            {
-                return new AnimatedArtworkRungEncodeResult(bestPath, bestLength, null, 0, probes);
-            }
-
-            var (floorPath, floorLength) = await EncodeAnimatedArtworkProbeAsync(
-                probeContext, outputPath, format, rung with { Quality = crfSmallest }, logger, cancellationToken);
-            probes++;
-            if (floorPath == null || floorLength > maxSizeBytes)
-            {
-                return OversizeAnimatedArtworkProbes(
-                    PickSmallerProbe(bestPath, bestLength, floorPath, floorLength),
-                    bestPath, floorPath, probes);
-            }
-
-            var lo = crfBest;
-            var hi = crfSmallest;
-            while (hi - lo > AnimatedArtworkMp4CrfGranularity && probes < probeBudget)
-            {
-                var mid = lo + (hi - lo) / 2;
-                var (midPath, midLength) = await EncodeAnimatedArtworkProbeAsync(
-                    probeContext, outputPath, format, rung with { Quality = mid }, logger, cancellationToken);
-                probes++;
-                if (midPath != null && midLength <= maxSizeBytes)
-                {
-                    DeleteFileIfExists(floorPath);
-                    floorPath = midPath;
-                    floorLength = midLength;
-                    hi = mid;
-                }
-                else
-                {
-                    DeleteFileIfExists(midPath);
-                    lo = mid;
-                }
-            }
-
-            return new AnimatedArtworkRungEncodeResult(floorPath, floorLength, null, 0, probes);
+            return new AnimatedArtworkRungEncodeResult(bestPath, bestLength, null, 0, probes);
         }
 
+        var (floorPath, floorLength) = await EncodeAnimatedArtworkProbeAsync(
+            probeContext, outputPath, AnimatedArtworkMp4, rung with { Quality = crfSmallest }, cancellationToken);
+        probes++;
+        if (floorPath == null || floorLength > maxSizeBytes)
+        {
+            return OversizeAnimatedArtworkProbes(
+                PickSmallerProbe(bestPath, bestLength, floorPath, floorLength),
+                bestPath, floorPath, probes);
+        }
+
+        var lo = crfBest;
+        var hi = crfSmallest;
+        while (hi - lo > AnimatedArtworkMp4CrfGranularity && probes < probeBudget)
+        {
+            var mid = lo + (hi - lo) / 2;
+            var (midPath, midLength) = await EncodeAnimatedArtworkProbeAsync(
+                probeContext, outputPath, AnimatedArtworkMp4, rung with { Quality = mid }, cancellationToken);
+            probes++;
+            if (midPath != null && midLength <= maxSizeBytes)
+            {
+                DeleteFileIfExists(floorPath);
+                floorPath = midPath;
+                floorLength = midLength;
+                hi = mid;
+            }
+            else
+            {
+                DeleteFileIfExists(midPath);
+                lo = mid;
+            }
+        }
+
+        return new AnimatedArtworkRungEncodeResult(floorPath, floorLength, null, 0, probes);
+    }
+
+    private static async Task<AnimatedArtworkRungEncodeResult> EncodeQualityAnimatedArtworkRungAsync(
+        AnimatedArtworkProbeContext probeContext,
+        string outputPath,
+        string format,
+        AnimatedArtworkEncodeRung rung,
+        long maxSizeBytes,
+        int probeBudget,
+        CancellationToken cancellationToken)
+    {
+        var probes = 0;
         var isWebp = format.Equals(AnimatedArtworkWebp, StringComparison.OrdinalIgnoreCase);
-        var knobTop = isWebp ? rung.Quality : rung.Fps;
-        var knobFloor = isWebp ? AnimatedArtworkWebpQualityFloor : AnimatedArtworkGifFpsFloor;
-        var granularity = isWebp ? AnimatedArtworkWebpQualityGranularity : AnimatedArtworkGifFpsGranularity;
+        var (knobTop, knobFloor, granularity) = ResolveAnimatedArtworkQualityKnob(isWebp, rung);
 
         var (topPath, topLength) = await EncodeAnimatedArtworkProbeAsync(
-            probeContext, outputPath, format, rung, logger, cancellationToken);
+            probeContext, outputPath, format, rung, cancellationToken);
         probes++;
         if (topPath != null && (maxSizeBytes <= 0 || topLength <= maxSizeBytes))
         {
             return new AnimatedArtworkRungEncodeResult(topPath, topLength, null, 0, probes);
         }
 
-        var floorRung = isWebp ? rung with { Quality = knobFloor } : rung with { Fps = knobFloor };
+        var floorRung = CreateAnimatedArtworkQualityRung(isWebp, rung, knobFloor);
         var (bottomPath, bottomLength) = await EncodeAnimatedArtworkProbeAsync(
-            probeContext, outputPath, format, floorRung, logger, cancellationToken);
+            probeContext, outputPath, format, floorRung, cancellationToken);
         probes++;
         if (bottomPath == null || bottomLength > maxSizeBytes)
         {
@@ -3241,9 +3404,9 @@ public static class AppleQueueHelpers
         while (high - low > granularity && probes < probeBudget)
         {
             var mid = low + (high - low) / 2;
-            var midRung = isWebp ? rung with { Quality = mid } : rung with { Fps = mid };
+            var midRung = CreateAnimatedArtworkQualityRung(isWebp, rung, mid);
             var (midPath, midLength) = await EncodeAnimatedArtworkProbeAsync(
-                probeContext, outputPath, format, midRung, logger, cancellationToken);
+                probeContext, outputPath, format, midRung, cancellationToken);
             probes++;
             if (midPath != null && midLength <= maxSizeBytes)
             {
@@ -3261,6 +3424,19 @@ public static class AppleQueueHelpers
 
         return new AnimatedArtworkRungEncodeResult(fittingPath, fittingLength, null, 0, probes);
     }
+
+    private static (int Top, int Floor, int Granularity) ResolveAnimatedArtworkQualityKnob(
+        bool isWebp,
+        AnimatedArtworkEncodeRung rung)
+        => isWebp
+            ? (rung.Quality, AnimatedArtworkWebpQualityFloor, AnimatedArtworkWebpQualityGranularity)
+            : (rung.Fps, AnimatedArtworkGifFpsFloor, AnimatedArtworkGifFpsGranularity);
+
+    private static AnimatedArtworkEncodeRung CreateAnimatedArtworkQualityRung(
+        bool isWebp,
+        AnimatedArtworkEncodeRung rung,
+        int value)
+        => isWebp ? rung with { Quality = value } : rung with { Fps = value };
 
     private static AnimatedArtworkRungEncodeResult OversizeAnimatedArtworkProbes(
         (string? Path, long Length) chosen,
@@ -3286,19 +3462,18 @@ public static class AppleQueueHelpers
         string outputPath,
         string format,
         AnimatedArtworkEncodeRung rung,
-        ILogger logger,
         CancellationToken cancellationToken)
     {
         var candidatePath = Path.Join(
             Path.GetDirectoryName(outputPath) ?? Path.GetTempPath(),
             $".{Path.GetFileNameWithoutExtension(outputPath)}.{Guid.NewGuid():N}.tmp{Path.GetExtension(outputPath)}");
-        var probeSource = await probeContext.ResolveSourceAsync(cancellationToken);
+        var probeSource = await probeContext.ResolveSourceAsync();
         var length = await RunSingleAnimatedArtworkEncodeAsync(
             probeSource,
             candidatePath,
             format,
             rung,
-            logger,
+            probeContext.Logger,
             cancellationToken);
         if (length <= 0)
         {
@@ -3314,11 +3489,19 @@ public static class AppleQueueHelpers
         long length,
         long maxSizeBytes,
         int probes)
-        => path == null
-            ? new AnimatedArtworkRungEncodeResult(null, 0, null, 0, probes)
-            : maxSizeBytes <= 0 || length <= maxSizeBytes
-                ? new AnimatedArtworkRungEncodeResult(path, length, null, 0, probes)
-                : new AnimatedArtworkRungEncodeResult(null, 0, path, length, probes);
+    {
+        if (path == null)
+        {
+            return new AnimatedArtworkRungEncodeResult(null, 0, null, 0, probes);
+        }
+
+        if (maxSizeBytes <= 0 || length <= maxSizeBytes)
+        {
+            return new AnimatedArtworkRungEncodeResult(path, length, null, 0, probes);
+        }
+
+        return new AnimatedArtworkRungEncodeResult(null, 0, path, length, probes);
+    }
 
     private static (string? Path, long Length) PickSmallerProbe(
         string? firstPath,
@@ -3347,14 +3530,24 @@ public static class AppleQueueHelpers
     /// intermediate so repeated probes never re-fetch/re-decode the source. The intermediate
     /// is shared process-wide across formats working from the same source.
     /// </summary>
-    private sealed class AnimatedArtworkProbeContext(string inputUrl, ILogger logger)
+    private sealed class AnimatedArtworkProbeContext
     {
+        private readonly string _inputUrl;
+        private readonly ILogger _logger;
         private int _probes;
         private bool _intermediateFailed;
 
-        public async Task<string> ResolveSourceAsync(CancellationToken cancellationToken)
+        public AnimatedArtworkProbeContext(string inputUrl, ILogger logger)
         {
-            var existing = TryGetAnimatedArtworkIntermediate(inputUrl);
+            _inputUrl = inputUrl;
+            _logger = logger;
+        }
+
+        public ILogger Logger => _logger;
+
+        public async Task<string> ResolveSourceAsync()
+        {
+            var existing = TryGetAnimatedArtworkIntermediate(_inputUrl);
             if (existing != null)
             {
                 return existing;
@@ -3364,151 +3557,136 @@ public static class AppleQueueHelpers
                 || _intermediateFailed
                 || string.IsNullOrWhiteSpace(FfmpegExecutable))
             {
-                return inputUrl;
+                return _inputUrl;
             }
 
-            var created = await GetOrCreateAnimatedArtworkIntermediateAsync(inputUrl, logger, cancellationToken);
+            var created = await GetOrCreateAnimatedArtworkIntermediateAsync();
             if (created == null || !File.Exists(created.Path))
             {
                 _intermediateFailed = true;
-                return inputUrl;
+                return _inputUrl;
             }
 
             return created.Path;
         }
-    }
 
-    private static string? TryGetAnimatedArtworkIntermediate(string inputUrl)
-    {
-        if (!AnimatedArtworkIntermediates.TryGetValue(inputUrl, out var lazy)
-            || !lazy.Value.IsCompletedSuccessfully)
+        private static string? TryGetAnimatedArtworkIntermediate(string inputUrl)
         {
-            return null;
+            if (!AnimatedArtworkIntermediates.TryGetValue(inputUrl, out var lazy)
+                || !lazy.Value.IsCompletedSuccessfully)
+            {
+                return null;
+            }
+
+            var entry = lazy.Value.Result;
+            return entry != null && File.Exists(entry.Path) ? entry.Path : null;
         }
 
-        var entry = lazy.Value.Result;
-        return entry != null && File.Exists(entry.Path) ? entry.Path : null;
-    }
-
-    private static async Task<AnimatedArtworkIntermediateEntry?> GetOrCreateAnimatedArtworkIntermediateAsync(
-        string inputUrl,
-        ILogger logger,
-        CancellationToken cancellationToken)
-    {
-        var lazy = AnimatedArtworkIntermediates.GetOrAdd(
-            inputUrl,
-            _ => new Lazy<Task<AnimatedArtworkIntermediateEntry?>>(
-                () => CreateAnimatedArtworkIntermediateAsync(inputUrl, logger),
-                LazyThreadSafetyMode.ExecutionAndPublication));
-        return await lazy.Value;
-    }
-
-    private static async Task<AnimatedArtworkIntermediateEntry?> CreateAnimatedArtworkIntermediateAsync(
-        string inputUrl,
-        ILogger logger)
-    {
-        try
+        private async Task<AnimatedArtworkIntermediateEntry?> GetOrCreateAnimatedArtworkIntermediateAsync()
         {
-            var hash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
-                System.Text.Encoding.UTF8.GetBytes(inputUrl)));
-            var intermediatePath = Path.Join(
-                Path.GetTempPath(),
-                $".deezspotag-motion-{hash[..24]}.mp4");
-            DeleteFileIfExists(intermediatePath);
+            var lazy = AnimatedArtworkIntermediates.GetOrAdd(
+                _inputUrl,
+                _ => new Lazy<Task<AnimatedArtworkIntermediateEntry?>>(
+                    () => CreateAnimatedArtworkIntermediateAsync(),
+                    LazyThreadSafetyMode.ExecutionAndPublication));
+            return await lazy.Value;
+        }
 
-            var startInfo = new ProcessStartInfo
-            {
-                FileName = FfmpegExecutable,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                UseShellExecute = false,
-                CreateNoWindow = true
-            };
-            startInfo.ArgumentList.Add("-loglevel");
-            startInfo.ArgumentList.Add("error");
-            startInfo.ArgumentList.Add("-nostdin");
-            startInfo.ArgumentList.Add("-threads");
-            startInfo.ArgumentList.Add("1");
-            startInfo.ArgumentList.Add("-y");
-            startInfo.ArgumentList.Add("-i");
-            startInfo.ArgumentList.Add(inputUrl);
-            startInfo.ArgumentList.Add("-t");
-            startInfo.ArgumentList.Add(AnimatedArtworkEncodeDurationSeconds.ToString(CultureInfo.InvariantCulture));
-            startInfo.ArgumentList.Add("-map");
-            startInfo.ArgumentList.Add("0:v:0");
-            startInfo.ArgumentList.Add("-sn");
-            startInfo.ArgumentList.Add("-dn");
-            startInfo.ArgumentList.Add("-an");
-            startInfo.ArgumentList.Add("-c:v");
-            startInfo.ArgumentList.Add("libx264");
-            startInfo.ArgumentList.Add("-preset");
-            startInfo.ArgumentList.Add("veryfast");
-            startInfo.ArgumentList.Add("-crf");
-            startInfo.ArgumentList.Add(AnimatedArtworkIntermediateCrf.ToString(CultureInfo.InvariantCulture));
-            startInfo.ArgumentList.Add("-pix_fmt");
-            startInfo.ArgumentList.Add("yuv420p");
-            startInfo.ArgumentList.Add(intermediatePath);
-
-            await AnimatedArtworkFfmpegGate.WaitAsync();
-            AnimatedArtworkIntermediateEntry? entry;
+        private async Task<AnimatedArtworkIntermediateEntry?> CreateAnimatedArtworkIntermediateAsync()
+        {
             try
             {
-                var result = await RunAnimatedArtworkFfmpegProcessAsync(
-                    startInfo,
-                    logger,
-                    CancellationToken.None,
-                    "animated artwork probe-source intermediate");
-                if (!result.Started
-                    || result.TimedOut
-                    || result.ExitCode != 0
-                    || !File.Exists(intermediatePath)
-                    || new FileInfo(intermediatePath).Length <= 0)
+                var hash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
+                    System.Text.Encoding.UTF8.GetBytes(_inputUrl)));
+                var intermediatePath = Path.Join(
+                    Path.GetTempPath(),
+                    $".deezspotag-motion-{hash[..24]}.mp4");
+                DeleteFileIfExists(intermediatePath);
+
+                var startInfo = CreateAnimatedArtworkFfmpegStartInfo(_inputUrl);
+                startInfo.ArgumentList.Add("-an");
+                startInfo.ArgumentList.Add("-c:v");
+                startInfo.ArgumentList.Add("libx264");
+                startInfo.ArgumentList.Add("-preset");
+                startInfo.ArgumentList.Add("veryfast");
+                startInfo.ArgumentList.Add("-crf");
+                startInfo.ArgumentList.Add(AnimatedArtworkIntermediateCrf.ToString(CultureInfo.InvariantCulture));
+                startInfo.ArgumentList.Add("-pix_fmt");
+                startInfo.ArgumentList.Add("yuv420p");
+                startInfo.ArgumentList.Add(intermediatePath);
+
+                await AnimatedArtworkFfmpegGate.WaitAsync();
+                AnimatedArtworkIntermediateEntry? entry;
+                try
                 {
-                    DeleteFileIfExists(intermediatePath);
-                    logger.LogDebug("Animated artwork probe-source intermediate was not created.");
-                    return null;
+                    var result = await RunAnimatedArtworkFfmpegProcessAsync(
+                        startInfo,
+                        _logger,
+                        "animated artwork probe-source intermediate",
+                        CancellationToken.None);
+                    if (!result.Started
+                        || result.TimedOut
+                        || result.ExitCode != 0
+                        || !File.Exists(intermediatePath)
+                        || new FileInfo(intermediatePath).Length <= 0)
+                    {
+                        DeleteFileIfExists(intermediatePath);
+                        _logger.LogDebug("Animated artwork probe-source intermediate was not created.");
+                        return null;
+                    }
+
+                    entry = new AnimatedArtworkIntermediateEntry(intermediatePath, DateTimeOffset.UtcNow);
+                }
+                finally
+                {
+                    AnimatedArtworkFfmpegGate.Release();
                 }
 
-                entry = new AnimatedArtworkIntermediateEntry(intermediatePath, DateTimeOffset.UtcNow);
+                EvictAnimatedArtworkIntermediates();
+                return entry;
             }
-            finally
+            catch (Exception ex) when (ex is not OperationCanceledException)
             {
-                AnimatedArtworkFfmpegGate.Release();
+                _logger.LogDebug(ex, "Animated artwork probe-source intermediate creation failed.");
+                return null;
             }
-
-            EvictAnimatedArtworkIntermediates();
-            return entry;
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
-        {
-            logger.LogDebug(ex, "Animated artwork probe-source intermediate creation failed.");
-            return null;
-        }
-    }
 
-    private static void EvictAnimatedArtworkIntermediates()
-    {
-        lock (AnimatedArtworkIntermediateLock)
+        private static void EvictAnimatedArtworkIntermediates()
         {
-            while (AnimatedArtworkIntermediates.Count > AnimatedArtworkMaxIntermediateEntries)
+            lock (AnimatedArtworkIntermediateLock)
             {
-                var oldestKey = AnimatedArtworkIntermediates
-                    .Where(static pair => pair.Value.IsValueCreated
-                        && pair.Value.Value.IsCompletedSuccessfully
-                        && pair.Value.Value.Result != null)
-                    .OrderBy(static pair => pair.Value.Value.Result!.CreatedUtc)
-                    .Select(static pair => (KeyValuePair<string, Lazy<Task<AnimatedArtworkIntermediateEntry?>>>?)pair)
-                    .FirstOrDefault();
-                if (oldestKey == null)
+                while (AnimatedArtworkIntermediates.Count > AnimatedArtworkMaxIntermediateEntries)
                 {
-                    break;
-                }
+                    KeyValuePair<string, Lazy<Task<AnimatedArtworkIntermediateEntry?>>>? oldestKey = null;
+                    AnimatedArtworkIntermediateEntry? oldestEntry = null;
+                    foreach (var pair in AnimatedArtworkIntermediates)
+                    {
+                        if (!pair.Value.IsValueCreated
+                            || !pair.Value.Value.IsCompletedSuccessfully
+                            || pair.Value.Value.Result is not { } entry)
+                        {
+                            continue;
+                        }
 
-                if (AnimatedArtworkIntermediates.TryRemove(oldestKey.Value.Key, out var removed)
-                    && removed.Value.IsCompletedSuccessfully
-                    && removed.Value.Result != null)
-                {
-                    DeleteFileIfExists(removed.Value.Result.Path);
+                        if (oldestEntry == null || entry.CreatedUtc < oldestEntry.CreatedUtc)
+                        {
+                            oldestKey = pair;
+                            oldestEntry = entry;
+                        }
+                    }
+
+                    if (oldestKey == null)
+                    {
+                        break;
+                    }
+
+                    if (AnimatedArtworkIntermediates.TryRemove(oldestKey.Value.Key, out var removed)
+                        && removed.Value.IsCompletedSuccessfully
+                        && removed.Value.Result != null)
+                    {
+                        DeleteFileIfExists(removed.Value.Result.Path);
+                    }
                 }
             }
         }
@@ -3547,28 +3725,7 @@ public static class AppleQueueHelpers
         ILogger logger,
         CancellationToken cancellationToken)
     {
-        var startInfo = new ProcessStartInfo
-        {
-            FileName = FfmpegExecutable,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            UseShellExecute = false,
-            CreateNoWindow = true
-        };
-        startInfo.ArgumentList.Add("-loglevel");
-        startInfo.ArgumentList.Add("error");
-        startInfo.ArgumentList.Add("-nostdin");
-        startInfo.ArgumentList.Add("-threads");
-        startInfo.ArgumentList.Add("1");
-        startInfo.ArgumentList.Add("-y");
-        startInfo.ArgumentList.Add("-i");
-        startInfo.ArgumentList.Add(inputUrl);
-        startInfo.ArgumentList.Add("-t");
-        startInfo.ArgumentList.Add(AnimatedArtworkEncodeDurationSeconds.ToString(CultureInfo.InvariantCulture));
-        startInfo.ArgumentList.Add("-map");
-        startInfo.ArgumentList.Add("0:v:0");
-        startInfo.ArgumentList.Add("-sn");
-        startInfo.ArgumentList.Add("-dn");
+        var startInfo = CreateAnimatedArtworkFfmpegStartInfo(inputUrl);
         AddAnimatedArtworkFfmpegArguments(startInfo, format, rung);
         if (rung.Fps > 0)
         {
@@ -3582,8 +3739,8 @@ public static class AppleQueueHelpers
         var result = await RunAnimatedArtworkFfmpegProcessAsync(
             startInfo,
             logger,
-            cancellationToken,
-            $"format {format} at width {rung.MaxWidth}");
+            $"format {format} at width {rung.MaxWidth}",
+            cancellationToken);
         if (!result.Started || result.TimedOut)
         {
             DeleteFileIfExists(temporaryPath);
@@ -3592,11 +3749,14 @@ public static class AppleQueueHelpers
 
         if (result.ExitCode != 0)
         {
-            logger.LogDebug(
-                "ffmpeg animated artwork encode failed for {Format} at width {MaxWidth}: {Error}",
-                format,
-                rung.MaxWidth,
-                LogSanitizer.OneLine(result.StdError.Trim()));
+            if (logger.IsEnabled(LogLevel.Debug))
+            {
+                logger.LogDebug(
+                    "ffmpeg animated artwork encode failed for {Format} at width {MaxWidth}: {Error}",
+                    format,
+                    rung.MaxWidth,
+                    LogSanitizer.OneLine(result.StdError.Trim()));
+            }
             return 0;
         }
 
@@ -3612,8 +3772,8 @@ public static class AppleQueueHelpers
     private static async Task<AnimatedArtworkFfmpegRunResult> RunAnimatedArtworkFfmpegProcessAsync(
         ProcessStartInfo startInfo,
         ILogger logger,
-        CancellationToken cancellationToken,
-        string description)
+        string description,
+        CancellationToken cancellationToken)
     {
         using var process = new Process { StartInfo = startInfo };
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -3633,10 +3793,11 @@ public static class AppleQueueHelpers
         {
             await process.WaitForExitAsync(timeout.Token);
         }
-        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        catch (OperationCanceledException ex) when (!cancellationToken.IsCancellationRequested)
         {
             KillAnimatedArtworkFfmpeg(process, logger);
             logger.LogWarning(
+                ex,
                 "ffmpeg animated artwork process timed out after {TimeoutSeconds}s ({Description}).",
                 (int)AnimatedArtworkFfmpegTimeout.TotalSeconds,
                 LogSanitizer.OneLine(description));
@@ -3843,7 +4004,10 @@ public static class AppleQueueHelpers
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
-                request.Logger.LogDebug(ex, "Animated artwork leftover delete failed for {Path}.", path);
+                if (request.Logger.IsEnabled(LogLevel.Debug))
+                {
+                    request.Logger.LogDebug(ex, "Animated artwork leftover delete failed for {Path}.", LogSanitizer.OneLine(path));
+                }
             }
         }
 
@@ -3868,7 +4032,10 @@ public static class AppleQueueHelpers
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
-                logger.LogDebug(ex, "Animated artwork budget marker delete failed for {Path}.", markerPath);
+                if (logger.IsEnabled(LogLevel.Debug))
+                {
+                    logger.LogDebug(ex, "Animated artwork budget marker delete failed for {Path}.", LogSanitizer.OneLine(markerPath));
+                }
             }
         }
 

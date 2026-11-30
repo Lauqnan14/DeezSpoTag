@@ -118,11 +118,92 @@ public sealed class AmazonMusicMetadataApiGuardrailTest
     [InlineData(HttpStatusCode.NotFound, "QUALITY_UNAVAILABLE", false, false)]
     [InlineData(HttpStatusCode.NotFound, "VERIFY_REQUIRED", false, false)]
     [InlineData(HttpStatusCode.ServiceUnavailable, "TRACK_NOT_FOUND", false, false)]
+    [InlineData(HttpStatusCode.NotFound, "", false, false)] // empty contract is not an absence contract
     public void CatalogRecovery_OnlyRunsForTerminalTrackAbsence(HttpStatusCode status, string code, bool retryable, bool expected)
     {
         var method = typeof(DeezSpoTag.Services.Download.Amazon.AmazonDownloadService).GetMethod("IsTerminalTrackNotFound", BindingFlags.NonPublic | BindingFlags.Static)!;
         var body = JsonSerializer.Serialize(new { origin = "provider", code, retryable, retry_mode = "none" });
         Assert.Equal(expected, method.Invoke(null, new object[] { status, body }));
+    }
+
+    [Fact]
+    public void GenericUpstream404IsNotTerminalTrackAbsence()
+    {
+        // Fatuma's observed acquisition response at both FLAC quality steps. It carries no
+        // provider absence contract, so it stays a temporary acquisition failure and must never
+        // be rewritten as catalogue absence or accepted as a "transient therefore solved" case.
+        var method = typeof(DeezSpoTag.Services.Download.Amazon.AmazonDownloadService)
+            .GetMethod("IsTerminalTrackNotFound", BindingFlags.NonPublic | BindingFlags.Static)!;
+        Assert.Equal(false, method.Invoke(null,
+            new object[] { HttpStatusCode.NotFound, """{"error":"Upstream request failed"}""" }));
+    }
+
+    [Fact]
+    public async Task ContractHandlerAppliesTheSameRuleToFabricatedSuccessAndFailure()
+    {
+        // This is a RESPONSE-HANDLING test only. Both responses are fabricated through injected
+        // delegates: it does not exercise Amazon request construction, obtain a real ticket or
+        // download audio. It must not be used as evidence that Fatuma's acquisition cause is
+        // isolated; that requires the production trace and a real positive control.
+        const string knownGood = """{"audio":{"url":"https://media.test/track.flac","codec":"flac","key":null}}""";
+        const string upstreamFailure = """{"error":"Upstream request failed"}""";
+        var calls = 0;
+
+        Task<HttpResponseMessage> SendAsync(string ticket, CancellationToken ct)
+        {
+            calls++;
+            var first = calls == 1;
+            return Task.FromResult(new HttpResponseMessage(
+                first ? HttpStatusCode.OK : HttpStatusCode.NotFound)
+            {
+                Content = new StringContent(first ? knownGood : upstreamFailure)
+            });
+        }
+
+        using var good = await DeezSpoTag.Services.Download.Shared.ZarzSignedSessionContract
+            .SendTicketedDownloadAsync(_ => Task.FromResult("ticket-1"), SendAsync, CancellationToken.None);
+        Assert.Equal(HttpStatusCode.OK, good.StatusCode);
+        Assert.Contains("\"audio\"", await good.Content.ReadAsStringAsync(CancellationToken.None));
+
+        using var bad = await DeezSpoTag.Services.Download.Shared.ZarzSignedSessionContract
+            .SendTicketedDownloadAsync(_ => Task.FromResult("ticket-2"), SendAsync, CancellationToken.None);
+        Assert.Equal(HttpStatusCode.NotFound, bad.StatusCode);
+        var body = await bad.Content.ReadAsStringAsync(CancellationToken.None);
+        Assert.Equal(upstreamFailure, body);
+
+        var method = typeof(DeezSpoTag.Services.Download.Amazon.AmazonDownloadService)
+            .GetMethod("IsTerminalTrackNotFound", BindingFlags.NonPublic | BindingFlags.Static)!;
+        Assert.Equal(false, method.Invoke(null, new object[] { bad.StatusCode, body }));
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.NotFound, """{"error":"Upstream request failed"}""", true)]
+    [InlineData(HttpStatusCode.NotFound, """{"code":"TRACK_NOT_FOUND","retryable":false,"retry_mode":"none"}""", true)]
+    [InlineData(HttpStatusCode.NotFound, """{"code":"TRACK_UNAVAILABLE","retryable":false,"retry_mode":"none"}""", true)]
+    [InlineData(HttpStatusCode.NotFound, """{"code":"TRACK_NOT_FOUND","retryable":true,"retry_mode":"poll_existing"}""", false)]
+    [InlineData(HttpStatusCode.NotFound, """{"code":"VERIFY_REQUIRED","action":"verify"}""", false)]
+    [InlineData(HttpStatusCode.ServiceUnavailable, """{"error":"Upstream request failed"}""", false)]
+    [InlineData(HttpStatusCode.NotFound, "not json", false)]
+    public void CanonicalAsinRecoveryIsTriggeredOnlyByNonRetryableNonVerification404(
+        HttpStatusCode status, string body, bool expected)
+    {
+        var method = typeof(DeezSpoTag.Services.Download.Amazon.AmazonDownloadService)
+            .GetMethod("ShouldRecoverCatalogAsinFrom404", BindingFlags.NonPublic | BindingFlags.Static)!;
+        Assert.Equal(expected, method.Invoke(null, new object[] { status, body }));
+    }
+
+    [Theory]
+    [InlineData("""{"url":"https://music.amazon.com/albums/XYZ?trackAsin=B0DF9F8WJ6"}""", "B0DF9F8WJ6")]
+    [InlineData("""{"url":"https://music.amazon.com/tracks/B0DF9F8WJ6"}""", "B0DF9F8WJ6")]
+    [InlineData("""{"url":"https://music.amazon.com/albums/XYZ?trackAsin=B09B93HVG2"}""", null)]
+    [InlineData("""{"url":"https://music.amazon.com/albums/XYZ?trackAsin=B0DF9F8WJ6","other":"https://music.amazon.com/tracks/B0DF9F8WJ7"}""", null)]
+    [InlineData("""{"url":"https://example.com/albums/XYZ?trackAsin=B0DF9F8WJ6"}""", null)]
+    public void CanonicalAsinComesOnlyFromAnUnambiguousNativeCatalogUrl(string json, string? expected)
+    {
+        var type = typeof(DeezSpoTag.Web.Services.AmazonMusicMetadataService);
+        var method = type.GetMethod("FindResolvedTrackAsinFromCatalog", BindingFlags.NonPublic | BindingFlags.Static)!;
+        using var document = JsonDocument.Parse(json);
+        Assert.Equal(expected, method.Invoke(null, [document.RootElement, "B09B93HVG2"]));
     }
 
     [Fact]
@@ -269,6 +350,190 @@ public sealed class AmazonMusicMetadataApiGuardrailTest
         var method = typeof(AmazonMusicMetadataService).GetMethod("IsAcceptedResolvedTrack", BindingFlags.NonPublic | BindingFlags.Static)!;
         var track = new AmazonCatalogItem("B012345678", "track", "An Entirely Different Song", "Nivea", "Album", "", "", 188000, "FR8GV1715720", false);
         Assert.False((bool)method.Invoke(null, new object?[] { track, "Don't Mess With My Man", "Nivea", "Album", 188000, "FR8GV1715720" })!);
+    }
+
+    /// <summary>
+    /// A continuous mix or compilation is credited through per-artist deeplinks on its own
+    /// page even when the search card shows a truncated list that omits the requested
+    /// performer. The page roster is the credit evidence: with the requested artist on it the
+    /// candidate resolves; with only unrelated performers it stays rejected - the roster never
+    /// substitutes for the identity safeguards.
+    /// </summary>
+    [Theory]
+    [InlineData("B000QJP8KM/don-campbell", true)]
+    [InlineData("B000QKAMQG/freddy-mcgregor", false)]
+    public async Task TruncatedSearchCredits_AreVerifiedThroughThePagePerformerRoster(string rosterSlug, bool accepted)
+    {
+        var root = Path.Join(Path.GetTempPath(), "amazon-roster-" + Path.GetRandomFileName());
+        Directory.CreateDirectory(root);
+        try
+        {
+            using var config = new TestConfigRootScope(root);
+            var auth = new PlatformAuthService(new BootstrapEnvironment(root), NullLogger<PlatformAuthService>.Instance,
+                new EphemeralDataProtectionProvider());
+            await auth.SaveAsync(new PlatformAuthState { AmazonMusic = new AmazonMusicAuth { Host = "music.amazon.com" } });
+            using var handler = new BootstrapHandler
+            {
+                SearchResponseBody = System.Text.Json.JsonSerializer.Serialize(new { items = new[] { new {
+                    primaryText = "Reggae Lovers Rock, Vol. 2 (Continuous Mix)",
+                    secondaryText = "J.C. Lodge, John Holt, Lukie D",
+                    iconButton = new { observer = new { storageKey = "B01N6RK9F2:B01N7Y3HFA" } },
+                    contextMenu = new { options = new[] { new { text = "Go to album", headerText = "Reggae Lovers Rock, Vol. 2" } } }
+                } } }),
+                TrackResponseBody = System.Text.Json.JsonSerializer.Serialize(new { items = new[] { new {
+                    deeplink = "https://music.amazon.com/tracks/B01N7Y3HFA",
+                    primaryText = "Reggae Lovers Rock, Vol. 2 (Continuous Mix)",
+                    durationMs = 3067000,
+                    secondaryLink = new { deeplink = "https://music.amazon.com/artists/" + rosterSlug },
+                    contextMenu = new { options = new[] { new { text = "Go to album", headerText = "Reggae Lovers Rock, Vol. 2" } } }
+                } } })
+            };
+            var service = new AmazonMusicMetadataService(handler, auth, NullLogger<AmazonMusicMetadataService>.Instance);
+            var result = await service.ResolveTrackAsync(
+                "Reggae Lovers Rock, Vol. 2 (Continuous Mix)", "Don Campbell", "Reggae Lovers Rock, Vol. 2",
+                null, null, CancellationToken.None);
+
+            Assert.Equal(accepted, result != null);
+            Assert.Equal(1, handler.DetailRequests);
+            if (accepted)
+            {
+                Assert.Equal("B01N7Y3HFA", result!.Id);
+                Assert.Equal(3067000, result.DurationMs);
+            }
+        }
+        finally { Directory.Delete(root, recursive: true); }
+    }
+
+
+    /// <summary>
+    /// The performer roster is artist evidence only. A contradictory ISRC - the page credits
+    /// a different recording than the one requested - must stay rejected even when the
+    /// requested artist is on the roster: an artist link never overrides recording evidence.
+    /// </summary>
+    [Fact]
+    public async Task RosterCredit_NeverOverridesConflictingIsrcEvidence()
+    {
+        var root = Path.Join(Path.GetTempPath(), "amazon-roster-isrc-" + Path.GetRandomFileName());
+        Directory.CreateDirectory(root);
+        try
+        {
+            using var config = new TestConfigRootScope(root);
+            var auth = new PlatformAuthService(new BootstrapEnvironment(root), NullLogger<PlatformAuthService>.Instance,
+                new EphemeralDataProtectionProvider());
+            await auth.SaveAsync(new PlatformAuthState { AmazonMusic = new AmazonMusicAuth { Host = "music.amazon.com" } });
+            using var handler = new BootstrapHandler
+            {
+                SearchResponseBody = System.Text.Json.JsonSerializer.Serialize(new { items = new[] { new {
+                    primaryText = "Reggae Lovers Rock, Vol. 2 (Continuous Mix)",
+                    secondaryText = "J.C. Lodge, John Holt, Lukie D",
+                    iconButton = new { observer = new { storageKey = "B01N6RK9F2:B01N7Y3HFA" } },
+                    contextMenu = new { options = new[] { new { text = "Go to album", headerText = "Reggae Lovers Rock, Vol. 2" } } }
+                } } }),
+                TrackResponseBody = System.Text.Json.JsonSerializer.Serialize(new { items = new[] { new {
+                    deeplink = "https://music.amazon.com/tracks/B01N7Y3HFA",
+                    primaryText = "Reggae Lovers Rock, Vol. 2 (Continuous Mix)",
+                    durationMs = 3067000,
+                    isrc = "UK0XX2600101",
+                    secondaryLink = new { deeplink = "https://music.amazon.com/artists/B000QJP8KM/don-campbell" },
+                    contextMenu = new { options = new[] { new { text = "Go to album", headerText = "Reggae Lovers Rock, Vol. 2" } } }
+                } } })
+            };
+            var service = new AmazonMusicMetadataService(handler, auth, NullLogger<AmazonMusicMetadataService>.Instance);
+            var result = await service.ResolveTrackAsync(
+                "Reggae Lovers Rock, Vol. 2 (Continuous Mix)", "Don Campbell", "Reggae Lovers Rock, Vol. 2",
+                null, "FR8GV1715720", CancellationToken.None);
+
+            Assert.Null(result);
+        }
+        finally { Directory.Delete(root, recursive: true); }
+    }
+
+    /// <summary>
+    /// Credits are bound to the requested track's own card. An artist deeplink that belongs to
+    /// a different card on the same page - a recommendation or another track's credit - is not
+    /// the requested recording's roster and must never complete its credit line.
+    /// </summary>
+    [Fact]
+    public async Task UnrelatedPageSections_AreNotBorrowedAsCredits()
+    {
+        var root = Path.Join(Path.GetTempPath(), "amazon-roster-unrelated-" + Path.GetRandomFileName());
+        Directory.CreateDirectory(root);
+        try
+        {
+            using var config = new TestConfigRootScope(root);
+            var auth = new PlatformAuthService(new BootstrapEnvironment(root), NullLogger<PlatformAuthService>.Instance,
+                new EphemeralDataProtectionProvider());
+            await auth.SaveAsync(new PlatformAuthState { AmazonMusic = new AmazonMusicAuth { Host = "music.amazon.com" } });
+            using var handler = new BootstrapHandler
+            {
+                SearchResponseBody = System.Text.Json.JsonSerializer.Serialize(new { items = new[] { new {
+                    primaryText = "Reggae Lovers Rock, Vol. 2 (Continuous Mix)",
+                    secondaryText = "J.C. Lodge, John Holt, Lukie D",
+                    iconButton = new { observer = new { storageKey = "B01N6RK9F2:B01N7Y3HFA" } },
+                    contextMenu = new { options = new[] { new { text = "Go to album", headerText = "Reggae Lovers Rock, Vol. 2" } } }
+                } } }),
+                TrackResponseBody = System.Text.Json.JsonSerializer.Serialize(new { items = new[] {
+                    new {
+                        deeplink = "https://music.amazon.com/tracks/B01N7Y3HFA",
+                        primaryText = "Reggae Lovers Rock, Vol. 2 (Continuous Mix)",
+                        durationMs = 3067000,
+                        secondaryLink = new { deeplink = "https://music.amazon.com/artists/B000QKAMQG/freddy-mcgregor" }
+                    },
+                    new {
+                        deeplink = "https://music.amazon.com/tracks/B0UNRELATED99",
+                        primaryText = "Someone Else's Recording",
+                        durationMs = 240000,
+                        secondaryLink = new { deeplink = "https://music.amazon.com/artists/B000QJP8KM/don-campbell" }
+                    }
+                } })
+            };
+            var service = new AmazonMusicMetadataService(handler, auth, NullLogger<AmazonMusicMetadataService>.Instance);
+            var result = await service.ResolveTrackAsync(
+                "Reggae Lovers Rock, Vol. 2 (Continuous Mix)", "Don Campbell", "Reggae Lovers Rock, Vol. 2",
+                null, null, CancellationToken.None);
+
+            Assert.Null(result);
+        }
+        finally { Directory.Delete(root, recursive: true); }
+    }
+
+    /// <summary>
+    /// A detail fetch that failed with a provider error is an unanswered lookup, not proof of
+    /// absence. The failure must surface as a catalog lookup failure so the fallback walk keeps
+    /// the step retryable instead of recording a clean "not present" verdict.
+    /// </summary>
+    [Fact]
+    public async Task EnrichmentFetchFailure_IsAFailedLookupNotAbsence()
+    {
+        var root = Path.Join(Path.GetTempPath(), "amazon-enrich-failure-" + Path.GetRandomFileName());
+        Directory.CreateDirectory(root);
+        try
+        {
+            using var config = new TestConfigRootScope(root);
+            var auth = new PlatformAuthService(new BootstrapEnvironment(root), NullLogger<PlatformAuthService>.Instance,
+                new EphemeralDataProtectionProvider());
+            await auth.SaveAsync(new PlatformAuthState { AmazonMusic = new AmazonMusicAuth { Host = "music.amazon.com" } });
+            using var handler = new BootstrapHandler
+            {
+                SearchResponseBody = System.Text.Json.JsonSerializer.Serialize(new { items = new[] { new {
+                    primaryText = "Reggae Lovers Rock, Vol. 2 (Continuous Mix)",
+                    secondaryText = "J.C. Lodge, John Holt, Lukie D",
+                    iconButton = new { observer = new { storageKey = "B01N6RK9F2:B01N7Y3HFA" } },
+                    contextMenu = new { options = new[] { new { text = "Go to album", headerText = "Reggae Lovers Rock, Vol. 2" } } }
+                } } }),
+                TrackDetailStatus = HttpStatusCode.InternalServerError
+            };
+            var service = new AmazonMusicMetadataService(handler, auth, NullLogger<AmazonMusicMetadataService>.Instance);
+
+            var failure = await Assert.ThrowsAsync<AggregateException>(() => service.ResolveTrackAsync(
+                "Reggae Lovers Rock, Vol. 2 (Continuous Mix)", "Don Campbell", "Reggae Lovers Rock, Vol. 2",
+                null, null, CancellationToken.None));
+
+            Assert.Contains("catalog lookup failed", failure.Message, StringComparison.OrdinalIgnoreCase);
+            // The skill client retries across its known base URLs before giving up.
+            Assert.True(handler.DetailRequests >= 1, $"expected at least one detail fetch, got {handler.DetailRequests}");
+        }
+        finally { Directory.Delete(root, recursive: true); }
     }
 
     [Fact]
@@ -419,6 +684,7 @@ public sealed class AmazonMusicMetadataApiGuardrailTest
         public int CatalogCount { get; private set; }
         public string? SearchResponseBody { get; set; }
         public string? TrackResponseBody { get; set; }
+        public HttpStatusCode? TrackDetailStatus { get; set; }
         public int DetailRequests { get; private set; }
         public HttpMethod? BootstrapMethod { get; private set; }
         public string? BootstrapUri { get; private set; }
@@ -448,6 +714,13 @@ public sealed class AmazonMusicMetadataApiGuardrailTest
                 {
                     DetailRequests++;
                     response = TrackResponseBody ?? "{\"methods\":[]}";
+                    if (TrackDetailStatus.HasValue)
+                    {
+                        return new HttpResponseMessage(TrackDetailStatus.Value)
+                        {
+                            Content = new StringContent(response)
+                        };
+                    }
                 }
             }
             if (RejectFirstCatalogRequest.HasValue) response = response.Replace("guest-csrf", "guest-csrf-" + BootstrapCount);

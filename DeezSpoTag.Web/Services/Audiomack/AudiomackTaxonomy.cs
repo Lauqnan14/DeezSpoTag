@@ -83,6 +83,14 @@ internal static class AudiomackTaxonomy
         AudiomackSongCandidate song,
         bool titleCase = false)
     {
+        // A mood Audiomack declared explicitly is Mood evidence, not a second
+        // musical style. An untyped display/user tag repeating that exact value
+        // is the same evidence and must not also become Style. Only exact
+        // normalized equality is used: a real style whose wording resembles a
+        // mood stays style evidence, and untyped values the provider did not
+        // classify remain under the taxonomy and preservation settings
+        // downstream.
+        var explicitMoodKeys = CollectExplicitMoodKeys(song);
         var styles = new List<string>();
         foreach (var value in song.Subgenres)
         {
@@ -105,7 +113,7 @@ internal static class AudiomackTaxonomy
         {
             foreach (var value in displayTags)
             {
-                if (IsLocationTag(value))
+                if (IsLocationTag(value) || explicitMoodKeys.Contains(NormalizeKey(value)))
                 {
                     continue;
                 }
@@ -118,7 +126,8 @@ internal static class AudiomackTaxonomy
 
         foreach (var value in song.UserTags)
         {
-            if (IsLocationTag(value) || LooksLikeMashedLocation(value))
+            if (IsLocationTag(value) || LooksLikeMashedLocation(value)
+                || explicitMoodKeys.Contains(NormalizeKey(value)))
             {
                 continue;
             }
@@ -288,6 +297,38 @@ internal static class AudiomackTaxonomy
         }
 
         target.Add(display);
+    }
+
+    private static HashSet<string> CollectExplicitMoodKeys(AudiomackSongCandidate song)
+    {
+        var keys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        AddMoodKey(keys, song.Mood);
+        foreach (var value in song.Moods)
+        {
+            AddMoodKey(keys, value);
+        }
+
+        if (song.TypedTags is { Count: > 0 })
+        {
+            foreach (var (name, type) in song.TypedTags)
+            {
+                if (string.Equals(type, "mood", StringComparison.OrdinalIgnoreCase))
+                {
+                    AddMoodKey(keys, name);
+                }
+            }
+        }
+
+        return keys;
+    }
+
+    private static void AddMoodKey(HashSet<string> keys, string? value)
+    {
+        var key = NormalizeKey(value);
+        if (key.Length > 0)
+        {
+            keys.Add(key);
+        }
     }
 
     private static bool LooksLikeMashedLocation(string value)

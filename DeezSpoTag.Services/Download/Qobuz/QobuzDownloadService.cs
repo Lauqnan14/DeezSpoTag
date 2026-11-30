@@ -1,12 +1,9 @@
 using System.Net.Http;
 using System.Net.Http.Headers;
-using System.Text;
 using System.Text.Json;
-using System.Text.Json.Serialization;
 using System.Linq;
 using System.Text.RegularExpressions;
 using System.Collections.Concurrent;
-using System.Diagnostics.CodeAnalysis;
 using System.Net;
 using System.Globalization;
 using System.Security.Cryptography;
@@ -47,17 +44,12 @@ public sealed record QobuzQualityResolution(
 
 public sealed class QobuzDownloadService : IQobuzDownloadService
 {
-    private const string ZarzBaseUrl = "https://api.zarz.moe/v2";
+    private static readonly string ZarzBaseUrl = new UriBuilder(Uri.UriSchemeHttps, "api.zarz.moe")
+    {
+        Path = "v2"
+    }.Uri.AbsoluteUri;
     private const string ZarzDownloadPath = "/dl/qbz";
-    private const string ZarzTicketPath = "/tickets";
-    private const string ZarzBootstrapPath = "/bootstrap";
-    private const string ZarzChallengePath = "/challenge";
-    private const string ZarzExchangePath = "/session/exchange";
     private const string ZarzAppVersion = "qobuz-web@1.1.0";
-    private const string ZarzPlatform = ZarzSignedSessionContract.Platform;
-    private const string ZarzScheme = ZarzSignedSessionContract.SchemeLabel;
-    private const string ZarzRefreshPath = ZarzSignedSessionContract.RefreshPath;
-    private const int ZarzTimeWindowSeconds = ZarzSignedSessionContract.TimeWindowSeconds;
     private const string ApplicationJsonContentType = "application/json";
     private const string DownloadUrlUnavailableMessage = "Qobuz download URL not available";
 
@@ -72,10 +64,8 @@ public sealed class QobuzDownloadService : IQobuzDownloadService
     /// </remarks>
     private const string QobuzSource = DownloadTagSourceHelper.QobuzSource;
     private const string FlacExtension = ".flac";
-    private const string DefaultAppId = "712109809";
     private const string BrowserUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36";
     private static readonly TimeSpan RegexTimeout = TimeSpan.FromMilliseconds(250);
-    private static readonly TimeSpan ProviderRequestTimeout = TimeSpan.FromSeconds(8);
     private static readonly TimeSpan ProviderCooldown = TimeSpan.FromMinutes(10);
     private const int MaxConcurrentProviderResolutions = 2;
     private static readonly ConcurrentDictionary<string, DateTimeOffset> ProviderBackoffUntil = new(StringComparer.OrdinalIgnoreCase);
@@ -96,18 +86,12 @@ public sealed class QobuzDownloadService : IQobuzDownloadService
         (0x0600, 0x06FF),
         (0x0400, 0x04FF)
     };
-    private static readonly JsonSerializerOptions SerializerOptions = new()
-    {
-        PropertyNameCaseInsensitive = true
-    };
 
     private readonly ILogger<QobuzDownloadService> _logger;
     private readonly HttpClient _apiClient;
     private readonly HttpClient _downloadClient;
-    private readonly QobuzApiConfig _qobuzConfig;
-    private readonly IQobuzCredentialProvider _credentialProvider;
     private readonly IQobuzPublicProviderRegistry _publicProviderRegistry;
-    private readonly ZarzSignedSessionCoordinator _zarzSessions;
+    private readonly ZarzSessionClient _zarz;
 
     public QobuzDownloadService(
         ILogger<QobuzDownloadService> logger,
@@ -117,9 +101,6 @@ public sealed class QobuzDownloadService : IQobuzDownloadService
         IQobuzPublicProviderRegistry? publicProviderRegistry = null)
     {
         _logger = logger;
-        _qobuzConfig = qobuzOptions.Value ?? new QobuzApiConfig();
-        _credentialProvider = credentialProvider;
-        _zarzSessions = zarzSessions;
         _publicProviderRegistry = publicProviderRegistry
             ?? throw new ArgumentNullException(nameof(publicProviderRegistry));
         _apiClient = new HttpClient
@@ -133,6 +114,14 @@ public sealed class QobuzDownloadService : IQobuzDownloadService
             Timeout = TimeSpan.FromMinutes(5)
         };
         _downloadClient.DefaultRequestHeaders.UserAgent.ParseAdd(BrowserUserAgent);
+        _zarz = new ZarzSessionClient(
+            new ZarzSessionClientOptions(
+                QobuzSource, "Qobuz", ZarzAppVersion, ZarzBaseUrl, ZarzDownloadPath, "qbz",
+                ZarzSignedSessionContract.BuildBootstrapQuery,
+                ZarzSignedSessionContract.ResolveVerificationUrl,
+                ZarzSignedSessionContract.ExchangeGrantAsync,
+                ZarzSignedSessionContract.RefreshPath),
+            () => _apiClient, zarzSessions);
     }
 
     public async Task<string> DownloadByUrlAsync(QobuzDownloadRequest request, CancellationToken cancellationToken)
@@ -243,71 +232,41 @@ public sealed class QobuzDownloadService : IQobuzDownloadService
         Exception? lastFailure = null;
 
         var qualityCode = requestedQuality;
+        var reusableAttempt = await TryReusableResolutionAsync(trackId, qualityCode, request, outputPath, cancellationToken)
+            .ConfigureAwait(false);
+        if (reusableAttempt.Succeeded)
         {
-            if (IsReusableResolution(request.ResolvedQuality, trackId, qualityCode))
+            return;
+        }
+        if (reusableAttempt.Failure is not null)
+        {
+            lastFailure = reusableAttempt.Failure;
+        }
+
+        var providers = await BuildPublicProvidersAsync(trackId, qualityCode, cancellationToken);
+        if (providers.Length == 0)
+        {
+            lastFailure ??= new InvalidOperationException("No Qobuz public download provider is currently available.");
+        }
+        else
+        {
+            foreach (var provider in providers)
             {
-                request.Quality = qualityCode;
-                await NotifySelectedQualityAsync(request, qualityCode);
-                try
+                var attempt = await TryDownloadWithProviderAsync(
+                    provider,
+                    trackId,
+                    qualityCode,
+                    request,
+                    outputPath,
+                    cancellationToken);
+                if (attempt.Succeeded)
                 {
-                    await ExecuteDownloadAndTagAsync(new DownloadExecutionContext
-                    {
-                        DownloadUrl = request.ResolvedQuality!.DownloadUrl,
-                        OutputPath = outputPath,
-                        Request = request
-                    }, cancellationToken);
                     return;
                 }
-                catch (HttpRequestException ex) when (ex.StatusCode is HttpStatusCode.Unauthorized
-                    or HttpStatusCode.Forbidden or HttpStatusCode.NotFound or HttpStatusCode.Gone)
+
+                if (attempt.Failure != null)
                 {
-                    // Re-resolve an expired preflight URL through the existing
-                    // providers, retaining this exact plan quality.
-                    request.ResolvedQuality = null;
-                    lastFailure = ex;
-                }
-            }
-
-            var officialAttempt = await TryDownloadWithOfficialCredentialsAsync(
-                trackId,
-                qualityCode,
-                request,
-                outputPath,
-                cancellationToken);
-            if (officialAttempt.Succeeded)
-            {
-                return;
-            }
-            if (officialAttempt.Failure != null)
-            {
-                lastFailure = officialAttempt.Failure;
-            }
-
-            var providers = await BuildPublicProvidersAsync(trackId, qualityCode, cancellationToken);
-            if (providers.Length == 0)
-            {
-                lastFailure ??= new InvalidOperationException("No Qobuz public download provider is currently available.");
-            }
-            else
-            {
-                foreach (var provider in providers)
-                {
-                    var attempt = await TryDownloadWithProviderAsync(
-                        provider,
-                        trackId,
-                        qualityCode,
-                        request,
-                        outputPath,
-                        cancellationToken);
-                    if (attempt.Succeeded)
-                    {
-                        return;
-                    }
-
-                    if (attempt.Failure != null)
-                    {
-                        lastFailure = attempt.Failure;
-                    }
+                    lastFailure = attempt.Failure;
                 }
             }
         }
@@ -320,11 +279,46 @@ public sealed class QobuzDownloadService : IQobuzDownloadService
         throw new InvalidOperationException(DownloadUrlUnavailableMessage);
     }
 
+    private async Task<ProviderDownloadAttempt> TryReusableResolutionAsync(
+        long trackId,
+        string qualityCode,
+        QobuzDownloadRequest request,
+        string outputPath,
+        CancellationToken cancellationToken)
+    {
+        var resolution = request.ResolvedQuality;
+        if (resolution is null || !IsReusableResolution(resolution, trackId, qualityCode))
+        {
+            return new ProviderDownloadAttempt(false, null);
+        }
+
+        request.Quality = qualityCode;
+        await NotifySelectedQualityAsync(request, qualityCode);
+        try
+        {
+            await ExecuteDownloadAndTagAsync(new DownloadExecutionContext
+            {
+                DownloadUrl = resolution.DownloadUrl,
+                OutputPath = outputPath,
+                Request = request
+            }, cancellationToken);
+            return new ProviderDownloadAttempt(true, null);
+        }
+        catch (HttpRequestException ex) when (ex.StatusCode is HttpStatusCode.Unauthorized
+            or HttpStatusCode.Forbidden or HttpStatusCode.NotFound or HttpStatusCode.Gone)
+        {
+            // Re-resolve an expired preflight URL through the existing providers, retaining this exact plan quality.
+            request.ResolvedQuality = null;
+            return new ProviderDownloadAttempt(false, ex);
+        }
+    }
+
     public async Task<QobuzQualityResolution?> ResolveQualityAsync(
         long trackId,
         string qualityCode,
         CancellationToken cancellationToken)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         if (trackId <= 0)
         {
             return null;
@@ -332,30 +326,6 @@ public sealed class QobuzDownloadService : IQobuzDownloadService
 
         var normalizedQuality = NormalizeQobuzQualityCode(qualityCode);
         var failures = new List<Exception>();
-        QobuzQualityResolution? official = null;
-        try
-        {
-            official = await TryResolveOfficialQualityAsync(trackId, normalizedQuality, cancellationToken);
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch (Exception ex) when (ex is not OperationCanceledException)
-        {
-            failures.Add(ex);
-            _logger.LogWarning(
-                ex,
-                "Qobuz official quality resolution failed for track {TrackId} quality {Quality}; checking enabled public providers.",
-                trackId,
-                DeezSpoTag.Core.Security.LogSanitizer.OneLine(normalizedQuality));
-        }
-
-        if (official != null)
-        {
-            return official;
-        }
-
         foreach (var provider in await BuildPublicProvidersAsync(trackId, normalizedQuality, cancellationToken))
         {
             if (IsProviderCoolingDown(provider.Name))
@@ -392,6 +362,7 @@ public sealed class QobuzDownloadService : IQobuzDownloadService
         long trackId,
         string qualityCode)
         => resolution != null
+           && !string.Equals(resolution.Provider, "official", StringComparison.OrdinalIgnoreCase)
            && resolution.TrackId == trackId
            && string.Equals(
                NormalizeQobuzQualityCode(resolution.QualityCode),
@@ -400,64 +371,6 @@ public sealed class QobuzDownloadService : IQobuzDownloadService
            && !string.IsNullOrWhiteSpace(resolution.DownloadUrl);
 
     private sealed record ProviderDownloadAttempt(bool Succeeded, Exception? Failure);
-
-    private async Task<ProviderDownloadAttempt> TryDownloadWithOfficialCredentialsAsync(
-        long trackId,
-        string qualityCode,
-        QobuzDownloadRequest request,
-        string outputPath,
-        CancellationToken cancellationToken)
-    {
-        string? downloadUrl;
-        try
-        {
-            downloadUrl = await TryResolveOfficialStreamUrlAsync(trackId, qualityCode, cancellationToken);
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch (Exception ex) when (ex is not OperationCanceledException)
-        {
-            _logger.LogWarning(
-                ex,
-                "Qobuz official credentials failed for track {TrackId} quality {Quality}.",
-                trackId,
-                DeezSpoTag.Core.Security.LogSanitizer.OneLine(qualityCode));
-            return new ProviderDownloadAttempt(false, ex);
-        }
-
-        if (string.IsNullOrWhiteSpace(downloadUrl))
-        {
-            return new ProviderDownloadAttempt(false, null);
-        }
-
-        try
-        {
-            request.Quality = qualityCode;
-            await NotifySelectedQualityAsync(request, qualityCode);
-            await ExecuteDownloadAndTagAsync(new DownloadExecutionContext
-            {
-                DownloadUrl = downloadUrl,
-                OutputPath = outputPath,
-                Request = request
-            }, cancellationToken);
-            return new ProviderDownloadAttempt(true, null);
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch (Exception ex) when (ex is not OperationCanceledException)
-        {
-            _logger.LogWarning(
-                ex,
-                "Qobuz official credentials stream failed for track {TrackId} quality {Quality}.",
-                trackId,
-                DeezSpoTag.Core.Security.LogSanitizer.OneLine(qualityCode));
-            return new ProviderDownloadAttempt(false, ex);
-        }
-    }
 
     private async Task<ProviderDownloadAttempt> TryDownloadWithProviderAsync(
         ProviderCandidate provider,
@@ -621,25 +534,6 @@ public sealed class QobuzDownloadService : IQobuzDownloadService
     }
 
 
-    private async Task<HttpResponseMessage> SendProviderRequestAsync(HttpRequestMessage request, CancellationToken cancellationToken)
-    {
-        using var providerCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        providerCts.CancelAfter(ProviderRequestTimeout);
-        if (request.Headers.UserAgent.Count == 0)
-        {
-            request.Headers.TryAddWithoutValidation("User-Agent", BrowserUserAgent);
-        }
-
-        try
-        {
-            return await _apiClient.SendAsync(request, providerCts.Token);
-        }
-        catch (OperationCanceledException ex) when (!cancellationToken.IsCancellationRequested)
-        {
-            throw new TimeoutException($"Provider request timed out after {ProviderRequestTimeout.TotalSeconds:0} seconds.", ex);
-        }
-    }
-
     private static bool IsProviderCoolingDown(string providerName)
     {
         return ProviderBackoffUntil.TryGetValue(providerName, out var until)
@@ -724,98 +618,6 @@ public sealed class QobuzDownloadService : IQobuzDownloadService
         return providers.ToArray();
     }
 
-    private async Task<string?> TryResolveOfficialStreamUrlAsync(
-        long trackId,
-        string qualityCode,
-        CancellationToken cancellationToken)
-    {
-        var resolution = await TryResolveOfficialQualityAsync(trackId, qualityCode, cancellationToken);
-        return resolution?.DownloadUrl;
-    }
-
-    private async Task<QobuzQualityResolution?> TryResolveOfficialQualityAsync(
-        long trackId,
-        string qualityCode,
-        CancellationToken cancellationToken)
-    {
-        await ProviderResolutionGate.WaitAsync(cancellationToken);
-        try
-        {
-            return await TryGetOfficialQobuzQualityAsync(trackId, qualityCode, cancellationToken);
-        }
-        finally
-        {
-            ProviderResolutionGate.Release();
-        }
-    }
-
-    private async Task<string?> TryGetOfficialQobuzStreamUrlAsync(
-        long trackId,
-        string qualityCode,
-        CancellationToken cancellationToken)
-    {
-        var resolution = await TryGetOfficialQobuzQualityAsync(trackId, qualityCode, cancellationToken);
-        return resolution?.DownloadUrl;
-    }
-
-    private async Task<QobuzQualityResolution?> TryGetOfficialQobuzQualityAsync(
-        long trackId,
-        string qualityCode,
-        CancellationToken cancellationToken)
-    {
-        var credentials = await _credentialProvider.GetCredentialsAsync(cancellationToken);
-        var appId = string.IsNullOrWhiteSpace(credentials.AppId)
-            ? DefaultAppId
-            : credentials.AppId.Trim();
-        var authToken = credentials.AuthToken?.Trim();
-        var secret = credentials.AppSecret?.Trim();
-        if (string.IsNullOrWhiteSpace(secret) || string.IsNullOrWhiteSpace(authToken))
-        {
-            return null;
-        }
-
-        var apiBase = string.IsNullOrWhiteSpace(_qobuzConfig.ApiBase)
-            ? "https://www.qobuz.com/api.json/0.2/"
-            : _qobuzConfig.ApiBase.Trim();
-        if (!apiBase.EndsWith('/'))
-        {
-            apiBase += "/";
-        }
-
-        var normalizedQuality = NormalizeQobuzQualityCode(qualityCode);
-        var requestTs = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-        var sigInput = $"trackgetFileUrlformat_id{normalizedQuality}intentstreamtrack_id{trackId}{requestTs}{secret}";
-        var requestSig = ComputeMd5Hex(sigInput);
-        var url = $"{apiBase}track/getFileUrl?track_id={trackId}&format_id={normalizedQuality}&intent=stream&request_ts={requestTs}&request_sig={requestSig}&app_id={Uri.EscapeDataString(appId)}";
-
-        using var request = new HttpRequestMessage(HttpMethod.Get, url);
-        request.Headers.TryAddWithoutValidation("x-app-id", appId);
-        request.Headers.TryAddWithoutValidation("x-user-auth-token", authToken);
-        using var response = await SendProviderRequestAsync(request, cancellationToken);
-        if (!response.IsSuccessStatusCode)
-        {
-            var body = await response.Content.ReadAsStringAsync(cancellationToken);
-            throw new InvalidOperationException($"Qobuz official API returned HTTP {(int)response.StatusCode}: {DownloadFileUtilities.TruncateForLog(body)}");
-        }
-
-        var payload = await response.Content.ReadAsStringAsync(cancellationToken);
-        if (TryExtractQualityResolution(
-                payload,
-                "Qobuz official API",
-                trackId,
-                normalizedQuality,
-                "official",
-                out var resolution))
-        {
-            return resolution;
-        }
-
-        throw new InvalidOperationException("Qobuz official API response did not contain a usable stream URL.");
-    }
-
-    private static string ComputeMd5Hex(string input)
-        => QobuzOfficialSignature.ComputeProtocolDigestHex(input);
-
     private static string ClassifyProviderFailure(Exception exception)
     {
         if (IsPublicDownloadVerificationFailure(exception)) return "verification_required";
@@ -823,7 +625,9 @@ public sealed class QobuzDownloadService : IQobuzDownloadService
         if (message.Contains("429", StringComparison.OrdinalIgnoreCase)) return "rate_limited";
         if (message.Contains("captcha", StringComparison.OrdinalIgnoreCase)) return "captcha_required";
         if (exception is TimeoutException or HttpRequestException || message.Contains("timed out", StringComparison.OrdinalIgnoreCase)) return "transient";
-        return "unavailable";
+        // An unrecognized provider failure is operational by definition: the provider did
+        // not answer "unavailable", the request simply failed in an unknown way.
+        return "transient";
     }
 
     private sealed record ProviderCandidate(
@@ -846,15 +650,15 @@ public sealed class QobuzDownloadService : IQobuzDownloadService
             url = trackUrl
         });
         using var response = await ZarzSignedSessionContract.SendTicketedDownloadAsync(
-            token => RequestZarzTicketAsync(trackUrl, token),
-            (ticket, token) => SendZarzSignedRequestAsync(
+            token => _zarz.RequestTicketAsync(trackUrl, token),
+            (ticket, token) => _zarz.SendSignedRequestAsync(
                 HttpMethod.Post, ZarzDownloadPath, payload,
                 new Dictionary<string, string> { ["X-Zarz-Ticket"] = ticket }, token),
             cancellationToken);
         var body = await ReadProviderResponseBodyAsync(response, "zarz", cancellationToken);
         if (!response.IsSuccessStatusCode)
         {
-            throw new InvalidOperationException(BuildZarzFailure("zarz", response, body));
+            throw new InvalidOperationException(ZarzSessionClient.BuildFailure("zarz", response, body));
         }
 
         if (TryExtractQualityResolution(
@@ -871,182 +675,19 @@ public sealed class QobuzDownloadService : IQobuzDownloadService
         throw new InvalidOperationException("Qobuz API v1.1.0 did not return a usable stream URL.");
     }
 
-    private async Task<string> RequestZarzTicketAsync(string trackUrl, CancellationToken cancellationToken)
-    {
-        var resourceHash = Convert.ToHexString(SHA256.HashData(
-            Encoding.UTF8.GetBytes($"qbz:track:{trackUrl.ToLowerInvariant()}")))
-            .ToLowerInvariant();
-        var payload = JsonSerializer.SerializeToUtf8Bytes(new
-        {
-            capability = "download_ticket",
-            provider = "qbz",
-            resource_hash = resourceHash
-        });
-        using var response = await SendZarzSignedRequestAsync(
-            HttpMethod.Post,
-            ZarzTicketPath,
-            payload,
-            null,
-            cancellationToken);
-        var body = await response.Content.ReadAsStringAsync(cancellationToken);
-        if (!response.IsSuccessStatusCode)
-        {
-            throw new InvalidOperationException(BuildZarzFailure("Qobuz ticket provider", response, body));
-        }
-
-        var ticket = JsonSerializer.Deserialize<ZarzTicketResponse>(body, SerializerOptions);
-        var value = !string.IsNullOrWhiteSpace(ticket?.TicketId) ? ticket.TicketId : ticket?.Ticket;
-        return !string.IsNullOrWhiteSpace(value)
-            ? value
-            : throw new InvalidOperationException("Qobuz ticket provider did not return a ticket.");
-    }
-
-    private async Task<HttpResponseMessage> SendZarzSignedRequestAsync(
-        HttpMethod method,
-        string path,
-        byte[] body,
-        IReadOnlyDictionary<string, string>? headers,
-        CancellationToken cancellationToken,
-        bool allowSessionRetry = true,
-        bool allowSessionRefresh = true)
-    {
-        var session = await _zarzSessions.EnsureSessionAsync(
-            QobuzSource,
-            BootstrapZarzSessionAsync,
-            allowSessionRefresh ? RefreshZarzSessionAsync : null,
-            cancellationToken);
-        var uri = BuildZarzUri(path);
-        var timestamp = DateTimeOffset.UtcNow;
-        var timestampValue = timestamp.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", CultureInfo.InvariantCulture);
-        var nonce = Convert.ToHexString(RandomNumberGenerator.GetBytes(12)).ToLowerInvariant();
-        var bodyHash = Convert.ToHexString(SHA256.HashData(body)).ToLowerInvariant();
-        var window = timestamp.ToUnixTimeSeconds() / ZarzTimeWindowSeconds;
-        var rollingInput = $"{window}:{session.SessionId}";
-        var rollingKey = Base64UrlNoPadding(HMACSHA256.HashData(
-            Encoding.UTF8.GetBytes(session.SessionSecret),
-            Encoding.UTF8.GetBytes(rollingInput)));
-        var escapedPath = uri.GetComponents(UriComponents.Path, UriFormat.UriEscaped);
-        var canonical = string.Join('\n',
-            ZarzScheme,
-            method.Method.ToUpperInvariant(),
-            "/" + escapedPath.TrimStart('/'),
-            string.Empty,
-            bodyHash,
-            timestampValue,
-            nonce,
-            session.SessionId,
-            ZarzAppVersion,
-            ZarzPlatform);
-        var signature = Base64UrlNoPadding(HMACSHA256.HashData(
-            Encoding.UTF8.GetBytes(rollingKey),
-            Encoding.UTF8.GetBytes(canonical)));
-
-        using var request = new HttpRequestMessage(method, uri);
-        request.Headers.TryAddWithoutValidation("Accept", ApplicationJsonContentType);
-        request.Headers.TryAddWithoutValidation("User-Agent", $"SpotiFLAC-Mobile/{ZarzAppVersion}");
-        request.Headers.TryAddWithoutValidation("X-Zarz-Session", session.SessionId);
-        request.Headers.TryAddWithoutValidation("X-Zarz-Timestamp", timestampValue);
-        request.Headers.TryAddWithoutValidation("X-Zarz-Nonce", nonce);
-        request.Headers.TryAddWithoutValidation("X-Zarz-Body-SHA256", bodyHash);
-        request.Headers.TryAddWithoutValidation("X-Zarz-Signature", signature);
-        request.Headers.TryAddWithoutValidation("X-Zarz-App-Version", ZarzAppVersion);
-        request.Headers.TryAddWithoutValidation("X-Zarz-Platform", ZarzPlatform);
-        if (body.Length > 0)
-        {
-            request.Content = new ByteArrayContent(body);
-            request.Content.Headers.ContentType = new MediaTypeHeaderValue(ApplicationJsonContentType);
-        }
-        if (headers is not null)
-        {
-            foreach (var header in headers)
-            {
-                request.Headers.TryAddWithoutValidation(header.Key, header.Value);
-            }
-        }
-
-        var response = await _apiClient.SendAsync(request, cancellationToken);
-        if (!response.IsSuccessStatusCode)
-        {
-            var responseBody = await response.Content.ReadAsStringAsync(cancellationToken);
-            var disposition = await _zarzSessions.ProcessResponseAsync(
-                QobuzSource, session, response.StatusCode, responseBody, cancellationToken);
-            if (allowSessionRetry && disposition is (ZarzResponseDisposition.SessionInvalid or ZarzResponseDisposition.RetryWithCurrentSession))
-            {
-                response.Dispose();
-                return await SendZarzSignedRequestAsync(
-                    method,
-                    path,
-                    body,
-                    headers,
-                    cancellationToken,
-                    allowSessionRetry: false,
-                    allowSessionRefresh: allowSessionRefresh);
-            }
-            if (disposition == ZarzResponseDisposition.VerificationRequired)
-            {
-                response.Dispose();
-                throw new InvalidOperationException("Qobuz public download verification is required.");
-            }
-            if (disposition == ZarzResponseDisposition.SessionInvalid)
-            {
-                response.Dispose();
-                throw new InvalidOperationException("Qobuz public download session is invalid and must be renewed.");
-            }
-        }
-        return response;
-    }
-
     public Task<bool> HasPublicDownloadSessionAsync(CancellationToken cancellationToken)
-        => _zarzSessions.HasUsableSessionAsync(QobuzSource, cancellationToken);
+        => _zarz.HasUsableSessionAsync(cancellationToken);
 
     public Task<bool> PeekPublicDownloadSessionAsync(CancellationToken cancellationToken)
-        => _zarzSessions.PeekUsableSessionAsync(QobuzSource, cancellationToken);
+        => _zarz.PeekUsableSessionAsync(cancellationToken);
 
-    public async Task<string?> BeginPublicDownloadVerificationAsync(
+    public Task<string?> BeginPublicDownloadVerificationAsync(
         CancellationToken cancellationToken,
         string? publicAppBaseUrl = null)
-    {
-        var verificationUrl = await _zarzSessions.BeginVerificationAsync(
-            QobuzSource,
-            (current, token) => BootstrapZarzSessionAsync(current, publicAppBaseUrl, token),
-            cancellationToken);
-        if (string.IsNullOrWhiteSpace(verificationUrl))
-            await ResetVerifiedProviderBackoffAsync(cancellationToken);
-        return verificationUrl;
-    }
+        => _zarz.BeginVerificationAsync(cancellationToken, publicAppBaseUrl, ResetVerifiedProviderBackoffAsync);
 
-    public async Task CompletePublicDownloadVerificationAsync(string grant, CancellationToken cancellationToken)
-    {
-        if (string.IsNullOrWhiteSpace(grant))
-        {
-            throw new ArgumentException("Qobuz public download grant is required.", nameof(grant));
-        }
-
-        await _zarzSessions.CompleteVerificationAsync(
-            QobuzSource,
-            grant.Trim(),
-            async (record, verificationGrant, token) =>
-            {
-                var body = await ZarzSignedSessionContract.ExchangeGrantAsync(
-                    _apiClient,
-                    BuildZarzUri(ZarzExchangePath),
-                    $"SpotiFLAC-Mobile/{ZarzAppVersion}",
-                    verificationGrant,
-                    record.InstallId,
-                    ZarzAppVersion,
-                    token);
-                var exchanged = JsonSerializer.Deserialize<ZarzBootstrapResponse>(body, SerializerOptions);
-                return new ZarzSignedSession
-                {
-                    InstallId = record.InstallId,
-                    SessionId = exchanged?.SessionId ?? string.Empty,
-                    SessionSecret = exchanged?.SessionSecret ?? string.Empty,
-                    ExpiresAt = ParseZarzExpiry(exchanged?.ExpiresAt)
-                };
-            },
-            cancellationToken);
-        await ResetVerifiedProviderBackoffAsync(cancellationToken);
-    }
+    public Task CompletePublicDownloadVerificationAsync(string grant, CancellationToken cancellationToken)
+        => _zarz.CompleteVerificationAsync(grant, cancellationToken, ResetVerifiedProviderBackoffAsync);
 
     private async Task ResetVerifiedProviderBackoffAsync(CancellationToken cancellationToken)
     {
@@ -1064,106 +705,6 @@ public sealed class QobuzDownloadService : IQobuzDownloadService
             _logger.LogWarning(ex, "Qobuz session verified, but provider cooldown could not be reset.");
         }
     }
-
-    private Task<ZarzSessionBootstrapResult> BootstrapZarzSessionAsync(
-        ZarzSignedSession? current,
-        CancellationToken cancellationToken)
-        => BootstrapZarzSessionAsync(current, publicAppBaseUrl: null, cancellationToken);
-
-    private async Task<ZarzSessionBootstrapResult> BootstrapZarzSessionAsync(
-        ZarzSignedSession? current,
-        string? publicAppBaseUrl,
-        CancellationToken cancellationToken)
-    {
-        var installId = string.IsNullOrWhiteSpace(current?.InstallId)
-            ? Convert.ToHexString(RandomNumberGenerator.GetBytes(16)).ToLowerInvariant()
-            : current.InstallId;
-        var builder = new UriBuilder(BuildZarzUri(ZarzBootstrapPath))
-        {
-            Query = ZarzSignedSessionContract.BuildBootstrapQuery(installId, ZarzAppVersion)
-        };
-        using var request = new HttpRequestMessage(HttpMethod.Get, builder.Uri);
-        request.Headers.TryAddWithoutValidation("Accept", ApplicationJsonContentType);
-        request.Headers.TryAddWithoutValidation("User-Agent", $"SpotiFLAC-Mobile/{ZarzAppVersion}");
-        using var response = await _apiClient.SendAsync(request, cancellationToken);
-        var body = await response.Content.ReadAsStringAsync(cancellationToken);
-        if (!response.IsSuccessStatusCode)
-        {
-            var rateLimit = ZarzSessionRateLimitException.TryCreate(
-                "Qobuz session bootstrap",
-                response.StatusCode,
-                body,
-                response);
-            if (rateLimit is not null)
-            {
-                throw rateLimit;
-            }
-
-            throw new InvalidOperationException(BuildZarzFailure("Qobuz session bootstrap", response, body));
-        }
-
-        var payload = JsonSerializer.Deserialize<ZarzBootstrapResponse>(body, SerializerOptions);
-        var record = new ZarzSignedSession
-        {
-            InstallId = installId,
-            SessionId = payload?.SessionId ?? string.Empty,
-            SessionSecret = payload?.SessionSecret ?? string.Empty,
-            ExpiresAt = ParseZarzExpiry(payload?.ExpiresAt)
-        };
-        var verificationUrl = ZarzSignedSessionContract.ResolveVerificationUrl(
-            payload?.AuthUrl,
-            payload?.ChallengeUrl,
-            payload?.ChallengeId,
-            ZarzBaseUrl,
-            ZarzChallengePath,
-            installId,
-            publicAppBaseUrl);
-        if (!record.IsUsable && string.IsNullOrWhiteSpace(verificationUrl))
-        {
-            throw new InvalidOperationException("Qobuz session bootstrap did not return a verification challenge.");
-        }
-        return new(record, string.IsNullOrWhiteSpace(verificationUrl) ? null : verificationUrl);
-    }
-
-    private async Task<ZarzSignedSession> RefreshZarzSessionAsync(
-        ZarzSignedSession current,
-        CancellationToken cancellationToken)
-    {
-        var bodyBytes = JsonSerializer.SerializeToUtf8Bytes(new { install_id = current.InstallId });
-        using var response = await SendZarzSignedRequestAsync(
-            HttpMethod.Post,
-            ZarzRefreshPath,
-            bodyBytes,
-            null,
-            cancellationToken,
-            allowSessionRetry: false,
-            allowSessionRefresh: false);
-        var body = await response.Content.ReadAsStringAsync(cancellationToken);
-        if (!response.IsSuccessStatusCode)
-        {
-            throw new InvalidOperationException(BuildZarzFailure("Qobuz session refresh", response, body));
-        }
-
-        var refreshed = JsonSerializer.Deserialize<ZarzBootstrapResponse>(body, SerializerOptions);
-        return new ZarzSignedSession
-        {
-            InstallId = current.InstallId,
-            SessionId = string.IsNullOrWhiteSpace(refreshed?.SessionId) ? current.SessionId : refreshed.SessionId,
-            SessionSecret = string.IsNullOrWhiteSpace(refreshed?.SessionSecret) ? current.SessionSecret : refreshed.SessionSecret,
-            ExpiresAt = ParseZarzExpiry(refreshed?.ExpiresAt) ?? current.ExpiresAt
-        };
-    }
-
-    private static Uri BuildZarzUri(string path) => new($"{ZarzBaseUrl.TrimEnd('/')}/{path.TrimStart('/')}");
-
-    private static string BuildZarzFailure(string name, HttpResponseMessage response, string body)
-        => $"{name} failed with HTTP {(int)response.StatusCode}: {body.Trim()}";
-
-    private static DateTimeOffset? ParseZarzExpiry(string? value)
-        => DateTimeOffset.TryParse(value, out var parsed) ? parsed : null;
-
-    private static string Base64UrlNoPadding(byte[] value)
-        => Convert.ToBase64String(value).TrimEnd('=').Replace('+', '-').Replace('/', '_');
 
     private static string MapZarzQuality(string qualityCode)
     {
@@ -1358,7 +899,7 @@ public sealed class QobuzDownloadService : IQobuzDownloadService
             {
                 throw new InvalidOperationException(durationValidation.Message);
             }
-            if (!durationValidation.Conclusive)
+            if (!durationValidation.Conclusive && _logger.IsEnabled(LogLevel.Debug))
             {
                 _logger.LogDebug("Qobuz duration validation was inconclusive for {Output}: {Reason}", context.OutputPath, durationValidation.Message);
             }
@@ -1370,7 +911,7 @@ public sealed class QobuzDownloadService : IQobuzDownloadService
             {
                 throw new InvalidOperationException(identityValidation.Message);
             }
-            if (!identityValidation.Conclusive)
+            if (!identityValidation.Conclusive && _logger.IsEnabled(LogLevel.Debug))
             {
                 _logger.LogDebug("Qobuz identity validation was inconclusive for {Output}: {Reason}", context.OutputPath, identityValidation.Message);
             }
@@ -1417,42 +958,57 @@ public sealed class QobuzDownloadService : IQobuzDownloadService
 
             if (!string.IsNullOrWhiteSpace(expectedIsrc) && !string.IsNullOrWhiteSpace(actualIsrc)) comparedFields++;
 
-            var expectedTitle = request.TrackName?.Trim();
-            var actualTitle = tagFile.Tag.Title?.Trim();
-            if (!string.IsNullOrWhiteSpace(expectedTitle)
-                && !string.IsNullOrWhiteSpace(actualTitle)
-                && !QobuzTitlesMatch(expectedTitle, actualTitle))
+            if (CompareIdentityField(request.TrackName, tagFile.Tag.Title, QobuzTitlesMatch, "title", mismatches))
             {
-                mismatches.Add($"title (expected '{expectedTitle}', got '{actualTitle}')");
+                comparedFields++;
             }
 
-            if (!string.IsNullOrWhiteSpace(expectedTitle) && !string.IsNullOrWhiteSpace(actualTitle)) comparedFields++;
-
-            var expectedArtist = request.ArtistName?.Trim();
             var actualArtist = FirstNonEmpty(
                 tagFile.Tag.FirstPerformer?.Trim(),
                 tagFile.Tag.FirstAlbumArtist?.Trim());
-            if (!string.IsNullOrWhiteSpace(expectedArtist)
-                && !string.IsNullOrWhiteSpace(actualArtist)
-                && !QobuzArtistsMatch(expectedArtist, actualArtist))
+            if (CompareIdentityField(request.ArtistName, actualArtist, QobuzArtistsMatch, "artist", mismatches))
             {
-                mismatches.Add($"artist (expected '{expectedArtist}', got '{actualArtist}')");
+                comparedFields++;
             }
 
-            if (!string.IsNullOrWhiteSpace(expectedArtist) && !string.IsNullOrWhiteSpace(actualArtist)) comparedFields++;
-
-            return mismatches.Count >= 2
-                ? AudioIdentityGuardResult.Fail($"Audio identity validation failed: {string.Join("; ", mismatches)}.")
-                : mismatches.Count == 1
-                    ? AudioIdentityGuardResult.Inconclusive($"One embedded identity field disagreed: {mismatches[0]}.")
-                    : comparedFields == 0
-                        ? AudioIdentityGuardResult.Inconclusive("No embedded recording identity was available to compare.")
-                        : AudioIdentityGuardResult.Ok();
+            if (mismatches.Count >= 2)
+            {
+                return AudioIdentityGuardResult.Fail($"Audio identity validation failed: {string.Join("; ", mismatches)}.");
+            }
+            if (mismatches.Count == 1)
+            {
+                return AudioIdentityGuardResult.Inconclusive($"One embedded identity field disagreed: {mismatches[0]}.");
+            }
+            return comparedFields == 0
+                ? AudioIdentityGuardResult.Inconclusive("No embedded recording identity was available to compare.")
+                : AudioIdentityGuardResult.Ok();
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             return AudioIdentityGuardResult.Inconclusive($"Embedded identity could not be read: {ex.Message}");
         }
+    }
+
+    private static bool CompareIdentityField(
+        string? expected,
+        string? actual,
+        Func<string, string, bool> matches,
+        string fieldName,
+        List<string> mismatches)
+    {
+        expected = expected?.Trim();
+        actual = actual?.Trim();
+        if (string.IsNullOrWhiteSpace(expected) || string.IsNullOrWhiteSpace(actual))
+        {
+            return false;
+        }
+
+        if (!matches(expected, actual))
+        {
+            mismatches.Add($"{fieldName} (expected '{expected}', got '{actual}')");
+        }
+
+        return true;
     }
 
     private static string? FirstNonEmpty(params string?[] values)
@@ -1465,14 +1021,6 @@ public sealed class QobuzDownloadService : IQobuzDownloadService
         public static AudioIdentityGuardResult Ok() => new(true, true, string.Empty);
         public static AudioIdentityGuardResult Inconclusive(string message) => new(true, false, message);
         public static AudioIdentityGuardResult Fail(string message) => new(false, true, message);
-    }
-
-    private static string GetTrackArtist(QobuzTrack track)
-    {
-        return GetPerformerName(track)
-            ?? track.Artist?.Name
-            ?? track.Album?.Artist?.Name
-            ?? string.Empty;
     }
 
     private static bool QobuzArtistsMatch(string expectedArtist, string foundArtist)
@@ -1695,124 +1243,6 @@ public sealed class QobuzDownloadService : IQobuzDownloadService
 
         url = trimmed;
         return true;
-    }
-
-    private static string DecodeBase64(string value)
-    {
-        return Encoding.UTF8.GetString(Convert.FromBase64String(value));
-    }
-
-    private sealed class QobuzSearchResponse
-    {
-        [JsonPropertyName("tracks")]
-        public QobuzSearchTracks Tracks { get; set; } = new();
-    }
-
-    private sealed class QobuzSearchTracks
-    {
-        [JsonPropertyName("total")]
-        public int Total { get; set; }
-
-        [JsonPropertyName("items")]
-        public List<QobuzTrack> Items { get; set; } = new();
-    }
-
-    private static string? GetPerformerName(QobuzTrack track)
-    {
-        var performer = track.Performer;
-        switch (performer.ValueKind)
-        {
-            case JsonValueKind.String:
-                return performer.GetString();
-            case JsonValueKind.Object:
-                if (performer.TryGetProperty("name", out var name) && name.ValueKind == JsonValueKind.String)
-                {
-                    return name.GetString();
-                }
-                if (performer.TryGetProperty("artist", out var artist) && artist.ValueKind == JsonValueKind.Object &&
-                    artist.TryGetProperty("name", out var artistName) && artistName.ValueKind == JsonValueKind.String)
-                {
-                    return artistName.GetString();
-                }
-                break;
-        }
-
-        return null;
-    }
-
-    private sealed class QobuzTrack
-    {
-        [JsonPropertyName("id")]
-        public long Id { get; set; }
-
-        [JsonPropertyName("isrc")]
-        public string? Isrc { get; set; }
-
-        [JsonPropertyName("title")]
-        public string? Title { get; set; }
-
-        [JsonPropertyName("duration")]
-        public int? Duration { get; set; }
-
-        [JsonPropertyName("track_number")]
-        public int? TrackNumber { get; set; }
-
-        [JsonPropertyName("media_number")]
-        public int? DiscNumber { get; set; }
-
-        [JsonPropertyName("performer")]
-        public JsonElement Performer { get; set; }
-
-        [JsonPropertyName("artist")]
-        public QobuzArtist? Artist { get; set; }
-
-        [JsonPropertyName("album")]
-        public QobuzAlbum? Album { get; set; }
-    }
-
-    private sealed class QobuzArtist
-    {
-        [JsonPropertyName("name")]
-        public string? Name { get; set; }
-    }
-
-    private sealed class QobuzAlbum
-    {
-        [JsonPropertyName("title")]
-        public string? Title { get; set; }
-
-        [JsonPropertyName("artist")]
-        public QobuzArtist? Artist { get; set; }
-    }
-
-    private sealed class ZarzBootstrapResponse
-    {
-        [JsonPropertyName("auth_url")]
-        public string? AuthUrl { get; set; }
-
-        [JsonPropertyName("challenge_url")]
-        public string? ChallengeUrl { get; set; }
-
-        [JsonPropertyName("session_id")]
-        public string? SessionId { get; set; }
-
-        [JsonPropertyName("session_secret")]
-        public string? SessionSecret { get; set; }
-
-        [JsonPropertyName("expires_at")]
-        public string? ExpiresAt { get; set; }
-
-        [JsonPropertyName("challenge_id")]
-        public string? ChallengeId { get; set; }
-    }
-
-    private sealed class ZarzTicketResponse
-    {
-        [JsonPropertyName("ticket_id")]
-        public string? TicketId { get; set; }
-
-        [JsonPropertyName("ticket")]
-        public string? Ticket { get; set; }
     }
 
 }

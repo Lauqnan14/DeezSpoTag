@@ -18,6 +18,7 @@ using Xunit;
 
 namespace DeezSpoTag.Tests;
 
+[Collection("Settings Config Isolation")]
 public sealed class QobuzQualityFallbackTest
 {
     [Fact]
@@ -112,11 +113,15 @@ public sealed class QobuzQualityFallbackTest
         finally { dictionary.TryRemove(name, out _); dictionary.TryRemove(other, out _); }
     }
 
-    [Fact]
-    public async Task ExpiredPreResolvedStream_FreshUrlDeliversTheOriginalAudio()
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task ExpiredPreResolvedStream_FreshUrlDeliversTheOriginalAudio(bool personalCredentials, bool savedPersonalStream)
     {
         var root = Path.Combine(Path.GetTempPath(), "qobuz-stream-recovery-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(root);
+        using var config = new TestConfigRootScope(root);
         try
         {
             var input = Path.Combine(root, "fixture.flac");
@@ -132,18 +137,24 @@ public sealed class QobuzQualityFallbackTest
             var audio = await File.ReadAllBytesAsync(input);
             var handler = new RenewedStreamHandler(audio);
             using var client = new HttpClient(handler);
-            var service = CreateQualityService(new ValidCredentials());
+            var credentials = new CountingCredentials { Personal = personalCredentials };
+            var service = await CreateSignedQualityServiceAsync(credentials);
             foreach (var field in new[] { "_apiClient", "_downloadClient" })
                 typeof(QobuzDownloadService).GetField(field, BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(service, client);
             var request = new QobuzDownloadRequest
             {
                 TrackUrl = "https://play.qobuz.com/track/74444082", TrackName = "Song", ArtistName = "Artist",
                 OutputDir = root, Quality = "6",
-                ResolvedQuality = new QobuzQualityResolution(74444082, "6", "6", "https://expired.invalid/audio", 16, 44.1, "zarz")
+                ResolvedQuality = new QobuzQualityResolution(74444082, "6", "6", savedPersonalStream ? "https://personal.invalid/audio" : "https://expired.invalid/audio", 16, 44.1, savedPersonalStream ? "official" : "zarz")
             };
             var path = await service.DownloadByUrlAsync(request, CancellationToken.None);
             Assert.Equal(audio, await File.ReadAllBytesAsync(path));
-            Assert.Equal(new[] { "expired", "resolve", "fresh" }, handler.Requests);
+            Assert.Equal(savedPersonalStream ? new[] { "ticket", "resolve", "fresh" } : new[] { "expired", "ticket", "resolve", "fresh" }, handler.Requests);
+            Assert.Equal(0, credentials.Calls);
+            using var saved = TagLib.File.Create(path);
+            Assert.True(saved.Properties.Duration.TotalSeconds > 0);
+            Assert.Equal(16, saved.Properties.BitsPerSample);
+            Assert.Equal(44100, saved.Properties.AudioSampleRate);
             Assert.Equal("6", request.Quality);
         }
         finally { Directory.Delete(root, recursive: true); }
@@ -155,25 +166,47 @@ public sealed class QobuzQualityFallbackTest
             => Task.FromResult(new QobuzOfficialCredentials("app", "token", "secret"));
     }
 
+    private static async Task<QobuzDownloadService> CreateSignedQualityServiceAsync(IQobuzCredentialProvider credentials)
+    {
+        var coordinator = new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance);
+        await coordinator.EnsureSessionAsync("qobuz", (_, _) => Task.FromResult(new ZarzSessionBootstrapResult(
+            new ZarzSignedSession { InstallId = "fixture", SessionId = "fixture", SessionSecret = "fixture-secret", ExpiresAt = DateTimeOffset.UtcNow.AddHours(3) }, null)), CancellationToken.None);
+        var registry = new EmptyQualityProviders { Providers = [new QobuzPublicProvider(
+            "zarz", "fixture-" + Guid.NewGuid().ToString("N"), "zarz-v2", "https://api.zarz.moe/v2/dl/qbz", null, null, null,
+            true, "online", null, null, null, null, null, null)] };
+        return new(NullLogger<QobuzDownloadService>.Instance, Options.Create(new QobuzApiConfig()), credentials, coordinator, registry);
+    }
+
     private sealed class RenewedStreamHandler(byte[] audio) : HttpMessageHandler
     {
         public List<string> Requests { get; } = new();
-        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
         {
             if (request.RequestUri!.Host == "expired.invalid")
             {
                 Requests.Add("expired");
-                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.Forbidden));
+                return new(HttpStatusCode.Forbidden);
             }
             if (request.RequestUri.Host == "fresh.invalid")
             {
                 Requests.Add("fresh");
-                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(audio) });
+                return new(HttpStatusCode.OK) { Content = new ByteArrayContent(audio) };
+            }
+            Assert.Equal("api.zarz.moe", request.RequestUri.Host);
+            Assert.True(request.Headers.Contains("X-Zarz-Signature"));
+            if (request.RequestUri.AbsolutePath.EndsWith("/tickets", StringComparison.Ordinal))
+            {
+                Requests.Add("ticket");
+                return new(HttpStatusCode.OK) { Content = new StringContent("{\"ticket\":\"fixture-ticket\"}") };
             }
             Requests.Add("resolve");
-            Assert.Contains("format_id=6", request.RequestUri.Query, StringComparison.Ordinal);
-            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
-            { Content = new StringContent("{\"url\":\"https://fresh.invalid/audio\",\"bit_depth\":16,\"sampling_rate\":44.1}") });
+            Assert.Equal("/v2/dl/qbz", request.RequestUri.AbsolutePath);
+            Assert.Contains("fixture-ticket", request.Headers.GetValues("X-Zarz-Ticket"));
+            using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(token));
+            Assert.Equal("cd", body.RootElement.GetProperty("quality").GetString());
+            Assert.Equal("74444082", body.RootElement.GetProperty("id").GetString());
+            return new(HttpStatusCode.OK)
+                { Content = new StringContent("{\"url\":\"https://fresh.invalid/audio\",\"bit_depth\":16,\"sampling_rate\":44.1}") };
         }
     }
     [Fact]
@@ -193,22 +226,42 @@ public sealed class QobuzQualityFallbackTest
                 OutputDir = root, Quality = "6",
                 ResolvedQuality = new QobuzQualityResolution(74444082, "6", "6", "https://expired.invalid/audio", 16, 44.1, "zarz")
             };
-            var failure = await Assert.ThrowsAsync<InvalidOperationException>(() => service.DownloadByUrlAsync(request, CancellationToken.None));
-            Assert.Equal("official unavailable", failure.Message);
-            Assert.Equal(1, credentials.Calls);
+            var failure = await Assert.ThrowsAsync<HttpRequestException>(() => service.DownloadByUrlAsync(request, CancellationToken.None));
+            Assert.Equal(HttpStatusCode.Forbidden, failure.StatusCode);
+            Assert.Equal(0, credentials.Calls);
             Assert.Null(request.ResolvedQuality);
             Assert.Equal("6", request.Quality);
         }
         finally { Directory.Delete(root, recursive: true); }
     }
 
+    [Fact]
+    public void SavedPersonalStreamCannotPreemptTheEnabledPublicProviders()
+    {
+        var method = typeof(QobuzDownloadService).GetMethod("IsReusableResolution", BindingFlags.Static | BindingFlags.NonPublic)!;
+        var personal = new QobuzQualityResolution(74444082, "6", "6", "https://personal.invalid/audio", 16, 44.1, "official");
+        Assert.False((bool)method.Invoke(null, [personal, 74444082L, "6"])!);
+        Assert.True((bool)method.Invoke(null, [personal with { Provider = "zarz" }, 74444082L, "6"])!);
+    }
+
+    [Fact]
+    public async Task PublicQualityResolutionDoesNotUsePersonalQobuzAcquisition()
+    {
+        var credentials = new CountingCredentials();
+        var service = CreateQualityService(credentials);
+        Assert.Null(await service.ResolveQualityAsync(74444082, "6", CancellationToken.None));
+        Assert.Equal(0, credentials.Calls);
+    }
+
     private sealed class CountingCredentials : IQobuzCredentialProvider
     {
         public int Calls { get; private set; }
+        public bool Personal { get; init; }
         public Task<QobuzOfficialCredentials> GetCredentialsAsync(CancellationToken token)
         {
             Calls++;
-            return Task.FromException<QobuzOfficialCredentials>(new InvalidOperationException("official unavailable"));
+            return Personal ? Task.FromResult(new QobuzOfficialCredentials("app", "token", "secret"))
+                : Task.FromException<QobuzOfficialCredentials>(new InvalidOperationException("official unavailable"));
         }
     }
 
@@ -219,12 +272,15 @@ public sealed class QobuzQualityFallbackTest
     }
 
     [Fact]
-    public async Task ResolveQuality_PreservesOfficialFailureWhenNoPublicStreamSucceeds()
+    public async Task ResolveQuality_PreservesPublicRegistryFailure()
     {
-        var failure = new InvalidOperationException("Qobuz official API returned HTTP 401");
-        var service = CreateQualityService(new FailingCredentials(failure));
-        var result = await Assert.ThrowsAsync<AggregateException>(() => service.ResolveQualityAsync(74444082, "7", CancellationToken.None));
-        Assert.Contains(failure, result.InnerExceptions);
+        var failure = new HttpRequestException("public registry unavailable", null, HttpStatusCode.ServiceUnavailable);
+        var registry = new EmptyQualityProviders { Failure = failure };
+        var service = new QobuzDownloadService(NullLogger<QobuzDownloadService>.Instance, Options.Create(new QobuzApiConfig()),
+            new ValidCredentials(), new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance), registry);
+        var result = await Assert.ThrowsAsync<HttpRequestException>(() => service.ResolveQualityAsync(74444082, "7", CancellationToken.None));
+        Assert.Same(failure, result);
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, result.StatusCode);
     }
 
     [Fact]
@@ -271,7 +327,7 @@ public sealed class QobuzQualityFallbackTest
         var start = downloader.IndexOf("public async Task<QobuzQualityResolution?> ResolveQualityAsync", StringComparison.Ordinal);
         var end = downloader.IndexOf("private static bool IsReusableResolution", start, StringComparison.Ordinal);
         var quality = downloader[start..end];
-        Assert.Contains("failures.Add(ex)", quality);
+        Assert.DoesNotContain("TryResolveOfficialQualityAsync", quality);
         Assert.Contains("failures.Add(attempt.Failure)", quality);
         Assert.Contains("throw new AggregateException", quality);
     }

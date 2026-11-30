@@ -22,7 +22,9 @@ public sealed record YouTubeMusicSearchResult(
     string? Artist,
     string? Album,
     int? DurationSeconds,
-    string? ConversionQuery = null);
+    string? ConversionQuery = null,
+    /// <summary>True when the exact inspected item is already a YouTube Music song/art track.</summary>
+    bool IsArtTrack = false);
 
 /// <summary>
 /// Searches YouTube Music through the same Innertube endpoint the YouTube Music web app calls.
@@ -169,7 +171,18 @@ public sealed class YouTubeMusicSearchClient
         if (renderer.ValueKind != JsonValueKind.Object) throw new JsonException("YouTube song identity unavailable.");
         var runs = ReadRunList(renderer, "longBylineText");
         var info = runs is null ? null : ParseMetadataRuns(runs);
-        return new YouTubeMusicSearchResult(videoId, renderer.TryGetProperty(TitleProperty, out var title) ? BrowseText(title) : "", JoinNames(runs?.Where(run => run.TryGetValue(BrowseProperty, out var browse) && browse.StartsWith("UC", StringComparison.Ordinal)).Select(run => run["text"]).ToList()), info?.Album, renderer.TryGetProperty("lengthText", out var length) ? ParseDurationSeconds(BrowseText(length)) : null);
+        // YouTube Music reports the art-track type deep inside the renderer's watch endpoint,
+        // not at the renderer's top level. Read the exact nested path first; keep the old flat
+        // property only as a compatibility fallback for other Innertube response variants.
+        var videoType = ReadNestedString(renderer,
+            "navigationEndpoint", "watchEndpoint", "watchEndpointMusicSupportedConfigs",
+            "watchEndpointMusicConfig", "musicVideoType")
+            ?? (renderer.TryGetProperty("videoType", out var typeElement) && typeElement.ValueKind == JsonValueKind.String
+                ? typeElement.GetString()
+                : null);
+        var isArtTrack = string.Equals(videoType, "MUSIC_VIDEO_TYPE_ATV", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(videoType, "MUSIC_VIDEO_TYPE_TRACK", StringComparison.OrdinalIgnoreCase);
+        return new YouTubeMusicSearchResult(videoId, renderer.TryGetProperty(TitleProperty, out var title) ? BrowseText(title) : "", JoinNames(runs?.Where(run => run.TryGetValue(BrowseProperty, out var browse) && browse.StartsWith("UC", StringComparison.Ordinal)).Select(run => run["text"]).ToList()), info?.Album, renderer.TryGetProperty("lengthText", out var length) ? ParseDurationSeconds(BrowseText(length)) : null, null, isArtTrack);
     }
 
     // Adapted from Vivi Music 6.0.8 SponsorBlockApi.kt, vivimusic Project (C) 2026,
@@ -232,7 +245,7 @@ public sealed class YouTubeMusicSearchClient
         seconds = queue.DurationSeconds is > 0 ? queue.DurationSeconds : seconds;
         var album = queue.Album;
         var description = title + " · " + artist;
-        var metadata = new YouTubeMusicSearchResult(videoId, title, artist, album, seconds, BuildConversionQuery(title, description));
+        var metadata = new YouTubeMusicSearchResult(videoId, title, artist, album, seconds, BuildConversionQuery(title, description), queue.IsArtTrack);
         if (!string.IsNullOrWhiteSpace(artist) && seconds is > 0) _metadataCache?.Set(cacheKey, metadata, TimeSpan.FromHours(4));
         return metadata;
     }
@@ -665,6 +678,19 @@ public sealed class YouTubeMusicSearchClient
         if (type is TrackType or VideoType) return Origin + "/watch?v=" + Uri.EscapeDataString(id);
         if (type == PlaylistType) return Origin + "/playlist?list=" + Uri.EscapeDataString(id[2..]);
         return Origin + "/browse/" + Uri.EscapeDataString(id);
+    }
+
+    private static string? ReadNestedString(JsonElement node, params string[] path)
+    {
+        foreach (var name in path)
+        {
+            if (node.ValueKind != JsonValueKind.Object
+                || !node.TryGetProperty(name, out node))
+            {
+                return null;
+            }
+        }
+        return node.ValueKind == JsonValueKind.String ? node.GetString() : null;
     }
 
     private static string BrowseText(JsonElement value)

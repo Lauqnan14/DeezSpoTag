@@ -38,6 +38,10 @@ public sealed class DeezerApiService : IDisposable
 
     public Task<ApiTrack> GetTrackAsync(string trackId) => RequireClientProxy().GetTrackAsync(trackId);
 
+    /// <summary>Cancellation-aware track hydration; the token governs request, body read and retries.</summary>
+    public Task<ApiTrack> GetTrackAsync(string trackId, CancellationToken cancellationToken)
+        => RequireClientProxy().GetPublicTrackAsync(trackId, cancellationToken);
+
     public Task<ApiTrack> GetTrackByIsrcAsync(string isrc) => GetTrackAsync($"isrc:{isrc}");
 
     // -----===== Albums =====-----
@@ -86,6 +90,11 @@ public sealed class DeezerApiService : IDisposable
     /// </summary>
     public Task<string> GetTrackIdFromMetadataAsync(string artist, string track, string album, int? durationMs = null)
         => RequireClientProxy().GetTrackIdFromMetadataAsync(artist, track, album, durationMs);
+
+    /// <summary>Cancellation-aware metadata search; the token governs countries, attempts and body reads.</summary>
+    public Task<string> GetTrackIdFromMetadataAsync(
+        string artist, string track, string album, int? durationMs, CancellationToken cancellationToken)
+        => RequireClientProxy().GetTrackIdFromMetadataAsync(artist, track, album, durationMs, cancellationToken);
 
     // -----===== Gateway API Methods =====-----
 

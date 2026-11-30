@@ -97,6 +97,12 @@ public static partial class SoundCloudHydrationParser
     /// </remarks>
     public const string SystemPlaylistHydratable = "systemPlaylist";
 
+    private const string TitleProperty = "title";
+    private const string UsernameProperty = "username";
+    private const string PublisherMetadataProperty = "publisher_metadata";
+    private static readonly string[] ArtworkProperties =
+        ["artwork_url", "calculated_artwork_url", "artwork_url_https"];
+
     /// <summary>
     ///     Locates the start of the hydration array.
     /// </summary>
@@ -143,7 +149,7 @@ public static partial class SoundCloudHydrationParser
         var id = ReadLong(data, "id")
                  ?? throw new SoundCloudHydrationException(
                      "The SoundCloud page hydration did not carry a track id.", SoundHydratable);
-        var title = ReadString(data, "title");
+        var title = ReadString(data, TitleProperty);
 
         return WithExtendedMetadata(
             new SoundCloudTrack
@@ -202,7 +208,7 @@ public static partial class SoundCloudHydrationParser
                     {
                         Id = trackId.Value,
                         PermalinkUrl = ReadPermalink(element),
-                        Title = ReadString(element, "title"),
+                        Title = ReadString(element, TitleProperty),
                         Artist = ReadUploaderName(element),
                         ArtworkUrl = ReadArtworkUrl(element),
                         DurationMs = ReadDurationMs(element),
@@ -217,7 +223,7 @@ public static partial class SoundCloudHydrationParser
         return new SoundCloudSet
         {
             Id = ReadLong(data, "id") ?? 0L,
-            Title = ReadString(data, "title"),
+            Title = ReadString(data, TitleProperty),
             PermalinkUrl = ReadPermalink(data),
             Artist = ReadUploaderName(data),
             ArtworkUrl = ReadArtworkUrl(data),
@@ -296,7 +302,7 @@ public static partial class SoundCloudHydrationParser
                     new SoundCloudTrack
                     {
                         Id = id.Value,
-                        Title = ReadString(element, "title"),
+                        Title = ReadString(element, TitleProperty),
                         PermalinkUrl = ReadPermalink(element),
                         Artist = ReadUploaderName(element),
                         ArtworkUrl = ReadArtworkUrl(element),
@@ -639,7 +645,7 @@ public static partial class SoundCloudHydrationParser
         return !policy.Equals("block", StringComparison.OrdinalIgnoreCase);
     }
 
-    private static IReadOnlyList<SoundCloudTranscoding> ReadTranscodings(JsonElement data)
+    private static List<SoundCloudTranscoding> ReadTranscodings(JsonElement data)
     {
         var transcodings = new List<SoundCloudTranscoding>();
         if (!data.TryGetProperty("media", out var media)
@@ -709,7 +715,7 @@ public static partial class SoundCloudHydrationParser
                 return displayName;
             }
 
-            var username = ReadString(user, "username");
+            var username = ReadString(user, UsernameProperty);
             if (username.Length > 0)
             {
                 return username;
@@ -717,7 +723,7 @@ public static partial class SoundCloudHydrationParser
         }
 
         var flatDisplayName = ReadString(element, "display_name");
-        return flatDisplayName.Length > 0 ? flatDisplayName : ReadString(element, "username");
+        return flatDisplayName.Length > 0 ? flatDisplayName : ReadString(element, UsernameProperty);
     }
 
     private static string ReadArtworkUrl(JsonElement element)
@@ -725,7 +731,7 @@ public static partial class SoundCloudHydrationParser
         // "calculated_artwork_url" is checked alongside the plain field because an algorithmic
         // /discover/sets page sets "artwork_url" to null and carries the only usable image in the calculated
         // one. Reading the plain field alone left every discover playlist cover-less.
-        return new[] { "artwork_url", "calculated_artwork_url", "artwork_url_https" }
+        return ArtworkProperties
             .Select(name => element.TryGetProperty(name, out var artwork)
                 && artwork.ValueKind == JsonValueKind.String
                 ? artwork.GetString()
@@ -753,7 +759,7 @@ public static partial class SoundCloudHydrationParser
             return direct;
         }
 
-        if (!element.TryGetProperty("publisher_metadata", out var publisher)
+        if (!element.TryGetProperty(PublisherMetadataProperty, out var publisher)
             || publisher.ValueKind != JsonValueKind.Object)
         {
             return null;
@@ -804,7 +810,7 @@ public static partial class SoundCloudHydrationParser
 
     private static string? ReadPublisherString(JsonElement element, string propertyName)
     {
-        if (!element.TryGetProperty("publisher_metadata", out var publisher)
+        if (!element.TryGetProperty(PublisherMetadataProperty, out var publisher)
             || publisher.ValueKind != JsonValueKind.Object)
         {
             return null;
@@ -818,14 +824,14 @@ public static partial class SoundCloudHydrationParser
     {
         if (element.TryGetProperty("user", out var user) && user.ValueKind == JsonValueKind.Object)
         {
-            var username = ReadString(user, "username");
+            var username = ReadString(user, UsernameProperty);
             if (username.Length > 0)
             {
                 return username;
             }
         }
 
-        var flat = ReadString(element, "username");
+        var flat = ReadString(element, UsernameProperty);
         return flat.Length > 0 ? flat : null;
     }
 
@@ -850,7 +856,7 @@ public static partial class SoundCloudHydrationParser
             : null;
     }
 
-    private static IReadOnlyList<string> ReadTagList(JsonElement element)
+    private static List<string> ReadTagList(JsonElement element)
     {
         if (!element.TryGetProperty("tag_list", out var tags))
         {
@@ -975,33 +981,13 @@ public static partial class SoundCloudHydrationParser
     /// </remarks>
     private static string? ReadLabel(JsonElement element)
     {
-        if (element.TryGetProperty("publisher_metadata", out var publisher)
+        if (element.TryGetProperty(PublisherMetadataProperty, out var publisher)
             && publisher.ValueKind == JsonValueKind.Object)
         {
-            var name = ReadString(publisher, "label_name");
-            if (name.Length > 0)
+            var publisherLabel = ReadPublisherLabel(publisher);
+            if (publisherLabel is not null)
             {
-                return name;
-            }
-
-            if (publisher.TryGetProperty("label", out var label))
-            {
-                if (label.ValueKind == JsonValueKind.String && label.GetString() is { Length: > 0 } text)
-                {
-                    return text;
-                }
-
-                if (label.ValueKind == JsonValueKind.Array)
-                {
-                    foreach (var entry in label.EnumerateArray())
-                    {
-                        var entryName = entry.ValueKind == JsonValueKind.Object ? ReadString(entry, "name") : string.Empty;
-                        if (entryName.Length > 0)
-                        {
-                            return entryName;
-                        }
-                    }
-                }
+                return publisherLabel;
             }
         }
 
@@ -1009,9 +995,46 @@ public static partial class SoundCloudHydrationParser
         return flat.Length > 0 ? flat : null;
     }
 
+    private static string? ReadPublisherLabel(JsonElement publisher)
+    {
+        var name = ReadString(publisher, "label_name");
+        if (name.Length > 0)
+        {
+            return name;
+        }
+
+        return publisher.TryGetProperty("label", out var label)
+            ? ReadLabelValue(label)
+            : null;
+    }
+
+    private static string? ReadLabelValue(JsonElement label)
+    {
+        if (label.ValueKind == JsonValueKind.String)
+        {
+            return label.GetString() is { Length: > 0 } text ? text : null;
+        }
+
+        if (label.ValueKind != JsonValueKind.Array)
+        {
+            return null;
+        }
+
+        foreach (var entry in label.EnumerateArray())
+        {
+            var entryName = entry.ValueKind == JsonValueKind.Object ? ReadString(entry, "name") : string.Empty;
+            if (entryName.Length > 0)
+            {
+                return entryName;
+            }
+        }
+
+        return null;
+    }
+
     private static int? ReadReleaseYear(JsonElement element)
     {
-        if (!element.TryGetProperty("publisher_metadata", out var publisher)
+        if (!element.TryGetProperty(PublisherMetadataProperty, out var publisher)
             || publisher.ValueKind != JsonValueKind.Object
             || !publisher.TryGetProperty("release_year", out var year)
             || year.ValueKind != JsonValueKind.Number)

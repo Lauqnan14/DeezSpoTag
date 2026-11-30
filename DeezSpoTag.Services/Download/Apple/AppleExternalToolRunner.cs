@@ -232,9 +232,12 @@ public sealed class AppleExternalToolRunner
 
         if (!ffmpegResult.ToolFound)
         {
-            _logger.LogDebug(
-                "ffmpeg executable not found; Apple decode validation skipped for {MediaPath}.",
-                DeezSpoTag.Core.Security.LogSanitizer.OneLine(mediaPath));
+            if (_logger.IsEnabled(LogLevel.Debug))
+            {
+                _logger.LogDebug(
+                    "ffmpeg executable not found; Apple decode validation skipped for {MediaPath}.",
+                    DeezSpoTag.Core.Security.LogSanitizer.OneLine(mediaPath));
+            }
             return AudioDecodeValidationResult.Ok();
         }
 

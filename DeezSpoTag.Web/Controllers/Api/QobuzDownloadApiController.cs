@@ -58,33 +58,15 @@ public sealed class QobuzDownloadApiController : ControllerBase
         });
 
     [HttpPost("public-session/start")]
-    public async Task<IActionResult> StartPublicSession(CancellationToken cancellationToken, [FromQuery] bool deferRetry = false, [FromQuery] string? verifiedProviders = null)
-    {
-        try
-        {
-            var verificationUrl = await _qobuzDownloadService.BeginPublicDownloadVerificationAsync(
-                cancellationToken,
-                publicAppBaseUrl: BuildPublicAppBaseUrl());
-            var released = string.IsNullOrWhiteSpace(verificationUrl)
-                ? await PublicApiVerificationRetry.OnVerifiedAsync("qobuz", _serviceProvider, cancellationToken, deferRetry, verifiedProviders)
-                : 0;
-            return Ok(new
-            {
-                authenticated = string.IsNullOrWhiteSpace(verificationUrl),
-                verificationUrl,
-                releasedFailedItems = released
-            });
-        }
-        catch (ZarzSessionRateLimitException ex)
-        {
-            return StatusCode(StatusCodes.Status429TooManyRequests, new
-            {
-                authenticated = false,
-                error = ex.Message,
-                retryAfterSeconds = ex.RetryAfterSeconds
-            });
-        }
-    }
+    public Task<IActionResult> StartPublicSession(CancellationToken cancellationToken, [FromQuery] bool deferRetry = false, [FromQuery] string? verifiedProviders = null)
+        => PublicApiVerificationStart.StartAsync(
+            "qobuz",
+            (token, baseUrl) => _qobuzDownloadService.BeginPublicDownloadVerificationAsync(token, baseUrl),
+            _serviceProvider,
+            BuildPublicAppBaseUrl(),
+            cancellationToken,
+            deferRetry,
+            verifiedProviders);
 
     private string BuildPublicAppBaseUrl()
         => $"{Request.Scheme}://{Request.Host}{Request.PathBase}".TrimEnd('/');

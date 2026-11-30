@@ -17,7 +17,33 @@ public sealed record TidalCatalogTrack(
     string? Album,
     int? DurationMs,
     string? Isrc,
-    bool? Ai = null);
+    bool? Ai = null,
+    string? AudioQuality = null,
+    IReadOnlyList<string>? AudioModes = null);
+
+/// <summary>
+/// One catalogue read with its outcome preserved. "No tracks" is only meaningful when
+/// <see cref="Succeeded"/> is true; a failed request is an operational failure and must never be
+/// reported as a confirmed empty catalogue.
+/// </summary>
+public sealed record TidalCatalogLookup(
+    bool Succeeded,
+    System.Net.HttpStatusCode StatusCode,
+    string? Error,
+    IReadOnlyList<TidalCatalogTrack> Tracks,
+    int? Total = null,
+    string? NextUrl = null,
+    bool PagingDisclosed = false,
+    bool ReachedPageEnd = false)
+{
+    public bool IsOperationalFailure => !Succeeded || (int)StatusCode >= 400;
+
+    public static TidalCatalogLookup Ok(IReadOnlyList<TidalCatalogTrack> tracks, int? total = null)
+        => new(true, System.Net.HttpStatusCode.OK, null, tracks, total);
+
+    public static TidalCatalogLookup Failure(System.Net.HttpStatusCode status, string error)
+        => new(false, status, error, Array.Empty<TidalCatalogTrack>());
+}
 
 /// <summary>
 /// Reads TIDAL's catalog - by ISRC and by query - for identity resolution.
@@ -40,6 +66,7 @@ public sealed class TidalCatalogClient
     private const string TitleProperty = "title";
     private const string AttributesProperty = "attributes";
     private const string ApiBase = "https://openapi.tidal.com/v2";
+    private static readonly string ApiHost = new Uri(ApiBase).Host;
 
     private const string CatalogInclude = "artists,albums";
 
@@ -50,14 +77,17 @@ public sealed class TidalCatalogClient
 
     /// <summary>Supplies a current TIDAL access token, for the reason documented on the destination.</summary>
     private readonly Func<CancellationToken, Task<TidalTargetCredentials?>> _credentials;
+    private readonly Func<string, CancellationToken, Task<bool>>? _refreshRejectedToken;
 
     public TidalCatalogClient(
         TargetApiTransport transport,
         Func<CancellationToken, Task<TidalTargetCredentials?>> credentials,
-        Uri? radioApiBase = null)
+        Uri? radioApiBase = null,
+        Func<string, CancellationToken, Task<bool>>? refreshRejectedToken = null)
     {
         _transport = transport;
         _credentials = credentials;
+        _refreshRejectedToken = refreshRejectedToken;
         _radioApiBase = radioApiBase ?? new UriBuilder(Uri.UriSchemeHttps, "api.tidal.com") { Path = "v1/" }.Uri;
     }
 
@@ -78,31 +108,182 @@ public sealed class TidalCatalogClient
             cancellationToken);
 
     /// <summary>
-    /// Runs one catalog request. A transport failure or an unreadable body yields an empty list
-    /// rather than throwing: the resolver already treats "nothing found" as one track's problem
-    /// and moves on, so a throwing client would fail the whole pass over one lookup.
+    /// The same catalogue reads, but retaining whether the catalogue actually answered. Callers
+    /// that must distinguish "no match" from "the lookup failed" use these; a 401/403/5xx or an
+    /// unreadable body must never be collapsed into an empty result.
     /// </summary>
+    public Task<TidalCatalogLookup> GetTracksByIsrcLookupAsync(
+        string isrc,
+        CancellationToken cancellationToken = default)
+        => ReadLookupPagesAsync(
+            $"tracks?filter[isrc]={Uri.EscapeDataString(isrc ?? string.Empty)}&include={CatalogInclude}",
+            cancellationToken);
+
+    public Task<TidalCatalogLookup> SearchTracksLookupAsync(
+        string query,
+        CancellationToken cancellationToken = default)
+        => ReadLookupPagesAsync(
+            $"searchResults?filter[query]={Uri.EscapeDataString(query ?? string.Empty)}&include={SearchInclude}",
+            cancellationToken);
+
     private async Task<IReadOnlyList<TidalCatalogTrack>> ReadAsync(
         string pathAndQuery,
         CancellationToken cancellationToken)
     {
-        var credentials = await _credentials(cancellationToken).ConfigureAwait(false);
-        if (!TidalTargetCredentials.IsUsable(credentials))
+        var lookup = await ReadLookupPagesAsync(pathAndQuery, cancellationToken).ConfigureAwait(false);
+        if (lookup.IsOperationalFailure)
         {
-            return Array.Empty<TidalCatalogTrack>();
+            throw new System.Net.Http.HttpRequestException(
+                $"Tidal catalog lookup failed: HTTP {(int)lookup.StatusCode}. {lookup.Error}", null, lookup.StatusCode);
+        }
+        return lookup.Tracks;
+    }
+
+    private async Task<TidalCatalogLookup> ReadLookupAsync(
+        string pathAndQuery,
+        CancellationToken cancellationToken)
+    {
+        var url = Uri.TryCreate(pathAndQuery, UriKind.Absolute, out var absolute)
+            && (absolute.Scheme == Uri.UriSchemeHttps || absolute.Scheme == Uri.UriSchemeHttp)
+                ? absolute.AbsoluteUri
+                : $"{ApiBase}/{pathAndQuery}";
+        return await ReadLookupFromUrlAsync(url, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Reads one native page from an explicit URL. "PagingDisclosed" is true only when the
+    /// response actually carries a native paging object (total and/or links), so an empty page
+    /// with no such metadata can never be mistaken for provider-declared completion.
+    /// </summary>
+    private async Task<TidalCatalogLookup> ReadLookupFromUrlAsync(
+        string url,
+        CancellationToken cancellationToken)
+    {
+        var credentials = await _credentials(cancellationToken).ConfigureAwait(false);
+        if (credentials is null || !TidalTargetCredentials.IsUsable(credentials))
+        {
+            return TidalCatalogLookup.Failure(System.Net.HttpStatusCode.Unauthorized, "Tidal application catalogue credentials are unavailable.");
         }
 
-        var response = await _transport.GetAsync(
-            $"{ApiBase}/{pathAndQuery}&countryCode={credentials!.Country}",
-            Headers(credentials),
-            cancellationToken).ConfigureAwait(false);
+        var separator = url.Contains('?') ? '&' : '?';
+        var fullUrl = url.Contains("countryCode=", StringComparison.OrdinalIgnoreCase)
+            ? url
+            : $"{url}{separator}countryCode={credentials.Country}";
+        var response = await _transport.GetAsync(fullUrl, Headers(credentials), cancellationToken).ConfigureAwait(false);
+
+        // Only a rejected token warrants one refresh. Permission failures (403), HTML,
+        // malformed JSON and provider outages do not establish token expiry.
+        if (response.StatusCode == System.Net.HttpStatusCode.Unauthorized && _refreshRejectedToken is not null)
+        {
+            try
+            {
+                if (await _refreshRejectedToken(credentials.AccessToken, cancellationToken).ConfigureAwait(false))
+                {
+                    credentials = await _credentials(cancellationToken).ConfigureAwait(false);
+                    if (credentials is not null && TidalTargetCredentials.IsUsable(credentials))
+                    {
+                        response = await _transport.GetAsync(
+                            fullUrl, Headers(credentials), cancellationToken)
+                            .ConfigureAwait(false);
+                    }
+                }
+            }
+            catch (System.Net.Http.HttpRequestException ex)
+            {
+                return TidalCatalogLookup.Failure(ex.StatusCode ?? response.StatusCode, "Tidal catalogue token refresh failed.");
+            }
+        }
 
         if (!response.Reached || response.TryParseJson() is not { } json)
         {
-            return Array.Empty<TidalCatalogTrack>();
+            // A real but non-2xx answer (401/403/404/5xx) is an operational failure, not an
+            // empty catalogue; so is a request that never reached the provider at all.
+            return TidalCatalogLookup.Failure(response.StatusCode,
+                response.TransportError ?? $"Tidal catalogue returned HTTP {response.Status}.");
         }
 
-        return ReadTracks(json);
+        // ReadTracks can only unwrap a data ARRAY. Accepting a single data OBJECT here would
+        // yield zero parsed tracks from an answered response and could look like an empty
+        // catalogue, so it must be rejected as malformed instead.
+        if (json.ValueKind != JsonValueKind.Object
+            || !json.TryGetProperty("data", out var data)
+            || data.ValueKind != JsonValueKind.Array
+            || (json.TryGetProperty("errors", out var errors)
+                && (errors.ValueKind != JsonValueKind.Array || errors.GetArrayLength() != 0)))
+        {
+            return TidalCatalogLookup.Failure(response.StatusCode, "Tidal catalogue returned a malformed success response.");
+        }
+
+        int? total = null;
+        var pagingDisclosed = false;
+        if (json.TryGetProperty("meta", out var meta) && meta.ValueKind == JsonValueKind.Object)
+        {
+            pagingDisclosed = true;
+            if (meta.TryGetProperty("total", out var totalNode)
+                && totalNode.ValueKind == JsonValueKind.Number
+                && totalNode.TryGetInt32(out var parsedTotal))
+            {
+                total = parsedTotal;
+            }
+        }
+
+        string? nextUrl = null;
+        if (json.TryGetProperty("links", out var links) && links.ValueKind == JsonValueKind.Object)
+        {
+            pagingDisclosed = true;
+            if (links.TryGetProperty("next", out var next) && next.ValueKind == JsonValueKind.String)
+            {
+                nextUrl = next.GetString();
+            }
+        }
+
+        return new TidalCatalogLookup(true, System.Net.HttpStatusCode.OK, null,
+            ReadTracks(json), total, nextUrl, pagingDisclosed, ReachedPageEnd: false);
+    }
+
+    /// <summary>
+    /// Walks native continuation links under a bounded budget. Exhaustion is only asserted when
+    /// the provider itself disclosed paging metadata and either an authoritative total accounts
+    /// for every row or the chain ended without a next link. A response without any paging
+    /// metadata stays unproved; partial pages and failures are preserved with their cause.
+    /// </summary>
+    private async Task<TidalCatalogLookup> ReadLookupPagesAsync(
+        string pathAndQuery, CancellationToken cancellationToken, int maxPages = 8)
+    {
+        var all = new List<TidalCatalogTrack>();
+        var currentPath = pathAndQuery;
+        int? firstTotal = null;
+        var pagingDisclosed = false;
+        for (var page = 0; page < maxPages; page++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var lookup = await ReadLookupAsync(currentPath, cancellationToken).ConfigureAwait(false);
+            if (lookup.IsOperationalFailure)
+            {
+                return lookup with { Tracks = all, ReachedPageEnd = false };
+            }
+            pagingDisclosed |= lookup.PagingDisclosed;
+            firstTotal ??= lookup.Total;
+            all.AddRange(lookup.Tracks);
+            if (string.IsNullOrWhiteSpace(lookup.NextUrl))
+            {
+                return new TidalCatalogLookup(true, System.Net.HttpStatusCode.OK, null, all,
+                    firstTotal, null, pagingDisclosed, ReachedPageEnd: true);
+            }
+            var next = lookup.NextUrl!;
+            // Never send catalogue credentials to a URL the provider did not originate from.
+            // A next link on another host is unusable, not a reason to relax the boundary.
+            if (!Uri.TryCreate(next, UriKind.Absolute, out var absolute)
+                || absolute.Scheme != Uri.UriSchemeHttps
+                || !string.Equals(absolute.Host, ApiHost, StringComparison.OrdinalIgnoreCase))
+            {
+                return new TidalCatalogLookup(true, System.Net.HttpStatusCode.OK, null, all,
+                    firstTotal, next, pagingDisclosed, ReachedPageEnd: false);
+            }
+            currentPath = absolute.AbsoluteUri;
+        }
+        return new TidalCatalogLookup(true, System.Net.HttpStatusCode.OK, null, all,
+            firstTotal, null, pagingDisclosed, ReachedPageEnd: false);
     }
 
     public async Task<TidalTrackRadioResult> GetTrackRadioAsync(string trackId, int limit, CancellationToken cancellationToken = default)
@@ -367,7 +548,27 @@ public sealed class TidalCatalogClient
             JoinNames(value, identifier, included, "artists"),
             ReadString(RelatedAttributes(value, identifier, included, "albums") ?? default, TitleProperty),
             ReadDurationMs(attributes),
-            ReadString(attributes, "isrc")));
+            ReadString(attributes, "isrc"),
+            AudioQuality: ReadString(attributes, "audioQuality"),
+            AudioModes: ReadStringArray(attributes, "audioModes")));
+    }
+
+    private static IReadOnlyList<string>? ReadStringArray(JsonElement attributes, string property)
+    {
+        if (attributes.ValueKind != JsonValueKind.Object
+            || !attributes.TryGetProperty(property, out var node)
+            || node.ValueKind != JsonValueKind.Array)
+        {
+            return null;
+        }
+
+        var values = node.EnumerateArray()
+            .Where(static entry => entry.ValueKind == JsonValueKind.String)
+            .Select(static entry => entry.GetString())
+            .OfType<string>()
+            .Where(static value => !string.IsNullOrWhiteSpace(value))
+            .ToList();
+        return values.Count > 0 ? values : null;
     }
 
     /// <summary>The full resource behind an identifier, or null when the catalog supplied none.</summary>

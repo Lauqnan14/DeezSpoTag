@@ -315,31 +315,19 @@ public sealed class AppleTracklistApiController : ControllerBase
         {
             return tracks;
         }
-
-        var position = Math.Max(startPosition, 1);
-        foreach (var track in dataArray.EnumerateArray())
-        {
-            if (!track.TryGetProperty(AttributesField, out var trackAttributes)
-                || trackAttributes.ValueKind != JsonValueKind.Object)
-            {
-                continue;
-            }
-
-            var title = trackAttributes.TryGetProperty(NameField, out var titleElement) ? titleElement.GetString() ?? "" : "";
-            var artistName = trackAttributes.TryGetProperty(ArtistNameField, out var artistElement) ? artistElement.GetString() ?? "" : "";
-            var albumName = trackAttributes.TryGetProperty(AlbumNameField, out var albumElement) ? albumElement.GetString() ?? "" : "";
-            tracks.Add(BuildTrackEntry(track, trackAttributes, title, artistName, albumName, position));
-            position++;
-        }
-
-        return tracks;
+        return AppendTrackObjects(dataArray.EnumerateArray(), tracks, startPosition);
     }
 
     private static List<object> BuildTrackObjectsFromDataArray(
         IReadOnlyList<JsonElement> data,
         int startPosition)
+        => AppendTrackObjects(data, new List<object>(data.Count), startPosition);
+
+    private static List<object> AppendTrackObjects(
+        IEnumerable<JsonElement> data,
+        List<object> tracks,
+        int startPosition)
     {
-        var tracks = new List<object>(data.Count);
         var position = Math.Max(startPosition, 1);
         foreach (var track in data)
         {
@@ -355,7 +343,6 @@ public sealed class AppleTracklistApiController : ControllerBase
             tracks.Add(BuildTrackEntry(track, trackAttributes, title, artistName, albumName, position));
             position++;
         }
-
         return tracks;
     }
 

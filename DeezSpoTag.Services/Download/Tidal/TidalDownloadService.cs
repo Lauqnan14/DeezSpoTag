@@ -55,7 +55,6 @@ public sealed class TidalDownloadService
     private const int MaxConcurrentProviderResolutions = 2;
     private const int MaxConcurrentSegmentDownloads = 4;
     private const int MaxProviderStageAttempts = 4;
-    private const string ZarzSignedBaseUrl = "https://api.zarz.moe/v2";
     private const string ZarzSignedDownloadPath = "/dl/tid";
     private const string ZarzTicketsPath = "/tickets";
     private const string ZarzBootstrapPath = "/bootstrap";
@@ -66,6 +65,12 @@ public sealed class TidalDownloadService
     private const string ZarzSchemeLabel = ZarzSignedSessionContract.SchemeLabel;
     private const string ZarzRefreshPath = ZarzSignedSessionContract.RefreshPath;
     private const int ZarzTimeWindowSeconds = ZarzSignedSessionContract.TimeWindowSeconds;
+    private const string RetainedAudioSuffix = ".m4a.tmp";
+    private const string RetainedIdentitySuffix = ".identity";
+    private const string DolbyAtmosQuality = "DOLBY_ATMOS";
+    private const string JsonContentType = "application/json";
+    private static readonly Uri ZarzSignedBaseUri = new(new Uri(TidalPublicProviderDefaults.Endpoints[0]), "..");
+    private static readonly string[] FallbackCatalogMarkets = ["ZA", "GB", "FR"];
     private static readonly string[] PlaylistLineSeparators = { "\r\n", "\n" };
     private static readonly TimeSpan RegexTimeout = TimeSpan.FromMilliseconds(250);
     private static readonly SemaphoreSlim ProviderResolutionGate = new(MaxConcurrentProviderResolutions, MaxConcurrentProviderResolutions);
@@ -88,6 +93,7 @@ public sealed class TidalDownloadService
     private readonly ITidalAccessTokenProvider _accessTokenProvider;
     private readonly TidalPublicDownloadProviderAdapterRegistry _publicProviderAdapters;
     private readonly ZarzSignedSessionCoordinator _zarzSessions;
+    private readonly DeezSpoTag.Integrations.Tidal.TidalCatalogClient? _catalogClient;
 
     public sealed record TidalResolvedTrack(
         string Url,
@@ -102,16 +108,42 @@ public sealed class TidalDownloadService
         int TrackNumber = 0,
         int DiscNumber = 0);
 
+    private readonly record struct TidalTrackLookupContext(
+        string TrackTitle,
+        string ArtistName,
+        string AlbumName,
+        string Isrc,
+        int ExpectedDuration,
+        string RequestedQuality);
+
+    private readonly record struct TidalCandidateDownloadOptions(
+        int ExpectedDurationSeconds,
+        string RequestedQuality,
+        bool PreserveManifestAudio,
+        Func<double, double, Task>? ProgressCallback,
+        CancellationToken CancellationToken,
+        string? SourceIdentity);
+
+    private sealed record TidalIdentityLookupContext(
+        string TrackName,
+        string ArtistName,
+        string Isrc,
+        int ExpectedDuration,
+        bool CompleteSourceIdentity,
+        List<DeezSpoTag.Services.Download.Identity.LookupCandidateEvidence>? Candidates);
+
     public TidalDownloadService(
         ILogger<TidalDownloadService> logger,
         TidalApiProviderSource providerSource,
         ITidalAccessTokenProvider accessTokenProvider,
-        ZarzSignedSessionCoordinator zarzSessions)
+        ZarzSignedSessionCoordinator zarzSessions,
+        DeezSpoTag.Integrations.Tidal.TidalCatalogClient? catalogClient = null)
     {
         _logger = logger;
         _providerSource = providerSource;
         _accessTokenProvider = accessTokenProvider;
         _zarzSessions = zarzSessions;
+        _catalogClient = catalogClient;
         _publicProviderAdapters = new TidalPublicDownloadProviderAdapterRegistry(
             [new ZarzTidalPublicDownloadProviderAdapter(
                 (payload, trackId, token) => SendZarzDownloadJsonAsync(payload, trackId, token),
@@ -136,6 +168,16 @@ public sealed class TidalDownloadService
         }
 
         Directory.CreateDirectory(request.OutputDir);
+        var downloadedPath = await DownloadFromTrackReferenceAsync(request, progressCallback, cancellationToken);
+        return downloadedPath
+            ?? throw new InvalidOperationException("Tidal download requires a valid Tidal ID or service URL.");
+    }
+
+    private async Task<string?> DownloadFromTrackReferenceAsync(
+        TidalDownloadRequest request,
+        Func<double, double, Task>? progressCallback,
+        CancellationToken cancellationToken)
+    {
         string? tidalUrl = request.ServiceUrl;
         if (string.IsNullOrWhiteSpace(tidalUrl)
             && long.TryParse(request.TidalId, out var tidalTrackId)
@@ -144,51 +186,52 @@ public sealed class TidalDownloadService
             tidalUrl = BuildTidalTrackListenUrl(tidalTrackId);
         }
 
-        if (!string.IsNullOrWhiteSpace(tidalUrl))
+        if (string.IsNullOrWhiteSpace(tidalUrl))
         {
-            try
-            {
-                var retainedId = EngineLinkParser.NormalizeNumericTrackId(request.TidalId)
-                    ?? EngineLinkParser.TryExtractTidalTrackId(tidalUrl);
-                if (long.TryParse(retainedId, out var retainedTrackId) && retainedTrackId > 0
-                    && await FindRetainedSourceAsync(request, retainedTrackId, cancellationToken) != null)
-                    return await DownloadByUrlAsync(request, BuildTidalTrackListenUrl(retainedTrackId), progressCallback, cancellationToken);
+            return null;
+        }
 
-                if (!IsTidalAtmosRequest(request))
-                {
-                    tidalUrl = await ResolveTrackUrlForQualityAsync(
+        try
+        {
+            var retainedId = EngineLinkParser.NormalizeNumericTrackId(request.TidalId)
+                ?? EngineLinkParser.TryExtractTidalTrackId(tidalUrl);
+            if (long.TryParse(retainedId, out var retainedTrackId) && retainedTrackId > 0
+                && await FindRetainedSourceAsync(request, retainedTrackId, cancellationToken) != null)
+                return await DownloadByUrlAsync(request, BuildTidalTrackListenUrl(retainedTrackId), progressCallback, cancellationToken);
+
+            if (!IsTidalAtmosRequest(request))
+            {
+                tidalUrl = await ResolveTrackUrlForQualityAsync(
+                    new TidalTrackUrlResolutionRequest(
                         !string.IsNullOrWhiteSpace(request.TidalId) ? request.TidalId : tidalUrl,
                         request.TrackName,
                         request.ArtistName,
                         request.AlbumName,
                         request.Isrc,
                         request.DurationSeconds,
-                        request.Quality,
-                        cancellationToken);
-                    if (string.IsNullOrWhiteSpace(tidalUrl))
-                    {
-                        throw new InvalidOperationException(
-                            $"Tidal identity_unresolved: no approved track for {TidalStereoQuality.FormatRequested(request.Quality)}.");
-                    }
-                }
-
-                request.TidalId = GetTrackIdFromUrl(tidalUrl).ToString(CultureInfo.InvariantCulture);
-
-                return await DownloadByUrlAsync(
-                    request,
-                    tidalUrl,
-                    progressCallback,
+                        request.Quality),
                     cancellationToken);
+                if (string.IsNullOrWhiteSpace(tidalUrl))
+                {
+                    throw new InvalidOperationException(
+                        $"Tidal identity_unresolved: no approved track for {TidalStereoQuality.FormatRequested(request.Quality)}.");
+                }
             }
-            catch (DownloadFinalizationException) { throw; }
-            catch (Exception ex) when (ex is HttpRequestException || ex is InvalidOperationException)
-            {
-                _logger.LogWarning(ex, "Tidal URL download failed. Url={Url}", DeezSpoTag.Core.Security.LogSanitizer.OneLine(tidalUrl));
-                throw new InvalidOperationException($"Tidal URL download failed: {ex.Message}", ex);
-            }
-        }
 
-        throw new InvalidOperationException("Tidal download requires a valid Tidal ID or service URL.");
+            request.TidalId = GetTrackIdFromUrl(tidalUrl).ToString(CultureInfo.InvariantCulture);
+
+            return await DownloadByUrlAsync(
+                request,
+                tidalUrl,
+                progressCallback,
+                cancellationToken);
+        }
+        catch (DownloadFinalizationException) { throw; }
+        catch (Exception ex) when (ex is HttpRequestException || ex is InvalidOperationException)
+        {
+            _logger.LogWarning(ex, "Tidal URL download failed. Url={Url}", DeezSpoTag.Core.Security.LogSanitizer.OneLine(tidalUrl));
+            throw new InvalidOperationException($"Tidal URL download failed: {ex.Message}", ex);
+        }
     }
 
     public Task<string> ResolveVideoStreamUrlAsync(long videoId, CancellationToken cancellationToken)
@@ -226,6 +269,93 @@ public sealed class TidalDownloadService
         return outputPath;
     }
 
+    /// <summary>
+    /// Typed identity lookup used by the matrix. The existing native search runs exactly once;
+    /// its v2 routes now carry their own completion or failure, so a genuinely empty catalogue
+    /// can be told apart from an unanswered lookup.
+    /// </summary>
+    public Task<DeezSpoTag.Services.Download.Identity.CatalogLookupResult<string>> ResolveTrackIdentityLookupAsync(
+        string title, string artist, string isrc, int expectedDuration, CancellationToken cancellationToken)
+        => ResolveTrackIdentityLookupCoreAsync(title, artist, isrc, expectedDuration, cancellationToken);
+
+    private async Task<DeezSpoTag.Services.Download.Identity.CatalogLookupResult<string>> ResolveTrackIdentityLookupCoreAsync(
+        string title, string artist, string isrc, int expectedDuration, CancellationToken cancellationToken)
+    {
+        var evidence = new List<DeezSpoTag.Services.Download.Identity.LookupRouteEvidence>();
+        var candidates = new List<DeezSpoTag.Services.Download.Identity.LookupCandidateEvidence>();
+        try
+        {
+            var trackInfo = await SearchTrackByMetadataWithIsrcAsync(
+                title, artist, isrc, expectedDuration, cancellationToken, evidence, candidates);
+            AttachCandidateEvidence(evidence, candidates);
+            if (trackInfo is null || trackInfo.Id <= 0)
+            {
+                return new DeezSpoTag.Services.Download.Identity.CatalogLookupResult<string>(null, evidence);
+            }
+
+            return new DeezSpoTag.Services.Download.Identity.CatalogLookupResult<string>(
+                BuildTidalTrackListenUrl(trackInfo.Id), evidence);
+        }
+        catch (InvalidOperationException ex)
+            when (ex.Message.Contains("No tracks found", StringComparison.Ordinal))
+        {
+            // The v2 routes above already recorded completed, exhausted answers with each
+            // candidate's disposition. Only definitively different candidates may close a negative.
+            AttachCandidateEvidence(evidence, candidates);
+            return new DeezSpoTag.Services.Download.Identity.CatalogLookupResult<string>(null, evidence);
+        }
+        catch (InvalidOperationException ex)
+            when (ex.Message.Contains("No validated Tidal track match found", StringComparison.Ordinal))
+        {
+            // A catalogue rejection is NOT a download/acquisition failure. Preserve the individual
+            // reasons: unresolved plausible candidates keep the lookup unanswered.
+            AttachCandidateEvidence(evidence, candidates);
+            var allDefinitivelyDifferent = candidates.Count > 0
+                && candidates.All(candidate => candidate.Disposition
+                    == DeezSpoTag.Services.Download.Identity.LookupCandidateDisposition.DefinitivelyDifferent);
+            if (!allDefinitivelyDifferent)
+            {
+                // Rows were returned but at least one plausible candidate remains under-specified:
+                // the lookup is unanswered, never an acquisition failure and never an absence.
+                evidence.Add(new DeezSpoTag.Services.Download.Identity.LookupRouteEvidence(
+                    "tidal:v2-identity", true, false, false,
+                    DeezSpoTag.Services.Download.Fallback.FallbackFailureClassifier.IdentityUnresolved,
+                    null, DeezSpoTag.Core.Security.LogSanitizer.OneLine(ex.Message),
+                    Candidates: candidates.ToList()));
+            }
+            // A definitive all-different outcome is a completed negative, not an operational
+            // failure: carrying ex would let IncludeFailure synthesize a required failure route.
+            return new DeezSpoTag.Services.Download.Identity.CatalogLookupResult<string>(
+                null, evidence, allDefinitivelyDifferent ? null : ex);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            // Every other failure keeps its classified cause and HTTP status. It is never
+            // collapsed into a clean absence just because the legacy wrapper returned null.
+            evidence.Add(new DeezSpoTag.Services.Download.Identity.LookupRouteEvidence(
+                "tidal:v2-identity", true, false, false,
+                DeezSpoTag.Services.Download.Fallback.FallbackFailureClassifier.Classify(ex),
+                ex is HttpRequestException { StatusCode: { } status } ? (int)status : null,
+                DeezSpoTag.Core.Security.LogSanitizer.OneLine(ex.Message)));
+            return new DeezSpoTag.Services.Download.Identity.CatalogLookupResult<string>(null, evidence, ex);
+        }
+    }
+
+    private static void AttachCandidateEvidence(
+        List<DeezSpoTag.Services.Download.Identity.LookupRouteEvidence> evidence,
+        List<DeezSpoTag.Services.Download.Identity.LookupCandidateEvidence> candidates)
+    {
+        foreach (var group in candidates.GroupBy(item => item.RouteKey))
+        {
+            var route = evidence.LastOrDefault(item => item.RouteKey == group.Key);
+            if (route is not null)
+            {
+                evidence[evidence.IndexOf(route)] = route with { Candidates = group.ToList() };
+            }
+        }
+    }
+
+    /// <summary>Legacy compatibility wrapper: preserves the historical swallow-and-null behavior.</summary>
     public async Task<string?> ResolveTrackUrlAsync(
         string trackTitle,
         string artistName,
@@ -233,100 +363,53 @@ public sealed class TidalDownloadService
         int expectedDuration,
         CancellationToken cancellationToken)
     {
-        try
+        var lookup = await ResolveTrackIdentityLookupCoreAsync(
+            trackTitle, artistName, isrc, expectedDuration, cancellationToken);
+        if (lookup.Value is not null || lookup.Failure is null)
         {
-            var trackInfo = await SearchTrackByMetadataWithIsrcAsync(
-                trackTitle,
-                artistName,
-                isrc,
-                expectedDuration,
-                cancellationToken);
-            if (trackInfo == null || trackInfo.Id <= 0)
-            {
-                return null;
-            }
+            return lookup.Value;
+        }
 
-            return BuildTidalTrackListenUrl(trackInfo.Id);
-        }
-        catch (InvalidOperationException ex)
-        {
-            _logger.LogWarning(
-                ex,
-                "Tidal metadata resolution failed for {Title} - {Artist}",
-                DeezSpoTag.Core.Security.LogSanitizer.OneLine(trackTitle),
-                DeezSpoTag.Core.Security.LogSanitizer.OneLine(artistName));
-            return null;
-        }
+        _logger.LogWarning(
+            lookup.Failure,
+            "Tidal metadata resolution failed for {Title} - {Artist}",
+            DeezSpoTag.Core.Security.LogSanitizer.OneLine(trackTitle),
+            DeezSpoTag.Core.Security.LogSanitizer.OneLine(artistName));
+        return null;
     }
 
     public async Task<string?> ResolveTrackUrlForQualityAsync(
-        string? tidalIdOrUrl,
-        string trackTitle,
-        string artistName,
-        string albumName,
-        string isrc,
-        int expectedDuration,
-        string requestedQuality,
+        TidalTrackUrlResolutionRequest request,
         CancellationToken cancellationToken)
     {
+        ArgumentNullException.ThrowIfNull(request);
+        var lookup = new TidalTrackLookupContext(
+            request.TrackTitle,
+            request.ArtistName,
+            request.AlbumName,
+            request.Isrc,
+            request.ExpectedDuration,
+            request.RequestedQuality);
         try
         {
-            var normalizedId = EngineLinkParser.NormalizeNumericTrackId(tidalIdOrUrl)
-                ?? EngineLinkParser.TryExtractTidalTrackId(tidalIdOrUrl);
+            var normalizedId = EngineLinkParser.NormalizeNumericTrackId(request.TidalIdOrUrl)
+                ?? EngineLinkParser.TryExtractTidalTrackId(request.TidalIdOrUrl);
             if (long.TryParse(normalizedId, out var persistedTrackId) && persistedTrackId > 0)
             {
-                var persistedTrack = await TryGetTrackInfoByIdViaPublicApiAsync(persistedTrackId, cancellationToken);
-                if (persistedTrack != null)
+                var persistedUrl = await ResolvePersistedTrackUrlAsync(persistedTrackId, lookup, cancellationToken);
+                if (persistedUrl is not null)
                 {
-                    var validation = ValidateResolvedTrack(
-                        persistedTrack,
-                        trackTitle,
-                        artistName,
-                        NormalizeUsableAlbum(albumName) ?? string.Empty,
-                        isrc,
-                        expectedDuration);
-                    if (validation.Accepted && TidalTrackCanSatisfyQuality(persistedTrack, requestedQuality))
-                    {
-                        return BuildTidalTrackListenUrl(persistedTrack.Id);
-                    }
-
-                    _logger.LogWarning(
-                        "Persisted Tidal identity {TrackId} rejected for {Title} - {Artist}: validation={Reason}, requestedQuality={Quality}, trackQuality={TrackQuality}, tags={Tags}, audioModes={AudioModes}",
-                        persistedTrackId,
-                        DeezSpoTag.Core.Security.LogSanitizer.OneLine(trackTitle),
-                        DeezSpoTag.Core.Security.LogSanitizer.OneLine(artistName),
-                        validation.Accepted ? "quality_mismatch" : validation.Reason,
-                        DeezSpoTag.Core.Security.LogSanitizer.OneLine(requestedQuality),
-                        DeezSpoTag.Core.Security.LogSanitizer.OneLine(persistedTrack.AudioQuality),
-                        DeezSpoTag.Core.Security.LogSanitizer.OneLine(string.Join(",", persistedTrack.MediaMetadata?.Tags ?? [])),
-                        DeezSpoTag.Core.Security.LogSanitizer.OneLine(string.Join(",", persistedTrack.AudioModes ?? [])));
-
-                    if (validation.Accepted)
-                    {
-                        var stereoCounterpart = await TryResolveStereoCounterpartAsync(
-                            persistedTrack,
-                            trackTitle,
-                            artistName,
-                            albumName,
-                            isrc,
-                            expectedDuration,
-                            requestedQuality,
-                            cancellationToken);
-                        if (stereoCounterpart != null && stereoCounterpart.Id > 0)
-                        {
-                            return BuildTidalTrackListenUrl(stereoCounterpart.Id);
-                        }
-                    }
+                    return persistedUrl;
                 }
             }
 
             var trackInfo = await SearchTrackByMetadataWithIsrcForQualityAsync(
-                trackTitle,
-                artistName,
-                albumName,
-                isrc,
-                expectedDuration,
-                requestedQuality,
+                lookup.TrackTitle,
+                lookup.ArtistName,
+                lookup.AlbumName,
+                lookup.Isrc,
+                lookup.ExpectedDuration,
+                lookup.RequestedQuality,
                 cancellationToken);
             return BuildTidalTrackListenUrl(trackInfo.Id);
         }
@@ -335,10 +418,60 @@ public sealed class TidalDownloadService
             _logger.LogWarning(
                 ex,
                 "Tidal quality-aware metadata resolution failed for {Title} - {Artist}",
-                DeezSpoTag.Core.Security.LogSanitizer.OneLine(trackTitle),
-                DeezSpoTag.Core.Security.LogSanitizer.OneLine(artistName));
-            throw;
+                DeezSpoTag.Core.Security.LogSanitizer.OneLine(request.TrackTitle),
+                DeezSpoTag.Core.Security.LogSanitizer.OneLine(request.ArtistName));
+            throw new InvalidOperationException(
+                $"Tidal quality-aware metadata resolution failed for {request.TrackTitle} - {request.ArtistName}: {ex.Message}",
+                ex);
         }
+    }
+
+    private async Task<string?> ResolvePersistedTrackUrlAsync(
+        long persistedTrackId,
+        TidalTrackLookupContext lookup,
+        CancellationToken cancellationToken)
+    {
+        var persistedTrack = await TryGetTrackInfoByIdViaPublicApiAsync(persistedTrackId, cancellationToken);
+        if (persistedTrack == null)
+        {
+            return null;
+        }
+
+        var validation = ValidateResolvedTrack(
+            persistedTrack,
+            lookup.TrackTitle,
+            lookup.ArtistName,
+            NormalizeUsableAlbum(lookup.AlbumName) ?? string.Empty,
+            lookup.Isrc,
+            lookup.ExpectedDuration);
+        if (validation.Accepted && TidalTrackCanSatisfyQuality(persistedTrack, lookup.RequestedQuality))
+        {
+            return BuildTidalTrackListenUrl(persistedTrack.Id);
+        }
+
+        _logger.LogWarning(
+            "Persisted Tidal identity {TrackId} rejected for {Title} - {Artist}: validation={Reason}, requestedQuality={Quality}, trackQuality={TrackQuality}, tags={Tags}, audioModes={AudioModes}",
+            persistedTrackId,
+            DeezSpoTag.Core.Security.LogSanitizer.OneLine(lookup.TrackTitle),
+            DeezSpoTag.Core.Security.LogSanitizer.OneLine(lookup.ArtistName),
+            validation.Accepted ? "quality_mismatch" : validation.Reason,
+            DeezSpoTag.Core.Security.LogSanitizer.OneLine(lookup.RequestedQuality),
+            DeezSpoTag.Core.Security.LogSanitizer.OneLine(persistedTrack.AudioQuality),
+            DeezSpoTag.Core.Security.LogSanitizer.OneLine(string.Join(",", persistedTrack.MediaMetadata?.Tags ?? [])),
+            DeezSpoTag.Core.Security.LogSanitizer.OneLine(string.Join(",", persistedTrack.AudioModes ?? [])));
+
+        if (!validation.Accepted)
+        {
+            return null;
+        }
+
+        var stereoCounterpart = await TryResolveStereoCounterpartAsync(
+            persistedTrack,
+            lookup,
+            cancellationToken);
+        return stereoCounterpart != null && stereoCounterpart.Id > 0
+            ? BuildTidalTrackListenUrl(stereoCounterpart.Id)
+            : null;
     }
 
     public async Task<bool> ValidateTrackUrlAsync(
@@ -527,9 +660,9 @@ public sealed class TidalDownloadService
     {
         if (IsTidalAtmosRequest(request)) return null;
         var acquired = BuildAcquiredStagingPath(BuildAudioOutputPath(request));
-        var source = DownloadFileUtilities.BuildFormatPreservingStagingPath(acquired, "candidate-1.part") + ".m4a.tmp";
-        return IOFile.Exists(source) && new FileInfo(source).Length > 0 && IOFile.Exists(source + ".identity")
-            && await IOFile.ReadAllTextAsync(source + ".identity", cancellationToken) == BuildRetainedSourceIdentity(request, trackId)
+        var source = DownloadFileUtilities.BuildFormatPreservingStagingPath(acquired, "candidate-1.part") + RetainedAudioSuffix;
+        return IOFile.Exists(source) && new FileInfo(source).Length > 0 && IOFile.Exists(source + RetainedIdentitySuffix)
+            && await IOFile.ReadAllTextAsync(source + RetainedIdentitySuffix, cancellationToken) == BuildRetainedSourceIdentity(request, trackId)
                 ? source : null;
     }
 
@@ -553,35 +686,43 @@ public sealed class TidalDownloadService
         var retainedSource = await FindRetainedSourceAsync(request, trackId, cancellationToken);
         if (retainedSource != null)
         {
-            var retainedCandidate = retainedSource[..^".m4a.tmp".Length];
+            var retainedCandidate = retainedSource[..^RetainedAudioSuffix.Length];
             await ConvertRetainedSourceAsync(retainedSource, retainedCandidate, cancellationToken);
             if (IsDownloadedCandidateAcceptable(retainedCandidate, expectedDurationSeconds, false, out _))
             {
                 IOFile.Move(retainedCandidate, acquiredStagingPath, overwrite: false);
-                DownloadFileUtilities.TryDeleteFile(retainedSource + ".identity");
+                DownloadFileUtilities.TryDeleteFile(retainedSource + RetainedIdentitySuffix);
                 return acquiredStagingPath;
             }
             DeleteCandidateArtifacts(retainedCandidate);
-            DownloadFileUtilities.TryDeleteFile(retainedSource + ".identity");
+            DownloadFileUtilities.TryDeleteFile(retainedSource + RetainedIdentitySuffix);
         }
         var candidateUrls = await GetDownloadUrlCandidatesAsync(trackId, request, cancellationToken);
-        for (var attempt = 0; ; attempt++)
+        try
         {
-            try
-            {
-                await DownloadValidatedFileAsync(candidateUrls, acquiredStagingPath,
-                    expectedDurationSeconds, request.Quality, isAtmosRequest,
-                    progressCallback, cancellationToken, sourceIdentity);
-                break;
-            }
-            catch (HttpRequestException ex) when (attempt == 0
-                && ex.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
-            {
-                foreach (var key in ProviderManifestCache.Keys.Where(key =>
-                    key.EndsWith($":{trackId}:{NormalizeTidalDownloadQuality(request.Quality)}", StringComparison.Ordinal)))
-                    ProviderManifestCache.TryRemove(key, out _);
-                candidateUrls = await GetDownloadUrlCandidatesAsync(trackId, request, cancellationToken);
-            }
+            await DownloadValidatedFileAsync(candidateUrls, acquiredStagingPath,
+                new TidalCandidateDownloadOptions(
+                    expectedDurationSeconds,
+                    request.Quality,
+                    isAtmosRequest,
+                    progressCallback,
+                    cancellationToken,
+                    sourceIdentity));
+        }
+        catch (HttpRequestException ex) when (ex.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
+        {
+            foreach (var key in ProviderManifestCache.Keys.Where(key =>
+                key.EndsWith($":{trackId}:{NormalizeTidalDownloadQuality(request.Quality)}", StringComparison.Ordinal)))
+                ProviderManifestCache.TryRemove(key, out _);
+            candidateUrls = await GetDownloadUrlCandidatesAsync(trackId, request, cancellationToken);
+            await DownloadValidatedFileAsync(candidateUrls, acquiredStagingPath,
+                new TidalCandidateDownloadOptions(
+                    expectedDurationSeconds,
+                    request.Quality,
+                    isAtmosRequest,
+                    progressCallback,
+                    cancellationToken,
+                    sourceIdentity));
         }
         return acquiredStagingPath;
     }
@@ -598,6 +739,13 @@ public sealed class TidalDownloadService
         }
 
         var canonicalPath = ResolveCanonicalPath(acquiredPath);
+        if (_logger.IsEnabled(LogLevel.Debug))
+        {
+            _logger.LogDebug(
+                "Promoting accepted Tidal audio from {SourcePath} to {DestinationPath}.",
+                DeezSpoTag.Core.Security.LogSanitizer.OneLine(acquiredPath),
+                DeezSpoTag.Core.Security.LogSanitizer.OneLine(canonicalPath));
+        }
         if (IOFile.Exists(canonicalPath))
         {
             throw new TidalExistingFinalDestinationException(
@@ -618,29 +766,24 @@ public sealed class TidalDownloadService
         }
 
         DownloadFileUtilities.TryDeleteFile(rejectedPath);
+        if (_logger.IsEnabled(LogLevel.Debug))
+        {
+            _logger.LogDebug(
+                "Deleted rejected Tidal staging audio {RejectedPath}.",
+                DeezSpoTag.Core.Security.LogSanitizer.OneLine(rejectedPath));
+        }
         payload.TidalAcquisitionStage = "quality_rejected";
         DownloadLifecycleCheckpoint.ClearAcquisition(payload);
     }
 
     private static string BuildAcquiredStagingPath(string canonicalPath)
-    {
-        var extension = Path.GetExtension(canonicalPath);
-        return Path.Join(
-            Path.GetDirectoryName(canonicalPath) ?? string.Empty,
-            Path.GetFileNameWithoutExtension(canonicalPath) + AcquiredStagingMarker + extension);
-    }
+        => AcquiredStagingPaths.Build(canonicalPath, AcquiredStagingMarker);
 
     private static bool IsAcquiredStagingPath(string path)
-        => Path.GetFileNameWithoutExtension(path).EndsWith(AcquiredStagingMarker, StringComparison.Ordinal);
+        => AcquiredStagingPaths.IsStaging(path, AcquiredStagingMarker);
 
     private static string ResolveCanonicalPath(string stagingPath)
-    {
-        var extension = Path.GetExtension(stagingPath);
-        var stem = Path.GetFileNameWithoutExtension(stagingPath);
-        return Path.Join(
-            Path.GetDirectoryName(stagingPath) ?? string.Empty,
-            stem[..^AcquiredStagingMarker.Length] + extension);
-    }
+        => AcquiredStagingPaths.ResolveCanonical(stagingPath, AcquiredStagingMarker);
 
     private static TrackCandidateValidationResult ValidateResolvedTrack(
         TidalTrack track,
@@ -692,9 +835,28 @@ public sealed class TidalDownloadService
                 RequireCandidateDurationWhenSourceHasDuration: true,
                 MaxIsrcDurationDifferenceMs: 20_000,
                 MaxMetadataDurationDifferenceMs: 3_000));
-        return validation.Accepted && !TrackTitleMatcher.RecordingTitlesMatch(trackTitle, candidateTitle)
+        // An exact-ISRC candidate whose title only differs by a neutral primary-edit label
+        // ("(Main)", "Main Version", "(Original)") is the same recording: streaming catalogues
+        // name the primary edit that way while the request carries its featured credit. The
+        // strict matcher still rejects genuinely different versions (remix/live/cover/etc.).
+        var recordingComparisonTitle = ExactIsrcMatches(track, isrc)
+            ? StripNeutralPrimaryEditLabel(candidateTitle)
+            : candidateTitle;
+        return validation.Accepted && !TrackTitleMatcher.RecordingTitlesMatch(trackTitle, recordingComparisonTitle)
             ? new TrackCandidateValidationResult(false, "title_mismatch", 0) : validation;
     }
+
+    private static bool ExactIsrcMatches(TidalTrack track, string? isrc)
+        => !string.IsNullOrWhiteSpace(isrc)
+           && string.Equals(TrackCandidateValidator.NormalizeIsrc(isrc), track.Isrc, StringComparison.OrdinalIgnoreCase);
+
+    private static string StripNeutralPrimaryEditLabel(string title)
+        => Regex.Replace(
+            title,
+            @"\s*[\(\[][^\)\]]*\b(?:main|original)\b[^\)\]]*[\)\]]\s*$",
+            string.Empty,
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant,
+            TimeSpan.FromMilliseconds(250));
 
     private static string RemoveTrailingRemixLabel(string title)
         => Regex.Replace(title, @"\s*\(Remix\)\s*$", string.Empty,
@@ -733,12 +895,28 @@ public sealed class TidalDownloadService
         return Path.Join(outputRoot, $"{artist} - {title}.mp4");
     }
 
-    private async Task<TidalTrack> SearchTrackByMetadataWithIsrcAsync(string trackName, string artistName, string isrc, int expectedDuration, CancellationToken cancellationToken)
+    private async Task<TidalTrack> SearchTrackByMetadataWithIsrcAsync(
+        string trackName, string artistName, string isrc, int expectedDuration, CancellationToken cancellationToken,
+        List<DeezSpoTag.Services.Download.Identity.LookupRouteEvidence>? evidence = null,
+        List<DeezSpoTag.Services.Download.Identity.LookupCandidateEvidence>? candidates = null)
     {
-        bool HasCompatibleIdentity(TidalTrack track) => ValidateResolvedTrack(
-            track, trackName, artistName, string.Empty, isrc, expectedDuration).Accepted;
-        var isrcTracks = (await SearchTracksByIsrcAsync(isrc, 25, cancellationToken))
-            .Where(HasCompatibleIdentity).ToList();
+        var lookup = new TidalIdentityLookupContext(
+            trackName,
+            artistName,
+            isrc,
+            expectedDuration,
+            !string.IsNullOrWhiteSpace(isrc)
+                && !string.IsNullOrWhiteSpace(trackName)
+                && !string.IsNullOrWhiteSpace(artistName)
+                && expectedDuration > 0,
+            candidates);
+        // Count native rows before validation. A catalogue that returned rows but none passed
+        // identity validation is an unresolved rejection, NOT an empty catalogue.
+        var nativeIsrcTracks = await SearchTracksByIsrcAsync(isrc, 25, cancellationToken, evidence);
+        var isrcTracks = nativeIsrcTracks
+            .Where(track => HasCompatibleIdentity(track, "tidal:v2-isrc", lookup))
+            .ToList();
+        var nativeRows = nativeIsrcTracks.Count;
         var exactIsrcMatch = FindIsrcMatch(isrcTracks, isrc);
         if (exactIsrcMatch != null)
         {
@@ -754,8 +932,11 @@ public sealed class TidalDownloadService
             {
                 continue;
             }
-            var result = (await SearchTracksAsync(query, 100, cancellationToken))
-                .Where(HasCompatibleIdentity).ToList();
+            var nativeResult = await SearchTracksAsync(query, 100, cancellationToken, evidence);
+            nativeRows += nativeResult.Count;
+            var result = nativeResult
+                .Where(track => HasCompatibleIdentity(track, "tidal:v2-search", lookup))
+                .ToList();
             if (result.Count > 0)
             {
                 allTracks.AddRange(result);
@@ -764,9 +945,17 @@ public sealed class TidalDownloadService
             }
         }
 
+        if (nativeRows == 0)
+        {
+            // Every native route actually answered with zero rows: a genuine empty catalogue.
+            throw new InvalidOperationException("No tracks found");
+        }
+
         if (allTracks.Count == 0)
         {
-            throw new InvalidOperationException("No tracks found");
+            // Rows were returned but none could be validated as this recording. Missing or
+            // contradictory identity facts leave the lookup unanswered, never absent.
+            throw new InvalidOperationException("No validated Tidal track match found");
         }
 
         var isrcMatch = FindIsrcMatch(allTracks, isrc);
@@ -784,6 +973,27 @@ public sealed class TidalDownloadService
         throw new InvalidOperationException("No validated Tidal track match found");
     }
 
+    private static bool HasCompatibleIdentity(TidalTrack track, string routeKey, TidalIdentityLookupContext lookup)
+    {
+        var validation = ValidateResolvedTrack(
+            track, lookup.TrackName, lookup.ArtistName, string.Empty, lookup.Isrc, lookup.ExpectedDuration);
+        var nativeFactsComplete = lookup.CompleteSourceIdentity
+            && track.Id > 0 && !string.IsNullOrWhiteSpace(track.Isrc)
+            && !string.IsNullOrWhiteSpace(track.Title) && track.Duration > 0;
+        var disposition = DeezSpoTag.Services.Download.Fallback.FallbackFailureClassifier.ClassifyCandidateRejection(
+            new DeezSpoTag.Services.Matching.TrackMatchSource(
+                lookup.Isrc, lookup.TrackName, lookup.ArtistName, null,
+                lookup.ExpectedDuration > 0 ? lookup.ExpectedDuration * 1000 : (int?)null),
+            new DeezSpoTag.Services.Matching.TrackMatchCandidate(
+                track.Id.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                track.Isrc, track.Title, ResolveTidalArtistName(track), track.Album?.Title,
+                track.Duration > 0 ? track.Duration * 1000 : (int?)null),
+            validation, nativeFactsComplete);
+        lookup.Candidates?.Add(new DeezSpoTag.Services.Download.Identity.LookupCandidateEvidence(
+            routeKey, track.Id.ToString(System.Globalization.CultureInfo.InvariantCulture), disposition, validation.Reason));
+        return validation.Accepted;
+    }
+
     private async Task<TidalTrack> SearchTrackByMetadataWithIsrcForQualityAsync(
         string trackName,
         string artistName,
@@ -795,7 +1005,22 @@ public sealed class TidalDownloadService
     {
         var sourceAlbum = NormalizeUsableAlbum(albumName);
         var candidates = new List<TidalTrack>();
-        candidates.AddRange(await SearchTracksByIsrcAsync(isrc, 25, cancellationToken));
+        var hydratedIds = new HashSet<long>();
+        // What the catalogue returned, before any identity validation: a search that
+        // returned results and had them all rejected is a non-answer about identity,
+        // never a completed-empty search.
+        var returnedByCatalogue = 0;
+        async Task AddQualityCandidatesAsync(List<TidalTrack> found)
+        {
+            // Quality is download-selection work. Do not spend the identity budget
+            // fetching native details for unrelated catalogue search results.
+            returnedByCatalogue += found.Count;
+            var matching = found.Where(track => ValidateResolvedTrack(track, trackName, artistName,
+                    sourceAlbum ?? string.Empty, isrc, expectedDuration).Accepted)
+                .Where(track => hydratedIds.Add(track.Id)).ToList();
+            candidates.AddRange(await HydrateCatalogQualityAsync(matching, cancellationToken));
+        }
+        await AddQualityCandidatesAsync(await SearchTracksByIsrcAsync(isrc, 25, cancellationToken));
         var exactMatch = FindIsrcMatch(candidates.Where(track =>
             TidalTrackCanSatisfyQuality(track, requestedQuality)
             && ValidateResolvedTrack(track, trackName, artistName, sourceAlbum ?? string.Empty,
@@ -809,11 +1034,12 @@ public sealed class TidalDownloadService
         var seenQueries = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var query in queries.Where(query => seenQueries.Add(query)))
         {
-            candidates.AddRange(await SearchTracksAsync(query, 50, cancellationToken));
+            await AddQualityCandidatesAsync(await SearchTracksAsync(query, 50, cancellationToken));
         }
 
-        var hasMatchingIdentity = candidates.Any(track => ValidateResolvedTrack(
-            track, trackName, artistName, sourceAlbum ?? string.Empty, isrc, expectedDuration).Accepted);
+        var matchingCandidates = candidates.Where(track => ValidateResolvedTrack(
+            track, trackName, artistName, sourceAlbum ?? string.Empty, isrc, expectedDuration).Accepted).ToList();
+        var hasMatchingIdentity = matchingCandidates.Count > 0;
         var qualityCandidates = candidates
             .Where(track => track.Id > 0)
             .GroupBy(static track => track.Id)
@@ -824,6 +1050,21 @@ public sealed class TidalDownloadService
             .ToList();
         if (qualityCandidates.Count == 0)
         {
+            // An unreachable detail endpoint or missing tier is not evidence that this
+            // recording is unavailable at the requested quality. Preserve the actual error.
+            var unresolvedQuality = matchingCandidates.FirstOrDefault(track => string.IsNullOrWhiteSpace(track.AudioQuality));
+            if (unresolvedQuality is not null)
+            {
+                throw unresolvedQuality.CatalogQualityFailure
+                    ?? new InvalidOperationException("Tidal provider_quality_unknown: catalogue did not establish the recording's available quality.");
+            }
+            if (returnedByCatalogue == 0)
+            {
+                // Every enabled search completed and the catalogue carried nothing for this
+                // recording: a conclusive scoped answer for this saved step, never a claim
+                // about identity validation that never saw a candidate to reject.
+                throw new InvalidOperationException("Tidal completed_empty_search: the catalogue search finished without this recording.");
+            }
             throw new InvalidOperationException(hasMatchingIdentity
                 ? "Tidal quality_below_requested: matching track cannot satisfy the requested quality."
                 : "Tidal identity_unresolved: no validated matching track identity.");
@@ -905,12 +1146,7 @@ public sealed class TidalDownloadService
 
     private async Task<TidalTrack?> TryResolveStereoCounterpartAsync(
         TidalTrack atmosTrack,
-        string trackTitle,
-        string artistName,
-        string albumName,
-        string isrc,
-        int expectedDuration,
-        string requestedQuality,
+        TidalTrackLookupContext lookup,
         CancellationToken cancellationToken)
     {
         if (!IsTidalAtmosOnlyTrack(atmosTrack) || atmosTrack.Album is not { Id: > 0 })
@@ -919,24 +1155,24 @@ public sealed class TidalDownloadService
         }
 
         var albumTracks = await GetAlbumTracksAsync(atmosTrack.Album.Id, cancellationToken);
-        var sourceAlbum = NormalizeUsableAlbum(albumName) ?? atmosTrack.Album.Title;
+        var sourceAlbum = NormalizeUsableAlbum(lookup.AlbumName) ?? atmosTrack.Album.Title;
         var qualityCandidates = albumTracks
             .Where(track => track.Id > 0 && track.Id != atmosTrack.Id)
-            .Where(track => TidalTrackCanSatisfyQuality(track, requestedQuality))
+            .Where(track => TidalTrackCanSatisfyQuality(track, lookup.RequestedQuality))
             .ToList();
         if (qualityCandidates.Count == 0)
         {
             return null;
         }
 
-        return FindIsrcMatch(qualityCandidates, isrc, sourceAlbum)
+        return FindIsrcMatch(qualityCandidates, lookup.Isrc, sourceAlbum)
                ?? FindValidatedMetadataMatch(
                    qualityCandidates,
-                   trackTitle,
-                   artistName,
+                   lookup.TrackTitle,
+                   lookup.ArtistName,
                    sourceAlbum,
-                   isrc,
-                   expectedDuration);
+                   lookup.Isrc,
+                   lookup.ExpectedDuration);
     }
 
     private async Task<List<TidalTrack>> GetAlbumTracksAsync(long albumId, CancellationToken cancellationToken)
@@ -963,7 +1199,7 @@ public sealed class TidalDownloadService
     private static bool HasTidalAtmosMode(TidalTrack track)
     {
         return track.AudioModes?.Any(static mode =>
-            string.Equals(mode, "DOLBY_ATMOS", StringComparison.OrdinalIgnoreCase)) == true;
+            string.Equals(mode, DolbyAtmosQuality, StringComparison.OrdinalIgnoreCase)) == true;
     }
 
     private static bool HasTidalStereoMode(TidalTrack track)
@@ -1185,16 +1421,216 @@ public sealed class TidalDownloadService
             .Distinct(StringComparer.OrdinalIgnoreCase));
     }
 
-    private async Task<List<TidalTrack>> SearchTracksAsync(string query, int limit, CancellationToken cancellationToken)
+    private static TidalTrack FromCatalogTrack(DeezSpoTag.Integrations.Tidal.TidalCatalogTrack track)
     {
+        var artist = track.Artist ?? string.Empty;
+        // The v2 catalogue attributes carry the quality tier and audio modes; without them the
+        // quality gate reads an empty AudioQuality and rejects every tier, including the ones
+        // the recording can actually satisfy. Tier tags are derived in the same vocabulary the
+        // native metadata uses so the existing gate logic applies unchanged.
+        var audioQuality = track.AudioQuality ?? string.Empty;
+        var tierTags = audioQuality.ToUpperInvariant() switch
+        {
+            "HI_RES" or "HI_RES_LOSSLESS" => new List<string> { "HIRES_LOSSLESS" },
+            "LOSSLESS" => new List<string> { "LOSSLESS" },
+            _ => new List<string>()
+        };
+        return new TidalTrack
+        {
+            Id = long.TryParse(track.Id, NumberStyles.Integer, CultureInfo.InvariantCulture, out var id) ? id : 0,
+            Title = track.Title,
+            Isrc = track.Isrc ?? string.Empty,
+            Duration = (int)Math.Round((track.DurationMs ?? 0) / 1000d),
+            AudioQuality = audioQuality,
+            AudioModes = track.AudioModes?.ToList(),
+            MediaMetadata = tierTags.Count > 0 ? new TidalMediaMetadata { Tags = tierTags } : null,
+            Artist = new TidalArtist { Name = artist },
+            Artists = string.IsNullOrWhiteSpace(artist) ? [] : [new TidalArtist { Name = artist }],
+            Album = new TidalAlbum { Title = track.Album ?? string.Empty }
+        };
+    }
+
+    private static void RecordTidalRouteEvidence(
+        List<DeezSpoTag.Services.Download.Identity.LookupRouteEvidence>? evidence,
+        string routeKey,
+        DeezSpoTag.Integrations.Tidal.TidalCatalogLookup lookup)
+    {
+        if (evidence is null)
+        {
+            return;
+        }
+
+        // Completion is provider-declared, never inferred from the number of rows returned.
+        // An authoritative total closes the route only when the native continuation chain
+        // actually ended. With no total, only a paging-aware response whose next link chain
+        // ended counts as exhausted. A 200/empty page with no paging metadata stays unanswered.
+        var exhausted = lookup.Total.HasValue
+            ? lookup.ReachedPageEnd && lookup.Total.Value <= lookup.Tracks.Count
+            : lookup.PagingDisclosed && lookup.ReachedPageEnd;
+        evidence.Add(lookup.IsOperationalFailure
+            ? new DeezSpoTag.Services.Download.Identity.LookupRouteEvidence(
+                routeKey, true, false, false,
+                DeezSpoTag.Services.Download.Fallback.FallbackFailureClassifier.Classify(
+                    new HttpRequestException(lookup.Error ?? "Tidal catalog lookup failed", null, lookup.StatusCode)),
+                (int)lookup.StatusCode,
+                lookup.Error)
+            : new DeezSpoTag.Services.Download.Identity.LookupRouteEvidence(routeKey, true, true, exhausted));
+    }
+
+    private static void ThrowIfCatalogLookupFailed(DeezSpoTag.Integrations.Tidal.TidalCatalogLookup lookup)
+    {
+        if (lookup.IsOperationalFailure)
+        {
+            throw new HttpRequestException(
+                $"Tidal catalog lookup failed: HTTP {(int)lookup.StatusCode}{(string.IsNullOrWhiteSpace(lookup.Error) ? string.Empty : ": " + lookup.Error)}",
+                null, lookup.StatusCode);
+        }
+    }
+
+    private static bool NativeDetailsConflictWithCandidate(TidalTrack native, IGrouping<long, TidalTrack> group)
+    {
+        var candidate = group.First();
+        var nativeIsrc = (native.Isrc ?? string.Empty).Replace("-", string.Empty).Trim();
+        var candidateIsrc = (candidate.Isrc ?? string.Empty).Replace("-", string.Empty).Trim();
+        if (nativeIsrc.Length > 0
+            && candidateIsrc.Length > 0
+            && !string.Equals(nativeIsrc, candidateIsrc, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        return native.Duration > 0
+            && candidate.Duration > 0
+            && Math.Abs((long)native.Duration - candidate.Duration) > 8;
+    }
+
+    /// <summary>
+    /// The v2 catalogue attributes do not carry the quality tier or audio modes (verified
+    /// against the live endpoint: audioQuality/audioModes are absent from searchResults and
+    /// filter[isrc] responses). The quality gate therefore reads an empty tier and rejects
+    /// every candidate - even ones Tidal genuinely streams in lossless. The native details
+    /// endpoint still answers with the real quality, so bounded hydration through the existing
+    /// cached native-lookup path restores the tier before selection. A dead catalogue ID (404)
+    /// simply stays unhydrated and keeps its search-only metadata.
+    /// </summary>
+    private const int CatalogQualityHydrationBatchSize = 8;
+
+    private async Task<List<TidalTrack>> HydrateCatalogQualityAsync(
+        List<TidalTrack> tracks,
+        CancellationToken cancellationToken)
+    {
+        var needsQuality = tracks
+            .Where(track => track.Id > 0 && string.IsNullOrWhiteSpace(track.AudioQuality))
+            .GroupBy(static track => track.Id)
+            .ToList();
+        // Eight is a batch/work bound, not a permanent exclusion of every later candidate:
+        // successive batches are hydrated under the caller's established deadline, so a
+        // candidate beyond the first batch still earns its native tier when the deadline
+        // allows it. Candidates the deadline never reach keep their unknown tier, and the
+        // aborted resolution stays Failed rather than claiming absence.
+        for (var offset = 0; offset < needsQuality.Count; offset += CatalogQualityHydrationBatchSize)
+        {
+            var batch = needsQuality
+                .Skip(offset)
+                .Take(CatalogQualityHydrationBatchSize)
+                .ToList();
+            foreach (var group in batch)
+            {
+                await HydrateCatalogQualityGroupAsync(group, cancellationToken);
+            }
+        }
+
+        return tracks;
+    }
+
+    private async Task HydrateCatalogQualityGroupAsync(
+        IGrouping<long, TidalTrack> group,
+        CancellationToken cancellationToken)
+    {
+        TidalTrack? native;
+        try
+        {
+            native = await TryGetTrackInfoByIdViaPublicApiAsync(group.Key, cancellationToken);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            // Keep independently successful candidates usable while retaining why this
+            // one's quality could not be established for the final resolution decision.
+            foreach (var track in group)
+            {
+                track.CatalogQualityFailure = ex;
+            }
+            if (_logger.IsEnabled(LogLevel.Debug))
+            {
+                _logger.LogDebug(ex, "Tidal native quality hydration failed for track {TrackId}.", group.Key);
+            }
+            return;
+        }
+
+        if (native is null)
+        {
+            return;
+        }
+
+        // The native details must describe the same recording before their quality can
+        // speak for the search candidate: a contradictory ISRC or duration means the
+        // native answer belongs to a different track, and the candidate keeps its
+        // unknown tier instead of borrowing a quality it never earned.
+        if (NativeDetailsConflictWithCandidate(native, group))
+        {
+            foreach (var track in group)
+            {
+                track.CatalogQualityFailure = new InvalidOperationException(
+                    $"Tidal native details for track {group.Key} contradict the search candidate; its quality was not borrowed.");
+            }
+            return;
+        }
+
+        foreach (var track in group)
+        {
+            if (!string.IsNullOrWhiteSpace(native.AudioQuality))
+            {
+                track.AudioQuality = native.AudioQuality;
+                track.MediaMetadata = native.MediaMetadata ?? track.MediaMetadata;
+            }
+            track.AudioModes = native.AudioModes ?? track.AudioModes;
+        }
+    }
+
+    private async Task<List<TidalTrack>> SearchTracksAsync(
+        string query, int limit, CancellationToken cancellationToken,
+        List<DeezSpoTag.Services.Download.Identity.LookupRouteEvidence>? evidence = null)
+    {
+        if (_catalogClient is not null)
+        {
+            // Official v2 catalogue with the application OAuth token. A rejected request must
+            // surface as a failure, never as an empty list that looks like "no such track".
+            var lookup = await _catalogClient.SearchTracksLookupAsync(query, cancellationToken);
+            RecordTidalRouteEvidence(evidence, "tidal:v2-search", lookup);
+            ThrowIfCatalogLookupFailed(lookup);
+            var candidates = lookup.Tracks.Take(Math.Clamp(limit, 1, 100)).Select(FromCatalogTrack).ToList();
+            return candidates;
+        }
+
         return await SearchTracksViaPublicApiAsync(query, limit, cancellationToken);
     }
 
-    private async Task<List<TidalTrack>> SearchTracksByIsrcAsync(string isrc, int limit, CancellationToken cancellationToken)
+    private async Task<List<TidalTrack>> SearchTracksByIsrcAsync(
+        string isrc, int limit, CancellationToken cancellationToken,
+        List<DeezSpoTag.Services.Download.Identity.LookupRouteEvidence>? evidence = null)
     {
         if (string.IsNullOrWhiteSpace(isrc))
         {
             return new List<TidalTrack>();
+        }
+
+        if (_catalogClient is not null)
+        {
+            var lookup = await _catalogClient.GetTracksByIsrcLookupAsync(isrc.Trim(), cancellationToken);
+            RecordTidalRouteEvidence(evidence, "tidal:v2-isrc", lookup);
+            ThrowIfCatalogLookupFailed(lookup);
+            var candidates = lookup.Tracks.Take(Math.Clamp(limit, 1, 100)).Select(FromCatalogTrack).ToList();
+            return candidates;
         }
 
         var url = BuildTidalNativeApiUrl(
@@ -1274,8 +1710,14 @@ public sealed class TidalDownloadService
                 ["offset"] = offset.ToString(CultureInfo.InvariantCulture)
             });
             var payload = await SendTidalPublicJsonOrDefaultAsync<TidalSearchResponse>(url,
-                ex => _logger.LogDebug(ex, "Tidal public API search failed for query {Query}.",
-                    DeezSpoTag.Core.Security.LogSanitizer.OneLine(query)), cancellationToken);
+                ex =>
+                {
+                    if (_logger.IsEnabled(LogLevel.Debug))
+                    {
+                        _logger.LogDebug(ex, "Tidal public API search failed for query {Query}.",
+                            DeezSpoTag.Core.Security.LogSanitizer.OneLine(query));
+                    }
+                }, cancellationToken);
             var page = payload?.Items ?? new List<TidalTrack>();
             tracks.AddRange(page);
             if (page.Count < pageSize) break;
@@ -1364,12 +1806,10 @@ public sealed class TidalDownloadService
     private static IEnumerable<string> EnumerateCatalogMarkets(string preferredCountry)
     {
         yield return preferredCountry;
-        foreach (var market in new[] { "ZA", "GB", "FR" })
+        foreach (var market in FallbackCatalogMarkets.Where(market =>
+            !string.Equals(market, preferredCountry, StringComparison.Ordinal)))
         {
-            if (!string.Equals(market, preferredCountry, StringComparison.Ordinal))
-            {
-                yield return market;
-            }
+            yield return market;
         }
     }
 
@@ -1379,6 +1819,8 @@ public sealed class TidalDownloadService
         return country is { Length: 2 } && country.All(static value => value is >= 'A' and <= 'Z')
             ? country : TidalPublicCountryCode;
     }
+
+    private sealed record TidalPublicJsonAttempt<TPayload>(TPayload? Payload, TimeSpan? RetryDelay);
 
     private async Task<TPayload?> SendTidalPublicJsonOrDefaultAsync<TPayload>(
         string url,
@@ -1396,38 +1838,13 @@ public sealed class TidalDownloadService
         {
             try
             {
-                using var request = new HttpRequestMessage(HttpMethod.Get, url);
-                request.Headers.TryAddWithoutValidation("x-tidal-token", TidalPublicToken);
-                request.Headers.TryAddWithoutValidation("Accept", "application/json");
-                request.Headers.TryAddWithoutValidation("User-Agent", TidalPublicUserAgent);
-
-                using var response = await _client.SendAsync(request, cancellationToken);
-                if (!response.IsSuccessStatusCode)
+                var result = await SendTidalPublicJsonAttemptAsync<TPayload>(url, attempt, cancellationToken);
+                if (result.Payload is not null)
                 {
-                    if (!IsTransientProviderStatus(response.StatusCode) || attempt == MaxProviderStageAttempts)
-                    {
-                        throw new HttpRequestException(
-                            $"Tidal catalog lookup failed: HTTP {(int)response.StatusCode}.", null, response.StatusCode);
-                    }
-
-                    await Task.Delay(ResolveProviderRetryDelay(response, attempt), cancellationToken);
-                    continue;
+                    return result.Payload;
                 }
 
-                var body = await response.Content.ReadAsStringAsync(cancellationToken);
-                if (string.IsNullOrWhiteSpace(body))
-                {
-                    if (attempt == MaxProviderStageAttempts)
-                    {
-                        throw new HttpRequestException("Tidal catalog lookup failed: empty response.");
-                    }
-
-                    await Task.Delay(GetProviderRetryDelay(attempt), cancellationToken);
-                    continue;
-                }
-
-                return JsonSerializer.Deserialize<TPayload>(body, SerializerOptions)
-                    ?? throw new HttpRequestException("Tidal catalog lookup failed: null JSON response.");
+                await Task.Delay(result.RetryDelay ?? GetProviderRetryDelay(attempt), cancellationToken);
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
@@ -1454,35 +1871,42 @@ public sealed class TidalDownloadService
         throw new HttpRequestException("Tidal catalog lookup failed after bounded retries.", lastFailure);
     }
 
-    private async Task<TResult> SendTidalJsonOrDefaultAsync<TPayload, TResult>(
-        Func<CancellationToken, Task<HttpRequestMessage>> requestFactory,
-        Func<TPayload?, TResult> mapPayload,
-        TResult fallback,
-        Action<Exception> logFailure,
+    private async Task<TidalPublicJsonAttempt<TPayload>> SendTidalPublicJsonAttemptAsync<TPayload>(
+        string url,
+        int attempt,
         CancellationToken cancellationToken)
     {
-        try
+        using var request = new HttpRequestMessage(HttpMethod.Get, url);
+        request.Headers.TryAddWithoutValidation("x-tidal-token", TidalPublicToken);
+        request.Headers.TryAddWithoutValidation("Accept", JsonContentType);
+        request.Headers.TryAddWithoutValidation("User-Agent", TidalPublicUserAgent);
+
+        using var response = await _client.SendAsync(request, cancellationToken);
+        if (!response.IsSuccessStatusCode)
         {
-            using var request = await requestFactory(cancellationToken);
-            using var response = await _client.SendAsync(request, cancellationToken);
-            if (!response.IsSuccessStatusCode)
+            if (!IsTransientProviderStatus(response.StatusCode) || attempt == MaxProviderStageAttempts)
             {
-                return fallback;
+                throw new HttpRequestException(
+                    $"Tidal catalog lookup failed: HTTP {(int)response.StatusCode}.", null, response.StatusCode);
             }
 
-            var body = await response.Content.ReadAsStringAsync(cancellationToken);
-            var payload = JsonSerializer.Deserialize<TPayload>(body, SerializerOptions);
-            return mapPayload(payload);
+            return new TidalPublicJsonAttempt<TPayload>(default, ResolveProviderRetryDelay(response, attempt));
         }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+
+        var body = await response.Content.ReadAsStringAsync(cancellationToken);
+        if (string.IsNullOrWhiteSpace(body))
         {
-            throw;
+            if (attempt == MaxProviderStageAttempts)
+            {
+                throw new HttpRequestException("Tidal catalog lookup failed: empty response.");
+            }
+
+            return new TidalPublicJsonAttempt<TPayload>(default, GetProviderRetryDelay(attempt));
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
-        {
-            logFailure(ex);
-            return fallback;
-        }
+
+        var payload = JsonSerializer.Deserialize<TPayload>(body, SerializerOptions)
+            ?? throw new HttpRequestException("Tidal catalog lookup failed: null JSON response.");
+        return new TidalPublicJsonAttempt<TPayload>(payload, null);
     }
 
     private static string BuildTidalPublicApiUrl(string path, IDictionary<string, string>? query = null)
@@ -1561,7 +1985,7 @@ public sealed class TidalDownloadService
                 new TidalPublicManifestRequest(
                     trackId,
                     quality,
-                    string.Equals(NormalizeTidalDownloadQuality(quality), "DOLBY_ATMOS", StringComparison.OrdinalIgnoreCase)),
+                    string.Equals(NormalizeTidalDownloadQuality(quality), DolbyAtmosQuality, StringComparison.OrdinalIgnoreCase)),
                 cancellationToken);
         }
         finally
@@ -1631,7 +2055,7 @@ public sealed class TidalDownloadService
         throw new InvalidOperationException("Tidal Zarz ticket provider did not return a ticket.");
     }
 
-    private async Task<string> ExecuteProviderJsonStageWithRetryAsync(
+    private static async Task<string> ExecuteProviderJsonStageWithRetryAsync(
         string stage,
         Func<CancellationToken, Task<HttpResponseMessage>> requestFactory,
         CancellationToken cancellationToken)
@@ -1731,7 +2155,7 @@ public sealed class TidalDownloadService
         var signature = Base64UrlNoPadding(HmacSha256(Encoding.UTF8.GetBytes(rollingKey), Encoding.UTF8.GetBytes(signingInput)));
 
         using var request = new HttpRequestMessage(method, uri);
-        request.Headers.TryAddWithoutValidation("Accept", "application/json");
+        request.Headers.TryAddWithoutValidation("Accept", JsonContentType);
         request.Headers.TryAddWithoutValidation("User-Agent", $"SpotiFLAC-Mobile/{ZarzAppVersion}");
         request.Headers.TryAddWithoutValidation("X-Zarz-Session", session.SessionId);
         request.Headers.TryAddWithoutValidation("X-Zarz-Timestamp", timestampValue);
@@ -1751,7 +2175,7 @@ public sealed class TidalDownloadService
         if (bytes.Length > 0)
         {
             request.Content = new ByteArrayContent(bytes);
-            request.Content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/json");
+            request.Content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue(JsonContentType);
         }
 
         var response = await _client.SendAsync(request, cancellationToken);
@@ -1858,7 +2282,7 @@ public sealed class TidalDownloadService
             Query = ZarzSignedSessionContract.BuildBootstrapQuery(installId, ZarzAppVersion)
         };
         using var request = new HttpRequestMessage(HttpMethod.Get, builder.Uri);
-        request.Headers.TryAddWithoutValidation("Accept", "application/json");
+        request.Headers.TryAddWithoutValidation("Accept", JsonContentType);
         request.Headers.TryAddWithoutValidation("User-Agent", $"SpotiFLAC-Mobile/{ZarzAppVersion}");
         using var response = await _client.SendAsync(request, cancellationToken);
         var body = await response.Content.ReadAsStringAsync(cancellationToken);
@@ -1889,7 +2313,7 @@ public sealed class TidalDownloadService
             payload?.AuthUrl,
             payload?.ChallengeUrl,
             payload?.ChallengeId,
-            ZarzSignedBaseUrl,
+            ZarzSignedBaseUri.ToString(),
             ZarzChallengePath,
             installId,
             publicAppBaseUrl);
@@ -1931,10 +2355,7 @@ public sealed class TidalDownloadService
     }
 
     private static Uri BuildZarzSignedUri(string path)
-    {
-        var baseUri = new Uri(ZarzSignedBaseUrl.TrimEnd('/') + "/");
-        return new Uri(baseUri, path.TrimStart('/'));
-    }
+        => new(ZarzSignedBaseUri, path.TrimStart('/'));
 
     private static string Sha256Hex(byte[] value)
     {
@@ -1988,11 +2409,7 @@ public sealed class TidalDownloadService
     private async Task DownloadValidatedFileAsync(
         IReadOnlyList<string> candidateUrls,
         string outputPath,
-        int expectedDurationSeconds,
-        string requestedQuality,
-        bool preserveManifestAudio,
-        Func<double, double, Task>? progressCallback,
-        CancellationToken cancellationToken, string? sourceIdentity = null)
+        TidalCandidateDownloadOptions options)
     {
         List<string>? mismatchSummaries = null;
         for (var index = 0; index < candidateUrls.Count; index++)
@@ -2003,9 +2420,9 @@ public sealed class TidalDownloadService
                 $"candidate-{index + 1}.part");
             try
             {
-                EnsureTidalManifestMatchesRequestedQuality(candidateUrl, requestedQuality, preserveManifestAudio);
-                await DownloadManifestCandidateAsync(candidateUrl, candidateOutputPath, preserveManifestAudio, progressCallback, cancellationToken, sourceIdentity);
-                if (IsDownloadedCandidateAcceptable(candidateOutputPath, expectedDurationSeconds, preserveManifestAudio, out var actualDurationSeconds))
+                EnsureTidalManifestMatchesRequestedQuality(candidateUrl, options.RequestedQuality, options.PreserveManifestAudio);
+                await DownloadManifestCandidateAsync(candidateUrl, candidateOutputPath, options.PreserveManifestAudio, options.ProgressCallback, options.CancellationToken, options.SourceIdentity);
+                if (IsDownloadedCandidateAcceptable(candidateOutputPath, options.ExpectedDurationSeconds, options.PreserveManifestAudio, out var actualDurationSeconds))
                 {
                     IOFile.Move(candidateOutputPath, outputPath, overwrite: false);
                     return;
@@ -2016,7 +2433,7 @@ public sealed class TidalDownloadService
                 _logger.LogWarning(
                     "Rejected Tidal download candidate for {Output}: expected about {ExpectedDuration}s, got {ActualDuration:F1}s.",
                     outputPath,
-                    expectedDurationSeconds,
+                    options.ExpectedDurationSeconds,
                     actualDurationSeconds);
                 DeleteCandidateArtifacts(candidateOutputPath);
             }
@@ -2034,7 +2451,7 @@ public sealed class TidalDownloadService
         if (mismatchSummaries?.Count > 0)
         {
             throw new InvalidOperationException(
-                $"Tidal download candidates resolved to the wrong duration. Expected about {expectedDurationSeconds}s, got {string.Join(", ", mismatchSummaries)}.");
+                $"Tidal download candidates resolved to the wrong duration. Expected about {options.ExpectedDurationSeconds}s, got {string.Join(", ", mismatchSummaries)}.");
         }
 
         throw new InvalidOperationException("Tidal download failed before any audio candidate completed.");
@@ -2064,8 +2481,8 @@ public sealed class TidalDownloadService
     private static void DeleteCandidateArtifacts(string candidateOutputPath)
     {
         DownloadFileUtilities.TryDeleteFile(candidateOutputPath);
-        if (!IOFile.Exists(candidateOutputPath + ".m4a.tmp.identity"))
-            DownloadFileUtilities.TryDeleteFile(candidateOutputPath + ".m4a.tmp");
+        if (!IOFile.Exists(candidateOutputPath + RetainedAudioSuffix + RetainedIdentitySuffix))
+            DownloadFileUtilities.TryDeleteFile(candidateOutputPath + RetainedAudioSuffix);
 
         var preservedSourcePath = Path.ChangeExtension(candidateOutputPath, ".m4a");
         if (!string.Equals(preservedSourcePath, candidateOutputPath, StringComparison.OrdinalIgnoreCase))
@@ -2096,11 +2513,11 @@ public sealed class TidalDownloadService
                 return;
             }
 
-            var directTempPath = outputPath + ".m4a.tmp";
+            var directTempPath = outputPath + RetainedAudioSuffix;
             await DownloadFileAsync(directUrl, directTempPath, progressCallback, cancellationToken);
-            if (sourceIdentity != null) await IOFile.WriteAllTextAsync(directTempPath + ".identity", sourceIdentity, cancellationToken);
+            if (sourceIdentity != null) await IOFile.WriteAllTextAsync(directTempPath + RetainedIdentitySuffix, sourceIdentity, cancellationToken);
             await ConvertRetainedSourceAsync(directTempPath, outputPath, cancellationToken);
-            DownloadFileUtilities.TryDeleteFile(directTempPath + ".identity");
+            DownloadFileUtilities.TryDeleteFile(directTempPath + RetainedIdentitySuffix);
             return;
         }
 
@@ -2109,7 +2526,7 @@ public sealed class TidalDownloadService
             throw new InvalidOperationException("Invalid manifest");
         }
 
-        var tempPath = preserveManifestAudio ? outputPath : outputPath + ".m4a.tmp";
+        var tempPath = preserveManifestAudio ? outputPath : outputPath + RetainedAudioSuffix;
         await DownloadSegmentsAsync(
             [initUrl, .. mediaUrls],
             tempPath,
@@ -2120,9 +2537,9 @@ public sealed class TidalDownloadService
             return;
         }
 
-        if (sourceIdentity != null) await IOFile.WriteAllTextAsync(tempPath + ".identity", sourceIdentity, cancellationToken);
+        if (sourceIdentity != null) await IOFile.WriteAllTextAsync(tempPath + RetainedIdentitySuffix, sourceIdentity, cancellationToken);
         await ConvertRetainedSourceAsync(tempPath, outputPath, cancellationToken);
-        DownloadFileUtilities.TryDeleteFile(tempPath + ".identity");
+        DownloadFileUtilities.TryDeleteFile(tempPath + RetainedIdentitySuffix);
     }
 
     private async Task DownloadSegmentsAsync(
@@ -2216,52 +2633,13 @@ public sealed class TidalDownloadService
         string url, string segmentPath, CancellationToken cancellationToken)
         => DownloadStreamHelper.DownloadFileAsync(_client, url, segmentPath, null, cancellationToken);
 
-    private static async Task MergeSegmentsInOrderAsync(
+    private static Task MergeSegmentsInOrderAsync(
         IReadOnlyList<string> segmentPaths,
         string outputPath,
         CancellationToken cancellationToken)
-    {
-        var partialPath = outputPath + ".partial";
-        DownloadFileUtilities.TryDeleteFile(partialPath);
-        try
-        {
-            await using (var output = new FileStream(
-                partialPath,
-                FileMode.CreateNew,
-                FileAccess.Write,
-                FileShare.None,
-                bufferSize: 81920,
-                useAsync: true))
-            {
-                foreach (var segmentPath in segmentPaths)
-                {
-                    var segmentInfo = new FileInfo(segmentPath);
-                    if (!segmentInfo.Exists || segmentInfo.Length <= 0)
-                    {
-                        throw new InvalidDataException("A required Tidal DASH segment is missing or empty.");
-                    }
-
-                    await using var input = new FileStream(
-                        segmentPath,
-                        FileMode.Open,
-                        FileAccess.Read,
-                        FileShare.Read,
-                        bufferSize: 81920,
-                        useAsync: true);
-                    await input.CopyToAsync(output, cancellationToken);
-                }
-
-                await output.FlushAsync(cancellationToken);
-            }
-
-            IOFile.Move(partialPath, outputPath, overwrite: true);
-        }
-        catch
-        {
-            DownloadFileUtilities.TryDeleteFile(partialPath);
-            throw;
-        }
-    }
+        => SegmentFileAssembler.MergeSegmentsAsync(
+            segmentPaths, outputPath, "A required Tidal DASH segment is missing or empty.",
+            emptyOutputMessage: null, cancellationToken);
 
     private static bool IsTransientSegmentStatus(HttpStatusCode statusCode)
         => statusCode is HttpStatusCode.RequestTimeout
@@ -2694,7 +3072,7 @@ public sealed class TidalDownloadService
 
     private static bool IsTidalAtmosRequest(TidalDownloadRequest request)
     {
-        return string.Equals(NormalizeTidalDownloadQuality(request.Quality), "DOLBY_ATMOS", StringComparison.OrdinalIgnoreCase);
+        return string.Equals(NormalizeTidalDownloadQuality(request.Quality), DolbyAtmosQuality, StringComparison.OrdinalIgnoreCase);
     }
 
     private static bool IsAtmosManifest(TidalManifestInfo manifest)
@@ -2736,14 +3114,9 @@ public sealed class TidalDownloadService
     {
         return !string.IsNullOrWhiteSpace(value)
             && (value.Contains("EAC3_JOC", StringComparison.OrdinalIgnoreCase)
-                || value.Contains("DOLBY_ATMOS", StringComparison.OrdinalIgnoreCase)
+                || value.Contains(DolbyAtmosQuality, StringComparison.OrdinalIgnoreCase)
                 || value.Contains("ATMOS", StringComparison.OrdinalIgnoreCase)
                 || value.Contains("JOC", StringComparison.OrdinalIgnoreCase));
-    }
-
-    private static int ResolveExpectedDurationSeconds(int requestDurationSeconds, int trackInfoDurationSeconds)
-    {
-        return requestDurationSeconds > 0 ? requestDurationSeconds : Math.Max(0, trackInfoDurationSeconds);
     }
 
     private static bool IsDownloadedCandidateAcceptable(
@@ -2914,8 +3287,8 @@ public sealed class TidalDownloadService
         using var process = Process.Start(startInfo)
             ?? throw new InvalidOperationException("Failed to start ffmpeg process; complete source retained.");
         // Drain both pipes before waiting, including when ffmpeg produces a large error banner.
-        var stdoutTask = process.StandardOutput.ReadToEndAsync();
-        var stderrTask = process.StandardError.ReadToEndAsync();
+        var stdoutTask = process.StandardOutput.ReadToEndAsync(cancellationToken);
+        var stderrTask = process.StandardError.ReadToEndAsync(cancellationToken);
         try
         {
             try { await process.WaitForExitAsync(cancellationToken); }
@@ -3013,31 +3386,13 @@ public sealed class TidalDownloadService
         CancellationToken cancellationToken)
     {
         var quality = request.Quality;
-        if (await _accessTokenProvider.HasAuthenticatedSessionAsync(cancellationToken))
-        {
-            request.ResolvedPublicProviderId = string.Empty;
-            var credentialManifest = await FetchManifestFromAuthenticatedApiAsync(
-                trackId,
-                quality,
-                cancellationToken);
-            return [credentialManifest];
-        }
-
         var providers = await _providerSource.GetRotatedProviderRecordsAsync(cancellationToken);
         if (providers.Count == 0)
         {
             throw new InvalidOperationException("Tidal API pool is empty");
         }
 
-        var availableProviders = new List<TidalPublicProvider>();
-        foreach (var candidate in providers.Where(candidate => !IsProviderCoolingDown(candidate)))
-        {
-            var adapter = _publicProviderAdapters.Resolve(candidate);
-            if (await adapter.IsReadyAsync(candidate, cancellationToken))
-            {
-                availableProviders.Add(candidate);
-            }
-        }
+        var availableProviders = await GetReadyProvidersAsync(providers, cancellationToken);
         if (availableProviders.Count == 0)
         {
             throw new InvalidOperationException(DescribeUnavailableProviders(providers));
@@ -3049,27 +3404,9 @@ public sealed class TidalDownloadService
             var stopwatch = Stopwatch.StartNew();
             try
             {
-                var manifestCacheKey = BuildProviderManifestCacheKey(provider.Id, trackId, quality);
-                string? manifest;
-                if (ProviderManifestCache.TryGetValue(manifestCacheKey, out var cachedManifest)
-                    && cachedManifest.ExpiresAtUtc > DateTimeOffset.UtcNow.AddSeconds(15))
-                {
-                    manifest = cachedManifest.Manifest;
-                }
-                else
-                {
-                    ProviderManifestCache.TryRemove(manifestCacheKey, out _);
-                    manifest = await FetchManifestFromProviderAsync(provider, trackId, quality, cancellationToken);
-                    if (!string.IsNullOrWhiteSpace(manifest)
-                        && ResolveManifestCacheExpiry(manifest) is { } cacheExpiry)
-                    {
-                        ProviderManifestCache[manifestCacheKey] = new CachedProviderManifest(manifest, cacheExpiry);
-                    }
-                }
-                stopwatch.Stop();
+                var manifest = await ResolveProviderManifestAsync(provider, trackId, quality, stopwatch, cancellationToken);
                 if (string.IsNullOrWhiteSpace(manifest))
                 {
-                    await _providerSource.RememberFailureAsync(provider, "empty_response", stopwatch.ElapsedMilliseconds, cancellationToken);
                     lastFailure = new InvalidOperationException(
                         $"Tidal provider {provider.DisplayName} returned no download manifest.");
                     continue;
@@ -3103,6 +3440,57 @@ public sealed class TidalDownloadService
         throw new InvalidOperationException(
             "All enabled Tidal download providers failed to return a usable manifest.",
             lastFailure);
+    }
+
+    private async Task<List<TidalPublicProvider>> GetReadyProvidersAsync(
+        IReadOnlyList<TidalPublicProvider> providers,
+        CancellationToken cancellationToken)
+    {
+        var availableProviders = new List<TidalPublicProvider>();
+        foreach (var candidate in providers.Where(candidate => !IsProviderCoolingDown(candidate)))
+        {
+            var adapter = _publicProviderAdapters.Resolve(candidate);
+            if (await adapter.IsReadyAsync(candidate, cancellationToken))
+            {
+                availableProviders.Add(candidate);
+            }
+        }
+        return availableProviders;
+    }
+
+    private async Task<string?> ResolveProviderManifestAsync(
+        TidalPublicProvider provider,
+        long trackId,
+        string quality,
+        Stopwatch stopwatch,
+        CancellationToken cancellationToken)
+    {
+        var manifestCacheKey = BuildProviderManifestCacheKey(provider.Id, trackId, quality);
+        string? manifest;
+        if (ProviderManifestCache.TryGetValue(manifestCacheKey, out var cachedManifest)
+            && cachedManifest.ExpiresAtUtc > DateTimeOffset.UtcNow.AddSeconds(15))
+        {
+            manifest = cachedManifest.Manifest;
+        }
+        else
+        {
+            ProviderManifestCache.TryRemove(manifestCacheKey, out _);
+            manifest = await FetchManifestFromProviderAsync(provider, trackId, quality, cancellationToken);
+            if (!string.IsNullOrWhiteSpace(manifest)
+                && ResolveManifestCacheExpiry(manifest) is { } cacheExpiry)
+            {
+                ProviderManifestCache[manifestCacheKey] = new CachedProviderManifest(manifest, cacheExpiry);
+            }
+        }
+
+        stopwatch.Stop();
+        if (string.IsNullOrWhiteSpace(manifest))
+        {
+            await _providerSource.RememberFailureAsync(provider, "empty_response", stopwatch.ElapsedMilliseconds, cancellationToken);
+            return null;
+        }
+
+        return manifest;
     }
 
     private static string BuildProviderManifestCacheKey(string providerId, long trackId, string quality)
@@ -3183,7 +3571,11 @@ public sealed class TidalDownloadService
             response.Dispose();
         }
 
-        _accessTokenProvider.Invalidate();
+        if (!await _accessTokenProvider.RefreshRejectedTokenAsync(token, cancellationToken))
+        {
+            throw new HttpRequestException("The authenticated Tidal token was rejected and could not be refreshed.",
+                null, HttpStatusCode.Unauthorized);
+        }
         var refreshed = await _accessTokenProvider.GetAccessTokenAsync(cancellationToken);
         if (string.IsNullOrWhiteSpace(refreshed))
         {
@@ -3192,52 +3584,6 @@ public sealed class TidalDownloadService
 
         using var retryRequest = requestFactory(refreshed);
         return await _client.SendAsync(retryRequest, cancellationToken);
-    }
-
-    private async Task<string> FetchManifestFromAuthenticatedApiAsync(
-        long trackId,
-        string quality,
-        CancellationToken cancellationToken)
-    {
-        var countryCode = await _accessTokenProvider.GetCountryCodeAsync(cancellationToken);
-
-        var normalizedQuality = NormalizeTidalDownloadQuality(quality);
-        var builder = new UriBuilder(Uri.UriSchemeHttps, "api.tidal.com")
-        {
-            Path = $"v1/tracks/{trackId}/playbackinfopostpaywall",
-            Query = string.Join(
-                "&",
-                new Dictionary<string, string>
-                {
-                    ["audioquality"] = normalizedQuality,
-                    ["playbackmode"] = "STREAM",
-                    ["assetpresentation"] = "FULL",
-                    ["countryCode"] = string.IsNullOrWhiteSpace(countryCode) ? TidalPublicCountryCode : countryCode
-                }.Select(pair => $"{WebUtility.UrlEncode(pair.Key)}={WebUtility.UrlEncode(pair.Value)}"))
-        };
-
-        using var response = await SendAuthenticatedTidalRequestAsync(
-            accessToken => BuildBearerRequest(builder.Uri, accessToken),
-            cancellationToken);
-        var body = await response.Content.ReadAsStringAsync(cancellationToken);
-        if (!response.IsSuccessStatusCode)
-        {
-            throw new InvalidOperationException(
-                $"Authenticated Tidal playback info returned HTTP {(int)response.StatusCode}.");
-        }
-
-        if (BodyContainsPreviewAsset(body))
-        {
-            throw new InvalidOperationException("Authenticated Tidal playback info returned a preview asset.");
-        }
-
-        if (!TryParseManifest(body, out var manifest))
-        {
-            throw new InvalidOperationException("Authenticated Tidal playback info did not return a usable manifest.");
-        }
-
-        EnsureTidalManifestMatchesRequestedQuality(manifest, quality, preserveManifestAudio: false);
-        return manifest;
     }
 
     private async Task<string> GetVideoStreamUrlAsync(long videoId, int maxResolution, CancellationToken cancellationToken)
@@ -3587,31 +3933,43 @@ public sealed class TidalDownloadService
     private static bool TryFindStringProperty(JsonElement element, string propertyName, out string value)
     {
         value = string.Empty;
-        if (element.ValueKind == JsonValueKind.Object)
+        return element.ValueKind switch
         {
-            foreach (var property in element.EnumerateObject())
-            {
-                if (string.Equals(property.Name, propertyName, StringComparison.OrdinalIgnoreCase)
-                    && property.Value.ValueKind == JsonValueKind.String)
-                {
-                    value = property.Value.GetString() ?? string.Empty;
-                    return !string.IsNullOrWhiteSpace(value);
-                }
+            JsonValueKind.Object => TryFindStringPropertyInObject(element, propertyName, out value),
+            JsonValueKind.Array => TryFindStringPropertyInArray(element, propertyName, out value),
+            _ => false
+        };
+    }
 
-                if (TryFindStringProperty(property.Value, propertyName, out value))
-                {
-                    return true;
-                }
+    private static bool TryFindStringPropertyInObject(JsonElement element, string propertyName, out string value)
+    {
+        value = string.Empty;
+        foreach (var property in element.EnumerateObject())
+        {
+            if (string.Equals(property.Name, propertyName, StringComparison.OrdinalIgnoreCase)
+                && property.Value.ValueKind == JsonValueKind.String)
+            {
+                value = property.Value.GetString() ?? string.Empty;
+                return !string.IsNullOrWhiteSpace(value);
+            }
+
+            if (TryFindStringProperty(property.Value, propertyName, out value))
+            {
+                return true;
             }
         }
-        else if (element.ValueKind == JsonValueKind.Array)
+
+        return false;
+    }
+
+    private static bool TryFindStringPropertyInArray(JsonElement element, string propertyName, out string value)
+    {
+        value = string.Empty;
+        foreach (var item in element.EnumerateArray())
         {
-            foreach (var item in element.EnumerateArray())
+            if (TryFindStringProperty(item, propertyName, out value))
             {
-                if (TryFindStringProperty(item, propertyName, out value))
-                {
-                    return true;
-                }
+                return true;
             }
         }
 
@@ -3621,35 +3979,47 @@ public sealed class TidalDownloadService
     private static bool TryFindStringArrayProperty(JsonElement element, string propertyName, out IReadOnlyList<string> values)
     {
         values = Array.Empty<string>();
-        if (element.ValueKind == JsonValueKind.Object)
+        return element.ValueKind switch
         {
-            foreach (var property in element.EnumerateObject())
-            {
-                if (string.Equals(property.Name, propertyName, StringComparison.OrdinalIgnoreCase)
-                    && property.Value.ValueKind == JsonValueKind.Array)
-                {
-                    values = property.Value.EnumerateArray()
-                        .Where(static item => item.ValueKind == JsonValueKind.String)
-                        .Select(static item => item.GetString() ?? string.Empty)
-                        .Where(static item => !string.IsNullOrWhiteSpace(item))
-                        .ToArray();
-                    return true;
-                }
+            JsonValueKind.Object => TryFindStringArrayPropertyInObject(element, propertyName, out values),
+            JsonValueKind.Array => TryFindStringArrayPropertyInArray(element, propertyName, out values),
+            _ => false
+        };
+    }
 
-                if (TryFindStringArrayProperty(property.Value, propertyName, out values))
-                {
-                    return true;
-                }
+    private static bool TryFindStringArrayPropertyInObject(JsonElement element, string propertyName, out IReadOnlyList<string> values)
+    {
+        values = Array.Empty<string>();
+        foreach (var property in element.EnumerateObject())
+        {
+            if (string.Equals(property.Name, propertyName, StringComparison.OrdinalIgnoreCase)
+                && property.Value.ValueKind == JsonValueKind.Array)
+            {
+                values = property.Value.EnumerateArray()
+                    .Where(static item => item.ValueKind == JsonValueKind.String)
+                    .Select(static item => item.GetString() ?? string.Empty)
+                    .Where(static item => !string.IsNullOrWhiteSpace(item))
+                    .ToArray();
+                return true;
+            }
+
+            if (TryFindStringArrayProperty(property.Value, propertyName, out values))
+            {
+                return true;
             }
         }
-        else if (element.ValueKind == JsonValueKind.Array)
+
+        return false;
+    }
+
+    private static bool TryFindStringArrayPropertyInArray(JsonElement element, string propertyName, out IReadOnlyList<string> values)
+    {
+        values = Array.Empty<string>();
+        foreach (var item in element.EnumerateArray())
         {
-            foreach (var item in element.EnumerateArray())
+            if (TryFindStringArrayProperty(item, propertyName, out values))
             {
-                if (TryFindStringArrayProperty(item, propertyName, out values))
-                {
-                    return true;
-                }
+                return true;
             }
         }
 
@@ -3862,6 +4232,9 @@ public sealed class TidalDownloadService
 
     private sealed class TidalTrack
     {
+        [JsonIgnore]
+        public Exception? CatalogQualityFailure { get; set; }
+
         [JsonPropertyName("releaseDate")]
         public string? ReleaseDate { get; set; }
 

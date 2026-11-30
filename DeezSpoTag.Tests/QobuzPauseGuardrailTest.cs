@@ -5,65 +5,45 @@ using Xunit;
 namespace DeezSpoTag.Tests;
 
 /// <summary>
-/// The Downloads tab Pause action is driven by the user-pause marker in the cancellation registry.
-/// Every engine processor has to honour it; otherwise the cancelled branch runs instead and the
-/// item flips to "cancelled" and auto-schedules a retry, which makes Pause look like it did nothing.
+///     Every engine processor routes cancellation through the shared
+///     <c>EngineAudioPostDownloadHelper</c> decisions, which check a user pause before a user
+///     cancel; otherwise the cancelled branch runs and the item flips to "cancelled".
 /// </summary>
 public sealed class QobuzPauseGuardrailTest
 {
     [Fact]
-    public void QobuzHandleCancellation_HonoursUserPauseBeforeTreatingItAsCancellation()
+    public void EngineProcessors_RouteCancellationThroughSharedHelper()
     {
-        var source = File.ReadAllText(Path.Combine(
-            AppContext.BaseDirectory,
-            "../../../../DeezSpoTag.Services/Download/Qobuz/QobuzEngineProcessor.cs"));
-
-        var handlerStart = source.IndexOf(
-            "private async Task HandleCancellationAsync(string queueUuid",
-            StringComparison.Ordinal);
-        Assert.True(handlerStart >= 0, "QobuzEngineProcessor.HandleCancellationAsync was not found.");
-
-        var handlerEnd = source.IndexOf(
-            "private async Task HandleFailureAsync(",
-            handlerStart,
-            StringComparison.Ordinal);
-        Assert.True(handlerEnd > handlerStart, "The cancellation handler body could not be delimited.");
-
-        var handler = source[handlerStart..handlerEnd];
-        var pauseIndex = handler.IndexOf("WasUserPaused", StringComparison.Ordinal);
-        var cancelIndex = handler.IndexOf("WasUserCanceled", StringComparison.Ordinal);
-
-        Assert.True(pauseIndex >= 0, "Qobuz cancellation handling must check for a user pause.");
-        Assert.True(cancelIndex >= 0, "Qobuz cancellation handling must check for a user cancel.");
-        Assert.True(
-            pauseIndex < cancelIndex,
-            "The user-pause check must run before the user-cancel check.");
-        Assert.Contains("PausedStatus", handler, StringComparison.Ordinal);
+        foreach (var relativePath in new[]
+                 {
+                     "../../../../DeezSpoTag.Services/Download/Deezer/DeezerEngineProcessor.cs",
+                     "../../../../DeezSpoTag.Services/Download/Apple/AppleEngineProcessor.cs",
+                     "../../../../DeezSpoTag.Services/Download/Qobuz/QobuzEngineProcessor.cs"
+                 })
+        {
+            var source = File.ReadAllText(Path.Combine(AppContext.BaseDirectory, relativePath));
+            Assert.Contains(
+                "EngineAudioPostDownloadHelper.HandleCancellationAsync",
+                source,
+                StringComparison.Ordinal);
+        }
     }
 
     [Fact]
-    public void EveryEngineProcessorThatHandlesCancellation_HonoursUserPause()
+    public void SharedHelper_ChecksUserPauseBeforeUserCancel()
     {
-        var processors = new[]
-        {
-            "../../../../DeezSpoTag.Services/Download/Deezer/DeezerEngineProcessor.cs",
-            "../../../../DeezSpoTag.Services/Download/Apple/AppleEngineProcessor.cs",
-            "../../../../DeezSpoTag.Services/Download/Qobuz/QobuzEngineProcessor.cs"
-        };
-
-        foreach (var relativePath in processors)
-        {
-            var source = File.ReadAllText(Path.Combine(AppContext.BaseDirectory, relativePath));
-            Assert.True(
-                source.Contains("WasUserPaused", StringComparison.Ordinal),
-                $"{Path.GetFileName(relativePath)} must honour a user pause during cancellation.");
-        }
-
-        // Tidal, Amazon and Soulseek share the common handler, which is covered by its own use of
-        // the same marker. Keep it asserted here so a regression in the shared helper is visible.
         var shared = File.ReadAllText(Path.Combine(
             AppContext.BaseDirectory,
             "../../../../DeezSpoTag.Services/Download/Shared/EngineAudioPostDownloadHelper.cs"));
-        Assert.Contains("WasUserPaused", shared, StringComparison.Ordinal);
+
+        // The decision method must own the terminal-state guard, the pause check and the
+        // cancel check, in that order.
+        var decisionIndex = shared.IndexOf("GetCancellationDecisionAsync", StringComparison.Ordinal);
+        Assert.True(decisionIndex >= 0, "EngineAudioPostDownloadHelper must own the cancellation decision.");
+        var pauseIndex = shared.IndexOf("WasUserPaused", decisionIndex, StringComparison.Ordinal);
+        var cancelIndex = shared.IndexOf("WasUserCanceled", decisionIndex, StringComparison.Ordinal);
+        Assert.True(pauseIndex >= 0, "The shared decision must check for a user pause.");
+        Assert.True(cancelIndex > pauseIndex, "The user-pause check must run before the user-cancel check.");
+        Assert.Contains("PausedStatus", shared, StringComparison.Ordinal);
     }
 }

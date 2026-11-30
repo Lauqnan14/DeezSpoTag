@@ -25,9 +25,6 @@ public sealed class QobuzEngineProcessor : IQueueEngineProcessor
     private const string FailedStatus = "failed";
     private const string UnavailableStatus = "unavailable";
     private const string CompletedStatus = "completed";
-    private const string CancelledStatus = "cancelled";
-    private const string CanceledStatus = "canceled";
-    private const string PausedStatus = "paused";
     private const string InvalidPayloadMessage = "Invalid payload";
     private static readonly TimeSpan PrefetchCancelDrainTimeout = TimeSpan.FromSeconds(15);
     private const string UpdateQueueEvent = "updateQueue";
@@ -106,7 +103,7 @@ public sealed class QobuzEngineProcessor : IQueueEngineProcessor
                 return;
             }
 
-            await HandleCancellationAsync(next.QueueUuid, payload);
+            await HandleCancellationAsync(next.QueueUuid, payload, CancellationToken.None);
         }
         catch (OperationCanceledException ex) when (!itemToken.IsCancellationRequested && !stoppingToken.IsCancellationRequested)
         {
@@ -175,13 +172,13 @@ public sealed class QobuzEngineProcessor : IQueueEngineProcessor
             itemToken);
         if (qualityDecision.SkipCurrentPlanStep)
         {
-            FallbackAttemptRecorder.RecordCurrent(
+            FallbackAttemptRecorder.RecordCurrent(new(
                 payload,
                 "skipped",
                 payload.QobuzQualityDecisionReason == "provider_quality_unknown"
                     ? FallbackFailureClassifier.ProviderQualityUnknown
                     : FallbackFailureClassifier.CatalogQualityBelowRequested,
-                qualityDecision.Message);
+                qualityDecision.Message));
             throw new QobuzCatalogQualityBelowPlanStepException(qualityDecision.Message);
         }
         await QueueHelperUtils.PersistExpectedStagingPathAsync(
@@ -191,6 +188,7 @@ public sealed class QobuzEngineProcessor : IQueueEngineProcessor
             ResolveExpectedOutputPath(context),
             itemToken);
         var progressReporter = CreateProgressReporter(next.QueueUuid, itemToken);
+        progressReporter = CreateAcquisitionProgressReporter(next.QueueUuid, payload, progressReporter, itemToken);
         _activityLog.Info($"Download start: {next.QueueUuid} engine={EngineName} quality={request.Quality}");
 
         payload.QobuzResolvedQuality = request.Quality;
@@ -204,25 +202,6 @@ public sealed class QobuzEngineProcessor : IQueueEngineProcessor
             itemToken);
         request.SelectedQualityCallback = selectedQuality =>
             SyncResolvedQualityAsync(next.QueueUuid, payload, selectedQuality, itemToken);
-        var stageAdvancedToTransfer = false;
-        var innerProgressReporter = progressReporter;
-        progressReporter = async (completed, total) =>
-        {
-            if (!stageAdvancedToTransfer)
-            {
-                stageAdvancedToTransfer = true;
-                await DownloadAcquisitionStageWriter.RecordAsync(
-                    _queueRepository,
-                    next.QueueUuid,
-                    payload,
-                    DownloadAcquisitionStages.DownloadingAudio,
-                    EngineName,
-                    itemToken);
-            }
-
-            await innerProgressReporter(completed, total);
-        };
-
         var sourceSelection = ResolveQobuzSource(payload);
         await QueuePrefetchAsync(next.QueueUuid, context, payload, settings);
 
@@ -273,15 +252,16 @@ public sealed class QobuzEngineProcessor : IQueueEngineProcessor
             return;
         }
         ActualDownloadQualityLabel.ApplyTo(payload, outputPath);
-        FallbackAttemptRecorder.RecordCurrent(
+        FallbackAttemptRecorder.RecordCurrent(new(
             payload,
             "completed",
             "none",
             !string.IsNullOrWhiteSpace(payload.DeliveredQuality)
             && !string.Equals(payload.DeliveredQuality, payload.Quality, StringComparison.OrdinalIgnoreCase)
                 ? $"Source delivered {payload.DeliveredQuality}; final output is {payload.Quality}."
-                : $"Delivered {payload.Quality}.");
-        if (!string.Equals(payload.Quality, request.Quality, StringComparison.OrdinalIgnoreCase))
+                : $"Delivered {payload.Quality}."));
+        if (!string.Equals(payload.Quality, request.Quality, StringComparison.OrdinalIgnoreCase)
+            && _logger.IsEnabled(LogLevel.Information))
         {
             _logger.LogInformation(
                 "Qobuz output quality for {QueueUuid}: resolved={Resolved} actual={Actual} file={FilePath}",
@@ -292,6 +272,31 @@ public sealed class QobuzEngineProcessor : IQueueEngineProcessor
         }
 
         await CompleteDownloadAsync(next.QueueUuid, payload, outputPath, itemToken);
+    }
+
+    private Func<double, double, Task> CreateAcquisitionProgressReporter(
+        string queueUuid,
+        QobuzQueueItem payload,
+        Func<double, double, Task> innerReporter,
+        CancellationToken cancellationToken)
+    {
+        var stageAdvancedToTransfer = false;
+        return async (completed, total) =>
+        {
+            if (!stageAdvancedToTransfer)
+            {
+                stageAdvancedToTransfer = true;
+                await DownloadAcquisitionStageWriter.RecordAsync(
+                    _queueRepository,
+                    queueUuid,
+                    payload,
+                    DownloadAcquisitionStages.DownloadingAudio,
+                    EngineName,
+                    cancellationToken);
+            }
+
+            await innerReporter(completed, total);
+        };
     }
 
     private async Task<bool> TryFinalizeAcquiredAudioAsync(
@@ -310,13 +315,14 @@ public sealed class QobuzEngineProcessor : IQueueEngineProcessor
         catch (DownloadFinalizationException ex)
         {
             await DownloadLifecycleCheckpoint.PersistFinalizationFailureAsync(
-                _queueRepository,
-                _retryScheduler,
-                _deezspotagListener,
-                queueUuid,
-                EngineName,
-                payload,
-                ex,
+                new DownloadLifecycleCheckpoint.DownloadFinalizationFailureContext(
+                    _queueRepository,
+                    _retryScheduler,
+                    _deezspotagListener,
+                    queueUuid,
+                    EngineName,
+                    payload,
+                    ex),
                 CancellationToken.None);
             return false;
         }
@@ -898,40 +904,11 @@ public sealed class QobuzEngineProcessor : IQueueEngineProcessor
         _deezspotagListener.SendFinishDownload(queueUuid, payload.Title);
     }
 
-    private async Task HandleCancellationAsync(string queueUuid, QobuzQueueItem? payload)
+    private async Task HandleCancellationAsync(string queueUuid, QobuzQueueItem? payload, CancellationToken cancellationToken)
     {
-        await EngineAudioPostDownloadHelper.CancelPrefetchAndWaitAsync(
-            queueUuid,
-            PrefetchCancelDrainTimeout,
-            CancellationToken.None);
-        var current = await _queueRepository.GetByUuidAsync(queueUuid, CancellationToken.None);
-        var status = current?.Status ?? CancelledStatus;
-        if (status is CompletedStatus or FailedStatus)
-        {
-            return;
-        }
-
-        if (_cancellationRegistry.WasUserPaused(queueUuid))
-        {
-            await _queueRepository.UpdateStatusAsync(queueUuid, PausedStatus, cancellationToken: CancellationToken.None);
-            _deezspotagListener.Send(UpdateQueueEvent, new { uuid = queueUuid, status = PausedStatus });
-            return;
-        }
-
-        if (_cancellationRegistry.WasUserCanceled(queueUuid))
-        {
-            await _queueRepository.UpdateStatusAsync(queueUuid, CanceledStatus, cancellationToken: CancellationToken.None);
-            _deezspotagListener.Send(UpdateQueueEvent, new { uuid = queueUuid, status = CanceledStatus });
-            return;
-        }
-
-        await _queueRepository.UpdateStatusAsync(queueUuid, CancelledStatus, "Cancelled", cancellationToken: CancellationToken.None);
-        if (payload != null)
-        {
-            await EngineAudioPostDownloadHelper.UpdateWatchlistTrackStatusAsync(payload, CancelledStatus, _serviceProvider, CancellationToken.None);
-        }
-
-        await _retryScheduler.ScheduleRetryAsync(queueUuid, EngineName, CancelledStatus, CancellationToken.None);
+        var context = new EngineAudioPostDownloadHelper.CancellationHandlingContext(
+            _queueRepository, _cancellationRegistry, _deezspotagListener, _retryScheduler, EngineName, _serviceProvider);
+        await EngineAudioPostDownloadHelper.HandleCancellationAsync(queueUuid, payload, context, cancellationToken);
     }
 
     private async Task HandleFailureAsync(
@@ -945,13 +922,14 @@ public sealed class QobuzEngineProcessor : IQueueEngineProcessor
         if (payload != null && ex is DownloadFinalizationException finalizationFailure)
         {
             await DownloadLifecycleCheckpoint.PersistFinalizationFailureAsync(
-                _queueRepository,
-                _retryScheduler,
-                _deezspotagListener,
-                next.QueueUuid,
-                EngineName,
-                payload,
-                finalizationFailure,
+                new DownloadLifecycleCheckpoint.DownloadFinalizationFailureContext(
+                    _queueRepository,
+                    _retryScheduler,
+                    _deezspotagListener,
+                    next.QueueUuid,
+                    EngineName,
+                    payload,
+                    finalizationFailure),
                 CancellationToken.None);
             return;
         }
@@ -1000,11 +978,11 @@ public sealed class QobuzEngineProcessor : IQueueEngineProcessor
         {
             if (ex is not DeliveredAudioQualityBelowPlanStepException)
             {
-                FallbackAttemptRecorder.RecordCurrent(
+                FallbackAttemptRecorder.RecordCurrent(new(
                     payload,
                     "failed",
                     FallbackFailureClassifier.Classify(ex),
-                    ex.Message);
+                    ex.Message));
             }
             _activityLog.Warn($"Download {failureKind} (engine={EngineName} quality={quality}): {queueUuid} {ex.Message}");
         }
@@ -1034,11 +1012,19 @@ public sealed class QobuzEngineProcessor : IQueueEngineProcessor
         var quality = payload == null || string.IsNullOrWhiteSpace(payload.Quality) ? "unknown" : payload.Quality;
         _activityLog.Warn($"Download throttled (engine={EngineName} quality={quality}): {queueUuid} {ex.Message}");
         await MarkQueueFailedAsync(queueUuid, payload, ex.Message);
-        // Rate limiting is a temporary provider condition: keep provider recovery alive past
-        // the ordinary attempt budget so a throttle does not strand the acquired audio.
-        await _retryScheduler.ScheduleRetryAsync(queueUuid, EngineName, ex.Message, CancellationToken.None,
-            FallbackFailureClassifier.MinimumRetryDelay(ex),
-            FallbackFailureClassifier.IsTemporaryProviderFailure(ex));
+        // A cooldown deferral means NO HTTP request was dispatched. Waiting out that cooldown
+        // cannot be a failed attempt, so preserve the user's hard retry budget and only move the
+        // due time. A real 429 response still goes through the normal bounded retry path.
+        var deferredUntil = FallbackFailureClassifier.GetDeferredUntilUtc(ex);
+        if (deferredUntil is { } until && until > DateTimeOffset.UtcNow)
+        {
+            await _retryScheduler.DeferRetryAsync(queueUuid, ex.Message, until, CancellationToken.None);
+            return;
+        }
+        // Rate limiting is a temporary provider condition. A provider Retry-After may only
+        // extend the bounded retry delay; it never bypasses the attempt cap.
+        await _retryScheduler.ScheduleRetryAsync(queueUuid, EngineName, ex.Message,
+            FallbackFailureClassifier.MinimumRetryDelay(ex), CancellationToken.None);
     }
 
     private async Task MarkFinalFailureAsync(string queueUuid, QobuzQueueItem? payload, Exception ex)
@@ -1055,12 +1041,10 @@ public sealed class QobuzEngineProcessor : IQueueEngineProcessor
         if (terminalStatus != UnavailableStatus
             && !EngineAudioPostDownloadHelper.IsFinalDestinationDedupeBlock(error))
         {
-            // Temporary outages keep provider recovery alive past the ordinary attempt budget,
-            // matching the shared helper's failure path; otherwise the acquired audio strands
-            // once the budget is exhausted.
-            await _retryScheduler.ScheduleRetryAsync(queueUuid, EngineName, error, CancellationToken.None,
-                FallbackFailureClassifier.MinimumRetryDelay(ex),
-                FallbackFailureClassifier.IsTemporaryProviderFailure(ex));
+            // Temporary outages stay within the bounded attempt budget; the configured delay
+            // (extended by any provider Retry-After) spaces the retries.
+            await _retryScheduler.ScheduleRetryAsync(queueUuid, EngineName, error,
+                FallbackFailureClassifier.MinimumRetryDelay(ex), CancellationToken.None);
         }
     }
 

@@ -492,11 +492,7 @@ public sealed class BoomplayMetadataService
         ApplyBoomplaySession(request, session, url);
         using var response = await client.SendAsync(request, cancellationToken);
         var responseBody = await response.Content.ReadAsStringAsync(cancellationToken);
-        var cloudflareChallenge = response.StatusCode == HttpStatusCode.Forbidden
-                                  || response.Headers.TryGetValues("cf-mitigated", out var mitigationValues)
-                                     && mitigationValues.Any(value => value.Contains("challenge", StringComparison.OrdinalIgnoreCase))
-                                  || responseBody.Contains("<title>Just a moment...", StringComparison.OrdinalIgnoreCase)
-                                  || responseBody.Contains("/cdn-cgi/challenge-platform/", StringComparison.OrdinalIgnoreCase);
+        var cloudflareChallenge = IsCloudflareChallenge(response, responseBody);
         if (cloudflareChallenge)
         {
             // Never mark the saved session challenged from a validation probe: this method is
@@ -1975,11 +1971,7 @@ public sealed class BoomplayMetadataService
             ApplyBoomplaySession(request, session, url);
             using var response = await client.SendAsync(request, cancellationToken);
             var responseBody = await response.Content.ReadAsStringAsync(cancellationToken);
-            var cloudflareChallenge = response.StatusCode == HttpStatusCode.Forbidden
-                                      || response.Headers.TryGetValues("cf-mitigated", out var mitigationValues)
-                                         && mitigationValues.Any(value => value.Contains("challenge", StringComparison.OrdinalIgnoreCase))
-                                      || responseBody.Contains("<title>Just a moment...", StringComparison.OrdinalIgnoreCase)
-                                      || responseBody.Contains("/cdn-cgi/challenge-platform/", StringComparison.OrdinalIgnoreCase);
+            var cloudflareChallenge = IsCloudflareChallenge(response, responseBody);
             if (cloudflareChallenge)
             {
                 if (!session.CacheKeySuffix.StartsWith("validation:", StringComparison.Ordinal))
@@ -4578,6 +4570,13 @@ public sealed class BoomplayMetadataService
             AbsoluteExpirationRelativeToNow = TimeSpan.FromHours(1)
         };
     }
+
+    private static bool IsCloudflareChallenge(HttpResponseMessage response, string responseBody)
+        => response.StatusCode == HttpStatusCode.Forbidden
+           || (response.Headers.TryGetValues("cf-mitigated", out var mitigationValues)
+               && mitigationValues.Any(value => value.Contains("challenge", StringComparison.OrdinalIgnoreCase)))
+           || responseBody.Contains("<title>Just a moment...", StringComparison.OrdinalIgnoreCase)
+           || responseBody.Contains("/cdn-cgi/challenge-platform/", StringComparison.OrdinalIgnoreCase);
 
     private static MemoryCacheEntryOptions BuildAlbumCacheOptions()
     {

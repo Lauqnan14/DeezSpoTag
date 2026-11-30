@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Net;
 using System.Net.Http;
 using System.Threading;
@@ -59,6 +60,40 @@ public sealed class QobuzMetadataServiceTest
         var api = new QobuzApiClient(client, new MemoryCache(new MemoryCacheOptions()),
             Options.Create(new QobuzApiConfig { BaseUrl = "https://www.qobuz.com", AppId = "test" }));
         var error = await Assert.ThrowsAsync<HttpRequestException>(() => api.GetTrackAsync(123, CancellationToken.None));
+        Assert.Equal((HttpStatusCode)status, error.StatusCode);
+    }
+
+    [Theory]
+    [InlineData(403)]
+    [InlineData(429)]
+    [InlineData(503)]
+    public async Task FailedCatalogSearchIsNotReportedAsAnEmptyCatalog(int status)
+    {
+        // A failed search used to return null, which QobuzMetadataService counted as a
+        // successful empty source -- a 403/429/5xx then masqueraded as "no such recording".
+        using var client = new HttpClient(new StatusHttpMessageHandler((HttpStatusCode)status));
+        var api = new QobuzApiClient(client, new MemoryCache(new MemoryCacheOptions()),
+            Options.Create(new QobuzApiConfig { BaseUrl = "https://www.qobuz.com", AppId = "test" }));
+
+        var error = await Assert.ThrowsAsync<HttpRequestException>(
+            () => api.SearchTracksAsync("Pop Bottles", 20, 0, CancellationToken.None));
+        Assert.Equal((HttpStatusCode)status, error.StatusCode);
+        var catalogError = await Assert.ThrowsAsync<HttpRequestException>(
+            () => api.SearchCatalogAsync("Pop Bottles", 20, 0, CancellationToken.None));
+        Assert.Equal((HttpStatusCode)status, catalogError.StatusCode);
+    }
+
+    [Theory]
+    [InlineData(403)]
+    [InlineData(429)]
+    [InlineData(503)]
+    public async Task AutosuggestFailureIsNotAnEmptyCatalog(int status)
+    {
+        using var http = new HttpClient(new StatusHttpMessageHandler((HttpStatusCode)status));
+        var api = new QobuzApiClient(http, new MemoryCache(new MemoryCacheOptions()),
+            Options.Create(new QobuzApiConfig { BaseUrl = "https://www.qobuz.com" }));
+        var error = await Assert.ThrowsAsync<HttpRequestException>(() =>
+            api.SearchAutosuggestAsync("us-en", "Song", CancellationToken.None));
         Assert.Equal((HttpStatusCode)status, error.StatusCode);
     }
 
@@ -139,6 +174,435 @@ public sealed class QobuzMetadataServiceTest
     }
 
     [Fact]
+    public void NativeJsonDistinguishesMissingTotalFromExplicitZero()
+    {
+        var missing = JsonSerializer.Deserialize<QobuzTrackSearchResponse>("""
+            {"tracks":{"items":[]}}
+            """)!;
+        Assert.False(missing.Tracks!.TotalSpecified);
+
+        var explicitZero = JsonSerializer.Deserialize<QobuzTrackSearchResponse>("""
+            {"tracks":{"total":0,"items":[]}}
+            """)!;
+        Assert.True(explicitZero.Tracks!.TotalSpecified);
+        Assert.Equal(0, explicitZero.Tracks.Total);
+
+        var missingItems = JsonSerializer.Deserialize<QobuzTrackSearchResponse>("""
+            {"tracks":{"total":0}}
+            """)!;
+        Assert.False(missingItems.Tracks!.ItemsSpecified);
+        var validEmptyItems = JsonSerializer.Deserialize<QobuzTrackSearchResponse>("""
+            {"tracks":{"total":0,"items":[]}}
+            """)!;
+        Assert.True(validEmptyItems.Tracks!.ItemsSpecified);
+    }
+
+    [Fact]
+    public async Task ExploratoryAlbumPageIsOptionalDiscoveryEvidence()
+    {
+        var apiClient = new StubQobuzApiClient
+        {
+            AlbumResponse = new QobuzAlbumSearchResponse
+            {
+                Albums = new QobuzSearchList<QobuzAlbum>
+                {
+                    Total = 1,
+                    Items = [new QobuzAlbum { Id = "album-1", Title = "Album", Url = "https://www.qobuz.com/us-en/album/-/album-1" }]
+                }
+            }
+        };
+        var options = Options.Create(new QobuzApiConfig { AppId = "test", DefaultStore = "us-en" });
+        var service = new QobuzMetadataService(apiClient,
+            new QobuzArtistService(apiClient, new MemoryCache(new MemoryCacheOptions()), options), options);
+
+        var lookup = await service.SearchAlbumTracksLookupAsync("query", CancellationToken.None);
+
+        var page = Assert.Single(lookup.Evidence.Where(route => route.RouteKey.StartsWith("qobuz:album-page:", StringComparison.Ordinal)));
+        Assert.False(page.RequiredForNegative);
+        Assert.True(page.Completed);
+        Assert.False(page.Exhausted);
+    }
+
+    [Fact]
+    public async Task NativeAlbumTotalWithoutFullCoverageIsNotExhausted()
+    {
+        var apiClient = new StubQobuzApiClient
+        {
+            AlbumResponse = new QobuzAlbumSearchResponse
+            {
+                Albums = new QobuzSearchList<QobuzAlbum>
+                {
+                    Total = 5,
+                    Items = new List<QobuzAlbum> { new() { Id = "album-1" } }
+                }
+            }
+        };
+        var options = Options.Create(new QobuzApiConfig { AppId = "test", DefaultStore = "us-en" });
+        var service = new QobuzMetadataService(apiClient,
+            new QobuzArtistService(apiClient, new MemoryCache(new MemoryCacheOptions()), options), options);
+
+        var lookup = await service.SearchAlbumTracksLookupAsync("query", CancellationToken.None);
+
+        Assert.Contains(lookup.Evidence, route =>
+            route.RouteKey == "qobuz:album-search" && route.Completed && !route.Exhausted);
+    }
+
+    [Fact]
+    public async Task NativeTotalWithoutFullCoverageIsNotExhausted()
+    {
+        var apiClient = new StubQobuzApiClient
+        {
+            OfficialResponse = new QobuzTrackSearchResponse
+            {
+                Tracks = new QobuzSearchList<QobuzTrack>
+                {
+                    Total = 12, Offset = 0,
+                    Items = new List<QobuzTrack> { new() { Id = 1, ISRC = "USAAA1111111" } }
+                }
+            }
+        };
+        var options = Options.Create(new QobuzApiConfig { AppId = "test", DefaultStore = "us-en" });
+        var service = new QobuzMetadataService(apiClient,
+            new QobuzArtistService(apiClient, new MemoryCache(new MemoryCacheOptions()), options), options);
+
+        var lookup = await service.SearchTracksLookupAsync("query", CancellationToken.None);
+
+        Assert.Contains(lookup.Evidence, route =>
+            route.RouteKey == "qobuz:official-search" && route.Completed && !route.Exhausted);
+    }
+
+    [Fact]
+    public async Task PageTwoCandidateIsDiscoveredAndNativeSearchBecomesExhausted()
+    {
+        var apiClient = new StubQobuzApiClient
+        {
+            OfficialResponseFactory = offset => new QobuzTrackSearchResponse
+            {
+                Tracks = new QobuzSearchList<QobuzTrack>
+                {
+                    Total = 2, Offset = offset,
+                    Items = offset == 0
+                        ? [new QobuzTrack { Id = 1, ISRC = "USAAA1111111", Title = "Unrelated" }]
+                        : [new QobuzTrack { Id = 2, ISRC = "USBBB2222222", Title = "Wanted" }]
+                }
+            }
+        };
+        var options = Options.Create(new QobuzApiConfig { AppId = "test", DefaultStore = "us-en" });
+        var service = new QobuzMetadataService(apiClient,
+            new QobuzArtistService(apiClient, new MemoryCache(new MemoryCacheOptions()), options), options);
+
+        var lookup = await service.SearchTracksLookupAsync("Wanted Artist", CancellationToken.None);
+
+        var tracks = lookup.Value ?? throw new InvalidOperationException("Expected track results from the completed lookup.");
+        Assert.Contains(tracks, track => track.Id == 2);
+        Assert.Contains(apiClient.OfficialOffsets, offset => offset == 0);
+        Assert.Contains(apiClient.OfficialOffsets, offset => offset == 1);
+        var route = Assert.Single(lookup.Evidence.Where(entry => entry.RouteKey == "qobuz:official-search"));
+        Assert.True(route.Completed);
+        Assert.True(route.Exhausted);
+    }
+
+    [Fact]
+    public async Task FailedPageTwoDoesNotClaimExhaustiveCoverage()
+    {
+        var apiClient = new StubQobuzApiClient
+        {
+            OfficialResponseFactory = offset => offset == 0
+                ? new QobuzTrackSearchResponse
+                {
+                    Tracks = new QobuzSearchList<QobuzTrack>
+                    {
+                        Total = 2, Offset = 0,
+                        Items = [new QobuzTrack { Id = 1, ISRC = "USAAA1111111", Title = "First" }]
+                    }
+                }
+                : throw new HttpRequestException("page 2 failed")
+        };
+        var options = Options.Create(new QobuzApiConfig { AppId = "test", DefaultStore = "us-en" });
+        var service = new QobuzMetadataService(apiClient,
+            new QobuzArtistService(apiClient, new MemoryCache(new MemoryCacheOptions()), options), options);
+
+        var lookup = await service.SearchTracksLookupAsync("First Artist", CancellationToken.None);
+
+        var tracks = lookup.Value ?? throw new InvalidOperationException("Expected track results from the completed lookup.");
+        Assert.Contains(tracks, track => track.Id == 1);
+        var route = Assert.Single(lookup.Evidence.Where(entry => entry.RouteKey == "qobuz:official-search"));
+        Assert.False(route.Completed);
+        Assert.False(route.Exhausted);
+    }
+
+    [Fact]
+    public async Task MissingTotalOnLaterPageStaysUnexhausted()
+    {
+        var apiClient = new StubQobuzApiClient
+        {
+            OfficialResponseFactory = offset =>
+            {
+                var list = new QobuzSearchList<QobuzTrack>
+                {
+                    Offset = offset,
+                    Items = [new QobuzTrack { Id = offset + 1, Title = "Track" }]
+                };
+                // Only the first page carries an authoritative total; omit it on the next page.
+                if (offset == 0) list.Total = 2;
+                return new QobuzTrackSearchResponse { Tracks = list };
+            }
+        };
+        var options = Options.Create(new QobuzApiConfig { AppId = "test", DefaultStore = "us-en" });
+        var service = new QobuzMetadataService(apiClient,
+            new QobuzArtistService(apiClient, new MemoryCache(new MemoryCacheOptions()), options), options);
+
+        var lookup = await service.SearchTracksLookupAsync("Track Artist", CancellationToken.None);
+
+        var route = Assert.Single(lookup.Evidence.Where(entry => entry.RouteKey == "qobuz:official-search"));
+        Assert.True(route.Completed);
+        Assert.False(route.Exhausted);
+    }
+
+    [Fact]
+    public async Task ValidatedFirstPagePositiveStopsFurtherPagesAndSiblingRoutes()
+    {
+        var apiClient = new StubQobuzApiClient
+        {
+            OfficialResponseFactory = offset => new QobuzTrackSearchResponse
+            {
+                Tracks = new QobuzSearchList<QobuzTrack>
+                {
+                    Total = 100, Offset = offset,
+                    Items = [new QobuzTrack { Id = 1, ISRC = "USAAA1111111", Title = "Wanted" }]
+                }
+            }
+        };
+        var options = Options.Create(new QobuzApiConfig { AppId = "test", DefaultStore = "us-en" });
+        var service = new QobuzMetadataService(apiClient,
+            new QobuzArtistService(apiClient, new MemoryCache(new MemoryCacheOptions()), options), options);
+
+        var lookup = await service.SearchTracksLookupWithStopAsync("query", CancellationToken.None,
+            items => items.Any(track => track.ISRC == "USAAA1111111"));
+
+        Assert.Equal([0], apiClient.OfficialOffsets);
+        Assert.Empty(apiClient.CatalogOffsets);
+        Assert.Equal(0, apiClient.AutosuggestCalls);
+        var tracks = lookup.Value ?? throw new InvalidOperationException("Expected track results from the completed lookup.");
+        Assert.Contains(tracks, track => track.Id == 1);
+        Assert.DoesNotContain(lookup.Evidence, route => route.RouteKey == "qobuz:catalog-search");
+    }
+
+    [Fact]
+    public async Task LaterPagePositiveIsFoundAndStopsFurtherPages()
+    {
+        var apiClient = new StubQobuzApiClient
+        {
+            OfficialResponseFactory = offset => new QobuzTrackSearchResponse
+            {
+                Tracks = new QobuzSearchList<QobuzTrack>
+                {
+                    Total = 100, Offset = offset,
+                    Items = offset == 0
+                        ? [new QobuzTrack { Id = 1, ISRC = "USZZZ9999999" }]
+                        : [new QobuzTrack { Id = 2, ISRC = "USAAA1111111" }]
+                }
+            }
+        };
+        var options = Options.Create(new QobuzApiConfig { AppId = "test", DefaultStore = "us-en" });
+        var service = new QobuzMetadataService(apiClient,
+            new QobuzArtistService(apiClient, new MemoryCache(new MemoryCacheOptions()), options), options);
+
+        var lookup = await service.SearchTracksLookupWithStopAsync("query", CancellationToken.None,
+            items => items.Any(track => track.ISRC == "USAAA1111111"));
+
+        Assert.Equal([0, 1], apiClient.OfficialOffsets);
+        Assert.Empty(apiClient.CatalogOffsets);
+        var tracks = lookup.Value ?? throw new InvalidOperationException("Expected track results from the completed lookup.");
+        Assert.Contains(tracks, track => track.Id == 2);
+    }
+
+    [Fact]
+    public async Task UnmatchedRecordingStillConsumesEveryRequiredPageAndRoute()
+    {
+        var apiClient = new StubQobuzApiClient
+        {
+            OfficialResponseFactory = offset => new QobuzTrackSearchResponse
+            {
+                Tracks = new QobuzSearchList<QobuzTrack>
+                {
+                    Total = 3, Offset = offset,
+                    Items = [new QobuzTrack { Id = offset + 1, ISRC = "USZZZ9999999" }]
+                }
+            }
+        };
+        var options = Options.Create(new QobuzApiConfig { AppId = "test", DefaultStore = "us-en" });
+        var service = new QobuzMetadataService(apiClient,
+            new QobuzArtistService(apiClient, new MemoryCache(new MemoryCacheOptions()), options), options);
+
+        var lookup = await service.SearchTracksLookupWithStopAsync("query", CancellationToken.None,
+            items => items.Any(track => track.ISRC == "USAAA1111111"));
+
+        Assert.Equal([0, 1, 2], apiClient.OfficialOffsets);
+        Assert.NotEmpty(apiClient.CatalogOffsets);
+        Assert.Equal(1, apiClient.AutosuggestCalls);
+        var tracks = lookup.Value ?? throw new InvalidOperationException("Expected track results from the completed lookup.");
+        Assert.DoesNotContain(tracks, track => track.ISRC == "USAAA1111111");
+    }
+
+    [Fact]
+    public async Task Real429OnFirstRouteStopsSiblingRoutesAndAnyFurtherPage()
+    {
+        var apiClient = new StubQobuzApiClient
+        {
+            OfficialFailure = new HttpRequestException("HTTP 429 too many requests", null, HttpStatusCode.TooManyRequests)
+        };
+        var options = Options.Create(new QobuzApiConfig { AppId = "test", DefaultStore = "us-en" });
+        var service = new QobuzMetadataService(apiClient,
+            new QobuzArtistService(apiClient, new MemoryCache(new MemoryCacheOptions()), options), options);
+
+        var lookup = await service.SearchTracksLookupWithStopAsync("query", CancellationToken.None,
+            items => items.Any(track => track.ISRC == "USAAA1111111"));
+
+        Assert.Equal([0], apiClient.OfficialOffsets);
+        Assert.Empty(apiClient.CatalogOffsets);
+        Assert.Equal(0, apiClient.AutosuggestCalls);
+        var route = Assert.Single(lookup.Evidence.Where(entry => entry.RouteKey == "qobuz:official-search"));
+        Assert.Equal("provider_rate_limited", route.FailureClass);
+        Assert.Equal(429, route.HttpStatusCode);
+    }
+
+    [Fact]
+    public async Task StoppedPaginationWithLaterPageFailureKeepsCandidatesButNotExhaustive()
+    {
+        var apiClient = new StubQobuzApiClient
+        {
+            OfficialResponseFactory = offset => offset == 0
+                ? new QobuzTrackSearchResponse
+                {
+                    Tracks = new QobuzSearchList<QobuzTrack>
+                    {
+                        Total = 3, Offset = 0,
+                        Items = [new QobuzTrack { Id = 1, ISRC = "USOTHER11111", Title = "First" }]
+                    }
+                }
+                : throw new HttpRequestException("HTTP 429 too many requests", null, HttpStatusCode.TooManyRequests)
+        };
+        var options = Options.Create(new QobuzApiConfig { AppId = "test", DefaultStore = "us-en" });
+        var service = new QobuzMetadataService(apiClient,
+            new QobuzArtistService(apiClient, new MemoryCache(new MemoryCacheOptions()), options), options);
+
+        var lookup = await service.SearchTracksLookupWithStopAsync("query", CancellationToken.None,
+            items => items.Any(track => track.ISRC == "USAAA1111111"));
+
+        var tracks = lookup.Value ?? throw new InvalidOperationException("Expected track results from the completed lookup.");
+        Assert.Contains(tracks, track => track.Id == 1);
+        Assert.Equal([0, 1], apiClient.OfficialOffsets);
+        Assert.Empty(apiClient.CatalogOffsets);
+        Assert.Equal(0, apiClient.AutosuggestCalls);
+        var route = Assert.Single(lookup.Evidence.Where(entry => entry.RouteKey == "qobuz:official-search"));
+        Assert.False(route.Completed);
+        Assert.False(route.Exhausted);
+        Assert.Equal("provider_rate_limited", route.FailureClass);
+    }
+
+    [Fact]
+    public async Task CancellationDuringPaginationPropagatesWithoutCompletingCoverage()
+    {
+        var gate = new TaskCompletionSource<QobuzTrackSearchResponse?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var apiClient = new StubQobuzApiClient { PendingOfficial = gate.Task };
+        var options = Options.Create(new QobuzApiConfig { AppId = "test", DefaultStore = "us-en" });
+        var service = new QobuzMetadataService(apiClient,
+            new QobuzArtistService(apiClient, new MemoryCache(new MemoryCacheOptions()), options), options);
+        using var cancellation = new CancellationTokenSource();
+
+        var lookup = service.SearchTracksLookupWithStopAsync("query", cancellation.Token,
+            items => items.Any(track => track.ISRC == "USAAA1111111"));
+        cancellation.Cancel();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => lookup);
+        Assert.Equal([0], apiClient.OfficialOffsets);
+    }
+
+    [Fact]
+    public async Task DeadlineDuringPaginationPreservesEarlierPagesAndRouteEvidence()
+    {
+        var apiClient = new StubQobuzApiClient
+        {
+            OfficialResponseFactory = offset => offset == 0
+                ? new QobuzTrackSearchResponse
+                {
+                    Tracks = new QobuzSearchList<QobuzTrack>
+                    {
+                        Total = 10, Offset = 0,
+                        Items = [new QobuzTrack { Id = 1, ISRC = "USAAA1111111" }]
+                    }
+                }
+                : throw new OperationCanceledException("native deadline")
+        };
+        var options = Options.Create(new QobuzApiConfig { AppId = "test", DefaultStore = "us-en" });
+        var service = new QobuzMetadataService(apiClient,
+            new QobuzArtistService(apiClient, new MemoryCache(new MemoryCacheOptions()), options), options);
+
+        var lookup = await service.SearchTracksLookupWithStopAsync("query", CancellationToken.None, null);
+
+        var tracks = lookup.Value ?? throw new InvalidOperationException("Expected track results from the completed lookup.");
+        Assert.Contains(tracks, track => track.Id == 1);
+        var route = Assert.Single(lookup.Evidence.Where(entry => entry.RouteKey == "qobuz:official-search"));
+        Assert.False(route.Completed);
+        Assert.False(route.Exhausted);
+    }
+
+    [Fact]
+    public async Task Native429RetryAfterSurvivesToEvidenceAndRetryDelay()
+    {
+        var handler = new RetryAfterHandler(TimeSpan.FromSeconds(45));
+        using var http = new HttpClient(handler);
+        var options = Options.Create(new QobuzApiConfig { AppId = "test", DefaultStore = "us-en" });
+        var api = new DeezSpoTag.Integrations.Qobuz.QobuzApiClient(http,
+            new MemoryCache(new MemoryCacheOptions()), options);
+        var service = new QobuzMetadataService(api,
+            new QobuzArtistService(api, new MemoryCache(new MemoryCacheOptions()), options), options);
+
+        var lookup = await service.FindTrackByIsrcLookupAsync("USCGH1697037", CancellationToken.None);
+
+        Assert.Contains(lookup.Evidence, route =>
+            route.HttpStatusCode == 429 && route.RetryAfterUtc.HasValue);
+        Assert.NotNull(DeezSpoTag.Services.Download.Fallback.FallbackFailureClassifier.GetRetryAfterUtc(lookup.Failure));
+        var delay = DeezSpoTag.Services.Download.Fallback.FallbackFailureClassifier.MinimumRetryDelay(lookup.Failure!);
+        Assert.True(delay.HasValue && delay.Value > TimeSpan.Zero, "Native Retry-After must reach the retry schedule.");
+    }
+
+    private sealed class RetryAfterHandler(TimeSpan delta) : HttpMessageHandler
+    {
+        public int Calls { get; private set; }
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            Calls++;
+            var response = new HttpResponseMessage(System.Net.HttpStatusCode.TooManyRequests)
+            {
+                Content = new StringContent("{}")
+            };
+            response.Headers.RetryAfter = new System.Net.Http.Headers.RetryConditionHeaderValue(delta);
+            return Task.FromResult(response);
+        }
+    }
+
+    [Fact]
+    public async Task QobuzOriginCooldownBlocksRedundantRequestsUntilDue()
+    {
+        var handler = new RetryAfterHandler(TimeSpan.FromMinutes(1));
+        using var http = new HttpClient(handler)
+        {
+            BaseAddress = new Uri($"https://cooldown-{Guid.NewGuid():N}.qobuz.com")
+        };
+        var options = Options.Create(new QobuzApiConfig { AppId = "test" });
+        var api = new DeezSpoTag.Integrations.Qobuz.QobuzApiClient(http,
+            new MemoryCache(new MemoryCacheOptions()), options);
+
+        await Assert.ThrowsAsync<HttpRequestException>(() => api.SearchCatalogAsync("q", 20, 0, CancellationToken.None));
+        await Assert.ThrowsAsync<HttpRequestException>(() => api.SearchCatalogAsync("q", 20, 0, CancellationToken.None));
+
+        Assert.Equal(1, handler.Calls);
+    }
+
+    [Fact]
     public void QobuzTrack_AllowsNullAlbumReleasedAt()
     {
         var track = JsonSerializer.Deserialize<QobuzTrack>("""
@@ -178,6 +642,184 @@ public sealed class QobuzMetadataServiceTest
         var track = await service.FindTrackByISRC("USCGH1697037", CancellationToken.None);
 
         Assert.Same(expected, track);
+    }
+
+    [Fact]
+    public async Task OfficialIsrcLookupUsesBareIdentifierAndFiltersReturnedIsrc()
+    {
+        var expected = new QobuzTrack { Id = 41904271, ISRC = "USCGH1697037", Title = "Caroline" };
+        var apiClient = new StubQobuzApiClient();
+        var options = Options.Create(new QobuzApiConfig { DefaultStore = "us-en" });
+        var service = new QobuzMetadataService(apiClient,
+            new QobuzArtistService(apiClient, new MemoryCache(new MemoryCacheOptions()), options), options);
+
+        await service.FindTrackByISRC("USCGH1697037", CancellationToken.None);
+
+        Assert.Contains("USCGH1697037", apiClient.OfficialQueries);
+        Assert.DoesNotContain(apiClient.OfficialQueries, query => query.Contains("isrc:", StringComparison.OrdinalIgnoreCase));
+    }
+
+    [Fact]
+    public async Task MalformedOrTruncatedSuccessIsNotCompletedEmpty()
+    {
+        static QobuzMetadataService Build(StubQobuzApiClient client)
+        {
+            var options = Options.Create(new QobuzApiConfig { DefaultStore = "us-en" });
+            return new QobuzMetadataService(client,
+                new QobuzArtistService(client, new MemoryCache(new MemoryCacheOptions()), options), options);
+        }
+
+        static QobuzAutosuggestResponse EmptyAutosuggest() => new()
+        {
+            Tracks = JsonDocument.Parse("[]").RootElement.Clone()
+        };
+
+        // A clean HTTP 200 with no results list is not a completed negative.
+        var missingRoot = new StubQobuzApiClient
+        {
+            OfficialResponse = new QobuzTrackSearchResponse(),
+            CatalogResponse = new QobuzCatalogSearchResponse { Tracks = new QobuzSearchList<QobuzTrack>() },
+            AutosuggestResponse = EmptyAutosuggest()
+        };
+        var missingLookup = await Build(missingRoot).FindTrackByIsrcLookupAsync("USCGH1697037", CancellationToken.None);
+        Assert.Null(missingLookup.Value);
+        Assert.Equal(DeezSpoTag.Services.Download.Fallback.EngineLookupStatus.Failed,
+            DeezSpoTag.Services.Download.Fallback.FallbackFailureClassifier.ResolveLookupStatus(false, missingLookup.Evidence));
+        Assert.Contains(missingLookup.Evidence, evidence =>
+            evidence.RouteKey == "qobuz:official-isrc" && !evidence.Completed);
+
+        // A null document and a provider claiming results while returning none are unanswered too.
+        var nullDocument = new StubQobuzApiClient
+        {
+            OfficialResponse = null,
+            CatalogResponse = new QobuzCatalogSearchResponse { Tracks = new QobuzSearchList<QobuzTrack>() },
+            AutosuggestResponse = EmptyAutosuggest()
+        };
+        var nullLookup = await Build(nullDocument).FindTrackByIsrcLookupAsync("USCGH1697037", CancellationToken.None);
+        Assert.Equal(DeezSpoTag.Services.Download.Fallback.EngineLookupStatus.Failed,
+            DeezSpoTag.Services.Download.Fallback.FallbackFailureClassifier.ResolveLookupStatus(false, nullLookup.Evidence));
+
+        var contradictory = new StubQobuzApiClient
+        {
+            OfficialResponse = new QobuzTrackSearchResponse
+            {
+                Tracks = new QobuzSearchList<QobuzTrack> { Total = 12, Items = new List<QobuzTrack>() }
+            },
+            CatalogResponse = new QobuzCatalogSearchResponse { Tracks = new QobuzSearchList<QobuzTrack>() },
+            AutosuggestResponse = EmptyAutosuggest()
+        };
+        var contradictoryLookup = await Build(contradictory).FindTrackByIsrcLookupAsync("USCGH1697037", CancellationToken.None);
+        Assert.Equal(DeezSpoTag.Services.Download.Fallback.EngineLookupStatus.Failed,
+            DeezSpoTag.Services.Download.Fallback.FallbackFailureClassifier.ResolveLookupStatus(false, contradictoryLookup.Evidence));
+
+        // Valid empty arrays with provider total 0 may still complete an absent lookup.
+        var validEmpty = new StubQobuzApiClient
+        {
+            OfficialResponse = new QobuzTrackSearchResponse
+            {
+                Tracks = new QobuzSearchList<QobuzTrack> { Total = 0, Items = new List<QobuzTrack>() }
+            },
+            CatalogResponse = new QobuzCatalogSearchResponse
+            {
+                Tracks = new QobuzSearchList<QobuzTrack> { Total = 0, Items = new List<QobuzTrack>() }
+            },
+            AutosuggestResponse = EmptyAutosuggest()
+        };
+        var emptyLookup = await Build(validEmpty).FindTrackByIsrcLookupAsync("USCGH1697037", CancellationToken.None);
+        Assert.Null(emptyLookup.Value);
+        Assert.Equal(DeezSpoTag.Services.Download.Fallback.EngineLookupStatus.CompletedEmpty,
+            DeezSpoTag.Services.Download.Fallback.FallbackFailureClassifier.ResolveLookupStatus(false, emptyLookup.Evidence));
+    }
+
+    [Fact]
+    public async Task SuccessfulSourcesDoNotEraseRequiredSiblingFailure()
+    {
+        var apiClient = new StubQobuzApiClient
+        {
+            CatalogFailure = new HttpRequestException("throttled", null, HttpStatusCode.TooManyRequests)
+        };
+        var options = Options.Create(new QobuzApiConfig { DefaultStore = "us-en" });
+        var service = new QobuzMetadataService(apiClient,
+            new QobuzArtistService(apiClient, new MemoryCache(new MemoryCacheOptions()), options), options);
+
+        var lookup = await service.FindTrackByIsrcLookupAsync("USCGH1697037", CancellationToken.None);
+
+        Assert.Null(lookup.Value);
+        Assert.Contains(lookup.Evidence, evidence =>
+            evidence.RouteKey == "qobuz:catalog-isrc" && !evidence.Completed && evidence.HttpStatusCode == 429);
+        Assert.Equal(DeezSpoTag.Services.Download.Fallback.EngineLookupStatus.Failed,
+            DeezSpoTag.Services.Download.Fallback.FallbackFailureClassifier.ResolveLookupStatus(false, lookup.Evidence));
+    }
+
+    [Fact]
+    public async Task AlbumFailureRelevanceUsesSourceAlbumEvidence()
+    {
+        static QobuzMetadataService Build(StubQobuzApiClient client)
+        {
+            var options = Options.Create(new QobuzApiConfig { DefaultStore = "us-en" });
+            return new QobuzMetadataService(client,
+                new QobuzArtistService(client, new MemoryCache(new MemoryCacheOptions()), options), options);
+        }
+        static StubQobuzApiClient BuildClient() => new()
+        {
+            AlbumResponse = new QobuzAlbumSearchResponse
+            {
+                Albums = new QobuzSearchList<QobuzAlbum>
+                {
+                    Items = [new QobuzAlbum { Id = "blocked", Title = "Krismas Imefika",
+                        Artists = [new QobuzArtist { Name = "1000hills Music" }],
+                        Url = "https://www.qobuz.com/fr-fr/album/blocked/blocked" }]
+                }
+            },
+            AlbumPageTracksFactory = _ => Task.FromException<List<QobuzTrack>>(
+                new HttpRequestException("Access Denied", null, HttpStatusCode.Forbidden))
+        };
+
+        var unrelated = await Build(BuildClient()).SearchAlbumTracksLookupAsync(
+            "1000hills Music Anajua Jina Langu", CancellationToken.None,
+            "Anajua Jina Langu", "1000hills Music");
+        var matching = await Build(BuildClient()).SearchAlbumTracksLookupAsync(
+            "Caribbean Reggae Rockers Hot Reggae Nights", CancellationToken.None,
+            "Krismas Imefika", "1000hills Music");
+
+        // Exploratory HTML album pages are optional discovery even when their album metadata
+        // matches the source: they have no native paging proof. Required unresolved evidence
+        // is recorded only when a plausible track candidate needs page verification.
+        Assert.False(Assert.Single(unrelated.Evidence.Where(e => e.RouteKey.StartsWith("qobuz:album-page", StringComparison.Ordinal))).RequiredForNegative);
+        Assert.False(Assert.Single(matching.Evidence.Where(e => e.RouteKey.StartsWith("qobuz:album-page", StringComparison.Ordinal))).RequiredForNegative);
+    }
+
+    [Fact]
+    public async Task FirstAlbumPageFailureDoesNotHideLaterValidRecording()
+    {
+        var valid = new QobuzTrack { Id = 777, ISRC = "USUM72409025", Title = "MUTT" };
+        var apiClient = new StubQobuzApiClient
+        {
+            AlbumResponse = new QobuzAlbumSearchResponse
+            {
+                Albums = new QobuzSearchList<QobuzAlbum>
+                {
+                    Items =
+                    [
+                        new QobuzAlbum { Id = "blocked", Title = "Noisy", Url = "https://www.qobuz.com/fr-fr/album/noisy/blocked" },
+                        new QobuzAlbum { Id = "good", Title = "MUTT", Url = "https://www.qobuz.com/us-en/album/mutt/good" }
+                    ]
+                }
+            },
+            AlbumPageTracksFactory = url => url.Contains("/fr-fr/", StringComparison.Ordinal)
+                ? Task.FromException<List<QobuzTrack>>(new HttpRequestException("Access Denied", null, HttpStatusCode.Forbidden))
+                : Task.FromResult(new List<QobuzTrack> { valid })
+        };
+        var options = Options.Create(new QobuzApiConfig { DefaultStore = "us-en" });
+        var service = new QobuzMetadataService(apiClient,
+            new QobuzArtistService(apiClient, new MemoryCache(new MemoryCacheOptions()), options), options);
+
+        var lookup = await service.SearchAlbumTracksLookupAsync("Leon Thomas MUTT", CancellationToken.None);
+
+        Assert.Equal(777, Assert.Single(lookup.Value!).Id);
+        Assert.Contains(lookup.Evidence, evidence =>
+            evidence.RouteKey == "qobuz:album-page:blocked" && !evidence.Completed && evidence.HttpStatusCode == 403);
+        Assert.Contains(lookup.Evidence, evidence => evidence.RouteKey == "qobuz:album-page:good" && evidence.Completed);
     }
 
     [Fact]
@@ -413,15 +1055,37 @@ public sealed class QobuzMetadataServiceTest
 
     private sealed class StubQobuzApiClient : IQobuzApiClient
     {
+        public List<string> OfficialQueries { get; } = new();
+        public List<int> OfficialOffsets { get; } = new();
+        public List<int> CatalogOffsets { get; } = new();
+        public int AutosuggestCalls { get; private set; }
+        public Func<int, QobuzTrackSearchResponse?>? OfficialResponseFactory { get; init; }
+        public Func<int, QobuzCatalogSearchResponse?>? CatalogResponseFactory { get; init; }
         public Exception? OfficialFailure { get; init; }
         public Task<QobuzTrackSearchResponse?>? PendingOfficial { get; init; }
         public Exception? CatalogFailure { get; init; }
         public Exception? AutosuggestFailure { get; init; }
-        public QobuzAutosuggestResponse? AutosuggestResponse { get; init; }
-        public QobuzCatalogSearchResponse? CatalogResponse { get; init; }
-        public QobuzAlbumSearchResponse? AlbumResponse { get; init; }
+        // Valid HTTP 200 empty payloads by default: a missing document is injected explicitly
+        // by the malformed-response regression rather than being the fake's implicit state.
+        public QobuzAutosuggestResponse? AutosuggestResponse { get; init; } = new()
+        {
+            Tracks = JsonDocument.Parse("[]").RootElement.Clone()
+        };
+        public QobuzCatalogSearchResponse? CatalogResponse { get; init; } = new()
+        {
+            Tracks = new QobuzSearchList<QobuzTrack>()
+        };
+        public QobuzTrackSearchResponse? OfficialResponse { get; init; } = new()
+        {
+            Tracks = new QobuzSearchList<QobuzTrack>()
+        };
+        public QobuzAlbumSearchResponse? AlbumResponse { get; init; } = new()
+        {
+            Albums = new QobuzSearchList<QobuzAlbum>()
+        };
         public List<int> AlbumPageTrackIds { get; init; } = new();
         public List<QobuzTrack> AlbumPageTracks { get; init; } = new();
+        public Func<string, Task<List<QobuzTrack>>>? AlbumPageTracksFactory { get; init; }
 
         public Task<QobuzAutosuggestResponse?> SearchAutosuggestAsync(
             string store,
@@ -429,6 +1093,7 @@ public sealed class QobuzMetadataServiceTest
             CancellationToken cancellationToken)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            AutosuggestCalls++;
             return AutosuggestFailure is null ? Task.FromResult(AutosuggestResponse)
                 : Task.FromException<QobuzAutosuggestResponse?>(AutosuggestFailure);
         }
@@ -440,8 +1105,9 @@ public sealed class QobuzMetadataServiceTest
             CancellationToken cancellationToken)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            return CatalogFailure is null ? Task.FromResult(CatalogResponse)
-                : Task.FromException<QobuzCatalogSearchResponse?>(CatalogFailure);
+            CatalogOffsets.Add(offset);
+            if (CatalogFailure is not null) return Task.FromException<QobuzCatalogSearchResponse?>(CatalogFailure);
+            return Task.FromResult(CatalogResponseFactory is null ? CatalogResponse : CatalogResponseFactory(offset));
         }
 
         public Task<List<int>> GetAlbumPageTrackIdsAsync(string albumUrl, CancellationToken cancellationToken)
@@ -451,7 +1117,7 @@ public sealed class QobuzMetadataServiceTest
 
         public Task<List<QobuzTrack>> GetAlbumPageTracksAsync(string albumUrl, CancellationToken cancellationToken)
         {
-            return Task.FromResult(AlbumPageTracks);
+            return AlbumPageTracksFactory is null ? Task.FromResult(AlbumPageTracks) : AlbumPageTracksFactory(albumUrl);
         }
 
         public Task<QobuzArtist?> GetArtistAsync(int artistId, string store, int offset, int limit, CancellationToken cancellationToken)
@@ -466,9 +1132,11 @@ public sealed class QobuzMetadataServiceTest
             CancellationToken cancellationToken)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            OfficialQueries.Add(query);
+            OfficialOffsets.Add(offset);
             if (PendingOfficial != null) return PendingOfficial.WaitAsync(cancellationToken);
-            return OfficialFailure is null ? Task.FromResult<QobuzTrackSearchResponse?>(null)
-                : Task.FromException<QobuzTrackSearchResponse?>(OfficialFailure);
+            if (OfficialFailure is not null) return Task.FromException<QobuzTrackSearchResponse?>(OfficialFailure);
+            return Task.FromResult(OfficialResponseFactory is null ? OfficialResponse : OfficialResponseFactory(offset));
         }
 
         public Task<QobuzAlbumSearchResponse?> SearchAlbumsAsync(
@@ -492,6 +1160,62 @@ public sealed class QobuzMetadataServiceTest
         public Task<QobuzTrack?> GetTrackAsync(int trackId, CancellationToken cancellationToken)
         {
             return Task.FromResult<QobuzTrack?>(null);
+        }
+    }
+
+    [Fact]
+    public async Task QobuzOriginCapsConcurrentCatalogueRequests()
+    {
+        var handler = new ConcurrencyHandler();
+        using var http = new HttpClient(handler);
+        var options = Options.Create(new QobuzApiConfig
+        {
+            AppId = "test",
+            BaseUrl = $"https://qobuz-concurrency-{Guid.NewGuid():N}.test"
+        });
+        var api = new DeezSpoTag.Integrations.Qobuz.QobuzApiClient(
+            http, new MemoryCache(new MemoryCacheOptions()), options);
+
+        var tasks = Enumerable.Range(0, 8)
+            .Select(index => api.SearchTracksAsync($"query-{index}", 20, 0, CancellationToken.None))
+            .ToArray();
+        await Task.WhenAll(tasks);
+
+        Assert.Equal(8, handler.Calls);
+        Assert.InRange(handler.MaxConcurrent, 1, 4);
+    }
+
+    private sealed class ConcurrencyHandler : HttpMessageHandler
+    {
+        private int _current;
+        private int _max;
+        public int Calls;
+
+        public int MaxConcurrent => Volatile.Read(ref _max);
+
+        protected override async Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            var now = Interlocked.Increment(ref _current);
+            Interlocked.Increment(ref Calls);
+            int seen;
+            do
+            {
+                seen = Volatile.Read(ref _max);
+            }
+            while (now > seen && Interlocked.CompareExchange(ref _max, now, seen) != seen);
+            try
+            {
+                await Task.Delay(25, cancellationToken);
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""{"tracks":{"total":0,"items":[]}}""")
+                };
+            }
+            finally
+            {
+                Interlocked.Decrement(ref _current);
+            }
         }
     }
 

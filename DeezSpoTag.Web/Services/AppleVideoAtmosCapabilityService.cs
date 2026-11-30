@@ -94,18 +94,26 @@ public sealed class AppleVideoAtmosCapabilityService : IAppleAtmosCapabilityReso
         return results;
     }
 
-    public async Task<bool> IsAtmosAvailableAsync(
+    public async Task<bool?> IsAtmosAvailableAsync(
         string appleUrl,
         CancellationToken cancellationToken)
     {
+        // An unparseable identity cannot answer either way: unknown, never absent.
         var appleId = ArtworkFallbackHelper.TryExtractAppleTrackId(appleUrl, allowRawNumeric: false);
         if (string.IsNullOrWhiteSpace(appleId))
         {
-            return false;
+            return null;
         }
 
         var capabilities = await GetAtmosCapabilitiesAsync([appleId], cancellationToken);
-        return capabilities.TryGetValue(appleId, out var available) && available == true;
+        if (!capabilities.TryGetValue(appleId, out var available))
+        {
+            return null;
+        }
+
+        // Only a completed explicit probe result may answer. Caller cancellation stays
+        // cancellation and never becomes an unknown verdict.
+        return available;
     }
 
     private async Task ProbeCapabilityForIdAsync(string appleId, AtmosProbeContext context)

@@ -321,9 +321,14 @@ public sealed class DeezerSessionManager : IDisposable
     }
 
     /// <summary>
-    /// Public API call with shared authentication - EXACT PORT from deezspotag api.ts call
+    /// Public API call with shared authentication - EXACT PORT from deezspotag api.ts call.
+    /// The token governs the whole operation: country iteration, retries, the HTTP send
+    /// and the response body read all stop when it is cancelled.
     /// </summary>
-    public async Task<T> PublicApiCallAsync<T>(string endpoint, Dictionary<string, object>? args = null) where T : class
+    public async Task<T> PublicApiCallAsync<T>(
+        string endpoint,
+        Dictionary<string, object>? args = null,
+        CancellationToken cancellationToken = default) where T : class
     {
         var countries = GetCountryCandidates();
         Exception? lastFailure = null;
@@ -331,7 +336,7 @@ public sealed class DeezerSessionManager : IDisposable
         {
             try
             {
-                return await PublicApiCallForCountryAsync<T>(endpoint, args, countries[index]);
+                return await PublicApiCallForCountryAsync<T>(endpoint, args, countries[index], cancellationToken);
             }
             catch (Exception ex) when (ex is not OperationCanceledException && index + 1 < countries.Count)
             {
@@ -351,6 +356,13 @@ public sealed class DeezerSessionManager : IDisposable
         string endpoint,
         Dictionary<string, object>? args,
         string country) where T : class
+        => await PublicApiCallForCountryAsync<T>(endpoint, args, country, CancellationToken.None);
+
+    internal async Task<T> PublicApiCallForCountryAsync<T>(
+        string endpoint,
+        Dictionary<string, object>? args,
+        string country,
+        CancellationToken cancellationToken) where T : class
     {
         var requestArgs = args == null
             ? new Dictionary<string, object>()
@@ -369,8 +381,9 @@ public sealed class DeezerSessionManager : IDisposable
 
         return await ExecuteWithRetryAsync(
             endpoint,
-            _ => ExecutePublicRequestAsync<T>(endpoint, url, country),
-            name => new InvalidOperationException($"Failed to call {name} after {MaxRetries} retries"));
+            token => ExecutePublicRequestAsync<T>(endpoint, url, country, token),
+            name => new InvalidOperationException($"Failed to call {name} after {MaxRetries} retries"),
+            cancellationToken);
     }
 
     private async Task<T> ExecuteGatewayRequestAsync<T>(
@@ -431,11 +444,15 @@ public sealed class DeezerSessionManager : IDisposable
         return gwResponse.Results;
     }
 
-    private async Task<T> ExecutePublicRequestAsync<T>(string endpoint, string url, string country) where T : class
+    private async Task<T> ExecutePublicRequestAsync<T>(
+        string endpoint,
+        string url,
+        string country,
+        CancellationToken cancellationToken = default) where T : class
     {
         using var httpClient = CreateHttpClient(country);
-        var response = await httpClient.GetAsync(url);
-        var content = await response.Content.ReadAsStringAsync();
+        var response = await httpClient.GetAsync(url, cancellationToken);
+        var content = await response.Content.ReadAsStringAsync(cancellationToken);
 
         if (!response.IsSuccessStatusCode)
         {
@@ -515,9 +532,20 @@ public sealed class DeezerSessionManager : IDisposable
             {
                 return await operation(cancellationToken);
             }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                // Caller cancellation is the caller's answer: rethrow it on every attempt,
+                // including the last, and never replace it with a generic failure.
+                throw;
+            }
             catch (HttpRequestException ex) when (IsRetryableError(ex))
             {
                 await HandleRetryableRequestFailureAsync(ex, attempt, cancellationToken);
+            }
+            catch (TaskCanceledException ex) when (attempt >= MaxRetries)
+            {
+                // The final timeout stays a timeout, not a generic endpoint failure.
+                throw new TimeoutException($"Timed out calling {operationName} after {MaxRetries} attempts.", ex);
             }
             catch (TaskCanceledException ex)
             {

@@ -202,43 +202,14 @@ public sealed class ShazamRecognitionService : IDisposable
                 filePath,
                 signatureWindowSeconds,
                 cancellationToken);
-            if (attempt.Matched)
+            var earlyResult = RecordAudioOnlyAttempt(attempt, audioOnlyMatches, ref firstRecognizerFailure);
+            if (earlyResult is not null)
             {
-                audioOnlyMatches.Add(attempt);
-                continue;
-            }
-
-            if (attempt.Outcome == ShazamRecognitionOutcome.RecognizerUnavailable)
-            {
-                return attempt;
-            }
-
-            if (attempt.Outcome == ShazamRecognitionOutcome.RecognizerError
-                && firstRecognizerFailure == null)
-            {
-                firstRecognizerFailure = attempt;
+                return earlyResult;
             }
         }
 
-        var selectedAudioOnlyMatch = SelectBestAudioOnlyAttempt(audioOnlyMatches);
-        if (selectedAudioOnlyMatch != null)
-        {
-            return selectedAudioOnlyMatch;
-        }
-
-        if (audioOnlyMatches.Count > 0)
-        {
-            return new ShazamRecognitionAttempt
-            {
-                Outcome = ShazamRecognitionOutcome.NoMatch,
-                Error = "Conflicting Shazam fingerprint results."
-            };
-        }
-
-        return firstRecognizerFailure ?? new ShazamRecognitionAttempt
-        {
-            Outcome = ShazamRecognitionOutcome.NoMatch
-        };
+        return FinishAudioOnlySelection(audioOnlyMatches, firstRecognizerFailure);
     }
 
     /// <summary>
@@ -312,31 +283,47 @@ public sealed class ShazamRecognitionService : IDisposable
                      signatureWindowSeconds: signatureWindowSeconds,
                      cancellationToken: cancellationToken)))
         {
-            if (attempt.Matched)
+            var earlyResult = RecordAudioOnlyAttempt(attempt, audioOnlyMatches, ref firstRecognizerFailure);
+            if (earlyResult is not null)
             {
-                audioOnlyMatches.Add(attempt);
-                continue;
-            }
-
-            if (attempt.Outcome == ShazamRecognitionOutcome.RecognizerUnavailable)
-            {
-                return attempt;
-            }
-
-            if (attempt.Outcome == ShazamRecognitionOutcome.RecognizerError
-                && firstRecognizerFailure == null)
-            {
-                firstRecognizerFailure = attempt;
+                return earlyResult;
             }
         }
 
-        var selectedAudioOnlyMatch = SelectBestAudioOnlyAttempt(audioOnlyMatches);
-        if (selectedAudioOnlyMatch != null)
+        return FinishAudioOnlySelection(audioOnlyMatches, firstRecognizerFailure);
+    }
+
+    private static ShazamRecognitionAttempt? RecordAudioOnlyAttempt(
+        ShazamRecognitionAttempt attempt,
+        List<ShazamRecognitionAttempt> matches,
+        ref ShazamRecognitionAttempt? firstRecognizerFailure)
+    {
+        if (attempt.Matched)
         {
-            return selectedAudioOnlyMatch;
+            matches.Add(attempt);
+            return null;
         }
+        if (attempt.Outcome == ShazamRecognitionOutcome.RecognizerUnavailable)
+        {
+            return attempt;
+        }
+        if (attempt.Outcome == ShazamRecognitionOutcome.RecognizerError && firstRecognizerFailure == null)
+        {
+            firstRecognizerFailure = attempt;
+        }
+        return null;
+    }
 
-        if (audioOnlyMatches.Count > 0)
+    private static ShazamRecognitionAttempt FinishAudioOnlySelection(
+        IReadOnlyList<ShazamRecognitionAttempt> matches,
+        ShazamRecognitionAttempt? firstRecognizerFailure)
+    {
+        var selected = SelectBestAudioOnlyAttempt(matches);
+        if (selected is not null)
+        {
+            return selected;
+        }
+        if (matches.Count > 0)
         {
             return new ShazamRecognitionAttempt
             {
@@ -344,7 +331,6 @@ public sealed class ShazamRecognitionService : IDisposable
                 Error = "Conflicting Shazam fingerprint results."
             };
         }
-
         return firstRecognizerFailure ?? new ShazamRecognitionAttempt
         {
             Outcome = ShazamRecognitionOutcome.NoMatch

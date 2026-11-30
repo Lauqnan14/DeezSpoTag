@@ -37,7 +37,7 @@ internal interface ITidalPublicDownloadProviderAdapter
 
 internal sealed class TidalPublicDownloadProviderAdapterRegistry
 {
-    private readonly IReadOnlyDictionary<string, ITidalPublicDownloadProviderAdapter> _adapters;
+    private readonly Dictionary<string, ITidalPublicDownloadProviderAdapter> _adapters;
 
     public TidalPublicDownloadProviderAdapterRegistry(IEnumerable<ITidalPublicDownloadProviderAdapter> adapters)
     {
@@ -52,6 +52,8 @@ internal sealed class TidalPublicDownloadProviderAdapterRegistry
 
 internal sealed class ZarzTidalPublicDownloadProviderAdapter : ITidalPublicDownloadProviderAdapter
 {
+    private static readonly string[] AtmosFormats = ["EAC3_JOC"];
+
     private readonly Func<object, long, CancellationToken, Task<string>> _downloadRequest;
     private readonly Func<string, string, CancellationToken, Task<string>> _textRequest;
     private readonly Func<CancellationToken, Task<bool>> _verifiedSessionProbe;
@@ -115,7 +117,7 @@ internal sealed class ZarzTidalPublicDownloadProviderAdapter : ITidalPublicDownl
                 {
                     id = request.TrackId.ToString(System.Globalization.CultureInfo.InvariantCulture),
                     endpoint = "manifests",
-                    formats = new[] { "EAC3_JOC" }
+                    formats = AtmosFormats
                 },
                 request.TrackId,
                 cancellationToken);

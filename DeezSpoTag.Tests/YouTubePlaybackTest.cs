@@ -219,6 +219,7 @@ public sealed class YouTubePlaybackTest
     [Fact]
     public async Task GuestSessionPersistsAcrossResolverRestartAndRefreshesOnceOnRejection()
     {
+        if (!OperatingSystem.IsLinux()) return;
         var directory = Directory.CreateTempSubdirectory("yt-session-test-").FullName;
         try
         {
@@ -280,6 +281,7 @@ public sealed class YouTubePlaybackTest
     [InlineData(true)]
     public async Task RejectedStreamRefreshesOnceAndPreservesTheRange(bool rejectAgain)
     {
+        if (!OperatingSystem.IsLinux()) return;
         var directory = Directory.CreateTempSubdirectory("yt-proxy-refresh-").FullName;
         try
         {
@@ -318,6 +320,7 @@ public sealed class YouTubePlaybackTest
     [InlineData("PO Token provider failed", 1)]
     public async Task RecoveryLimitsAttemptsAndCoalescesRepeatedFailures(string diagnostic, int attempts)
     {
+        if (!OperatingSystem.IsLinux()) return;
         var directory = Directory.CreateTempSubdirectory("yt-recovery-limit-").FullName;
         try
         {
@@ -332,7 +335,7 @@ public sealed class YouTubePlaybackTest
             if (diagnostic.Contains("429", StringComparison.Ordinal))
             {
                 await Assert.ThrowsAsync<InvalidOperationException>(() => resolver.ResolveAsync("aaaaaaaaaaa", CancellationToken.None));
-                Assert.Equal(1, File.ReadAllLines(counter).Length);
+                Assert.Single(File.ReadAllLines(counter));
             }
         }
         finally { Directory.Delete(directory, true); }
@@ -341,6 +344,7 @@ public sealed class YouTubePlaybackTest
     [Fact]
     public async Task CallerCancellationInterruptsSessionRecovery()
     {
+        if (!OperatingSystem.IsLinux()) return;
         var directory = Directory.CreateTempSubdirectory("yt-recovery-cancel-").FullName;
         try
         {

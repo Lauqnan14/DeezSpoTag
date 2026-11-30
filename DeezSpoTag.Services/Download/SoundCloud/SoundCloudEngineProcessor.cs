@@ -96,7 +96,7 @@ public sealed class SoundCloudEngineProcessor : QueueEngineProcessorBase
                 static payload => payload.ToQueuePayload(),
                 async (payload, acquiredPath, token) =>
                 {
-                    var promoted = await _soundCloudDownloader
+                    var promoted = await SoundCloudDownloadService
                         .PromoteAcceptedAudioAsync(payload, acquiredPath, token)
                         .ConfigureAwait(false);
                     payload.SoundCloudAcquisitionStage = "audio_accepted";
@@ -104,7 +104,7 @@ public sealed class SoundCloudEngineProcessor : QueueEngineProcessorBase
                 },
                 (payload, rejectedPath, _) =>
                 {
-                    _soundCloudDownloader.DeleteRejectedStagingAudio(payload, rejectedPath);
+                    SoundCloudDownloadService.DeleteRejectedStagingAudio(payload, rejectedPath);
                     return Task.CompletedTask;
                 }),
             cancellationToken);

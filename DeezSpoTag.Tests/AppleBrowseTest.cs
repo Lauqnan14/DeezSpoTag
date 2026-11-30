@@ -1375,20 +1375,22 @@ public sealed class AppleBrowseTest
         public Func<string, string?>? BrowseResponseFor { get; init; }
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
         {
-            if (request.RequestUri.AbsolutePath.Contains("/me/account"))
+            var requestUri = request.RequestUri
+                ?? throw new InvalidOperationException("The fixture request must have a URI.");
+            if (requestUri.AbsolutePath.Contains("/me/account"))
             {
                 AccountRequests++;
                 if (AccountFailure is { } accountFailure) throw accountFailure;
                 if (HoldAccountResponse) await Release.Task.WaitAsync(token);
             }
             if (NextFailure is { } failure) { NextFailure = null; throw failure; }
-            Requests.Add(request.RequestUri!.ToString());
+            Requests.Add(requestUri.ToString());
             AuthorizationPresent.Add(request.Headers.Authorization != null);
             Started.TrySetResult();
-            if (HoldResponse || (HoldPredicate?.Invoke(request.RequestUri.ToString()) ?? false)) await Release.Task.WaitAsync(token);
-            var response = request.RequestUri.AbsolutePath.Contains("/me/account")
+            if (HoldResponse || (HoldPredicate?.Invoke(requestUri.ToString()) ?? false)) await Release.Task.WaitAsync(token);
+            var response = requestUri.AbsolutePath.Contains("/me/account")
                 ? AccountResponse!
-                : BrowseResponseFor?.Invoke(request.RequestUri.ToString())
+                : BrowseResponseFor?.Invoke(requestUri.ToString())
                     ?? BrowseResponse
                     ?? "<script id=\"serialized-server-data\" type=\"application/json\">{\"data\":[]}</script>";
             return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(response) };

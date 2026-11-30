@@ -12,11 +12,39 @@ public sealed class QobuzSearchList<T>
     [JsonPropertyName("limit")]
     public int Limit { get; set; }
 
+    private int _total;
+
     [JsonPropertyName("total")]
-    public int Total { get; set; }
+    public int Total
+    {
+        get => _total;
+        set
+        {
+            _total = value;
+            TotalSpecified = true;
+        }
+    }
+
+    /// <summary>True only when the native response actually supplied a total.</summary>
+    [JsonIgnore]
+    public bool TotalSpecified { get; private set; }
+
+    private List<T> _items = new();
 
     [JsonPropertyName("items")]
-    public List<T> Items { get; set; } = new();
+    public List<T> Items
+    {
+        get => _items;
+        set
+        {
+            _items = value;
+            ItemsSpecified = true;
+        }
+    }
+
+    /// <summary>True only when the native response actually carried an items array.</summary>
+    [JsonIgnore]
+    public bool ItemsSpecified { get; private set; }
 }
 
 public sealed class QobuzTrackSearchResponse

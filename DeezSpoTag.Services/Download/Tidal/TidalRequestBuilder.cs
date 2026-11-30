@@ -27,6 +27,15 @@ public static class TidalRequestBuilder
     }
 }
 
+public sealed record TidalTrackUrlResolutionRequest(
+    string? TidalIdOrUrl,
+    string TrackTitle,
+    string ArtistName,
+    string AlbumName,
+    string Isrc,
+    int ExpectedDuration,
+    string RequestedQuality);
+
 public sealed class TidalDownloadRequest : EngineDownloadRequestBase
 {
     public string Quality { get; set; } = "";

@@ -27,6 +27,8 @@ public sealed class AmazonMusicMetadataService : IAmazonFallbackTrackResolver
     private const string ArtistInfoPath = "/explore/v1/showCatalogArtist";
     private const string ArtistTopTracksPath = "/showCatalogTracks";
     private static readonly TimeSpan RegexTimeout = TimeSpan.FromMilliseconds(250);
+    /// <summary>Bounded number of candidates whose truncated credits are re-read per lookup.</summary>
+    private const int MaximumCreditEnrichmentCandidates = 5;
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
     private static readonly AmazonRegionConfig DefaultRegionConfig = new(
         DefaultHost,
@@ -89,13 +91,14 @@ public sealed class AmazonMusicMetadataService : IAmazonFallbackTrackResolver
         string query,
         string type,
         int limit,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        List<DeezSpoTag.Services.Download.Identity.LookupCandidateEvidence>? candidateEvidence = null)
     {
         var keyword = query.Trim();
         var normalizedType = NormalizeType(type);
         if (normalizedType != "all")
         {
-            var typedItems = await TrySearchTypedAsync(session, keyword, normalizedType, limit, cancellationToken);
+            var typedItems = await TrySearchTypedAsync(session, keyword, normalizedType, limit, cancellationToken, candidateEvidence);
             return new AmazonSearchPayload(
                 FilterByType(typedItems, "track", type, keyword, limit).ToArray(),
                 FilterByType(typedItems, "album", type, keyword, limit).ToArray(),
@@ -103,7 +106,7 @@ public sealed class AmazonMusicMetadataService : IAmazonFallbackTrackResolver
                 FilterByType(typedItems, "playlist", type, keyword, limit).ToArray());
         }
 
-        var trackTask = TrySearchTypedAsync(session, keyword, "track", limit, cancellationToken);
+        var trackTask = TrySearchTypedAsync(session, keyword, "track", limit, cancellationToken, candidateEvidence);
         var albumTask = TrySearchTypedAsync(session, keyword, "album", limit, cancellationToken);
         var artistTask = TrySearchTypedAsync(session, keyword, "artist", limit, cancellationToken);
         var playlistTask = TrySearchTypedAsync(session, keyword, "playlist", limit, cancellationToken);
@@ -249,6 +252,59 @@ public sealed class AmazonMusicMetadataService : IAmazonFallbackTrackResolver
         return new AmazonArtistPagePayload(artist, releases, topTracks, related, appearsOn);
     }
 
+    /// <summary>
+    /// Typed lookup used by the matrix. The existing search and validator remain authoritative;
+    /// the catalogue search routes now carry their real completion so a completed, unanswered
+    /// search can be distinguished from an operational failure.
+    /// </summary>
+    public async Task<DeezSpoTag.Services.Download.Identity.CatalogLookupResult<AmazonCatalogItem>> ResolveTrackLookupAsync(
+        string title, string artist, string? album, int? durationMs, string? isrc, CancellationToken cancellationToken)
+    {
+        var evidence = new List<DeezSpoTag.Services.Download.Identity.LookupRouteEvidence>();
+        DeezSpoTag.Services.Download.Identity.CatalogLookupResult<AmazonCatalogItem> Failed(Exception ex)
+            => new(null,
+                [.. evidence, new DeezSpoTag.Services.Download.Identity.LookupRouteEvidence(
+                    "amazon:catalog-search", true, false, false,
+                    DeezSpoTag.Services.Download.Fallback.FallbackFailureClassifier.Classify(ex),
+                    FindHttpStatus(ex), DeezSpoTag.Core.Security.LogSanitizer.OneLine(ex.Message))],
+                ex);
+        try
+        {
+            var item = await ResolveTrackFromCatalogAsync(
+                title, artist, album, durationMs, isrc, requireAtmos: false, cancellationToken, evidence);
+            return new DeezSpoTag.Services.Download.Identity.CatalogLookupResult<AmazonCatalogItem>(item, evidence);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            return Failed(ex);
+        }
+    }
+
+    private static int? FindHttpStatus(Exception exception)
+    {
+        for (Exception? current = exception; current is not null; current = current.InnerException)
+        {
+            if (current is System.Net.Http.HttpRequestException { StatusCode: { } status })
+            {
+                return (int)status;
+            }
+        }
+
+        if (exception is AggregateException aggregate)
+        {
+            foreach (var inner in aggregate.Flatten().InnerExceptions)
+            {
+                var status = FindHttpStatus(inner);
+                if (status.HasValue)
+                {
+                    return status;
+                }
+            }
+        }
+
+        return null;
+    }
+
     public async Task<AmazonCatalogItem?> ResolveTrackAsync(
         string title,
         string artist,
@@ -306,6 +362,26 @@ public sealed class AmazonMusicMetadataService : IAmazonFallbackTrackResolver
             || durationMs is not > 0) return null;
         var session = await CreateSessionAsync(cancellationToken);
         using var document = await FetchCatalogDocumentAsync(session, id, "track", BuildCatalogUrl(id, "track")!, cancellationToken);
+        // Sanitized catalog shape: public ASIN-like tokens and trackAsin URL count only.
+        var catalogTexts = WalkCatalogStrings(document.RootElement).Where(t => !string.IsNullOrWhiteSpace(t)).ToArray();
+        var asinTokens = catalogTexts
+            .SelectMany(t => System.Text.RegularExpressions.Regex.Matches(t, @"B0[A-Z0-9]{9}", System.Text.RegularExpressions.RegexOptions.IgnoreCase))
+            .Select(m => m.Value.ToUpperInvariant()).Distinct(StringComparer.OrdinalIgnoreCase).Take(12).ToArray();
+        var trackAsinUrls = catalogTexts.Count(t => t.Contains("trackAsin", StringComparison.OrdinalIgnoreCase));
+        _logger.LogDebug(
+            "Amazon catalog shape for {RequestedAsin}: strings={Strings} asins={Asins} trackAsinUrls={Urls}",
+            id, catalogTexts.Length, string.Join(",", asinTokens), trackAsinUrls);
+        // Upstream also recovers the canonical ASIN from a catalog URL that resolves the same
+        // recording (e.g. a regional/redirected trackAsin). The tracklist alone can miss it.
+        var resolved = FindResolvedTrackAsinFromCatalog(document.RootElement, id);
+        if (resolved is not null && !string.Equals(resolved, id, StringComparison.OrdinalIgnoreCase))
+        {
+            _logger.LogDebug(
+                "Amazon canonical ASIN recovered from catalog URL for {RequestedAsin}: {ResolvedAsin}",
+                id, resolved);
+            return new AmazonFallbackTrackResolution(resolved, BuildCatalogUrl(resolved, "track")!);
+        }
+
         var matches = ExtractTracklistTrackItems(document.RootElement)
             .Where(candidate => candidate.Type == "track" && ExtractAsin(candidate.Id) == candidate.Id
                 && !string.Equals(candidate.Id, id, StringComparison.OrdinalIgnoreCase)
@@ -376,6 +452,15 @@ public sealed class AmazonMusicMetadataService : IAmazonFallbackTrackResolver
         string? album,
         int? durationMs,
         string? isrc)
+        => ValidateResolvedTrackCandidate(candidate, title, artist, album, durationMs, isrc).Accepted;
+
+    private static TrackCandidateValidationResult ValidateResolvedTrackCandidate(
+        AmazonCatalogItem candidate,
+        string title,
+        string artist,
+        string? album,
+        int? durationMs,
+        string? isrc)
     {
         var validation = TrackCandidateValidator.Validate(
             new TrackMatchSource(
@@ -397,7 +482,9 @@ public sealed class AmazonMusicMetadataService : IAmazonFallbackTrackResolver
                 RequireCandidateDurationWhenSourceHasDuration: false,
                 MaxIsrcDurationDifferenceMs: 20_000,
                 MaxMetadataDurationDifferenceMs: 8_000));
-        return validation.Accepted && TrackTitleMatcher.RecordingTitlesMatch(title, candidate.Title);
+        return validation.Accepted && !TrackTitleMatcher.RecordingTitlesMatch(title, candidate.Title)
+            ? new TrackCandidateValidationResult(false, "title_mismatch", 0)
+            : validation;
     }
 
     private async Task<AmazonCatalogItem?> ResolveTrackFromCatalogAsync(
@@ -407,7 +494,8 @@ public sealed class AmazonMusicMetadataService : IAmazonFallbackTrackResolver
         int? durationMs,
         string? isrc,
         bool requireAtmos,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        List<DeezSpoTag.Services.Download.Identity.LookupRouteEvidence>? evidence = null)
     {
         var query = BuildTrackSearchQuery(title, artist);
         if (string.IsNullOrWhiteSpace(query))
@@ -416,13 +504,157 @@ public sealed class AmazonMusicMetadataService : IAmazonFallbackTrackResolver
         }
 
         var session = await CreateSessionAsync(cancellationToken);
-        var candidates = await ResolveTrackCatalogCandidatesAsync(session, query, cancellationToken);
-        var eligible = candidates
+        var eligible = await EligibleCatalogCandidatesAsync(session, query, requireAtmos, cancellationToken, evidence);
+        if (eligible.Length == 0)
+        {
+            // A decorated release title can bury the catalogue row entirely - the full string
+            // matches nothing. One bounded retry with the plain title widens the pool only
+            // when the primary query found nothing; every version/credit safeguard still
+            // applies to what comes back.
+            var plainTitle = NormalizeSearchText(title);
+            if (!string.IsNullOrWhiteSpace(plainTitle)
+                && !string.Equals(NormalizeSearchText(query), plainTitle, StringComparison.Ordinal))
+            {
+                eligible = await EligibleCatalogCandidatesAsync(session, plainTitle, requireAtmos, cancellationToken, evidence);
+            }
+        }
+
+        var verdicts = new List<DeezSpoTag.Services.Download.Identity.LookupCandidateEvidence>();
+        try
+        {
+            return await ResolveTrackFromCatalogQueryAsync(
+                session, eligible, title, artist, album, durationMs, isrc, cancellationToken, verdicts);
+        }
+        finally
+        {
+            var routeIndex = evidence?.FindLastIndex(item => item.RouteKey == "amazon:catalog-search") ?? -1;
+            if (evidence is not null && routeIndex >= 0 && verdicts.Count > 0)
+            {
+                evidence[routeIndex] = evidence[routeIndex] with
+                {
+                    Candidates = [.. evidence[routeIndex].Candidates ?? [], .. verdicts]
+                };
+            }
+        }
+    }
+
+    private async Task<AmazonCatalogItem[]> EligibleCatalogCandidatesAsync(
+        AmazonSession session,
+        string query,
+        bool requireAtmos,
+        CancellationToken cancellationToken,
+        List<DeezSpoTag.Services.Download.Identity.LookupRouteEvidence>? evidence = null)
+    {
+        var candidates = await ResolveTrackCatalogCandidatesAsync(session, query, cancellationToken, evidence);
+        return candidates
             .Where(IsDownloadableMusicTrackResult)
             .Where(candidate => !requireAtmos || candidate.HasAtmos)
             .ToArray();
-        var accepted = eligible.FirstOrDefault(candidate => IsAcceptedResolvedTrack(candidate, title, artist, album, durationMs, isrc));
-        if (accepted != null) return accepted;
+    }
+
+    private async Task<AmazonCatalogItem?> ResolveTrackFromCatalogQueryAsync(
+        AmazonSession session,
+        AmazonCatalogItem[] eligible,
+        string title,
+        string artist,
+        string? album,
+        int? durationMs,
+        string? isrc,
+        CancellationToken cancellationToken,
+        List<DeezSpoTag.Services.Download.Identity.LookupCandidateEvidence>? candidateEvidence = null)
+    {
+        foreach (var candidate in eligible)
+        {
+            var validation = ValidateResolvedTrackCandidate(candidate, title, artist, album, durationMs, isrc);
+            candidateEvidence?.Add(new DeezSpoTag.Services.Download.Identity.LookupCandidateEvidence(
+                "amazon:catalog-search",
+                candidate.Id,
+                DeezSpoTag.Services.Download.Fallback.FallbackFailureClassifier.ClassifyCandidateRejection(
+                    new TrackMatchSource(isrc, title, artist, album, durationMs),
+                    new TrackMatchCandidate(candidate.Id, candidate.Isrc, candidate.Title, candidate.Artist, candidate.Album, candidate.DurationMs),
+                    validation,
+                    !string.IsNullOrWhiteSpace(candidate.Id)
+                        && !string.IsNullOrWhiteSpace(candidate.Title)
+                        && !string.IsNullOrWhiteSpace(candidate.Artist)
+                        && candidate.DurationMs is > 0
+                        && (string.IsNullOrWhiteSpace(isrc) || !string.IsNullOrWhiteSpace(candidate.Isrc))),
+                validation.Reason));
+            if (validation.Accepted)
+            {
+                return candidate;
+            }
+        }
+
+        var enrichmentFailures = new List<Exception>();
+        foreach (var candidate in eligible.Take(MaximumCreditEnrichmentCandidates))
+        {
+            // Search cards show Amazon's truncated display credits ("A, B, C &more") or a bare
+            // "VARIOUS ARTISTS"; the full performer list lives on the track's own page. An exact
+            // recording-title match must not be reported as "not present" before those full
+            // credits are read and re-validated.
+            if (TrackTitleMatcher.ArtistsMatch(artist, candidate.Artist)
+                || !TrackTitleMatcher.RecordingTitlesMatch(title, candidate.Title))
+            {
+                continue;
+            }
+
+            try
+            {
+                using var document = await FetchCatalogDocumentAsync(
+                    session, ExtractAsin(candidate.Id) ?? ExtractAsin(candidate.Url) ?? candidate.Id, "track", candidate.Url, cancellationToken);
+                var tracklist = BuildTracklistPayload(document.RootElement, candidate.Id, "track", candidate.Url);
+                // Credits are bound to the requested track's own card. Collecting across the
+                // whole page would let recommendation carousels and unrelated artist sections
+                // masquerade as the recording's performer roster.
+                var pageArtists = CollectTrackCardArtistNames(document.RootElement, candidate.Id);
+                foreach (var details in tracklist?.Tracks ?? [])
+                {
+                    if (!string.Equals(details.Id, candidate.Id, StringComparison.OrdinalIgnoreCase)
+                        && !string.Equals(details.AmazonId, candidate.Id, StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+
+                    var hydrated = candidate with
+                    {
+                        Title = string.IsNullOrWhiteSpace(details.Title) ? candidate.Title : details.Title,
+                        Artist = string.IsNullOrWhiteSpace(details.Artist) ? candidate.Artist : details.Artist,
+                        Album = string.IsNullOrWhiteSpace(details.Album) ? candidate.Album : details.Album,
+                        DurationMs = details.DurationMs > 0 ? details.DurationMs : candidate.DurationMs,
+                        Isrc = string.IsNullOrWhiteSpace(details.Isrc) ? candidate.Isrc : details.Isrc
+                    };
+                    if (IsAcceptedResolvedTrack(hydrated, title, artist, album, durationMs, isrc))
+                    {
+                        return hydrated;
+                    }
+
+                    // A continuous mix or compilation is credited through the track's own
+                    // performer roster even when the track row itself carries a truncated or
+                    // various-artists line. The roster is artist evidence only: it completes a
+                    // truncated credit, and the shared validator still decides - an artist
+                    // link never overrides contradictory ISRC, album or duration evidence.
+                    var rosterName = pageArtists.FirstOrDefault(name =>
+                        TrackTitleMatcher.StrictArtistsMatch(artist, name));
+                    if (rosterName is not null)
+                    {
+                        var rosterHydrated = hydrated with { Artist = rosterName };
+                        if (IsAcceptedResolvedTrack(rosterHydrated, title, artist, album, durationMs, isrc))
+                        {
+                            return rosterHydrated;
+                        }
+                    }
+                }
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException
+                && DeezSpoTag.Core.Diagnostics.ExpectedExceptionPolicy.IsRecoverable(ex))
+            {
+                // The fetch failed before this recording's evidence could be read. Keep the
+                // failure distinct from a genuine empty result: if nothing else resolves, the
+                // lookup must surface as a failed catalog lookup, not as absence.
+                _logger.LogWarning(ex, "Amazon credit enrichment failed for track {TrackId}.", candidate.Id);
+                enrichmentFailures.Add(ex);
+            }
+        }
 
         foreach (var candidate in eligible)
         {
@@ -437,6 +669,15 @@ public sealed class AmazonMusicMetadataService : IAmazonFallbackTrackResolver
                 var matched = MatchSingleAlbumCandidate(candidate, details, title, artist, album, durationMs, isrc);
                 if (matched != null) return matched;
             }
+        }
+
+        if (enrichmentFailures.Count > 0)
+        {
+            // At least one title-matching candidate could not be read because the provider
+            // failed. That is an unanswered lookup, not proof the recording is absent; the
+            // fallback walk classifies it as a retryable catalog lookup failure.
+            throw new AggregateException(
+                "Amazon catalog lookup failed during credit enrichment.", enrichmentFailures);
         }
 
         return null;
@@ -492,9 +733,21 @@ public sealed class AmazonMusicMetadataService : IAmazonFallbackTrackResolver
     private async Task<IReadOnlyList<AmazonCatalogItem>> ResolveTrackCatalogCandidatesAsync(
         AmazonSession session,
         string trackQuery,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        List<DeezSpoTag.Services.Download.Identity.LookupRouteEvidence>? evidence = null)
     {
-        var trackSearch = await SearchAsync(session, trackQuery, "track", 25, cancellationToken);
+        const int candidateLimit = 25;
+        var verdicts = new List<DeezSpoTag.Services.Download.Identity.LookupCandidateEvidence>();
+        var trackSearch = await SearchAsync(session, trackQuery, "track", candidateLimit, cancellationToken, verdicts);
+        if (trackSearch.Tracks is null)
+        {
+            throw new InvalidOperationException("amazon:catalog-search: response had no usable tracks list.");
+        }
+        // A returned catalogue page answers this query. A full candidate window may hide more
+        // rows, so it is completed but not exhausted and cannot support an absence verdict.
+        evidence?.Add(new DeezSpoTag.Services.Download.Identity.LookupRouteEvidence(
+            "amazon:catalog-search", true, true, trackSearch.Tracks.Count < candidateLimit,
+            Candidates: verdicts));
         return trackSearch.Tracks
             .Where(IsDownloadableMusicTrackResult)
             .GroupBy(static item => item.Id, StringComparer.OrdinalIgnoreCase)
@@ -507,7 +760,8 @@ public sealed class AmazonMusicMetadataService : IAmazonFallbackTrackResolver
         string keyword,
         string normalizedType,
         int limit,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        List<DeezSpoTag.Services.Download.Identity.LookupCandidateEvidence>? candidateEvidence = null)
     {
         var searchPath = normalizedType switch
         {
@@ -541,6 +795,10 @@ public sealed class AmazonMusicMetadataService : IAmazonFallbackTrackResolver
         try
         {
             using var document = await PostSkillJsonAsync(session, searchPath, pageUrl, body, cancellationToken);
+            if (normalizedType == "track")
+            {
+                RecordMalformedTrackCards(document.RootElement, candidateEvidence);
+            }
             var extractedItems = normalizedType == "track"
                 ? ExtractTypedTrackSearchItems(document.RootElement)
                 : ExtractSearchCatalogItems(document.RootElement, normalizedType);
@@ -883,6 +1141,32 @@ public sealed class AmazonMusicMetadataService : IAmazonFallbackTrackResolver
             }
 
             yield return item;
+        }
+    }
+
+    private static void RecordMalformedTrackCards(
+        JsonElement root,
+        List<DeezSpoTag.Services.Download.Identity.LookupCandidateEvidence>? candidateEvidence)
+    {
+        if (candidateEvidence is null)
+        {
+            return;
+        }
+
+        foreach (var node in WalkObjects(root))
+        {
+            if (!node.TryGetProperty("primaryText", out var primaryText)
+                || primaryText.ValueKind != JsonValueKind.Object
+                || string.IsNullOrWhiteSpace(CleanAmazonDisplayText(FirstText(primaryText, "title", "name")))
+                || TryReadTypedTrackStorageKey(node, out _, out _))
+            {
+                continue;
+            }
+
+            candidateEvidence.Add(new DeezSpoTag.Services.Download.Identity.LookupCandidateEvidence(
+                "amazon:catalog-search", null,
+                DeezSpoTag.Services.Download.Identity.LookupCandidateDisposition.Unresolved,
+                "missing_candidate_id"));
         }
     }
 
@@ -1288,6 +1572,88 @@ public sealed class AmazonMusicMetadataService : IAmazonFallbackTrackResolver
             "releases" or "release" or "discography" => "releases",
             _ => null
         };
+    }
+
+    /// <summary>
+    /// The performer roster of the requested track's own catalogue card. Amazon credits
+    /// continuous mixes and compilations through per-artist deeplinks even when the track row
+    /// shows a truncated list or "VARIOUS ARTISTS"; reading the track's own card is what lets a
+    /// credited performer be verified without borrowing artists from unrelated page sections.
+    /// </summary>
+    private static IReadOnlyList<string> CollectTrackCardArtistNames(JsonElement root, string candidateId)
+    {
+        var names = new SortedSet<string>(StringComparer.OrdinalIgnoreCase);
+        var identifiers = new[] { candidateId, ExtractAsin(candidateId) ?? string.Empty }
+            .Where(static id => !string.IsNullOrWhiteSpace(id))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+        CollectTrackCardArtistDeeplinks(root, identifiers, names);
+        return names.ToList();
+    }
+
+    private static void CollectTrackCardArtistDeeplinks(JsonElement node, string[] identifiers, ISet<string> names)
+    {
+        if (node.ValueKind == JsonValueKind.Object)
+        {
+            var item = ReadCatalogItem(node);
+            if (item is not null
+                && string.Equals(item.Type, "track", StringComparison.OrdinalIgnoreCase)
+                && identifiers.Any(id => string.Equals(id, item.Id, StringComparison.OrdinalIgnoreCase)))
+            {
+                CollectArtistDeeplinks(node, names);
+            }
+
+            foreach (var property in node.EnumerateObject())
+            {
+                CollectTrackCardArtistDeeplinks(property.Value, identifiers, names);
+            }
+        }
+        else if (node.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var child in node.EnumerateArray())
+            {
+                CollectTrackCardArtistDeeplinks(child, identifiers, names);
+            }
+        }
+    }
+
+    private static void CollectArtistDeeplinks(JsonElement node, ISet<string> names)
+    {
+        switch (node.ValueKind)
+        {
+            case JsonValueKind.Object:
+                foreach (var property in node.EnumerateObject())
+                {
+                    if ((property.Name is "deeplink" or "href")
+                        && property.Value.ValueKind == JsonValueKind.String)
+                    {
+                        var url = property.Value.GetString() ?? string.Empty;
+                        var marker = url.IndexOf("/artists/", StringComparison.Ordinal);
+                        if (marker >= 0 && url.Length > marker + "/artists/".Length)
+                        {
+                            var slug = url[(marker + "/artists/".Length)..];
+                            var separator = slug.IndexOf('/', StringComparison.Ordinal);
+                            if (separator > 0 && slug.Length > separator + 1)
+                            {
+                                // "/artists/B000QJP8KM/don-campbell" -> the artist id is the
+                                // first segment; the readable name is the second.
+                                names.Add(slug[(separator + 1)..].Replace('-', ' '));
+                            }
+                        }
+                    }
+                    else
+                    {
+                        CollectArtistDeeplinks(property.Value, names);
+                    }
+                }
+                break;
+            case JsonValueKind.Array:
+                foreach (var child in node.EnumerateArray())
+                {
+                    CollectArtistDeeplinks(child, names);
+                }
+                break;
+        }
     }
 
     private static AmazonCatalogItem? ReadCatalogItem(JsonElement node)
@@ -1919,6 +2285,69 @@ public sealed class AmazonMusicMetadataService : IAmazonFallbackTrackResolver
             return ExtractAsin(Uri.UnescapeDataString(pieces[1]));
         }
 
+        return null;
+    }
+
+    /// <summary>
+    /// Finds a canonical/resolved Amazon track ASIN advertised by the native catalog response.
+    /// Only URLs actually present in the response are considered; a single unambiguous different
+    /// ASIN is returned. An absent, invalid or ambiguous URL is never a fabricated identity.
+    /// </summary>
+    private static string? FindResolvedTrackAsinFromCatalog(JsonElement root, string requestedAsin)
+    {
+        var found = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var text in WalkCatalogStrings(root))
+        {
+            if (string.IsNullOrWhiteSpace(text)) continue;
+            var candidate = ExtractTrackAsinFromCatalogUrl(text);
+            if (candidate is not null && !string.Equals(candidate, requestedAsin, StringComparison.OrdinalIgnoreCase))
+            {
+                found.Add(candidate);
+            }
+        }
+        return found.Count == 1 ? found.Single() : null;
+    }
+
+    private static IEnumerable<string> WalkCatalogStrings(JsonElement element)
+    {
+        switch (element.ValueKind)
+        {
+            case JsonValueKind.String:
+                yield return element.GetString() ?? string.Empty;
+                break;
+            case JsonValueKind.Array:
+                foreach (var item in element.EnumerateArray())
+                {
+                    foreach (var text in WalkCatalogStrings(item)) yield return text;
+                }
+                break;
+            case JsonValueKind.Object:
+                foreach (var property in element.EnumerateObject())
+                {
+                    foreach (var text in WalkCatalogStrings(property.Value)) yield return text;
+                }
+                break;
+        }
+    }
+
+    private static string? ExtractTrackAsinFromCatalogUrl(string text)
+    {
+        if (!Uri.TryCreate(text.Trim(), UriKind.Absolute, out var uri)
+            || !uri.Host.Contains("amazon.", StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+        var asin = ExtractQueryAsin(uri.Query, "trackAsin")
+            ?? ExtractQueryAsin(uri.Query, "trackasin");
+        if (asin is not null) return asin;
+
+        var segments = uri.AbsolutePath.Trim('/').Split('/');
+        if (segments.Length >= 2
+            && segments[0] is "track" or "tracks"
+            && ExtractAsin(segments[1]) == segments[1])
+        {
+            return segments[1];
+        }
         return null;
     }
 

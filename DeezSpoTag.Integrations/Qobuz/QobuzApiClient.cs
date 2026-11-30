@@ -30,6 +30,13 @@ public sealed class QobuzApiClient : IQobuzApiClient
         "data-track=\"(?<id>\\d+)\"(?:(?!<div class=\"track(?:\\s|\")).)*?data-track-v2=\"(?<metadata>[^\"]+)\"(?:(?!<div class=\"track(?:\\s|\")).)*?<span class=\"track__item track__item--duration\">(?<duration>[^<]+)</span>",
         RegexOptions.Compiled | RegexOptions.Singleline,
         TimeSpan.FromSeconds(1));
+    /// <summary>
+    /// In-memory, credential-free origin hint from a native Retry-After. It does NOT survive a
+    /// process restart; durable recovery stays with the retry schedule.
+    /// </summary>
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, DateTimeOffset> OriginCooldownUntil =
+        new(StringComparer.OrdinalIgnoreCase);
+
     private readonly HttpClient _httpClient;
     private readonly IMemoryCache _cache;
     private readonly QobuzApiConfig _config;
@@ -57,17 +64,15 @@ public sealed class QobuzApiClient : IQobuzApiClient
 
     public async Task<QobuzAutosuggestResponse?> SearchAutosuggestAsync(string store, string query, CancellationToken cancellationToken)
     {
+        ThrowIfOriginCoolingDown();
         var resolvedStore = QobuzStoreManager.NormalizeStore(store, _config.DefaultStore);
         var url = $"/v4/{resolvedStore}/catalog/search/autosuggest?q={Uri.EscapeDataString(query)}";
 
         using var request = new HttpRequestMessage(HttpMethod.Get, url);
         request.Headers.TryAddWithoutValidation("x-requested-with", "XMLHttpRequest");
 
-        using var response = await _httpClient.SendAsync(request, cancellationToken);
-        if (!response.IsSuccessStatusCode)
-        {
-            return null;
-        }
+        using var response = await SendWithOriginGateAsync(request, cancellationToken);
+        EnsureSuccessWithRetryAfter(response);
 
         await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken);
         return await JsonSerializer.DeserializeAsync<QobuzAutosuggestResponse>(stream, _serializerOptions, cancellationToken);
@@ -79,15 +84,15 @@ public sealed class QobuzApiClient : IQobuzApiClient
         int offset,
         CancellationToken cancellationToken)
     {
+        ThrowIfOriginCoolingDown();
         var url = $"/api.json/0.2/catalog/search?query={Uri.EscapeDataString(query)}&limit={limit}&offset={offset}";
         using var request = new HttpRequestMessage(HttpMethod.Get, url);
         request.Headers.TryAddWithoutValidation("x-app-id", _config.AppId);
 
-        using var response = await _httpClient.SendAsync(request, cancellationToken);
-        if (!response.IsSuccessStatusCode)
-        {
-            return null;
-        }
+        using var response = await SendWithOriginGateAsync(request, cancellationToken);
+        // Preserve a failed catalogue request as a failure; an empty result must only come from
+        // a successful answer that really contained no tracks.
+        EnsureSuccessWithRetryAfter(response);
 
         await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken);
         return await JsonSerializer.DeserializeAsync<QobuzCatalogSearchResponse>(stream, _serializerOptions, cancellationToken);
@@ -292,7 +297,7 @@ public sealed class QobuzApiClient : IQobuzApiClient
                 request.Headers.TryAddWithoutValidation("cookie", cookies);
             }
 
-            using var response = await _httpClient.SendAsync(request, cancellationToken);
+            using var response = await SendWithOriginGateAsync(request, cancellationToken);
             if (!response.IsSuccessStatusCode)
             {
                 if (required && response.StatusCode != HttpStatusCode.NotFound) response.EnsureSuccessStatusCode();
@@ -343,12 +348,107 @@ public sealed class QobuzApiClient : IQobuzApiClient
         return await GetAsync<QobuzTrack>(url, cancellationToken, requireSuccess: true);
     }
 
-    private async Task<T?> GetAsync<T>(string url, CancellationToken cancellationToken, bool requireSuccess = false)
+    /// <summary>
+    /// A failed native response stays a failure, carrying its native Retry-After instant as a
+    /// controlled exception metadata key. No response body or prose is parsed here.
+    /// </summary>
+    private string OriginKey => _httpClient.BaseAddress?.Host ?? "qobuz";
+
+    /// <summary>
+    /// Bounds simultaneous Qobuz catalogue work per origin. Basis: one saved-plan walk resolves
+    /// up to six engines concurrently, Qobuz appears at two qualities, and one discovery fans out
+    /// to three authoritative routes. Four permits let that legitimate fan-out proceed while
+    /// stopping unrelated queue items from multiplying requests against a single host.
+    /// </summary>
+    private const int MaxConcurrentQobuzRequestsPerOrigin = 4;
+
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, SemaphoreSlim> OriginGates =
+        new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Checks the origin cooldown immediately before every dispatch (including after waiting for
+    /// a permit) so a throttle observed while queued cannot cause another avoidable request.
+    /// </summary>
+    private async Task<HttpResponseMessage> SendWithOriginGateAsync(
+        HttpRequestMessage request, CancellationToken cancellationToken)
     {
+        ThrowIfOriginCoolingDown();
+        var gate = OriginGates.GetOrAdd(OriginKey,
+            static _ => new SemaphoreSlim(MaxConcurrentQobuzRequestsPerOrigin));
+        await gate.WaitAsync(cancellationToken);
+        try
+        {
+            ThrowIfOriginCoolingDown();
+            return await _httpClient.SendAsync(request, cancellationToken);
+        }
+        finally
+        {
+            gate.Release();
+        }
+    }
+
+    private void ThrowIfOriginCoolingDown()
+    {
+        if (OriginCooldownUntil.TryGetValue(OriginKey, out var until) && until > DateTimeOffset.UtcNow)
+        {
+            var ex = new HttpRequestException(
+                "Qobuz catalogue origin throttled (429); deferring without another HTTP request.",
+                null, System.Net.HttpStatusCode.TooManyRequests);
+            ex.Data["ProviderRetryAfterUtc"] = until;
+            // No HTTP request was dispatched. The key must match
+            // FallbackFailureClassifier.ProviderDeferredBeforeRequest so the scheduler can defer
+            // without consuming one of the user's retry attempts.
+            ex.Data["ProviderDeferredBeforeRequest"] = true;
+            throw ex;
+        }
+    }
+
+    private void EnsureSuccessWithRetryAfter(HttpResponseMessage response)
+    {
+        if (response.IsSuccessStatusCode)
+        {
+            return;
+        }
+
+        try
+        {
+            response.EnsureSuccessStatusCode();
+        }
+        catch (HttpRequestException ex)
+        {
+            var retryAfter = response.Headers.RetryAfter;
+            DateTimeOffset? until = retryAfter switch
+            {
+                { Delta: { } delta } => DateTimeOffset.UtcNow + delta,
+                { Date: { } date } => date,
+                _ => null
+            };
+            if (until.HasValue)
+            {
+                if (!ex.Data.Contains("ProviderRetryAfterUtc"))
+                {
+                    ex.Data["ProviderRetryAfterUtc"] = until.Value;
+                }
+
+                if (response.StatusCode == System.Net.HttpStatusCode.TooManyRequests)
+                {
+                    OriginCooldownUntil[OriginKey] = until.Value;
+                }
+            }
+            throw;
+        }
+    }
+
+    // A non-success response is an operational failure, never an empty search result. If it is
+    // swallowed into null, QobuzMetadataService counts the source as a successful empty lookup
+    // and a 403/429/5xx masquerades as "no such recording".
+    private async Task<T?> GetAsync<T>(string url, CancellationToken cancellationToken, bool requireSuccess = true)
+    {
+        ThrowIfOriginCoolingDown();
         using var request = new HttpRequestMessage(HttpMethod.Get, url);
         request.Headers.TryAddWithoutValidation("x-app-id", _config.AppId);
-        using var response = await _httpClient.SendAsync(request, cancellationToken);
-        if (requireSuccess) response.EnsureSuccessStatusCode();
+        using var response = await SendWithOriginGateAsync(request, cancellationToken);
+        if (requireSuccess) EnsureSuccessWithRetryAfter(response);
         if (!response.IsSuccessStatusCode)
         {
             return default;

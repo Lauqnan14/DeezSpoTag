@@ -5,8 +5,10 @@ using System.Net;
 using System.Net.Http;
 using System.Reflection;
 using System.Text.Json;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
+using System.Net.Http.Headers;
 using DeezSpoTag.Core.Models.Settings;
 using DeezSpoTag.Integrations.Deezer;
 using DeezSpoTag.Services.Authentication;
@@ -367,6 +369,412 @@ public sealed class DeezerLoginStatusBehaviorTest
             .GetProperty("LoggedIn")!
             .SetValue(sessionManager, true);
         SetConnectionState(sessionManager, DeezerConnectionState.Connected);
+    }
+
+
+    /// <summary>
+    /// A cancelled public lookup stops at the active request: the blocked response body is
+    /// cancelled, no further country is attempted, and the caller sees cancellation rather
+    /// than waiting for an external release.
+    /// </summary>
+    [Fact]
+    public async Task PublicLookupUnderCancellation_StopsTheActiveBodyReadAndSkipsLaterCountries()
+    {
+        var requestCount = 0;
+        using var handler = new BlockingBodyHandler(() => requestCount++);
+        var sessionManager = new DeezerSessionManager(
+            NullLogger<DeezerSessionManager>.Instance,
+            () => new DeezSpoTagSettings { DeezerCountry = "US" },
+            () => handler);
+        SetLiveUser(sessionManager, country: "KE");
+        using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(150));
+
+        var observed = await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            sessionManager.PublicApiCallAsync<DeezSpoTag.Core.Models.Deezer.ApiTrack>(
+                "track/123", null, cts.Token));
+
+        Assert.Equal(cts.Token, observed.CancellationToken);
+        // Only the first candidate country's request started; cancellation stopped the
+        // country loop and the body read without an external release.
+        Assert.Equal(1, requestCount);
+    }
+
+    /// <summary>
+    /// Without cancellation, the country loop still walks the configured country first and
+    /// the authenticated country second when the first answers empty - unchanged behavior.
+    /// </summary>
+    [Fact]
+    public async Task PublicLookupWithoutCancellation_KeepsTheCountryFallbackOrder()
+    {
+        var requestCount = 0;
+        using var handler = new FailFirstThenTrackHandler(() => requestCount++);
+        var sessionManager = new DeezerSessionManager(
+            NullLogger<DeezerSessionManager>.Instance,
+            () => new DeezSpoTagSettings { DeezerCountry = "US" },
+            () => handler);
+        SetLiveUser(sessionManager, country: "KE");
+
+        var track = await sessionManager.PublicApiCallAsync<DeezSpoTag.Core.Models.Deezer.ApiTrack>(
+            "search/track", null, CancellationToken.None);
+
+        // The configured country's request failed, the loop fell back to the authenticated
+        // country, and the second request delivered - unchanged fallback behavior.
+        Assert.NotNull(track);
+        Assert.Equal(2, requestCount);
+    }
+
+
+    /// <summary>
+    /// The ISRC resolver passes caller cancellation straight through as cancellation, while
+    /// an ordinary provider failure keeps its existing non-match behavior and is never
+    /// converted into a conclusive absence.
+    /// </summary>
+    [Fact]
+    public async Task IsrcResolverUnderCancellation_RethrowsAndNeverClassifiesAbsence()
+    {
+        var sessionManager = new DeezerSessionManager(
+            NullLogger<DeezerSessionManager>.Instance,
+            () => new DeezSpoTagSettings { DeezerCountry = "US" },
+            () => new ImmediatelyCancelHandler());
+        SetLiveUser(sessionManager, country: "US");
+        var api = new DeezSpoTag.Integrations.Deezer.DeezerApiService(
+            NullLogger<DeezSpoTag.Integrations.Deezer.DeezerApiService>.Instance);
+        api.SetSessionManager(sessionManager);
+        var resolver = new DeezSpoTag.Services.Download.Utils.DeezerIsrcResolver(
+            api, NullLogger<DeezSpoTag.Services.Download.Utils.DeezerIsrcResolver>.Instance);
+        using var cts = new CancellationTokenSource();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            resolver.ResolveByTrackIdAsync("123", cts.Token));
+    }
+
+    private sealed class ImmediatelyCancelHandler : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request, CancellationToken cancellationToken)
+            => Task.FromException<HttpResponseMessage>(new OperationCanceledException(cancellationToken));
+    }
+
+    /// <summary>
+    /// The request completes; the response BODY read blocks until its cancellation token
+    /// fires - exactly the segment a tokenless body read would strand.
+    /// </summary>
+    private sealed class BlockingBodyHandler(Action onRequest) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            onRequest();
+            var content = new BlockingBodyContent { BlockingReadToken = cancellationToken };
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                { Content = content });
+        }
+    }
+
+    private sealed class BlockingBodyContent : HttpContent
+    {
+        protected override async Task SerializeToStreamAsync(Stream stream, TransportContext? context)
+        {
+            // ReadAsStringAsync drives this overload with the token it was handed; the
+            // read blocks until that very token fires.
+            await Task.Delay(Timeout.Infinite, BlockingReadToken);
+            await stream.WriteAsync("{}"u8.ToArray(), BlockingReadToken);
+        }
+
+        protected override bool TryComputeLength(out long length)
+        {
+            length = 2;
+            return false;
+        }
+
+        /// <summary>The token ReadAsStringAsync passes down to the content serialization.</summary>
+        public CancellationToken BlockingReadToken { private get; set; }
+    }
+
+
+    /// <summary>
+    /// Cancellation observed on the final retry attempt stays cancellation: the loop must
+    /// never replace it with the generic endpoint-failure exception on its last pass.
+    /// </summary>
+    [Fact]
+    public async Task PublicLookupCancelledOnTheFinalRetry_PreservesCancellation()
+    {
+        // Every request fails; the token is pre-cancelled so the observed cancellation
+        // arrives on whichever attempt is current - including the last one.
+        using var cts = new CancellationTokenSource();
+        cts.Cancel();
+        using var handler = new AlwaysFailHandler();
+        var sessionManager = new DeezerSessionManager(
+            NullLogger<DeezerSessionManager>.Instance,
+            () => new DeezSpoTagSettings { DeezerCountry = "US" },
+            () => handler);
+        SetLiveUser(sessionManager, country: "US");
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            sessionManager.PublicApiCallAsync<DeezSpoTag.Core.Models.Deezer.ApiTrack>(
+                "track/123", null, cts.Token));
+    }
+
+    private sealed class AlwaysFailHandler : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request, CancellationToken cancellationToken)
+            => Task.FromException<HttpResponseMessage>(new OperationCanceledException(cancellationToken));
+    }
+
+    private sealed class FailFirstThenTrackHandler(Action onRequest) : HttpMessageHandler
+    {
+        private int _calls;
+
+        protected override Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            onRequest();
+            var call = System.Threading.Interlocked.Increment(ref _calls);
+            if (call == 1)
+            {
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.InternalServerError)
+                    { Content = new StringContent("first country failed") });
+            }
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                { Content = new StringContent("{\"id\":\"123\",\"title\":\"Track\"}") });
+        }
+    }
+
+
+    /// <summary>
+    /// The fallback track resolver passes its token into both Deezer calls: the metadata
+    /// search completes, the follow-up track-detail body read blocks, and cancelling the
+    /// resolver's token stops that read promptly instead of stranding it on the transport.
+    /// </summary>
+    [Fact]
+    public async Task FallbackResolverMetadataLookup_PassesCancellationToTheDetailRead()
+    {
+        var handler = new SearchThenBlockDetailHandler();
+        var sessionManager = new DeezerSessionManager(
+            NullLogger<DeezerSessionManager>.Instance,
+            () => new DeezSpoTagSettings { DeezerCountry = "US" },
+            () => handler);
+        SetLiveUser(sessionManager, country: "US");
+        var api = new DeezSpoTag.Integrations.Deezer.DeezerApiService(
+            NullLogger<DeezSpoTag.Integrations.Deezer.DeezerApiService>.Instance);
+        api.SetSessionManager(sessionManager);
+        var resolver = new DeezSpoTag.Services.Download.Fallback.DeezerFallbackTrackResolver(api);
+        using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(200));
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            resolver.ResolveTrackByMetadataAsync("Track", "Artist", "Album", 200000, cts.Token));
+
+        // The search answered and the follow-up detail request was reached before the
+        // token stopped its body read.
+        Assert.Equal(2, handler.Requests);
+    }
+
+    /// <summary>
+    /// The ISRC resolver's follow-up track-detail request also carries the caller's
+    /// token: cancellation stops the blocked body read instead of being dropped.
+    /// </summary>
+    [Fact]
+    public async Task IsrcResolverFollowUpDetailLookup_PassesCancellationThrough()
+    {
+        var handler = new SearchThenBlockDetailHandler();
+        var sessionManager = new DeezerSessionManager(
+            NullLogger<DeezerSessionManager>.Instance,
+            () => new DeezSpoTagSettings { DeezerCountry = "US" },
+            () => handler);
+        SetLiveUser(sessionManager, country: "US");
+        var api = new DeezSpoTag.Integrations.Deezer.DeezerApiService(
+            NullLogger<DeezSpoTag.Integrations.Deezer.DeezerApiService>.Instance);
+        api.SetSessionManager(sessionManager);
+        var resolver = new DeezSpoTag.Services.Download.Utils.DeezerIsrcResolver(
+            api, NullLogger<DeezSpoTag.Services.Download.Utils.DeezerIsrcResolver>.Instance);
+        using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(200));
+
+        // Caller cancellation escapes the resolver's recoverable-failure catch unchanged.
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            resolver.ResolveByMetadataAsync("Track", "Artist", "Album", 200000, cts.Token));
+
+        Assert.Equal(2, handler.Requests);
+    }
+
+    private sealed class SearchThenBlockDetailHandler : HttpMessageHandler
+    {
+        public int Requests { get; private set; }
+
+        protected override Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            Requests++;
+            if (Requests == 1)
+            {
+                // The metadata search answers with one exactly-matching candidate.
+                var body = "{\"data\":[{\"id\":\"123456\",\"title\":\"Track\",\"artist\":{\"id\":1,\"name\":\"Artist\"},\"album\":{\"id\":9,\"title\":\"Album\"},\"duration\":200}]}";
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                    { Content = new StringContent(body) });
+            }
+
+            var content = new BlockingBodyContent { BlockingReadToken = cancellationToken };
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                { Content = content });
+        }
+    }
+
+    /// <summary>
+    /// A metadata search whose first country failed and whose remaining country answered
+    /// empty is an unanswered lookup, never a clean no-match: the aggregate failure
+    /// surfaces instead of a "0", so the fallback step records a catalogue failure and
+    /// never contributes to an unavailable verdict.
+    /// </summary>
+    [Fact]
+    public async Task PartialCountrySearchFailure_NeverBecomesACompletedEmptyMatch()
+    {
+        using var handler = new FailFirstCountryThenEmptyHandler();
+        var sessionManager = new DeezerSessionManager(
+            NullLogger<DeezerSessionManager>.Instance,
+            () => new DeezSpoTagSettings { DeezerCountry = "US" },
+            () => handler);
+        SetLiveUser(sessionManager, country: "KE");
+        var api = new DeezSpoTag.Integrations.Deezer.DeezerApiService(
+            NullLogger<DeezSpoTag.Integrations.Deezer.DeezerApiService>.Instance);
+        api.SetSessionManager(sessionManager);
+
+        var failure = await Assert.ThrowsAsync<AggregateException>(() =>
+            api.GetTrackIdFromMetadataAsync("Artist", "Track", "", 200000, CancellationToken.None));
+
+        Assert.Contains("catalog lookup failed", failure.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(
+            DeezSpoTag.Services.Download.Fallback.FallbackFailureClassifier.CatalogLookupFailed,
+            DeezSpoTag.Services.Download.Fallback.FallbackFailureClassifier.Classify(failure));
+
+        // Through the fallback search the same partial failure propagates instead of a
+        // completed-empty result: the step is a failed route, not conclusive absence.
+        // A fresh fixture replays the same first-country failure for this phase.
+        using var secondHandler = new FailFirstCountryThenEmptyHandler();
+        var secondSessionManager = new DeezerSessionManager(
+            NullLogger<DeezerSessionManager>.Instance,
+            () => new DeezSpoTagSettings { DeezerCountry = "US" },
+            () => secondHandler);
+        SetLiveUser(secondSessionManager, country: "KE");
+        var secondApi = new DeezSpoTag.Integrations.Deezer.DeezerApiService(
+            NullLogger<DeezSpoTag.Integrations.Deezer.DeezerApiService>.Instance);
+        secondApi.SetSessionManager(secondSessionManager);
+        var search = new DeezSpoTag.Services.Download.Fallback.EngineFallbackSearchService(
+            null!, NullLogger<DeezSpoTag.Services.Download.Fallback.EngineFallbackSearchService>.Instance,
+            deezerFallbackTrackResolver: new DeezSpoTag.Services.Download.Fallback.DeezerFallbackTrackResolver(secondApi));
+        var request = new DeezSpoTag.Services.Download.Fallback.EngineFallbackSearchRequest(
+            "deezer", "", string.Empty, string.Empty, string.Empty, string.Empty, string.Empty, null,
+            "Track", "Artist", string.Empty, 200000, string.Empty, "stereo", string.Empty, string.Empty,
+            string.Empty, null, string.Empty, true);
+        var searchFailure = await Assert.ThrowsAnyAsync<Exception>(() =>
+            search.ResolveAsync(request, CancellationToken.None));
+
+        Assert.Contains("catalog lookup failed", searchFailure.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.False(DeezSpoTag.Services.Download.Fallback.FallbackFailureClassifier
+            .IsConclusiveAbsenceClass(
+                DeezSpoTag.Services.Download.Fallback.FallbackFailureClassifier.Classify(searchFailure)));
+    }
+
+    private sealed class FailFirstCountryThenEmptyHandler : HttpMessageHandler
+    {
+        public int Requests { get; private set; }
+
+        protected override Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            Requests++;
+            if (Requests == 1)
+            {
+                // The configured country fails outright; the country loop falls back.
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.InternalServerError)
+                    { Content = new StringContent("first country failed") });
+            }
+
+            // The authenticated country answers a completed, empty search.
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                { Content = new StringContent("{\"data\":[]}") });
+        }
+    }
+
+    /// <summary>
+    /// A transport timeout observed on the FINAL retry attempt stays a truthful timeout:
+    /// the loop no longer replaces it with the generic endpoint-failure exception.
+    /// </summary>
+    [Fact]
+    public async Task PublicLookupTimeoutOnTheFinalAttempt_StaysATimeout()
+    {
+        using var handler = new AlwaysTimeOutHandler();
+        var sessionManager = new DeezerSessionManager(
+            NullLogger<DeezerSessionManager>.Instance,
+            () => new DeezSpoTagSettings { DeezerCountry = "US" },
+            () => handler);
+        SetLiveUser(sessionManager, country: "US");
+
+        var observed = await Assert.ThrowsAsync<TimeoutException>(() =>
+            sessionManager.PublicApiCallAsync<DeezSpoTag.Core.Models.Deezer.ApiTrack>(
+                "track/123", null, CancellationToken.None));
+
+        // Every attempt ran; the last one carried the timeout out instead of the generic
+        // "Failed to call" exception.
+        Assert.Equal(3, handler.Requests);
+        Assert.Contains("timed out", observed.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// Caller cancellation observed on the FINAL retry attempt stays caller cancellation:
+    /// the loop rethrows it on every attempt, including the last.
+    /// </summary>
+    [Fact]
+    public async Task PublicLookupCallerCancellationOnTheFinalAttempt_StaysCancellation()
+    {
+        using var handler = new CancelOnLastAttemptHandler();
+        var sessionManager = new DeezerSessionManager(
+            NullLogger<DeezerSessionManager>.Instance,
+            () => new DeezSpoTagSettings { DeezerCountry = "US" },
+            () => handler);
+        SetLiveUser(sessionManager, country: "US");
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            sessionManager.PublicApiCallAsync<DeezSpoTag.Core.Models.Deezer.ApiTrack>(
+                "track/123", null, handler.CallerToken));
+
+        // All three attempts ran; the cancellation arrived on the last one and was
+        // preserved as cancellation rather than replaced by a generic failure.
+        Assert.Equal(3, handler.Requests);
+    }
+
+    private sealed class AlwaysTimeOutHandler : HttpMessageHandler
+    {
+        public int Requests { get; private set; }
+
+        protected override Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            Requests++;
+            // A transport timeout on every attempt: retried twice, truthful on the last.
+            throw new TaskCanceledException($"attempt {Requests} timed out");
+        }
+    }
+
+    private sealed class CancelOnLastAttemptHandler : HttpMessageHandler
+    {
+        public int Requests { get; private set; }
+        public CancellationTokenSource TokenSource { get; } = new();
+        public CancellationToken CallerToken => TokenSource.Token;
+
+        protected override Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            Requests++;
+            if (Requests >= 3)
+            {
+                // The caller cancels exactly on the final attempt.
+                TokenSource.Cancel();
+                throw new OperationCanceledException(TokenSource.Token);
+            }
+
+            // Earlier attempts time out so the walk reaches the final attempt.
+            throw new TaskCanceledException($"attempt {Requests} timed out");
+        }
     }
 
     private static void SetConnectionState(

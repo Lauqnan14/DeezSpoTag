@@ -40,7 +40,6 @@ public sealed partial class DeezerEngineProcessor : IQueueEngineProcessor
     private const string FailedStatus = "failed";
     private const string CompletedStatus = "completed";
     private const string PausedStatus = "paused";
-    private const string CanceledStatus = "canceled";
     private const string UpdateQueueEvent = "updateQueue";
     private const string InvalidPayloadMessage = "Invalid payload";
     private const string DeezerLoginRequiredMessage = "Deezer login required";
@@ -181,7 +180,7 @@ public sealed partial class DeezerEngineProcessor : IQueueEngineProcessor
                 return;
             }
 
-            await HandleCancellationAsync(currentUUID, cancellationToken);
+            await HandleCancellationAsync(currentUUID, payload, cancellationToken);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -272,25 +271,67 @@ public sealed partial class DeezerEngineProcessor : IQueueEngineProcessor
         return false;
     }
 
-    private async Task HandleCancellationAsync(string queueUuid, CancellationToken cancellationToken)
+    private async Task HandleCancellationAsync(string queueUuid, DeezerQueueItem? payload, CancellationToken cancellationToken)
     {
-        EngineAudioPostDownloadHelper.ClearPrefetchState(queueUuid);
-        if (_cancellationRegistry.WasUserPaused(queueUuid))
-        {
-            await _queueRepository.UpdateStatusAsync(queueUuid, PausedStatus, cancellationToken: cancellationToken);
-            _listener.Send(UpdateQueueEvent, new { uuid = queueUuid, status = PausedStatus });
-            return;
-        }
+        var context = new EngineAudioPostDownloadHelper.CancellationHandlingContext(
+            _queueRepository, _cancellationRegistry, _listener, _retryScheduler, EngineName, _serviceProvider);
+        await EngineAudioPostDownloadHelper.HandleCancellationAsync(queueUuid, payload, context, cancellationToken);
+    }
 
-        if (_cancellationRegistry.WasUserCanceled(queueUuid))
-        {
-            await _queueRepository.UpdateStatusAsync(queueUuid, CanceledStatus, cancellationToken: cancellationToken);
-            _listener.Send(UpdateQueueEvent, new { uuid = queueUuid, status = CanceledStatus });
-            return;
-        }
+    /// <summary>
+    /// A conclusive Deezer answer closes only the saved step that produced it: record it
+    /// against that step with the class of what it proved, then let the shared walk run
+    /// the remaining saved engines and qualities. The item's terminal status is derived
+    /// from the accumulated per-step evidence by the shared reducer - never written here
+    /// for the whole selection from a single route's answer.
+    /// </summary>
+    private static bool RecordConclusiveDeezerAnswer(DeezerQueueItem payload, string? errorId, string message)
+    {
+        var errorClass = FallbackFailureClassifier.ClassifyConclusiveDeezerAnswer(errorId, message);
+        return EngineAudioPostDownloadHelper.RecordConclusiveStepAnswer(
+            payload, EngineName, payload.Quality, errorClass, message);
+    }
 
-        await _queueRepository.UpdateStatusAsync(queueUuid, CanceledStatus, cancellationToken: cancellationToken);
-        _listener.Send(UpdateQueueEvent, new { uuid = queueUuid, status = CanceledStatus });
+    /// <summary>
+    /// Persists a conclusive step answer and derives the item's terminal state from the
+    /// shared per-step evidence: "unavailable" only when every enabled saved step answered
+    /// conclusively, "failed" - with its normal retry - when saved work remains unanswered.
+    /// </summary>
+    private async Task FinalizeConclusiveStepAnswerAsync(
+        string queueUuid,
+        DeezerQueueItem payload,
+        string message,
+        bool answerRecorded,
+        CancellationToken cancellationToken)
+    {
+        if (answerRecorded)
+        {
+            payload.ResolutionError = message;
+            await _queueRepository.UpdatePayloadAsync(
+                queueUuid, JsonSerializer.Serialize(payload), cancellationToken);
+        }
+        var terminalStatus = EngineAudioPostDownloadHelper.ResolveTerminalDownloadStatus(
+            payload, queueUuid, message, _logger);
+        await _queueRepository.UpdateStatusAsync(
+            queueUuid, terminalStatus, message, cancellationToken: cancellationToken);
+        _listener.Send(UpdateQueueEvent, new
+        {
+            uuid = queueUuid,
+            status = terminalStatus,
+            failed = true,
+            error = message
+        });
+        if (string.Equals(terminalStatus, FailedStatus, StringComparison.OrdinalIgnoreCase))
+        {
+            await _retryScheduler.ScheduleRetryAsync(queueUuid, EngineName, message, cancellationToken);
+        }
+        else
+        {
+            // Conclusive unavailability is terminal and stays explicitly monitorable;
+            // no automatic retry is promised for it.
+            await _retryScheduler.ClearAsync(queueUuid, cancellationToken);
+            _activityLog.Warn($"Conclusive unavailability recorded for {queueUuid}: {message}");
+        }
     }
 
     private async Task HandleProcessingExceptionAsync(
@@ -302,16 +343,24 @@ public sealed partial class DeezerEngineProcessor : IQueueEngineProcessor
     {
         EngineAudioPostDownloadHelper.ClearPrefetchState(queueUuid);
         _logger.LogError(ex, "Error during Deezer download of {UUID}", queueUuid);
+        var conclusiveAnswerRecorded = false;
+        if (payload is not null
+            && ex is DeezSpoTag.Core.Exceptions.DownloadException deezerFailure
+            && FallbackFailureClassifier.IsConclusiveDeezerUnavailability(deezerFailure.ErrorId))
+        {
+            conclusiveAnswerRecorded = RecordConclusiveDeezerAnswer(payload, deezerFailure.ErrorId, ex.Message);
+        }
         if (payload != null && ex is DownloadFinalizationException finalizationFailure)
         {
             await DownloadLifecycleCheckpoint.PersistFinalizationFailureAsync(
-                _queueRepository,
-                _retryScheduler,
-                _listener,
-                queueUuid,
-                EngineName,
-                payload,
-                finalizationFailure,
+                new DownloadLifecycleCheckpoint.DownloadFinalizationFailureContext(
+                    _queueRepository,
+                    _retryScheduler,
+                    _listener,
+                    queueUuid,
+                    EngineName,
+                    payload,
+                    finalizationFailure),
                 CancellationToken.None);
             return;
         }
@@ -323,10 +372,18 @@ public sealed partial class DeezerEngineProcessor : IQueueEngineProcessor
 
         if (!fallbackAdvanced)
         {
-            await FailQueueAsync(queueUuid, ex.Message, notify: true, cancellationToken);
-            if (!isEpisodePayload)
+            if (conclusiveAnswerRecorded && payload is not null && !isEpisodePayload)
             {
-                await _retryScheduler.ScheduleRetryAsync(queueUuid, EngineName, ex.Message, cancellationToken);
+                await FinalizeConclusiveStepAnswerAsync(
+                    queueUuid, payload, ex.Message, conclusiveAnswerRecorded, cancellationToken);
+            }
+            else
+            {
+                await FailQueueAsync(queueUuid, ex.Message, notify: true, cancellationToken);
+                if (!isEpisodePayload)
+                {
+                    await _retryScheduler.ScheduleRetryAsync(queueUuid, EngineName, ex.Message, cancellationToken);
+                }
             }
         }
     }
@@ -435,7 +492,7 @@ public sealed partial class DeezerEngineProcessor : IQueueEngineProcessor
         await SyncEffectiveQualityAsync(request.QueueUuid, request.Payload, preparation.Track.Bitrate, cancellationToken);
         await DeliveredAudioQualityGuard.EnsurePlanStepSatisfiedAsync(
             request.Payload,
-            result.Path!,
+            result.Path,
             request.QueueUuid,
             _queueRepository,
             _listener,
@@ -444,15 +501,15 @@ public sealed partial class DeezerEngineProcessor : IQueueEngineProcessor
             _queueRepository,
             request.QueueUuid,
             request.Payload,
-            result.Path!,
+            result.Path,
             cancellationToken);
-        if (!await TryFinalizeAcquiredTrackAsync(request, trackContext, result.Path!, cancellationToken))
+        if (!await TryFinalizeAcquiredTrackAsync(request, trackContext, result.Path, cancellationToken))
         {
             return false;
         }
 
-        EngineAudioPostDownloadHelper.UpdateAudioPayloadFiles(request.Payload, trackContext.PathResult, result.Path!);
-        await UpdateCompletedTrackQueueStateAsync(request, result.Path!, cancellationToken);
+        EngineAudioPostDownloadHelper.UpdateAudioPayloadFiles(request.Payload, trackContext.PathResult, result.Path);
+        await UpdateCompletedTrackQueueStateAsync(request, result.Path, cancellationToken);
         return true;
     }
 
@@ -625,13 +682,14 @@ public sealed partial class DeezerEngineProcessor : IQueueEngineProcessor
         catch (DownloadFinalizationException ex)
         {
             await DownloadLifecycleCheckpoint.PersistFinalizationFailureAsync(
-                _queueRepository,
-                _retryScheduler,
-                _listener,
-                request.QueueUuid,
-                EngineName,
-                request.Payload,
-                ex,
+                new DownloadLifecycleCheckpoint.DownloadFinalizationFailureContext(
+                    _queueRepository,
+                    _retryScheduler,
+                    _listener,
+                    request.QueueUuid,
+                    EngineName,
+                    request.Payload,
+                    ex),
                 CancellationToken.None);
             return false;
         }
@@ -643,8 +701,21 @@ public sealed partial class DeezerEngineProcessor : IQueueEngineProcessor
         CancellationToken cancellationToken)
     {
         var message = string.IsNullOrWhiteSpace(result.Error?.Message) ? "Download failed" : result.Error.Message;
+        var conclusiveAnswerRecorded = false;
+        if (FallbackFailureClassifier.IsConclusiveDeezerUnavailabilityMessage(message))
+        {
+            conclusiveAnswerRecorded = RecordConclusiveDeezerAnswer(request.Payload, null, message);
+        }
+
         if (await TryFallbackAsync(request.QueueUuid, request.QueueItem.Engine, request.Payload, cancellationToken))
         {
+            return;
+        }
+
+        if (conclusiveAnswerRecorded)
+        {
+            await FinalizeConclusiveStepAnswerAsync(
+                request.QueueUuid, request.Payload, message, conclusiveAnswerRecorded, cancellationToken);
             return;
         }
 

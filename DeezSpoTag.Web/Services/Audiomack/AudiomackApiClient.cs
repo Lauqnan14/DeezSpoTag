@@ -399,25 +399,36 @@ public sealed class AudiomackApiClient
         }
     }
 
+    private (HttpClient Client, CancellationTokenSource Timeout, string Url) CreateSearchRequest(
+        AudiomackWebCredentials credentials,
+        string query,
+        string type,
+        CancellationToken cancellationToken)
+    {
+        _credentialsWasRejected = false;
+        var httpClient = _httpClientFactory.CreateClient();
+        httpClient.DefaultRequestHeaders.UserAgent.ParseAdd(UserAgent);
+        httpClient.DefaultRequestHeaders.Accept.ParseAdd("application/json");
+        var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeoutCts.CancelAfter(RequestTimeout);
+        var url = BuildSignedUrl(credentials, "search", new Dictionary<string, string>
+        {
+            ["q"] = query,
+            ["type"] = type
+        });
+        return (httpClient, timeoutCts, url);
+    }
+
     private async Task<IReadOnlyList<AudiomackSongCandidate>> SearchSongsOnceAsync(
         AudiomackWebCredentials credentials,
         string query,
         int limit,
         CancellationToken cancellationToken, bool strictErrors)
     {
-        _credentialsWasRejected = false;
-        using var httpClient = _httpClientFactory.CreateClient();
-        httpClient.DefaultRequestHeaders.UserAgent.ParseAdd(UserAgent);
-        httpClient.DefaultRequestHeaders.Accept.ParseAdd("application/json");
-
-        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        timeoutCts.CancelAfter(RequestTimeout);
-
-        var url = BuildSignedUrl(credentials, "search", new Dictionary<string, string>
-        {
-            ["q"] = query,
-            ["type"] = "songs"
-        });
+        var request = CreateSearchRequest(credentials, query, "songs", cancellationToken);
+        using var httpClient = request.Client;
+        using var timeoutCts = request.Timeout;
+        var url = request.Url;
         using var response = await httpClient.GetAsync(url, timeoutCts.Token).ConfigureAwait(false);
         if (response.StatusCode == System.Net.HttpStatusCode.Unauthorized)
         {
@@ -608,19 +619,10 @@ public sealed class AudiomackApiClient
         string query,
         CancellationToken cancellationToken)
     {
-        _credentialsWasRejected = false;
-        using var httpClient = _httpClientFactory.CreateClient();
-        httpClient.DefaultRequestHeaders.UserAgent.ParseAdd(UserAgent);
-        httpClient.DefaultRequestHeaders.Accept.ParseAdd("application/json");
-
-        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        timeoutCts.CancelAfter(RequestTimeout);
-
-        var url = BuildSignedUrl(credentials, "search", new Dictionary<string, string>
-        {
-            ["q"] = query,
-            ["type"] = "artists"
-        });
+        var request = CreateSearchRequest(credentials, query, "artists", cancellationToken);
+        using var httpClient = request.Client;
+        using var timeoutCts = request.Timeout;
+        var url = request.Url;
         using var response = await httpClient.GetAsync(url, timeoutCts.Token).ConfigureAwait(false);
         if (response.StatusCode == System.Net.HttpStatusCode.Unauthorized)
         {

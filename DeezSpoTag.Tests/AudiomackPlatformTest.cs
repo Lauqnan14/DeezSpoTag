@@ -1098,6 +1098,44 @@ public sealed class AudiomackPlatformTest
     }
 
     [Fact]
+    public async Task TaggedIdRoute_ConflictingRecordingIsRejectedWithDiagnostic()
+    {
+        var backend = new StubAudiomackBackend();
+        backend.AddSearch("9394068",
+            LadyGagaSearchHitJson.Replace("Always Remember Us This Way", "Always Remember Us This Way (Live)", StringComparison.Ordinal));
+        backend.AddSong("lady-gaga/always-remember-us-this-way",
+            LadyGagaDetailJson.Replace("Always Remember Us This Way", "Always Remember Us This Way (Live)", StringComparison.Ordinal));
+        var (matcher, _, logger) = CreateMatcher(backend);
+        var info = LadyGagaSourceWith(("AUDIOMACK_TRACK_ID", new[] { "9394068" }));
+
+        var result = await matcher.MatchAsync(
+            info, new AutoTagMatchingConfig(), new AudiomackMatchConfig { MatchById = true }, CancellationToken.None);
+
+        Assert.Null(result);
+        Assert.Contains(logger.Messages, message =>
+            message.Contains("id-match rejected", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task TaggedUrlRoute_IncoherentHydratedIdentityIsRejectedWithDiagnostic()
+    {
+        var backend = new StubAudiomackBackend();
+        backend.AddSong("lady-gaga/always-remember-us-this-way",
+            LadyGagaDetailJson.Replace("lady-gaga/song/always-remember-us-this-way",
+                "lady-gaga/song/different-song", StringComparison.Ordinal));
+        var (matcher, _, logger) = CreateMatcher(backend);
+        var info = LadyGagaSourceWith(("AUDIOMACK_URL", new[] { "https://audiomack.com/lady-gaga/song/always-remember-us-this-way" }));
+
+        var result = await matcher.MatchAsync(
+            info, new AutoTagMatchingConfig(), new AudiomackMatchConfig { MatchById = true }, CancellationToken.None);
+
+        Assert.Null(result);
+        Assert.Contains(logger.Messages, message =>
+            message.Contains("url-match rejected", StringComparison.Ordinal)
+            && message.Contains("hydrated identity contradicts", StringComparison.Ordinal));
+    }
+
+    [Fact]
     public async Task IdLookup_RejectsContradictoryTaggedIdAndUrl()
     {
         // An earlier bad run left a Lady Gaga id and an unrelated Dua Lipa URL on

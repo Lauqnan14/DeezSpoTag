@@ -21,9 +21,6 @@ public sealed class AppleEngineProcessor : IQueueEngineProcessor
     private const string AppleProvider = "apple";
     private const string FailedStatus = "failed";
     private const string CompletedStatus = "completed";
-    private const string PausedStatus = "paused";
-    private const string CanceledStatus = "canceled";
-    private const string CancelledStatus = "cancelled";
     private const string InvalidPayloadMessage = "Invalid payload";
     private const string UpdateQueueEvent = "updateQueue";
     private const string DefaultLanguage = "en-US";
@@ -31,9 +28,7 @@ public sealed class AppleEngineProcessor : IQueueEngineProcessor
     private const string UnknownValue = "unknown";
     private const string PlaylistType = "playlist";
     private const string AtmosKeyword = "atmos";
-    private const string AacKeyword = "aac";
     private const string AlacKeyword = "alac";
-    private const string AacLcType = "aac-lc";
     private readonly DownloadQueueRepository _queueRepository;
     private readonly DownloadCancellationRegistry _cancellationRegistry;
     private readonly DeezSpoTagSettingsService _settingsService;
@@ -161,7 +156,7 @@ public sealed class AppleEngineProcessor : IQueueEngineProcessor
             }
 
             if (!await PersistOutputMetadataIfPresentAsync(next.QueueUuid, queueContext.Payload, acquiredPath, itemToken)
-                || !await ValidateFinalAudioOutputAsync(next, queueContext.Payload, acquiredPath, stoppingToken, itemToken))
+                || !await ValidateFinalAudioOutputAsync(next, queueContext.Payload, acquiredPath, itemToken))
             {
                 return queueContext;
             }
@@ -219,11 +214,44 @@ public sealed class AppleEngineProcessor : IQueueEngineProcessor
                 outputPath,
                 itemToken);
         }
-        if (!await PersistOutputMetadataIfPresentAsync(next.QueueUuid, queueContext.Payload, outputPath, itemToken))
+        await CompleteDownloadedOutputAsync(next, queueContext, outputPath, itemToken);
+        return queueContext;
+    }
+
+    private async Task CompleteDownloadedOutputAsync(
+        DownloadQueueItem next,
+        QueueInitializationContext queueContext,
+        string outputPath,
+        CancellationToken itemToken)
+    {
+        if (!await TryPersistOutputMetadataAsync(next, queueContext, outputPath, itemToken))
         {
-            const string verificationError = "Downloaded file missing or empty after transfer.";
-            _logger.LogWarning("Apple download verification failed for {QueueUuid}: {OutputPath}", DeezSpoTag.Core.Security.LogSanitizer.OneLine(next.QueueUuid), DeezSpoTag.Core.Security.LogSanitizer.OneLine(outputPath));
-            await DownloadLifecycleCheckpoint.PersistFinalizationFailureAsync(
+            return;
+        }
+
+        if (!await ValidateFinalAudioOutputAsync(next, queueContext.Payload, outputPath, itemToken))
+        {
+            return;
+        }
+
+        await MarkQueueItemCompletedAsync(next.QueueUuid, queueContext.Payload, itemToken);
+    }
+
+    private async Task<bool> TryPersistOutputMetadataAsync(
+        DownloadQueueItem next,
+        QueueInitializationContext queueContext,
+        string outputPath,
+        CancellationToken itemToken)
+    {
+        if (await PersistOutputMetadataIfPresentAsync(next.QueueUuid, queueContext.Payload, outputPath, itemToken))
+        {
+            return true;
+        }
+
+        const string verificationError = "Downloaded file missing or empty after transfer.";
+        _logger.LogWarning("Apple download verification failed for {QueueUuid}: {OutputPath}", DeezSpoTag.Core.Security.LogSanitizer.OneLine(next.QueueUuid), DeezSpoTag.Core.Security.LogSanitizer.OneLine(outputPath));
+        await DownloadLifecycleCheckpoint.PersistFinalizationFailureAsync(
+            new DownloadLifecycleCheckpoint.DownloadFinalizationFailureContext(
                 _queueRepository,
                 _retryScheduler,
                 _deezspotagListener,
@@ -233,18 +261,9 @@ public sealed class AppleEngineProcessor : IQueueEngineProcessor
                 new DownloadFinalizationException(
                     DownloadFinalizationStage.FinalVerification,
                     "Audio downloaded; final verification will be retried.",
-                    new InvalidOperationException(verificationError)),
-                CancellationToken.None);
-            return queueContext;
-        }
-
-        if (!await ValidateFinalAudioOutputAsync(next, queueContext.Payload, outputPath, stoppingToken, itemToken))
-        {
-            return queueContext;
-        }
-
-        await MarkQueueItemCompletedAsync(next.QueueUuid, queueContext.Payload, itemToken);
-        return queueContext;
+                    new InvalidOperationException(verificationError))),
+            CancellationToken.None);
+        return false;
     }
 
     private async Task<bool> TryFinalizeAcquiredAudioAsync(
@@ -267,13 +286,14 @@ public sealed class AppleEngineProcessor : IQueueEngineProcessor
         catch (DownloadFinalizationException ex)
         {
             await DownloadLifecycleCheckpoint.PersistFinalizationFailureAsync(
-                _queueRepository,
-                _retryScheduler,
-                _deezspotagListener,
-                queueUuid,
-                EngineName,
-                queueContext.Payload,
-                ex,
+                new DownloadLifecycleCheckpoint.DownloadFinalizationFailureContext(
+                    _queueRepository,
+                    _retryScheduler,
+                    _deezspotagListener,
+                    queueUuid,
+                    EngineName,
+                    queueContext.Payload,
+                    ex),
                 CancellationToken.None);
             return false;
         }
@@ -294,7 +314,7 @@ public sealed class AppleEngineProcessor : IQueueEngineProcessor
             return;
         }
 
-        await HandleCanceledQueueItemAsync(next.QueueUuid);
+        await HandleCanceledQueueItemAsync(next, queueContext);
     }
 
     private async Task HandleQueueItemFailureAsync(
@@ -407,7 +427,6 @@ public sealed class AppleEngineProcessor : IQueueEngineProcessor
             _logger,
             itemToken);
         var trackContext = await BuildTrackContextAsync(
-            next.QueueUuid,
             queueContext.Payload,
             queueContext.Settings,
             queueContext.ResolvedDownloadTagSource,
@@ -438,7 +457,6 @@ public sealed class AppleEngineProcessor : IQueueEngineProcessor
     }
 
     private async Task<EngineAudioPostDownloadHelper.EngineTrackContext?> BuildTrackContextAsync(
-        string queueUuid,
         AppleQueueItem payload,
         DeezSpoTagSettings settings,
         string? resolvedDownloadTagSource,
@@ -775,7 +793,6 @@ public sealed class AppleEngineProcessor : IQueueEngineProcessor
         DownloadQueueItem next,
         AppleQueueItem payload,
         string outputPath,
-        CancellationToken stoppingToken,
         CancellationToken itemToken)
     {
         if (IsVideoPayload(payload))
@@ -802,16 +819,17 @@ public sealed class AppleEngineProcessor : IQueueEngineProcessor
             DeezSpoTag.Core.Security.LogSanitizer.OneLine(outputPath),
             DeezSpoTag.Core.Security.LogSanitizer.OneLine(validation.Message));
         await DownloadLifecycleCheckpoint.PersistFinalizationFailureAsync(
-            _queueRepository,
-            _retryScheduler,
-            _deezspotagListener,
-            next.QueueUuid,
-            EngineName,
-            payload,
-            new DownloadFinalizationException(
-                DownloadFinalizationStage.FinalVerification,
-                "Audio downloaded; final verification will be retried.",
-                new InvalidOperationException(validation.Message)),
+            new DownloadLifecycleCheckpoint.DownloadFinalizationFailureContext(
+                _queueRepository,
+                _retryScheduler,
+                _deezspotagListener,
+                next.QueueUuid,
+                EngineName,
+                payload,
+                new DownloadFinalizationException(
+                    DownloadFinalizationStage.FinalVerification,
+                    "Audio downloaded; final verification will be retried.",
+                    new InvalidOperationException(validation.Message))),
             CancellationToken.None);
         return false;
     }
@@ -838,37 +856,20 @@ public sealed class AppleEngineProcessor : IQueueEngineProcessor
         await _retryScheduler.ClearAsync(queueUuid, itemToken);
     }
 
-    private async Task HandleCanceledQueueItemAsync(string queueUuid)
+    private async Task HandleCanceledQueueItemAsync(DownloadQueueItem next, QueueInitializationContext? queueContext)
     {
-        ClearPrefetchGate(queueUuid);
-        var current = await _queueRepository.GetByUuidAsync(queueUuid, CancellationToken.None);
-        var status = current?.Status ?? CancelledStatus;
-        if (status is CompletedStatus or FailedStatus)
-        {
-            return;
-        }
-
-        if (_cancellationRegistry.WasUserPaused(queueUuid))
-        {
-            await _queueRepository.UpdateStatusAsync(queueUuid, PausedStatus, cancellationToken: CancellationToken.None);
-            _deezspotagListener.Send(UpdateQueueEvent, new { uuid = queueUuid, status = PausedStatus });
-            return;
-        }
-
-        if (_cancellationRegistry.WasUserCanceled(queueUuid))
-        {
-            await _queueRepository.UpdateStatusAsync(queueUuid, CanceledStatus, cancellationToken: CancellationToken.None);
-            _deezspotagListener.Send(UpdateQueueEvent, new { uuid = queueUuid, status = CanceledStatus });
-            return;
-        }
-
-        await _queueRepository.UpdateStatusAsync(queueUuid, CancelledStatus, "Cancelled", cancellationToken: CancellationToken.None);
-        await ScheduleRetryIfEligibleAsync(queueUuid, CancelledStatus, CancellationToken.None);
-    }
-
-    private static void ClearPrefetchGate(string queueUuid)
-    {
-        EngineAudioPostDownloadHelper.ClearPrefetchState(queueUuid);
+        var context = new EngineAudioPostDownloadHelper.CancellationHandlingContext(
+            _queueRepository,
+            _cancellationRegistry,
+            _deezspotagListener,
+            _retryScheduler,
+            EngineName,
+            _serviceProvider);
+        await EngineAudioPostDownloadHelper.HandleCancellationAsync(
+            next.QueueUuid,
+            queueContext?.Payload,
+            context,
+            CancellationToken.None);
     }
 
     private async Task ScheduleRetryIfEligibleAsync(
@@ -1191,11 +1192,6 @@ public sealed class AppleEngineProcessor : IQueueEngineProcessor
                 }
             }
         };
-    }
-
-    private static bool ShouldSaveLyrics(DeezSpoTagSettings settings)
-    {
-        return LyricsSettingsPolicy.CanFetchLyrics(settings);
     }
 
 }

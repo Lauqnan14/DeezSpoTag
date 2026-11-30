@@ -296,8 +296,15 @@ public sealed class BoomplayClassificationMetadataTest
     // GetPlaylistAsync_ReplaysSavedBoomplaySessionForWebSnapshot removed: the web-page
     // snapshot flow was replaced by the mobile-API path (getMusicsByColID), which needs no
     // Cloudflare session for numeric playlist IDs.
-    [Fact]
-    public async Task ValidateSessionAsync_ClassifiesCloudflareChallenge()
+    [Theory]
+    [InlineData(System.Net.HttpStatusCode.Forbidden, null, "ordinary body")]
+    [InlineData(System.Net.HttpStatusCode.OK, "challenge", "ordinary body")]
+    [InlineData(System.Net.HttpStatusCode.OK, null, "<title>Just a moment...</title>")]
+    [InlineData(System.Net.HttpStatusCode.OK, null, "<script src='/cdn-cgi/challenge-platform/x'></script>")]
+    public async Task ValidateSessionAsync_ClassifiesEachCloudflareMarkerIndependently(
+        System.Net.HttpStatusCode status,
+        string? mitigation,
+        string body)
     {
         var root = Path.Join(Path.GetTempPath(), $"deezspotag-boomplay-challenge-{Guid.NewGuid():N}");
         Directory.CreateDirectory(root);
@@ -310,11 +317,14 @@ public sealed class BoomplayClassificationMetadataTest
                 DataProtectionProvider.Create(new DirectoryInfo(Path.Join(root, "keys"))));
             using var httpClientFactory = new ResponseHttpClientFactory(_ =>
             {
-                var response = new HttpResponseMessage(System.Net.HttpStatusCode.Forbidden)
+                var response = new HttpResponseMessage(status)
                 {
-                    Content = new StringContent("<html><title>Just a moment...</title></html>")
+                    Content = new StringContent(body)
                 };
-                response.Headers.TryAddWithoutValidation("cf-mitigated", "challenge");
+                if (mitigation is not null)
+                {
+                    response.Headers.TryAddWithoutValidation("cf-mitigated", mitigation);
+                }
                 return response;
             });
             var service = new BoomplayMetadataService(

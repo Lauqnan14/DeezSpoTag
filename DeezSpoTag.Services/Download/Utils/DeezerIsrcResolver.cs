@@ -23,7 +23,7 @@ public sealed class DeezerIsrcResolver
 
         try
         {
-            var track = await _deezerApi.GetTrackAsync(deezerTrackId);
+            var track = await _deezerApi.GetTrackAsync(deezerTrackId, cancellationToken);
             var isrc = track.Isrc;
             return string.IsNullOrWhiteSpace(isrc) ? null : isrc.Trim();
         }
@@ -54,14 +54,15 @@ public sealed class DeezerIsrcResolver
                 artist.Trim(),
                 title.Trim(),
                 album?.Trim() ?? string.Empty,
-                durationMs);
+                durationMs,
+                cancellationToken);
 
             if (string.IsNullOrWhiteSpace(trackId) || trackId == "0")
             {
                 return null;
             }
 
-            var track = await _deezerApi.GetTrackAsync(trackId);
+            var track = await _deezerApi.GetTrackAsync(trackId, cancellationToken);
             var isrc = track.Isrc;
             return string.IsNullOrWhiteSpace(isrc) ? null : isrc.Trim();
         }

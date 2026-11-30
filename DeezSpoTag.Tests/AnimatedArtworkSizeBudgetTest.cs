@@ -101,7 +101,7 @@ public sealed class AnimatedArtworkSizeBudgetTest
         Assert.Contains("AnimatedArtworkIntermediateCrf", source, StringComparison.Ordinal);
         Assert.Contains("AnimatedArtworkMaxIntermediateEntries", source, StringComparison.Ordinal);
         // The intermediate is built once per source and shared across probe formats.
-        Assert.Contains("TryGetAnimatedArtworkIntermediate(inputUrl)", source, StringComparison.Ordinal);
+        Assert.Contains("TryGetAnimatedArtworkIntermediate(_inputUrl)", source, StringComparison.Ordinal);
     }
 
     [Fact]

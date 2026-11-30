@@ -159,12 +159,6 @@ public sealed class SoundCloudHlsDownloader
         {
             throw;
         }
-        catch
-        {
-            // Nothing is written to the destination on failure. A file that is not a complete download must
-            // not sit where the pipeline looks for one, and must not overwrite what was already there.
-            throw;
-        }
         finally
         {
             TryDeleteDirectory(segmentDirectory);
@@ -186,60 +180,14 @@ public sealed class SoundCloudHlsDownloader
     ///     Assembled through a partial file and moved into place, so the destination is only written once every
     ///     byte is present. A failure during the merge leaves the destination untouched.
     /// </remarks>
-    private static async Task MergeSegmentsInOrderAsync(
+    private static Task MergeSegmentsInOrderAsync(
         IReadOnlyList<string> segmentPaths,
         string outputPath,
         CancellationToken cancellationToken)
-    {
-        var partialPath = outputPath + ".partial";
-        DownloadFileUtilities.TryDeleteFile(partialPath);
+        => SegmentFileAssembler.MergeSegmentsAsync(
+            segmentPaths, outputPath, "A required SoundCloud HLS segment is missing or empty.", "SoundCloud HLS assembly produced a zero-byte file.", cancellationToken);
 
-        try
-        {
-            await using (var output = new FileStream(
-                partialPath,
-                FileMode.CreateNew,
-                FileAccess.Write,
-                FileShare.None,
-                bufferSize: 81920,
-                useAsync: true))
-            {
-                foreach (var segmentPath in segmentPaths)
-                {
-                    var segmentInfo = new FileInfo(segmentPath);
-                    if (!segmentInfo.Exists || segmentInfo.Length <= 0)
-                    {
-                        throw new InvalidDataException("A required SoundCloud HLS segment is missing or empty.");
-                    }
-
-                    await using var input = new FileStream(
-                        segmentPath,
-                        FileMode.Open,
-                        FileAccess.Read,
-                        FileShare.Read,
-                        bufferSize: 81920,
-                        useAsync: true);
-                    await input.CopyToAsync(output, cancellationToken).ConfigureAwait(false);
-                }
-
-                await output.FlushAsync(cancellationToken).ConfigureAwait(false);
-            }
-
-            if (new FileInfo(partialPath).Length <= 0)
-            {
-                throw new InvalidDataException("SoundCloud HLS assembly produced a zero-byte file.");
-            }
-
-            IOFile.Move(partialPath, outputPath, overwrite: true);
-        }
-        catch
-        {
-            DownloadFileUtilities.TryDeleteFile(partialPath);
-            throw;
-        }
-    }
-
-    private async Task<string> ReadTextAsync(HttpClient client, string url, CancellationToken cancellationToken)
+    private static async Task<string> ReadTextAsync(HttpClient client, string url, CancellationToken cancellationToken)
     {
         using var response = await client
             .GetAsync(url, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
@@ -324,7 +272,7 @@ public sealed class SoundCloudHlsDownloader
     ///     Cached because a playlist commonly rotates between two or three keys across dozens of segments.
     ///     Fetching each key once per segment would multiply the request count for no benefit.
     /// </remarks>
-    private async Task<byte[]> ResolveKeyAsync(
+    private static async Task<byte[]> ResolveKeyAsync(
         HttpClient client,
         SoundCloudHlsKey key,
         Dictionary<string, byte[]> cache,

@@ -19,6 +19,10 @@ public interface ITidalCredentialProvider
 public interface ITidalAccessTokenProvider
 {
     Task<string> GetAccessTokenAsync(CancellationToken cancellationToken);
+    Task<string> GetCatalogAccessTokenAsync(CancellationToken cancellationToken)
+        => GetAccessTokenAsync(cancellationToken);
+    Task<bool> RefreshRejectedTokenAsync(string rejectedToken, CancellationToken cancellationToken)
+        => Task.FromResult(false);
     Task<string> GetCountryCodeAsync(CancellationToken cancellationToken);
     Task<bool> HasAuthenticatedSessionAsync(CancellationToken cancellationToken);
     Task<bool> ValidateCredentialsAsync(CancellationToken cancellationToken);
