@@ -53,58 +53,36 @@ public sealed class AnchorDjStrategy : IMelodayDjStrategy
 
     public const double CorroborationCap = 0.3d;
 
+    private const string AnchorNoTracksDiagnostic = "This DJ was asked for no tracks.";
+    private const string AnchorNoCandidatesDiagnostic = "No tracks were available to choose from.";
+    private const string AnchorNoSeedsDiagnostic = "None of this DJ's seeds are in the library, so there is nothing to anchor to.";
+    private const string AnchorCoverageDiagnostic = "Only {0:0.#}% of the candidate tracks have sonic embeddings, so this set was chosen from a smaller pool than intended.";
+
     public string Strategy => StrategyId;
 
     public DjStrategyResult BuildPlaylist(DjStrategyRequest request)
     {
-        ArgumentNullException.ThrowIfNull(request);
-
-        var trackCount = Math.Max(0, request.TrackCount);
+        var prepared = DjStrategySetup.Prepare(
+            request,
+            request.SonicCoveragePercent < LowCoveragePercent,
+            AnchorCoverageDiagnostic);
+        var trackCount = prepared.TrackCount;
         if (trackCount == 0)
         {
-            return new DjStrategyResult
-            {
-                Candidates = Array.Empty<DjCandidate>(),
-                Diagnostics = new[] { "This DJ was asked for no tracks." },
-            };
+            return DjStrategySetup.Failure(AnchorNoTracksDiagnostic);
         }
-
-        var candidatePool = new HashSet<long>(request.CandidateTrackIds ?? Array.Empty<long>());
+        var candidatePool = prepared.CandidatePool;
         if (candidatePool.Count == 0)
         {
-            return new DjStrategyResult
-            {
-                Candidates = Array.Empty<DjCandidate>(),
-                Diagnostics = new[] { "No tracks were available to choose from." },
-            };
+            return DjStrategySetup.Failure(AnchorNoCandidatesDiagnostic);
         }
-
-        var requestedSeeds = request.Seeds ?? Array.Empty<DjSeed>();
-        var seeds = requestedSeeds
-            .Select(seed => seed.TrackId)
-            .Where(candidatePool.Contains)
-            .ToHashSet();
-
+        var requestedSeeds = prepared.RequestedSeeds;
+        var seeds = prepared.Seeds;
         if (seeds.Count == 0)
         {
-            // Without a seed there is nothing to anchor to. Returning the
-            // best-scoring tracks anyway would produce a plausible playlist with no
-            // relationship to the DJ that was asked for.
-            return new DjStrategyResult
-            {
-                Candidates = Array.Empty<DjCandidate>(),
-                Diagnostics = new[] { "None of this DJ's seeds are in the library, so there is nothing to anchor to." },
-            };
+            return DjStrategySetup.Failure(AnchorNoSeedsDiagnostic);
         }
-
-        var diagnostics = new List<string>();
-        if (request.SonicCoveragePercent < LowCoveragePercent)
-        {
-            diagnostics.Add(string.Format(
-                CultureInfo.InvariantCulture,
-                "Only {0:0.#}% of the candidate tracks have sonic embeddings, so this set was chosen from a smaller pool than intended.",
-                request.SonicCoveragePercent));
-        }
+        var diagnostics = prepared.Diagnostics;
 
         var weights = NormalizedSeedWeights(seeds, requestedSeeds);
         var affinities = request.SeedAffinities ?? new Dictionary<long, IReadOnlyDictionary<long, double>>();

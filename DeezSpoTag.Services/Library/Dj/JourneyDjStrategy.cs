@@ -65,33 +65,37 @@ public sealed class JourneyDjStrategy : IMelodayDjStrategy
     /// </summary>
     public const double LegPreferenceMargin = 0.05d;
 
+    private const string JourneyNoTracksDiagnostic = "This DJ was asked for no tracks.";
+    private const string JourneyNoCandidatesDiagnostic = "No tracks were available to choose from.";
+    private const string JourneyNoSeedsDiagnostic = "None of this DJ's seeds are in the library, so there is no arc to follow.";
+    private const string JourneyCoverageDiagnostic = "Only {0:0.#}% of the candidate tracks have sonic embeddings, so this arc was chosen from a smaller pool than intended.";
+
     public string Strategy => StrategyId;
 
     public DjStrategyResult BuildPlaylist(DjStrategyRequest request)
     {
-        ArgumentNullException.ThrowIfNull(request);
-
-        var trackCount = Math.Max(0, request.TrackCount);
+        var prepared = DjStrategySetup.Prepare(
+            request,
+            request.SonicCoveragePercent < LowCoveragePercent,
+            JourneyCoverageDiagnostic);
+        var trackCount = prepared.TrackCount;
         if (trackCount == 0)
         {
-            return new DjStrategyResult
-            {
-                Candidates = Array.Empty<DjCandidate>(),
-                Diagnostics = new[] { "This DJ was asked for no tracks." },
-            };
+            return DjStrategySetup.Failure(JourneyNoTracksDiagnostic);
         }
-
-        var candidatePool = new HashSet<long>(request.CandidateTrackIds ?? Array.Empty<long>());
+        var candidatePool = prepared.CandidatePool;
         if (candidatePool.Count == 0)
         {
-            return new DjStrategyResult
-            {
-                Candidates = Array.Empty<DjCandidate>(),
-                Diagnostics = new[] { "No tracks were available to choose from." },
-            };
+            return DjStrategySetup.Failure(JourneyNoCandidatesDiagnostic);
         }
+        var requestedSeeds = prepared.RequestedSeeds;
+        var seeds = prepared.Seeds;
+        if (seeds.Count == 0)
+        {
+            return DjStrategySetup.Failure(JourneyNoSeedsDiagnostic);
+        }
+        var diagnostics = prepared.Diagnostics;
 
-        var requestedSeeds = request.Seeds ?? Array.Empty<DjSeed>();
         // Distinct before ordering: a definition reloaded twice could list a landmark
         // twice, and placing it twice would spend two slots of a short arc on the
         // same track and give that leg two identical ends.
@@ -105,26 +109,11 @@ public sealed class JourneyDjStrategy : IMelodayDjStrategy
 
         if (landmarks.Count == 0)
         {
-            return new DjStrategyResult
-            {
-                Candidates = Array.Empty<DjCandidate>(),
-                Diagnostics = new[] { "None of this DJ's seeds are in the library, so there is no arc to follow." },
-            };
-        }
-
-        var diagnostics = new List<string>();
-        if (request.SonicCoveragePercent < LowCoveragePercent)
-        {
-            diagnostics.Add(string.Format(
-                CultureInfo.InvariantCulture,
-                "Only {0:0.#}% of the candidate tracks have sonic embeddings, so this arc was chosen from a smaller pool than intended.",
-                request.SonicCoveragePercent));
+            return DjStrategySetup.Failure(JourneyNoSeedsDiagnostic);
         }
 
         var ordered = new List<DjCandidate>(Math.Min(trackCount, candidatePool.Count));
 
-        // A single landmark is not an arc. It still plays, but says so rather than
-        // implying a journey it did not make.
         var landmarkCount = Math.Min(landmarks.Count, trackCount);
         var legs = BuildLegs(landmarks.Take(landmarkCount).ToList());
         if (legs.Count == 0)
