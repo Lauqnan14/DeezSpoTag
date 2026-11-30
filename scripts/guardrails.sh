@@ -269,6 +269,34 @@ if [[ "$MODE" == "changed" ]]; then
         add_tests_matching '^(NavidromeIdentityReconciliation|LibraryScanTriggerGuardrail|LibraryRepositoryCoverage|PlaylistSyncReadiness)Test$' ;;
       DeezSpoTag.Web/wwwroot/js/library-apple-extras.js)
         add_tests_matching '^(LibraryScanTriggerGuardrail|SecurityHardeningGuardrail)Test$' ;;
+      DeezSpoTag.API/Program.cs|DeezSpoTag.Workers/Program.cs)
+        add_tests_matching '^(StartupBackgroundWorkGuardrail|AppVersionChannel|PublishingWorkflowGuardrail)Test$' ;;
+      DeezSpoTag.Core/Utils/GenreSpellingConventions.cs)
+        add_tests_matching '^(GenrePreferredSpellingWriter|GenreDisplaySpelling|GenreVocabularyEdit)Test$' ;;
+      DeezSpoTag.Core/Utils/GenreTagFieldNames.cs)
+        add_tests_matching '^(GenreSemanticTagIo|AutoTagGenreOrderPreservation|GenreNormalizationParity)Test$' ;;
+      DeezSpoTag.Core/Utils/GenreValueTokenizer.cs)
+        add_tests_matching '^(GenreNormalizationConsolidation|GenreResearchFinding|GenreTaxonomyIntegrity)Test$' ;;
+      DeezSpoTag.Services/Download/DownloadSourceCatalog.cs)
+        add_tests_matching '^(DownloadIntentFallbackParity|DownloadQualityOrderMonotonicity|DownloadExecutionPlan)Test$' ;;
+      DeezSpoTag.Services/Download/TrackDownloader.cs)
+        add_tests_matching '^(TrackDownloaderEmbeddedCoverPath|TrackDownloaderMetadataMerge|DownloadEngineArtworkHelper)Test$' ;;
+      DeezSpoTag.Web/Controllers/ArtistController.cs)
+        add_tests_matching '^(ArtistMetadataAliasLookup|LibraryArtistCatalogueBrowser|ArtistMetadataAutomationResilience)Test$' ;;
+      DeezSpoTag.Web/Properties/AssemblyInfo.cs)
+        add_tests_matching '^(AppVersionChannel|PublishingWorkflowGuardrail)Test$' ;;
+      DeezSpoTag.Web/Services/Audiomack/AudiomackTaxonomy.cs)
+        add_tests_matching '^(AudiomackPlatform|AudiomackArtistLocation|ArtistMetadataAliasLookup)Test$' ;;
+      DeezSpoTag.Web/wwwroot/css/settings.css)
+        add_tests_matching '^(AssetUrlGuardrail|PublishingWorkflowGuardrail)Test$' ;;
+      DeezSpoTag.Web/wwwroot/css/site.css)
+        add_tests_matching '^(AssetUrlGuardrail|PwaInstallSupportGuardrail)Test$' ;;
+      DeezSpoTag.Web/wwwroot/js/library-track-analysis-page.js)
+        add_tests_matching '^(TrackAnalysisBackgroundServiceGuardrail|TrackAnalysisRepositoryOrdering|AssetUrlGuardrail)Test$' ;;
+      scripts/genre/clean_association_research.py|scripts/genre/clean_findings.py)
+        add_tests_matching '^(GenreResearchFinding|GenreNormalizationConsolidation)Test$' ;;
+      scripts/genre/import_research_findings.py)
+        add_tests_matching '^(GenreResearchFinding|GenreTaxonomyResearchV170Import)Test$' ;;
       *Amazon*) add_tests_matching '^(Amazon|DownloadIntentFallbackParity|EngineFallbackCoordinator)' ;;
       *YouTube*) add_tests_matching '^(YouTube|FavoritesProvider|PublicDownloadProviderBoundary)' ;;
       *Apple*Browse*|*AppleMusicCatalog*|*AppleCatalogJson*) add_tests_matching '^(AppleBrowse|ApplePlaylistPagination|AppleTracklistNativePlayback)' ;;
