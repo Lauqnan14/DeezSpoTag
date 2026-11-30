@@ -38,6 +38,8 @@ public sealed class AppleLyricsLookupBudgetTest
         public TimeSpan AccountDelay = TimeSpan.Zero;
         public bool StallBody;
         public bool LineThenStall;
+        public DateTimeOffset? FirstLyricsResponseAt;
+        public DateTimeOffset? StalledRequestCanceledAt;
 
         public void EnqueueLyricsResponse(Func<HttpResponseMessage> response) => _nextLyricsResponse = response;
 
@@ -58,11 +60,19 @@ public sealed class AppleLyricsLookupBudgetTest
                 };
             }
 
-            Interlocked.Increment(ref LyricsRequests);
-            if (StallBody || (LineThenStall && LyricsRequests > 1))
-                return new HttpResponseMessage(System.Net.HttpStatusCode.OK) { Content = new StreamContent(new StalledStream()) };
-            if (LineThenStall) return new HttpResponseMessage(System.Net.HttpStatusCode.OK)
-            { Content = new StringContent("{\"data\":[{\"attributes\":{\"ttml\":" + System.Text.Json.JsonSerializer.Serialize(WordTtml.Replace("itunes:timing=\"Word\"", "itunes:timing=\"Line\"").Replace("<span begin=\"0.000\" end=\"5.000\">Line</span>", "Line")) + "}}]}") };
+            var lyricsRequest = Interlocked.Increment(ref LyricsRequests);
+            if (StallBody || (LineThenStall && lyricsRequest > 1))
+                return new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+                {
+                    Content = new StreamContent(new StalledStream(
+                        () => StalledRequestCanceledAt = DateTimeOffset.UtcNow))
+                };
+            if (LineThenStall)
+            {
+                FirstLyricsResponseAt = DateTimeOffset.UtcNow;
+                return new HttpResponseMessage(System.Net.HttpStatusCode.OK)
+                { Content = new StringContent("{\"data\":[{\"attributes\":{\"ttml\":" + System.Text.Json.JsonSerializer.Serialize(WordTtml.Replace("itunes:timing=\"Word\"", "itunes:timing=\"Line\"").Replace("<span begin=\"0.000\" end=\"5.000\">Line</span>", "Line")) + "}}]}") };
+            }
                         if (_nextLyricsResponse is null)
             {
                 return new HttpResponseMessage(System.Net.HttpStatusCode.OK)
@@ -147,7 +157,16 @@ public sealed class AppleLyricsLookupBudgetTest
         {
             var (service, handler) = CreateService(directory);
             handler.LineThenStall = true;
+            var started = DateTimeOffset.UtcNow;
             var result = await ResolveAsync(service, TimeSpan.FromMilliseconds(800), TimeSpan.FromMilliseconds(200));
+            var elapsed = DateTimeOffset.UtcNow - started;
+
+            Assert.NotNull(handler.FirstLyricsResponseAt);
+            Assert.NotNull(handler.StalledRequestCanceledAt);
+            Assert.True(handler.StalledRequestCanceledAt > handler.FirstLyricsResponseAt,
+                "The completed candidate must precede the stalled request's cancellation.");
+            Assert.True(elapsed < TimeSpan.FromSeconds(2),
+                $"The lookup must return within its shared deadline; elapsed={elapsed}.");
             Assert.True(result.IsLoaded(), "Successfully resolved candidates must be retained despite the deadline.");
             Assert.False(AppleLyricsService.IsWordSyncedTtml(result.TtmlLyrics));
             Assert.True(handler.LyricsRequests >= 2);
@@ -228,7 +247,30 @@ public sealed class AppleLyricsLookupBudgetTest
         finally { System.IO.Directory.Delete(directory, true); }
     }
 
-    private sealed class StalledStream : System.IO.Stream
+    [Fact]
+    public async Task CallerCancellationPropagatesInsteadOfReturningADeadlineError()
+    {
+        var directory = System.IO.Directory.CreateTempSubdirectory("apple-lyrics-caller-cancel-").FullName;
+        try
+        {
+            var (service, handler) = CreateService(directory);
+            handler.LineThenStall = true;
+            using var caller = new CancellationTokenSource();
+            caller.Cancel();
+
+            var settings = new DeezSpoTagSettings { SynthesizeLrcFromTtml = true, LrcType = "syllable-lyrics,lyrics", AppleMusic = new AppleMusicSettings { MediaUserToken = MediaUserToken, Storefront = "us" } };
+            var method = typeof(AppleLyricsService).GetMethod("ResolveLyricsCoreAsync",
+                BindingFlags.Instance | BindingFlags.NonPublic)!;
+            var task = (Task<LyricsBase>)method.Invoke(service,
+                ["song-1", settings, CancellationToken.None, TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(1), caller.Token])!;
+
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => task);
+            Assert.NotNull(handler.FirstLyricsResponseAt);
+        }
+        finally { System.IO.Directory.Delete(directory, true); }
+    }
+
+    private sealed class StalledStream(Action? onCancel) : System.IO.Stream
     {
         public override bool CanRead => true;
         public override bool CanSeek => false;
@@ -242,7 +284,16 @@ public sealed class AppleLyricsLookupBudgetTest
         public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
         public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
         {
-            await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+            try
+            {
+                await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+            }
+            catch (OperationCanceledException)
+            {
+                onCancel?.Invoke();
+                throw;
+            }
+
             return 0;
         }
         public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
