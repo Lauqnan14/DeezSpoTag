@@ -948,7 +948,7 @@ public sealed class DownloadOrchestrationService : BackgroundService, IDownloadQ
         {
             _toastEvents.Send("summaryToast", GroupedToastSummaryBuilder.ToSignalR(summary));
         }
-        catch (Exception ex)
+        catch (Exception ex) when (DeezSpoTag.Core.Diagnostics.ExpectedExceptionPolicy.IsRecoverable(ex))
         {
             _logger.LogDebug(ex, "Failed publishing download failure summary toast.");
         }

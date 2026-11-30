@@ -307,7 +307,7 @@ public sealed class NotificationService : BackgroundService, INotificationSink
                 }
             });
         }
-        catch (Exception ex)
+        catch (Exception ex) when (DeezSpoTag.Core.Diagnostics.ExpectedExceptionPolicy.IsRecoverable(ex))
         {
             _logger.LogDebug(ex, "Failed pushing a grouped public API toast.");
         }
@@ -413,7 +413,7 @@ public sealed class NotificationService : BackgroundService, INotificationSink
                     unreadCount = added.UnreadCount
                 });
             }
-            catch (Exception ex)
+            catch (Exception ex) when (DeezSpoTag.Core.Diagnostics.ExpectedExceptionPolicy.IsRecoverable(ex))
             {
                 _logger.LogDebug(ex, "Failed pushing in-app notification.");
             }
@@ -501,7 +501,7 @@ public sealed class NotificationService : BackgroundService, INotificationSink
                 catch (OperationCanceledException) when (timer.IsCancellationRequested && !stoppingToken.IsCancellationRequested) { }
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }
-            catch (Exception ex)
+            catch (Exception ex) when (DeezSpoTag.Core.Diagnostics.ExpectedExceptionPolicy.IsRecoverable(ex))
             {
                 _logger.LogWarning("Could not read the next notification delivery time ({ErrorType}).", ex.GetType().Name);
                 await Task.Delay(TimeSpan.FromSeconds(2), _clock, stoppingToken).ConfigureAwait(false);

@@ -194,8 +194,8 @@ public sealed class HoldoutCorpusTest
             // A definitively different row rejects the recording. Whole-plan absence still
             // requires exhaustive native coverage, so incomplete pages correctly remain Failed.
             Assert.NotEqual(EngineLookupStatus.Resolved, status);
-            Assert.Contains(evidence.SelectMany(route => route.Candidates ?? []), value =>
-                value.Disposition == LookupCandidateDisposition.DefinitivelyDifferent);
+            Assert.True(evidence.SelectMany(route => route.Candidates ?? []).Any(value =>
+                value.Disposition == LookupCandidateDisposition.DefinitivelyDifferent), details);
         }
     }
 

@@ -1342,26 +1342,28 @@ public sealed class LibraryAlbumMergeService
             return;
         }
 
-        _ = Task.Run(async () =>
-        {
-            try
-            {
-                foreach (var manifest in EnumeratePendingEnhancementManifests())
-                {
-                    if (!manifest.EnhancementJobIds.Contains(job.Id, StringComparer.OrdinalIgnoreCase)
-                        || !AllEnhancementJobsCompleted(manifest))
-                    {
-                        continue;
-                    }
+        _ = ReconcileEnhancementCompletionAsync(job);
+    }
 
-                    await CompleteEnhancementAsync(manifest.OperationId, CancellationToken.None).ConfigureAwait(false);
-                }
-            }
-            catch (Exception ex) when (ex is not OperationCanceledException)
+    private async Task ReconcileEnhancementCompletionAsync(AutoTagJob job)
+    {
+        try
+        {
+            foreach (var manifest in EnumeratePendingEnhancementManifests())
             {
-                _logger.LogDebug(ex, "Album merge completion could not be reconciled after job {JobId}.", job.Id);
+                if (!manifest.EnhancementJobIds.Contains(job.Id, StringComparer.OrdinalIgnoreCase)
+                    || !AllEnhancementJobsCompleted(manifest))
+                {
+                    continue;
+                }
+
+                await CompleteEnhancementAsync(manifest.OperationId, CancellationToken.None).ConfigureAwait(false);
             }
-        });
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogDebug(ex, "Album merge completion could not be reconciled after job {JobId}.", job.Id);
+        }
     }
 
     private IReadOnlyList<MergeManifest> EnumeratePendingEnhancementManifests()
@@ -2181,7 +2183,7 @@ AND NOT EXISTS (SELECT 1 FROM track t JOIN track_local tl ON tl.track_id=t.id
             await transaction.RollbackAsync(CancellationToken.None);
             throw;
         }
-        catch (Exception ex)
+        catch (Exception ex) when (DeezSpoTag.Core.Diagnostics.ExpectedExceptionPolicy.IsRecoverable(ex))
         {
             await transaction.RollbackAsync(CancellationToken.None);
             errors.Add($"Library index update failed: {ex.Message}");

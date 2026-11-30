@@ -1335,7 +1335,7 @@ public sealed class WatchlistRunCoordinator : BackgroundService
             _lastWatchlistSummaryId = summary.Id;
             _toastEvents.Send("summaryToast", GroupedToastSummaryBuilder.ToSignalR(summary));
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ExpectedExceptionPolicy.IsRecoverable(ex))
         {
             _logger.LogDebug(ex, "Failed publishing watchlist run summary toast.");
         }

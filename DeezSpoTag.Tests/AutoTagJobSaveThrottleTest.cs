@@ -88,8 +88,8 @@ public sealed class AutoTagJobSaveThrottleTest
 
         foreach (var methodName in new[]
                  {
-                     "private void FinalizeStageExecution(AutoTagJob job, bool success)",
-                     "private void HandleRunJobCanceled(AutoTagJob job)"
+                     "private async ValueTask FinalizeStageExecution(AutoTagJob job, bool success)",
+                     "private async ValueTask HandleRunJobCanceled(AutoTagJob job)"
                  })
         {
             var body = ExtractMethodBody(source, methodName);

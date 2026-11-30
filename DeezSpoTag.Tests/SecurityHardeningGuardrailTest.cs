@@ -175,6 +175,10 @@ public sealed class SecurityHardeningGuardrailTest
     ///         <item>ShazamRecognitionService.cs - a ported recognizer and one discovery lookup on a synchronous entry point.</item>
     ///         <item>SoulseekConnectionService.cs - a lock deliberately held across a region, never across the network call.</item>
     ///         <item>The remaining four are tests reading a value their own synchronous assertion needs.</item>
+    ///         <item>AmazonAcquisitionRootCauseTest.cs - builds a synchronous reflection argument for a non-async helper.</item>
+    ///         <item>LibraryAlbumMergeTest.cs - synchronous journal and sqlite setup helpers for xUnit facts.</item>
+    ///         <item>QueueArtworkRetentionTest.cs - synchronous repository setup helpers returning seeded queue rows.</item>
+    ///         <item>SpotifyHomeFeedMvcActivationTest.cs - reads a buffered response body inside a synchronous assertion helper.</item>
     ///     </list>
     ///     A new entry should come with its reason here rather than being added silently, and anything
     ///     not listed must be made async.
@@ -182,10 +186,14 @@ public sealed class SecurityHardeningGuardrailTest
 
     private static readonly string[] BlockingWaitAllowlist =
     {
+        "AmazonAcquisitionRootCauseTest.cs",
+        "LibraryAlbumMergeTest.cs",
         "LibraryConfigStore.cs",
+        "QueueArtworkRetentionTest.cs",
         "ShazamRecognitionService.cs",
         "SoulseekConnectionService.cs",
-        "SoulseekConnectionServiceTest.cs"
+        "SoulseekConnectionServiceTest.cs",
+        "SpotifyHomeFeedMvcActivationTest.cs"
     };
 
     /// <summary>
@@ -205,6 +213,8 @@ public sealed class SecurityHardeningGuardrailTest
     ///         RecommendationCacheServingTest holds a SQLite writer transaction on the test thread
     ///         and runs the cached display read on another thread so the read can be observed
     ///         while that lock is held. The test awaits the read with a timeout.
+    ///         NotificationWebhookOutboxTest starts two competing delivery claims from separate
+    ///         store instances and awaits both through Task.WhenAll to exercise concurrency.
     ///     </para>
     ///     <para>
     ///         A new entry must carry its reason here rather than being added silently. Anything not
@@ -213,6 +223,7 @@ public sealed class SecurityHardeningGuardrailTest
     /// </remarks>
     private static readonly string[] DetachedWorkAllowlist =
     {
+        "NotificationWebhookOutboxTest.cs",
         "PlaylistPlatformSnapshotTest.cs",
         "RecommendationCacheServingTest.cs",
         "SoulseekApiController.cs",
