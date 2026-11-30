@@ -284,6 +284,95 @@ public sealed class PlatformTrackIdentityResolverTest : IAsyncLifetime
         Assert.Empty(resolved);
     }
 
+
+    /// <summary>
+    /// The shared matching operation keeps the exact acceptance playlist sync already had:
+    /// the same fixtures resolve to the same accepted id, songs are tried first, and an
+    /// accepted song never invokes the video search.
+    /// </summary>
+    [Fact]
+    public async Task SharedYouTubeMatchOperation_KeepsSongFirstAcceptance()
+    {
+        var handler = new SearchHandler(_ => RowResponse());
+        var client = SearchClient(handler);
+        var source = new DeezSpoTag.Services.Matching.TrackMatchSource(
+            null, "Paranoid Android", "Radiohead", "OK Computer", 383_000);
+
+        var matched = await DeezSpoTag.Web.Services.PlatformTrackIdentityResolver
+            .ResolveMatchedYouTubeSongAsync(client, source, CancellationToken.None);
+
+        Assert.NotNull(matched);
+        Assert.Equal("abc123XYZ", matched.VideoId);
+        Assert.Equal(1, handler.Calls);
+    }
+
+    /// <summary>
+    /// A live cut, remix or wrong-artist row is rejected by the shared operation exactly as
+    /// the validator rejects it for every other platform.
+    /// </summary>
+    [Fact]
+    public async Task SharedYouTubeMatchOperation_RejectsADifferentRecording()
+    {
+        var handler = new SearchHandler(_ => RowResponse(title: "Karma Police"));
+        var client = SearchClient(handler);
+        var source = new DeezSpoTag.Services.Matching.TrackMatchSource(
+            null, "Paranoid Android", "Radiohead", "OK Computer", 383_000);
+
+        var matched = await DeezSpoTag.Web.Services.PlatformTrackIdentityResolver
+            .ResolveMatchedYouTubeSongAsync(client, source, CancellationToken.None);
+
+        Assert.Null(matched);
+    }
+
+    /// <summary>
+    /// Transport failures propagate out of the shared operation: they are operational
+    /// failures the caller records, never a clean completed-empty answer.
+    /// </summary>
+    [Fact]
+    public async Task SharedYouTubeMatchOperation_PropagatesTransportFailure()
+    {
+        var handler = new SearchHandler(_ => RowResponse(), HttpStatusCode.InternalServerError);
+        var client = SearchClient(handler);
+        var source = new DeezSpoTag.Services.Matching.TrackMatchSource(
+            null, "Paranoid Android", "Radiohead", "OK Computer", 383_000);
+
+        await Assert.ThrowsAnyAsync<Exception>(() =>
+            DeezSpoTag.Web.Services.PlatformTrackIdentityResolver
+                .ResolveMatchedYouTubeSongAsync(client, source, CancellationToken.None));
+    }
+
+    /// <summary>
+    /// Caller cancellation is rethrown by the shared operation, never converted into a
+    /// clean empty result.
+    /// </summary>
+    [Fact]
+    public async Task SharedYouTubeMatchOperation_PropagatesCallerCancellation()
+    {
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var client = new YouTubeMusicSearchClient(new HttpClient(new BlockingYouTubeHandler(() => release.TrySetResult()))
+            { Timeout = TimeSpan.FromSeconds(10) });
+        using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(150));
+        var source = new DeezSpoTag.Services.Matching.TrackMatchSource(
+            null, "Paranoid Android", "Radiohead", "OK Computer", 383_000);
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            DeezSpoTag.Web.Services.PlatformTrackIdentityResolver
+                .ResolveMatchedYouTubeSongAsync(client, source, cts.Token));
+        release.TrySetResult();
+    }
+
+    private sealed class BlockingYouTubeHandler(Action onBlocked) : HttpMessageHandler
+    {
+        protected override async Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            onBlocked();
+            await Task.Delay(Timeout.Infinite, cancellationToken);
+            return new HttpResponseMessage(HttpStatusCode.OK)
+                { Content = new StringContent(RowResponse(), Encoding.UTF8, "application/json") };
+        }
+    }
+
     // ------------------------------------------------------------------------ Apple
 
     private PlatformTrackIdentityResolver AppleResolver(

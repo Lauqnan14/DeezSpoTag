@@ -1,6 +1,11 @@
 using System;
 using System.IO;
 using System.Reflection;
+using System.Threading;
+using System.Threading.Tasks;
+using DeezSpoTag.Services.Download;
+using DeezSpoTag.Services.Download.Fallback;
+using DeezSpoTag.Services.Matching;
 using DeezSpoTag.Web.Controllers.Api;
 using Xunit;
 
@@ -55,6 +60,34 @@ public sealed class SpotifyIdResolverIdentityTest
         var result = method!.Invoke(null, [url]);
 
         Assert.Equal(expected, result);
+    }
+
+    [Fact]
+    public async Task DefaultTypedAdapter_LeavesLegacyNullUnansweredWithoutBlocking()
+    {
+        var source = new TrackMatchSource("USABC1234567", "Song", "Artist", null, 180000);
+
+        ISpotifyIdResolver resolver = new NullSpotifyIdResolver();
+        var lookup = await resolver.ResolveLookupAsync(source, CancellationToken.None);
+
+        Assert.Null(lookup.Value);
+        Assert.Contains(lookup.Evidence, route =>
+            route.RequiredForNegative && route.FailureClass == FallbackFailureClassifier.IdentityUnresolved);
+        Assert.Equal(EngineLookupStatus.Failed,
+            FallbackFailureClassifier.ResolveLookupStatus(false, lookup.Evidence));
+    }
+
+    [Fact]
+    public void ExactIsrcRecoveryUsesOneNativeQueryWithHydrationAndNoFallback()
+    {
+        var source = ReadSource("DeezSpoTag.Web", "Services", "SpotifyIdResolver.cs");
+        var isrcQueryPosition = source.IndexOf("\"isrc:{normalizedIsrc}\"", StringComparison.Ordinal);
+        var primaryQueryPosition = source.IndexOf("searchedMetadataForIsrc", StringComparison.Ordinal);
+
+        Assert.True(isrcQueryPosition > primaryQueryPosition);
+        Assert.Contains("hydrateTrackIsrcs: true", source, StringComparison.Ordinal);
+        Assert.Contains("allowTrackFallbacks: false", source, StringComparison.Ordinal);
+        Assert.Contains("SelectVerifiedCandidate(isrcResponse?.Items", source, StringComparison.Ordinal);
     }
 
     private static string ReadSource(params string[] relativeParts)

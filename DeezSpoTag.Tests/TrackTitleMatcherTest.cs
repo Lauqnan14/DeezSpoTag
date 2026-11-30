@@ -128,4 +128,17 @@ public sealed class TrackTitleMatcherTest
         Assert.False(TrackTitleMatcher.HasVersionDrift(expected, actual));
         Assert.True(TrackTitleMatcher.TitlesMatch(expected, actual));
     }
+
+    [Fact]
+    public void RmxAbbreviationIsTheSameRemixVersion()
+    {
+        // A release titled "Mutt Rmx" IS the remix; catalogues name it "MUTT (REMIX)".
+        // The abbreviation must expand so the explicit-remix candidate is not rejected as a
+        // different version, and the strict recording equality holds.
+        Assert.False(TrackTitleMatcher.HasVersionDrift("Mutt Rmx", "MUTT (REMIX)"));
+        Assert.True(TrackTitleMatcher.RecordingTitlesMatch("Mutt Rmx", "MUTT (REMIX)"));
+        // The original must still not match a remix candidate.
+        Assert.True(TrackTitleMatcher.HasVersionDrift("Mutt", "MUTT (REMIX)"));
+        Assert.False(TrackTitleMatcher.RecordingTitlesMatch("Mutt", "MUTT (REMIX)"));
+    }
 }

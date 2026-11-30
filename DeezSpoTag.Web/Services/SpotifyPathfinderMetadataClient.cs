@@ -3410,6 +3410,37 @@ public sealed class SpotifyPathfinderMetadataClient
         return ParseLibraryPlaylistSummaries(doc.RootElement, resolvedLimit);
     }
 
+    private static bool TryReadSpotifyEntityRow(
+        JsonElement row,
+        string typeName,
+        string uriPrefix,
+        out JsonElement data,
+        out string uri)
+    {
+        data = default;
+        uri = string.Empty;
+        if (!row.TryGetProperty("item", out var itemElement))
+        {
+            return false;
+        }
+        var candidate = itemElement.TryGetProperty("data", out var dataValue) ? dataValue : default;
+        if (candidate.ValueKind != JsonValueKind.Object
+            || !candidate.TryGetProperty("__typename", out var typeValue)
+            || !string.Equals(typeValue.ToString(), typeName, StringComparison.Ordinal))
+        {
+            return false;
+        }
+        var candidateUri = (candidate.TryGetProperty("uri", out var uriValue) ? uriValue.ToString() : null)
+            ?? (itemElement.TryGetProperty("_uri", out var fallbackUri) ? fallbackUri.ToString() : null);
+        if (string.IsNullOrWhiteSpace(candidateUri) || !candidateUri.StartsWith(uriPrefix, StringComparison.Ordinal))
+        {
+            return false;
+        }
+        data = candidate;
+        uri = candidateUri;
+        return true;
+    }
+
     private static List<SpotifyLibraryPlaylistSummary> ParseLibraryPlaylistSummaries(JsonElement root, int limit)
     {
         var playlists = new List<SpotifyLibraryPlaylistSummary>();
@@ -3431,26 +3462,7 @@ public sealed class SpotifyPathfinderMetadataClient
                 break;
             }
 
-            if (!row.TryGetProperty("item", out var itemElement))
-            {
-                continue;
-            }
-
-            var data = itemElement.TryGetProperty("data", out var dataValue) ? dataValue : default;
-            if (data.ValueKind != JsonValueKind.Object
-                || !data.TryGetProperty("__typename", out var typeValue)
-                || !string.Equals(typeValue.ToString(), "Playlist", StringComparison.Ordinal))
-            {
-                continue;
-            }
-
-            var uri = (data.TryGetProperty("uri", out var uriValue) ? uriValue.ToString() : null)
-                      ?? (itemElement.TryGetProperty("_uri", out var fallbackUri) ? fallbackUri.ToString() : null);
-            if (string.IsNullOrWhiteSpace(uri)
-                || !uri.StartsWith("spotify:playlist:", StringComparison.Ordinal))
-            {
-                continue;
-            }
+            if (!TryReadSpotifyEntityRow(row, "Playlist", "spotify:playlist:", out var data, out var uri)) continue;
 
             var id = uri["spotify:playlist:".Length..];
             // A further colon means a follow-uri, not an addressable playlist.
@@ -3638,25 +3650,7 @@ public sealed class SpotifyPathfinderMetadataClient
                 break;
             }
 
-            if (!row.TryGetProperty("item", out var itemElement))
-            {
-                continue;
-            }
-
-            var data = itemElement.TryGetProperty("data", out var dataValue) ? dataValue : default;
-            if (data.ValueKind != JsonValueKind.Object
-                || !data.TryGetProperty("__typename", out var typeValue)
-                || !string.Equals(typeValue.ToString(), "Track", StringComparison.Ordinal))
-            {
-                continue;
-            }
-
-            var uri = (data.TryGetProperty("uri", out var uriValue) ? uriValue.ToString() : null)
-                      ?? (itemElement.TryGetProperty("_uri", out var fallbackUri) ? fallbackUri.ToString() : null);
-            if (string.IsNullOrWhiteSpace(uri) || !uri.StartsWith("spotify:track:", StringComparison.Ordinal))
-            {
-                continue;
-            }
+            if (!TryReadSpotifyEntityRow(row, "Track", "spotify:track:", out var data, out var uri)) continue;
 
             var id = uri["spotify:track:".Length..];
             if (id.Contains(':', StringComparison.Ordinal) || !seen.Add(id))
@@ -4524,6 +4518,12 @@ public sealed class SpotifyPathfinderMetadataClient
     {
         if (!TryParseSearchSuggestionTrack(element, out SpotifyTrackSummary? summary) || summary is null)
         {
+            // A native track row without a usable identity is malformed data, not a clean
+            // empty result. Let the caller preserve it as an unanswered/failed lookup.
+            if (element.TryGetProperty(TrackUnionKey, out _))
+            {
+                throw new JsonException("Spotify search returned a track row without a usable identity.");
+            }
             return;
         }
         if (tracksById.TryGetValue(summary.Id, out SpotifyTrackSummary? value) && value is not null)

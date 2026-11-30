@@ -1,8 +1,6 @@
 using System.Net;
 using System.Net.Http.Headers;
 using System.Text.Json;
-using System.Globalization;
-using System.Text;
 using System.Text.RegularExpressions;
 using System.Collections.Concurrent;
 using DeezSpoTag.Core.Models.Settings;
@@ -48,12 +46,6 @@ public sealed class SpotifyArtistService
         @"spotify:artist:(?<id>[A-Za-z0-9]{22})",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled,
         RegexTimeout);
-    private static readonly string[] AliasSuffixes =
-    {
-        " tell em",
-        " tell'em",
-        " tell em official"
-    };
     private static readonly string[] CompilationAlbumMarkers =
     {
         "greatest hits",
@@ -1667,7 +1659,7 @@ public sealed class SpotifyArtistService
             return $"id:{albumId.Trim()}";
         }
 
-        var normalizedName = NormalizeTitle(albumName ?? string.Empty);
+        var normalizedName = ArtistIdentityTextNormalizer.NormalizeNameWhitespace(albumName ?? string.Empty);
         if (!string.IsNullOrWhiteSpace(normalizedName))
         {
             return $"name:{normalizedName}";
@@ -1723,7 +1715,7 @@ public sealed class SpotifyArtistService
                 }
             }
 
-            var normalizedName = NormalizeTitle(album.Name);
+            var normalizedName = ArtistIdentityTextNormalizer.NormalizeNameWhitespace(album.Name);
             if (!string.IsNullOrWhiteSpace(normalizedName))
             {
                 dateByAlbumName[normalizedName] = album.ReleaseDate;
@@ -1746,7 +1738,7 @@ public sealed class SpotifyArtistService
             return byIdDate;
         }
 
-        var normalizedAlbumName = NormalizeTitle(track.AlbumName ?? string.Empty);
+        var normalizedAlbumName = ArtistIdentityTextNormalizer.NormalizeNameWhitespace(track.AlbumName ?? string.Empty);
         return !string.IsNullOrWhiteSpace(normalizedAlbumName)
             && lookup.DateByAlbumName.TryGetValue(normalizedAlbumName, out var byNameDate)
             ? byNameDate
@@ -1927,33 +1919,6 @@ public sealed class SpotifyArtistService
     private static bool CachePayloadChanged(SpotifyArtistPageResult original, SpotifyArtistPageResult normalized)
     {
         return !string.Equals(original.Artist.Name, normalized.Artist.Name, StringComparison.Ordinal);
-    }
-
-    private static string NormalizeTitle(string input)
-    {
-        if (string.IsNullOrWhiteSpace(input))
-        {
-            return string.Empty;
-        }
-
-        var chars = new char[input.Length];
-        var index = 0;
-        var lastWasSpace = false;
-        foreach (var ch in input)
-        {
-            if (char.IsLetterOrDigit(ch))
-            {
-                chars[index++] = char.ToLowerInvariant(ch);
-                lastWasSpace = false;
-            }
-            else if (!lastWasSpace)
-            {
-                chars[index++] = ' ';
-                lastWasSpace = true;
-            }
-        }
-
-        return new string(chars, 0, index).Trim();
     }
 
     private void QueueArtistFallbackEnrichment(
@@ -3102,15 +3067,15 @@ public sealed class SpotifyArtistService
             return true;
         }
 
-        var candidateVariants = ExpandArtistNameVariants(candidate);
-        var targetVariants = ExpandArtistNameVariants(target);
+        var candidateVariants = ArtistIdentityTextNormalizer.BuildArtistNameVariants(candidate);
+        var targetVariants = ArtistIdentityTextNormalizer.BuildArtistNameVariants(target);
         return candidateVariants.Overlaps(targetVariants);
     }
 
     private static bool IsCanonicalArtistNameEquivalent(string candidate, IReadOnlyCollection<string> aliasTargets)
     {
-        var candidateVariants = ExpandArtistNameVariants(candidate)
-            .Select(NormalizeArtistCanonicalKey)
+        var candidateVariants = ArtistIdentityTextNormalizer.BuildArtistNameVariants(candidate)
+            .Select(ArtistIdentityTextNormalizer.NormalizeArtistCanonicalKey)
             .Where(static value => !string.IsNullOrWhiteSpace(value))
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
         if (candidateVariants.Count == 0)
@@ -3119,7 +3084,7 @@ public sealed class SpotifyArtistService
         }
 
         return aliasTargets
-            .Select(NormalizeArtistCanonicalKey)
+            .Select(ArtistIdentityTextNormalizer.NormalizeArtistCanonicalKey)
             .Where(aliasCanonical => !string.IsNullOrWhiteSpace(aliasCanonical))
             .Any(candidateVariants.Contains);
     }
@@ -3476,8 +3441,8 @@ public sealed class SpotifyArtistService
             }
 
             var recognizedIsrc = (recognition.Isrc ?? string.Empty).Trim();
-            var recognizedTitle = NormalizeTitle(recognition.Title ?? string.Empty);
-            var recognizedArtist = NormalizeTitle(
+            var recognizedTitle = ArtistIdentityTextNormalizer.NormalizeNameWhitespace(recognition.Title ?? string.Empty);
+            var recognizedArtist = ArtistIdentityTextNormalizer.NormalizeNameWhitespace(
                 recognition.Artist
                 ?? recognition.Artists?.FirstOrDefault()
                 ?? string.Empty);
@@ -3534,7 +3499,7 @@ public sealed class SpotifyArtistService
             score += 10_000;
         }
 
-        var candidateTitle = NormalizeTitle(track.Name ?? string.Empty);
+        var candidateTitle = ArtistIdentityTextNormalizer.NormalizeNameWhitespace(track.Name ?? string.Empty);
         if (!string.IsNullOrWhiteSpace(recognizedTitle) && !string.IsNullOrWhiteSpace(candidateTitle))
         {
             if (string.Equals(candidateTitle, recognizedTitle, StringComparison.OrdinalIgnoreCase))
@@ -3548,7 +3513,7 @@ public sealed class SpotifyArtistService
             }
         }
 
-        var candidateArtists = NormalizeTitle(track.Artists ?? string.Empty);
+        var candidateArtists = ArtistIdentityTextNormalizer.NormalizeNameWhitespace(track.Artists ?? string.Empty);
         if (!string.IsNullOrWhiteSpace(recognizedArtist) && !string.IsNullOrWhiteSpace(candidateArtists))
         {
             if (candidateArtists.Contains(recognizedArtist, StringComparison.OrdinalIgnoreCase))
@@ -3639,7 +3604,7 @@ public sealed class SpotifyArtistService
 
     private static HashSet<string> BuildArtistAliasTargets(string artistName)
     {
-        var variants = ExpandArtistNameVariants(artistName);
+        var variants = ArtistIdentityTextNormalizer.BuildArtistNameVariants(artistName);
         variants.Add((artistName ?? string.Empty).Trim());
         return variants;
     }
@@ -3717,92 +3682,6 @@ public sealed class SpotifyArtistService
                 _logger.LogDebug(ex, "Failed resolving Spotify artist ids from Shazam URL {SpotifyUrl}.", spotifyUrl);
             }
         }
-    }
-
-    private static HashSet<string> ExpandArtistNameVariants(string? artistName)
-    {
-        var variants = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var normalized = NormalizeTitle(artistName ?? string.Empty);
-        if (string.IsNullOrWhiteSpace(normalized))
-        {
-            return variants;
-        }
-
-        variants.Add(normalized);
-        variants.Add(NormalizeArtistCanonicalKey(normalized));
-        variants.Add(RemoveConnectorWords(normalized));
-        if (normalized.StartsWith("the ", StringComparison.OrdinalIgnoreCase))
-        {
-            variants.Add(normalized[4..].Trim());
-        }
-
-        variants.UnionWith(
-            AliasSuffixes
-                .Where(suffix => normalized.EndsWith(suffix, StringComparison.OrdinalIgnoreCase))
-                .Select(suffix => normalized[..^suffix.Length].Trim())
-                .Where(alias => !string.IsNullOrWhiteSpace(alias)));
-
-        variants.RemoveWhere(static item => string.IsNullOrWhiteSpace(item));
-        return variants;
-    }
-
-    private static string RemoveConnectorWords(string value)
-    {
-        if (string.IsNullOrWhiteSpace(value))
-        {
-            return string.Empty;
-        }
-
-        return string.Join(
-            ' ',
-            value
-                .Split(' ', StringSplitOptions.RemoveEmptyEntries)
-                .Where(token => !token.Equals("and", StringComparison.OrdinalIgnoreCase)));
-    }
-
-    private static string NormalizeArtistCanonicalKey(string value)
-    {
-        if (string.IsNullOrWhiteSpace(value))
-        {
-            return string.Empty;
-        }
-
-        var normalized = value.Normalize(NormalizationForm.FormKD);
-        var buffer = new StringBuilder(normalized.Length);
-        foreach (var rawChar in normalized)
-        {
-            if (CharUnicodeInfo.GetUnicodeCategory(rawChar) == UnicodeCategory.NonSpacingMark)
-            {
-                continue;
-            }
-
-            foreach (var mapped in MapArtistCanonicalCharacters(rawChar))
-            {
-                if (!char.IsLetterOrDigit(mapped))
-                {
-                    continue;
-                }
-
-                buffer.Append(char.ToLowerInvariant(mapped));
-            }
-        }
-
-        return buffer.Length == 0 ? string.Empty : buffer.ToString();
-    }
-
-    private static IEnumerable<char> MapArtistCanonicalCharacters(char value)
-    {
-        return value switch
-        {
-            'ø' or 'Ø' => ['o'],
-            'đ' or 'Đ' => ['d'],
-            'ł' or 'Ł' => ['l'],
-            'þ' or 'Þ' => ['t', 'h'],
-            'ß' => ['s', 's'],
-            'æ' or 'Æ' => ['a', 'e'],
-            'œ' or 'Œ' => ['o', 'e'],
-            _ => [value]
-        };
     }
 
     private static string BuildPrimaryArtistQuery(string artistName)
@@ -3936,8 +3815,8 @@ public sealed class SpotifyArtistService
             return;
         }
 
-        var sourceNameNormalized = NormalizeTitle(currentArtistName ?? string.Empty);
-        var targetNameNormalized = NormalizeTitle(canonicalArtistName);
+        var sourceNameNormalized = ArtistIdentityTextNormalizer.NormalizeNameWhitespace(currentArtistName ?? string.Empty);
+        var targetNameNormalized = ArtistIdentityTextNormalizer.NormalizeNameWhitespace(canonicalArtistName);
         if (string.IsNullOrWhiteSpace(targetNameNormalized)
             || string.Equals(sourceNameNormalized, targetNameNormalized, StringComparison.OrdinalIgnoreCase))
         {

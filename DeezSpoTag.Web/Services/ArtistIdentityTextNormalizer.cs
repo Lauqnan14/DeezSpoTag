@@ -311,7 +311,7 @@ public static partial class ArtistIdentityTextNormalizer
     /// Diacritic-folded canonical key with special-character mapping.
     /// Ported from SpotifyArtistService.NormalizeArtistCanonicalKey.
     /// </summary>
-    private static string NormalizeArtistCanonicalKey(string value)
+    public static string NormalizeArtistCanonicalKey(string value)
     {
         if (string.IsNullOrWhiteSpace(value))
         {

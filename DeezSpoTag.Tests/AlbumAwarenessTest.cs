@@ -158,7 +158,7 @@ public sealed class AlbumAwarenessTest
     {
         var runner = PartialSourceReader.ReadTypeSource(
             "DeezSpoTag.Web", "Services", "AutoTag", "LocalAutoTagRunner.cs");
-        var start = runner.IndexOf("private async Task ReconcileBatchAlbumIdentitiesAsync(", StringComparison.Ordinal);
+        var start = runner.IndexOf("private static async Task ReconcileBatchAlbumIdentitiesAsync(", StringComparison.Ordinal);
         var end = runner.IndexOf("private static void WriteReconciledRawIdentity(", start, StringComparison.Ordinal);
         Assert.True(start >= 0 && end > start);
         var body = runner[start..end];

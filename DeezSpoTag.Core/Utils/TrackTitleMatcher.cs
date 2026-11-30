@@ -236,6 +236,11 @@ public static class TrackTitleMatcher
 
         var normalized = value.Trim().ToLowerInvariant();
         normalized = Regex.Replace(normalized, @"\s+", " ", RegexOptions.None, RegexTimeout);
+        // "Rmx" is the standard release-title abbreviation of "Remix". Without expanding it,
+        // a request for the abbreviated remix looks like the ORIGINAL recording, so every
+        // catalogue's explicit "(Remix)" candidate is wrongly rejected as a different version,
+        // and the strict equality check fails on "rmx" != "remix".
+        normalized = Regex.Replace(normalized, @"\brmx\b", "remix", RegexOptions.None, RegexTimeout);
         return normalized;
     }
 

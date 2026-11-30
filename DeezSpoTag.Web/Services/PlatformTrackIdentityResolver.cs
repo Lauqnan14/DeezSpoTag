@@ -28,6 +28,27 @@ public sealed record PlatformIdentityTrack(
     int? DurationMs);
 
 /// <summary>
+/// The outcome of the download-only step that maps a selected YouTube item onto its YouTube Music
+/// song entry. "retained" means the exact selection already was a song/art track; "resolved" means
+/// a validated song entry was found for a music video; "unresolved" carries the precise reason and
+/// never implies the recording is unavailable.
+/// </summary>
+public sealed record YouTubeDownloadSongResolution(
+    string Status,
+    string? Reason,
+    YouTubeMusicSearchResult? Song)
+{
+    public static YouTubeDownloadSongResolution Retained(YouTubeMusicSearchResult selected)
+        => new("retained", null, selected);
+
+    public static YouTubeDownloadSongResolution Resolved(YouTubeMusicSearchResult song)
+        => new("resolved", null, song);
+
+    public static YouTubeDownloadSongResolution Unresolved(string reason)
+        => new("unresolved", reason, null);
+}
+
+/// <summary>
 /// Turns a local track into the catalog id a streaming platform knows it by.
 /// <para>
 /// This is the missing half of platform sync. A playlist destination can only be written to when
@@ -642,17 +663,177 @@ public sealed class PlatformTrackIdentityResolver
             return null;
         }
 
-        var source = ToMatchSource(track);
+        return (await ResolveMatchedYouTubeSongAsync(_youtubeMusic, ToMatchSource(track), cancellationToken)
+            .ConfigureAwait(false))?.VideoId;
+    }
 
-        var songs = await _youtubeMusic.SearchSongsAsync(query, SearchLimit, cancellationToken).ConfigureAwait(false);
+    /// <summary>
+    /// The one validated outbound YouTube Music match: songs first, then videos, every candidate
+    /// accepted only through the shared recording validator. Both playlist sync and the central
+    /// download identity matrix call this operation, so their acceptance cannot drift apart.
+    /// Throws on transport, authentication, malformed-response and cancellation failures; returns
+    /// null only when the searches completed without a validated match.
+    /// </summary>
+    internal static async Task<YouTubeMusicSearchResult?> ResolveMatchedYouTubeSongOnlyAsync(
+        YouTubeMusicSearchClient client,
+        TrackMatchSource source,
+        CancellationToken cancellationToken)
+    {
+        var primary = (source.Artist ?? string.Empty)
+            .Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries)
+            .FirstOrDefault() ?? (source.Artist ?? string.Empty);
+        var query = $"{source.Title} {primary}".Trim();
+        if (query.Length == 0 || client is null)
+        {
+            return null;
+        }
+
+        var songs = await client.SearchSongsAsync(query, SearchLimit, cancellationToken).ConfigureAwait(false);
+        var bySong = Select(source, songs.Select(ToCandidate));
+        return bySong is null ? null : songs.FirstOrDefault(song => song.VideoId == bySong);
+
+        static TrackMatchCandidate ToCandidate(YouTubeMusicSearchResult result)
+            => new(
+                result.VideoId,
+                null,
+                result.Title,
+                result.Artist,
+                result.Album,
+                result.DurationSeconds is > 0 ? result.DurationSeconds * 1000 : null);
+    }
+
+    internal static async Task<YouTubeMusicSearchResult?> ResolveMatchedYouTubeSongAsync(
+        YouTubeMusicSearchClient client,
+        TrackMatchSource source,
+        CancellationToken cancellationToken)
+    {
+        var primary = (source.Artist ?? string.Empty)
+            .Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries)
+            .FirstOrDefault() ?? (source.Artist ?? string.Empty);
+        var query = $"{source.Title} {primary}".Trim();
+        if (query.Length == 0)
+        {
+            return null;
+        }
+
+        var songs = await client.SearchSongsAsync(query, SearchLimit, cancellationToken).ConfigureAwait(false);
         var bySong = Select(source, songs.Select(ToCandidate));
         if (bySong is not null)
         {
-            return bySong;
+            return songs.FirstOrDefault(song => song.VideoId == bySong);
         }
 
-        var videos = await _youtubeMusic.SearchVideosAsync(query, SearchLimit, cancellationToken).ConfigureAwait(false);
-        return Select(source, videos.Select(ToCandidate));
+        var videos = await client.SearchVideosAsync(query, SearchLimit, cancellationToken).ConfigureAwait(false);
+        var byVideo = Select(source, videos.Select(ToCandidate));
+        return byVideo is null
+            ? null
+            : videos.FirstOrDefault(video => video.VideoId == byVideo);
+
+        static TrackMatchCandidate ToCandidate(YouTubeMusicSearchResult result)
+            => new(
+                result.VideoId,
+                null,
+                result.Title,
+                result.Artist,
+                result.Album,
+                result.DurationSeconds is > 0 ? result.DurationSeconds * 1000 : null);
+    }
+
+    /// <summary>
+    /// Download-only resolution of the exact selected YouTube item to its corresponding song entry.
+    /// <para>
+    /// The exact item's own metadata is inspected first. A songs search then supplies candidates;
+    /// every one is accepted only through the shared <see cref="TrackCandidateValidator"/>, with the
+    /// source duration deliberately left unset because a music video's full runtime is not the
+    /// recording duration. Nothing is taken from the first row automatically, live/remix/cover
+    /// variants are rejected by the validator, and multiple distinct validated recordings stay
+    /// unresolved with a reason. HTTP and cancellation failures propagate; a completed empty search
+    /// is the only clean "no entry" answer.
+    /// </para>
+    /// </summary>
+    internal static async Task<YouTubeDownloadSongResolution> ResolveDownloadSongAsync(
+        YouTubeMusicSearchClient client,
+        YouTubeMusicSearchResult selected,
+        CancellationToken cancellationToken)
+    {
+        var primaryArtist = (selected.Artist ?? string.Empty)
+            .Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries)
+            .FirstOrDefault() ?? string.Empty;
+        if (string.IsNullOrWhiteSpace(selected.Title) || string.IsNullOrWhiteSpace(primaryArtist))
+        {
+            return YouTubeDownloadSongResolution.Unresolved("insufficient-selection-signal");
+        }
+
+        if (selected.IsArtTrack)
+        {
+            // The exact selected item is already a song/art track: keep its own validated
+            // metadata. A search failure or ranking must never block an already-correct ID.
+            return YouTubeDownloadSongResolution.Retained(selected);
+        }
+
+        var query = $"{selected.Title.Trim()} {primaryArtist.Trim()}".Trim();
+        var songs = await client.SearchSongsAsync(query, SearchLimit, cancellationToken).ConfigureAwait(false);
+        if (songs.Count == 0)
+        {
+            return YouTubeDownloadSongResolution.Unresolved("song_search_empty");
+        }
+
+        // No source duration and no source album: a video intro/outro or a different release must
+        // not be compared against the song. Artist, title and version markers still decide.
+        var source = new TrackMatchSource(null, selected.Title, primaryArtist, null, null);
+        var validated = new List<YouTubeMusicSearchResult>();
+        string? firstRejection = null;
+        foreach (var song in songs)
+        {
+            var validation = TrackCandidateValidator.Validate(source, ToCandidate(song));
+            if (validation.Accepted)
+            {
+                validated.Add(song);
+            }
+            else
+            {
+                firstRejection ??= validation.Reason;
+            }
+        }
+
+        if (validated.Count == 0)
+        {
+            return YouTubeDownloadSongResolution.Unresolved("no_validated_song_entry:" + (firstRejection ?? "no_candidate"));
+        }
+
+        // The exact selected item is authoritative when the songs filter already returned it:
+        // it is a song/art track, so retain the exact-ID metadata without substitution.
+        if (validated.Any(song => string.Equals(song.VideoId, selected.VideoId, StringComparison.Ordinal)))
+        {
+            return YouTubeDownloadSongResolution.Retained(selected);
+        }
+
+        var recordings = validated
+            .Select(static song => $"{Key(song.Title)}|{Key(song.Artist)}|{Key(song.Album)}")
+            .Distinct(StringComparer.Ordinal)
+            .ToArray();
+        if (recordings.Length > 1)
+        {
+            return YouTubeDownloadSongResolution.Unresolved("ambiguous_song_candidates");
+        }
+
+        // Duplicates of the SAME recording may differ in metadata completeness. Prefer the row with
+        // a recording duration and album, then a stable id; never simply the first row returned.
+        var chosen = validated
+            .OrderByDescending(static song => song.DurationSeconds is > 0 ? 1 : 0)
+            .ThenByDescending(static song => string.IsNullOrWhiteSpace(song.Album) ? 0 : 1)
+            .ThenBy(static song => song.VideoId, StringComparer.Ordinal)
+            .First();
+        if (chosen.DurationSeconds is not > 0
+            || string.IsNullOrWhiteSpace(chosen.Title)
+            || string.IsNullOrWhiteSpace(chosen.Artist))
+        {
+            return YouTubeDownloadSongResolution.Unresolved("song_entry_incomplete");
+        }
+
+        return YouTubeDownloadSongResolution.Resolved(chosen);
+
+        static string Key(string? value) => (value ?? string.Empty).Trim().ToLowerInvariant();
 
         static TrackMatchCandidate ToCandidate(YouTubeMusicSearchResult result)
             => new(

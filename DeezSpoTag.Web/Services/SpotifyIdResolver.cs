@@ -1,5 +1,8 @@
 using System.Collections.Generic;
 using DeezSpoTag.Services.Download;
+using DeezSpoTag.Services.Download.Fallback;
+using DeezSpoTag.Services.Download.Identity;
+using DeezSpoTag.Services.Matching;
 
 namespace DeezSpoTag.Web.Services;
 
@@ -31,13 +34,126 @@ public sealed class SpotifyIdResolver : ISpotifyIdResolver
         return recordings == 1 ? accepted.FirstOrDefault() : null;
     }
 
-    public async Task<string?> ResolveTrackIdAsync(
+    /// <summary>
+    /// Typed counterpart used by the matrix. The native searches run exactly once through the
+    /// existing resolver; each search records its own completion and coverage, so a null answer
+    /// is a completed absence only when every query actually answered and was exhausted.
+    /// </summary>
+    public async Task<CatalogLookupResult<string>> ResolveLookupAsync(
+        TrackMatchSource source, CancellationToken ct)
+    {
+        var evidence = new List<LookupRouteEvidence>();
+        try
+        {
+            var id = await ResolveTrackIdWithEvidenceAsync(
+                source.Title ?? string.Empty, source.Artist ?? string.Empty,
+                source.Album, source.Isrc, ct, evidence);
+            if (id is null && evidence.Count == 0)
+            {
+                evidence.Add(new LookupRouteEvidence("spotify:track-search", true, false, false,
+                    FallbackFailureClassifier.IdentityUnresolved));
+            }
+
+            return new CatalogLookupResult<string>(id, evidence);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            evidence.Add(new LookupRouteEvidence("spotify:track-search", true, false, false,
+                FallbackFailureClassifier.Classify(ex),
+                ex is System.Net.Http.HttpRequestException { StatusCode: { } status } ? (int)status : null,
+                Core.Security.LogSanitizer.OneLine(ex.Message)));
+            return new CatalogLookupResult<string>(null, evidence, ex);
+        }
+    }
+
+    private static void RecordSearchEvidence(
+        List<LookupRouteEvidence>? evidence, string routeKey, SpotifySearchTypeResponse? response, int requestedLimit)
+    {
+        if (evidence is null)
+        {
+            return;
+        }
+
+        if (response is null)
+        {
+            evidence.Add(new LookupRouteEvidence(routeKey, true, false, false,
+                FallbackFailureClassifier.IdentityUnresolved));
+            return;
+        }
+
+        // Offset is always 0. A provider total is authoritative when it exists. Native Spotify
+        // suggestions expose only the rows returned, so a non-empty short page is incomplete
+        // rather than proof that no other recording exists. A successful empty answer remains
+        // exhaustive for that route.
+        var exhausted = response.TotalSpecified
+            ? response.Total > 0
+                ? response.Total <= response.Items.Count
+                : response.Items.Count < requestedLimit
+            : response.Items.Count == 0;
+        evidence.Add(new LookupRouteEvidence(routeKey, true, true, exhausted));
+    }
+
+    private static void RecordCandidateEvidence(
+        List<LookupRouteEvidence>? evidence,
+        string routeKey,
+        List<SpotifySearchItem>? items,
+        DeezSpoTag.Services.Matching.TrackMatchSource source)
+    {
+        if (evidence is null || items is null || items.Count == 0)
+        {
+            return;
+        }
+
+        var routeIndex = evidence.FindLastIndex(item => item.RouteKey == routeKey);
+        if (routeIndex < 0)
+        {
+            return;
+        }
+
+        var verdicts = items.Select(item =>
+        {
+            var candidate = ToTrackMatchCandidate(item);
+            var validation = DeezSpoTag.Services.Matching.TrackCandidateValidator.Validate(source, candidate);
+            var complete = !string.IsNullOrWhiteSpace(item.Id)
+                && !string.IsNullOrWhiteSpace(item.Name)
+                && !string.IsNullOrWhiteSpace(candidate.Artist)
+                && item.DurationMs is > 0
+                && (string.IsNullOrWhiteSpace(source.Isrc) || !string.IsNullOrWhiteSpace(item.Isrc));
+            return new LookupCandidateEvidence(
+                routeKey,
+                item.Id,
+                FallbackFailureClassifier.ClassifyCandidateRejection(source, candidate, validation, complete),
+                validation.Reason);
+        }).ToList();
+        evidence[routeIndex] = evidence[routeIndex] with
+        {
+            Candidates = [.. evidence[routeIndex].Candidates ?? [], .. verdicts]
+        };
+    }
+
+    private static DeezSpoTag.Services.Matching.TrackMatchCandidate ToTrackMatchCandidate(SpotifySearchItem item)
+    {
+        var (artist, album) = ParseSubtitle(item.Subtitle);
+        return new(item.Id, item.Isrc, item.Name, artist, album, item.DurationMs);
+    }
+
+    public Task<string?> ResolveTrackIdAsync(
         string title,
         string artist,
         string? album,
         string? isrc,
         CancellationToken cancellationToken)
+        => ResolveTrackIdWithEvidenceAsync(title, artist, album, isrc, cancellationToken, null);
+
+    private async Task<string?> ResolveTrackIdWithEvidenceAsync(
+        string title,
+        string artist,
+        string? album,
+        string? isrc,
+        CancellationToken cancellationToken,
+        List<LookupRouteEvidence>? evidence)
     {
+        var source = new DeezSpoTag.Services.Matching.TrackMatchSource(isrc, title, artist, album, null);
         var searchedMetadataForIsrc = false;
         if (!string.IsNullOrWhiteSpace(isrc))
         {
@@ -53,6 +169,8 @@ public sealed class SpotifyIdResolver : ISpotifyIdResolver
                     cancellationToken,
                     hydrateTrackIsrcs: false,
                     allowTrackFallbacks: false);
+                RecordSearchEvidence(evidence, "spotify:metadata", metadataResponse, 10);
+                RecordCandidateEvidence(evidence, "spotify:metadata", metadataResponse?.Items, source);
                 var metadataItems = metadataResponse?.Items;
                 var metadataCandidate = SelectBestCandidate(
                     metadataItems,
@@ -67,6 +185,9 @@ public sealed class SpotifyIdResolver : ISpotifyIdResolver
                 }
 
                 if (metadataItems is { Count: > 0 }
+                    && !metadataItems.Any(item =>
+                        !string.IsNullOrWhiteSpace(item.Isrc)
+                        && string.Equals(NormalizeIsrc(item.Isrc), NormalizeIsrc(isrc), StringComparison.OrdinalIgnoreCase))
                     && !HasConflictingIsrcForAcceptableMetadata(metadataItems, title, artist, album, isrc))
                 {
                     var metadataOnlyCandidate = SelectBestCandidate(
@@ -86,7 +207,21 @@ public sealed class SpotifyIdResolver : ISpotifyIdResolver
 
         if (searchedMetadataForIsrc)
         {
-            return null;
+            // Approved exact-identifier route: one native isrc: query, hydration enabled and
+            // no general fallback. The existing validator still decides whether the returned
+            // recording is the source recording - proximity alone never accepts a candidate.
+            var normalizedIsrc = isrc!.Trim();
+            var isrcResponse = await _searchService.SearchByTypeAsync(
+                $"isrc:{normalizedIsrc}",
+                "track",
+                10,
+                0,
+                cancellationToken,
+                hydrateTrackIsrcs: true,
+                allowTrackFallbacks: false);
+            RecordSearchEvidence(evidence, "spotify:isrc", isrcResponse, 10);
+            RecordCandidateEvidence(evidence, "spotify:isrc", isrcResponse?.Items, source);
+            return SelectVerifiedCandidate(isrcResponse?.Items, title, artist, album, isrc, null)?.Id;
         }
 
         if (string.IsNullOrWhiteSpace(title) || string.IsNullOrWhiteSpace(artist))
@@ -103,6 +238,8 @@ public sealed class SpotifyIdResolver : ISpotifyIdResolver
             cancellationToken,
             hydrateTrackIsrcs: false,
             allowTrackFallbacks: false);
+        RecordSearchEvidence(evidence, "spotify:track-search", response, 8);
+        RecordCandidateEvidence(evidence, "spotify:track-search", response?.Items, source);
         if (response?.Items == null || response.Items.Count == 0)
         {
             return null;
@@ -200,7 +337,10 @@ public sealed class SpotifyIdResolver : ISpotifyIdResolver
                 && !string.IsNullOrWhiteSpace(item.Id));
             if (exactIsrc != null)
             {
-                return exactIsrc;
+                var validation = DeezSpoTag.Services.Matching.TrackCandidateValidator.Validate(
+                    new DeezSpoTag.Services.Matching.TrackMatchSource(isrc, title, artist, album, null),
+                    ToTrackMatchCandidate(exactIsrc));
+                return validation.Accepted ? exactIsrc : null;
             }
 
             return null;
@@ -229,13 +369,20 @@ public sealed class SpotifyIdResolver : ISpotifyIdResolver
                 continue;
             }
 
-            var score = CalculateMatchScore(item, targetTitle, targetArtist, targetAlbum, out var acceptable);
+            var score = CalculateMatchScore(item, targetTitle, targetArtist, targetAlbum, out _);
+            var validation = DeezSpoTag.Services.Matching.TrackCandidateValidator.Validate(
+                new DeezSpoTag.Services.Matching.TrackMatchSource(isrc, title, artist, album, null),
+                ToTrackMatchCandidate(item));
+            if (!validation.Accepted)
+            {
+                continue;
+            }
 
             if (score > bestScore)
             {
                 bestScore = score;
                 best = item;
-                bestAcceptable = acceptable;
+                bestAcceptable = true;
             }
         }
 

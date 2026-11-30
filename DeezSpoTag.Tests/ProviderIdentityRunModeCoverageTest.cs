@@ -22,6 +22,7 @@ public sealed class ProviderIdentityRunModeCoverageTest
     private static readonly string[] ContractOwnedFiles =
     [
         "AutoTagIdentityTags.cs",
+        "LibraryAlbumMergeService.cs",
         "LocalAutoTagRunner.AlbumIdentity.cs",
         "LocalAutoTagRunner.OverwriteGuards.cs",
         "LocalAutoTagRunner.PlatformMatching.cs",
@@ -50,7 +51,9 @@ public sealed class ProviderIdentityRunModeCoverageTest
               "tags": ["title", "artist", "album", "trackId"]
             }
             """);
-        Assert.Equal(1, config["platforms"]!.AsArray().Count);
+        var platforms = config["platforms"];
+        Assert.NotNull(platforms);
+        Assert.Single(platforms.AsArray());
         AssertSingleRunnerEntryPoint();
         AssertSharedIdentityWriterIsReached();
     }

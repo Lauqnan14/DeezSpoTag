@@ -107,8 +107,11 @@ public sealed class SpotifySearchService
             return pathfinder;
         }
 
-        if (pathfinder != null && pathfinder.Items.Count > 0)
+        if (pathfinder != null && (pathfinder.Items.Count > 0 || !allowTrackFallbacks))
         {
+            // With fallback disabled, an empty but successful native answer is authoritative for
+            // this route. Returning null here would turn a clean negative into an operational
+            // failure and prevent the whole-plan negative rule from reaching Unavailable.
             return pathfinder;
         }
 
@@ -153,7 +156,10 @@ public sealed class SpotifySearchService
                 ? item with { Isrc = isrc }
                 : item)
             .ToList();
-        return new SpotifySearchTypeResponse(response.Type, hydrated, response.Total);
+        return new SpotifySearchTypeResponse(response.Type, hydrated, response.Total)
+        {
+            TotalSpecified = response.TotalSpecified
+        };
     }
 
     private async Task<Dictionary<string, string>> FetchLibrespotTrackIsrcsAsync(
@@ -246,13 +252,19 @@ public sealed class SpotifySearchService
             {
                 case "track":
                     {
-                        var tracks = await _pathfinderMetadataClient.SearchTracksAsync(query, requested, cancellationToken);
+                        var tracks = await _pathfinderMetadataClient.SearchTracksAsync(query, requested, cancellationToken, required: true);
                         var items = tracks
                             .Skip(resolvedOffset)
                             .Take(resolvedLimit)
                             .Select(MapPathfinderTrack)
                             .ToList();
-                        return new SpotifySearchTypeResponse("track", items, tracks.Count);
+                        // Pathfinder search suggestions do not expose an authoritative total.
+                        // Keep the displayed count, but do not let identity classification treat
+                        // the returned rows as proof that the whole search window was exhausted.
+                        return new SpotifySearchTypeResponse("track", items, tracks.Count)
+                        {
+                            TotalSpecified = false
+                        };
                     }
                 case "artist":
                     {
@@ -1091,7 +1103,10 @@ public sealed record SpotifySearchResponse(
 public sealed record SpotifySearchTypeResponse(
     string Type,
     List<SpotifySearchItem> Items,
-    int Total);
+    int Total)
+{
+    internal bool TotalSpecified { get; init; } = true;
+}
 
 public sealed record SpotifySearchItem(
     string Id,

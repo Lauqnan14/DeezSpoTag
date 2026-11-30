@@ -99,6 +99,9 @@ public sealed class TrackIdentityResolver : ITrackIdentityResolver
         var state = IdentityState.FromRequest(request);
         SeedDirectIdentities(state, request);
         await HydrateSourceMetadataAsync(state, request, cancellationToken);
+        // The recovery pass may only use an ISRC that the first matrix pass itself established;
+        // anything hydrated before the pass, or browser-supplied (excluded below), does not count.
+        var isrcBeforePass = state.Isrc;
 
         var targets = ResolveTargets(request);
         var candidates = new List<PlatformIdentityCandidate>();
@@ -134,6 +137,17 @@ public sealed class TrackIdentityResolver : ITrackIdentityResolver
             resolutionTasks.Add(RunResolverAsync(state, (localState, local, token) => ResolveAmazonAsync(localState, local, token), cancellationToken));
         }
 
+        // A YouTube origin never searches for a replacement video: its exact source video is
+        // already its identity. Other origins may resolve an outbound YouTube identity through
+        // the same validated operation playlist sync uses.
+        if (!state.IsYouTubeSource && ShouldResolve(targets, YouTubeMusic) && string.IsNullOrWhiteSpace(state.YouTubeMusicId))
+        {
+            resolutionTasks.Add(RunResolverAsync(
+                state,
+                (localState, localCandidates, token) => ResolveYouTubeMusicTargetAsync(localState, localCandidates, token),
+                cancellationToken));
+        }
+
         var results = await Task.WhenAll(resolutionTasks);
         foreach (var result in results)
         {
@@ -158,6 +172,39 @@ public sealed class TrackIdentityResolver : ITrackIdentityResolver
                 if (ShouldResolve(targets, Amazon)) candidates.Add(Rejected(Amazon, "verified-recording-isrc-required"));
             }
         }
+        else if (string.IsNullOrWhiteSpace(request.Isrc))
+        {
+            // Non-YouTube origins get one bounded ISRC-assisted recovery pass: only when the
+            // first pass itself established a new, non-conflicting validated ISRC (never a
+            // browser-supplied one, which was already available to the first pass), and only
+            // for the ISRC-gated targets that stayed unresolved. Successful targets are never
+            // repeated and no metadata-search cascade is started.
+            var discoveredIds = results
+                // Provenance is bound to accepted first-pass results: only an accepted candidate
+                // pairs an attempt state ISRC with a verified recording. A rejected attempt or a
+                // merely populated shared-state field is never consulted.
+                .Where(result => result.Candidates.Any(candidate => candidate.Accepted))
+                .Select(result => result.State.Isrc)
+                .Where(value => !string.IsNullOrWhiteSpace(value))
+                .Select(value => TrackCandidateValidator.NormalizeIsrc(value))
+                .Where(value => value.Length > 0)
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToArray();
+            if (discoveredIds.Length == 1
+                && string.IsNullOrWhiteSpace(isrcBeforePass))
+            {
+                state.Isrc = discoveredIds[0];
+                if (ShouldResolve(targets, Tidal) && string.IsNullOrWhiteSpace(state.TidalId))
+                {
+                    await ResolveTidalAsync(state, candidates, cancellationToken,
+                        request.RequiredPlatforms?.Contains(Tidal, StringComparer.OrdinalIgnoreCase) == true);
+                }
+                if (ShouldResolve(targets, Amazon) && string.IsNullOrWhiteSpace(state.AmazonId))
+                {
+                    await ResolveAmazonAsync(state, candidates, cancellationToken);
+                }
+            }
+        }
 
         return state.ToResolution(candidates);
     }
@@ -177,16 +224,23 @@ public sealed class TrackIdentityResolver : ITrackIdentityResolver
         IdentityState State,
         List<PlatformIdentityCandidate> Candidates);
 
+    /// <summary>
+    ///     The canonical matrix key for the YouTube Music identity. "youtube" stays accepted as
+    ///     the existing alias; the key never joins the downloadable engine order or quality enums.
+    /// </summary>
+    private const string YouTubeMusic = "ytmusic";
+
     private static HashSet<string> ResolveTargets(TrackIdentityResolutionRequest request)
     {
         if (request.TargetPlatforms is not { Count: > 0 })
         {
-            return new HashSet<string>([Spotify, Deezer, Apple, Qobuz, Tidal, Amazon], StringComparer.OrdinalIgnoreCase);
+            return new HashSet<string>([Spotify, Deezer, Apple, Qobuz, Tidal, Amazon, YouTubeMusic], StringComparer.OrdinalIgnoreCase);
         }
 
         return request.TargetPlatforms
             .Where(static platform => !string.IsNullOrWhiteSpace(platform))
-            .Select(static platform => platform.Trim().ToLowerInvariant())
+            // "youtube" is the existing alias for the canonical ytmusic matrix key.
+            .Select(static platform => string.Equals(platform.Trim(), "youtube", StringComparison.OrdinalIgnoreCase) ? YouTubeMusic : platform.Trim().ToLowerInvariant())
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
     }
 
@@ -204,6 +258,110 @@ public sealed class TrackIdentityResolver : ITrackIdentityResolver
         state.AmazonId ??= EngineLinkParser.TryExtractAmazonTrackId(sourceUrl, EngineLinkParser.RegexTimeout);
     }
 
+    /// <summary>
+    /// A saved, validated Spotify identity identifies the exact recording. The page's source URL
+    /// may belong to another provider (Shazam/Deezer/Amazon); it must not shadow the saved ID and
+    /// silently prevent duration/title/ISRC hydration.
+    /// </summary>
+    internal static string? ResolveSpotifyHydrationUrl(string? sourceUrl, string? savedSpotifyUrl, string? savedSpotifyId)
+    {
+        var sourceSpotifyId = EngineLinkParser.TryExtractSpotifyTrackId(sourceUrl, EngineLinkParser.RegexTimeout);
+        return !string.IsNullOrWhiteSpace(sourceSpotifyId)
+            ? sourceUrl
+            : FirstNonEmpty(savedSpotifyUrl, BuildSpotifyUrl(savedSpotifyId));
+    }
+
+    /// <summary>A saved Deezer ID may fill any missing required fact, even with an ISRC present.</summary>
+    internal static bool ShouldHydrateDeezerFacts(
+        string? deezerId, string? isrc, string? title, string? artist, string? album, int? durationMs)
+        => !string.IsNullOrWhiteSpace(deezerId)
+            && (string.IsNullOrWhiteSpace(isrc)
+                || string.IsNullOrWhiteSpace(title)
+                || string.IsNullOrWhiteSpace(artist)
+                || string.IsNullOrWhiteSpace(album)
+                || !durationMs.HasValue);
+
+    /// <summary>
+    /// Reads a duration from a by-ID Apple catalog response only when that response describes the
+    /// SAME validated recording and is not a preview-length asset. Conflicting ISRC/title/artist
+    /// evidence is rejected instead of overwriting trusted source facts.
+    /// </summary>
+    internal static int? ReadValidatedAppleDuration(
+        JsonElement root, string? isrc, string? title, string? artist, string? album)
+    {
+        if (!root.TryGetProperty("data", out var data))
+        {
+            return null;
+        }
+        var element = data.ValueKind == JsonValueKind.Array
+            ? (data.GetArrayLength() > 0 ? data[0] : default)
+            : data;
+        if (element.ValueKind != JsonValueKind.Object
+            || !element.TryGetProperty("id", out var idElement)
+            || !element.TryGetProperty("attributes", out var attributes)
+            || attributes.ValueKind != JsonValueKind.Object)
+        {
+            return null;
+        }
+        var id = idElement.GetString();
+        if (string.IsNullOrWhiteSpace(id))
+        {
+            return null;
+        }
+        var candidate = ReadAppleCandidate(element, attributes, id);
+        if (candidate.DurationMs is not > 0
+            || AudioDurationGuard.IsCommonPreviewLength(candidate.DurationMs.Value / 1000d))
+        {
+            return null;
+        }
+        var validation = TrackCandidateValidator.Validate(
+            new TrackMatchSource(isrc, title, artist, album, null),
+            new TrackMatchCandidate(candidate.Id, candidate.Isrc, candidate.Title,
+                candidate.ArtistName, candidate.AlbumName, candidate.DurationMs),
+            new TrackCandidateValidationOptions(
+                StrictWithoutIsrc: true,
+                AllowMissingCandidateArtist: false,
+                RequireCandidateDurationWhenSourceHasDuration: false,
+                MaxIsrcDurationDifferenceMs: 20_000,
+                MaxMetadataDurationDifferenceMs: 8_000));
+        return validation.Accepted ? candidate.DurationMs : null;
+    }
+
+    private async Task HydrateSavedAppleDurationAsync(
+        IdentityState state, TrackIdentityResolutionRequest request, CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(state.AppleId) || state.DurationMs.HasValue)
+        {
+            return;
+        }
+        var storefront = string.IsNullOrWhiteSpace(request.Storefront)
+            ? DefaultStorefront : request.Storefront!.Trim();
+        var language = string.IsNullOrWhiteSpace(request.Language)
+            ? DefaultLanguage : request.Language!.Trim();
+        try
+        {
+            using var lookupTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            lookupTimeout.CancelAfter(AppleIsrcResolveTimeout);
+            using var doc = await _appleCatalogService.GetSongAsync(
+                state.AppleId.Trim(), storefront, language, lookupTimeout.Token)
+                .WaitAsync(lookupTimeout.Token);
+            var duration = ReadValidatedAppleDuration(
+                doc.RootElement, state.Isrc, state.Title, state.Artist, state.Album);
+            if (duration is > 0)
+            {
+                state.DurationMs ??= duration;
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogDebug(ex, "Central identity resolver failed hydrating saved Apple duration.");
+        }
+        catch (OperationCanceledException ex) when (!cancellationToken.IsCancellationRequested)
+        {
+            _logger.LogDebug(ex, "Central identity resolver timed out hydrating saved Apple duration.");
+        }
+    }
+
     private async Task HydrateSourceMetadataAsync(
         IdentityState state,
         TrackIdentityResolutionRequest request,
@@ -215,10 +373,33 @@ public sealed class TrackIdentityResolver : ITrackIdentityResolver
             var id = DeezSpoTag.Integrations.YouTube.YouTubeMusicSearchClient.GetVideoId(request.SourceUrl) ?? throw new ArgumentException("A canonical YouTube video URL is required.");
             using var metadataDeadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             metadataDeadline.CancelAfter(TimeSpan.FromSeconds(30));
-            var track = await (_youtubeClient ?? throw new InvalidOperationException("YouTube metadata client unavailable.")).GetSongMetadataAsync(id, metadataDeadline.Token);
+            var client = _youtubeClient ?? throw new InvalidOperationException("YouTube metadata client unavailable.");
+            var track = await client.GetSongMetadataAsync(id, metadataDeadline.Token);
             if (string.IsNullOrWhiteSpace(track.Artist) || track.DurationSeconds is not > 0) throw new InvalidOperationException("YouTube recording artist/duration could not be verified. Download blocked.");
-            state.ConversionQuery = track.ConversionQuery;
-            state.Title = track.Title; state.Artist = track.Artist; state.Album = track.Album; state.DurationMs = track.DurationSeconds * 1000;
+
+            // Download-only: a cross-platform catalogue match needs the corresponding SONG entry,
+            // not the selected video. A ytmusic-only matrix (playlist-style identity) never runs
+            // this step, and playback never calls this resolver at all.
+            var catalogueTargets = ResolveTargets(request);
+            catalogueTargets.IntersectWith([Spotify, Deezer, Apple, Qobuz, Tidal, Amazon]);
+            var song = track;
+            if (catalogueTargets.Count > 0)
+            {
+                song = await ResolveDownloadSongAsync(client, track, request, metadataDeadline.Token);
+            }
+
+            state.ConversionQuery = song.VideoId == track.VideoId
+                ? track.ConversionQuery
+                : DeezSpoTag.Integrations.YouTube.YouTubeMusicSearchClient.BuildConversionQuery(
+                    song.Title, song.Title + " · " + song.Artist);
+            state.Title = song.Title; state.Artist = song.Artist; state.Album = song.Album; state.DurationMs = song.DurationSeconds * 1000;
+            state.ResolvedYouTubeSongId = song.VideoId;
+            state.ResolvedYouTubeSongUrl = $"https://music.youtube.com/watch?v={song.VideoId}";
+            state.ResolvedYouTubeSongDurationMs = song.DurationSeconds * 1000;
+            state.YouTubeMusicId = song.VideoId;
+            state.YouTubeMusicUrl = state.ResolvedYouTubeSongUrl;
+            state.OriginalYouTubeMusicId = track.VideoId;
+            state.OriginalYouTubeMusicUrl = $"https://music.youtube.com/watch?v={track.VideoId}";
             // Display metadata and foreign IDs supplied by the browser are not trusted recording evidence.
             state.SpotifyUrl = state.DeezerUrl = state.AppleUrl = state.QobuzUrl = state.TidalUrl = state.AmazonUrl = null;
             state.Isrc = null; state.SpotifyId = null; state.DeezerId = null; state.AppleId = null; state.QobuzId = null; state.TidalId = null; state.AmazonId = null;
@@ -227,7 +408,9 @@ public sealed class TrackIdentityResolver : ITrackIdentityResolver
         if ((source == Spotify || !string.IsNullOrWhiteSpace(state.SpotifyId))
             && (string.IsNullOrWhiteSpace(state.Isrc)
                 || string.IsNullOrWhiteSpace(state.Title)
-                || string.IsNullOrWhiteSpace(state.Artist)))
+                || string.IsNullOrWhiteSpace(state.Artist)
+                || !state.DurationMs.HasValue
+                || string.IsNullOrWhiteSpace(state.Album)))
         {
             await HydrateSpotifyMetadataAsync(state, request.SourceUrl, cancellationToken);
         }
@@ -235,16 +418,26 @@ public sealed class TrackIdentityResolver : ITrackIdentityResolver
         if ((source == Tidal || !string.IsNullOrWhiteSpace(state.TidalId))
             && (string.IsNullOrWhiteSpace(state.Isrc)
                 || string.IsNullOrWhiteSpace(state.Title)
-                || string.IsNullOrWhiteSpace(state.Artist)))
+                || string.IsNullOrWhiteSpace(state.Artist)
+                || !state.DurationMs.HasValue
+                || string.IsNullOrWhiteSpace(state.Album)))
         {
             await HydrateTidalMetadataAsync(state, request.SourceUrl, cancellationToken);
         }
 
-        if ((source == Deezer || !string.IsNullOrWhiteSpace(state.DeezerId))
-            && string.IsNullOrWhiteSpace(state.Isrc)
-            && !string.IsNullOrWhiteSpace(state.DeezerId))
+        // A saved Deezer identity is the exact selected recording. Fill any required fact it can
+        // supply even when an ISRC is already present; a missing duration here also weakens other
+        // providers' candidate validation, so it must not be gated on a blank ISRC.
+        if (ShouldHydrateDeezerFacts(state.DeezerId, state.Isrc, state.Title, state.Artist, state.Album, state.DurationMs))
         {
             await HydrateDeezerIsrcAsync(state, cancellationToken);
+        }
+
+        // Last resort for a missing recording duration only: a saved Apple ID may supply it when
+        // the Apple response describes the same validated recording and is not a preview asset.
+        if (!state.DurationMs.HasValue && !string.IsNullOrWhiteSpace(state.AppleId))
+        {
+            await HydrateSavedAppleDurationAsync(state, request, cancellationToken);
         }
 
         if (source == SoundCloud
@@ -254,6 +447,46 @@ public sealed class TrackIdentityResolver : ITrackIdentityResolver
         {
             await HydrateSoundCloudMetadataAsync(state, request.SourceUrl, cancellationToken);
         }
+    }
+
+    /// <summary>
+    ///     Resolves the exact selected item to its YouTube Music song entry. A trusted queue
+    ///     reconstruction may reuse a previously validated persisted entry without another search;
+    ///     an initial UI request always resolves afresh, so a client-supplied identity is never
+    ///     trusted as proof of a recording.
+    /// </summary>
+    private async Task<DeezSpoTag.Integrations.YouTube.YouTubeMusicSearchResult> ResolveDownloadSongAsync(
+        DeezSpoTag.Integrations.YouTube.YouTubeMusicSearchClient client,
+        DeezSpoTag.Integrations.YouTube.YouTubeMusicSearchResult selected,
+        TrackIdentityResolutionRequest request,
+        CancellationToken cancellationToken)
+    {
+        var persistedId = DeezSpoTag.Integrations.YouTube.YouTubeMusicSearchClient.GetVideoId(request.ResolvedYouTubeSongUrl)
+            ?? (string.IsNullOrWhiteSpace(request.ResolvedYouTubeSongId) ? null : request.ResolvedYouTubeSongId.Trim());
+        if (request.TrustPersistedSongIdentity
+            && persistedId is not null
+            && request.ResolvedYouTubeSongDurationMs is > 0
+            && !string.IsNullOrWhiteSpace(request.Title)
+            && !string.IsNullOrWhiteSpace(request.Artist))
+        {
+            return new DeezSpoTag.Integrations.YouTube.YouTubeMusicSearchResult(
+                persistedId,
+                request.Title.Trim(),
+                request.Artist.Trim(),
+                request.Album?.Trim(),
+                (int)Math.Round(request.ResolvedYouTubeSongDurationMs.Value / 1000d));
+        }
+
+        var resolution = await PlatformTrackIdentityResolver
+            .ResolveDownloadSongAsync(client, selected, cancellationToken)
+            .ConfigureAwait(false);
+        if (resolution.Song is not null)
+        {
+            return resolution.Song;
+        }
+
+        throw new InvalidOperationException(
+            $"YouTube Music song entry for the selected video could not be resolved ({resolution.Reason}). Download blocked.");
     }
 
     /// <summary>
@@ -333,7 +566,7 @@ public sealed class TrackIdentityResolver : ITrackIdentityResolver
         string? sourceUrl,
         CancellationToken cancellationToken)
     {
-        var spotifyUrl = FirstNonEmpty(sourceUrl, state.SpotifyUrl, BuildSpotifyUrl(state.SpotifyId));
+        var spotifyUrl = ResolveSpotifyHydrationUrl(sourceUrl, state.SpotifyUrl, state.SpotifyId);
         if (string.IsNullOrWhiteSpace(spotifyUrl))
         {
             return;
@@ -408,17 +641,16 @@ public sealed class TrackIdentityResolver : ITrackIdentityResolver
                 return;
             }
 
-            if (!await _authenticatedDeezerService.EnsureAuthenticatedAsync())
-            {
-                return;
-            }
-
-            var track = await _deezerClient.GetTrackAsync(deezerId.ToString(CultureInfo.InvariantCulture))
+            // Public Deezer catalogue metadata needs no ARL. Login-gated audio, gateway
+            // and lyrics paths keep their established authentication checks.
+            var track = await _deezerClient.GetTrack(deezerId.ToString(CultureInfo.InvariantCulture), cancellationToken)
                 .WaitAsync(cancellationToken);
-            if (!string.IsNullOrWhiteSpace(track?.Isrc))
-            {
-                state.Isrc = track.Isrc.Trim();
-            }
+            if (track is null) return;
+            state.Isrc ??= track.Isrc?.Trim();
+            state.Title ??= track.Title;
+            state.Artist ??= track.Artist?.Name;
+            state.Album ??= track.Album?.Title;
+            if (track.Duration > 0) state.DurationMs ??= track.Duration * 1000;
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -442,6 +674,7 @@ public sealed class TrackIdentityResolver : ITrackIdentityResolver
 
         string? id;
         string? coverUrl = null;
+        CatalogLookupResult<string>? lookup = null;
         try
         {
             using var providerTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -458,12 +691,10 @@ public sealed class TrackIdentityResolver : ITrackIdentityResolver
             }
             else
             {
-                id = await _spotifyIdResolver.ResolveTrackIdAsync(
-                state.Title ?? string.Empty,
-                state.Artist ?? string.Empty,
-                state.Album,
-                state.Isrc,
-                providerToken);
+                lookup = await _spotifyIdResolver.ResolveLookupAsync(
+                    new TrackMatchSource(state.Isrc, state.Title, state.Artist, state.Album, state.DurationMs),
+                    providerToken);
+                id = lookup.Value;
             }
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -479,19 +710,29 @@ public sealed class TrackIdentityResolver : ITrackIdentityResolver
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             _logger.LogDebug(ex, "Central identity resolver failed resolving Spotify identity.");
-            candidates.Add(Rejected(Spotify, "spotify-error"));
+            candidates.Add(RejectedFailedLookup(Spotify, "spotify-error", ex));
             return;
         }
 
+        var spotifyEvidence = lookup is null
+            ? null
+            : IncludeFailure(lookup.Evidence, lookup.Failure);
         if (string.IsNullOrWhiteSpace(id))
         {
-            candidates.Add(Rejected(Spotify, "spotify-unresolved"));
+            candidates.Add(spotifyEvidence is null
+                ? Rejected(Spotify, "spotify-unresolved")
+                : RejectedWithEvidence(Spotify, "spotify-unresolved", spotifyEvidence));
             return;
         }
 
         state.SpotifyId = id.Trim();
         state.SpotifyUrl = BuildSpotifyUrl(state.SpotifyId);
-        candidates.Add(Accepted(Spotify, state.SpotifyId, state.SpotifyUrl, "spotify-resolver", coverUrl: coverUrl));
+        candidates.Add(Accepted(Spotify, state.SpotifyId, state.SpotifyUrl, "spotify-resolver",
+            coverUrl: coverUrl,
+            lookupStatus: spotifyEvidence is null
+                ? null
+                : FallbackFailureClassifier.ResolveLookupStatus(true, spotifyEvidence),
+            lookupEvidence: spotifyEvidence));
     }
 
     private async Task ResolveDeezerAsync(
@@ -501,23 +742,37 @@ public sealed class TrackIdentityResolver : ITrackIdentityResolver
     {
         try
         {
-            if (!await _authenticatedDeezerService.EnsureAuthenticatedAsync())
-            {
-                candidates.Add(Rejected(Deezer, "deezer-auth-missing"));
-                return;
-            }
-
+            // Public Deezer catalogue reads need no ARL and must not spend the lookup deadline
+            // on a fresh authentication round trip. The session's existing country candidates
+            // still supply any account-country fallback. "deezer-auth-missing" is reserved for
+            // gateway/lyrics/audio operations, not public catalogue matching.
             using var providerTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             providerTimeout.CancelAfter(ProviderResolveTimeout);
             var providerToken = providerTimeout.Token;
+            _logger.LogDebug("Deezer public catalogue lookup (authenticated service wired: {Wired}).",
+                _authenticatedDeezerService is not null);
+            var evidence = new List<LookupRouteEvidence>();
             string? id = null;
             if (!string.IsNullOrWhiteSpace(state.Isrc))
             {
-                var track = await _deezerClient.GetTrackByIsrcAsync(state.Isrc)
+                // Cancellation-aware PUBLIC API read; the gateway overload requires an ARL.
+                var track = await _deezerClient.GetTrack($"isrc:{state.Isrc.Trim()}", providerToken)
                     .WaitAsync(providerToken);
+                // A returned exact-identifier answer (including null) completed this route. Keep
+                // each returned row's validator verdict so an under-specified row cannot become
+                // a conclusive empty answer merely because the route itself completed.
+                var isrcVerdicts = new List<LookupCandidateEvidence>();
                 var validation = track == null
                     ? null
                     : ValidateDeezerCandidate(state, track.Id, track.Isrc, track.TitleShort, track.Artist?.Name, track.Album?.Title, track.Duration);
+                if (track is not null && validation is not null && HasDeezerCandidateFacts(track))
+                {
+                    isrcVerdicts.Add(BuildDeezerCandidateEvidence(
+                        "deezer:isrc", state, track.Id, track.Isrc, track.TitleShort,
+                        track.Artist?.Name, track.Duration, validation));
+                }
+                evidence.Add(new LookupRouteEvidence("deezer:isrc", true, true, true,
+                    Candidates: isrcVerdicts));
                 if (validation?.Accepted == true)
                 {
                     id = track!.Id;
@@ -528,12 +783,13 @@ public sealed class TrackIdentityResolver : ITrackIdentityResolver
                 && !string.IsNullOrWhiteSpace(state.Title)
                 && !string.IsNullOrWhiteSpace(state.Artist))
             {
-                id = await ResolveDeezerByMetadataAsync(state, providerToken);
+                id = await ResolveDeezerByMetadataAsync(state, providerToken, evidence);
             }
 
             if (string.IsNullOrWhiteSpace(id))
             {
-                candidates.Add(Rejected(Deezer, "deezer-unresolved"));
+                candidates.Add(Rejected(Deezer, "deezer-unresolved",
+                    FallbackFailureClassifier.ResolveLookupStatus(false, evidence), evidence));
                 return;
             }
 
@@ -542,55 +798,90 @@ public sealed class TrackIdentityResolver : ITrackIdentityResolver
             state.DeezerUrl = BuildDeezerUrl(id);
             if (state.IsYouTubeSource && !string.IsNullOrWhiteSpace(state.DeezerId))
             {
-                var recording = await _deezerClient.GetTrackAsync(state.DeezerId).WaitAsync(providerToken);
+                var recording = await _deezerClient.GetTrack(state.DeezerId, providerToken).WaitAsync(providerToken);
                 if (recording is null || recording.Id != state.DeezerId)
                     throw new InvalidOperationException("Deezer returned a different recording ID.");
                 coverUrl = FirstNonEmpty(recording.Album?.CoverXl, recording.Album?.CoverBig, recording.Album?.CoverMedium);
                 state.Isrc ??= recording.Isrc;
                 state.SetMatchedMetadata(recording.Title, recording.Artist?.Name, recording.Album?.Title, recording.Isrc, recording.Duration * 1000);
             }
-            candidates.Add(Accepted(Deezer, state.DeezerId, state.DeezerUrl, "deezer-native", coverUrl: coverUrl));
+            candidates.Add(Accepted(Deezer, state.DeezerId, state.DeezerUrl, "deezer-native",
+                coverUrl: coverUrl,
+                lookupStatus: FallbackFailureClassifier.ResolveLookupStatus(true, evidence),
+                lookupEvidence: evidence));
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            // Caller cancellation is never a provider answer.
+            throw;
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             _logger.LogDebug(ex, "Central identity resolver failed resolving Deezer identity.");
-            candidates.Add(Rejected(Deezer, "deezer-error"));
+            candidates.Add(Rejected(Deezer, "deezer-error",
+                DeezSpoTag.Services.Download.Fallback.EngineLookupStatus.Failed,
+                [new DeezSpoTag.Services.Download.Identity.LookupRouteEvidence("deezer:catalog", true, false, false,
+                    DeezSpoTag.Services.Download.Fallback.FallbackFailureClassifier.Classify(ex), null,
+                    DeezSpoTag.Core.Security.LogSanitizer.OneLine(ex.Message))]));
         }
         catch (OperationCanceledException ex) when (!cancellationToken.IsCancellationRequested)
         {
             _logger.LogDebug(ex, "Central identity resolver timed out resolving Deezer identity.");
-            candidates.Add(Rejected(Deezer, "deezer-timeout"));
+            candidates.Add(Rejected(Deezer, "deezer-timeout",
+                DeezSpoTag.Services.Download.Fallback.EngineLookupStatus.Failed,
+                [new DeezSpoTag.Services.Download.Identity.LookupRouteEvidence("deezer:catalog", true, false, false,
+                    DeezSpoTag.Services.Download.Fallback.FallbackFailureClassifier.ProviderTimeout)]));
         }
     }
 
-    private async Task<string?> ResolveDeezerByMetadataAsync(IdentityState state, CancellationToken cancellationToken)
+    private async Task<string?> ResolveDeezerByMetadataAsync(
+        IdentityState state, CancellationToken cancellationToken, List<LookupRouteEvidence>? evidence = null)
     {
+        // Caller cancellation is never a completed empty catalogue, even when a public client
+        // converts a transport cancellation into a non-throwing empty result.
+        cancellationToken.ThrowIfCancellationRequested();
         var query = state.ConversionQuery ?? string.Join(' ', new[] { state.Artist, state.Title, state.Album }
             .Where(static value => !string.IsNullOrWhiteSpace(value)));
         var countries = _deezerClient.CountryCandidates;
+        var candidateLimit = state.IsYouTubeSource ? 4 : 25;
         for (var countryIndex = 0; countryIndex < (state.IsYouTubeSource ? Math.Min(1, countries.Count) : countries.Count); countryIndex++)
         {
+            var country = countries[countryIndex];
             List<DeezSpoTag.Integrations.Deezer.Track> tracks;
             try
             {
+                var hadMalformedRows = false;
                 tracks = await _deezerClient.SearchTracksForCountryAsync(
                     query,
-                    state.IsYouTubeSource ? 4 : 25,
-                    countries[countryIndex],
-                    cancellationToken);
+                    candidateLimit,
+                    country,
+                    cancellationToken,
+                    observed => hadMalformedRows = observed);
+                var routeKey = $"deezer:catalog:{country}";
+                var verdicts = new List<LookupCandidateEvidence>();
+                if (hadMalformedRows)
+                {
+                    verdicts.Add(new LookupCandidateEvidence(
+                        routeKey, null, LookupCandidateDisposition.Unresolved, "missing_candidate_id"));
+                }
+                var bestId = await ResolveBestDeezerMetadataCandidateAsync(
+                    state, tracks, cancellationToken, routeKey, verdicts);
+                // A full window may hide further rows, so it is completed but not exhausted.
+                evidence?.Add(new LookupRouteEvidence(routeKey, true, true,
+                    tracks.Count < candidateLimit, Candidates: verdicts));
+                if (!string.IsNullOrWhiteSpace(bestId))
+                {
+                    return bestId;
+                }
             }
             catch (Exception ex) when (ex is not OperationCanceledException && !state.IsYouTubeSource && countryIndex + 1 < countries.Count)
             {
                 _logger.LogDebug(
                     ex,
                     "Configured-country Deezer metadata search failed; retrying authenticated country.");
+                evidence?.Add(new LookupRouteEvidence($"deezer:catalog:{country}", true, false, false,
+                    FallbackFailureClassifier.Classify(ex), null, Core.Security.LogSanitizer.OneLine(ex.Message)));
                 continue;
-            }
-
-            var bestId = await ResolveBestDeezerMetadataCandidateAsync(state, tracks, cancellationToken);
-            if (!string.IsNullOrWhiteSpace(bestId))
-            {
-                return bestId;
             }
         }
 
@@ -600,7 +891,9 @@ public sealed class TrackIdentityResolver : ITrackIdentityResolver
     private async Task<string?> ResolveBestDeezerMetadataCandidateAsync(
         IdentityState state,
         IReadOnlyCollection<DeezSpoTag.Integrations.Deezer.Track> tracks,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? routeKey = null,
+        List<LookupCandidateEvidence>? candidateEvidence = null)
     {
         string? bestId = null;
         var bestScore = double.MinValue;
@@ -623,6 +916,12 @@ public sealed class TrackIdentityResolver : ITrackIdentityResolver
                 candidate.Artist,
                 candidate.Album,
                 candidate.DurationSeconds);
+            if (routeKey is not null && candidateEvidence is not null)
+            {
+                candidateEvidence.Add(BuildDeezerCandidateEvidence(
+                    routeKey, state, candidate.Id, candidate.Isrc, candidate.Title,
+                    candidate.Artist, candidate.DurationSeconds, validation));
+            }
             if (validation.Accepted && validation.Score > bestScore)
             {
                 bestScore = validation.Score;
@@ -703,6 +1002,39 @@ public sealed class TrackIdentityResolver : ITrackIdentityResolver
                 MaxMetadataDurationDifferenceMs: 8_000));
     }
 
+    private static bool HasDeezerCandidateFacts(DeezSpoTag.Core.Models.Deezer.ApiTrack track)
+        => (!string.IsNullOrWhiteSpace(track.Id) && track.Id != "0")
+           || !string.IsNullOrWhiteSpace(track.Title)
+           || !string.IsNullOrWhiteSpace(track.TitleShort)
+           || !string.IsNullOrWhiteSpace(track.Isrc)
+           || !string.IsNullOrWhiteSpace(track.Artist?.Name)
+           || track.Duration > 0;
+
+    private static LookupCandidateEvidence BuildDeezerCandidateEvidence(
+        string routeKey,
+        IdentityState state,
+        string? id,
+        string? isrc,
+        string? title,
+        string? artist,
+        int durationSeconds,
+        TrackCandidateValidationResult validation)
+    {
+        var source = new TrackMatchSource(state.Isrc, state.Title, state.Artist, state.Album, state.DurationMs);
+        var candidate = new TrackMatchCandidate(
+            id, isrc, title, artist, null, durationSeconds > 0 ? durationSeconds * 1000 : null);
+        var complete = !string.IsNullOrWhiteSpace(id)
+            && !string.IsNullOrWhiteSpace(title)
+            && !string.IsNullOrWhiteSpace(artist)
+            && durationSeconds > 0
+            && (string.IsNullOrWhiteSpace(state.Isrc) || !string.IsNullOrWhiteSpace(isrc));
+        return new LookupCandidateEvidence(
+            routeKey,
+            id,
+            FallbackFailureClassifier.ClassifyCandidateRejection(source, candidate, validation, complete),
+            validation.Reason);
+    }
+
     private sealed record DeezerIdentityCandidate(
         string? Id,
         string? Isrc,
@@ -730,6 +1062,7 @@ public sealed class TrackIdentityResolver : ITrackIdentityResolver
                 storefront = await _appleCatalogService.ResolveStorefrontAsync(storefront, request.MediaUserToken, providerToken)
                     .WaitAsync(providerToken);
             }
+            var evidence = new List<LookupRouteEvidence>();
             var cacheKey = BuildAppleIdentityCacheKey(state, storefront, language);
             if (!string.IsNullOrWhiteSpace(cacheKey)
                 && AppleIdentityCache.TryGetValue(cacheKey, out AppleIdentityCandidate? cachedCandidate)
@@ -743,13 +1076,13 @@ public sealed class TrackIdentityResolver : ITrackIdentityResolver
             AppleIdentityCandidate? appleCandidate = null;
             if (HasAppleMetadataSearchSignal(state))
             {
-                appleCandidate = await ResolveAppleCandidateBySearchAsync(state, storefront, language, providerToken);
+                appleCandidate = await ResolveAppleCandidateBySearchAsync(state, storefront, language, providerToken, evidence);
             }
 
-            appleCandidate ??= await TryResolveAppleCandidateByIsrcAsync(state, storefront, language, request.MediaUserToken, providerToken);
+            appleCandidate ??= await TryResolveAppleCandidateByIsrcAsync(state, storefront, language, request.MediaUserToken, providerToken, evidence);
             if (appleCandidate == null || ShouldSearchForExactAppleAlbum(state.Album, appleCandidate.AlbumName))
             {
-                var searchCandidate = await ResolveAppleCandidateBySearchAsync(state, storefront, language, providerToken);
+                var searchCandidate = await ResolveAppleCandidateBySearchAsync(state, storefront, language, providerToken, evidence);
                 if (searchCandidate != null
                     && (!ShouldSearchForExactAppleAlbum(state.Album, searchCandidate.AlbumName)
                         || appleCandidate == null))
@@ -759,7 +1092,8 @@ public sealed class TrackIdentityResolver : ITrackIdentityResolver
             }
             if (appleCandidate == null || string.IsNullOrWhiteSpace(appleCandidate.Id))
             {
-                candidates.Add(Rejected(Apple, "apple-unresolved"));
+                candidates.Add(Rejected(Apple, "apple-unresolved",
+                    FallbackFailureClassifier.ResolveLookupStatus(false, evidence), evidence));
                 return;
             }
 
@@ -772,17 +1106,27 @@ public sealed class TrackIdentityResolver : ITrackIdentityResolver
                     Size = 1
                 });
             }
-            candidates.Add(Accepted(Apple, state.AppleId, state.AppleUrl, "apple-catalog", coverUrl: appleCandidate.CoverUrl));
+            candidates.Add(Accepted(Apple, state.AppleId, state.AppleUrl, "apple-catalog",
+                coverUrl: appleCandidate.CoverUrl,
+                lookupStatus: FallbackFailureClassifier.ResolveLookupStatus(true, evidence),
+                lookupEvidence: evidence));
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             _logger.LogDebug(ex, "Central identity resolver failed resolving Apple identity.");
-            candidates.Add(Rejected(Apple, "apple-error"));
+            candidates.Add(Rejected(Apple, "apple-error",
+                DeezSpoTag.Services.Download.Fallback.EngineLookupStatus.Failed,
+                [new DeezSpoTag.Services.Download.Identity.LookupRouteEvidence("apple:catalog", true, false, false,
+                    DeezSpoTag.Services.Download.Fallback.FallbackFailureClassifier.Classify(ex), null,
+                    DeezSpoTag.Core.Security.LogSanitizer.OneLine(ex.Message))]));
         }
         catch (OperationCanceledException ex) when (!cancellationToken.IsCancellationRequested)
         {
             _logger.LogDebug(ex, "Central identity resolver timed out resolving Apple identity.");
-            candidates.Add(Rejected(Apple, "apple-timeout"));
+            candidates.Add(Rejected(Apple, "apple-timeout",
+                DeezSpoTag.Services.Download.Fallback.EngineLookupStatus.Failed,
+                [new DeezSpoTag.Services.Download.Identity.LookupRouteEvidence("apple:catalog", true, false, false,
+                    DeezSpoTag.Services.Download.Fallback.FallbackFailureClassifier.ProviderTimeout)]));
         }
     }
 
@@ -791,7 +1135,8 @@ public sealed class TrackIdentityResolver : ITrackIdentityResolver
         string storefront,
         string language,
         string? mediaUserToken,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        List<LookupCandidateEvidence>? candidateEvidence = null)
     {
         if (string.IsNullOrWhiteSpace(state.Isrc))
         {
@@ -804,7 +1149,7 @@ public sealed class TrackIdentityResolver : ITrackIdentityResolver
             language,
             cancellationToken,
             mediaUserToken);
-        var candidate = FindBestAppleCandidateFromData(doc.RootElement, state);
+        var candidate = FindBestAppleCandidateFromData(doc.RootElement, state, "apple:isrc", candidateEvidence);
         return candidate == null
             ? null
             : await HydrateAppleCandidateAsync(candidate, state, storefront, language, mediaUserToken, cancellationToken);
@@ -815,7 +1160,8 @@ public sealed class TrackIdentityResolver : ITrackIdentityResolver
         string storefront,
         string language,
         string? mediaUserToken,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        List<LookupRouteEvidence>? evidence = null)
     {
         if (string.IsNullOrWhiteSpace(state.Isrc))
         {
@@ -826,12 +1172,17 @@ public sealed class TrackIdentityResolver : ITrackIdentityResolver
         {
             using var lookupTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             lookupTimeout.CancelAfter(AppleIsrcResolveTimeout);
-            return await ResolveAppleCandidateByIsrcAsync(
+            var verdicts = new List<LookupCandidateEvidence>();
+            var candidate = await ResolveAppleCandidateByIsrcAsync(
                 state,
                 storefront,
                 language,
                 mediaUserToken,
-                lookupTimeout.Token).WaitAsync(lookupTimeout.Token);
+                lookupTimeout.Token,
+                verdicts).WaitAsync(lookupTimeout.Token);
+            evidence?.Add(new LookupRouteEvidence("apple:isrc", true, true, true,
+                Candidates: verdicts));
+            return candidate;
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -840,6 +1191,11 @@ public sealed class TrackIdentityResolver : ITrackIdentityResolver
         catch (Exception ex) when (ex is OperationCanceledException or HttpRequestException or TaskCanceledException)
         {
             _logger.LogDebug(ex, "Central identity resolver Apple ISRC lookup did not complete quickly; falling back to Apple search.");
+            // A timed-out or failed ISRC read is unanswered evidence, never a clean absence.
+            evidence?.Add(new LookupRouteEvidence("apple:isrc", true, false, false,
+                FallbackFailureClassifier.Classify(ex),
+                ex is HttpRequestException { StatusCode: { } status } ? (int)status : null,
+                Core.Security.LogSanitizer.OneLine(ex.Message)));
             return null;
         }
     }
@@ -883,17 +1239,19 @@ public sealed class TrackIdentityResolver : ITrackIdentityResolver
         IdentityState state,
         string storefront,
         string language,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        List<LookupRouteEvidence>? evidence = null)
     {
         if (string.IsNullOrWhiteSpace(state.Title) || string.IsNullOrWhiteSpace(state.Artist))
         {
             return null;
         }
 
+        var candidateLimit = state.IsYouTubeSource ? 4 : 25;
         var term = state.ConversionQuery ?? string.Join(' ', new[] { state.Title, state.Artist, state.Album }.Where(static part => !string.IsNullOrWhiteSpace(part)));
         using var doc = await _appleCatalogService.SearchAsync(
             term,
-            limit: state.IsYouTubeSource ? 4 : 25,
+            limit: candidateLimit,
             storefront: storefront,
             language: language,
             cancellationToken,
@@ -901,7 +1259,26 @@ public sealed class TrackIdentityResolver : ITrackIdentityResolver
                 TypesOverride: "songs,albums",
                 IncludeRelationshipsTracks: false));
 
-        var candidate = FindBestAppleCandidateFromSearch(doc.RootElement, state);
+        // Count the same songs array the candidate parser reads (results.songs.data). A missing
+        // or malformed array is NOT an empty catalogue: it stays an unanswered/failed route.
+        var returnedRows = AppleSearchSongCount(doc.RootElement);
+        var verdicts = new List<LookupCandidateEvidence>();
+        var candidate = returnedRows.HasValue
+            ? FindBestAppleCandidateFromSearch(doc.RootElement, state, "apple:search", verdicts)
+            : null;
+        var hasUnresolvedRow = verdicts.Any(item =>
+            item.Disposition == LookupCandidateDisposition.Unresolved);
+        var route = !returnedRows.HasValue
+            ? new LookupRouteEvidence("apple:search", true, false, false,
+                FallbackFailureClassifier.IdentityUnresolved, null,
+                "Apple search response had no usable songs array.")
+            : candidate is null && hasUnresolvedRow
+                ? new LookupRouteEvidence("apple:validation", true, false, false,
+                    FallbackFailureClassifier.IdentityUnresolved, Candidates: verdicts)
+                : new LookupRouteEvidence("apple:search", true, true, returnedRows.Value < candidateLimit,
+                    Candidates: verdicts);
+        evidence?.Add(route);
+
         return candidate == null
             ? null
             : await HydrateAppleCandidateAsync(candidate, state, storefront, language, null, cancellationToken);
@@ -930,7 +1307,7 @@ public sealed class TrackIdentityResolver : ITrackIdentityResolver
                 language,
                 hydrateTimeout.Token,
                 mediaUserToken).WaitAsync(hydrateTimeout.Token);
-            var hydrated = FindBestAppleCandidateFromData(doc.RootElement, state);
+            var hydrated = FindBestAppleCandidateFromData(doc.RootElement, state, "apple:hydrate", null);
             if (state.IsYouTubeSource && hydrated?.Id != candidate.Id) throw new InvalidOperationException("Apple returned a different recording ID.");
             return hydrated == null
                 ? candidate
@@ -958,7 +1335,8 @@ public sealed class TrackIdentityResolver : ITrackIdentityResolver
         }
     }
 
-    private static AppleIdentityCandidate? FindBestAppleCandidateFromSearch(JsonElement root, IdentityState state)
+    /// <summary>Null means the response shape was unusable; an empty array is a valid zero.</summary>
+    private static int? AppleSearchSongCount(JsonElement root)
     {
         if (!root.TryGetProperty("results", out var results)
             || results.ValueKind != JsonValueKind.Object
@@ -970,20 +1348,48 @@ public sealed class TrackIdentityResolver : ITrackIdentityResolver
             return null;
         }
 
-        return FindBestAppleCandidate(data, state, allowVariantIsrc: true);
+        return data.GetArrayLength();
     }
 
-    private static AppleIdentityCandidate? FindBestAppleCandidateFromData(JsonElement root, IdentityState state)
+    private static AppleIdentityCandidate? FindBestAppleCandidateFromSearch(
+        JsonElement root,
+        IdentityState state,
+        string routeKey,
+        List<LookupCandidateEvidence>? candidateEvidence)
+    {
+        if (!root.TryGetProperty("results", out var results)
+            || results.ValueKind != JsonValueKind.Object
+            || !results.TryGetProperty("songs", out var songs)
+            || songs.ValueKind != JsonValueKind.Object
+            || !songs.TryGetProperty("data", out var data)
+            || data.ValueKind != JsonValueKind.Array)
+        {
+            return null;
+        }
+
+        return FindBestAppleCandidate(data, state, allowVariantIsrc: true, routeKey, candidateEvidence);
+    }
+
+    private static AppleIdentityCandidate? FindBestAppleCandidateFromData(
+        JsonElement root,
+        IdentityState state,
+        string routeKey,
+        List<LookupCandidateEvidence>? candidateEvidence)
     {
         if (!root.TryGetProperty("data", out var data) || data.ValueKind != JsonValueKind.Array)
         {
             return null;
         }
 
-        return FindBestAppleCandidate(data, state, allowVariantIsrc: false);
+        return FindBestAppleCandidate(data, state, allowVariantIsrc: false, routeKey, candidateEvidence);
     }
 
-    private static AppleIdentityCandidate? FindBestAppleCandidate(JsonElement data, IdentityState state, bool allowVariantIsrc)
+    private static AppleIdentityCandidate? FindBestAppleCandidate(
+        JsonElement data,
+        IdentityState state,
+        bool allowVariantIsrc,
+        string routeKey,
+        List<LookupCandidateEvidence>? candidateEvidence)
     {
         AppleIdentityCandidate? bestCandidate = null;
         var bestScore = double.MinValue;
@@ -1003,6 +1409,8 @@ public sealed class TrackIdentityResolver : ITrackIdentityResolver
                 || !item.TryGetProperty("attributes", out var attributes)
                 || attributes.ValueKind != JsonValueKind.Object)
             {
+                candidateEvidence?.Add(new LookupCandidateEvidence(
+                    routeKey, null, LookupCandidateDisposition.Unresolved, "missing_candidate_id"));
                 continue;
             }
 
@@ -1030,8 +1438,15 @@ public sealed class TrackIdentityResolver : ITrackIdentityResolver
                     RequireCandidateDurationWhenSourceHasDuration: state.IsYouTubeSource,
                     MaxIsrcDurationDifferenceMs: 20_000,
                     MaxMetadataDurationDifferenceMs: 8_000));
-            if (!state.IsYouTubeSource && !validation.Accepted && allowVariantIsrc && string.Equals(validation.Reason, "isrc_mismatch", StringComparison.OrdinalIgnoreCase))
+            if (!state.IsYouTubeSource && !validation.Accepted && allowVariantIsrc
+                && string.Equals(validation.Reason, "isrc_mismatch", StringComparison.OrdinalIgnoreCase)
+                && !string.IsNullOrWhiteSpace(state.Album)
+                && !string.IsNullOrWhiteSpace(candidate.AlbumName)
+                && TrackTitleMatcher.TitlesMatch(state.Album, candidate.AlbumName)
+                && TrackTitleMatcher.RecordingTitlesMatch(state.Title ?? string.Empty, candidate.Title ?? string.Empty))
             {
+                // Apple may expose a catalogue variant ISRC for the same recording. That
+                // tolerance never erases an explicit live/remix/version contradiction.
                 validation = TrackCandidateValidator.Validate(
                     source with { Isrc = null },
                     matchCandidate with { Isrc = null },
@@ -1041,6 +1456,19 @@ public sealed class TrackIdentityResolver : ITrackIdentityResolver
                         RequireCandidateDurationWhenSourceHasDuration: true,
                         MaxMetadataDurationDifferenceMs: 8_000));
             }
+            candidateEvidence?.Add(new LookupCandidateEvidence(
+                routeKey,
+                candidate.Id,
+                FallbackFailureClassifier.ClassifyCandidateRejection(
+                    source,
+                    matchCandidate,
+                    validation,
+                    !string.IsNullOrWhiteSpace(candidate.Id)
+                        && !string.IsNullOrWhiteSpace(candidate.Title)
+                        && !string.IsNullOrWhiteSpace(candidate.ArtistName)
+                        && candidate.DurationMs is > 0
+                        && (string.IsNullOrWhiteSpace(source.Isrc) || !string.IsNullOrWhiteSpace(candidate.Isrc))),
+                validation.Reason));
             var score = validation.Accepted
                 ? ApplyAppleAlbumSelectionWeight(validation.Score, state.Album, candidate.AlbumName)
                 : validation.Score;
@@ -1137,20 +1565,39 @@ public sealed class TrackIdentityResolver : ITrackIdentityResolver
         }
 
         QobuzTrackResolution? resolved;
+        IReadOnlyList<DeezSpoTag.Services.Download.Identity.LookupRouteEvidence>? qobuzLookupEvidence = null;
+        DeezSpoTag.Services.Download.Fallback.EngineLookupStatus? qobuzLookupStatus = null;
+        var qobuzWatch = System.Diagnostics.Stopwatch.StartNew();
+        var accumulatedQobuzEvidence = new List<DeezSpoTag.Services.Download.Identity.LookupRouteEvidence>();
         try
         {
             using var providerTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            // Required download matching shares the existing mandatory catalog budget;
-            // optional identity enrichment retains its shorter budget.
-            providerTimeout.CancelAfter(state.IsYouTubeSource || required ? RequiredCatalogResolveTimeout : ProviderResolveTimeout);
+            // Qobuz native catalogue reads are individually slow (measured 0.4-1.3 s per request)
+            // and even a negative needs several authoritative routes plus native pages. The old
+            // 3 s optional budget expired before any route evidence was recorded, turning a real
+            // "still answering" into an unexplained qobuz-timeout. Use the existing mandatory
+            // catalog budget for both; no new timeout value is invented.
+            providerTimeout.CancelAfter(RequiredCatalogResolveTimeout);
             var providerToken = providerTimeout.Token;
-            resolved = await _qobuzTrackResolver.ResolveTrackAsync(
+            var lookup = await _qobuzTrackResolver.ResolveLookupAsync(
                 state.Isrc,
                 state.Title,
                 state.Artist,
                 state.Album,
                 state.DurationMs,
-                providerToken, rejectAmbiguous: state.IsYouTubeSource, conversionQuery: state.ConversionQuery).WaitAsync(providerToken);
+                providerToken, rejectAmbiguous: state.IsYouTubeSource, conversionQuery: state.ConversionQuery,
+                evidenceSink: accumulatedQobuzEvidence).WaitAsync(providerToken);
+            resolved = lookup.Value;
+            qobuzLookupEvidence = IncludeFailure(lookup.Evidence, lookup.Failure);
+            if (lookup.Failure is not null)
+            {
+                candidates.Add(RejectedWithEvidence(Qobuz,
+                    $"qobuz catalog lookup failed: {DeezSpoTag.Core.Security.LogSanitizer.OneLine(lookup.Failure.Message)}",
+                    qobuzLookupEvidence));
+                return;
+            }
+            qobuzLookupStatus = DeezSpoTag.Services.Download.Fallback.FallbackFailureClassifier
+                .ResolveLookupStatus(resolved is not null, qobuzLookupEvidence);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -1158,20 +1605,28 @@ public sealed class TrackIdentityResolver : ITrackIdentityResolver
         }
         catch (OperationCanceledException ex)
         {
-            _logger.LogDebug(ex, "Central identity resolver timed out resolving Qobuz identity.");
-            candidates.Add(Rejected(Qobuz, "qobuz-timeout"));
+            _logger.LogWarning(ex,
+                "Qobuz identity diagnostic: elapsed={ElapsedMs}ms inheritedCancel={Inherited} routes={Routes} requiredBudget={Budget}s",
+                qobuzWatch.ElapsedMilliseconds, cancellationToken.IsCancellationRequested,
+                accumulatedQobuzEvidence.Count, RequiredCatalogResolveTimeout.TotalSeconds);
+            candidates.Add(RejectedWithEvidence(Qobuz, "qobuz-timeout", accumulatedQobuzEvidence));
             return;
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             _logger.LogDebug(ex, "Central identity resolver failed resolving Qobuz identity.");
-            candidates.Add(Rejected(Qobuz, "qobuz-error"));
+            // Keep the typed, sanitized catalogue cause. Reducing every failure to
+            // "qobuz-error" erased a 401/403 outage and made it look like an absence.
+            candidates.Add(Rejected(Qobuz,
+                $"qobuz catalog lookup failed: {DeezSpoTag.Core.Security.LogSanitizer.OneLine(ex.Message)}"));
             return;
         }
 
         if (resolved?.Track.Id is not > 0)
         {
-            candidates.Add(Rejected(Qobuz, "qobuz-unresolved"));
+            // An ID-less answer stays unanswered unless typed per-route evidence proved
+            // every required route completed. Never derive completion from "unresolved" text.
+            candidates.Add(RejectedWithEvidence(Qobuz, "qobuz-unresolved", qobuzLookupEvidence));
             return;
         }
 
@@ -1185,7 +1640,8 @@ public sealed class TrackIdentityResolver : ITrackIdentityResolver
             resolved.Track.Performer?.Name ?? resolved.Track.Album?.Artists.FirstOrDefault()?.Name,
             resolved.Track.Album?.Title, resolved.Track.ISRC, resolved.Track.Duration * 1000);
         candidates.Add(Accepted(Qobuz, state.QobuzId, state.QobuzUrl, resolved.Source, resolved.Score,
-            FirstNonEmpty(resolved.Track.Album?.Image?.Mega, resolved.Track.Album?.Image?.ExtraLarge, resolved.Track.Album?.Image?.Large, resolved.Track.Album?.Image?.Medium, resolved.Track.Album?.Image?.Small)));
+            FirstNonEmpty(resolved.Track.Album?.Image?.Mega, resolved.Track.Album?.Image?.ExtraLarge, resolved.Track.Album?.Image?.Large, resolved.Track.Album?.Image?.Medium, resolved.Track.Album?.Image?.Small),
+            DeezSpoTag.Services.Download.Fallback.EngineLookupStatus.Resolved, qobuzLookupEvidence));
     }
 
     private async Task ResolveTidalAsync(
@@ -1203,17 +1659,23 @@ public sealed class TrackIdentityResolver : ITrackIdentityResolver
             ? Math.Max(1, (int)Math.Round(state.DurationMs.Value / 1000d))
             : 0;
         string? tidalUrl;
+        IReadOnlyList<DeezSpoTag.Services.Download.Identity.LookupRouteEvidence>? tidalLookupEvidence = null;
+        DeezSpoTag.Services.Download.Fallback.EngineLookupStatus? tidalLookupStatus = null;
         try
         {
             using var providerTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             providerTimeout.CancelAfter(required ? RequiredCatalogResolveTimeout : ProviderResolveTimeout);
             var providerToken = providerTimeout.Token;
-            tidalUrl = await _tidalDownloadService.ResolveTrackUrlAsync(
+            var tidalLookup = await _tidalDownloadService.ResolveTrackIdentityLookupAsync(
                 state.Title,
                 state.Artist,
                 state.Isrc ?? string.Empty,
                 durationSeconds,
                 providerToken).WaitAsync(providerToken);
+            tidalUrl = tidalLookup.Value;
+            tidalLookupEvidence = IncludeFailure(tidalLookup.Evidence, tidalLookup.Failure);
+            tidalLookupStatus = DeezSpoTag.Services.Download.Fallback.FallbackFailureClassifier
+                .ResolveLookupStatus(tidalUrl is not null, tidalLookupEvidence);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -1228,13 +1690,14 @@ public sealed class TrackIdentityResolver : ITrackIdentityResolver
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             _logger.LogDebug(ex, "Central identity resolver failed resolving Tidal identity.");
-            candidates.Add(Rejected(Tidal, "tidal-error"));
+            candidates.Add(Rejected(Tidal,
+                $"tidal catalog lookup failed: {DeezSpoTag.Core.Security.LogSanitizer.OneLine(ex.Message)}"));
             return;
         }
 
         if (string.IsNullOrWhiteSpace(tidalUrl))
         {
-            candidates.Add(Rejected(Tidal, "tidal-unresolved"));
+            candidates.Add(RejectedWithEvidence(Tidal, "tidal-unresolved", tidalLookupEvidence));
             return;
         }
 
@@ -1250,8 +1713,69 @@ public sealed class TrackIdentityResolver : ITrackIdentityResolver
         }
         state.TidalUrl = tidalUrl;
         state.TidalId = EngineLinkParser.TryExtractTidalTrackId(tidalUrl);
-        candidates.Add(Accepted(Tidal, state.TidalId, state.TidalUrl, "tidal-native", coverUrl: coverUrl));
+        candidates.Add(Accepted(Tidal, state.TidalId, state.TidalUrl, "tidal-native", coverUrl: coverUrl,
+            lookupStatus: tidalLookupStatus, lookupEvidence: tidalLookupEvidence));
     }
+
+    /// <summary>
+    /// Resolves the outbound YouTube Music identity for a non-YouTube origin through the
+    /// shared validated operation playlist sync uses. A failed lookup records its classified
+    /// operational cause and never becomes a clean unresolved identity or conclusive absence;
+    /// a missing optional client is a failed route, not an error that fails the matrix.
+    /// </summary>
+    private async Task ResolveYouTubeMusicTargetAsync(
+        IdentityState state,
+        List<PlatformIdentityCandidate> candidates,
+        CancellationToken cancellationToken)
+    {
+        if (_youtubeClient is null)
+        {
+            candidates.Add(new PlatformIdentityCandidate(
+                YouTubeMusic, null, null, "central", false, "youtube-client-unavailable",
+                FailureClass: FallbackFailureClassifier.ProviderManifestUnavailable));
+            return;
+        }
+        if (!HasSearchSignal(state))
+        {
+            candidates.Add(Rejected(YouTubeMusic, "insufficient-search-signal"));
+            return;
+        }
+
+        try
+        {
+            var matched = await DeezSpoTag.Web.Services.PlatformTrackIdentityResolver
+                .ResolveMatchedYouTubeSongOnlyAsync(_youtubeClient, ToMatchSource(state), cancellationToken)
+                .ConfigureAwait(false);
+            if (matched is null)
+            {
+                // Both searches completed with no validated match: a clean empty answer.
+                candidates.Add(new PlatformIdentityCandidate(
+                    YouTubeMusic, null, null, "central", false, "no-validated-match"));
+                return;
+            }
+
+            state.YouTubeMusicId = matched.VideoId;
+            state.YouTubeMusicUrl = $"https://music.youtube.com/watch?v={matched.VideoId}";
+            candidates.Add(new PlatformIdentityCandidate(
+                YouTubeMusic, matched.VideoId, state.YouTubeMusicUrl, "central", true, "matched"));
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException
+                                   && DeezSpoTag.Core.Diagnostics.ExpectedExceptionPolicy.IsRecoverable(ex))
+        {
+            // The lookup could not answer: the classified cause is retained as evidence and
+            // the route stays unanswered - never a clean empty match and never absence.
+            candidates.Add(new PlatformIdentityCandidate(
+                YouTubeMusic, null, null, "central", false, "lookup-failed",
+                FailureClass: FallbackFailureClassifier.Classify(ex)));
+        }
+    }
+
+    private static TrackMatchSource ToMatchSource(IdentityState state)
+        => new(state.Isrc, state.Title, state.Artist, state.Album, state.DurationMs);
 
     private async Task ResolveAmazonAsync(
         IdentityState state,
@@ -1264,18 +1788,26 @@ public sealed class TrackIdentityResolver : ITrackIdentityResolver
         }
 
         AmazonCatalogItem? resolved;
+        IReadOnlyList<DeezSpoTag.Services.Download.Identity.LookupRouteEvidence>? amazonLookupEvidence = null;
+        DeezSpoTag.Services.Download.Fallback.EngineLookupStatus? amazonLookupStatus = null;
         try
         {
             using var providerTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             providerTimeout.CancelAfter(AmazonResolveTimeout);
             var providerToken = providerTimeout.Token;
-            resolved = await _amazonMusicMetadataService.ResolveTrackAsync(
+            var amazonLookup = await _amazonMusicMetadataService.ResolveTrackLookupAsync(
                 state.Title,
                 state.Artist,
                 state.Album,
                 state.DurationMs,
                 state.Isrc,
                 providerToken).WaitAsync(providerToken);
+            resolved = amazonLookup.Value;
+            amazonLookupEvidence = IncludeFailure(amazonLookup.Evidence, amazonLookup.Failure);
+            // Judge the same evidence the candidate carries, including a typed failure that
+            // had to be appended: an operational failure must never look like completed-empty.
+            amazonLookupStatus = DeezSpoTag.Services.Download.Fallback.FallbackFailureClassifier
+                .ResolveLookupStatus(resolved is not null, amazonLookupEvidence);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -1290,13 +1822,13 @@ public sealed class TrackIdentityResolver : ITrackIdentityResolver
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             _logger.LogDebug(ex, "Central identity resolver failed resolving Amazon identity.");
-            candidates.Add(Rejected(Amazon, "amazon-error"));
+            candidates.Add(RejectedFailedLookup(Amazon, "amazon-error", ex));
             return;
         }
 
         if (resolved == null || string.IsNullOrWhiteSpace(resolved.Id))
         {
-            candidates.Add(Rejected(Amazon, "amazon-unresolved"));
+            candidates.Add(Rejected(Amazon, "amazon-unresolved", amazonLookupStatus, amazonLookupEvidence));
             return;
         }
 
@@ -1307,7 +1839,8 @@ public sealed class TrackIdentityResolver : ITrackIdentityResolver
         state.AmazonId = resolved.Id;
         state.AmazonUrl = resolved.Url;
         state.Isrc ??= resolved.Isrc;
-        candidates.Add(Accepted(Amazon, state.AmazonId, state.AmazonUrl, "amazon-native", coverUrl: resolved.CoverUrl));
+        candidates.Add(Accepted(Amazon, state.AmazonId, state.AmazonUrl, "amazon-native", coverUrl: resolved.CoverUrl,
+            lookupStatus: amazonLookupStatus, lookupEvidence: amazonLookupEvidence));
     }
 
     private static PlatformIdentityCandidate Accepted(
@@ -1316,11 +1849,85 @@ public sealed class TrackIdentityResolver : ITrackIdentityResolver
         string? url,
         string source,
         double score = 1d,
-        string? coverUrl = null)
-        => new(platform, id, url, source, true, null, score, coverUrl);
+        string? coverUrl = null,
+        DeezSpoTag.Services.Download.Fallback.EngineLookupStatus? lookupStatus = null,
+        IReadOnlyList<DeezSpoTag.Services.Download.Identity.LookupRouteEvidence>? lookupEvidence = null)
+    {
+        // A validated positive may win despite a sibling route failing. Keep that failure on
+        // the accepted candidate too, so diagnostics survive without ever changing acceptance.
+        var selected = FallbackFailureClassifier.SelectLookupFailure(lookupEvidence);
+        return new PlatformIdentityCandidate(platform, id, url, source, true, null, score, coverUrl,
+            selected?.FailureClass, selected?.HttpStatusCode, lookupStatus, lookupEvidence);
+    }
 
-    private static PlatformIdentityCandidate Rejected(string platform, string reason)
-        => new(platform, null, null, "central", false, reason);
+    private static PlatformIdentityCandidate Rejected(string platform, string reason,
+        DeezSpoTag.Services.Download.Fallback.EngineLookupStatus? lookupStatus = null,
+        IReadOnlyList<DeezSpoTag.Services.Download.Identity.LookupRouteEvidence>? lookupEvidence = null)
+        => new(platform, null, null, "central", false, reason,
+            LookupStatus: lookupStatus, LookupEvidence: lookupEvidence);
+
+    private static PlatformIdentityCandidate RejectedFailedLookup(string platform, string reason, Exception failure)
+        => new(
+            platform, null, null, "central", false, reason,
+            FailureClass: FallbackFailureClassifier.Classify(failure),
+            HttpStatusCode: FindHttpStatus(failure));
+
+    /// <summary>
+    /// One interpretation of native evidence for a rejected candidate: the status comes from
+    /// the shared reducer and the diagnostic fields from its single selected failure route.
+    /// </summary>
+    private static PlatformIdentityCandidate RejectedWithEvidence(
+        string platform,
+        string reason,
+        IReadOnlyList<DeezSpoTag.Services.Download.Identity.LookupRouteEvidence>? evidence)
+    {
+        var selected = FallbackFailureClassifier.SelectLookupFailure(evidence);
+        return Rejected(platform, reason,
+            FallbackFailureClassifier.ResolveLookupStatus(false, evidence ?? []), evidence) with
+        {
+            FailureClass = selected?.FailureClass,
+            HttpStatusCode = selected?.HttpStatusCode
+        };
+    }
+
+    /// <summary>
+    /// A typed failure is inspected even when other routes answered: if it is not already
+    /// represented by a classified route, append it so it can never be read as completed-empty.
+    /// </summary>
+    private static IReadOnlyList<DeezSpoTag.Services.Download.Identity.LookupRouteEvidence> IncludeFailure(
+        IReadOnlyList<DeezSpoTag.Services.Download.Identity.LookupRouteEvidence>? evidence,
+        Exception? failure)
+    {
+        var routes = evidence?.ToList() ?? new List<DeezSpoTag.Services.Download.Identity.LookupRouteEvidence>();
+        if (failure is null)
+        {
+            return routes;
+        }
+
+        var detail = DeezSpoTag.Core.Security.LogSanitizer.OneLine(failure.Message);
+        if (!routes.Any(route =>
+            !string.IsNullOrWhiteSpace(route.FailureClass)
+            && string.Equals(route.Detail, detail, StringComparison.Ordinal)))
+        {
+            routes.Add(new DeezSpoTag.Services.Download.Identity.LookupRouteEvidence(
+                "provider:failure", true, false, false,
+                FallbackFailureClassifier.Classify(failure), FindHttpStatus(failure), detail));
+        }
+
+        return routes;
+    }
+
+    private static int? FindHttpStatus(Exception failure)
+    {
+        for (Exception? current = failure; current is not null; current = current.InnerException)
+        {
+            if (current is System.Net.Http.HttpRequestException { StatusCode: { } status })
+            {
+                return (int)status;
+            }
+        }
+        return null;
+    }
 
     private static bool HasSearchSignal(IdentityState state)
         => !string.IsNullOrWhiteSpace(state.Isrc)
@@ -1404,11 +2011,21 @@ public sealed class TrackIdentityResolver : ITrackIdentityResolver
         public string? AmazonId { get; set; }
         public string? AmazonUrl { get; set; }
         public string? PreferredReleaseType { get; set; }
+        public string? YouTubeMusicId { get; set; }
+        public string? YouTubeMusicUrl { get; set; }
+        public string? ResolvedYouTubeSongId { get; set; }
+        public string? ResolvedYouTubeSongUrl { get; set; }
+        public int? ResolvedYouTubeSongDurationMs { get; set; }
+        public string? OriginalYouTubeMusicId { get; set; }
+        public string? OriginalYouTubeMusicUrl { get; set; }
 
         public static IdentityState FromRequest(TrackIdentityResolutionRequest request)
-            => new()
+        {
+            var isYouTubeSource = DeezSpoTag.Integrations.YouTube.YouTubeMusicSearchClient.GetVideoId(request.SourceUrl) is not null
+                || request.SourcePlatform is "ytmusic" or "youtube";
+            return new IdentityState
             {
-                IsYouTubeSource = DeezSpoTag.Integrations.YouTube.YouTubeMusicSearchClient.GetVideoId(request.SourceUrl) is not null || request.SourcePlatform is "ytmusic" or "youtube",
+                IsYouTubeSource = isYouTubeSource,
                 Title = EmptyToNull(request.Title),
                 Artist = EmptyToNull(request.Artist),
                 Album = EmptyToNull(request.Album),
@@ -1429,8 +2046,28 @@ public sealed class TrackIdentityResolver : ITrackIdentityResolver
                 TidalUrl = string.IsNullOrWhiteSpace(request.TidalId) ? null : $"https://tidal.com/browse/track/{request.TidalId.Trim()}",
                 AmazonId = EngineLinkParser.NormalizeAmazonTrackId(request.AmazonId),
                 AmazonUrl = string.IsNullOrWhiteSpace(request.AmazonId) ? null : $"https://music.amazon.com/tracks/{request.AmazonId.Trim()}",
-                PreferredReleaseType = request.PreferredReleaseType?.Trim().ToLowerInvariant()
+                PreferredReleaseType = request.PreferredReleaseType?.Trim().ToLowerInvariant(),
+                // The matrix YouTube identity is the validated SONG; the exact selected item is
+                // retained separately as provenance. A browser cannot seed either field.
+                YouTubeMusicId = isYouTubeSource
+                    ? (request.TrustPersistedSongIdentity ? EmptyToNull(request.ResolvedYouTubeSongId) : null)
+                    : NormalizeSeededYouTubeId(request.YouTubeMusicId, request.YouTubeMusicUrl),
+                YouTubeMusicUrl = isYouTubeSource
+                    ? (request.TrustPersistedSongIdentity ? NormalizeSeededYouTubeUrl(request.ResolvedYouTubeSongUrl) : null)
+                    : NormalizeSeededYouTubeUrl(request.YouTubeMusicUrl),
+                OriginalYouTubeMusicId = isYouTubeSource
+                    ? DeezSpoTag.Integrations.YouTube.YouTubeMusicSearchClient.GetVideoId(request.SourceUrl)
+                    : NormalizeSeededYouTubeId(request.OriginalYouTubeMusicId, request.OriginalYouTubeMusicUrl),
+                OriginalYouTubeMusicUrl = isYouTubeSource
+                    ? request.SourceUrl
+                    : NormalizeSeededYouTubeUrl(request.OriginalYouTubeMusicUrl),
+                ResolvedYouTubeSongId = request.TrustPersistedSongIdentity ? EmptyToNull(request.ResolvedYouTubeSongId) : null,
+                ResolvedYouTubeSongUrl = request.TrustPersistedSongIdentity ? NormalizeSeededYouTubeUrl(request.ResolvedYouTubeSongUrl) : null,
+                ResolvedYouTubeSongDurationMs = request.TrustPersistedSongIdentity && request.ResolvedYouTubeSongDurationMs is > 0
+                    ? request.ResolvedYouTubeSongDurationMs
+                    : null
             };
+        }
 
         public IdentityState Clone()
             => new()
@@ -1460,7 +2097,12 @@ public sealed class TrackIdentityResolver : ITrackIdentityResolver
                 TidalUrl = TidalUrl,
                 AmazonId = AmazonId,
                 AmazonUrl = AmazonUrl,
-                PreferredReleaseType = PreferredReleaseType
+                PreferredReleaseType = PreferredReleaseType,
+                YouTubeMusicId = YouTubeMusicId,
+                YouTubeMusicUrl = YouTubeMusicUrl,
+                ResolvedYouTubeSongId = ResolvedYouTubeSongId,
+                ResolvedYouTubeSongUrl = ResolvedYouTubeSongUrl,
+                ResolvedYouTubeSongDurationMs = ResolvedYouTubeSongDurationMs
             };
 
         public void MergeMissingFrom(IdentityState candidate)
@@ -1489,6 +2131,15 @@ public sealed class TrackIdentityResolver : ITrackIdentityResolver
             TidalUrl ??= candidate.TidalUrl;
             AmazonId ??= candidate.AmazonId;
             AmazonUrl ??= candidate.AmazonUrl;
+            // A YouTube origin never adopts a clone's video identity: the exact source video
+            // is authoritative, so only non-YouTube origins fill a missing identity here.
+            if (!IsYouTubeSource)
+            {
+                YouTubeMusicId ??= candidate.YouTubeMusicId;
+                YouTubeMusicUrl ??= candidate.YouTubeMusicUrl;
+                OriginalYouTubeMusicId ??= candidate.OriginalYouTubeMusicId;
+                OriginalYouTubeMusicUrl ??= candidate.OriginalYouTubeMusicUrl;
+            }
         }
 
         public TrackIdentityResolution ToResolution(IReadOnlyList<PlatformIdentityCandidate> candidates)
@@ -1515,10 +2166,31 @@ public sealed class TrackIdentityResolver : ITrackIdentityResolver
                 TidalUrl ?? (string.IsNullOrWhiteSpace(TidalId) ? null : $"https://tidal.com/browse/track/{TidalId}"),
                 AmazonId,
                 AmazonUrl ?? (string.IsNullOrWhiteSpace(AmazonId) ? null : $"https://music.amazon.com/tracks/{AmazonId}"),
-                candidates);
+                candidates,
+                YouTubeMusicId,
+                YouTubeMusicUrl,
+                ResolvedYouTubeSongId,
+                ResolvedYouTubeSongUrl,
+                ResolvedYouTubeSongDurationMs,
+                OriginalYouTubeMusicId,
+                OriginalYouTubeMusicUrl);
 
         private static string? EmptyToNull(string? value)
             => string.IsNullOrWhiteSpace(value) ? null : value.Trim();
+
+        /// <summary>A seeded YouTube identity is only honored when it is a real video id.</summary>
+        private static string? NormalizeSeededYouTubeId(string? youTubeMusicId, string? youTubeMusicUrl)
+            => NullIfBlank(DeezSpoTag.Integrations.YouTube.YouTubeMusicSearchClient.GetVideoId(youTubeMusicUrl))
+                ?? (string.IsNullOrWhiteSpace(youTubeMusicId)
+                    || DeezSpoTag.Integrations.YouTube.YouTubeMusicSearchClient.GetVideoId($"https://music.youtube.com/watch?v={youTubeMusicId.Trim()}") is null
+                        ? null
+                        : youTubeMusicId.Trim());
+
+        /// <summary>A seeded YouTube URL is only honored when it carries a real video id.</summary>
+        private static string? NormalizeSeededYouTubeUrl(string? youTubeMusicUrl)
+            => DeezSpoTag.Integrations.YouTube.YouTubeMusicSearchClient.GetVideoId(youTubeMusicUrl) is null
+                ? null
+                : youTubeMusicUrl!.Trim();
     }
 
     private static string? NullIfBlank(string? value)
