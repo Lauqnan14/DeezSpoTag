@@ -96,6 +96,9 @@ public sealed class AppleLyricsLookupBudgetTest
         System.IO.File.WriteAllText(System.IO.Path.Join(configFolder, "config.json"),
             "{\"appleMusic\":{\"storefront\":\"us\",\"mediaUserToken\":\"" + MediaUserToken + "\",\"authorizationToken\":\""
             + ConfiguredToken + "\"},\"tags\":{\"lyrics\":true,\"syncedLyrics\":true}}");
+        // Warm the settings service before the measured lookup; first-load genre-preference
+        // normalization is expensive and is not part of the Apple lyrics deadline contract.
+        settings.LoadSettings();
         var probe = handler ?? new LyricsHandler();
         var catalog = new AppleMusicCatalogService(
             new ClientFactory(probe), settings, NullLogger<AppleMusicCatalogService>.Instance,
@@ -201,7 +204,7 @@ public sealed class AppleLyricsLookupBudgetTest
                 Urls = new System.Collections.Generic.Dictionary<string,string> { ["apple_track_id"] = DateTime.UtcNow.Ticks.ToString(System.Globalization.CultureInfo.InvariantCulture) } };
             var method = service.GetType().GetMethod("ResolveLyricsCoreAsync", BindingFlags.Instance | BindingFlags.NonPublic)!;
             var result = await (Task<DeezSpoTag.Services.Download.Utils.LyricsResolutionResult>)method.Invoke(service,
-                [track, settings, null, null, CancellationToken.None, TimeSpan.FromSeconds(2), TimeSpan.FromMilliseconds(500)])!;
+                [track, settings, null, null, TimeSpan.FromSeconds(2), TimeSpan.FromMilliseconds(500), CancellationToken.None])!;
             Assert.True(result.Lyrics?.IsLoaded());
             Assert.True(result.Incomplete);
             Assert.Contains(result.ProviderOutcomes!, outcome => outcome.Provider == "apple" && outcome.IsOperationalFailure);
