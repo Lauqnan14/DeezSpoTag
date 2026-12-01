@@ -46,8 +46,8 @@ public sealed class GroupedNotificationDeliveryTest : IDisposable
     public async Task DownloadFailuresProduceOneOutboundSummaryAndKeepIndividualSidebarRecords()
     {
         var preferences = NotificationPreferences.CreateDefault();
-        preferences.WebhookUrl = "https://notify.example.test/outbox";
-        preferences.OpenWaBaseUrl = "https://openwa.example.test";
+        preferences.WebhookUrl = "http://192.168.1.10/outbox";
+        preferences.OpenWaBaseUrl = "http://192.168.1.10:2785";
         preferences.OpenWaSessionId = "session-1";
         preferences.OpenWaChatId = "chat-1";
         preferences.Provider = NotificationTransportProvider.OpenWa;
@@ -142,7 +142,7 @@ public sealed class GroupedNotificationDeliveryTest : IDisposable
     public async Task PublicApiGroupedSummaryIsDurable()
     {
         var preferences = NotificationPreferences.CreateDefault();
-        preferences.WebhookUrl = "https://notify.example.test/outbox";
+        preferences.WebhookUrl = "http://192.168.1.10/outbox";
         preferences.Events[NotificationKinds.ProviderUnhealthy].Webhook = true;
         await _store.SavePreferencesAsync(preferences);
 
@@ -297,7 +297,7 @@ public sealed class GroupedNotificationDeliveryTest : IDisposable
         await genreStore.UpsertCompositeProposalAsync(new PersonalGenreCompositeProposal(
             "unknown:no-url", "No Url Value", [], Kind: "unknown", Fields: ["Genre"]));
         var preferences = NotificationPreferences.CreateDefault();
-        preferences.OpenWaBaseUrl = "https://openwa.example.test";
+        preferences.OpenWaBaseUrl = "http://192.168.1.10:2785";
         preferences.OpenWaSessionId = "session-1";
         preferences.OpenWaChatId = "chat-1";
         preferences.Provider = NotificationTransportProvider.OpenWa;
@@ -364,7 +364,7 @@ public sealed class GroupedNotificationDeliveryTest : IDisposable
             "unknown:kenyan urban mix", "Kenyan Urban Mix", [], Kind: "unknown", Fields: ["Genre"]));
         var preferences = NotificationPreferences.CreateDefault();
         preferences.PublicAppBaseUrl = "https://music.example.test";
-        preferences.OpenWaBaseUrl = "https://openwa.example.test";
+        preferences.OpenWaBaseUrl = "http://192.168.1.10:2785";
         preferences.OpenWaSessionId = "session-1";
         preferences.OpenWaChatId = "chat-1";
         preferences.Provider = NotificationTransportProvider.OpenWa;
@@ -427,7 +427,7 @@ public sealed class GroupedNotificationDeliveryTest : IDisposable
             "unknown:outbound-only", "Outbound Only Value", [], Kind: "unknown", Fields: ["Genre"]));
         var preferences = NotificationPreferences.CreateDefault();
         preferences.PublicAppBaseUrl = "https://music.example.test";
-        preferences.OpenWaBaseUrl = "https://openwa.example.test";
+        preferences.OpenWaBaseUrl = "http://192.168.1.10:2785";
         preferences.OpenWaSessionId = "session-1";
         preferences.OpenWaChatId = "chat-1";
         preferences.Provider = NotificationTransportProvider.OpenWa;
