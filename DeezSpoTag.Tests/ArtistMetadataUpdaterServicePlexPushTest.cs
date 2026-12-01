@@ -225,7 +225,9 @@ public sealed class ArtistMetadataUpdaterServicePlexPushTest : IDisposable
         var tempRoot = CreateTempDirectory();
         var service = CreateServiceForVisualPreparation(tempRoot);
         var previousDataRoot = Environment.GetEnvironmentVariable("DEEZSPOTAG_DATA_DIR");
+        var previousConfigDir = Environment.GetEnvironmentVariable("DEEZSPOTAG_CONFIG_DIR");
         Environment.SetEnvironmentVariable("DEEZSPOTAG_DATA_DIR", Path.Join(tempRoot, "Data"));
+        Environment.SetEnvironmentVariable("DEEZSPOTAG_CONFIG_DIR", Path.Join(tempRoot, "Data"));
         try
         {
             var managedRoot = Path.Join(tempRoot, "Data", "library-artist-images", "spotify", "artists", "42");
@@ -256,6 +258,7 @@ public sealed class ArtistMetadataUpdaterServicePlexPushTest : IDisposable
         finally
         {
             Environment.SetEnvironmentVariable("DEEZSPOTAG_DATA_DIR", previousDataRoot);
+            Environment.SetEnvironmentVariable("DEEZSPOTAG_CONFIG_DIR", previousConfigDir);
             DataRootEnvironmentGate.Release();
         }
     }
@@ -267,7 +270,9 @@ public sealed class ArtistMetadataUpdaterServicePlexPushTest : IDisposable
         var tempRoot = CreateTempDirectory();
         var service = CreateServiceForVisualPreparation(tempRoot);
         var previousDataRoot = Environment.GetEnvironmentVariable("DEEZSPOTAG_DATA_DIR");
+        var previousConfigDir = Environment.GetEnvironmentVariable("DEEZSPOTAG_CONFIG_DIR");
         Environment.SetEnvironmentVariable("DEEZSPOTAG_DATA_DIR", Path.Join(tempRoot, "Data"));
+        Environment.SetEnvironmentVariable("DEEZSPOTAG_CONFIG_DIR", Path.Join(tempRoot, "Data"));
         try
         {
             var managedRoot = Path.Join(tempRoot, "Data", "library-artist-images", "spotify", "artists", "42");
@@ -305,6 +310,7 @@ public sealed class ArtistMetadataUpdaterServicePlexPushTest : IDisposable
         finally
         {
             Environment.SetEnvironmentVariable("DEEZSPOTAG_DATA_DIR", previousDataRoot);
+            Environment.SetEnvironmentVariable("DEEZSPOTAG_CONFIG_DIR", previousConfigDir);
             DataRootEnvironmentGate.Release();
         }
     }
@@ -318,7 +324,9 @@ public sealed class ArtistMetadataUpdaterServicePlexPushTest : IDisposable
         await DataRootEnvironmentGate.WaitAsync();
         var root = CreateTempDirectory();
         var previous = Environment.GetEnvironmentVariable("DEEZSPOTAG_DATA_DIR");
+        var previousConfigDir = Environment.GetEnvironmentVariable("DEEZSPOTAG_CONFIG_DIR");
         Environment.SetEnvironmentVariable("DEEZSPOTAG_DATA_DIR", Path.Join(root, "Data"));
+        Environment.SetEnvironmentVariable("DEEZSPOTAG_CONFIG_DIR", Path.Join(root, "Data"));
         try
         {
             var db = Path.Join(root, "library.db");
@@ -377,7 +385,7 @@ public sealed class ArtistMetadataUpdaterServicePlexPushTest : IDisposable
             Assert.Equal(await File.ReadAllBytesAsync(titled), await File.ReadAllBytesAsync(artist.PreferredImagePath!));
             Assert.Equal(await File.ReadAllBytesAsync(titled), await File.ReadAllBytesAsync(artist.PreferredBackgroundPath!));
         }
-        finally { Environment.SetEnvironmentVariable("DEEZSPOTAG_DATA_DIR", previous); DataRootEnvironmentGate.Release(); }
+        finally { Environment.SetEnvironmentVariable("DEEZSPOTAG_DATA_DIR", previous); Environment.SetEnvironmentVariable("DEEZSPOTAG_CONFIG_DIR", previousConfigDir); DataRootEnvironmentGate.Release(); }
     }
 
     [Theory]
@@ -388,7 +396,9 @@ public sealed class ArtistMetadataUpdaterServicePlexPushTest : IDisposable
         await DataRootEnvironmentGate.WaitAsync();
         var root = CreateTempDirectory();
         var previous = Environment.GetEnvironmentVariable("DEEZSPOTAG_DATA_DIR");
+        var previousConfigDir = Environment.GetEnvironmentVariable("DEEZSPOTAG_CONFIG_DIR");
         Environment.SetEnvironmentVariable("DEEZSPOTAG_DATA_DIR", Path.Join(root, "Data"));
+        Environment.SetEnvironmentVariable("DEEZSPOTAG_CONFIG_DIR", Path.Join(root, "Data"));
         try
         {
             var service = CreateServiceForVisualPreparation(root);
@@ -406,7 +416,7 @@ public sealed class ArtistMetadataUpdaterServicePlexPushTest : IDisposable
             Assert.Equal(expected, await File.ReadAllBytesAsync(GetPreparedPath(result, "AvatarPath")!));
             Assert.Equal(expected, await File.ReadAllBytesAsync(GetPreparedPath(result, "BackgroundPath")!));
         }
-        finally { Environment.SetEnvironmentVariable("DEEZSPOTAG_DATA_DIR", previous); DataRootEnvironmentGate.Release(); }
+        finally { Environment.SetEnvironmentVariable("DEEZSPOTAG_DATA_DIR", previous); Environment.SetEnvironmentVariable("DEEZSPOTAG_CONFIG_DIR", previousConfigDir); DataRootEnvironmentGate.Release(); }
     }
 
     [Fact]
@@ -415,7 +425,9 @@ public sealed class ArtistMetadataUpdaterServicePlexPushTest : IDisposable
         await DataRootEnvironmentGate.WaitAsync();
         var root = CreateTempDirectory();
         var previous = Environment.GetEnvironmentVariable("DEEZSPOTAG_DATA_DIR");
+        var previousConfigDir = Environment.GetEnvironmentVariable("DEEZSPOTAG_CONFIG_DIR");
         Environment.SetEnvironmentVariable("DEEZSPOTAG_DATA_DIR", Path.Join(root, "Data"));
+        Environment.SetEnvironmentVariable("DEEZSPOTAG_CONFIG_DIR", Path.Join(root, "Data"));
         try
         {
             var service = CreateServiceForVisualPreparation(root);
@@ -432,7 +444,7 @@ public sealed class ArtistMetadataUpdaterServicePlexPushTest : IDisposable
                 (titled, "test:title", "test"));
             Assert.Equal(expected, await File.ReadAllBytesAsync(GetPreparedPath(result, "AvatarPath")!));
         }
-        finally { Environment.SetEnvironmentVariable("DEEZSPOTAG_DATA_DIR", previous); DataRootEnvironmentGate.Release(); }
+        finally { Environment.SetEnvironmentVariable("DEEZSPOTAG_DATA_DIR", previous); Environment.SetEnvironmentVariable("DEEZSPOTAG_CONFIG_DIR", previousConfigDir); DataRootEnvironmentGate.Release(); }
     }
 
     [Theory]
@@ -456,7 +468,9 @@ public sealed class ArtistMetadataUpdaterServicePlexPushTest : IDisposable
         var tempRoot = CreateTempDirectory();
         var service = CreateServiceForVisualPreparation(tempRoot);
         var previousDataRoot = Environment.GetEnvironmentVariable("DEEZSPOTAG_DATA_DIR");
+        var previousConfigDir = Environment.GetEnvironmentVariable("DEEZSPOTAG_CONFIG_DIR");
         Environment.SetEnvironmentVariable("DEEZSPOTAG_DATA_DIR", Path.Join(tempRoot, "Data"));
+        Environment.SetEnvironmentVariable("DEEZSPOTAG_CONFIG_DIR", Path.Join(tempRoot, "Data"));
         try
         {
             var managedRoot = Path.Join(tempRoot, "Data", "library-artist-images", "spotify", "artists", "42");
@@ -490,6 +504,7 @@ public sealed class ArtistMetadataUpdaterServicePlexPushTest : IDisposable
         finally
         {
             Environment.SetEnvironmentVariable("DEEZSPOTAG_DATA_DIR", previousDataRoot);
+            Environment.SetEnvironmentVariable("DEEZSPOTAG_CONFIG_DIR", previousConfigDir);
             DataRootEnvironmentGate.Release();
         }
     }
@@ -501,7 +516,9 @@ public sealed class ArtistMetadataUpdaterServicePlexPushTest : IDisposable
         var tempRoot = CreateTempDirectory();
         var service = CreateServiceForVisualPreparation(tempRoot);
         var previousDataRoot = Environment.GetEnvironmentVariable("DEEZSPOTAG_DATA_DIR");
+        var previousConfigDir = Environment.GetEnvironmentVariable("DEEZSPOTAG_CONFIG_DIR");
         Environment.SetEnvironmentVariable("DEEZSPOTAG_DATA_DIR", Path.Join(tempRoot, "Data"));
+        Environment.SetEnvironmentVariable("DEEZSPOTAG_CONFIG_DIR", Path.Join(tempRoot, "Data"));
         try
         {
             var managedRoot = Path.Join(tempRoot, "Data", "library-artist-images", "spotify", "artists", "42");
@@ -540,6 +557,7 @@ public sealed class ArtistMetadataUpdaterServicePlexPushTest : IDisposable
         finally
         {
             Environment.SetEnvironmentVariable("DEEZSPOTAG_DATA_DIR", previousDataRoot);
+            Environment.SetEnvironmentVariable("DEEZSPOTAG_CONFIG_DIR", previousConfigDir);
             DataRootEnvironmentGate.Release();
         }
     }
@@ -550,7 +568,9 @@ public sealed class ArtistMetadataUpdaterServicePlexPushTest : IDisposable
         await DataRootEnvironmentGate.WaitAsync();
         var tempRoot = CreateTempDirectory();
         var previousDataRoot = Environment.GetEnvironmentVariable("DEEZSPOTAG_DATA_DIR");
+        var previousConfigDir = Environment.GetEnvironmentVariable("DEEZSPOTAG_CONFIG_DIR");
         Environment.SetEnvironmentVariable("DEEZSPOTAG_DATA_DIR", Path.Join(tempRoot, "Data"));
+        Environment.SetEnvironmentVariable("DEEZSPOTAG_CONFIG_DIR", Path.Join(tempRoot, "Data"));
         try
         {
             var dbPath = Path.Join(tempRoot, "library.db");
@@ -621,6 +641,7 @@ public sealed class ArtistMetadataUpdaterServicePlexPushTest : IDisposable
         finally
         {
             Environment.SetEnvironmentVariable("DEEZSPOTAG_DATA_DIR", previousDataRoot);
+            Environment.SetEnvironmentVariable("DEEZSPOTAG_CONFIG_DIR", previousConfigDir);
             DataRootEnvironmentGate.Release();
         }
     }
