@@ -372,8 +372,12 @@ public sealed class SixProviderMatrixTest
     private static TrackIdentityResolver Apple(bool empty, HoldoutCorpusTest.Case? holdout = null)
     {
         var options = Options.Create(new DeezSpoTagSettings());
+        var settings = new DeezSpoTagSettingsService(NullLogger<DeezSpoTagSettingsService>.Instance);
+        // Warm first-load genre preference normalization outside the resolver's provider
+        // timeout; the holdout fixture is otherwise fully in-memory and deterministic.
+        settings.LoadSettings();
         var catalog = new AppleMusicCatalogService(new MatrixAppleFactory(empty, holdout),
-            new DeezSpoTagSettingsService(NullLogger<DeezSpoTagSettingsService>.Instance),
+            settings,
             NullLogger<AppleMusicCatalogService>.Instance, new MemoryCache(new MemoryCacheOptions()));
         return new TrackIdentityResolver(null!, null!, null!, null!, null!, catalog, null!, null!, null,
             NullLogger<TrackIdentityResolver>.Instance);
