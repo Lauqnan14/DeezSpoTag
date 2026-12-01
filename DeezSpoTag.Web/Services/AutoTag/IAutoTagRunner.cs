@@ -42,7 +42,8 @@ public sealed record AutoTagRunRequest(
     Action<TaggingStatusWrap> StatusCallback,
     Action<string> LogCallback,
     Func<AutoTagCompletedBatch, CancellationToken, Task>? BatchCompletedCallback = null,
-    AutoTagResumeCursor? ResumeCursor = null);
+    AutoTagResumeCursor? ResumeCursor = null,
+    Action<int, int, IReadOnlyList<string>, IReadOnlyList<string>>? BatchFindingsCallback = null);
 
 public interface IAutoTagRunner
 {

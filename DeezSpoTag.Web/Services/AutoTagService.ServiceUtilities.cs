@@ -499,6 +499,17 @@ public partial class AutoTagService
                 job.BatchCount = batchCount;
                 job.BatchSize = batchSize;
                 job.BatchProcessed = batchProcessed;
+                // Only a terminal status proves the file was actually processed. A
+                // nonterminal 'tagging' status on the last file must not mark the batch
+                // complete, otherwise replay could announce and advance unfinished work.
+                if (batchProcessed >= batchSize
+                    && IsTerminalStatus(status.Status?.Status)
+                    && job.EnhancementBatchState.Pending is { BatchNumber: var pendingNumber, BatchCount: var pendingCount } pending
+                    && pendingNumber == batchNumber && pendingCount == batchCount)
+                {
+                    pending.FileProcessingComplete = true;
+                    pending.NeedsPersistence = true;
+                }
             }
             else
             {
@@ -515,7 +526,7 @@ public partial class AutoTagService
         AppendStatusHistory(job, status);
         TrackFileOutcome(fileOutcomes, status);
         TrackEnhancedFilePath(job, stageName, status);
-        switch (status.Status.Status)
+        switch (status.Status!.Status)
         {
             case AutoTagLiterals.OkStatus:
             case AutoTagLiterals.TaggedStatus:
@@ -532,9 +543,23 @@ public partial class AutoTagService
                 break;
         }
         var checkpointChanged = TryUpdateResumeCheckpoint(job, stageName, stageConfigHash, status);
-        // A checkpoint change must reach disk immediately (it is the resume anchor);
-        // routine counter/progress updates may share the throttle window.
-        SaveJobThrottled(job, force: checkpointChanged);
+        // A checkpoint or batch-phase change must reach disk immediately. A failed write is
+        // fatal here so the in-memory checkpoint is never reported as durable.
+        var pendingState = job.EnhancementBatchState.Pending;
+        var batchPhaseCompleted = pendingState is { FileProcessingComplete: true }
+            || pendingState is { NeedsPersistence: true };
+        if ((checkpointChanged || batchPhaseCompleted) && !SaveJob(job))
+        {
+            throw new AutoTagJobPersistenceException(
+                "Could not durably persist the AutoTag resume checkpoint; the file was not advanced.");
+        }
+
+        // Routine counter/progress updates may share the throttle window; checkpoint and
+        // batch-phase changes have already been saved directly above.
+        if (!checkpointChanged && !batchPhaseCompleted)
+        {
+            SaveJobThrottled(job, force: checkpointChanged);
+        }
     }
 
     private static string FirstNonEmpty(params string?[] values)

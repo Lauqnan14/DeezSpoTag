@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using DeezSpoTag.Core.Models.Settings;
 using DeezSpoTag.Core.Utils;
@@ -267,6 +268,185 @@ public sealed class GenreNormalizationConsolidationTest : IDisposable
         Assert.True(stored.AdvancedCompositeNormalization);
         Assert.Contains(stored.SplitRules!, item => item.SourceValue == "Soul & Funk");
         Assert.Contains(stored.Consolidations!, item => item.SourceValue == "Rap");
+    }
+
+    [Fact]
+    public async Task UnknownPlainTerms_AreProposedEvenWithCompositeDetectionDisabled()
+    {
+        var store = NewStore();
+        var service = new PersonalGenreService(store, null!, NullLogger<PersonalGenreService>.Instance);
+        var settings = new PersonalGenreSettings(AdvancedCompositeNormalization: false);
+
+        await service.RecordCompositeProposalsAsync(
+            settings, SnapshotOf("Quantum Jazz", "R&B", "Hip-Hop/Rap", "Soul & Funk"), CancellationToken.None);
+
+        var pending = await store.GetCompositeProposalsAsync("pending");
+        var unknown = Assert.Single(pending, item => item.Kind == "unknown");
+        Assert.Equal("Quantum Jazz", unknown.RawValue);
+        Assert.Equal("unknown:quantumjazz", unknown.Signature);
+        Assert.Empty(unknown.Parts);
+        Assert.DoesNotContain(pending, item => item.RawValue is "R&B" or "Hip-Hop/Rap" or "Soul & Funk");
+    }
+
+    [Fact]
+    public async Task BlockingACombinedTerm_KeepsItsComponentsUsable()
+    {
+        var store = NewStore();
+        var service = new PersonalGenreService(store, null!, NullLogger<PersonalGenreService>.Instance);
+        Assert.True(GenreCompositeDetector.TryDetect(
+            "Dancehall/Ragga", PersonalGenreCatalog.Default, GenreNormalizationSnapshot.Default, out var split));
+        await store.UpsertCompositeProposalAsync(new PersonalGenreCompositeProposal(
+            split.Signature, "Dancehall/Ragga", split.Parts,
+            SourceValues: ["Dancehall/Ragga", "Ragga/Dancehall"]));
+        await store.SaveSettingsAsync(new PersonalGenreSettings(
+            GenreTagBlockList: ["Existing Blocked"]));
+
+        var revision = await store.GetSettingsRevisionAsync();
+        Assert.True(await service.BlockProposalAsync(split.Signature, revision));
+
+        var settings = await NewStore().GetSettingsAsync();
+        Assert.Contains("Existing Blocked", settings.GenreTagBlockList!);
+        Assert.Contains("Dancehall/Ragga", settings.GenreTagBlockList!);
+        Assert.Contains("Ragga/Dancehall", settings.GenreTagBlockList!);
+        Assert.DoesNotContain("Dancehall", settings.GenreTagBlockList!);
+        Assert.DoesNotContain("Ragga", settings.GenreTagBlockList!);
+        Assert.Single(await store.GetCompositeProposalsAsync("blocked"));
+        Assert.Empty(await store.GetCompositeProposalsAsync("pending"));
+        var normalized = GenreNormalizationSnapshot.Create(settings);
+        Assert.True(normalized.AtomicKeys.Contains(GenreTagAliasNormalizer.ToLookupKey("Dancehall/Ragga")));
+        Assert.False(normalized.AtomicKeys.Contains(GenreTagAliasNormalizer.ToLookupKey("Dancehall")));
+    }
+
+    [Fact]
+    public async Task BlockRejectsStaleRevisionWithoutChangingAnything()
+    {
+        var store = NewStore();
+        var service = new PersonalGenreService(store, null!, NullLogger<PersonalGenreService>.Instance);
+        var signature = "unknown:unknown term";
+        await store.UpsertCompositeProposalAsync(new PersonalGenreCompositeProposal(
+            signature, "Unknown Term", [], Kind: "unknown"));
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            service.BlockProposalAsync(signature, "stale-revision"));
+
+        Assert.Single(await store.GetCompositeProposalsAsync("pending"));
+        Assert.False((await NewStore().GetSettingsAsync()).GenreTagBlockList?.Contains("Unknown Term") ?? false);
+    }
+
+    [Fact]
+    public async Task BlockingPreservesDefaultEntriesAndExplicitEmptyList()
+    {
+        var store = NewStore();
+        var service = new PersonalGenreService(store, null!, NullLogger<PersonalGenreService>.Instance);
+        var before = (await store.GetSettingsAsync()).EffectiveBlockList;
+        Assert.Contains("World", before);
+        Assert.Contains("others", before);
+
+        const string first = "unknown:audit unknown";
+        await store.UpsertCompositeProposalAsync(new PersonalGenreCompositeProposal(
+            first, "Audit Unknown", [], Kind: "unknown"));
+        Assert.True(await service.BlockProposalAsync(first));
+
+        var after = (await NewStore().GetSettingsAsync()).GenreTagBlockList!;
+        Assert.Contains("Audit Unknown", after);
+        foreach (var entry in before) Assert.Contains(entry, after);
+
+        await store.SaveSettingsAsync(new PersonalGenreSettings(GenreTagBlockList: []));
+        const string second = "unknown:explicit empty term";
+        await store.UpsertCompositeProposalAsync(new PersonalGenreCompositeProposal(
+            second, "Explicit Empty Term", [], Kind: "unknown"));
+        Assert.True(await service.BlockProposalAsync(second));
+
+        var explicitAfter = (await NewStore().GetSettingsAsync()).GenreTagBlockList!;
+        Assert.Equal(new[] { "Explicit Empty Term" }, explicitAfter.ToArray());
+        Assert.DoesNotContain("World", explicitAfter);
+        var normalized = GenreNormalizationSnapshot.Create(await NewStore().GetSettingsAsync());
+        Assert.True(normalized.AtomicKeys.Contains(GenreTagAliasNormalizer.ToLookupKey("Explicit Empty Term")));
+        Assert.False(normalized.AtomicKeys.Contains(GenreTagAliasNormalizer.ToLookupKey("World")));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task EveryRawVariantInBothSnapshotsSurvivesWithConsistentOccurrenceCount(bool reversed)
+    {
+        var store = NewStore();
+        var service = new PersonalGenreService(store, null!, NullLogger<PersonalGenreService>.Instance);
+        var settings = new PersonalGenreSettings();
+        var first = new[]
+        {
+            new GenreTagObservation("Audit New", PersonalGenreTaxonKind.Genre, 0),
+            new GenreTagObservation("audit new", PersonalGenreTaxonKind.Style, 1)
+        };
+        var second = new[]
+        {
+            new GenreTagObservation("AUDIT NEW", PersonalGenreTaxonKind.Style, 0),
+            new GenreTagObservation("audit-new", PersonalGenreTaxonKind.Genre, 1)
+        };
+        if (reversed)
+        {
+            first = first.Reverse().ToArray();
+            second = second.Reverse().ToArray();
+        }
+
+        await service.RecordCompositeProposalsAsync(settings, new GenreSemanticSnapshot(first, DateTimeOffset.UnixEpoch), CancellationToken.None);
+        await service.RecordCompositeProposalsAsync(settings, new GenreSemanticSnapshot(second, DateTimeOffset.UnixEpoch), CancellationToken.None);
+
+        var reopened = await new PersonalGenreStore(Configuration()).GetCompositeProposalsAsync("pending");
+        var proposal = Assert.Single(reopened);
+        Assert.Equal("unknown:auditnew", proposal.Signature);
+        Assert.Equal(4, proposal.Occurrences);
+        foreach (var variant in new[] { "Audit New", "audit new", "AUDIT NEW", "audit-new" })
+        {
+            Assert.Contains(variant, proposal.SourceValues!);
+        }
+
+        Assert.Equal(new[] { "Genre", "Style" }, proposal.Fields!.OrderBy(field => field).ToArray());
+    }
+
+    [Fact]
+    public async Task ObservationFieldsAndVariantsMergeAcrossSnapshotsAndReopen()
+    {
+        var store = NewStore();
+        var service = new PersonalGenreService(store, null!, NullLogger<PersonalGenreService>.Instance);
+        var settings = new PersonalGenreSettings();
+        var genre = new GenreSemanticSnapshot([
+            new GenreTagObservation("Unknown Term", PersonalGenreTaxonKind.Genre, 0),
+            new GenreTagObservation("Unknown Term", PersonalGenreTaxonKind.Style, 1)
+        ], DateTimeOffset.UnixEpoch);
+        var styleVariant = new GenreSemanticSnapshot([
+            new GenreTagObservation("UNKNOWN TERM", PersonalGenreTaxonKind.Style, 0)
+        ], DateTimeOffset.UnixEpoch);
+
+        await service.RecordCompositeProposalsAsync(settings, genre, CancellationToken.None);
+        await service.RecordCompositeProposalsAsync(settings, styleVariant, CancellationToken.None);
+
+        var reopened = await new PersonalGenreStore(Configuration()).GetCompositeProposalsAsync("pending");
+        var proposal = Assert.Single(reopened);
+        Assert.Equal(new[] { "Genre", "Style" }, proposal.Fields!.OrderBy(field => field).ToArray());
+        Assert.Contains("Unknown Term", proposal.SourceValues!);
+        Assert.Contains("UNKNOWN TERM", proposal.SourceValues!);
+        Assert.Equal(2, proposal.Occurrences);
+    }
+
+    [Fact]
+    public async Task RemovingABlockLetsTheTermBeObservedAgain()
+    {
+        var store = NewStore();
+        var service = new PersonalGenreService(store, null!, NullLogger<PersonalGenreService>.Instance);
+        var signature = "unknown:reopenedterm";
+        await store.UpsertCompositeProposalAsync(new PersonalGenreCompositeProposal(
+            signature, "Reopened Term", [], Kind: "unknown"));
+        await service.BlockProposalAsync(signature);
+        Assert.Empty(await store.GetCompositeProposalsAsync("pending"));
+
+        await store.SaveSettingsAsync(new PersonalGenreSettings(GenreTagBlockList: []));
+        await service.RecordCompositeProposalsAsync(
+            new PersonalGenreSettings(GenreTagBlockList: []),
+            SnapshotOf("Reopened Term"), CancellationToken.None);
+
+        Assert.Single(await store.GetCompositeProposalsAsync("pending"));
+        Assert.Empty(await store.GetCompositeProposalsAsync("blocked"));
     }
 
     [Fact]

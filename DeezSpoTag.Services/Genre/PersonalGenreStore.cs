@@ -407,7 +407,7 @@ ON CONFLICT(job_id, file_path) DO UPDATE SET write_status = 'snapshot_error';
         return value is null || value == DBNull.Value ? null : Convert.ToString(value, CultureInfo.InvariantCulture);
     }
 
-    internal async Task<PersonalGenreSettings> GetSettingsAsync(CancellationToken cancellationToken, WriteScope? scope)
+    public async Task<PersonalGenreSettings> GetSettingsAsync(CancellationToken cancellationToken, WriteScope? scope)
     {
         var (settings, _) = await ReadSettingsAsync(cancellationToken, scope);
         return settings;
@@ -2211,7 +2211,9 @@ CREATE TABLE IF NOT EXISTS personal_genre_composite_proposal (
     fields_json TEXT NULL,
     first_seen_utc TEXT NULL,
     last_seen_utc TEXT NULL,
-    status TEXT NOT NULL DEFAULT 'pending'
+    status TEXT NOT NULL DEFAULT 'pending',
+    -- Older rows read as combined; unknown terms have no split parts.
+    kind TEXT NOT NULL DEFAULT 'combined'
 );
 
 -- Records that the one-time move of genre normalization out of the general
@@ -2457,6 +2459,10 @@ CREATE TABLE IF NOT EXISTS personal_genre_classification_history (
         // which is unscoped, so no user-created term is hidden by this change and no
         // existing row has to be rewritten.
         await AddColumnIfMissingAsync(connection, "personal_genre_taxon", "regions_json", "TEXT", cancellationToken);
+        // Existing combined rows keep their identity; unknown rows use a separate
+        // signature prefix and never invent split parts.
+        await AddColumnIfMissingAsync(connection, "personal_genre_composite_proposal", "kind",
+            "TEXT NOT NULL DEFAULT 'combined'", cancellationToken);
 
         // Very old build databases can be missing columns that later reads treat as
         // present. Add them here so opening such a database cannot fail the decision
@@ -3006,7 +3012,7 @@ LIMIT 1;
         var connection = scope?.Connection ?? ownedConnection!;
         var sql = """
             SELECT signature, raw_value, parts_json, source_values_json, occurrences,
-                   fields_json, first_seen_utc, last_seen_utc, status
+                   fields_json, first_seen_utc, last_seen_utc, status, kind
             FROM personal_genre_composite_proposal
             """ + (status is null ? " ORDER BY raw_value;" : " WHERE status = @status ORDER BY raw_value;");
         await using var command = new SqliteCommand(sql, connection, scope?.Transaction);
@@ -3028,7 +3034,8 @@ LIMIT 1;
                 reader.IsDBNull(6) ? null : DateTimeOffset.TryParse(reader.GetString(6), out var first) ? first : null,
                 reader.IsDBNull(7) ? null : DateTimeOffset.TryParse(reader.GetString(7), out var last) ? last : null,
                 reader.GetString(8),
-                reader.IsDBNull(3) ? null : ParseStringList(reader.GetString(3))));
+                reader.IsDBNull(3) ? null : ParseStringList(reader.GetString(3)),
+                reader.IsDBNull(9) ? "combined" : reader.GetString(9)));
         }
 
         return results;
@@ -3051,17 +3058,27 @@ LIMIT 1;
 
         var sourceValues = new List<string> { proposal.RawValue };
         sourceValues.AddRange(proposal.SourceValues ?? []);
+        var fields = new List<string>(proposal.Fields ?? []);
         await using (var read = new SqliteCommand(
-            "SELECT source_values_json FROM personal_genre_composite_proposal WHERE signature = @signature;",
+            "SELECT source_values_json, fields_json FROM personal_genre_composite_proposal WHERE signature = @signature;",
             connection, scope?.Transaction))
         {
             read.Parameters.AddWithValue("signature", proposal.Signature);
-            if (await read.ExecuteScalarAsync(cancellationToken) is string existingJson)
+            await using var reader = await read.ExecuteReaderAsync(cancellationToken);
+            if (await reader.ReadAsync(cancellationToken))
             {
-                sourceValues.AddRange(ParseStringList(existingJson));
+                if (!reader.IsDBNull(0)) sourceValues.AddRange(ParseStringList(reader.GetString(0)));
+                if (!reader.IsDBNull(1)) fields.AddRange(ParseStringList(reader.GetString(1)));
             }
         }
+        // Keep spelling variants (including case variants) as separate source values;
+        // they are evidence of what the user's files actually contained.
         var distinctSources = sourceValues
+            .Where(value => !string.IsNullOrWhiteSpace(value))
+            .Select(value => value.Trim())
+            .Distinct(StringComparer.Ordinal)
+            .ToArray();
+        var distinctFields = fields
             .Where(value => !string.IsNullOrWhiteSpace(value))
             .Select(value => value.Trim())
             .Distinct(StringComparer.OrdinalIgnoreCase)
@@ -3070,11 +3087,11 @@ LIMIT 1;
         await using var command = new SqliteCommand(
             """
             INSERT INTO personal_genre_composite_proposal
-                (signature, raw_value, parts_json, source_values_json, occurrences, fields_json, first_seen_utc, last_seen_utc, status)
+                (signature, raw_value, parts_json, source_values_json, occurrences, fields_json, first_seen_utc, last_seen_utc, status, kind)
             VALUES
-                (@signature, @rawValue, @partsJson, @sourceValuesJson, @occurrences, @fieldsJson, @now, @now, @status)
+                (@signature, @rawValue, @partsJson, @sourceValuesJson, @occurrences, @fieldsJson, @now, @now, @status, @kind)
             ON CONFLICT(signature) DO UPDATE SET
-                occurrences = personal_genre_composite_proposal.occurrences + 1,
+                occurrences = personal_genre_composite_proposal.occurrences + @occurrences,
                 source_values_json = excluded.source_values_json,
                 fields_json = excluded.fields_json,
                 last_seen_utc = excluded.last_seen_utc;
@@ -3086,8 +3103,10 @@ LIMIT 1;
         command.Parameters.AddWithValue("rawValue", proposal.RawValue);
         command.Parameters.AddWithValue("partsJson", JsonSerializer.Serialize(proposal.Parts));
         command.Parameters.AddWithValue("sourceValuesJson", JsonSerializer.Serialize(distinctSources));
-        command.Parameters.AddWithValue("fieldsJson", JsonSerializer.Serialize(proposal.Fields ?? []));
+        command.Parameters.AddWithValue("fieldsJson", JsonSerializer.Serialize(distinctFields));
         command.Parameters.AddWithValue("now", now);
+        command.Parameters.AddWithValue("kind", string.IsNullOrWhiteSpace(proposal.Kind)
+            ? "combined" : proposal.Kind);
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
@@ -3100,7 +3119,7 @@ LIMIT 1;
         await using var command = new SqliteCommand(
             """
             SELECT 1 FROM personal_genre_composite_proposal
-            WHERE signature = @signature AND status IN ('accepted', 'kept', 'ignored')
+            WHERE signature = @signature AND status IN ('accepted', 'kept', 'ignored', 'blocked')
             LIMIT 1;
             """,
             connection);
@@ -3114,7 +3133,7 @@ LIMIT 1;
         CancellationToken cancellationToken = default,
         WriteScope? scope = null)
     {
-        if (status is not ("accepted" or "kept" or "ignored"))
+        if (status is not ("accepted" or "kept" or "ignored" or "blocked"))
         {
             return false;
         }
@@ -3131,6 +3150,26 @@ LIMIT 1;
             connection, scope?.Transaction);
         command.Parameters.AddWithValue("status", status);
         command.Parameters.AddWithValue("now", DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture));
+        command.Parameters.AddWithValue("signature", signature);
+        return await command.ExecuteNonQueryAsync(cancellationToken) > 0;
+    }
+
+    /// <summary>
+    /// Reopens a proposal whose Block decision was later removed from the blocklist,
+    /// so the next observation can be reviewed again. A different disposition is
+    /// never reopened by this method.
+    /// </summary>
+    public async Task<bool> ReopenBlockedProposalAsync(
+        string signature, CancellationToken cancellationToken = default)
+    {
+        await EnsureSchemaAsync(cancellationToken);
+        await using var connection = await OpenAsync(cancellationToken);
+        await using var command = new SqliteCommand(
+            """
+            UPDATE personal_genre_composite_proposal
+            SET status = 'pending'
+            WHERE signature = @signature AND status = 'blocked';
+            """, connection);
         command.Parameters.AddWithValue("signature", signature);
         return await command.ExecuteNonQueryAsync(cancellationToken) > 0;
     }

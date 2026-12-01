@@ -429,6 +429,90 @@ public sealed class PersonalGenreApiController : ControllerBase
         return ignored ? Ok() : NotFound();
     }
 
+    /// <summary>Decisions for an observed unknown term in the same review table.</summary>
+    [HttpPost("composite-proposals/add-genre")]
+    public async Task<IActionResult> AddUnknownAsGenre(
+        [FromBody] PersonalGenreCompositeProposalDecision request,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            var added = await _service.AddUnknownAsTaxonAsync(
+                request.Signature ?? string.Empty, PersonalGenreTaxonKind.Genre,
+                request.ExpectedRevision, cancellationToken);
+            return added ? Ok() : NotFound();
+        }
+        catch (ArgumentException ex)
+        {
+            return BadRequest(new { error = ex.Message });
+        }
+        catch (InvalidOperationException ex)
+        {
+            return Conflict(new { error = ex.Message });
+        }
+    }
+
+    [HttpPost("composite-proposals/add-style")]
+    public async Task<IActionResult> AddUnknownAsStyle(
+        [FromBody] PersonalGenreCompositeProposalDecision request,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            var added = await _service.AddUnknownAsTaxonAsync(
+                request.Signature ?? string.Empty, PersonalGenreTaxonKind.Style,
+                request.ExpectedRevision, cancellationToken);
+            return added ? Ok() : NotFound();
+        }
+        catch (ArgumentException ex)
+        {
+            return BadRequest(new { error = ex.Message });
+        }
+        catch (InvalidOperationException ex)
+        {
+            return Conflict(new { error = ex.Message });
+        }
+    }
+
+    [HttpPost("composite-proposals/map")]
+    public async Task<IActionResult> MapUnknown(
+        [FromBody] PersonalGenreCompositeProposalDecision request,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            var mapped = await _service.MapUnknownToTaxonAsync(
+                request.Signature ?? string.Empty, request.TargetTaxonId ?? string.Empty,
+                request.ExpectedRevision, cancellationToken);
+            return mapped ? Ok() : BadRequest(new { error = "Unknown proposal or mapping target." });
+        }
+        catch (ArgumentException ex)
+        {
+            return BadRequest(new { error = ex.Message });
+        }
+        catch (InvalidOperationException ex)
+        {
+            return Conflict(new { error = ex.Message });
+        }
+    }
+
+    [HttpPost("composite-proposals/block")]
+    public async Task<IActionResult> BlockProposal(
+        [FromBody] PersonalGenreCompositeProposalDecision request,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            var blocked = await _service.BlockProposalAsync(
+                request.Signature ?? string.Empty, request.ExpectedRevision, cancellationToken);
+            return blocked ? Ok() : NotFound();
+        }
+        catch (InvalidOperationException ex)
+        {
+            return Conflict(new { error = ex.Message });
+        }
+    }
+
     /// <summary>The closed lists the vocabulary row editors select from.</summary>
     [HttpGet("vocabulary-options")]
     public async Task<IActionResult> GetVocabularyOptions(CancellationToken cancellationToken)
@@ -870,6 +954,15 @@ public sealed class PersonalGenreDecisionRequest
 public sealed class PersonalGenreCompositeProposalDecision
 {
     public string? Signature { get; set; }
+
+    /// <summary>Proposal kind from the review row: combined (default) or unknown.</summary>
+    public string? Kind { get; set; }
+
+    /// <summary>Target taxon for a Map decision on an unknown term.</summary>
+    public string? TargetTaxonId { get; set; }
+
+    /// <summary>Settings revision observed when the review row was rendered.</summary>
+    public string? ExpectedRevision { get; set; }
 }
 
 /// <summary>A value the user is adding to one of the closed pickers.</summary>

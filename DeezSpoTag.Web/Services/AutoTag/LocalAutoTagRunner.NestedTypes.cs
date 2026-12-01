@@ -167,7 +167,8 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
 
     private readonly record struct EnhancementBatchPassOptions(
         PlatformPassRange Range,
-        Func<AutoTagCompletedBatch, CancellationToken, Task>? BatchCompletedCallback);
+        Func<AutoTagCompletedBatch, CancellationToken, Task>? BatchCompletedCallback,
+        Action<int, int, IReadOnlyList<string>, IReadOnlyList<string>>? BatchFindingsCallback);
 
     private sealed class PlatformMatchContext
     {
@@ -705,6 +706,7 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
         // Actual album-boundary batch position; null when the run is not batched.
         public int? BatchNumber { get; init; }
         public int? BatchCount { get; init; }
+        public Action<IReadOnlyList<string>>? RecordBatchFindings { get; init; }
         public int? BatchSize { get; init; }
         public int? BatchProcessed { get; init; }
     }

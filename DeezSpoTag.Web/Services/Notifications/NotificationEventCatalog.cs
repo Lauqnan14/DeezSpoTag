@@ -62,7 +62,10 @@ public static class NotificationEventCatalog
             NotificationSeverity.Info, true, false, false, DefaultReopenAfter),
         new(NotificationKinds.AppUpdateAvailable, "A new DeezSpoTag version was released",
             "A newer release was published on the running branch.",
-            NotificationSeverity.Info, true, false, false, DefaultReopenAfter, AnnouncementInterval: TimeSpan.FromHours(48))
+            NotificationSeverity.Info, true, false, false, DefaultReopenAfter, AnnouncementInterval: TimeSpan.FromHours(48)),
+        new(NotificationKinds.GenreReviewRequired, "Genres/styles need review",
+            "Combined or unrecognised genre/style values are waiting for a decision in Genre Intelligence.",
+            NotificationSeverity.Info, true, false, false, DefaultReopenAfter)
     ];
 
     public static IReadOnlyList<NotificationEventDescriptor> All => Descriptors;

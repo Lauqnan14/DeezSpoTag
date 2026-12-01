@@ -1300,13 +1300,13 @@ public sealed class WatchlistRunCoordinator : BackgroundService
                 IsRunning = false,
                 LastCycleCompletedUtc = cycleCompletedUtc
             });
-            PublishRunSummary(runMeasurement, cycleStartedUtc, cycleCompletedUtc, cycleCompleted,
-                cycleCancellation.IsCancellationRequested);
+            await PublishRunSummaryAsync(runMeasurement, cycleStartedUtc, cycleCompletedUtc, cycleCompleted,
+                cycleCancellation.IsCancellationRequested).ConfigureAwait(false);
             _cycleGate.Release();
         }
     }
 
-    private void PublishRunSummary(
+    private async Task PublishRunSummaryAsync(
         WatchlistPerformanceMeasurement measurement,
         DateTimeOffset startedUtc,
         DateTimeOffset completedUtc,
@@ -1334,6 +1334,25 @@ public sealed class WatchlistRunCoordinator : BackgroundService
             if (summary is null || _lastWatchlistSummaryId == summary.Id) return;
             _lastWatchlistSummaryId = summary.Id;
             _toastEvents.Send("summaryToast", GroupedToastSummaryBuilder.ToSignalR(summary));
+
+            using var scope = _serviceProvider.CreateScope();
+            var notifications = scope.ServiceProvider.GetRequiredService<NotificationService>();
+            var incidentKeys = await notifications.GetRaisedKeysAsync(
+                ["playlist_updated", "artist_new_release"], startedUtc, completedUtc, CancellationToken.None)
+                .ConfigureAwait(false);
+            var lines = summary.Items
+                .OrderBy(item => item.Label, StringComparer.OrdinalIgnoreCase)
+                .Select(item => $"• {item.Label} — {item.Detail}");
+            await notifications.RaiseGroupedAsync(new NotificationRequest(
+                NotificationKinds.RunCompleted,
+                summary.Message,
+                string.Join("\n", lines),
+                NotificationSeverity.Info,
+                $"run_completed:watchlist:{startedUtc:O}",
+                "watchlist-run",
+                $"{startedUtc:O}",
+                "/Activities?tab=watchlists"),
+                incidentKeys, CancellationToken.None).ConfigureAwait(false);
         }
         catch (Exception ex) when (ExpectedExceptionPolicy.IsRecoverable(ex))
         {

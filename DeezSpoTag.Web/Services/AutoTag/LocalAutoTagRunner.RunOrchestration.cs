@@ -64,6 +64,7 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
                 request.StatusCallback,
                 request.LogCallback,
                 request.BatchCompletedCallback,
+                request.BatchFindingsCallback,
                 request.ResumeCursor,
                 token);
             await ApplyPostLoopFallbackAsync(plan, token);
@@ -184,6 +185,7 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
         Action<TaggingStatusWrap> statusCallback,
         Action<string> logCallback,
         Func<AutoTagCompletedBatch, CancellationToken, Task>? batchCompletedCallback,
+        Action<int, int, IReadOnlyList<string>, IReadOnlyList<string>>? batchFindingsCallback,
         AutoTagResumeCursor? resumeCursor,
         CancellationToken token)
     {
@@ -229,7 +231,8 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
                     execution,
                     new EnhancementBatchPassOptions(
                         new PlatformPassRange(passPlatformStart, passFileStart, currentPassFileCount),
-                        batchCompletedCallback));
+                        batchCompletedCallback,
+                        batchFindingsCallback));
             }
             else
             {
@@ -304,6 +307,7 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
     {
         var (startPlatformIndex, startFileIndex, passFileCount) = options.Range;
         var batchCompletedCallback = options.BatchCompletedCallback;
+        var batchFindingsCallback = options.BatchFindingsCallback;
         var plan = execution.Plan;
         var logCallback = execution.LogCallback;
         var token = execution.Token;
@@ -378,7 +382,11 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
                         BatchNumber = rangeIndex + 1,
                         BatchCount = ranges.Count,
                         BatchSize = batchEnd - batchStart,
-                        BatchProcessed = fileIndex - batchStart + 1
+                        BatchProcessed = fileIndex - batchStart + 1,
+                        RecordBatchFindings = batchFindingsCallback is null
+                            ? null
+                            : signatures => batchFindingsCallback(rangeIndex + 1, ranges.Count, signatures,
+                                plan.Files.GetRange(batchStart, batchEnd - batchStart))
                     };
                     await ProcessPlatformFileAsync(context).ConfigureAwait(false);
                 }

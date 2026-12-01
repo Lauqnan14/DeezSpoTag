@@ -1,0 +1,72 @@
+# OpenWA notification templates
+
+This document is the publishable contract for the OpenWA templates used by DeezSpoTag
+outbound notifications. The code mapping in
+`DeezSpoTag.Web/Services/Notifications/NotificationTransportAdapter.cs` only selects a
+template **name**; it does not install templates in OpenWA.
+
+The registration format below was established from the configured OpenWA instance by
+reading `GET /api/sessions/{sessionId}/templates` with the configured `X-API-Key` and
+inspecting the existing working templates. Existing templates use:
+
+```json
+{
+  "id": "<uuid>",
+  "sessionId": "<session>",
+  "name": "deezspotag_download_failed",
+  "body": "*{{title}}*\n\n{{body}}",
+  "header": "*DeezSpoTag · Download failed*",
+  "footer": null
+}
+```
+
+The adapter posts `{ chatId, templateName, vars: { title, body }, linkPreview: false }`
+to `/api/sessions/{sessionId}/messages/send-template`. Long bodies are split by
+`SplitOpenWaTemplateBody` into `[n/total]` parts.
+
+## Required template: `deezspotag_genre_review_required`
+
+Desired record (the only new template this feature needs):
+
+```json
+{
+  "name": "deezspotag_genre_review_required",
+  "body": "*{{title}}*\n\n{{body}}",
+  "header": "*DeezSpoTag · Genre review required*",
+  "footer": null
+}
+```
+
+`{{title}}` is the accurate finding count; `{{body}}` contains one bullet per original
+flagged value with its review kind and observed field, followed by an absolute Genre
+Intelligence link built from the configured **Public application URL** setting.
+
+## Idempotent registration procedure
+
+All calls use the configured OpenWA base URL, session id and `X-API-Key` header. Never log
+or print the API key, session id or chat id.
+
+1. `GET /api/sessions/{sessionId}/templates`.
+2. If no template with `name == "deezspotag_genre_review_required"` exists,
+   `POST /api/sessions/{sessionId}/templates` with the desired record.
+3. If it exists but `body`, `header` or `footer` differs,
+   `PUT /api/sessions/{sessionId}/templates/{id}` with the complete desired record.
+4. Leave every other template untouched; never delete or recreate templates.
+5. Verify by repeating step 1 and asserting exactly one template with the desired name,
+   body, header and null footer, plus a count of unchanged other templates.
+
+Registration is an external write. It was performed once under explicit authorization
+using the idempotent procedure above and verified by read-back on 2026-12-01:
+the POST returned 201, a single template named `deezspotag_genre_review_required` exists
+with the expected body and header, a second run reported `already-current`, and all
+pre-existing templates were unchanged. No message was sent and no credential was printed.
+
+## Verification without sending a message
+
+- The fake-provider test `GroupedNotificationDeliveryTest.OpenWaGenreTemplateSupportsMultipartAndUsesTheConfiguredName`
+  asserts the exact template name, variables, multipart numbering and `linkPreview:false`.
+- `GroupedNotificationDeliveryTest.GenreReviewFindingsAreGroupedAndSkippedAfterReview`
+  asserts the generated absolute review link and that reviewed findings are excluded before
+  delayed delivery.
+- After an authorized registration, run the GET-based verification above. Real WhatsApp
+  delivery is not part of local verification.

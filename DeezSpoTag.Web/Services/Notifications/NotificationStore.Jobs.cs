@@ -150,7 +150,13 @@ public sealed partial class NotificationStore
         }
 
         var added = await AddOrCoalesceCoreAsync(connection, transaction, request, preferences.RetentionDays,
-            channels.Webhook && !suppressRecoveryOutbound, preferences).ConfigureAwait(false);
+            channels.Webhook && !suppressRecoveryOutbound && !work.SuppressOutbound, preferences).ConfigureAwait(false);
+        if (work.IncidentKeys is { Count: > 0 } keys)
+        {
+            await CancelSafeOutboundForKeysAsync(
+                connection, transaction, keys, _clock.GetUtcNow(), CancellationToken.None).ConfigureAwait(false);
+        }
+
         return added.Suppressed ? null : new DispatchResult(added, channels.InApp);
     }
 

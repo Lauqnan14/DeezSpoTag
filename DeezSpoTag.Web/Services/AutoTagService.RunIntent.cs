@@ -150,6 +150,14 @@ public partial class AutoTagService
         };
     }
 
+    /// <summary>
+    /// Library-wide Enhancement runs are announced once per coordinated batch, so their
+    /// completion notification must not produce a whole-run genre recap.
+    /// </summary>
+    private static bool IsLibraryWideEnhancementRunIntent(string? runIntent)
+        => NormalizeRunIntent(runIntent) is AutoTagLiterals.RunIntentEnhancementOnly
+            or AutoTagLiterals.RunIntentEnhancementRecentDownloads;
+
     private static bool ShouldRunEnhancementForIntent(string? runIntent)
     {
         var normalized = NormalizeRunIntent(runIntent);

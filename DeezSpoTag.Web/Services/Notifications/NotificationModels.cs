@@ -32,6 +32,7 @@ public static class NotificationKinds
     public const string ProviderRecovered = "provider_recovered";
     public const string DownloadBlocked = "download_blocked";
     public const string AppUpdateAvailable = "app_update_available";
+    public const string GenreReviewRequired = "genre_review_required";
 
     /// <summary>
     /// The identifiers are kept as constants so producers and tests can reference them, but the
@@ -85,7 +86,8 @@ public sealed record NotificationRequest(
     string? DedupeKey = null,
     string? EntityType = null,
     string? EntityId = null,
-    string? Link = null);
+    string? Link = null,
+    bool SuppressGenreRecap = false);
 
 public sealed class NotificationChannelPreference
 {
@@ -102,6 +104,12 @@ public sealed class NotificationPreferences
     public string OpenWaSessionId { get; set; } = string.Empty;
     public string OpenWaChatId { get; set; } = string.Empty;
     public string? ProtectedOpenWaApiKey { get; set; }
+
+    /// <summary>
+    /// Public base URL used to build absolute links in outbound notifications.
+    /// Empty means outbound summaries that need a link are withheld until it is configured.
+    /// </summary>
+    public string PublicAppBaseUrl { get; set; } = string.Empty;
 
     [JsonIgnore]
     internal string? OutboundEndpoint => ResolvedProvider == NotificationTransportProvider.OpenWa

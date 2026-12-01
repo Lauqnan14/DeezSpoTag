@@ -2181,8 +2181,10 @@ DeezSpoTag.DownloadClient = {
         addIds(source.queuedIds);
         const queuedIds = [...new Set(ids)];
 
-        const cleanText = (value) => typeof value === 'string'
-            ? value.replace(/<[^>]*>/g, '').trim() : '';
+        // Server messages are plain text, never HTML. Do not regex-strip tags here: crafted
+        // input can reconstruct executable markup after a naive replace. The shared toast
+        // renderer writes this text with textContent, so keep the value verbatim (trimmed).
+        const cleanText = (value) => typeof value === 'string' ? value.trim() : '';
         const cleanDetails = (values) => [...new Set((Array.isArray(values) ? values : [])
             .map(cleanText).filter(Boolean))];
         const reasonCodes = this.collectReasonCodes(source);

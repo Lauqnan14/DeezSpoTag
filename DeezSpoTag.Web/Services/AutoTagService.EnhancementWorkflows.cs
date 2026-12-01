@@ -827,6 +827,67 @@ public partial class AutoTagService
             cancellationToken);
     }
 
+    /// <summary>
+    /// Persists a finding as soon as genre resolution records it, into the existing pending
+    /// batch state. A forced save makes the signature durable before the file's resume
+    /// checkpoint can advance.
+    /// </summary>
+    private void RecordEnhancementBatchFindings(
+        AutoTagJob job,
+        int batchNumber,
+        int batchCount,
+        IReadOnlyList<string> signatures,
+        IReadOnlyList<string>? batchFiles)
+    {
+        if (signatures.Count == 0) return;
+        var pending = job.EnhancementBatchState.Pending;
+        if (pending == null || pending.BatchNumber != batchNumber || pending.BatchCount != batchCount)
+        {
+            pending = new AutoTagPendingEnhancementBatch
+            {
+                BatchNumber = batchNumber,
+                BatchCount = batchCount
+            };
+            job.EnhancementBatchState.Pending = pending;
+            job.EnhancementBatchState.BatchCount = batchCount;
+        }
+
+        var changed = false;
+        if (batchFiles is { Count: > 0 } && pending.OriginalPaths.Count == 0)
+        {
+            var paths = batchFiles.Select(NormalizePathForJob)
+                .Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+            pending.OriginalPaths = paths.ToList();
+            pending.CurrentPaths = paths.ToList();
+            changed = true;
+        }
+
+        foreach (var signature in signatures)
+        {
+            if (string.IsNullOrWhiteSpace(signature)
+                || pending.FindingSignatures.Contains(signature, StringComparer.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            pending.FindingSignatures.Add(signature);
+            changed = true;
+        }
+
+        // File processing is still in progress here. Never let replay treat this batch as
+        // completed just because a finding (and its paths) have been persisted.
+        pending.FileProcessingComplete = false;
+        if (changed) pending.NeedsPersistence = true;
+        // A previous save attempt may have failed after mutating these in-memory values;
+        // NeedsPersistence makes the retry attempt the write again instead of silently
+        // treating the already-current object as saved.
+        if (pending.NeedsPersistence && !SaveJob(job))
+        {
+            throw new AutoTagJobPersistenceException(
+                "Could not durably persist enhancement batch findings; the file checkpoint was not advanced.");
+        }
+    }
+
     private async Task RunCoordinatedEnhancementBatchAsync(
         AutoTagJob job,
         string configPath,
@@ -842,22 +903,36 @@ public partial class AutoTagService
         var selected = ResolveSelectedEnhancementFeatures(job, root, enhancementRoot);
         PersistResolvedEnhancementSelection(job, selected);
         var pending = job.EnhancementBatchState.Pending;
-        if (pending == null || pending.BatchNumber != batch.BatchNumber)
+        if (pending == null || pending.BatchNumber != batch.BatchNumber || pending.BatchCount != batch.BatchCount)
         {
             pending = new AutoTagPendingEnhancementBatch
             {
                 BatchNumber = batch.BatchNumber,
-                BatchCount = batch.BatchCount,
-                OriginalPaths = batch.Files.Select(NormalizePathForJob).Distinct(StringComparer.OrdinalIgnoreCase).ToList(),
-                CurrentPaths = batch.Files.Select(NormalizePathForJob).Distinct(StringComparer.OrdinalIgnoreCase).ToList()
+                BatchCount = batch.BatchCount
             };
-            if (selected.Contains(EnhancementWorkflowSelection.GapFill, StringComparer.OrdinalIgnoreCase))
-            {
-                pending.CompletedFeatures.Add(EnhancementWorkflowSelection.GapFill);
-            }
-            job.EnhancementBatchState.Pending = pending;
-            job.EnhancementBatchState.BatchCount = batch.BatchCount;
-            SaveJob(job);
+        }
+
+        // Findings recorded during file processing may already be persisted on this pending
+        // state (including after a restart); keep them and fill in the paths when the batch
+        // reaches its coordinated completion boundary.
+        var paths = batch.Files.Select(NormalizePathForJob).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        if (pending.OriginalPaths.Count == 0) pending.OriginalPaths = paths.ToList();
+        if (pending.CurrentPaths.Count == 0) pending.CurrentPaths = paths.ToList();
+        if (selected.Contains(EnhancementWorkflowSelection.GapFill, StringComparer.OrdinalIgnoreCase)
+            && !pending.CompletedFeatures.Contains(EnhancementWorkflowSelection.GapFill, StringComparer.OrdinalIgnoreCase))
+        {
+            pending.CompletedFeatures.Add(EnhancementWorkflowSelection.GapFill);
+        }
+        // The coordinated completion boundary is only reached after the file pass. Replay
+        // uses this flag to avoid announcing a batch whose files are still being processed.
+        pending.FileProcessingComplete = true;
+        pending.NeedsPersistence = true;
+        job.EnhancementBatchState.Pending = pending;
+        job.EnhancementBatchState.BatchCount = batch.BatchCount;
+        if (!SaveJob(job))
+        {
+            throw new AutoTagJobPersistenceException(
+                "Could not durably persist the completed enhancement batch state.");
         }
 
         var currentFiles = pending.CurrentPaths
@@ -918,6 +993,22 @@ public partial class AutoTagService
             SaveJob(job);
         }
 
+        // Only a fully completed coordinated batch announces its own findings. The signatures
+        // were persisted into this pending batch as files were processed, so they survive a
+        // restart without reprocessing; the stable job/batch identity keeps the durable outbox
+        // from sending the same summary twice on a replayed callback.
+        var findings = pending.FindingSignatures
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .OrderBy(signature => signature, StringComparer.Ordinal)
+            .ToArray();
+        if (findings.Length > 0)
+        {
+            // Keep the findings on disk until notification creation is durably recorded.
+            SaveJob(job);
+            await _notifications.RaiseGenreBatchAsync(
+                job.Id, batch.BatchNumber, batch.BatchCount, findings, cancellationToken).ConfigureAwait(false);
+        }
+
         job.EnhancementBatchState.NextBatchIndex = Math.Max(job.EnhancementBatchState.NextBatchIndex, batch.BatchNumber);
         job.EnhancementBatchState.Pending = null;
         SaveJob(job);
@@ -926,12 +1017,15 @@ public partial class AutoTagService
     private async Task ReplayPendingEnhancementBatchAsync(AutoTagJob job, string configPath, CancellationToken cancellationToken)
     {
         var pending = job.EnhancementBatchState.Pending;
-        if (pending == null)
+        if (pending == null || !pending.FileProcessingComplete)
         {
+            // Findings may already be durable while files are still unprocessed. Leave the
+            // pending state untouched and let the runner resume from its file checkpoint;
+            // only the coordinated completion path may announce or advance this batch.
             return;
         }
 
-        AppendLog(job, $"resume: replaying unfinished enhancement batch {pending.BatchNumber}/{pending.BatchCount}.");
+        AppendLog(job, $"resume: replaying completed enhancement batch {pending.BatchNumber}/{pending.BatchCount}.");
         await RunCoordinatedEnhancementBatchAsync(
             job,
             configPath,

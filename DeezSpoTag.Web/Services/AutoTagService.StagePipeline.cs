@@ -211,7 +211,11 @@ public partial class AutoTagService
                     IsEnhancementRunIntent(job.RunIntent)
                         ? (batch, token) => RunCoordinatedEnhancementBatchAsync(job, stage.ConfigPath, batch, token)
                         : null,
-                    resumeCursor),
+                    resumeCursor,
+                    IsEnhancementRunIntent(job.RunIntent)
+                        ? (batchNumber, batchCount, signatures, files) =>
+                            RecordEnhancementBatchFindings(job, batchNumber, batchCount, signatures, files)
+                        : null),
                 cancellationToken);
             if (result.Outcome == AutoTagRunOutcome.Stopped)
             {

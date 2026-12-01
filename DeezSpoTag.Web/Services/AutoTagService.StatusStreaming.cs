@@ -284,7 +284,10 @@ public partial class AutoTagService
                         BatchCount = source.Pending.BatchCount,
                         OriginalPaths = source.Pending.OriginalPaths.ToList(),
                         CurrentPaths = source.Pending.CurrentPaths.ToList(),
-                        CompletedFeatures = source.Pending.CompletedFeatures.ToList()
+                        CompletedFeatures = source.Pending.CompletedFeatures.ToList(),
+                        FindingSignatures = source.Pending.FindingSignatures.ToList(),
+                        FileProcessingComplete = source.Pending.FileProcessingComplete
+                        // NeedsPersistence is runtime-only and intentionally not cloned.
                     }
             };
 

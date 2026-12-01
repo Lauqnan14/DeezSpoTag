@@ -36,6 +36,47 @@ public sealed class PersonalGenreClassificationHistorySchemaTest : IDisposable
     }
 
     [Fact]
+    public async Task ProposalKindColumnUpgrade_PreservesOldCombinedRowsAndAcceptsUnknown()
+    {
+        var dbPath = Path.Combine(_directory, "proposals.db");
+        await using (var setup = new SqliteConnection($"Data Source={dbPath}"))
+        {
+            await setup.OpenAsync();
+            await using var command = setup.CreateCommand();
+            command.CommandText = """
+                CREATE TABLE personal_genre_composite_proposal (
+                    signature TEXT NOT NULL PRIMARY KEY,
+                    raw_value TEXT NOT NULL,
+                    parts_json TEXT NOT NULL,
+                    source_values_json TEXT NULL,
+                    occurrences INTEGER NOT NULL DEFAULT 1,
+                    fields_json TEXT NULL,
+                    first_seen_utc TEXT NULL,
+                    last_seen_utc TEXT NULL,
+                    status TEXT NOT NULL DEFAULT 'pending');
+                INSERT INTO personal_genre_composite_proposal
+                    (signature, raw_value, parts_json, occurrences, status)
+                    VALUES ('old|signature', 'Soul & Funk', '["Soul","Funk"]', 3, 'kept');
+                """;
+            await command.ExecuteNonQueryAsync();
+        }
+
+        var configuration = new ConfigurationBuilder().AddInMemoryCollection(
+            new Dictionary<string, string?> { ["ConnectionStrings:Library"] = $"Data Source={dbPath}" }).Build();
+        var store = new PersonalGenreStore(configuration);
+        var old = Assert.Single(await store.GetCompositeProposalsAsync());
+        Assert.Equal("combined", old.Kind);
+        Assert.Equal(3, old.Occurrences);
+
+        await store.UpsertCompositeProposalAsync(new PersonalGenreCompositeProposal(
+            "unknown:newterm", "New Term", [], Kind: "unknown"));
+        await store.GetCompositeProposalsAsync();
+        var reopened = await new PersonalGenreStore(configuration).GetCompositeProposalsAsync();
+        Assert.Equal(2, reopened.Count);
+        Assert.Single(reopened, item => item.Kind == "unknown" && item.RawValue == "New Term");
+    }
+
+    [Fact]
     public async Task StoreMigration_KeepsOldConfidence_AndAllowsAnInsertThatOmitsIt()
     {
         var path = Path.Combine(_directory, "library.db");

@@ -167,13 +167,22 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
             var knownTrackId = await store.GetAutoTagTrackIdAsync(context.Plan.JobId, context.File, context.Token)
                 ?? await scope.ServiceProvider.GetRequiredService<LibraryRepository>()
                     .GetTrackIdForFilePathAsync(context.File, context.Token);
+            // Findings are collected here, at the real genre-resolution seam, and handed to
+            // the coordinated batch state immediately. The job callback persists them before
+            // the per-file resume checkpoint can advance, so a restart cannot lose them.
+            var batchFindings = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var resolved = await service.ResolveFileAsync(
                 knownTrackId,
                 context.File,
                 postSnapshot,
                 preSnapshot,
                 context.Plan.Config.GenreIntelligence,
-                context.Token);
+                context.Token,
+                onFinding: signature => batchFindings.Add(signature));
+            if (batchFindings.Count > 0)
+            {
+                context.RecordBatchFindings?.Invoke(batchFindings.ToArray());
+            }
             var result = resolved.Result;
             var resolution = result.Resolution;
 

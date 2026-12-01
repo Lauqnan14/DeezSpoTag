@@ -150,6 +150,9 @@ docs/superpowers/plans/2026-09-07-vibe-audiomack-lastfm-discogs519.md
 docs/superpowers/specs/2026-09-09-enhancement-sidecar-preflight-design.md
 docs/superpowers/specs/2026-09-15-provider-identity-boundaries-design.md
 *.md
+# Publishable notification transport contract (template registration is a required artifact).
+!docs/notifications/openwa-templates.txt
+!docs/notifications/openwa-user-guide.md
 
 # Local implementation plans
 docs/*plan*.md

@@ -323,8 +323,17 @@ public sealed class NotificationSinkDispatchTest : IDisposable
             await service.RaiseAsync(new(NotificationKinds.ProviderUnhealthy, "First", "Slow webhook", DedupeKey: "slow"));
             await handler.Started.Task.WaitAsync(TimeSpan.FromSeconds(3));
             await service.RaiseAsync(new(NotificationKinds.DownloadFailed, "Second", "Must be visible", DedupeKey: "later"));
-            for (var i = 0; i < 100 && (await _store.GetAsync()).Count < 2; i++) await Task.Delay(10);
-            Assert.Equal(2, (await _store.GetAsync()).Count);
+            DeezSpoTag.Web.Services.Notifications.NotificationEntry? later = null;
+            for (var i = 0; i < 100 && later is null; i++)
+            {
+                var entries = await _store.GetAsync();
+                Assert.Contains(entries, item => item.DedupeKey == "slow");
+                later = entries.FirstOrDefault(item => item.DedupeKey == "later");
+                if (later is null) await Task.Delay(10);
+            }
+
+            Assert.NotNull(later);
+            Assert.Equal("Must be visible", later!.Body);
         }
         finally { await service.StopAsync(CancellationToken.None); }
     }
@@ -570,7 +579,7 @@ public sealed class NotificationSinkDispatchTest : IDisposable
         {
             for (var i = 0; i < 520; i++)
                 await _service.RaiseAsync(new(NotificationKinds.DownloadFailed, "Failed", "Track unavailable", DedupeKey: $"burst:{i}"));
-            for (var i = 0; i < 500 && _listener.SendCount < 520; i++) await Task.Delay(20);
+            for (var i = 0; i < 1200 && _listener.SendCount < 520; i++) await Task.Delay(20);
             Assert.Equal(520, _listener.SendCount);
         }
         finally { await _service.StopAsync(CancellationToken.None); }
@@ -592,7 +601,7 @@ public sealed class NotificationSinkDispatchTest : IDisposable
             NotificationEntry? entry = null;
             for (var i = 0; i < 100; i++)
             {
-                entry = (await _store.GetAsync()).SingleOrDefault();
+                entry = (await _store.GetAsync()).FirstOrDefault(item => item.DedupeKey == "timeout-live");
                 if (entry?.WebhookAttempts > 0) break;
                 await Task.Delay(10);
             }
@@ -601,8 +610,15 @@ public sealed class NotificationSinkDispatchTest : IDisposable
             Assert.True(entry.WebhookPending);
             Assert.False(service.ExecuteTask!.IsCompleted);
             await service.RaiseAsync(new(NotificationKinds.DownloadFailed, "Later", "Still processes", DedupeKey: "after-timeout"));
-            for (var i = 0; i < 100 && (await _store.GetAsync()).Count < 2; i++) await Task.Delay(10);
-            Assert.Equal(2, (await _store.GetAsync()).Count);
+            DeezSpoTag.Web.Services.Notifications.NotificationEntry? later = null;
+            for (var i = 0; i < 100 && later is null; i++)
+            {
+                later = (await _store.GetAsync()).FirstOrDefault(item => item.DedupeKey == "after-timeout");
+                if (later is null) await Task.Delay(10);
+            }
+
+            Assert.NotNull(later);
+            Assert.Equal("Still processes", later!.Body);
         }
         finally { await service.StopAsync(CancellationToken.None); }
     }

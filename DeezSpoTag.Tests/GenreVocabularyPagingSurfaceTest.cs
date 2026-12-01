@@ -322,7 +322,7 @@ public sealed class GenreVocabularyPagingSurfaceTest
             renderCompositeReview();
             const edit = byId('pgCompositeReviewBody').innerHTML;
             assert.ok(edit.includes('colspan="9"'));
-            assert.ok(edit.includes('data-pg-split-proposal="hip-hop|rap"'));
+            assert.ok(edit.includes('data-pg-proposal-action="accept" data-pg-proposal-signature="hip-hop|rap"'));
 
             renderTaxonomy();
             const row = byId('pgTaxonomyBody').innerHTML;

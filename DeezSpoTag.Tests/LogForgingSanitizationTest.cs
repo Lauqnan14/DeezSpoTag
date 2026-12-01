@@ -216,6 +216,32 @@ public sealed class LogForgingSanitizationTest
         Assert.Contains("could not be resolved", RenderedMessages(logger), StringComparison.Ordinal);
     }
 
+    // ---- LibraryAlbumMergeApiController (alert #491) ----
+
+    [Theory]
+    [InlineData("Legit Name\r\n[ERR] forged\trecovery line", "Legit Name")]
+    [InlineData("operation-42", "operation-42")]
+    public void AlbumMergeRecoveryRejection_LogsSanitizedOperationIdAndReason(string operationId, string preserved)
+    {
+        var logger = new RecordingLogger<DeezSpoTag.Web.Controllers.Api.LibraryAlbumMergeApiController>();
+        var controller = RuntimeHelpers.GetUninitializedObject(
+            typeof(DeezSpoTag.Web.Controllers.Api.LibraryAlbumMergeApiController));
+        SetField(controller, "_logger", logger);
+        var ex = new InvalidOperationException($"Merge operation not found: {operationId}");
+
+        Invoke(controller, "LogRecoveryRejection", operationId, ex);
+
+        AssertLogEntriesCannotForgeLines(logger.Messages, preserved);
+        foreach (var message in logger.Messages)
+        {
+            Assert.DoesNotContain('\t', message);
+            Assert.Contains("Album merge recovery rejected for operation", message, StringComparison.Ordinal);
+        }
+
+        var rendered = RenderedMessages(logger);
+        Assert.Contains("Merge operation not found", rendered, StringComparison.Ordinal);
+    }
+
     private static DeezSpoTag.Services.Settings.DeezSpoTagSettingsService CreateIsolatedSettingsService()
     {
         var root = Path.Combine(Path.GetTempPath(), "log-forging-test", Guid.NewGuid().ToString("N"));

@@ -51,13 +51,20 @@ public sealed class PersonalGenreDecisionTest : IDisposable
     }
 
     private PersonalGenreService CreateService(PersonalGenreStore store, string name = "library.db")
+        => CreateService(store, name, null);
+
+    private PersonalGenreService CreateService(PersonalGenreStore store, string name, Action? beforeCommitFailure,
+        DeezSpoTag.Services.Genre.GenreNormalizationProvider? provider = null)
     {
         var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
         {
             ["ConnectionStrings:Library"] = "Data Source=" + Path.Combine(_directory, name)
         }).Build();
         var repository = new LibraryRepository(configuration, NullLogger<LibraryRepository>.Instance);
-        return new PersonalGenreService(store, repository, NullLogger<PersonalGenreService>.Instance);
+        return new PersonalGenreService(
+            store, repository, NullLogger<PersonalGenreService>.Instance,
+            normalizationProvider: provider,
+            beforeCommitFailure: beforeCommitFailure);
     }
 
     /// <summary>
@@ -154,6 +161,207 @@ public sealed class PersonalGenreDecisionTest : IDisposable
     }
 
     // ------------------------------------------------------------------ CRUD
+
+    [Fact]
+    public async Task UnknownReview_AddMapIgnoreAndBlock_CommitAndSurviveReopen()
+    {
+        var store = CreateStore();
+        var service = CreateService(store);
+        const string unknownSignature = "unknown:novelty term";
+
+        await store.UpsertCompositeProposalAsync(new DeezSpoTag.Services.Genre.PersonalGenreCompositeProposal(
+            unknownSignature, "Novelty Term", [], Kind: "unknown"));
+        Assert.True(await service.AddUnknownAsTaxonAsync(
+            unknownSignature, DeezSpoTag.Services.Genre.PersonalGenreTaxonKind.Genre));
+        Assert.Single(await CreateStore().GetCustomTaxaAsync());
+        Assert.Empty(await store.GetCompositeProposalsAsync("pending"));
+
+        const string mapSignature = "unknown:other novelty";
+        await store.UpsertCompositeProposalAsync(new DeezSpoTag.Services.Genre.PersonalGenreCompositeProposal(
+            mapSignature, "Other Novelty", [], Kind: "unknown"));
+        var target = (await store.GetCustomTaxaAsync()).Single();
+        Assert.True(await service.MapUnknownToTaxonAsync(mapSignature, target.Id));
+        Assert.Contains((await CreateStore().GetSettingsAsync()).Consolidations!,
+            item => item.SourceValue == "Other Novelty" && item.TargetTaxonId == target.Id);
+
+        const string ignoreSignature = "unknown:ignored novelty";
+        await store.UpsertCompositeProposalAsync(new DeezSpoTag.Services.Genre.PersonalGenreCompositeProposal(
+            ignoreSignature, "Ignored Novelty", [], Kind: "unknown"));
+        Assert.True(await service.IgnoreCompositeProposalAsync(ignoreSignature));
+        Assert.Single(await store.GetCompositeProposalsAsync("ignored"));
+        Assert.False((await CreateStore().GetSettingsAsync()).GenreTagBlockList?.Contains("Ignored Novelty") ?? false);
+
+        const string blockSignature = "unknown:blocked novelty";
+        await store.UpsertCompositeProposalAsync(new DeezSpoTag.Services.Genre.PersonalGenreCompositeProposal(
+            blockSignature, "Blocked Novelty", [], Kind: "unknown"));
+        Assert.True(await service.BlockProposalAsync(blockSignature));
+        Assert.Contains("Blocked Novelty", (await CreateStore().GetSettingsAsync()).GenreTagBlockList!);
+        Assert.Single(await store.GetCompositeProposalsAsync("blocked"));
+    }
+
+    [Fact]
+    public async Task MapThroughController_RejectsStaleRevisionWithoutChangingProposalOrSettings()
+    {
+        var store = CreateStore();
+        var service = CreateService(store);
+        var controller = new DeezSpoTag.Web.Controllers.Api.PersonalGenreApiController(service);
+        const string signature = "unknown:controller map term";
+        await store.UpsertCompositeProposalAsync(new DeezSpoTag.Services.Genre.PersonalGenreCompositeProposal(
+            signature, "Controller Map Term", [], Kind: "unknown"));
+        var target = new DeezSpoTag.Services.Genre.PersonalGenreTaxon(
+            "custom-controller-target", "Controller Target", DeezSpoTag.Services.Genre.PersonalGenreTaxonKind.Genre);
+        await store.UpsertCustomTaxonAsync(target);
+
+        var newerSettings = (await store.GetSettingsAsync()) with { MaxGenres = 7 };
+        await store.SaveSettingsAsync(newerSettings);
+        var request = new DeezSpoTag.Web.Controllers.Api.PersonalGenreCompositeProposalDecision
+        {
+            Signature = signature, TargetTaxonId = target.Id, ExpectedRevision = "stale"
+        };
+
+        var result = await controller.MapUnknown(request, CancellationToken.None);
+        Assert.IsType<ConflictObjectResult>(result);
+
+        Assert.Single(await store.GetCompositeProposalsAsync("pending"));
+        Assert.Equal(7, (await CreateStore().GetSettingsAsync()).MaxGenres);
+        Assert.Empty((await CreateStore().GetSettingsAsync()).Consolidations ?? []);
+    }
+
+    [Fact]
+    public async Task AddThroughController_ReportsValidationAndStaleProposalFailures()
+    {
+        var store = CreateStore();
+        var service = CreateService(store);
+        var controller = new DeezSpoTag.Web.Controllers.Api.PersonalGenreApiController(service);
+        const string signature = "unknown:controller add term";
+        await store.UpsertCompositeProposalAsync(new DeezSpoTag.Services.Genre.PersonalGenreCompositeProposal(
+            signature, "Controller Add Term", [], Kind: "unknown"));
+
+        var duplicate = new DeezSpoTag.Web.Controllers.Api.PersonalGenreCompositeProposalDecision
+        {
+            Signature = signature
+        };
+        await store.UpsertCustomTaxonAsync(new DeezSpoTag.Services.Genre.PersonalGenreTaxon(
+            "custom-existing", "Controller Add Term", DeezSpoTag.Services.Genre.PersonalGenreTaxonKind.Genre));
+        Assert.IsType<BadRequestObjectResult>(
+            await controller.AddUnknownAsGenre(duplicate, CancellationToken.None));
+        Assert.Single(await store.GetCompositeProposalsAsync("pending"));
+
+        var stale = new DeezSpoTag.Web.Controllers.Api.PersonalGenreCompositeProposalDecision
+        {
+            Signature = "unknown:missing", ExpectedRevision = await store.GetSettingsRevisionAsync()
+        };
+        Assert.IsType<NotFoundResult>(await controller.AddUnknownAsStyle(stale, CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task InjectedCommitFailure_RollsBackAddMapAndBlockWithoutChangingTheCache()
+    {
+        var store = CreateStore();
+        var provider = new DeezSpoTag.Services.Genre.GenreNormalizationProvider(
+            store, NullLogger<DeezSpoTag.Services.Genre.GenreNormalizationProvider>.Instance);
+        var cached = await provider.RefreshAsync();
+        var failed = CreateService(store, "", () => throw new InvalidOperationException("inject"), provider);
+        var target = new DeezSpoTag.Services.Genre.PersonalGenreTaxon(
+            "custom-rollback-target", "Rollback Target", DeezSpoTag.Services.Genre.PersonalGenreTaxonKind.Genre);
+        await store.UpsertCustomTaxonAsync(target);
+
+        const string blockSignature = "unknown:rollback block";
+        const string addSignature = "unknown:rollback add";
+        const string mapSignature = "unknown:rollback map";
+        foreach (var signature in new[] { blockSignature, addSignature, mapSignature })
+        {
+            await store.UpsertCompositeProposalAsync(new DeezSpoTag.Services.Genre.PersonalGenreCompositeProposal(
+                signature, "Rollback " + signature.Split(' ').Last(), [], Kind: "unknown"));
+        }
+
+        var before = await store.GetSettingsAsync();
+        var customBefore = (await store.GetCustomTaxaAsync()).Count;
+        var revision = await store.GetSettingsRevisionAsync();
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => failed.BlockProposalAsync(blockSignature, revision));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => failed.AddUnknownAsTaxonAsync(
+            addSignature, DeezSpoTag.Services.Genre.PersonalGenreTaxonKind.Genre, revision));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => failed.MapUnknownToTaxonAsync(
+            mapSignature, target.Id, revision));
+
+        var after = await CreateStore().GetSettingsAsync();
+        Assert.Equal(before.GenreTagBlockList?.Count ?? 0, after.GenreTagBlockList?.Count ?? 0);
+        Assert.Equal(before.Consolidations?.Count ?? 0, after.Consolidations?.Count ?? 0);
+        Assert.Equal(customBefore, (await CreateStore().GetCustomTaxaAsync()).Count);
+        Assert.Equal(3, (await store.GetCompositeProposalsAsync("pending")).Count);
+        Assert.Empty(await store.GetCompositeProposalsAsync("blocked"));
+        Assert.Empty(await store.GetCompositeProposalsAsync("accepted"));
+        Assert.Same(cached, provider.Current);
+    }
+
+    [Fact]
+    public async Task RealJsBlockAction_BindsToControllerRequestAndCommitsTheDecision()
+    {
+        var store = CreateStore();
+        var service = CreateService(store);
+        var controller = new DeezSpoTag.Web.Controllers.Api.PersonalGenreApiController(service);
+        const string signature = "unknown:js block term";
+        await store.UpsertCompositeProposalAsync(new DeezSpoTag.Services.Genre.PersonalGenreCompositeProposal(
+            signature, "JS Block Term", [], Kind: "unknown"));
+        var revision = await store.GetSettingsRevisionAsync();
+
+        var script = """
+            const fs=require('fs'),vm=require('vm');
+            const source=fs.readFileSync('DeezSpoTag.Web/wwwroot/js/personal-genre.js','utf8');
+            const start=source.indexOf('    function bindMaintenance()');
+            const end=source.indexOf('\n    function ',start+10);
+            const listeners={};
+            const table={addEventListener:(name,handler)=>{listeners[name]=handler;}};
+            const context={
+              apiBase:'/api/personal-genre',
+              byId:(id)=>id==='pgTaxonomyTable'?table:null,
+              bindTokenAutocomplete:()=>{},syncParentFieldVisibility:()=>{},
+              state:{settings:{revision:'REVISION'}},
+              requestJson:async(url,options)=>{if(url.endsWith('/settings'))return {revision:'REVISION'};
+                if(url.includes('/composite-proposals/')){context.captured={url,body:JSON.parse(options.body)};return {};}
+                return [];},
+              renderSettings:()=>{},reloadTaxonomy:async()=>{},loadCompositeProposals:async()=>{},
+              setStatus:(m,e)=>{context.status={message:m,error:e};}
+            };
+            context.globalThis=context;vm.createContext(context);vm.runInContext(source.slice(start,end),context);
+            context.bindMaintenance();
+            const button={dataset:{pgProposalAction:'block',pgProposalSignature:'SIGNATURE',pgProposalKind:'unknown'},
+              closest(selector){return selector==='[data-pg-proposal-action]'?this:null;},parentElement:null};
+            (async()=>{await listeners.click({target:button,preventDefault(){}});
+              process.stdout.write(JSON.stringify(context.captured));})();
+            """.Replace("REVISION", revision).Replace("SIGNATURE", signature);
+        using var process = new System.Diagnostics.Process
+        {
+            StartInfo = new("node")
+            {
+                RedirectStandardInput = true, RedirectStandardOutput = true,
+                RedirectStandardError = true, WorkingDirectory = RepoRootForTests(), UseShellExecute = false
+            }
+        };
+        Assert.True(process.Start());
+        var error = process.StandardError.ReadToEndAsync();
+        await process.StandardInput.WriteAsync(script);
+        process.StandardInput.Close();
+        var output = await process.StandardOutput.ReadToEndAsync();
+        using var timeout = new System.Threading.CancellationTokenSource(TimeSpan.FromSeconds(20));
+        try { await process.WaitForExitAsync(timeout.Token); }
+        finally { if (!process.HasExited) process.Kill(entireProcessTree: true); }
+        Assert.True(process.ExitCode == 0, await error + output);
+
+        using var captured = JsonDocument.Parse(output);
+        var request = captured.RootElement.GetProperty("body")
+            .Deserialize<DeezSpoTag.Web.Controllers.Api.PersonalGenreCompositeProposalDecision>(
+                new JsonSerializerOptions(JsonSerializerDefaults.Web))!;
+        Assert.Equal(signature, request.Signature);
+        Assert.Equal(revision, request.ExpectedRevision);
+        Assert.IsType<OkResult>(await controller.BlockProposal(request, CancellationToken.None));
+        Assert.Single(await store.GetCompositeProposalsAsync("blocked"));
+        Assert.Contains("JS Block Term", (await CreateStore().GetSettingsAsync()).GenreTagBlockList!);
+    }
+
+    private static string RepoRootForTests() => Path.GetFullPath(Path.Combine(
+        AppContext.BaseDirectory, "..", "..", "..", ".."));
 
     [Fact]
     public async Task Decisions_CreateUpdateAndDeleteThroughOneTable()

@@ -934,6 +934,9 @@ public sealed class EngineFallbackCoordinator
             detail)
         {
             Severity = "Warning",
+            // The completed workload publishes one grouped outbound summary; this incident
+            // stays in the sidebar only.
+            SuppressOutbound = true,
             DedupeKey = $"download_failed:{request.QueueUuid}",
             EntityType = "download",
             EntityId = request.QueueUuid

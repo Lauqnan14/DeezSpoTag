@@ -383,7 +383,15 @@ public sealed record PersonalGenreCompositeProposal(
     DateTimeOffset? FirstSeenUtc = null,
     DateTimeOffset? LastSeenUtc = null,
     string Status = "pending",
-    IReadOnlyList<string>? SourceValues = null);
+    IReadOnlyList<string>? SourceValues = null,
+    // Additive discriminator. Older rows read as combined. Unknown proposals carry
+    // no split parts and use a separate signature prefix so they cannot collide.
+    string Kind = "combined")
+{
+    public const string CombinedKind = "combined";
+    public const string UnknownKind = "unknown";
+    public const string BlockedStatus = "blocked";
+}
 
 /// <summary>
 /// Shared Genre Intelligence configuration.

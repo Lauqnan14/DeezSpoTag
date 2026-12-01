@@ -12,6 +12,25 @@ public interface INotificationSink
         string? recoveryTitle = null,
         string? recoveryBody = null,
         CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Raises one durable summary instead of the individual outbound messages for the
+    /// named incidents. In-app records for those incidents stay in the sidebar.
+    /// </summary>
+    ValueTask RaiseGroupedAsync(
+        NotificationRaiseContext context,
+        IReadOnlyList<string> incidentKeys,
+        CancellationToken cancellationToken = default)
+        => RaiseAsync(context, cancellationToken);
+
+    /// <summary>Announces the findings encountered in one completed Enhancement batch.</summary>
+    ValueTask RaiseGenreBatchAsync(
+        string jobId,
+        int batchNumber,
+        int batchCount,
+        IReadOnlyList<string> signatures,
+        CancellationToken cancellationToken = default)
+        => ValueTask.CompletedTask;
 }
 
 public sealed class NotificationPersistenceException()
@@ -35,6 +54,12 @@ public static class NotificationProducerExtensions
 
 public sealed record NotificationRaiseContext(string Kind, string Title, string Body)
 {
+    /// <summary>Keep the sidebar record but leave outbound delivery to a grouped summary.</summary>
+    public bool SuppressOutbound { get; init; }
+
+    /// <summary>Library-wide Enhancement runs are announced per batch, not at run completion.</summary>
+    public bool SuppressGenreRecap { get; init; }
+
     public string Severity { get; init; } = "Info";
     public string? DedupeKey { get; init; }
     public string? EntityType { get; init; }

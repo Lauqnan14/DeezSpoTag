@@ -124,7 +124,9 @@ public sealed class SonarGuardrailParityTest
         Assert.True(File.Exists(quickTagPath), $"File not found: {quickTagPath}");
 
         var source = File.ReadAllText(quickTagPath);
-        Assert.Contains("ReadMp4AtlAdditionalTags(tags, file.Name, separators);", source, StringComparison.Ordinal);
+        // Atomic tokenization is the real contract: the ATL additional-field reader must
+        // receive the same isAtomic predicate as the native TagLib snapshot reader.
+        Assert.Contains("ReadMp4AtlAdditionalTags(tags, file.Name, separators, isAtomic);", source, StringComparison.Ordinal);
         Assert.Contains("track.AdditionalFields", source, StringComparison.Ordinal);
         Assert.Contains("NormalizeMp4AtlAdditionalDisplayKey", source, StringComparison.Ordinal);
     }

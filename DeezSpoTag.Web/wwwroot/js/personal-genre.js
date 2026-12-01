@@ -129,25 +129,44 @@
                 await manageSavedRule(action, rawId, savedSave?.closest('tr'));
                 return;
             }
-            const accept = event.target.closest?.('[data-pg-split-proposal]');
-            const keep = event.target.closest?.('[data-pg-keep-proposal]');
-            const ignore = event.target.closest?.('[data-pg-ignore-proposal]');
-            if (!accept && !keep && !ignore) return;
-            const signature = (accept || keep || ignore).dataset.pgSplitProposal ||
-                (accept || keep || ignore).dataset.pgKeepProposal ||
-                (accept || keep || ignore).dataset.pgIgnoreProposal;
-            const action = accept ? 'accept' : (keep ? 'keep' : 'ignore');
+            const trigger = event.target.closest?.('[data-pg-proposal-action]');
+            if (!trigger) return;
+            const action = trigger.dataset.pgProposalAction;
+            const signature = trigger.dataset.pgProposalSignature;
+            const target = action === 'map'
+                ? (trigger.parentElement?.querySelector?.('[data-pg-proposal-target]')?.value || '')
+                : '';
+            const allowed = ['accept', 'keep', 'ignore', 'add-genre', 'add-style', 'map', 'block'];
+            if (!allowed.includes(action) || !signature) return;
+            if (action === 'map' && !target) {
+                setStatus('Choose an existing Genre or Style to map this term to.', 'error');
+                return;
+            }
             try {
+                const body = {
+                    signature: signature,
+                    kind: trigger.dataset.pgProposalKind || 'combined',
+                    targetTaxonId: target || null,
+                    expectedRevision: state.settings?.revision ?? null
+                };
                 await requestJson(apiBase + '/composite-proposals/' + action, {
                     method: 'POST',
-                    body: JSON.stringify({ signature: signature })
+                    body: JSON.stringify(body)
                 });
                 state.settings = await requestJson(apiBase + '/settings');
                 renderSettings();
                 await reloadTaxonomy();
                 await loadCompositeProposals();
-                setStatus(accept ? 'Combined tag approved for splitting.' :
-                    (keep ? 'Combined tag will stay as one value.' : 'Combined tag ignored.'), 'success');
+                const messages = {
+                    accept: 'Combined tag approved for splitting.',
+                    keep: 'Combined tag will stay as one value.',
+                    ignore: 'Review item ignored.',
+                    'add-genre': 'Added as a Genre.',
+                    'add-style': 'Added as a Style.',
+                    map: 'Mapped to an existing term.',
+                    block: 'Term added to the blocklist.'
+                };
+                setStatus(messages[action] || 'Decision saved.', 'success');
             } catch (error) {
                 setStatus(error.message, 'error');
             }
@@ -481,9 +500,8 @@
         const body = byId('pgCompositeReviewBody');
         if (!body) return;
         const saved = renderSavedNormalizationPreferences();
-        const items = state.settings?.advancedCompositeNormalization === true
-            ? (state.compositeProposals || [])
-            : [];
+        // Unknown detection is independent of the combined-value setting.
+        const items = state.compositeProposals || [];
         if (!items.length) {
             body.innerHTML = saved;
             return;
@@ -492,9 +510,15 @@
         const editing = byId('personalGenrePage')?.classList.contains('pg-editing') === true;
         const columns = editing ? 9 : 6;
         const heading = '<tr class="gi-review-heading"><td colspan="' + columns + '">' +
-            'Needs your decision <small>' + items.length + ' combined value' +
+            'Needs your decision <small>' + items.length + ' value' +
             (items.length === 1 ? '' : 's') + ' observed · nothing applied yet</small></td></tr>';
+        const knownTargets = (state.taxonomy || []).filter(taxon =>
+            taxon.kind === 1 || taxon.kind === 2 || taxon.kind === 'Genre' || taxon.kind === 'Style');
+        const targetOptions = '<option value="">Choose an existing term…</option>' +
+            knownTargets.map(taxon => '<option value="' + escapeAttribute(taxon.id) + '">' +
+                escapeHtml(taxon.name || taxon.id) + '</option>').join('');
         const rows = items.map(item => {
+            const isUnknown = item.kind === 'unknown';
             const sources = (item.sourceValues || [item.rawValue])
                 .filter((value, index, array) => value && array.findIndex(other =>
                     String(other).toLowerCase() === String(value).toLowerCase()) === index);
@@ -505,22 +529,33 @@
                 ? '<div class="pg-token-chips">' + variants.map(value =>
                     '<span class="pg-token-chip">' + escapeHtml(value) + '</span>').join('') + '</div>'
                 : '<span class="gi-dash">—</span>';
+            const fields = (item.fields || []).map(field => escapeHtml(String(field))).join(', ') || 'Genre/Style';
+            const base = escapeAttribute(item.signature) + '" data-pg-proposal-kind="' +
+                (isUnknown ? 'unknown' : 'combined');
+            const button = (action, label, primary) =>
+                '<button class="action-btn action-btn-sm' + (primary ? ' gi-btn--primary' : '') +
+                '" type="button" data-pg-proposal-action="' + action +
+                '" data-pg-proposal-signature="' + base + '">' + label + '</button>';
+            const actions = isUnknown
+                ? button('add-genre', 'Add as Genre', true) + button('add-style', 'Add as Style') +
+                    '<select class="pg-proposal-target" data-pg-proposal-target>' + targetOptions + '</select>' +
+                    button('map', 'Map to existing') + button('ignore', 'Ignore', false) + button('block', 'Block')
+                : button('accept', 'Approve split', true) + button('keep', 'Keep combined') +
+                    button('ignore', 'Ignore') + button('block', 'Block');
             return '<tr class="gi-review-row">' +
                 '<td class="genre-intelligence-edit-only"></td>' +
                 '<td><span class="gi-term-name">' + escapeHtml(item.rawValue) + '</span>' +
                     '<span class="gi-term-id">seen ' + escapeHtml(String(item.occurrences || 1)) + ' time' +
-                    ((item.occurrences || 1) === 1 ? '' : 's') + '</span></td>' +
-                '<td><span class="genre-intelligence-badge genre-intelligence-badge-pending">Combined</span></td>' +
+                    ((item.occurrences || 1) === 1 ? '' : 's') + ' · ' + fields + '</span></td>' +
+                '<td><span class="genre-intelligence-badge genre-intelligence-badge-pending">' +
+                    (isUnknown ? 'Unknown' : 'Combined') + '</span></td>' +
                 '<td><div class="pg-token-chips">' + parts + '</div></td>' +
                 '<td>' + aliases + '</td>' +
                 '<td><span class="gi-dash">—</span></td>' +
                 '<td><span class="genre-intelligence-badge genre-intelligence-badge-neutral">Detected</span></td>' +
                 '<td class="genre-intelligence-edit-only"><span class="genre-intelligence-badge genre-intelligence-badge-pending">Pending</span></td>' +
                 '<td class="genre-intelligence-edit-only"><div class="genre-intelligence-row-actions">' +
-                    '<button class="action-btn action-btn-sm gi-btn--primary" type="button" data-pg-split-proposal="' + escapeAttribute(item.signature) + '">Approve split</button>' +
-                    '<button class="action-btn action-btn-sm" type="button" data-pg-keep-proposal="' + escapeAttribute(item.signature) + '">Keep combined</button>' +
-                    '<button class="action-btn action-btn-sm gi-btn--ghost" type="button" data-pg-ignore-proposal="' + escapeAttribute(item.signature) + '">Ignore</button>' +
-                '</div></td></tr>';
+                    actions + '</div></td></tr>';
         }).join('');
         body.innerHTML = saved + heading + rows;
     }

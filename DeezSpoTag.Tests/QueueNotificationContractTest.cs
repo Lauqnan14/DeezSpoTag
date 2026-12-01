@@ -425,31 +425,75 @@ public sealed class QueueNotificationContractTest
     }
 
     [Fact]
-    public async System.Threading.Tasks.Task UnsafeErrorText_IsStrippedFromTheComposedMessageAndRenderedAsText()
+    public async System.Threading.Tasks.Task UntrustedErrorText_IsPlainTextThroughTheRealNotificationPath()
     {
         const string script = """
             const fs=require('fs'),vm=require('vm'),assert=require('node:assert/strict');
+            const notifications=[];
             const context={document:{addEventListener(){}},console,URL,setTimeout,clearTimeout};
             context.globalThis=context;vm.createContext(context);
             vm.runInContext(fs.readFileSync('DeezSpoTag.Web/wwwroot/js/download-client.js','utf8'),context);
             const client=context.DeezSpoTagDownload;
-            const outcome=client.normalizeQueueOutcome({failed:1,message:'HTTP 500 <script>alert(1)</script> bad'});
-            const presentation=client.composeQueueOutcome(outcome);
-            assert(!presentation.message.includes('<'),'no raw markup in the composed message');
-            assert(!presentation.message.includes('<script'),'markup is removed, not echoed');
-            assert.match(presentation.message,/HTTP 500 .*bad/);
+            context.DeezSpoTag={ui:{showToast:(message,options)=>notifications.push({message,type:options?.type,action:options?.action})}};
 
-            // The library fallback renderer still writes error text as text, never as markup.
-            const library=fs.readFileSync('DeezSpoTag.Web/wwwroot/js/library.js','utf8');
-            const start=library.indexOf('function showToast(');assert(start>=0);
-            const fn=library.slice(start,library.indexOf('\n}',start)+2);
-            const node={textContent:'',style:{},classList:{add(){}},setAttribute(){},appendChild(){},addEventListener(){},remove(){}};
-            const domContext={globalThis:{DeezSpoTag:{}},document:{createElement:()=>node,body:{appendChild(){}}},
-                setTimeout:()=>0,console};
-            domContext.globalThis.document=domContext.document;vm.createContext(domContext);
-            vm.runInContext(fn,domContext);
-            domContext.showToast('<img src=x onerror=alert(1)>');
-            assert.equal(node.textContent,'<img src=x onerror=alert(1)>','rendered as text');
+            // Exercise the real site toast renderer with a fake DOM that records textContent.
+            const site=fs.readFileSync('DeezSpoTag.Web/wwwroot/js/site.js','utf8');
+            const methodStart=site.indexOf('    showNotification(message, type =');assert(methodStart>=0);
+            const methodEnd=site.indexOf('\n    },',methodStart);assert(methodEnd>methodStart);
+            const methodSource=site.slice(methodStart,methodEnd+6);
+            const nodes=[];
+            const makeNode=()=>{const node={textContent:'',innerHTML:'',style:{},classList:{add(){},remove(){}},dataset:{},children:[],
+                appendChild(child){this.children.push(child);return child;},replaceChildren(...children){this.children=children;},
+                setAttribute(){},addEventListener(){},remove(){}};nodes.push(node);return node;};
+            const dom={document:{createElement:makeNode,body:{appendChild(){}}},console,setTimeout:()=>0,clearTimeout(){}};
+            vm.createContext(dom);
+            const renderer=vm.runInContext('({'+methodSource+'})',dom);
+            renderer.notifications={shownSummaries:new Set(),active:[]};
+            renderer.normalizeToastSummary=()=>null;
+            renderer.calculateNotificationPosition=()=>0;
+            renderer.sanitizeActionHref=(href)=>href;
+            renderer.normalizeNotificationActionHref=(action)=>action?.href;
+            renderer.scheduleNotificationDismissal=()=>0;
+
+            const payloads=[
+                ['HTTP 500 <scr<script>ipt>alert(1)</script> bad','HTTP 500'],
+                ['<img src=x onerror=alert(1)>','<img src=x onerror=alert(1)>'],
+                ['&lt;script&gt;alert(1)&lt;/script&gt;','&lt;script&gt;'],
+                ['R&B','R&B']
+            ];
+            for(const [raw,expected] of payloads){
+                notifications.length=0;nodes.length=0;
+                const outcome=client.normalizeQueueOutcome({failed:1,message:raw});
+                const presentation=client.composeQueueOutcome(outcome);
+                assert.equal(presentation.type,'error','pure rejection stays an error');
+                assert.equal(presentation.action,false,'pure rejection has no View action');
+                assert(presentation.message.includes(expected),'plain text detail is preserved: '+presentation.message);
+                assert.equal(JSON.stringify(outcome.failures),JSON.stringify([raw.trim()]),'no regex tag stripping in normalized failures');
+
+                client.presentQueueResults([{failed:1,message:raw}]);
+                const toast=notifications[0];assert(toast,'the real notification path produced a toast');
+                assert.equal(toast.type,'error');assert.equal(toast.action,undefined);
+                renderer.showNotification(toast.message,toast.type,{});
+                const messageNode=nodes.find(node=>node.textContent===toast.message);
+                assert(messageNode,'the toast message was rendered as a text node');
+                assert.equal(messageNode.innerHTML,'','no executable markup was created');
+                for(const node of nodes){
+                    assert(!node.innerHTML.includes('<script'),'no script node');
+                    assert(!node.innerHTML.includes('onerror'),'no event-handler markup');
+                }
+            }
+
+            // Mixed aggregation keeps counts, severity, skip detail and action intact.
+            notifications.length=0;
+            const summary=client.presentQueueResults([{queued:['a','b'],skipped:1,skipDetail:'R&B already queued',failed:1,message:'<b>bad</b>'}]);
+            const mixed=notifications[0];
+            assert.equal(summary.queuedCount,2);assert.equal(summary.skipped,1);assert.equal(summary.failed,1);
+            assert.equal(mixed.type,'error','a confirmed failure dominates the mixed outcome');
+            assert.match(mixed.message,/Added 2 items to the queue\. 1 skipped\./);
+            assert(mixed.message.includes('R&B already queued'));
+            assert(JSON.stringify(summary.failures).includes('<b>bad</b>'),'raw plain-text failure detail is retained');
+            assert.equal(mixed.action.label,'View');
+            assert.equal(mixed.action.href,'/Activities?tab=downloads-content');
             """;
         await RunAsync(script);
     }

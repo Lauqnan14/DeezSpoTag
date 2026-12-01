@@ -259,6 +259,9 @@ public sealed partial class NotificationStore
             return new ResolveResult(closed > 0, manuallyResolved, incidentId, suppressRecovery);
         }
 
+    public Task<NotificationEntry?> GetEntryAsync(string id, CancellationToken cancellationToken = default)
+        => WithConnectionAsync(connection => ReadEntryAsync(connection, id, cancellationToken), cancellationToken);
+
     public Task<AddResult> AddOrCoalesceAsync(
         NotificationRequest request,
         int retentionDays,
@@ -369,6 +372,36 @@ public sealed partial class NotificationStore
 
             return new AddResult(result, isNewIncident, unreadCount);
         }
+
+    /// <summary>
+    /// Incident identities raised in a window, used to fold individual messages into a
+    /// grouped summary without inventing identities from display text.
+    /// </summary>
+    public Task<IReadOnlyList<string>> GetRaisedKeysAsync(
+        IReadOnlyList<string> kinds,
+        DateTimeOffset since,
+        DateTimeOffset until,
+        CancellationToken cancellationToken = default)
+        => WithConnectionAsync(async connection =>
+        {
+            if (kinds.Count == 0) return (IReadOnlyList<string>)Array.Empty<string>();
+            var parameters = kinds.Select((_, index) => $"@kind{index}").ToList();
+            await using var command = connection.CreateCommand();
+            command.CommandText = $"""
+                SELECT DISTINCT dedupe_key FROM notification_entries
+                WHERE kind IN ({string.Join(", ", parameters)})
+                  AND created_utc >= @since AND created_utc <= @until;
+                """;
+            command.Parameters.AddWithValue("@since", Format(since));
+            command.Parameters.AddWithValue("@until", Format(until));
+            for (var index = 0; index < kinds.Count; index++)
+                command.Parameters.AddWithValue(parameters[index], kinds[index]);
+            var keys = new List<string>();
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+                keys.Add(reader.GetString(0));
+            return (IReadOnlyList<string>)keys;
+        }, cancellationToken);
 
     public Task<int> MarkReadAsync(IReadOnlyCollection<string> ids)
         => WithTransactionAsync(async (connection, transaction) =>

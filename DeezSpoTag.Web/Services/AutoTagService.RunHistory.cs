@@ -220,7 +220,8 @@ public partial class AutoTagService
             Severity = succeeded ? "Info" : "Warning",
             DedupeKey = $"run_completed:{job.Id}",
             EntityType = "job",
-            EntityId = job.Id
+            EntityId = job.Id,
+            SuppressGenreRecap = IsLibraryWideEnhancementRunIntent(job.RunIntent)
         }, _logger);
     }
 
@@ -443,15 +444,39 @@ public partial class AutoTagService
             .FirstOrDefault(File.Exists);
     }
 
-    private void SaveJob(AutoTagJob job)
+    private bool SaveJob(AutoTagJob job)
     {
         try
         {
             var path = Path.Join(_jobsDir, $"{job.Id}.json");
             var json = JsonSerializer.Serialize(CreateJobPersistenceSnapshot(job), _jsonOptions);
-            File.WriteAllText(path, json, new UTF8Encoding(false));
-            SaveRunSummary(job);
+            // Write to a temporary file and move it into place so an interrupted write can
+            // never replace a valid checkpoint with truncated JSON.
+            var temporary = $"{path}.tmp-{Guid.NewGuid():N}";
+            try
+            {
+                File.WriteAllText(temporary, json, new UTF8Encoding(false));
+                File.Move(temporary, path, overwrite: true);
+            }
+            finally
+            {
+                if (File.Exists(temporary)) File.Delete(temporary);
+            }
+
             _lastJobFullSaveUtc[job.Id] = DateTimeOffset.UtcNow;
+            if (job.EnhancementBatchState.Pending is { } savedPending)
+            {
+                savedPending.NeedsPersistence = false;
+            }
+            try { SaveRunSummary(job); }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                // The critical job checkpoint is already durable; the summary is derived.
+                if (_logger.IsEnabled(LogLevel.Debug))
+                    _logger.LogDebug(ex, "Failed to refresh run summary for {JobId}", job.Id);
+            }
+
+            return true;
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -459,6 +484,8 @@ public partial class AutoTagService
             {
                 _logger.LogDebug(ex, "Failed to persist AutoTag job {JobId}", job.Id);
             }
+
+            return false;
         }
     }
 

@@ -196,6 +196,35 @@ public sealed class GenrePreferredSpellingWriterTest
         }
     }
 
+    [Fact]
+    public async Task QuickTagMp4AtlAdditionalFields_RemainReadableAndAtomicGenresStayWhole()
+    {
+        var root = NewRoot();
+        using var configScope = new TestConfigRootScope(root);
+        try
+        {
+            var path = CreateAudio(root, "m4a");
+            var track = new ATL.Track(path);
+            var additional = track.AdditionalFields ?? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            additional["----:com.apple.iTunes:PERSONAL_STYLE"] = "R&B";
+            track.AdditionalFields = additional;
+            Assert.True(track.Save(), "the synthetic ATL additional field must persist");
+
+            var settingsService = await CreateSettingsService(root);
+            var service = await CreateQuickTagService(root, settingsService);
+            var dump = service.Dump(path, includeArtworkData: false, enforceLibraryPathCheck: false);
+
+            var styleKey = Assert.Single(dump.Tags.Keys, key =>
+                key.EndsWith("PERSONAL_STYLE", StringComparison.OrdinalIgnoreCase));
+            Assert.Equal(new[] { "R&B" }, dump.Tags[styleKey].ToArray());
+            Assert.Single(dump.Tags[styleKey]);
+        }
+        finally
+        {
+            Cleanup(root);
+        }
+    }
+
     [Theory]
     [MemberData(nameof(Extensions))]
     public void TerminalVerificationRereadsWithEffectiveAtomicNormalization(string extension)

@@ -201,6 +201,7 @@ public static class NotificationTransportAdapter
             NotificationKinds.RunCompleted => "deezspotag_run_completed",
             NotificationKinds.ProviderRecovered => "deezspotag_provider_recovered",
             NotificationKinds.AppUpdateAvailable => "deezspotag_app_update_available",
+            NotificationKinds.GenreReviewRequired => "deezspotag_genre_review_required",
             _ => throw new ArgumentOutOfRangeException(nameof(kind),
                 "No OpenWA template is configured for this notification event.")
         };

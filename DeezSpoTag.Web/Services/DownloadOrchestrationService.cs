@@ -940,8 +940,8 @@ public sealed class DownloadOrchestrationService : BackgroundService, IDownloadQ
         if (!_workloadWindow.TryClose(since, generation)) return;
 
         var workloadId = since.UtcDateTime.ToString("yyyyMMddHHmmssfff", CultureInfo.InvariantCulture);
-        var summary = DownloadFailureSummaryBuilder.Build(workloadId,
-            await _queueRepository.GetFinalFailuresSinceAsync(since, until, cancellationToken));
+        var failures = await _queueRepository.GetFinalFailuresSinceAsync(since, until, cancellationToken);
+        var summary = DownloadFailureSummaryBuilder.Build(workloadId, failures);
         if (summary is null || summary.Id == _lastFailureSummaryId) return;
         _lastFailureSummaryId = summary.Id;
         try
@@ -951,6 +951,33 @@ public sealed class DownloadOrchestrationService : BackgroundService, IDownloadQ
         catch (Exception ex) when (DeezSpoTag.Core.Diagnostics.ExpectedExceptionPolicy.IsRecoverable(ex))
         {
             _logger.LogDebug(ex, "Failed publishing download failure summary toast.");
+        }
+
+        try
+        {
+            var lines = summary.Items
+                .OrderBy(item => item.Label, StringComparer.OrdinalIgnoreCase)
+                .Select(item => $"• {item.Label} — {item.Detail}");
+            var incidentKeys = failures
+                .Where(item => !string.IsNullOrWhiteSpace(item.QueueUuid))
+                .Select(item => $"download_failed:{item.QueueUuid}")
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToArray();
+            await _notifications.RaiseGroupedAsync(new NotificationRaiseContext(
+                "download_failed",
+                summary.Message,
+                string.Join("\n", lines))
+            {
+                Severity = "Warning",
+                DedupeKey = $"download_failed:workload:{workloadId}",
+                EntityType = "workload",
+                EntityId = workloadId,
+                Link = "/Activities?tab=downloads-content"
+            }, incidentKeys, cancellationToken);
+        }
+        catch (NotificationPersistenceException)
+        {
+            _logger.LogWarning("Could not persist the download failure summary for outbound delivery.");
         }
     }
 

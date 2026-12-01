@@ -138,6 +138,113 @@ public sealed partial class NotificationStore
             return (IReadOnlyList<DeliveryRow>)rows;
         }, cancellationToken);
 
+    /// <summary>
+    /// Suppresses outbound delivery of individual incidents folded into one grouped
+    /// summary. Only deliveries that never started, accepted no part and carry no
+    /// duplicate risk can be cancelled; submitted or uncertain messages stay untouched.
+    /// </summary>
+    internal async Task CancelSafeOutboundForKeysAsync(
+        SqliteConnection connection,
+        SqliteTransaction transaction,
+        IReadOnlyList<string> keys,
+        DateTimeOffset now,
+        CancellationToken cancellationToken = default)
+    {
+        if (keys.Count == 0) return;
+        var parameters = keys.Select((_, index) => $"@key{index}").ToList();
+        var keyList = string.Join(", ", parameters);
+        await using (var command = connection.CreateCommand())
+        {
+            command.Transaction = transaction;
+            command.CommandText = $"""
+                UPDATE notification_deliveries
+                SET status = 'cancelled', lease_owner = NULL, lease_until_utc = NULL,
+                    updated_utc = @now, last_error = 'Folded into a grouped summary.'
+                WHERE status IN ('pending', 'failed')
+                  AND first_attempt_utc IS NULL AND accepted_parts = 0 AND duplicate_risk = 0
+                  AND entry_id IN (SELECT id FROM notification_entries WHERE dedupe_key IN ({keyList}) COLLATE NOCASE);
+                """;
+            command.Parameters.AddWithValue("@now", Format(now));
+            for (var index = 0; index < keys.Count; index++)
+                command.Parameters.AddWithValue(parameters[index], keys[index]);
+            await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        await using (var command = connection.CreateCommand())
+        {
+            command.Transaction = transaction;
+            command.CommandText = $"""
+                UPDATE notification_entries
+                SET webhook_pending = 0, webhook_next_attempt_utc = NULL
+                WHERE webhook_pending = 1
+                  AND dedupe_key IN ({keyList}) COLLATE NOCASE
+                  AND NOT EXISTS (
+                      SELECT 1 FROM notification_deliveries d
+                      WHERE d.entry_id = notification_entries.id AND d.status NOT IN ('cancelled', 'dead'));
+                """;
+            for (var index = 0; index < keys.Count; index++)
+                command.Parameters.AddWithValue(parameters[index], keys[index]);
+            await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>Held outbound API incidents with the current sidebar state for each entry.</summary>
+    internal async Task<IReadOnlyList<(DeliveryRow Delivery, NotificationEntry Entry)>> GetHeldApiDeliveriesAsync(
+        CancellationToken cancellationToken = default)
+        => await WithConnectionAsync(async connection =>
+        {
+            await using var command = connection.CreateCommand();
+            command.CommandText = """
+                SELECT d.id, d.entry_id, d.kind, d.payload_json, d.status, d.attempts, d.next_attempt_utc, d.last_error,
+                       d.delivered_utc, d.protected_destination, d.created_utc, d.accepted_parts, d.duplicate_risk,
+                       d.first_attempt_utc, d.last_attempt_utc, d.last_http_status
+                FROM notification_deliveries d
+                JOIN notification_entries e ON e.id = d.entry_id
+                WHERE d.status IN ('pending', 'failed')
+                  AND e.kind IN ('verification_required', 'provider_unhealthy', 'provider_recovered')
+                ORDER BY d.created_utc, d.id;
+                """;
+            var rows = new List<(DeliveryRow, NotificationEntry)>();
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                var entryId = reader.GetString(1);
+                var entry = await ReadEntryAsync(connection, entryId, cancellationToken).ConfigureAwait(false);
+                if (entry is null) continue;
+                rows.Add((new DeliveryRow(
+                    reader.GetString(0), entryId, reader.GetString(2), reader.GetString(3), reader.GetString(4),
+                    reader.GetInt32(5), Parse(reader.GetValue(6)), NullableString(reader, 7),
+                    ParseNullable(reader.GetValue(8)), NullableString(reader, 9), Parse(reader.GetValue(10)),
+                    reader.GetInt32(11), reader.GetBoolean(12), ParseNullable(reader.GetValue(13)),
+                    ParseNullable(reader.GetValue(14)), reader.IsDBNull(15) ? null : reader.GetInt32(15)), entry));
+            }
+
+            return (IReadOnlyList<(DeliveryRow, NotificationEntry)>)rows;
+        }, cancellationToken);
+
+    internal Task CancelDeliveryRowsAsync(
+        IReadOnlyList<string> ids, string reason, CancellationToken cancellationToken = default)
+        => WithTransactionAsync<bool>(async (connection, transaction) =>
+        {
+            if (ids.Count == 0) return true;
+            var parameters = ids.Select((_, index) => $"@id{index}").ToList();
+            await using var command = connection.CreateCommand();
+            command.Transaction = transaction;
+            command.CommandText = $"""
+                UPDATE notification_deliveries
+                SET status = 'cancelled', lease_owner = NULL, lease_until_utc = NULL,
+                    updated_utc = @now, last_error = @reason
+                WHERE id IN ({string.Join(", ", parameters)})
+                  AND first_attempt_utc IS NULL AND accepted_parts = 0 AND duplicate_risk = 0;
+                """;
+            command.Parameters.AddWithValue("@now", Format(_clock.GetUtcNow()));
+            command.Parameters.AddWithValue("@reason", reason);
+            for (var index = 0; index < ids.Count; index++)
+                command.Parameters.AddWithValue(parameters[index], ids[index]);
+            await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            return true;
+        }, cancellationToken);
+
     public Task<DeliveryStatus> GetDeliveryStatusAsync(int offset = 0)
         => WithConnectionAsync(async connection =>
         {

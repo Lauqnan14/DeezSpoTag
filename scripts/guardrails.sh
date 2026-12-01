@@ -116,6 +116,10 @@ if [[ "$MODE" == "changed" ]]; then
     # Non-DJ gap-closure candidates: map each changed path to the behavioral
     # suites that exercise its real callers, never a class-name smoke match.
     case "$file" in
+      docs/notifications/openwa-templates.txt|docs/notifications/openwa-user-guide.md)
+        add_tests_matching '^GroupedNotificationDeliveryTest$' ;;
+      .githooks/pre-commit)
+        add_tests_matching '^PublishingWorkflowGuardrailTest$' ;;
       DeezSpoTag.Integrations/Deezer/DeezerApiService.cs)
         add_tests_matching '^(DeezerAuthenticationPathGuardrail|DeezerLoginStatusBehavior|ApiControllerDeezerRecovery|DeezerFallbackBitrateParity|EngineFallbackCoordinatorProviderFailure)Test$' ;;
       DeezSpoTag.Integrations/Jellyfin/JellyfinPlaylistEntryDiff.cs)

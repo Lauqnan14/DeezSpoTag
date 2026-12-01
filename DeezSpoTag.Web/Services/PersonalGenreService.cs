@@ -49,6 +49,7 @@ public sealed class PersonalGenreService
     private readonly ArtistLocation.ArtistLocationResolver? _artistLocations;
     private readonly DeezSpoTag.Services.Library.ArtistLocationOverrideStore? _artistLocationOverrides;
     private readonly TaggingProfileService? _taggingProfiles;
+    private readonly Action? _beforeCommitFailure;
 
     public PersonalGenreService(
         PersonalGenreStore store,
@@ -57,7 +58,8 @@ public sealed class PersonalGenreService
         GenreNormalizationProvider? normalizationProvider = null,
         ArtistLocation.ArtistLocationResolver? artistLocations = null,
         DeezSpoTag.Services.Library.ArtistLocationOverrideStore? artistLocationOverrides = null,
-        TaggingProfileService? taggingProfiles = null)
+        TaggingProfileService? taggingProfiles = null,
+        Action? beforeCommitFailure = null)
     {
         _store = store;
         _repository = repository;
@@ -66,6 +68,7 @@ public sealed class PersonalGenreService
         _artistLocations = artistLocations;
         _artistLocationOverrides = artistLocationOverrides;
         _taggingProfiles = taggingProfiles;
+        _beforeCommitFailure = beforeCommitFailure;
     }
 
     public async Task<IReadOnlyList<PersonalGenreTaxon>> GetTaxonomyAsync(
@@ -173,6 +176,249 @@ public sealed class PersonalGenreService
                 .ToArray()
         }, signature, "kept", cancellationToken);
     }
+
+    /// <summary>
+    /// Adds an observed unknown term to the user's taxonomy as a Genre or Style.
+    /// The whole term becomes one taxon; no separator analysis is performed.
+    /// </summary>
+    public async Task<bool> AddUnknownAsTaxonAsync(
+        string signature,
+        PersonalGenreTaxonKind kind,
+        string? expectedRevision = null,
+        CancellationToken cancellationToken = default)
+    {
+        if (kind is not (PersonalGenreTaxonKind.Genre or PersonalGenreTaxonKind.Style))
+        {
+            throw new ArgumentException("Unknown proposal kind.", nameof(kind));
+        }
+
+        await using var scope = await _store.BeginWriteScopeAsync(cancellationToken);
+        if (expectedRevision is not null)
+        {
+            var currentRevision = await _store.GetSettingsRevisionAsync(cancellationToken, scope);
+            if (!string.Equals(currentRevision, expectedRevision, StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException(
+                    "Personal Genre settings changed in another tab or host. Reload before saving.");
+            }
+        }
+
+        var proposal = (await _store.GetCompositeProposalsAsync("pending", cancellationToken, scope))
+            .SingleOrDefault(item => string.Equals(item.Signature, signature, StringComparison.Ordinal)
+                && string.Equals(item.Kind, PersonalGenreCompositeProposal.UnknownKind, StringComparison.Ordinal));
+        if (proposal is null)
+        {
+            return false;
+        }
+
+        var existing = await _store.GetCustomTaxaAsync(cancellationToken, scope);
+        if (existing.Any(item => string.Equals(item.Name, proposal.RawValue, StringComparison.OrdinalIgnoreCase)))
+        {
+            throw new ArgumentException("That label already exists in the vocabulary.");
+        }
+
+        var key = GenreTagAliasNormalizer.ToLookupKey(proposal.RawValue);
+        var id = "custom-" + (string.IsNullOrWhiteSpace(key) ? "term" : key);
+        var suffix = 2;
+        while (existing.Any(item => string.Equals(item.Id, id, StringComparison.OrdinalIgnoreCase)))
+        {
+            id = "custom-" + key + "-" + suffix++;
+        }
+
+        var taxon = new PersonalGenreTaxon(
+            id,
+            proposal.RawValue,
+            kind,
+            Aliases: (proposal.SourceValues ?? []).ToArray());
+        await _store.UpsertCustomTaxonAsync(taxon, cancellationToken, scope);
+        if (!await _store.SetCompositeProposalStatusAsync(signature, "accepted", cancellationToken, scope))
+        {
+            return false;
+        }
+
+        _beforeCommitFailure?.Invoke();
+        await scope.CommitAsync(cancellationToken);
+        await RefreshNormalizationAsync(cancellationToken);
+        return true;
+    }
+
+    /// <summary>Maps an observed unknown term onto an existing Genre or Style.</summary>
+    public async Task<bool> MapUnknownToTaxonAsync(
+        string signature,
+        string targetTaxonId,
+        string? expectedRevision = null,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(targetTaxonId))
+        {
+            return false;
+        }
+
+        // Proposal, settings and target are all read through the same write scope so
+        // a concurrent save cannot slip between validation and the decision write.
+        await using var scope = await _store.BeginWriteScopeAsync(cancellationToken);
+        if (expectedRevision is not null)
+        {
+            var currentRevision = await _store.GetSettingsRevisionAsync(cancellationToken, scope);
+            if (!string.Equals(currentRevision, expectedRevision, StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException(
+                    "Personal Genre settings changed in another tab or host. Reload before saving.");
+            }
+        }
+
+        var settings = await _store.GetSettingsAsync(cancellationToken, scope);
+        var proposal = (await _store.GetCompositeProposalsAsync("pending", cancellationToken, scope))
+            .SingleOrDefault(item => string.Equals(item.Signature, signature, StringComparison.Ordinal)
+                && string.Equals(item.Kind, PersonalGenreCompositeProposal.UnknownKind, StringComparison.Ordinal));
+        if (proposal is null)
+        {
+            return false;
+        }
+
+        var catalog = new PersonalGenreCatalog(
+            await _store.GetCustomTaxaAsync(cancellationToken, scope), settings.TermEdits);
+        if (!catalog.TryGetById(targetTaxonId, out var target)
+            || target.Kind is not (PersonalGenreTaxonKind.Genre or PersonalGenreTaxonKind.Style))
+        {
+            return false;
+        }
+
+        var sources = (proposal.SourceValues ?? [proposal.RawValue])
+            .Concat([proposal.RawValue])
+            .Where(value => !string.IsNullOrWhiteSpace(value))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+        var consolidations = (settings.Consolidations ?? [])
+            .Where(item => !sources.Any(source =>
+                string.Equals(GenreTagAliasNormalizer.ToLookupKey(item.SourceValue),
+                    GenreTagAliasNormalizer.ToLookupKey(source), StringComparison.Ordinal)))
+            .ToList();
+        consolidations.AddRange(sources.Select(source =>
+            new PersonalGenreConsolidation(source, target.Id, target.Name)));
+
+        await _store.SaveSettingsAsync(
+            settings with { Consolidations = consolidations },
+            cancellationToken, scope, expectedRevision, isInternalSave: true);
+        if (!await _store.SetCompositeProposalStatusAsync(signature, "accepted", cancellationToken, scope))
+        {
+            return false;
+        }
+
+        _beforeCommitFailure?.Invoke();
+        await scope.CommitAsync(cancellationToken);
+        await RefreshNormalizationAsync(cancellationToken);
+        return true;
+    }
+
+    /// <summary>
+    /// Blocks the observed whole term(s). A combined term blocks only its whole
+    /// spelling; its individual components stay usable. The proposal is removed
+    /// from pending only after the settings write and disposition commit together.
+    /// </summary>
+    public async Task<bool> BlockProposalAsync(
+        string signature,
+        string? expectedRevision = null,
+        CancellationToken cancellationToken = default)
+    {
+        var proposal = (await _store.GetCompositeProposalsAsync("pending", cancellationToken))
+            .SingleOrDefault(item => string.Equals(item.Signature, signature, StringComparison.Ordinal));
+        if (proposal is null || proposal.Status != "pending")
+        {
+            return false;
+        }
+
+        await using var scope = await _store.BeginWriteScopeAsync(cancellationToken);
+        if (expectedRevision is not null)
+        {
+            var current = await _store.GetSettingsRevisionAsync(cancellationToken, scope);
+            if (!string.Equals(current, expectedRevision, StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException(
+                    "Personal Genre settings changed in another tab or host. Reload before saving.");
+            }
+        }
+
+        var settings = await _store.GetSettingsAsync(cancellationToken, scope);
+        // EffectiveBlockList keeps shipped defaults for a never-configured (null) list and
+        // keeps an explicitly empty list empty. Starting from the raw list would silently
+        // drop defaults on the first Block decision.
+        var blocked = settings.EffectiveBlockList.ToList();
+        var knownKeys = blocked.Select(GenreTagAliasNormalizer.ToLookupKey)
+            .ToHashSet(StringComparer.Ordinal);
+        foreach (var source in (proposal.SourceValues ?? [proposal.RawValue])
+                     .Concat([proposal.RawValue])
+                     .Where(value => !string.IsNullOrWhiteSpace(value)))
+        {
+            var value = source.Trim();
+            var key = GenreTagAliasNormalizer.ToLookupKey(value);
+            if (key.Length > 0 && knownKeys.Add(key))
+            {
+                blocked.Add(value);
+            }
+        }
+
+        if (!await _store.SetCompositeProposalStatusAsync(
+                signature, PersonalGenreCompositeProposal.BlockedStatus, cancellationToken, scope))
+        {
+            return false;
+        }
+
+        await _store.SaveSettingsAsync(
+            settings with { GenreTagBlockList = blocked },
+            cancellationToken, scope, expectedRevision, isInternalSave: true);
+        _beforeCommitFailure?.Invoke();
+        await scope.CommitAsync(cancellationToken);
+        await RefreshNormalizationAsync(cancellationToken);
+        return true;
+    }
+
+    private async Task<bool> IsSuppressedForObservationAsync(
+        string signature,
+        string raw,
+        GenreNormalizationSnapshot normalization,
+        CancellationToken cancellationToken)
+    {
+        if (!await _store.IsCompositeProposalSuppressedAsync(signature, cancellationToken))
+        {
+            return false;
+        }
+
+        var blocked = (await _store.GetCompositeProposalsAsync("blocked", cancellationToken))
+            .SingleOrDefault(item => string.Equals(item.Signature, signature, StringComparison.Ordinal));
+        if (blocked is null)
+        {
+            return true;
+        }
+
+        var key = GenreTagAliasNormalizer.ToLookupKey(raw);
+        var stillBlocked = (blocked.SourceValues ?? [blocked.RawValue])
+            .Concat([blocked.RawValue])
+            .Any(source => normalization.BlockList.Any(entry =>
+                string.Equals(GenreTagAliasNormalizer.ToLookupKey(entry),
+                    GenreTagAliasNormalizer.ToLookupKey(source), StringComparison.Ordinal)));
+        if (stillBlocked || key.Length == 0)
+        {
+            return true;
+        }
+
+        await _store.ReopenBlockedProposalAsync(signature, cancellationToken);
+        return false;
+    }
+
+    private async Task RefreshNormalizationAsync(CancellationToken cancellationToken)
+    {
+        if (_normalizationProvider is not null)
+        {
+            await _normalizationProvider.RefreshAsync(cancellationToken);
+        }
+    }
+
+    private async Task<PersonalGenreCompositeProposal?> FindPendingUnknownAsync(
+        string signature, CancellationToken cancellationToken)
+        => (await _store.GetCompositeProposalsAsync("pending", cancellationToken))
+            .SingleOrDefault(item => string.Equals(item.Signature, signature, StringComparison.Ordinal)
+                && string.Equals(item.Kind, PersonalGenreCompositeProposal.UnknownKind, StringComparison.Ordinal));
 
     private async Task<bool> SaveCompositeDecisionAsync(
         PersonalGenreSettings settings, string signature, string status, CancellationToken cancellationToken)
@@ -671,7 +917,8 @@ public sealed class PersonalGenreService
         GenreSemanticSnapshot postSnapshot,
         GenreSemanticSnapshot? preSnapshot,
         AutoTagGenreIntelligenceSettings options,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Action<string>? onFinding = null)
     {
         // An AutoTag run is the only caller allowed to resolve location through the
         // provider chain. Runtime choices override the profile, but shared taxonomy
@@ -689,7 +936,7 @@ public sealed class PersonalGenreService
             postSnapshot,
             preSnapshot,
             GenreIntelligenceLocationPolicy.ProviderChain,
-            cancellationToken, filePath, runSettings: settings);
+            cancellationToken, filePath, runSettings: settings, onFinding);
     }
 
     /// <summary>
@@ -853,6 +1100,53 @@ public sealed class PersonalGenreService
             location?.ToGenreContext() ?? []);
     }
 
+    private sealed class ObservationGroup
+    {
+        public ObservationGroup(string rawValue, IReadOnlyList<string> parts, string kind)
+        {
+            RawValue = rawValue;
+            Parts = parts;
+            Kind = kind;
+        }
+
+        public string RawValue { get; }
+        public IReadOnlyList<string> Parts { get; }
+        public string Kind { get; }
+        public HashSet<string> Fields { get; } = new(StringComparer.OrdinalIgnoreCase);
+        // Raw spellings are evidence. Case variants stay distinct; normalization
+        // deduplication still happens through the lookup-key-based signature.
+        public HashSet<string> Sources { get; } = new(StringComparer.Ordinal);
+        public HashSet<string> Spellings { get; } = new(StringComparer.Ordinal);
+
+        public void Add(string raw, PersonalGenreTaxonKind field, IEnumerable<string> sources)
+        {
+            Fields.Add(field.ToString());
+            Sources.Add(raw);
+            foreach (var source in sources)
+            {
+                if (!string.IsNullOrWhiteSpace(source)) Sources.Add(source.Trim());
+            }
+
+            Spellings.Add(raw);
+        }
+    }
+
+    private static ObservationGroup GetOrAddGroup(
+        Dictionary<string, ObservationGroup> groups,
+        string signature,
+        string raw,
+        IReadOnlyList<string> parts,
+        string kind)
+    {
+        if (!groups.TryGetValue(signature, out var group))
+        {
+            group = new ObservationGroup(raw, parts, kind);
+            groups[signature] = group;
+        }
+
+        return group;
+    }
+
     /// <summary>
     /// Flags safe combined values found in a real run. Detection is deterministic:
     /// the whole value must not be atomic, and every proposed part must resolve
@@ -861,9 +1155,10 @@ public sealed class PersonalGenreService
     internal async Task RecordCompositeProposalsAsync(
         PersonalGenreSettings settings,
         GenreSemanticSnapshot snapshot,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Action<string>? onFinding = null)
     {
-        if (!settings.AdvancedCompositeNormalization || snapshot.Observations.Count == 0)
+        if (snapshot.Observations.Count == 0)
         {
             return;
         }
@@ -873,26 +1168,66 @@ public sealed class PersonalGenreService
             var catalog = new PersonalGenreCatalog(
                 await _store.GetCustomTaxaAsync(cancellationToken), settings.TermEdits);
             var normalization = GenreNormalizationSnapshot.Create(settings, catalog: catalog);
-            var seen = new HashSet<string>(StringComparer.Ordinal);
+            // Collect every observation before writing. A later observation of the same
+            // signature must add its field and spelling variant, not be skipped by a
+            // "seen" set. Occurrences count distinct observed spellings per snapshot,
+            // so a duplicate raw value cannot inflate the count.
+            var groups = new Dictionary<string, ObservationGroup>(StringComparer.Ordinal);
             foreach (var observation in snapshot.Observations
                          .Where(item => item.InputField is PersonalGenreTaxonKind.Genre
                              or PersonalGenreTaxonKind.Style))
             {
                 var raw = (observation.OriginalValue ?? observation.RawValue ?? string.Empty).Trim();
-                if (raw.Length == 0
-                    || !GenreCompositeDetector.TryDetect(raw, catalog, normalization, out var split)
-                    || !seen.Add(split.Signature)
-                    || await _store.IsCompositeProposalSuppressedAsync(split.Signature, cancellationToken))
+                if (raw.Length == 0)
                 {
                     continue;
                 }
 
+                // Unknown terms are collected independently of the combined-value setting.
+                // Whole-term/atomic lookup runs first, so R&B, Hip-Hop/Rap and known aliases
+                // are never mistaken for a new term merely because they contain punctuation.
+                var key = GenreTagAliasNormalizer.ToLookupKey(raw);
+                var recognized = GenreTermRecognizer.IsWholeValueRecognized(raw, catalog, normalization)
+                    || catalog.LookupLabel(raw).Status == PersonalGenreCatalog.LabelLookupStatus.Ambiguous
+                    || normalization.AliasMap.ContainsKey(key)
+                    || normalization.AtomicKeys.Contains(key)
+                    || normalization.BlockList.Any(blocked =>
+                        string.Equals(GenreTagAliasNormalizer.ToLookupKey(blocked), key, StringComparison.Ordinal));
+                var isCombinedCandidate = GenreCompositeDetector.TryDetect(
+                    raw, catalog, normalization, out var split);
+                if (!recognized && !isCombinedCandidate)
+                {
+                    var signature = PersonalGenreCompositeProposal.UnknownKind + ":" + key;
+                    var group = GetOrAddGroup(groups, signature, raw, [],
+                        PersonalGenreCompositeProposal.UnknownKind);
+                    group.Add(raw, observation.InputField, [raw]);
+                }
+                else if (settings.AdvancedCompositeNormalization && isCombinedCandidate)
+                {
+                    var group = GetOrAddGroup(groups, split.Signature, raw, split.Parts, "combined");
+                    group.Add(raw, observation.InputField, split.SourceValues);
+                }
+            }
+
+            foreach (var (signature, group) in groups)
+            {
+                if (await IsSuppressedForObservationAsync(
+                        signature, group.RawValue, normalization, cancellationToken))
+                {
+                    continue;
+                }
+
+                onFinding?.Invoke(signature);
+                // One insert/update per snapshot, with the number of distinct raw
+                // spellings observed. Insert and conflict update use the same count.
                 await _store.UpsertCompositeProposalAsync(new PersonalGenreCompositeProposal(
-                    split.Signature,
-                    raw,
-                    split.Parts,
-                    Fields: [observation.InputField.ToString()],
-                    SourceValues: split.SourceValues),
+                    signature,
+                    group.RawValue,
+                    group.Parts,
+                    group.Spellings.Count,
+                    group.Fields.ToArray(),
+                    SourceValues: group.Sources.ToArray(),
+                    Kind: group.Kind),
                     cancellationToken);
             }
         }
@@ -910,7 +1245,8 @@ public sealed class PersonalGenreService
         GenreIntelligenceLocationPolicy locationPolicy,
         CancellationToken cancellationToken,
         string? filePath = null,
-        PersonalGenreSettings? runSettings = null)
+        PersonalGenreSettings? runSettings = null,
+        Action<string>? onFinding = null)
     {
         var settings = runSettings ?? await _store.GetSettingsAsync(cancellationToken);
         var context = await BuildResolutionContextAsync(
@@ -922,7 +1258,7 @@ public sealed class PersonalGenreService
         var learningSettings = runSettings is null
             ? settings
             : await _store.GetSettingsAsync(cancellationToken);
-        await RecordCompositeProposalsAsync(learningSettings, postSnapshot, cancellationToken);
+        await RecordCompositeProposalsAsync(learningSettings, postSnapshot, cancellationToken, onFinding);
 
         var result = new PersonalGenreTrackResult(
             trackId ?? 0,

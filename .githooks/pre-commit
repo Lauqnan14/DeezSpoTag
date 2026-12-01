@@ -5,11 +5,25 @@ set -euo pipefail
 # tracked (published) remain committable, including edits to them — only newly
 # added .md files are rejected here. A blanket `*.md` gitignore rule covers the
 # untracked case; this hook is the backstop.
+#
+# Narrow exception: the published OpenWA user guide is an explicit required
+# handoff artifact. Only this exact path may be newly staged; every other new
+# markdown file is still blocked.
+allowed_md="docs/notifications/openwa-user-guide.md"
+
 staged_new_md="$(git diff --cached --name-only --diff-filter=A -- '*.md' || true)"
-if [ -n "$staged_new_md" ]; then
+blocked_md=""
+while IFS= read -r path; do
+  [ -n "$path" ] || continue
+  if [ "$path" != "$allowed_md" ]; then
+    blocked_md+="$path"$'\n'
+  fi
+done <<< "$staged_new_md"
+
+if [ -n "$blocked_md" ]; then
   echo "Commit blocked: no new .md files may be committed." >&2
   echo "Newly staged markdown files:" >&2
-  printf '  %s\n' $staged_new_md >&2
+  printf '  %s' "$blocked_md" >&2
   echo "Unstage them (git restore --staged <file>) or bypass with --no-verify if truly required." >&2
   exit 1
 fi

@@ -1163,15 +1163,24 @@ body.autotag-col-resizing * {
 
 #autotag-genre-intelligence-panel .genre-intelligence-row-actions {
     display: flex;
-    flex-wrap: nowrap;
+    flex-wrap: wrap;
     align-items: center;
-    justify-content: flex-end;
-    gap: 8px;
+    justify-content: flex-start;
+    gap: 6px;
+    min-width: 0;
+    overflow: visible;
 }
 
 #autotag-genre-intelligence-panel .genre-intelligence-row-actions > .action-btn {
     justify-content: center;
-    white-space: nowrap;
+    white-space: normal;
+    flex: 0 1 auto;
+}
+
+#autotag-genre-intelligence-panel .genre-intelligence-row-actions > .pg-proposal-target {
+    max-width: 100%;
+    min-width: 0;
+    flex: 1 1 100px;
 }
 
 #personalGenrePage:not(.pg-editing) .genre-intelligence-edit-only {
@@ -1526,14 +1535,15 @@ body.autotag-col-resizing * {
 }
 
 #autotag-genre-intelligence-panel .gi-table th:nth-child(1) { width: 4%; }
-#autotag-genre-intelligence-panel .gi-table th:nth-child(2) { width: 20%; }
+#autotag-genre-intelligence-panel .gi-table th:nth-child(2) { width: 15%; }
 #autotag-genre-intelligence-panel .gi-table th:nth-child(3) { width: 8%; }
-#autotag-genre-intelligence-panel .gi-table th:nth-child(4) { width: 14%; }
-#autotag-genre-intelligence-panel .gi-table th:nth-child(5) { width: 16%; }
-#autotag-genre-intelligence-panel .gi-table th:nth-child(6) { width: 13%; }
+#autotag-genre-intelligence-panel .gi-table th:nth-child(4) { width: 11%; }
+#autotag-genre-intelligence-panel .gi-table th:nth-child(5) { width: 11%; }
+#autotag-genre-intelligence-panel .gi-table th:nth-child(6) { width: 11%; }
 #autotag-genre-intelligence-panel .gi-table th:nth-child(7) { width: 8%; }
-#autotag-genre-intelligence-panel .gi-table th:nth-child(8) { width: 11%; }
-#autotag-genre-intelligence-panel .gi-table th:nth-child(9) { width: 6%; }
+#autotag-genre-intelligence-panel .gi-table th:nth-child(8) { width: 10%; }
+/* Actions holds up to five review buttons; 6% made them overflow into Associations. */
+#autotag-genre-intelligence-panel .gi-table th:nth-child(9) { width: 22%; }
 
 /* Style Construction has different columns from the vocabulary table. It keeps
    the shared sticky header and cell styling, but not the vocabulary's narrow

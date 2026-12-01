@@ -206,7 +206,35 @@ public sealed class AutoTagPendingEnhancementBatch
     public List<string> OriginalPaths { get; set; } = new();
     public List<string> CurrentPaths { get; set; } = new();
     public List<string> CompletedFeatures { get; set; } = new();
+
+    /// <summary>
+    /// Proposal signatures encountered by this batch, persisted with the resume state so
+    /// a retry or replay can re-announce the same batch identity without re-deriving them.
+    /// </summary>
+    public List<string> FindingSignatures { get; set; } = new();
+
+    /// <summary>
+    /// False while file processing for this batch is still in progress; true once every
+    /// file checkpoint in the batch has been recorded. Only a completed file pass may be
+    /// handed to the coordinated-batch path on replay.
+    /// </summary>
+    public bool FileProcessingComplete { get; set; }
+
+    /// <summary>
+    /// Runtime-only marker: the in-memory pending state carries changes that have not yet
+    /// reached disk (for example because a write failed). A retry must attempt the save
+    /// again even when the in-memory values already look current.
+    /// </summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool NeedsPersistence { get; set; }
 }
+
+/// <summary>
+/// Raised when job state could not be durably persisted. It is deliberately outside the
+/// recoverable-exception allowlist so a file or batch checkpoint is never advanced on a
+/// failed write.
+/// </summary>
+public sealed class AutoTagJobPersistenceException(string message) : Exception(message);
 
 public sealed class AutoTagRunSummary : AutoTagRunState
 {

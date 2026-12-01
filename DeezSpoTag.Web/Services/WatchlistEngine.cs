@@ -6225,6 +6225,8 @@ private async Task<ApplePlaylistWatchData?> GetApplePlaylistWatchDataAsync(
             notification.Body)
         {
             Severity = "Info",
+            // The run summary carries outbound delivery; this incident stays in the sidebar.
+            SuppressOutbound = true,
             DedupeKey = notification.DedupeKey,
             EntityType = notification.EntityType,
             EntityId = notification.EntityId

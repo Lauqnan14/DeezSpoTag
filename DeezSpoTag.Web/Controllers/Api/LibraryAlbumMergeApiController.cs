@@ -105,9 +105,19 @@ public sealed class LibraryAlbumMergeApiController : ControllerBase
         }
         catch (InvalidOperationException ex)
         {
-            _logger.LogInformation(ex, "Album merge recovery rejected for operation {OperationId}", operationId);
+            LogRecoveryRejection(operationId, ex);
             return BadRequest(new { error = ex.Message });
         }
+    }
+
+    private void LogRecoveryRejection(string operationId, InvalidOperationException ex)
+    {
+        // operationId is route-supplied and the exception can carry values derived from it.
+        // Both go through the established one-line sanitizer before reaching the log sink.
+        _logger.LogInformation(
+            "Album merge recovery rejected for operation {OperationId}: {Reason}",
+            DeezSpoTag.Core.Security.LogSanitizer.OneLine(operationId),
+            DeezSpoTag.Core.Security.LogSanitizer.OneLine(ex.Message));
     }
 
     [HttpGet("operations/{operationId}")]

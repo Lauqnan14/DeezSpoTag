@@ -2191,6 +2191,11 @@
                         <label for="notificationRetentionDays">Retention (days)</label>
                         <input type="number" id="notificationRetentionDays" min="1" max="365" value="30">
                     </div>
+                    <div class="form-group notification-field">
+                        <label for="notificationPublicAppBaseUrl">Public application URL</label>
+                        <input type="url" id="notificationPublicAppBaseUrl" placeholder="https://music.example.test" autocomplete="off">
+                        <small>Absolute URL used for links in outbound messages.</small>
+                    </div>
                     <button type="button" class="action-btn action-btn-sm" id="testNotificationWebhookBtn">
                         <span class="material-icons">send</span>
                         <span>Test</span>
@@ -4396,6 +4401,7 @@ async function initNotificationPreferences() {
     const webhookLabel = document.getElementById('notificationWebhookUrlLabel');
     const appriseModeRow = document.getElementById('notificationAppriseModeRow');
     const openWaFields = document.getElementById('notificationOpenWaFields');
+    const publicAppBaseUrl = document.getElementById('notificationPublicAppBaseUrl');
     const openWaBaseUrl = document.getElementById('notificationOpenWaBaseUrl');
     const openWaSessionId = document.getElementById('notificationOpenWaSessionId');
     const toggleOpenWaSessionId = document.getElementById('notificationToggleOpenWaSessionId');
@@ -4468,6 +4474,7 @@ async function initNotificationPreferences() {
             'notificationAppriseMode',
             payload?.apprisePayloadMode === 'nativeTitleBody' ? 'nativeTitleBody' : 'universalCompatibility');
         syncProviderUi();
+        if (publicAppBaseUrl) publicAppBaseUrl.value = payload?.publicAppBaseUrl ?? '';
         openWaBaseUrl.value = payload?.openWaBaseUrl ?? '';
         openWaSessionId.value = payload?.openWaSessionId ?? '';
         setOpenWaSessionVisible(false);
@@ -4502,6 +4509,7 @@ async function initNotificationPreferences() {
         };
         if (provider === 'openwa') {
             Object.assign(body, {
+                publicAppBaseUrl: (typeof publicAppBaseUrl === 'undefined' ? undefined : publicAppBaseUrl?.value) ?? '',
                 openWaBaseUrl: openWaBaseUrl.value,
                 openWaSessionId: openWaSessionId.value,
                 openWaChatId: openWaChatId.value,

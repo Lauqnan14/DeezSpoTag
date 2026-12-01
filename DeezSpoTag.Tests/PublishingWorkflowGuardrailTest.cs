@@ -508,10 +508,31 @@ public sealed class PublishingWorkflowGuardrailTest
     }
 
     [Fact]
+    public async Task PreCommitHook_AllowsOnlyThePublishedMarkdownGuide()
+    {
+        using var fixture = await GuardrailFixture.CreateAsync();
+
+        fixture.WriteFile("docs/notifications/openwa-user-guide.md", "# published guide");
+        await fixture.GitAsync("add", "docs/notifications/openwa-user-guide.md");
+        var allowed = await fixture.RunPreCommitAsync();
+        Assert.Equal(0, allowed.ExitCode);
+
+        fixture.WriteFile("docs/another-new-guide.md", "# must stay blocked");
+        await fixture.GitAsync("add", "docs/another-new-guide.md");
+        var blocked = await fixture.RunPreCommitAsync();
+        Assert.NotEqual(0, blocked.ExitCode);
+        Assert.Contains("Commit blocked: no new .md files may be committed.", blocked.Output, StringComparison.Ordinal);
+        Assert.Contains("docs/another-new-guide.md", blocked.Output, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task PendingIntegrationAreas_HaveExecutableAffectedTestMappings()
     {
         using var fixture = await GuardrailFixture.CreateAsync();
         var areas = new[] {
+            ("docs/notifications/openwa-templates.txt", "GroupedNotificationDeliveryTest"),
+            ("docs/notifications/openwa-user-guide.md", "GroupedNotificationDeliveryTest"),
+            (".githooks/pre-commit", "PublishingWorkflowGuardrailTest"),
             ("DeezSpoTag.Core/Models/Album.cs", "AlbumAwarenessTest"),
             ("DeezSpoTag.Core/Utils/FeaturedTitleMarker.cs", "FeaturedTitleMoveModeTest"),
             ("DeezSpoTag.Core/Models/Settings/MultiQualityDownloadSettings.cs", "DownloadEngineSettingsHelperTest"),
@@ -683,11 +704,12 @@ public sealed class PublishingWorkflowGuardrailTest
             Directory.CreateDirectory(directory);
             WriteFile("scripts/guardrails.sh", File.ReadAllText(Path.Join(ResolveSrcRoot(), "scripts/guardrails.sh")));
             WriteFile(".githooks/pre-push", File.ReadAllText(Path.Join(ResolveSrcRoot(), ".githooks/pre-push")));
+            WriteFile(".githooks/pre-commit", File.ReadAllText(Path.Join(ResolveSrcRoot(), ".githooks/pre-commit")));
             WriteFile("DeezSpoTag.Tests/DeezSpoTag.Tests.csproj", "<Project><PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup></Project>");
             foreach (var test in Directory.GetFiles(Path.Join(ResolveSrcRoot(), "DeezSpoTag.Tests"), "*Test.cs"))
                 WriteFile("DeezSpoTag.Tests/" + Path.GetFileName(test), File.ReadAllText(test));
             WriteFile("bin/dotnet", "#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >> \"$TEST_CALLS\"\nif [[ \"$1\" == test ]]; then exit \"${TEST_EXIT:-0}\"; fi\n");
-            await ExecuteAsync("chmod", ["+x", "bin/dotnet", "scripts/guardrails.sh"], []);
+            await ExecuteAsync("chmod", ["+x", "bin/dotnet", "scripts/guardrails.sh", ".githooks/pre-commit"], []);
             await GitAsync("init", "-b", "main");
             // Disposable repositories must not outlive their awaited Git commands
             // through background maintenance that races recursive cleanup.
@@ -730,6 +752,9 @@ public sealed class PublishingWorkflowGuardrailTest
             Assert.Equal(0, result.ExitCode);
             return await File.ReadAllTextAsync(tracePath);
         }
+
+        public Task<(int ExitCode, string Output)> RunPreCommitAsync()
+            => ExecuteAsync("bash", [".githooks/pre-commit"], []);
 
         public Task<(int ExitCode, string Output)> RunAsync(string mode = "changed", string testExit = "0")
             => ExecuteAsync("bash", ["scripts/guardrails.sh"], new Dictionary<string, string> { ["GUARDRAILS_MODE"] = mode, ["TEST_EXIT"] = testExit });

@@ -49,6 +49,54 @@ public sealed class GenreVocabularySurfaceTest : IDisposable
             AppContext.BaseDirectory, "..", "..", "..", ".."
         }.Concat(parts).ToArray());
 
+    [Fact]
+    public async Task ReviewRendersUnknownAndCombinedRowsWithSafeActions()
+    {
+        var script = """
+            const fs=require('fs'),vm=require('vm'),assert=require('node:assert/strict');
+            const source=fs.readFileSync('DeezSpoTag.Web/wwwroot/js/personal-genre.js','utf8');
+            const start=source.indexOf('    function renderCompositeReview()');assert(start>=0);
+            const end=source.indexOf('\n    function ',start+10);assert(end>start);
+            const fn=source.slice(start,end);
+            const body={innerHTML:''};
+            const context={byId:(id)=>id==='pgCompositeReviewBody'?body:null,
+                escapeHtml:(value)=>String(value).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;'),
+                escapeAttribute:(value)=>String(value).replaceAll('"','&quot;'),
+                displaySpelling:(value)=>String(value), originalNameForValue:(value)=>String(value),
+                renderSavedNormalizationPreferences:()=>'',
+                state:{compositeProposals:[
+                    {signature:'unknown:novel',rawValue:'<img src=x onerror=alert(1)>',parts:[],fields:['Genre'],occurrences:2,kind:'unknown',sourceValues:[]},
+                    {signature:'soul|funk',rawValue:'Soul & Funk',parts:['Soul','Funk'],fields:['Style'],occurrences:1,kind:'combined',sourceValues:[]}
+                ],taxonomy:[{id:'rnb',kind:1,name:'R&B'}]}};
+            context.globalThis=context;vm.createContext(context);vm.runInContext(fn,context);
+            context.renderCompositeReview();
+            assert(body.innerHTML.includes('Needs your decision'));
+            assert(body.innerHTML.includes('&lt;img src=x onerror=alert(1)&gt;'),'observed text is escaped');
+            assert(!body.innerHTML.includes('<img src=x'),'no executable markup');
+            assert(body.innerHTML.includes('Unknown')&&body.innerHTML.includes('Combined'));
+            for(const action of ['add-genre','add-style','map','ignore','block','accept','keep'])
+                assert(body.innerHTML.includes('data-pg-proposal-action="'+action+'"'),'missing action '+action);
+            assert(body.innerHTML.includes('data-pg-proposal-target'),'map target selector missing');
+            assert(body.innerHTML.includes('seen 2 times'),'occurrence count missing');
+            """;
+        using var process = new System.Diagnostics.Process
+        {
+            StartInfo = new("node")
+            {
+                RedirectStandardInput = true, RedirectStandardOutput = true,
+                RedirectStandardError = true, WorkingDirectory = RepoFile(), UseShellExecute = false
+            }
+        };
+        Assert.True(process.Start());
+        var error = process.StandardError.ReadToEndAsync();
+        await process.StandardInput.WriteAsync(script);
+        process.StandardInput.Close();
+        using var timeout = new System.Threading.CancellationTokenSource(TimeSpan.FromSeconds(20));
+        try { await process.WaitForExitAsync(timeout.Token); }
+        finally { if (!process.HasExited) process.Kill(entireProcessTree: true); }
+        Assert.True(process.ExitCode == 0, await error);
+    }
+
     // ------------------------------------------------------------------ the vocabulary itself
 
     /// <summary>

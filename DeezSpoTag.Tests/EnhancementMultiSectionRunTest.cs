@@ -58,13 +58,15 @@ public sealed class EnhancementMultiSectionRunTest
                     BatchCount = 4,
                     OriginalPaths = ["/music/A/Album/01.flac"],
                     CurrentPaths = ["/music/A/Album/01.flac"],
-                    CompletedFeatures = ["tag-gap-fill", "sidecars"]
+                    CompletedFeatures = ["tag-gap-fill", "sidecars"],
+                    FindingSignatures = ["unknown:afro soul", "afro|rnb"]
                 }
             }
         };
 
         var json = System.Text.Json.JsonSerializer.Serialize(job);
         var restored = System.Text.Json.JsonSerializer.Deserialize<AutoTagJob>(json)!;
+        Assert.Equal(["unknown:afro soul", "afro|rnb"], restored.EnhancementBatchState.Pending?.FindingSignatures);
 
         Assert.Equal(["tag-gap-fill", "folder-uniformity"], restored.SelectedEnhancementFeatures);
         Assert.Equal("batch-scoped", restored.FolderUniformityRunMode);
