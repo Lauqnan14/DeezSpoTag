@@ -278,6 +278,53 @@ public sealed class PublishingWorkflowGuardrailTest
     }
 
     [Theory]
+    [InlineData("DeezSpoTag.Web/Services/Audiomack/AudiomackTaxonomy.cs")]
+    [InlineData("DeezSpoTag.Web/Services/AutoTag/AudiomackMatcher.cs")]
+    [InlineData("DeezSpoTag.Web/Services/Audiomack/AudiomackApiClient.cs")]
+    public async Task AudiomackMappingChanges_SelectMoodAndVibeRegressions(string sourcePath)
+    {
+        using var fixture = await GuardrailFixture.CreateAsync();
+        await fixture.CommitFileAsync(sourcePath, "// audiomack mood mapping changed");
+        var result = await fixture.RunAsync();
+        Assert.Equal(0, result.ExitCode);
+        Assert.Equal(2, fixture.Calls.Length);
+        foreach (var expected in new[]
+                 {
+                     "AudiomackPlatformTest", "AutoTagMoodLeakageTest", "VibeAudiomackPayloadTest",
+                     "VibeAudiomackMatchingTest"
+                 })
+        {
+            Assert.Contains($"FullyQualifiedName~DeezSpoTag.Tests.{expected}.", fixture.Calls[1]);
+        }
+    }
+
+    [Theory]
+    [InlineData("DeezSpoTag.Services/Download/Shared/ZarzSignedSessionCoordinator.cs")]
+    [InlineData("DeezSpoTag.Services/Download/Shared/ZarzSessionClient.cs")]
+    [InlineData("DeezSpoTag.Services/Download/Fallback/FallbackFailureClassifier.cs")]
+    [InlineData("DeezSpoTag.Services/Download/Amazon/AmazonDownloadService.cs")]
+    [InlineData("DeezSpoTag.Services/Download/Qobuz/QobuzDownloadService.cs")]
+    [InlineData("DeezSpoTag.Services/Download/Tidal/TidalDownloadService.cs")]
+    [InlineData("DeezSpoTag.Web/Services/ProviderHealthPayloadClassifier.cs")]
+    [InlineData("DeezSpoTag.Web/Controllers/Api/AmazonDownloadApiController.cs")]
+    public async Task ZarzParityMappingChanges_SelectSharedTransportRegressions(string sourcePath)
+    {
+        using var fixture = await GuardrailFixture.CreateAsync();
+        await fixture.CommitFileAsync(sourcePath, "// zarz parity mapping changed");
+        var result = await fixture.RunAsync();
+        Assert.Equal(0, result.ExitCode);
+        Assert.Equal(2, fixture.Calls.Length);
+        foreach (var expected in new[]
+                 {
+                     "ZarzPublicApiParityTest", "ZarzSignedSessionCoordinatorTest",
+                     "ZarzSessionClientSharedTest", "ProviderIntegrationSurfaceTest"
+                 })
+        {
+            Assert.Contains($"FullyQualifiedName~DeezSpoTag.Tests.{expected}.", fixture.Calls[1]);
+        }
+    }
+
+    [Theory]
     [InlineData("DeezSpoTag.Core/Models/AudioFeaturesBase.cs")]
     [InlineData("DeezSpoTag.Core/Models/Settings/TagSettings.cs")]
     [InlineData("DeezSpoTag.Core/Models/Settings/UnifiedTagConfig.cs")]
@@ -324,6 +371,9 @@ public sealed class PublishingWorkflowGuardrailTest
     [Theory]
     [InlineData("DeezSpoTag.Integrations/Deezer/DeezerApiService.cs", new[] { "DeezerAuthenticationPathGuardrailTest", "DeezerLoginStatusBehaviorTest", "ApiControllerDeezerRecoveryTest", "DeezerFallbackBitrateParityTest", "EngineFallbackCoordinatorProviderFailureTest" })]
     [InlineData("DeezSpoTag.Integrations/Jellyfin/JellyfinPlaylistEntryDiff.cs", new[] { "JellyfinPlaylistBatchingTest", "PlatformPlaylistSyncTargetTest", "PlaylistSyncEngineTest" })]
+    [InlineData("DeezSpoTag.Web/Services/AutoTag/LocalAutoTagRunner.Shazam.cs", new[] { "ShazamRecognitionReliabilityTest", "ShazamTrackIdentityTest", "AutoTagConsistencyLifecycleTest", "AutoTagServiceEligibilityTest" })]
+    [InlineData("DeezSpoTag.Web/Services/AutoTagService.DiffSnapshots.cs", new[] { "AutoTagConsistencyLifecycleTest", "AutoTagServiceEligibilityTest" })]
+    [InlineData("DeezSpoTag.Web/Services/QobuzMetadataResolver.cs", new[] { "QobuzMetadataServiceTest", "DownloadTagSourceHelperTest", "DownloadTagSourceIdentityGuardTest" })]
     [InlineData("DeezSpoTag.Integrations/Qobuz/QobuzApiModels.cs", new[] { "QobuzMetadataServiceTest", "QobuzTrackResolverTest" })]
     [InlineData("DeezSpoTag.Integrations/Tidal/TidalAuthentication.cs", new[] { "TidalAccessTokenProviderTest", "TidalSpotifyResolutionGuardrailTest" })]
     [InlineData("DeezSpoTag.Services/Download/DownloadServiceExtensions.cs", new[] { "SpotifyIdResolverIdentityTest", "ProviderIntegrationSurfaceTest", "EngineFallbackCoordinatorProviderFailureTest" })]

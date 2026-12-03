@@ -100,7 +100,10 @@ public sealed class NotificationService : BackgroundService, INotificationSink
         bool ManuallyResolved,
         NotificationRequest? Recovery,
         IReadOnlyList<string>? IncidentKeys = null,
-        bool SuppressOutbound = false);
+        bool SuppressOutbound = false,
+        ApiSummaryContext? ApiSummary = null);
+
+    internal sealed record ApiSummaryContext(bool InApp, bool Outbound, string? ProtectedDestination);
 
     private readonly JsonSerializerOptions _jsonOptions = new()
     {
@@ -118,19 +121,6 @@ public sealed class NotificationService : BackgroundService, INotificationSink
     private readonly IDeezSpoTagListener _events;
     private readonly ILogger<NotificationService> _logger;
     private readonly TimeProvider _clock;
-    private readonly object _summaryGate = new();
-    private readonly Dictionary<string, PendingSummary> _pendingSummaries = new(StringComparer.Ordinal);
-    private readonly Dictionary<string, string> _currentBatchKeys = new(StringComparer.Ordinal);
-    private static readonly TimeSpan PublicApiWindow = TimeSpan.FromSeconds(5);
-
-    private sealed class PendingSummary
-    {
-        public required string Key { get; init; }
-        public DateTimeOffset StartedUtc { get; init; }
-        public DateTimeOffset Due { get; init; }
-        public Dictionary<string, string> Items { get; } = new(StringComparer.OrdinalIgnoreCase);
-    }
-
     public NotificationService(
         NotificationStore store,
         IHttpClientFactory httpClientFactory,
@@ -275,121 +265,9 @@ public sealed class NotificationService : BackgroundService, INotificationSink
             await Task.WhenAll(
                 ProcessNotificationsAsync(stoppingToken),
                 DeliverWebhooksAsync(stoppingToken),
-                MaintainIncidentsAsync(stoppingToken),
-                FlushSummariesAsync(stoppingToken)).ConfigureAwait(false);
+                MaintainIncidentsAsync(stoppingToken)).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { }
-    }
-
-    private async Task FlushSummariesAsync(CancellationToken stoppingToken)
-    {
-        while (!stoppingToken.IsCancellationRequested)
-        {
-            DateTimeOffset? due;
-            lock (_summaryGate)
-            {
-                due = _pendingSummaries.Values.Count == 0
-                    ? null
-                    : _pendingSummaries.Values.Min(entry => entry.Due);
-            }
-
-            try { await Task.Delay(TimeSpan.FromMilliseconds(100), stoppingToken).ConfigureAwait(false); }
-            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }
-
-            if (due is null) continue;
-
-            foreach (var key in TakeDueSummaryKeys())
-            {
-                await PublishSummaryAsync(key).ConfigureAwait(false);
-            }
-        }
-    }
-
-    private string[] TakeDueSummaryKeys()
-    {
-        lock (_summaryGate)
-        {
-            var now = _clock.GetUtcNow();
-            return _pendingSummaries
-                .Where(entry => entry.Value.Due <= now)
-                .Select(entry => entry.Key)
-                .ToArray();
-        }
-    }
-
-    private Task PublishSummaryAsync(string key)
-        => PublishSummaryAsync(key, null);
-
-    private async Task PublishSummaryAsync(string key, PendingSummary? expired)
-    {
-        PendingSummary? summary = expired;
-        if (summary is null)
-        {
-            lock (_summaryGate)
-            {
-                if (!_pendingSummaries.Remove(key, out summary)) return;
-                foreach (var pair in _currentBatchKeys.Where(pair => pair.Value == key).ToList())
-                    _currentBatchKeys.Remove(pair.Key);
-            }
-        }
-        else
-        {
-            lock (_summaryGate)
-            {
-                if (_currentBatchKeys.TryGetValue(key, out var currentKey) && currentKey == summary.Key)
-                    _currentBatchKeys.Remove(key);
-            }
-        }
-
-        var items = summary.Items
-            .OrderBy(pair => pair.Value, StringComparer.OrdinalIgnoreCase)
-            .Select(pair => new { label = pair.Key, detail = pair.Value, href = string.Empty })
-            .ToArray();
-        var problems = summary.Key.StartsWith("public-api-problems", StringComparison.Ordinal);
-        var title = problems
-            ? $"{items.Length} public API provider{(items.Length == 1 ? string.Empty : "s")} need attention"
-            : $"{items.Length} public API provider{(items.Length == 1 ? string.Empty : "s")} recovered";
-        try
-        {
-            _events.Send("summaryToast", new
-            {
-                message = title,
-                type = problems ? "warning" : "success",
-                summary = new
-                {
-                    id = summary.Key,
-                    items
-                }
-            });
-        }
-        catch (Exception ex) when (DeezSpoTag.Core.Diagnostics.ExpectedExceptionPolicy.IsRecoverable(ex))
-        {
-            _logger.LogDebug(ex, "Failed pushing a grouped public API toast.");
-        }
-
-        try
-        {
-            var incidentKeys = await _store.GetRaisedKeysAsync(
-                [NotificationKinds.VerificationRequired, NotificationKinds.ProviderUnhealthy,
-                    NotificationKinds.ProviderRecovered],
-                summary.StartedUtc, summary.Due).ConfigureAwait(false);
-            var kind = problems ? NotificationKinds.VerificationRequired : NotificationKinds.ProviderRecovered;
-            var body = string.Join("\n", items.Select(item => $"• {item.label} — {item.detail}"));
-            await RaiseGroupedAsync(new NotificationRequest(
-                kind,
-                title,
-                body,
-                problems ? NotificationSeverity.Warning : NotificationSeverity.Info,
-                $"{kind}:api-window:{summary.Key}",
-                "public-api",
-                summary.Key,
-                "/Settings"),
-                incidentKeys).ConfigureAwait(false);
-        }
-        catch (NotificationPersistenceException)
-        {
-            _logger.LogWarning("Could not persist the grouped public API summary for outbound delivery.");
-        }
     }
 
     private async Task ProcessNotificationsAsync(CancellationToken stoppingToken)
@@ -406,7 +284,7 @@ public sealed class NotificationService : BackgroundService, INotificationSink
 
                 if (jobs.Count == 0)
                 {
-                    await _jobWake.WaitAsync(TimeSpan.FromSeconds(2), stoppingToken).ConfigureAwait(false);
+                    await _jobWake.WaitAsync(TimeSpan.FromMilliseconds(250), stoppingToken).ConfigureAwait(false);
                 }
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
@@ -441,10 +319,6 @@ public sealed class NotificationService : BackgroundService, INotificationSink
             }
 
             var result = await _store.ApplyJobAsync(job, _leaseOwner, work, cancellationToken).ConfigureAwait(false);
-            if (result is not null && result.InApp)
-            {
-                await CollectPublicApiSummaryAsync(work.Recovery ?? work.Raise, result.Added.Entry).ConfigureAwait(false);
-            }
             PublishCommitted(result);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -519,10 +393,10 @@ public sealed class NotificationService : BackgroundService, INotificationSink
     }
 
     /// <summary>
-    /// Creates the in-app notification with a relative link. Outbound delivery is only
-    /// queued when a usable absolute application URL exists, so recipients never receive a
-    /// broken or relative link. Channel preferences and delivery-time review filtering stay
-    /// in the existing store/delivery path.
+    /// Creates the in-app notification with the relative review route and a plain review
+    /// instruction for outbound recipients. No application URL is needed to send a genre
+    /// summary: OpenWA carries the findings themselves, while in-app navigation stays relative.
+    /// Channel preferences and delivery-time review filtering stay in the existing store path.
     /// </summary>
     private async Task RaiseGenreSummaryAsync(
         IReadOnlyList<PersonalGenreCompositeProposal> ordered,
@@ -530,15 +404,6 @@ public sealed class NotificationService : BackgroundService, INotificationSink
         string dedupeKey,
         CancellationToken cancellationToken)
     {
-        var preferences = await _store.LoadPreferencesAsync().ConfigureAwait(false);
-        var hasAbsolute = !string.IsNullOrWhiteSpace(preferences.PublicAppBaseUrl)
-            && Uri.TryCreate(preferences.PublicAppBaseUrl, UriKind.Absolute, out var baseUri)
-            && baseUri.Scheme is "http" or "https";
-        var outboundLink = hasAbsolute
-            ? preferences.PublicAppBaseUrl.TrimEnd('/') + GenreReviewRelativeLink
-            : string.Empty;
-        var link = string.IsNullOrEmpty(outboundLink) ? GenreReviewRelativeLink : outboundLink;
-
         var lines = ordered.Select(item =>
         {
             var fields = item.Fields is { Count: > 0 } ? string.Join("/", item.Fields) : "Genre/Style";
@@ -550,14 +415,13 @@ public sealed class NotificationService : BackgroundService, INotificationSink
         await RaiseGroupedAsync(new NotificationRequest(
             NotificationKinds.GenreReviewRequired,
             title,
-            string.Join("\n", lines) + "\n\nOpen Genre Intelligence to review: " + link,
+            string.Join("\n", lines) + "\n\nReview these values in DeezSpoTag → Genre Intelligence.",
             NotificationSeverity.Info,
             dedupeKey,
             "genre-review",
             string.Join(",", ordered.Select(item => item.Signature)),
-            link),
+            GenreReviewRelativeLink),
             [],
-            suppressOutbound: string.IsNullOrEmpty(outboundLink),
             cancellationToken).ConfigureAwait(false);
     }
 
@@ -592,6 +456,16 @@ public sealed class NotificationService : BackgroundService, INotificationSink
         {
             try
             {
+                if (entry.EntityType == "public-api" && entry.SourceItems is { Count: > 0 } sources)
+                {
+                    _events.Send("summaryToast", new
+                    {
+                        message = entry.Title,
+                        type = entry.Kind == NotificationKinds.ProviderRecovered ? "success" : "warning",
+                        summary = new { id = entry.Id, items = sources.Select(source =>
+                            new { label = source.Title, detail = source.Body, href = string.Empty }).ToArray() }
+                    });
+                }
                 _events.Send(added.IsNewIncident ? "notificationRaised" : "notificationsChanged", new
                 {
                     entry.Id,
@@ -611,59 +485,6 @@ public sealed class NotificationService : BackgroundService, INotificationSink
         }
 
         if (entry.WebhookPending) Release(_webhookWake);
-    }
-
-    private async Task CollectPublicApiSummaryAsync(NotificationRequest? request, NotificationEntry entry)
-    {
-        if (request?.Kind is not (NotificationKinds.VerificationRequired or NotificationKinds.ProviderUnhealthy
-            or NotificationKinds.ProviderRecovered)
-            || string.Equals(request.EntityType, "public-api", StringComparison.OrdinalIgnoreCase))
-        {
-            // A grouped API summary must never feed itself back into the next window.
-            return;
-        }
-
-        var problems = request.Kind is NotificationKinds.VerificationRequired or NotificationKinds.ProviderUnhealthy;
-        var key = problems ? "public-api-problems" : "public-api-recovered";
-        var label = string.IsNullOrWhiteSpace(request.EntityType)
-            ? entry.Title
-            : $"{request.EntityType}:{request.EntityId}";
-        PendingSummary? expired = null;
-        var batchKey = key;
-        lock (_summaryGate)
-        {
-            PendingSummary? pending = null;
-            if (_currentBatchKeys.TryGetValue(key, out var currentKey)
-                && _pendingSummaries.TryGetValue(currentKey, out pending)
-                && _clock.GetUtcNow() >= pending.Due)
-            {
-                // Seal the expired batch under its own identity so publishing it can never pick up
-                // the next batch's items. The new event starts a fresh, separately keyed window.
-                expired = pending;
-                _pendingSummaries.Remove(currentKey);
-                pending = null;
-            }
-            if (pending is null)
-            {
-                var started = _clock.GetUtcNow();
-                batchKey = $"{key}:{started:O}";
-                pending = new PendingSummary
-                {
-                    Key = batchKey,
-                    StartedUtc = started,
-                    Due = started + PublicApiWindow
-                };
-                _pendingSummaries[batchKey] = pending;
-                _currentBatchKeys[key] = batchKey;
-            }
-            else
-            {
-                batchKey = pending.Key;
-            }
-
-            pending.Items[label] = entry.Body;
-        }
-        if (expired is not null) await PublishSummaryAsync(batchKey, expired).ConfigureAwait(false);
     }
 
     private async Task DeliverWebhooksAsync(CancellationToken stoppingToken)
@@ -709,72 +530,84 @@ public sealed class NotificationService : BackgroundService, INotificationSink
     }
 
     /// <summary>
-    /// Rebuilds held API outbound work when quiet hours end: recovered incidents are discarded,
-    /// recoveries without a submitted warning are suppressed, repeats collapse, and anything
-    /// still unresolved is sent once as a current combined summary.
+    /// Rebuilds held API outbound work when quiet hours end. The store rechecks genuinely held
+    /// originals and consumes them in the same transaction that records their replacement;
+    /// resolved warnings and recoveries without a submitted warning are discarded, and only
+    /// unresolved originals are summarised once under a stable, provenance-based identity.
     /// </summary>
-    private async Task ReconcileHeldApiAsync()
+    private Task ReconcileHeldApiAsync()
+        => _store.ReconcileHeldApiAsync(BuildHeldApiPlan);
+
+    private static NotificationStore.ReconcilePlan BuildHeldApiPlan(
+        IReadOnlyList<NotificationStore.HeldApiIncident> held,
+        IReadOnlyCollection<string> submittedWarnings,
+        NotificationPreferences preferences)
     {
-        var held = await _store.GetHeldApiDeliveriesAsync().ConfigureAwait(false);
-        if (held.Count == 0) return;
-        var preferences = await _store.LoadPreferencesAsync().ConfigureAwait(false);
-        if (preferences.QuietHours.ResumeUtc(_clock.GetUtcNow()) is not null) return;
-
-        var submittedWarnings = held
-            .Where(item => item.Entry.Kind is NotificationKinds.VerificationRequired or NotificationKinds.ProviderUnhealthy
-                && item.Delivery.FirstAttemptUtc.HasValue)
-            .Select(item => item.Entry.DedupeKey)
-            .ToHashSet(StringComparer.OrdinalIgnoreCase);
         var cancelIds = new List<string>();
-        var warnings = new Dictionary<string, (NotificationStore.DeliveryRow Delivery, NotificationEntry Entry)>(StringComparer.OrdinalIgnoreCase);
-        foreach (var (delivery, entry) in held)
+        var warnings = new Dictionary<string, NotificationStore.HeldApiIncident>(StringComparer.OrdinalIgnoreCase);
+        foreach (var item in held)
         {
-            var isWarning = entry.Kind is NotificationKinds.VerificationRequired or NotificationKinds.ProviderUnhealthy;
-            if (!entry.IsOpen && isWarning)
+            var isWarning = item.Entry.Kind is NotificationKinds.VerificationRequired or NotificationKinds.ProviderUnhealthy;
+            if (!isWarning)
             {
-                cancelIds.Add(delivery.Id);
+                var suffix = item.Entry.DedupeKey.Split(':').Last();
+                if (!submittedWarnings.Any(key => key.EndsWith(suffix, StringComparison.OrdinalIgnoreCase)))
+                    cancelIds.Add(item.Delivery.Id);
                 continue;
             }
 
-            if (entry.Kind == NotificationKinds.ProviderRecovered
-                && !submittedWarnings.Any(key => key.EndsWith(entry.DedupeKey.Split(':').Last(), StringComparison.OrdinalIgnoreCase)))
+            if (!item.Entry.IsOpen)
             {
-                cancelIds.Add(delivery.Id);
+                cancelIds.Add(item.Delivery.Id);
                 continue;
             }
 
-            if (!isWarning) continue;
-            if (warnings.TryGetValue(entry.DedupeKey, out var first))
+            if (warnings.TryGetValue(item.Entry.DedupeKey, out var first))
             {
-                if (delivery.CreatedUtc >= first.Delivery.CreatedUtc) cancelIds.Add(delivery.Id);
-                else { cancelIds.Add(first.Delivery.Id); warnings[entry.DedupeKey] = (delivery, entry); }
+                if (item.Delivery.CreatedUtc >= first.Delivery.CreatedUtc) cancelIds.Add(item.Delivery.Id);
+                else { cancelIds.Add(first.Delivery.Id); warnings[item.Entry.DedupeKey] = item; }
             }
             else
             {
-                warnings.Add(entry.DedupeKey, (delivery, entry));
+                warnings.Add(item.Entry.DedupeKey, item);
             }
         }
 
-        await _store.CancelDeliveryRowsAsync(
-            cancelIds, "Reconciled from current provider state after quiet hours.", CancellationToken.None)
-            .ConfigureAwait(false);
-        if (warnings.Count == 0) return;
+        if (warnings.Count == 0)
+            return new(cancelIds, Array.Empty<NotificationStore.ReconcileSummaryGroup>());
 
-        var earliest = warnings.Values.Min(item => item.Delivery.CreatedUtc);
-        var body = string.Join("\n", warnings.Values
-            .OrderBy(item => item.Entry.Title, StringComparer.OrdinalIgnoreCase)
-            .Select(item => $"• {item.Entry.Title} — {item.Entry.Body}"));
-        await RaiseGroupedAsync(new NotificationRequest(
-            NotificationKinds.VerificationRequired,
-            $"{warnings.Count} public API provider{(warnings.Count == 1 ? string.Empty : "s")} still need attention",
-            body,
-            NotificationSeverity.Warning,
-            $"verification_required:api-held:{earliest:O}",
-            "public-api",
-            $"{earliest:O}",
-            "/Settings"),
-            warnings.Keys.ToArray()).ConfigureAwait(false);
+        var summaries = new List<NotificationStore.ReconcileSummaryGroup>();
+        foreach (var group in warnings.Values.GroupBy(DestinationKey, StringComparer.Ordinal))
+        {
+            var items = group.OrderBy(item => item.Entry.Title, StringComparer.Ordinal).ToArray();
+            var identities = items.Select(item => $"{item.Entry.Id}:{item.Entry.DedupeKey}")
+                .OrderBy(value => value, StringComparer.Ordinal);
+            var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(string.Join("|", identities))))[..16];
+            var body = string.Join("\n", items.Select(item => $"• {item.Entry.Title} — {item.Entry.Body}"));
+            var first = items[0];
+            summaries.Add(new NotificationStore.ReconcileSummaryGroup(
+                $"{items.Length} public API provider{(items.Length == 1 ? string.Empty : "s")} still need attention",
+                body,
+                $"verification_required:api-held:{hash}",
+                hash,
+                items.Select(item => item.Entry.DedupeKey).ToArray(),
+                items.Select(item => item.Delivery.Id).ToArray(),
+                first.ProtectedDestination,
+                first.Destination,
+                Webhook: true,
+                SourceItems: items.Select(item => new NotificationIncidentSnapshot(
+                    item.Entry.DedupeKey, item.Entry.Title, item.Entry.Body, item.Entry.Kind, item.Entry.Id)).ToArray()));
+        }
+
+        return new(cancelIds, summaries);
     }
+
+    private static string DestinationKey(NotificationStore.HeldApiIncident item)
+        => item.Destination is { } destination
+            ? string.Join('|', destination.Url, (int)destination.Provider,
+                destination.ProtectedApiKey ?? string.Empty, destination.OpenWaChatId ?? string.Empty,
+                (int)(destination.AppriseMode ?? ApprisePayloadMode.UniversalCompatibility))
+            : $"none:{item.Entry.Id}";
 
     private async Task ProcessDeliveryAsync(NotificationStore.DeliveryRow row, CancellationToken cancellationToken)
     {
@@ -808,6 +641,13 @@ public sealed class NotificationService : BackgroundService, INotificationSink
             return;
         }
 
+        // A generated API summary must reflect current provider state, not the state at grouping
+        // time. Revalidate before any outbound attempt; the store cancels or rebuilds atomically.
+        var revalidation = await _store.RevalidateGeneratedSummaryAsync(row, _leaseOwner, cancellationToken)
+            .ConfigureAwait(false);
+        if (revalidation.Cancelled) return;
+        var payloadJson = revalidation.PayloadJson ?? row.PayloadJson;
+
         var now = _clock.GetUtcNow();
         var retryStart = row.FirstAttemptUtc ?? (row.DuplicateRisk ? row.CreatedUtc : now);
         if (now >= retryStart + WebhookRetryWindow)
@@ -818,7 +658,7 @@ public sealed class NotificationService : BackgroundService, INotificationSink
             return;
         }
 
-        var parts = isOpenWa ? JsonSerializer.Deserialize<string[]>(row.PayloadJson) : [row.PayloadJson];
+        var parts = isOpenWa ? JsonSerializer.Deserialize<string[]>(payloadJson) : [payloadJson];
         if (parts is null || row.AcceptedParts >= parts.Length)
         {
             await _store.RecordWebhookAttemptAsync(row.Id, false, null, _leaseOwner,

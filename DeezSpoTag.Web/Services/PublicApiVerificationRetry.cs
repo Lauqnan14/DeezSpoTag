@@ -52,10 +52,10 @@ public static class PublicApiVerificationRetry
                 if (DeezSpoTag.Services.Download.PublicApiSessionVerificationStore.TryNormalizeSlug(provider, out var normalized)
                     && await sessions.PeekUsableSessionAsync(normalized, cancellationToken)) verified.Add(normalized);
             IReadOnlyList<string>? usable = null;
-            return await service.OnSessionsVerifiedAsync(verified, async (uuid, token) =>
+            return await service.OnSessionsVerifiedAsync(verified, async (uuid, verifiedAt, verifiedProviders, token) =>
             {
                 usable ??= await scope.ServiceProvider.GetRequiredService<WatchlistPublicApiReadinessService>().GetUsablePublicSourcesAsync(token);
-                return await ReleaseAsync(scope.ServiceProvider, uuid, usable, token);
+                return await ReleaseAsync(scope.ServiceProvider, uuid, verifiedAt, verifiedProviders, usable, token);
             }, cancellationToken);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
@@ -79,23 +79,30 @@ public static class PublicApiVerificationRetry
         await using var scope = serviceProvider.CreateAsyncScope();
         var service = scope.ServiceProvider.GetRequiredService<VerificationRetryService>();
         IReadOnlyList<string>? usable = null;
-        return await service.RecoverPendingAsync(async (uuid, token) =>
+        return await service.RecoverPendingAsync(async (uuid, verifiedAt, verifiedProviders, token) =>
         {
             usable ??= await scope.ServiceProvider.GetRequiredService<WatchlistPublicApiReadinessService>().GetUsablePublicSourcesAsync(token);
-            return await ReleaseAsync(scope.ServiceProvider, uuid, usable, token);
+            return await ReleaseAsync(scope.ServiceProvider, uuid, verifiedAt, verifiedProviders, usable, token);
         }, cancellationToken);
     }
 
     private static async Task<bool> ReleaseAsync(IServiceProvider scopedProvider, string queueUuid,
+        DateTimeOffset verifiedEpochUtc, IReadOnlyCollection<string> verifiedProviders,
         IReadOnlyList<string> usable, CancellationToken cancellationToken)
     {
         var repository = scopedProvider.GetRequiredService<DownloadQueueRepository>();
         var item = await repository.GetByUuidAsync(queueUuid, cancellationToken);
-        if (item is null || !string.Equals(item.Status, "failed", StringComparison.OrdinalIgnoreCase)) return false;
+        if (item is null) return false;
+        var isWaiting = string.Equals(item.Status, "retry_waiting", StringComparison.OrdinalIgnoreCase);
+        var isFailed = string.Equals(item.Status, "failed", StringComparison.OrdinalIgnoreCase);
+        // A waiting row is not skipped here: the verification service has already checked its
+        // current-generation typed evidence, and the guarded app transition rechecks eligibility.
+        if (!isWaiting && !isFailed) return false;
         var sources = VerificationRetryService.GetPublicApiSources(item);
         if (sources.Count > 0 && !sources.Any(source => usable.Contains(source, StringComparer.OrdinalIgnoreCase))) return false;
         if (sources.Count == 0 && usable.Count == 0) return false;
         var app = scopedProvider.GetRequiredService<DeezSpoTagApp>();
-        return await app.RetryDownloadAsync(queueUuid, verificationRecovery: true, cancellationToken: cancellationToken);
+        return await app.RetryDownloadAsync(queueUuid, verifiedEpochUtc, verifiedProviders,
+            verificationRecovery: true, cancellationToken: cancellationToken);
     }
 }

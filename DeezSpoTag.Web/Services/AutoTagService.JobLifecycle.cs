@@ -91,7 +91,7 @@ public partial class AutoTagService
             return blockedByTriggerPolicy;
         }
 
-        if (await ShouldSkipForActiveDownloadsAsync()
+        if (await ShouldSkipForActiveDownloadsAsync(normalizedRunIntent)
             && !string.Equals(normalizedRunIntent, AutoTagLiterals.RunIntentAliasMerge, StringComparison.OrdinalIgnoreCase)
             && !string.Equals(normalizedRunIntent, AutoTagLiterals.RunIntentAlbumMerge, StringComparison.OrdinalIgnoreCase))
         {

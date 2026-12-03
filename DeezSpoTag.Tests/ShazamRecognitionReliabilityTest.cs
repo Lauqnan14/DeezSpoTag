@@ -15,6 +15,64 @@ namespace DeezSpoTag.Tests;
 
 public sealed class ShazamRecognitionReliabilityTest
 {
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public void ForcedAutoTag_RetriesDjMixBeforeAcceptingOrReviewingWithoutChangingSource(bool persistentConflict, bool cachedConflict)
+    {
+        using var env = new EnvironmentFixture();
+        var script = Path.Combine(env.ContentRootPath, "Tools", "shazam_port", "recognize.py");
+        Directory.CreateDirectory(Path.GetDirectoryName(script)!);
+        File.WriteAllText(script, """
+            import json,sys,pathlib
+            window=int(sys.argv[sys.argv.index('--signature-seconds')+1]) if '--signature-seconds' in sys.argv else 12
+            with open(pathlib.Path(sys.argv[1]).with_name('windows.txt'),'a') as f:f.write(str(window)+'\n')
+            conflict=__CONFLICT__ or window!=14
+            print(json.dumps({'ok':True,'matched':True,'summary':{
+                'trackId':'dj-mix' if conflict else 'original-song',
+                'title':'Best of Harmonize Made of Us Mix 2023' if conflict else 'My Way',
+                'artist':'Dj majisu' if conflict else 'Harmonize'}}))
+            """.Replace("__CONFLICT__", persistentConflict ? "True" : "False", StringComparison.Ordinal));
+        using var service = CreateService(env);
+        ApplyProbe(service, true, false, null);
+        var file = Path.Combine(env.ContentRootPath, "My Way.flac");
+        File.WriteAllText(file, "synthetic audio handled by the fake recognizer");
+        var info = new DeezSpoTag.Web.Services.AutoTag.AutoTagAudioInfo {
+            Title = "My Way", Artist = "Harmonize", Artists = ["Harmonize"], Album = "Made For Us",
+            Isrc = "ZA41S2224787", HasEmbeddedTitle = true, HasEmbeddedArtist = true };
+        info.Tags["ALBUMARTIST"] = ["Harmonize"];
+        info.Tags["DEEZER_TRACK_ID"] = ["1979072337"];
+        var runnerType = typeof(DeezSpoTag.Web.Services.AutoTag.LocalAutoTagRunner);
+        var runner = System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(runnerType);
+        runnerType.GetField("_shazamRecognitionService", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(runner, service);
+        runnerType.GetField("_logger", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(runner,
+            NullLogger<DeezSpoTag.Web.Services.AutoTag.LocalAutoTagRunner>.Instance);
+        var config = new DeezSpoTag.Web.Services.AutoTag.LocalAutoTagRunner.AutoTagRunnerConfig { ForceShazam = true };
+        var contextType = runnerType.GetNestedType("ShazamEnrichmentContext", BindingFlags.NonPublic)!;
+        var cache = new System.Collections.Generic.Dictionary<string, ShazamRecognitionInfo?>();
+        if (cachedConflict) cache[file] = new ShazamRecognitionInfo {
+            TrackId = "dj-mix", Title = "Best of Harmonize Made of Us Mix 2023", Artist = "Dj majisu" };
+        var context = Activator.CreateInstance(contextType, file, info, config, true, true, cache, (Action<string>)(_ => { }))!;
+        var result = runnerType.GetMethod("TryApplyShazam", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .Invoke(runner, [context, CancellationToken.None])!;
+        Assert.Equal("My Way", info.Title);
+        Assert.Equal("Harmonize", info.Artist);
+        Assert.Equal("Made For Us", info.Album);
+        Assert.Equal("Harmonize", Assert.Single(info.Tags["ALBUMARTIST"]));
+        Assert.Equal("ZA41S2224787", info.Isrc);
+        Assert.Equal("1979072337", Assert.Single(info.Tags["DEEZER_TRACK_ID"]));
+        Assert.Equal(new[] { "12", "14" }, File.ReadAllLines(Path.Combine(env.ContentRootPath, "windows.txt")));
+        Assert.Equal(!persistentConflict, (bool)result.GetType().GetProperty("UsedShazam")!.GetValue(result)!);
+        Assert.Equal(persistentConflict ? "IdentityConflict" : "None", result.GetType().GetProperty("FailureKind")!.GetValue(result)!.ToString());
+        Assert.False((bool)result.GetType().GetProperty("IsFatal")!.GetValue(result)!);
+        if (persistentConflict)
+        {
+            var candidate = Assert.IsType<ShazamRecognitionInfo>(result.GetType().GetProperty("ConflictingRecognition")!.GetValue(result));
+            Assert.Equal("Dj majisu", candidate.Artist);
+        }
+    }
+
     [Fact]
     public async Task PythonRecognitionKeepsOnlyTheReturnedAppleSongAssociation()
     {
@@ -288,11 +346,11 @@ public sealed class ShazamRecognitionReliabilityTest
             import json,sys
             window=int(sys.argv[sys.argv.index('--signature-seconds')+1])
             scenario='__SCENARIO__'
-            if scenario=='errors' or (scenario=='error-then-match' and window==10):
-                error='first failure' if window==10 else 'second failure'
+            if scenario=='errors' or (scenario=='error-then-match' and window==12):
+                error='first failure' if window==12 else 'second failure'
                 print(json.dumps({'ok':False,'matched':False,'error':error}))
             elif scenario=='conflict':
-                track='100' if window==10 else '200'
+                track='100' if window==12 else '200'
                 print(json.dumps({'ok':True,'matched':True,'summary':{'trackId':track,'title':'Song '+track,'artist':'Artist'}}))
             elif scenario=='error-then-match' or scenario=='repeat':
                 print(json.dumps({'ok':True,'matched':True,'summary':{'trackId':'100','title':'Song 100','artist':'Artist'}}))

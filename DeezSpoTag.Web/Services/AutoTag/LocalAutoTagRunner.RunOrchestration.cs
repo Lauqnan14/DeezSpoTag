@@ -742,13 +742,16 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
             logCallback($"onetagger_autotag: fingerprint found no recording for {Path.GetFileName(file)}; provider matches still require recording verification");
         }
 
-        if (recognition.UsedShazam && HasTrustworthyEmbeddedIdentity(original, file))
+        if ((recognition.UsedShazam || recognition.FailureKind == ShazamFailureKind.IdentityConflict)
+            && HasTrustworthyEmbeddedIdentity(original, file))
         {
             var fingerprintMatch = new AutoTagMatchResult
             {
                 Track = new AutoTagTrack { Title = working.Title, Artists = working.Artists.ToList() }
             };
-            var conflict = EvaluateGlobalMismatchGuard(original, fingerprintMatch, plan.MatchingConfig);
+            var conflict = recognition.FailureKind == ShazamFailureKind.IdentityConflict
+                ? recognition.Error
+                : EvaluateGlobalMismatchGuard(original, fingerprintMatch, plan.MatchingConfig);
             if (!string.IsNullOrWhiteSpace(conflict))
             {
                 plan.ReviewedFiles.Add(file);
@@ -761,7 +764,8 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
                     "Audio fingerprint conflicts with the file's existing identity.",
                     true,
                     statusCallback,
-                    "fingerprint_conflict");
+                    "fingerprint_conflict",
+                    ShazamConflictReview(original, recognition));
                 return false;
             }
         }
@@ -777,7 +781,8 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
         string message,
         bool usedShazam,
         Action<TaggingStatusWrap> statusCallback,
-        string? outcome = null)
+        string? outcome = null,
+        AutoTagReviewMetadata? review = null)
     {
         statusCallback(new TaggingStatusWrap
         {
@@ -795,6 +800,14 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
                 Path = file,
                 Message = message,
                 RecognitionStrategy = "fingerprint",
+                SourceTitle = review?.SourceTitle,
+                SourceArtist = review?.SourceArtist,
+                SourceIsrc = review?.SourceIsrc,
+                SourceDurationSeconds = review?.SourceDurationSeconds,
+                CandidateTitle = review?.CandidateTitle,
+                CandidateArtist = review?.CandidateArtist,
+                CandidateIsrc = review?.CandidateIsrc,
+                CandidateDurationSeconds = review?.CandidateDurationSeconds,
                 UsedShazam = usedShazam,
                 Outcome = outcome
             }
@@ -1019,6 +1032,8 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
 
         var (validationInfo, info, usedShazamForStatus, isManualEnrichment) = PreparePlatformFileMatchInfo(context);
 
+        if (context.Plan.ReviewedFiles.Contains(context.File)) return;
+
         // Shared optional details are independent of the selected matching provider.
         // Reuse the recognition cache above; an outage never changes the match/review decision.
         await GetSharedSongDetailsAsync(context);
@@ -1140,6 +1155,13 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
         if (shazamResult.IsFatal)
         {
             throw new AutoTagRunPausedException(shazamResult.Error ?? "Shazam is unavailable.");
+        }
+
+        if (shazamResult.FailureKind == ShazamFailureKind.IdentityConflict)
+        {
+            context.Plan.ReviewedFiles.Add(context.File);
+            EmitReviewStatus(context, shazamResult.Error ?? "Shazam recording conflict", true,
+                ShazamConflictReview(validationInfo, shazamResult), "fingerprint_conflict");
         }
 
         // A Shazam miss is a recognizer that could not hear this file, not a verdict on the file. The

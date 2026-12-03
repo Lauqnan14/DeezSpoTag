@@ -41,6 +41,81 @@ public sealed class NotificationApiContractTest : IDisposable
         catch (IOException) { }
     }
 
+    [Theory]
+    [InlineData("", "empty")]
+    [InlineData("   ", "whitespace")]
+    [InlineData("not a url", "malformed")]
+    [InlineData("https://music.example.test", "formerly valid")]
+    public async Task StalePublicApplicationUrlJsonIsIgnoredByRealInputBinding(string value, string description)
+    {
+        var json = $$"""
+            {"provider":"openwa","openWaBaseUrl":"http://192.168.1.10:2785","openWaSessionId":"session-1",
+             "openWaChatId":"chat-1","openWaApiKey":"private-key","publicAppBaseUrl":"{{value}}"}
+            """;
+        var request = await BindJsonAsync(json);
+
+        var saved = Assert.IsType<OkObjectResult>(await _controller.SavePreferences(request));
+        var jsonResponse = System.Text.Json.JsonSerializer.Serialize(saved.Value);
+        Assert.DoesNotContain("publicAppBaseUrl", jsonResponse, StringComparison.OrdinalIgnoreCase);
+        var stored = System.Text.Json.JsonSerializer.Serialize(await _store.LoadPreferencesAsync());
+        Assert.DoesNotContain("publicAppBaseUrl", stored, StringComparison.OrdinalIgnoreCase);
+        var preferences = await _store.LoadPreferencesAsync();
+        Assert.Equal("http://192.168.1.10:2785", preferences.OpenWaBaseUrl);
+        Assert.Equal("session-1", preferences.OpenWaSessionId);
+        Assert.Equal("chat-1", preferences.OpenWaChatId);
+        Assert.Equal("private-key", _store.ReadOpenWaApiKey(preferences.ProtectedOpenWaApiKey!));
+    }
+
+    [Fact]
+    public async Task OpenWaPreferencesBindWithoutApplicationUrlAndReadBackExactly()
+    {
+        var request = await BindJsonAsync("""
+            {"provider":"openwa","openWaBaseUrl":" http://192.168.1.10:2785 ",
+             "openWaSessionId":" session-1 ","openWaChatId":"chat-1","openWaApiKey":"private-key",
+             "retentionDays":60,"quietHours":{"enabled":true,"start":"22:00","end":"07:00"}}
+            """);
+
+        var saved = Assert.IsType<OkObjectResult>(await _controller.SavePreferences(request));
+        var response = System.Text.Json.JsonSerializer.Serialize(saved.Value);
+        Assert.DoesNotContain("publicAppBaseUrl", response, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("http://192.168.1.10:2785", response, StringComparison.Ordinal);
+        Assert.Contains("session-1", response, StringComparison.Ordinal);
+        Assert.Contains("hasOpenWaChatId\":true", response, StringComparison.Ordinal);
+        Assert.Contains("hasOpenWaApiKey\":true", response, StringComparison.Ordinal);
+        Assert.DoesNotContain("private-key", response, StringComparison.Ordinal);
+
+        var readBack = System.Text.Json.JsonSerializer.Serialize(
+            Assert.IsType<OkObjectResult>(await _controller.GetPreferences()).Value);
+        Assert.DoesNotContain("publicAppBaseUrl", readBack, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("RetentionDays\":60", readBack, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("22:00", readBack, StringComparison.Ordinal);
+        var preferences = await _store.LoadPreferencesAsync();
+        Assert.Equal("http://192.168.1.10:2785", preferences.OpenWaBaseUrl);
+        Assert.Equal("session-1", preferences.OpenWaSessionId);
+        Assert.Equal("chat-1", preferences.OpenWaChatId);
+        Assert.Equal("private-key", _store.ReadOpenWaApiKey(preferences.ProtectedOpenWaApiKey!));
+        Assert.Equal(60, preferences.RetentionDays);
+        Assert.True(preferences.QuietHours.Enabled);
+    }
+
+    private static async Task<NotificationsApiController.NotificationPreferencesRequest> BindJsonAsync(string json)
+    {
+        var formatter = new Microsoft.AspNetCore.Mvc.Formatters.SystemTextJsonInputFormatter(
+            new Microsoft.AspNetCore.Mvc.JsonOptions(),
+            NullLogger<Microsoft.AspNetCore.Mvc.Formatters.SystemTextJsonInputFormatter>.Instance);
+        var httpContext = new Microsoft.AspNetCore.Http.DefaultHttpContext();
+        httpContext.Request.ContentType = "application/json";
+        httpContext.Request.Body = new MemoryStream(System.Text.Encoding.UTF8.GetBytes(json));
+        var metadata = new Microsoft.AspNetCore.Mvc.ModelBinding.EmptyModelMetadataProvider()
+            .GetMetadataForType(typeof(NotificationsApiController.NotificationPreferencesRequest));
+        var context = new Microsoft.AspNetCore.Mvc.Formatters.InputFormatterContext(
+            httpContext, "request", new Microsoft.AspNetCore.Mvc.ModelBinding.ModelStateDictionary(),
+            metadata, (stream, encoding) => new StreamReader(stream, encoding));
+        var result = await formatter.ReadRequestBodyAsync(context, System.Text.Encoding.UTF8);
+        Assert.False(result.HasError);
+        return Assert.IsType<NotificationsApiController.NotificationPreferencesRequest>(result.Model);
+    }
+
     [Fact]
     public async Task QuietHoursTestApiReportsQueuedRatherThanProviderAccepted()
     {

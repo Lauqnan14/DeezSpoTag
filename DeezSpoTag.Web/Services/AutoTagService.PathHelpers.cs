@@ -25,8 +25,16 @@ namespace DeezSpoTag.Web.Services;
 public partial class AutoTagService
 {
 
-    private async Task<bool> ShouldSkipForActiveDownloadsAsync()
+    private async Task<bool> ShouldSkipForActiveDownloadsAsync(string runIntent)
     {
+        // Download-enrichment startup is the downstream admission boundary of the orchestration
+        // cycle: an unrelated paused/held row must not refuse it, while a genuinely runnable or
+        // processor-owned download still must. Other run intents keep the broad safety policy.
+        if (string.Equals(runIntent, AutoTagLiterals.RunIntentDownloadEnrichment, StringComparison.OrdinalIgnoreCase))
+        {
+            return await _queueRepository.HasActiveAcquisitionWorkAsync();
+        }
+
         return await _queueRepository.HasActiveDownloadsAsync();
     }
 

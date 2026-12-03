@@ -25,4 +25,8 @@ public interface IQobuzPublicProviderRegistry
     Task<QobuzPublicProvider?> SetEnabledAsync(string providerId, bool enabled, CancellationToken cancellationToken);
     Task RecordSuccessAsync(string providerId, long responseTimeMs, CancellationToken cancellationToken);
     Task RecordFailureAsync(string providerId, string category, long responseTimeMs, DateTimeOffset? cooldownUntil, CancellationToken cancellationToken);
+
+    /// <summary>Authoritative persisted cooldown gate. Registries override this default.</summary>
+    Task<bool> IsCoolingDownAsync(string providerId, CancellationToken cancellationToken)
+        => Task.FromResult(false);
 }

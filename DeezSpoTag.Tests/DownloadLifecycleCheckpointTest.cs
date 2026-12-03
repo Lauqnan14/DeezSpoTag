@@ -39,7 +39,7 @@ public sealed class DownloadLifecycleCheckpointTest : IDisposable
         using var response = await ZarzSignedSessionContract.SendTicketedDownloadAsync(
             _ => Task.FromResult($"ticket-{++tickets}"),
             (_, _) => Task.FromResult(new HttpResponseMessage(++sent == 1 ? HttpStatusCode.ServiceUnavailable : HttpStatusCode.OK)
-            { Content = new StringContent(sent == 1 ? """{"origin":" Provider ","code":" provider_unavailable ","retryable":true,"retry_mode":" SAME_OPERATION ","retry_after_seconds":1}""" : "{}") }),
+            { Content = new StringContent(sent == 1 ? """{"origin":" Provider ","code":" provider_unavailable ","retryable":true,"retry_mode":" POLL_EXISTING ","retry_after_seconds":1}""" : "{}") }),
             CancellationToken.None);
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         Assert.Equal(2, sent);
@@ -58,7 +58,7 @@ public sealed class DownloadLifecycleCheckpointTest : IDisposable
         {
             sent++;
             return Task.FromResult(new HttpResponseMessage(HttpStatusCode.ServiceUnavailable)
-            { Content = new StringContent("""{"origin":"provider","code":"PROVIDER_UNAVAILABLE","retryable":true,"retry_mode":"same_operation","retry_after_seconds":60}""") });
+            { Content = new StringContent("""{"origin":"provider","code":"PROVIDER_UNAVAILABLE","retryable":true,"retry_mode":"poll_existing","retry_after_seconds":60}""") });
         };
         var clock = System.Diagnostics.Stopwatch.StartNew();
         await Assert.ThrowsAsync<TimeoutException>(async () => await (Task<HttpResponseMessage>)method!.Invoke(null,
@@ -184,7 +184,7 @@ public sealed class DownloadLifecycleCheckpointTest : IDisposable
             cancellation.CancelAfter(50);
             return Task.FromResult(new HttpResponseMessage(HttpStatusCode.ServiceUnavailable)
             {
-                Content = new StringContent("{\"origin\":\"provider\",\"code\":\"PROVIDER_UNAVAILABLE\",\"retryable\":true,\"retry_mode\":\"same_operation\",\"retry_after_seconds\":60}")
+                Content = new StringContent("{\"origin\":\"provider\",\"code\":\"PROVIDER_BUSY\",\"retryable\":true,\"retry_mode\":\"poll_existing\",\"retry_after_seconds\":60}")
             });
         };
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
@@ -212,7 +212,6 @@ public sealed class DownloadLifecycleCheckpointTest : IDisposable
     }
 
     [Theory]
-    [InlineData("same_operation", 1)]
     [InlineData("poll_existing", 1)]
     [InlineData("new_ticket", 2)]
     public async Task ProviderRecovery_UsesTheTicketRequiredByTheProvider(string mode, int expectedTickets)

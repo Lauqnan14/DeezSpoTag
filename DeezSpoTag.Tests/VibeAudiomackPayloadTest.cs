@@ -53,12 +53,53 @@ public sealed class VibeAudiomackPayloadTest
     }
 
     [Fact]
+    public void UntypedObservedMoods_AreMappedToMoodsInsteadOfSubgenres()
+    {
+        var candidate = Load("track-full-vibe.json") with
+        {
+            Genre = "afrobeats",
+            Subgenres = new[] { "amapiano" },
+            Moods = Array.Empty<string>(),
+            Mood = null,
+            TypedTags = null,
+            TagDisplay = new[] { "afropop", "highlife", "love", "happy" },
+            UserTags = Array.Empty<string>()
+        };
+
+        var metadata = AudiomackVibeMetadataService.MapCandidate(candidate, 0.9);
+
+        Assert.Equal(new[] { "amapiano", "afropop", "highlife" }, metadata.Subgenres);
+        Assert.Equal(new[] { "love", "happy" }, metadata.Moods);
+        Assert.Equal("afrobeats", metadata.PrimaryGenre);
+        Assert.Contains("amapiano", metadata.RawTags);
+    }
+
+    [Fact]
+    public void InferredMood_IsNotExplicitEvidence()
+    {
+        var candidate = Load("track-full-vibe.json") with
+        {
+            Moods = Array.Empty<string>(),
+            Mood = null,
+            TypedTags = null,
+            TagDisplay = new[] { "amapiano", "happy" },
+            UserTags = Array.Empty<string>()
+        };
+
+        var metadata = AudiomackVibeMetadataService.MapCandidate(candidate, 0.9);
+
+        Assert.Equal(new[] { "happy" }, metadata.Moods);
+        Assert.False(AudiomackTaxonomy.HasExplicitMoodEvidence(candidate));
+    }
+
+    [Fact]
     public void UnknownNewSubgenreAndMood_SurviveAsTypedEvidence()
     {
         var candidate = Load("track-full-vibe.json");
         candidate = candidate with
         {
             Subgenres = new[] { "gengetone" },
+            Mood = null,
             Moods = new[] { "stargazing" }
         };
 

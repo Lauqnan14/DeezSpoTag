@@ -127,15 +127,13 @@ public sealed class ShazamSignatureWindowTest
     }
 
     [Fact]
-    public void RetryWindows_AreDocumentedAsOutsideTheUsableBand()
+    public void FileRetryWindows_StayInsideTheValidatedSignatureBand()
     {
-        var source = ResolveRepoFile("DeezSpoTag.Web", "Services", "ShazamRecognitionService.cs");
-
-        // The file/auto-tag path retries [10, 18]: one weak window and one past the cliff.
-        // Left as-is pending its own validation, so record why rather than let the next
-        // reader assume it is deliberate tuning.
-        Assert.Contains("AudioOnlySignatureRetryWindowsSeconds = [10, 18]", source, StringComparison.Ordinal);
-        Assert.Contains("16s and above matched 0/17", source, StringComparison.Ordinal);
+        var windows = Assert.IsType<int[]>(typeof(ShazamRecognitionService)
+            .GetField("AudioOnlySignatureRetryWindowsSeconds", BindingFlags.NonPublic | BindingFlags.Static)!
+            .GetValue(null));
+        Assert.Equal(new[] { 12, 14 }, windows);
+        Assert.All(windows, seconds => Assert.InRange(seconds, 12, 14));
     }
 
     private static string ResolveRepoFile(params string[] segments)

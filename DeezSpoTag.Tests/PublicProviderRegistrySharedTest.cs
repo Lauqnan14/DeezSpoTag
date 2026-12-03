@@ -168,7 +168,7 @@ public sealed class PublicProviderRegistrySharedTest
     [Theory]
     [InlineData(HttpStatusCode.TooManyRequests, ProviderHealthStatus.RateLimited, "Provider is rate limited.")]
     [InlineData(HttpStatusCode.InternalServerError, ProviderHealthStatus.Degraded, "Provider is temporarily unavailable.")]
-    [InlineData(HttpStatusCode.NotFound, ProviderHealthStatus.Offline, "Provider is unavailable.")]
+    [InlineData(HttpStatusCode.NotFound, PublicProviderRegistryBase<object>.UnknownStatus, null)]
     public async Task Amazon_HealthCheck_MapsHttpFailuresToStatusAndMessage(
         HttpStatusCode statusCode, string expectedStatus, string expectedMessage)
     {

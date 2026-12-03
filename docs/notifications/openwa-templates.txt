@@ -38,8 +38,9 @@ Desired record (the only new template this feature needs):
 ```
 
 `{{title}}` is the accurate finding count; `{{body}}` contains one bullet per original
-flagged value with its review kind and observed field, followed by an absolute Genre
-Intelligence link built from the configured **Public application URL** setting.
+flagged value with its review kind and observed field, followed by the plain instruction
+`Review these values in DeezSpoTag → Genre Intelligence.`. No application URL is sent
+or required; in-app navigation keeps its relative Genre Intelligence route.
 
 ## Idempotent registration procedure
 
@@ -65,8 +66,11 @@ pre-existing templates were unchanged. No message was sent and no credential was
 
 - The fake-provider test `GroupedNotificationDeliveryTest.OpenWaGenreTemplateSupportsMultipartAndUsesTheConfiguredName`
   asserts the exact template name, variables, multipart numbering and `linkPreview:false`.
+- `GroupedNotificationDeliveryTest.GenreOutboundDeliveryNeedsNoApplicationUrl` asserts the
+  exact template name, variables, plain review instruction and absence of an application
+  URL or relative route in the WhatsApp body.
 - `GroupedNotificationDeliveryTest.GenreReviewFindingsAreGroupedAndSkippedAfterReview`
-  asserts the generated absolute review link and that reviewed findings are excluded before
+  asserts the relative in-app review link and that reviewed findings are excluded before
   delayed delivery.
 - After an authorized registration, run the GET-based verification above. Real WhatsApp
   delivery is not part of local verification.

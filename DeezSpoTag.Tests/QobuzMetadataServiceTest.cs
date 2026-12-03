@@ -15,8 +15,92 @@ using Xunit;
 
 namespace DeezSpoTag.Tests;
 
+[Collection("Settings Config Isolation")]
 public sealed class QobuzMetadataServiceTest
 {
+    [Theory]
+    [InlineData(98, "Brésil", "Brazil")]
+    [InlineData(94, "Musiques du monde", "World")]
+    [InlineData(113, "Alternatif et Indé", "Alternative & Indie")]
+    [InlineData(1, "Divers", "Miscellaneous")]
+    [InlineData(98, "untrusted source label", "Brazil")]
+    [InlineData(98, null, "Brazil")]
+    [InlineData(999999, "French label without a known identity", null)]
+    [InlineData(0, "Brésil", null)]
+    public async Task DownloadMetadata_UsesQobuzEnglishGenreIdentityWithoutWritingRawLabels(
+        int genreId, string? rawName, string? expected)
+    {
+        var native = new QobuzTrack { Id = 123, ISRC = "USAAA2600001", Title = "Song",
+            Album = new QobuzAlbum { Id = "album", Title = "Album",
+                Genre = new QobuzGenre { Id = genreId, Name = rawName } } };
+        var api = new StubQobuzApiClient {
+            OfficialResponse = new QobuzTrackSearchResponse {
+                Tracks = new QobuzSearchList<QobuzTrack> { Items = [native] } } };
+        var options = Options.Create(new QobuzApiConfig());
+        var metadata = new QobuzMetadataService(api,
+            new QobuzArtistService(api, new MemoryCache(new MemoryCacheOptions()), options), options);
+        var resolver = new DeezSpoTag.Web.Services.QobuzMetadataResolver(metadata,
+            Microsoft.Extensions.Logging.Abstractions.NullLogger<DeezSpoTag.Web.Services.QobuzMetadataResolver>.Instance);
+        var track = new DeezSpoTag.Core.Models.Track { ISRC = native.ISRC,
+            Album = new DeezSpoTag.Core.Models.Album("Album") { Genre = ["Jazz"] } };
+
+        await resolver.ResolveTrackAsync(track, new DeezSpoTag.Core.Models.Settings.DeezSpoTagSettings(), CancellationToken.None);
+        Assert.Equal(expected is null ? new[] { "Jazz" } : new[] { "Jazz", expected }, track.Album.Genre);
+        Assert.Equal("123", track.QobuzId);
+        Assert.Equal(rawName, native.Album.Genre.Name); // Source evidence stays intact.
+        // A repeated resolution must not duplicate the localized value.
+        await resolver.ResolveTrackAsync(track, new DeezSpoTag.Core.Models.Settings.DeezSpoTagSettings(), CancellationToken.None);
+        Assert.Equal(expected is null ? new[] { "Jazz" } : new[] { "Jazz", expected }, track.Album.Genre);
+    }
+
+    [Theory]
+    [InlineData(".flac")]
+    [InlineData(".mp3")]
+    [InlineData(".m4a")]
+    public async Task DownloadMetadata_WritesEnglishGenreToPhysicalFile(string extension)
+    {
+        var root = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "qobuz-english-" + Guid.NewGuid().ToString("N"));
+        using var config = new TestConfigRootScope(root);
+        try
+        {
+            var native = new QobuzTrack { Id = 123, ISRC = "USAAA2600001", Title = "Song",
+                Album = new QobuzAlbum { Id = "album", Title = "Album", Genre = new QobuzGenre { Id = 98, Name = "Brésil" } } };
+            var api = new StubQobuzApiClient { OfficialResponse = new QobuzTrackSearchResponse {
+                Tracks = new QobuzSearchList<QobuzTrack> { Items = [native] } } };
+            var options = Options.Create(new QobuzApiConfig());
+            var resolver = new DeezSpoTag.Web.Services.QobuzMetadataResolver(new QobuzMetadataService(api,
+                new QobuzArtistService(api, new MemoryCache(new MemoryCacheOptions()), options), options),
+                Microsoft.Extensions.Logging.Abstractions.NullLogger<DeezSpoTag.Web.Services.QobuzMetadataResolver>.Instance);
+            var track = new DeezSpoTag.Core.Models.Track { ISRC = native.ISRC, Title = "Song",
+                MainArtist = new DeezSpoTag.Core.Models.Artist("Artist"), Album = new DeezSpoTag.Core.Models.Album("Album") };
+            await resolver.ResolveTrackAsync(track, new DeezSpoTag.Core.Models.Settings.DeezSpoTagSettings(), CancellationToken.None);
+
+            var path = System.IO.Path.Combine(root, "track" + extension);
+            var start = new System.Diagnostics.ProcessStartInfo("ffmpeg") { RedirectStandardError = true };
+            foreach (var arg in new[] { "-y", "-v", "error", "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo", "-t", "0.1", path })
+                start.ArgumentList.Add(arg);
+            using (var process = System.Diagnostics.Process.Start(start)!)
+            {
+                var error = await process.StandardError.ReadToEndAsync();
+                await process.WaitForExitAsync();
+                Assert.True(process.ExitCode == 0, error);
+            }
+            var settings = new DeezSpoTag.Services.Settings.DeezSpoTagSettingsService(
+                Microsoft.Extensions.Logging.Abstractions.NullLogger<DeezSpoTag.Services.Settings.DeezSpoTagSettingsService>.Instance);
+            var writer = new DeezSpoTag.Services.Download.Utils.AudioTagger(
+                Microsoft.Extensions.Logging.Abstractions.NullLogger<DeezSpoTag.Services.Download.Utils.AudioTagger>.Instance, settings);
+            var tags = new DeezSpoTag.Core.Models.Settings.TagSettings();
+            foreach (var property in typeof(DeezSpoTag.Core.Models.Settings.TagSettings).GetProperties())
+                if (property.PropertyType == typeof(bool) && property.CanWrite) property.SetValue(tags, false);
+            tags.Genre = true;
+            await writer.TagTrackAsync(extension, path, track, tags);
+            using var readback = TagLib.File.Create(path);
+            Assert.Contains("Brazil", readback.Tag.Genres);
+            Assert.DoesNotContain("Brésil", readback.Tag.Genres);
+        }
+        finally { System.IO.Directory.Delete(root, true); }
+    }
+
     [Fact]
     public async Task CatalogSearchRetainsNativeAlbumUrlForTheSameTrackAndAlbum()
     {

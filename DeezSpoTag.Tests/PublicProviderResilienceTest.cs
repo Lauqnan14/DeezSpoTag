@@ -10,13 +10,13 @@ public sealed class PublicProviderResilienceTest
     public void SessionGateIsNotHeldWhileBootstrapOrRefreshRuns()
     {
         var coordinator = ReadCoordinator();
-        var start = coordinator.IndexOf("public async Task<ZarzSignedSession> EnsureSessionAsync(", StringComparison.Ordinal);
-        Assert.True(start > 0);
-        var body = coordinator[start..(start + 4200)];
-
-        Assert.DoesNotContain("var result = await bootstrap(current?.Copy(), cancellationToken);", body, StringComparison.Ordinal);
-        Assert.Contains("RunBoundedAsync(", body, StringComparison.Ordinal);
-        Assert.Contains("gate.Release();", body, StringComparison.Ordinal);
+        // Network work belongs to the shared flight workers; the awaiters only take the gate to
+        // observe or publish state. Coalescing/barrier behavior is asserted in
+        // ZarzSignedSessionCoordinatorTest rather than by counting source lines.
+        Assert.DoesNotContain("var result = await bootstrap(current?.Copy(), cancellationToken);", coordinator, StringComparison.Ordinal);
+        Assert.Contains("RunBoundedAsync(", coordinator, StringComparison.Ordinal);
+        Assert.Contains("RunBootstrapWorkerAsync(", coordinator, StringComparison.Ordinal);
+        Assert.Contains("gate.Release();", coordinator, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -28,15 +28,14 @@ public sealed class PublicProviderResilienceTest
         Assert.True(beginStart > 0);
         Assert.True(completeStart > 0);
 
-        var beginBody = coordinator[beginStart..(beginStart + 2200)];
-        var completeBody = coordinator[completeStart..(completeStart + 3200)];
-
-        Assert.DoesNotContain("var result = await bootstrap(", beginBody, StringComparison.Ordinal);
-        Assert.DoesNotContain("var exchanged = await exchange(", completeBody, StringComparison.Ordinal);
-        Assert.Contains("RunBoundedAsync(", beginBody, StringComparison.Ordinal);
-        Assert.Contains("RunBoundedAsync(", completeBody, StringComparison.Ordinal);
-        Assert.Contains("gate.Release();", beginBody, StringComparison.Ordinal);
-        Assert.Contains("gate.Release();", completeBody, StringComparison.Ordinal);
+        Assert.True(beginStart < completeStart);
+        // Verification joins the same coalesced stages as ordinary dispatch.
+        Assert.DoesNotContain("var result = await bootstrap(", coordinator, StringComparison.Ordinal);
+        Assert.DoesNotContain("var exchanged = await exchange(", coordinator, StringComparison.Ordinal);
+        Assert.Contains("RunBootstrapWorkerAsync(", coordinator, StringComparison.Ordinal);
+        Assert.Contains("RunExchangeWorkerAsync(", coordinator, StringComparison.Ordinal);
+        Assert.Contains("RunBoundedAsync(", coordinator, StringComparison.Ordinal);
+        Assert.Contains("gate.Release();", coordinator, StringComparison.Ordinal);
     }
 
     [Fact]

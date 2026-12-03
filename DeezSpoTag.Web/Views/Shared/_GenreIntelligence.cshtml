@@ -110,6 +110,16 @@
                         </div>
                     </div>
                 </form>
+            <div class="download-section" id="pgSplitReviewSetup">
+                <div class="download-section-title">Configured separators for split review</div>
+                <p class="helper mb-2">A split is offered only when a configured separator appears in the value and at least one component resolves to a Genre or Style. Colon is opt-in: values such as <code>World Music: Afro Beat</code> are shown only while <code>:</code> is enabled. Save update stores this choice.</p>
+                <div class="sep-grid" id="pgSplitSeparators">
+                    <label class="sep-token"><input type="checkbox" data-pg-split-sep="/" /><code>/</code></label>
+                    <label class="sep-token"><input type="checkbox" data-pg-split-sep="\" /><code>\</code></label>
+                    <label class="sep-token"><input type="checkbox" data-pg-split-sep="&amp;" /><code>&amp;</code></label>
+                    <label class="sep-token"><input type="checkbox" data-pg-split-sep=":" /><code>:</code></label>
+                </div>
+            </div>
                 <div class="download-section gi-writing-rules" id="pgWritingRules">
                 @* The legacy automatic splitting preference is retained in storage.
                    This hidden compatibility control is not submitted. *@
@@ -123,6 +133,7 @@
                 <button class="action-btn action-btn-sm gi-btn--primary" id="pgVocabularyEdit" type="button" aria-pressed="false" aria-controls="pgVocabularyEditTools">Edit</button>
                 <div class="gi-section-actions__group">
                     <button class="action-btn action-btn-sm btn-danger" type="button" id="pgTaxonReset">Clear</button>
+                    <button class="action-btn action-btn-sm" type="button" id="pgReviewEditorCancel" hidden="hidden">Cancel and return to review</button>
                     <button class="action-btn action-btn-sm gi-btn--primary" type="submit" form="pgTaxonForm">Save update</button>
                 </div>
             </div>

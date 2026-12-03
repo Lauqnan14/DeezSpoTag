@@ -62,6 +62,10 @@ public interface ITidalPublicProviderRegistry
     Task RecordSuccessAsync(string endpoint, long responseTimeMs, CancellationToken cancellationToken);
     Task RecordFailureAsync(string endpoint, string category, long responseTimeMs, CancellationToken cancellationToken);
     Task RecordFailureAsync(string endpoint, string category, long responseTimeMs, DateTimeOffset? cooldownUntil, CancellationToken cancellationToken);
+
+    /// <summary>Authoritative persisted cooldown gate. Registries override this default.</summary>
+    Task<bool> IsCoolingDownAsync(string providerId, CancellationToken cancellationToken)
+        => Task.FromResult(false);
 }
 
 public sealed record TidalPublicProviderDefinition(

@@ -1974,6 +1974,172 @@ public sealed class EngineFallbackCoordinatorProviderFailureTest : IDisposable
         Assert.Equal("https://music.youtube.com/watch?v=dQw4w9WgXcQ", reloaded.YouTubeMusicUrl);
     }
 
+    // ---- Task 2: bounded, conditional and atomic ordinary retry admission ----
+
+    private async Task<DownloadQueueItem> SeedDueRetryAsync(
+        string uuid, int count, string? retryEngine = "qobuz", DateTimeOffset? due = null, string? payloadJson = null)
+    {
+        var seedPayload = BuildPayload();
+        seedPayload.Id = uuid;
+        seedPayload.Artist = "Artist " + uuid;
+        seedPayload.Title = "Track " + uuid;
+        seedPayload.Isrc = "US" + Guid.NewGuid().ToString("N")[..10];
+        seedPayload.DeezerId = Guid.NewGuid().ToString("N");
+        var payload = payloadJson ?? JsonSerializer.Serialize(seedPayload);
+        await _repository.EnqueueAsync(new DownloadQueueItem(
+            Id: 0, QueueUuid: uuid, Engine: "qobuz", ArtistName: seedPayload.Artist, TrackTitle: seedPayload.Title,
+            Isrc: seedPayload.Isrc, DeezerTrackId: null, DeezerAlbumId: null, DeezerArtistId: null,
+            SpotifyTrackId: null, SpotifyAlbumId: null, SpotifyArtistId: null,
+            AppleTrackId: null, AppleAlbumId: null, AppleArtistId: null, DurationMs: null,
+            DestinationFolderId: null, QualityRank: null, QueueOrder: null, ContentType: "stereo",
+            Status: "retry_waiting", PayloadJson: payload, Progress: 0, Downloaded: 0, Failed: 1,
+            Error: "temporary failure", CreatedAt: DateTimeOffset.UtcNow, UpdatedAt: DateTimeOffset.UtcNow));
+        await using var db = new SqliteConnection($"Data Source={Path.Join(_root, "queue.db")}");
+        await db.OpenAsync();
+        await using var command = db.CreateCommand();
+        command.CommandText =
+            "UPDATE download_task SET retry_attempt_count = $count, retry_next_at = $due, retry_engine = $engine WHERE queue_uuid = $uuid";
+        command.Parameters.AddWithValue("$count", count);
+        command.Parameters.AddWithValue("$due", (object?)due?.ToString("O") ?? DBNull.Value);
+        command.Parameters.AddWithValue("$engine", (object?)retryEngine ?? DBNull.Value);
+        command.Parameters.AddWithValue("$uuid", uuid);
+        await command.ExecuteNonQueryAsync();
+        return (await _repository.GetByUuidAsync(uuid, CancellationToken.None))!;
+    }
+
+    private async Task<string> InvokeAdmissionAsync(
+        DownloadQueueItem observed, string? payloadJson, string? engine, int maxRetries)
+    {
+        var method = typeof(DownloadQueueRepository).GetMethod("TryRequeueScheduledRetryAsync")
+            ?? throw new InvalidOperationException("TryRequeueScheduledRetryAsync was not found.");
+        var task = (Task)method.Invoke(_repository,
+            new object?[] { observed, payloadJson, engine, maxRetries, CancellationToken.None })!;
+        await task;
+        return task.GetType().GetProperty("Result")!.GetValue(task)!.ToString()!;
+    }
+
+    private DownloadRetryScheduler CreateScheduler(IDeezSpoTagListener? listener = null)
+        => new(_repository, _settings, new NullActivityLogWriter(),
+            listener ?? new DeezSpoTagListener(), NullLogger<DownloadRetryScheduler>.Instance,
+            new DownloadCancellationRegistry());
+
+    [Fact]
+    public async Task ScheduledRetryAdmission_AcceptsReservedRetryAtCapAndRejectsAboveCap()
+    {
+        var due = DateTimeOffset.UtcNow.AddMinutes(-1);
+        var atCap = await SeedDueRetryAsync("at-cap", 3, due: due);
+        Assert.Equal("Requeued", await InvokeAdmissionAsync(atCap, null, null, 3));
+        var accepted = (await _repository.GetByUuidAsync("at-cap"))!;
+        Assert.Equal("queued", accepted.Status);
+        Assert.Equal(3, accepted.RetryAttemptCount); // scheduling already reserved it
+        Assert.Null(accepted.RetryNextAtUtc);
+
+        var above = await SeedDueRetryAsync("above-cap", 1768, due: due);
+        var payloadBefore = above.PayloadJson;
+        Assert.Equal("Exhausted", await InvokeAdmissionAsync(above, null, null, 3));
+        var exhausted = (await _repository.GetByUuidAsync("above-cap"))!;
+        Assert.Equal("failed", exhausted.Status);
+        Assert.Equal(1768, exhausted.RetryAttemptCount);
+        Assert.Null(exhausted.RetryNextAtUtc);
+        Assert.Equal(payloadBefore, exhausted.PayloadJson);
+    }
+
+    [Fact]
+    public async Task ScheduledRetryAdmission_ZeroCapInitialCooldownHoldResumesWithoutConsumingAnAttempt()
+    {
+        var held = await SeedDueRetryAsync("zero-cap-hold", 0, retryEngine: null,
+            due: DateTimeOffset.UtcNow.AddMinutes(-1));
+        Assert.Equal("Requeued", await InvokeAdmissionAsync(held, null, null, 0));
+        var resumed = (await _repository.GetByUuidAsync("zero-cap-hold"))!;
+        Assert.Equal("queued", resumed.Status);
+        Assert.Equal(0, resumed.RetryAttemptCount);
+        Assert.Null(resumed.RetryNextAtUtc);
+    }
+
+    [Fact]
+    public async Task ScheduledRetryAdmission_RejectsFutureAbsentDueAndStaleSnapshots()
+    {
+        var future = await SeedDueRetryAsync("future-due", 1, due: DateTimeOffset.UtcNow.AddHours(1));
+        Assert.Equal("NotEligible", await InvokeAdmissionAsync(future, null, null, 3));
+        Assert.Equal("retry_waiting", (await _repository.GetByUuidAsync("future-due"))!.Status);
+
+        var absent = await SeedDueRetryAsync("absent-due", 1, due: null);
+        Assert.Equal("NotEligible", await InvokeAdmissionAsync(absent, null, null, 3));
+
+        var stale = await SeedDueRetryAsync("stale-status", 1, due: DateTimeOffset.UtcNow.AddMinutes(-1));
+        Assert.True(await _repository.UpdateStatusAsync("stale-status", "paused", cancellationToken: CancellationToken.None));
+        Assert.Equal("NotEligible", await InvokeAdmissionAsync(stale, null, null, 3));
+        Assert.Equal("paused", (await _repository.GetByUuidAsync("stale-status"))!.Status);
+
+        var changed = await SeedDueRetryAsync("changed-payload", 1, due: DateTimeOffset.UtcNow.AddMinutes(-1));
+        await _repository.UpdatePayloadAsync("changed-payload", "{\"changed\":true}", CancellationToken.None);
+        Assert.Equal("NotEligible", await InvokeAdmissionAsync(changed, null, null, 3));
+        var afterChange = (await _repository.GetByUuidAsync("changed-payload"))!;
+        Assert.Equal("retry_waiting", afterChange.Status);
+        Assert.Contains("\"changed\":true", afterChange.PayloadJson!, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task RetrySweep_MarksAboveCapRowExhaustedWithoutAcquisition()
+    {
+        var settings = _settings.LoadSettings(); settings.MaxRetries = 3; _settings.SaveSettings(settings);
+        await SeedDueRetryAsync("sweep-above", 1768, due: DateTimeOffset.UtcNow.AddMinutes(-1));
+        var retry = CreateScheduler();
+
+        Assert.False(await retry.RunRetrySweepAsync());
+        var row = (await _repository.GetByUuidAsync("sweep-above"))!;
+        Assert.Equal("failed", row.Status);
+        Assert.Equal(1768, row.RetryAttemptCount);
+        Assert.Null(row.RetryNextAtUtc);
+        Assert.Null(await _repository.DequeueNextAnyAsync(newestFirst: false, CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task RetrySweep_ConcurrentDuplicateSweepsReleaseAtMostOnce()
+    {
+        var settings = _settings.LoadSettings(); settings.MaxRetries = 3; _settings.SaveSettings(settings);
+        await SeedDueRetryAsync("race", 1, due: DateTimeOffset.UtcNow.AddMinutes(-1));
+        var notifications = new List<string>();
+        Action<string, object?> onEvent = (name, _) => { lock (notifications) notifications.Add(name); };
+        var first = new DownloadRetryScheduler(_repository, _settings, new NullActivityLogWriter(),
+            new DeezSpoTagListener(onEvent), NullLogger<DownloadRetryScheduler>.Instance, new DownloadCancellationRegistry());
+        var second = new DownloadRetryScheduler(_repository, _settings, new NullActivityLogWriter(),
+            new DeezSpoTagListener(onEvent), NullLogger<DownloadRetryScheduler>.Instance, new DownloadCancellationRegistry());
+
+        var results = await Task.WhenAll(first.RunRetrySweepAsync(), second.RunRetrySweepAsync());
+
+        Assert.Equal(1, results.Count(accepted => accepted));
+        var row = (await _repository.GetByUuidAsync("race"))!;
+        Assert.Equal("queued", row.Status);
+        Assert.Equal(1, row.RetryAttemptCount);
+        Assert.Equal(1, notifications.Count(name => name == "updateQueue"));
+    }
+
+    [Fact]
+    public async Task RetrySweep_PreservesAcquiredAudioAndSavedPlan()
+    {
+        var settings = _settings.LoadSettings(); settings.MaxRetries = 3; _settings.SaveSettings(settings);
+        var retainedPath = Path.Join(_root, "retained.flac");
+        await File.WriteAllBytesAsync(retainedPath, [1, 2, 3, 4]);
+        var payload = BuildPayload();
+        payload.AudioAcquired = true;
+        payload.AcquiredAudioPath = retainedPath;
+        payload.AcquiredEngine = "qobuz";
+        payload.FinalizationStage = "pending";
+        payload.FallbackHistory = [new("step-0", "failed", "provider_timeout", "conversion failed")];
+        var payloadBefore = JsonSerializer.Serialize(payload);
+        await SeedDueRetryAsync("retained-retry", 1, due: DateTimeOffset.UtcNow.AddMinutes(-1), payloadJson: payloadBefore);
+        var retry = CreateScheduler();
+
+        Assert.True(await retry.RunRetrySweepAsync());
+
+        var row = (await _repository.GetByUuidAsync("retained-retry"))!;
+        Assert.Equal("queued", row.Status);
+        Assert.Equal(payloadBefore, row.PayloadJson);
+        Assert.Equal("qobuz", row.Engine);
+        Assert.Equal("provider_timeout", JsonSerializer.Deserialize<QobuzQueueItem>(row.PayloadJson!)!.FallbackHistory[0].ErrorClass);
+    }
+
     private static QobuzQueueItem BuildPayload() => new()
     {
         Id = Guid.NewGuid().ToString("N"), Engine = "qobuz", SourceService = "qobuz",

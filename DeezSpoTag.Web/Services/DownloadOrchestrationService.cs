@@ -985,7 +985,7 @@ public sealed class DownloadOrchestrationService : BackgroundService, IDownloadQ
     {
         // A completed queue row can precede the processor's final cleanup. Ownership, including
         // cancellation in flight, must be released before enrichment's idle countdown can begin.
-        var databaseActive = await _queueRepository.HasActiveDownloadsAsync(cancellationToken);
+        var databaseActive = await _queueRepository.HasActiveAcquisitionWorkAsync(cancellationToken);
         return databaseActive || _cancellationRegistry.HasActiveProcessors;
     }
 

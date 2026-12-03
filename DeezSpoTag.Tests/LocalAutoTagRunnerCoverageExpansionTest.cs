@@ -680,11 +680,18 @@ public sealed class LocalAutoTagRunnerCoverageExpansionTest
     }
 
     [Fact]
-    public void ShazamRecognition_RetriesAreBoundedInsideProviderDeadline()
+    public void ShazamRecognition_RetryWindowsStayInsideTheValidatedSignatureBand()
     {
         var source = ReadSource("DeezSpoTag.Web", "Services", "ShazamRecognitionService.cs");
 
-        Assert.Contains("AudioOnlySignatureRetryWindowsSeconds = [10, 18]", source, StringComparison.Ordinal);
+        Assert.Contains("AudioOnlySignatureRetryWindowsSeconds = [12, 14]", source, StringComparison.Ordinal);
+        // The windows are the validated audio-only signature band; the runtime
+        // field and every configured value must stay inside it.
+        var windows = Assert.IsType<int[]>(typeof(ShazamRecognitionService)
+            .GetField("AudioOnlySignatureRetryWindowsSeconds", BindingFlags.NonPublic | BindingFlags.Static)!
+            .GetValue(null));
+        Assert.Equal(new[] { 12, 14 }, windows);
+        Assert.All(windows, seconds => Assert.InRange(seconds, 12, 14));
         // The former 15-second whole-process deadline mixed interpreter startup,
         // fingerprinting and HTTP retries. Each now has a budget within a hard ceiling.
         var type = typeof(ShazamRecognitionService);

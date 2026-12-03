@@ -115,6 +115,20 @@ public partial class AutoTagService
         var completed = (stored.PlatformDiffs ?? new List<AutoTagPlatformDiffSnapshot>())
             .Where(step => step.After != null)
             .ToList();
+        // The last provider's existing UI link is the final cumulative report. Include
+        // the physical finalization outcome, clearly labelled, rather than hiding it
+        // behind a synthetic platform that has no provider-status row to click.
+        var lastProvider = completed.LastOrDefault(step => step.Platform != "finalization");
+        if (string.Equals(stored.LastPlatform, "finalization", StringComparison.OrdinalIgnoreCase)
+            && lastProvider is not null
+            && string.Equals(lastProvider.Platform, requestedPlatform, StringComparison.OrdinalIgnoreCase))
+        {
+            var final = CloneDiff(stored);
+            final.TargetPlatform = "finalization";
+            final.BasePlatform = "original";
+            final.IsFinalPlatformDiff = final.After is not null;
+            return final;
+        }
         if (completed.Count == 0)
         {
             return CloneDiff(stored);
@@ -128,7 +142,9 @@ public partial class AutoTagService
         }
 
         var target = completed[targetIndex];
-        var isFinal = targetIndex == completed.Count - 1;
+        var isFinal = targetIndex == completed.Count - 1
+            && (!string.Equals(stored.LastPlatform, "finalization", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(target.Platform, "finalization", StringComparison.OrdinalIgnoreCase));
         var baseSnapshot = stored.Before ?? completed[0].Before ?? target.Before;
         var cumulativeSteps = completed
             .Take(targetIndex + 1)
@@ -218,6 +234,41 @@ public partial class AutoTagService
             var platformDiff = GetOrCreatePlatformDiff(diff, status.Platform, normalizedStatus, captureBefore, captureAfter);
             ApplyCapturedDiffSnapshot(diff, platformDiff, snapshot, status.Platform, normalizedStatus, captureBefore, captureAfter);
             SaveTagDiffCheckpoint(job.Id, normalizedPath, diff);
+        }
+    }
+
+    /// <summary>Read the physical outcome after all runner reconciliation and post-processing.
+    /// Keep provider snapshots immutable so a final write is never attributed to a provider.</summary>
+    private void CaptureFinalTagDiffSnapshots(AutoTagJob job)
+    {
+        string[] paths;
+        lock (job.TagDiffs)
+            paths = job.TagDiffs.Keys.Concat(job.EnhancedFilePaths)
+                .Concat(job.AutoMoveSummary?.ChangedFilePaths ?? [])
+                .Where(path => !string.IsNullOrWhiteSpace(path))
+                .Select(NormalizeDiffPath).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+        foreach (var path in paths)
+        {
+            lock (job.TagDiffs)
+            {
+                var diff = GetOrCreateTagDiff(job.TagDiffs, path);
+                var previous = diff.After;
+                diff.LastPlatform = "finalization";
+                diff.After = null;
+                diff.RetainedSources = new(StringComparer.OrdinalIgnoreCase);
+                diff.PlatformDiffs ??= new();
+                // Moved/reviewed/deleted paths must not masquerade as a current final snapshot.
+                // Actual destinations are captured separately from the persisted move summary.
+                if (System.IO.File.Exists(path))
+                    diff.After = BuildTagSnapshot(path);
+                diff.PlatformDiffs.RemoveAll(step => step.Platform == "finalization");
+                diff.PlatformDiffs.Add(new AutoTagPlatformDiffSnapshot {
+                    Platform = "finalization", Before = previous, After = diff.After,
+                    Status = diff.After is null ? "unavailable" : "completed" });
+                if (diff.After is not null)
+                    diff.RetainedSources = ComputeRetainedSources(diff.Before, diff.After, diff.PlatformDiffs);
+                SaveTagDiffCheckpoint(job.Id, path, diff);
+            }
         }
     }
 

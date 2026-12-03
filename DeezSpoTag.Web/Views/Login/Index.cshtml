@@ -1738,7 +1738,12 @@ const publicApiProviderStates = new Map(
         mutationSequences: new Map(),
         pendingMutations: new Set(),
         sessionLoadState: 'idle',
-        sessionPromise: null
+        sessionPromise: null,
+        sessionLastCheckedAtMs: 0,
+        sessionLastRequestedAtMs: 0,
+        sessionExpiresAtMs: null,
+        sessionTimer: null,
+        sessionVisible: false
     }])
 );
 
@@ -1928,9 +1933,10 @@ document.addEventListener('DOMContentLoaded', function() {
         const editorToggle = document.getElementById(config.toggleButtonId);
         const editor = document.getElementById(config.editorId);
         editorToggle?.addEventListener('click', () => {
-            if (editor && !editor.hidden) {
+            const open = Boolean(editor && !editor.hidden);
+            setPublicSessionPanelVisibility(platformId, open);
+            if (open) {
                 void ensurePublicApiProvidersLoaded(platformId);
-                void ensurePublicDownloadSessionLoaded(platformId);
             }
         });
 
@@ -2105,6 +2111,33 @@ document.addEventListener('DOMContentLoaded', function() {
     bindPlatformDisconnect('qobuzDisconnectBtn', '/api/platform-auth/qobuz/disconnect', 'qobuzStatus');
 
     Object.keys(PUBLIC_API_PROVIDER_CONFIG).forEach(bindPublicApiProviderPanel);
+
+    // A sleeping tab can cross the server expiry boundary. Refresh visible panels on resume,
+    // coalescing the visibilitychange and focus events into one request per platform.
+    function refreshVisiblePublicSessions() {
+        if (document.hidden) {
+            Object.keys(PUBLIC_API_PROVIDER_CONFIG).forEach(platformId => {
+                const state = getPublicApiProviderState(platformId);
+                if (state.sessionTimer !== null) {
+                    clearTimeout(state.sessionTimer);
+                    state.sessionTimer = null;
+                }
+            });
+            return;
+        }
+        Object.keys(PUBLIC_API_PROVIDER_CONFIG).forEach(platformId => {
+            if (isPublicApiPanelVisible(platformId)) {
+                state_session_refresh_request(platformId);
+            }
+        });
+    }
+    function state_session_refresh_request(platformId) {
+        const state = getPublicApiProviderState(platformId);
+        state.sessionVisible = true;
+        void requestPublicSessionRefresh(platformId, 'resume');
+    }
+    document.addEventListener('visibilitychange', refreshVisiblePublicSessions);
+    window.addEventListener('focus', refreshVisiblePublicSessions);
 
     const tidalForm = document.getElementById('tidalLoginForm');
     if (tidalForm) {
@@ -3972,13 +4005,31 @@ async function loadPublicDownloadSession(config) {
         if (!response.ok) throw new Error(await getApiErrorMessage(response, `${config.label} public download verification status failed`));
         const result = await response.json();
         const authenticated = result?.authenticated === true;
-        status.textContent = authenticated
-            ? `Public ${config.label} downloads are verified.`
-            : `Public ${config.label} downloads require verification.`;
+        const state = getPublicApiProviderState(config.platformId);
+        const parsedExpiry = result?.expiresAtUtc ? Date.parse(result.expiresAtUtc) : NaN;
+        state.sessionExpiresAtMs = Number.isFinite(parsedExpiry) ? parsedExpiry : null;
+        const sessionState = result?.status;
+        let message = `Public ${config.label} downloads require verification.`;
+        if (authenticated) {
+            message = `Public ${config.label} downloads are verified.`;
+            if (state.sessionExpiresAtMs !== null) {
+                message += ` Expires ${new Date(state.sessionExpiresAtMs).toLocaleString()}.`;
+            } else {
+                message += ' The server has not supplied an expiry time.';
+            }
+        } else if (sessionState === 'expired') {
+            message = `Public ${config.label} download session has expired; renew it to continue.`;
+        } else if (sessionState === 'verification_required') {
+            message = `Public ${config.label} downloads need verification before use.`;
+        }
+        status.textContent = message;
+        delete status.dataset.stale;
         updatePublicDownloadSessionValidity(config.platformId, authenticated);
+        return result;
     } catch (error) {
-        status.textContent = error.message || `${config.label} public download verification status failed.`;
-        updatePublicDownloadSessionValidity(config.platformId, false);
+        // A failed status request is uncertainty, never proof that the session expired.
+        status.textContent = `${config.label} public download status unavailable.`;
+        status.dataset.stale = 'true';
         throw error;
     }
 }
@@ -3993,20 +4044,77 @@ function updatePublicDownloadSessionValidity(platformId, sessionValid) {
     }
 }
 
-async function ensurePublicDownloadSessionLoaded(platformId) {
+const PUBLIC_SESSION_REFRESH_MS = 30_000;
+const PUBLIC_SESSION_EVENT_COALESCE_MS = 1_000;
+const PUBLIC_SESSION_MIN_EXPIRY_DELAY_MS = 1_000;
+
+function isPublicApiPanelVisible(platformId) {
     const config = PUBLIC_API_PROVIDER_CONFIG[platformId];
+    const editor = config && document.getElementById(config.editorId);
+    if (!editor || editor.hidden) {
+        return false;
+    }
+    const pane = editor.closest('.tab-pane');
+    return !pane || !pane.hidden;
+}
+
+function publicSessionNextDelayMs(state) {
+    if (state.sessionExpiresAtMs === null) {
+        return PUBLIC_SESSION_REFRESH_MS;
+    }
+    const remaining = state.sessionExpiresAtMs - Date.now();
+    if (!Number.isFinite(remaining) || remaining <= 0) {
+        // An already-expired session stays expired until verification renews it. Polling it
+        // every second would never converge; fall back to the normal 30-second cadence.
+        return PUBLIC_SESSION_REFRESH_MS;
+    }
+    return Math.min(PUBLIC_SESSION_REFRESH_MS,
+        Math.max(PUBLIC_SESSION_MIN_EXPIRY_DELAY_MS, remaining));
+}
+
+function schedulePublicSessionRefresh(platformId) {
     const state = getPublicApiProviderState(platformId);
-    if (state.sessionLoadState === 'loaded') {
+    if (state.sessionTimer !== null) {
+        clearTimeout(state.sessionTimer);
+        state.sessionTimer = null;
+    }
+    if (!state.sessionVisible) {
         return;
     }
-    if (state.sessionLoadState === 'loading' && state.sessionPromise) {
+    state.sessionTimer = window.setTimeout(() => {
+        state.sessionTimer = null;
+        if (isPublicApiPanelVisible(platformId)) {
+            void refreshPublicDownloadSession(
+                platformId, state.sessionExpiresAtMs === null ? 'timer' : 'expiry');
+        }
+    }, publicSessionNextDelayMs(state));
+}
+
+async function refreshPublicDownloadSession(platformId, reason = 'periodic') {
+    const config = PUBLIC_API_PROVIDER_CONFIG[platformId];
+    const state = getPublicApiProviderState(platformId);
+    if (state.sessionPromise) {
         return state.sessionPromise;
+    }
+    const explicit = reason === 'open' || reason === 'resume' || reason === 'grant'
+        || reason === 'manual' || reason === 'expiry';
+    if (!explicit
+        && state.sessionLoadState === 'loaded'
+        && state.sessionLastCheckedAtMs > 0
+        && Date.now() - state.sessionLastCheckedAtMs < PUBLIC_SESSION_REFRESH_MS) {
+        schedulePublicSessionRefresh(platformId);
+        return;
     }
 
     state.sessionLoadState = 'loading';
     state.sessionPromise = loadPublicDownloadSession(config)
         .then(() => {
             state.sessionLoadState = 'loaded';
+            state.sessionLastCheckedAtMs = Date.now();
+            const status = document.getElementById(config.sessionStatusId);
+            if (status) {
+                delete status.dataset.stale;
+            }
         })
         .catch(error => {
             state.sessionLoadState = 'failed';
@@ -4014,22 +4122,61 @@ async function ensurePublicDownloadSessionLoaded(platformId) {
         })
         .finally(() => {
             state.sessionPromise = null;
+            schedulePublicSessionRefresh(platformId);
         });
     return state.sessionPromise;
 }
 
-async function reloadPublicDownloadSession(platformId) {
-    const config = PUBLIC_API_PROVIDER_CONFIG[platformId];
+// visibilitychange and focus (or a grant callback and the provider-state refresh) frequently
+// fire for the same resume. Collapse those duplicate events into one bounded request.
+function requestPublicSessionRefresh(platformId, reason = 'event') {
     const state = getPublicApiProviderState(platformId);
-    state.sessionLoadState = 'loading';
+    if (state.sessionPromise) {
+        return state.sessionPromise;
+    }
+    const now = Date.now();
+    if (now - state.sessionLastRequestedAtMs < PUBLIC_SESSION_EVENT_COALESCE_MS) {
+        return Promise.resolve();
+    }
+    state.sessionLastRequestedAtMs = now;
+    return refreshPublicDownloadSession(platformId, reason);
+}
+
+async function ensurePublicDownloadSessionLoaded(platformId) {
+    const state = getPublicApiProviderState(platformId);
+    if (state.sessionPromise) {
+        return state.sessionPromise;
+    }
+    if (state.sessionLoadState === 'loaded'
+        && state.sessionLastCheckedAtMs > 0
+        && Date.now() - state.sessionLastCheckedAtMs < PUBLIC_SESSION_REFRESH_MS
+        && state.sessionExpiresAtMs === null) {
+        return;
+    }
+    return requestPublicSessionRefresh(platformId, 'open');
+}
+
+async function reloadPublicDownloadSession(platformId) {
+    const state = getPublicApiProviderState(platformId);
     try {
-        await loadPublicDownloadSession(config);
-        state.sessionLoadState = 'loaded';
+        await requestPublicSessionRefresh(platformId, 'manual');
         await loadPublicApiProviders(platformId, { force: true });
         refreshPublicApiProviderSidebar();
     } catch (error) {
         state.sessionLoadState = 'failed';
         throw error;
+    }
+}
+
+function setPublicSessionPanelVisibility(platformId, visible) {
+    const state = getPublicApiProviderState(platformId);
+    state.sessionVisible = visible;
+    if (!visible && state.sessionTimer !== null) {
+        clearTimeout(state.sessionTimer);
+        state.sessionTimer = null;
+    }
+    if (visible) {
+        void ensurePublicDownloadSessionLoaded(platformId);
     }
 }
 
@@ -4109,6 +4256,7 @@ async function startAllPublicDownloadVerifications() {
                 if (!response.ok) throw new Error(await getApiErrorMessage(response, 'Failed downloads could not be recovered.'));
                 const result = await response.json();
                 if (result.authenticated !== true) throw new Error('Verification expired before failed downloads could be recovered.');
+                verified.forEach(config => void requestPublicSessionRefresh(config.platformId, 'grant'));
                 if (result.releasedFailedItems > 0) {
                     window.DeezSpoTagDownload?.presentRecoveryCount?.(result.releasedFailedItems);
                 }

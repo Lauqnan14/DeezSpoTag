@@ -49,10 +49,16 @@ public sealed class AmazonDownloadApiController : ControllerBase
 
     [HttpGet("public-session")]
     public async Task<IActionResult> GetPublicSession(CancellationToken cancellationToken)
-        => Ok(new
+    {
+        var session = await _amazonDownloadService.GetPublicDownloadSessionStatusAsync(cancellationToken);
+        return Ok(new
         {
-            authenticated = await _amazonDownloadService.HasPublicDownloadSessionAsync(cancellationToken)
+            authenticated = session.Authenticated,
+            status = session.Status,
+            expiresAtUtc = session.ExpiresAtUtc,
+            checkedAtUtc = session.CheckedAtUtc
         });
+    }
 
     [HttpPost("public-session/start")]
     public Task<IActionResult> StartPublicSession(CancellationToken cancellationToken, [FromQuery] bool deferRetry = false, [FromQuery] string? verifiedProviders = null)

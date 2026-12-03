@@ -842,13 +842,15 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
         public string RootPath { get; set; } = string.Empty;
     }
 
-    private sealed record ShazamEnrichmentResult(bool UsedShazam, string? Error, bool IsFatal, ShazamFailureKind FailureKind = ShazamFailureKind.None);
+    private sealed record ShazamEnrichmentResult(bool UsedShazam, string? Error, bool IsFatal,
+        ShazamFailureKind FailureKind = ShazamFailureKind.None, ShazamRecognitionInfo? ConflictingRecognition = null);
 
     private enum ShazamFailureKind
     {
         None,
         NoMatch,
-        Infrastructure
+        Infrastructure,
+        IdentityConflict
     }
 
     private sealed record AutoTagReviewMetadata(

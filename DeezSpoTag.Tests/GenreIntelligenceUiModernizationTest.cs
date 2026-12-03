@@ -104,9 +104,18 @@ public sealed class GenreIntelligenceUiModernizationTest : IDisposable
         {
             Assert.Contains(details.Descendants(), node => node.Attribute("id")?.Value == id);
         }
+        var splitSetup = Assert.Single(details.Descendants().Where(node =>
+            node.Attribute("id")?.Value == "pgSplitReviewSetup"));
+        var separators = Assert.Single(splitSetup.Descendants().Where(node =>
+            node.Attribute("id")?.Value == "pgSplitSeparators"));
+        Assert.Equal(4, separators.Descendants("input").Count());
         Assert.Single(details.Descendants("form"));
         Assert.DoesNotContain(markup, "id=\"pgVocabularyOptionForm\"", StringComparison.Ordinal);
         var descendants = details.Descendants().ToList();
+        var blockList = descendants.Single(node => node.Attribute("id")?.Value == "pgBlockListGroup");
+        var actionBar = descendants.Single(node => ClassesOf(node).Contains("gi-section-actions"));
+        Assert.True(descendants.IndexOf(splitSetup) < descendants.IndexOf(blockList));
+        Assert.True(descendants.IndexOf(blockList) < descendants.IndexOf(actionBar));
         Assert.DoesNotContain(details.Descendants(), node => node.Attribute("id")?.Value == "pgVocabularyEditTools");
         Assert.Contains(root.Descendants(), node => node.Attribute("id")?.Value == "pgVocabularyEditTools");
         Assert.DoesNotContain("id=\"pgVocabularyDone\"", markup, StringComparison.Ordinal);
@@ -378,6 +387,25 @@ public sealed class GenreIntelligenceUiModernizationTest : IDisposable
         Assert.Contains("var(--", block, StringComparison.Ordinal);
         Assert.DoesNotMatch(@"#[0-9a-fA-F]{3,8}\b", block);
         Assert.DoesNotMatch(@"rgba?\(", block);
+    }
+
+    [Fact]
+    public void VocabularyPrimaryActions_InheritGlobalActionButtonColours()
+    {
+        var css = File.ReadAllText(RepoFile("DeezSpoTag.Web", "wwwroot", "css", "autotag.css"));
+        foreach (var container in new[] { "gi-vocab-toolbar", "gi-section-actions" })
+        {
+            var rule = Regex.Match(css, Regex.Escape(
+                "#autotag-genre-intelligence-panel ." + container + " .gi-btn--primary")
+                + @"\s*\{([^}]*)\}");
+            Assert.True(rule.Success);
+            Assert.DoesNotMatch(@"(?i)(?:background(?:-color)?|border(?:-color)?|color)\s*:",
+                rule.Groups[1].Value);
+        }
+        var theme = File.ReadAllText(RepoFile("DeezSpoTag.Web", "wwwroot", "css", "themes.css"));
+        var global = Regex.Match(theme, @"(?m)^\.action-btn\s*\{([^}]*)\}").Groups[1].Value;
+        Assert.Contains("background-color: var(--text-secondary)", global);
+        Assert.Contains("color: var(--bg-tertiary)", global);
     }
 
     [Fact]

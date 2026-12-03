@@ -794,7 +794,7 @@ public sealed class GenreTaxonomyRegionTest : IDisposable
     // =================================================================
 
     [Fact]
-    public async Task Export_DeclaresSchemaVersionFive_AndCarriesRegionsDecisionsAndLockIdentity()
+    public async Task Export_DeclaresSchemaVersionSix_AndCarriesRegionsDecisionsSplitReviewAndLockIdentity()
     {
         var store = CreateStore();
         var service = CreateService(store);
@@ -802,14 +802,52 @@ public sealed class GenreTaxonomyRegionTest : IDisposable
         await store.UpsertCustomTaxonAsync(
             new PersonalGenreTaxon("reggae-adjacent", "Reggae Adjacent", PersonalGenreTaxonKind.Style,
                 ParentIds: ["reggae"], Regions: [PersonalGenreRegions.OceaniaPacific]));
+        await store.SaveSettingsAsync((await store.GetSettingsAsync()) with
+        {
+            CompositeSeparators = ["/", "\\", "&", ":"]
+        });
+        await store.UpsertCompositeProposalAsync(new PersonalGenreCompositeProposal(
+            "unknown:reviewed", "World/African", [], Kind: PersonalGenreCompositeProposal.UnknownKind,
+            ComponentDecisions: [new PersonalGenreComponentDecision(
+                "African", PersonalGenreComponentDecision.UseIdentity)]));
 
         var exported = await service.ExportConfigurationAsync();
 
-        Assert.Equal(5, exported.SchemaVersion);
+        Assert.Equal(6, exported.SchemaVersion);
         Assert.False(string.IsNullOrWhiteSpace(exported.LockLibraryId));
         Assert.Equal(PersonalGenreTaxonomy.Version, exported.TaxonomyVersion);
         Assert.Equal([PersonalGenreRegions.OceaniaPacific], Assert.Single(exported.CustomTaxa).Regions);
         Assert.NotNull(exported.Decisions);
+        // Version 6 adds both fields; they must travel with the export, not be
+        // silently dropped by a consumer that only understands older payloads.
+        Assert.Equal(new[] { "/", "\\", "&", ":" }, exported.Settings.CompositeSeparators);
+        Assert.Equal(PersonalGenreComponentDecision.UseIdentity,
+            Assert.Single(Assert.Single(exported.CompositeProposals!).ComponentDecisions!).Action);
+    }
+
+    [Fact]
+    public async Task Import_VersionSix_RoundTripsSeparatorsAndComponentDecisions()
+    {
+        var source = CreateStore();
+        var sourceService = CreateService(source);
+        await source.SaveSettingsAsync((await source.GetSettingsAsync()) with
+        {
+            CompositeSeparators = ["/", ":", "&"]
+        });
+        await source.UpsertCompositeProposalAsync(new PersonalGenreCompositeProposal(
+            "unknown:reviewed", "World/African", [], Kind: PersonalGenreCompositeProposal.UnknownKind,
+            ComponentDecisions: [new PersonalGenreComponentDecision(
+                "World", PersonalGenreComponentDecision.Block)]));
+        var exported = await sourceService.ExportConfigurationAsync();
+
+        var target = CreateStore("version-six.db");
+        var result = await CreateService(target).ImportConfigurationAsync(exported);
+
+        Assert.True(result.PreferenceRowsImported >= 1);
+        Assert.Equal(["/", ":", "&"], (await target.GetSettingsAsync()).CompositeSeparators);
+        var proposal = Assert.Single(await target.GetCompositeProposalsAsync());
+        Assert.Equal(PersonalGenreComponentDecision.Block,
+            Assert.Single(proposal.ComponentDecisions!).Action);
     }
 
     [Theory]

@@ -501,6 +501,22 @@ public static class FallbackFailureClassifier
         if (contract is not null) exception.Data[ZarzErrorContractKey] = contract;
     }
 
+    /// <summary>Structured Zarz evidence attached to this exception or one of its children.</summary>
+    public static ZarzErrorContract? GetZarzErrorContract(Exception? exception)
+    {
+        if (exception is null) return null;
+        if (exception.Data[ZarzErrorContractKey] is ZarzErrorContract direct) return direct;
+        if (exception is AggregateException aggregate)
+        {
+            foreach (var inner in aggregate.Flatten().InnerExceptions)
+            {
+                var found = GetZarzErrorContract(inner);
+                if (found is not null) return found;
+            }
+        }
+        return GetZarzErrorContract(exception.InnerException);
+    }
+
     private static ZarzErrorContract? ReadProviderErrorContract(string message)
     {
         var start = message.IndexOf('{');

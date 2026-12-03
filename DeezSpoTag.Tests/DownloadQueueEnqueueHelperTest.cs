@@ -298,7 +298,7 @@ public sealed class DownloadQueueEnqueueHelperTest
     }
 
     [Fact]
-    public async Task RetryDownloadAsync_VerificationRecoveryGrantsBoundedBudget()
+    public async Task RetryDownloadAsync_VerificationRecoveryWithoutEpochIsRejectedWithoutMutation()
     {
         await using var context = await CreateContextAsync();
         var settings = context.SettingsService.LoadSettings();
@@ -314,29 +314,22 @@ public sealed class DownloadQueueEnqueueHelperTest
             Assert.True(await context.QueueRepository.ScheduleRetryAsync(payload.Id, "qobuz", $"failure {attempt}", 3));
         }
         await context.QueueRepository.UpdateStatusAsync(payload.Id, "failed", "retry cap exhausted");
-        await using (var probe = new SqliteConnection($"Data Source={Path.Join(context.TempRoot, "queue.db")}"))
-        {
-            await probe.OpenAsync();
-            await using var probeCommand = probe.CreateCommand();
-            probeCommand.CommandText = "SELECT retry_attempt_count FROM download_task WHERE queue_uuid = $uuid";
-            probeCommand.Parameters.AddWithValue("$uuid", payload.Id);
-            Assert.Equal(3, Convert.ToInt32(await probeCommand.ExecuteScalarAsync()));
-        }
+        var before = (await context.QueueRepository.GetByUuidAsync(payload.Id, CancellationToken.None))!;
+        Assert.Equal(3, before.RetryAttemptCount);
 
-        var accepted = await app.RetryDownloadAsync(payload.Id, verificationRecovery: true);
+        // Without a verified epoch there is no verification authority: the call must be rejected
+        // and must not lower the durable counter, clear the schedule or touch the saved payload.
+        Assert.False(await app.RetryDownloadAsync(payload.Id, verificationRecovery: true));
 
-        Assert.True(accepted);
-        var row = await context.QueueRepository.GetByUuidAsync(payload.Id, CancellationToken.None);
-        Assert.NotNull(row);
-        Assert.Equal("queued", row!.Status);
-        await using (var probe = new SqliteConnection($"Data Source={Path.Join(context.TempRoot, "queue.db")}"))
-        {
-            await probe.OpenAsync();
-            await using var probeCommand = probe.CreateCommand();
-            probeCommand.CommandText = "SELECT retry_attempt_count FROM download_task WHERE queue_uuid = $uuid";
-            probeCommand.Parameters.AddWithValue("$uuid", payload.Id);
-            Assert.Equal(2, Convert.ToInt32(await probeCommand.ExecuteScalarAsync()));
-        }
+        var after = (await context.QueueRepository.GetByUuidAsync(payload.Id, CancellationToken.None))!;
+        Assert.Equal(before.Status, after.Status);
+        Assert.Equal(before.RetryAttemptCount, after.RetryAttemptCount);
+        Assert.Equal(before.PayloadJson, after.PayloadJson);
+        Assert.Equal(before.Engine, after.Engine);
+        Assert.Equal(before.Error, after.Error);
+        Assert.Equal(before.RetryNextAtUtc, after.RetryNextAtUtc);
+        Assert.Equal(before.RetryReason, after.RetryReason);
+        Assert.Null(await ReadVerificationEpochAsync(context, payload.Id));
     }
 
     [Fact]
@@ -380,6 +373,169 @@ public sealed class DownloadQueueEnqueueHelperTest
         Assert.NotNull(persisted);
         Assert.Equal("queued", persisted!.Status, ignoreCase: true);
         Assert.False(registry.WasUserCanceled(payload.Id));
+    }
+
+    // ---- Task 5: combined verification-recovery path through the real app ----
+
+    private static QobuzQueueItem CreateVerificationPayload(string uuid)
+    {
+        var payload = CreatePayload(uuid);
+        payload.Title = "Verification " + uuid;
+        payload.Artist = "Artist " + uuid;
+        payload.QobuzId = uuid;
+        payload.SourceUrl = "https://play.qobuz.com/track/" + uuid;
+        payload.Isrc = "US" + Guid.NewGuid().ToString("N")[..10];
+        payload.Quality = "27";
+        payload.FallbackPlan = [new("step-0", "qobuz", "27", [], "direct_url")];
+        payload.FallbackHistory =
+        [
+            new("step-0", "failed", FallbackFailureClassifier.ProviderVerificationRequired, "qobuz verification required", Generation: 1)
+        ];
+        payload.RetryGeneration = 1;
+        return payload;
+    }
+
+    private async Task SetRetryColumnsAsync(
+        TestContext context, string uuid, int count, DateTimeOffset? due)
+    {
+        await using var db = new SqliteConnection($"Data Source={context.QueueDbPath}");
+        await db.OpenAsync();
+        await using var command = db.CreateCommand();
+        command.CommandText = "UPDATE download_task SET retry_attempt_count = $count, retry_next_at = $due WHERE queue_uuid = $uuid";
+        command.Parameters.AddWithValue("$count", count);
+        command.Parameters.AddWithValue("$due", (object?)due?.ToString("O") ?? DBNull.Value);
+        command.Parameters.AddWithValue("$uuid", uuid);
+        await command.ExecuteNonQueryAsync();
+    }
+
+    private async Task<string?> ReadVerificationEpochAsync(TestContext context, string uuid)
+    {
+        await using var db = new SqliteConnection($"Data Source={context.QueueDbPath}");
+        await db.OpenAsync();
+        await using var command = db.CreateCommand();
+        command.CommandText = "SELECT last_public_api_retry_verification_at_utc FROM download_task WHERE queue_uuid = $uuid";
+        command.Parameters.AddWithValue("$uuid", uuid);
+        var value = await command.ExecuteScalarAsync();
+        return value is null or DBNull ? null : Convert.ToString(value);
+    }
+
+    [Fact]
+    public async Task RetryDownloadAsync_VerificationEpoch_ReleasesWaitingRowOnceThenReopens()
+    {
+        await using var context = await CreateContextAsync();
+        var (app, _) = CreateApp(context);
+        var payload = CreateVerificationPayload("combined-waiting");
+        await context.QueueRepository.EnqueueAsync(CreateQueueItem(payload, "retry_waiting"), CancellationToken.None);
+        await SetRetryColumnsAsync(context, payload.Id, 3, DateTimeOffset.UtcNow.AddHours(1));
+        var epoch = DateTimeOffset.UtcNow;
+
+        Assert.True(await app.RetryDownloadAsync(payload.Id, epoch, new[] { "qobuz" }, verificationRecovery: true));
+        var released = (await context.QueueRepository.GetByUuidAsync(payload.Id))!;
+        Assert.Equal("queued", released.Status);
+        Assert.Equal(3, released.RetryAttemptCount);
+        Assert.Equal("qobuz", released.Engine);
+        Assert.Contains("qobuz", released.PayloadJson!, StringComparison.OrdinalIgnoreCase);
+        var consumed = await ReadVerificationEpochAsync(context, payload.Id);
+        Assert.False(string.IsNullOrWhiteSpace(consumed));
+
+        // Repeating the same epoch cannot replay the release.
+        Assert.False(await app.RetryDownloadAsync(payload.Id, epoch, new[] { "qobuz" }, verificationRecovery: true));
+        Assert.Equal(consumed, await ReadVerificationEpochAsync(context, payload.Id));
+
+        // A later genuine failure followed by a later verification authorizes one more attempt.
+        await context.QueueRepository.UpdateStatusAsync(payload.Id, "failed", "provider verification required");
+        Assert.True(await app.RetryDownloadAsync(payload.Id, epoch.AddSeconds(2), new[] { "qobuz" }, verificationRecovery: true));
+        Assert.Equal("queued", (await context.QueueRepository.GetByUuidAsync(payload.Id))!.Status);
+        Assert.NotEqual(consumed, await ReadVerificationEpochAsync(context, payload.Id));
+    }
+
+    [Fact]
+    public async Task RetryDownloadAsync_VerificationEpoch_KeepsOverBudgetCountAndPausedRowsUnchanged()
+    {
+        await using var context = await CreateContextAsync();
+        var (app, _) = CreateApp(context);
+        var exhausted = CreateVerificationPayload("combined-exhausted");
+        await context.QueueRepository.EnqueueAsync(CreateQueueItem(exhausted, "failed"), CancellationToken.None);
+        await SetRetryColumnsAsync(context, exhausted.Id, 1768, null);
+        var paused = CreateVerificationPayload("combined-paused");
+        paused.Title = "Paused " + paused.Id;
+        await context.QueueRepository.EnqueueAsync(CreateQueueItem(paused, "paused"), CancellationToken.None);
+        var epoch = DateTimeOffset.UtcNow;
+
+        Assert.True(await app.RetryDownloadAsync(exhausted.Id, epoch, new[] { "qobuz" }, verificationRecovery: true));
+        Assert.Equal(1768, (await context.QueueRepository.GetByUuidAsync(exhausted.Id))!.RetryAttemptCount);
+        Assert.False(await app.RetryDownloadAsync(paused.Id, epoch, new[] { "qobuz" }, verificationRecovery: true));
+        Assert.Equal("paused", (await context.QueueRepository.GetByUuidAsync(paused.Id))!.Status);
+        Assert.Null(await ReadVerificationEpochAsync(context, paused.Id));
+        Assert.False(await app.RetryDownloadAsync(exhausted.Id, epoch, new[] { "qobuz" }, verificationRecovery: true));
+    }
+
+    [Fact]
+    public async Task VerificationRelease_RejectsWhenEvidenceChangesBeforeAcceptance()
+    {
+        await using var context = await CreateContextAsync();
+        var (app, _) = CreateApp(context);
+        var payload = CreateVerificationPayload("changed-evidence");
+        await context.QueueRepository.EnqueueAsync(CreateQueueItem(payload, "retry_waiting"), CancellationToken.None);
+        await SetRetryColumnsAsync(context, payload.Id, 3, DateTimeOffset.UtcNow.AddMinutes(-1));
+        var store = new PublicApiSessionVerificationStore(context.SettingsService);
+        var service = new VerificationRetryService(context.QueueRepository, store, context.SettingsService,
+            new NullActivityLogWriter(), NullLogger<VerificationRetryService>.Instance);
+        var changed = CreateVerificationPayload(payload.Id);
+        changed.FallbackHistory = [new("step-0", "failed", "provider_timeout", "unrelated failure")];
+        var changedJson = JsonSerializer.Serialize(changed);
+
+        var released = await service.OnSessionVerifiedAsync("qobuz", async (uuid, epoch, providers, token) =>
+        {
+            // Deterministic intervening change: the validated evidence is replaced by a valid
+            // plan with no verification failure between the service check and guarded acceptance.
+            await context.QueueRepository.UpdatePayloadAsync(uuid, changedJson, token);
+            return await app.RetryDownloadAsync(uuid, epoch, providers, verificationRecovery: true, cancellationToken: token);
+        });
+
+        Assert.Equal(0, released);
+        var row = (await context.QueueRepository.GetByUuidAsync(payload.Id))!;
+        Assert.Equal("retry_waiting", row.Status);
+        Assert.Null(await ReadVerificationEpochAsync(context, payload.Id));
+        Assert.Equal(3, row.RetryAttemptCount);
+    }
+
+    [Fact]
+    public async Task VerificationRelease_RejectsWhenEligibleProviderChangesBeforeAcceptance()
+    {
+        await using var context = await CreateContextAsync();
+        var (app, _) = CreateApp(context);
+        var payload = CreateVerificationPayload("provider-change");
+        await context.QueueRepository.EnqueueAsync(CreateQueueItem(payload, "retry_waiting"), CancellationToken.None);
+        await SetRetryColumnsAsync(context, payload.Id, 3, DateTimeOffset.UtcNow.AddMinutes(-1));
+        var store = new PublicApiSessionVerificationStore(context.SettingsService);
+        var service = new VerificationRetryService(context.QueueRepository, store, context.SettingsService,
+            new NullActivityLogWriter(), NullLogger<VerificationRetryService>.Instance);
+        var tidalEvidence = JsonSerializer.Serialize(new
+        {
+            FallbackPlan = new[]
+            {
+                new { StepId = "step-0", Engine = "tidal", Quality = "LOSSLESS", RequiredInputs = Array.Empty<string>(), ResolutionStrategy = "direct_url" }
+            },
+            FallbackHistory = new[]
+            {
+                new { StepId = "step-0", Status = "failed", ErrorClass = FallbackFailureClassifier.ProviderVerificationRequired, Detail = "tidal verification required", Generation = 1 }
+            },
+            RetryGeneration = 1
+        });
+
+        var released = await service.OnSessionVerifiedAsync("qobuz", async (uuid, epoch, providers, token) =>
+        {
+            // Eligibility was validated for Qobuz, then the row is rewritten to require Tidal.
+            await context.QueueRepository.UpdateEngineAsync(uuid, "tidal");
+            await context.QueueRepository.UpdatePayloadAsync(uuid, tidalEvidence, token);
+            return await app.RetryDownloadAsync(uuid, epoch, providers, verificationRecovery: true, cancellationToken: token);
+        });
+
+        Assert.Equal(0, released);
+        var row = (await context.QueueRepository.GetByUuidAsync(payload.Id))!;
+        Assert.Equal("retry_waiting", row.Status);
+        Assert.Null(await ReadVerificationEpochAsync(context, payload.Id));
     }
 
     private static (DeezSpoTagApp App, DownloadCancellationRegistry Registry) CreateApp(TestContext context)

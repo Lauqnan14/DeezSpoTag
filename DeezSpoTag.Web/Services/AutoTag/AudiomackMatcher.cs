@@ -699,8 +699,11 @@ public sealed class AudiomackMatcher
             return null;
         }
 
+        // Only provider-declared mood proves a partial detail response is complete.
+        // A mood inferred from an untyped display/user tag must not suppress the
+        // public-page request that can supply authoritative Mood evidence.
         if (AudiomackTaxonomy.HasPageTaxonomy(detailed)
-            && AudiomackTaxonomy.CollectMoods(detailed).Count > 0)
+            && AudiomackTaxonomy.HasExplicitMoodEvidence(detailed))
         {
             return detailed;
         }

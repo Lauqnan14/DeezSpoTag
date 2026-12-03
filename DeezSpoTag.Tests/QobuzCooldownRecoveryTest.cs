@@ -317,6 +317,57 @@ public sealed class QobuzCooldownRecoveryTest : IDisposable
         Assert.Null(await _repository.DequeueNextAnyAsync(newestFirst: false, CancellationToken.None));
     }
 
+    [Fact]
+    public async Task DueCountZeroCooldownHold_AtZeroCapResumesOnceWithoutConsumingAnAttempt()
+    {
+        var settings = _settings.LoadSettings(); settings.MaxRetries = 0; _settings.SaveSettings(settings);
+        await EnqueueAsync("zero-cap-cooldown", status: "retry_waiting");
+        await using (var db = new SqliteConnection($"Data Source={_queueDb}"))
+        {
+            await db.OpenAsync();
+            await using var command = db.CreateCommand();
+            command.CommandText = "UPDATE download_task SET retry_attempt_count = 0, retry_engine = NULL, "
+                + "retry_next_at = '2000-01-01T00:00:00Z' WHERE queue_uuid = $uuid";
+            command.Parameters.AddWithValue("$uuid", "zero-cap-cooldown");
+            await command.ExecuteNonQueryAsync();
+        }
+
+        Assert.True(await _scheduler.RunRetrySweepAsync());
+        var row = (await _repository.GetByUuidAsync("zero-cap-cooldown", CancellationToken.None))!;
+        Assert.Equal("queued", row.Status);
+        Assert.Equal(0L, await ReadCountAsync("retry_attempt_count", "zero-cap-cooldown"));
+        Assert.Null(row.RetryNextAtUtc);
+        Assert.Empty(await _repository.GetDueRetryQueueUuidsAsync(CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task ExtendingReservedRetry_AdmitsOnceWithoutIncrementingOrRescheduling()
+    {
+        var settings = _settings.LoadSettings(); settings.MaxRetries = 3; _settings.SaveSettings(settings);
+        await EnqueueAsync("extend-admission", status: "retry_waiting");
+        Assert.True(await _repository.ScheduleRetryAsync(
+            new DownloadQueueRetryRequest("extend-admission", "qobuz", "real failure", 3,
+                MinimumDelay: TimeSpan.FromSeconds(20)), CancellationToken.None));
+        Assert.True(await _scheduler.DeferRetryAsync("extend-admission", "longer cooldown",
+            DateTimeOffset.UtcNow.AddSeconds(80), CancellationToken.None));
+        Assert.Equal(1L, await ReadCountAsync("retry_attempt_count", "extend-admission"));
+        await using (var db = new SqliteConnection($"Data Source={_queueDb}"))
+        {
+            await db.OpenAsync();
+            await using var command = db.CreateCommand();
+            command.CommandText = "UPDATE download_task SET retry_next_at = '2000-01-01T00:00:00Z' WHERE queue_uuid = $uuid";
+            command.Parameters.AddWithValue("$uuid", "extend-admission");
+            await command.ExecuteNonQueryAsync();
+        }
+
+        Assert.True(await _scheduler.RunRetrySweepAsync());
+        var row = (await _repository.GetByUuidAsync("extend-admission", CancellationToken.None))!;
+        Assert.Equal("queued", row.Status);
+        Assert.Equal(1L, await ReadCountAsync("retry_attempt_count", "extend-admission"));
+        Assert.Null(row.RetryNextAtUtc);
+        Assert.Empty(await _repository.GetDueRetryQueueUuidsAsync(CancellationToken.None));
+    }
+
     private async Task<double> ReadRetrySecondsAsync(string uuid)
     {
         await using var db = new SqliteConnection($"Data Source={_queueDb}");

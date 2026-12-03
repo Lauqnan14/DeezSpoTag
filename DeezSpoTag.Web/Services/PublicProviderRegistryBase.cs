@@ -181,6 +181,24 @@ public class PublicProviderRegistryBase<TProvider> where TProvider : class
     public Task RecordFailureAsync(string providerId, string category, long responseTimeMs, CancellationToken cancellationToken)
         => UpdateDownloadOutcomeAsync(providerId, category, _options.ResolveCooldown?.Invoke(category), cancellationToken);
 
+    /// <summary>
+    /// Authoritative provider gate: an active server-advertised deadline may be extended by a
+    /// later failure but never shortened by a success or an unrelated health refresh.
+    /// </summary>
+    public async Task<bool> IsCoolingDownAsync(string providerId, CancellationToken cancellationToken)
+    {
+        await _gate.WaitAsync(cancellationToken);
+        try
+        {
+            var provider = FindProvider(await LoadNoLockAsync(cancellationToken), providerId);
+            return provider?.CooldownUntil > DateTimeOffset.UtcNow;
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
     protected virtual bool IsEnabled(TProvider provider) => provider switch
     {
         AmazonPublicProvider amazon => amazon.Enabled,
@@ -201,13 +219,23 @@ public class PublicProviderRegistryBase<TProvider> where TProvider : class
             var state = await LoadNoLockAsync(cancellationToken);
             var provider = FindProvider(state, providerId);
             if (provider is null) return;
+            var now = DateTimeOffset.UtcNow;
+            var active = provider.CooldownUntil > now ? provider.CooldownUntil : null;
             provider.FailureCategory = category;
             provider.FailureMessage = ResolveFailureMessage(category);
-            provider.CooldownUntil = cooldownUntil;
+            provider.CooldownUntil = active.HasValue && (!cooldownUntil.HasValue || cooldownUntil.Value <= active.Value)
+                ? active
+                : cooldownUntil;
+            if (string.IsNullOrWhiteSpace(category)
+                && (!provider.CooldownUntil.HasValue || provider.CooldownUntil.Value <= now))
+            {
+                provider.LastSuccessAt = now;
+            }
             await SaveNoLockAsync(state, cancellationToken);
+            var stillCooling = provider.CooldownUntil > now;
             if (string.IsNullOrWhiteSpace(category))
             {
-                await NotifyProviderRecovered(provider, ProviderHealthStatus.Online, activeCooldown: false);
+                await NotifyProviderRecovered(provider, ProviderHealthStatus.Online, stillCooling);
             }
             else
             {
@@ -321,8 +349,16 @@ public class PublicProviderRegistryBase<TProvider> where TProvider : class
         var stopwatch = Stopwatch.StartNew();
         try
         {
-            var category = await ProbeHealthEndpointAsync(healthEndpoint, ProviderHealthServiceKey(provider), cancellationToken);
+            var (category, unknown) = await ProbeHealthEndpointAsync(
+                healthEndpoint, ProviderHealthServiceKey(provider), cancellationToken);
             stopwatch.Stop();
+            if (unknown)
+            {
+                // Uncertainty is diagnostic only: no green health claim, no outage notification.
+                await UpdateHealthAsync(id, UnknownStatus, null, stopwatch.ElapsedMilliseconds, null,
+                    preserveActiveCooldown: true, cancellationToken);
+                return;
+            }
             if (category is null)
             {
                 await UpdateHealthAsync(id, ProviderHealthStatus.Online, null, stopwatch.ElapsedMilliseconds, null, preserveActiveCooldown: true, cancellationToken);
@@ -349,19 +385,38 @@ public class PublicProviderRegistryBase<TProvider> where TProvider : class
         }
     }
 
-    private async Task<string?> ProbeHealthEndpointAsync(string healthEndpoint, string? serviceKey, CancellationToken cancellationToken)
+    private async Task<(string? Category, bool Unknown)> ProbeHealthEndpointAsync(
+        string healthEndpoint, string? serviceKey, CancellationToken cancellationToken)
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(TimeSpan.FromSeconds(4));
         using var request = new HttpRequestMessage(HttpMethod.Get, healthEndpoint);
         request.Headers.Accept.ParseAdd("application/json");
         using var response = await _httpClientFactory.CreateClient().SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
-        if (response.StatusCode == HttpStatusCode.TooManyRequests) return ProviderHealthStatus.RateLimited;
+        if (response.StatusCode == HttpStatusCode.TooManyRequests) return (ProviderHealthStatus.RateLimited, false);
+        if (response.StatusCode == HttpStatusCode.Forbidden
+            || response.StatusCode == HttpStatusCode.NotFound)
+        {
+            // A forbidden/missing diagnostic endpoint says nothing about download availability.
+            return (null, true);
+        }
         if (!response.IsSuccessStatusCode)
-            return (int)response.StatusCode >= 500 ? ProviderHealthStatus.Transient : ProviderHealthStatus.Offline;
+        {
+            return ((int)response.StatusCode >= 500
+                ? ProviderHealthStatus.Transient
+                : ProviderHealthStatus.Offline, false);
+        }
         await using var stream = await response.Content.ReadAsStreamAsync(timeout.Token);
-        using var document = await JsonDocument.ParseAsync(stream, cancellationToken: timeout.Token);
-        return ProviderHealthPayloadClassifier.Classify(document.RootElement, serviceKey);
+        try
+        {
+            using var document = await JsonDocument.ParseAsync(stream, cancellationToken: timeout.Token);
+            return (ProviderHealthPayloadClassifier.ClassifyWithEvidence(
+                document.RootElement, serviceKey, out var unknown), unknown);
+        }
+        catch (JsonException)
+        {
+            return (null, true);
+        }
     }
 
     private string ResolveFailureStatus(string category)

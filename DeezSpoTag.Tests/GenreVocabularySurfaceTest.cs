@@ -57,7 +57,9 @@ public sealed class GenreVocabularySurfaceTest : IDisposable
             const source=fs.readFileSync('DeezSpoTag.Web/wwwroot/js/personal-genre.js','utf8');
             const start=source.indexOf('    function renderCompositeReview()');assert(start>=0);
             const end=source.indexOf('\n    function ',start+10);assert(end>start);
-            const fn=source.slice(start,end);
+            const functions=['renderCompositeReview','renderPicker','pickerOptions','pickerOptionHtml','linkedPickerField','bindTaxonomy','bindMaintenance','handleVocabularyTokenClick'];
+            const fn=functions.map(name=>{const begin=source.indexOf('    function '+name+'(');
+                const finish=source.indexOf('\n    function ',begin+10);return source.slice(begin,finish);}).join('\n');
             const body={innerHTML:''};
             const context={byId:(id)=>id==='pgCompositeReviewBody'?body:null,
                 escapeHtml:(value)=>String(value).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;'),
@@ -67,7 +69,9 @@ public sealed class GenreVocabularySurfaceTest : IDisposable
                 state:{compositeProposals:[
                     {signature:'unknown:novel',rawValue:'<img src=x onerror=alert(1)>',parts:[],fields:['Genre'],occurrences:2,kind:'unknown',sourceValues:[]},
                     {signature:'soul|funk',rawValue:'Soul & Funk',parts:['Soul','Funk'],fields:['Style'],occurrences:1,kind:'combined',sourceValues:[]}
-                ],taxonomy:[{id:'rnb',kind:1,name:'R&B'}]}};
+                ],taxonomy:[{id:'rnb',kind:'genre',name:'R&B'},
+                    {id:'soul',kind:'style',name:'Soul'}, {id:'scene',kind:'scene',name:'Scene'}],
+                    pickerOptionHtml:{}}};
             context.globalThis=context;vm.createContext(context);vm.runInContext(fn,context);
             context.renderCompositeReview();
             assert(body.innerHTML.includes('Needs your decision'));
@@ -78,6 +82,71 @@ public sealed class GenreVocabularySurfaceTest : IDisposable
                 assert(body.innerHTML.includes('data-pg-proposal-action="'+action+'"'),'missing action '+action);
             assert(body.innerHTML.includes('data-pg-proposal-target'),'map target selector missing');
             assert(body.innerHTML.includes('seen 2 times'),'occurrence count missing');
+            const targets=context.pickerOptions('proposal-target');
+            assert.deepEqual(Array.from(targets,x=>x.value),['rnb','soul'],'API lowercase Genre/Style targets must be available');
+            assert(body.innerHTML.includes('data-pg-picker-search="proposal-target"'),'search field missing');
+            const optionHtml=context.pickerOptionHtml('proposal-target','proposal-target',null);
+            assert(optionHtml.includes('data-pg-option-value="rnb"')&&optionHtml.includes('data-pg-option-value="soul"'));
+            assert(!optionHtml.includes('data-pg-option-value="scene"'),'nonmusical targets must be excluded');
+            context.state.taxonomy.push({id:'jazz',kind:'genre',name:'Jazz'});
+            assert(context.pickerOptionHtml('proposal-target','proposal-target',null).includes('data-pg-option-value="jazz"'),
+                'taxonomy changes must not leave the target cache stale');
+            const listeners={};
+            const target={value:''};
+            const options=[{textContent:'R&B Genre',hidden:false},{textContent:'Soul Style',hidden:false}];
+            const search={value:'',focus(){},matches:()=>true,closest:()=>menu};
+            const list={childElementCount:0,innerHTML:'',dataset:{pgOptionKey:'proposal-target'}};
+            const menu={hidden:true,querySelector:s=>s==='.pg-picker-options'?list:search,
+                querySelectorAll:()=>options};
+            const trigger={dataset:{pgPickerTrigger:'proposal-target'},textContent:'Choose an existing term…',
+                closest:s=>s==='[data-pg-picker-trigger]'||s==='.pg-picker'?s==='.pg-picker'?picker:trigger:null,
+                focus(){},matches:()=>false};
+            const picker={querySelector:s=>s==='[data-pg-proposal-target]'?target:
+                s==='[data-pg-picker-trigger]'?trigger:menu};
+            const table={addEventListener:(name,handler)=>(listeners[name]??=[]).push(handler)};
+            Object.assign(context,{
+                byId:id=>id==='pgTaxonomyTable'?table:null,
+                document:{querySelectorAll:()=>[menu]},
+                bindTokenAutocomplete(){},syncParentFieldVisibility(){},
+                apiBase:'/api/personal-genre',
+                setStatus:(message,kind)=>{context.status={message,kind};},
+                renderSettings(){},reloadTaxonomy:async()=>{},loadCompositeProposals:async()=>{},
+                requestJson:async(url,request)=>{
+                    if(request)context.submitted={url,body:JSON.parse(request.body)};
+                    return {revision:'reviewed-revision'};
+                }
+            });
+            context.state.settings={revision:'reviewed-revision'};
+            context.bindMaintenance();context.bindTaxonomy();
+            const click=async node=>{for(const handler of listeners.click)await handler({target:node,preventDefault(){}});};
+            (async()=>{
+                await click(trigger);
+                assert.equal(menu.hidden,false,'picker must open');
+                assert(list.innerHTML.includes('data-pg-option-value="soul"'),'open must populate taxonomy');
+                search.value='soul';listeners.input[0]({target:search});
+                assert.equal(options[0].hidden,true,'search hides nonmatching genre');
+                assert.equal(options[1].hidden,false,'search retains matching style');
+                const option={dataset:{pgPickerOption:'proposal-target',pgOptionValue:'soul'},textContent:'Soul Style',
+                    matches:()=>false,closest:s=>s==='[data-pg-picker-option]'?option:s==='.pg-picker'?picker:null};
+                await click(option);
+                assert.equal(target.value,'soul','selection must retain the taxonomy id');
+                assert.equal(trigger.textContent,'Soul Style','selection must be visible');
+                assert.equal(menu.hidden,true,'selection closes the picker');
+                const map={dataset:{pgProposalAction:'map',pgProposalSignature:'unknown:novel',pgProposalKind:'unknown'},
+                    matches:()=>false,parentElement:{querySelector:()=>target},
+                    closest:s=>s==='[data-pg-proposal-action]'?map:null};
+                await click(map);
+                assert.equal(context.submitted.url,'/api/personal-genre/composite-proposals/map');
+                assert.equal(context.submitted.body.targetTaxonId,'soul');
+                assert.equal(context.submitted.body.signature,'unknown:novel');
+                assert.equal(context.submitted.body.expectedRevision,'reviewed-revision');
+                context.requestJson=async()=>{throw Error('conflict');};
+                await click(map);
+                assert.equal(context.status.message,'conflict','mapping errors must be shown');
+                assert.equal(target.value,'soul','failed mapping must preserve the chosen target');
+                assert(body.innerHTML.includes('unknown:novel'),'failed mapping retains the review row');
+            })().catch(error=>{console.error(error);process.exitCode=1;});
+
             """;
         using var process = new System.Diagnostics.Process
         {

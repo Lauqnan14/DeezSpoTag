@@ -386,11 +386,63 @@ public sealed record PersonalGenreCompositeProposal(
     IReadOnlyList<string>? SourceValues = null,
     // Additive discriminator. Older rows read as combined. Unknown proposals carry
     // no split parts and use a separate signature prefix so they cannot collide.
-    string Kind = "combined")
+    string Kind = "combined",
+    // Recorded once the user approves a split. A null value means an older row or
+    // a proposal decided with a whole-term action; it is never read as "no parts".
+    IReadOnlyList<PersonalGenreComponentDecision>? ComponentDecisions = null)
 {
     public const string CombinedKind = "combined";
     public const string UnknownKind = "unknown";
     public const string BlockedStatus = "blocked";
+}
+
+/// <summary>One component shown for an independent split decision.</summary>
+/// <param name="Raw">The component exactly as it appeared inside the observed value.</param>
+/// <param name="TaxonId">Recognised taxonomy id, or null when unresolved.</param>
+/// <param name="Name">Canonical Original name when a taxonomy identity matched.</param>
+/// <param name="Kind">Genre or Style when a taxonomy identity matched.</param>
+/// <param name="MatchedBy">How the identity matched, for the review's provenance text.</param>
+/// <param name="Atomic">
+/// True when the component itself contains a configured separator but is one known
+/// term (R&amp;B): the separator belongs to the name and is not a split point.
+/// </param>
+public sealed record PersonalGenreReviewComponent(
+    string Raw,
+    string? TaxonId,
+    string? Name,
+    string? Kind,
+    string? MatchedBy,
+    bool Atomic)
+{
+    public bool Resolved => !string.IsNullOrWhiteSpace(TaxonId);
+}
+
+/// <summary>A server-computed review of one pending proposal.</summary>
+public sealed record PersonalGenreSplitReview(
+    string Signature,
+    string RawValue,
+    IReadOnlyList<PersonalGenreReviewComponent> Components,
+    bool SplitSuggested);
+
+/// <summary>
+/// The outcome chosen for one component of an approved split. Every component in
+/// the review must have exactly one decision; a missing one is an error, never an
+/// implicit drop.
+/// </summary>
+public sealed record PersonalGenreComponentDecision(
+    string Raw,
+    string Action,
+    string? TargetTaxonId = null,
+    string? Name = null,
+    string? Kind = null,
+    IReadOnlyList<string>? ParentIds = null,
+    IReadOnlyList<string>? Aliases = null,
+    IReadOnlyList<string>? Regions = null)
+{
+    public const string UseIdentity = "identity";
+    public const string Map = "map";
+    public const string Add = "add";
+    public const string Block = "block";
 }
 
 /// <summary>
@@ -417,7 +469,11 @@ public sealed record PersonalGenreSettings(
     PersonalGenreControlledVocabulary? ControlledVocabulary = null,
     bool AdvancedCompositeNormalization = false,
     IReadOnlyList<PersonalGenreSplitRule>? SplitRules = null,
-    IReadOnlyList<PersonalGenreConsolidation>? Consolidations = null)
+    IReadOnlyList<PersonalGenreConsolidation>? Consolidations = null,
+    // NULL means "never configured": the shipped split characters stay in force.
+    // An explicit list may add ":" to offer a review for values such as
+    // "World Music: Afro Beat". Only single-character entries are accepted.
+    IReadOnlyList<string>? CompositeSeparators = null)
 {
     /// <summary>
     /// The effective alias rules, falling back to the shipped defaults when a user
@@ -433,6 +489,17 @@ public sealed record PersonalGenreSettings(
     /// </summary>
     public IReadOnlyList<string> EffectiveBlockList
         => GenreTagBlockList ?? GenreTagAliasNormalizer.DefaultBlockedGenres;
+
+    /// <summary>The separators offered for split review, as single characters.</summary>
+    public IReadOnlyList<string> EffectiveCompositeSeparators
+        => CompositeSeparators ?? DefaultCompositeSeparators;
+
+    /// <summary>The shipped separators. Colon is opt-in, never a hidden default.</summary>
+    public static IReadOnlyList<string> DefaultCompositeSeparators { get; } = ["/", "\\", "&"];
+
+    /// <summary>Only these characters can ever open a split review.</summary>
+    public static IReadOnlySet<string> AllowedCompositeSeparators { get; } =
+        new HashSet<string>(["/", "\\", "&", ":"], StringComparer.Ordinal);
 
     /// <summary>
     /// Preference columns whose stored JSON could not be read. Corruption must be

@@ -141,6 +141,28 @@ public sealed class GenreSavedRuleManagementTest
     }
 
     [Fact]
+    public void SavedRuleCustomBadgeOccupiesOriginAndActionsStayInTheirColumn()
+    {
+        Run("""
+            for (const editing of [false, true]) {
+                pageMode.editing = editing;
+                renderCompositeReview();
+                const row = byId('pgCompositeReviewBody').innerHTML.match(/<tr[^>]*data-pg-saved-row="split:0"[^>]*>(.*?)<\/tr>/s)[1];
+                const cells = [...row.matchAll(/<td([^>]*)>(.*?)<\/td>/gs)];
+                assert.equal(cells.length, 5);
+                assert.match(cells[0][1], /genre-intelligence-edit-only/);
+                assert.match(cells[1][1], /colspan="5"/);
+                assert.match(cells[1][2], /Rap\/Hip-Hop/);
+                assert.doesNotMatch(cells[1][2], />Custom<|data-pg-saved-edit/);
+                assert.match(cells[2][2], />Custom<\/span>/);
+                assert.match(cells[3][1], /genre-intelligence-edit-only/);
+                assert.match(cells[4][1], /genre-intelligence-edit-only/);
+                assert.equal(cells[4][2].includes('data-pg-saved-edit'), editing);
+            }
+            """);
+    }
+
+    [Fact]
     public void DeletingASavedRulePostsTheReplacementCollection()
     {
         Run("""

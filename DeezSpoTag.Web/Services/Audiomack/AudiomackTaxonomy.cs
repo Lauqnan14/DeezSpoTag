@@ -36,6 +36,20 @@ internal static class AudiomackTaxonomy
         => !string.IsNullOrWhiteSpace(value) && value.Contains("->", StringComparison.Ordinal);
 
     /// <summary>
+    /// Bounded provider mapping for untyped display/user tags. These are the exact
+    /// mood labels Audiomack has been observed to write into a display list; other
+    /// untyped values keep their existing musical-tag handling. Equality is exact
+    /// after key normalization, so "Happy Hardcore" or "Love Songs" stay musical.
+    /// </summary>
+    private static readonly HashSet<string> UntypedObservedMoods = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "happy",
+        "love",
+        "chill",
+        "sad"
+    };
+
+    /// <summary>
     /// True when the candidate is a non-music catalog row (audiobook/podcast)
     /// with no music styles to salvage. AutoTag skips these the same way Boomplay
     /// skips unusable tracks.
@@ -91,9 +105,17 @@ internal static class AudiomackTaxonomy
         // classify remain under the taxonomy and preservation settings
         // downstream.
         var explicitMoodKeys = CollectExplicitMoodKeys(song);
+        var typedMusicalKeys = CollectAuthoritativeMusicalKeys(song);
         var styles = new List<string>();
         foreach (var value in song.Subgenres)
         {
+            // An explicitly declared mood wins for this exact label; distinct
+            // musical subgenres in the same list are preserved.
+            if (explicitMoodKeys.Contains(NormalizeKey(value)))
+            {
+                continue;
+            }
+
             AddUnique(styles, value, titleCase, allowNonMusic: false);
         }
 
@@ -101,7 +123,8 @@ internal static class AudiomackTaxonomy
         {
             foreach (var (name, type) in song.TypedTags)
             {
-                if (string.Equals(type, "subgenre", StringComparison.OrdinalIgnoreCase))
+                if (string.Equals(type, "subgenre", StringComparison.OrdinalIgnoreCase)
+                    && !explicitMoodKeys.Contains(NormalizeKey(name)))
                 {
                     AddUnique(styles, name, titleCase, allowNonMusic: false);
                 }
@@ -113,7 +136,8 @@ internal static class AudiomackTaxonomy
         {
             foreach (var value in displayTags)
             {
-                if (IsLocationTag(value) || explicitMoodKeys.Contains(NormalizeKey(value)))
+                if (IsLocationTag(value) || explicitMoodKeys.Contains(NormalizeKey(value))
+                    || ShouldInferMood(value, explicitMoodKeys, typedMusicalKeys))
                 {
                     continue;
                 }
@@ -127,7 +151,8 @@ internal static class AudiomackTaxonomy
         foreach (var value in song.UserTags)
         {
             if (IsLocationTag(value) || LooksLikeMashedLocation(value)
-                || explicitMoodKeys.Contains(NormalizeKey(value)))
+                || explicitMoodKeys.Contains(NormalizeKey(value))
+                || ShouldInferMood(value, explicitMoodKeys, typedMusicalKeys))
             {
                 continue;
             }
@@ -143,16 +168,15 @@ internal static class AudiomackTaxonomy
         bool titleCase = false)
     {
         var moods = new List<string>();
-        if (song.Moods.Count > 0)
+        var explicitMoodKeys = CollectExplicitMoodKeys(song);
+        var typedMusicalKeys = CollectAuthoritativeMusicalKeys(song);
+
+        // Authoritative sources are unioned independently: a singular Mood is not
+        // discarded just because the payload also carries a plural Moods list.
+        AddUnique(moods, song.Mood, titleCase, allowNonMusic: false);
+        foreach (var value in song.Moods)
         {
-            foreach (var value in song.Moods)
-            {
-                AddUnique(moods, value, titleCase, allowNonMusic: false);
-            }
-        }
-        else
-        {
-            AddUnique(moods, song.Mood, titleCase, allowNonMusic: false);
+            AddUnique(moods, value, titleCase, allowNonMusic: false);
         }
 
         if (song.TypedTags is { Count: > 0 })
@@ -166,6 +190,17 @@ internal static class AudiomackTaxonomy
             }
         }
 
+        // Bounded untyped inference only fills Mood. It must never make a partial
+        // detail response look authoritatively hydrated (see HasExplicitMoodEvidence).
+        var untypedTags = song.TagDisplay.Count > 0 ? song.TagDisplay : song.UserTags;
+        foreach (var value in untypedTags)
+        {
+            if (ShouldInferMood(value, explicitMoodKeys, typedMusicalKeys))
+            {
+                AddUnique(moods, value, titleCase, allowNonMusic: false);
+            }
+        }
+
         return moods;
     }
 
@@ -173,6 +208,14 @@ internal static class AudiomackTaxonomy
         => !string.IsNullOrWhiteSpace(song.Genre)
            && !IsNonMusicValue(song.Genre)
            && CollectStyles(song).Count > 0;
+
+    /// <summary>
+    /// True only when the provider declared mood evidence itself (singular Mood,
+    /// plural Moods or typed mood tags). Inferred untyped labels must never be
+    /// treated as proof that a partial response is complete.
+    /// </summary>
+    internal static bool HasExplicitMoodEvidence(AudiomackSongCandidate song)
+        => CollectExplicitMoodKeys(song).Count > 0;
 
     /// <summary>
     /// Guarded enrichment: a richer payload may only fill missing fields when it
@@ -329,6 +372,60 @@ internal static class AudiomackTaxonomy
         {
             keys.Add(key);
         }
+    }
+
+    /// <summary>
+    /// Musical labels Audiomack declared through a typed field or the subgenres
+    /// list. An explicit typed musical label outranks the same label inferred from
+    /// an untyped display/user duplicate.
+    /// </summary>
+    private static HashSet<string> CollectAuthoritativeMusicalKeys(AudiomackSongCandidate song)
+    {
+        var keys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        AddKey(keys, song.Genre);
+        foreach (var value in song.Subgenres)
+        {
+            AddKey(keys, value);
+        }
+
+        if (song.TypedTags is { Count: > 0 })
+        {
+            foreach (var (name, type) in song.TypedTags)
+            {
+                if (string.Equals(type, "subgenre", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(type, "genre", StringComparison.OrdinalIgnoreCase))
+                {
+                    AddKey(keys, name);
+                }
+            }
+        }
+
+        return keys;
+    }
+
+    private static void AddKey(HashSet<string> keys, string? value)
+    {
+        var key = NormalizeKey(value);
+        if (key.Length > 0)
+        {
+            keys.Add(key);
+        }
+    }
+
+    private static bool ShouldInferMood(
+        string? value,
+        HashSet<string> explicitMoodKeys,
+        HashSet<string> typedMusicalKeys)
+    {
+        var key = NormalizeKey(value);
+        if (key.Length == 0 || !UntypedObservedMoods.Contains(key))
+        {
+            return false;
+        }
+
+        // An explicit mood is authoritative even when the same label also appears
+        // as a typed subgenre; otherwise the typed musical label wins.
+        return explicitMoodKeys.Contains(key) || !typedMusicalKeys.Contains(key);
     }
 
     private static bool LooksLikeMashedLocation(string value)

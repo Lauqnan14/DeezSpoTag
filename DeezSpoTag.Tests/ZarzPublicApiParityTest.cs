@@ -1,0 +1,914 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Globalization;
+using System.Net;
+using System.Net.Http;
+using System.Reflection;
+using System.Text;
+using System.Text.Json;
+using System.Threading;
+using System.Threading.Tasks;
+using DeezSpoTag.Services.Download.Amazon;
+using DeezSpoTag.Services.Download.Qobuz;
+using DeezSpoTag.Services.Download.Shared;
+using DeezSpoTag.Services.Download.Tidal;
+using DeezSpoTag.Integrations.Qobuz;
+using Microsoft.Extensions.Logging.Abstractions;
+using Xunit;
+
+namespace DeezSpoTag.Tests;
+
+/// <summary>
+/// Synthetic Zarz protocol vectors derived from pinned Mornye references, independent of the
+/// C# implementation under test.
+///
+/// Reference pins (do not substitute floating main):
+/// - Mornye-Extension 0b320242f739857e9fe70117c5c6c859205fa0ba:
+///   sources/{amazon,qobuz-web,tidal-web}/manifest.json, index.js signedJSON/signedTicket and
+///   tests/{amazon_retry,amazon_resolution,qobuz_fallback,tidal_fallback,session_callback}.test.cjs.
+/// - Mornye 4907776908cbcc88063a94336c9ebc0bf5d05a0a:
+///   rust_backend/crates/extensions/src/signed_session/{protocol,coordinator,exchange,fetch,store}.rs.
+///
+/// Only protocol-shaped literals and synthetic credentials are recorded here. The pinned projects
+/// are GPL-3.0 licensed (their COPYING/NOTICE remain with the upstream projects); no upstream
+/// source code is copied into this repository.
+/// </summary>
+[Collection("DataRoot Environment")]
+public sealed class ZarzPublicApiParityTest : IDisposable
+{
+    private static readonly SemaphoreSlim EnvironmentGate = new(1, 1);
+    private readonly string _root;
+    private readonly string? _previousDataRoot;
+
+    public ZarzPublicApiParityTest()
+    {
+        EnvironmentGate.Wait();
+        _root = Path.Join(Path.GetTempPath(), "deezspotag-zarz-parity-" + Path.GetRandomFileName());
+        Directory.CreateDirectory(_root);
+        _previousDataRoot = Environment.GetEnvironmentVariable("DEEZSPOTAG_DATA_DIR");
+        Environment.SetEnvironmentVariable("DEEZSPOTAG_DATA_DIR", _root);
+    }
+
+    public void Dispose()
+    {
+        Environment.SetEnvironmentVariable("DEEZSPOTAG_DATA_DIR", _previousDataRoot);
+        try
+        {
+            if (Directory.Exists(_root))
+            {
+                Directory.Delete(_root, recursive: true);
+            }
+        }
+        catch (IOException)
+        {
+            // Best effort cleanup.
+        }
+        EnvironmentGate.Release();
+    }
+
+    private const string PinnedExtensionCommit = "0b320242f739857e9fe70117c5c6c859205fa0ba";
+    private const string PinnedHostCommit = "4907776908cbcc88063a94336c9ebc0bf5d05a0a";
+    private const string SessionId = "session-fixture-001";
+    private const string Secret = "secret-fixture-001";
+    private const string Nonce = "a1b2c3d4e5f60718293a4b5c";
+    private static readonly DateTimeOffset FixedTimestamp =
+        DateTimeOffset.Parse("2026-12-03T04:05:06.789Z", CultureInfo.InvariantCulture);
+
+    public static IEnumerable<object[]> SigningVectors()
+    {
+        const string prefix = "ZARZ-HMAC-V1\n";
+        const string tail = "\n2026-12-03T04:05:06.789Z\na1b2c3d4e5f60718293a4b5c\n" + SessionId + "\n";
+        yield return
+        [
+            "Amazon descriptor body",
+            "POST", "/dl/amazeamazeamaze", """{"asin":"B0TEST0001","codec":"flac"}""", "amzn@2.2.0",
+            "9712e652def48f6e87e6ec03602314016cea55275adf0852c48886d94595f620",
+            prefix + "POST\n/dl/amazeamazeamaze\n\n9712e652def48f6e87e6ec03602314016cea55275adf0852c48886d94595f620" + tail + "amzn@2.2.0\nextension",
+            "oZoM_MOOGckZ97i6-8DzzQABzJlgmx8Bxj4CBKiH6l4"
+        ];
+        yield return
+        [
+            "Query-bearing URL signs the escaped path only",
+            "GET", "/dl/amazeamazeamaze?region=us", "", "amzn@2.2.0",
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            prefix + "GET\n/dl/amazeamazeamaze\n\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" + tail + "amzn@2.2.0\nextension",
+            "gBZGcCQBZcUsWxjhMj5J54TUwE9ky6IKxv-R0SCihro"
+        ];
+        yield return
+        [
+            "Empty ticket body",
+            "POST", "/tickets", "", "amzn@2.2.0",
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            prefix + "POST\n/tickets\n\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" + tail + "amzn@2.2.0\nextension",
+            "5w2KaCukoB6hVgQlTw6JwubYwn4sDJBbeGzk7N-O350"
+        ];
+        yield return
+        [
+            "Unicode body is signed as UTF-8",
+            "POST", "/dl/qbz", """{"title":"Grüße","n":1}""", "qobuz-web@1.1.0",
+            "5df7f24dcff7a06142318f5f698013cf225265e597a1498aca071cabc3a85ca9",
+            prefix + "POST\n/dl/qbz\n\n5df7f24dcff7a06142318f5f698013cf225265e597a1498aca071cabc3a85ca9" + tail + "qobuz-web@1.1.0\nextension",
+            "TBt9VOBzPw5WwLXdYW0J9VrzWzJG4mVje6qmfQJF1M8"
+        ];
+        yield return
+        [
+            "Qobuz full URL descriptor body",
+            "POST", "/dl/qbz", """{"url":"https://open.qobuz.com/track/12345","id":"12345"}""", "qobuz-web@1.1.0",
+            "755496c8e096a2632f0aa97d07806d5e64b8ac6279a02419f3d093e37363854b",
+            prefix + "POST\n/dl/qbz\n\n755496c8e096a2632f0aa97d07806d5e64b8ac6279a02419f3d093e37363854b" + tail + "qobuz-web@1.1.0\nextension",
+            "u7lDishiQlCMzUSSxjd-D9JqaV4Dtgna1VNOjVxzghI"
+        ];
+        yield return
+        [
+            "Changed Tidal body changes the signature",
+            "POST", "/dl/tid", """{"id":"98765","quality":"HI_RES_LOSSLESS"}""", "tidal-web@1.1.0",
+            "6876ee4c864ca5c23f01a90fb41e449e09324a7f93d11aba82bfec993e235bea",
+            prefix + "POST\n/dl/tid\n\n6876ee4c864ca5c23f01a90fb41e449e09324a7f93d11aba82bfec993e235bea" + tail + "tidal-web@1.1.0\nextension",
+            "ryx0c5bQAdgg5pJ_VYHn1OIkUiFo4kDKG5eOLE1GAXs"
+        ];
+    }
+
+    [Theory]
+    [MemberData(nameof(SigningVectors))]
+    public void SigningVector_MatchesPinnedReference(
+        string label,
+        string method,
+        string path,
+        string body,
+        string appVersion,
+        string expectedBodyHash,
+        string expectedCanonicalText,
+        string expectedSignature)
+    {
+        Assert.False(string.IsNullOrWhiteSpace(label));
+        var vector = BuildVector(method, path, body, appVersion);
+        Assert.Equal(expectedBodyHash, vector.BodyHash);
+        Assert.Equal(expectedCanonicalText, vector.CanonicalText);
+        Assert.Equal(expectedSignature, vector.Signature);
+    }
+
+    public static IEnumerable<object[]> ResourceKeyVectors()
+    {
+        yield return ["amazeamazeamaze", "B0TEST0001", "09bd4d137c8395e3fb4ed778df12796b7998bc66081114ad9903f4d160bba549"];
+        yield return ["qbz", "https://open.qobuz.com/track/12345", "f1e5062ccbf13365f84232cecd339b8accbd10c6f9d92e9973c5e76e551e1528"];
+        yield return ["tid", "98765", "628835f69776a800d64a8d598d08c0c34c26b08512a4ed165753e20d521e7b32"];
+    }
+
+    [Theory]
+    [MemberData(nameof(ResourceKeyVectors))]
+    public void ResourceHash_UsesTheResourceActuallySentInTheDescriptorBody(
+        string prefix,
+        string resourceKey,
+        string expectedHash)
+    {
+        var method = typeof(ZarzSessionClient).GetMethod(
+            "BuildResourceHash", BindingFlags.Public | BindingFlags.Static);
+        Assert.NotNull(method);
+        var actual = method!.Invoke(null, [prefix, resourceKey]) as string;
+        Assert.Equal(expectedHash, actual);
+    }
+
+    [Fact]
+    public void AllThreeProviders_UseTheSharedSignedClientWithTheirOwnIdentity()
+    {
+        var amazon = Options(typeof(AmazonDownloadService), CreateAmazonService());
+        var qobuz = Options(typeof(QobuzDownloadService), CreateQobuzService());
+        var tidal = Options(typeof(TidalDownloadService), CreateTidalService());
+
+        Assert.Equal("amazon", amazon.Source);
+        Assert.Equal("amazeamazeamaze", amazon.ResourcePrefix);
+        Assert.Equal("amzn@2.2.0", amazon.AppVersion);
+        Assert.Equal("qobuz", qobuz.Source);
+        Assert.Equal("qbz", qobuz.ResourcePrefix);
+        Assert.Equal("qobuz-web@1.1.0", qobuz.AppVersion);
+        Assert.Equal("tidal", tidal.Source);
+        Assert.Equal("tid", tidal.ResourcePrefix);
+        Assert.Equal("tidal-web@1.1.0", tidal.AppVersion);
+        Assert.Equal("/dl/tid", tidal.DownloadPath);
+        Assert.Equal("https://api.zarz.moe/v2", tidal.BaseUrl);
+        Assert.All(new[] { amazon, qobuz, tidal }, options =>
+            Assert.Equal("https://api.zarz.moe/v2", options.BaseUrl));
+    }
+
+    [Theory]
+    [InlineData(0, false, false)]
+    [InlineData(30, true, true)]
+    [InlineData(3600 - 1, true, true)]
+    [InlineData(3600, true, true)]
+    public void SessionExpiry_UsesServerBoundaryAndPreservesUnknownExpiry(
+        int secondsFromExpiry,
+        bool expectedUsable,
+        bool expectedNeedsRefresh)
+    {
+        var now = FixedTimestamp;
+        var session = new ZarzSignedSession
+        {
+            SessionId = SessionId,
+            SessionSecret = Secret,
+            ExpiresAt = now.AddSeconds(secondsFromExpiry)
+        };
+        Assert.Equal(expectedUsable, Invoke(session, "IsUsableAt", now));
+        Assert.Equal(expectedNeedsRefresh, Invoke(session, "NeedsRefreshAt", now));
+    }
+
+    [Fact]
+    public void SessionExpiry_UnknownExpiryIsUsableWithoutAnInventedDeadline()
+    {
+        var now = FixedTimestamp;
+        var unknown = new ZarzSignedSession { SessionId = SessionId, SessionSecret = Secret };
+        Assert.True(Invoke(unknown, "IsUsableAt", now));
+        Assert.False(Invoke(unknown, "NeedsRefreshAt", now));
+
+        var blocked = new ZarzSignedSession
+        {
+            SessionId = SessionId,
+            SessionSecret = Secret,
+            Generation = 4,
+            BlockedGeneration = 4
+        };
+        Assert.False(Invoke(blocked, "IsUsableAt", now));
+        Assert.False(Invoke(new ZarzSignedSession(), "IsUsableAt", now));
+    }
+
+    [Theory]
+    [InlineData(401, "SESSION_INVALID", "gateway", "bootstrap_session", ZarzResponseDisposition.SessionInvalid)]
+    [InlineData(428, "VERIFY_REQUIRED", "gateway", "verify", ZarzResponseDisposition.VerificationRequired)]
+    [InlineData(403, "REQUEST_AUTH_INVALID", "gateway", "", ZarzResponseDisposition.RequestAuthenticationInvalid)]
+    [InlineData(401, "SESSION_INVALID", "provider", "bootstrap_session", ZarzResponseDisposition.None)]
+    [InlineData(403, "REQUEST_AUTH_INVALID", "gateway", "verify", ZarzResponseDisposition.None)]
+    [InlineData(503, "PROVIDER_UNAVAILABLE", "provider", "", ZarzResponseDisposition.None)]
+    public void CanonicalGatewayContract_RequiresExactStatusOriginCodeAndAction(
+        int status,
+        string code,
+        string origin,
+        string action,
+        ZarzResponseDisposition expected)
+    {
+        var method = typeof(ZarzSignedSessionCoordinator).GetMethod(
+            "Classify", BindingFlags.NonPublic | BindingFlags.Static);
+        Assert.NotNull(method);
+        var result = method!.Invoke(null, [
+            (HttpStatusCode)status,
+            new ZarzErrorContract { Code = code, Origin = origin, Action = action }
+        ]);
+        Assert.Equal(expected, result);
+    }
+
+    [Fact]
+    public void RetryAfter_ParsesNumericSecondsAndHttpDate()
+    {
+        var numeric = new HttpResponseMessage(HttpStatusCode.TooManyRequests);
+        numeric.Headers.TryAddWithoutValidation("Retry-After", " 42 ");
+        Assert.Equal(42, ZarzSignedSessionContract.ReadRetryAfterSeconds(numeric, null));
+
+        var date = new HttpResponseMessage(HttpStatusCode.TooManyRequests);
+        var value = DateTimeOffset.UtcNow.AddSeconds(75).ToString("R", CultureInfo.InvariantCulture);
+        date.Headers.TryAddWithoutValidation("Retry-After", value);
+        Assert.Equal(75, ZarzSignedSessionContract.ReadRetryAfterSeconds(date, null));
+
+        var bodyOnly = ZarzSignedSessionContract.ReadRetryAfterSeconds(
+            null, """{"error":"slow","retry_after_seconds":19}""");
+        Assert.Equal(19, bodyOnly);
+    }
+
+    [Fact]
+    public void MalformedNestedContract_DoesNotBecomeAGatewayAction()
+    {
+        var parse = typeof(ZarzSignedSessionCoordinator).GetMethod(
+            "ParseContract", BindingFlags.NonPublic | BindingFlags.Static);
+        Assert.NotNull(parse);
+        var nested = """{"error":{"code":"SESSION_INVALID","origin":"gateway","action":"bootstrap_session"}}""";
+        var contract = Assert.IsType<ZarzErrorContract>(parse!.Invoke(null, [nested]));
+        Assert.Equal(string.Empty, contract.Code);
+        Assert.Equal(string.Empty, contract.Origin);
+    }
+
+    [Fact]
+    public void ReferencePins_RemainExplicit()
+    {
+        Assert.Equal(40, PinnedExtensionCommit.Length);
+        Assert.Equal(40, PinnedHostCommit.Length);
+        Assert.Contains("0b320242", PinnedExtensionCommit, StringComparison.Ordinal);
+        Assert.Contains("49077769", PinnedHostCommit, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("poll_existing", 1, "ticket-owned")]
+    [InlineData("new_ticket", 2, "ticket-second")]
+    public async Task TicketLoop_RetainsOrRenewsTheTicketStrictlyByMode(
+        string retryMode, int expectedTickets, string secondTicket)
+    {
+        var bodies = new Queue<string>([
+            """{"error":"retry","origin":"provider","code":"PROVIDER_BUSY","retryable":true,"retry_mode":"poll_existing"}""".Replace("poll_existing", retryMode),
+            """{}"""
+        ]);
+        var sent = new List<string>();
+        var delays = new List<TimeSpan>();
+        Func<string, CancellationToken, Task<HttpResponseMessage>> send = (ticket, _) =>
+        {
+            sent.Add(ticket);
+            return Task.FromResult(new HttpResponseMessage(
+                sent.Count == 1 ? HttpStatusCode.TooManyRequests : HttpStatusCode.OK)
+            { Content = new StringContent(bodies.Dequeue()) });
+        };
+
+        using var response = await InvokeTicketLoopAsync(send, delays);
+
+        Assert.True(response.IsSuccessStatusCode);
+        Assert.Equal(2, sent.Count);
+        Assert.Equal(expectedTickets, sent.Distinct().Count());
+        Assert.Equal("ticket-owned", sent[0]);
+        Assert.Equal(secondTicket, sent[1]);
+        Assert.Single(delays);
+        Assert.True(delays[0] >= TimeSpan.FromMilliseconds(250));
+        Assert.True(delays[0] < TimeSpan.FromMilliseconds(4000 + 1000));
+    }
+
+    [Fact]
+    public async Task SameOperation_IsOwnedByTheSignedClientAndNotRetriedByTheTicketLoop()
+    {
+        var sends = 0;
+        Func<string, CancellationToken, Task<HttpResponseMessage>> send = (_, _) =>
+        {
+            sends++;
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.ServiceUnavailable)
+            {
+                Content = new StringContent("""{"origin":"provider","code":"PROVIDER_UNAVAILABLE","retryable":true,"retry_mode":"same_operation"}""")
+            });
+        };
+
+        using var response = await InvokeTicketLoopAsync(send, []);
+
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
+        Assert.Equal(1, sends);
+    }
+
+    [Fact]
+    public async Task TerminalContract_DoesNotRetryAndDoesNotBecomeAProviderOutage()
+    {
+        var sends = 0;
+        Func<string, CancellationToken, Task<HttpResponseMessage>> send = (_, _) =>
+        {
+            sends++;
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound)
+            {
+                Content = new StringContent("""{"origin":"provider","code":"TRACK_NOT_FOUND","retryable":false,"retry_mode":"none"}""")
+            });
+        };
+
+        using var response = await InvokeTicketLoopAsync(send, []);
+
+        Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
+        Assert.Equal(1, sends);
+    }
+
+    [Fact]
+    public async Task LongAdvertisedWait_DefersWithoutSendingBeforeTheAuthoritativeTime()
+    {
+        var sends = 0;
+        Func<string, CancellationToken, Task<HttpResponseMessage>> send = (_, _) =>
+        {
+            sends++;
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.TooManyRequests)
+            {
+                Content = new StringContent("""{"origin":"gateway","code":"RATE_LIMITED","retryable":true,"retry_mode":"poll_existing","retry_after_seconds":120}""")
+            });
+        };
+
+        var error = await Assert.ThrowsAsync<TimeoutException>(async () => await InvokeTicketLoopAsync(send, []));
+
+        Assert.Equal(1, sends);
+        var contract = DeezSpoTag.Services.Download.Fallback.FallbackFailureClassifier.GetZarzErrorContract(error);
+        Assert.NotNull(contract);
+        Assert.Equal(120, contract!.RetryAfterSeconds);
+        Assert.NotNull(DeezSpoTag.Services.Download.Fallback.FallbackFailureClassifier.GetRetryAfterUtc(error));
+    }
+
+    [Fact]
+    public async Task CancellationBeforeRequestAndDuringDeferral_DoesNotBecomeAnAbsenceVerdict()
+    {
+        using var canceled = new CancellationTokenSource();
+        canceled.Cancel();
+        var sends = 0;
+        Func<string, CancellationToken, Task<HttpResponseMessage>> send = (_, _) =>
+        {
+            sends++;
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK));
+        };
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
+            await InvokeTicketLoopAsync(send, [], canceled.Token));
+        Assert.Equal(0, sends);
+
+        using var during = new CancellationTokenSource();
+        var secondSends = 0;
+        Func<string, CancellationToken, Task<HttpResponseMessage>> secondSend = (_, _) =>
+        {
+            secondSends++;
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.TooManyRequests)
+            {
+                Content = new StringContent("""{"origin":"provider","code":"BUSY","retryable":true,"retry_mode":"poll_existing"}""")
+            });
+        };
+        var delays = new List<TimeSpan>();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
+            await InvokeTicketLoopAsync(secondSend, delays, during.Token, delayWork: (_, _) =>
+            {
+                during.Cancel();
+                return Task.CompletedTask;
+            }));
+        Assert.Equal(1, secondSends);
+    }
+
+    [Fact]
+    public async Task TicketLoop_StopsAfterFiveTotalAttempts()
+    {
+        var sends = 0;
+        Func<string, CancellationToken, Task<HttpResponseMessage>> send = (_, _) =>
+        {
+            sends++;
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.ServiceUnavailable)
+            {
+                Content = new StringContent("""{"origin":"provider","code":"BUSY","retryable":true,"retry_mode":"new_ticket"}""")
+            });
+        };
+
+        using var response = await InvokeTicketLoopAsync(send, []);
+
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
+        Assert.Equal(5, sends);
+    }
+
+    [Theory]
+    [InlineData(true, false, true, 0, true)]
+    [InlineData(false, false, true, 0, false)]
+    [InlineData(true, true, false, 0, false)]
+    [InlineData(true, true, true, 0, true)]
+    [InlineData(true, false, true, 60, false)]
+    [InlineData(true, false, true, -60, true)]
+    public void PublicRouteEligibility_UsesSessionAndAuthoritativeDeadlineOnly(
+        bool enabled, bool requiresVerification, bool sessionUsable, int retrySeconds, bool expected)
+    {
+        var now = DateTimeOffset.UtcNow;
+        Assert.Equal(expected, ZarzSignedSessionContract.IsPublicRouteEligible(
+            enabled, requiresVerification, sessionUsable,
+            retrySeconds == 0 ? null : now.AddSeconds(retrySeconds), now));
+    }
+
+    [Theory]
+    [InlineData("amazon")]
+    [InlineData("qobuz")]
+    [InlineData("tidal")]
+    public async Task SessionStatus_ReportsCurrentLocalStateWithoutMintingRequests(string provider)
+    {
+        var client = ClientFor(provider, new RecordingHandler(_ =>
+            throw new InvalidOperationException("status must not send a request")));
+        var status = await client.GetStatusAsync(CancellationToken.None);
+        Assert.False(status.Authenticated);
+        Assert.Equal("missing", status.Status);
+        Assert.Null(status.ExpiresAtUtc);
+
+        var expired = new ZarzSignedSession
+        {
+            InstallId = "install-fixture", SessionId = SessionId, SessionSecret = Secret,
+            ExpiresAt = DateTimeOffset.UtcNow.AddMinutes(-1)
+        };
+        Seed(provider, expired);
+        status = await client.GetStatusAsync(CancellationToken.None);
+        Assert.Equal("expired", status.Status);
+
+        expired.ExpiresAt = null;
+        expired.Generation = 2;
+        expired.BlockedGeneration = 2;
+        Seed(provider, expired);
+        status = await client.GetStatusAsync(CancellationToken.None);
+        Assert.Equal("verification_required", status.Status);
+
+        expired.BlockedGeneration = null;
+        Seed(provider, expired);
+        status = await client.GetStatusAsync(CancellationToken.None);
+        Assert.Equal("verified", status.Status);
+        Assert.True(status.Authenticated);
+        Assert.Null(status.ExpiresAtUtc);
+    }
+
+    [Fact]
+    public async Task GatewayInvalidation_IsScopedToOneProviderAndLeavesOtherSessionsUsable()
+    {
+        var coordinator = new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance);
+        foreach (var provider in new[] { "amazon", "qobuz", "tidal" })
+        {
+            var path = Path.Join(_root, provider, "zarz-signed-session.json");
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            await File.WriteAllTextAsync(path, JsonSerializer.Serialize(new ZarzSignedSession
+            {
+                InstallId = "install-fixture",
+                SessionId = "session-" + provider,
+                SessionSecret = "secret-fixture",
+                ExpiresAt = DateTimeOffset.UtcNow.AddHours(2)
+            }));
+        }
+        var amazon = new ZarzSignedSession
+        {
+            InstallId = "install-fixture", SessionId = "session-amazon",
+            SessionSecret = "secret-fixture", ExpiresAt = DateTimeOffset.UtcNow.AddHours(2)
+        };
+        var disposition = await coordinator.ProcessResponseAsync(
+            "amazon", amazon, HttpStatusCode.Unauthorized,
+            """{"origin":"gateway","code":"SESSION_INVALID","action":"bootstrap_session"}""",
+            CancellationToken.None);
+
+        Assert.Equal(ZarzResponseDisposition.SessionInvalid, disposition);
+        Assert.False(await coordinator.HasUsableSessionAsync("amazon", CancellationToken.None));
+        Assert.True(await coordinator.HasUsableSessionAsync("qobuz", CancellationToken.None));
+        Assert.True(await coordinator.HasUsableSessionAsync("tidal", CancellationToken.None));
+    }
+
+    public static IEnumerable<object[]> ProviderWireIdentities()
+    {
+        yield return ["amazon", "Amazon", "amzn@2.2.0", "/dl/amazeamazeamaze", "amazeamazeamaze", "B0TEST0001",
+            "09bd4d137c8395e3fb4ed778df12796b7998bc66081114ad9903f4d160bba549"];
+        yield return ["qobuz", "Qobuz", "qobuz-web@1.1.0", "/dl/qbz", "qbz", "https://open.qobuz.com/track/12345",
+            "f1e5062ccbf13365f84232cecd339b8accbd10c6f9d92e9973c5e76e551e1528"];
+        yield return ["tidal", "Tidal", "tidal-web@1.1.0", "/dl/tid", "tid", "98765",
+            "628835f69776a800d64a8d598d08c0c34c26b08512a4ed165753e20d521e7b32"];
+    }
+
+    [Theory]
+    [MemberData(nameof(ProviderWireIdentities))]
+    public async Task TicketAndDescriptor_UseTheSameResourceHashAndIdentity(
+        string provider, string name, string appVersion, string path, string prefix, string resourceKey, string expectedHash)
+    {
+        var handler = new RecordingHandler(request =>
+            request.RequestUri!.AbsolutePath.EndsWith("/tickets", StringComparison.Ordinal)
+                ? new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""{"ticket_id":"fixture-ticket"}""") }
+                : new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""{}""") });
+        var client = ClientFor(provider, handler);
+        Seed(provider, new ZarzSignedSession
+        {
+            InstallId = "install-fixture",
+            SessionId = SessionId,
+            SessionSecret = Secret,
+            ExpiresAt = DateTimeOffset.UtcNow.AddHours(2)
+        });
+
+        var ticket = await client.RequestTicketAsync(resourceKey, CancellationToken.None);
+        using var descriptor = await client.SendSignedRequestAsync(
+            HttpMethod.Post, path, Encoding.UTF8.GetBytes("{}"),
+            new Dictionary<string, string> { ["X-Zarz-Ticket"] = ticket }, CancellationToken.None);
+
+        Assert.Equal("fixture-ticket", ticket);
+        var ticketRequest = Assert.Single(handler.Requests.Where(r => r.Path.EndsWith("/tickets", StringComparison.Ordinal)));
+        var ticketBody = JsonDocument.Parse(ticketRequest.Body).RootElement;
+        Assert.Equal(prefix, ticketBody.GetProperty("provider").GetString());
+        Assert.Equal("download_ticket", ticketBody.GetProperty("capability").GetString());
+        Assert.Equal(expectedHash, ticketBody.GetProperty("resource_hash").GetString());
+
+        var media = handler.Requests.First(r => r.Path.EndsWith(path, StringComparison.Ordinal));
+        Assert.Equal("fixture-ticket", media.Headers["X-Zarz-Ticket"]);
+        Assert.Equal(appVersion, media.Headers["X-Zarz-App-Version"]);
+        Assert.Equal("extension", media.Headers["X-Zarz-Platform"]);
+        Assert.False(string.IsNullOrWhiteSpace(media.Headers["X-Zarz-Signature"]));
+        Assert.Equal(appVersion, handler.Requests[0].Headers["X-Zarz-App-Version"]);
+        Assert.Equal(name, OptionsFor(provider).ProviderName);
+    }
+
+    [Theory]
+    [InlineData("amazon", HttpStatusCode.Unauthorized, """{"origin":"gateway","code":"SESSION_INVALID","action":"bootstrap_session"}""")]
+    [InlineData("qobuz", HttpStatusCode.PreconditionRequired, """{"origin":"gateway","code":"VERIFY_REQUIRED","action":"verify"}""")]
+    [InlineData("tidal", HttpStatusCode.Unauthorized, """{"origin":"gateway","code":"SESSION_INVALID","action":"bootstrap_session"}""")]
+    public async Task CanonicalGatewayActions_DriveExactlyOneSessionTransition(
+        string provider, HttpStatusCode status, string contractBody)
+    {
+        var mediaCalls = 0;
+        var bootstrapCalls = 0;
+        var handler = new RecordingHandler(request =>
+        {
+            if (request.RequestUri!.AbsolutePath.EndsWith("/bootstrap", StringComparison.Ordinal))
+            {
+                bootstrapCalls++;
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""{"session_id":"session-new","session_secret":"secret-new","expires_at":"2099-01-01T00:00:00Z","auth_url":"https://auth.example.test/challenge"}""")
+                };
+            }
+            mediaCalls++;
+            return mediaCalls == 1
+                ? new HttpResponseMessage(status) { Content = new StringContent(contractBody) }
+                : new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""{}""") };
+        });
+        var client = ClientFor(provider, handler);
+        Seed(provider, new ZarzSignedSession
+        {
+            InstallId = "install-fixture",
+            SessionId = SessionId,
+            SessionSecret = Secret,
+            ExpiresAt = DateTimeOffset.UtcNow.AddHours(2)
+        });
+
+        if (status == HttpStatusCode.Unauthorized)
+        {
+            using var response = await client.SendSignedRequestAsync(
+                HttpMethod.Post, "/dl/test", Encoding.UTF8.GetBytes("{}"), null, CancellationToken.None);
+            Assert.True(response.IsSuccessStatusCode);
+            Assert.Equal(1, bootstrapCalls);
+        }
+        else
+        {
+            await Assert.ThrowsAsync<InvalidOperationException>(async () => await client.SendSignedRequestAsync(
+                HttpMethod.Post, "/dl/test", Encoding.UTF8.GetBytes("{}"), null, CancellationToken.None));
+            Assert.Equal(0, bootstrapCalls);
+        }
+        Assert.Equal(status == HttpStatusCode.Unauthorized ? 2 : 1, mediaCalls);
+    }
+
+    [Theory]
+    [MemberData(nameof(Providers))]
+    public async Task Provider503SameOperation_IsRetriedAtMostTwiceWithTheSameTicket(string provider)
+    {
+        var calls = 0;
+        var handler = new RecordingHandler(request =>
+        {
+            calls++;
+            return calls <= 2
+                ? new HttpResponseMessage(HttpStatusCode.ServiceUnavailable)
+                {
+                    Content = new StringContent("""{"origin":"provider","code":"PROVIDER_UNAVAILABLE","retryable":true,"retry_mode":"same_operation","retry_after_seconds":1}""")
+                }
+                : new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""{}""") };
+        });
+        var client = ClientFor(provider, handler);
+        Seed(provider, new ZarzSignedSession
+        {
+            InstallId = "install-fixture",
+            SessionId = SessionId,
+            SessionSecret = Secret,
+            ExpiresAt = DateTimeOffset.UtcNow.AddHours(2)
+        });
+
+        using var response = await client.SendSignedRequestAsync(
+            HttpMethod.Post, "/dl/test", Encoding.UTF8.GetBytes("""{"id":"1"}"""),
+            new Dictionary<string, string> { ["X-Zarz-Ticket"] = "ticket-owned" }, CancellationToken.None);
+
+        Assert.True(response.IsSuccessStatusCode);
+        Assert.Equal(3, calls);
+        Assert.All(handler.Requests, request =>
+        {
+            Assert.Equal("ticket-owned", request.Headers["X-Zarz-Ticket"]);
+            Assert.Equal("""{"id":"1"}""", request.Body);
+        });
+        Assert.Equal(3, handler.Requests.Select(r => r.Headers["X-Zarz-Nonce"]).Distinct().Count());
+    }
+
+    [Theory]
+    [MemberData(nameof(Providers))]
+    public async Task TicketFailure_PreservesTheOriginalStructuredContract(string provider)
+    {
+        const string body = """{"error":"slow down","origin":"gateway","code":"RATE_LIMITED","retryable":true,"retry_mode":"new_ticket","retry_after_seconds":17}""";
+        var handler = new RecordingHandler(_ => new HttpResponseMessage(HttpStatusCode.TooManyRequests)
+        {
+            Content = new StringContent(body)
+        });
+        var client = ClientFor(provider, handler);
+        Seed(provider, new ZarzSignedSession
+        {
+            InstallId = "install-fixture", SessionId = SessionId, SessionSecret = Secret,
+            ExpiresAt = DateTimeOffset.UtcNow.AddHours(2)
+        });
+
+        var failure = await Assert.ThrowsAsync<HttpRequestException>(async () =>
+            await client.RequestTicketAsync("resource", CancellationToken.None));
+
+        var contract = DeezSpoTag.Services.Download.Fallback.FallbackFailureClassifier.GetZarzErrorContract(failure);
+        Assert.NotNull(contract);
+        Assert.Equal("RATE_LIMITED", contract!.Code);
+        Assert.Equal("new_ticket", contract.RetryMode);
+        Assert.Equal(17, contract.RetryAfterSeconds);
+        Assert.Equal(429, DeezSpoTag.Services.Download.Fallback.FallbackFailureClassifier.GetHttpStatusCode(failure));
+        Assert.NotNull(DeezSpoTag.Services.Download.Fallback.FallbackFailureClassifier.GetRetryAfterUtc(failure));
+        Assert.Single(handler.Requests);
+    }
+
+    [Theory]
+    [MemberData(nameof(Providers))]
+    public async Task GrantExchange_RejectsMissingFieldsButAllowsUnknownExpiry(string provider)
+    {
+        var exchangeResponses = new Queue<string>([
+            """{"session_id":"","session_secret":"secret","expires_at":"2099-01-01T00:00:00Z"}""",
+            """{"session_id":"session-new","session_secret":"secret-new","expires_at":"not-a-date"}"""
+        ]);
+        var handler = new RecordingHandler(_ => new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{}") });
+        var options = OptionsFor(provider, (_, _, _, _, _, _, _) =>
+            Task.FromResult(exchangeResponses.Dequeue()));
+        var client = new ZarzSessionClient(options, () => new HttpClient(handler),
+            new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance));
+        var blocked = new ZarzSignedSession
+        {
+            InstallId = "install-fixture", SessionId = SessionId, SessionSecret = Secret,
+            ExpiresAt = DateTimeOffset.UtcNow.AddHours(2), Generation = 2, BlockedGeneration = 2
+        };
+        Seed(provider, blocked);
+
+        await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+            await client.CompleteVerificationAsync("grant-synthetic", CancellationToken.None));
+        Assert.Equal(SessionId, ReadSession(provider)!.SessionId);
+
+        await client.CompleteVerificationAsync("grant-synthetic-2", CancellationToken.None);
+        var persisted = ReadSession(provider)!;
+        Assert.Equal("session-new", persisted.SessionId);
+        Assert.Null(persisted.ExpiresAt);
+        Assert.True(persisted.IsUsableAt(DateTimeOffset.UtcNow));
+    }
+
+    [Theory]
+    [MemberData(nameof(Providers))]
+    public async Task RefreshStage_DoesNotRecurseIntoAnotherRefresh(string provider)
+    {
+        var handler = new RecordingHandler(request =>
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            if (path.EndsWith("/session/refresh", StringComparison.Ordinal))
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""{"session_id":"session-refreshed","session_secret":"secret-refreshed","expires_at":"2099-01-01T00:00:00Z"}""")
+                };
+            }
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""{}""") };
+        });
+        var client = ClientFor(provider, handler);
+        Seed(provider, new ZarzSignedSession
+        {
+            InstallId = "install-fixture", SessionId = SessionId, SessionSecret = Secret,
+            ExpiresAt = DateTimeOffset.UtcNow.AddMinutes(30)
+        });
+
+        using var response = await client.SendSignedRequestAsync(
+            HttpMethod.Post, "/dl/test", Encoding.UTF8.GetBytes("{}"), null, CancellationToken.None);
+
+        Assert.True(response.IsSuccessStatusCode);
+        Assert.Equal(1, handler.Requests.Count(r => r.Path.EndsWith("/session/refresh", StringComparison.Ordinal)));
+        Assert.Equal(1, handler.Requests.Count(r => r.Path.EndsWith("/dl/test", StringComparison.Ordinal)));
+    }
+
+    private static async Task<HttpResponseMessage> InvokeTicketLoopAsync(
+        Func<string, CancellationToken, Task<HttpResponseMessage>> send,
+        List<TimeSpan> delays,
+        CancellationToken cancellationToken = default,
+        Func<TimeSpan, CancellationToken, Task>? delayWork = null)
+    {
+        var issued = 0;
+        Func<CancellationToken, Task<string>> issue = _ =>
+        {
+            issued++;
+            return Task.FromResult(issued == 1 ? "ticket-owned" : "ticket-second");
+        };
+        var method = typeof(ZarzSignedSessionContract)
+            .GetMethods(BindingFlags.NonPublic | BindingFlags.Static)
+            .Single(candidate => candidate.Name == "SendTicketedDownloadWithinBudgetAsync"
+                && candidate.GetParameters().Length == 6);
+        var delay = (Func<TimeSpan, CancellationToken, Task>)((value, token) =>
+        {
+            delays.Add(value);
+            return delayWork is null ? Task.CompletedTask : delayWork(value, token);
+        });
+        var task = (Task<HttpResponseMessage>)method.Invoke(null, [
+            issue, send, TimeSpan.FromSeconds(60), cancellationToken,
+            new FakeClock(DateTimeOffset.UtcNow), delay
+        ])!;
+        return await task;
+    }
+
+    private sealed class FakeClock(DateTimeOffset utcNow) : TimeProvider
+    {
+        public override DateTimeOffset GetUtcNow() => utcNow;
+    }
+
+    private sealed record RecordedRequest(string Path, string Body, IReadOnlyDictionary<string, string> Headers);
+
+    private sealed class RecordingHandler(Func<HttpRequestMessage, HttpResponseMessage> responder) : HttpMessageHandler
+    {
+        public List<RecordedRequest> Requests { get; } = [];
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            var body = request.Content is null ? string.Empty : await request.Content.ReadAsStringAsync(cancellationToken);
+            var headers = request.Headers.ToDictionary(
+                pair => pair.Key,
+                pair => string.Join(",", pair.Value),
+                StringComparer.OrdinalIgnoreCase);
+            Requests.Add(new(request.RequestUri!.AbsolutePath, body, headers));
+            return responder(request);
+        }
+    }
+
+    private ZarzSessionClient ClientFor(
+        string provider,
+        HttpMessageHandler handler,
+        Func<HttpClient, Uri, string, string, string, string, CancellationToken, Task<string>>? exchange = null)
+        => new(OptionsFor(provider, exchange), () => new HttpClient(handler),
+            new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance));
+
+    private static ZarzSessionClientOptions OptionsFor(
+        string provider,
+        Func<HttpClient, Uri, string, string, string, string, CancellationToken, Task<string>>? exchange = null)
+    {
+        var identity = ProviderWireIdentities()
+            .First(row => string.Equals((string)row[0], provider, StringComparison.Ordinal));
+        return new ZarzSessionClientOptions(
+            provider, (string)identity[1], (string)identity[2], "https://api.zarz.moe/v2",
+            (string)identity[3], (string)identity[4],
+            ZarzSignedSessionContract.BuildBootstrapQuery,
+            ZarzSignedSessionContract.ResolveVerificationUrl,
+            exchange ?? ZarzSignedSessionContract.ExchangeGrantAsync,
+            ZarzSignedSessionContract.RefreshPath);
+    }
+
+    private void Seed(string provider, ZarzSignedSession session)
+    {
+        var path = Path.Join(_root, provider, "zarz-signed-session.json");
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        File.WriteAllText(path, JsonSerializer.Serialize(session));
+    }
+
+    private ZarzSignedSession? ReadSession(string provider)
+    {
+        var path = Path.Join(_root, provider, "zarz-signed-session.json");
+        return File.Exists(path) ? JsonSerializer.Deserialize<ZarzSignedSession>(File.ReadAllText(path)) : null;
+    }
+
+    public static IEnumerable<object[]> Providers()
+    {
+        yield return ["amazon"];
+        yield return ["qobuz"];
+        yield return ["tidal"];
+    }
+
+    private static (string BodyHash, string CanonicalText, string Signature) BuildVector(
+        string method,
+        string path,
+        string body,
+        string appVersion)
+    {
+        var build = typeof(ZarzSessionClient).GetMethod(
+            "BuildSignedVector", BindingFlags.Public | BindingFlags.Static);
+        Assert.NotNull(build);
+        var result = build!.Invoke(null, [
+            SessionId, Secret, appVersion, new HttpMethod(method), path,
+            Encoding.UTF8.GetBytes(body), FixedTimestamp, Nonce
+        ]);
+        Assert.NotNull(result);
+        var type = result!.GetType();
+        return (
+            (string)type.GetProperty("BodyHash")!.GetValue(result)!,
+            (string)type.GetProperty("CanonicalText")!.GetValue(result)!,
+            (string)type.GetProperty("Signature")!.GetValue(result)!);
+    }
+
+    private static bool Invoke(ZarzSignedSession session, string name, DateTimeOffset now)
+    {
+        var method = typeof(ZarzSignedSession).GetMethod(name, BindingFlags.Public | BindingFlags.Instance);
+        Assert.NotNull(method);
+        return Assert.IsType<bool>(method!.Invoke(session, [now]));
+    }
+
+    private static ZarzSessionClientOptions Options(Type serviceType, object service)
+    {
+        var field = serviceType.GetField("_zarz", BindingFlags.Instance | BindingFlags.NonPublic);
+        Assert.NotNull(field);
+        return Assert.IsType<ZarzSessionClient>(field!.GetValue(service)).Options;
+    }
+
+    private static AmazonDownloadService CreateAmazonService()
+        => new(NullLogger<AmazonDownloadService>.Instance, null!,
+            new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance), null);
+
+    private static QobuzDownloadService CreateQobuzService()
+        => new(NullLogger<QobuzDownloadService>.Instance,
+            Microsoft.Extensions.Options.Options.Create(new QobuzApiConfig()),
+            null!, new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance),
+            new StubQobuzProviderRegistry());
+
+    private static TidalDownloadService CreateTidalService()
+        => new(NullLogger<TidalDownloadService>.Instance, null!, null!,
+            new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance));
+
+    private sealed class StubQobuzProviderRegistry : IQobuzPublicProviderRegistry
+    {
+        public Task<IReadOnlyList<QobuzPublicProvider>> GetProvidersAsync(CancellationToken cancellationToken)
+            => Task.FromResult<IReadOnlyList<QobuzPublicProvider>>(Array.Empty<QobuzPublicProvider>());
+
+        public Task<IReadOnlyList<QobuzPublicProvider>> CheckEnabledProvidersAsync(CancellationToken cancellationToken)
+            => GetProvidersAsync(cancellationToken);
+
+        public Task<QobuzPublicProvider?> SetEnabledAsync(string providerId, bool enabled, CancellationToken cancellationToken)
+            => Task.FromResult<QobuzPublicProvider?>(null);
+
+        public Task RecordSuccessAsync(string providerId, long responseTimeMs, CancellationToken cancellationToken)
+            => Task.CompletedTask;
+
+        public Task RecordFailureAsync(string providerId, string category, long responseTimeMs, DateTimeOffset? cooldownUntil, CancellationToken cancellationToken)
+            => Task.CompletedTask;
+    }
+}

@@ -11,6 +11,7 @@ using DeezSpoTag.Integrations.Qobuz;
 using DeezSpoTag.Services.Download.Amazon;
 using DeezSpoTag.Services.Download.Qobuz;
 using DeezSpoTag.Services.Download.Shared;
+using DeezSpoTag.Services.Download.Tidal;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using Xunit;
@@ -65,6 +66,26 @@ public sealed class ZarzSessionClientSharedTest
         Assert.Equal("qbz", qobuz.ResourcePrefix);
         Assert.Equal("Qobuz", qobuz.ProviderName);
         Assert.Equal(amazon.BaseUrl, qobuz.BaseUrl);
+    }
+
+    [Fact]
+    public void AllThreeProviders_UseTheSharedSignedClientWithRetainedIdentities()
+    {
+        var amazon = CreateClient(typeof(AmazonDownloadService), CreateAmazonService());
+        var qobuz = CreateClient(typeof(QobuzDownloadService), CreateQobuzService());
+        var tidalField = typeof(TidalDownloadService).GetField("_zarz", BindingFlags.Instance | BindingFlags.NonPublic);
+        Assert.NotNull(tidalField);
+        var tidal = Assert.IsType<ZarzSessionClient>(tidalField!.GetValue(
+            new TidalDownloadService(NullLogger<TidalDownloadService>.Instance, null!, null!,
+                new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance)))).Options;
+
+        Assert.Equal(new[] { "amazon", "qobuz", "tidal" }, new[] { amazon.Source, qobuz.Source, tidal.Source });
+        Assert.Equal(new[] { "amazeamazeamaze", "qbz", "tid" },
+            new[] { amazon.ResourcePrefix, qobuz.ResourcePrefix, tidal.ResourcePrefix });
+        Assert.Equal(new[] { "amzn@2.2.0", "qobuz-web@1.1.0", "tidal-web@1.1.0" },
+            new[] { amazon.AppVersion, qobuz.AppVersion, tidal.AppVersion });
+        Assert.All(new[] { amazon, qobuz, tidal }, options =>
+            Assert.Equal("https://api.zarz.moe/v2", options.BaseUrl));
     }
 
     private static ZarzSessionClient Client(string providerName, string source, string appVersion, string downloadPath, string prefix)

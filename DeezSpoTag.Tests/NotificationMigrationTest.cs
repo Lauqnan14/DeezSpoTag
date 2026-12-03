@@ -61,6 +61,54 @@ public sealed class NotificationMigrationTest : IDisposable
     }
 
     [Fact]
+    public async Task LegacyPreferencesWithRemovedUrlLoadSafelyAndSaveDropsIt()
+    {
+        const string key = "legacy-encryption-fixture-key";
+        var protectedKey = _store.ProtectOpenWaApiKey(key);
+        var legacy = new
+        {
+            events = new Dictionary<string, object>
+            {
+                [NotificationKinds.DownloadFailed] = new { inApp = true, webhook = true }
+            },
+            webhookUrl = "http://192.168.1.10/notify",
+            openWaBaseUrl = "http://192.168.1.10:2785",
+            openWaSessionId = "legacy-session",
+            openWaChatId = "legacy-chat",
+            protectedOpenWaApiKey = protectedKey,
+            publicAppBaseUrl = "https://old.example.test",
+            retentionDays = 45,
+            quietHours = new { enabled = true, start = "22:00", end = "07:00" }
+        };
+        await File.WriteAllTextAsync(
+            Path.Join(_root, "notifications", "preferences.json"),
+            JsonSerializer.Serialize(legacy, new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase }));
+
+        var reopened = new NotificationStore(new StubEnvironment(_root), NullLogger<NotificationStore>.Instance);
+        var preferences = await reopened.LoadPreferencesAsync();
+        Assert.Equal(45, preferences.RetentionDays);
+        Assert.True(preferences.Resolve(NotificationKinds.DownloadFailed).Webhook);
+        Assert.True(preferences.Resolve(NotificationKinds.DownloadFailed).InApp);
+        Assert.Equal("http://192.168.1.10/notify", preferences.WebhookUrl);
+        Assert.Equal("http://192.168.1.10:2785", preferences.OpenWaBaseUrl);
+        Assert.Equal("legacy-session", preferences.OpenWaSessionId);
+        Assert.Equal("legacy-chat", preferences.OpenWaChatId);
+        Assert.Equal(key, reopened.ReadOpenWaApiKey(preferences.ProtectedOpenWaApiKey!));
+        Assert.True(preferences.QuietHours.Enabled);
+        Assert.Equal("22:00", preferences.QuietHours.Start);
+
+        await reopened.SavePreferencesAsync(preferences);
+        await using var db = new Microsoft.Data.Sqlite.SqliteConnection(
+            "Data Source=" + Path.Join(_root, "notifications", "notifications.db"));
+        await db.OpenAsync();
+        await using var query = db.CreateCommand();
+        query.CommandText = "SELECT payload_json FROM notification_preferences LIMIT 1";
+        var stored = (string)(await query.ExecuteScalarAsync())!;
+        Assert.DoesNotContain("publicAppBaseUrl", stored, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("old.example.test", stored, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
     public async Task MigrationDoesNotDuplicateHistoryOnRestart()
     {
         var options = new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
@@ -125,6 +173,83 @@ public sealed class NotificationMigrationTest : IDisposable
         Assert.Equal(4, (await _store.GetAsync()).Count);
         Assert.Equal("pending", Assert.Single(await _store.ClaimDeliveriesAsync(8, TimeSpan.FromMinutes(1), "test")).Id);
         Assert.Equal(4, status.Items.Single(row => row.Id == "exhausted").Attempts);
+    }
+
+    [Fact]
+    public async Task LegacyEntriesWithoutSummaryProvenanceMigrateAdditively()
+    {
+        await _store.AddOrCoalesceAsync(new NotificationRequest(NotificationKinds.DownloadFailed,
+            "Legacy", "Body", DedupeKey: "legacy"), 30);
+        await using (var connection = new Microsoft.Data.Sqlite.SqliteConnection(
+            "Data Source=" + Path.Join(_root, "notifications", "notifications.db")))
+        {
+            await connection.OpenAsync();
+            await using var command = connection.CreateCommand();
+            command.CommandText = """
+                ALTER TABLE notification_entries DROP COLUMN source_items_json;
+                DELETE FROM notification_migrations WHERE name = 'entry-summary-provenance-v1';
+                """;
+            await command.ExecuteNonQueryAsync();
+        }
+
+        var reopened = new NotificationStore(new StubEnvironment(_root), NullLogger<NotificationStore>.Instance);
+        var entries = await reopened.GetAsync();
+        var legacy = Assert.Single(entries);
+        Assert.Equal("Legacy", legacy.Title);
+        Assert.Null(legacy.SourceItems);
+
+        await reopened.AddOrCoalesceAsync(new NotificationRequest(NotificationKinds.VerificationRequired,
+            "Grouped", "• provider:qobuz — Offline", NotificationSeverity.Warning,
+            "verification_required:api-window:legacy", "public-api", "legacy", "/Settings",
+            SourceItems: [new NotificationIncidentSnapshot(
+                "verification_required:qobuz", "provider:qobuz", "Offline", NotificationKinds.VerificationRequired)]),
+            30, true);
+        var summary = Assert.Single((await reopened.GetAsync()).Where(e =>
+            string.Equals(e.EntityType, "public-api", StringComparison.OrdinalIgnoreCase)));
+        Assert.NotNull(summary.SourceItems);
+        Assert.Equal("provider:qobuz", Assert.Single(summary.SourceItems!).Title);
+    }
+
+    [Fact]
+    public async Task LegacyApiDeliveriesWithoutHoldProvenanceKeepTheirOrdinaryRetryState()
+    {
+        var preferences = NotificationPreferences.CreateDefault();
+        preferences.WebhookUrl = "http://192.168.1.10/notify";
+        preferences.Events[NotificationKinds.VerificationRequired].Webhook = true;
+        var localNow = TimeZoneInfo.ConvertTime(DateTimeOffset.UtcNow, TimeZoneInfo.Local);
+        preferences.QuietHours = new()
+        {
+            Enabled = true,
+            Start = localNow.AddMinutes(-5).ToString("HH:mm"),
+            End = localNow.AddMinutes(5).ToString("HH:mm")
+        };
+        await _store.SavePreferencesAsync(preferences);
+        await _store.AddOrCoalesceAsync(new(NotificationKinds.VerificationRequired,
+            "Legacy warning", "Body", DedupeKey: "verification_required:legacy"), 30, true);
+        Assert.Equal(1, (await _store.GetDeliveryStatusAsync()).Pending);
+
+        // A row written before the additive quiet-hold migration has no provenance.
+        await using (var connection = new Microsoft.Data.Sqlite.SqliteConnection(
+            "Data Source=" + Path.Join(_root, "notifications", "notifications.db")))
+        {
+            await connection.OpenAsync();
+            await using var clear = connection.CreateCommand();
+            clear.CommandText = "UPDATE notification_deliveries SET quiet_hold_utc = NULL;";
+            Assert.Equal(1, await clear.ExecuteNonQueryAsync());
+        }
+
+        preferences.QuietHours.Enabled = false;
+        await _store.SavePreferencesAsync(preferences);
+        var called = false;
+        var applied = await _store.ReconcileHeldApiAsync((_, _, _) =>
+        {
+            called = true;
+            throw new InvalidOperationException("Legacy rows must not be reconciled.");
+        });
+        Assert.Equal(0, applied);
+        Assert.False(called);
+        Assert.Equal(1, (await _store.GetDeliveryStatusAsync()).Pending);
+        Assert.Single(await _store.ClaimDeliveriesAsync(1, TimeSpan.FromMinutes(1), "worker"));
     }
 
     [Fact]

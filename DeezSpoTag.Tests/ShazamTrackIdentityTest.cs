@@ -22,6 +22,25 @@ public sealed class ShazamTrackIdentityTest
     private const string SpotifyTrackId = "0VjIjW4GlUZAMYd2vXMi3b";
 
     [Theory]
+    [InlineData("none", true)]
+    [InlineData("title", false)]
+    [InlineData("artist", false)]
+    [InlineData("isrc", false)]
+    [InlineData("duration", false)]
+    public void ForcedFingerprintHonorsRecordingIdentityAndShazamQualityGuards(string conflict, bool expected)
+    {
+        var source = new AutoTagAudioInfo { Title = "My Way", Artist = "Harmonize", Artists = ["Harmonize"],
+            Isrc = "ZA41S2224787", DurationSeconds = 228 };
+        var recognized = new DeezSpoTag.Web.Services.ShazamRecognitionInfo {
+            Title = conflict == "title" ? "My Way (Live)" : "My Way",
+            Artist = conflict == "artist" ? "Dj majisu" : "Harmonize",
+            Isrc = conflict == "isrc" ? "USAAA2600001" : "ZA41S2224787",
+            DurationMs = conflict == "duration" ? 600000 : 228000 };
+        Assert.Equal(expected, (bool)Invoke("IsCompatibleShazamRecording", [source, recognized,
+            new LocalAutoTagRunner.AutoTagRunnerConfig()])!);
+    }
+
+    [Theory]
     [InlineData("title")]
     [InlineData("artist")]
     [InlineData("isrc")]

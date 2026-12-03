@@ -281,7 +281,9 @@ public sealed class AudiomackVibeMetadataService : IAudiomackVibeMetadataService
         string title,
         CancellationToken cancellationToken)
     {
-        if (mapped.Subgenres.Count > 0 && mapped.Moods.Count > 0)
+        // Inferred untyped moods do not make a search result complete: only
+        // provider-declared mood evidence may suppress the public-page request.
+        if (mapped.Subgenres.Count > 0 && AudiomackTaxonomy.HasExplicitMoodEvidence(candidate))
         {
             return mapped;
         }

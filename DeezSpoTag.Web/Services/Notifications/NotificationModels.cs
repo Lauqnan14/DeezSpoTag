@@ -43,6 +43,14 @@ public static class NotificationKinds
     public static bool IsKnown(string? kind) => NotificationEventCatalog.IsKnown(kind);
 }
 
+/// <summary>
+/// One original incident a generated API summary was built from. Kept verbatim so a summary can
+/// be revalidated and rebuilt even after its original incident has been resolved or pruned.
+/// Legacy snapshots without an IncidentId cannot qualify an incident for outbound delivery.
+/// </summary>
+public sealed record NotificationIncidentSnapshot(
+    string Key, string Title, string Body, string Kind, string? IncidentId = null);
+
 public sealed record NotificationEntry
 {
     public required string Id { get; init; }
@@ -67,6 +75,10 @@ public sealed record NotificationEntry
     public DateTimeOffset? WebhookNextAttemptUtc { get; init; }
     public DateTimeOffset? WebhookDeliveredUtc { get; init; }
 
+    /// <summary>Original incidents behind a generated public-API summary; null for ordinary entries.</summary>
+    [JsonIgnore]
+    public IReadOnlyList<NotificationIncidentSnapshot>? SourceItems { get; init; }
+
     [JsonIgnore]
     public bool IsRead => ReadUtc.HasValue;
 
@@ -87,7 +99,8 @@ public sealed record NotificationRequest(
     string? EntityType = null,
     string? EntityId = null,
     string? Link = null,
-    bool SuppressGenreRecap = false);
+    bool SuppressGenreRecap = false,
+    IReadOnlyList<NotificationIncidentSnapshot>? SourceItems = null);
 
 public sealed class NotificationChannelPreference
 {
@@ -104,12 +117,6 @@ public sealed class NotificationPreferences
     public string OpenWaSessionId { get; set; } = string.Empty;
     public string OpenWaChatId { get; set; } = string.Empty;
     public string? ProtectedOpenWaApiKey { get; set; }
-
-    /// <summary>
-    /// Public base URL used to build absolute links in outbound notifications.
-    /// Empty means outbound summaries that need a link are withheld until it is configured.
-    /// </summary>
-    public string PublicAppBaseUrl { get; set; } = string.Empty;
 
     [JsonIgnore]
     internal string? OutboundEndpoint => ResolvedProvider == NotificationTransportProvider.OpenWa

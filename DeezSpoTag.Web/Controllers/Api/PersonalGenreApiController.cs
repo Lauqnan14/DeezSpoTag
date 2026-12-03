@@ -261,6 +261,7 @@ public sealed class PersonalGenreApiController : ControllerBase
             advancedCompositeNormalization = settings.AdvancedCompositeNormalization,
             splitRules = settings.SplitRules ?? [],
             consolidations = settings.Consolidations ?? [],
+            compositeSeparators = settings.EffectiveCompositeSeparators,
             dataIssues = settings.DataIssues,
             dataIssuesRecovered = settings.DataIssuesRecoveredFromLastGood,
             revision = revision
@@ -285,6 +286,16 @@ public sealed class PersonalGenreApiController : ControllerBase
         // the settings record would read their defaults as an instruction: the
         // toggle would be turned off and the rules would be reset.
         var current = await _service.GetSettingsAsync(cancellationToken);
+
+        // Separators are a closed set of single characters. ":" is opt-in so a
+        // colon value is offered for review only when the user enabled it.
+        if (request.CompositeSeparators is not null
+            && request.CompositeSeparators.Any(value => string.IsNullOrWhiteSpace(value)
+                || value.Trim().Length != 1
+                || !PersonalGenreSettings.AllowedCompositeSeparators.Contains(value.Trim())))
+        {
+            return BadRequest(new { error = "Composite separators must be single characters: / \\ & :." });
+        }
 
         // A term edit may only reference values the app actually knows. The row
         // editor offers closed lists; this is the matching server-side guard.
@@ -375,7 +386,10 @@ public sealed class PersonalGenreApiController : ControllerBase
             current.ControlledVocabulary,
             request.AdvancedCompositeNormalization ?? current.AdvancedCompositeNormalization,
             request.SplitRules?.ToArray() ?? current.SplitRules,
-            request.Consolidations?.ToArray() ?? current.Consolidations);
+            request.Consolidations?.ToArray() ?? current.Consolidations,
+            request.CompositeSeparators is null
+                ? current.CompositeSeparators
+                : request.CompositeSeparators.Select(value => value.Trim()).Distinct().ToArray());
 
         try
         {
@@ -392,12 +406,81 @@ public sealed class PersonalGenreApiController : ControllerBase
         return await GetSettings(cancellationToken);
     }
 
-    /// <summary>Combined values flagged for an optional, user-approved split.</summary>
+    /// <summary>
+    /// Combined values flagged for an optional, user-approved split. Component
+    /// reviews are computed from the stored raw values, including older Unknown
+    /// rows that were recorded without split parts.
+    /// </summary>
     [HttpGet("composite-proposals")]
     public async Task<IActionResult> GetCompositeProposals(
         [FromQuery] string? status = null,
         CancellationToken cancellationToken = default)
-        => Ok(await _service.GetCompositeProposalsAsync(status, cancellationToken));
+    {
+        var proposals = await _service.GetCompositeProposalsAsync(status, cancellationToken);
+        var reviews = (await _service.GetSplitReviewsAsync(proposals, cancellationToken))
+            .ToDictionary(item => item.Signature, StringComparer.Ordinal);
+        return Ok(proposals.Select(item =>
+        {
+            reviews.TryGetValue(item.Signature, out var review);
+            return new
+            {
+                item.Signature,
+                item.RawValue,
+                item.Parts,
+                item.Occurrences,
+                item.Fields,
+                item.FirstSeenUtc,
+                item.LastSeenUtc,
+                item.Status,
+                item.SourceValues,
+                item.Kind,
+                item.ComponentDecisions,
+                components = review?.Components ?? [],
+                splitSuggested = review?.SplitSuggested ?? false
+            };
+        }));
+    }
+
+    /// <summary>
+    /// Applies one independent decision per component of a split review in a single
+    /// revision-checked write. A missing component is a validation error, never an
+    /// implicit drop.
+    /// </summary>
+    [HttpPost("composite-proposals/apply-split")]
+    public async Task<IActionResult> ApplySplit(
+        [FromBody] PersonalGenreSplitApplyRequest request,
+        CancellationToken cancellationToken)
+    {
+        if (request is null || string.IsNullOrWhiteSpace(request.Signature)
+            || request.Components is null || request.Components.Count == 0)
+        {
+            return BadRequest(new { error = "A split review needs a proposal and a decision for every component." });
+        }
+
+        var decisions = request.Components.Select(component => new PersonalGenreComponentDecision(
+            component.Raw ?? string.Empty,
+            component.Action ?? string.Empty,
+            component.TargetTaxonId,
+            component.Name,
+            component.Kind,
+            component.ParentIds,
+            component.Aliases,
+            component.Regions)).ToArray();
+        try
+        {
+            var applied = await _service.ApplySplitDecisionsAsync(
+                request.Signature, decisions, request.ExpectedRevision, cancellationToken);
+            return applied ? Ok() : NotFound();
+        }
+        catch (ArgumentException ex)
+        {
+            return BadRequest(new { error = ex.Message });
+        }
+        catch (InvalidOperationException ex)
+        {
+            return Conflict(new { error = ex.Message });
+        }
+    }
 
     [HttpPost("composite-proposals/accept")]
     public async Task<IActionResult> AcceptCompositeProposal(
@@ -918,6 +1001,9 @@ public sealed class PersonalGenreSettingsRequest
 
     public List<PersonalGenreConsolidation>? Consolidations { get; set; }
 
+    /// <summary>Single-character split triggers; null leaves the stored choice alone.</summary>
+    public List<string>? CompositeSeparators { get; set; }
+
     /// <summary>
     /// The revision returned by the last GET. When supplied, the write is rejected
     /// with 409 if another tab or host saved in the meantime.
@@ -963,6 +1049,36 @@ public sealed class PersonalGenreCompositeProposalDecision
 
     /// <summary>Settings revision observed when the review row was rendered.</summary>
     public string? ExpectedRevision { get; set; }
+}
+
+/// <summary>One independent decision in an approved split review.</summary>
+public sealed class PersonalGenreSplitApplyRequest
+{
+    public string? Signature { get; set; }
+
+    public string? ExpectedRevision { get; set; }
+
+    public List<PersonalGenreComponentDecisionRequest>? Components { get; set; }
+}
+
+public sealed class PersonalGenreComponentDecisionRequest
+{
+    public string? Raw { get; set; }
+
+    public string? Action { get; set; }
+
+    /// <summary>The editor's ID for an add, or the existing taxon ID for a map.</summary>
+    public string? TargetTaxonId { get; set; }
+
+    public string? Name { get; set; }
+
+    public string? Kind { get; set; }
+
+    public List<string>? ParentIds { get; set; }
+
+    public List<string>? Aliases { get; set; }
+
+    public List<string>? Regions { get; set; }
 }
 
 /// <summary>A value the user is adding to one of the closed pickers.</summary>

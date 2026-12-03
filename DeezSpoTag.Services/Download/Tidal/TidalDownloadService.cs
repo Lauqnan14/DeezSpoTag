@@ -93,6 +93,7 @@ public sealed class TidalDownloadService
     private readonly ITidalAccessTokenProvider _accessTokenProvider;
     private readonly TidalPublicDownloadProviderAdapterRegistry _publicProviderAdapters;
     private readonly ZarzSignedSessionCoordinator _zarzSessions;
+    private readonly ZarzSessionClient _zarz;
     private readonly DeezSpoTag.Integrations.Tidal.TidalCatalogClient? _catalogClient;
 
     public sealed record TidalResolvedTrack(
@@ -153,6 +154,16 @@ public sealed class TidalDownloadService
         {
             Timeout = TimeSpan.FromSeconds(15)
         };
+        _zarz = new ZarzSessionClient(
+            new ZarzSessionClientOptions(
+                TidalSource, "Tidal", ZarzAppVersion, ZarzSignedBaseUri.ToString().TrimEnd('/'),
+                ZarzSignedDownloadPath, "tid",
+                ZarzSignedSessionContract.BuildBootstrapQuery,
+                ZarzSignedSessionContract.ResolveVerificationUrl,
+                ZarzSignedSessionContract.ExchangeGrantAsync,
+                ZarzSignedSessionContract.RefreshPath),
+            () => _client,
+            _zarzSessions);
     }
 
     public async Task<string> DownloadAsync(
@@ -2002,7 +2013,7 @@ public sealed class TidalDownloadService
         var bodyBytes = JsonSerializer.SerializeToUtf8Bytes(payload, SerializerOptions);
         using var response = await ZarzSignedSessionContract.SendTicketedDownloadAsync(
             token => RequestZarzTicketAsync(trackId, token),
-            (ticket, token) => SendZarzSignedRequestAsync(
+            (ticket, token) => _zarz.SendSignedRequestAsync(
                 HttpMethod.Post, ZarzSignedDownloadPath, bodyBytes,
                 new Dictionary<string, string> { ["X-Zarz-Ticket"] = ticket }, token),
             cancellationToken);
@@ -2018,42 +2029,8 @@ public sealed class TidalDownloadService
         return body;
     }
 
-    private async Task<string> RequestZarzTicketAsync(long trackId, CancellationToken cancellationToken)
-    {
-        var resourceHash = Sha256Hex(Encoding.UTF8.GetBytes($"tid:track:{trackId.ToString(CultureInfo.InvariantCulture).ToLowerInvariant()}"));
-        var payload = new
-        {
-            capability = "download_ticket",
-            provider = "tid",
-            resource_hash = resourceHash
-        };
-        var bodyBytes = JsonSerializer.SerializeToUtf8Bytes(payload, SerializerOptions);
-        var body = await ExecuteProviderJsonStageWithRetryAsync(
-            "Tidal Zarz ticket provider",
-            token => SendZarzSignedRequestAsync(
-                HttpMethod.Post,
-                ZarzTicketsPath,
-                bodyBytes,
-                null,
-                token),
-            cancellationToken);
-
-        try
-        {
-            var ticket = JsonSerializer.Deserialize<ZarzTicketResponse>(body, SerializerOptions);
-            var value = !string.IsNullOrWhiteSpace(ticket?.TicketId) ? ticket.TicketId : ticket?.Ticket;
-            if (!string.IsNullOrWhiteSpace(value))
-            {
-                return value;
-            }
-        }
-        catch (JsonException ex)
-        {
-            throw new InvalidOperationException("Tidal Zarz ticket provider returned invalid JSON.", ex);
-        }
-
-        throw new InvalidOperationException("Tidal Zarz ticket provider did not return a ticket.");
-    }
+    private Task<string> RequestZarzTicketAsync(long trackId, CancellationToken cancellationToken)
+        => _zarz.RequestTicketAsync(trackId.ToString(CultureInfo.InvariantCulture), cancellationToken);
 
     private static async Task<string> ExecuteProviderJsonStageWithRetryAsync(
         string stage,
@@ -2116,116 +2093,21 @@ public sealed class TidalDownloadService
             cancellationToken);
     }
 
-    private async Task<HttpResponseMessage> SendZarzSignedRequestAsync(
-        HttpMethod method,
-        string path,
-        byte[]? bodyBytes,
-        IReadOnlyDictionary<string, string>? extraHeaders,
-        CancellationToken cancellationToken,
-        bool allowSessionRetry = true,
-        bool allowSessionRefresh = true)
-    {
-        var session = await _zarzSessions.EnsureSessionAsync(
-            TidalSource,
-            BootstrapZarzSignedSessionAsync,
-            allowSessionRefresh ? RefreshZarzSignedSessionAsync : null,
-            cancellationToken);
-        var uri = BuildZarzSignedUri(path);
-        var bytes = bodyBytes ?? Array.Empty<byte>();
-        var timestamp = DateTimeOffset.UtcNow;
-        var timestampValue = timestamp.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", CultureInfo.InvariantCulture);
-        var nonce = RandomHex(12);
-        var bodyHash = Sha256Hex(bytes);
-        var window = timestamp.ToUnixTimeSeconds() / ZarzTimeWindowSeconds;
-        var rollingInput = $"{window}:{session.SessionId}";
-        var rollingKey = Base64UrlNoPadding(HmacSha256(Encoding.UTF8.GetBytes(session.SessionSecret), Encoding.UTF8.GetBytes(rollingInput)));
-        var escapedPath = uri.GetComponents(UriComponents.Path, UriFormat.UriEscaped);
-        var signingInput = string.Join(
-            "\n",
-            ZarzSchemeLabel,
-            method.Method.ToUpperInvariant(),
-            "/" + escapedPath.TrimStart('/'),
-            string.Empty,
-            bodyHash,
-            timestampValue,
-            nonce,
-            session.SessionId,
-            ZarzAppVersion,
-            ZarzPlatform);
-        var signature = Base64UrlNoPadding(HmacSha256(Encoding.UTF8.GetBytes(rollingKey), Encoding.UTF8.GetBytes(signingInput)));
-
-        using var request = new HttpRequestMessage(method, uri);
-        request.Headers.TryAddWithoutValidation("Accept", JsonContentType);
-        request.Headers.TryAddWithoutValidation("User-Agent", $"SpotiFLAC-Mobile/{ZarzAppVersion}");
-        request.Headers.TryAddWithoutValidation("X-Zarz-Session", session.SessionId);
-        request.Headers.TryAddWithoutValidation("X-Zarz-Timestamp", timestampValue);
-        request.Headers.TryAddWithoutValidation("X-Zarz-Nonce", nonce);
-        request.Headers.TryAddWithoutValidation("X-Zarz-Body-SHA256", bodyHash);
-        request.Headers.TryAddWithoutValidation("X-Zarz-Signature", signature);
-        request.Headers.TryAddWithoutValidation("X-Zarz-App-Version", ZarzAppVersion);
-        request.Headers.TryAddWithoutValidation("X-Zarz-Platform", ZarzPlatform);
-        if (extraHeaders != null)
-        {
-            foreach (var header in extraHeaders)
-            {
-                request.Headers.TryAddWithoutValidation(header.Key, header.Value);
-            }
-        }
-
-        if (bytes.Length > 0)
-        {
-            request.Content = new ByteArrayContent(bytes);
-            request.Content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue(JsonContentType);
-        }
-
-        var response = await _client.SendAsync(request, cancellationToken);
-        if (!response.IsSuccessStatusCode)
-        {
-            var responseBody = await response.Content.ReadAsStringAsync(cancellationToken);
-            var disposition = await _zarzSessions.ProcessResponseAsync(
-                TidalSource, session, response.StatusCode, responseBody, cancellationToken);
-            if (allowSessionRetry && disposition is (ZarzResponseDisposition.SessionInvalid or ZarzResponseDisposition.RetryWithCurrentSession))
-            {
-                response.Dispose();
-                return await SendZarzSignedRequestAsync(
-                    method,
-                    path,
-                    bodyBytes,
-                    extraHeaders,
-                    cancellationToken,
-                    allowSessionRetry: false,
-                    allowSessionRefresh: allowSessionRefresh);
-            }
-            if (disposition == ZarzResponseDisposition.VerificationRequired)
-            {
-                response.Dispose();
-                throw new InvalidOperationException("Tidal public download verification is required.");
-            }
-            if (disposition == ZarzResponseDisposition.SessionInvalid)
-            {
-                response.Dispose();
-                throw new InvalidOperationException("Tidal public download session is invalid and must be renewed.");
-            }
-        }
-
-        return response;
-    }
+    public Task<ZarzSessionStatus> GetPublicDownloadSessionStatusAsync(CancellationToken cancellationToken)
+        => _zarz.GetStatusAsync(cancellationToken);
 
     public Task<bool> HasPublicDownloadSessionAsync(CancellationToken cancellationToken)
-        => _zarzSessions.HasUsableSessionAsync(TidalSource, cancellationToken);
+        => _zarz.HasUsableSessionAsync(cancellationToken);
 
     public Task<bool> PeekPublicDownloadSessionAsync(CancellationToken cancellationToken)
-        => _zarzSessions.PeekUsableSessionAsync(TidalSource, cancellationToken);
+        => _zarz.PeekUsableSessionAsync(cancellationToken);
 
     public Task<string?> BeginPublicDownloadVerificationAsync(
         CancellationToken cancellationToken,
         string? publicAppBaseUrl = null)
-        => _zarzSessions.BeginVerificationAsync(
-            TidalSource,
-            (current, token) => BootstrapZarzSignedSessionAsync(current, publicAppBaseUrl, token),
-            cancellationToken);
+        => _zarz.BeginVerificationAsync(cancellationToken, publicAppBaseUrl);
 
-    public async Task CompletePublicDownloadVerificationAsync(
+    public Task CompletePublicDownloadVerificationAsync(
         string grant,
         CancellationToken cancellationToken)
     {
@@ -2233,152 +2115,13 @@ public sealed class TidalDownloadService
         {
             throw new InvalidOperationException("Tidal public download verification grant is missing.");
         }
-
-        await _zarzSessions.CompleteVerificationAsync(
-            TidalSource,
-            grant.Trim(),
-            async (record, verificationGrant, token) =>
-            {
-                if (string.IsNullOrWhiteSpace(record.InstallId))
-                {
-                    throw new InvalidOperationException("Tidal public download install identity is missing.");
-                }
-
-                var body = await ZarzSignedSessionContract.ExchangeGrantAsync(
-                    _client,
-                    BuildZarzSignedUri(ZarzExchangePath),
-                    $"SpotiFLAC-Mobile/{ZarzAppVersion}",
-                    verificationGrant,
-                    record.InstallId,
-                    ZarzAppVersion,
-                    token);
-                var exchanged = JsonSerializer.Deserialize<ZarzBootstrapResponse>(body, SerializerOptions);
-                return new ZarzSignedSession
-                {
-                    InstallId = record.InstallId,
-                    SessionId = exchanged?.SessionId ?? string.Empty,
-                    SessionSecret = exchanged?.SessionSecret ?? string.Empty,
-                    ExpiresAt = exchanged?.ExpiresAt
-                };
-            },
-            cancellationToken);
+        return _zarz.CompleteVerificationAsync(grant.Trim(), cancellationToken);
     }
-
-    private Task<ZarzSessionBootstrapResult> BootstrapZarzSignedSessionAsync(
-        ZarzSignedSession? current,
-        CancellationToken cancellationToken)
-        => BootstrapZarzSignedSessionAsync(current, publicAppBaseUrl: null, cancellationToken);
-
-    private async Task<ZarzSessionBootstrapResult> BootstrapZarzSignedSessionAsync(
-        ZarzSignedSession? current,
-        string? publicAppBaseUrl,
-        CancellationToken cancellationToken)
-    {
-        var installId = string.IsNullOrWhiteSpace(current?.InstallId)
-            ? Convert.ToHexString(RandomNumberGenerator.GetBytes(16)).ToLowerInvariant()
-            : current.InstallId;
-        var builder = new UriBuilder(BuildZarzSignedUri(ZarzBootstrapPath))
-        {
-            Query = ZarzSignedSessionContract.BuildBootstrapQuery(installId, ZarzAppVersion)
-        };
-        using var request = new HttpRequestMessage(HttpMethod.Get, builder.Uri);
-        request.Headers.TryAddWithoutValidation("Accept", JsonContentType);
-        request.Headers.TryAddWithoutValidation("User-Agent", $"SpotiFLAC-Mobile/{ZarzAppVersion}");
-        using var response = await _client.SendAsync(request, cancellationToken);
-        var body = await response.Content.ReadAsStringAsync(cancellationToken);
-        if (!response.IsSuccessStatusCode)
-        {
-            var rateLimit = ZarzSessionRateLimitException.TryCreate(
-                "Tidal Zarz bootstrap",
-                response.StatusCode,
-                body,
-                response);
-            if (rateLimit is not null)
-            {
-                throw rateLimit;
-            }
-
-            throw new InvalidOperationException(BuildZarzHttpFailureMessage("Tidal Zarz bootstrap", response, body));
-        }
-
-        var payload = JsonSerializer.Deserialize<ZarzBootstrapResponse>(body, SerializerOptions);
-        var session = new ZarzSignedSession
-        {
-            InstallId = installId,
-            SessionId = payload?.SessionId ?? string.Empty,
-            SessionSecret = payload?.SessionSecret ?? string.Empty,
-            ExpiresAt = payload?.ExpiresAt
-        };
-        var verificationUrl = ZarzSignedSessionContract.ResolveVerificationUrl(
-            payload?.AuthUrl,
-            payload?.ChallengeUrl,
-            payload?.ChallengeId,
-            ZarzSignedBaseUri.ToString(),
-            ZarzChallengePath,
-            installId,
-            publicAppBaseUrl);
-
-        if (!session.IsUsable && string.IsNullOrWhiteSpace(verificationUrl))
-        {
-            throw new InvalidOperationException("Tidal Zarz bootstrap did not return a verification challenge.");
-        }
-        return new(session, string.IsNullOrWhiteSpace(verificationUrl) ? null : verificationUrl);
-    }
-
-    private async Task<ZarzSignedSession> RefreshZarzSignedSessionAsync(
-        ZarzSignedSession current,
-        CancellationToken cancellationToken)
-    {
-        var bodyBytes = JsonSerializer.SerializeToUtf8Bytes(new { install_id = current.InstallId });
-        using var response = await SendZarzSignedRequestAsync(
-            HttpMethod.Post,
-            ZarzRefreshPath,
-            bodyBytes,
-            null,
-            cancellationToken,
-            allowSessionRetry: false,
-            allowSessionRefresh: false);
-        var body = await response.Content.ReadAsStringAsync(cancellationToken);
-        if (!response.IsSuccessStatusCode)
-        {
-            throw new InvalidOperationException(BuildZarzHttpFailureMessage("Tidal Zarz session refresh", response, body));
-        }
-
-        var refreshed = JsonSerializer.Deserialize<ZarzBootstrapResponse>(body, SerializerOptions);
-        return new ZarzSignedSession
-        {
-            InstallId = current.InstallId,
-            SessionId = string.IsNullOrWhiteSpace(refreshed?.SessionId) ? current.SessionId : refreshed.SessionId,
-            SessionSecret = string.IsNullOrWhiteSpace(refreshed?.SessionSecret) ? current.SessionSecret : refreshed.SessionSecret,
-            ExpiresAt = refreshed?.ExpiresAt ?? current.ExpiresAt
-        };
-    }
-
-    private static Uri BuildZarzSignedUri(string path)
-        => new(ZarzSignedBaseUri, path.TrimStart('/'));
 
     private static string Sha256Hex(byte[] value)
     {
         var hash = SHA256.HashData(value);
         return Convert.ToHexString(hash).ToLowerInvariant();
-    }
-
-    private static byte[] HmacSha256(byte[] key, byte[] value)
-    {
-        using var hmac = new HMACSHA256(key);
-        return hmac.ComputeHash(value);
-    }
-
-    private static string Base64UrlNoPadding(byte[] value)
-        => Convert.ToBase64String(value)
-            .TrimEnd('=')
-            .Replace('+', '-')
-            .Replace('/', '_');
-
-    private static string RandomHex(int byteCount)
-    {
-        var bytes = RandomNumberGenerator.GetBytes(byteCount);
-        return Convert.ToHexString(bytes).ToLowerInvariant();
     }
 
     private async Task DownloadFileAsync(string url, string outputPath, Func<double, double, Task>? progressCallback, CancellationToken cancellationToken)
@@ -3258,6 +3001,23 @@ public sealed class TidalDownloadService
         }
     }
 
+    private static string DescribeFfmpegProbeFailure(ExternalToolResolver.ToolProbeResult? failure)
+        => failure?.FailureCode switch
+        {
+            ExternalToolResolver.ToolProbeFailureCode.NotFound =>
+                "ffmpeg executable was not found; complete source retained for conversion retry.",
+            ExternalToolResolver.ToolProbeFailureCode.PermissionDenied =>
+                "ffmpeg executable was denied permission during its version probe; complete source retained for conversion retry.",
+            ExternalToolResolver.ToolProbeFailureCode.StartFailed =>
+                "ffmpeg version probe could not be started; complete source retained for conversion retry.",
+            ExternalToolResolver.ToolProbeFailureCode.TimedOut =>
+                "ffmpeg version probe timed out; complete source retained for conversion retry.",
+            ExternalToolResolver.ToolProbeFailureCode.NonZeroExit =>
+                "ffmpeg version probe exited unsuccessfully; complete source retained for conversion retry. "
+                + DeezSpoTag.Core.Security.LogSanitizer.OneLine(failure.Diagnostic, 200),
+            _ => "ffmpeg version probe failed; complete source retained for conversion retry."
+        };
+
     private static string? ResolveFfmpegPath() => ExternalToolResolver.ResolveFfmpegPath();
 
     private static string? ResolveFfprobePath() => ExternalToolResolver.ResolveFfprobePath();
@@ -3276,9 +3036,12 @@ public sealed class TidalDownloadService
         string tempPath, string outputPath, CancellationToken cancellationToken)
     {
         if (!IOFile.Exists(tempPath)) throw new InvalidOperationException("Temporary audio file is missing.");
-        var ffmpegPath = ResolveFfmpegPath();
-        if (string.IsNullOrWhiteSpace(ffmpegPath))
-            throw new InvalidOperationException("ffmpeg not available; complete source retained for conversion retry.");
+        var tool = ExternalToolResolver.ResolveFfmpegTool();
+        if (!tool.IsSuccess)
+        {
+            throw new InvalidOperationException(DescribeFfmpegProbeFailure(tool.PrimaryFailure));
+        }
+        var ffmpegPath = tool.Path!;
 
         var convertedPath = outputPath + ".converting.flac";
         var startInfo = ExternalToolProcessStartInfo.CreateRedirected(ffmpegPath);
@@ -3426,8 +3189,13 @@ public sealed class TidalDownloadService
             {
                 stopwatch.Stop();
                 lastFailure = ex;
-                var category = ClassifyProviderFailure(ex);
-                await _providerSource.RememberFailureAsync(provider, category, stopwatch.ElapsedMilliseconds, ResolveProviderCooldown(category, ex), cancellationToken);
+                var decision = ZarzSignedSessionContract.ClassifyProviderFailure(ex, DateTimeOffset.UtcNow);
+                if (decision.HealthCategory is not null)
+                {
+                    await _providerSource.RememberFailureAsync(
+                        provider, decision.FailureClass, stopwatch.ElapsedMilliseconds,
+                        decision.RetryAtUtc, cancellationToken);
+                }
                 _logger.LogWarning(
                     ex,
                     "Tidal public provider {Provider} failed for track {TrackId} quality {Quality}.",
@@ -3823,34 +3591,6 @@ public sealed class TidalDownloadService
 
     private static bool IsProviderCoolingDown(TidalPublicProvider provider)
         => provider.CooldownUntil.HasValue && provider.CooldownUntil.Value > DateTimeOffset.UtcNow;
-
-    private static string ClassifyProviderFailure(Exception exception)
-    {
-        var message = exception.Message;
-        if (message.Contains("429", StringComparison.OrdinalIgnoreCase)) return "rate_limited";
-        if (exception is TimeoutException or HttpRequestException || message.Contains("timed out", StringComparison.OrdinalIgnoreCase)) return "timeout";
-        if (message.Contains("preview", StringComparison.OrdinalIgnoreCase)
-            || message.Contains("missing manifest", StringComparison.OrdinalIgnoreCase)
-            || message.Contains("no data", StringComparison.OrdinalIgnoreCase))
-        {
-            return "empty_response";
-        }
-
-        return "transient";
-    }
-
-    private static DateTimeOffset? ResolveProviderCooldown(string category, Exception exception)
-    {
-        if (category != "rate_limited")
-        {
-            return category is "empty_response" ? DateTimeOffset.UtcNow.AddMinutes(15) : null;
-        }
-
-        var retryAfter = ExtractRetryAfterSeconds(exception.Message);
-        return retryAfter.HasValue
-            ? DateTimeOffset.UtcNow.AddSeconds(Math.Clamp(retryAfter.Value, 60, 86400))
-            : DateTimeOffset.UtcNow.AddMinutes(15);
-    }
 
     private static string BuildZarzHttpFailureMessage(string providerName, HttpResponseMessage response, string body)
     {

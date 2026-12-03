@@ -449,11 +449,11 @@ public sealed class WatchlistQueueAdmissionServiceTest
     [InlineData(true, "online", false, false, true)]
     [InlineData(true, "online", true, true, true)]
     [InlineData(true, "online", true, false, false)]
-    [InlineData(true, "offline", false, true, false)]
-    [InlineData(true, "degraded", false, true, false)]
-    [InlineData(true, "rate_limited", false, true, false)]
+    [InlineData(true, "offline", false, true, true)]
+    [InlineData(true, "degraded", false, true, true)]
+    [InlineData(true, "rate_limited", false, true, true)]
     [InlineData(false, "online", false, true, false)]
-    public void PublicApiReadiness_UsesOnlyOnlineHealthAndRequiredVerification(
+    public void PublicApiReadiness_UsesSessionValidityNotDiagnosticHealth(
         bool enabled,
         string status,
         bool requiresVerification,

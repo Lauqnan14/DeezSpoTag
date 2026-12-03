@@ -665,18 +665,165 @@ public class DeezSpoTagApp : DeezSpoTag.Services.Download.Deezer.IDeezerQueueCon
         DeezSpoTagSpeedTracker.Clear(uuid);
     }
 
+    /// <summary>
+    /// Verification-authorized recovery. The verified epoch is consumed by the same guarded
+    /// queue transition that applies the prepared payload and bounded budget, so a crash cannot
+    /// leave a released job with an unconsumed verification. The cancellation token stays last
+    /// to preserve the repository/app mutation API contract.
+    /// </summary>
+    public Task<bool> RetryDownloadAsync(
+        string uuid,
+        DateTimeOffset verificationEpochUtc,
+        bool verificationRecovery = true,
+        QueueRequeueOrigin? origin = null,
+        CancellationToken cancellationToken = default)
+        => RetryVerifiedDownloadAsync(uuid, verificationEpochUtc, Array.Empty<string>(), verificationRecovery, origin, cancellationToken);
+
+    /// <summary>
+    /// Carries the exact verified-provider context from eligibility validation into acceptance,
+    /// so a row changed to require a different provider cannot be released by this verification.
+    /// </summary>
+    public Task<bool> RetryDownloadAsync(
+        string uuid,
+        DateTimeOffset verificationEpochUtc,
+        IReadOnlyCollection<string> verifiedProviders,
+        bool verificationRecovery = true,
+        QueueRequeueOrigin? origin = null,
+        CancellationToken cancellationToken = default)
+        => RetryVerifiedDownloadAsync(uuid, verificationEpochUtc, verifiedProviders, verificationRecovery, origin, cancellationToken);
+
+    private async Task<bool> RetryVerifiedDownloadAsync(
+        string uuid,
+        DateTimeOffset verificationEpochUtc,
+        IReadOnlyCollection<string> verifiedProviders,
+        bool verificationRecovery,
+        QueueRequeueOrigin? origin,
+        CancellationToken cancellationToken)
+    {
+        if (!verificationRecovery || string.IsNullOrWhiteSpace(uuid)
+            || verifiedProviders is null || verifiedProviders.Count == 0)
+        {
+            return false;
+        }
+
+        await _cancelRetryGate.WaitAsync(CancellationToken.None);
+        try
+        {
+            var queueItem = await _queueRepository.GetByUuidAsync(uuid, cancellationToken);
+            if (queueItem is null
+                || _cancellationRegistry.WasUserCanceled(uuid)
+                || !(string.Equals(queueItem.Status, "retry_waiting", StringComparison.OrdinalIgnoreCase)
+                     || string.Equals(queueItem.Status, "failed", StringComparison.OrdinalIgnoreCase)))
+            {
+                return false;
+            }
+
+            // Revalidate on the same snapshot the guarded mutation will use. The verification
+            // service may have checked an earlier read; an intervening payload change must not
+            // authorize a release merely because the uuid was selected.
+            if (string.Equals(queueItem.Status, "retry_waiting", StringComparison.OrdinalIgnoreCase)
+                && !VerificationRetryService.HasVerificationRequiredEvidence(queueItem, verifiedProviders))
+            {
+                _logger.LogInformation(
+                    "Verification retry rejected for {QueueUuid}: no current verification evidence on the accepted snapshot.",
+                    DeezSpoTag.Core.Security.LogSanitizer.OneLine(uuid));
+                return false;
+            }
+
+            var safeUuid = DeezSpoTag.Core.Security.LogSanitizer.OneLine(uuid);
+            if (string.IsNullOrWhiteSpace(queueItem.PayloadJson)) return false;
+            JsonObject payloadObj;
+            try
+            {
+                payloadObj = JsonNode.Parse(queueItem.PayloadJson) as JsonObject
+                    ?? throw new JsonException("Queue payload root is not an object.");
+            }
+            catch (JsonException ex)
+            {
+                _logger.LogWarning(ex, "Verification retry blocked for {QueueUuid}: invalid payload.", safeUuid);
+                return false;
+            }
+
+            DownloadExecutionPlan.NormalizePersistedRetryPlan(payloadObj, out var plan);
+            if (plan.Count == 0) return false;
+            var preserveAcquiredAudio = HasRecoverableAcquiredAudio(payloadObj);
+            if (!preserveAcquiredAudio)
+            {
+                payloadObj["AutoIndex"] = 0;
+                payloadObj["autoIndex"] = 0;
+                payloadObj["FallbackHistory"] = new JsonArray();
+                payloadObj["fallbackHistory"] = new JsonArray();
+            }
+            ResetPayloadRetryState(payloadObj, preserveAcquiredAudio);
+
+            var retryStepIndex = preserveAcquiredAudio
+                ? Math.Clamp(ReadJsonInt(payloadObj, "AutoIndex", "autoIndex"), 0, plan.Count - 1)
+                : 0;
+            var firstStepEngine = plan[retryStepIndex].Engine;
+            var firstStepQuality = plan[retryStepIndex].Quality ?? string.Empty;
+            var updatedPayload = payloadObj.ToJsonString();
+            var maxRetries = Math.Max(0, _settingsService.LoadSettings().MaxRetries);
+
+            var accepted = await _queueRepository.TryRequeueVerifiedRetryAsync(
+                queueItem,
+                updatedPayload,
+                string.IsNullOrWhiteSpace(firstStepEngine) ? null : firstStepEngine,
+                maxRetries,
+                verificationEpochUtc,
+                cancellationToken);
+            if (!accepted)
+            {
+                _logger.LogInformation(
+                    "Verification retry rejected for {QueueUuid}: guarded transition did not accept it.",
+                    safeUuid);
+                return false;
+            }
+
+            // A cancellation that landed while this retry was being prepared wins.
+            if (_cancellationRegistry.WasUserCanceled(uuid))
+            {
+                await _queueRepository.UpdateStatusAsync(uuid, CanceledStatus, cancellationToken: cancellationToken);
+                DeezSpoTagSpeedTracker.Clear(uuid);
+                return false;
+            }
+
+            await UpdateWatchlistTrackStatusAsync(updatedPayload, "queued", cancellationToken);
+            Listener?.Send(UpdateQueueEvent, new
+            {
+                uuid,
+                status = "inQueue",
+                progress = 0,
+                downloaded = 0,
+                failed = 0,
+                error = default(string),
+                engine = firstStepEngine,
+                quality = firstStepQuality
+            });
+            DeezSpoTagSpeedTracker.Clear(uuid);
+            await EnsureQueueProcessorRunningAsync();
+            return true;
+        }
+        finally
+        {
+            _cancelRetryGate.Release();
+        }
+    }
+
     public async Task<bool> RetryDownloadAsync(
         string uuid,
         bool verificationRecovery = false,
         QueueRequeueOrigin? origin = null,
         CancellationToken cancellationToken = default)
     {
-        if (string.IsNullOrWhiteSpace(uuid))
+        // Verification recovery is authorized only by the epoch-aware overload above. This
+        // legacy path must never lower a historical counter or release a verification retry
+        // without consuming a verified epoch.
+        if (string.IsNullOrWhiteSpace(uuid) || verificationRecovery)
         {
             return false;
         }
 
-        var requeueOrigin = origin ?? (verificationRecovery ? QueueRequeueOrigin.AutoRetry : QueueRequeueOrigin.Manual);
+        var requeueOrigin = origin ?? QueueRequeueOrigin.Manual;
 
         // Serialized with CancelDownloadAsync: a cancellation cannot interleave with the
         // accepted requeue transition and its registry update.
@@ -742,20 +889,7 @@ public class DeezSpoTagApp : DeezSpoTag.Services.Download.Deezer.IDeezerQueueCon
             // state: a processor woken by that signal may fail and schedule a fresh retry, and
             // a cleanup running afterwards would erase it and strand the row without a due time.
             await _queueRepository.ClearRetryArtifactsAsync(uuid, cancellationToken);
-            if (verificationRecovery)
-            {
-                // A new qualifying verification grants a BOUNDED budget (one further attempt),
-                // not a brand-new full MaxRetries allowance. This also leaves no permanent
-                // automatic cycle: once the bounded budget is consumed the row stays Failed
-                // until another explicit verification or a manual retry.
-                await _retryScheduler.ClearAsync(uuid, resetAttempts: false, cancellationToken);
-                var maxRetries = Math.Max(0, _settingsService.LoadSettings().MaxRetries);
-                await _queueRepository.SetRetryAttemptCountAsync(uuid, Math.Max(0, maxRetries - 1), cancellationToken);
-            }
-            else
-            {
-                await _retryScheduler.ClearAsync(uuid, cancellationToken);
-            }
+            await _retryScheduler.ClearAsync(uuid, cancellationToken);
 
             // Accept the transition before mutating anything: a rejected requeue (for
             // example Monitoring against a cancelled row) must leave the row untouched,

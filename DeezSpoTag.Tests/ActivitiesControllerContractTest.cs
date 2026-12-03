@@ -1141,6 +1141,59 @@ public sealed class ActivitiesControllerContractTest
     }
 
     [Fact]
+    public void BuildQueuePayload_ExhaustedRejectedRowsHaveNoTimerAndKeepManualRetry()
+    {
+        var method = typeof(ActivitiesController).GetMethod("BuildQueuePayload", BindingFlags.NonPublic | BindingFlags.Static);
+        Assert.NotNull(method);
+
+        var overBudget = FailureItem("failed", "retry budget exhausted", "{}") with
+        {
+            RetryAttemptCount = 1768,
+            RetryNextAtUtc = null
+        };
+        var overResult = (Dictionary<string, object>)method!.Invoke(
+            null, [overBudget, new DeezSpoTagSettings { MaxRetries = 3 }, null, null, null])!;
+        Assert.Equal("failed", overResult["rawStatus"]);
+        Assert.Equal(true, overResult["retryExhausted"]);
+        Assert.Null(overResult["retryNextAtUtc"]);
+        Assert.Equal(true, overResult["canRetry"]);
+
+        var zeroCap = FailureItem("failed", "no automatic retries", "{}") with
+        {
+            RetryAttemptCount = 0,
+            RetryNextAtUtc = null
+        };
+        var zeroResult = (Dictionary<string, object>)method.Invoke(
+            null, [zeroCap, new DeezSpoTagSettings { MaxRetries = 0 }, null, null, null])!;
+        Assert.Equal("failed", zeroResult["rawStatus"]);
+        Assert.Equal(true, zeroResult["retryExhausted"]);
+        Assert.Null(zeroResult["retryNextAtUtc"]);
+        Assert.Equal(true, zeroResult["canRetry"]);
+    }
+
+    [Fact]
+    public void BuildQueuePayload_ExposesPreciseFinalizationCauseForWaitingConversion()
+    {
+        const string payload = """
+            {"AudioAcquired":true,"FinalizationStage":"audio_conversion",
+             "FinalizationError":"Audio downloaded; final verification will be retried.",
+             "FinalizationInnerError":"ffmpeg version probe timed out; complete source retained for conversion retry."}
+            """;
+        var item = FailureItem("retry_waiting", "finalization pending", payload);
+        var method = typeof(ActivitiesController).GetMethod("BuildQueuePayload", BindingFlags.NonPublic | BindingFlags.Static);
+        Assert.NotNull(method);
+
+        var result = (Dictionary<string, object>)method!.Invoke(
+            null, [item, new DeezSpoTagSettings { MaxRetries = 3 }, null, null, null])!;
+
+        Assert.Contains(result, entry =>
+            string.Equals(entry.Key, "FinalizationInnerError", StringComparison.OrdinalIgnoreCase)
+            && entry.Value?.ToString()?.Contains("probe timed out", StringComparison.OrdinalIgnoreCase) == true);
+        Assert.Equal("retry_waiting", result["rawStatus"]);
+        Assert.Equal(false, result["retryExhausted"]);
+    }
+
+    [Fact]
     public void FailedItemWithUnavailableSubstringError_IsNotMonitorableWithoutEvidence()
     {
         // A "failed" row whose error text merely mentions unavailability is exactly how a

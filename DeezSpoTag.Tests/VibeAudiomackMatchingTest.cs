@@ -107,9 +107,9 @@ public sealed class VibeAudiomackMatchingTest
 
         Assert.NotNull(metadata);
         // The verified page supplies the missing taxonomy; its display tag is
-        // style evidence like any other creator-set tag.
-        Assert.Equal(new[] { "country pop", "pop", "Sad" }, metadata!.Subgenres);
-        Assert.Equal(new[] { "emotional", "bittersweet" }, metadata.Moods);
+        // mood evidence, not a musical subgenre.
+        Assert.Equal(new[] { "country pop", "pop" }, metadata!.Subgenres);
+        Assert.Equal(new[] { "emotional", "bittersweet", "Sad" }, metadata.Moods);
         Assert.Contains("Sad", metadata.RawTags);
         Assert.Equal("9394068", metadata.TrackId);
     }

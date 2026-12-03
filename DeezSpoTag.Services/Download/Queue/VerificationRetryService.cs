@@ -1,5 +1,7 @@
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using DeezSpoTag.Services.Download.Fallback;
+using DeezSpoTag.Services.Download.Shared;
 using DeezSpoTag.Services.Settings;
 using Microsoft.Extensions.Logging;
 
@@ -109,12 +111,13 @@ public sealed class VerificationRetryService
         return false;
     }
 
-    public Task<int> OnSessionVerifiedAsync(string slug, Func<string, CancellationToken, Task<bool>> releaseItemAsync,
+    public Task<int> OnSessionVerifiedAsync(string slug, Func<string, DateTimeOffset, IReadOnlyCollection<string>, CancellationToken, Task<bool>> releaseItemAsync,
         CancellationToken cancellationToken = default)
         => OnSessionsVerifiedAsync(new[] { slug }, releaseItemAsync, cancellationToken);
 
     public async Task<int> OnSessionsVerifiedAsync(IEnumerable<string> slugs,
-        Func<string, CancellationToken, Task<bool>> releaseItemAsync, CancellationToken cancellationToken = default)
+        Func<string, DateTimeOffset, IReadOnlyCollection<string>, CancellationToken, Task<bool>> releaseItemAsync,
+        CancellationToken cancellationToken = default)
     {
         var providers = slugs.Where(slug => PublicApiSessionVerificationStore.TryNormalizeSlug(slug, out _)).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
         if (providers.Length == 0) return 0;
@@ -128,7 +131,7 @@ public sealed class VerificationRetryService
         finally { _releaseGate.Release(); }
     }
 
-    public async Task<int> RecoverPendingAsync(Func<string, CancellationToken, Task<bool>> releaseItemAsync,
+    public async Task<int> RecoverPendingAsync(Func<string, DateTimeOffset, IReadOnlyCollection<string>, CancellationToken, Task<bool>> releaseItemAsync,
         CancellationToken cancellationToken = default)
     {
         await _releaseGate.WaitAsync(cancellationToken);
@@ -152,60 +155,117 @@ public sealed class VerificationRetryService
     }
 
     private async Task<int> ReleaseFailedAsync(DateTimeOffset verifiedAt, IReadOnlyCollection<string> relevantProviders,
-        Func<string, CancellationToken, Task<bool>> releaseItemAsync, bool initialSweep, CancellationToken cancellationToken)
+        Func<string, DateTimeOffset, IReadOnlyCollection<string>, CancellationToken, Task<bool>> releaseItemAsync,
+        bool initialSweep, CancellationToken cancellationToken)
     {
-        var candidates = await _queueRepository.GetFailedForVerificationRetryAsync(!initialSweep, verifiedAt, cancellationToken);
+        var failed = await _queueRepository.GetFailedForVerificationRetryAsync(!initialSweep, verifiedAt, cancellationToken);
+        var waiting = await _queueRepository.GetWaitingForVerificationRetryAsync(verifiedAt, cancellationToken);
+        var candidates = failed.Concat(waiting).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
         var released = 0;
         foreach (var uuid in candidates)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (!await ShouldReleaseFailedItemAsync(uuid, relevantProviders, initialSweep, cancellationToken))
+            if (!await ShouldReleaseItemAsync(uuid, relevantProviders, initialSweep, cancellationToken))
             {
                 continue;
             }
 
-            if (await TryReleaseFailedItemAsync(uuid, verifiedAt, releaseItemAsync, cancellationToken))
+            if (await TryReleaseItemAsync(uuid, verifiedAt, relevantProviders, releaseItemAsync, cancellationToken))
             {
                 released++;
             }
         }
-        if (initialSweep && candidates.Count > 0 && released == candidates.Count) MarkInitialSweepCompleted();
-        if (released > 0) _activityLog.Info($"Verification retry released {released} failed item(s).");
+        if (initialSweep && failed.Count > 0 && released == failed.Count) MarkInitialSweepCompleted();
+        if (released > 0) _activityLog.Info($"Verification retry released {released} item(s).");
         return released;
     }
 
-    private async Task<bool> ShouldReleaseFailedItemAsync(
+    private async Task<bool> ShouldReleaseItemAsync(
         string uuid,
         IReadOnlyCollection<string> relevantProviders,
         bool initialSweep,
         CancellationToken cancellationToken)
     {
-        if (initialSweep)
+        var item = await _queueRepository.GetByUuidAsync(uuid, cancellationToken);
+        if (item is null || IsFinalizationOnlyFailure(item)) return false;
+
+        // Waiting rows always need current-generation typed evidence, including during the
+        // initial sweep: that sweep is legacy compatibility for FAILED rows only.
+        if (string.Equals(item.Status, "retry_waiting", StringComparison.OrdinalIgnoreCase))
         {
-            return true;
+            return HasVerificationRequiredEvidence(item, relevantProviders);
         }
 
-        var item = await _queueRepository.GetByUuidAsync(uuid, cancellationToken);
-        return item is not null && MentionsProvider(item, relevantProviders);
+        if (initialSweep) return true;
+
+        // Failed rows keep the existing relevance compatibility behavior.
+        return MentionsProvider(item, relevantProviders);
     }
 
-    private async Task<bool> TryReleaseFailedItemAsync(
+    /// <summary>
+    /// A row whose audio is already acquired and whose failure is a conversion/finalization stage
+    /// needs explicit finalization recovery, not a verification budget from a provider that merely
+    /// appears in its saved plan. This is typed payload evidence, not error-string matching.
+    /// </summary>
+    private static bool IsFinalizationOnlyFailure(DownloadQueueItem item)
+    {
+        try
+        {
+            if (JsonNode.Parse(item.PayloadJson ?? "{}") is not JsonObject payload) return false;
+            var acquired = payload["AudioAcquired"]?.GetValue<bool?>()
+                ?? payload["audioAcquired"]?.GetValue<bool?>() ?? false;
+            var path = payload["AcquiredAudioPath"]?.GetValue<string>()
+                ?? payload["acquiredAudioPath"]?.GetValue<string>() ?? string.Empty;
+            var stage = payload["FinalizationStage"]?.GetValue<string>()
+                ?? payload["finalizationStage"]?.GetValue<string>() ?? string.Empty;
+            return acquired && !string.IsNullOrWhiteSpace(path) && !string.IsNullOrWhiteSpace(stage);
+        }
+        catch (JsonException) { return false; }
+    }
+
+    internal static bool HasVerificationRequiredEvidence(DownloadQueueItem item, IReadOnlyCollection<string> providers)
+    {
+        var payload = QueuePreResolutionPayload.ParseOrEmpty(item.PayloadJson);
+        var generation = QueueSourceSettingsSnapshot.ReadRetryGeneration(payload);
+        List<FallbackAttempt> history;
+        try
+        {
+            history = (payload["FallbackHistory"] ?? payload["fallbackHistory"])
+                ?.Deserialize<List<FallbackAttempt>>() ?? [];
+        }
+        catch (System.Text.Json.JsonException)
+        {
+            return false;
+        }
+
+        var plan = DownloadExecutionPlan.Read(payload).ToDictionary(
+            step => step.StepId, StringComparer.OrdinalIgnoreCase);
+        foreach (var attempt in FallbackFailureClassifier.CurrentGenerationAttempts(history, generation))
+        {
+            if (attempt.ErrorClass != FallbackFailureClassifier.ProviderVerificationRequired) continue;
+            plan.TryGetValue(attempt.StepId, out var step);
+            var engine = step?.Engine ?? item.Engine;
+            if (PublicApiSessionVerificationStore.TryNormalizeSlug(engine, out var slug)
+                && providers.Contains(slug, StringComparer.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private async Task<bool> TryReleaseItemAsync(
         string uuid,
         DateTimeOffset verifiedAt,
-        Func<string, CancellationToken, Task<bool>> releaseItemAsync,
+        IReadOnlyCollection<string> relevantProviders,
+        Func<string, DateTimeOffset, IReadOnlyCollection<string>, CancellationToken, Task<bool>> releaseItemAsync,
         CancellationToken cancellationToken)
     {
         try
         {
-            if (!await releaseItemAsync(uuid, cancellationToken))
-            {
-                return false;
-            }
-
-            // Consume this verification, retaining eligibility for a later verification if
-            // the new attempt fails. A download that fails later is picked up by the sweep.
-            await _queueRepository.MarkPublicApiVerificationRetryAttemptAsync(uuid, verifiedAt, cancellationToken);
-            return true;
+            // The callback consumes the epoch in the same guarded transition that requeues the
+            // row, carrying the exact verified-provider context that made the row eligible.
+            return await releaseItemAsync(uuid, verifiedAt, relevantProviders, cancellationToken);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {

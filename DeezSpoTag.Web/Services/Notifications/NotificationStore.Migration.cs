@@ -47,6 +47,29 @@ public sealed partial class NotificationStore
                 """;
             await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
         }
+        // Additive quiet-hold provenance. Legacy rows keep a NULL marker and therefore remain
+        // ordinary pending/failed work; only deliveries actually created during a quiet window
+        // are ever considered for held-incident reconciliation.
+        command.CommandText = "SELECT 1 FROM notification_migrations WHERE name = 'delivery-quiet-hold-v1';";
+        if (await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is null)
+        {
+            command.CommandText = """
+                ALTER TABLE notification_deliveries ADD COLUMN quiet_hold_utc TEXT;
+                INSERT INTO notification_migrations(name) VALUES ('delivery-quiet-hold-v1');
+                """;
+            await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        }
+        // Additive provenance for generated API summaries. Legacy summaries have no recorded
+        // incidents and are left alone; only newly produced summaries can be revalidated.
+        command.CommandText = "SELECT 1 FROM notification_migrations WHERE name = 'entry-summary-provenance-v1';";
+        if (await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is null)
+        {
+            command.CommandText = """
+                ALTER TABLE notification_entries ADD COLUMN source_items_json TEXT;
+                INSERT INTO notification_migrations(name) VALUES ('entry-summary-provenance-v1');
+                """;
+            await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        }
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
     }
 

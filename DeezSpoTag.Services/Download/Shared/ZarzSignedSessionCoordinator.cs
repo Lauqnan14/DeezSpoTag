@@ -1,10 +1,13 @@
 using DeezSpoTag.Core.Security;
+using System.Collections.Concurrent;
 using System.Globalization;
 using System.Linq;
+using System.Text;
 using System.Net;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using DeezSpoTag.Services.Utils;
+using DeezSpoTag.Services.Download.Fallback;
 using Microsoft.Extensions.Logging;
 
 namespace DeezSpoTag.Services.Download.Shared;
@@ -19,22 +22,152 @@ public sealed class ZarzSignedSessionCoordinator
         WriteIndented = true
     };
 
+    // DeezSpoTag's retained wire identities. A legacy record without a scope fingerprint may
+    // only be associated with its unchanged pre-plan configuration; it is never migrated to
+    // another app version, platform or gateway base URL.
+    private static readonly IReadOnlyDictionary<string, string> PrePlanAppVersions =
+        new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["amazon"] = "amzn@2.2.0",
+            ["qobuz"] = "qobuz-web@1.1.0",
+            ["tidal"] = "tidal-web@1.1.0"
+        };
+    private const string PrePlanBaseUrl = "https://api.zarz.moe/v2";
+    private const string Namespace = "zarz-v2";
+
     private readonly ILogger<ZarzSignedSessionCoordinator> _logger;
+    private readonly TimeProvider _clock;
     private readonly Dictionary<string, SemaphoreSlim> _gates = new(StringComparer.OrdinalIgnoreCase);
     private readonly object _gatesLock = new();
+    private readonly Dictionary<string, ScopeState> _states = new(StringComparer.OrdinalIgnoreCase);
+    private readonly object _statesLock = new();
 
     public ZarzSignedSessionCoordinator(ILogger<ZarzSignedSessionCoordinator> logger)
+        : this(logger, TimeProvider.System)
+    {
+    }
+
+    public ZarzSignedSessionCoordinator(ILogger<ZarzSignedSessionCoordinator> logger, TimeProvider clock)
     {
         _logger = logger;
+        _clock = clock;
     }
 
     public event EventHandler<ZarzSessionStateChangedEventArgs>? StateChanged;
+
+    private DateTimeOffset Now => _clock.GetUtcNow();
+
+    private sealed class ScopeState
+    {
+        public object Sync { get; } = new();
+        public long InvalidationVersion { get; set; }
+        public string ScopeFingerprint { get; set; } = string.Empty;
+        public Task<ZarzSessionBootstrapResult>? Bootstrap { get; set; }
+        public Task<ZarzSignedSession>? Refresh { get; set; }
+        public Task? ExchangeSlot { get; set; }
+        public ConcurrentDictionary<string, Task> Exchanges { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public string? CompletedGrantHash { get; set; }
+    }
+
+    private ScopeState GetState(string provider)
+    {
+        var normalized = NormalizeProvider(provider);
+        lock (_statesLock)
+        {
+            if (!_states.TryGetValue(normalized, out var state))
+            {
+                state = new ScopeState();
+                _states[normalized] = state;
+            }
+            return state;
+        }
+    }
+
+    /// <summary>
+    /// Associates this client's immutable scope with the persisted provider session. Callers
+    /// await this before any status, verification or signed-request entry point.
+    /// </summary>
+    public async Task RegisterScopeAsync(ZarzSessionClientOptions options, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        var provider = NormalizeProvider(options.Source);
+        var fingerprint = BuildScopeFingerprint(provider, options);
+        var gate = GetGate(provider);
+        await gate.WaitAsync(cancellationToken);
+        try
+        {
+            var state = GetState(provider);
+            var record = await LoadNoLockAsync(provider, cancellationToken);
+            if (record is not null)
+            {
+                var stored = record.ScopeFingerprint ?? string.Empty;
+                if (string.IsNullOrEmpty(stored))
+                {
+                    if (record.HasCredentials && !IsUnchangedPrePlanIdentity(provider, options))
+                    {
+                        throw new InvalidOperationException(
+                            $"{DisplayName(provider)} signed session belongs to a different scope and must be verified.");
+                    }
+
+                    // Associate legacy credentials with their unchanged configuration. This is
+                    // not a migration: the identifier, secret and server expiry stay byte-identical.
+                    record.ScopeFingerprint = fingerprint;
+                    record.InvalidationVersion = Math.Max(0, record.InvalidationVersion);
+                    await SaveAndPublishNoLockAsync(provider, record, record, cancellationToken);
+                }
+                else if (!string.Equals(stored, fingerprint, StringComparison.Ordinal))
+                {
+                    var previous = record.Copy();
+                    record.SessionId = string.Empty;
+                    record.SessionSecret = string.Empty;
+                    record.ExpiresAt = null;
+                    record.BlockedGeneration = null;
+                    record.VerificationUrl = null;
+                    record.ChallengeCreatedAtUtc = null;
+                    record.ScopeFingerprint = fingerprint;
+                    await SaveAndPublishNoLockAsync(provider, previous, record, cancellationToken);
+                }
+                state.InvalidationVersion = Math.Max(state.InvalidationVersion, record.InvalidationVersion);
+            }
+
+            lock (state.Sync)
+            {
+                state.ScopeFingerprint = fingerprint;
+            }
+        }
+        finally
+        {
+            gate.Release();
+        }
+    }
+
+    private static string BuildScopeFingerprint(string provider, ZarzSessionClientOptions options)
+    {
+        var scope = string.Join('\n',
+            provider,
+            Namespace,
+            NormalizeBaseUrl(options.BaseUrl),
+            options.AppVersion.Trim(),
+            ZarzSignedSessionContract.Platform);
+        return Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
+            Encoding.UTF8.GetBytes(scope))).ToLowerInvariant();
+    }
+
+    private static string NormalizeBaseUrl(string value)
+        => value.Trim().TrimEnd('/').ToLowerInvariant();
+
+    private static bool IsUnchangedPrePlanIdentity(string provider, ZarzSessionClientOptions options)
+        => PrePlanAppVersions.TryGetValue(provider, out var version)
+            && string.Equals(version, options.AppVersion.Trim(), StringComparison.Ordinal)
+            && string.Equals(PrePlanBaseUrl, NormalizeBaseUrl(options.BaseUrl), StringComparison.Ordinal);
 
     public async Task<bool> PeekUsableSessionAsync(string provider, CancellationToken cancellationToken)
     {
         try
         {
-            return (await LoadNoLockAsync(provider, cancellationToken))?.IsUsable == true;
+            var normalized = NormalizeProvider(provider);
+            return (await LoadNoLockAsync(normalized, cancellationToken))?.IsUsableAt(Now) == true
+                && !IsScopeMismatch(normalized);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -46,13 +179,73 @@ public sealed class ZarzSignedSessionCoordinator
         }
     }
 
-    public async Task<bool> HasUsableSessionAsync(string provider, CancellationToken cancellationToken)
+    /// <summary>Current local session state. This never mints a ticket or probes the gateway.</summary>
+    public async Task<ZarzSessionStatus> GetStatusAsync(string provider, CancellationToken cancellationToken)
     {
-        var gate = GetGate(provider);
+        var normalized = NormalizeProvider(provider);
+        var gate = GetGate(normalized);
         await gate.WaitAsync(cancellationToken);
         try
         {
-            return (await LoadNoLockAsync(provider, cancellationToken))?.IsUsable == true;
+            var session = await LoadNoLockAsync(normalized, cancellationToken);
+            var now = Now;
+            string status = session is null || !session.HasCredentials
+                ? "missing"
+                : session.IsBlocked
+                    ? "verification_required"
+                    : session.IsExpiredAt(now)
+                        ? "expired"
+                        : "verified";
+            return new ZarzSessionStatus(
+                session?.IsUsableAt(now) == true, status, session?.ExpiresAt, now);
+        }
+        finally
+        {
+            gate.Release();
+        }
+    }
+
+    public async Task<bool> HasUsableSessionAsync(string provider, CancellationToken cancellationToken)
+    {
+        var normalized = NormalizeProvider(provider);
+        var gate = GetGate(normalized);
+        await gate.WaitAsync(cancellationToken);
+        try
+        {
+            return (await LoadNoLockAsync(normalized, cancellationToken))?.IsUsableAt(Now) == true
+                && !IsScopeMismatch(normalized);
+        }
+        finally
+        {
+            gate.Release();
+        }
+    }
+
+    private bool IsScopeMismatch(string provider, ZarzSignedSession? record = null)
+    {
+        var state = GetState(provider);
+        string registered;
+        lock (state.Sync)
+        {
+            registered = state.ScopeFingerprint;
+        }
+        if (string.IsNullOrEmpty(registered))
+        {
+            return false;
+        }
+        return record is not null
+            && !string.IsNullOrEmpty(record.ScopeFingerprint)
+            && !string.Equals(record.ScopeFingerprint, registered, StringComparison.Ordinal);
+    }
+
+    internal async Task<ZarzSignedSession?> ReadSessionAsync(string provider, CancellationToken cancellationToken)
+    {
+        var normalized = NormalizeProvider(provider);
+        var gate = GetGate(normalized);
+        await gate.WaitAsync(cancellationToken);
+        try
+        {
+            return (await LoadNoLockAsync(normalized, cancellationToken))?.Copy();
         }
         finally
         {
@@ -72,155 +265,325 @@ public sealed class ZarzSignedSessionCoordinator
         Func<ZarzSignedSession, CancellationToken, Task<ZarzSignedSession>>? refresh,
         CancellationToken cancellationToken)
     {
-        var observation = await ObserveSessionAsync(provider, refresh, cancellationToken);
-        if (observation.ReadySession is { } readySession)
-        {
-            return readySession;
-        }
-
-        if (observation.Refresh is { } refreshSession && observation.ObservedSession is { } observedSession)
-        {
-            return await RefreshObservedSessionAsync(
-                provider,
-                observedSession,
-                refreshSession,
-                cancellationToken);
-        }
-
-        return await BootstrapObservedSessionAsync(provider, observation.ObservedSession, bootstrap, cancellationToken);
-    }
-
-    private sealed record SessionObservation(
-        ZarzSignedSession? ReadySession,
-        ZarzSignedSession? ObservedSession,
-        Func<ZarzSignedSession, CancellationToken, Task<ZarzSignedSession>>? Refresh);
-
-    private async Task<SessionObservation> ObserveSessionAsync(
-        string provider,
-        Func<ZarzSignedSession, CancellationToken, Task<ZarzSignedSession>>? refresh,
-        CancellationToken cancellationToken)
-    {
-        var gate = GetGate(provider);
+        var normalized = NormalizeProvider(provider);
+        ZarzSignedSession? observed;
+        bool refreshDue;
+        var gate = GetGate(normalized);
         await gate.WaitAsync(cancellationToken);
         try
         {
-            var observed = await LoadNoLockAsync(provider, cancellationToken);
-            if (observed?.IsUsable == true)
+            observed = await LoadNoLockAsync(normalized, cancellationToken);
+            if (IsScopeMismatch(normalized, observed))
             {
-                return refresh is not null && observed.NeedsRefresh
-                    ? new SessionObservation(null, observed, refresh)
-                    : new SessionObservation(observed.Copy(), null, null);
+                throw VerificationRequired(normalized);
             }
 
-            if (observed?.IsBlocked == true && HasFreshChallenge(observed))
+            refreshDue = observed?.IsUsableAt(Now) == true
+                && refresh is not null
+                && observed.NeedsRefreshAt(Now);
+            if (observed?.IsUsableAt(Now) == true && !refreshDue)
             {
-                throw VerificationRequired(provider);
+                return observed.Copy();
             }
-
-            return new SessionObservation(null, observed, null);
         }
         finally
         {
             gate.Release();
         }
+
+        return refreshDue
+            ? await RefreshFlightAsync(normalized, observed!, refresh!, bootstrap, cancellationToken)
+            : await BootstrapFlightAsync(normalized, observed, bootstrap, cancellationToken);
     }
 
-    private async Task<ZarzSignedSession> RefreshObservedSessionAsync(
+    private async Task<ZarzSignedSession> RefreshFlightAsync(
         string provider,
         ZarzSignedSession observed,
         Func<ZarzSignedSession, CancellationToken, Task<ZarzSignedSession>> refresh,
+        Func<ZarzSignedSession?, CancellationToken, Task<ZarzSessionBootstrapResult>> bootstrap,
         CancellationToken cancellationToken)
     {
-        var gate = GetGate(provider);
-        ZarzSignedSession? refreshed = null;
-        try
+        var state = GetState(provider);
+        Task<ZarzSignedSession> flight;
+        lock (state.Sync)
         {
-            refreshed = await RunBoundedAsync(
-                provider,
-                "refresh",
-                token => refresh(observed.Copy(), token),
-                cancellationToken);
-        }
-        catch (Exception ex) when (ex is not OperationCanceledException)
-        {
-            if (_logger.IsEnabled(LogLevel.Debug))
+            if (state.Refresh is null)
             {
-                _logger.LogDebug(
-                    ex,
-                    "{Provider} signed-session refresh failed; continuing with the current usable session.",
-                    provider);
+                var completion = new TaskCompletionSource<ZarzSignedSession>(
+                    TaskCreationOptions.RunContinuationsAsynchronously);
+                flight = completion.Task;
+                state.Refresh = flight;
+                _ = RunRefreshWorkerAsync(
+                    provider, observed, refresh,
+                    state.InvalidationVersion, state.ScopeFingerprint, completion);
+            }
+            else
+            {
+                flight = state.Refresh;
             }
         }
 
-        if (refreshed?.IsUsable == true)
+        try
         {
+            return (await flight.WaitAsync(cancellationToken)).Copy();
+        }
+        catch (TimeoutException) when (!cancellationToken.IsCancellationRequested)
+        {
+            // A failed refresh must not destroy a still-valid server lease. The worker already
+            // reloaded persisted state; retry the owner's current session once via bootstrap.
+            var gate = GetGate(provider);
             await gate.WaitAsync(cancellationToken);
+            ZarzSignedSession? latest;
             try
             {
-                var latest = await LoadNoLockAsync(provider, cancellationToken);
-                if (latest is null || latest.Generation == observed.Generation)
-                {
-                    refreshed.InstallId = string.IsNullOrWhiteSpace(refreshed.InstallId)
-                        ? observed.InstallId
-                        : refreshed.InstallId;
-                    refreshed.Generation = observed.Generation;
-                    refreshed.BlockedGeneration = null;
-                    refreshed.VerificationUrl = null;
-                    refreshed.ChallengeCreatedAtUtc = null;
-                    await SaveAndPublishNoLockAsync(provider, latest ?? observed, refreshed, cancellationToken);
-                    return refreshed.Copy();
-                }
-
-                if (latest.IsUsable)
-                {
-                    return latest.Copy();
-                }
+                latest = await LoadNoLockAsync(provider, cancellationToken);
             }
             finally
             {
                 gate.Release();
             }
+            if (latest?.IsUsableAt(Now) == true && !latest.IsBlocked)
+            {
+                return latest.Copy();
+            }
+            return await BootstrapFlightAsync(provider, latest, bootstrap, cancellationToken);
         }
-
-        return observed.Copy();
     }
 
-    private async Task<ZarzSignedSession> BootstrapObservedSessionAsync(
+    private async Task RunRefreshWorkerAsync(
+        string provider,
+        ZarzSignedSession observed,
+        Func<ZarzSignedSession, CancellationToken, Task<ZarzSignedSession>> refresh,
+        long fence,
+        string scope,
+        TaskCompletionSource<ZarzSignedSession> completion)
+    {
+        ZarzSignedSession? refreshed = null;
+        Exception? failure = null;
+        try
+        {
+            // The stage owns its cancellation; every waiter applies its own token to the shared task.
+            refreshed = await RunBoundedAsync(
+                provider, "refresh", token => refresh(observed.Copy(), token), CancellationToken.None);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            failure = ex;
+        }
+
+        var gate = GetGate(provider);
+        await gate.WaitAsync(CancellationToken.None);
+        try
+        {
+            var state = GetState(provider);
+            var latest = await LoadNoLockAsync(provider, CancellationToken.None);
+            if (Superseded(state, fence, scope, latest))
+            {
+                if (latest?.IsUsableAt(Now) == true)
+                {
+                    completion.TrySetResult(latest.Copy());
+                }
+                else
+                {
+                    completion.TrySetException(VerificationRequired(provider));
+                }
+                return;
+            }
+
+            if (refreshed?.IsUsableAt(Now) == true)
+            {
+                refreshed.InstallId = string.IsNullOrWhiteSpace(refreshed.InstallId)
+                    ? observed.InstallId
+                    : refreshed.InstallId;
+                refreshed.Generation = observed.Generation;
+                refreshed.InvalidationVersion = fence;
+                refreshed.ScopeFingerprint = scope;
+                refreshed.BlockedGeneration = null;
+                refreshed.VerificationUrl = null;
+                refreshed.ChallengeCreatedAtUtc = null;
+                await SaveAndPublishNoLockAsync(provider, latest ?? observed, refreshed, CancellationToken.None);
+                completion.TrySetResult(refreshed.Copy());
+                return;
+            }
+
+            if (latest?.IsUsableAt(Now) == true && !latest.IsBlocked)
+            {
+                if (_logger.IsEnabled(LogLevel.Debug))
+                {
+                    _logger.LogDebug(
+                        failure,
+                        "{Provider} signed-session refresh failed; continuing with the current usable session.",
+                        LogSanitizer.OneLine(provider));
+                }
+                completion.TrySetResult(latest.Copy());
+                return;
+            }
+
+            // A lost lease is never replaced by the captured snapshot. The caller gets a typed
+            // verification error; a later dispatch will bootstrap under the normal stage rules.
+            completion.TrySetException(VerificationRequired(provider));
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            completion.TrySetException(ex);
+        }
+        finally
+        {
+            var state = GetState(provider);
+            lock (state.Sync)
+            {
+                if (ReferenceEquals(state.Refresh, completion.Task))
+                {
+                    state.Refresh = null;
+                }
+            }
+            gate.Release();
+        }
+    }
+
+    private async Task<ZarzSignedSession> BootstrapFlightAsync(
         string provider,
         ZarzSignedSession? observed,
         Func<ZarzSignedSession?, CancellationToken, Task<ZarzSessionBootstrapResult>> bootstrap,
         CancellationToken cancellationToken)
     {
-        var result = await RunBoundedAsync(
-            provider,
-            "bootstrap",
-            token => bootstrap(observed?.Copy(), token),
-            cancellationToken);
+        var state = GetState(provider);
+        Task<ZarzSessionBootstrapResult> flight;
+        lock (state.Sync)
+        {
+            if (state.Bootstrap is null)
+            {
+                var completion = new TaskCompletionSource<ZarzSessionBootstrapResult>(
+                    TaskCreationOptions.RunContinuationsAsynchronously);
+                flight = completion.Task;
+                state.Bootstrap = flight;
+                _ = RunBootstrapWorkerAsync(
+                    provider, observed, bootstrap,
+                    state.InvalidationVersion, state.ScopeFingerprint, completion);
+            }
+            else
+            {
+                flight = state.Bootstrap;
+            }
+        }
 
+        var result = await flight.WaitAsync(cancellationToken);
+        if (!result.Session.IsUsableAt(Now))
+        {
+            throw VerificationRequired(provider);
+        }
+        // Re-read before returning: a late invalidation must not hand out a stale snapshot.
         var gate = GetGate(provider);
         await gate.WaitAsync(cancellationToken);
         try
         {
             var latest = await LoadNoLockAsync(provider, cancellationToken);
-            if (latest?.IsUsable == true)
+            if (latest?.IsUsableAt(Now) == true)
             {
                 return latest.Copy();
             }
-
-            var updated = NormalizeReplacement(latest ?? observed, result.Session);
-            ApplyChallenge(updated, result.VerificationUrl);
-            await SaveAndPublishNoLockAsync(provider, latest ?? observed, updated, cancellationToken);
-            if (updated.IsUsable)
-            {
-                return updated.Copy();
-            }
-
             throw VerificationRequired(provider);
         }
         finally
         {
             gate.Release();
         }
+    }
+
+    private async Task RunBootstrapWorkerAsync(
+        string provider,
+        ZarzSignedSession? observed,
+        Func<ZarzSignedSession?, CancellationToken, Task<ZarzSessionBootstrapResult>> bootstrap,
+        long fence,
+        string scope,
+        TaskCompletionSource<ZarzSessionBootstrapResult> completion)
+    {
+        ZarzSessionBootstrapResult? result = null;
+        try
+        {
+            result = await RunBoundedAsync(
+                provider, "bootstrap", token => bootstrap(observed?.Copy(), token), CancellationToken.None);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            completion.TrySetException(ex);
+        }
+
+        if (result is null)
+        {
+            ClearBootstrapFlight(provider, completion);
+            return;
+        }
+
+        var gate = GetGate(provider);
+        await gate.WaitAsync(CancellationToken.None);
+        try
+        {
+            var state = GetState(provider);
+            var latest = await LoadNoLockAsync(provider, CancellationToken.None);
+            if (Superseded(state, fence, scope, latest))
+            {
+                if (latest?.IsUsableAt(Now) == true)
+                {
+                    completion.TrySetResult(new(latest.Copy(), null));
+                }
+                else
+                {
+                    completion.TrySetException(VerificationRequired(provider));
+                }
+                return;
+            }
+            if (latest?.IsUsableAt(Now) == true)
+            {
+                completion.TrySetResult(new(latest.Copy(), null));
+                return;
+            }
+
+            var updated = NormalizeReplacement(latest ?? observed, result.Session);
+            updated.ScopeFingerprint = scope;
+            updated.InvalidationVersion = fence;
+            ApplyChallenge(updated, result.VerificationUrl);
+            await SaveAndPublishNoLockAsync(provider, latest ?? observed, updated, CancellationToken.None);
+            completion.TrySetResult(new(updated.Copy(), result.VerificationUrl));
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            completion.TrySetException(ex);
+        }
+        finally
+        {
+            ClearBootstrapFlight(provider, completion);
+            gate.Release();
+        }
+    }
+
+    private void ClearBootstrapFlight(string provider, TaskCompletionSource<ZarzSessionBootstrapResult> completion)
+    {
+        var state = GetState(provider);
+        lock (state.Sync)
+        {
+            if (ReferenceEquals(state.Bootstrap, completion.Task))
+            {
+                state.Bootstrap = null;
+            }
+        }
+    }
+
+    private bool Superseded(ScopeState state, long fence, string scope, ZarzSignedSession? latest)
+    {
+        lock (state.Sync)
+        {
+            if (state.InvalidationVersion != fence
+                || (!string.IsNullOrEmpty(scope)
+                    && !string.Equals(state.ScopeFingerprint, scope, StringComparison.Ordinal)))
+            {
+                return true;
+            }
+        }
+        return latest is not null
+            && !string.IsNullOrEmpty(scope)
+            && !string.IsNullOrEmpty(latest.ScopeFingerprint)
+            && !string.Equals(latest.ScopeFingerprint, scope, StringComparison.Ordinal);
     }
 
     private async Task<T> RunBoundedAsync<T>(
@@ -240,7 +603,7 @@ public sealed class ZarzSignedSessionCoordinator
             _logger.LogWarning(
                 ex,
                 "{Provider} signed-session {Stage} exceeded {TimeoutSeconds}s and was abandoned.",
-                provider,
+                LogSanitizer.OneLine(provider),
                 stage,
                 SessionStageTimeout.TotalSeconds);
             throw new TimeoutException($"{provider} signed-session {stage} timed out.");
@@ -252,14 +615,14 @@ public sealed class ZarzSignedSessionCoordinator
         Func<ZarzSignedSession?, CancellationToken, Task<ZarzSessionBootstrapResult>> bootstrap,
         CancellationToken cancellationToken)
     {
-        var gate = GetGate(provider);
+        var normalized = NormalizeProvider(provider);
+        var gate = GetGate(normalized);
         ZarzSignedSession? observed;
-
         await gate.WaitAsync(cancellationToken);
         try
         {
-            observed = await LoadNoLockAsync(provider, cancellationToken);
-            if (observed?.IsUsable == true)
+            observed = await LoadNoLockAsync(normalized, cancellationToken);
+            if (observed?.IsUsableAt(Now) == true)
             {
                 return null;
             }
@@ -269,25 +632,37 @@ public sealed class ZarzSignedSessionCoordinator
             gate.Release();
         }
 
-        var result = await RunBoundedAsync(
-            provider,
-            "verification bootstrap",
-            token => bootstrap(observed?.Copy(), token),
-            cancellationToken);
+        // Reuse the coalesced bootstrap flight so two verification requests mint one challenge.
+        var state = GetState(normalized);
+        Task<ZarzSessionBootstrapResult> flight;
+        lock (state.Sync)
+        {
+            if (state.Bootstrap is null)
+            {
+                var completion = new TaskCompletionSource<ZarzSessionBootstrapResult>(
+                    TaskCreationOptions.RunContinuationsAsynchronously);
+                flight = completion.Task;
+                state.Bootstrap = flight;
+                _ = RunBootstrapWorkerAsync(
+                    normalized, observed, bootstrap,
+                    state.InvalidationVersion, state.ScopeFingerprint, completion);
+            }
+            else
+            {
+                flight = state.Bootstrap;
+            }
+        }
 
+        var result = await flight.WaitAsync(cancellationToken);
         await gate.WaitAsync(cancellationToken);
         try
         {
-            var latest = await LoadNoLockAsync(provider, cancellationToken);
-            if (latest?.IsUsable == true)
+            var latest = await LoadNoLockAsync(normalized, cancellationToken);
+            if (latest?.IsUsableAt(Now) == true)
             {
                 return null;
             }
-
-            var updated = NormalizeReplacement(latest ?? observed, result.Session);
-            ApplyChallenge(updated, result.VerificationUrl);
-            await SaveAndPublishNoLockAsync(provider, latest ?? observed, updated, cancellationToken);
-            return updated.IsUsable ? null : updated.VerificationUrl;
+            return result.VerificationUrl;
         }
         finally
         {
@@ -301,23 +676,43 @@ public sealed class ZarzSignedSessionCoordinator
         Func<ZarzSignedSession, string, CancellationToken, Task<ZarzSignedSession>> exchange,
         CancellationToken cancellationToken)
     {
-        var gate = GetGate(provider);
-        ZarzSignedSession current;
+        var normalized = NormalizeProvider(provider);
         var grantHash = ZarzSignedSessionContract.HashGrant(grant);
-
+        var state = GetState(normalized);
+        var gate = GetGate(normalized);
+        ZarzSignedSession current;
+        Task exchangeTask;
         await gate.WaitAsync(cancellationToken);
         try
         {
-            current = await LoadNoLockAsync(provider, cancellationToken)
-                ?? throw new InvalidOperationException($"Start {DisplayName(provider)} public download verification first.");
-            if (!string.IsNullOrWhiteSpace(current.CompletedGrantHash)
-                && string.Equals(current.CompletedGrantHash, grantHash, StringComparison.Ordinal)
-                && current.IsUsable)
+            current = await LoadNoLockAsync(normalized, cancellationToken)
+                ?? throw new InvalidOperationException($"Start {DisplayName(normalized)} public download verification first.");
+            bool alreadyCompleted;
+            // The completed-grant check and single-flight registration must be one
+            // atomic decision. Otherwise a caller that passed the earlier check can
+            // register a second exchange after the first one publishes and removes
+            // its flight entry, which is a load-dependent duplicate exchange.
+            lock (state.Sync)
+            {
+                alreadyCompleted = string.Equals(
+                    state.CompletedGrantHash, grantHash, StringComparison.Ordinal);
+                if (!state.Exchanges.TryGetValue(grantHash, out exchangeTask!))
+                {
+                    var completion = new TaskCompletionSource(
+                        TaskCreationOptions.RunContinuationsAsynchronously);
+                    exchangeTask = completion.Task;
+                    state.Exchanges[grantHash] = exchangeTask;
+                    _ = RunExchangeWorkerAsync(
+                        normalized, current.Copy(), grant, grantHash, exchange,
+                        state.InvalidationVersion, state.ScopeFingerprint, completion);
+                }
+            }
+            if (alreadyCompleted && current.IsUsableAt(Now))
             {
                 current.BlockedGeneration = null;
                 current.VerificationUrl = null;
                 current.ChallengeCreatedAtUtc = null;
-                await SaveAndPublishNoLockAsync(provider, current, current, cancellationToken);
+                await SaveAndPublishNoLockAsync(normalized, current, current, cancellationToken);
                 return;
             }
         }
@@ -326,39 +721,110 @@ public sealed class ZarzSignedSessionCoordinator
             gate.Release();
         }
 
-        var exchanged = await RunBoundedAsync(
-            provider,
-            "verification exchange",
-            token => exchange(current.Copy(), grant, token),
-            cancellationToken);
-        if (!exchanged.HasCredentials || exchanged.IsExpired)
-        {
-            throw new InvalidOperationException($"{DisplayName(provider)} session exchange did not return a usable session.");
-        }
+        await exchangeTask.WaitAsync(cancellationToken);
+    }
 
-        await gate.WaitAsync(cancellationToken);
+    private async Task RunExchangeWorkerAsync(
+        string provider,
+        ZarzSignedSession current,
+        string grant,
+        string grantHash,
+        Func<ZarzSignedSession, string, CancellationToken, Task<ZarzSignedSession>> exchange,
+        long fence,
+        string scope,
+        TaskCompletionSource completion)
+    {
+        var state = GetState(provider);
         try
         {
-            var latest = await LoadNoLockAsync(provider, cancellationToken);
-            if (latest is not null
-                && latest.Generation != current.Generation
-                && latest.IsUsable)
+            Task? previous;
+            lock (state.Sync)
+            {
+                previous = state.ExchangeSlot;
+                state.ExchangeSlot = completion.Task;
+            }
+            if (previous is not null)
+            {
+                await previous.WaitAsync(CancellationToken.None);
+            }
+
+            ZarzSignedSession? exchanged = null;
+            try
+            {
+                exchanged = await RunBoundedAsync(
+                    provider, "verification exchange",
+                    token => exchange(current.Copy(), grant, token), CancellationToken.None);
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                completion.TrySetException(ex);
+            }
+            if (exchanged is null)
             {
                 return;
             }
+            if (!exchanged.HasCredentials || exchanged.IsExpiredAt(Now))
+            {
+                completion.TrySetException(new InvalidOperationException(
+                    $"{DisplayName(provider)} session exchange did not return a usable session."));
+                return;
+            }
 
-            var previous = latest ?? current;
-            exchanged.InstallId = string.IsNullOrWhiteSpace(exchanged.InstallId) ? previous.InstallId : exchanged.InstallId;
-            exchanged.Generation = Math.Max(previous.Generation + 1, exchanged.Generation);
-            exchanged.BlockedGeneration = null;
-            exchanged.VerificationUrl = null;
-            exchanged.ChallengeCreatedAtUtc = null;
-            exchanged.CompletedGrantHash = grantHash;
-            await SaveAndPublishNoLockAsync(provider, previous, exchanged, cancellationToken);
+            var gate = GetGate(provider);
+            await gate.WaitAsync(CancellationToken.None);
+            try
+            {
+                var latest = await LoadNoLockAsync(provider, CancellationToken.None);
+                if (Superseded(state, fence, scope, latest))
+                {
+                    if (latest?.IsUsableAt(Now) == true)
+                    {
+                        completion.TrySetResult();
+                    }
+                    else
+                    {
+                        completion.TrySetException(VerificationRequired(provider));
+                    }
+                    return;
+                }
+
+                var previousRecord = latest ?? current;
+                exchanged.InstallId = string.IsNullOrWhiteSpace(exchanged.InstallId)
+                    ? previousRecord.InstallId
+                    : exchanged.InstallId;
+                exchanged.Generation = Math.Max(previousRecord.Generation + 1, exchanged.Generation);
+                exchanged.BlockedGeneration = null;
+                exchanged.VerificationUrl = null;
+                exchanged.ChallengeCreatedAtUtc = null;
+                exchanged.CompletedGrantHash = grantHash;
+                exchanged.ScopeFingerprint = scope;
+                exchanged.InvalidationVersion = fence;
+                await SaveAndPublishNoLockAsync(provider, previousRecord, exchanged, CancellationToken.None);
+                lock (state.Sync)
+                {
+                    state.CompletedGrantHash = grantHash;
+                }
+                completion.TrySetResult();
+            }
+            finally
+            {
+                gate.Release();
+            }
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            completion.TrySetException(ex);
         }
         finally
         {
-            gate.Release();
+            lock (state.Sync)
+            {
+                if (ReferenceEquals(state.ExchangeSlot, completion.Task))
+                {
+                    state.ExchangeSlot = null;
+                }
+                state.Exchanges.TryRemove(grantHash, out _);
+            }
         }
     }
 
@@ -378,11 +844,12 @@ public sealed class ZarzSignedSessionCoordinator
             return disposition;
         }
 
-        var gate = GetGate(provider);
+        var normalized = NormalizeProvider(provider);
+        var gate = GetGate(normalized);
         await gate.WaitAsync(cancellationToken);
         try
         {
-            var current = await LoadNoLockAsync(provider, cancellationToken);
+            var current = await LoadNoLockAsync(normalized, cancellationToken);
             if (current is null || !SameGeneration(current, requestSession))
             {
                 return ZarzResponseDisposition.RetryWithCurrentSession;
@@ -391,6 +858,13 @@ public sealed class ZarzSignedSessionCoordinator
             if (disposition == ZarzResponseDisposition.RequestAuthenticationInvalid)
             {
                 return disposition;
+            }
+
+            var state = GetState(normalized);
+            lock (state.Sync)
+            {
+                state.InvalidationVersion++;
+                state.CompletedGrantHash = null;
             }
 
             var previous = current.Copy();
@@ -407,8 +881,9 @@ public sealed class ZarzSignedSessionCoordinator
             {
                 current.BlockedGeneration = current.Generation;
             }
+            current.InvalidationVersion = state.InvalidationVersion;
 
-            await SaveAndPublishNoLockAsync(provider, previous, current, cancellationToken);
+            await SaveAndPublishNoLockAsync(normalized, previous, current, cancellationToken);
             return disposition;
         }
         finally
@@ -495,6 +970,11 @@ public sealed class ZarzSignedSessionCoordinator
             {
                 record.Generation = 1;
             }
+            if (record is not null)
+            {
+                record.ScopeFingerprint ??= string.Empty;
+                record.InvalidationVersion = Math.Max(0, record.InvalidationVersion);
+            }
             return record;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
@@ -531,23 +1011,28 @@ public sealed class ZarzSignedSessionCoordinator
         CancellationToken cancellationToken)
     {
         var path = ResolvePath(provider);
-        Directory.CreateDirectory(Path.GetDirectoryName(path) ?? DeezSpoTagDataRootResolver.Resolve());
+        var directory = Path.GetDirectoryName(path) ?? DeezSpoTagDataRootResolver.Resolve();
+        Directory.CreateDirectory(directory);
         var temporaryPath = path + ".tmp";
         await File.WriteAllTextAsync(temporaryPath, JsonSerializer.Serialize(current, JsonOptions), cancellationToken);
+        if (!OperatingSystem.IsWindows())
+        {
+            File.SetUnixFileMode(temporaryPath, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+        }
         File.Move(temporaryPath, path, true);
         if (!OperatingSystem.IsWindows())
         {
             File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite);
         }
 
-        var wasUsable = previous?.IsUsable == true;
-        if (wasUsable != current.IsUsable || previous?.IsBlocked != current.IsBlocked)
+        var wasUsable = previous?.IsUsableAt(Now) == true;
+        if (wasUsable != current.IsUsableAt(Now) || previous?.IsBlocked != current.IsBlocked)
         {
-            StateChanged?.Invoke(this, new(provider, current.IsUsable, current.IsBlocked));
+            StateChanged?.Invoke(this, new(provider, current.IsUsableAt(Now), current.IsBlocked));
         }
     }
 
-    private static ZarzSignedSession NormalizeReplacement(ZarzSignedSession? current, ZarzSignedSession replacement)
+    private ZarzSignedSession NormalizeReplacement(ZarzSignedSession? current, ZarzSignedSession replacement)
     {
         replacement.InstallId = string.IsNullOrWhiteSpace(replacement.InstallId)
             ? current?.InstallId ?? string.Empty
@@ -563,14 +1048,14 @@ public sealed class ZarzSignedSessionCoordinator
         {
             replacement.Generation = Math.Max(currentGeneration, 1);
         }
-        if (replacement.HasCredentials && !replacement.IsExpired)
+        if (replacement.HasCredentials && !replacement.IsExpiredAt(Now))
         {
             replacement.BlockedGeneration = null;
         }
         return replacement;
     }
 
-    private static void ApplyChallenge(ZarzSignedSession session, string? verificationUrl)
+    private void ApplyChallenge(ZarzSignedSession session, string? verificationUrl)
     {
         if (string.IsNullOrWhiteSpace(verificationUrl))
         {
@@ -579,14 +1064,14 @@ public sealed class ZarzSignedSessionCoordinator
             return;
         }
         session.VerificationUrl = verificationUrl.Trim();
-        session.ChallengeCreatedAtUtc = DateTimeOffset.UtcNow;
+        session.ChallengeCreatedAtUtc = Now;
     }
 
-    private static bool HasFreshChallenge(ZarzSignedSession? session)
+    private bool HasFreshChallenge(ZarzSignedSession? session)
         => session is not null
            && !string.IsNullOrWhiteSpace(session.VerificationUrl)
            && session.ChallengeCreatedAtUtc.HasValue
-           && session.ChallengeCreatedAtUtc.Value > DateTimeOffset.UtcNow.Subtract(PendingChallengeLifetime);
+           && session.ChallengeCreatedAtUtc.Value > Now.Subtract(PendingChallengeLifetime);
 
     private SemaphoreSlim GetGate(string provider)
     {
@@ -663,28 +1148,52 @@ public sealed class ZarzSignedSession
     [JsonPropertyName("completed_grant_hash")]
     public string? CompletedGrantHash { get; set; }
 
-    [JsonIgnore]
-    public bool HasCredentials => !string.IsNullOrWhiteSpace(SessionId) && !string.IsNullOrWhiteSpace(SessionSecret);
+    /// <summary>Additive scope identity; empty means an unchanged legacy pre-plan record.</summary>
+    [JsonPropertyName("scope_fingerprint")]
+    public string ScopeFingerprint { get; set; } = string.Empty;
+
+    /// <summary>Additive invalidation fence, independent of credential Generation.</summary>
+    [JsonPropertyName("invalidation_version")]
+    public long InvalidationVersion { get; set; }
 
     [JsonIgnore]
-    public bool IsExpired => ExpiresAt.HasValue && ExpiresAt.Value <= DateTimeOffset.UtcNow.AddMinutes(1);
+    public bool HasCredentials => !string.IsNullOrWhiteSpace(SessionId) && !string.IsNullOrWhiteSpace(SessionSecret);
 
     [JsonIgnore]
     public bool IsBlocked => BlockedGeneration.HasValue && BlockedGeneration.Value == Generation;
 
     [JsonIgnore]
-    public bool IsUsable => HasCredentials && !IsExpired && !IsBlocked;
+    public bool IsUsable => IsUsableAt(DateTimeOffset.UtcNow);
 
-    /// <summary>SpotiFLAC refreshes when expiry is within one hour.</summary>
     [JsonIgnore]
-    public bool NeedsRefresh => IsUsable
-        && ExpiresAt.HasValue
-        && ExpiresAt.Value <= DateTimeOffset.UtcNow.Add(ZarzSignedSessionContract.RefreshSkew);
+    public bool IsExpired => IsExpiredAt(DateTimeOffset.UtcNow);
+
+    /// <summary>SpotiFLAC refreshes when the server expiry is within one hour.</summary>
+    [JsonIgnore]
+    public bool NeedsRefresh => NeedsRefreshAt(DateTimeOffset.UtcNow);
+
+    public bool IsExpiredAt(DateTimeOffset utcNow)
+        => ExpiresAt.HasValue && ExpiresAt.Value <= utcNow;
+
+    public bool IsUsableAt(DateTimeOffset utcNow)
+        => HasCredentials && !IsExpiredAt(utcNow) && !IsBlocked;
+
+    public bool NeedsRefreshAt(DateTimeOffset utcNow)
+        => IsUsableAt(utcNow)
+           && ExpiresAt.HasValue
+           && ExpiresAt.Value > utcNow
+           && ExpiresAt.Value - utcNow <= ZarzSignedSessionContract.RefreshSkew;
 
     public ZarzSignedSession Copy() => (ZarzSignedSession)MemberwiseClone();
 }
 
 public sealed record ZarzSessionBootstrapResult(ZarzSignedSession Session, string? VerificationUrl);
+
+public sealed record ZarzSessionStatus(
+    bool Authenticated,
+    string Status,
+    DateTimeOffset? ExpiresAtUtc,
+    DateTimeOffset CheckedAtUtc);
 
 public sealed record ZarzSessionStateChangedEventArgs(string Provider, bool IsUsable, bool VerificationRequired);
 
@@ -726,7 +1235,10 @@ public static class ZarzSignedSessionContract
     public const string RefreshPath = "/session/refresh";
     public const int TimeWindowSeconds = 300;
     public const int ExchangeMaxAttempts = 3;
-    private const int MaxTicketedDownloadAttempts = 3;
+    public const int MaxTicketedDownloadAttempts = 5; // initial send plus at most four ticket-loop retries
+    private const int MaxLegacyTransportRetries = 3; // DeezSpoTag compatibility, contract-less transport only
+    private static readonly TimeSpan TicketRetryBase = TimeSpan.FromMilliseconds(250);
+    private static readonly TimeSpan TicketRetryCeiling = TimeSpan.FromMilliseconds(4000);
     public static readonly TimeSpan RefreshSkew = TimeSpan.FromHours(1);
     public static readonly TimeSpan MaxRetryAfter = TimeSpan.FromMinutes(5);
 
@@ -737,22 +1249,35 @@ public static class ZarzSignedSessionContract
         CancellationToken cancellationToken)
         => SendTicketedDownloadWithinBudgetAsync(issueTicket, send, TimeSpan.FromSeconds(60), cancellationToken);
 
-    public static async Task<HttpResponseMessage> SendTicketedDownloadWithinBudgetAsync(
+    public static Task<HttpResponseMessage> SendTicketedDownloadWithinBudgetAsync(
         Func<CancellationToken, Task<string>> issueTicket,
         Func<string, CancellationToken, Task<HttpResponseMessage>> send,
         TimeSpan resolutionBudget,
         CancellationToken cancellationToken)
+        => SendTicketedDownloadWithinBudgetAsync(
+            issueTicket, send, resolutionBudget, cancellationToken, TimeProvider.System, null);
+
+    internal static async Task<HttpResponseMessage> SendTicketedDownloadWithinBudgetAsync(
+        Func<CancellationToken, Task<string>> issueTicket,
+        Func<string, CancellationToken, Task<HttpResponseMessage>> send,
+        TimeSpan resolutionBudget,
+        CancellationToken cancellationToken,
+        TimeProvider clock,
+        Func<TimeSpan, CancellationToken, Task>? delayWork)
     {
         if (resolutionBudget <= TimeSpan.Zero) throw new TimeoutException("Stream resolution budget exhausted.");
         var callerToken = cancellationToken;
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(callerToken);
         deadline.CancelAfter(resolutionBudget);
         cancellationToken = deadline.Token;
-        var clock = System.Diagnostics.Stopwatch.StartNew();
+        var elapsed = System.Diagnostics.Stopwatch.StartNew();
+        Task DelayAsync(TimeSpan delay)
+            => delayWork is null ? Task.Delay(delay, cancellationToken) : delayWork(delay, cancellationToken);
+
         try
         {
             string? ticket = null;
-            for (var attempt = 0; attempt <= MaxTicketedDownloadAttempts; attempt++)
+            for (var attempt = 0; attempt < MaxTicketedDownloadAttempts; attempt++)
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 ticket ??= await issueTicket(cancellationToken);
@@ -762,44 +1287,34 @@ public static class ZarzSignedSessionContract
                 {
                     response = await send(ticket, cancellationToken);
                 }
-                catch (Exception ex) when (attempt < MaxTicketedDownloadAttempts
+                catch (Exception ex) when (attempt < MaxLegacyTransportRetries
                     && !cancellationToken.IsCancellationRequested
                     && (ex is HttpRequestException { StatusCode: null } or TaskCanceledException))
                 {
-                    // Preserve bounded transport recovery for endpoints without an error contract.
-                    // There is no poll_existing instruction authorising reuse of this operation.
+                    // DeezSpoTag compatibility for endpoints without an error contract. It never
+                    // authorizes a new operation, a different route or a conclusive absence verdict.
                     ticket = null;
                     var delay = TimeSpan.FromMilliseconds(500 * (attempt + 1));
-                    if (delay >= resolutionBudget - clock.Elapsed)
+                    if (delay >= resolutionBudget - elapsed.Elapsed)
                     {
                         throw new TimeoutException("Transport retry exceeds the remaining stream resolution budget.", ex);
                     }
-                    await Task.Delay(delay, cancellationToken);
+                    await DelayAsync(delay);
                     continue;
                 }
 
                 var disposition = await ProcessTicketedResponseAsync(
-                    response,
-                    attempt,
-                    resolutionBudget,
-                    clock,
-                    cancellationToken);
-                if (disposition.ReturnResponse)
+                    response, attempt, resolutionBudget, elapsed, clock, cancellationToken);
+                if (disposition.ReturnResponse || disposition.Retry is null)
                 {
-                    return response;
-                }
-                if (disposition.Retry is not { } retry)
-                {
-                    // A completed non-retryable response is terminal evidence for the caller
-                    // (for example a provider 404 contract), not a scheduling failure.
                     return response;
                 }
 
-                // Do not retry earlier than the provider permits. The caller's cancellation
-                // deadline remains authoritative, including long advertised waits.
+                // No request leaves before the authoritative retry instant. A deadline longer
+                // than the remaining descriptor budget becomes a typed deferral, not an early send.
                 response.Dispose();
-                await Task.Delay(TimeSpan.FromSeconds(retry.DelaySeconds), cancellationToken);
-                if (retry.TicketMode == "new_ticket")
+                await DelayAsync(disposition.Retry.Delay);
+                if (disposition.Retry.TicketMode == "new_ticket")
                 {
                     ticket = null;
                 }
@@ -813,7 +1328,7 @@ public static class ZarzSignedSessionContract
         throw new TimeoutException("Stream resolution budget exhausted.");
     }
 
-    private sealed record TicketedRetry(string? TicketMode, int DelaySeconds);
+    private sealed record TicketedRetry(string TicketMode, TimeSpan Delay);
 
     private sealed record TicketedResponseDisposition(bool ReturnResponse, TicketedRetry? Retry);
 
@@ -821,7 +1336,8 @@ public static class ZarzSignedSessionContract
         HttpResponseMessage response,
         int attempt,
         TimeSpan resolutionBudget,
-        System.Diagnostics.Stopwatch clock,
+        System.Diagnostics.Stopwatch elapsed,
+        TimeProvider clock,
         CancellationToken cancellationToken)
     {
         try
@@ -838,7 +1354,7 @@ public static class ZarzSignedSessionContract
 
             return new TicketedResponseDisposition(
                 false,
-                await EvaluateTicketedResponseAsync(response, attempt, resolutionBudget, clock, cancellationToken));
+                await EvaluateTicketedResponseAsync(response, attempt, resolutionBudget, elapsed, clock, cancellationToken));
         }
         catch
         {
@@ -851,7 +1367,8 @@ public static class ZarzSignedSessionContract
         HttpResponseMessage response,
         int attempt,
         TimeSpan resolutionBudget,
-        System.Diagnostics.Stopwatch clock,
+        System.Diagnostics.Stopwatch elapsed,
+        TimeProvider clock,
         CancellationToken cancellationToken)
     {
         var body = await response.Content.ReadAsStringAsync(cancellationToken);
@@ -860,27 +1377,33 @@ public static class ZarzSignedSessionContract
             && (response.StatusCode is HttpStatusCode.TooManyRequests or HttpStatusCode.RequestTimeout
                 || (int)response.StatusCode >= 500);
         var mode = legacyTransient ? "new_ticket" : contract?.RetryMode?.Trim().ToLowerInvariant();
-        var sameOperation = response.StatusCode == HttpStatusCode.ServiceUnavailable
-            && contract?.Origin == "provider" && contract.Code == "PROVIDER_UNAVAILABLE"
-            && mode == "same_operation";
-        if (attempt >= (legacyTransient ? MaxTicketedDownloadAttempts : 2)
+        var sameOperation = ZarzSessionClient.IsProviderRetry(response.StatusCode, contract ?? new ZarzErrorContract());
+        if (attempt >= MaxTicketedDownloadAttempts - 1
             || (!legacyTransient && contract?.Retryable != true)
-            || !(sameOperation || mode is "poll_existing" or "new_ticket"))
+            || sameOperation
+            || !(mode is "poll_existing" or "new_ticket"))
         {
             return null;
         }
 
-        var delay = ReadRetryAfterSeconds(response, body) ?? 1;
-        if (TimeSpan.FromSeconds(delay) >= resolutionBudget - clock.Elapsed)
+        var advertisedSeconds = ReadRetryAfterSeconds(response, body) ?? 0;
+        var exponentialMs = Math.Min(TicketRetryCeiling.TotalMilliseconds,
+            TicketRetryBase.TotalMilliseconds * Math.Pow(2, attempt));
+        var jitterCeiling = Math.Max(25, exponentialMs / 4);
+        var jitterMs = Random.Shared.Next(0, (int)jitterCeiling);
+        var delay = TimeSpan.FromMilliseconds(Math.Max(exponentialMs + jitterMs, advertisedSeconds * 1000d));
+        if (delay >= resolutionBudget - elapsed.Elapsed)
         {
             var timeout = new TimeoutException("Provider retry exceeds the remaining stream resolution budget.");
             var retryContract = contract ?? new ZarzErrorContract();
-            retryContract.RetryAfterSeconds = Math.Max(retryContract.RetryAfterSeconds, delay);
+            retryContract.RetryAfterSeconds = Math.Max(retryContract.RetryAfterSeconds, advertisedSeconds);
             timeout.Data["ZarzErrorContract"] = retryContract;
+            timeout.Data[FallbackFailureClassifier.ProviderRetryAfterUtc] =
+                clock.GetUtcNow().AddSeconds(Math.Max(advertisedSeconds, delay.TotalSeconds));
             throw timeout;
         }
 
-        return new TicketedRetry(mode, delay);
+        return new TicketedRetry(mode!, delay);
     }
 
     private static (ZarzErrorContract? Contract, bool HasContract) TryParseTicketedErrorContract(string body)
@@ -999,6 +1522,94 @@ public static class ZarzSignedSessionContract
         var bytes = System.Security.Cryptography.SHA256.HashData(
             System.Text.Encoding.UTF8.GetBytes(grant.Trim()));
         return Convert.ToHexString(bytes).ToLowerInvariant();
+    }
+
+    /// <summary>
+    /// Dispatch eligibility for the three public Zarz routes. Diagnostic health is deliberately
+    /// not an argument: an uncertain probe is not proof that a valid session cannot be used.
+    /// </summary>
+    public static bool IsPublicRouteEligible(
+        bool enabled,
+        bool requiresVerification,
+        bool sessionUsable,
+        DateTimeOffset? retryAtUtc,
+        DateTimeOffset utcNow)
+        => enabled
+           && (!requiresVerification || sessionUsable)
+           && (!retryAtUtc.HasValue || retryAtUtc.Value <= utcNow);
+
+    /// <summary>
+    /// One classification decision for all three Zarz providers. A null HealthCategory means the
+    /// operation must not mutate provider health at all; it is never a provider success verdict.
+    /// </summary>
+    public static ZarzProviderFailure ClassifyProviderFailure(Exception exception, DateTimeOffset utcNow)
+    {
+        ArgumentNullException.ThrowIfNull(exception);
+        var contract = FallbackFailureClassifier.GetZarzErrorContract(exception);
+        var status = FallbackFailureClassifier.GetHttpStatusCode(exception);
+        var retryAt = FallbackFailureClassifier.GetRetryAfterUtc(exception);
+        var message = exception.Message;
+
+        if (status == 403
+            && contract is { Code: "REQUEST_AUTH_INVALID", Origin: "gateway" }
+            && string.IsNullOrWhiteSpace(contract.Action))
+        {
+            return new("request_auth_invalid", null, null, false);
+        }
+
+        if (contract is { Code: "VERIFY_REQUIRED" }
+            || message.Contains("verification is required", StringComparison.OrdinalIgnoreCase)
+            || message.Contains("VERIFY_REQUIRED", StringComparison.Ordinal))
+        {
+            return new("verification_required", "verification_required", null, true);
+        }
+
+        if (status == 429 || contract is { Code: "RATE_LIMITED" })
+        {
+            var seconds = contract?.RetryAfterSeconds > 0 ? contract.RetryAfterSeconds : 1;
+            return new("rate_limited", "rate_limited",
+                retryAt ?? utcNow.AddSeconds(seconds), false);
+        }
+
+        if (status == 503 && contract is { Code: "PROVIDER_UNAVAILABLE", Origin: "provider" })
+        {
+            return new("provider_unavailable", "provider_unavailable", retryAt, false);
+        }
+
+        if (IsTerminalRecordingEvidence(status, contract, message))
+        {
+            return new("track_unavailable", null, null, false);
+        }
+
+        if (exception is TimeoutException or TaskCanceledException
+            || message.Contains("timed out", StringComparison.OrdinalIgnoreCase))
+        {
+            return new("timeout", "timeout", null, false);
+        }
+
+        return new("transient", "transient", null, false);
+    }
+
+    private static bool IsTerminalRecordingEvidence(
+        int? status, ZarzErrorContract? contract, string message)
+    {
+        if (contract is null && status != 404)
+        {
+            return false;
+        }
+        if (contract?.Retryable == true)
+        {
+            return false;
+        }
+        var code = contract?.Code ?? string.Empty;
+        if (code is "TRACK_NOT_FOUND" or "TRACK_UNAVAILABLE" or "TRACK_NOT_AVAILABLE"
+            or "QUALITY_UNAVAILABLE" or "TIER_UNAVAILABLE")
+        {
+            return true;
+        }
+        return status == 404
+            && contract?.RetryMode is "none" or ""
+            && (contract.Origin is "provider" or "catalog" or "");
     }
 
     public static int? ReadRetryAfterSeconds(HttpResponseMessage? response, string? responseBody)
@@ -1125,6 +1736,12 @@ public enum ZarzResponseDisposition
     RequestAuthenticationInvalid,
     RetryWithCurrentSession
 }
+
+public sealed record ZarzProviderFailure(
+    string FailureClass,
+    string? HealthCategory,
+    DateTimeOffset? RetryAtUtc,
+    bool RequiresVerification);
 
 public sealed class ZarzErrorContract
 {

@@ -1180,7 +1180,7 @@ body.autotag-col-resizing * {
 #autotag-genre-intelligence-panel .genre-intelligence-row-actions > .pg-proposal-target {
     max-width: 100%;
     min-width: 0;
-    flex: 1 1 100px;
+    flex: 1 1 100%;
 }
 
 #personalGenrePage:not(.pg-editing) .genre-intelligence-edit-only {
@@ -1735,6 +1735,188 @@ body.autotag-col-resizing * {
     border-right: 2px solid var(--warning-color);
 }
 
+/* Configured separators for the split review. */
+#autotag-genre-intelligence-panel .sep-grid {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px 18px;
+}
+
+#autotag-genre-intelligence-panel .sep-token {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 10px;
+    border: 1px solid var(--border-secondary);
+    border-radius: 8px;
+    background: var(--bg-tertiary);
+}
+
+#autotag-genre-intelligence-panel .sep-token code {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 13px;
+    color: var(--primary-color);
+}
+
+/* Component review lives in the same vocabulary table, never beside it. */
+#autotag-genre-intelligence-panel .gi-split-review-row td {
+    padding: 12px;
+    border-left: 2px solid var(--warning-color);
+    border-right: 2px solid var(--warning-color);
+}
+
+#autotag-genre-intelligence-panel .pg-split-review {
+    display: grid;
+    gap: 10px;
+    min-width: 0;
+}
+
+#autotag-genre-intelligence-panel .pg-split-review__head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+}
+
+#autotag-genre-intelligence-panel .pg-split-components {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
+    gap: 10px;
+    min-width: 0;
+}
+
+#autotag-genre-intelligence-panel .pg-split-component {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    min-width: 0;
+    padding: 11px;
+    border: 1px solid var(--border-secondary);
+    border-radius: 9px;
+    background: var(--bg-tertiary);
+}
+
+#autotag-genre-intelligence-panel .pg-split-component__head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    min-width: 0;
+}
+
+#autotag-genre-intelligence-panel .pg-split-identity {
+    min-width: 0;
+    overflow-wrap: anywhere;
+    font-size: 12px;
+}
+
+#autotag-genre-intelligence-panel .pg-split-identity--muted {
+    color: color-mix(in srgb, var(--text-muted) 80%, transparent);
+}
+
+#autotag-genre-intelligence-panel .pg-split-identity code {
+    color: var(--primary-color);
+}
+
+#autotag-genre-intelligence-panel .pg-split-component__actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    align-items: center;
+    min-width: 0;
+}
+
+#autotag-genre-intelligence-panel .pg-split-map {
+    min-width: 0;
+    border-top: 1px solid var(--border-primary);
+    padding-top: 8px;
+}
+
+#autotag-genre-intelligence-panel .pg-split-map-search {
+    width: 100%;
+    min-width: 0;
+    padding: 7px 9px;
+    border: 1px solid var(--border-secondary);
+    border-radius: 7px;
+    background: var(--bg-secondary);
+    color: var(--text-primary);
+    font-size: 13px;
+}
+
+#autotag-genre-intelligence-panel .pg-split-map-options {
+    max-height: 170px;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    margin-top: 6px;
+    border: 1px solid var(--border-secondary);
+    border-radius: 8px;
+    background: var(--bg-secondary);
+}
+
+#autotag-genre-intelligence-panel .pg-split-map-options .pg-picker-option {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    width: 100%;
+    text-align: left;
+    min-width: 0;
+}
+
+#autotag-genre-intelligence-panel .pg-split-map-count {
+    font-size: 11px;
+}
+
+#autotag-genre-intelligence-panel .pg-split-preview {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+    gap: 10px;
+    min-width: 0;
+    padding: 10px;
+    border: 1px solid var(--border-secondary);
+    border-radius: 9px;
+    background: var(--bg-secondary);
+}
+
+#autotag-genre-intelligence-panel .pg-split-preview > div {
+    min-width: 0;
+    overflow-wrap: anywhere;
+}
+
+#autotag-genre-intelligence-panel .pg-split-preview .download-section-title {
+    display: block;
+    margin-bottom: 6px;
+}
+
+#autotag-genre-intelligence-panel .pg-split-chip--genre { color: var(--primary-color); }
+#autotag-genre-intelligence-panel .pg-split-chip--style { color: var(--info-color); }
+#autotag-genre-intelligence-panel .pg-split-chip--blocked { color: var(--error-color); }
+
+#autotag-genre-intelligence-panel .pg-split-approve {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    min-width: 0;
+}
+
+@media (max-width: 760px) {
+    #autotag-genre-intelligence-panel .pg-split-components,
+    #autotag-genre-intelligence-panel .pg-split-preview {
+        grid-template-columns: 1fr;
+    }
+    #autotag-genre-intelligence-panel .pg-split-approve {
+        align-items: stretch;
+        flex-direction: column;
+    }
+    #autotag-genre-intelligence-panel .pg-split-approve .action-btn {
+        width: 100%;
+    }
+}
+
 #autotag-genre-intelligence-panel .gi-original-name-input {
     width: 100%;
     min-height: 34px;
@@ -1919,6 +2101,23 @@ body.autotag-col-resizing * {
     padding: 8px;
     color: var(--text-muted);
     font-size: 12px;
+}
+
+#autotag-genre-intelligence-panel .pg-proposal-target .pg-picker-trigger {
+    width: 100%;
+    white-space: normal;
+}
+
+#autotag-genre-intelligence-panel .pg-proposal-target .pg-picker-menu {
+    left: auto;
+    right: 0;
+    width: max(100%, 260px);
+    max-width: calc(100vw - 48px);
+}
+
+#autotag-genre-intelligence-panel .pg-picker-menu[hidden],
+#autotag-genre-intelligence-panel .pg-picker-option[hidden] {
+    display: none;
 }
 
 /* Parent IDs are a Style-only field. .form-group sets display:flex, so the
@@ -2108,9 +2307,6 @@ body.autotag-col-resizing * {
 }
 
 #autotag-genre-intelligence-panel .gi-vocab-toolbar .gi-btn--primary {
-    background-color: var(--primary-color) !important;
-    border-color: var(--primary-color) !important;
-    color: var(--bg-primary) !important;
     font-weight: 700;
 }
 
@@ -2190,9 +2386,6 @@ body.autotag-col-resizing * {
 }
 
 #autotag-genre-intelligence-panel .gi-section-actions .gi-btn--primary {
-    background-color: var(--primary-color) !important;
-    border-color: var(--primary-color) !important;
-    color: var(--bg-primary) !important;
     font-weight: 700;
 }
 

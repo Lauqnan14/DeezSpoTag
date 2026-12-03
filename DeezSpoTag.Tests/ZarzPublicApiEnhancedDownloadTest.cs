@@ -1,0 +1,773 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Linq;
+using System.Net;
+using System.Net.Http;
+using System.Reflection;
+using System.Runtime.CompilerServices;
+using System.Text;
+using System.Text.Json;
+using System.Threading;
+using System.Threading.Tasks;
+using DeezSpoTag.Core.Models.Settings;
+using DeezSpoTag.Integrations.Amazon;
+using DeezSpoTag.Integrations.Qobuz;
+using DeezSpoTag.Integrations.Tidal;
+using DeezSpoTag.Services.Download;
+using DeezSpoTag.Services.Download.Fallback;
+using DeezSpoTag.Services.Download.Amazon;
+using DeezSpoTag.Services.Download.Qobuz;
+using DeezSpoTag.Services.Download.Queue;
+using DeezSpoTag.Services.Download.Shared;
+using DeezSpoTag.Services.Download.Shared.Models;
+using DeezSpoTag.Services.Download.Tidal;
+using DeezSpoTag.Services.Download.Utils;
+using DeezSpoTag.Services.Library;
+using DeezSpoTag.Services.Settings;
+using DeezSpoTag.Web.Services;
+using DeezSpoTag.Web.Services.AutoTag;
+using Microsoft.Data.Sqlite;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
+using TagLib;
+using Xunit;
+using IOFile = System.IO.File;
+
+namespace DeezSpoTag.Tests;
+
+/// <summary>
+/// Task 7 evidence for Amazon and Qobuz: a verified waiting row is released, acquired through the
+/// real engine processor with synthetic provider bytes, finalized, enhanced by the real AutoTag
+/// pipeline, read back from the physical file, and shown to survive a repository restart without
+/// reacquiring. Tidal's equivalent chain is covered by
+/// TidalStereoQualitySeparationTest.CombinedPath_VerificationReleaseAcquiresFinalizesAndCompletesEnrichment.
+/// No live provider, NAS or account is involved.
+/// </summary>
+[Collection("Settings Config Isolation")]
+public sealed class ZarzPublicApiEnhancedDownloadTest
+{
+    [Theory]
+    [InlineData("amazon")]
+    [InlineData("qobuz")]
+    public async Task VerificationThroughRealAcquisitionAndEnhancement_IsStableAfterRestart(string provider)
+    {
+        if (OperatingSystem.IsWindows()) return;
+        var root = Path.Join(Path.GetTempPath(), "zarz-enhanced-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        using var configScope = new TestConfigRootScope(root);
+        using var enrichment = new CombinedEnrichmentHandler();
+        using var enrichmentClient = new HttpClient(enrichment);
+        var matcher = new ItunesMatcher(new ItunesClient(enrichmentClient, NullLogger<ItunesClient>.Instance));
+        using var harness = await AutoTagConsistencyLifecycleTest.Harness.CreateAsync(
+            root, Path.Join(root, "library"), itunesMatcher: matcher);
+        try
+        {
+            var queueConfig = harness.Configuration;
+            var queue = harness.Provider.GetRequiredService<DownloadQueueRepository>();
+            var settings = harness.Provider.GetRequiredService<DeezSpoTagSettingsService>();
+            var current = settings.LoadSettings();
+            current.DownloadLocation = root;
+            current.EmbedMaxQualityCover = false;
+            var tags = current.Tags ?? new TagSettings();
+            tags.Cover = tags.Lyrics = tags.SyncedLyrics = false;
+            current.Tags = tags;
+            current.SaveArtwork = current.SaveAnimatedArtwork = current.SaveArtworkArtist = false;
+            current.SaveLyrics = false;
+            current.SyncedLyrics = false;
+            current.LrcType = string.Empty;
+            settings.SaveSettings(current);
+
+            var fixture = Path.Join(root, "fixture.flac");
+            await GenerateFlacAsync(fixture);
+            var mediaBytes = await IOFile.ReadAllBytesAsync(fixture);
+            var pausedBefore = await SeedRowAsync(queue, provider, "paused-" + provider, "paused", "{}");
+            var canceledBefore = await SeedRowAsync(queue, provider, "canceled-" + provider, "canceled", "{}");
+            var id = "verified-" + provider;
+            List<string>? tidalRequests = null;
+            var tidalTrackId = Random.Shared.Next(100000, 999999).ToString(System.Globalization.CultureInfo.InvariantCulture);
+            var payload = BuildPayload(provider, id, tidalTrackId);
+            if (payload is TidalQueueItem tidalPayload)
+            {
+                tidalPayload.TidalId = tidalTrackId;
+            }
+            var json = JsonSerializer.Serialize(payload);
+            var waiting = await SeedRowAsync(queue, provider, id, "retry_waiting", json);
+            await using (var db = new SqliteConnection($"Data Source={Path.Join(root, "library.db")}"))
+            {
+                await db.OpenAsync();
+                await using var command = db.CreateCommand();
+                command.CommandText = "UPDATE download_task SET retry_attempt_count = 3, retry_next_at = $due WHERE queue_uuid = $uuid";
+                command.Parameters.AddWithValue("$due", DateTimeOffset.UtcNow.AddHours(1).ToString("O"));
+                command.Parameters.AddWithValue("$uuid", id);
+                await command.ExecuteNonQueryAsync();
+            }
+
+            var verificationStore = new PublicApiSessionVerificationStore(settings);
+            var verification = new VerificationRetryService(queue, verificationStore,
+                settings, new NullActivityLogWriter(), NullLogger<VerificationRetryService>.Instance);
+            Assert.Equal(1, await verification.OnSessionVerifiedAsync(provider, async (uuid, epoch, providers, token) =>
+            {
+                var observed = await queue.GetByUuidAsync(uuid, token);
+                return observed is not null
+                    && await queue.TryRequeueVerifiedRetryAsync(observed, json, provider, 3, epoch, token);
+            }));
+            Assert.Equal("queued", (await queue.GetByUuidAsync(id))!.Status);
+
+            var services = CreateServices(queue, settings, root);
+            var amazonLog = new CapturingLogger<AmazonEngineProcessor>();
+            var qobuzLog = new CapturingLogger<QobuzEngineProcessor>();
+            var tidalLog = new CapturingLogger<TidalEngineProcessor>();
+            var counts = new AcquisitionCounts();
+            var amazon = provider == "amazon" ? await CreateAmazonServiceAsync(root, mediaBytes, counts) : null;
+            var qobuz = provider == "qobuz" ? await CreateQobuzServiceAsync(root, mediaBytes, counts) : null;
+            IQueueEngineProcessor processor = provider switch
+            {
+                "amazon" => new AmazonEngineProcessor(new EngineProcessorCommonDependencies(services),
+                    amazon!, amazonLog),
+                "qobuz" => new QobuzEngineProcessor(services, qobuz!, qobuzLog),
+                _ => new TidalEngineProcessor(new EngineProcessorCommonDependencies(services),
+                    await CreateTidalServiceAsync(root, mediaBytes, tidalTrackId, tidalRequests), tidalLog)
+            };
+            var processorServices = new ServiceCollection().AddSingleton(processor).BuildServiceProvider();
+            var listener = new DeezSpoTagListener();
+            var retry = services.GetRequiredService<DownloadRetryScheduler>();
+            var registry = services.GetRequiredService<DownloadCancellationRegistry>();
+            var appLog = new CapturingLogger<DeezSpoTagApp>();
+            var app = new DeezSpoTagApp(appLog,
+                new DeezSpoTagApp.Dependencies(settings, listener, retry, queue, registry, new OpenExecutionGate()),
+                processorServices);
+            var item = (await queue.GetByUuidAsync(id))!;
+            try
+            {
+                await app.ProcessQueueItemAsync(item, CancellationToken.None);
+            }
+            catch (Exception ex)
+            {
+                Assert.Fail("ProcessQueueItemAsync threw: " + ex);
+            }
+
+            var completed = (await queue.GetByUuidAsync(id))!;
+            Assert.True(completed.Status == "completed",
+                $"status={completed.Status}, error={completed.Error}, tidalRequests={string.Join(",", tidalRequests ?? [])}, logs={amazonLog.Messages}{qobuzLog.Messages}{tidalLog.Messages}");
+            var acquired = ReadFilePath(completed.PayloadJson);
+            Assert.True(IOFile.Exists(acquired));
+            Assert.Equal(mediaBytes.Length, new FileInfo(acquired).Length);
+            using (var before = TagLib.File.Create(acquired))
+            {
+                Assert.DoesNotContain("Jazz", before.Tag.Genres);
+            }
+
+            // Configured enhancement: real orchestration against the real AutoTag harness.
+            var profileService = harness.Provider.GetRequiredService<TaggingProfileService>();
+            var profiles = await profileService.LoadAsync();
+            var profile = profiles.First(item => item.Id == "lifecycle-profile");
+            profile.TagConfig.Genre = TagSource.AutoTagPlatform;
+            profile.AutoTag.Data["platforms"] = JsonSerializer.SerializeToElement(new[] { "itunes" });
+            profile.AutoTag.Data["gapFillTags"] = JsonSerializer.SerializeToElement(Array.Empty<string>());
+            profile.AutoTag.Data["overwrite"] = JsonSerializer.SerializeToElement(true);
+            profile.AutoTag.Data["forceShazamMatch"] = JsonSerializer.SerializeToElement(false);
+            await profileService.SaveAsync(profiles);
+            var orchestration = BuildOrchestration(queueConfig, queue, settings, harness, root);
+            var pipeline = typeof(DownloadOrchestrationService).GetMethod("RunPipelineAsync",
+                BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+            Assert.NotNull(pipeline);
+            var run = (Task<bool>)pipeline!.Invoke(orchestration, new object?[] { CancellationToken.None })!;
+            Assert.True(await run);
+            Assert.True(enrichment.Requests > 0);
+
+            var finalPath = Directory.GetFiles(root, "*.flac", SearchOption.AllDirectories)
+                .First(path => !Path.GetFileName(path).Equals("fixture.flac", StringComparison.Ordinal));
+            using (var after = TagLib.File.Create(finalPath))
+            {
+                Assert.Contains("Jazz", after.Tag.Genres);
+                Assert.Equal("EnhancedAcquired", after.Tag.Title);
+            }
+            Assert.Equal("completed", (await queue.GetByUuidAsync(id))!.EnrichmentStatus);
+
+            // Capture the wire/enrichment evidence BEFORE reopening persistence, then prove a
+            // fresh object graph does not replay acquisition or enhancement for the completed row.
+            var beforeRestart = new RestartEvidence(counts, enrichment.Requests,
+                Directory.GetFiles(root, "*.flac", SearchOption.AllDirectories).Length);
+            var reopened = new DownloadQueueRepository(queueConfig, NullLogger<DownloadQueueRepository>.Instance);
+            var reopenedVerification = new VerificationRetryService(reopened, verificationStore, settings,
+                new NullActivityLogWriter(), NullLogger<VerificationRetryService>.Instance);
+            Assert.Equal(0, await reopenedVerification.RecoverPendingAsync(async (uuid, epoch, providers, token) =>
+            {
+                var observed = await reopened.GetByUuidAsync(uuid, token);
+                return observed is not null
+                    && await reopened.TryRequeueVerifiedRetryAsync(observed, null, null, 3, epoch, token);
+            }));
+            var reopenedFirst = (await reopened.GetByUuidAsync(id))!;
+            Assert.Equal("completed", reopenedFirst.Status);
+            Assert.Equal("completed", reopenedFirst.EnrichmentStatus);
+
+            // Recreate the session, signed client/service, processor, app and orchestration
+            // objects over the reopened repository; this is the restart boundary under test.
+            var restartAmazon = provider == "amazon" ? await CreateAmazonServiceAsync(root, mediaBytes, counts) : null;
+            var restartQobuz = provider == "qobuz" ? await CreateQobuzServiceAsync(root, mediaBytes, counts) : null;
+            var restartServices = CreateServices(reopened, settings, root);
+            var restartAmazonLog = new CapturingLogger<AmazonEngineProcessor>();
+            var restartQobuzLog = new CapturingLogger<QobuzEngineProcessor>();
+            IQueueEngineProcessor restartProcessor = provider switch
+            {
+                "amazon" => new AmazonEngineProcessor(new EngineProcessorCommonDependencies(restartServices),
+                    restartAmazon!, restartAmazonLog),
+                _ => new QobuzEngineProcessor(restartServices, restartQobuz!, restartQobuzLog)
+            };
+            var restartAppLog = new CapturingLogger<DeezSpoTagApp>();
+            var restartApp = new DeezSpoTagApp(restartAppLog,
+                new DeezSpoTagApp.Dependencies(settings, new DeezSpoTagListener(),
+                    restartServices.GetRequiredService<DownloadRetryScheduler>(), reopened,
+                    restartServices.GetRequiredService<DownloadCancellationRegistry>(), new OpenExecutionGate()),
+                new ServiceCollection().AddSingleton(restartProcessor).BuildServiceProvider());
+            var restartOrchestration = BuildOrchestration(queueConfig, reopened, settings, harness, root);
+            var idlePipeline = (Task<bool>)typeof(DownloadOrchestrationService)
+                .GetMethod("RunPipelineAsync", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public)!
+                .Invoke(restartOrchestration, new object?[] { CancellationToken.None })!;
+            Assert.True(await idlePipeline);
+
+            Assert.Equal(beforeRestart.Tickets, counts.Tickets);
+            Assert.Equal(beforeRestart.Descriptors, counts.Descriptors);
+            Assert.Equal(beforeRestart.Media, counts.Media);
+            Assert.Equal(beforeRestart.EnrichmentRequests, enrichment.Requests);
+            Assert.Equal(beforeRestart.Outputs,
+                Directory.GetFiles(root, "*.flac", SearchOption.AllDirectories).Length);
+            Assert.Equal("completed", (await reopened.GetByUuidAsync(id))!.EnrichmentStatus);
+            Assert.Equal("paused", (await reopened.GetByUuidAsync("paused-" + provider))!.Status);
+            Assert.Equal("canceled", (await reopened.GetByUuidAsync("canceled-" + provider))!.Status);
+
+            // A genuinely new verified row must take the normal processor path after restart:
+            // exactly one ticket, one descriptor, one media transfer, one output and enhancement.
+            var secondId = id + "-after-restart";
+            var secondPayload = BuildPayload(provider, secondId, tidalTrackId);
+            var uniqueResource = Random.Shared.Next(10000000, 99999999).ToString(System.Globalization.CultureInfo.InvariantCulture);
+            if (secondPayload is AmazonQueueItem secondAmazon) secondAmazon.AmazonId = "B0" + uniqueResource;
+            if (secondPayload is QobuzQueueItem secondQobuz) secondQobuz.QobuzId = uniqueResource;
+            var secondBase = (EngineQueueItemBase)secondPayload;
+            secondBase.FallbackHistory = [new("step-0", "failed", "provider_verification_required",
+                "verification required", Generation: 1)];
+            secondBase.RetryGeneration = 1;
+            secondBase.DestinationFolderId = 2;
+            secondBase.Title = "EnhancedAcquiredAfterRestart";
+            var secondJson = JsonSerializer.Serialize(secondPayload);
+            await SeedRowAsync(reopened, provider, secondId, "retry_waiting", secondJson);
+            await using (var secondDb = new SqliteConnection($"Data Source={Path.Join(root, "library.db")}"))
+            {
+                await secondDb.OpenAsync();
+                await using var clearVerification = secondDb.CreateCommand();
+                clearVerification.CommandText =
+                    "UPDATE download_task SET last_public_api_retry_verification_at_utc = NULL WHERE queue_uuid = $uuid";
+                clearVerification.Parameters.AddWithValue("$uuid", secondId);
+                await clearVerification.ExecuteNonQueryAsync();
+            }
+            verificationStore.RecordVerified(provider, DateTimeOffset.UtcNow);
+            Assert.Equal(1, await reopenedVerification.OnSessionVerifiedAsync(provider, async (uuid, epoch, providers, token) =>
+            {
+                var observed = await reopened.GetByUuidAsync(uuid, token);
+                return observed is not null
+                    && await reopened.TryRequeueVerifiedRetryAsync(observed, secondJson, provider, 3, epoch, token);
+            }));
+            var secondItem = await reopened.GetByUuidAsync(secondId);
+            Assert.NotNull(secondItem);
+            await restartApp.ProcessQueueItemAsync(secondItem, CancellationToken.None);
+            var secondProcessed = (await reopened.GetByUuidAsync(secondId))!;
+            Assert.True(secondProcessed.Status == "completed",
+                $"status={secondProcessed.Status}, error={secondProcessed.Error}, processorLog={restartAmazonLog.Messages}{restartQobuzLog.Messages}, appLog={restartAppLog.Messages}");
+            // Amazon resolves and downloads in one ticketed send; Qobuz intentionally performs a
+            // separate quality-resolution ticketed send before its download send.
+            var expectedTicketDelta = provider == "amazon" ? 1 : 2;
+            Assert.Equal(beforeRestart.Tickets + expectedTicketDelta, counts.Tickets);
+            Assert.Equal(beforeRestart.Descriptors + expectedTicketDelta, counts.Descriptors);
+            Assert.Equal(beforeRestart.Media + 1, counts.Media);
+            Assert.Equal(beforeRestart.Outputs + 1,
+                Directory.GetFiles(root, "*.flac", SearchOption.AllDirectories).Length);
+            Assert.True(secondProcessed.EnrichmentStatus == "pending",
+                $"enrichmentStatus={secondProcessed.EnrichmentStatus}, processorLog={restartAmazonLog.Messages}{restartQobuzLog.Messages}");
+
+            enrichment.TrackTitle = "EnhancedAcquiredAfterRestart";
+            var secondPipeline = (Task<bool>)typeof(DownloadOrchestrationService)
+                .GetMethod("RunPipelineAsync", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public)!
+                .Invoke(restartOrchestration, new object?[] { CancellationToken.None })!;
+            Assert.True(await secondPipeline);
+            Assert.Equal("completed", (await reopened.GetByUuidAsync(secondId))!.EnrichmentStatus);
+            Assert.True(enrichment.Requests > beforeRestart.EnrichmentRequests);
+            Assert.Equal("completed", (await reopened.GetByUuidAsync(id))!.EnrichmentStatus);
+            Assert.Equal(beforeRestart.Tickets + expectedTicketDelta, counts.Tickets);
+            Assert.Equal(beforeRestart.Descriptors + expectedTicketDelta, counts.Descriptors);
+            Assert.Equal(beforeRestart.Media + 1, counts.Media);
+            var taggedFiles = Directory.GetFiles(root, "*.flac", SearchOption.AllDirectories)
+                .Where(path => !Path.GetFileName(path).Equals("fixture.flac", StringComparison.Ordinal))
+                .Select(path => (Path: path, Tag: TagLib.File.Create(path)))
+                .ToArray();
+            var secondTagged = taggedFiles.FirstOrDefault(item => item.Tag.Tag.Title == "EnhancedAcquiredAfterRestart");
+            Assert.True(secondTagged.Tag is not null,
+                $"titles={string.Join(",", taggedFiles.Select(item => item.Tag.Tag.Title))}");
+            Assert.Contains("Jazz", secondTagged.Tag!.Tag.Genres);
+        }
+        finally
+        {
+            await using (var db = new SqliteConnection($"Data Source={Path.Join(root, "library.db")}"))
+            {
+                await db.OpenAsync();
+                await using var clear = db.CreateCommand();
+                clear.CommandText = "PRAGMA wal_checkpoint(TRUNCATE);";
+                await clear.ExecuteNonQueryAsync();
+            }
+            SqliteConnection.ClearAllPools();
+            try
+            {
+                if (Directory.Exists(root)) Directory.Delete(root, recursive: true);
+            }
+            catch (IOException) { }
+        }
+    }
+
+    private sealed record RestartEvidence(int Tickets, int Descriptors, int Media, int EnrichmentRequests, int Outputs)
+    {
+        public RestartEvidence(AcquisitionCounts counts, int enrichmentRequests, int outputs)
+            : this(counts.Tickets, counts.Descriptors, counts.Media, enrichmentRequests, outputs) { }
+    }
+
+    private static DownloadOrchestrationService BuildOrchestration(
+        IConfiguration configuration, DownloadQueueRepository queue, DeezSpoTagSettingsService settings,
+        AutoTagConsistencyLifecycleTest.Harness harness, string root)
+    {
+        var orchestration = CreateOrchestration(configuration, queue, settings, root);
+        void UseHarnessDependency<T>(string fieldName)
+        {
+            var dependency = harness.Provider.GetService(typeof(T));
+            if (dependency is not null)
+            {
+                typeof(DownloadOrchestrationService)
+                    .GetField(fieldName, BindingFlags.Instance | BindingFlags.NonPublic)!
+                    .SetValue(orchestration, dependency);
+            }
+        }
+        typeof(DownloadOrchestrationService).GetField("_autoTagService", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .SetValue(orchestration, harness.Service);
+        UseHarnessDependency<AutoTagProfileResolutionService>("_profileResolutionService");
+        UseHarnessDependency<KnownLibraryFileIngestionService>("_knownFileIngestionService");
+        typeof(DownloadOrchestrationService)
+            .GetField("_downloadMoveService", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .SetValue(orchestration, new AutoTagDownloadMoveService(queue, settings,
+                harness.Provider.GetRequiredService<LibraryRepository>(),
+                harness.Provider.GetRequiredService<IServiceScopeFactory>(),
+                harness.Provider.GetRequiredService<QuickTagService>(), NullLogger<AutoTagDownloadMoveService>.Instance));
+        UseHarnessDependency<LibraryRepository>("_libraryRepository");
+        UseHarnessDependency<LibraryConfigStore>("_configStore");
+        UseHarnessDependency<AutoTagConfigBuilder>("_configBuilder");
+        UseHarnessDependency<DeezSpoTagSettingsService>("_settingsService");
+        return orchestration;
+    }
+
+    private static object BuildPayload(string provider, string id, string tidalTrackId) => provider switch
+    {
+        "amazon" => new AmazonQueueItem
+        {
+            Id = id, AmazonId = "B0TEST0001", Quality = "HD_FLAC", Title = "EnhancedAcquired",
+            Artist = "Fixture", Album = "Fixture", Isrc = "USAAA1234567", DestinationFolderId = 1, ContentType = "stereo",
+            FallbackPlan = [new("step-0", "amazon", "HD_FLAC", [], "asin")],
+            FallbackHistory = [new("step-0", "failed", "provider_verification_required", "verification required", Generation: 1)],
+            RetryGeneration = 1
+        },
+        "qobuz" => new QobuzQueueItem
+        {
+            Id = id, QobuzId = "12345", Quality = "6", Title = "EnhancedAcquired",
+            Artist = "Fixture", Album = "Fixture", Isrc = "USAAA1234567", DestinationFolderId = 1, ContentType = "stereo",
+            QobuzResolutionSource = "provider", QobuzRequestedQuality = "6", QobuzResolvedQuality = "6",
+            ResolutionStatus = "resolved",
+            FallbackPlan = [new("step-0", "qobuz", "6", [], "qobuz_id")],
+            FallbackHistory = [new("step-0", "failed", "provider_verification_required", "verification required", Generation: 1)],
+            RetryGeneration = 1
+        },
+        _ => new TidalQueueItem
+        {
+            Id = id, TidalId = tidalTrackId, Quality = "LOSSLESS", Title = "EnhancedAcquired",
+            Artist = "Fixture", Album = "Fixture", Isrc = "USAAA1234567", DestinationFolderId = 1, ContentType = "stereo",
+            FallbackPlan = [new("step-0", "tidal", "LOSSLESS", [], "isrc")],
+            FallbackHistory = [new("step-0", "failed", "provider_verification_required", "verification required", Generation: 1)],
+            RetryGeneration = 1
+        }
+    };
+
+    private static async Task<DownloadQueueItem> SeedRowAsync(
+        DownloadQueueRepository queue, string engine, string uuid, string status, string payload,
+        bool unverified = true)
+    {
+        await queue.EnqueueAsync(new DownloadQueueItem(
+            Id: 0, QueueUuid: uuid, Engine: engine, ArtistName: "Artist " + uuid,
+            TrackTitle: "Track " + uuid,
+            Isrc: "ISRC" + Guid.NewGuid().ToString("N")[..10], DeezerTrackId: null, DeezerAlbumId: null,
+            DeezerArtistId: null, SpotifyTrackId: null, SpotifyAlbumId: null, SpotifyArtistId: null,
+            AppleTrackId: null, AppleAlbumId: null, AppleArtistId: null, DurationMs: null,
+            DestinationFolderId: 1, QualityRank: null, QueueOrder: null, ContentType: "stereo",
+            FinalizationStatus: "pending", EnrichmentStatus: "pending", Status: status,
+            PayloadJson: payload, Progress: 0, Downloaded: 0, Failed: 0, Error: null,
+            CreatedAt: DateTimeOffset.UtcNow, UpdatedAt: DateTimeOffset.UtcNow)
+        {
+            PublicApiUnverifiedWhenQueued = unverified
+        }, CancellationToken.None);
+        await queue.UpdateStatusAsync(uuid, status);
+        return (await queue.GetByUuidAsync(uuid))!;
+    }
+
+    private static string ReadFilePath(string payload)
+        => JsonDocument.Parse(payload).RootElement.GetProperty("FilePath").GetString()!;
+
+    private static IServiceProvider CreateServices(
+        DownloadQueueRepository queue, DeezSpoTagSettingsService settings, string root)
+    {
+        var scheduler = new ImmediatePostDownloadScheduler();
+        var services = new ServiceCollection()
+            .AddSingleton(queue)
+            .AddSingleton(settings)
+            .AddSingleton(new DownloadCancellationRegistry())
+            .AddSingleton<IDeezSpoTagListener>(new DeezSpoTagListener())
+            .AddSingleton(new DownloadRetryScheduler(queue, settings, new NullActivityLogWriter(),
+                new DeezSpoTagListener(), NullLogger<DownloadRetryScheduler>.Instance, new DownloadCancellationRegistry()))
+            .AddSingleton<EngineFallbackCoordinator>(Uninitialized<EngineFallbackCoordinator>())
+            .AddSingleton<IActivityLogWriter>(new NullActivityLogWriter())
+            .AddSingleton<IDownloadTagSettingsResolver>(new ProfileTagSettingsResolver())
+            .AddSingleton<IFolderConversionSettingsOverlay>(new NoopFolderConversionOverlay())
+            .AddSingleton(new EnhancedPathTemplateProcessor(NullLogger<EnhancedPathTemplateProcessor>.Instance))
+            .AddSingleton<IPostDownloadTaskScheduler>(scheduler)
+            .AddSingleton(Uninitialized<LyricsService>())
+            .AddSingleton<IHttpClientFactory>(new StubHttpClientFactory())
+            .AddSingleton(new ImageDownloader(NullLogger<ImageDownloader>.Instance, new StubHttpClientFactory()))
+            .AddSingleton(new AudioTagger(NullLogger<AudioTagger>.Instance, settings))
+            .BuildServiceProvider();
+        scheduler.Provider = services;
+        _ = root;
+        return services;
+    }
+
+    private static DownloadOrchestrationService CreateOrchestration(
+        IConfiguration configuration, DownloadQueueRepository queue, DeezSpoTagSettingsService settings, string root)
+    {
+        var method = typeof(DownloadOrchestrationPendingMutationTest).GetMethod(
+            "CreateOrchestration", BindingFlags.Static | BindingFlags.NonPublic);
+        Assert.NotNull(method);
+        return (DownloadOrchestrationService)method!.Invoke(null, [configuration, queue, settings, root])!;
+    }
+
+    private static async Task<TidalDownloadService> CreateTidalServiceAsync(
+        string root, byte[] media, string trackId, List<string>? requests = null)
+    {
+        var coordinator = new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance);
+        await coordinator.EnsureSessionAsync("tidal", (_, _) => Task.FromResult(
+            new ZarzSessionBootstrapResult(new ZarzSignedSession
+            {
+                InstallId = "fixture-install", SessionId = "fixture-session",
+                SessionSecret = "fixture-secret", ExpiresAt = DateTimeOffset.UtcNow.AddDays(2)
+            }, null)), CancellationToken.None);
+        var registry = new FixtureTidalRegistry();
+        var service = new TidalDownloadService(NullLogger<TidalDownloadService>.Instance,
+            new TidalApiProviderSource(registry), new FixtureTokenProvider(), coordinator);
+        var handler = new TidalFixtureHandler(media, trackId, requests);
+        typeof(TidalDownloadService).GetField("_client", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .SetValue(service, new HttpClient(handler));
+        return service;
+    }
+
+    private static async Task GenerateFlacAsync(string path)
+    {
+        var start = new ProcessStartInfo("ffmpeg")
+        {
+            RedirectStandardError = true,
+            UseShellExecute = false
+        };
+        foreach (var argument in new[] { "-v", "error", "-y", "-f", "lavfi", "-i",
+                     "sine=frequency=440:duration=1", "-ar", "48000", "-sample_fmt", "s32",
+                     "-bits_per_raw_sample", "24", "-c:a", "flac", path })
+        {
+            start.ArgumentList.Add(argument);
+        }
+        using var process = Process.Start(start)!;
+        var error = await process.StandardError.ReadToEndAsync();
+        await process.WaitForExitAsync();
+        Assert.True(process.ExitCode == 0, error);
+    }
+
+    private static T Uninitialized<T>() where T : class
+        => (T)RuntimeHelpers.GetUninitializedObject(typeof(T));
+
+    private interface ICapturingLog
+    {
+        string Messages { get; }
+    }
+
+    private sealed class CapturingLogger<T> : ILogger<T>, ICapturingLog
+    {
+        public StringBuilder Messages { get; } = new();
+        string ICapturingLog.Messages => Messages.ToString();
+        public IDisposable BeginScope<TState>(TState state) where TState : notnull => new Scope();
+        public bool IsEnabled(LogLevel logLevel) => true;
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception,
+            Func<TState, Exception?, string> formatter)
+        {
+            Messages.AppendLine(formatter(state, exception));
+            if (exception is not null) Messages.AppendLine(exception.ToString());
+        }
+        private sealed class Scope : IDisposable { public void Dispose() { } }
+    }
+
+    private sealed class AcquisitionCounts
+    {
+        public int Tickets;
+        public int Descriptors;
+        public int Media;
+    }
+
+    private static async Task<AmazonDownloadService> CreateAmazonServiceAsync(
+        string root, byte[] media, AcquisitionCounts counts)
+    {
+        var sessions = await SeededSessionsAsync("amazon");
+        var service = new AmazonDownloadService(
+            NullLogger<AmazonDownloadService>.Instance, new FixtureAmazonRegistry(), sessions);
+        typeof(AmazonDownloadService).GetField("_client", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .SetValue(service, new HttpClient(new ZarzAcquisitionHandler(media, "amazon", counts)));
+        return service;
+    }
+
+    private static async Task<QobuzDownloadService> CreateQobuzServiceAsync(
+        string root, byte[] media, AcquisitionCounts counts)
+    {
+        var sessions = await SeededSessionsAsync("qobuz");
+        var service = new QobuzDownloadService(
+            NullLogger<QobuzDownloadService>.Instance,
+            Options.Create(new QobuzApiConfig()),
+            new FixtureQobuzCredentials(), sessions, new FixtureQobuzRegistry());
+        var handler = new ZarzAcquisitionHandler(media, "qobuz", counts);
+        typeof(QobuzDownloadService).GetField("_apiClient", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .SetValue(service, new HttpClient(handler));
+        typeof(QobuzDownloadService).GetField("_downloadClient", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .SetValue(service, new HttpClient(handler));
+        return service;
+    }
+
+    private static async Task<ZarzSignedSessionCoordinator> SeededSessionsAsync(string provider)
+    {
+        var coordinator = new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance);
+        await coordinator.EnsureSessionAsync(provider, (_, _) => Task.FromResult(
+            new ZarzSessionBootstrapResult(new ZarzSignedSession
+            {
+                InstallId = "fixture-install", SessionId = "fixture-session",
+                SessionSecret = "fixture-secret", ExpiresAt = DateTimeOffset.UtcNow.AddDays(2)
+            }, null)), CancellationToken.None);
+        return coordinator;
+    }
+
+    private sealed class ZarzAcquisitionHandler(byte[] media, string provider, AcquisitionCounts counts)
+        : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            if (path.EndsWith("/tickets", StringComparison.Ordinal))
+            {
+                counts.Tickets++;
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("{\"ticket\":\"fixture-ticket\"}", Encoding.UTF8, "application/json")
+                });
+            }
+            if (path.EndsWith(provider == "amazon" ? "/dl/amazeamazeamaze" : "/dl/qbz", StringComparison.Ordinal))
+            {
+                counts.Descriptors++;
+                var body = provider == "amazon"
+                    ? "{\"audio\":{\"url\":\"https://audio.invalid/track.flac\",\"codec\":\"flac\"}}"
+                    : "{\"url\":\"https://audio.invalid/track.flac\",\"bit_depth\":24,\"sampling_rate\":48000,\"quality_label\":\"6\"}";
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(body, Encoding.UTF8, "application/json")
+                });
+            }
+            if (request.RequestUri.Host == "audio.invalid")
+            {
+                counts.Media++;
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new ByteArrayContent(media)
+                });
+            }
+            throw new InvalidOperationException($"Unexpected synthetic request: {request.RequestUri}");
+        }
+    }
+
+    private sealed class FixtureAmazonRegistry : IAmazonPublicProviderRegistry
+    {
+        public Task<IReadOnlyList<AmazonPublicProvider>> GetProvidersAsync(CancellationToken cancellationToken)
+            => Task.FromResult<IReadOnlyList<AmazonPublicProvider>>([new AmazonPublicProvider(
+                Id: "zarz-api", DisplayName: "zarz", Kind: "zarz-api",
+                Endpoint: "https://api.zarz.moe/v2/dl/amazeamazeamaze", HealthEndpoint: null,
+                HealthServiceKey: null, Enabled: true, Status: "online", LastCheckedAt: null,
+                LastSuccessAt: null, FailureCategory: null, FailureMessage: null,
+                ResponseTimeMs: null, CooldownUntil: null, RequiresVerification: true)]);
+        public Task<IReadOnlyList<AmazonPublicProvider>> CheckEnabledProvidersAsync(CancellationToken cancellationToken)
+            => GetProvidersAsync(cancellationToken);
+        public Task<AmazonPublicProvider?> SetEnabledAsync(string providerId, bool enabled, CancellationToken cancellationToken)
+            => Task.FromResult<AmazonPublicProvider?>(null);
+        public Task RecordSuccessAsync(string providerId, long responseTimeMs, CancellationToken cancellationToken)
+            => Task.CompletedTask;
+        public Task RecordFailureAsync(string providerId, string category, long responseTimeMs, CancellationToken cancellationToken)
+            => Task.CompletedTask;
+    }
+
+    private sealed class FixtureQobuzRegistry : IQobuzPublicProviderRegistry
+    {
+        public Task<IReadOnlyList<QobuzPublicProvider>> GetProvidersAsync(CancellationToken cancellationToken)
+            => Task.FromResult<IReadOnlyList<QobuzPublicProvider>>([new QobuzPublicProvider(
+                Id: "zarz-v2", DisplayName: "zarz-v2", Kind: "zarz-v2",
+                Endpoint: "https://api.zarz.moe/v2/dl/qbz", Region: null, HealthEndpoint: null,
+                HealthServiceKey: null, Enabled: true, Status: "online", LastCheckedAt: null,
+                LastSuccessAt: null, FailureCategory: null, FailureMessage: null,
+                ResponseTimeMs: null, CooldownUntil: null, RequiresVerification: true)]);
+        public Task<IReadOnlyList<QobuzPublicProvider>> CheckEnabledProvidersAsync(CancellationToken cancellationToken)
+            => GetProvidersAsync(cancellationToken);
+        public Task<QobuzPublicProvider?> SetEnabledAsync(string providerId, bool enabled, CancellationToken cancellationToken)
+            => Task.FromResult<QobuzPublicProvider?>(null);
+        public Task RecordSuccessAsync(string providerId, long responseTimeMs, CancellationToken cancellationToken)
+            => Task.CompletedTask;
+        public Task RecordFailureAsync(string providerId, string category, long responseTimeMs, DateTimeOffset? cooldownUntil, CancellationToken cancellationToken)
+            => Task.CompletedTask;
+    }
+
+    private sealed class FixtureQobuzCredentials : IQobuzCredentialProvider
+    {
+        public Task<QobuzOfficialCredentials> GetCredentialsAsync(CancellationToken cancellationToken)
+            => throw new NotSupportedException("Public Zarz acquisition must not use personal credentials.");
+    }
+
+    private sealed class CombinedEnrichmentHandler : HttpMessageHandler
+    {
+        public int Requests { get; private set; }
+        public string TrackTitle { get; set; } = "EnhancedAcquired";
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            Assert.Equal("itunes.apple.com", request.RequestUri!.Host);
+            Requests++;
+            var body = $$"""
+                {"resultCount":1,"results":[{"wrapperType":"track","kind":"song","trackId":991001,
+                "collectionId":991010,"artistId":991020,"trackName":"{{TrackTitle}}","artistName":"Fixture",
+                "collectionName":"Fixture","primaryGenreName":"Jazz","trackTimeMillis":1000,
+                "releaseDate":"2020-01-01T00:00:00Z","trackNumber":1,"trackCount":1,"discNumber":1,"discCount":1}]}
+                """;
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(body, Encoding.UTF8, "application/json")
+            });
+        }
+    }
+
+    private sealed class ImmediatePostDownloadScheduler : IPostDownloadTaskScheduler
+    {
+        public IServiceProvider? Provider { get; set; }
+        public ValueTask EnqueueAsync(string queueUuid, string engine,
+            Func<IServiceProvider, CancellationToken, Task> workItem, CancellationToken cancellationToken = default)
+            => new(workItem(Provider!, cancellationToken));
+        public bool TryEnqueue(string queueUuid, string engine,
+            Func<IServiceProvider, CancellationToken, Task> workItem)
+        {
+            _ = workItem(Provider!, CancellationToken.None);
+            return true;
+        }
+    }
+
+    private sealed class ProfileTagSettingsResolver : IDownloadTagSettingsResolver
+    {
+        private static TagSettings Disabled() => new() { Cover = false, Lyrics = false, SyncedLyrics = false };
+        public Task<TagSettings?> ResolveAsync(long? destinationFolderId, CancellationToken cancellationToken)
+            => Task.FromResult<TagSettings?>(Disabled());
+        public Task<DownloadTagProfileSettings?> ResolveProfileAsync(long? destinationFolderId, CancellationToken cancellationToken)
+            => Task.FromResult<DownloadTagProfileSettings?>(new(Disabled(), "tidal", null, null));
+    }
+
+    private sealed class NoopFolderConversionOverlay : IFolderConversionSettingsOverlay
+    {
+        public Task ApplyAsync(DeezSpoTagSettings settings, long? destinationFolderId, CancellationToken cancellationToken)
+            => Task.CompletedTask;
+    }
+
+    private sealed class OpenExecutionGate : IDownloadQueueExecutionGate
+    {
+        public Task<DownloadQueueExecutionDecision> EvaluateDownloadExecutionAsync(CancellationToken cancellationToken = default)
+            => Task.FromResult(new DownloadQueueExecutionDecision(true, "open", string.Empty));
+    }
+
+    private sealed class StubHttpClientFactory : IHttpClientFactory
+    {
+        public HttpClient CreateClient(string name) => new(new HttpClientHandler());
+    }
+
+    private sealed class FixtureTidalRegistry : ITidalPublicProviderRegistry
+    {
+        private static readonly TidalPublicProvider Provider = new(
+            "fixture-zarz", "zarz", "zarz", "https://api.zarz.moe/v2/dl/tid", null, null, true, "online",
+            null, null, null, null, null, null, true,
+            new TidalPublicProviderCapabilities(false, true, true, true, true));
+        public Task<IReadOnlyList<TidalPublicProvider>> GetProvidersAsync(CancellationToken cancellationToken)
+            => Task.FromResult<IReadOnlyList<TidalPublicProvider>>([Provider]);
+        public Task<IReadOnlyList<TidalPublicProvider>> CheckEnabledProvidersAsync(CancellationToken cancellationToken)
+            => GetProvidersAsync(cancellationToken);
+        public Task<TidalPublicProvider?> SetEnabledAsync(string providerId, bool enabled, CancellationToken cancellationToken)
+            => Task.FromResult<TidalPublicProvider?>(Provider);
+        public Task RecordSuccessAsync(string providerId, long responseTimeMs, CancellationToken cancellationToken)
+            => Task.CompletedTask;
+        public Task RecordFailureAsync(string providerId, string category, long responseTimeMs, CancellationToken cancellationToken)
+            => Task.CompletedTask;
+        public Task RecordFailureAsync(string providerId, string category, long responseTimeMs, DateTimeOffset? cooldownUntil, CancellationToken cancellationToken)
+            => Task.CompletedTask;
+    }
+
+    private sealed class FixtureTokenProvider : ITidalAccessTokenProvider
+    {
+        public Task<string> GetAccessTokenAsync(CancellationToken cancellationToken) => Task.FromResult("fixture");
+        public Task<string> GetCountryCodeAsync(CancellationToken cancellationToken) => Task.FromResult("US");
+        public Task<bool> HasAuthenticatedSessionAsync(CancellationToken cancellationToken) => Task.FromResult(true);
+        public Task<bool> ValidateCredentialsAsync(CancellationToken cancellationToken) => Task.FromResult(true);
+        public void Invalidate() { }
+    }
+
+    private sealed class TidalFixtureHandler(byte[] media, string trackId, List<string>? requests = null) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            requests?.Add(request.RequestUri!.ToString());
+            var path = request.RequestUri!.AbsolutePath;
+            if (path.EndsWith("/tickets", StringComparison.Ordinal))
+            {
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""{"ticket":"fixture-ticket"}""", Encoding.UTF8, "application/json")
+                });
+            }
+            if (path.EndsWith("/dl/tid", StringComparison.Ordinal))
+            {
+                var manifest = Convert.ToBase64String(Encoding.UTF8.GetBytes(
+                    """{"mimeType":"audio/mp4","codecs":"flac","encryptionType":"NONE","urls":["https://audio.invalid/init.mp4"]}"""));
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(JsonSerializer.Serialize(new { manifest }),
+                        Encoding.UTF8, "application/json")
+                });
+            }
+            if (request.RequestUri.Host == "audio.invalid")
+            {
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new ByteArrayContent(media)
+                });
+            }
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("""{"items":[]}""", Encoding.UTF8, "application/json")
+            });
+        }
+    }
+}

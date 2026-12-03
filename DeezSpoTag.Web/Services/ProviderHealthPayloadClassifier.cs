@@ -52,6 +52,49 @@ internal static class ProviderHealthPayloadClassifier
     }
 
     /// <summary>
+    ///     Same verdict as <see cref="Classify"/>, plus whether the payload actually confirmed
+    ///     health. Uncertainty is not success: callers may display it but must not clear a valid
+    ///     session or raise an outage from it.
+    /// </summary>
+    internal static string? ClassifyWithEvidence(JsonElement root, string? serviceKey, out bool unknown)
+    {
+        var verdict = Classify(root, serviceKey);
+        unknown = verdict is null && !IsAffirmative(root, serviceKey);
+        return verdict;
+    }
+
+    private static bool IsAffirmative(JsonElement root, string? serviceKey)
+    {
+        if (!string.IsNullOrWhiteSpace(serviceKey)
+            && root.TryGetProperty("services", out var services)
+            && services.ValueKind == JsonValueKind.Object
+            && services.TryGetProperty(serviceKey, out var service))
+        {
+            if (service.TryGetProperty("ok", out var ok)
+                && ok.ValueKind is JsonValueKind.True or JsonValueKind.False)
+            {
+                return ok.GetBoolean();
+            }
+            if (service.TryGetProperty("status", out var serviceStatus))
+            {
+                return IsAffirmativeValue(serviceStatus);
+            }
+        }
+
+        return root.TryGetProperty("status", out var status) && IsAffirmativeValue(status);
+    }
+
+    private static bool IsAffirmativeValue(JsonElement status)
+    {
+        if (status.ValueKind == JsonValueKind.Number)
+        {
+            return status.TryGetInt32(out var code) && code is >= 200 and < 300;
+        }
+        var value = status.GetString()?.Trim().ToLowerInvariant();
+        return value is "ok" or "up" or "online" or "healthy" or "operational" or "pass" or "passing";
+    }
+
+    /// <summary>
     ///     Classifies a single status value, which is either an HTTP status code or a health word.
     /// </summary>
     /// <remarks>

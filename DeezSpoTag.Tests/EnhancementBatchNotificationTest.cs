@@ -131,7 +131,9 @@ public sealed class EnhancementBatchNotificationTest : IDisposable
         Assert.Contains("Enhancement batch 1 of 2", batch1.Title, StringComparison.Ordinal);
         Assert.Equal(1, batch1.Body.Split("Kenyan Urban Mix", StringSplitOptions.None).Length - 1);
         Assert.Contains("Already Pending Value", batch1.Body, StringComparison.Ordinal);
-        Assert.Contains("https://music.example.test/AutoTag?tab=autotag-genre-intelligence-panel", batch1.Body, StringComparison.Ordinal);
+        Assert.Contains("Review these values in DeezSpoTag → Genre Intelligence.", batch1.Body, StringComparison.Ordinal);
+        Assert.DoesNotContain("/AutoTag", batch1.Body, StringComparison.Ordinal);
+        Assert.DoesNotContain("http", batch1.Body, StringComparison.OrdinalIgnoreCase);
 
         var batch2 = Assert.Single(entries, e => e.DedupeKey == $"genre_review_required:enhancement:{job.Id}:batch:2/2");
         Assert.Contains("Nordic Folk Fusion", batch2.Body, StringComparison.Ordinal);
@@ -311,7 +313,6 @@ public sealed class EnhancementBatchNotificationTest : IDisposable
 
         var notificationStore = new NotificationStore(environment, NullLogger<NotificationStore>.Instance);
         var preferences = NotificationPreferences.CreateDefault();
-        preferences.PublicAppBaseUrl = "https://music.example.test";
         await notificationStore.SavePreferencesAsync(preferences);
         var notificationService = new NotificationService(
             notificationStore,

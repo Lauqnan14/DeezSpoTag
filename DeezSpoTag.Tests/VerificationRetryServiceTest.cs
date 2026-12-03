@@ -2,10 +2,14 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using DeezSpoTag.Services.Download;
+using DeezSpoTag.Services.Download.Fallback;
 using DeezSpoTag.Services.Download.Queue;
+using DeezSpoTag.Services.Download.Shared;
+using DeezSpoTag.Services.Download.Shared.Models;
 using DeezSpoTag.Services.Settings;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Configuration;
@@ -82,14 +86,14 @@ public sealed class VerificationRetryServiceTest : IDisposable
         await repository.UpdateStatusAsync(item.QueueUuid, "failed");
         var service = new VerificationRetryService(repository, new PublicApiSessionVerificationStore(settings), settings,
             new NullActivityLogWriter(), NullLogger<VerificationRetryService>.Instance);
-        Assert.Equal(1, await service.OnSessionVerifiedAsync("tidal", async (uuid, token) =>
+        Assert.Equal(1, await service.OnSessionVerifiedAsync("tidal", async (uuid, verifiedAt, providers, token) =>
         {
             await repository.UpdateStatusAsync(uuid, "queued", cancellationToken: token);
             return true;
         }));
         await repository.UpdateStatusAsync(item.QueueUuid, "failed");
         await repository.UpdateEngineAsync(item.QueueUuid, "qobuz");
-        Assert.Equal(0, await service.RecoverPendingAsync((_, _) => throw new Exception("Verification already consumed")));
+        Assert.Equal(0, await service.RecoverPendingAsync((_, _, _, _) => throw new Exception("Verification already consumed")));
     }
 
     [Theory]
@@ -312,7 +316,7 @@ public sealed class VerificationRetryServiceTest : IDisposable
 
         var released = await service.OnSessionVerifiedAsync(
             "qobuz",
-            (uuid, _) =>
+            (uuid, verifiedAt, providers, _) =>
             {
                 releasedUuids.Add(uuid);
                 return Task.FromResult(true);
@@ -373,7 +377,7 @@ public sealed class VerificationRetryServiceTest : IDisposable
         var firstSweep = new List<string>();
         Assert.Equal(2, await service.OnSessionVerifiedAsync(
             "qobuz",
-            (uuid, token) =>
+            (uuid, verifiedAt, providers, token) =>
             {
                 firstSweep.Add(uuid);
                 return ReleaseAsync(uuid, token);
@@ -388,7 +392,7 @@ public sealed class VerificationRetryServiceTest : IDisposable
         var secondSweep = new List<string>();
         Assert.Equal(0, await service.OnSessionVerifiedAsync(
             "tidal",
-            (uuid, token) =>
+            (uuid, verifiedAt, providers, token) =>
             {
                 secondSweep.Add(uuid);
                 return ReleaseAsync(uuid, token);
@@ -416,7 +420,7 @@ public sealed class VerificationRetryServiceTest : IDisposable
 
         var released = await service.OnSessionVerifiedAsync(
             "deezer",
-            (_, _) => Task.FromResult(true),
+            (_, _, _, _) => Task.FromResult(true),
             CancellationToken.None);
 
         Assert.Equal(0, released);
@@ -432,10 +436,11 @@ public sealed class VerificationRetryServiceTest : IDisposable
         await repository.EnqueueAsync(CreateItem("late") with { Status = "running" }, CancellationToken.None);
         var service = new VerificationRetryService(repository, new PublicApiSessionVerificationStore(settings), settings,
             new NullActivityLogWriter(), NullLogger<VerificationRetryService>.Instance);
-        async Task<bool> Release(string uuid, CancellationToken token)
+        async Task<bool> Release(string uuid, DateTimeOffset verifiedAt, IReadOnlyCollection<string> providers, CancellationToken token)
         {
-            await repository.UpdateStatusAsync(uuid, "queued", cancellationToken: token);
-            return true;
+            var observed = await repository.GetByUuidAsync(uuid, token);
+            return observed is not null
+                && await repository.TryRequeueVerifiedRetryAsync(observed, null, null, 3, verifiedAt, token);
         }
         Assert.Equal(0, await service.OnSessionVerifiedAsync("qobuz", Release));
         await repository.UpdateStatusAsync("late", "failed");
@@ -459,7 +464,7 @@ public sealed class VerificationRetryServiceTest : IDisposable
         var repository = CreateRepository();
         await repository.EnqueueAsync(CreateItem("new-failure") with { Status = "failed" }, CancellationToken.None);
         var service = new VerificationRetryService(repository, store, settings, new NullActivityLogWriter(), NullLogger<VerificationRetryService>.Instance);
-        Assert.Equal(0, await service.RecoverPendingAsync((_, _) => throw new Exception("Must not release against an old verification")));
+        Assert.Equal(0, await service.RecoverPendingAsync((_, _, _, _) => throw new Exception("Must not release against an old verification")));
     }
 
     [Fact]
@@ -471,7 +476,7 @@ public sealed class VerificationRetryServiceTest : IDisposable
         await repository.EnqueueAsync(CreateItem("unavailable") with { Status = "failed" }, CancellationToken.None);
         var service = new VerificationRetryService(repository, new PublicApiSessionVerificationStore(settings), settings,
             new NullActivityLogWriter(), NullLogger<VerificationRetryService>.Instance);
-        Assert.Equal(0, await service.OnSessionVerifiedAsync("qobuz", (_, _) => Task.FromResult(false)));
+        Assert.Equal(0, await service.OnSessionVerifiedAsync("qobuz", (_, _, _, _) => Task.FromResult(false)));
         Assert.False(settings.LoadSettings().VerificationRetryInitialSweepCompleted);
         Assert.True((await ReadStampAsync(repository, "unavailable")).Flag);
     }
@@ -549,7 +554,7 @@ public sealed class VerificationRetryServiceTest : IDisposable
             new NullActivityLogWriter(), NullLogger<VerificationRetryService>.Instance);
         var released = new List<string>();
 
-        var count = await service.RecoverPendingAsync((uuid, _) =>
+        var count = await service.RecoverPendingAsync((uuid, verifiedAt, providers, _) =>
         {
             released.Add(uuid);
             return Task.FromResult(true);
@@ -573,7 +578,7 @@ public sealed class VerificationRetryServiceTest : IDisposable
             new NullActivityLogWriter(), NullLogger<VerificationRetryService>.Instance);
         var released = new List<string>();
 
-        var count = await service.RecoverPendingAsync((uuid, _) =>
+        var count = await service.RecoverPendingAsync((uuid, verifiedAt, providers, _) =>
         {
             released.Add(uuid);
             return Task.FromResult(true);
@@ -581,6 +586,218 @@ public sealed class VerificationRetryServiceTest : IDisposable
 
         Assert.Equal(1, count);
         Assert.Equal(new[] { "tidal-related" }, released.ToArray());
+    }
+
+    // ---- Task 3: verification releases eligible waiting rows once per epoch ----
+
+    private static string VerificationPayload(
+        string engine,
+        int historyGeneration,
+        string errorClass = FallbackFailureClassifier.ProviderVerificationRequired,
+        int currentGeneration = -1)
+        => JsonSerializer.Serialize(new
+        {
+            FallbackPlan = new[]
+            {
+                new { StepId = "step-0", Engine = engine, Quality = "LOSSLESS", RequiredInputs = Array.Empty<string>(), ResolutionStrategy = "isrc" }
+            },
+            FallbackHistory = new[]
+            {
+                new { StepId = "step-0", Status = "failed", ErrorClass = errorClass, Detail = "verification required", Generation = historyGeneration }
+            },
+            RetryGeneration = currentGeneration < 0 ? historyGeneration : currentGeneration
+        });
+
+    private async Task<DownloadQueueItem> SeedVerificationRowAsync(
+        DownloadQueueRepository repository,
+        string uuid,
+        string payload,
+        string status = "retry_waiting",
+        int count = 3,
+        DateTimeOffset? due = null,
+        string dbName = "verify.db")
+    {
+        await repository.EnqueueAsync(CreateItem(uuid) with { Status = status, PayloadJson = payload }, CancellationToken.None);
+        Assert.NotNull(await repository.GetByUuidAsync(uuid, CancellationToken.None));
+        await using var db = new SqliteConnection($"Data Source={Path.Join(_tempRoot, dbName)}");
+        await db.OpenAsync();
+        await using var command = db.CreateCommand();
+        command.CommandText = @"UPDATE download_task SET retry_attempt_count = $count, retry_next_at = $due WHERE queue_uuid = $uuid";
+        command.Parameters.AddWithValue("$count", count);
+        command.Parameters.AddWithValue("$due", (object?)due?.ToString("O") ?? DBNull.Value);
+        command.Parameters.AddWithValue("$uuid", uuid);
+        await command.ExecuteNonQueryAsync();
+        return (await repository.GetByUuidAsync(uuid, CancellationToken.None))!;
+    }
+
+    private static Func<string, DateTimeOffset, IReadOnlyCollection<string>, CancellationToken, Task<bool>> GuardedRelease(
+        DownloadQueueRepository repository, int maxRetries)
+        => async (uuid, epoch, providers, token) =>
+        {
+            var observed = await repository.GetByUuidAsync(uuid, token);
+            return observed is not null
+                && await repository.TryRequeueVerifiedRetryAsync(observed, null, null, maxRetries, epoch, token);
+        };
+
+    private async Task<(string Status, long Count, string? Epoch, string? Due)> ReadRetryStateAsync(string uuid, string dbName)
+    {
+        await using var db = new SqliteConnection($"Data Source={Path.Join(_tempRoot, dbName)}");
+        await db.OpenAsync();
+        await using var command = db.CreateCommand();
+        command.CommandText = @"SELECT status, retry_attempt_count, last_public_api_retry_verification_at_utc, retry_next_at FROM download_task WHERE queue_uuid = $uuid";
+        command.Parameters.AddWithValue("$uuid", uuid);
+        await using var reader = await command.ExecuteReaderAsync();
+        Assert.True(await reader.ReadAsync());
+        return (reader.GetString(0), reader.GetInt64(1),
+            reader.IsDBNull(2) ? null : reader.GetString(2),
+            reader.IsDBNull(3) ? null : reader.GetString(3));
+    }
+
+    [Fact]
+    public async Task OnSessionVerified_ReleasesWaitingRowOnceAndConsumesEpoch()
+    {
+        using var scope = new TestConfigRootScope(Path.Join(_tempRoot, "waiting-release"));
+        var settings = new DeezSpoTagSettingsService(NullLogger<DeezSpoTagSettingsService>.Instance);
+        var current = settings.LoadSettings();
+        current.VerificationRetryInitialSweepCompleted = true;
+        settings.SaveSettings(current);
+        var repository = CreateRepository("verify.db");
+        await SeedVerificationRowAsync(repository, "waiting-release", VerificationPayload("qobuz", 1),
+            due: DateTimeOffset.UtcNow.AddHours(1));
+        var store = new PublicApiSessionVerificationStore(settings);
+        var service = new VerificationRetryService(repository, store, settings,
+            new NullActivityLogWriter(), NullLogger<VerificationRetryService>.Instance);
+
+        Assert.Equal(1, await service.OnSessionVerifiedAsync("qobuz", GuardedRelease(repository, 3)));
+        var released = await ReadRetryStateAsync("waiting-release", "verify.db");
+        Assert.Equal("queued", released.Status);
+        Assert.Equal(3L, released.Count); // the reserved attempt is reused, not reset
+        Assert.False(string.IsNullOrWhiteSpace(released.Epoch));
+        Assert.Null(released.Due);
+
+        await Task.Delay(5);
+        Assert.Equal(0, await service.OnSessionVerifiedAsync("qobuz", GuardedRelease(repository, 3)));
+        Assert.Equal(0, await service.RecoverPendingAsync(GuardedRelease(repository, 3)));
+        var restarted = new VerificationRetryService(repository, store, settings,
+            new NullActivityLogWriter(), NullLogger<VerificationRetryService>.Instance);
+        Assert.Equal(0, await restarted.RecoverPendingAsync(GuardedRelease(repository, 3)));
+        Assert.Equal("queued", (await ReadRetryStateAsync("waiting-release", "verify.db")).Status);
+    }
+
+    [Fact]
+    public async Task UnrelatedVerificationAndOldGenerationEvidence_DoNotReleaseWaitingRows()
+    {
+        using var scope = new TestConfigRootScope(Path.Join(_tempRoot, "waiting-unrelated"));
+        var settings = new DeezSpoTagSettingsService(NullLogger<DeezSpoTagSettingsService>.Instance);
+        var current = settings.LoadSettings();
+        current.VerificationRetryInitialSweepCompleted = true;
+        settings.SaveSettings(current);
+        var repository = CreateRepository("verify.db");
+        await SeedVerificationRowAsync(repository, "other-provider", VerificationPayload("tidal", 1));
+        await SeedVerificationRowAsync(repository, "old-generation", VerificationPayload("qobuz", 0, currentGeneration: 1));
+        var service = new VerificationRetryService(repository, new PublicApiSessionVerificationStore(settings), settings,
+            new NullActivityLogWriter(), NullLogger<VerificationRetryService>.Instance);
+
+        Assert.Equal(0, await service.OnSessionVerifiedAsync("qobuz", GuardedRelease(repository, 3)));
+        Assert.Equal("retry_waiting", (await repository.GetByUuidAsync("other-provider"))!.Status);
+        Assert.Equal("retry_waiting", (await repository.GetByUuidAsync("old-generation"))!.Status);
+        Assert.Null((await ReadRetryStateAsync("old-generation", "verify.db")).Epoch);
+    }
+
+    [Fact]
+    public async Task FutureDueWaitingRow_IsAdvancedOnlyByQualifyingVerification()
+    {
+        using var scope = new TestConfigRootScope(Path.Join(_tempRoot, "waiting-future"));
+        var settings = new DeezSpoTagSettingsService(NullLogger<DeezSpoTagSettingsService>.Instance);
+        var current = settings.LoadSettings();
+        current.VerificationRetryInitialSweepCompleted = true;
+        current.MaxRetries = 3;
+        settings.SaveSettings(current);
+        var repository = CreateRepository("verify.db");
+        await SeedVerificationRowAsync(repository, "future-wait", VerificationPayload("qobuz", 1),
+            due: DateTimeOffset.UtcNow.AddHours(1));
+        var retry = new DownloadRetryScheduler(repository, settings, new NullActivityLogWriter(),
+            new DeezSpoTagListener(), NullLogger<DownloadRetryScheduler>.Instance, new DownloadCancellationRegistry());
+
+        Assert.False(await retry.RunRetrySweepAsync());
+        Assert.Equal("retry_waiting", (await repository.GetByUuidAsync("future-wait"))!.Status);
+
+        var service = new VerificationRetryService(repository, new PublicApiSessionVerificationStore(settings), settings,
+            new NullActivityLogWriter(), NullLogger<VerificationRetryService>.Instance);
+        Assert.Equal(1, await service.OnSessionVerifiedAsync("qobuz", GuardedRelease(repository, 3)));
+        Assert.Equal("queued", (await repository.GetByUuidAsync("future-wait"))!.Status);
+    }
+
+    [Fact]
+    public async Task ExhaustedFailedRow_VerificationKeepsHistoricalCountAndGrantsOneAttempt()
+    {
+        using var scope = new TestConfigRootScope(Path.Join(_tempRoot, "exhausted-verification"));
+        var settings = new DeezSpoTagSettingsService(NullLogger<DeezSpoTagSettingsService>.Instance);
+        var current = settings.LoadSettings();
+        current.VerificationRetryInitialSweepCompleted = true;
+        current.MaxRetries = 3;
+        settings.SaveSettings(current);
+        var repository = CreateRepository("verify.db");
+        await SeedVerificationRowAsync(repository, "exhausted", VerificationPayload("qobuz", 1),
+            status: "failed", count: 1768);
+        var service = new VerificationRetryService(repository, new PublicApiSessionVerificationStore(settings), settings,
+            new NullActivityLogWriter(), NullLogger<VerificationRetryService>.Instance);
+
+        Assert.Equal(1, await service.OnSessionVerifiedAsync("qobuz", GuardedRelease(repository, 3)));
+        var released = await ReadRetryStateAsync("exhausted", "verify.db");
+        Assert.Equal("queued", released.Status);
+        Assert.Equal(1768L, released.Count);
+        // That authorized execution cannot manufacture a fresh ordinary allowance on failure.
+        Assert.False(await repository.ScheduleRetryAsync("exhausted", "qobuz", "failed again", 3));
+
+        await SeedVerificationRowAsync(repository, "zero-cap", VerificationPayload("qobuz", 1),
+            status: "failed", count: 0);
+        Assert.Equal(1, await service.OnSessionVerifiedAsync("qobuz", GuardedRelease(repository, 0)));
+        Assert.Equal(0L, (await ReadRetryStateAsync("zero-cap", "verify.db")).Count);
+        Assert.False(await repository.ScheduleRetryAsync("zero-cap", "qobuz", "failed again", 0));
+    }
+
+    [Fact]
+    public async Task WaitingRowWithoutTypedVerificationEvidence_StaysOnOrdinaryRetry()
+    {
+        using var scope = new TestConfigRootScope(Path.Join(_tempRoot, "legacy-waiting"));
+        var settings = new DeezSpoTagSettingsService(NullLogger<DeezSpoTagSettingsService>.Instance);
+        var current = settings.LoadSettings();
+        current.VerificationRetryInitialSweepCompleted = true;
+        current.MaxRetries = 3;
+        settings.SaveSettings(current);
+        var repository = CreateRepository("verify.db");
+        await SeedVerificationRowAsync(repository, "legacy-wait", "{}",
+            due: DateTimeOffset.UtcNow.AddMinutes(-1));
+        var service = new VerificationRetryService(repository, new PublicApiSessionVerificationStore(settings), settings,
+            new NullActivityLogWriter(), NullLogger<VerificationRetryService>.Instance);
+
+        Assert.Equal(0, await service.OnSessionVerifiedAsync("qobuz", GuardedRelease(repository, 3)));
+        Assert.Equal("retry_waiting", (await repository.GetByUuidAsync("legacy-wait"))!.Status);
+        var retry = new DownloadRetryScheduler(repository, settings, new NullActivityLogWriter(),
+            new DeezSpoTagListener(), NullLogger<DownloadRetryScheduler>.Instance, new DownloadCancellationRegistry());
+        Assert.True(await retry.RunRetrySweepAsync());
+        Assert.Equal("queued", (await repository.GetByUuidAsync("legacy-wait"))!.Status);
+    }
+
+    [Fact]
+    public async Task InitialSweep_PreservesFailedCompatibilityButRequiresWaitingEvidence()
+    {
+        using var scope = new TestConfigRootScope(Path.Join(_tempRoot, "initial-sweep-evidence"));
+        var settings = new DeezSpoTagSettingsService(NullLogger<DeezSpoTagSettingsService>.Instance);
+        // The first sweep is the unfiltered legacy failed-row recovery path.
+        var repository = CreateRepository("verify.db");
+        await SeedVerificationRowAsync(repository, "legacy-failed", "{}", status: "failed");
+        await SeedVerificationRowAsync(repository, "unproven-waiting", "{}",
+            due: DateTimeOffset.UtcNow.AddMinutes(-1));
+        var service = new VerificationRetryService(repository, new PublicApiSessionVerificationStore(settings), settings,
+            new NullActivityLogWriter(), NullLogger<VerificationRetryService>.Instance);
+
+        // One legacy failed row is released; the waiting row has no typed evidence and is not.
+        Assert.Equal(1, await service.OnSessionVerifiedAsync("qobuz", GuardedRelease(repository, 3)));
+        Assert.Equal("queued", (await repository.GetByUuidAsync("legacy-failed"))!.Status);
+        Assert.Equal("retry_waiting", (await repository.GetByUuidAsync("unproven-waiting"))!.Status);
+        Assert.Null((await ReadRetryStateAsync("unproven-waiting", "verify.db")).Epoch);
     }
 
     private static DownloadQueueItem CreateItem(string queueUuid)

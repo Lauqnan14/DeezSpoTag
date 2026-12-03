@@ -1063,6 +1063,96 @@ public sealed class AudiomackPlatformTest
     }
 
     [Fact]
+    public async Task InferredMood_DoesNotSuppressAuthoritativePageHydration()
+    {
+        // The detail response has a musical style plus an untyped Happy. Inferred
+        // mood must not make it look complete: the public page still supplies the
+        // provider's explicit mood evidence.
+        var detail = LadyGagaDetailJson.Replace(
+            "\"genre\":\"pop\"",
+            "\"genre\":\"pop\",\"tagdisplay\":\"Amapiano,Happy\"",
+            StringComparison.Ordinal);
+        const string pageSong = """
+        {"id":9394068,"title":"Always Remember Us This Way","artist":"Lady Gaga","genre":"pop","subgenres":["amapiano"],"moods":["stargazing"],"url":"https://audiomack.com/lady-gaga/song/always-remember-us-this-way","url_slug":"always-remember-us-this-way","artist_slug":"lady-gaga","type":"song"}
+        """;
+        var backend = new StubAudiomackBackend();
+        backend.AddSearch("always remember us this way", LadyGagaSearchHitJson);
+        backend.AddSong("lady-gaga/always-remember-us-this-way", detail);
+        backend.AddPage("lady-gaga/always-remember-us-this-way", RscPage(pageSong));
+        var (matcher, _, _) = CreateMatcher(backend);
+
+        var result = await matcher.MatchAsync(
+            LadyGagaSource, new AutoTagMatchingConfig(), new AudiomackMatchConfig(), CancellationToken.None);
+
+        Assert.NotNull(result);
+        Assert.Equal(1, backend.PageRequests);
+        Assert.Equal("9394068", result!.Track.TrackId);
+        Assert.Equal("Lady Gaga", Assert.Single(result.Track.Artists));
+        Assert.Contains("Stargazing", result.Track.Mood!);
+        Assert.Contains("Happy", result.Track.Mood!);
+        Assert.Contains("Amapiano", result.Track.Styles);
+        Assert.DoesNotContain(result.Track.Styles, style => string.Equals(style, "Happy", StringComparison.OrdinalIgnoreCase));
+    }
+
+    [Fact]
+    public async Task InferredMood_MismatchedPageIsNotMerged()
+    {
+        var detail = LadyGagaDetailJson.Replace(
+            "\"genre\":\"pop\"",
+            "\"genre\":\"pop\",\"tagdisplay\":\"Amapiano,Happy\"",
+            StringComparison.Ordinal);
+        var backend = new StubAudiomackBackend();
+        backend.AddSearch("always remember us this way", LadyGagaSearchHitJson);
+        backend.AddSong("lady-gaga/always-remember-us-this-way", detail);
+        backend.AddPage("lady-gaga/always-remember-us-this-way", RscPage(PhysicalSearchHitJson));
+        var (matcher, _, _) = CreateMatcher(backend);
+
+        var result = await matcher.MatchAsync(
+            LadyGagaSource, new AutoTagMatchingConfig(), new AudiomackMatchConfig(), CancellationToken.None);
+
+        Assert.NotNull(result);
+        Assert.Equal(1, backend.PageRequests);
+        Assert.Equal("9394068", result!.Track.TrackId);
+        Assert.NotEqual("GBUM71507956", result.Track.Isrc);
+        Assert.DoesNotContain(result.Track.Artists, artist => artist.Contains("HWASA", StringComparison.OrdinalIgnoreCase));
+        Assert.DoesNotContain(result.Track.Styles, style => style.Contains("K-Pop", StringComparison.OrdinalIgnoreCase));
+        Assert.Equal("Happy", result.Track.Mood);
+    }
+
+    [Fact]
+    public void TypedMoodEvidence_SurvivesDetailAndPageMapping()
+    {
+        const string detailJson = """
+        {"id":33046465,"title":"Fallen Angel","artist":"Alikiba","genre":"electronic","mood":"happy","moods":["happy","party"],"tags":[{"name":"stargazing","type":"mood"},{"name":"amapiano","type":"subgenre"}],"subgenres":["afrobeats"],"type":"song","url":"https://audiomack.com/alikiba/song/fallen-angel","url_slug":"fallen-angel","artist_slug":"alikiba"}
+        """;
+        var detail = AudiomackApiClient.ParseSongResponse(detailJson)!;
+        Assert.Equal("happy", detail.Mood);
+        Assert.Equal(new[] { "happy", "party" }, detail.Moods);
+        Assert.Contains(detail.TypedTags!, tag => tag.Name == "stargazing" && tag.Type == "mood");
+
+        var detailTrack = AudiomackMatcher.ToAutoTagTrack(detail)!;
+        Assert.Equal("Happy, Party, Stargazing", detailTrack.Mood);
+        Assert.Equal(new[] { "Afrobeats", "Amapiano" }, detailTrack.Styles);
+
+        const string pagePayload = """
+        {"music":{"id":33046465,"title":"Fallen Angel","artist":"Alikiba","genre":"electronic","moods":["chill"],"subgenres":["amapiano"],"type":"song","url":"https://audiomack.com/alikiba/song/fallen-angel","url_slug":"fallen-angel","artist_slug":"alikiba"}}
+        """;
+        var pageElement = AudiomackNextDataExtractor.FindSongObject(pagePayload, detail);
+        Assert.NotNull(pageElement);
+        var page = AudiomackSongCandidate.FromJson(pageElement.Value)!;
+        Assert.Equal(new[] { "chill" }, page.Moods);
+        Assert.True(AudiomackTaxonomy.TryMerge(detail, page, out var merged, out var reason));
+        Assert.Null(reason);
+
+        var finalTrack = AudiomackMatcher.ToAutoTagTrack(merged)!;
+        Assert.Contains("Happy", finalTrack.Mood!);
+        Assert.Contains("Party", finalTrack.Mood!);
+        Assert.Contains("Stargazing", finalTrack.Mood!);
+        Assert.Contains("Chill", finalTrack.Mood!);
+        Assert.Equal(new[] { "Afrobeats", "Amapiano" }, finalTrack.Styles);
+    }
+
+    [Fact]
     public async Task TaggedUrlRoute_ReturnsVerifiedIdentityMatch()
     {
         var backend = new StubAudiomackBackend();

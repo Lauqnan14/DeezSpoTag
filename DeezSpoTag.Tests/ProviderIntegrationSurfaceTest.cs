@@ -332,6 +332,36 @@ public sealed class ProviderIntegrationSurfaceTest
         Assert.Equal("https://example.test/file.flac", resolution.DownloadUrl);
     }
 
+    [Theory]
+    [InlineData(401, "SESSION_INVALID", "gateway", "bootstrap_session", ZarzResponseDisposition.SessionInvalid)]
+    [InlineData(428, "VERIFY_REQUIRED", "gateway", "verify", ZarzResponseDisposition.VerificationRequired)]
+    [InlineData(403, "REQUEST_AUTH_INVALID", "gateway", "", ZarzResponseDisposition.RequestAuthenticationInvalid)]
+    [InlineData(401, "SESSION_INVALID", "provider", "bootstrap_session", ZarzResponseDisposition.None)]
+    [InlineData(403, "REQUEST_AUTH_INVALID", "gateway", "verify", ZarzResponseDisposition.None)]
+    [InlineData(401, "SESSION_INVALID", "gateway", "verify", ZarzResponseDisposition.None)]
+    public void CanonicalGatewayActions_RequireExactStatusOriginCodeAndAction(
+        int status, string code, string origin, string action, ZarzResponseDisposition expected)
+    {
+        var method = typeof(ZarzSignedSessionCoordinator).GetMethod(
+            "Classify", BindingFlags.NonPublic | BindingFlags.Static);
+        Assert.NotNull(method);
+        var result = method!.Invoke(null, [
+            (HttpStatusCode)status,
+            new ZarzErrorContract { Code = code, Origin = origin, Action = action }
+        ]);
+        Assert.Equal(expected, result);
+    }
+
+    [Fact]
+    public void SharedClient_IsTheOnlyZarzSignedTransport()
+    {
+        var tidal = ReadSource("DeezSpoTag.Services", "Download", "Tidal", "TidalDownloadService.cs");
+        Assert.Contains("_zarz = new ZarzSessionClient", tidal, StringComparison.Ordinal);
+        Assert.Contains("_zarz.RequestTicketAsync", tidal, StringComparison.Ordinal);
+        Assert.Contains("_zarz.SendSignedRequestAsync", tidal, StringComparison.Ordinal);
+        Assert.DoesNotContain("SendZarzSignedRequestAsync", tidal, StringComparison.Ordinal);
+    }
+
     [Fact]
     public void QobuzTryExtractMonochromeQobuzTrackId_PrefersIsrcMatch()
     {

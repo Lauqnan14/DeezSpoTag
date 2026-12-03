@@ -7,13 +7,30 @@ using System.Net.Http;
 using System.Net.Sockets;
 using System.Diagnostics;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Text;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using DeezSpoTag.Core.Models.Settings;
+using SixLabors.ImageSharp;
+using SixLabors.ImageSharp.PixelFormats;
 using DeezSpoTag.Integrations.Tidal;
 using DeezSpoTag.Services.Download.Tidal;
+using DeezSpoTag.Services.Download;
+using DeezSpoTag.Services.Download.Deezer;
+using DeezSpoTag.Services.Download.Fallback;
+using DeezSpoTag.Services.Download.Utils;
 using DeezSpoTag.Services.Download.Shared;
+using DeezSpoTag.Services.Download.Shared.Models;
+using DeezSpoTag.Services.Download.Queue;
+using DeezSpoTag.Services.Settings;
+using DeezSpoTag.Web.Services;
+using DeezSpoTag.Services.Library;
+using DeezSpoTag.Web.Services.AutoTag;
+using Microsoft.Data.Sqlite;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.DependencyInjection;
 using Xunit;
@@ -140,6 +157,475 @@ public sealed class TidalStereoQualitySeparationTest
         }
     }
 
+    [Fact]
+    public async Task TidalRetainedConversion_ProbeFailureIsCategorizedThenResumesOffline()
+    {
+        if (OperatingSystem.IsWindows()) return;
+        var directory = Path.Combine(Path.GetTempPath(), $"tidal-probe-retained-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(directory);
+        var previous = Environment.GetEnvironmentVariable("DEEZSPOTAG_FFMPEG_PATH");
+        using var config = new TestConfigRootScope(directory);
+        try
+        {
+            var fixture = Path.Combine(directory, "fixture.flac");
+            await GenerateTestFlacAsync(fixture);
+            var mp4 = Path.Combine(directory, "fixture.m4a");
+            var start = new ProcessStartInfo("ffmpeg") { RedirectStandardError = true, UseShellExecute = false };
+            foreach (var argument in new[] { "-v", "error", "-y", "-i", fixture, "-c:a", "copy", "-strict", "-2", "-f", "mp4", mp4 }) start.ArgumentList.Add(argument);
+            using (var process = Process.Start(start)!)
+            {
+                var error = process.StandardError.ReadToEndAsync();
+                await process.WaitForExitAsync();
+                Assert.True(process.ExitCode == 0, await error);
+            }
+            using var server = new SegmentTestServer(new Dictionary<string, byte[]> { ["init"] = await File.ReadAllBytesAsync(mp4) }, false);
+            server.Start();
+            var manifestRequests = 0;
+            using var client = new HttpClient(new ManifestRefreshHandler(_ =>
+            {
+                manifestRequests++;
+                var manifest = System.Text.Json.JsonSerializer.Serialize(new
+                { mimeType = "audio/mp4", codecs = "flac", encryptionType = "NONE", urls = new[] { server.Url("init") } });
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(System.Text.Json.JsonSerializer.Serialize(new
+                { manifest = Convert.ToBase64String(Encoding.UTF8.GetBytes(manifest)) })) };
+            }));
+            var authentication = new UnauthenticatedTidalAccessTokenProvider { SessionToken = "local-fixture" };
+            var service = await CreateSignedDownloadServiceAsync(client, authentication);
+            var method = typeof(TidalDownloadService).GetMethod("DownloadByUrlAsync", BindingFlags.Instance | BindingFlags.NonPublic)!;
+            var request = new TidalDownloadRequest { TidalId = "923456781", OutputDir = directory, TrackName = "RetainedProbe", ArtistName = "Fixture", AlbumName = "Fixture", Quality = "LOSSLESS", DurationSeconds = 1 };
+            Task<string> Download() => (Task<string>)method.Invoke(service,
+                [request, "https://listen.tidal.com/track/923456781", null, CancellationToken.None])!;
+
+            // A configured converter that passes the version probe but fails the conversion
+            // exercises retained-audio recovery and the precise persisted conversion cause.
+            var brokenConverter = Path.Combine(directory, "failing-converter");
+            await File.WriteAllTextAsync(brokenConverter, "#!/bin/sh\nif [ \"$1\" = \"-version\" ]; then exit 0; fi\necho simulated-conversion-failure >&2\nexit 1\n");
+            File.SetUnixFileMode(brokenConverter, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            Environment.SetEnvironmentVariable("DEEZSPOTAG_FFMPEG_PATH", brokenConverter);
+            var failure = await Assert.ThrowsAnyAsync<InvalidOperationException>(Download);
+            Assert.Contains("complete source retained", failure.Message, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("simulated-conversion-failure", failure.Message, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain("not installed", failure.Message, StringComparison.OrdinalIgnoreCase);
+            var retained = Assert.Single(Directory.GetFiles(directory, "*.m4a.tmp"));
+            var sourceBytes = await File.ReadAllBytesAsync(retained);
+
+            Environment.SetEnvironmentVariable("DEEZSPOTAG_FFMPEG_PATH", previous);
+            authentication.SessionToken = "";
+            var output = await service.DownloadAsync(request, false, null, null, CancellationToken.None);
+            using var tagged = TagLib.File.Create(output);
+            Assert.True(tagged.Properties.Duration.TotalSeconds > 0);
+            Assert.True(tagged.Properties.BitsPerSample >= 16);
+            Assert.Equal(1, manifestRequests);
+            Assert.Equal(1, server.RequestCount("init"));
+            Assert.True(sourceBytes.Length > 0, "retained source must survive the failed probe");
+            Assert.Empty(Directory.GetFiles(directory, "*.m4a.tmp"));
+            Assert.Single(Directory.GetFiles(directory, "*.flac", SearchOption.AllDirectories)
+                .Where(path => !string.Equals(Path.GetFileName(path), "fixture.flac", StringComparison.Ordinal)));
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("DEEZSPOTAG_FFMPEG_PATH", previous);
+            Directory.Delete(directory, true);
+        }
+    }
+
+    [Fact]
+    public async Task CombinedPath_VerificationReleaseAcquiresFinalizesAndCompletesEnrichment()
+    {
+        if (OperatingSystem.IsWindows()) return;
+        var directory = Path.Combine(Path.GetTempPath(), $"tidal-combined-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(directory);
+        var previous = Environment.GetEnvironmentVariable("DEEZSPOTAG_FFMPEG_PATH");
+        using var configRoot = new TestConfigRootScope(directory);
+        using var enrichmentHandler = new CombinedEnrichmentHandler();
+        using var enrichmentClient = new HttpClient(enrichmentHandler);
+        var enrichmentMatcher = new ItunesMatcher(new ItunesClient(enrichmentClient, NullLogger<ItunesClient>.Instance));
+        using var harness = await AutoTagConsistencyLifecycleTest.Harness.CreateAsync(
+            directory, libraryRoot: Path.Join(directory, "library"), itunesMatcher: enrichmentMatcher);
+        try
+        {
+            // Real SQLite queue with an unrelated paused and canceled row that must stay intact.
+            var queueDb = Path.Join(directory, "library.db");
+            var queueConfig = harness.Configuration;
+            var queue = harness.Provider.GetRequiredService<DownloadQueueRepository>();
+            var settings = harness.Provider.GetRequiredService<DeezSpoTagSettingsService>();
+            var initialSettings = settings.LoadSettings();
+            initialSettings.DownloadLocation = directory;
+            initialSettings.EmbedMaxQualityCover = false;
+            var tagSettings = initialSettings.Tags ?? new TagSettings();
+            tagSettings.Cover = false;
+            tagSettings.Lyrics = false;
+            tagSettings.SyncedLyrics = false;
+            initialSettings.Tags = tagSettings;
+            initialSettings.SaveArtwork = false;
+            initialSettings.SaveAnimatedArtwork = false;
+            initialSettings.SaveArtworkArtist = false;
+            initialSettings.SaveLyrics = false;
+            initialSettings.LrcType = string.Empty;
+            initialSettings.SyncedLyrics = false;
+            settings.SaveSettings(initialSettings);
+            // Synthetic provider bytes and a local media server are prepared before release so
+            // the processor can acquire and prefetch artwork without any live provider call.
+            var fixture = Path.Combine(directory, "fixture.flac");
+            await GenerateTestFlacAsync(fixture);
+            var mp4 = Path.Combine(directory, "fixture.m4a");
+            var start = new ProcessStartInfo("ffmpeg") { RedirectStandardError = true, UseShellExecute = false };
+            foreach (var argument in new[] { "-v", "error", "-y", "-i", fixture, "-c:a", "copy", "-strict", "-2", "-f", "mp4", mp4 }) start.ArgumentList.Add(argument);
+            using (var process = Process.Start(start)!)
+            {
+                var error = process.StandardError.ReadToEndAsync();
+                await process.WaitForExitAsync();
+                Assert.True(process.ExitCode == 0, await error);
+            }
+            using var coverImage = new Image<Rgba32>(1, 1);
+            using var coverStream = new MemoryStream();
+            await coverImage.SaveAsPngAsync(coverStream);
+            using (var verifyCover = await Image.LoadAsync(new MemoryStream(coverStream.ToArray())))
+            {
+                Assert.Equal(1, verifyCover.Width);
+            }
+            using var server = new SegmentTestServer(new Dictionary<string, byte[]>
+            {
+                ["init"] = await File.ReadAllBytesAsync(mp4),
+                ["cover"] = coverStream.ToArray()
+            }, false);
+            server.Start();
+            var waitingId = "combined-acquire-wait";
+            var trackId = "777000" + Random.Shared.Next(100000, 999999).ToString(System.Globalization.CultureInfo.InvariantCulture);
+            var queuedPayload = new TidalQueueItem
+            {
+                Id = waitingId,
+                TidalId = trackId,
+                Engine = "tidal",
+                Quality = "LOSSLESS",
+                Title = "CombinedAcquired",
+                Artist = "Fixture",
+                Album = "Fixture",
+                Cover = server.Url("cover"),
+                FallbackPlan = [new("step-0", "tidal", "LOSSLESS", [], "isrc")],
+                FallbackHistory = [new("step-0", "failed", "provider_verification_required", "verification required", Generation: 1)],
+                RetryGeneration = 1
+            };
+            var verificationPayload = JsonSerializer.Serialize(queuedPayload);
+            var preparedPayload = verificationPayload;
+            await SeedQueueRowAsync(queue, "combined-paused", "paused", "{}");
+            await SeedQueueRowAsync(queue, "combined-canceled", "canceled", "{}");
+            await SeedQueueRowAsync(queue, waitingId, "retry_waiting", verificationPayload);
+            await using (var db = new SqliteConnection($"Data Source={queueDb}"))
+            {
+                await db.OpenAsync();
+                await using var command = db.CreateCommand();
+                command.CommandText = "UPDATE download_task SET retry_attempt_count = 3, retry_next_at = $due WHERE queue_uuid = $uuid";
+                command.Parameters.AddWithValue("$due", DateTimeOffset.UtcNow.AddHours(1).ToString("O"));
+                command.Parameters.AddWithValue("$uuid", waitingId);
+                await command.ExecuteNonQueryAsync();
+            }
+            var pausedBefore = (await queue.GetByUuidAsync("combined-paused"))!;
+            var canceledBefore = (await queue.GetByUuidAsync("combined-canceled"))!;
+
+            // Verification releases the waiting row once through the guarded transition.
+            var store = new PublicApiSessionVerificationStore(settings);
+            var verification = new VerificationRetryService(queue, store, settings,
+                new DeezSpoTag.Services.Download.NullActivityLogWriter(), NullLogger<VerificationRetryService>.Instance);
+            Assert.Equal(1, await verification.OnSessionVerifiedAsync("tidal", async (uuid, epoch, providers, token) =>
+            {
+                var observed = await queue.GetByUuidAsync(uuid, token);
+                return observed is not null
+                    && await queue.TryRequeueVerifiedRetryAsync(observed, preparedPayload, "tidal", 3, epoch, token);
+            }));
+            Assert.Equal("queued", (await queue.GetByUuidAsync(waitingId))!.Status);
+
+            var catalogHandler = new CombinedCatalogHandler(trackId, () => server.Url("init"));
+            using var client = new HttpClient(catalogHandler);
+            var authentication = new UnauthenticatedTidalAccessTokenProvider { SessionToken = "local-fixture" };
+            var tidal = await CreateSignedDownloadServiceAsync(client, authentication);
+
+            // Drive the released queue item through the real processor dispatch and the real
+            // Tidal engine processor (synthetic HTTP only at the provider boundary).
+            var registry = new DownloadCancellationRegistry();
+            var listener = new DeezSpoTagListener();
+            var retry = new DownloadRetryScheduler(queue, settings, new DeezSpoTag.Services.Download.NullActivityLogWriter(),
+                listener, NullLogger<DownloadRetryScheduler>.Instance, registry);
+            var processorLogger = new CapturingLogger<TidalEngineProcessor>();
+            var processor = CreateRealTidalProcessor(queue, settings, registry, listener, retry, tidal,
+                harness.Provider.GetRequiredService<LibraryRepository>(), processorLogger);
+            var processorServices = new ServiceCollection()
+                .AddSingleton<IQueueEngineProcessor>(processor)
+                .BuildServiceProvider();
+            var app = new DeezSpoTagApp(NullLogger<DeezSpoTagApp>.Instance,
+                new DeezSpoTagApp.Dependencies(settings, listener, retry, queue, registry, new OpenExecutionGate()),
+                processorServices);
+            await app.ProcessQueueItemAsync((await queue.GetByUuidAsync(waitingId, CancellationToken.None))!, CancellationToken.None);
+            var processedState = (await queue.GetByUuidAsync(waitingId, CancellationToken.None))!;
+            var acquired = processedState.PayloadJson is not null
+                && System.Text.Json.Nodes.JsonNode.Parse(processedState.PayloadJson) is System.Text.Json.Nodes.JsonObject payload
+                ? (payload["FilePath"] ?? payload["filePath"])?.ToString() ?? string.Empty
+                : string.Empty;
+            Assert.True(File.Exists(acquired), $"coverRequests={server.RequestCount("cover")} initRequests={server.RequestCount("init")} acquired={acquired} status={processedState.Status} error={processedState.Error} logs={processorLogger.Messages}");
+            Assert.True(string.IsNullOrWhiteSpace(processedState.Error), $"coverRequests={server.RequestCount("cover")} initRequests={server.RequestCount("init")} status={processedState.Status} error={processedState.Error} logs={processorLogger.Messages}");
+            Assert.Equal("completed", processedState.Status);
+            Assert.Equal(1, catalogHandler.ManifestRequests);
+            Assert.Equal(1, server.RequestCount("init"));
+
+            // Configure the canonical profile before the pipeline discovers its work. Only
+            // the provider HTTP response is synthetic; matching, writing and ingestion are real.
+            using (var beforeEnrichment = TagLib.File.Create(acquired))
+            {
+                Assert.DoesNotContain("Jazz", beforeEnrichment.Tag.Genres);
+                Assert.Equal("CombinedAcquired", beforeEnrichment.Tag.Title);
+            }
+            var profileService = harness.Provider.GetRequiredService<TaggingProfileService>();
+            var profiles = await profileService.LoadAsync();
+            var profile = profiles.First(item => item.Id == "lifecycle-profile");
+            profile.TagConfig.Genre = TagSource.AutoTagPlatform;
+            profile.AutoTag.Data["platforms"] = JsonSerializer.SerializeToElement(new[] { "itunes" });
+            profile.AutoTag.Data["gapFillTags"] = JsonSerializer.SerializeToElement(Array.Empty<string>());
+            profile.AutoTag.Data["overwrite"] = JsonSerializer.SerializeToElement(true);
+            profile.AutoTag.Data["forceShazamMatch"] = JsonSerializer.SerializeToElement(false);
+            await profileService.SaveAsync(profiles);
+            var pipelineSettings = settings.LoadSettings();
+            pipelineSettings.DownloadLocation = directory;
+            settings.SaveSettings(pipelineSettings);
+            var createOrchestration = typeof(DownloadOrchestrationPendingMutationTest)
+                .GetMethod("CreateOrchestration", BindingFlags.Static | BindingFlags.NonPublic)!;
+            var orchestration = (DownloadOrchestrationService)createOrchestration.Invoke(
+                null, [queueConfig, queue, settings, directory])!;
+            void UseHarnessDependency<T>(string fieldName)
+            {
+                var dependency = harness.Provider.GetService(typeof(T));
+                if (dependency is not null)
+                {
+                    typeof(DownloadOrchestrationService)
+                        .GetField(fieldName, BindingFlags.Instance | BindingFlags.NonPublic)!
+                        .SetValue(orchestration, dependency);
+                }
+            }
+            typeof(DownloadOrchestrationService)
+                .GetField("_autoTagService", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .SetValue(orchestration, harness.Service);
+            UseHarnessDependency<AutoTagProfileResolutionService>("_profileResolutionService");
+            UseHarnessDependency<KnownLibraryFileIngestionService>("_knownFileIngestionService");
+            typeof(DownloadOrchestrationService)
+                .GetField("_downloadMoveService", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .SetValue(orchestration, new AutoTagDownloadMoveService(queue, settings,
+                    harness.Provider.GetRequiredService<LibraryRepository>(),
+                    harness.Provider.GetRequiredService<IServiceScopeFactory>(),
+                    harness.Provider.GetRequiredService<QuickTagService>(), NullLogger<AutoTagDownloadMoveService>.Instance));
+            UseHarnessDependency<LibraryRepository>("_libraryRepository");
+            UseHarnessDependency<LibraryConfigStore>("_configStore");
+            UseHarnessDependency<AutoTagConfigBuilder>("_configBuilder");
+            UseHarnessDependency<DeezSpoTagSettingsService>("_settingsService");
+            var runPipeline = typeof(DownloadOrchestrationService)
+                .GetMethod("RunPipelineAsync", BindingFlags.Instance | BindingFlags.NonPublic)!;
+            using var pipelineDeadline = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+            Assert.True(await (Task<bool>)runPipeline.Invoke(orchestration, [pipelineDeadline.Token])!);
+            var pipelineState = (await queue.GetByUuidAsync(waitingId, CancellationToken.None))!;
+            Assert.Equal("completed", pipelineState.EnrichmentStatus);
+            Assert.True(enrichmentHandler.Requests > 0, "the pipeline must obtain real fixture metadata");
+            var flacOutput = Assert.Single(Directory.GetFiles(directory, "*.flac", SearchOption.AllDirectories)
+                .Where(path => !string.Equals(Path.GetFileName(path), "fixture.flac", StringComparison.Ordinal)));
+
+            await using (var db = new SqliteConnection($"Data Source={queueDb}"))
+            {
+                await db.OpenAsync();
+                await using var command = db.CreateCommand();
+                command.CommandText = @"SELECT COUNT(*) FROM download_task
+                    WHERE queue_uuid = $uuid AND (lower(status) = 'retry_waiting' OR lower(enrichment_status) = 'pending')";
+                command.Parameters.AddWithValue("$uuid", waitingId);
+                Assert.Equal(0L, Convert.ToInt64(await command.ExecuteScalarAsync()));
+                command.CommandText = "SELECT enrichment_status FROM download_task WHERE queue_uuid = $uuid";
+                var enrichmentStatus = Convert.ToString(await command.ExecuteScalarAsync());
+                Assert.Equal("completed", enrichmentStatus, ignoreCase: true);
+            }
+            using (var tagged = TagLib.File.Create(flacOutput))
+            {
+                // The genre was absent before enrichment; this readback proves a physical change.
+                Assert.Equal("CombinedAcquired", tagged.Tag.Title);
+                Assert.Equal("Fixture", tagged.Tag.Album);
+                Assert.Contains("Jazz", tagged.Tag.Genres);
+            }
+
+            // Restart: a fresh repository and service must not replay the release or reacquire.
+            var reopened = new DownloadQueueRepository(queueConfig, NullLogger<DownloadQueueRepository>.Instance);
+            var reopenedVerification = new VerificationRetryService(reopened, store, settings,
+                new DeezSpoTag.Services.Download.NullActivityLogWriter(), NullLogger<VerificationRetryService>.Instance);
+            Assert.Equal(0, await reopenedVerification.RecoverPendingAsync(async (uuid, epoch, providers, token) =>
+            {
+                var observed = await reopened.GetByUuidAsync(uuid, token);
+                return observed is not null
+                    && await reopened.TryRequeueVerifiedRetryAsync(observed, null, null, 3, epoch, token);
+            }));
+            Assert.Equal("completed", (await reopened.GetByUuidAsync(waitingId))!.Status);
+            var pausedAfter = (await reopened.GetByUuidAsync("combined-paused"))!;
+            var canceledAfter = (await reopened.GetByUuidAsync("combined-canceled"))!;
+            Assert.Equal(pausedBefore.Status, pausedAfter.Status);
+            Assert.Equal(pausedBefore.Error, pausedAfter.Error);
+            Assert.Equal(pausedBefore.RetryAttemptCount, pausedAfter.RetryAttemptCount);
+            Assert.DoesNotContain("provider_verification_required", pausedAfter.PayloadJson!, StringComparison.OrdinalIgnoreCase);
+            Assert.Equal(canceledBefore.Status, canceledAfter.Status);
+            Assert.Equal(canceledBefore.Error, canceledAfter.Error);
+            Assert.Equal(canceledBefore.RetryAttemptCount, canceledAfter.RetryAttemptCount);
+            Assert.DoesNotContain("provider_verification_required", canceledAfter.PayloadJson!, StringComparison.OrdinalIgnoreCase);
+            Assert.Equal(1, catalogHandler.ManifestRequests);
+            Assert.Equal(1, server.RequestCount("init"));
+            Assert.Single(Directory.GetFiles(directory, "*.flac", SearchOption.AllDirectories)
+                .Where(path => !string.Equals(Path.GetFileName(path), "fixture.flac", StringComparison.Ordinal)));
+            Assert.Empty(Directory.GetFiles(directory, "*.m4a.tmp"));
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("DEEZSPOTAG_FFMPEG_PATH", previous);
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    private sealed class ImmediatePostDownloadScheduler : IPostDownloadTaskScheduler
+    {
+        public IServiceProvider? Provider { get; set; }
+
+        public ValueTask EnqueueAsync(string queueUuid, string engine,
+            Func<IServiceProvider, CancellationToken, Task> workItem, CancellationToken cancellationToken = default)
+            => new(workItem(Provider!, cancellationToken));
+
+        public bool TryEnqueue(string queueUuid, string engine,
+            Func<IServiceProvider, CancellationToken, Task> workItem)
+        {
+            _ = workItem(Provider!, CancellationToken.None);
+            return true;
+        }
+    }
+
+    private sealed class CapturingLogger<T> : ILogger<T>
+    {
+        public StringBuilder Messages { get; } = new();
+
+        public IDisposable BeginScope<TState>(TState state) where TState : notnull
+            => new Scope();
+
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception,
+            Func<TState, Exception?, string> formatter)
+        {
+            Messages.AppendLine(formatter(state, exception));
+            if (exception is not null) Messages.AppendLine(exception.ToString());
+        }
+
+        private sealed class Scope : IDisposable
+        {
+            public void Dispose() { }
+        }
+    }
+
+    private sealed class StubHttpClientFactory : IHttpClientFactory
+    {
+        public HttpClient CreateClient(string name) => new HttpClient(new HttpClientHandler());
+    }
+
+    private sealed class ProfileTagSettingsResolver : IDownloadTagSettingsResolver
+    {
+        private static TagSettings DisabledTags() => new()
+        {
+            Cover = false,
+            Lyrics = false,
+            SyncedLyrics = false
+        };
+
+        public Task<TagSettings?> ResolveAsync(long? destinationFolderId, CancellationToken cancellationToken)
+            => Task.FromResult<TagSettings?>(DisabledTags());
+
+        public Task<DownloadTagProfileSettings?> ResolveProfileAsync(long? destinationFolderId, CancellationToken cancellationToken)
+            => Task.FromResult<DownloadTagProfileSettings?>(new DownloadTagProfileSettings(
+                DisabledTags(), "tidal", null, null));
+    }
+
+    private sealed class NoopFolderConversionOverlay : IFolderConversionSettingsOverlay
+    {
+        public Task ApplyAsync(DeezSpoTagSettings settings, long? destinationFolderId, CancellationToken cancellationToken)
+            => Task.CompletedTask;
+    }
+
+    private static T Uninitialized<T>() where T : class
+        => (T)RuntimeHelpers.GetUninitializedObject(typeof(T));
+
+    private static TidalEngineProcessor CreateRealTidalProcessor(
+        DownloadQueueRepository queue,
+        DeezSpoTagSettingsService settings,
+        DownloadCancellationRegistry registry,
+        DeezSpoTagListener listener,
+        DownloadRetryScheduler retry,
+        TidalDownloadService tidal,
+        LibraryRepository library,
+        ILogger<TidalEngineProcessor> logger)
+    {
+        var postDownloadScheduler = new ImmediatePostDownloadScheduler();
+        var services = new ServiceCollection()
+            .AddSingleton(queue)
+            .AddSingleton(settings)
+            .AddSingleton(registry)
+            .AddSingleton<IDeezSpoTagListener>(listener)
+            .AddSingleton(retry)
+            .AddSingleton<IActivityLogWriter>(new DeezSpoTag.Services.Download.NullActivityLogWriter())
+            .AddSingleton(Uninitialized<EngineFallbackCoordinator>())
+            .AddSingleton<IDownloadTagSettingsResolver>(new ProfileTagSettingsResolver())
+            .AddSingleton<IFolderConversionSettingsOverlay>(new NoopFolderConversionOverlay())
+            .AddSingleton(new EnhancedPathTemplateProcessor(NullLogger<EnhancedPathTemplateProcessor>.Instance))
+            .AddSingleton<IPostDownloadTaskScheduler>(postDownloadScheduler)
+            .AddSingleton(Uninitialized<LyricsService>())
+            .AddSingleton<IHttpClientFactory>(new StubHttpClientFactory())
+            .AddSingleton(new ImageDownloader(NullLogger<ImageDownloader>.Instance, new StubHttpClientFactory()))
+            .AddSingleton(new AudioTagger(NullLogger<AudioTagger>.Instance, settings))
+            .AddSingleton(tidal)
+            .BuildServiceProvider();
+        postDownloadScheduler.Provider = services;
+        return new TidalEngineProcessor(
+            new EngineProcessorCommonDependencies(services),
+            tidal,
+            logger);
+    }
+
+    private sealed class CombinedEnrichmentHandler : HttpMessageHandler
+    {
+        public int Requests { get; private set; }
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            Assert.Equal("itunes.apple.com", request.RequestUri!.Host);
+            Requests++;
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("""
+                {"resultCount":1,"results":[{"wrapperType":"track","kind":"song","trackId":991001,
+                "collectionId":991010,"artistId":991020,"trackName":"CombinedAcquired","artistName":"Fixture",
+                "collectionName":"Fixture","primaryGenreName":"Jazz","trackTimeMillis":1000,
+                "releaseDate":"2020-01-01T00:00:00Z","trackNumber":1,"trackCount":1,"discNumber":1,"discCount":1}]}
+                """, Encoding.UTF8, "application/json")
+            });
+        }
+    }
+
+    private sealed class OpenExecutionGate : IDownloadQueueExecutionGate
+    {
+        public Task<DownloadQueueExecutionDecision> EvaluateDownloadExecutionAsync(
+            CancellationToken cancellationToken = default)
+            => Task.FromResult(new DownloadQueueExecutionDecision(true, "open", string.Empty));
+    }
+
+    private static async Task SeedQueueRowAsync(
+        DownloadQueueRepository queue, string uuid, string status, string payload)
+        => await queue.EnqueueAsync(new DownloadQueueItem(
+            Id: 0, QueueUuid: uuid, Engine: "tidal", ArtistName: "Artist " + uuid, TrackTitle: "Track " + uuid,
+            Isrc: "ISRC" + Guid.NewGuid().ToString("N")[..10], DeezerTrackId: null, DeezerAlbumId: null,
+            DeezerArtistId: null, SpotifyTrackId: null, SpotifyAlbumId: null, SpotifyArtistId: null,
+            AppleTrackId: null, AppleAlbumId: null, AppleArtistId: null, DurationMs: null,
+            DestinationFolderId: 1, QualityRank: null, QueueOrder: null, ContentType: "stereo",
+            FinalizationStatus: "pending", EnrichmentStatus: "pending", Status: status,
+            PayloadJson: payload, Progress: 0, Downloaded: 0, Failed: 0, Error: null,
+            CreatedAt: DateTimeOffset.UtcNow, UpdatedAt: DateTimeOffset.UtcNow)
+        {
+            PublicApiUnverifiedWhenQueued = true
+        }, CancellationToken.None);
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -196,6 +682,58 @@ public sealed class TidalStereoQualitySeparationTest
             new TidalApiProviderSource(registry), authentication, coordinator);
         typeof(TidalDownloadService).GetField("_client", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(service, http);
         return service;
+    }
+
+    private sealed class CombinedCatalogHandler(string trackId, Func<string> mediaUrl) : DelegatingHandler(new HttpClientHandler())
+    {
+        public int ManifestRequests { get; private set; }
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            var uri = request.RequestUri!;
+            if (uri.Host == "api.zarz.moe")
+            {
+                if (request.Headers.Contains("X-Zarz-Signature")
+                    && uri.AbsolutePath.EndsWith("/tickets", StringComparison.Ordinal))
+                {
+                    return new HttpResponseMessage(HttpStatusCode.OK)
+                    {
+                        Content = new StringContent("{\"ticket\":\"fixture-ticket\"}")
+                    };
+                }
+                ManifestRequests++;
+                var manifest = JsonSerializer.Serialize(new
+                {
+                    mimeType = "audio/mp4", codecs = "flac", encryptionType = "NONE", urls = new[] { mediaUrl() }
+                });
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(JsonSerializer.Serialize(new
+                    {
+                        manifest = Convert.ToBase64String(Encoding.UTF8.GetBytes(manifest))
+                    }))
+                };
+            }
+            if (uri.Host == "api.tidal.com")
+            {
+                var track = JsonSerializer.Serialize(new
+                {
+                    id = long.Parse(trackId),
+                    title = "CombinedAcquired",
+                    isrc = "USAAA1234567",
+                    duration = 1,
+                    artist = new { name = "Fixture" },
+                    album = new { title = "Fixture" },
+                    audioQuality = "LOSSLESS",
+                    audioModes = new[] { "STEREO" }
+                });
+                var body = uri.AbsolutePath.Contains("/tracks/", StringComparison.Ordinal)
+                    ? track
+                    : "{\"items\":[" + track + "]}";
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(body) };
+            }
+            return await base.SendAsync(request, cancellationToken);
+        }
     }
 
     private sealed class ManifestRefreshHandler(Func<HttpRequestMessage, HttpResponseMessage> manifest, string? expectedTrackId = null) : DelegatingHandler(new HttpClientHandler())
@@ -711,6 +1249,247 @@ public sealed class TidalStereoQualitySeparationTest
         finally { File.Delete(path); }
     }
 
+    // ---- Task 4: typed FFmpeg probe outcomes and retained finalization ----
+
+    private static (bool Success, string? Path, string? Code, string Diagnostic) Probe(string executable)
+    {
+        var method = typeof(DeezSpoTag.Services.Download.Shared.Utils.ExternalToolResolver)
+            .GetMethod("ProbeVersion", BindingFlags.Public | BindingFlags.Static)
+            ?? throw new InvalidOperationException("ProbeVersion was not found.");
+        var result = method.Invoke(null, [executable])!;
+        var type = result.GetType();
+        return (
+            (bool)type.GetProperty("IsSuccess")!.GetValue(result)!,
+            (string?)type.GetProperty("Path")!.GetValue(result),
+            type.GetProperty("FailureCode")!.GetValue(result)?.ToString(),
+            (string)type.GetProperty("Diagnostic")!.GetValue(result)!);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ToolProbe_PathPermissionDenialPreservesLaterExecutableSearch(bool laterExecutable)
+    {
+        if (!OperatingSystem.IsLinux()) return;
+        var root = Path.Combine(Path.GetTempPath(), "tool-path-permission-" + Guid.NewGuid().ToString("N"));
+        var deniedDirectory = Directory.CreateDirectory(Path.Combine(root, "denied")).FullName;
+        var executableDirectory = Directory.CreateDirectory(Path.Combine(root, "executable")).FullName;
+        var command = "review-tool-" + Guid.NewGuid().ToString("N");
+        var previousPath = Environment.GetEnvironmentVariable("PATH");
+        try
+        {
+            var denied = Path.Combine(deniedDirectory, command);
+            File.WriteAllText(denied, "#!/bin/sh\nexit 0\n");
+            File.SetUnixFileMode(denied, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+            if (laterExecutable)
+            {
+                var executable = Path.Combine(executableDirectory, command);
+                File.WriteAllText(executable, "#!/bin/sh\nexit 0\n");
+                File.SetUnixFileMode(executable, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            }
+            Environment.SetEnvironmentVariable("PATH", string.Join(Path.PathSeparator,
+                deniedDirectory, executableDirectory, previousPath));
+
+            var result = Probe(command);
+
+            Assert.Equal(laterExecutable, result.Success);
+            Assert.Equal(laterExecutable ? null : "PermissionDenied", result.Code);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("PATH", previousPath);
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void ToolProbe_MissingBareCommandReportsNotFound()
+    {
+        var missing = "definitely-not-a-real-command-" + Guid.NewGuid().ToString("N");
+        var probed = Probe(missing);
+
+        Assert.False(probed.Success);
+        Assert.Equal("NotFound", probed.Code);
+    }
+
+    [Fact]
+    public void ToolProbe_DistinguishesAbsencePermissionExitAndTimeout()
+    {
+        if (!OperatingSystem.IsLinux()) return;
+        var root = Path.Combine(Path.GetTempPath(), "tool-probe-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        try
+        {
+            var missing = Probe(Path.Combine(root, "absent"));
+            Assert.False(missing.Success);
+            Assert.Equal("NotFound", missing.Code);
+
+            var noExec = Path.Combine(root, "no-exec");
+            File.WriteAllText(noExec, "#!/bin/sh\nexit 0\n");
+            File.SetUnixFileMode(noExec, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+            var denied = Probe(noExec);
+            Assert.False(denied.Success);
+            Assert.Equal("PermissionDenied", denied.Code);
+
+            var failing = Path.Combine(root, "failing");
+            File.WriteAllText(failing, "#!/bin/sh\necho probe-failed >&2\nexit 3\n");
+            File.SetUnixFileMode(failing, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            var failed = Probe(failing);
+            Assert.False(failed.Success);
+            Assert.Equal("NonZeroExit", failed.Code);
+            Assert.Contains("probe-failed", failed.Diagnostic, StringComparison.Ordinal);
+
+            var hanging = Path.Combine(root, "hanging");
+            File.WriteAllText(hanging, "#!/bin/sh\nif [ \"$1\" = \"-version\" ]; then sleep 30; fi\nexit 0\n");
+            File.SetUnixFileMode(hanging, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            var timedOut = Probe(hanging);
+            Assert.False(timedOut.Success);
+            Assert.Equal("TimedOut", timedOut.Code);
+
+            var working = Path.Combine(root, "working");
+            File.WriteAllText(working, "#!/bin/sh\ndd if=/dev/zero bs=1024 count=64 2>/dev/null\ndd if=/dev/zero bs=1024 count=64 >&2 2>/dev/null\nexit 0\n");
+            File.SetUnixFileMode(working, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            var ok = Probe(working);
+            Assert.True(ok.Success);
+            Assert.Equal(working, ok.Path);
+            Assert.Null(ok.Code);
+            Assert.True(ok.Diagnostic.Length <= 4096, "probe diagnostics must be bounded");
+        }
+        finally { Directory.Delete(root, recursive: true); }
+    }
+
+    [Fact]
+    public void ToolProbe_InheritingChildCannotExtendTheBoundedProbe()
+    {
+        if (!OperatingSystem.IsLinux()) return;
+        var root = Path.Combine(Path.GetTempPath(), "tool-probe-inherit-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        try
+        {
+            // The direct child exits successfully immediately but leaves a grandchild holding the
+            // inherited stdout pipe. Waiting for pipe drainage must not extend the 3s probe bound.
+            var script = Path.Combine(root, "inherit");
+            File.WriteAllText(script, "#!/bin/sh\nif [ \"$1\" = \"-version\" ]; then (sleep 6; echo held-open) & exit 0; fi\nexit 0\n");
+            File.SetUnixFileMode(script, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            var stopwatch = Stopwatch.StartNew();
+            var probed = Probe(script);
+            stopwatch.Stop();
+            Assert.False(probed.Success);
+            Assert.Equal("TimedOut", probed.Code);
+            Assert.True(stopwatch.Elapsed < TimeSpan.FromSeconds(6),
+                $"probe took {stopwatch.ElapsedMilliseconds} ms, code={probed.Code}");
+        }
+        finally { Directory.Delete(root, recursive: true); }
+    }
+
+    [Fact]
+    public void ToolProbe_TerminatesInheritedDescendantsOnTimeout()
+    {
+        if (!OperatingSystem.IsLinux()) return;
+        var root = Path.Combine(Path.GetTempPath(), "tool-probe-descendant-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        var pidFile = Path.Combine(root, "descendant.pid");
+        var marker = Path.Combine(root, "descendant.done");
+        try
+        {
+            var script = Path.Combine(root, "inherit");
+            File.WriteAllText(script,
+                $"#!/bin/sh\nif [ \"$1\" = \"-version\" ]; then (trap '' HUP; sleep 30; echo done > {marker}) & echo $! > {pidFile}; exit 0; fi\nexit 0\n");
+            File.SetUnixFileMode(script, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+
+            var probed = Probe(script);
+            Assert.Equal("TimedOut", probed.Code);
+            Assert.True(File.Exists(pidFile), "the descendant must have been observed");
+            var pid = int.Parse(File.ReadAllText(pidFile).Trim());
+
+            for (var attempt = 0; attempt < 20 && IsAlive(pid); attempt++) Thread.Sleep(100);
+            Assert.False(IsAlive(pid), $"descendant {pid} still alive after the probe timed out; stat={ReadStat(pid)}");
+        }
+        finally { Directory.Delete(root, recursive: true); }
+    }
+
+    private static string ReadStat(int pid)
+    {
+        try { return File.ReadAllText($"/proc/{pid}/stat"); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return "<gone>"; }
+    }
+
+    private static bool IsAlive(int pid)
+    {
+        try
+        {
+            var stat = ReadStat(pid);
+            if (stat == "<gone>") return false;
+            var state = stat[(stat.LastIndexOf(')') + 2)..];
+            return state.Length > 0 && state[0] != 'Z';
+        }
+        catch (IOException) { return false; }
+        catch (UnauthorizedAccessException) { return false; }
+    }
+
+    [Fact]
+    public void ResolveExecutableResult_DoesNotTryTheSecondaryOverrideAfterPrimaryFails()
+    {
+        if (!OperatingSystem.IsLinux()) return;
+        var root = Path.Combine(Path.GetTempPath(), "tool-override-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        var primary = Environment.GetEnvironmentVariable("DEEZSPOTAG_TESTTOOL_PATH");
+        var secondary = Environment.GetEnvironmentVariable("TESTTOOL_PATH");
+        try
+        {
+            var working = Path.Combine(root, "working-testtool");
+            File.WriteAllText(working, "#!/bin/sh\nexit 0\n");
+            File.SetUnixFileMode(working, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            Environment.SetEnvironmentVariable("DEEZSPOTAG_TESTTOOL_PATH", Path.Combine(root, "absent-primary"));
+            Environment.SetEnvironmentVariable("TESTTOOL_PATH", working);
+
+            var method = typeof(DeezSpoTag.Services.Download.Shared.Utils.ExternalToolResolver)
+                .GetMethod("ResolveExecutableResult", BindingFlags.Public | BindingFlags.Static)!;
+            var result = method.Invoke(null, ["testtool"])!;
+            var type = result.GetType();
+            Assert.False((bool)type.GetProperty("IsSuccess")!.GetValue(result)!);
+            Assert.Null(type.GetProperty("Path")!.GetValue(result));
+            var attempts = (System.Collections.IEnumerable)type.GetProperty("Attempts")!.GetValue(result)!;
+            var diagnostics = attempts.Cast<object>()
+                .Select(attempt => attempt.GetType().GetProperty("Diagnostic")?.GetValue(attempt)?.ToString() ?? string.Empty)
+                .ToArray();
+            Assert.Contains(diagnostics, diagnostic => diagnostic.Contains("absent-primary", StringComparison.Ordinal));
+            Assert.DoesNotContain(diagnostics, diagnostic => diagnostic.Contains(working, StringComparison.Ordinal));
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("DEEZSPOTAG_TESTTOOL_PATH", primary);
+            Environment.SetEnvironmentVariable("TESTTOOL_PATH", secondary);
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void FfmpegProbeFailureMessages_AreAccurate()
+    {
+        var resolverType = typeof(DeezSpoTag.Services.Download.Shared.Utils.ExternalToolResolver);
+        var describe = typeof(TidalDownloadService).GetMethod(
+            "DescribeFfmpegProbeFailure", BindingFlags.Static | BindingFlags.NonPublic)
+            ?? throw new InvalidOperationException("DescribeFfmpegProbeFailure was not found.");
+        var resultType = resolverType.GetNestedType("ToolProbeResult", BindingFlags.Public)!;
+        var failureFactory = resultType.GetMethod("Failure", BindingFlags.Public | BindingFlags.Static)!;
+        var codeType = resolverType.GetNestedType("ToolProbeFailureCode", BindingFlags.Public)!;
+
+        string Message(string code, string detail)
+        {
+            var probe = failureFactory.Invoke(null, [Enum.Parse(codeType, code), detail])!;
+            return (string)describe.Invoke(null, [probe])!;
+        }
+
+        Assert.Contains("probe timed out", Message("TimedOut", "detail"), StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("was not found", Message("NotFound", "detail"), StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("denied permission", Message("PermissionDenied", "detail"), StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("could not be started", Message("StartFailed", "detail"), StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("exited unsuccessfully", Message("NonZeroExit", "detail"), StringComparison.OrdinalIgnoreCase);
+        Assert.All(new[] { "TimedOut", "NotFound", "PermissionDenied", "StartFailed", "NonZeroExit" },
+            code => Assert.Contains("complete source retained", Message(code, "detail"), StringComparison.OrdinalIgnoreCase));
+    }
+
     private sealed class SearchPageHandler(List<(int Limit, int Offset)> requests) : HttpMessageHandler
     {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
@@ -756,16 +1535,17 @@ public sealed class TidalStereoQualitySeparationTest
         var start = source.IndexOf("public Task<bool> HasPublicDownloadSessionAsync", StringComparison.Ordinal);
         var end = source.IndexOf("public Task<bool> PeekPublicDownloadSessionAsync", start, StringComparison.Ordinal);
         var readiness = source[start..end];
-        Assert.Contains("HasUsableSessionAsync", readiness);
+        // Tidal's readiness methods now delegate to the one shared signed client; there is no
+        // second transport implementation to keep in sync with the other two providers.
+        Assert.Contains("_zarz.HasUsableSessionAsync", readiness);
+        Assert.Contains("_zarz.PeekUsableSessionAsync", source);
         Assert.DoesNotContain("EnsureSessionAsync", readiness);
         Assert.DoesNotContain("Bootstrap", readiness);
         Assert.DoesNotContain("Refresh", readiness);
-        var boundaryStart = source.IndexOf("private async Task<HttpResponseMessage> SendZarzSignedRequestAsync", StringComparison.Ordinal);
-        var boundary = source[boundaryStart..start];
-        Assert.Contains("EnsureSessionAsync", boundary);
-        Assert.Contains("allowSessionRetry: false", boundary);
-        Assert.Contains("ZarzResponseDisposition.SessionInvalid", boundary);
-        Assert.Contains("ZarzResponseDisposition.VerificationRequired", boundary);
+        Assert.Contains("_zarz = new ZarzSessionClient", source);
+        Assert.Contains("_zarz.SendSignedRequestAsync", source);
+        Assert.DoesNotContain("SendZarzSignedRequestAsync", source, StringComparison.Ordinal);
+        Assert.DoesNotContain("private static string Base64UrlNoPadding", source, StringComparison.Ordinal);
     }
 
     [Theory]

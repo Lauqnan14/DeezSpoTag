@@ -51,6 +51,63 @@ public sealed class AutoTagConsistencyLifecycleTest
     private static readonly TimeSpan JobTimeout = TimeSpan.FromSeconds(90);
 
     [Fact]
+    public async Task FinalReport_ReadsPhysicalTagsAfterReconciliationAndPreservesProviderSnapshots()
+    {
+        using var scope = new TempDataScope();
+        using var harness = await Harness.CreateAsync(scope.Root, scope.Root, gatedRunner: true);
+        var path = CreateAudio(Path.Combine(scope.Root, "Library", "_incoming"), "track.flac");
+        SeedTags(path);
+        var completion = new TaskCompletionSource<AutoTagJob>(TaskCreationOptions.RunContinuationsAsynchronously);
+        harness.Service.JobCompleted += job => completion.TrySetResult(job);
+        var started = Assert.IsType<AutoTagJob>(await harness.Service.StartJob(scope.Root,
+            BuildConfig(path, includeFolderUniformity: false), InPlaceOptions()));
+        await harness.RunnerGate!.Ready.Task.WaitAsync(JobTimeout);
+        var beforeFinalization = Assert.IsType<AutoTagTagDiff>(harness.Service.GetTagDiff(started.Id, path));
+        var originalBefore = JsonSerializer.Serialize(beforeFinalization.Before);
+        var platformHistory = JsonSerializer.Serialize(beforeFinalization.PlatformDiffs);
+        // The actual batch reconciler runs after the platform callbacks that capture snapshots.
+        var runnerType = typeof(LocalAutoTagRunner);
+        var planType = runnerType.GetNestedType("AutoTagRunPlan", BindingFlags.NonPublic)!;
+        var plan = RuntimeHelpers.GetUninitializedObject(planType);
+        planType.GetProperty("Config")!.SetValue(plan, new LocalAutoTagRunner.AutoTagRunnerConfig());
+        planType.GetProperty("TagSettings")!.SetValue(plan, new TagSettings());
+        planType.GetProperty("EffectivePlatforms")!.SetValue(plan, new List<string>());
+        var identity = DeezSpoTag.Core.Models.AlbumIdentity.Empty with { CanonicalAlbumArtist = "Reconciled Artist" };
+        await (Task)runnerType.GetMethod("ReconcileAlbumIdentityFileAsync", BindingFlags.Static | BindingFlags.NonPublic)!
+            .Invoke(null, [plan, path, identity, new HashSet<string>(["albumArtist"], StringComparer.OrdinalIgnoreCase), CancellationToken.None])!;
+        harness.RunnerGate.Release();
+        var finished = await completion.Task.WaitAsync(JobTimeout);
+        Assert.Equal("completed", finished.Status);
+        using var physical = TagLib.File.Create(path);
+        Assert.Equal(new[] { "Reconciled Artist" }, physical.Tag.AlbumArtists);
+        var finalDiff = Assert.IsType<AutoTagTagDiff>(harness.Service.GetTagDiff(finished.Id, path));
+        Assert.Equal(new[] { "Reconciled Artist" }, finalDiff.After!.Tags["ALBUMARTIST"]);
+        var loadPersisted = () => (Dictionary<string, AutoTagTagDiff>)typeof(AutoTagService)
+            .GetMethod("LoadPersistedTagDiffs", BindingFlags.NonPublic | BindingFlags.Instance)!
+            .Invoke(harness.Service, [finished.Id])!;
+        // The job is observable as completed before its final diff snapshot is
+        // flushed. Wait for that snapshot with a bounded deadline instead of
+        // assuming a particular write ordering under load.
+        Dictionary<string, AutoTagTagDiff> persisted;
+        var deadline = DateTime.UtcNow + JobTimeout;
+        do
+        {
+            persisted = loadPersisted();
+            if (persisted.ContainsKey(path)) break;
+            await Task.Delay(50);
+        } while (DateTime.UtcNow < deadline);
+        Assert.True(persisted.ContainsKey(path), "The final diff snapshot was not persisted for " + path);
+        Assert.Equal(new[] { "Reconciled Artist" }, persisted[path].After!.Tags["ALBUMARTIST"]);
+        var lastProvider = beforeFinalization.PlatformDiffs.Last(step => step.After is not null).Platform;
+        var displayed = Assert.IsType<AutoTagTagDiff>(harness.Service.GetTagDiff(finished.Id, path, lastProvider));
+        Assert.Equal("finalization", displayed.TargetPlatform);
+        Assert.True(displayed.IsFinalPlatformDiff);
+        Assert.Equal(new[] { "Reconciled Artist" }, displayed.After!.Tags["ALBUMARTIST"]);
+        Assert.Equal(originalBefore, JsonSerializer.Serialize(finalDiff.Before));
+        Assert.Equal(platformHistory, JsonSerializer.Serialize(finalDiff.PlatformDiffs.Where(step => step.Platform != "finalization")));
+    }
+
+    [Fact]
     public async Task RealJob_InPlaceEnhancement_ServiceIngestsAndFileAndIndexAgree()
     {
         using var scope = new TempDataScope();
@@ -78,6 +135,71 @@ public sealed class AutoTagConsistencyLifecycleTest
             Assert.Equal(bytes, await File.ReadAllBytesAsync(path));
             Assert.Equal(1, CountIndexedTracks(harness.Configuration, path));
             AssertIndexedMatchesFile(path, ReadIndexed(harness.Configuration, path));
+        }
+        finally
+        {
+            SqliteConnection.ClearAllPools();
+        }
+    }
+
+    // ---- Task 1: scoped StartJob admission for download enrichment ----
+
+    private static AutoTagService.StartJobOptions DownloadEnrichmentOptions() => new(
+        RunIntent: AutoTagLiterals.RunIntentDownloadEnrichment,
+        Trigger: "manual",
+        SelectedEnhancementFeatures: ["tag-gap-fill"]);
+
+    private static async Task SeedQueueRowAsync(DownloadQueueRepository repository, string uuid, string status)
+    {
+        await repository.EnqueueAsync(new DownloadQueueItem(
+            Id: 0, QueueUuid: uuid, Engine: "qobuz", ArtistName: "Unrelated", TrackTitle: uuid, Isrc: null,
+            DeezerTrackId: null, DeezerAlbumId: null, DeezerArtistId: null, SpotifyTrackId: null,
+            SpotifyAlbumId: null, SpotifyArtistId: null, AppleTrackId: null, AppleAlbumId: null,
+            AppleArtistId: null, DurationMs: null, DestinationFolderId: null, QualityRank: null,
+            QueueOrder: null, ContentType: "stereo", Status: status,
+            PayloadJson: JsonSerializer.Serialize(new { AudioAcquired = false }),
+            Progress: 0, Downloaded: 0, Failed: 0, Error: null,
+            CreatedAt: DateTimeOffset.UtcNow, UpdatedAt: DateTimeOffset.UtcNow));
+    }
+
+    [Fact]
+    public async Task StartJob_DownloadEnrichment_AdmitsWhenOnlyAnUnrelatedDownloadIsPaused()
+    {
+        using var scope = new TempDataScope();
+        try
+        {
+            using var harness = await Harness.CreateAsync(scope.Root, libraryRoot: scope.Root);
+            var path = CreateAudio(Path.Combine(scope.Root, "Library", "_incoming"), "paused-admit.flac");
+            SeedTags(path);
+            var config = BuildConfig(path, includeFolderUniformity: false);
+            await SeedQueueRowAsync(harness.Provider.GetRequiredService<DownloadQueueRepository>(),
+                "paused-unrelated", "paused");
+
+            var job = await harness.Service.StartJob(scope.Root, config, DownloadEnrichmentOptions());
+
+            Assert.NotNull(job);
+            Assert.Equal(AutoTagLiterals.RunIntentDownloadEnrichment, job!.RunIntent);
+        }
+        finally
+        {
+            SqliteConnection.ClearAllPools();
+        }
+    }
+
+    [Fact]
+    public async Task StartJob_DownloadEnrichment_IsRejectedWhileADownloadIsRunnable()
+    {
+        using var scope = new TempDataScope();
+        try
+        {
+            using var harness = await Harness.CreateAsync(scope.Root, libraryRoot: scope.Root);
+            var path = CreateAudio(Path.Combine(scope.Root, "Library", "_incoming"), "runnable-reject.flac");
+            SeedTags(path);
+            var config = BuildConfig(path, includeFolderUniformity: false);
+            await SeedQueueRowAsync(harness.Provider.GetRequiredService<DownloadQueueRepository>(),
+                "runnable-download", "queued");
+
+            Assert.Null(await harness.Service.StartJob(scope.Root, config, DownloadEnrichmentOptions()));
         }
         finally
         {
@@ -895,7 +1017,7 @@ public sealed class AutoTagConsistencyLifecycleTest
     }
 
     /// <summary>Real collaborators wired through DI; only the AutoTagService itself is created directly.</summary>
-    private sealed class Harness : IDisposable
+    internal sealed class Harness : IDisposable
     {
         private readonly ServiceProvider _provider;
 
@@ -912,7 +1034,7 @@ public sealed class AutoTagConsistencyLifecycleTest
         public IConfiguration Configuration { get; }
         public GatedRunner? RunnerGate { get; }
 
-        public static async Task<Harness> CreateAsync(string root, string libraryRoot, bool gatedRunner = false)
+        public static async Task<Harness> CreateAsync(string root, string libraryRoot, bool gatedRunner = false, ItunesMatcher? itunesMatcher = null)
         {
             var dbPath = Path.Combine(root, "library.db");
             var configuration = new ConfigurationBuilder()
@@ -964,7 +1086,10 @@ public sealed class AutoTagConsistencyLifecycleTest
             services.AddSingleton<GenreNormalizationProvider>();
             services.AddSingleton<PersonalGenreService>();
             services.AddSingleton<AutoTagMetadataService>();
-            services.AddSingleton(new PortedPlatformRegistry([new FakePlatformDescriptor()]));
+            services.AddSingleton(new PortedPlatformRegistry(itunesMatcher is null
+                ? [new FakePlatformDescriptor()]
+                : [new FakePlatformDescriptor(), new ItunesPlatform(environment)]));
+            if (itunesMatcher is not null) services.AddSingleton(itunesMatcher);
             services.AddSingleton<ShazamRecognitionService>(_ =>
                 new ShazamRecognitionService(null!, null!, NullLogger<ShazamRecognitionService>.Instance));
             services.AddSingleton<AutoTagLibraryOrganizer>();
@@ -980,7 +1105,7 @@ public sealed class AutoTagConsistencyLifecycleTest
             services.AddSingleton<MediaServerRefreshOutboxService>();
             services.AddSingleton<DuplicateCleanerService>();
             services.AddSingleton<INotificationSink, NullNotificationSink>();
-            services.AddSingleton(Uninitialized<QuickTagService>());
+            services.AddSingleton<QuickTagService>();
             services.AddSingleton(Uninitialized<LibraryScanRunner>());
             services.AddSingleton(Uninitialized<QualityScannerService>());
             services.AddSingleton(Uninitialized<LyricsRefreshQueueService>());
@@ -1046,6 +1171,7 @@ public sealed class AutoTagConsistencyLifecycleTest
             Set("ShazamRecognitionService", provider.GetRequiredService<ShazamRecognitionService>());
             Set("SettingsService", provider.GetRequiredService<DeezSpoTagSettingsService>());
             Set("PlatformRegistry", provider.GetRequiredService<PortedPlatformRegistry>());
+            Set("ItunesMatcher", provider.GetService<ItunesMatcher>());
             return new LocalAutoTagRunner(collaborators);
         }
 
@@ -1063,7 +1189,7 @@ public sealed class AutoTagConsistencyLifecycleTest
     /// Holds a completed runner pass at the service's post-processing seam so a real stop request
     /// can be injected after the audio file was saved but before the service ingests it.
     /// </summary>
-    private sealed class GatedRunner : IAutoTagRunner
+    internal sealed class GatedRunner : IAutoTagRunner
     {
         private readonly IAutoTagRunner _inner;
         private readonly TaskCompletionSource _release = new(TaskCreationOptions.RunContinuationsAsynchronously);

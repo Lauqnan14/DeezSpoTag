@@ -4,6 +4,7 @@ using System.IO;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
+using System.Reflection;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
@@ -232,6 +233,12 @@ public sealed class NotificationWebhookOutboxTest : IDisposable
         clock.Now = QuietLocalInstant("2026-11-29T23:00:00Z");
         await store.ApplyWorkAsync(new(null, "verification_required:tidal", false,
             new(NotificationKinds.ProviderRecovered, "Verified", "Ready", DedupeKey: "verification_required:tidal:recovered")));
+        Assert.Equal(0, (await store.GetDeliveryStatusAsync()).Pending);
+        clock.Now = clock.GetUtcNow().AddSeconds(5);
+        var grouped = Assert.Single(await store.ClaimJobsAsync(1, NotificationStore.JobLease, "group-worker"));
+        var work = JsonSerializer.Deserialize<NotificationService.NotificationWork>(grouped.PayloadJson,
+            new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase })!;
+        Assert.NotNull(await store.ApplyJobAsync(grouped, "group-worker", work, CancellationToken.None));
         Assert.Equal(1, (await store.GetDeliveryStatusAsync()).Pending);
         Assert.Equal(1, (await store.GetDeliveryStatusAsync()).Delivered);
     }
@@ -283,6 +290,747 @@ public sealed class NotificationWebhookOutboxTest : IDisposable
             Assert.Equal(delivery.Id, _handler.LastIdempotencyKey);
         }
         finally { await service.StopAsync(CancellationToken.None); }
+    }
+
+    [Fact]
+    public async Task QuietGroupedApiSummaryIsCancelledWhenItsOriginalResolvesBeforeDelivery()
+    {
+        var clock = new OutageClock(QuietLocalInstant("2026-11-29T23:00:00"));
+        var store = await QuietStoreAsync(clock, openWa: true);
+        using var worker = new NotificationService(store, new HandlerFactory(_handler), _listener,
+            NullLogger<NotificationService>.Instance, clock);
+        await worker.StartAsync(CancellationToken.None);
+        try
+        {
+            await worker.RaiseAsync(new(NotificationKinds.VerificationRequired,
+                "Qobuz needs verification", "Offline", DedupeKey: "verification_required:qobuz",
+                EntityType: "provider", EntityId: "qobuz"));
+            // Let the job loop open the sixty-second window, then close it on the fake clock.
+            await Task.Delay(300);
+            clock.Now = QuietLocalInstant("2026-11-29T23:01:01Z");
+            DeezSpoTag.Web.Services.Notifications.NotificationEntry? summary = null;
+            for (var i = 0; i < 200 && summary is null; i++)
+            {
+                summary = (await store.GetAsync()).FirstOrDefault(e =>
+                    string.Equals(e.EntityType, "public-api", StringComparison.OrdinalIgnoreCase));
+                if (summary is null) await Task.Delay(10);
+            }
+            Assert.NotNull(summary);
+            Assert.Contains("provider:qobuz — Offline", summary!.Body, StringComparison.Ordinal);
+
+            var original = Assert.Single((await store.GetAsync()).Where(e => e.DedupeKey == "verification_required:qobuz"));
+            await store.ApplyWorkAsync(new(null, original.DedupeKey, false, null));
+            Assert.False((await store.GetAsync()).Single(e => e.Id == original.Id).IsOpen);
+
+            clock.Now = QuietLocalInstant("2026-11-30T07:00:00Z");
+            for (var cycle = 0; cycle < 6; cycle++)
+            {
+                worker.WakeDelivery();
+                await Task.Delay(60);
+            }
+
+            Assert.Empty(_handler.OpenWaRequests);
+            Assert.Equal("cancelled", Assert.Single((await store.GetDeliveryStatusAsync()).Items,
+                item => item.EntryId == summary.Id).Status);
+        }
+        finally { await worker.StopAsync(CancellationToken.None); }
+    }
+
+    [Fact]
+    public async Task QuietGroupedApiSummaryRebuildsWithoutResolvedProviders()
+    {
+        var clock = new OutageClock(QuietLocalInstant("2026-11-29T23:00:00"));
+        var store = await QuietStoreAsync(clock, openWa: true);
+        using var worker = new NotificationService(store, new HandlerFactory(_handler), _listener,
+            NullLogger<NotificationService>.Instance, clock);
+        await worker.StartAsync(CancellationToken.None);
+        try
+        {
+            await worker.RaiseAsync(new(NotificationKinds.VerificationRequired,
+                "Qobuz needs verification", "Offline", DedupeKey: "verification_required:qobuz",
+                EntityType: "provider", EntityId: "qobuz"));
+            await worker.RaiseAsync(new(NotificationKinds.ProviderUnhealthy,
+                "Tidal unhealthy", "Timed out", DedupeKey: "provider_unhealthy:tidal",
+                EntityType: "provider", EntityId: "tidal"));
+            await Task.Delay(300);
+            clock.Now = QuietLocalInstant("2026-11-29T23:01:01Z");
+            DeezSpoTag.Web.Services.Notifications.NotificationEntry? summary = null;
+            for (var i = 0; i < 200 && summary is null; i++)
+            {
+                summary = (await store.GetAsync()).FirstOrDefault(e =>
+                    string.Equals(e.EntityType, "public-api", StringComparison.OrdinalIgnoreCase));
+                if (summary is null) await Task.Delay(10);
+            }
+            Assert.NotNull(summary);
+            Assert.Contains("provider:qobuz — Offline", summary!.Body, StringComparison.Ordinal);
+            Assert.Contains("provider:tidal — Timed out", summary.Body, StringComparison.Ordinal);
+
+            var qobuz = (await store.GetAsync()).Single(e => e.DedupeKey == "verification_required:qobuz");
+            await store.ApplyWorkAsync(new(null, qobuz.DedupeKey, false, null));
+            clock.Now = QuietLocalInstant("2026-11-30T07:00:00Z");
+            for (var cycle = 0; cycle < 6; cycle++)
+            {
+                worker.WakeDelivery();
+                await Task.Delay(60);
+            }
+
+            var sends = _handler.OpenWaRequests.ToArray();
+            var apiSends = sends.Where(send => send.Body.Contains("deezspotag_verification_required", StringComparison.Ordinal)).ToArray();
+            var grouped = Assert.Single(apiSends);
+            using var document = JsonDocument.Parse(grouped.Body);
+            var vars = document.RootElement.GetProperty("vars");
+            var body = vars.GetProperty("body").GetString()!;
+            Assert.Contains("provider:tidal — Timed out", body, StringComparison.Ordinal);
+            Assert.DoesNotContain("provider:qobuz", body, StringComparison.Ordinal);
+            Assert.DoesNotContain("Offline", body, StringComparison.Ordinal);
+            Assert.DoesNotContain("need attention", body, StringComparison.Ordinal);
+            Assert.Contains("provider", vars.GetProperty("title").GetString()!, StringComparison.Ordinal);
+        }
+        finally { await worker.StopAsync(CancellationToken.None); }
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("different-incident-id")]
+    public async Task ApiSummaryCannotBorrowAnOpenIncidentWhenItsIdentityIsMissingOrDifferent(string? incidentId)
+    {
+        var clock = new OutageClock(QuietLocalInstant("2026-11-30T12:00:00"));
+        var store = await QuietStoreAsync(clock, openWa: true);
+        const string key = "provider_unhealthy:qobuz";
+        await store.AddOrCoalesceAsync(new(NotificationKinds.ProviderUnhealthy, "Qobuz", "Current outage",
+            DedupeKey: key), 30, false);
+        // Model a persisted key-only snapshot from before incident-ID provenance was introduced.
+        var sources = JsonSerializer.Deserialize<NotificationIncidentSnapshot[]>(JsonSerializer.Serialize(new[] {
+            new { Key = key, Title = "Qobuz", Body = "Obsolete outage",
+                Kind = NotificationKinds.ProviderUnhealthy, IncidentId = incidentId }
+        }))!;
+        var summary = await store.AddOrCoalesceAsync(new(NotificationKinds.VerificationRequired,
+            "1 provider needs attention", "Obsolete outage", DedupeKey: "verification_required:api-window:identity",
+            EntityType: "public-api", SourceItems: sources), 30, true);
+        var row = Assert.Single(await store.ClaimDeliveriesAsync(1, NotificationStore.DeliveryLease, "worker"));
+        var result = await store.RevalidateGeneratedSummaryAsync(row, "worker");
+        Assert.True(result.Cancelled);
+        Assert.Equal("cancelled", Assert.Single((await store.GetDeliveryStatusAsync()).Items,
+            item => item.EntryId == summary.Entry.Id).Status);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task ApiSummaryDoesNotReuseResolvedIncidentWhenProviderFailsAgain(bool reconciled, bool partial)
+    {
+        var clock = new OutageClock(QuietLocalInstant("2026-11-29T23:00:00"));
+        var store = await QuietStoreAsync(clock, openWa: true);
+        var qobuzRequest = new NotificationRequest(NotificationKinds.VerificationRequired,
+            "provider:qobuz", "OLD outage", DedupeKey: "verification_required:qobuz",
+            EntityType: "provider", EntityId: "qobuz");
+        var tidalRequest = new NotificationRequest(NotificationKinds.ProviderUnhealthy,
+            "provider:tidal", "Still unavailable", DedupeKey: "provider_unhealthy:tidal",
+            EntityType: "provider", EntityId: "tidal");
+        using var producer = new NotificationService(store, new HandlerFactory(_handler), _listener,
+            NullLogger<NotificationService>.Instance, clock);
+        if (reconciled)
+        {
+            await store.AddOrCoalesceAsync(qobuzRequest, 30, true);
+            if (partial) await store.AddOrCoalesceAsync(tidalRequest, 30, true);
+            clock.Now = QuietLocalInstant("2026-11-30T07:00:00");
+            var reconcile = typeof(NotificationService).GetMethod("ReconcileHeldApiAsync",
+                BindingFlags.NonPublic | BindingFlags.Instance)!;
+            await (Task)reconcile.Invoke(producer, null)!;
+        }
+        else
+        {
+            await producer.StartAsync(CancellationToken.None);
+            try
+            {
+                await producer.RaiseAsync(qobuzRequest);
+                if (partial) await producer.RaiseAsync(tidalRequest);
+                for (var i = 0; i < 200; i++)
+                {
+                    if ((await store.GetAsync()).Count >= (partial ? 2 : 1)) break;
+                    await Task.Delay(10);
+                }
+                // Entries are persisted just before collection; allow the job callback to finish.
+                await Task.Delay(100);
+                clock.Now = QuietLocalInstant("2026-11-29T23:01:01");
+                for (var i = 0; i < 200; i++)
+                {
+                    if ((await store.GetAsync()).Any(e => e.EntityType == "public-api")) break;
+                    await Task.Delay(10);
+                }
+            }
+            finally { await producer.StopAsync(CancellationToken.None); }
+        }
+        var entries = await store.GetAsync();
+        var summary = Assert.Single(entries.Where(e => e.EntityType == "public-api"));
+        var original = Assert.Single(entries.Where(e => e.DedupeKey == qobuzRequest.DedupeKey));
+        Assert.Contains("OLD outage", summary.Body, StringComparison.Ordinal);
+        await store.ApplyWorkAsync(new(null, original.DedupeKey, false, null));
+        var replacement = await store.AddOrCoalesceAsync(qobuzRequest with { Body = "NEW outage" }, 30, false);
+        Assert.NotEqual(original.Id, replacement.Entry.Id);
+        Assert.False((await store.GetAsync()).Single(e => e.Id == original.Id).IsOpen);
+
+        // Reload persisted provenance, then drive the real outbound worker using a fake transport.
+        var reopened = new NotificationStore(new StubEnvironment(_root), NullLogger<NotificationStore>.Instance, clock: clock);
+        var persistedSummary = (await reopened.GetAsync()).Single(e => e.Id == summary.Id);
+        Assert.Equal(original.Id, Assert.Single(persistedSummary.SourceItems!,
+            source => source.Key == qobuzRequest.DedupeKey).IncidentId);
+        clock.Now = QuietLocalInstant("2026-11-30T07:00:00");
+        using var worker = new NotificationService(reopened, new HandlerFactory(_handler), _listener,
+            NullLogger<NotificationService>.Instance, clock);
+        await worker.StartAsync(CancellationToken.None);
+        try
+        {
+            for (var i = 0; i < 200; i++)
+            {
+                var status = (await reopened.GetDeliveryStatusAsync()).Items.Single(e => e.EntryId == summary.Id).Status;
+                if (status is "cancelled" or "delivered") break;
+                worker.WakeDelivery();
+                await Task.Delay(15);
+            }
+            var delivery = Assert.Single((await reopened.GetDeliveryStatusAsync()).Items, e => e.EntryId == summary.Id);
+            if (!partial)
+            {
+                Assert.Equal("cancelled", delivery.Status);
+                Assert.Empty(_handler.OpenWaRequests);
+            }
+            else
+            {
+                Assert.Equal("delivered", delivery.Status);
+                var sent = Assert.Single(_handler.OpenWaRequests);
+                using var document = JsonDocument.Parse(sent.Body);
+                var body = document.RootElement.GetProperty("vars").GetProperty("body").GetString()!;
+                Assert.Contains("provider:tidal — Still unavailable", body, StringComparison.Ordinal);
+                Assert.DoesNotContain("qobuz", body, StringComparison.OrdinalIgnoreCase);
+                Assert.DoesNotContain("OLD outage", body, StringComparison.Ordinal);
+            }
+        }
+        finally { await worker.StopAsync(CancellationToken.None); }
+    }
+
+    [Fact]
+    public async Task ReconciledApiSummaryIsCancelledWhenAllOriginalsResolveBeforeDelivery()
+    {
+        var clock = new OutageClock(QuietLocalInstant("2026-11-29T23:00:00"));
+        var store = await QuietStoreAsync(clock, openWa: true);
+        await store.AddOrCoalesceAsync(new(NotificationKinds.VerificationRequired,
+            "provider:qobuz", "Offline", DedupeKey: "verification_required:qobuz",
+            EntityType: "provider", EntityId: "qobuz"), 30, true);
+        clock.Now = QuietLocalInstant("2026-11-30T07:00:00Z");
+
+        using var producer = new NotificationService(store, new HandlerFactory(_handler), _listener,
+            NullLogger<NotificationService>.Instance, clock);
+        var reconcile = typeof(NotificationService).GetMethod("ReconcileHeldApiAsync",
+            BindingFlags.NonPublic | BindingFlags.Instance)!;
+        await (Task)reconcile.Invoke(producer, null)!;
+        var summary = Assert.Single((await store.GetAsync()).Where(e =>
+            string.Equals(e.EntityType, "public-api", StringComparison.OrdinalIgnoreCase)));
+        Assert.Contains("provider:qobuz — Offline", summary.Body, StringComparison.Ordinal);
+
+        await store.ApplyWorkAsync(new(null, "verification_required:qobuz", false, null));
+        using var worker = new NotificationService(store, new HandlerFactory(_handler), _listener,
+            NullLogger<NotificationService>.Instance, clock);
+        await worker.StartAsync(CancellationToken.None);
+        try
+        {
+            for (var cycle = 0; cycle < 6; cycle++)
+            {
+                worker.WakeDelivery();
+                await Task.Delay(60);
+            }
+            Assert.Empty(_handler.OpenWaRequests);
+            Assert.Equal("cancelled", Assert.Single((await store.GetDeliveryStatusAsync()).Items,
+                item => item.EntryId == summary.Id).Status);
+            Assert.Empty((await store.GetAsync()).Where(e =>
+                e.DedupeKey.StartsWith("verification_required:api-held:", StringComparison.Ordinal)
+                && e.Id != summary.Id));
+        }
+        finally { await worker.StopAsync(CancellationToken.None); }
+    }
+
+    [Fact]
+    public async Task ReconciledApiSummaryRebuildsWhenOneOriginalResolvesBeforeDelivery()
+    {
+        var clock = new OutageClock(QuietLocalInstant("2026-11-29T23:00:00"));
+        var store = await QuietStoreAsync(clock, openWa: true);
+        await store.AddOrCoalesceAsync(new(NotificationKinds.VerificationRequired,
+            "provider:qobuz", "Offline", DedupeKey: "verification_required:qobuz",
+            EntityType: "provider", EntityId: "qobuz"), 30, true);
+        await store.AddOrCoalesceAsync(new(NotificationKinds.ProviderUnhealthy,
+            "provider:tidal", "Timed out", DedupeKey: "provider_unhealthy:tidal",
+            EntityType: "provider", EntityId: "tidal"), 30, true);
+        clock.Now = QuietLocalInstant("2026-11-30T07:00:00Z");
+
+        using var producer = new NotificationService(store, new HandlerFactory(_handler), _listener,
+            NullLogger<NotificationService>.Instance, clock);
+        var reconcile = typeof(NotificationService).GetMethod("ReconcileHeldApiAsync",
+            BindingFlags.NonPublic | BindingFlags.Instance)!;
+        await (Task)reconcile.Invoke(producer, null)!;
+        var summary = Assert.Single((await store.GetAsync()).Where(e =>
+            string.Equals(e.EntityType, "public-api", StringComparison.OrdinalIgnoreCase)));
+        Assert.Contains("provider:tidal — Timed out", summary.Body, StringComparison.Ordinal);
+
+        await store.ApplyWorkAsync(new(null, "verification_required:qobuz", false, null));
+        using var worker = new NotificationService(store, new HandlerFactory(_handler), _listener,
+            NullLogger<NotificationService>.Instance, clock);
+        await worker.StartAsync(CancellationToken.None);
+        try
+        {
+            for (var i = 0; i < 200 && _handler.OpenWaRequests.Count == 0; i++) await Task.Delay(15);
+            for (var cycle = 0; cycle < 5; cycle++)
+            {
+                worker.WakeDelivery();
+                await Task.Delay(60);
+            }
+
+            var sends = _handler.OpenWaRequests.ToArray();
+            var grouped = Assert.Single(sends);
+            using var document = JsonDocument.Parse(grouped.Body);
+            var vars = document.RootElement.GetProperty("vars");
+            var body = vars.GetProperty("body").GetString()!;
+            Assert.Contains("provider:tidal — Timed out", body, StringComparison.Ordinal);
+            Assert.DoesNotContain("provider:qobuz", body, StringComparison.Ordinal);
+            Assert.DoesNotContain("Offline", body, StringComparison.Ordinal);
+            Assert.DoesNotContain("still need attention", body, StringComparison.Ordinal);
+            Assert.Equal(1, body.Split("provider:tidal", StringSplitOptions.None).Length - 1);
+        }
+        finally { await worker.StopAsync(CancellationToken.None); }
+    }
+
+    [Fact]
+    public async Task GroupedApiSummaryRevalidationIsIdempotentAcrossWorkersAndRestart()
+    {
+        var clock = new OutageClock(QuietLocalInstant("2026-11-29T23:00:00"));
+        var store = await QuietStoreAsync(clock, openWa: true);
+        using var first = new NotificationService(store, new HandlerFactory(_handler), _listener,
+            NullLogger<NotificationService>.Instance, clock);
+        await first.StartAsync(CancellationToken.None);
+        try
+        {
+            await first.RaiseAsync(new(NotificationKinds.VerificationRequired,
+                "provider:qobuz", "Offline", DedupeKey: "verification_required:qobuz",
+                EntityType: "provider", EntityId: "qobuz"));
+            await Task.Delay(300);
+            clock.Now = QuietLocalInstant("2026-11-29T23:01:01Z");
+            for (var i = 0; i < 200; i++)
+            {
+                if ((await store.GetAsync()).Any(e => string.Equals(e.EntityType, "public-api", StringComparison.OrdinalIgnoreCase))) break;
+                await Task.Delay(10);
+            }
+            Assert.Contains((await store.GetAsync()), e => string.Equals(e.EntityType, "public-api", StringComparison.OrdinalIgnoreCase));
+        }
+        finally { await first.StopAsync(CancellationToken.None); }
+        await store.ApplyWorkAsync(new(null, "verification_required:qobuz", false, null));
+        clock.Now = QuietLocalInstant("2026-11-30T07:00:00Z");
+
+        using var workerA = new NotificationService(store, new HandlerFactory(_handler), _listener,
+            NullLogger<NotificationService>.Instance, clock);
+        using var workerB = new NotificationService(store, new HandlerFactory(_handler), _listener,
+            NullLogger<NotificationService>.Instance, clock);
+        await Task.WhenAll(workerA.StartAsync(CancellationToken.None), workerB.StartAsync(CancellationToken.None));
+        try
+        {
+            for (var cycle = 0; cycle < 6; cycle++)
+            {
+                workerA.WakeDelivery();
+                workerB.WakeDelivery();
+                await Task.Delay(50);
+            }
+            Assert.Empty(_handler.OpenWaRequests);
+        }
+        finally
+        {
+            await workerA.StopAsync(CancellationToken.None);
+            await workerB.StopAsync(CancellationToken.None);
+        }
+
+        var reopened = new NotificationStore(new StubEnvironment(_root), NullLogger<NotificationStore>.Instance, clock: clock);
+        using var restarted = new NotificationService(reopened, new HandlerFactory(_handler), _listener,
+            NullLogger<NotificationService>.Instance, clock);
+        await restarted.StartAsync(CancellationToken.None);
+        try
+        {
+            restarted.WakeDelivery();
+            await Task.Delay(250);
+            Assert.Empty(_handler.OpenWaRequests);
+            Assert.Empty((await reopened.GetAsync()).Where(e =>
+                e.DedupeKey.StartsWith("verification_required:api-held:", StringComparison.Ordinal)));
+        }
+        finally { await restarted.StopAsync(CancellationToken.None); }
+    }
+
+    [Fact]
+    public async Task GroupedApiSummaryRevalidationFaultBeforeCommitRecoversOnRestart()
+    {
+        var clock = new OutageClock(QuietLocalInstant("2026-11-29T23:00:00"));
+        var store = await QuietStoreAsync(clock, openWa: true);
+        using var producer = new NotificationService(store, new HandlerFactory(_handler), _listener,
+            NullLogger<NotificationService>.Instance, clock);
+        await producer.StartAsync(CancellationToken.None);
+        try
+        {
+            await producer.RaiseAsync(new(NotificationKinds.VerificationRequired,
+                "provider:qobuz", "Offline", DedupeKey: "verification_required:qobuz",
+                EntityType: "provider", EntityId: "qobuz"));
+            await producer.RaiseAsync(new(NotificationKinds.ProviderUnhealthy,
+                "provider:tidal", "Timed out", DedupeKey: "provider_unhealthy:tidal",
+                EntityType: "provider", EntityId: "tidal"));
+            await Task.Delay(300);
+            clock.Now = QuietLocalInstant("2026-11-29T23:01:01Z");
+            for (var i = 0; i < 200; i++)
+            {
+                if ((await store.GetAsync()).Any(e => string.Equals(e.EntityType, "public-api", StringComparison.OrdinalIgnoreCase))) break;
+                await Task.Delay(10);
+            }
+            Assert.Contains((await store.GetAsync()), e => string.Equals(e.EntityType, "public-api", StringComparison.OrdinalIgnoreCase));
+        }
+        finally { await producer.StopAsync(CancellationToken.None); }
+        await store.ApplyWorkAsync(new(null, "verification_required:qobuz", false, null));
+        clock.Now = QuietLocalInstant("2026-11-30T07:00:00Z");
+
+        var row = Assert.Single(await store.ClaimDeliveriesAsync(1, NotificationStore.DeliveryLease, "worker"));
+        Assert.True(await store.RecordSendStartedAsync(row.Id, "worker", clock.GetUtcNow(), markStarted: false));
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            store.RevalidateGeneratedSummaryAsync(row, "worker", CancellationToken.None,
+                () => throw new InvalidOperationException("crash before commit")));
+        Assert.Empty(_handler.OpenWaRequests);
+        Assert.Contains("provider:qobuz",
+            Assert.Single((await store.GetDeliveryStatusAsync()).Items, item => item.Status == "processing").PayloadJson,
+            StringComparison.Ordinal);
+
+        clock.Now = clock.GetUtcNow().AddMinutes(3);
+        var reopened = new NotificationStore(new StubEnvironment(_root), NullLogger<NotificationStore>.Instance, clock: clock);
+        using var worker = new NotificationService(reopened, new HandlerFactory(_handler), _listener,
+            NullLogger<NotificationService>.Instance, clock);
+        await worker.StartAsync(CancellationToken.None);
+        try
+        {
+            for (var i = 0; i < 200 && _handler.OpenWaRequests.Count == 0; i++) await Task.Delay(15);
+            var sent = Assert.Single(_handler.OpenWaRequests);
+            using var document = JsonDocument.Parse(sent.Body);
+            var body = document.RootElement.GetProperty("vars").GetProperty("body").GetString()!;
+            Assert.Contains("provider:tidal — Timed out", body, StringComparison.Ordinal);
+            Assert.DoesNotContain("provider:qobuz", body, StringComparison.Ordinal);
+            Assert.DoesNotContain("need attention", body, StringComparison.Ordinal);
+        }
+        finally { await worker.StopAsync(CancellationToken.None); }
+    }
+
+    [Fact]
+    public async Task QuietHeldApiReconciliationSendsExactlyOneSummaryAcrossIdleCycles()
+    {
+        var clock = new OutageClock(QuietLocalInstant("2026-11-29T23:00:00"));
+        var store = await QuietStoreAsync(clock, openWa: true);
+        await store.AddOrCoalesceAsync(new(NotificationKinds.VerificationRequired,
+            "Qobuz needs verification", "Qobuz session expired", DedupeKey: "verification_required:qobuz"), 30, true);
+        await store.AddOrCoalesceAsync(new(NotificationKinds.ProviderUnhealthy,
+            "Tidal unhealthy", "Tidal offline", DedupeKey: "provider_unhealthy:tidal"), 30, true);
+        Assert.Equal(2, (await store.GetDeliveryStatusAsync()).Pending);
+        Assert.Empty(_handler.OpenWaRequests);
+
+        clock.Now = QuietLocalInstant("2026-11-30T07:00:00Z");
+        using var worker = new NotificationService(store, new HandlerFactory(_handler), _listener,
+            NullLogger<NotificationService>.Instance, clock);
+        await worker.StartAsync(CancellationToken.None);
+        try
+        {
+            for (var i = 0; i < 200 && _handler.OpenWaRequests.Count == 0; i++) await Task.Delay(15);
+            var deliveryRows = (await store.GetDeliveryStatusAsync()).Items.Count;
+            for (var cycle = 0; cycle < 8; cycle++)
+            {
+                worker.WakeDelivery();
+                await Task.Delay(60);
+            }
+
+            var sends = _handler.OpenWaRequests.ToArray();
+            Assert.Single(sends);
+            using var document = JsonDocument.Parse(sends[0].Body);
+            var root = document.RootElement;
+            Assert.Equal("deezspotag_verification_required", root.GetProperty("templateName").GetString());
+            var vars = root.GetProperty("vars");
+            Assert.Contains("public API provider", vars.GetProperty("title").GetString()!);
+            var body = vars.GetProperty("body").GetString()!;
+            Assert.Contains("Qobuz needs verification", body, StringComparison.Ordinal);
+            Assert.Contains("Tidal unhealthy", body, StringComparison.Ordinal);
+            Assert.DoesNotContain("still need attention", body, StringComparison.Ordinal);
+            Assert.Equal(1, body.Split("Qobuz needs verification", StringSplitOptions.None).Length - 1);
+            Assert.Equal(1, body.Split("Tidal unhealthy", StringSplitOptions.None).Length - 1);
+            Assert.Equal(deliveryRows, (await store.GetDeliveryStatusAsync()).Items.Count);
+        }
+        finally { await worker.StopAsync(CancellationToken.None); }
+    }
+
+    [Fact]
+    public async Task NonQuietApiAlertsUseNormalDeliveryAndAreNeverReconciled()
+    {
+        var clock = new OutageClock(QuietLocalInstant("2026-11-30T12:00:00"));
+        var store = new NotificationStore(new StubEnvironment(_root), NullLogger<NotificationStore>.Instance, clock: clock);
+        var preferences = NotificationPreferences.CreateDefault();
+        preferences.Provider = NotificationTransportProvider.OpenWa;
+        preferences.OpenWaBaseUrl = "http://192.168.1.10:2785";
+        preferences.OpenWaSessionId = "session";
+        preferences.OpenWaChatId = "chat";
+        preferences.ProtectedOpenWaApiKey = store.ProtectOpenWaApiKey("quiet-fixture-key");
+        foreach (var channel in preferences.Events.Values) channel.Webhook = true;
+        await store.SavePreferencesAsync(preferences);
+        await store.AddOrCoalesceAsync(new(NotificationKinds.VerificationRequired,
+            "Qobuz needs verification", "Qobuz session expired", DedupeKey: "verification_required:qobuz"), 30, true);
+        await store.AddOrCoalesceAsync(new(NotificationKinds.ProviderUnhealthy,
+            "Tidal unhealthy", "Tidal offline", DedupeKey: "provider_unhealthy:tidal"), 30, true);
+
+        using var worker = new NotificationService(store, new HandlerFactory(_handler), _listener,
+            NullLogger<NotificationService>.Instance, clock);
+        await worker.StartAsync(CancellationToken.None);
+        try
+        {
+            for (var i = 0; i < 200 && _handler.OpenWaRequests.Count < 2; i++) await Task.Delay(15);
+            var sends = _handler.OpenWaRequests.ToArray();
+            Assert.Equal(2, sends.Length);
+            foreach (var send in sends)
+            {
+                using var document = JsonDocument.Parse(send.Body);
+                Assert.DoesNotContain("still need attention",
+                    document.RootElement.GetProperty("vars").GetProperty("body").GetString()!, StringComparison.Ordinal);
+            }
+
+            var status = await store.GetDeliveryStatusAsync();
+            Assert.Equal(2, status.Delivered);
+            Assert.Equal(2, status.Items.Count);
+        }
+        finally { await worker.StopAsync(CancellationToken.None); }
+    }
+
+    [Fact]
+    public async Task QuietHeldApiReconciliationGroupsBySavedDestinationAndIgnoresGeneratedSummaries()
+    {
+        var clock = new OutageClock(QuietLocalInstant("2026-11-29T23:00:00"));
+        var store = await QuietStoreAsync(clock, openWa: true);
+        await store.AddOrCoalesceAsync(new(NotificationKinds.VerificationRequired,
+            "Qobuz needs verification", "Qobuz session expired", DedupeKey: "verification_required:qobuz"), 30, true);
+        var second = await store.LoadPreferencesAsync();
+        second.OpenWaBaseUrl = "http://192.168.1.20:2785";
+        second.OpenWaSessionId = "session-b";
+        second.OpenWaChatId = "chat-b";
+        second.ProtectedOpenWaApiKey = store.ProtectOpenWaApiKey("key-b");
+        await store.SavePreferencesAsync(second);
+        await store.AddOrCoalesceAsync(new(NotificationKinds.ProviderUnhealthy,
+            "Tidal unhealthy", "Tidal offline", DedupeKey: "provider_unhealthy:tidal"), 30, true);
+        await store.AddOrCoalesceAsync(new NotificationRequest(
+            NotificationKinds.VerificationRequired, "1 public API provider still need attention",
+            "• Nested Qobuz needs verification", NotificationSeverity.Warning,
+            "verification_required:api-held:generated", "public-api", "generated", "/Settings"), 30, true);
+
+        clock.Now = QuietLocalInstant("2026-11-30T07:00:00Z");
+        using var worker = new NotificationService(store, new HandlerFactory(_handler), _listener,
+            NullLogger<NotificationService>.Instance, clock);
+        await worker.StartAsync(CancellationToken.None);
+        try
+        {
+            for (var i = 0; i < 200 && _handler.OpenWaRequests.Count < 3; i++) await Task.Delay(15);
+            await Task.Delay(250);
+            var sends = _handler.OpenWaRequests.ToArray();
+            // One existing generated summary is still delivered normally; it must never be
+            // folded into, or nested by, the two reconciled destination summaries.
+            Assert.Equal(3, sends.Length);
+            var bodies = sends.Select(send =>
+            {
+                using var document = JsonDocument.Parse(send.Body);
+                return (send, body: document.RootElement.GetProperty("vars").GetProperty("body").GetString()!);
+            }).ToArray();
+            Assert.Contains(bodies, item => item.body.Contains("Qobuz needs verification", StringComparison.Ordinal)
+                && !item.body.Contains("Nested", StringComparison.Ordinal)
+                && item.send.Url.Contains("192.168.1.10:2785", StringComparison.Ordinal)
+                && item.send.Key == "quiet-fixture-key");
+            Assert.Contains(bodies, item => item.body.Contains("Tidal unhealthy", StringComparison.Ordinal)
+                && !item.body.Contains("Nested", StringComparison.Ordinal)
+                && item.send.Url.Contains("192.168.1.20:2785", StringComparison.Ordinal)
+                && item.send.Key == "key-b");
+            Assert.Single(bodies.Where(item => item.body.Contains("Nested", StringComparison.Ordinal)));
+            Assert.All(bodies, item => Assert.Equal(0,
+                item.body.Split("still need attention", StringSplitOptions.None).Length - 1));
+        }
+        finally { await worker.StopAsync(CancellationToken.None); }
+    }
+
+    [Fact]
+    public async Task ReconciliationIsIdempotentAcrossTwoWorkersAndRestart()
+    {
+        var clock = new OutageClock(QuietLocalInstant("2026-11-29T23:00:00"));
+        var store = await QuietStoreAsync(clock, openWa: true);
+        await store.AddOrCoalesceAsync(new(NotificationKinds.VerificationRequired,
+            "Qobuz needs verification", "Qobuz session expired", DedupeKey: "verification_required:qobuz"), 30, true);
+        await store.AddOrCoalesceAsync(new(NotificationKinds.ProviderUnhealthy,
+            "Tidal unhealthy", "Tidal offline", DedupeKey: "provider_unhealthy:tidal"), 30, true);
+        clock.Now = QuietLocalInstant("2026-11-30T07:00:00Z");
+
+        using var first = new NotificationService(store, new HandlerFactory(_handler), _listener,
+            NullLogger<NotificationService>.Instance, clock);
+        using var second = new NotificationService(store, new HandlerFactory(_handler), _listener,
+            NullLogger<NotificationService>.Instance, clock);
+        await Task.WhenAll(first.StartAsync(CancellationToken.None), second.StartAsync(CancellationToken.None));
+        try
+        {
+            for (var i = 0; i < 200 && _handler.OpenWaRequests.Count == 0; i++) await Task.Delay(15);
+            for (var cycle = 0; cycle < 5; cycle++)
+            {
+                first.WakeDelivery();
+                second.WakeDelivery();
+                await Task.Delay(50);
+            }
+            Assert.Single(_handler.OpenWaRequests);
+        }
+        finally
+        {
+            await first.StopAsync(CancellationToken.None);
+            await second.StopAsync(CancellationToken.None);
+        }
+
+        var reopened = new NotificationStore(new StubEnvironment(_root), NullLogger<NotificationStore>.Instance, clock: clock);
+        using var restarted = new NotificationService(reopened, new HandlerFactory(_handler), _listener,
+            NullLogger<NotificationService>.Instance, clock);
+        await restarted.StartAsync(CancellationToken.None);
+        try
+        {
+            await Task.Delay(250);
+            Assert.Single(_handler.OpenWaRequests);
+        }
+        finally { await restarted.StopAsync(CancellationToken.None); }
+    }
+
+    [Fact]
+    public async Task ReconciliationFaultBeforeCommitLeavesOriginalsForRecovery()
+    {
+        var clock = new OutageClock(QuietLocalInstant("2026-11-29T23:00:00"));
+        var store = await QuietStoreAsync(clock, openWa: true);
+        await store.AddOrCoalesceAsync(new(NotificationKinds.VerificationRequired,
+            "Qobuz needs verification", "Qobuz session expired", DedupeKey: "verification_required:qobuz"), 30, true);
+        clock.Now = QuietLocalInstant("2026-11-30T07:00:00Z");
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            store.ReconcileHeldApiAsync((_, _, _) => throw new InvalidOperationException("crash before commit")));
+        var status = await store.GetDeliveryStatusAsync();
+        Assert.Equal(1, status.Pending);
+        Assert.Single((await store.GetAsync()).Where(e => e.Kind == NotificationKinds.VerificationRequired
+            && !string.Equals(e.EntityType, "public-api", StringComparison.OrdinalIgnoreCase)));
+
+        using var worker = new NotificationService(store, new HandlerFactory(_handler), _listener,
+            NullLogger<NotificationService>.Instance, clock);
+        await worker.StartAsync(CancellationToken.None);
+        try
+        {
+            for (var i = 0; i < 200 && _handler.OpenWaRequests.Count == 0; i++) await Task.Delay(15);
+            await Task.Delay(200);
+            Assert.Single(_handler.OpenWaRequests);
+        }
+        finally { await worker.StopAsync(CancellationToken.None); }
+    }
+
+    [Fact]
+    public async Task ReconciliationDurableEnqueueSurvivesRestartWithoutDuplicateSummary()
+    {
+        var clock = new OutageClock(QuietLocalInstant("2026-11-29T23:00:00"));
+        var store = await QuietStoreAsync(clock, openWa: true);
+        await store.AddOrCoalesceAsync(new(NotificationKinds.VerificationRequired,
+            "Qobuz needs verification", "Qobuz session expired", DedupeKey: "verification_required:qobuz"), 30, true);
+        clock.Now = QuietLocalInstant("2026-11-30T07:00:00Z");
+
+        using var producer = new NotificationService(store, new HandlerFactory(_handler), _listener,
+            NullLogger<NotificationService>.Instance, clock);
+        var reconcile = typeof(NotificationService).GetMethod("ReconcileHeldApiAsync",
+            BindingFlags.NonPublic | BindingFlags.Instance)!;
+        await (Task)reconcile.Invoke(producer, null)!;
+        Assert.Empty(_handler.OpenWaRequests);
+        Assert.Single((await store.GetAsync()).Where(e => string.Equals(e.EntityType, "public-api", StringComparison.OrdinalIgnoreCase)));
+
+        var reopened = new NotificationStore(new StubEnvironment(_root), NullLogger<NotificationStore>.Instance, clock: clock);
+        using var worker = new NotificationService(reopened, new HandlerFactory(_handler), _listener,
+            NullLogger<NotificationService>.Instance, clock);
+        await worker.StartAsync(CancellationToken.None);
+        try
+        {
+            for (var i = 0; i < 200 && _handler.OpenWaRequests.Count == 0; i++) await Task.Delay(15);
+            await Task.Delay(250);
+            Assert.Single(_handler.OpenWaRequests);
+        }
+        finally { await worker.StopAsync(CancellationToken.None); }
+    }
+
+    [Fact]
+    public async Task ReconciliationRechecksResolutionRecoveriesAndNewQuietIncidents()
+    {
+        var clock = new OutageClock(QuietLocalInstant("2026-11-29T23:00:00"));
+        var store = await QuietStoreAsync(clock, openWa: true);
+        await store.AddOrCoalesceAsync(new(NotificationKinds.VerificationRequired,
+            "Qobuz needs verification", "Qobuz session expired", DedupeKey: "verification_required:qobuz"), 30, true);
+        await store.AddOrCoalesceAsync(new(NotificationKinds.VerificationRequired,
+            "Tidal needs verification", "Tidal session expired", DedupeKey: "verification_required:tidal"), 30, true);
+        await store.ApplyWorkAsync(new(null, "verification_required:tidal", false, null));
+        await store.AddOrCoalesceAsync(new(NotificationKinds.ProviderRecovered,
+            "Qobuz recovered", "Ready", DedupeKey: "verification_required:qobuz:recovered"), 30, true);
+
+        clock.Now = QuietLocalInstant("2026-11-30T07:00:00Z");
+        using var worker = new NotificationService(store, new HandlerFactory(_handler), _listener,
+            NullLogger<NotificationService>.Instance, clock);
+        await worker.StartAsync(CancellationToken.None);
+        try
+        {
+            for (var i = 0; i < 200 && _handler.OpenWaRequests.Count == 0; i++) await Task.Delay(15);
+            await Task.Delay(200);
+            Assert.Single(_handler.OpenWaRequests);
+            using (var document = JsonDocument.Parse(_handler.OpenWaRequests.Single().Body))
+            {
+                var body = document.RootElement.GetProperty("vars").GetProperty("body").GetString()!;
+                Assert.Contains("Qobuz needs verification", body, StringComparison.Ordinal);
+                Assert.DoesNotContain("Tidal needs verification", body, StringComparison.Ordinal);
+                Assert.DoesNotContain("Qobuz recovered", body, StringComparison.Ordinal);
+            }
+
+            clock.Now = QuietLocalInstant("2026-11-30T23:00:00Z");
+            await store.AddOrCoalesceAsync(new(NotificationKinds.ProviderUnhealthy,
+                "Amazon unhealthy", "Amazon offline", DedupeKey: "provider_unhealthy:amazon"), 30, true);
+            clock.Now = QuietLocalInstant("2026-12-01T07:00:00Z");
+            worker.WakeDelivery();
+            for (var i = 0; i < 200 && _handler.OpenWaRequests.Count < 2; i++) await Task.Delay(15);
+            var sends = _handler.OpenWaRequests.ToArray();
+            Assert.Equal(2, sends.Length);
+            using var second = JsonDocument.Parse(sends[1].Body);
+            var secondBody = second.RootElement.GetProperty("vars").GetProperty("body").GetString()!;
+            Assert.Contains("Amazon unhealthy", secondBody, StringComparison.Ordinal);
+            Assert.DoesNotContain("Qobuz needs verification", secondBody, StringComparison.Ordinal);
+        }
+        finally { await worker.StopAsync(CancellationToken.None); }
+    }
+
+    [Fact]
+    public async Task ReconciliationLeavesAttemptedAndPartiallyAcceptedRetriesInNormalPath()
+    {
+        var clock = new OutageClock(QuietLocalInstant("2026-11-29T23:00:00"));
+        var store = await QuietStoreAsync(clock, openWa: true);
+        await store.AddOrCoalesceAsync(new(NotificationKinds.VerificationRequired,
+            "Qobuz needs verification", "Qobuz session expired", DedupeKey: "verification_required:qobuz"), 30, true);
+        clock.Now = QuietLocalInstant("2026-11-30T07:00:00Z");
+        var row = Assert.Single(await store.ClaimDeliveriesAsync(1, NotificationStore.DeliveryLease, "worker"));
+        Assert.True(await store.RecordSendStartedAsync(row.Id, "worker", clock.GetUtcNow()));
+        await store.RecordWebhookAttemptAsync(row.Id, false, TimeSpan.Zero, "worker", clock: clock, duplicateRisk: true);
+
+        using var worker = new NotificationService(store, new HandlerFactory(_handler), _listener,
+            NullLogger<NotificationService>.Instance, clock);
+        await worker.StartAsync(CancellationToken.None);
+        try
+        {
+            for (var i = 0; i < 200 && _handler.OpenWaRequests.Count == 0; i++) await Task.Delay(15);
+            await Task.Delay(200);
+            Assert.Single(_handler.OpenWaRequests);
+            using var document = JsonDocument.Parse(_handler.OpenWaRequests.Single().Body);
+            var vars = document.RootElement.GetProperty("vars");
+            Assert.Contains("Qobuz needs verification", vars.GetProperty("title").GetString()!, StringComparison.Ordinal);
+            Assert.Contains("Qobuz session expired", vars.GetProperty("body").GetString()!, StringComparison.Ordinal);
+            Assert.DoesNotContain("still need attention", vars.GetProperty("body").GetString()!, StringComparison.Ordinal);
+            Assert.Equal(1, (await store.GetDeliveryStatusAsync()).Items.Count);
+        }
+        finally { await worker.StopAsync(CancellationToken.None); }
     }
 
     [Fact]

@@ -423,7 +423,8 @@ ON CONFLICT(job_id, file_path) DO UPDATE SET write_status = 'snapshot_error';
         const string sql = """
 SELECT enabled, max_genres, preserve_unmapped_tags, include_parent_genres,
        normalize_genre_tags, genre_tag_alias_rules_json, genre_tag_block_list_json,
-       vocabulary_edits_json, controlled_vocabulary_json, updated_at_utc
+       vocabulary_edits_json, controlled_vocabulary_json, updated_at_utc,
+       composite_separators_json
 FROM personal_genre_settings
 WHERE id = 1;
 """;
@@ -439,16 +440,19 @@ WHERE id = 1;
         var blockJson = reader.IsDBNull(6) ? null : reader.GetString(6);
         var editsJson = reader.IsDBNull(7) ? null : reader.GetString(7);
         var vocabularyJson = reader.IsDBNull(8) ? null : reader.GetString(8);
+        var separatorsJson = reader.IsDBNull(10) ? null : reader.GetString(10);
 
         var issues = new List<string>();
         var aliasesReadable = IsValidStoredJson(aliasJson, "alias rules");
         var blockReadable = blockJson is null || IsValidStoredJson(blockJson, "block list");
         var editsReadable = IsValidStoredJson(editsJson, "vocabulary edits");
         var vocabularyReadable = IsValidStoredJson(vocabularyJson, "controlled vocabulary");
+        var separatorsReadable = separatorsJson is null || IsValidStoredJson(separatorsJson, "composite separators");
         if (!aliasesReadable) issues.Add("alias rules");
         if (!blockReadable) issues.Add("block list");
         if (!editsReadable) issues.Add("vocabulary edits");
         if (!vocabularyReadable) issues.Add("controlled vocabulary");
+        if (!separatorsReadable) issues.Add("composite separators");
 
         var edits = editsReadable ? ParseVocabularyEdits(editsJson) : null;
         // Recover column by column. A stale cached document must not override
@@ -475,7 +479,10 @@ WHERE id = 1;
                     ? edits?.AdvancedCompositeNormalization ?? false
                     : fallback.AdvancedCompositeNormalization,
                 SplitRules: editsReadable ? edits?.SplitRules : fallback.SplitRules,
-                Consolidations: editsReadable ? edits?.Consolidations : fallback.Consolidations)
+                Consolidations: editsReadable ? edits?.Consolidations : fallback.Consolidations,
+                CompositeSeparators: separatorsReadable
+                    ? separatorsJson is null ? null : ParseStringList(separatorsJson)
+                    : fallback.CompositeSeparators)
             {
                 DataIssues = issues,
                 DataIssuesRecoveredFromLastGood = true
@@ -501,7 +508,10 @@ WHERE id = 1;
             ControlledVocabulary: vocabularyReadable ? ParseControlledVocabulary(vocabularyJson) : null,
             AdvancedCompositeNormalization: edits?.AdvancedCompositeNormalization ?? false,
             SplitRules: edits?.SplitRules,
-            Consolidations: edits?.Consolidations)
+            Consolidations: edits?.Consolidations,
+            CompositeSeparators: separatorsReadable && separatorsJson is not null
+                ? ParseStringList(separatorsJson)
+                : null)
         {
             DataIssues = issues
         };
@@ -844,6 +854,9 @@ WHERE id = 1;
             AdvancedCompositeNormalization = settings.AdvancedCompositeNormalization,
             SplitRules = settings.SplitRules ?? existing.SplitRules,
             Consolidations = settings.Consolidations ?? existing.Consolidations,
+            // A partial save that does not mention separators must keep the stored
+            // choice, including the null "never configured" state.
+            CompositeSeparators = settings.CompositeSeparators ?? existing.CompositeSeparators,
             DataIssues = []
         };
         // Validate the graph the caller is about to commit, using only data visible
@@ -860,11 +873,11 @@ WHERE id = 1;
 INSERT INTO personal_genre_settings
     (id, enabled, max_genres, preserve_unmapped_tags, include_parent_genres,
      normalize_genre_tags, genre_tag_alias_rules_json, genre_tag_block_list_json,
-     vocabulary_edits_json, controlled_vocabulary_json, updated_at_utc)
+     vocabulary_edits_json, controlled_vocabulary_json, composite_separators_json, updated_at_utc)
 VALUES
     (1, @enabled, @maxGenres, @preserveUnmappedTags, @includeParentGenres,
      @normalizeGenreTags, @aliasRulesJson, @blockListJson, @vocabularyEditsJson,
-      @controlledVocabularyJson, @updatedAtUtc)
+      @controlledVocabularyJson, @compositeSeparatorsJson, @updatedAtUtc)
 ON CONFLICT(id) DO UPDATE SET
     enabled = excluded.enabled,
     max_genres = excluded.max_genres,
@@ -875,6 +888,7 @@ ON CONFLICT(id) DO UPDATE SET
     genre_tag_block_list_json = excluded.genre_tag_block_list_json,
     vocabulary_edits_json = excluded.vocabulary_edits_json,
     controlled_vocabulary_json = excluded.controlled_vocabulary_json,
+    composite_separators_json = excluded.composite_separators_json,
     updated_at_utc = excluded.updated_at_utc;
 """;
         await using var command = new SqliteCommand(sql, connection, scope?.Transaction);
@@ -894,6 +908,9 @@ ON CONFLICT(id) DO UPDATE SET
         command.Parameters.AddWithValue("controlledVocabularyJson", normalized.ControlledVocabulary is null
             ? DBNull.Value
             : JsonSerializer.Serialize(normalized.ControlledVocabulary));
+        command.Parameters.AddWithValue("compositeSeparatorsJson", normalized.CompositeSeparators is null
+            ? DBNull.Value
+            : JsonSerializer.Serialize(normalized.CompositeSeparators));
         command.Parameters.AddWithValue("updatedAtUtc", DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture));
         await command.ExecuteNonQueryAsync(cancellationToken);
         if (scope is null)
@@ -2181,6 +2198,9 @@ CREATE TABLE IF NOT EXISTS personal_genre_settings (
     -- User-created values that extend the shipped closed vocabularies. NULL means
     -- the user never added one; an empty list would mean they removed them all.
     controlled_vocabulary_json TEXT NULL,
+    -- NULL means "never configured": the shipped / \ & separators stay in force.
+    -- An explicit list can add ":" without changing older profiles.
+    composite_separators_json TEXT NULL,
     updated_at_utc TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 INSERT OR IGNORE INTO personal_genre_settings (id) VALUES (1);
@@ -2213,7 +2233,9 @@ CREATE TABLE IF NOT EXISTS personal_genre_composite_proposal (
     last_seen_utc TEXT NULL,
     status TEXT NOT NULL DEFAULT 'pending',
     -- Older rows read as combined; unknown terms have no split parts.
-    kind TEXT NOT NULL DEFAULT 'combined'
+    kind TEXT NOT NULL DEFAULT 'combined',
+    -- Per-component outcomes of an approved split review. Older rows read as empty.
+    component_decisions_json TEXT NOT NULL DEFAULT '[]'
 );
 
 -- Records that the one-time move of genre normalization out of the general
@@ -2463,6 +2485,12 @@ CREATE TABLE IF NOT EXISTS personal_genre_classification_history (
         // signature prefix and never invent split parts.
         await AddColumnIfMissingAsync(connection, "personal_genre_composite_proposal", "kind",
             "TEXT NOT NULL DEFAULT 'combined'", cancellationToken);
+        // Additive review state. A NULL separators column is the never-configured
+        // state; an empty decision list is a row decided before this column existed.
+        await AddColumnIfMissingAsync(connection, "personal_genre_settings", "composite_separators_json",
+            "TEXT", cancellationToken);
+        await AddColumnIfMissingAsync(connection, "personal_genre_composite_proposal", "component_decisions_json",
+            "TEXT NOT NULL DEFAULT '[]'", cancellationToken);
 
         // Very old build databases can be missing columns that later reads treat as
         // present. Add them here so opening such a database cannot fail the decision
@@ -3012,7 +3040,8 @@ LIMIT 1;
         var connection = scope?.Connection ?? ownedConnection!;
         var sql = """
             SELECT signature, raw_value, parts_json, source_values_json, occurrences,
-                   fields_json, first_seen_utc, last_seen_utc, status, kind
+                   fields_json, first_seen_utc, last_seen_utc, status, kind,
+                   component_decisions_json
             FROM personal_genre_composite_proposal
             """ + (status is null ? " ORDER BY raw_value;" : " WHERE status = @status ORDER BY raw_value;");
         await using var command = new SqliteCommand(sql, connection, scope?.Transaction);
@@ -3035,7 +3064,8 @@ LIMIT 1;
                 reader.IsDBNull(7) ? null : DateTimeOffset.TryParse(reader.GetString(7), out var last) ? last : null,
                 reader.GetString(8),
                 reader.IsDBNull(3) ? null : ParseStringList(reader.GetString(3)),
-                reader.IsDBNull(9) ? "combined" : reader.GetString(9)));
+                reader.IsDBNull(9) ? "combined" : reader.GetString(9),
+                reader.IsDBNull(10) ? null : ParseComponentDecisions(reader.GetString(10))));
         }
 
         return results;
@@ -3087,9 +3117,9 @@ LIMIT 1;
         await using var command = new SqliteCommand(
             """
             INSERT INTO personal_genre_composite_proposal
-                (signature, raw_value, parts_json, source_values_json, occurrences, fields_json, first_seen_utc, last_seen_utc, status, kind)
+                (signature, raw_value, parts_json, source_values_json, occurrences, fields_json, first_seen_utc, last_seen_utc, status, kind, component_decisions_json)
             VALUES
-                (@signature, @rawValue, @partsJson, @sourceValuesJson, @occurrences, @fieldsJson, @now, @now, @status, @kind)
+                (@signature, @rawValue, @partsJson, @sourceValuesJson, @occurrences, @fieldsJson, @now, @now, @status, @kind, @decisionsJson)
             ON CONFLICT(signature) DO UPDATE SET
                 occurrences = personal_genre_composite_proposal.occurrences + @occurrences,
                 source_values_json = excluded.source_values_json,
@@ -3107,6 +3137,9 @@ LIMIT 1;
         command.Parameters.AddWithValue("now", now);
         command.Parameters.AddWithValue("kind", string.IsNullOrWhiteSpace(proposal.Kind)
             ? "combined" : proposal.Kind);
+        // An observation never rewrites a decision already recorded for the row.
+        command.Parameters.AddWithValue("decisionsJson",
+            JsonSerializer.Serialize(proposal.ComponentDecisions ?? []));
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
@@ -3152,6 +3185,53 @@ LIMIT 1;
         command.Parameters.AddWithValue("now", DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture));
         command.Parameters.AddWithValue("signature", signature);
         return await command.ExecuteNonQueryAsync(cancellationToken) > 0;
+    }
+
+    /// <summary>
+    /// Records the outcome of a component review together with the proposal status,
+    /// in the caller's write scope. The row must still be pending, so a concurrent
+    /// tab cannot overwrite a decision already made.
+    /// </summary>
+    public async Task<bool> SetCompositeProposalOutcomeAsync(
+        string signature,
+        string status,
+        IReadOnlyList<PersonalGenreComponentDecision> decisions,
+        CancellationToken cancellationToken = default,
+        WriteScope? scope = null)
+    {
+        if (status is not ("accepted" or "kept" or "ignored" or "blocked"))
+        {
+            return false;
+        }
+
+        await EnsureSchemaAsync(cancellationToken);
+        await using var ownedConnection = scope is null ? await OpenAsync(cancellationToken) : null;
+        var connection = scope?.Connection ?? ownedConnection!;
+        await using var command = new SqliteCommand(
+            """
+            UPDATE personal_genre_composite_proposal
+            SET status = @status, component_decisions_json = @decisions, last_seen_utc = @now
+            WHERE signature = @signature AND status = 'pending';
+            """,
+            connection, scope?.Transaction);
+        command.Parameters.AddWithValue("status", status);
+        command.Parameters.AddWithValue("decisions", JsonSerializer.Serialize(decisions));
+        command.Parameters.AddWithValue("now", DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture));
+        command.Parameters.AddWithValue("signature", signature);
+        return await command.ExecuteNonQueryAsync(cancellationToken) > 0;
+    }
+
+    private static IReadOnlyList<PersonalGenreComponentDecision> ParseComponentDecisions(string json)
+    {
+        try
+        {
+            return JsonSerializer.Deserialize<List<PersonalGenreComponentDecision>>(
+                json, new JsonSerializerOptions(JsonSerializerDefaults.Web)) ?? [];
+        }
+        catch (JsonException)
+        {
+            return [];
+        }
     }
 
     /// <summary>

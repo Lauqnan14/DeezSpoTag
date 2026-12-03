@@ -2,6 +2,11 @@ namespace DeezSpoTag.Services.Download.Amazon;
 
 public interface IAmazonDownloadService
 {
+    Task<DeezSpoTag.Services.Download.Shared.ZarzSessionStatus> GetPublicDownloadSessionStatusAsync(
+        CancellationToken cancellationToken)
+        => Task.FromResult(new DeezSpoTag.Services.Download.Shared.ZarzSessionStatus(
+            false, "missing", null, DateTimeOffset.UtcNow));
+
     Task<bool> HasPublicDownloadSessionAsync(CancellationToken cancellationToken);
     Task<bool> PeekPublicDownloadSessionAsync(CancellationToken cancellationToken);
     Task<string?> BeginPublicDownloadVerificationAsync(

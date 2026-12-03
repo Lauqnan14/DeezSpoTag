@@ -229,6 +229,14 @@ public sealed class AmazonDownloadService : IAmazonDownloadService
         Stopwatch stopwatch,
         CancellationTokenSource resolutionDeadline)
     {
+        if (await _publicProviderRegistry.IsCoolingDownAsync(providerId, state.CancellationToken).ConfigureAwait(false))
+        {
+            return new AmazonProviderDownloadResult(
+                false, string.Empty,
+                new InvalidOperationException("Amazon provider is cooling down until its advertised retry time."),
+                state.Asin);
+        }
+
         try
         {
             return await DownloadFromProviderAsync(state, providerId, stopwatch, resolutionDeadline)
@@ -341,12 +349,22 @@ public sealed class AmazonDownloadService : IAmazonDownloadService
         stopwatch.Stop();
         if (!response.IsSuccessStatusCode)
         {
-            var category = IsTerminalTrackNotFound(response.StatusCode, body)
-                ? "offline"
-                : ClassifyDownloadFailure(response.StatusCode);
-            await _publicProviderRegistry.RecordFailureAsync(
-                    providerId, category, stopwatch.ElapsedMilliseconds, state.CancellationToken)
-                .ConfigureAwait(false);
+            if (!IsTerminalTrackNotFound(response.StatusCode, body))
+            {
+                // A recording/tier answer is not a gateway outage: leave provider health alone.
+                var decision = ZarzSignedSessionContract.ClassifyProviderFailure(
+                    new HttpRequestException(
+                        ZarzSessionClient.BuildFailure("Amazon download API", response, body),
+                        null, response.StatusCode),
+                    DateTimeOffset.UtcNow);
+                if (decision.HealthCategory is not null)
+                {
+                    await _publicProviderRegistry.RecordFailureAsync(
+                            providerId, decision.FailureClass, stopwatch.ElapsedMilliseconds,
+                            decision.RetryAtUtc, state.CancellationToken)
+                        .ConfigureAwait(false);
+                }
+            }
             var failure = new HttpRequestException(
                 ZarzSessionClient.BuildFailure("Amazon download API", response, body), null, response.StatusCode);
             FallbackFailureClassifier.AttachProviderErrorContract(failure, body);
@@ -488,6 +506,9 @@ public sealed class AmazonDownloadService : IAmazonDownloadService
                 new Dictionary<string, string> { ["X-Zarz-Ticket"] = ticket }, token),
             cancellationToken);
     }
+
+    public Task<ZarzSessionStatus> GetPublicDownloadSessionStatusAsync(CancellationToken cancellationToken)
+        => _zarz.GetStatusAsync(cancellationToken);
 
     public Task<bool> HasPublicDownloadSessionAsync(CancellationToken cancellationToken)
         => _zarz.HasUsableSessionAsync(cancellationToken);

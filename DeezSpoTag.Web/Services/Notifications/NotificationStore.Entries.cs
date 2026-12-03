@@ -1,3 +1,4 @@
+using System.Text.Json;
 using Microsoft.Data.Sqlite;
 
 namespace DeezSpoTag.Web.Services.Notifications;
@@ -7,7 +8,8 @@ public sealed partial class NotificationStore
     private const string EntryColumns = """
         id, kind, dedupe_key, severity, title, body, entity_type, entity_id, link,
         occurrence_count, created_utc, last_seen_utc, read_utc, dismissed_utc, resolved_utc,
-        manually_resolved, webhook_pending, webhook_attempts, webhook_next_attempt_utc, webhook_delivered_utc
+        manually_resolved, webhook_pending, webhook_attempts, webhook_next_attempt_utc, webhook_delivered_utc,
+        source_items_json
         """;
 
     public Task<IReadOnlyList<NotificationEntry>> GetAsync(bool unreadOnly = false, int limit = 100)
@@ -99,11 +101,28 @@ public sealed partial class NotificationStore
             WebhookPending = reader.GetInt64(16) != 0,
             WebhookAttempts = reader.GetInt32(17),
             WebhookNextAttemptUtc = ParseNullable(reader.GetValue(18)),
-            WebhookDeliveredUtc = ParseNullable(reader.GetValue(19))
+            WebhookDeliveredUtc = ParseNullable(reader.GetValue(19)),
+            SourceItems = ReadSourceItems(reader.IsDBNull(20) ? null : reader.GetString(20))
         };
 
     private static string? NullableString(SqliteDataReader reader, int index)
         => reader.IsDBNull(index) ? null : reader.GetString(index);
+
+    private static IReadOnlyList<NotificationIncidentSnapshot>? ReadSourceItems(string? json)
+    {
+        if (string.IsNullOrWhiteSpace(json)) return null;
+        try
+        {
+            return JsonSerializer.Deserialize<List<NotificationIncidentSnapshot>>(json);
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
+    internal static string? SerializeSourceItems(IReadOnlyList<NotificationIncidentSnapshot>? items)
+        => items is { Count: > 0 } ? JsonSerializer.Serialize(items) : null;
 
     private static int CountUnread(IEnumerable<NotificationEntry> entries, NotificationPreferences preferences)
         => entries.Count(entry =>
@@ -121,7 +140,8 @@ public sealed partial class NotificationStore
             INSERT OR REPLACE INTO notification_entries ({EntryColumns})
             VALUES (@id, @kind, @dedupeKey, @severity, @title, @body, @entityType, @entityId, @link,
                     @occurrenceCount, @createdUtc, @lastSeenUtc, @readUtc, @dismissedUtc, @resolvedUtc,
-                    @manuallyResolved, @webhookPending, @webhookAttempts, @webhookNextAttemptUtc, @webhookDeliveredUtc);
+                    @manuallyResolved, @webhookPending, @webhookAttempts, @webhookNextAttemptUtc, @webhookDeliveredUtc,
+                    @sourceItems);
             """;
         command.Parameters.AddWithValue("@id", entry.Id);
         command.Parameters.AddWithValue("@kind", entry.Kind);
@@ -143,6 +163,7 @@ public sealed partial class NotificationStore
         command.Parameters.AddWithValue("@webhookAttempts", entry.WebhookAttempts);
         command.Parameters.AddWithValue("@webhookNextAttemptUtc", (object?)FormatNullable(entry.WebhookNextAttemptUtc) ?? DBNull.Value);
         command.Parameters.AddWithValue("@webhookDeliveredUtc", (object?)FormatNullable(entry.WebhookDeliveredUtc) ?? DBNull.Value);
+        command.Parameters.AddWithValue("@sourceItems", (object?)SerializeSourceItems(entry.SourceItems) ?? DBNull.Value);
         await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
     }
 
@@ -221,6 +242,29 @@ public sealed partial class NotificationStore
                     continue;
                 }
 
+                // Recoveries are useful only after a warning was accepted. An attempted,
+                // rejected, cancelled or still-waiting warning must not create a recovery.
+                if (!manuallyResolved && entry.Kind is NotificationKinds.VerificationRequired or NotificationKinds.ProviderUnhealthy)
+                {
+                    await using var sent = connection.CreateCommand();
+                    sent.Transaction = transaction;
+                    sent.CommandText = """
+                        SELECT NOT EXISTS (
+                            SELECT 1 FROM notification_deliveries d
+                            JOIN notification_entries warning ON warning.id = d.entry_id
+                            WHERE d.delivered_utc IS NOT NULL AND (
+                                d.entry_id = @id OR (
+                                    warning.entity_type = 'public-api' AND EXISTS (
+                                        SELECT 1 FROM json_each(warning.source_items_json) source
+                                        WHERE json_extract(source.value, '$.IncidentId') = @id
+                                    )
+                                )
+                            )
+                        );
+                        """;
+                    sent.Parameters.AddWithValue("@id", entry.Id);
+                    suppressRecovery |= Convert.ToInt64(await sent.ExecuteScalarAsync()) != 0;
+                }
                 var cancelled = 0;
                 if (!manuallyResolved && entry.Kind == NotificationKinds.VerificationRequired)
                 {
@@ -272,7 +316,8 @@ public sealed partial class NotificationStore
 
     private async Task<AddResult> AddOrCoalesceCoreAsync(
         SqliteConnection connection, SqliteTransaction transaction, NotificationRequest request,
-        int retentionDays, bool webhookRequested, NotificationPreferences preferences)
+        int retentionDays, bool webhookRequested, NotificationPreferences preferences,
+        string? protectedDestination = null, BoundDestination? savedDestination = null)
         {
             var entries = await ReadEntriesAsync(connection, CancellationToken.None, transaction).ConfigureAwait(false);
             var dedupeKey = string.IsNullOrWhiteSpace(request.DedupeKey)
@@ -325,7 +370,8 @@ public sealed partial class NotificationStore
                     OccurrenceCount = existing.OccurrenceCount + 1,
                     LastSeenUtc = now,
                     WebhookPending = existing.WebhookPending || enqueue,
-                    WebhookNextAttemptUtc = enqueue ? now : existing.WebhookNextAttemptUtc
+                    WebhookNextAttemptUtc = enqueue ? now : existing.WebhookNextAttemptUtc,
+                    SourceItems = request.SourceItems ?? existing.SourceItems
                 };
                 entries[entries.FindIndex(entry => entry.Id == existing.Id)] = result;
             }
@@ -342,6 +388,7 @@ public sealed partial class NotificationStore
                     EntityType = request.EntityType,
                     EntityId = request.EntityId,
                     Link = request.Link,
+                    SourceItems = request.SourceItems,
                     CreatedUtc = now,
                     LastSeenUtc = now,
                     WebhookPending = webhookRequested,
@@ -367,7 +414,8 @@ public sealed partial class NotificationStore
 
             if (webhookRequested && result.WebhookPending && !result.WebhookDeliveredUtc.HasValue)
             {
-                await EnsureDeliveryAsync(connection, result, preferences, now, CancellationToken.None, transaction).ConfigureAwait(false);
+                await EnsureDeliveryAsync(connection, result, preferences, now, CancellationToken.None, transaction,
+                    protectedDestination: protectedDestination, savedDestination: savedDestination).ConfigureAwait(false);
             }
 
             return new AddResult(result, isNewIncident, unreadCount);

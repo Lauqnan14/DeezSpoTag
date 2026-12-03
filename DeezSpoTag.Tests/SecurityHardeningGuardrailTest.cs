@@ -174,11 +174,14 @@ public sealed class SecurityHardeningGuardrailTest
     ///         <item>LibraryConfigStore.cs - synchronous compatibility shims over async store methods, kept for callers not yet migrated.</item>
     ///         <item>ShazamRecognitionService.cs - a ported recognizer and one discovery lookup on a synchronous entry point.</item>
     ///         <item>SoulseekConnectionService.cs - a lock deliberately held across a region, never across the network call.</item>
-    ///         <item>The remaining four are tests reading a value their own synchronous assertion needs.</item>
+    ///         <item>The remaining entries are tests reading a value their own synchronous setup needs.</item>
     ///         <item>AmazonAcquisitionRootCauseTest.cs - builds a synchronous reflection argument for a non-async helper.</item>
     ///         <item>LibraryAlbumMergeTest.cs - synchronous journal and sqlite setup helpers for xUnit facts.</item>
     ///         <item>QueueArtworkRetentionTest.cs - synchronous repository setup helpers returning seeded queue rows.</item>
     ///         <item>SpotifyHomeFeedMvcActivationTest.cs - reads a buffered response body inside a synchronous assertion helper.</item>
+    ///         <item>PublicApiSessionStatusControllerTest.cs - xUnit constructor serializes a DEEZSPOTAG_DATA_DIR override with a gate; constructors cannot await.</item>
+    ///         <item>ZarzPublicApiParityTest.cs - same synchronous environment gate in an xUnit constructor.</item>
+    ///         <item>ZarzSignedSessionCoordinatorTest.cs - same synchronous environment gate in an xUnit constructor.</item>
     ///     </list>
     ///     A new entry should come with its reason here rather than being added silently, and anything
     ///     not listed must be made async.
@@ -189,11 +192,14 @@ public sealed class SecurityHardeningGuardrailTest
         "AmazonAcquisitionRootCauseTest.cs",
         "LibraryAlbumMergeTest.cs",
         "LibraryConfigStore.cs",
+        "PublicApiSessionStatusControllerTest.cs",
         "QueueArtworkRetentionTest.cs",
         "ShazamRecognitionService.cs",
         "SoulseekConnectionService.cs",
         "SoulseekConnectionServiceTest.cs",
-        "SpotifyHomeFeedMvcActivationTest.cs"
+        "SpotifyHomeFeedMvcActivationTest.cs",
+        "ZarzPublicApiParityTest.cs",
+        "ZarzSignedSessionCoordinatorTest.cs"
     };
 
     /// <summary>

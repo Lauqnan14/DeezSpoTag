@@ -28,7 +28,10 @@ different API.
    | Session ID | The ID of the connected WhatsApp session in OpenWA. |
    | Chat ID | The exact recipient or group ID supplied by OpenWA. |
    | API key | Your OpenWA API key. |
-   | Public application URL | Your DeezSpoTag address, such as `https://music.example.com`, reachable from the device receiving the message. |
+
+   No DeezSpoTag address is required. OpenWA only needs its own reachable base URL,
+   session, recipient, API key and enabled notification channels. An existing internal
+   connection is enough; DeezSpoTag does not send an application URL to WhatsApp.
 
 4. Enable **Outbound** for each event you want on WhatsApp. **In-app** is a separate
    choice for the app's notification area.
@@ -82,8 +85,12 @@ installed in your OpenWA instance.
 
 ## How grouped messages work
 
-- **Public APIs:** similar problems are grouped into five-second windows. Recovery
-  events form separate groups.
+- **Public APIs:** related offline and verification warnings wait for a 60-second
+  grouping window. Recoveries use a separate five-second window. Only the grouped
+  messages go outbound; individual incidents remain in the app. Waiting groups
+  survive app restarts. A recovery is sent at most once per resolved incident,
+  only after its warning was accepted. Recoveries without a linked warning, or
+  for a provider that has gone offline again, are omitted.
 - **Downloads:** final failures are summarised after the whole download workload
   drains, including active processing and pending retries. Individual failure
   records can still appear in the app without producing individual outbound messages.
@@ -113,8 +120,7 @@ DeezSpoTag — Enhancement batch 2 of 6: 2 genre/style values need review
 • Kenyan Urban Mix — unrecognised value awaiting classification (Genre)
 • Afro Soul / R&B — combined value awaiting review (Style)
 
-Open Genre Intelligence to review:
-https://music.example.com/AutoTag?tab=autotag-genre-intelligence-panel
+Review these values in DeezSpoTag → Genre Intelligence.
 ```
 
 This counts distinct flagged values, not the number of files. A value can be
@@ -122,9 +128,9 @@ encountered in several files. The message asks for review; it does not approve a
 classification or change tags on your behalf. Findings reviewed before delayed
 delivery are rechecked so resolved findings are not sent as outstanding work.
 
-**Genre WhatsApp messages require Public application URL.** Without it, an enabled
-in-app genre notification can still link to the review page, but outbound genre
-delivery is withheld because the recipient needs a usable absolute link.
+Genre/style WhatsApp messages carry the findings themselves and the plain review
+instruction above. No application URL is needed to send them; the in-app notification
+keeps its relative link to Genre Intelligence for review inside DeezSpoTag.
 
 ### Download failures after the workload finishes
 
@@ -188,8 +194,7 @@ template.
 4. Check quiet hours and the delivery state in the app's notification area.
 5. Confirm the exact template name exists in the configured OpenWA session with
    `{{title}}` and `{{body}}` intact.
-6. For genre/style messages, check Public application URL and whether the findings
-   are still pending review.
+6. For genre/style messages, check whether the findings are still pending review.
 
 Provider acceptance does not prove that WhatsApp delivered a message to the
 recipient. Check the recipient device before treating an end-to-end test as complete.

@@ -141,6 +141,19 @@ public sealed class ShazamMatcher
         };
     }
 
+    internal static bool IsCompatibleWithSource(AutoTagAudioInfo source, ShazamRecognitionInfo recognized,
+        AutoTagMatchingConfig matching, ShazamMatchConfig config)
+    {
+        if (!recognized.HasCoreMetadata
+            || !TrackTitleMatcher.HasCompatibleTitleIdentity(source.Title, recognized.Title)) return false;
+        var strictness = Math.Clamp(matching.Strictness, 0d, 1d);
+        return PassesQualityGuards(ComputeTitleSimilarity(source.Title, recognized.Title),
+            ComputeArtistSimilarity(source, recognized), ComputeDurationDiffSeconds(source.DurationSeconds, recognized.DurationMs),
+            Math.Max(NormalizeThreshold(config.MinTitleSimilarity), strictness * 0.9d),
+            Math.Max(NormalizeThreshold(config.MinArtistSimilarity), strictness * 0.65d),
+            config.MaxDurationDeltaSeconds, trustSourceIdentity: true);
+    }
+
     private static void AddFingerprintAuditFields(
         AutoTagTrack track,
         double titleSimilarity,

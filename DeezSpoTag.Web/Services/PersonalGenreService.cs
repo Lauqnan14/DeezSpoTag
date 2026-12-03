@@ -37,8 +37,12 @@ public sealed class PersonalGenreService
     /// Version 5 identifies the library whose track and scope ids a lock refers
     /// to. Locks from another library are skipped instead of being attached to
     /// unrelated records.
+    ///
+    /// Version 6 adds the optional configured split separators on settings and
+    /// the recorded per-component outcomes on composite proposals. Both lists
+    /// are additive, so older exports still import unchanged.
     /// </summary>
-    private const int ConfigurationSchemaVersion = 5;
+    private const int ConfigurationSchemaVersion = 6;
 
     private const int SupportedConfigurationSchemaVersion = 1;
 
@@ -96,6 +100,227 @@ public sealed class PersonalGenreService
         string? status = null,
         CancellationToken cancellationToken = default)
         => _store.GetCompositeProposalsAsync(status, cancellationToken);
+
+    /// <summary>
+    /// Computes the review components for pending proposals. The analysis is always
+    /// done from the stored raw value, so a previously recorded Unknown row such as
+    /// World/African/Bongo-Flava becomes reviewable without rewriting old data.
+    /// </summary>
+    public async Task<IReadOnlyList<PersonalGenreSplitReview>> GetSplitReviewsAsync(
+        IReadOnlyList<PersonalGenreCompositeProposal> proposals,
+        CancellationToken cancellationToken = default)
+    {
+        var settings = await _store.GetSettingsAsync(cancellationToken);
+        var catalog = new PersonalGenreCatalog(
+            await _store.GetCustomTaxaAsync(cancellationToken), settings.TermEdits);
+        var normalization = GenreNormalizationSnapshot.Create(settings, catalog);
+        var separators = ConfiguredSeparators(settings);
+
+        var reviews = new List<PersonalGenreSplitReview>(proposals.Count);
+        foreach (var proposal in proposals)
+        {
+            var suggested = GenreCompositeDetector.TrySplitForReview(
+                proposal.RawValue, catalog, normalization, separators, out var components);
+            reviews.Add(new PersonalGenreSplitReview(
+                proposal.Signature, proposal.RawValue, components, suggested));
+        }
+        return reviews;
+    }
+
+    /// <summary>
+    /// Applies every component decision of an approved split in one write scope.
+    /// A component that is missing, duplicated or invalid rejects the whole review;
+    /// nothing is committed until all writes and the proposal outcome succeed.
+    /// </summary>
+    public async Task<bool> ApplySplitDecisionsAsync(
+        string signature,
+        IReadOnlyList<PersonalGenreComponentDecision> decisions,
+        string? expectedRevision = null,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(signature))
+        {
+            return false;
+        }
+        if (decisions is null || decisions.Count == 0)
+        {
+            throw new ArgumentException("Every component needs a decision.", nameof(decisions));
+        }
+
+        await using var scope = await _store.BeginWriteScopeAsync(cancellationToken);
+        if (expectedRevision is not null)
+        {
+            var current = await _store.GetSettingsRevisionAsync(cancellationToken, scope);
+            if (!string.Equals(current, expectedRevision, StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException(
+                    "Personal Genre settings changed in another tab or host. Reload before saving.");
+            }
+        }
+
+        var proposal = (await _store.GetCompositeProposalsAsync("pending", cancellationToken, scope))
+            .SingleOrDefault(item => string.Equals(item.Signature, signature, StringComparison.Ordinal));
+        if (proposal is null)
+        {
+            return false;
+        }
+
+        var settings = await _store.GetSettingsAsync(cancellationToken, scope);
+        var custom = await _store.GetCustomTaxaAsync(cancellationToken, scope);
+        var catalog = new PersonalGenreCatalog(custom, settings.TermEdits);
+        var normalization = GenreNormalizationSnapshot.Create(settings, catalog);
+        if (!GenreCompositeDetector.TrySplitForReview(
+                proposal.RawValue, catalog, normalization, ConfiguredSeparators(settings), out var components))
+        {
+            throw new ArgumentException("This value is no longer offered for a split review.");
+        }
+        if (decisions.Count != components.Count)
+        {
+            throw new ArgumentException("Every component needs exactly one decision.");
+        }
+
+        var parts = new List<string>();
+        var newTaxa = new List<PersonalGenreTaxon>();
+        var newConsolidations = new List<PersonalGenreConsolidation>();
+        var mappedKeys = new HashSet<string>(StringComparer.Ordinal);
+        var blocked = settings.EffectiveBlockList.ToList();
+        var knownBlocked = blocked.Select(GenreTagAliasNormalizer.ToLookupKey)
+            .ToHashSet(StringComparer.Ordinal);
+
+        for (var index = 0; index < components.Count; index++)
+        {
+            var component = components[index];
+            var decision = decisions[index];
+            if (!string.Equals(decision.Raw, component.Raw, StringComparison.Ordinal))
+            {
+                throw new ArgumentException("Component decisions must follow the observed order.");
+            }
+
+            switch (decision.Action)
+            {
+                case PersonalGenreComponentDecision.UseIdentity:
+                    if (!component.Resolved || !catalog.TryGetById(component.TaxonId!, out var identity)
+                        || identity.Kind is not (PersonalGenreTaxonKind.Genre or PersonalGenreTaxonKind.Style))
+                    {
+                        throw new ArgumentException("Component '" + component.Raw + "' has no recognized identity.");
+                    }
+                    parts.Add(identity.Name);
+                    break;
+
+                case PersonalGenreComponentDecision.Map:
+                    if (string.IsNullOrWhiteSpace(decision.TargetTaxonId)
+                        || !catalog.TryGetById(decision.TargetTaxonId, out var target)
+                        || target.Kind is not (PersonalGenreTaxonKind.Genre or PersonalGenreTaxonKind.Style))
+                    {
+                        throw new ArgumentException("Component '" + component.Raw + "' has an unknown mapping target.");
+                    }
+                    newConsolidations.Add(new PersonalGenreConsolidation(
+                        component.Raw, target.Id, target.Name));
+                    mappedKeys.Add(GenreTagAliasNormalizer.ToLookupKey(component.Raw));
+                    parts.Add(target.Name);
+                    break;
+
+                case PersonalGenreComponentDecision.Add:
+                    var name = decision.Name?.Trim();
+                    if (string.IsNullOrWhiteSpace(name))
+                    {
+                        throw new ArgumentException("Added term '" + component.Raw + "' needs an Original name.");
+                    }
+                    if (!Enum.TryParse<PersonalGenreTaxonKind>(decision.Kind, ignoreCase: true, out var kind)
+                        || kind is not (PersonalGenreTaxonKind.Genre or PersonalGenreTaxonKind.Style))
+                    {
+                        throw new ArgumentException("Added term '" + name + "' must be a Genre or a Style.");
+                    }
+                    var key = GenreTagAliasNormalizer.ToLookupKey(name);
+                    var id = string.IsNullOrWhiteSpace(decision.TargetTaxonId)
+                        ? "custom-" + (string.IsNullOrWhiteSpace(key) ? "term" : key)
+                        : decision.TargetTaxonId.Trim();
+                    if (catalog.TryGetById(id, out _)
+                        || newTaxa.Any(taxon => string.Equals(taxon.Id, id, StringComparison.OrdinalIgnoreCase))
+                        || custom.Any(taxon => string.Equals(taxon.Name, name, StringComparison.OrdinalIgnoreCase))
+                        || newTaxa.Any(taxon => string.Equals(taxon.Name, name, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        throw new ArgumentException("That label or ID already exists in the vocabulary.");
+                    }
+                    newTaxa.Add(new PersonalGenreTaxon(
+                        id,
+                        name,
+                        kind,
+                        decision.ParentIds ?? [],
+                        Aliases: decision.Aliases ?? [],
+                        Regions: decision.Regions ?? []));
+                    parts.Add(name);
+                    break;
+
+                case PersonalGenreComponentDecision.Block:
+                    var blockKey = GenreTagAliasNormalizer.ToLookupKey(component.Raw);
+                    if (blockKey.Length > 0 && knownBlocked.Add(blockKey))
+                    {
+                        blocked.Add(component.Raw);
+                    }
+                    break;
+
+                default:
+                    throw new ArgumentException("Unknown component decision '" + decision.Action + "'.");
+            }
+        }
+
+        foreach (var taxon in newTaxa)
+        {
+            await _store.UpsertCustomTaxonAsync(taxon, cancellationToken, scope);
+        }
+
+        var sources = (proposal.SourceValues ?? [proposal.RawValue])
+            .Concat([proposal.RawValue])
+            .Where(value => !string.IsNullOrWhiteSpace(value))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+        var sourceKeys = sources.Select(GenreTagAliasNormalizer.ToLookupKey)
+            .ToHashSet(StringComparer.Ordinal);
+        var splitRules = (settings.SplitRules ?? [])
+            .Where(rule => !sourceKeys.Contains(GenreTagAliasNormalizer.ToLookupKey(rule.SourceValue)))
+            .ToList();
+        // An all-blocked review records the decision but writes no split rule: an
+        // empty rule would be meaningless, and no component was silently dropped.
+        if (parts.Count > 0)
+        {
+            splitRules.AddRange(sources.Select(source =>
+                new PersonalGenreSplitRule(source, parts.ToArray(), Enabled: true)));
+        }
+
+        var consolidations = (settings.Consolidations ?? [])
+            .Where(item => !mappedKeys.Contains(GenreTagAliasNormalizer.ToLookupKey(item.SourceValue)))
+            .Concat(newConsolidations)
+            .ToArray();
+
+        await _store.SaveSettingsAsync(
+            settings with
+            {
+                SplitRules = splitRules,
+                Consolidations = consolidations,
+                GenreTagBlockList = blocked
+            },
+            cancellationToken, scope, expectedRevision, isInternalSave: true);
+
+        if (!await _store.SetCompositeProposalOutcomeAsync(
+                signature, "accepted", decisions, cancellationToken, scope))
+        {
+            return false;
+        }
+
+        _beforeCommitFailure?.Invoke();
+        await scope.CommitAsync(cancellationToken);
+        await RefreshNormalizationAsync(cancellationToken);
+        return true;
+    }
+
+    private static IReadOnlyList<char> ConfiguredSeparators(PersonalGenreSettings settings)
+        => settings.EffectiveCompositeSeparators
+            .Where(value => !string.IsNullOrWhiteSpace(value))
+            .Select(value => value.Trim()[0])
+            .Where(value => PersonalGenreSettings.AllowedCompositeSeparators.Contains(value.ToString()))
+            .Distinct()
+            .ToArray();
 
     /// <summary>
     /// Approves a composite split. Every observed separator variant becomes a

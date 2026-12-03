@@ -106,9 +106,8 @@ public sealed class WatchlistPublicApiReadinessService
 
     private async Task<bool> HasUsableAmazonProviderAsync(CancellationToken cancellationToken)
     {
-        var providers = (await _amazonProviders.CheckEnabledProvidersAsync(cancellationToken))
-            .Where(static provider => provider.Enabled
-                                      && string.Equals(provider.Status, "online", StringComparison.OrdinalIgnoreCase))
+        var providers = (await _amazonProviders.GetProvidersAsync(cancellationToken))
+            .Where(static provider => provider.Enabled)
             .ToArray();
         if (providers.Length == 0)
         {
@@ -116,21 +115,18 @@ public sealed class WatchlistPublicApiReadinessService
         }
 
         var requiresVerification = providers.Any(static provider => provider.RequiresVerification);
-        var sessionValid = requiresVerification
-                           && await _amazonDownloads.HasPublicDownloadSessionAsync(cancellationToken);
-        await NotifyVerificationRequired("Amazon Music", "amazon", requiresVerification, sessionValid);
-        return providers.Any(provider => IsProviderUsable(
-            provider.Enabled,
-            provider.Status,
-            provider.RequiresVerification,
-            sessionValid));
+        var status = await _amazonDownloads.GetPublicDownloadSessionStatusAsync(cancellationToken);
+        var eligible = providers.Any(provider => DeezSpoTag.Services.Download.Shared.ZarzSignedSessionContract
+            .IsPublicRouteEligible(provider.Enabled, provider.RequiresVerification,
+                status.Authenticated, provider.CooldownUntil, DateTimeOffset.UtcNow));
+        await NotifyVerificationRequired("Amazon Music", "amazon", requiresVerification, status.Authenticated);
+        return eligible;
     }
 
     private async Task<bool> HasUsableQobuzProviderAsync(CancellationToken cancellationToken)
     {
-        var providers = (await _qobuzProviders.CheckEnabledProvidersAsync(cancellationToken))
-            .Where(static provider => provider.Enabled
-                                      && string.Equals(provider.Status, "online", StringComparison.OrdinalIgnoreCase))
+        var providers = (await _qobuzProviders.GetProvidersAsync(cancellationToken))
+            .Where(static provider => provider.Enabled)
             .ToArray();
         if (providers.Length == 0)
         {
@@ -138,21 +134,18 @@ public sealed class WatchlistPublicApiReadinessService
         }
 
         var requiresVerification = providers.Any(static provider => provider.RequiresVerification);
-        var sessionValid = requiresVerification
-                           && await _qobuzDownloads.HasPublicDownloadSessionAsync(cancellationToken);
-        await NotifyVerificationRequired("Qobuz", "qobuz", requiresVerification, sessionValid);
-        return providers.Any(provider => IsProviderUsable(
-            provider.Enabled,
-            provider.Status,
-            provider.RequiresVerification,
-            sessionValid));
+        var status = await _qobuzDownloads.GetPublicDownloadSessionStatusAsync(cancellationToken);
+        var eligible = providers.Any(provider => DeezSpoTag.Services.Download.Shared.ZarzSignedSessionContract
+            .IsPublicRouteEligible(provider.Enabled, provider.RequiresVerification,
+                status.Authenticated, provider.CooldownUntil, DateTimeOffset.UtcNow));
+        await NotifyVerificationRequired("Qobuz", "qobuz", requiresVerification, status.Authenticated);
+        return eligible;
     }
 
     private async Task<bool> HasUsableTidalProviderAsync(CancellationToken cancellationToken)
     {
-        var providers = (await _tidalProviders.CheckEnabledProvidersAsync(cancellationToken))
-            .Where(static provider => provider.Enabled
-                                      && string.Equals(provider.Status, "online", StringComparison.OrdinalIgnoreCase))
+        var providers = (await _tidalProviders.GetProvidersAsync(cancellationToken))
+            .Where(static provider => provider.Enabled)
             .ToArray();
         if (providers.Length == 0)
         {
@@ -160,14 +153,12 @@ public sealed class WatchlistPublicApiReadinessService
         }
 
         var requiresVerification = providers.Any(static provider => provider.RequiresVerification);
-        var sessionValid = requiresVerification
-                           && await _tidalDownloads.HasPublicDownloadSessionAsync(cancellationToken);
-        await NotifyVerificationRequired("Tidal", "tidal", requiresVerification, sessionValid);
-        return providers.Any(provider => IsProviderUsable(
-            provider.Enabled,
-            provider.Status,
-            provider.RequiresVerification,
-            sessionValid));
+        var status = await _tidalDownloads.GetPublicDownloadSessionStatusAsync(cancellationToken);
+        var eligible = providers.Any(provider => DeezSpoTag.Services.Download.Shared.ZarzSignedSessionContract
+            .IsPublicRouteEligible(provider.Enabled, provider.RequiresVerification,
+                status.Authenticated, provider.CooldownUntil, DateTimeOffset.UtcNow));
+        await NotifyVerificationRequired("Tidal", "tidal", requiresVerification, status.Authenticated);
+        return eligible;
     }
 
     private readonly DeezSpoTag.Services.Download.Shared.Models.INotificationSink _notifications;
@@ -202,7 +193,5 @@ public sealed class WatchlistPublicApiReadinessService
         string? healthStatus,
         bool requiresVerification,
         bool verificationValid)
-        => enabled
-           && string.Equals(healthStatus, "online", StringComparison.OrdinalIgnoreCase)
-           && (!requiresVerification || verificationValid);
+        => enabled && (!requiresVerification || verificationValid);
 }

@@ -23,6 +23,9 @@ namespace DeezSpoTag.Services.Download.Qobuz;
 
 public interface IQobuzDownloadService
 {
+    Task<ZarzSessionStatus> GetPublicDownloadSessionStatusAsync(CancellationToken cancellationToken)
+        => Task.FromResult(new ZarzSessionStatus(false, "missing", null, DateTimeOffset.UtcNow));
+
     Task<bool> HasPublicDownloadSessionAsync(CancellationToken cancellationToken);
     Task<bool> PeekPublicDownloadSessionAsync(CancellationToken cancellationToken);
     Task<string?> BeginPublicDownloadVerificationAsync(
@@ -66,9 +69,7 @@ public sealed class QobuzDownloadService : IQobuzDownloadService
     private const string FlacExtension = ".flac";
     private const string BrowserUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36";
     private static readonly TimeSpan RegexTimeout = TimeSpan.FromMilliseconds(250);
-    private static readonly TimeSpan ProviderCooldown = TimeSpan.FromMinutes(10);
     private const int MaxConcurrentProviderResolutions = 2;
-    private static readonly ConcurrentDictionary<string, DateTimeOffset> ProviderBackoffUntil = new(StringComparer.OrdinalIgnoreCase);
     private static readonly SemaphoreSlim ProviderResolutionGate = new(MaxConcurrentProviderResolutions, MaxConcurrentProviderResolutions);
     private static readonly string[] ProviderUrlPropertyNames = ["url", "download_url", "link"];
     private static readonly (int Start, int End)[] ExtendedLatinRanges =
@@ -328,7 +329,7 @@ public sealed class QobuzDownloadService : IQobuzDownloadService
         var failures = new List<Exception>();
         foreach (var provider in await BuildPublicProvidersAsync(trackId, normalizedQuality, cancellationToken))
         {
-            if (IsProviderCoolingDown(provider.Name))
+            if (await _publicProviderRegistry.IsCoolingDownAsync(provider.Id, cancellationToken))
             {
                 failures.Add(new InvalidOperationException($"Qobuz provider {provider.Name} is cooling down after a recent provider failure."));
                 continue;
@@ -380,7 +381,7 @@ public sealed class QobuzDownloadService : IQobuzDownloadService
         string outputPath,
         CancellationToken cancellationToken)
     {
-        if (IsProviderCoolingDown(provider.Name))
+        if (await _publicProviderRegistry.IsCoolingDownAsync(provider.Id, cancellationToken))
         {
             return new ProviderDownloadAttempt(
                 false,
@@ -411,12 +412,7 @@ public sealed class QobuzDownloadService : IQobuzDownloadService
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            await _publicProviderRegistry.RecordFailureAsync(
-                provider.Id,
-                ClassifyProviderFailure(ex),
-                0,
-                ShouldApplyProviderCooldown(ex) ? DateTimeOffset.UtcNow.Add(ProviderCooldown) : null,
-                CancellationToken.None);
+            await RecordZarzFailureAsync(provider.Id, ex, 0, CancellationToken.None);
             if (!IsProviderStreamFailure(ex))
             {
                 throw;
@@ -484,17 +480,7 @@ public sealed class QobuzDownloadService : IQobuzDownloadService
         }
         catch (OperationCanceledException ex)
         {
-            if (ShouldApplyProviderCooldown(ex))
-            {
-                MarkProviderCoolingDown(provider.Name);
-            }
-
-            await _publicProviderRegistry.RecordFailureAsync(
-                provider.Id,
-                "timeout",
-                stopwatch.ElapsedMilliseconds,
-                DateTimeOffset.UtcNow.Add(ProviderCooldown),
-                CancellationToken.None);
+            await RecordZarzFailureAsync(provider.Id, ex, stopwatch.ElapsedMilliseconds, CancellationToken.None);
 
             _logger.LogWarning(
                 ex,
@@ -506,18 +492,7 @@ public sealed class QobuzDownloadService : IQobuzDownloadService
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            if (ShouldApplyProviderCooldown(ex))
-            {
-                MarkProviderCoolingDown(provider.Name);
-            }
-
-
-            await _publicProviderRegistry.RecordFailureAsync(
-                provider.Id,
-                ClassifyProviderFailure(ex),
-                stopwatch.ElapsedMilliseconds,
-                ShouldApplyProviderCooldown(ex) ? DateTimeOffset.UtcNow.Add(ProviderCooldown) : null,
-                CancellationToken.None);
+            await RecordZarzFailureAsync(provider.Id, ex, stopwatch.ElapsedMilliseconds, CancellationToken.None);
 
             _logger.LogWarning(
                 ex,
@@ -533,68 +508,6 @@ public sealed class QobuzDownloadService : IQobuzDownloadService
         }
     }
 
-
-    private static bool IsProviderCoolingDown(string providerName)
-    {
-        return ProviderBackoffUntil.TryGetValue(providerName, out var until)
-            && until > DateTimeOffset.UtcNow;
-    }
-
-    private static void MarkProviderCoolingDown(string providerName)
-    {
-        ProviderBackoffUntil[providerName] = DateTimeOffset.UtcNow.Add(ProviderCooldown);
-    }
-
-    private static bool ShouldApplyProviderCooldown(Exception ex)
-    {
-        if (IsPublicDownloadVerificationFailure(ex))
-        {
-            return false;
-        }
-
-        return !IsTransientProviderFailure(ex);
-    }
-
-    private static bool IsPublicDownloadVerificationFailure(Exception ex)
-    {
-        var message = ex.Message;
-        return message.Contains("public download verification", StringComparison.OrdinalIgnoreCase)
-            || message.Contains("interactive challenge", StringComparison.OrdinalIgnoreCase)
-            || message.Contains("session bootstrap", StringComparison.OrdinalIgnoreCase)
-            || message.Contains("session exchange", StringComparison.OrdinalIgnoreCase);
-    }
-
-    private static bool IsTransientProviderFailure(Exception ex)
-    {
-        if (ex is TimeoutException or HttpRequestException)
-        {
-            return true;
-        }
-
-        if (ex is InvalidOperationException invalidOperation)
-        {
-            return ExceptionMessageContainsAny(
-                invalidOperation,
-                "HTTP 408",
-                "HTTP 429",
-                "HTTP 500",
-                "HTTP 502",
-                "HTTP 503",
-                "HTTP 504",
-                "timed out",
-                "service unavailable",
-                "upstream fetch failed",
-                "empty response");
-        }
-
-        return false;
-    }
-
-    private static bool ExceptionMessageContainsAny(Exception ex, params string[] fragments)
-    {
-        var message = ex.Message;
-        return fragments.Any(fragment => message.Contains(fragment, StringComparison.OrdinalIgnoreCase));
-    }
 
     private async Task<ProviderCandidate[]> BuildPublicProvidersAsync(long trackId, string qualityCode, CancellationToken cancellationToken)
     {
@@ -618,22 +531,16 @@ public sealed class QobuzDownloadService : IQobuzDownloadService
         return providers.ToArray();
     }
 
-    private static string ClassifyProviderFailure(Exception exception)
-    {
-        if (IsPublicDownloadVerificationFailure(exception)) return "verification_required";
-        var message = exception.Message;
-        if (message.Contains("429", StringComparison.OrdinalIgnoreCase)) return "rate_limited";
-        if (message.Contains("captcha", StringComparison.OrdinalIgnoreCase)) return "captcha_required";
-        if (exception is TimeoutException or HttpRequestException || message.Contains("timed out", StringComparison.OrdinalIgnoreCase)) return "transient";
-        // An unrecognized provider failure is operational by definition: the provider did
-        // not answer "unavailable", the request simply failed in an unknown way.
-        return "transient";
-    }
-
     private sealed record ProviderCandidate(
         string Id,
         string Name,
         Func<CancellationToken, Task<QobuzQualityResolution?>> ResolveAsync);
+
+    private static bool ExceptionMessageContainsAny(Exception exception, params string[] fragments)
+    {
+        var message = exception.Message;
+        return fragments.Any(fragment => message.Contains(fragment, StringComparison.OrdinalIgnoreCase));
+    }
 
     private async Task<QobuzQualityResolution?> TryGetSignedZarzStreamUrlAsync(
         long trackId,
@@ -675,6 +582,9 @@ public sealed class QobuzDownloadService : IQobuzDownloadService
         throw new InvalidOperationException("Qobuz API v1.1.0 did not return a usable stream URL.");
     }
 
+    public Task<ZarzSessionStatus> GetPublicDownloadSessionStatusAsync(CancellationToken cancellationToken)
+        => _zarz.GetStatusAsync(cancellationToken);
+
     public Task<bool> HasPublicDownloadSessionAsync(CancellationToken cancellationToken)
         => _zarz.HasUsableSessionAsync(cancellationToken);
 
@@ -684,26 +594,25 @@ public sealed class QobuzDownloadService : IQobuzDownloadService
     public Task<string?> BeginPublicDownloadVerificationAsync(
         CancellationToken cancellationToken,
         string? publicAppBaseUrl = null)
-        => _zarz.BeginVerificationAsync(cancellationToken, publicAppBaseUrl, ResetVerifiedProviderBackoffAsync);
+        => _zarz.BeginVerificationAsync(cancellationToken, publicAppBaseUrl);
 
     public Task CompletePublicDownloadVerificationAsync(string grant, CancellationToken cancellationToken)
-        => _zarz.CompleteVerificationAsync(grant, cancellationToken, ResetVerifiedProviderBackoffAsync);
+        => _zarz.CompleteVerificationAsync(grant, cancellationToken);
 
-    private async Task ResetVerifiedProviderBackoffAsync(CancellationToken cancellationToken)
+    /// <summary>
+    /// Single provider-health decision for every Zarz failure. Recording absence or verification
+    /// evidence here would turn a per-recording answer into a provider-wide outage.
+    /// </summary>
+    private async Task RecordZarzFailureAsync(
+        string providerId, Exception exception, long responseTimeMs, CancellationToken cancellationToken)
     {
-        try
+        var decision = ZarzSignedSessionContract.ClassifyProviderFailure(exception, DateTimeOffset.UtcNow);
+        if (decision.HealthCategory is null)
         {
-            foreach (var provider in await _publicProviderRegistry.GetProvidersAsync(cancellationToken))
-                if (provider.Enabled && provider.Kind == "zarz-v2")
-                    ProviderBackoffUntil.TryRemove(provider.DisplayName, out _);
+            return;
         }
-        catch (Exception ex) when (ex is not OperationCanceledException
-            && DeezSpoTag.Core.Diagnostics.ExpectedExceptionPolicy.IsRecoverable(ex))
-        {
-            // The grant already succeeded; a registry read failure must not
-            // turn it into a failed verification response.
-            _logger.LogWarning(ex, "Qobuz session verified, but provider cooldown could not be reset.");
-        }
+        await _publicProviderRegistry.RecordFailureAsync(
+            providerId, decision.FailureClass, responseTimeMs, decision.RetryAtUtc, cancellationToken);
     }
 
     private static string MapZarzQuality(string qualityCode)

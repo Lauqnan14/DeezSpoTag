@@ -35,18 +35,25 @@ public static class NotificationTransportAdapter
 
     public static object BuildPayload(NotificationEntry entry, NotificationPreferences preferences)
     {
-        ArgumentNullException.ThrowIfNull(entry);
         ArgumentNullException.ThrowIfNull(preferences);
+        return BuildPayload(entry, preferences.ResolvedProvider, preferences.ResolvedApprisePayloadMode);
+    }
+
+    /// <summary>Builds a payload for a saved destination snapshot rather than current preferences.</summary>
+    public static object BuildPayload(NotificationEntry entry, NotificationTransportProvider provider,
+        ApprisePayloadMode appriseMode)
+    {
+        ArgumentNullException.ThrowIfNull(entry);
 
         var type = ResolveType(entry);
         var body = ResolveBody(entry);
-        if (preferences.ResolvedProvider == NotificationTransportProvider.Apprise)
+        if (provider == NotificationTransportProvider.Apprise)
         {
             // WhatsApp (and any Apprise service with title_maxlen=0) only delivers `body`.
             // A separate title is ignored, and a non-empty title plus body can fail template
             // substitution. Always render title into body; native mode also sends type.
             var merged = RenderUniversalBody(entry.Title, entry.Body);
-            if (preferences.ResolvedApprisePayloadMode == ApprisePayloadMode.NativeTitleBody)
+            if (appriseMode == ApprisePayloadMode.NativeTitleBody)
             {
                 return new
                 {

@@ -24,6 +24,14 @@ public interface IAmazonPublicProviderRegistry
     Task<AmazonPublicProvider?> SetEnabledAsync(string providerId, bool enabled, CancellationToken cancellationToken);
     Task RecordSuccessAsync(string providerId, long responseTimeMs, CancellationToken cancellationToken);
     Task RecordFailureAsync(string providerId, string category, long responseTimeMs, CancellationToken cancellationToken);
+
+    /// <summary>Server-advertised deadline overload. Registries override this default.</summary>
+    Task RecordFailureAsync(string providerId, string category, long responseTimeMs, DateTimeOffset? cooldownUntil, CancellationToken cancellationToken)
+        => RecordFailureAsync(providerId, category, responseTimeMs, cancellationToken);
+
+    /// <summary>Authoritative persisted cooldown gate. Registries override this default.</summary>
+    Task<bool> IsCoolingDownAsync(string providerId, CancellationToken cancellationToken)
+        => Task.FromResult(false);
 }
 
 public sealed record AmazonPublicProviderDefinition(

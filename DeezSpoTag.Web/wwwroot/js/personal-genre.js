@@ -23,6 +23,13 @@
         options: null,
         pickerOptionHtml: {},
         compositeProposals: [],
+        // Independent outcomes for the components of a split review, keyed by
+        // signature, component index and normalized raw value.
+        splitDecisions: {},
+        splitMapQueries: {},
+        splitMapOpen: {},
+        // Set while the shared Add/Update Taxonomy editor is open from a review.
+        reviewEditor: null,
         // Which already-saved normalization rule is being edited inline.
         savedRuleEdit: null,
         // Table state is owned by the table so loading, empty, filtered-empty and
@@ -43,6 +50,7 @@
         bindPortability();
         bindVocabularyEdit();
         bindVocabularyMerge();
+        bindSplitReview();
         void loadAll();
     });
 
@@ -181,9 +189,13 @@
     function collectSettings() {
         const blocked = byId('pgGenreBlockList')?.value;
         const savedBlockList = state.settings?.genreTagBlockList || [];
+        const separators = [...(byId('pgSplitSeparators')?.querySelectorAll?.(
+            '[data-pg-split-sep]:checked') || [])].map(input => input.dataset.pgSplitSep);
+        const savedSeparators = state.settings?.compositeSeparators || ['/', '\\', '&'];
         return {
             ...(blocked !== undefined && blocked !== savedBlockList.join('\n')
                 ? { genreTagBlockList: collectBlockList() } : {}),
+            ...(separators.join('') !== savedSeparators.join('') ? { compositeSeparators: separators } : {}),
             advancedCompositeNormalization: byId('pgAdvancedCompositeNormalization')?.checked === true,
         };
     }
@@ -269,6 +281,11 @@
         if (byId('pgGenreBlockList')) {
             byId('pgGenreBlockList').value = (settings.genreTagBlockList || []).join('\n');
         }
+        const selectedSeparators = settings.compositeSeparators || ['/', '\\', '&'];
+        (byId('pgSplitSeparators')?.querySelectorAll?.('[data-pg-split-sep]') || [])
+            .forEach(input => {
+                input.checked = selectedSeparators.includes(input.dataset.pgSplitSep);
+            });
         if ((settings.dataIssues || []).length) {
             setStatus(settings.dataIssuesRecovered
                 ? 'Some stored preferences could not be read; last known values are in use.'
@@ -285,6 +302,13 @@
         } catch {
             state.compositeProposals = [];
         }
+        const pending = new Set(state.compositeProposals.map(item => item.signature));
+        Object.keys(state.splitDecisions).forEach(key => {
+            if (!pending.has(key.split('|')[0])) delete state.splitDecisions[key];
+        });
+        Object.keys(state.splitMapOpen).forEach(key => {
+            if (!pending.has(key.split('|')[0])) delete state.splitMapOpen[key];
+        });
         renderCompositeReview();
     }
 
@@ -484,12 +508,14 @@
                     && state.savedRuleEdit.kind === item.kind && state.savedRuleEdit.index === item.index
                     ? savedRuleEditRow(item, columns)
                     : '';
-                return '<tr class="gi-review-row" data-pg-saved-row="' + id + '"><td colspan="' + columns + '">' +
-                    '<span class="genre-intelligence-badge genre-intelligence-badge-custom">Custom</span> ' +
+                return '<tr class="gi-review-row" data-pg-saved-row="' + id + '">' +
+                    '<td class="genre-intelligence-edit-only"></td><td colspan="5">' +
                     '<span class="pg-token-chip">' + escapeHtml(item.sourceValue) + '</span> &rarr; ' +
                     item.targets.map(value => '<span class="pg-token-chip">' + escapeHtml(value) + '</span>').join(' ') +
                     '<span class="gi-term-id">' + escapeHtml(item.operation) + ' · ' + (item.enabled ? 'Enabled' : 'Disabled') + '</span>' +
-                    actions + '</td></tr>' + editRow;
+                    '</td><td><span class="genre-intelligence-badge genre-intelligence-badge-custom">Custom</span></td>' +
+                    '<td class="genre-intelligence-edit-only"><span class="gi-dash">—</span></td>' +
+                    '<td class="genre-intelligence-edit-only">' + actions + '</td></tr>' + editRow;
             }).join('');
     }
 
@@ -512,12 +538,10 @@
         const heading = '<tr class="gi-review-heading"><td colspan="' + columns + '">' +
             'Needs your decision <small>' + items.length + ' value' +
             (items.length === 1 ? '' : 's') + ' observed · nothing applied yet</small></td></tr>';
-        const knownTargets = (state.taxonomy || []).filter(taxon =>
-            taxon.kind === 1 || taxon.kind === 2 || taxon.kind === 'Genre' || taxon.kind === 'Style');
-        const targetOptions = '<option value="">Choose an existing term…</option>' +
-            knownTargets.map(taxon => '<option value="' + escapeAttribute(taxon.id) + '">' +
-                escapeHtml(taxon.name || taxon.id) + '</option>').join('');
         const rows = items.map(item => {
+            if (editing && item.splitSuggested && typeof renderSplitReview === 'function') {
+                return renderSplitReview(item, columns);
+            }
             const isUnknown = item.kind === 'unknown';
             const sources = (item.sourceValues || [item.rawValue])
                 .filter((value, index, array) => value && array.findIndex(other =>
@@ -538,7 +562,8 @@
                 '" data-pg-proposal-signature="' + base + '">' + label + '</button>';
             const actions = isUnknown
                 ? button('add-genre', 'Add as Genre', true) + button('add-style', 'Add as Style') +
-                    '<select class="pg-proposal-target" data-pg-proposal-target>' + targetOptions + '</select>' +
+                    renderPicker({ key: 'proposal-target', optionKey: 'proposal-target',
+                        proposal: true, label: 'Genres and Styles' }) +
                     button('map', 'Map to existing') + button('ignore', 'Ignore', false) + button('block', 'Block')
                 : button('accept', 'Approve split', true) + button('keep', 'Keep combined') +
                     button('ignore', 'Ignore') + button('block', 'Block');
@@ -558,6 +583,338 @@
                     actions + '</div></td></tr>';
         }).join('');
         body.innerHTML = saved + heading + rows;
+        if (typeof applySplitMapFilters === 'function') applySplitMapFilters();
+    }
+
+    // ---------- Split review: one independent decision per component ----------
+
+    function splitKey(signature, index, raw) {
+        return signature + '|' + index + '|' + spellingKey(raw);
+    }
+
+    function decisionForComponent(item, component, index) {
+        const key = splitKey(item.signature, index, component.raw);
+        return state.splitDecisions[key]
+            || (component.resolved ? { action: 'identity' } : null);
+    }
+
+    function setComponentDecision(item, component, index, decision) {
+        const key = splitKey(item.signature, index, component.raw);
+        if (decision) state.splitDecisions[key] = decision;
+        else delete state.splitDecisions[key];
+        delete state.splitMapOpen[key];
+        renderCompositeReview();
+    }
+
+    function componentOutcome(item, component, index) {
+        const decision = decisionForComponent(item, component, index);
+        if (!decision) return { name: null, kind: null, action: 'unresolved' };
+        if (decision.action === 'block') return { name: null, kind: null, action: 'block' };
+        if (decision.action === 'identity') {
+            return { name: component.name, kind: component.kind, action: 'identity' };
+        }
+        if (decision.action === 'map') {
+            const target = (state.taxonomy || []).find(taxon => taxon.id === decision.targetTaxonId);
+            return {
+                name: target?.name || decision.targetName,
+                kind: target?.kind || decision.targetKind,
+                action: 'map'
+            };
+        }
+        return { name: decision.name, kind: decision.kind, action: 'add' };
+    }
+
+    function splitPreview(item, components) {
+        const result = { genres: [], styles: [], blocked: [], unresolved: [] };
+        components.forEach((component, index) => {
+            const outcome = componentOutcome(item, component, index);
+            if (outcome.action === 'unresolved') { result.unresolved.push(component.raw); return; }
+            if (outcome.action === 'block') { result.blocked.push(component.raw); return; }
+            const kind = String(outcome.kind || '').toLowerCase() === 'style' ? 'styles' : 'genres';
+            result[kind].push(outcome.name || component.raw);
+        });
+        return result;
+    }
+
+    function mapPanelHtml(key) {
+        const query = state.splitMapQueries[key] || '';
+        return '<div class="pg-split-map" data-pg-split-map="' + escapeAttribute(key) + '">' +
+            '<input type="search" class="pg-split-map-search" value="' + escapeAttribute(query) +
+            '" placeholder="Search genres and styles…" aria-label="Search genres and styles" />' +
+            '<div class="pg-split-map-options">' +
+            pickerOptionHtml('split-map-' + key, 'proposal-target') + '</div>' +
+            '<div class="pg-split-map-count helper"></div></div>';
+    }
+
+    function applySplitMapFilters() {
+        (byId('pgCompositeReviewBody')?.querySelectorAll?.('.pg-split-map') || []).forEach(panel => {
+            const query = (state.splitMapQueries[panel.dataset.pgSplitMap] || '').trim().toLowerCase();
+            let shown = 0;
+            const options = panel.querySelectorAll('.pg-picker-option');
+            options.forEach(option => {
+                const visible = !query || String(option.textContent || '').toLowerCase().includes(query);
+                option.hidden = !visible;
+                if (visible) shown++;
+            });
+            const count = panel.querySelector('.pg-split-map-count');
+            if (count) {
+                count.textContent = 'Showing ' + shown + ' of ' + options.length + ' terms · scroll to choose';
+            }
+        });
+    }
+
+    function splitChips(values, kind) {
+        return values.length
+            ? '<span class="pg-token-chips">' + values.map(value =>
+                '<span class="pg-token-chip pg-split-chip pg-split-chip--' + kind + '">' +
+                escapeHtml(value) + '</span>').join('') + '</span>'
+            : '<span class="gi-dash">—</span>';
+    }
+
+    function renderSplitReview(item, columns) {
+        const components = Array.isArray(item.components) ? item.components : [];
+        if (!item.splitSuggested || components.length < 2) return '';
+        const preview = splitPreview(item, components);
+        const decided = components.filter((component, index) =>
+            decisionForComponent(item, component, index)).length;
+        const cards = components.map((component, index) => {
+            const key = splitKey(item.signature, index, component.raw);
+            const decision = decisionForComponent(item, component, index);
+            const badge = !decision
+                ? '<span class="genre-intelligence-badge genre-intelligence-badge-pending">Unresolved</span>'
+                : decision.action === 'block'
+                    ? '<span class="genre-intelligence-badge genre-intelligence-badge-neutral">Blocked</span>'
+                    : '<span class="genre-intelligence-badge genre-intelligence-badge-custom">Decided</span>';
+            const identity = component.resolved
+                ? '<div class="pg-split-identity"><strong>' + escapeHtml(component.name || component.taxonId) +
+                    '</strong> · ' + escapeHtml(component.kind || '') + ' · <code>' +
+                    escapeHtml(component.taxonId || '') + '</code>' +
+                    (component.matchedBy ? '<span class="helper">Matched by ' + escapeHtml(component.matchedBy) + '</span>' : '') +
+                    '</div>'
+                : '<div class="pg-split-identity pg-split-identity--muted">No taxonomy identity. Map it, add it or block it.</div>';
+            const atomic = component.atomic
+                ? '<div class="helper">Protected atomic name: its separator is part of the name.</div>' : '';
+            const button = (action, label, pressed) =>
+                '<button type="button" class="action-btn action-btn-sm' + (pressed ? ' gi-btn--primary' : '') +
+                '" data-pg-split-action="' + action + '" data-pg-split-key="' + escapeAttribute(key) + '">' +
+                label + '</button>';
+            const actions =
+                (component.resolved ? button('identity', 'Use identity', decision?.action === 'identity') : '') +
+                button('map', decision?.action === 'map' ? 'Change mapping' : 'Map to existing', decision?.action === 'map') +
+                button('add-genre', 'Add as Genre', decision?.action === 'add' && decision?.kind === 'genre') +
+                button('add-style', 'Add as Style', decision?.action === 'add' && decision?.kind === 'style') +
+                button('block', 'Block', decision?.action === 'block');
+            return '<article class="pg-split-component">' +
+                '<div class="pg-split-component__head"><span class="gi-term-name">' +
+                escapeHtml(component.raw) + '</span>' + badge + '</div>' + atomic + identity +
+                '<div class="pg-split-component__actions">' + actions + '</div>' +
+                (state.splitMapOpen[key] ? mapPanelHtml(key) : '') + '</article>';
+        }).join('');
+        const blocked = preview.unresolved.length > 0;
+        const status = blocked
+            ? preview.unresolved.length + ' component' + (preview.unresolved.length === 1 ? '' : 's') +
+                ' still need a decision: ' + preview.unresolved.join(', ') + '.'
+            : 'All ' + components.length + ' components have an outcome.';
+        return '<tr class="gi-split-review-row"><td colspan="' + columns + '">' +
+            '<div class="pg-split-review" data-pg-split-signature="' + escapeAttribute(item.signature) + '">' +
+            '<div class="pg-split-review__head"><strong class="gi-term-name">' + escapeHtml(item.rawValue) +
+            '</strong><span class="genre-intelligence-badge genre-intelligence-badge-pending">Split review</span>' +
+            '<span class="helper">' + decided + ' of ' + components.length + ' components decided · nothing written yet</span></div>' +
+            '<div class="pg-split-components">' + cards + '</div>' +
+            '<div class="pg-split-preview">' +
+            '<div><span class="download-section-title">Original value</span><span class="pg-token-chip">' +
+            escapeHtml(item.rawValue) + '</span></div>' +
+            '<div><span class="download-section-title">Resulting Genre values</span>' + splitChips(preview.genres, 'genre') + '</div>' +
+            '<div><span class="download-section-title">Resulting Style values</span>' + splitChips(preview.styles, 'style') + '</div>' +
+            '<div><span class="download-section-title">Blocked components</span>' + splitChips(preview.blocked, 'blocked') + '</div>' +
+            '</div>' +
+            '<div class="pg-split-approve"><span class="helper" role="status">' + escapeHtml(status) + '</span>' +
+            '<button type="button" class="action-btn action-btn-sm gi-btn--primary" data-pg-split-approve="' +
+            escapeAttribute(item.signature) + '"' + (blocked ? ' disabled="disabled"' : '') + '>Approve split</button>' +
+            '</div></div></td></tr>';
+    }
+
+    function findSplitContext(key) {
+        const parts = String(key || '').split('|');
+        const item = (state.compositeProposals || []).find(proposal => proposal.signature === parts[0]);
+        const index = Number(parts[1]);
+        const component = item?.components?.[index];
+        return item && component ? { item, index, component } : null;
+    }
+
+    async function approveSplit(signature) {
+        const item = (state.compositeProposals || []).find(proposal => proposal.signature === signature);
+        if (!item || !item.splitSuggested) return;
+        const components = item.components || [];
+        const unresolved = components.filter((component, index) =>
+            !decisionForComponent(item, component, index));
+        if (unresolved.length) {
+            setStatus('Decide every component before approving: ' +
+                unresolved.map(component => component.raw).join(', ') + '.', 'error');
+            return;
+        }
+        const decisions = components.map((component, index) => {
+            const decision = decisionForComponent(item, component, index);
+            return {
+                raw: component.raw,
+                action: decision.action,
+                targetTaxonId: decision.targetTaxonId || null,
+                name: decision.name || null,
+                kind: decision.kind || null,
+                parentIds: decision.parentIds || null,
+                aliases: decision.aliases || null,
+                regions: decision.regions || null
+            };
+        });
+        try {
+            await requestJson(apiBase + '/composite-proposals/apply-split', {
+                method: 'POST',
+                body: JSON.stringify({
+                    signature: signature,
+                    expectedRevision: state.settings?.revision || null,
+                    components: decisions
+                })
+            });
+            state.settings = await requestJson(apiBase + '/settings');
+            renderSettings();
+            await reloadTaxonomy();
+            await loadCompositeProposals();
+            setStatus('Split approved. The saved Genre, Style and blocked values now apply.', 'success');
+        } catch (error) {
+            setStatus(error.message, 'error');
+        }
+    }
+
+    function openReviewEditor(signature, index, raw, kind) {
+        const slugValue = String(raw || '').toLowerCase()
+            .replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'custom-term';
+        byId('pgTaxonId').value = 'custom-' + slugValue;
+        byId('pgTaxonId').readOnly = false;
+        byId('pgTaxonName').value = raw || '';
+        byId('pgTaxonKind').value = kind;
+        byId('pgTaxonParents').value = '';
+        byId('pgTaxonAliases').value = '';
+        delete byId('pgTaxonForm')?.dataset.pgExistingTaxon;
+        syncParentFieldVisibility();
+        fillTaxonRegions([]);
+        (byId('pgTaxonDetails')?.querySelectorAll?.('[data-pg-region-option]') || [])
+            .forEach(option => { option.disabled = false; });
+        const details = byId('pgTaxonDetails');
+        if (details) details.open = true;
+        const cancel = byId('pgReviewEditorCancel');
+        if (cancel) cancel.hidden = false;
+        state.reviewEditor = { signature: signature, index: index, raw: raw, kind: kind };
+        byId('pgTaxonName')?.focus();
+        details?.scrollIntoView?.({ block: 'start' });
+    }
+
+    function closeReviewEditor() {
+        const details = byId('pgTaxonDetails');
+        if (details) details.open = false;
+        const cancel = byId('pgReviewEditorCancel');
+        if (cancel) cancel.hidden = true;
+        byId('pgCompositeReviewBody')?.scrollIntoView?.({ block: 'start' });
+    }
+
+    function bindSplitReview() {
+        const host = byId('pgCompositeReviewBody');
+        host?.addEventListener('click', event => {
+            if (!byId('personalGenrePage')?.classList.contains('pg-editing')) return;
+            const option = event.target.closest?.('.pg-split-map-options [data-pg-option-value]');
+            if (option) {
+                event.preventDefault();
+                event.stopPropagation();
+                const key = option.closest('[data-pg-split-map]')?.dataset.pgSplitMap;
+                const context = findSplitContext(key);
+                if (!context) return;
+                const target = pickerOptions('proposal-target')
+                    .find(candidate => candidate.value === option.dataset.pgOptionValue);
+                state.splitDecisions[key] = {
+                    action: 'map',
+                    targetTaxonId: option.dataset.pgOptionValue,
+                    targetName: target?.label || option.textContent,
+                    targetKind: target?.kind || 'Genre'
+                };
+                delete state.splitMapOpen[key];
+                renderCompositeReview();
+                return;
+            }
+
+            const button = event.target.closest?.('[data-pg-split-action]');
+            if (button) {
+                event.preventDefault();
+                event.stopPropagation();
+                const key = button.dataset.pgSplitKey;
+                const context = findSplitContext(key);
+                if (!context) return;
+                const action = button.dataset.pgSplitAction;
+                if (action === 'map') {
+                    state.splitMapOpen[key] = state.splitMapOpen[key] !== true;
+                    renderCompositeReview();
+                    host.querySelectorAll('[data-pg-split-map]').forEach(panel => {
+                        if (panel.dataset.pgSplitMap === key) {
+                            panel.querySelector('.pg-split-map-search')?.focus();
+                        }
+                    });
+                    return;
+                }
+                if (action === 'block') {
+                    const current = decisionForComponent(context.item, context.component, context.index);
+                    setComponentDecision(context.item, context.component, context.index,
+                        current?.action === 'block'
+                            ? (context.component.resolved ? { action: 'identity' } : null)
+                            : { action: 'block' });
+                    return;
+                }
+                if (action === 'identity') {
+                    setComponentDecision(context.item, context.component, context.index, { action: 'identity' });
+                    return;
+                }
+                if (action === 'add-genre' || action === 'add-style') {
+                    openReviewEditor(context.item.signature, context.index, context.component.raw,
+                        action === 'add-genre' ? 'genre' : 'style');
+                }
+                return;
+            }
+
+            const approve = event.target.closest?.('[data-pg-split-approve]');
+            if (approve) {
+                event.preventDefault();
+                event.stopPropagation();
+                void approveSplit(approve.dataset.pgSplitApprove);
+            }
+        });
+
+        host?.addEventListener('input', event => {
+            if (!event.target.matches?.('.pg-split-map-search')) return;
+            const panel = event.target.closest('[data-pg-split-map]');
+            if (!panel) return;
+            state.splitMapQueries[panel.dataset.pgSplitMap] = event.target.value;
+            applySplitMapFilters();
+        });
+
+        // A separator change changes which values are offered for review, so the
+        // pending list must be re-read from the server after the choice is saved.
+        (byId('pgSplitSeparators')?.querySelectorAll?.('[data-pg-split-sep]') || [])
+            .forEach(input => input.addEventListener('change', () => {
+                const separators = [...(byId('pgSplitSeparators')?.querySelectorAll?.(
+                    '[data-pg-split-sep]:checked') || [])]
+                    .map(item => item.dataset.pgSplitSep);
+                void saveSettings({ compositeSeparators: separators })
+                    .then(() => loadCompositeProposals())
+                    .catch(error => setStatus(error.message, 'error'));
+            }));
+
+        byId('pgReviewEditorCancel')?.addEventListener('click', () => {
+            if (!state.reviewEditor) {
+                closeReviewEditor();
+                return;
+            }
+            state.reviewEditor = null;
+            closeReviewEditor();
+            renderCompositeReview();
+            setStatus('Addition canceled. That component is still unresolved.', 'success');
+        });
     }
 
     function readRegionDirectory(regions) {
@@ -901,6 +1258,9 @@
 
         byId('pgTaxonForm')?.addEventListener('submit', async event => {
             event.preventDefault();
+            // A save opened from a split review must return to that review with
+            // only its own component resolved; capture it before the form resets.
+            const review = state.reviewEditor;
             if (!state.settings) {
                 setStatus('Genre settings are not loaded. Reload the vocabulary before saving.', 'error');
                 return;
@@ -929,6 +1289,10 @@
             }
 
             const kindValue = byId('pgTaxonKind').value;
+            if (review && !['genre', 'style'].includes(kindValue)) {
+                setStatus('A split review addition must be a Genre or a Style.', 'error');
+                return;
+            }
             if (['label', 'era', 'region', 'place', 'country'].includes(kindValue)) {
                 try {
                     state.options = await requestJson(apiBase + '/vocabulary-options', {
@@ -984,9 +1348,26 @@
                     method: 'POST',
                     body: JSON.stringify(payload)
                 });
+                if (review) {
+                    state.splitDecisions[splitKey(review.signature, review.index, review.raw)] = {
+                        action: 'add',
+                        targetTaxonId: id,
+                        name: name,
+                        kind: kindValue,
+                        parentIds: payload.parentIds,
+                        aliases: payload.aliases,
+                        regions: payload.regions
+                    };
+                }
                 resetTaxonForm();
+                if (review) closeReviewEditor();
                 await reloadTaxonomy();
-                setStatus('Custom taxon "' + name + '" saved.', 'success');
+                if (review) {
+                    renderCompositeReview();
+                    setStatus('Added "' + name + '" and returned to the split review.', 'success');
+                } else {
+                    setStatus('Custom taxon "' + name + '" saved.', 'success');
+                }
             } catch (error) {
                 setStatus(error.message, 'error');
             }
@@ -1016,7 +1397,7 @@
             if (trigger) {
                 const menu = trigger.closest('.pg-picker')?.querySelector('.pg-picker-menu');
                 const wasHidden = menu?.hidden === true;
-                document.querySelectorAll('#pgTaxonomyBody .pg-picker-menu').forEach(node => { node.hidden = true; });
+                document.querySelectorAll('#pgTaxonomyTable .pg-picker-menu').forEach(node => { node.hidden = true; });
                 if (menu) {
                     menu.hidden = !wasHidden;
                     if (wasHidden) {
@@ -1036,6 +1417,18 @@
 
             const option = event.target.closest?.('[data-pg-picker-option]');
             if (option) {
+                if (option.dataset.pgPickerOption === 'proposal-target') {
+                    const picker = option.closest('.pg-picker');
+                    const target = picker?.querySelector('[data-pg-proposal-target]');
+                    const trigger = picker?.querySelector('[data-pg-picker-trigger]');
+                    if (target && trigger) {
+                        target.value = option.dataset.pgOptionValue;
+                        trigger.textContent = option.textContent;
+                        picker.querySelector('.pg-picker-menu').hidden = true;
+                        trigger.focus();
+                    }
+                    return;
+                }
                 applyPickerSelection(
                     option.closest('[data-pg-taxon]'),
                     option.dataset.pgPickerOption,
@@ -1488,6 +1881,13 @@
     }
 
     function pickerOptions(key) {
+        if (key === 'proposal-target') {
+            return (state.taxonomy || []).filter(taxon =>
+                ['genre', 'style'].includes(String(taxon.kind).toLowerCase()))
+                .map(taxon => ({ value: taxon.id, label: taxon.name || taxon.id,
+                    kind: String(taxon.kind).toLowerCase() === 'genre' ? 'Genre' : 'Style' }))
+                .sort((left, right) => left.label.localeCompare(right.label));
+        }
         const options = state.options || {};
         return Array.isArray(options[key]) ? options[key] : [];
     }
@@ -1519,17 +1919,21 @@
 
         // Research fields are read back from hidden inputs, so the same picker
         // works for both the token lists and the single-valued research notes.
-        const hidden = config.research
+        const hidden = config.proposal
+            ? '<input type="hidden" data-pg-proposal-target value="" />'
+            : config.research
             ? (config.multiple
                 ? values.map(value => '<input type="hidden" data-pg-research-field="' + escapeAttribute(config.key) + '" value="' + escapeAttribute(value) + '" />').join('')
                 : '<input type="hidden" data-pg-research-field="' + escapeAttribute(config.key) + '" value="' + escapeAttribute(values[0] || '') + '" />')
             : '';
 
-        return '<div class="pg-picker" data-pg-picker="' + escapeAttribute(config.key) + '">' + hidden +
+        return '<div class="pg-picker' + (config.proposal ? ' pg-proposal-target' : '') + '" data-pg-picker="' + escapeAttribute(config.key) + '">' + hidden +
             '<div class="pg-token-chips">' + chips + '</div>' +
             '<div class="pg-picker-control genre-intelligence-edit-only">' +
             '<button class="action-btn action-btn-sm pg-picker-trigger" type="button" data-pg-picker-trigger="' +
-            escapeAttribute(config.key) + '">Choose</button></div>' +
+            escapeAttribute(config.key) + (config.proposal
+                ? '">Choose an existing term…</button></div>'
+                : '">Choose</button></div>') +
             '<div class="pg-picker-menu" role="listbox" hidden>' +
             '<input type="text" class="pg-picker-search" data-pg-picker-search="' + escapeAttribute(config.key) +
             '" placeholder="Search…" aria-label="Search ' + escapeHtml(config.label || config.key) + '" />' +
@@ -1549,7 +1953,7 @@
     function pickerOptionHtml(key, optionKey, row) {
         const cacheKey = key + '\u0000' + optionKey;
         const counterpart = linkedPickerField(key);
-        if (!counterpart && state.pickerOptionHtml[cacheKey] !== undefined) {
+        if (key !== 'proposal-target' && !counterpart && state.pickerOptionHtml[cacheKey] !== undefined) {
             return state.pickerOptionHtml[cacheKey];
         }
         let options = pickerOptions(optionKey);
@@ -1574,7 +1978,7 @@
                     escapeHtml(label) + kind + '</button>';
             }).join('')
             : '<div class="pg-picker-empty">No options yet. Add one first.</div>';
-        if (!counterpart) state.pickerOptionHtml[cacheKey] = html;
+        if (key !== 'proposal-target' && !counterpart) state.pickerOptionHtml[cacheKey] = html;
         return html;
     }
 
@@ -1839,6 +2243,9 @@
 
     function resetTaxonForm() {
         byId('pgTaxonForm')?.reset();
+        state.reviewEditor = null;
+        const cancel = byId('pgReviewEditorCancel');
+        if (cancel) cancel.hidden = true;
         delete byId('pgTaxonForm')?.dataset.pgExistingTaxon;
         byId('pgTaxonId').readOnly = false;
         document.querySelectorAll('[data-pg-region-option]').forEach(option => {

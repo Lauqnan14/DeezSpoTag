@@ -88,6 +88,33 @@ public sealed class DownloadQueueRepository
     private const string QueuedItemReadyForDownloadSqlCondition =
         "(" + ResolutionStatusSql + " = '' OR " + ResolutionStatusSql + " IN ('pending', 'failed', 'resolved'))";
     private const string UpdateDownloadTaskSqlPrefix = "\nUPDATE " + DownloadTaskTable;
+    // Shared requeue mutation body. The guarded retry/verification admissions deliberately reuse
+    // this statement so they can never diverge from the ordinary requeue's payload/engine and
+    // schedule handling; only their WHERE clauses differ.
+    private const string RequeueUpdateSetClause = @"
+SET status = 'queued',
+    error = NULL,
+    progress = 0,
+    downloaded = 0,
+    failed = 0,
+    -- The prepared state is applied by the same statement that flips the status, so a
+    -- processor waking on the queued signal can never observe the pre-retry payload/engine.
+    payload = COALESCE(@payloadJson, payload),
+    engine = COALESCE(@engine, engine),
+    move_status = CASE
+        WHEN destination_folder_id IS NOT NULL THEN '" + MoveStatusPending + @"'
+        ELSE NULL
+    END,
+    enrichment_status = CASE
+        WHEN destination_folder_id IS NOT NULL THEN '" + EnrichmentStatusPending + @"'
+        ELSE '" + EnrichmentStatusNotRequired + @"'
+    END,
+    queue_order = @queueOrder,
+    retry_next_at = NULL,
+    retry_reason = NULL,
+    retry_engine = NULL,
+    activities_cleared_at = NULL,
+    updated_at = CURRENT_TIMESTAMP";
     private readonly string _connectionString;
     private readonly DownloadStagingCleanupService? _stagingCleanupService;
     private readonly DownloadQueueWakeSignal? _queueWakeSignal;
@@ -221,40 +248,13 @@ SELECT CASE
         var queueOrder = requeueToFront
             ? await GetFrontQueueOrderAsync(connection, newestFirst, cancellationToken)
             : await GetExistingQueueOrderAsync(connection, queueUuid, cancellationToken);
-        const string sql = UpdateDownloadTaskSqlPrefix + @"
-SET status = 'queued',
-    error = NULL,
-    progress = 0,
-    downloaded = 0,
-    failed = 0,
-    -- The prepared retry state is applied by the same statement that flips the status, so a
-    -- processor waking on the queued signal can never observe the pre-retry payload/engine.
-    payload = COALESCE(@payloadJson, payload),
-    engine = COALESCE(@engine, engine),
-    move_status = CASE
-        WHEN destination_folder_id IS NOT NULL THEN '" + MoveStatusPending + @"'
-        ELSE NULL
-    END,
-    enrichment_status = CASE
-        WHEN destination_folder_id IS NOT NULL THEN '" + EnrichmentStatusPending + @"'
-        ELSE '" + EnrichmentStatusNotRequired + @"'
-    END,
-    queue_order = @queueOrder,
-    retry_next_at = NULL,
-    retry_reason = NULL,
-    retry_engine = NULL,
-    activities_cleared_at = NULL,
-    updated_at = CURRENT_TIMESTAMP
+        const string sql = UpdateDownloadTaskSqlPrefix + RequeueUpdateSetClause + @"
 WHERE queue_uuid = @queueUuid
   -- Re-checked in the mutation itself: a cancellation landing after the SELECT above
   -- must not be overwritten by a non-manual requeue.
   AND (@originManual = 1 OR lower(status) NOT IN ('canceled', 'cancelled'));";
         await using var command = new SqliteCommand(sql, connection);
-        command.Parameters.AddWithValue("queueUuid", queueUuid);
-        command.Parameters.AddWithValue("queueOrder", queueOrder);
-        command.Parameters.AddWithValue("originManual", origin == QueueRequeueOrigin.Manual ? 1 : 0);
-        command.Parameters.AddWithValue("payloadJson", string.IsNullOrWhiteSpace(payloadJson) ? DBNull.Value : payloadJson);
-        command.Parameters.AddWithValue("engine", string.IsNullOrWhiteSpace(engine) ? DBNull.Value : engine);
+        BindRequeueUpdate(command, queueUuid, queueOrder, origin == QueueRequeueOrigin.Manual, payloadJson, engine);
         var affected = await command.ExecuteNonQueryAsync(cancellationToken);
         if (affected > 0)
         {
@@ -262,6 +262,155 @@ WHERE queue_uuid = @queueUuid
         }
 
         return affected > 0;
+    }
+
+    public enum RetryAdmissionResult
+    {
+        Requeued = 0,
+        Exhausted = 1,
+        NotEligible = 2
+    }
+
+    private static void BindRequeueUpdate(
+        SqliteCommand command,
+        string queueUuid,
+        int queueOrder,
+        bool originManual,
+        string? payloadJson,
+        string? engine)
+    {
+        command.Parameters.AddWithValue("queueUuid", queueUuid);
+        command.Parameters.AddWithValue("queueOrder", queueOrder);
+        command.Parameters.AddWithValue("originManual", originManual ? 1 : 0);
+        command.Parameters.AddWithValue("payloadJson", string.IsNullOrWhiteSpace(payloadJson) ? DBNull.Value : payloadJson);
+        command.Parameters.AddWithValue("engine", string.IsNullOrWhiteSpace(engine) ? DBNull.Value : engine);
+    }
+
+    private const string RetrySnapshotGuardSql = @"
+  AND lower(status) = 'retry_waiting'
+  AND retry_next_at IS NOT NULL
+  AND datetime(retry_next_at) = datetime(@observedDue)
+  AND datetime(retry_next_at) <= datetime('now')
+  AND retry_attempt_count = @observedCount
+  AND COALESCE(payload, '') = COALESCE(@observedPayload, '')
+  AND COALESCE(engine, '') = COALESCE(@observedEngine, '')
+  AND datetime(updated_at) = datetime(@observedUpdatedAt)";
+
+    private static void BindRetrySnapshotGuard(
+        SqliteCommand command,
+        DownloadQueueItem observed,
+        DateTimeOffset observedUpdatedAt)
+    {
+        command.Parameters.AddWithValue("observedDue", FormatTimestampForStorage(observed.RetryNextAtUtc)!);
+        command.Parameters.AddWithValue("observedCount", observed.RetryAttemptCount);
+        command.Parameters.AddWithValue("observedPayload", string.IsNullOrWhiteSpace(observed.PayloadJson) ? DBNull.Value : observed.PayloadJson);
+        command.Parameters.AddWithValue("observedEngine", observed.Engine ?? string.Empty);
+        command.Parameters.AddWithValue("observedUpdatedAt", FormatTimestampForStorage(observedUpdatedAt)!);
+    }
+
+    /// <summary>
+    /// Atomically admits one already-selected due retry. The observed snapshot is rechecked
+    /// inside the mutation itself; competing sweeps/releases and user pause/cancel can therefore
+    /// accept at most one transition. The attempt counter is NOT incremented here: scheduling
+    /// already reserved it. A due count-zero hold with no reserved retry engine is the
+    /// unconsumed initial execution and stays runnable even with MaxRetries=0.
+    /// </summary>
+    public async Task<RetryAdmissionResult> TryRequeueScheduledRetryAsync(
+        DownloadQueueItem observed,
+        string? preparedPayloadJson,
+        string? preparedEngine,
+        int maxRetries,
+        CancellationToken cancellationToken = default)
+    {
+        if (observed is null
+            || string.IsNullOrWhiteSpace(observed.QueueUuid)
+            || !string.Equals(observed.Status, "retry_waiting", StringComparison.OrdinalIgnoreCase)
+            || observed.RetryNextAtUtc is null
+            || observed.RetryNextAtUtc > DateTimeOffset.UtcNow
+            || observed.UpdatedAt == default)
+        {
+            return RetryAdmissionResult.NotEligible;
+        }
+
+        await EnsureSchemaAsync(cancellationToken);
+        await using var connection = await OpenConnectionAsync(cancellationToken);
+        await using var transaction = (SqliteTransaction)await connection.BeginTransactionAsync(cancellationToken);
+        try
+        {
+            int currentCount;
+            string? currentRetryEngine;
+            string? currentStatus;
+            DateTimeOffset currentUpdatedAt;
+            await using (var read = new SqliteCommand(
+                @"SELECT status, retry_attempt_count, retry_engine, updated_at
+                  FROM download_task WHERE queue_uuid = @queueUuid LIMIT 1;", connection, transaction))
+            {
+                read.Parameters.AddWithValue("queueUuid", observed.QueueUuid);
+                await using var reader = await read.ExecuteReaderAsync(cancellationToken);
+                if (!await reader.ReadAsync(cancellationToken)) return RetryAdmissionResult.NotEligible;
+                currentStatus = GetNullableString(reader, 0);
+                currentCount = Math.Max(0, GetNullableInt32(reader, 1) ?? 0);
+                currentRetryEngine = GetNullableString(reader, 2);
+                currentUpdatedAt = ParseTimestampOrUtcNow(GetNullableString(reader, 3));
+            }
+
+            // Authoritative budget/deferral fields are re-read inside the transaction, never
+            // inferred from the observed copy or the wording of the retry reason.
+            if (!string.Equals(currentStatus, "retry_waiting", StringComparison.OrdinalIgnoreCase)
+                || currentCount != observed.RetryAttemptCount
+                || currentUpdatedAt != observed.UpdatedAt)
+            {
+                return RetryAdmissionResult.NotEligible;
+            }
+
+            var isInitialDeferred = currentCount == 0 && string.IsNullOrWhiteSpace(currentRetryEngine);
+            var cap = Math.Max(0, maxRetries);
+            if (!isInitialDeferred && currentCount > cap)
+            {
+                const string exhaustSql = UpdateDownloadTaskSqlPrefix + @"
+SET status = 'failed',
+    retry_next_at = NULL,
+    retry_reason = NULL,
+    retry_engine = NULL,
+    updated_at = CURRENT_TIMESTAMP
+WHERE queue_uuid = @queueUuid"
+    + RetrySnapshotGuardSql + @";";
+                await using var exhaust = new SqliteCommand(exhaustSql, connection, transaction);
+                exhaust.Parameters.AddWithValue("queueUuid", observed.QueueUuid);
+                BindRetrySnapshotGuard(exhaust, observed, observed.UpdatedAt);
+                var exhausted = await exhaust.ExecuteNonQueryAsync(cancellationToken);
+                if (exhausted == 0) return RetryAdmissionResult.NotEligible;
+                await transaction.CommitAsync(cancellationToken);
+                PublishQueueStateChanged(observed.QueueUuid, "failed");
+                return RetryAdmissionResult.Exhausted;
+            }
+
+            var queueOrder = await GetExistingQueueOrderAsync(connection, observed.QueueUuid, cancellationToken, transaction);
+            const string requeueSql = UpdateDownloadTaskSqlPrefix + RequeueUpdateSetClause
+                + @"
+WHERE queue_uuid = @queueUuid"
+                + RetrySnapshotGuardSql
+                + @" AND (@originManual = 0 OR lower(status) NOT IN ('canceled', 'cancelled'));";
+            await using var requeue = new SqliteCommand(requeueSql, connection, transaction);
+            BindRequeueUpdate(requeue, observed.QueueUuid, queueOrder, originManual: false, preparedPayloadJson, preparedEngine);
+            BindRetrySnapshotGuard(requeue, observed, observed.UpdatedAt);
+            var affected = await requeue.ExecuteNonQueryAsync(cancellationToken);
+            if (affected == 0)
+            {
+                await transaction.RollbackAsync(cancellationToken);
+                return RetryAdmissionResult.NotEligible;
+            }
+
+            await transaction.CommitAsync(cancellationToken);
+            PublishQueueStateChanged(observed.QueueUuid, "queued");
+            return RetryAdmissionResult.Requeued;
+        }
+        catch
+        {
+            try { await transaction.RollbackAsync(CancellationToken.None); }
+            catch { /* A failed rollback must not mask the original failure. */ }
+            throw;
+        }
     }
 
     private static bool IsCanceledStatus(string? status)
@@ -938,6 +1087,27 @@ SELECT 1
 FROM download_task
 	WHERE lower(status) IN ('queued', 'resolving', 'preparing', 'prepared', 'inqueue', 'running', 'downloading', 'paused', 'retrying')
 	LIMIT 1;";
+        await using var command = new SqliteCommand(sql, connection);
+        var result = await command.ExecuteScalarAsync(cancellationToken);
+        return result is not null && result is not DBNull;
+    }
+
+    /// <summary>
+    /// Orchestration-specific acquisition activity. Unlike the broad membership check used by
+    /// manual/UI guards, this excludes unowned paused rows, future retry rows and held/prepared
+    /// rows that cannot currently be dequeued. Genuine resolution and processor-owned execution
+    /// still count, matching the readiness predicate used by dequeue and runnable counts.
+    /// </summary>
+    public async Task<bool> HasActiveAcquisitionWorkAsync(CancellationToken cancellationToken = default)
+    {
+        await EnsureSchemaAsync(cancellationToken);
+        await using var connection = await OpenConnectionAsync(cancellationToken);
+        const string sql = @"
+SELECT 1
+FROM download_task
+WHERE lower(status) IN ('resolving', 'inqueue', 'running', 'downloading', 'retrying')
+   OR (lower(status) = 'queued' AND " + QueuedItemReadyForDownloadSqlCondition + @")
+LIMIT 1;";
         await using var command = new SqliteCommand(sql, connection);
         var result = await command.ExecuteScalarAsync(cancellationToken);
         return result is not null && result is not DBNull;
@@ -4164,12 +4334,13 @@ LIMIT 1;";
 
     private static async Task<int> GetNextQueueOrderAsync(
         SqliteConnection connection,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        SqliteTransaction? transaction = null)
     {
         const string sql = @"
 SELECT COALESCE(MAX(queue_order), 0) + 1
 FROM " + DownloadTaskTable + @";";
-        await using var command = new SqliteCommand(sql, connection);
+        await using var command = new SqliteCommand(sql, connection, transaction);
         var result = await command.ExecuteScalarAsync(cancellationToken);
         return result is null or DBNull ? 1 : Convert.ToInt32(result);
     }
@@ -4177,18 +4348,19 @@ FROM " + DownloadTaskTable + @";";
     private static async Task<int> GetExistingQueueOrderAsync(
         SqliteConnection connection,
         string queueUuid,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        SqliteTransaction? transaction = null)
     {
         const string sql = @"
 SELECT queue_order
 FROM download_task
 WHERE queue_uuid = @queueUuid
 LIMIT 1;";
-        await using var command = new SqliteCommand(sql, connection);
+        await using var command = new SqliteCommand(sql, connection, transaction);
         command.Parameters.AddWithValue("queueUuid", queueUuid);
         var result = await command.ExecuteScalarAsync(cancellationToken);
         return result is null or DBNull
-            ? await GetNextQueueOrderAsync(connection, cancellationToken)
+            ? await GetNextQueueOrderAsync(connection, cancellationToken, transaction)
             : Convert.ToInt32(result);
     }
 
@@ -4370,15 +4542,145 @@ WHERE queue_uuid = @queueUuid;";
         CancellationToken cancellationToken)
         => GetFailedForVerificationRetryAsync(requireUnverifiedFlag, verifiedAtUtc: null, cancellationToken);
 
-    public async Task MarkPublicApiVerificationRetryAttemptAsync(string queueUuid, DateTimeOffset verifiedAtUtc, CancellationToken cancellationToken)
+    /// <summary>
+    /// Waiting rows whose verification eligibility can be re-evaluated for a new epoch. Typed
+    /// evidence (current-generation ProviderVerificationRequired) is checked by the verification
+    /// service, not inferred from error prose here. Paused/cancelled/completed rows, later
+    /// enqueues and epochs already consumed for this queue row are excluded by the database.
+    /// </summary>
+    public async Task<IReadOnlyList<string>> GetWaitingForVerificationRetryAsync(
+        DateTimeOffset verifiedAtUtc,
+        CancellationToken cancellationToken = default)
     {
         await EnsureSchemaAsync(cancellationToken);
         await using var connection = await OpenConnectionAsync(cancellationToken);
-        await using var command = new SqliteCommand(
-            "UPDATE download_task SET last_public_api_retry_verification_at_utc = @verifiedAt WHERE queue_uuid = @uuid;", connection);
+        const string sql = @"
+SELECT queue_uuid
+FROM download_task
+WHERE lower(status) = 'retry_waiting'
+  AND public_api_unverified_when_queued = 1
+  AND COALESCE(last_public_api_retry_verification_at_utc, '') < @verifiedAt
+  AND julianday(COALESCE(last_queued_at_utc, created_at)) <= julianday(@verifiedAt)
+ORDER BY COALESCE(last_queued_at_utc, created_at), id;";
+        await using var command = new SqliteCommand(sql, connection);
         command.Parameters.AddWithValue("verifiedAt", FormatTimestampForStorage(verifiedAtUtc)!);
-        command.Parameters.AddWithValue("uuid", queueUuid);
-        await command.ExecuteNonQueryAsync(cancellationToken);
+        var results = new List<string>();
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            var uuid = GetNullableString(reader, 0);
+            if (!string.IsNullOrWhiteSpace(uuid)) results.Add(uuid);
+        }
+        return results;
+    }
+
+    private const string RetryArtifactClearAssignments = @",
+    final_destinations_json = NULL,
+    lyrics_status = NULL,
+    staging_cleanup_status = NULL,
+    staging_cleanup_error = NULL,
+    staging_cleanup_at = NULL";
+
+    /// <summary>
+    /// Atomically accepts one verification-authorized retry. The verified epoch is consumed by
+    /// the same conditional UPDATE that requeues the row, so a crash after the transition cannot
+    /// replay it. Waiting rows reuse their reserved counter; exhausted failed rows keep their
+    /// historical counter, raised only to the normal cap so a later failure cannot manufacture a
+    /// fresh automatic allowance.
+    /// </summary>
+    public async Task<bool> TryRequeueVerifiedRetryAsync(
+        DownloadQueueItem observed,
+        string? preparedPayloadJson,
+        string? preparedEngine,
+        int maxRetries,
+        DateTimeOffset verifiedEpochUtc,
+        CancellationToken cancellationToken = default)
+    {
+        if (observed is null
+            || string.IsNullOrWhiteSpace(observed.QueueUuid)
+            || observed.UpdatedAt == default
+            || !(string.Equals(observed.Status, "retry_waiting", StringComparison.OrdinalIgnoreCase)
+                 || string.Equals(observed.Status, "failed", StringComparison.OrdinalIgnoreCase)))
+        {
+            return false;
+        }
+
+        await EnsureSchemaAsync(cancellationToken);
+        await using var connection = await OpenConnectionAsync(cancellationToken);
+        await using var transaction = (SqliteTransaction)await connection.BeginTransactionAsync(cancellationToken);
+        try
+        {
+            string? currentStatus;
+            int currentCount;
+            DateTimeOffset currentUpdatedAt;
+            string? currentEpoch;
+            await using (var read = new SqliteCommand(
+                @"SELECT status, retry_attempt_count, updated_at, last_public_api_retry_verification_at_utc
+                  FROM download_task WHERE queue_uuid = @queueUuid LIMIT 1;", connection, transaction))
+            {
+                read.Parameters.AddWithValue("queueUuid", observed.QueueUuid);
+                await using var reader = await read.ExecuteReaderAsync(cancellationToken);
+                if (!await reader.ReadAsync(cancellationToken)) return false;
+                currentStatus = GetNullableString(reader, 0);
+                currentCount = Math.Max(0, GetNullableInt32(reader, 1) ?? 0);
+                currentUpdatedAt = ParseTimestampOrUtcNow(GetNullableString(reader, 2));
+                currentEpoch = GetNullableString(reader, 3);
+            }
+
+            if (!string.Equals(currentStatus, observed.Status, StringComparison.OrdinalIgnoreCase)
+                || currentCount != observed.RetryAttemptCount
+                || currentUpdatedAt != observed.UpdatedAt
+                || (!string.IsNullOrWhiteSpace(currentEpoch)
+                    && ParseTimestampOrNull(currentEpoch) >= verifiedEpochUtc))
+            {
+                return false;
+            }
+
+            var queueOrder = await GetExistingQueueOrderAsync(connection, observed.QueueUuid, cancellationToken, transaction);
+            var cap = Math.Max(0, maxRetries);
+            // Waiting rows keep their already-reserved attempt; exhausted failed rows are raised
+            // to (never above) the normal cap, preserving 1,768 rather than resetting to two.
+            var budgetCount = string.Equals(currentStatus, "retry_waiting", StringComparison.OrdinalIgnoreCase)
+                ? Math.Max(0, currentCount)
+                : Math.Max(currentCount, cap);
+            const string sql = UpdateDownloadTaskSqlPrefix + RequeueUpdateSetClause + RetryArtifactClearAssignments + @",
+    retry_attempt_count = @budgetCount,
+    last_public_api_retry_verification_at_utc = @verifiedAt
+WHERE queue_uuid = @queueUuid
+  AND lower(status) = @observedStatus
+  AND lower(status) NOT IN ('canceled', 'cancelled', 'completed', 'complete')
+  AND COALESCE(last_public_api_retry_verification_at_utc, '') < @verifiedAt
+  AND julianday(COALESCE(last_queued_at_utc, created_at)) <= julianday(@verifiedAt)
+  AND COALESCE(payload, '') = COALESCE(@observedPayload, '')
+  AND COALESCE(engine, '') = COALESCE(@observedEngine, '')
+  AND retry_attempt_count = @observedCount
+  AND datetime(updated_at) = datetime(@observedUpdatedAt);";
+            await using var command = new SqliteCommand(sql, connection, transaction);
+            BindRequeueUpdate(command, observed.QueueUuid, queueOrder, originManual: false, preparedPayloadJson, preparedEngine);
+            command.Parameters.AddWithValue("budgetCount", budgetCount);
+            command.Parameters.AddWithValue("verifiedAt", FormatTimestampForStorage(verifiedEpochUtc)!);
+            command.Parameters.AddWithValue("observedStatus", observed.Status.ToLowerInvariant());
+            command.Parameters.AddWithValue("observedCount", observed.RetryAttemptCount);
+            command.Parameters.AddWithValue("observedPayload", string.IsNullOrWhiteSpace(observed.PayloadJson) ? DBNull.Value : observed.PayloadJson);
+            command.Parameters.AddWithValue("observedEngine", observed.Engine ?? string.Empty);
+            command.Parameters.AddWithValue("observedUpdatedAt", FormatTimestampForStorage(observed.UpdatedAt)!);
+            var affected = await command.ExecuteNonQueryAsync(cancellationToken);
+            if (affected == 0)
+            {
+                await transaction.RollbackAsync(cancellationToken);
+                return false;
+            }
+
+            await transaction.CommitAsync(cancellationToken);
+            PublishQueueStateChanged(observed.QueueUuid, "queued");
+            return true;
+        }
+        catch
+        {
+            try { await transaction.RollbackAsync(CancellationToken.None); }
+            catch { /* A failed rollback must not mask the original failure. */ }
+            throw;
+        }
     }
 
     /// <summary>

@@ -948,8 +948,10 @@ public class ActivitiesController : Controller
         // Additive retry state comes from persisted scheduler columns, never from message prose.
         payload["retryAttemptCount"] = item.RetryAttemptCount;
         payload["retryNextAtUtc"] = item.RetryNextAtUtc?.ToString("O", System.Globalization.CultureInfo.InvariantCulture);
+        // A failed row whose durable counter is at or beyond the cap is exhausted even when the
+        // cap is zero: no automatic retry timer remains, only explicit manual recovery.
         payload["retryExhausted"] = string.Equals(item.Status, FailedStatus, StringComparison.OrdinalIgnoreCase)
-            && settings.MaxRetries > 0 && item.RetryAttemptCount >= settings.MaxRetries;
+            && item.RetryAttemptCount >= Math.Max(0, settings.MaxRetries);
         payload["failureDetails"] = BuildFailureDetails(item.PayloadJson);
         payload["displayOutcome"] = ResolveQueueDisplayOutcome(item);
         if (!payload.TryGetValue("quality", out var quality) || quality is null || string.IsNullOrWhiteSpace(quality.ToString()))

@@ -340,6 +340,28 @@ public sealed class AutoTagServiceEligibilityTest
         Assert.False(selectedAfter.Tags.ContainsKey("LABEL"));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void FinalizedDiff_LastProviderLinkShowsPhysicalOutcomeAndEarlierLinksStayHistorical(bool unavailable)
+    {
+        var original = SnapshotWithTags("My Way", new Dictionary<string, string[]> { ["ALBUMARTIST"] = ["Harmonize"] });
+        var earlier = SnapshotWithTags("My Way", new Dictionary<string, string[]> { ["ALBUMARTIST"] = ["Earlier Artist"] });
+        var provider = SnapshotWithTags("My Way", new Dictionary<string, string[]> { ["ALBUMARTIST"] = ["Provider Artist"] });
+        var physical = unavailable ? null : SnapshotWithTags("My Way", new Dictionary<string, string[]> { ["ALBUMARTIST"] = ["Final Artist"] });
+        var stored = new AutoTagTagDiff { Before = original, After = physical, LastPlatform = "finalization",
+            PlatformDiffs = [PlatformStep("first", original, earlier), PlatformStep("last", earlier, provider),
+                new AutoTagPlatformDiffSnapshot { Platform = "finalization", Before = provider, After = physical,
+                    Status = unavailable ? "unavailable" : "completed" }] };
+        var displayed = InvokeStatic<AutoTagTagDiff>("SelectRequestedPlatformDiff", stored, "last");
+        Assert.Same(physical, displayed.After);
+        Assert.Equal("finalization", displayed.TargetPlatform);
+        Assert.Equal(!unavailable, displayed.IsFinalPlatformDiff);
+        Assert.Same(earlier, InvokeStatic<AutoTagTagDiff>("SelectRequestedPlatformDiff", stored, "first").After);
+        Assert.Same(provider, stored.PlatformDiffs[1].After);
+        Assert.Same(original, displayed.Before);
+    }
+
     [Fact]
     public void SelectRequestedPlatformDiff_IgnoresSkippedPlatformsWithoutSnapshots()
     {

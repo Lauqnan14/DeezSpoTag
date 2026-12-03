@@ -584,7 +584,9 @@ public sealed class EnhancementMultiSectionRunTest
         Assert.True(guardStart > 0, "The download-work guard is missing, so enhancement can start during a download.");
         var guardEnd = orchestration.IndexOf("private void UpdateQueueActivityState", guardStart, StringComparison.Ordinal);
         var guard = orchestration[guardStart..guardEnd];
-        Assert.Contains("HasActiveDownloadsAsync", guard, StringComparison.Ordinal);
+        // Task 1: the orchestration half is the acquisition-specific predicate, while the broad
+        // membership check stays in place for manual/UI guards. Both halves remain pinned.
+        Assert.Contains("HasActiveAcquisitionWorkAsync", guard, StringComparison.Ordinal);
         Assert.Contains("HasActiveProcessors", guard, StringComparison.Ordinal);
     }
 

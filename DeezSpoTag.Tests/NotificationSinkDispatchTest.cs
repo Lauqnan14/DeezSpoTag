@@ -310,23 +310,28 @@ public sealed class NotificationSinkDispatchTest : IDisposable
     [Fact]
     public async Task SlowWebhookDoesNotBlockLaterInAppNotifications()
     {
+        var clock = new TestClock();
+        var store = new NotificationStore(new StubEnvironment(_root), NullLogger<NotificationStore>.Instance, clock: clock);
         var preferences = NotificationPreferences.CreateDefault();
         preferences.WebhookUrl = "http://192.168.1.10/notify";
         preferences.Events[NotificationKinds.ProviderUnhealthy].Webhook = true;
-        await _store.SavePreferencesAsync(preferences);
+        await store.SavePreferencesAsync(preferences);
         var handler = new BlockingHandler();
-        using var service = new NotificationService(_store, new HandlerFactory(handler), _listener,
-            NullLogger<NotificationService>.Instance);
+        using var service = new NotificationService(store, new HandlerFactory(handler), _listener,
+            NullLogger<NotificationService>.Instance, clock);
         await service.StartAsync(CancellationToken.None);
         try
         {
             await service.RaiseAsync(new(NotificationKinds.ProviderUnhealthy, "First", "Slow webhook", DedupeKey: "slow"));
+            for (var i = 0; i < 200 && !(await store.GetAsync()).Any(e => e.DedupeKey == "slow"); i++) await Task.Delay(10);
+            Assert.Contains(await store.GetAsync(), e => e.DedupeKey == "slow");
+            clock.Advance(TimeSpan.FromSeconds(61));
             await handler.Started.Task.WaitAsync(TimeSpan.FromSeconds(3));
             await service.RaiseAsync(new(NotificationKinds.DownloadFailed, "Second", "Must be visible", DedupeKey: "later"));
             DeezSpoTag.Web.Services.Notifications.NotificationEntry? later = null;
             for (var i = 0; i < 100 && later is null; i++)
             {
-                var entries = await _store.GetAsync();
+                var entries = await store.GetAsync();
                 Assert.Contains(entries, item => item.DedupeKey == "slow");
                 later = entries.FirstOrDefault(item => item.DedupeKey == "later");
                 if (later is null) await Task.Delay(10);
@@ -440,20 +445,19 @@ public sealed class NotificationSinkDispatchTest : IDisposable
                 await Task.Delay(10);
             Assert.Empty(listener.Sent.Where(item => item.Name == "summaryToast"));
 
-            clock.Advance(TimeSpan.FromSeconds(2));
-            for (var attempt = 0; attempt < 100 && listener.Sent.Count(item => item.Name == "summaryToast") < 1; attempt++)
+            clock.Advance(TimeSpan.FromSeconds(5));
+            for (var attempt = 0; attempt < 200 && listener.Sent.Count(item => item.Name == "summaryToast") < 1; attempt++)
                 await Task.Delay(10);
             var summaries = listener.Sent.Where(item => item.Name == "summaryToast").ToArray();
-            using var problems = JsonDocument.Parse(JsonSerializer.Serialize(summaries[0].Payload));
-            var problemItems = problems.RootElement.GetProperty("summary").GetProperty("items");
-            Assert.Equal(2, problemItems.GetArrayLength());
-
-            clock.Advance(TimeSpan.FromSeconds(12));
-            for (var attempt = 0; attempt < 100 && listener.Sent.Count(item => item.Name == "summaryToast") < 2; attempt++)
+            using var recovered = JsonDocument.Parse(JsonSerializer.Serialize(summaries[0].Payload));
+            Assert.Equal(1, recovered.RootElement.GetProperty("summary").GetProperty("items").GetArrayLength());
+            Assert.DoesNotContain("attention", recovered.RootElement.GetProperty("message").GetString()!);
+            clock.Advance(TimeSpan.FromSeconds(51));
+            for (var attempt = 0; attempt < 200 && listener.Sent.Count(item => item.Name == "summaryToast") < 2; attempt++)
                 await Task.Delay(10);
             summaries = listener.Sent.Where(item => item.Name == "summaryToast").ToArray();
-            using var recovered = JsonDocument.Parse(JsonSerializer.Serialize(summaries[1].Payload));
-            Assert.Equal(1, recovered.RootElement.GetProperty("summary").GetProperty("items").GetArrayLength());
+            using var problems = JsonDocument.Parse(JsonSerializer.Serialize(summaries[1].Payload));
+            Assert.Equal(2, problems.RootElement.GetProperty("summary").GetProperty("items").GetArrayLength());
 
             await _store.ResolveIncidentAsync("provider:qobuz", manuallyResolved: true);
             clock.Advance(TimeSpan.FromSeconds(10));
@@ -462,7 +466,7 @@ public sealed class NotificationSinkDispatchTest : IDisposable
                 && !(await store.GetAsync()).Any(entry => entry.Kind == NotificationKinds.ProviderUnhealthy
                     && entry.DedupeKey == "provider:qobuz" && entry.IsOpen); attempt++)
                 await Task.Delay(10);
-            clock.Advance(TimeSpan.FromSeconds(6));
+            clock.Advance(TimeSpan.FromSeconds(61));
             for (var attempt = 0; attempt < 200
                 && listener.Sent.Count(item => item.Name == "summaryToast") < 3; attempt++)
                 await Task.Delay(10);
@@ -515,7 +519,7 @@ public sealed class NotificationSinkDispatchTest : IDisposable
                 "Tidal offline", "Provider down", DedupeKey: "provider:tidal", EntityType: "provider", EntityId: "tidal"));
             for (var attempt = 0; attempt < 100 && !listener.Sent.Any(item => item.Name == "notificationRaised"); attempt++)
                 await Task.Delay(10);
-            clock.Advance(TimeSpan.FromSeconds(6));
+            clock.Advance(TimeSpan.FromSeconds(61));
             await service.RaiseAsync(new NotificationRequest(NotificationKinds.ProviderUnhealthy,
                 "Qobuz offline", "Provider down", DedupeKey: "provider:qobuz", EntityType: "provider", EntityId: "qobuz"));
             for (var attempt = 0; attempt < 100 && listener.Sent.Count(item => item.Name == "summaryToast") == 0; attempt++)
@@ -526,7 +530,7 @@ public sealed class NotificationSinkDispatchTest : IDisposable
             Assert.Equal(1, firstItems.GetArrayLength());
             Assert.Equal("provider:tidal", firstItems[0].GetProperty("label").GetString());
 
-            clock.Advance(TimeSpan.FromSeconds(6));
+            clock.Advance(TimeSpan.FromSeconds(61));
             for (var attempt = 0; attempt < 100
                 && listener.Sent.Count(item => item.Name == "summaryToast") < 2; attempt++)
                 await Task.Delay(10);
@@ -588,32 +592,39 @@ public sealed class NotificationSinkDispatchTest : IDisposable
     [Fact]
     public async Task TimedOutWebhookKeepsItsRetryAndDoesNotStopTheService()
     {
+        var clock = new TestClock();
+        var store = new NotificationStore(new StubEnvironment(_root), NullLogger<NotificationStore>.Instance, clock: clock);
         var preferences = NotificationPreferences.CreateDefault();
         preferences.WebhookUrl = "http://192.168.1.10/notify";
         preferences.Events[NotificationKinds.ProviderUnhealthy].Webhook = true;
-        await _store.SavePreferencesAsync(preferences);
-        using var service = new NotificationService(_store, new TimeoutFactory(), _listener,
-            NullLogger<NotificationService>.Instance);
+        await store.SavePreferencesAsync(preferences);
+        using var service = new NotificationService(store, new TimeoutFactory(), _listener,
+            NullLogger<NotificationService>.Instance, clock);
         await service.StartAsync(CancellationToken.None);
         try
         {
             await service.RaiseAsync(new(NotificationKinds.ProviderUnhealthy, "Offline", "Provider unavailable", DedupeKey: "timeout-live"));
+            for (var i = 0; i < 200 && !(await store.GetAsync()).Any(e => e.DedupeKey == "timeout-live"); i++) await Task.Delay(10);
+            Assert.Contains(await store.GetAsync(), e => e.DedupeKey == "timeout-live");
+            clock.Advance(TimeSpan.FromSeconds(61));
             NotificationEntry? entry = null;
             for (var i = 0; i < 100; i++)
             {
-                entry = (await _store.GetAsync()).FirstOrDefault(item => item.DedupeKey == "timeout-live");
+                entry = (await store.GetAsync()).FirstOrDefault(item => item.EntityType == "public-api"
+                    && item.SourceItems!.Any(source => source.Key == "timeout-live"));
                 if (entry?.WebhookAttempts > 0) break;
                 await Task.Delay(10);
             }
             Assert.NotNull(entry);
             Assert.Equal(1, entry.WebhookAttempts);
             Assert.True(entry.WebhookPending);
+            Assert.Equal(0, (await store.GetAsync()).Single(item => item.DedupeKey == "timeout-live").WebhookAttempts);
             Assert.False(service.ExecuteTask!.IsCompleted);
             await service.RaiseAsync(new(NotificationKinds.DownloadFailed, "Later", "Still processes", DedupeKey: "after-timeout"));
             DeezSpoTag.Web.Services.Notifications.NotificationEntry? later = null;
             for (var i = 0; i < 100 && later is null; i++)
             {
-                later = (await _store.GetAsync()).FirstOrDefault(item => item.DedupeKey == "after-timeout");
+                later = (await store.GetAsync()).FirstOrDefault(item => item.DedupeKey == "after-timeout");
                 if (later is null) await Task.Delay(10);
             }
 

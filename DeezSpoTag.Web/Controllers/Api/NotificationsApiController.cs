@@ -255,8 +255,6 @@ public sealed class NotificationsApiController : ControllerBase
                 preferences.RetentionDays = Math.Clamp(retention, 1, 365);
             }
 
-            if (request.PublicAppBaseUrl is not null)
-                preferences.PublicAppBaseUrl = ValidateAbsoluteAppBaseUrl(request.PublicAppBaseUrl);
             if (request.OpenWaBaseUrl is not null)
                 preferences.OpenWaBaseUrl = request.OpenWaBaseUrl.Trim();
             if (request.OpenWaSessionId is not null)
@@ -308,20 +306,6 @@ public sealed class NotificationsApiController : ControllerBase
         }
     }
 
-    private static string ValidateAbsoluteAppBaseUrl(string value)
-    {
-        var trimmed = value.Trim();
-        if (!Uri.TryCreate(trimmed, UriKind.Absolute, out var uri)
-            || uri.Scheme is not ("http" or "https")
-            || !string.IsNullOrEmpty(uri.UserInfo) || !string.IsNullOrEmpty(uri.Query)
-            || !string.IsNullOrEmpty(uri.Fragment))
-        {
-            throw new InvalidOpenWaSettings("Enter an absolute http(s) application URL without credentials, query or fragment.");
-        }
-
-        return uri.AbsoluteUri.TrimEnd('/');
-    }
-
     private object BuildPreferencesResponse(NotificationPreferences preferences)
         => new
         {
@@ -336,7 +320,6 @@ public sealed class NotificationsApiController : ControllerBase
             apprisePayloadMode = NotificationTransportAdapter.ResolvePayloadModeValue(preferences.ResolvedApprisePayloadMode),
             hasWebhookUrl = !string.IsNullOrWhiteSpace(preferences.WebhookUrl),
             webhookPreview = preferences.BuildWebhookPreview(),
-            publicAppBaseUrl = preferences.PublicAppBaseUrl,
             openWaBaseUrl = preferences.OpenWaBaseUrl,
             openWaSessionId = preferences.OpenWaSessionId,
             hasOpenWaChatId = !string.IsNullOrWhiteSpace(preferences.OpenWaChatId),
@@ -360,6 +343,5 @@ public sealed class NotificationsApiController : ControllerBase
         string? OpenWaSessionId = null,
         string? OpenWaChatId = null,
         string? OpenWaApiKey = null,
-        NotificationQuietHours? QuietHours = null,
-        string? PublicAppBaseUrl = null);
+        NotificationQuietHours? QuietHours = null);
 }

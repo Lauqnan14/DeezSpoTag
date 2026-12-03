@@ -125,10 +125,8 @@ public sealed class DownloadRetryScheduler
     {
         var due = await _queueRepository.GetDueRetryQueueUuidsAsync(cancellationToken);
         var requeuedAny = false;
-        var newestFirst = string.Equals(
-            _settingsService.LoadSettings().QueueOrder,
-            "recent",
-            StringComparison.OrdinalIgnoreCase);
+        var settings = _settingsService.LoadSettings();
+        var maxRetries = Math.Max(0, settings.MaxRetries);
         foreach (var queueUuid in due)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -149,15 +147,22 @@ public sealed class DownloadRetryScheduler
                 continue;
             }
 
-            await NormalizePersistedPlanAsync(queueUuid, cancellationToken);
-            var requeued = await _queueRepository.RequeueAsync(
-                queueUuid,
-                QueueRequeueOrigin.AutoRetry,
-                requeueToFront: false,
-                newestFirst,
-                cancellationToken);
-            if (!requeued)
+            var observed = await _queueRepository.GetByUuidAsync(queueUuid, cancellationToken);
+            if (observed is null) continue;
+
+            // Preparation is pure: a rejected sweep must not give a paused/cancelled row a new
+            // execution generation or overwrite its saved payload and engine.
+            var prepared = await PreparePersistedRetryPlanAsync(observed, cancellationToken);
+            var admission = await _queueRepository.TryRequeueScheduledRetryAsync(
+                observed, prepared.PayloadJson, prepared.Engine, maxRetries, cancellationToken);
+            if (admission == DownloadQueueRepository.RetryAdmissionResult.NotEligible)
             {
+                continue;
+            }
+
+            if (admission == DownloadQueueRepository.RetryAdmissionResult.Exhausted)
+            {
+                _activityLog.Warn($"Durable retry budget exhausted (maxRetries={maxRetries}): {queueUuid}");
                 continue;
             }
 
@@ -194,14 +199,19 @@ public sealed class DownloadRetryScheduler
                 QueuePreResolutionPayload.ParseOrEmpty(item.PayloadJson));
     }
 
-    private async Task NormalizePersistedPlanAsync(
-        string queueUuid,
+    private sealed record RetryPlanPreparation(string? PayloadJson, string? Engine);
+
+    /// <summary>
+    /// Computes the prepared payload/engine for an accepted retry without mutating the queue.
+    /// The caller applies it only through the guarded admission's conditional UPDATE.
+    /// </summary>
+    private Task<RetryPlanPreparation> PreparePersistedRetryPlanAsync(
+        DownloadQueueItem item,
         CancellationToken cancellationToken)
     {
-        var item = await _queueRepository.GetByUuidAsync(queueUuid, cancellationToken);
-        if (string.IsNullOrWhiteSpace(item?.PayloadJson))
+        if (string.IsNullOrWhiteSpace(item.PayloadJson))
         {
-            return;
+            return Task.FromResult(new RetryPlanPreparation(null, null));
         }
 
         JsonObject? payload;
@@ -211,17 +221,17 @@ public sealed class DownloadRetryScheduler
         }
         catch (JsonException)
         {
-            return;
+            return Task.FromResult(new RetryPlanPreparation(null, null));
         }
 
         // Finalization retries must keep the engine and quality of the acquired asset.
         if (payload == null || DeezSpoTagApp.HasRecoverableAcquiredAudio(payload))
         {
-            return;
+            return Task.FromResult(new RetryPlanPreparation(null, null));
         }
 
         DownloadExecutionPlan.NormalizePersistedRetryPlan(payload, out var plan);
-        if (plan.Count == 0) return;
+        if (plan.Count == 0) return Task.FromResult(new RetryPlanPreparation(null, null));
 
         // A temporary provider failure must not pin every later retry to the last
         // exhausted step. Restart the saved plan, preserving its enabled engines
@@ -252,12 +262,7 @@ public sealed class DownloadRetryScheduler
                 : 1;
         Set("RetryGeneration", "retryGeneration", JsonValue.Create(nextGeneration));
 
-        await _queueRepository.UpdatePayloadAndEngineAsync(
-            queueUuid,
-            plan[0].Engine,
-            payload.ToJsonString(),
-            cancellationToken);
-        _activityLog.Info($"Restarted saved fallback plan before retry: {queueUuid}");
+        return Task.FromResult(new RetryPlanPreparation(payload.ToJsonString(), plan[0].Engine));
     }
 
     public Task ClearAsync(

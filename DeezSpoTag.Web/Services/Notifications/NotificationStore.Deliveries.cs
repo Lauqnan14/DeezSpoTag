@@ -8,7 +8,295 @@ namespace DeezSpoTag.Web.Services.Notifications;
 public sealed partial class NotificationStore
 {
     internal sealed record BoundDestination(string Url, NotificationTransportProvider Provider, string? ProtectedApiKey,
-        Guid ConfigurationRevision);
+        Guid ConfigurationRevision, string? OpenWaChatId = null, ApprisePayloadMode? AppriseMode = null);
+
+    internal sealed record HeldApiIncident(
+        DeliveryRow Delivery, NotificationEntry Entry, string? ProtectedDestination, BoundDestination? Destination);
+
+    internal sealed record ReconcileSummaryGroup(
+        string Title,
+        string Body,
+        string DedupeKey,
+        string EntityId,
+        IReadOnlyList<string> IncidentKeys,
+        IReadOnlyList<string> ConsumeDeliveryIds,
+        string? ProtectedDestination,
+        BoundDestination? SavedDestination,
+        bool Webhook,
+        IReadOnlyList<NotificationIncidentSnapshot> SourceItems);
+
+    internal sealed record ReconcilePlan(
+        IReadOnlyList<string> CancelDeliveryIds, IReadOnlyList<ReconcileSummaryGroup> Summaries);
+
+    /// <summary>
+    /// Rechecks genuinely quiet-held original incidents inside one store transaction, consumes
+    /// only the originals that are still safely unattempted, and durably creates their replacement
+    /// summary in the same commit. Generated API summaries and ordinary retries are never inputs,
+    /// and a second worker or a restart cannot produce two summaries for the same release group.
+    /// </summary>
+    internal Task<int> ReconcileHeldApiAsync(
+        Func<IReadOnlyList<HeldApiIncident>, IReadOnlyCollection<string>, NotificationPreferences, ReconcilePlan> planFactory,
+        CancellationToken cancellationToken = default)
+        => WithTransactionAsync(async (connection, transaction) =>
+        {
+            var now = _clock.GetUtcNow();
+            var preferences = await ReadPreferencesCoreAsync(connection, cancellationToken, transaction).ConfigureAwait(false);
+            if (preferences.QuietHours.ResumeUtc(now) is not null) return 0;
+
+            var held = await ReadHeldApiIncidentsAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
+            if (held.Count == 0) return 0;
+            var submitted = await ReadSubmittedApiWarningKeysAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
+            var plan = planFactory(held, submitted, preferences);
+
+            await CancelHeldRowsAsync(connection, transaction, plan.CancelDeliveryIds, now,
+                "Reconciled from current provider state after quiet hours.", cancellationToken).ConfigureAwait(false);
+
+            var applied = 0;
+            foreach (var group in plan.Summaries)
+            {
+                var consumed = await CancelHeldRowsAsync(connection, transaction, group.ConsumeDeliveryIds, now,
+                    "Folded into a reconciled API summary.", cancellationToken).ConfigureAwait(false);
+                if (consumed != group.ConsumeDeliveryIds.Count) continue;
+
+                var request = new NotificationRequest(
+                    NotificationKinds.VerificationRequired,
+                    group.Title,
+                    group.Body,
+                    NotificationSeverity.Warning,
+                    group.DedupeKey,
+                    "public-api",
+                    group.EntityId,
+                    "/Settings",
+                    SourceItems: group.SourceItems);
+                var added = await AddOrCoalesceCoreAsync(connection, transaction, request,
+                    preferences.RetentionDays,
+                    group.Webhook && preferences.Resolve(NotificationKinds.VerificationRequired).Webhook,
+                    preferences, group.ProtectedDestination, group.SavedDestination).ConfigureAwait(false);
+                if (!added.Suppressed) applied++;
+            }
+
+            return applied;
+        }, cancellationToken);
+
+    private async Task<IReadOnlyList<HeldApiIncident>> ReadHeldApiIncidentsAsync(
+        SqliteConnection connection, SqliteTransaction transaction, CancellationToken cancellationToken)
+    {
+        var rows = new List<(DeliveryRow Delivery, string? ProtectedDestination)>();
+        await using (var command = connection.CreateCommand())
+        {
+            command.Transaction = transaction;
+            command.CommandText = """
+                SELECT d.id, d.entry_id, d.kind, d.payload_json, d.status, d.attempts, d.next_attempt_utc, d.last_error,
+                       d.delivered_utc, d.protected_destination, d.created_utc, d.accepted_parts, d.duplicate_risk,
+                       d.first_attempt_utc, d.last_attempt_utc, d.last_http_status
+                FROM notification_deliveries d
+                JOIN notification_entries e ON e.id = d.entry_id
+                WHERE d.status IN ('pending', 'failed')
+                  AND d.quiet_hold_utc IS NOT NULL
+                  AND d.first_attempt_utc IS NULL AND d.accepted_parts = 0 AND d.duplicate_risk = 0
+                  AND e.kind IN ('verification_required', 'provider_unhealthy', 'provider_recovered')
+                  AND (e.entity_type IS NULL OR e.entity_type <> 'public-api')
+                  AND e.dedupe_key NOT LIKE 'verification_required:api-window:%'
+                  AND e.dedupe_key NOT LIKE 'verification_required:api-held:%'
+                ORDER BY d.created_utc, d.id;
+                """;
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            {
+                rows.Add((new DeliveryRow(
+                    reader.GetString(0), reader.GetString(1), reader.GetString(2), reader.GetString(3),
+                    reader.GetString(4), reader.GetInt32(5), Parse(reader.GetValue(6)), NullableString(reader, 7),
+                    ParseNullable(reader.GetValue(8)), NullableString(reader, 9), Parse(reader.GetValue(10)),
+                    reader.GetInt32(11), reader.GetBoolean(12), ParseNullable(reader.GetValue(13)),
+                    ParseNullable(reader.GetValue(14)), reader.IsDBNull(15) ? null : reader.GetInt32(15)),
+                    NullableString(reader, 9)));
+            }
+        }
+
+        var incidents = new List<HeldApiIncident>(rows.Count);
+        foreach (var (row, protectedDestination) in rows)
+        {
+            var entry = await ReadEntryAsync(connection, row.EntryId, cancellationToken, transaction).ConfigureAwait(false);
+            if (entry is not null)
+                incidents.Add(new HeldApiIncident(row, entry, protectedDestination, DecodeDestination(protectedDestination)));
+        }
+        return incidents;
+    }
+
+    private static async Task<IReadOnlyCollection<string>> ReadSubmittedApiWarningKeysAsync(
+        SqliteConnection connection, SqliteTransaction transaction, CancellationToken cancellationToken)
+    {
+        await using var command = connection.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText = """
+            SELECT DISTINCT e.dedupe_key FROM notification_deliveries d
+            JOIN notification_entries e ON e.id = d.entry_id
+            WHERE e.kind IN ('verification_required', 'provider_unhealthy')
+              AND (d.first_attempt_utc IS NOT NULL OR d.delivered_utc IS NOT NULL);
+            """;
+        var keys = new List<string>();
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            keys.Add(reader.GetString(0));
+        return keys;
+    }
+
+    private static async Task<int> CancelHeldRowsAsync(
+        SqliteConnection connection, SqliteTransaction transaction, IReadOnlyList<string> ids,
+        DateTimeOffset now, string reason, CancellationToken cancellationToken = default)
+    {
+        if (ids.Count == 0) return 0;
+        var parameters = ids.Select((_, index) => $"@id{index}").ToList();
+        await using var command = connection.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText = $"""
+            UPDATE notification_deliveries
+            SET status = 'cancelled', lease_owner = NULL, lease_until_utc = NULL,
+                updated_utc = @now, last_error = @reason
+            WHERE id IN ({string.Join(", ", parameters)})
+              AND status IN ('pending', 'failed') AND quiet_hold_utc IS NOT NULL
+              AND first_attempt_utc IS NULL AND accepted_parts = 0 AND duplicate_risk = 0;
+            """;
+        command.Parameters.AddWithValue("@now", Format(now));
+        command.Parameters.AddWithValue("@reason", reason);
+        for (var index = 0; index < ids.Count; index++)
+            command.Parameters.AddWithValue(parameters[index], ids[index]);
+        return await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    internal sealed record SummaryRevalidation(bool Cancelled, string? PayloadJson);
+
+    /// <summary>
+    /// Rechecks the original incidents behind a generated API summary immediately before it is
+    /// sent. An entirely resolved summary is cancelled; a partially resolved one is rebuilt from
+    /// the still-open incidents using its saved destination. Deliveries that already started an
+    /// attempt are left in their normal retry path.
+    /// </summary>
+    /// <param name="beforeCommit">Test-only fault-injection seam; production callers leave it null.</param>
+    internal Task<SummaryRevalidation> RevalidateGeneratedSummaryAsync(
+        DeliveryRow row, string owner, CancellationToken cancellationToken = default, Func<Task>? beforeCommit = null)
+        => WithTransactionAsync(async (connection, transaction) =>
+        {
+            var entry = await ReadEntryAsync(connection, row.EntryId, cancellationToken, transaction).ConfigureAwait(false);
+            if (entry is null || !string.Equals(entry.EntityType, "public-api", StringComparison.OrdinalIgnoreCase)
+                || entry.SourceItems is not { Count: > 0 } sources)
+            {
+                return new SummaryRevalidation(false, null);
+            }
+
+            var remaining = new List<NotificationIncidentSnapshot>(sources.Count);
+            foreach (var source in sources)
+            {
+                // Provider keys recur across outages. Only the original immutable incident can
+                // keep its snapshot eligible; key-only legacy snapshots cannot prove identity.
+                if (string.IsNullOrWhiteSpace(source.IncidentId)) continue;
+                await using var check = connection.CreateCommand();
+                check.Transaction = transaction;
+                check.CommandText = """
+                    SELECT 1 FROM notification_entries
+                    WHERE id = @incidentId AND dedupe_key = @key COLLATE NOCASE
+                      AND kind = @kind AND resolved_utc IS NULL LIMIT 1;
+                    """;
+                check.Parameters.AddWithValue("@incidentId", source.IncidentId);
+                check.Parameters.AddWithValue("@key", source.Key);
+                check.Parameters.AddWithValue("@kind", source.Kind);
+                if (await check.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is null) continue;
+                if (source.Kind == NotificationKinds.ProviderRecovered)
+                {
+                    // A recovery that waited in the queue is obsolete if the same provider
+                    // has opened another outage. Follow the exact original warning identity.
+                    check.CommandText = """
+                        SELECT 1 FROM notification_entries recovery
+                        JOIN notification_entries original ON original.id = recovery.entity_id
+                        WHERE recovery.id = @incidentId AND recovery.entity_type = 'api-recovery'
+                          AND original.resolved_utc IS NOT NULL AND NOT EXISTS (
+                              SELECT 1 FROM notification_entries active
+                              WHERE active.dedupe_key = original.dedupe_key COLLATE NOCASE
+                                AND active.kind = original.kind AND active.resolved_utc IS NULL
+                          );
+                        """;
+                    if (await check.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is null) continue;
+                }
+                remaining.Add(source);
+            }
+
+            if (remaining.Count == sources.Count)
+                return new SummaryRevalidation(false, null);
+
+            if (beforeCommit is not null) await beforeCommit().ConfigureAwait(false);
+            var now = _clock.GetUtcNow();
+            if (remaining.Count == 0)
+            {
+                await using var cancel = connection.CreateCommand();
+                cancel.Transaction = transaction;
+                cancel.CommandText = """
+                    UPDATE notification_deliveries
+                    SET status = 'cancelled', lease_owner = NULL, lease_until_utc = NULL,
+                        updated_utc = @now, last_error = @reason
+                    WHERE id = @id AND status = 'processing' AND lease_owner = @owner
+                      AND first_attempt_utc IS NULL AND accepted_parts = 0 AND duplicate_risk = 0;
+                    """;
+                cancel.Parameters.AddWithValue("@now", Format(now));
+                cancel.Parameters.AddWithValue("@reason", "All source API incidents were resolved before delivery.");
+                cancel.Parameters.AddWithValue("@id", row.Id);
+                cancel.Parameters.AddWithValue("@owner", owner);
+                if (await cancel.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false) == 0)
+                    return new SummaryRevalidation(false, null);
+
+                await using var clear = connection.CreateCommand();
+                clear.Transaction = transaction;
+                clear.CommandText = """
+                    UPDATE notification_entries SET webhook_pending = 0, webhook_next_attempt_utc = NULL
+                    WHERE id = @id AND webhook_pending = 1 AND NOT EXISTS (
+                        SELECT 1 FROM notification_deliveries d
+                        WHERE d.entry_id = @id AND d.status NOT IN ('cancelled', 'dead'));
+                    """;
+                clear.Parameters.AddWithValue("@id", row.EntryId);
+                await clear.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+                return new SummaryRevalidation(true, null);
+            }
+
+            var rebuilt = entry with
+            {
+                Title = BuildSummaryTitle(entry, remaining.Count),
+                Body = string.Join("\n", remaining.Select(source => $"• {source.Title} — {source.Body}"))
+            };
+            var preferences = await ReadPreferencesCoreAsync(connection, cancellationToken, transaction).ConfigureAwait(false);
+            var destination = DecodeDestination(row.ProtectedDestination);
+            var provider = destination?.Provider ?? preferences.ResolvedProvider;
+            var payload = provider == NotificationTransportProvider.OpenWa
+                ? JsonSerializer.Serialize(NotificationTransportAdapter.BuildOpenWaPayloads(
+                    rebuilt, destination?.OpenWaChatId ?? preferences.OpenWaChatId))
+                : JsonSerializer.Serialize(
+                    NotificationTransportAdapter.BuildPayload(rebuilt, provider,
+                        destination?.AppriseMode ?? preferences.ResolvedApprisePayloadMode),
+                    new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase });
+
+            await using var update = connection.CreateCommand();
+            update.Transaction = transaction;
+            update.CommandText = """
+                UPDATE notification_deliveries SET payload_json = @payload, updated_utc = @now
+                WHERE id = @id AND status = 'processing' AND lease_owner = @owner
+                  AND first_attempt_utc IS NULL AND accepted_parts = 0 AND duplicate_risk = 0;
+                """;
+            update.Parameters.AddWithValue("@payload", payload);
+            update.Parameters.AddWithValue("@now", Format(now));
+            update.Parameters.AddWithValue("@id", row.Id);
+            update.Parameters.AddWithValue("@owner", owner);
+            if (await update.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false) == 0)
+                return new SummaryRevalidation(false, null);
+            return new SummaryRevalidation(false, payload);
+        }, cancellationToken);
+
+    private static string BuildSummaryTitle(NotificationEntry entry, int count)
+    {
+        var plural = count == 1 ? string.Empty : "s";
+        if (entry.Kind == NotificationKinds.ProviderRecovered)
+            return $"{count} public API provider{plural} recovered";
+        if (entry.DedupeKey?.Contains(":api-held:", StringComparison.Ordinal) == true)
+            return $"{count} public API provider{plural} still need attention";
+        return $"{count} public API provider{plural} need attention";
+    }
 
     internal string ProtectOpenWaApiKey(string key) => _destinations.Protect(key);
     internal string ReadOpenWaApiKey(string key) => _destinations.Unprotect(key);
@@ -21,7 +309,9 @@ public sealed partial class NotificationStore
         CancellationToken cancellationToken,
         SqliteTransaction? transaction = null,
         string? replacementId = null,
-        string? destinationUrl = null)
+        string? destinationUrl = null,
+        string? protectedDestination = null,
+        BoundDestination? savedDestination = null)
     {
         var deliveryId = replacementId ?? entry.Id;
         string? status = null;
@@ -39,9 +329,12 @@ public sealed partial class NotificationStore
             return;
         }
 
-        var payload = preferences.ResolvedProvider == NotificationTransportProvider.OpenWa
-            ? JsonSerializer.Serialize(NotificationTransportAdapter.BuildOpenWaPayloads(entry, preferences.OpenWaChatId))
-            : JsonSerializer.Serialize(NotificationTransportAdapter.BuildPayload(entry, preferences),
+        var provider = savedDestination?.Provider ?? preferences.ResolvedProvider;
+        var appriseMode = savedDestination?.AppriseMode ?? preferences.ResolvedApprisePayloadMode;
+        var chatId = savedDestination?.OpenWaChatId ?? preferences.OpenWaChatId;
+        var payload = provider == NotificationTransportProvider.OpenWa
+            ? JsonSerializer.Serialize(NotificationTransportAdapter.BuildOpenWaPayloads(entry, chatId))
+            : JsonSerializer.Serialize(NotificationTransportAdapter.BuildPayload(entry, provider, appriseMode),
                 new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase });
 
         await using var command = connection.CreateCommand();
@@ -49,20 +342,27 @@ public sealed partial class NotificationStore
         command.CommandText = """
             INSERT INTO notification_deliveries(
                 id, entry_id, kind, payload_json, status, attempts, next_attempt_utc,
-                lease_owner, lease_until_utc, last_error, delivered_utc, created_utc, updated_utc, protected_destination)
-            VALUES (@id, @entryId, @kind, @payload, 'pending', 0, @now, NULL, NULL, NULL, NULL, @now, @now, @destination);
+                lease_owner, lease_until_utc, last_error, delivered_utc, created_utc, updated_utc,
+                protected_destination, quiet_hold_utc)
+            VALUES (@id, @entryId, @kind, @payload, 'pending', 0, @now, NULL, NULL, NULL, NULL, @now, @now,
+                    @destination, @hold);
             """;
         command.Parameters.AddWithValue("@id", deliveryId);
         command.Parameters.AddWithValue("@entryId", entry.Id);
         command.Parameters.AddWithValue("@kind", entry.Kind);
         command.Parameters.AddWithValue("@payload", payload);
         command.Parameters.AddWithValue("@now", Format(now));
-        var endpoint = destinationUrl ?? preferences.OutboundEndpoint;
-        command.Parameters.AddWithValue("@destination", string.IsNullOrWhiteSpace(endpoint)
-            ? DBNull.Value
-            : _destinations.Protect(JsonSerializer.Serialize(new BoundDestination(
-                endpoint, preferences.ResolvedProvider, preferences.ProtectedOpenWaApiKey,
-                preferences.ConfigurationRevision))));
+        command.Parameters.AddWithValue("@hold",
+            (object?)FormatNullable(preferences.QuietHours.ResumeUtc(now)) ?? DBNull.Value);
+        var endpoint = destinationUrl ?? savedDestination?.Url ?? preferences.OutboundEndpoint;
+        var protectedValue = protectedDestination;
+        if (protectedValue is null && !string.IsNullOrWhiteSpace(endpoint))
+        {
+            protectedValue = _destinations.Protect(JsonSerializer.Serialize(new BoundDestination(
+                endpoint, provider, preferences.ProtectedOpenWaApiKey, preferences.ConfigurationRevision,
+                provider == NotificationTransportProvider.OpenWa ? chatId : null, appriseMode)));
+        }
+        command.Parameters.AddWithValue("@destination", (object?)protectedValue ?? DBNull.Value);
         await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
     }
 
@@ -187,40 +487,6 @@ public sealed partial class NotificationStore
             await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
         }
     }
-
-    /// <summary>Held outbound API incidents with the current sidebar state for each entry.</summary>
-    internal async Task<IReadOnlyList<(DeliveryRow Delivery, NotificationEntry Entry)>> GetHeldApiDeliveriesAsync(
-        CancellationToken cancellationToken = default)
-        => await WithConnectionAsync(async connection =>
-        {
-            await using var command = connection.CreateCommand();
-            command.CommandText = """
-                SELECT d.id, d.entry_id, d.kind, d.payload_json, d.status, d.attempts, d.next_attempt_utc, d.last_error,
-                       d.delivered_utc, d.protected_destination, d.created_utc, d.accepted_parts, d.duplicate_risk,
-                       d.first_attempt_utc, d.last_attempt_utc, d.last_http_status
-                FROM notification_deliveries d
-                JOIN notification_entries e ON e.id = d.entry_id
-                WHERE d.status IN ('pending', 'failed')
-                  AND e.kind IN ('verification_required', 'provider_unhealthy', 'provider_recovered')
-                ORDER BY d.created_utc, d.id;
-                """;
-            var rows = new List<(DeliveryRow, NotificationEntry)>();
-            await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
-            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
-            {
-                var entryId = reader.GetString(1);
-                var entry = await ReadEntryAsync(connection, entryId, cancellationToken).ConfigureAwait(false);
-                if (entry is null) continue;
-                rows.Add((new DeliveryRow(
-                    reader.GetString(0), entryId, reader.GetString(2), reader.GetString(3), reader.GetString(4),
-                    reader.GetInt32(5), Parse(reader.GetValue(6)), NullableString(reader, 7),
-                    ParseNullable(reader.GetValue(8)), NullableString(reader, 9), Parse(reader.GetValue(10)),
-                    reader.GetInt32(11), reader.GetBoolean(12), ParseNullable(reader.GetValue(13)),
-                    ParseNullable(reader.GetValue(14)), reader.IsDBNull(15) ? null : reader.GetInt32(15)), entry));
-            }
-
-            return (IReadOnlyList<(DeliveryRow, NotificationEntry)>)rows;
-        }, cancellationToken);
 
     internal Task CancelDeliveryRowsAsync(
         IReadOnlyList<string> ids, string reason, CancellationToken cancellationToken = default)

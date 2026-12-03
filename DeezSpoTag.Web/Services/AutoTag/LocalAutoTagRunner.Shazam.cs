@@ -336,14 +336,28 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
         token.ThrowIfCancellationRequested();
 
         var fromCache = cache.TryGetValue(filePath, out var recognized);
+        // A cached answer is not corroboration. Re-evaluate a conflicting one through
+        // the bounded source-aware recognition sequence before deciding on review.
+        if (fromCache && recognized is not null && HasTrustworthyEmbeddedIdentity(info, filePath)
+            && !IsCompatibleShazamRecording(info, recognized, config))
+        {
+            cache.Remove(filePath);
+            fromCache = false;
+            recognized = null;
+        }
         ShazamRecognitionAttempt? attempt = null;
         if (!fromCache)
         {
-            attempt = RecognizeWithShazamAttempt(filePath, token);
+            attempt = RecognizeWithShazamAttempt(filePath, info, config, token);
             recognized = attempt?.Recognition;
             cache[filePath] = recognized;
         }
 
+        if (attempt?.HasIdentityConflict == true)
+        {
+            logCallback("onetagger_autotag: repeated Shazam fingerprints conflict with the original recording; preserving file for review");
+            return new ShazamEnrichmentResult(false, attempt.Error, false, ShazamFailureKind.IdentityConflict, recognized);
+        }
         if (recognized == null)
         {
             var outcome = attempt?.Outcome ?? ShazamRecognitionOutcome.NoMatch;
@@ -449,11 +463,36 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
         return config.Platforms.Any(platform => string.Equals(platform?.Trim(), ShazamPlatform, StringComparison.OrdinalIgnoreCase));
     }
 
-    private ShazamRecognitionAttempt? RecognizeWithShazamAttempt(string filePath, CancellationToken token)
+    private static AutoTagReviewMetadata ShazamConflictReview(AutoTagAudioInfo source, ShazamEnrichmentResult result)
+        => AutoTagReviewMetadata.FromSourceOnly(source) with {
+            CandidateTitle = result.ConflictingRecognition?.Title,
+            CandidateArtist = result.ConflictingRecognition?.Artist,
+            CandidateIsrc = result.ConflictingRecognition?.Isrc,
+            CandidateDurationSeconds = result.ConflictingRecognition?.DurationMs / 1000d };
+
+    private static bool IsCompatibleShazamRecording(AutoTagAudioInfo source, ShazamRecognitionInfo recognized,
+        AutoTagRunnerConfig config)
+    {
+        if (!string.IsNullOrWhiteSpace(source.Isrc) && !string.IsNullOrWhiteSpace(recognized.Isrc)
+            && !string.Equals(source.Isrc.Trim(), recognized.Isrc.Trim(), StringComparison.OrdinalIgnoreCase)) return false;
+        var candidate = new AutoTagMatchResult { Track = new AutoTagTrack {
+            Title = recognized.Title ?? string.Empty, Artists = ResolveShazamArtists(recognized), Isrc = recognized.Isrc,
+            Duration = recognized.DurationMs is > 0 ? TimeSpan.FromMilliseconds(recognized.DurationMs.Value) : null } };
+        var matching = new AutoTagMatchingConfig { Strictness = config.Strictness,
+            MatchDuration = config.MatchDuration, MaxDurationDifferenceSeconds = config.MaxDurationDifference };
+        return EvaluateVerifiedRecordingMismatchGuard(source, candidate, matching, requireRecordingComparison: true) is null
+            && ShazamMatcher.IsCompatibleWithSource(source, recognized, matching,
+                LoadConfig(config.Custom, ShazamPlatform, new ShazamMatchConfig()));
+    }
+
+    private ShazamRecognitionAttempt? RecognizeWithShazamAttempt(string filePath, AutoTagAudioInfo source,
+        AutoTagRunnerConfig config, CancellationToken token)
     {
         try
         {
-            return _shazamRecognitionService.RecognizeWithDetails(filePath, cancellationToken: token);
+            return _shazamRecognitionService.RecognizeForSource(filePath,
+                recognized => !HasTrustworthyEmbeddedIdentity(source, filePath)
+                    || IsCompatibleShazamRecording(source, recognized, config), token);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {

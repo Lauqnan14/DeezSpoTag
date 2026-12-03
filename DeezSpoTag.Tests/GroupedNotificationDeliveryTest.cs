@@ -138,6 +138,230 @@ public sealed class GroupedNotificationDeliveryTest : IDisposable
         finally { await service.StopAsync(CancellationToken.None); }
     }
 
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public async Task ApiFailuresWaitSixtySecondsAndSendOnlyOneSummary(bool inApp, bool restart)
+    {
+        var clock = new SettableClock(QuietLocalInstant("2026-12-03T12:00:00"));
+        var store = new NotificationStore(new StubEnvironment(_root), NullLogger<NotificationStore>.Instance, clock: clock);
+        var prefs = NotificationPreferences.CreateDefault();
+        prefs.Provider = NotificationTransportProvider.OpenWa;
+        prefs.OpenWaBaseUrl = "http://192.168.1.10:2785";
+        prefs.OpenWaSessionId = "session-1"; prefs.OpenWaChatId = "chat-1";
+        prefs.ProtectedOpenWaApiKey = store.ProtectOpenWaApiKey("fixture-key");
+        prefs.QuietHours.Enabled = false;
+        foreach (var kind in new[] { NotificationKinds.ProviderUnhealthy, NotificationKinds.VerificationRequired,
+                     NotificationKinds.ProviderRecovered })
+        { prefs.Events[kind].Webhook = true; prefs.Events[kind].InApp = inApp; }
+        await store.SavePreferencesAsync(prefs);
+        using var first = new NotificationService(store, new HandlerFactory(_http), new SilentListener(),
+            NullLogger<NotificationService>.Instance, clock);
+        await first.StartAsync(CancellationToken.None);
+        try
+        {
+            INotificationSink sink = first;
+            await sink.RaiseAsync(new NotificationRaiseContext(NotificationKinds.ProviderUnhealthy,
+                "Qobuz offline", "Qobuz failed") { DedupeKey = "provider_unhealthy:qobuz" });
+            await first.RaiseAsync(new(NotificationKinds.ProviderUnhealthy, "Tidal offline", "Tidal failed",
+                DedupeKey: "provider_unhealthy:tidal"));
+            for (var i = 0; i < 200 && (await store.GetRaisedKeysAsync(
+                     [NotificationKinds.ProviderUnhealthy], DateTimeOffset.MinValue, clock.GetUtcNow())).Count < 2; i++)
+                await Task.Delay(10);
+            Assert.Equal(2, (await store.GetRaisedKeysAsync(
+                [NotificationKinds.ProviderUnhealthy], DateTimeOffset.MinValue, clock.GetUtcNow())).Count);
+            Assert.Equal(inApp ? 2 : 0, (await store.GetAsync()).Count);
+            await Task.Delay(150);
+            Assert.Empty(_http.Bodies);
+            Assert.Empty((await store.GetDeliveryStatusAsync()).Items);
+            clock.Advance(TimeSpan.FromSeconds(59));
+            await Task.Delay(250);
+            Assert.Empty(_http.Bodies);
+        }
+        catch { await first.StopAsync(CancellationToken.None); throw; }
+        finally { if (restart) await first.StopAsync(CancellationToken.None); }
+        var reopened = restart ? new NotificationStore(new StubEnvironment(_root), NullLogger<NotificationStore>.Instance, clock: clock) : store;
+        using var second = new NotificationService(reopened, new HandlerFactory(_http), new SilentListener(),
+            NullLogger<NotificationService>.Instance, clock);
+        if (restart) await second.StartAsync(CancellationToken.None);
+        try
+        {
+            clock.Advance(TimeSpan.FromSeconds(1));
+            for (var i = 0; i < 400 && _http.Bodies.Count == 0; i++) await Task.Delay(10);
+            var payload = Assert.Single(_http.Bodies);
+            Assert.Contains("Qobuz failed", payload, StringComparison.Ordinal);
+            Assert.Contains("Tidal failed", payload, StringComparison.Ordinal);
+            for (var i = 0; i < 4; i++) { first.WakeDelivery(); second.WakeDelivery(); await Task.Delay(60); }
+            Assert.Single(_http.Bodies);
+            foreach (var delivery in (await reopened.GetDeliveryStatusAsync()).Items)
+                Assert.Equal("public-api", (await reopened.GetEntryAsync(delivery.EntryId))!.EntityType);
+        }
+        finally { await first.StopAsync(CancellationToken.None); if (restart) await second.StopAsync(CancellationToken.None); }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ResolvedApiWarningsGroupRecoveryWithoutIndividualMessages(bool warningSent)
+    {
+        var clock = new SettableClock(QuietLocalInstant("2026-12-03T12:00:00"));
+        var store = new NotificationStore(new StubEnvironment(_root), NullLogger<NotificationStore>.Instance, clock: clock);
+        var prefs = NotificationPreferences.CreateDefault();
+        prefs.Provider = NotificationTransportProvider.OpenWa;
+        prefs.OpenWaBaseUrl = "http://192.168.1.10:2785";
+        prefs.OpenWaSessionId = "session-1"; prefs.OpenWaChatId = "chat-1";
+        prefs.ProtectedOpenWaApiKey = store.ProtectOpenWaApiKey("fixture-key");
+        prefs.QuietHours.Enabled = false;
+        foreach (var kind in new[] { NotificationKinds.ProviderUnhealthy, NotificationKinds.VerificationRequired,
+                     NotificationKinds.ProviderRecovered }) prefs.Events[kind].Webhook = true;
+        await store.SavePreferencesAsync(prefs);
+        using var service = new NotificationService(store, new HandlerFactory(_http), new SilentListener(),
+            NullLogger<NotificationService>.Instance, clock);
+        await service.StartAsync(CancellationToken.None);
+        try
+        {
+            foreach (var provider in new[] { "qobuz", "tidal" })
+                await service.RaiseAsync(new(NotificationKinds.ProviderUnhealthy, provider + " offline", "Offline",
+                    DedupeKey: "provider_unhealthy:" + provider));
+            for (var i = 0; i < 200 && (await store.GetAsync()).Count < 2; i++) await Task.Delay(10);
+            if (warningSent)
+            {
+                clock.Advance(TimeSpan.FromSeconds(60));
+                for (var i = 0; i < 400 && (await store.GetDeliveryStatusAsync()).Delivered < 1; i++) await Task.Delay(10);
+                Assert.Single(_http.Bodies);
+            }
+            foreach (var provider in new[] { "qobuz", "tidal" })
+                await service.ResolveAsync("provider_unhealthy:" + provider, false, provider + " recovered", "Online");
+            for (var i = 0; i < 200 && (await store.GetAsync()).Count(e => e.Kind == NotificationKinds.ProviderRecovered) < 2; i++)
+                await Task.Delay(10);
+            Assert.Equal(warningSent ? 1 : 0, _http.Bodies.Count);
+            clock.Advance(TimeSpan.FromSeconds(5));
+            for (var i = 0; i < 200 && !(await store.GetAsync()).Any(e => e.Kind == NotificationKinds.ProviderRecovered && e.EntityType == "public-api"); i++)
+                await Task.Delay(10);
+            if (warningSent)
+            {
+                for (var i = 0; i < 200 && _http.Bodies.Count < 2; i++) await Task.Delay(10);
+                Assert.Equal(2, _http.Bodies.Count);
+                var payload = _http.Bodies.Last();
+                Assert.Contains("qobuz recovered", payload, StringComparison.Ordinal);
+                Assert.Contains("tidal recovered", payload, StringComparison.Ordinal);
+            }
+            else
+            {
+                clock.Advance(TimeSpan.FromSeconds(60));
+                for (var i = 0; i < 200 && !(await store.GetAsync()).Any(e => e.Kind == NotificationKinds.VerificationRequired && e.EntityType == "public-api"); i++)
+                    await Task.Delay(10);
+                await Task.Delay(250);
+                Assert.Empty(_http.Bodies);
+            }
+        }
+        finally { await service.StopAsync(CancellationToken.None); }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task UnacceptedApiWarningDoesNotProduceOutboundRecovery(bool attempted)
+    {
+        var clock = new SettableClock(QuietLocalInstant("2026-12-03T12:00:00"));
+        var store = new NotificationStore(new StubEnvironment(_root), NullLogger<NotificationStore>.Instance, clock: clock);
+        var prefs = NotificationPreferences.CreateDefault();
+        prefs.WebhookUrl = "http://192.168.1.10/outbox";
+        prefs.QuietHours.Enabled = false;
+        foreach (var kind in new[] { NotificationKinds.ProviderUnhealthy, NotificationKinds.VerificationRequired,
+                     NotificationKinds.ProviderRecovered }) prefs.Events[kind].Webhook = true;
+        await store.SavePreferencesAsync(prefs);
+        await store.ApplyWorkAsync(new(new(NotificationKinds.ProviderUnhealthy, "Qobuz offline", "Offline",
+            DedupeKey: "provider_unhealthy:qobuz"), null, false, null));
+        clock.Advance(TimeSpan.FromSeconds(60));
+        await ApplyNextApiSummaryAsync(store);
+        if (attempted)
+        {
+            var warning = Assert.Single(await store.ClaimDeliveriesAsync(1, NotificationStore.DeliveryLease, "warning"));
+            Assert.True(await store.RecordSendStartedAsync(warning.Id, "warning", clock.GetUtcNow()));
+            await store.RecordWebhookAttemptAsync(warning.Id, false, TimeSpan.FromHours(1), "warning",
+                "Provider rejected the warning", clock, duplicateRisk: true);
+        }
+        await store.ApplyWorkAsync(new(null, "provider_unhealthy:qobuz", false,
+            new(NotificationKinds.ProviderRecovered, "Qobuz recovered", "Online", DedupeKey: "qobuz:recovered")));
+        clock.Advance(TimeSpan.FromSeconds(5));
+        await ApplyNextApiSummaryAsync(store);
+        Assert.DoesNotContain((await store.GetDeliveryStatusAsync()).Items, delivery => delivery.Kind == NotificationKinds.ProviderRecovered);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RecoverySummaryExcludesProviderThatFailsAgainBeforeDelivery(bool partial)
+    {
+        var clock = new SettableClock(QuietLocalInstant("2026-12-03T12:00:00"));
+        var store = new NotificationStore(new StubEnvironment(_root), NullLogger<NotificationStore>.Instance, clock: clock);
+        var prefs = NotificationPreferences.CreateDefault();
+        prefs.WebhookUrl = "http://192.168.1.10/outbox";
+        prefs.QuietHours.Enabled = false;
+        foreach (var kind in new[] { NotificationKinds.ProviderUnhealthy, NotificationKinds.VerificationRequired,
+                     NotificationKinds.ProviderRecovered }) prefs.Events[kind].Webhook = true;
+        await store.SavePreferencesAsync(prefs);
+        var providers = partial ? new[] { "qobuz", "tidal" } : new[] { "qobuz" };
+        foreach (var provider in providers)
+            await store.ApplyWorkAsync(new(new(NotificationKinds.ProviderUnhealthy, provider + " offline", "Offline",
+                DedupeKey: "provider_unhealthy:" + provider), null, false, null));
+        clock.Advance(TimeSpan.FromSeconds(60));
+        await ApplyNextApiSummaryAsync(store);
+        var warning = Assert.Single(await store.ClaimDeliveriesAsync(1, NotificationStore.DeliveryLease, "warning"));
+        Assert.True(await store.RecordSendStartedAsync(warning.Id, "warning", clock.GetUtcNow()));
+        await store.RecordWebhookAttemptAsync(warning.Id, true, null, "warning", clock: clock);
+        foreach (var provider in providers)
+        {
+            var resolve = new NotificationService.NotificationWork(null, "provider_unhealthy:" + provider, false,
+                new(NotificationKinds.ProviderRecovered, provider + " recovered", "Online", DedupeKey: provider + ":recovered"));
+            Assert.NotNull(await store.ApplyWorkAsync(resolve));
+            Assert.Null(await store.ApplyWorkAsync(resolve));
+        }
+        clock.Advance(TimeSpan.FromSeconds(5));
+        await ApplyNextApiSummaryAsync(store);
+        await store.ApplyWorkAsync(new(new(NotificationKinds.ProviderUnhealthy, "qobuz offline again", "Offline again",
+            DedupeKey: "provider_unhealthy:qobuz"), null, false, null));
+        var reopened = new NotificationStore(new StubEnvironment(_root), NullLogger<NotificationStore>.Instance, clock: clock);
+        Assert.Null(await reopened.ApplyWorkAsync(new(null, "provider_unhealthy:tidal", false,
+            new(NotificationKinds.ProviderRecovered, "Repeated recovery", "Online", DedupeKey: "tidal:recovered"))));
+        var row = Assert.Single(await reopened.ClaimDeliveriesAsync(1, NotificationStore.DeliveryLease, "recovery"));
+        Assert.Equal(NotificationKinds.ProviderRecovered, row.Kind);
+        var result = await reopened.RevalidateGeneratedSummaryAsync(row, "recovery");
+        Assert.Equal(!partial, result.Cancelled);
+        if (partial)
+        {
+            Assert.NotNull(result.PayloadJson);
+            Assert.Contains("tidal recovered", result.PayloadJson!, StringComparison.Ordinal);
+            Assert.DoesNotContain("qobuz recovered", result.PayloadJson!, StringComparison.Ordinal);
+        }
+    }
+
+    [Fact]
+    public async Task RecoveryWithoutAnOriginalWarningCannotCreateOutboundDelivery()
+    {
+        var clock = new SettableClock(QuietLocalInstant("2026-12-03T12:00:00"));
+        var store = new NotificationStore(new StubEnvironment(_root), NullLogger<NotificationStore>.Instance, clock: clock);
+        var prefs = NotificationPreferences.CreateDefault();
+        prefs.WebhookUrl = "http://192.168.1.10/outbox";
+        prefs.QuietHours.Enabled = false;
+        prefs.Events[NotificationKinds.ProviderRecovered].Webhook = true;
+        await store.SavePreferencesAsync(prefs);
+        await store.ApplyWorkAsync(new(new(NotificationKinds.ProviderRecovered, "Qobuz online", "Online",
+            DedupeKey: "unlinked-recovery"), null, false, null));
+        clock.Advance(TimeSpan.FromSeconds(5));
+        await ApplyNextApiSummaryAsync(store);
+        Assert.Empty((await store.GetDeliveryStatusAsync()).Items);
+    }
+
+    private static async Task ApplyNextApiSummaryAsync(NotificationStore store)
+    {
+        var job = Assert.Single(await store.ClaimJobsAsync(1, NotificationStore.JobLease, "summary"));
+        var work = JsonSerializer.Deserialize<NotificationService.NotificationWork>(job.PayloadJson,
+            new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase })!;
+        Assert.NotNull(await store.ApplyJobAsync(job, "summary", work, CancellationToken.None));
+    }
+
     [Fact]
     public async Task PublicApiGroupedSummaryIsDurable()
     {
@@ -146,21 +370,106 @@ public sealed class GroupedNotificationDeliveryTest : IDisposable
         preferences.Events[NotificationKinds.ProviderUnhealthy].Webhook = true;
         await _store.SavePreferencesAsync(preferences);
 
-        using var service = NewService();
+        var clock = new SettableClock(QuietLocalInstant("2026-12-03T12:00:00"));
+        var store = new NotificationStore(new StubEnvironment(_root), NullLogger<NotificationStore>.Instance, clock: clock);
+        using var service = new NotificationService(store, new HandlerFactory(_http), new SilentListener(),
+            NullLogger<NotificationService>.Instance, clock);
         await service.StartAsync(CancellationToken.None);
         try
         {
             await service.RaiseAsync(new(NotificationKinds.ProviderUnhealthy, "Qobuz unhealthy", "Offline",
                 DedupeKey: "provider_unhealthy:qobuz"));
+            for (var i = 0; i < 200 && (await store.GetAsync()).Count == 0; i++) await Task.Delay(10);
+            clock.Advance(TimeSpan.FromSeconds(61));
             DeezSpoTag.Web.Services.Notifications.NotificationEntry? summary = null;
             for (var i = 0; i < 500 && summary is null; i++)
             {
-                summary = (await _store.GetAsync()).FirstOrDefault(e => e.EntityType == "public-api");
+                summary = (await store.GetAsync()).FirstOrDefault(e => e.EntityType == "public-api");
                 if (summary is null) await Task.Delay(10);
             }
 
             Assert.NotNull(summary);
             Assert.Contains("Qobuz unhealthy", summary!.Body);
+        }
+        finally { await service.StopAsync(CancellationToken.None); }
+    }
+
+    [Fact]
+    public void RemovedApplicationUrlIsAbsentFromNotificationRuntime()
+    {
+        var root = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", ".."));
+        var files = new[]
+        {
+            "DeezSpoTag.Web/Views/Settings/Index.cshtml",
+            "DeezSpoTag.Web/Controllers/Api/NotificationsApiController.cs",
+            "DeezSpoTag.Web/Services/Notifications/NotificationModels.cs",
+            "DeezSpoTag.Web/Services/Notifications/NotificationService.cs"
+        };
+        foreach (var relative in files)
+        {
+            var source = File.ReadAllText(Path.Combine(root, relative));
+            Assert.DoesNotContain("PublicAppBaseUrl", source, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain("publicAppBaseUrl", source, StringComparison.OrdinalIgnoreCase);
+        }
+    }
+
+    [Fact]
+    public async Task GeneratedSixtySecondApiSummaryIsDeliveredOnceAndNeverReconciled()
+    {
+        var clock = new SettableClock(QuietLocalInstant("2026-11-29T23:00:00"));
+        var store = new NotificationStore(new StubEnvironment(_root), NullLogger<NotificationStore>.Instance, clock: clock);
+        var preferences = NotificationPreferences.CreateDefault();
+        preferences.Provider = NotificationTransportProvider.OpenWa;
+        preferences.OpenWaBaseUrl = "http://192.168.1.10:2785";
+        preferences.OpenWaSessionId = "session-1";
+        preferences.OpenWaChatId = "chat-1";
+        preferences.ProtectedOpenWaApiKey = store.ProtectOpenWaApiKey("fixture-key");
+        preferences.QuietHours = new() { Enabled = true, Start = "22:00", End = "07:00" };
+        preferences.Events[NotificationKinds.ProviderUnhealthy].Webhook = true;
+        preferences.Events[NotificationKinds.VerificationRequired].Webhook = true;
+        await store.SavePreferencesAsync(preferences);
+
+        using var service = new NotificationService(store, new HandlerFactory(_http), new SilentListener(),
+            NullLogger<NotificationService>.Instance, clock);
+        await service.StartAsync(CancellationToken.None);
+        try
+        {
+            await service.RaiseAsync(new(NotificationKinds.ProviderUnhealthy, "Qobuz unhealthy", "Offline",
+                DedupeKey: "provider_unhealthy:qobuz"));
+            // Give the job loop time to open the sixty-second window, then advance the fake clock.
+            await Task.Delay(300);
+            clock.Advance(TimeSpan.FromSeconds(61));
+            DeezSpoTag.Web.Services.Notifications.NotificationEntry? summary = null;
+            for (var i = 0; i < 200 && summary is null; i++)
+            {
+                summary = (await store.GetAsync()).FirstOrDefault(e =>
+                    string.Equals(e.EntityType, "public-api", StringComparison.OrdinalIgnoreCase));
+                if (summary is null) await Task.Delay(10);
+            }
+            Assert.NotNull(summary);
+            for (var i = 0; i < 200 && !(await store.GetDeliveryStatusAsync()).Items.Any(d => d.EntryId == summary!.Id); i++)
+                await Task.Delay(10);
+
+            clock.Advance(TimeSpan.FromHours(9));
+            for (var cycle = 0; cycle < 6; cycle++)
+            {
+                service.WakeDelivery();
+                await Task.Delay(60);
+            }
+            for (var i = 0; i < 200 && _http.Bodies.Count == 0; i++) await Task.Delay(10);
+
+            // Only the grouped warning is delivered. Repeated quiet-hour release cycles
+            // must not send an individual warning, nest, or re-announce the summary.
+            Assert.Single(_http.Bodies);
+            Assert.Single((await store.GetDeliveryStatusAsync()).Items);
+            var summaries = _http.Bodies.Select(body => JsonDocument.Parse(body))
+                .Where(doc => doc.RootElement.GetProperty("templateName").GetString()
+                    == "deezspotag_verification_required")
+                .ToArray();
+            var sent = Assert.Single(summaries);
+            var summaryBody = sent.RootElement.GetProperty("vars").GetProperty("body").GetString()!;
+            Assert.Equal("• Qobuz unhealthy — Offline", summaryBody);
+            Assert.Equal(0, summaryBody.Split("still need attention", StringSplitOptions.None).Length - 1);
         }
         finally { await service.StopAsync(CancellationToken.None); }
     }
@@ -174,7 +483,6 @@ public sealed class GroupedNotificationDeliveryTest : IDisposable
         await genreStore.UpsertCompositeProposalAsync(new PersonalGenreCompositeProposal(
             "afro|rnb", "Afro Soul / R&B", ["Afro", "R&B"], Fields: ["Style"]));
         var preferences = NotificationPreferences.CreateDefault();
-        preferences.PublicAppBaseUrl = "https://music.example.test";
         await _store.SavePreferencesAsync(preferences);
         var service = NewService(genreStore);
         await service.StartAsync(CancellationToken.None);
@@ -186,8 +494,10 @@ public sealed class GroupedNotificationDeliveryTest : IDisposable
         var entry = Assert.Single((await _store.GetAsync()).Where(e => e.Kind == NotificationKinds.GenreReviewRequired));
         Assert.Contains("Kenyan Urban Mix", entry.Body);
         Assert.Contains("Afro Soul / R&B", entry.Body);
-        Assert.Contains("https://music.example.test/AutoTag?tab=autotag-genre-intelligence-panel", entry.Body, StringComparison.Ordinal);
-        Assert.Equal(entry.Link, "https://music.example.test/AutoTag?tab=autotag-genre-intelligence-panel");
+        Assert.Contains("Review these values in DeezSpoTag → Genre Intelligence.", entry.Body, StringComparison.Ordinal);
+        Assert.DoesNotContain("/AutoTag", entry.Body, StringComparison.Ordinal);
+        Assert.DoesNotContain("http", entry.Body, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal("/AutoTag?tab=autotag-genre-intelligence-panel", entry.Link);
         Assert.Equal("afro|rnb,unknown:kenyan urban mix", entry.EntityId);
         Assert.Equal("genre_review_required:enhancement:run-1:batch:1/1", entry.DedupeKey);
 
@@ -212,7 +522,6 @@ public sealed class GroupedNotificationDeliveryTest : IDisposable
         await genreStore.UpsertCompositeProposalAsync(new PersonalGenreCompositeProposal(
             "unknown:unrelated", "Unrelated", [], Kind: "unknown", Fields: ["Genre"]));
         var preferences = NotificationPreferences.CreateDefault();
-        preferences.PublicAppBaseUrl = "https://music.example.test";
         await _store.SavePreferencesAsync(preferences);
         using var service = NewService(genreStore);
         await service.StartAsync(CancellationToken.None);
@@ -233,7 +542,9 @@ public sealed class GroupedNotificationDeliveryTest : IDisposable
         Assert.DoesNotContain("Unrelated", batch3.Body, StringComparison.Ordinal);
         Assert.Equal(1, batch3.Body.Split("Kenyan Urban Mix", StringSplitOptions.None).Length - 1);
         Assert.Equal(1, batch3.Body.Split("Afro Soul / R&B", StringSplitOptions.None).Length - 1);
-        Assert.Contains("https://music.example.test/AutoTag?tab=autotag-genre-intelligence-panel", batch3.Body, StringComparison.Ordinal);
+        Assert.Contains("Review these values in DeezSpoTag → Genre Intelligence.", batch3.Body, StringComparison.Ordinal);
+        Assert.DoesNotContain("/AutoTag", batch3.Body, StringComparison.Ordinal);
+        Assert.DoesNotContain("http", batch3.Body, StringComparison.OrdinalIgnoreCase);
         var batch4 = Assert.Single(entries, e => e.DedupeKey == "genre_review_required:enhancement:job-1:batch:4/12");
         Assert.Contains("Unrelated", batch4.Body, StringComparison.Ordinal);
         Assert.DoesNotContain("Kenyan Urban Mix", batch4.Body, StringComparison.Ordinal);
@@ -271,7 +582,6 @@ public sealed class GroupedNotificationDeliveryTest : IDisposable
         await genreStore.UpsertCompositeProposalAsync(new PersonalGenreCompositeProposal(
             "unknown:reviewed", "Reviewed", [], Kind: "unknown"));
         var preferences = NotificationPreferences.CreateDefault();
-        preferences.PublicAppBaseUrl = "https://music.example.test";
         await _store.SavePreferencesAsync(preferences);
         using var service = NewService(genreStore);
         await service.StartAsync(CancellationToken.None);
@@ -291,7 +601,7 @@ public sealed class GroupedNotificationDeliveryTest : IDisposable
     }
 
     [Fact]
-    public async Task MissingPublicUrlKeepsInAppNotificationAndSuppressesOutbound()
+    public async Task GenreOutboundDeliveryNeedsNoApplicationUrl()
     {
         var genreStore = NewGenreStore();
         await genreStore.UpsertCompositeProposalAsync(new PersonalGenreCompositeProposal(
@@ -310,18 +620,30 @@ public sealed class GroupedNotificationDeliveryTest : IDisposable
         try
         {
             await service.RaiseGenreBatchAsync("no-url-job", 1, 1, ["unknown:no-url"]);
-            for (var i = 0; i < 200 && !(await _store.GetAsync()).Any(e =>
-                     e.Kind == NotificationKinds.GenreReviewRequired); i++)
-                await Task.Delay(10);
+            for (var i = 0; i < 200 && _http.Bodies.Count == 0; i++) await Task.Delay(10);
+
+            var sent = Assert.Single(_http.Bodies);
+            using var document = JsonDocument.Parse(sent);
+            var root = document.RootElement;
+            Assert.Equal("deezspotag_genre_review_required", root.GetProperty("templateName").GetString());
+            Assert.Equal("chat-1", root.GetProperty("chatId").GetString());
+            var vars = root.GetProperty("vars");
+            Assert.Contains("Enhancement batch 1 of 1", vars.GetProperty("title").GetString()!);
+            var body = vars.GetProperty("body").GetString()!;
+            Assert.Contains("No Url Value", body, StringComparison.Ordinal);
+            Assert.Contains("unrecognised value awaiting classification (Genre)", body, StringComparison.Ordinal);
+            Assert.EndsWith("Review these values in DeezSpoTag → Genre Intelligence.", body, StringComparison.Ordinal);
+            Assert.DoesNotContain("/AutoTag", body, StringComparison.Ordinal);
+            Assert.DoesNotContain("http", body, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain("fixture-key", sent, StringComparison.Ordinal);
+            Assert.DoesNotContain("session-1", sent, StringComparison.Ordinal);
 
             var entry = Assert.Single((await _store.GetAsync())
                 .Where(e => e.Kind == NotificationKinds.GenreReviewRequired));
-            Assert.Contains("Open Genre Intelligence to review: /AutoTag?tab=autotag-genre-intelligence-panel",
-                entry.Body, StringComparison.Ordinal);
-            await Task.Delay(300);
-            Assert.Empty(_http.Bodies);
-            var deliveries = await _store.GetDeliveryStatusAsync();
-            Assert.Empty(deliveries.Items.Where(item => item.EntryId == entry.Id));
+            Assert.Equal("/AutoTag?tab=autotag-genre-intelligence-panel", entry.Link);
+            Assert.Contains("Review these values in DeezSpoTag → Genre Intelligence.", entry.Body, StringComparison.Ordinal);
+            Assert.DoesNotContain("/AutoTag", entry.Body, StringComparison.Ordinal);
+            Assert.DoesNotContain("http", entry.Body, StringComparison.OrdinalIgnoreCase);
         }
         finally { await service.StopAsync(CancellationToken.None); }
     }
@@ -335,7 +657,6 @@ public sealed class GroupedNotificationDeliveryTest : IDisposable
         await genreStore.UpsertCompositeProposalAsync(new PersonalGenreCompositeProposal(
             "unknown:recap", "Recap Value", [], Kind: "unknown", Fields: ["Genre"]));
         var preferences = NotificationPreferences.CreateDefault();
-        preferences.PublicAppBaseUrl = "https://music.example.test";
         await _store.SavePreferencesAsync(preferences);
 
         using var service = NewService(genreStore);
@@ -363,7 +684,6 @@ public sealed class GroupedNotificationDeliveryTest : IDisposable
         await genreStore.UpsertCompositeProposalAsync(new PersonalGenreCompositeProposal(
             "unknown:kenyan urban mix", "Kenyan Urban Mix", [], Kind: "unknown", Fields: ["Genre"]));
         var preferences = NotificationPreferences.CreateDefault();
-        preferences.PublicAppBaseUrl = "https://music.example.test";
         preferences.OpenWaBaseUrl = "http://192.168.1.10:2785";
         preferences.OpenWaSessionId = "session-1";
         preferences.OpenWaChatId = "chat-1";
@@ -398,7 +718,6 @@ public sealed class GroupedNotificationDeliveryTest : IDisposable
         await genreStore.UpsertCompositeProposalAsync(new PersonalGenreCompositeProposal(
             "unknown:preference", "Preference Value", [], Kind: "unknown", Fields: ["Genre"]));
         var preferences = NotificationPreferences.CreateDefault();
-        preferences.PublicAppBaseUrl = "https://music.example.test";
         preferences.Events[NotificationKinds.RunCompleted].InApp = runInApp;
         preferences.Events[NotificationKinds.RunCompleted].Webhook = runWebhook;
         preferences.Events[NotificationKinds.GenreReviewRequired].InApp = expectedEntries > 0;
@@ -426,7 +745,6 @@ public sealed class GroupedNotificationDeliveryTest : IDisposable
         await genreStore.UpsertCompositeProposalAsync(new PersonalGenreCompositeProposal(
             "unknown:outbound-only", "Outbound Only Value", [], Kind: "unknown", Fields: ["Genre"]));
         var preferences = NotificationPreferences.CreateDefault();
-        preferences.PublicAppBaseUrl = "https://music.example.test";
         preferences.OpenWaBaseUrl = "http://192.168.1.10:2785";
         preferences.OpenWaSessionId = "session-1";
         preferences.OpenWaChatId = "chat-1";
@@ -448,8 +766,12 @@ public sealed class GroupedNotificationDeliveryTest : IDisposable
             for (var i = 0; i < 200 && _http.Bodies.Count == 0; i++) await Task.Delay(10);
             var sent = Assert.Single(_http.Bodies);
             Assert.Contains("deezspotag_genre_review_required", sent, StringComparison.Ordinal);
-            Assert.Contains("Outbound Only Value", sent, StringComparison.Ordinal);
-            Assert.Contains("https://music.example.test/AutoTag?tab=autotag-genre-intelligence-panel", sent, StringComparison.Ordinal);
+            using var document = JsonDocument.Parse(sent);
+            var body = document.RootElement.GetProperty("vars").GetProperty("body").GetString()!;
+            Assert.Contains("Outbound Only Value", body, StringComparison.Ordinal);
+            Assert.Contains("Review these values in DeezSpoTag → Genre Intelligence.", body, StringComparison.Ordinal);
+            Assert.DoesNotContain("/AutoTag", body, StringComparison.Ordinal);
+            Assert.DoesNotContain("http", body, StringComparison.OrdinalIgnoreCase);
             Assert.DoesNotContain("fixture-key", sent, StringComparison.Ordinal);
         }
         finally { await service.StopAsync(CancellationToken.None); }
@@ -462,7 +784,6 @@ public sealed class GroupedNotificationDeliveryTest : IDisposable
         await genreStore.UpsertCompositeProposalAsync(new PersonalGenreCompositeProposal(
             "unknown:crash-boundary", "Crash Boundary Value", [], Kind: "unknown", Fields: ["Genre"]));
         var preferences = NotificationPreferences.CreateDefault();
-        preferences.PublicAppBaseUrl = "https://music.example.test";
         await _store.SavePreferencesAsync(preferences);
 
         using var producer = NewService(genreStore);
@@ -499,6 +820,8 @@ public sealed class GroupedNotificationDeliveryTest : IDisposable
         Assert.Contains("*{{title}}*", doc, StringComparison.Ordinal);
         Assert.Contains("*DeezSpoTag · Genre review required*", doc, StringComparison.Ordinal);
         Assert.Contains("POST /api/sessions", doc, StringComparison.Ordinal);
+        Assert.DoesNotContain("Public application URL", doc, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("Review these values in DeezSpoTag → Genre Intelligence.", doc, StringComparison.Ordinal);
         var ignore = File.ReadAllText(Path.Combine(root, ".gitignore"));
         Assert.Contains("!docs/notifications/openwa-templates.txt", ignore, StringComparison.Ordinal);
     }
@@ -547,6 +870,13 @@ public sealed class GroupedNotificationDeliveryTest : IDisposable
 
         Assert.Contains("deezspotag_genre_review_required", contract, StringComparison.Ordinal);
         Assert.Contains("POST /api/sessions", contract, StringComparison.Ordinal);
+        Assert.DoesNotContain("Public application URL", guide, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("publicAppBaseUrl", guide, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("Public application URL", contract, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("Review these values in DeezSpoTag → Genre Intelligence.", guide, StringComparison.Ordinal);
+        Assert.Contains("60-second", guide, StringComparison.Ordinal);
+        Assert.Contains("at most once per resolved incident", guide, StringComparison.Ordinal);
+        Assert.Contains("five-second window", guide, StringComparison.Ordinal);
         foreach (var privatePattern in new[] { "192.168.", "session-1", "chat-1", "fixture-key" })
         {
             Assert.DoesNotContain(privatePattern, guide, StringComparison.Ordinal);
@@ -575,6 +905,19 @@ public sealed class GroupedNotificationDeliveryTest : IDisposable
             Assert.True(root.GetProperty("vars").GetProperty("body").GetString()!.Length <= 3500);
             Assert.False(root.GetProperty("linkPreview").GetBoolean());
         }
+    }
+
+    private static DateTimeOffset QuietLocalInstant(string wallClock)
+        => new(TimeZoneInfo.ConvertTimeToUtc(
+            DateTime.SpecifyKind(DateTime.Parse(wallClock.TrimEnd('Z'), System.Globalization.CultureInfo.InvariantCulture),
+                DateTimeKind.Unspecified),
+            TimeZoneInfo.Local));
+
+    private sealed class SettableClock(DateTimeOffset now) : TimeProvider
+    {
+        private long _ticks = now.UtcTicks;
+        public void Advance(TimeSpan by) => Interlocked.Add(ref _ticks, by.Ticks);
+        public override DateTimeOffset GetUtcNow() => new(Interlocked.Read(ref _ticks), TimeSpan.Zero);
     }
 
     private NotificationService NewService(PersonalGenreStore? genreStore = null)

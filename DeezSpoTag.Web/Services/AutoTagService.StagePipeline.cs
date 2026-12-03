@@ -78,6 +78,8 @@ public partial class AutoTagService
 
     private async ValueTask FinalizeStageExecution(AutoTagJob job, bool success)
     {
+        if (success && !IsTerminalStopStatus(job.Status))
+            CaptureFinalTagDiffSnapshots(job);
         if (!IsTerminalStopStatus(job.Status))
         {
             job.Status = success ? AutoTagLiterals.CompletedStatus : AutoTagLiterals.FailedStatus;

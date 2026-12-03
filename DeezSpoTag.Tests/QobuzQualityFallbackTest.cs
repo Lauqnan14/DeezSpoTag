@@ -11,6 +11,7 @@ using Microsoft.Extensions.Logging.Abstractions;
 using DeezSpoTag.Core.Models.Settings;
 using DeezSpoTag.Services.Download.Qobuz;
 using DeezSpoTag.Services.Download.Shared;
+using DeezSpoTag.Services.Download.Fallback;
 using System.Text.Json;
 using System.Net;
 using System.Net.Http;
@@ -65,52 +66,33 @@ public sealed class QobuzQualityFallbackTest
     }
 
     [Fact]
-    public async Task VerifiedSession_CooldownResetPreservesCallerCancellation()
+    public void VerificationAndTerminalEvidence_DoNotBecomeProviderOutages()
     {
-        using var cancellation = new CancellationTokenSource();
-        cancellation.Cancel();
-        var providers = new EmptyQualityProviders { Failure = new TaskCanceledException() };
-        var service = new QobuzDownloadService(NullLogger<QobuzDownloadService>.Instance, Options.Create(new QobuzApiConfig()),
-            new CountingCredentials(), new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance), providers);
-        var method = typeof(QobuzDownloadService).GetMethod("ResetVerifiedProviderBackoffAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
-            (Task)method.Invoke(service, new object[] { cancellation.Token })!);
+        var now = DateTimeOffset.Parse("2026-12-03T04:00:00Z");
+        var verification = ZarzSignedSessionContract.ClassifyProviderFailure(
+            new InvalidOperationException("Qobuz public download verification is required."), now);
+        Assert.True(verification.RequiresVerification);
+        Assert.Null(verification.RetryAtUtc);
+
+        var terminal = new HttpRequestException("not found", null, HttpStatusCode.NotFound);
+        DeezSpoTag.Services.Download.Fallback.FallbackFailureClassifier.AttachProviderErrorContract(
+            terminal, """{"origin":"provider","code":"TRACK_NOT_FOUND","retryable":false,"retry_mode":"none"}""");
+        var decision = ZarzSignedSessionContract.ClassifyProviderFailure(terminal, now);
+        Assert.Equal("track_unavailable", decision.FailureClass);
+        Assert.Null(decision.HealthCategory);
     }
 
     [Fact]
-    public async Task VerifiedSession_IsNotRejectedWhenCooldownRegistryCannotBeRead()
+    public void RateLimitFailure_CarriesTheServerDeadline()
     {
-        var providers = new EmptyQualityProviders { Failure = new IOException("registry read failed") };
-        var service = new QobuzDownloadService(NullLogger<QobuzDownloadService>.Instance, Options.Create(new QobuzApiConfig()),
-            new CountingCredentials(), new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance), providers);
-        var method = typeof(QobuzDownloadService).GetMethod("ResetVerifiedProviderBackoffAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
-        await (Task)method.Invoke(service, new object[] { CancellationToken.None })!;
-    }
+        var now = DateTimeOffset.Parse("2026-12-03T04:00:00Z");
+        var failure = new HttpRequestException("rate limited", null, HttpStatusCode.TooManyRequests);
+        DeezSpoTag.Services.Download.Fallback.FallbackFailureClassifier.AttachProviderErrorContract(
+            failure, """{"origin":"gateway","code":"RATE_LIMITED","retryable":true,"retry_mode":"new_ticket","retry_after_seconds":37}""");
+        var decision = ZarzSignedSessionContract.ClassifyProviderFailure(failure, now);
 
-    [Fact]
-    public async Task FreshVerifiedSession_ClearsOnlyEnabledSignedProviderBackoff()
-    {
-        var name = "verified-" + Guid.NewGuid().ToString("N");
-        var other = "disabled-" + Guid.NewGuid().ToString("N");
-        var providers = new EmptyQualityProviders { Providers = new[]
-        {
-            new QobuzPublicProvider("enabled", name, "zarz-v2", "https://example.invalid", null, null, null, true, "online", null, null, null, null, null, null),
-            new QobuzPublicProvider("disabled", other, "zarz-v2", "https://example.invalid", null, null, null, false, "disabled", null, null, null, null, null, null)
-        } };
-        var service = new QobuzDownloadService(NullLogger<QobuzDownloadService>.Instance, Options.Create(new QobuzApiConfig()),
-            new CountingCredentials(), new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance), providers);
-        var dictionary = (System.Collections.Concurrent.ConcurrentDictionary<string, DateTimeOffset>)typeof(QobuzDownloadService)
-            .GetField("ProviderBackoffUntil", BindingFlags.NonPublic | BindingFlags.Static)!.GetValue(null)!;
-        dictionary[name] = dictionary[other] = DateTimeOffset.UtcNow.AddMinutes(10);
-        try
-        {
-            var method = typeof(QobuzDownloadService).GetMethod("ResetVerifiedProviderBackoffAsync", BindingFlags.NonPublic | BindingFlags.Instance);
-            Assert.NotNull(method);
-            await (Task)method.Invoke(service, new object[] { CancellationToken.None })!;
-            Assert.False(dictionary.ContainsKey(name));
-            Assert.True(dictionary.ContainsKey(other));
-        }
-        finally { dictionary.TryRemove(name, out _); dictionary.TryRemove(other, out _); }
+        Assert.Equal("rate_limited", decision.FailureClass);
+        Assert.Equal(now.AddSeconds(37), decision.RetryAtUtc);
     }
 
     [Theory]

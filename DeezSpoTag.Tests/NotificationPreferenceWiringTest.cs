@@ -32,11 +32,15 @@ public sealed class NotificationPreferenceWiringTest
             const quietEnabled={checked:true},quietStart={value:'22:00'},quietEnd={value:'07:00'};
             const selectedProvider=()=> 'openwa',selectedAppriseMode=()=> 'universalCompatibility',collectNotificationEventRows=()=>({});
             const retention={value:'30'},openWaBaseUrl={value:'http://fixture:2785'},openWaSessionId={value:'session'},openWaChatId={value:''},openWaApiKey={value:''};
+            // The rendered form must not contain the removed setting at all.
+            assert.doesNotMatch(source,/notificationPublicAppBaseUrl|publicAppBaseUrl/);
             const start=source.indexOf('function collectPreferences()');
             eval(source.slice(start,source.indexOf('\n    }',start)+6));
             const payload=JSON.parse(collectPreferences());
             assert.deepEqual(payload.quietHours,{enabled:true,start:'22:00',end:'07:00'});
             assert.equal(payload.openWaApiKey,'');
+            // The collected browser request omits the setting even for OpenWA.
+            assert.equal(Object.hasOwn(payload,'publicAppBaseUrl'),false);
             quietEnabled.checked=false;
             assert.equal(JSON.parse(collectPreferences()).quietHours.enabled,false);
             """;

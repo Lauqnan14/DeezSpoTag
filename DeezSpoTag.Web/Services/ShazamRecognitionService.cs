@@ -14,15 +14,9 @@ public sealed class ShazamRecognitionService : IDisposable
     private static readonly TimeSpan RuntimeProbeSuccessCacheTtl = TimeSpan.FromMinutes(5);
     private static readonly TimeSpan RuntimeProbeFailureRetryTtl = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan RuntimeBootstrapCooldown = TimeSpan.FromMinutes(3);
-    // Measured against the live Shazam API (N=60 paired, identical capture): a 10s
-    // signature window matches ~55% of tracks and a 12s window ~93%, with 12s never
-    // losing a track that 10s won. Windows of 16s and above matched 0/17 while still
-    // returning well-formed, ever-larger signatures, so the usable band is ~12-14s.
-    // This array therefore pairs one weak attempt with one that cannot succeed, which
-    // is why the file/auto-tag path barely benefits from retrying. Left as-is pending
-    // its own validation: changing it also moves which audio each window covers, and
-    // SelectBestAudioOnlyAttempt discards the result when the two windows disagree.
-    private static readonly int[] AudioOnlySignatureRetryWindowsSeconds = [10, 18];
+    // Keep file recognition in the same validated 12–14 second band as live capture.
+    // Both attempts are compared; a first result is never sufficient to override a known identity.
+    private static readonly int[] AudioOnlySignatureRetryWindowsSeconds = [12, 14];
     private static readonly TimeSpan RecognizerStartupTimeout = TimeSpan.FromSeconds(30);
     private const int RecognizerFingerprintTimeoutSeconds = 30;
     private static readonly TimeSpan RecognizerProcessTimeout = TimeSpan.FromSeconds(75);
@@ -266,7 +260,12 @@ public sealed class ShazamRecognitionService : IDisposable
         return BuildFailureAttempt(failure);
     }
 
-    private ShazamRecognitionAttempt RecognizeWithResilience(string filePath, CancellationToken cancellationToken)
+    public ShazamRecognitionAttempt RecognizeForSource(string filePath,
+        Func<ShazamRecognitionInfo, bool> acceptsIdentity, CancellationToken cancellationToken)
+        => RecognizeWithResilience(filePath, cancellationToken, acceptsIdentity);
+
+    private ShazamRecognitionAttempt RecognizeWithResilience(string filePath, CancellationToken cancellationToken,
+        Func<ShazamRecognitionInfo, bool>? acceptsIdentity = null)
     {
         cancellationToken.ThrowIfCancellationRequested();
 
@@ -290,6 +289,20 @@ public sealed class ShazamRecognitionService : IDisposable
             }
         }
 
+        if (acceptsIdentity is not null && audioOnlyMatches.Count > 0)
+        {
+            var compatible = audioOnlyMatches.Where(attempt => acceptsIdentity(attempt.Recognition!)).ToList();
+            if (compatible.Count > 0)
+                return FinishAudioOnlySelection(compatible, firstRecognizerFailure);
+            return new ShazamRecognitionAttempt
+            {
+                Outcome = ShazamRecognitionOutcome.NoMatch,
+                Error = "Shazam fingerprint results conflict with the file's existing recording identity.",
+                HasIdentityConflict = audioOnlyMatches.Count > 1,
+                // Diagnostic evidence only: Outcome remains NoMatch, so this cannot be accepted as a recording.
+                Recognition = audioOnlyMatches.Count > 1 ? audioOnlyMatches[0].Recognition : null
+            };
+        }
         return FinishAudioOnlySelection(audioOnlyMatches, firstRecognizerFailure);
     }
 
@@ -1684,6 +1697,7 @@ public sealed class ShazamRecognitionAttempt
     public ShazamRecognitionOutcome Outcome { get; init; }
     public ShazamRecognitionInfo? Recognition { get; init; }
     public string? Error { get; init; }
+    public bool HasIdentityConflict { get; init; }
 
     public bool Matched =>
         Outcome == ShazamRecognitionOutcome.Matched &&
