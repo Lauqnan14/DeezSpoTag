@@ -411,6 +411,8 @@ public sealed class PublishingWorkflowGuardrailTest
     [InlineData("DeezSpoTag.Core/Utils/ArtistNameNormalizer.cs", new[] { "ArtistNameNormalizerTest", "ArtistAliasServiceTest", "ShazamTrackIdentityTest", "PreTagAlbumOrganizationBoundaryTest" })]
     [InlineData("DeezSpoTag.Core/Utils/TrackTitleMatcher.cs", new[] { "TrackTitleMatcherTest", "AutoTagTitleIdentityTest", "ShazamTrackIdentityTest", "PreTagAlbumOrganizationBoundaryTest" })]
     [InlineData("DeezSpoTag.Web/Services/AutoTag/LocalAutoTagRunner.PlatformMatching.cs", new[] { "ShazamRecognitionReliabilityTest", "AutoTagReviewRoutingTest", "AutoTagServiceEligibilityTest", "PreTagAlbumOrganizationBoundaryTest" })]
+    [InlineData("DeezSpoTag.Web/Services/AutoTag/ShazamMatcher.cs", new[] { "EnhancementFingerprintRecoveryGuardrailTest", "ShazamTrackIdentityTest", "ShazamMatcherPrivateHelpersTest", "AutoTagConsistencyLifecycleTest" })]
+    [InlineData("DeezSpoTag.Web/Services/AutoTag/LocalAutoTagRunner.Shazam.cs", new[] { "EnhancementFingerprintRecoveryGuardrailTest", "ShazamRecognitionReliabilityTest", "ShazamTrackIdentityTest", "AutoTagConsistencyLifecycleTest" })]
     [InlineData("DeezSpoTag.Web/Services/ShazamRecognitionService.cs", new[] { "ShazamRecognitionReliabilityTest", "ShazamTrackIdentityTest", "PreTagAlbumOrganizationBoundaryTest" })]
     public async Task AppendixAChangedPaths_SelectTheirMappedBehavioralRegressions(string sourcePath, string[] expectedTests)
     {
