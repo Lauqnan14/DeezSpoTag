@@ -294,13 +294,20 @@ public sealed class ShazamRecognitionService : IDisposable
             var compatible = audioOnlyMatches.Where(attempt => acceptsIdentity(attempt.Recognition!)).ToList();
             if (compatible.Count > 0)
                 return FinishAudioOnlySelection(compatible, firstRecognizerFailure);
+            var corroborated = audioOnlyMatches.Count > 1
+                && audioOnlyMatches.Select(attempt => BuildFingerprintIdentity(attempt.Recognition!))
+                    .Distinct(StringComparer.OrdinalIgnoreCase).Count() == 1
+                && audioOnlyMatches.Select(attempt => attempt.Recognition!.Isrc?.Trim())
+                    .Where(isrc => !string.IsNullOrWhiteSpace(isrc))
+                    .Distinct(StringComparer.OrdinalIgnoreCase).Count() <= 1;
             return new ShazamRecognitionAttempt
             {
                 Outcome = ShazamRecognitionOutcome.NoMatch,
-                Error = "Shazam fingerprint results conflict with the file's existing recording identity.",
-                HasIdentityConflict = audioOnlyMatches.Count > 1,
-                // Diagnostic evidence only: Outcome remains NoMatch, so this cannot be accepted as a recording.
-                Recognition = audioOnlyMatches.Count > 1 ? audioOnlyMatches[0].Recognition : null
+                Error = corroborated
+                    ? "Repeated Shazam recognition of the same recording conflicts with the source identity."
+                    : "Shazam candidates disagree; continuing without adopting their identity.",
+                HasIdentityConflict = corroborated,
+                Recognition = corroborated ? audioOnlyMatches[0].Recognition : null
             };
         }
         return FinishAudioOnlySelection(audioOnlyMatches, firstRecognizerFailure);

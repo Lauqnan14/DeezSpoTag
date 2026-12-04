@@ -2,6 +2,7 @@ using System.Globalization;
 using DeezSpoTag.Core.Security;
 using DeezSpoTag.Core.Utils;
 using DeezSpoTag.Web.Services;
+using DeezSpoTag.Services.Library;
 using Microsoft.Extensions.Logging;
 
 namespace DeezSpoTag.Web.Services.AutoTag;
@@ -141,17 +142,31 @@ public sealed class ShazamMatcher
         };
     }
 
-    internal static bool IsCompatibleWithSource(AutoTagAudioInfo source, ShazamRecognitionInfo recognized,
+    internal static string? GetSourceIdentityConflict(AutoTagAudioInfo source, ShazamRecognitionInfo recognized,
         AutoTagMatchingConfig matching, ShazamMatchConfig config)
     {
-        if (!recognized.HasCoreMetadata
-            || !TrackTitleMatcher.HasCompatibleTitleIdentity(source.Title, recognized.Title)) return false;
-        var strictness = Math.Clamp(matching.Strictness, 0d, 1d);
-        return PassesQualityGuards(ComputeTitleSimilarity(source.Title, recognized.Title),
-            ComputeArtistSimilarity(source, recognized), ComputeDurationDiffSeconds(source.DurationSeconds, recognized.DurationMs),
-            Math.Max(NormalizeThreshold(config.MinTitleSimilarity), strictness * 0.9d),
-            Math.Max(NormalizeThreshold(config.MinArtistSimilarity), strictness * 0.65d),
-            config.MaxDurationDeltaSeconds, trustSourceIdentity: true);
+        if (!recognized.HasCoreMetadata) return "missing recording title or artist";
+        if (!string.IsNullOrWhiteSpace(source.Isrc) && !string.IsNullOrWhiteSpace(recognized.Isrc)
+            && !string.Equals(source.Isrc.Trim(), recognized.Isrc.Trim(), StringComparison.OrdinalIgnoreCase))
+            return "different ISRC";
+        if (TrackTitleMatcher.HasVersionDrift(source.Title, recognized.Title)) return "different recording version";
+        if (!TrackTitleMatcher.RecordingTitlesMatch(source.Title, recognized.Title)) return "different recording title";
+
+        // Compare credited artist identities, not the rendering of the complete credit string.
+        // A catalogue may put a collaborator in the title, a separate artist field, or a joined credit.
+        IEnumerable<string> sourceValues = source.Artists.Count > 0 ? source.Artists : new[] { source.Artist };
+        IEnumerable<string> incomingValues = recognized.Artists.Count > 0 ? recognized.Artists : new[] { recognized.Artist ?? string.Empty };
+        var sourceCredits = ArtistNameNormalizer.ExpandArtistNames(sourceValues.Select(ArtistAliasGateway.ResolveCredit));
+        var incomingCredits = ArtistNameNormalizer.ExpandArtistNames(incomingValues.Select(ArtistAliasGateway.ResolveCredit));
+        var artistScore = sourceCredits.Take(1).SelectMany(_ => incomingCredits, (left, right) =>
+            AutoTagSimilarity.ComputeScore(AutoTagSimilarity.NormalizeText(left), AutoTagSimilarity.NormalizeText(right)))
+            .DefaultIfEmpty(0d).Max();
+        var artistThreshold = Math.Max(NormalizeThreshold(config.MinArtistSimilarity), Math.Clamp(matching.Strictness, 0d, 1d) * 0.65d);
+        if (artistScore < artistThreshold) return $"artist identity similarity {artistScore:0.000} < {artistThreshold:0.000}";
+        var durationDifference = ComputeDurationDiffSeconds(source.DurationSeconds, recognized.DurationMs);
+        if (durationDifference > config.MaxDurationDeltaSeconds)
+            return $"duration difference {durationDifference}s > {config.MaxDurationDeltaSeconds}s";
+        return null;
     }
 
     private static void AddFingerprintAuditFields(

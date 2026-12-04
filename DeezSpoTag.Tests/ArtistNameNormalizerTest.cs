@@ -5,6 +5,14 @@ namespace DeezSpoTag.Tests;
 
 public sealed class ArtistNameNormalizerTest
 {
+    [Fact]
+    public void LiteralSlashInAcDcRemainsPartOfTheArtistIdentity()
+    {
+        Assert.Equal(new[] { "AC/DC", "Guest" }, ArtistNameNormalizer.ExpandArtistNames(["AC/DC & Guest"]));
+        Assert.Equal("AC/DC", ArtistNameNormalizer.ExtractPrimaryArtist("AC/DC"));
+        Assert.Equal(new[] { "Artist", "Guest" }, ArtistNameNormalizer.ExpandArtistNames(["Artist/Guest"]));
+    }
+
     [Theory]
     [InlineData("Artist x Guest", "Artist", "Guest")]
     [InlineData("Artist X Guest", "Artist", "Guest")]

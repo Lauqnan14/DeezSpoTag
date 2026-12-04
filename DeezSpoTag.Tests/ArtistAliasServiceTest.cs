@@ -45,6 +45,30 @@ public class ArtistAliasServiceTest
     }
 
     [Fact]
+    public async Task ShazamIdentityCheckHonorsConfiguredArtistAliasAtFullStrictness()
+    {
+        var (service, dbPath) = CreateService();
+        var gateway = typeof(ArtistAliasGateway).GetField("_service", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!;
+        var previous = gateway.GetValue(null);
+        try
+        {
+            await service.SaveGroupAsync("Preferred Artist", new[] { "Original Credit" });
+            ArtistAliasGateway.Configure(service);
+            await service.GetAliasMapAsync();
+            var source = new DeezSpoTag.Web.Services.AutoTag.AutoTagAudioInfo {
+                Title = "Song", Artist = "Original Credit", Artists = new() { "Original Credit" } };
+            var candidate = new DeezSpoTag.Web.Services.ShazamRecognitionInfo { Title = "Song", Artist = "Preferred Artist" };
+            var config = new DeezSpoTag.Web.Services.AutoTag.LocalAutoTagRunner.AutoTagRunnerConfig {
+                Custom = System.Text.Json.Nodes.JsonNode.Parse("{\"shazam\":{\"min_artist_similarity\":100}}")!.AsObject() };
+            var guard = typeof(DeezSpoTag.Web.Services.AutoTag.LocalAutoTagRunner).GetMethod("IsCompatibleShazamRecording",
+                System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!;
+            Assert.True((bool)guard.Invoke(null, new object[] { source, candidate, config })!);
+            Assert.Equal("Original Credit", source.Artist);
+        }
+        finally { gateway.SetValue(null, previous); Cleanup(dbPath); }
+    }
+
+    [Fact]
     public void NormalizeName_CollapsesWhitespaceAndCase()
     {
         Assert.Equal("ayra starr", ArtistAliasService.NormalizeName("  Ayra   Starr "));

@@ -9,8 +9,9 @@ namespace DeezSpoTag.Core.Utils;
 public static class ArtistNameNormalizer
 {
     private static readonly TimeSpan RegexTimeout = TimeSpan.FromMilliseconds(250);
+    // The slash in AC/DC is part of the band name, including inside a longer credit.
     private static readonly Regex CollaborationSplitRegex = new(
-        @"(?:\s*(?:\bfeat\.?\b|\bft\.?\b|\bfeaturing\b|\bwith\b|&|,|;|/|\+)\s*|\s+\bx\b\s+)",
+        @"(?:\s*(?:\bfeat\.?\b|\bft\.?\b|\bfeaturing\b|\bwith\b|&|,|;|(?!(?<=\bAC)/DC\b)/|\+)\s*|\s+\bx\b\s+)",
         RegexOptions.IgnoreCase | RegexOptions.Compiled,
         RegexTimeout);
 

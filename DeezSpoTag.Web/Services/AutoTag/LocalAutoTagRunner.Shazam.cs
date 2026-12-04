@@ -348,7 +348,7 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
         ShazamRecognitionAttempt? attempt = null;
         if (!fromCache)
         {
-            attempt = RecognizeWithShazamAttempt(filePath, info, config, token);
+            attempt = RecognizeWithShazamAttempt(filePath, info, config, logCallback, token);
             recognized = attempt?.Recognition;
             cache[filePath] = recognized;
         }
@@ -383,7 +383,9 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
 
         var preferShazamCore = forceShazamMatch || !identityIsTrusted || IsLikelyNoisyCoreMetadata(info);
         var shazamConfig = LoadConfig(config.Custom, ShazamPlatform, new ShazamMatchConfig());
+        var trustedSource = HasTrustworthyEmbeddedIdentity(info, filePath) ? CloneAudioInfo(info) : null;
         ApplyShazamRecognition(info, recognized, preferShazamCore, shazamConfig);
+        if (trustedSource is not null) RestoreTrustedCoreIdentity(trustedSource, info, filePath);
         return new ShazamEnrichmentResult(true, null, false);
     }
 
@@ -472,27 +474,74 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
 
     private static bool IsCompatibleShazamRecording(AutoTagAudioInfo source, ShazamRecognitionInfo recognized,
         AutoTagRunnerConfig config)
+        => GetShazamRecordingConflict(source, recognized, config) is null;
+
+    private static string? GetShazamRecordingConflict(AutoTagAudioInfo source, ShazamRecognitionInfo recognized,
+        AutoTagRunnerConfig config)
     {
-        if (!string.IsNullOrWhiteSpace(source.Isrc) && !string.IsNullOrWhiteSpace(recognized.Isrc)
-            && !string.Equals(source.Isrc.Trim(), recognized.Isrc.Trim(), StringComparison.OrdinalIgnoreCase)) return false;
-        var candidate = new AutoTagMatchResult { Track = new AutoTagTrack {
-            Title = recognized.Title ?? string.Empty, Artists = ResolveShazamArtists(recognized), Isrc = recognized.Isrc,
-            Duration = recognized.DurationMs is > 0 ? TimeSpan.FromMilliseconds(recognized.DurationMs.Value) : null } };
-        var matching = new AutoTagMatchingConfig { Strictness = config.Strictness,
-            MatchDuration = config.MatchDuration, MaxDurationDifferenceSeconds = config.MaxDurationDifference };
-        return EvaluateVerifiedRecordingMismatchGuard(source, candidate, matching, requireRecordingComparison: true) is null
-            && ShazamMatcher.IsCompatibleWithSource(source, recognized, matching,
-                LoadConfig(config.Custom, ShazamPlatform, new ShazamMatchConfig()));
+        var reason = ShazamMatcher.GetSourceIdentityConflict(source, recognized,
+            new AutoTagMatchingConfig { Strictness = config.Strictness, MatchDuration = config.MatchDuration,
+                MaxDurationDifferenceSeconds = config.MaxDurationDifference },
+            LoadConfig(config.Custom, ShazamPlatform, new ShazamMatchConfig()));
+        if (reason is not null) return reason;
+        // Reuse the existing alias/identity safeguard for the lead credit. A shared
+        // guest alone cannot establish the source recording's artist identity.
+        var lead = source.Artists.Count > 0 ? source.Artists[0] : source.Artist;
+        return AreArtistIdentitiesCompatibleForOverwrite(new[] { lead }, ResolveShazamArtists(recognized),
+            Math.Clamp(config.Strictness - 0.05d, 0.45d, 0.95d))
+                ? null : "different primary artist identity";
+    }
+
+    private static bool HasSubstantiveShazamConflict(AutoTagAudioInfo source, ShazamRecognitionInfo candidate,
+        AutoTagRunnerConfig config)
+    {
+        if (!string.IsNullOrWhiteSpace(source.Isrc) && !string.IsNullOrWhiteSpace(candidate.Isrc)
+            && !HasMatchingIsrc(source.Isrc, candidate.Isrc)) return true;
+        if (!TrackTitleMatcher.RecordingTitlesMatch(source.Title, candidate.Title)) return true;
+        var shazam = LoadConfig(config.Custom, ShazamPlatform, new ShazamMatchConfig());
+        if (source.DurationSeconds is > 0 && candidate.DurationMs is > 0
+            && Math.Abs(source.DurationSeconds.Value - candidate.DurationMs.Value / 1000d) > shazam.MaxDurationDeltaSeconds)
+            return true;
+        // Same ISRC and compatible recording/version identify an attribution dispute,
+        // not positive evidence of different audio. Reject the disputed metadata and
+        // retain the file for the existing provider chain rather than quarantining it.
+        if (HasMatchingIsrc(source.Isrc, candidate.Isrc)) return false;
+        return !AreArtistIdentitiesCompatibleForOverwrite(new[] { source.Artist },
+            new[] { candidate.Artist ?? string.Empty }, Math.Clamp(config.Strictness - 0.05d, 0.45d, 0.95d));
     }
 
     private ShazamRecognitionAttempt? RecognizeWithShazamAttempt(string filePath, AutoTagAudioInfo source,
-        AutoTagRunnerConfig config, CancellationToken token)
+        AutoTagRunnerConfig config, Action<string> logCallback, CancellationToken token)
     {
         try
         {
-            return _shazamRecognitionService.RecognizeForSource(filePath,
-                recognized => !HasTrustworthyEmbeddedIdentity(source, filePath)
-                    || IsCompatibleShazamRecording(source, recognized, config), token);
+            var reasons = new List<string>();
+            var result = _shazamRecognitionService.RecognizeForSource(filePath, recognized =>
+            {
+                var conflict = HasTrustworthyEmbeddedIdentity(source, filePath)
+                    ? GetShazamRecordingConflict(source, recognized, config) : null;
+                var evidence = JsonSerializer.Serialize(new {
+                    sourceTitle = source.Title, sourceArtists = source.Artists, sourceArtist = source.Artist,
+                    sourceIsrc = source.Isrc, sourceDurationSeconds = source.DurationSeconds,
+                    candidateId = recognized.TrackId, candidateTitle = recognized.Title,
+                    candidateArtists = recognized.Artists, candidateArtist = recognized.Artist,
+                    candidateIsrc = recognized.Isrc, candidateDurationMs = recognized.DurationMs,
+                    decision = conflict ?? "compatible recording" });
+                logCallback($"onetagger_autotag: Shazam recording comparison {SanitizeLogValue(Path.GetFileName(filePath))}: {evidence}");
+                if (conflict is not null) reasons.Add(conflict);
+                return conflict is null;
+            }, token);
+            // Rejected metadata is not automatically evidence of another recording.
+            // Matching displayed identity with inconsistent structured credits stays
+            // inconclusive: keep the source intact and let the existing chain run.
+            if (result.HasIdentityConflict && result.Recognition is { } rejected
+                && !HasSubstantiveShazamConflict(source, rejected, config))
+                return new ShazamRecognitionAttempt { Outcome = ShazamRecognitionOutcome.NoMatch,
+                    Error = "Inconclusive Shazam metadata comparison: " + string.Join("; ", reasons.Distinct(StringComparer.Ordinal)) };
+            return result.HasIdentityConflict ? new ShazamRecognitionAttempt {
+                Outcome = result.Outcome, Recognition = result.Recognition, HasIdentityConflict = true,
+                Error = "Corroborated Shazam recording conflict: " + string.Join("; ", reasons.Distinct(StringComparer.Ordinal))
+            } : result;
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {

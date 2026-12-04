@@ -13,7 +13,7 @@ public static class TrackTitleMatcher
     {
         "remaster", "remastered", "radio edit", "single version", "album version",
         "original mix", "edit", "mono", "stereo", "clean", "explicit",
-        "dolby atmos version", "atmos version"
+        "dolby atmos version", "atmos version", "bonus track"
     };
 
     private static readonly string[] ToxicVariantMarkers =

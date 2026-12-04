@@ -16,6 +16,122 @@ namespace DeezSpoTag.Tests;
 public sealed class ShazamRecognitionReliabilityTest
 {
     [Theory]
+    [InlineData("structured-credit", "NoMatch")]
+    [InlineData("same-isrc-attribution", "NoMatch")]
+    [InlineData("different-isrc", "IdentityConflict")]
+    public void ConflictingStructuredCreditsWithMatchingDisplayedIdentityDoNotQuarantineTheFile(string scenario, string expected)
+    {
+        using var env = new EnvironmentFixture();
+        var script = Path.Combine(env.ContentRootPath, "Tools", "shazam_port", "recognize.py");
+        Directory.CreateDirectory(Path.GetDirectoryName(script)!);
+        var attribution = scenario != "structured-credit";
+        var title = attribution ? "Gonna Fly Now" : "I am Coming Out";
+        var artist = attribution ? "Bill Conti" : "Diana Ross";
+        var summary = JsonSerializer.Serialize(new { trackId = "same", title,
+            artist = attribution ? "Quintessenza Brass" : artist,
+            isrc = scenario == "different-isrc" ? "USAAA2600001" : attribution ? "CH6542005806" : null });
+        File.WriteAllText(script, "import json\nprint(json.dumps({'ok':True,'matched':True,'summary':json.loads(" +
+            JsonSerializer.Serialize(summary) + ")}))");
+        using var service = CreateService(env);
+        ApplyProbe(service, true, false, null);
+        var file = Path.Combine(env.ContentRootPath, "recording.flac");
+        File.WriteAllText(file, "synthetic audio handled by the fake recognizer");
+        var info = new DeezSpoTag.Web.Services.AutoTag.AutoTagAudioInfo {
+            Title = title, Artist = artist, Artists = [attribution ? artist : "Unattributed Credit"],
+            Isrc = attribution ? "CH6542005806" : null, HasEmbeddedTitle = true, HasEmbeddedArtist = true };
+        var type = typeof(DeezSpoTag.Web.Services.AutoTag.LocalAutoTagRunner);
+        var runner = System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(type);
+        type.GetField("_shazamRecognitionService", BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(runner, service);
+        type.GetField("_logger", BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(runner,
+            NullLogger<DeezSpoTag.Web.Services.AutoTag.LocalAutoTagRunner>.Instance);
+        var context = Activator.CreateInstance(type.GetNestedType("ShazamEnrichmentContext", BindingFlags.NonPublic)!,
+            file, info, new DeezSpoTag.Web.Services.AutoTag.LocalAutoTagRunner.AutoTagRunnerConfig { ForceShazam = true },
+            true, true, new System.Collections.Generic.Dictionary<string, ShazamRecognitionInfo?>(), (Action<string>)(_ => { }))!;
+        var result = type.GetMethod("TryApplyShazam", BindingFlags.NonPublic | BindingFlags.Instance)!
+            .Invoke(runner, [context, CancellationToken.None])!;
+        Assert.False((bool)result.GetType().GetProperty("UsedShazam")!.GetValue(result)!);
+        Assert.False((bool)result.GetType().GetProperty("IsFatal")!.GetValue(result)!);
+        Assert.Equal(expected, result.GetType().GetProperty("FailureKind")!.GetValue(result)!.ToString());
+        Assert.Equal(artist, info.Artist);
+        Assert.Equal(new[] { attribution ? artist : "Unattributed Credit" }, info.Artists);
+    }
+
+    [Theory]
+    [InlineData("Watch Out", "2 Chainz", "Watch Out (Bonus Track)", "2 Chainz", false)]
+    [InlineData("Party No Dey Stop (with Zinoleesky)", "Adekunle Gold", "Party No Dey Stop", "Adekunle Gold & Zinoleesky", false)]
+    [InlineData("MENU", "Bayanni", "MENU", "Bayanni & Rybeena", false)]
+    [InlineData("Bezerk [Explicit]", "Big Sean", "Bezerk (feat. A$AP Ferg)", "Big Sean & Hit Boy", false)]
+    [InlineData("I'm Coming Out - Maurice's Club Mix", "Diana Ross", "I'm Coming Out (Maurice's Club Mix)", "Diana Ross", true)]
+    public void ForcedFingerprintMetadataVariationsPreserveTrustedSourceAndRecordBothComparisons(
+        string title, string artist, string candidateTitle, string candidateArtist, bool structuredCredits)
+    {
+        using var env = new EnvironmentFixture();
+        var script = Path.Combine(env.ContentRootPath, "Tools", "shazam_port", "recognize.py");
+        Directory.CreateDirectory(Path.GetDirectoryName(script)!);
+        var summary = JsonSerializer.Serialize(new { trackId = "same-recording", title = candidateTitle,
+            artist = candidateArtist, artists = structuredCredits ? new[] { candidateArtist, "The Supremes" } : Array.Empty<string>(),
+            isrc = structuredCredits ? null : "USAAA2600001" });
+        File.WriteAllText(script, "import json\nprint(json.dumps({'ok':True,'matched':True,'summary':json.loads(" +
+            JsonSerializer.Serialize(summary) + ")}))");
+        using var service = CreateService(env);
+        ApplyProbe(service, true, false, null);
+        var path = Path.Combine(env.ContentRootPath, "recording.flac");
+        File.WriteAllText(path, "synthetic audio handled by the fake recognizer");
+        var source = new DeezSpoTag.Web.Services.AutoTag.AutoTagAudioInfo { Title = title, Artist = artist,
+            Artists = structuredCredits ? new() { artist, "The Supremes" } : new() { artist },
+            Album = "Original Album", Isrc = structuredCredits ? null : "USAAA2600001",
+            HasEmbeddedTitle = true, HasEmbeddedArtist = true };
+        var type = typeof(DeezSpoTag.Web.Services.AutoTag.LocalAutoTagRunner);
+        var runner = System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(type);
+        type.GetField("_shazamRecognitionService", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(runner, service);
+        type.GetField("_logger", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(runner,
+            NullLogger<DeezSpoTag.Web.Services.AutoTag.LocalAutoTagRunner>.Instance);
+        var config = new DeezSpoTag.Web.Services.AutoTag.LocalAutoTagRunner.AutoTagRunnerConfig {
+            ForceShazam = true, Custom = System.Text.Json.Nodes.JsonNode.Parse("{\"shazam\":{\"min_artist_similarity\":100}}")!.AsObject() };
+        var logs = new System.Collections.Generic.List<string>();
+        var context = Activator.CreateInstance(type.GetNestedType("ShazamEnrichmentContext", BindingFlags.NonPublic)!,
+            path, source, config, true, true, new System.Collections.Generic.Dictionary<string, ShazamRecognitionInfo?>(),
+            (Action<string>)logs.Add)!;
+        var result = type.GetMethod("TryApplyShazam", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .Invoke(runner, [context, CancellationToken.None])!;
+        Assert.True((bool)result.GetType().GetProperty("UsedShazam")!.GetValue(result)!);
+        Assert.Equal("None", result.GetType().GetProperty("FailureKind")!.GetValue(result)!.ToString());
+        Assert.Equal(title, source.Title);
+        Assert.Equal(artist, source.Artist);
+        Assert.Equal(structuredCredits ? new[] { artist, "The Supremes" } : new[] { artist }, source.Artists);
+        Assert.Equal("Original Album", source.Album);
+        var comparisons = logs.FindAll(line => line.Contains("Shazam recording comparison", StringComparison.Ordinal));
+        Assert.Equal(2, comparisons.Count);
+        Assert.All(comparisons, line => { Assert.Contains("sourceArtists", line); Assert.Contains("candidateArtists", line);
+            Assert.Contains("candidateDurationMs", line); Assert.Contains("compatible recording", line); });
+        if (structuredCredits) Assert.All(comparisons, line => Assert.Contains("The Supremes", line));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void DisagreeingRejectedFingerprintsAreNotCorroboratedRecordingConflicts(bool conflictingIsrcOnSameId)
+    {
+        using var env = new EnvironmentFixture();
+        var script = Path.Combine(env.ContentRootPath, "Tools", "shazam_port", "recognize.py");
+        Directory.CreateDirectory(Path.GetDirectoryName(script)!);
+        File.WriteAllText(script, """
+            import json,sys
+            window=int(sys.argv[sys.argv.index('--signature-seconds')+1])
+            same_id=__SAME_ID__
+            print(json.dumps({'ok':True,'matched':True,'summary':{'trackId':'same-id' if same_id else str(window),
+                'title':'Other '+str(window),'artist':'Other Artist','isrc':'USAAA26000'+str(window)}}))
+            """.Replace("__SAME_ID__", conflictingIsrcOnSameId ? "True" : "False", StringComparison.Ordinal));
+        using var service = CreateService(env);
+        ApplyProbe(service, true, false, null);
+        var audio = Path.Combine(env.ContentRootPath, "original.flac");
+        File.WriteAllText(audio, "synthetic audio handled by the fake recognizer");
+        var result = service.RecognizeForSource(audio, _ => false, CancellationToken.None);
+        Assert.False(result.Matched);
+        Assert.False(result.HasIdentityConflict);
+    }
+
+    [Theory]
     [InlineData(false, false)]
     [InlineData(true, false)]
     [InlineData(false, true)]
@@ -53,7 +169,8 @@ public sealed class ShazamRecognitionReliabilityTest
         var cache = new System.Collections.Generic.Dictionary<string, ShazamRecognitionInfo?>();
         if (cachedConflict) cache[file] = new ShazamRecognitionInfo {
             TrackId = "dj-mix", Title = "Best of Harmonize Made of Us Mix 2023", Artist = "Dj majisu" };
-        var context = Activator.CreateInstance(contextType, file, info, config, true, true, cache, (Action<string>)(_ => { }))!;
+        var comparisonLogs = new System.Collections.Generic.List<string>();
+        var context = Activator.CreateInstance(contextType, file, info, config, true, true, cache, (Action<string>)comparisonLogs.Add)!;
         var result = runnerType.GetMethod("TryApplyShazam", BindingFlags.Instance | BindingFlags.NonPublic)!
             .Invoke(runner, [context, CancellationToken.None])!;
         Assert.Equal("My Way", info.Title);
@@ -70,6 +187,8 @@ public sealed class ShazamRecognitionReliabilityTest
         {
             var candidate = Assert.IsType<ShazamRecognitionInfo>(result.GetType().GetProperty("ConflictingRecognition")!.GetValue(result));
             Assert.Equal("Dj majisu", candidate.Artist);
+            Assert.Contains("different recording title", (string)result.GetType().GetProperty("Error")!.GetValue(result)!);
+            Assert.Equal(2, comparisonLogs.FindAll(line => line.Contains("Shazam recording comparison", StringComparison.Ordinal)).Count);
         }
     }
 

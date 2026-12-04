@@ -34,6 +34,8 @@ public sealed class PreTagAlbumOrganizationBoundaryTest
     [InlineData("compatible")]
     [InlineData("persistent-conflict")]
     [InlineData("transient-conflict")]
+    [InlineData("metadata-variation")]
+    [InlineData("disagreeing-conflicts")]
     public async System.Threading.Tasks.Task FortyFiveExternalFilesAreResolvedInProviderOrderAndReusedWithoutAnotherLookup(string scenario)
     {
         var root = Path.Join(Path.GetTempPath(), "external-enrichment-" + Guid.NewGuid().ToString("N"));
@@ -80,7 +82,8 @@ public sealed class PreTagAlbumOrganizationBoundaryTest
             var config = new LocalAutoTagRunner.AutoTagRunnerConfig
             {
                 ManualReleasePreference = "single", ManualDestinationFolderId = 7, MaterializeToTemplatePath = true,
-                Platforms = new() { "itunes", "deezer" }, Tags = new() { "title", "artist", "album" }
+                Platforms = new() { "itunes", "deezer" }, Tags = new() { "title", "artist", "album" },
+                Custom = System.Text.Json.Nodes.JsonNode.Parse("{\"shazam\":{\"min_artist_similarity\":100}}")!.AsObject()
             };
             var planType = typeof(LocalAutoTagRunner).GetNestedType("AutoTagRunPlan", BindingFlags.NonPublic)!;
             var plan = Activator.CreateInstance(planType, nonPublic: true)!;
@@ -104,7 +107,7 @@ public sealed class PreTagAlbumOrganizationBoundaryTest
             Assert.Equal(expectedCount, logs.Count(line => line.Contains("deezer match starting", StringComparison.Ordinal)));
             Assert.True(calls.FindLastIndex(call => call.StartsWith("itunes:", StringComparison.Ordinal))
                 < calls.FindIndex(call => call.StartsWith("deezer:", StringComparison.Ordinal)));
-            Assert.Equal(expectedCount, statuses.Count(status => status.Status?.Outcome == "fingerprint_identified"));
+            Assert.Equal(expectedCount - (scenario == "disagreeing-conflicts" ? 1 : 0), statuses.Count(status => status.Status?.Outcome == "fingerprint_identified"));
             Assert.Equal(conflicting ? 1 : 0, statuses.Count(status => status.Status?.Outcome == "fingerprint_conflict"));
 
             var reviewed = (System.Collections.Generic.ISet<string>)planType.GetProperty("ReviewedFiles")!.GetValue(plan)!;
@@ -138,6 +141,8 @@ public sealed class PreTagAlbumOrganizationBoundaryTest
 
             using var unchanged = TagLib.File.Create(files[0]);
             Assert.Equal("Original Album", unchanged.Tag.Album);
+            Assert.Equal("Song Number 01", unchanged.Tag.Title);
+            Assert.Equal(new[] { "Test Performer" }, unchanged.Tag.Performers);
         }
         finally { Directory.Delete(root, recursive: true); }
     }
@@ -482,8 +487,12 @@ public sealed class PreTagAlbumOrganizationBoundaryTest
             scenario='__SCENARIO__'
             if scenario=='persistent-conflict' and number==1:
                 track='conflict'; title='Completely Different Recording'; artist='Another Performer'
+            elif scenario=='disagreeing-conflicts' and number==1:
+                track='other-'+str(window); title='Other Recording '+str(window); artist='Another Performer'
             else:
                 track=str(1000+number); title='Song Number %02d'%number; artist='Test Performer'
+                if scenario=='metadata-variation' and number==1:
+                    title+=' (Bonus Track)'; artist+=' & Guest'
             print(json.dumps({'ok':True,'matched':True,'summary':{
                 'trackId':track,'title':title,'artist':artist}}))
             """.Replace("__SCENARIO__", scenario, StringComparison.Ordinal));

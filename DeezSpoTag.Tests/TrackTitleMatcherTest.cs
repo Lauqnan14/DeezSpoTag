@@ -7,6 +7,9 @@ public sealed class TrackTitleMatcherTest
 {
     [Theory]
     [InlineData("An Entirely Different Song", "Song", false)]
+    [InlineData("Watch Out", "Watch Out (Bonus Track)", true)]
+    [InlineData("Song (Bonus Track)", "Another Song", false)]
+    [InlineData("Song (Bonus Track)", "Song (Live)", false)]
     [InlineData("Song (feat. Guest)", "Song", true)]
     [InlineData("Song", "Song (feat. Guest)", true)]
     [InlineData("Creepin' (with The Weeknd & 21 Savage)", "Creepin'", true)]

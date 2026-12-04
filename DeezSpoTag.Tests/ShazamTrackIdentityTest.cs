@@ -21,6 +21,69 @@ public sealed class ShazamTrackIdentityTest
     private const string ShazamUrl = "https://www.shazam.com/track/shazam-track-id";
     private const string SpotifyTrackId = "0VjIjW4GlUZAMYd2vXMi3b";
 
+    [Fact]
+    public void PhysicalAcDcArtistSurvivesTheRealAudioInfoReader()
+    {
+        var root = System.IO.Path.Join(System.IO.Path.GetTempPath(), "shazam-acdc-" + Guid.NewGuid().ToString("N"));
+        System.IO.Directory.CreateDirectory(root);
+        try
+        {
+            var path = System.IO.Path.Join(root, "Back In Black.wav");
+            DeliveredAudioQualityGuardTest.WriteWave(path, 16);
+            using (var audio = TagLib.File.Create(path))
+            {
+                audio.Tag.Title = "Back In Black";
+                audio.Tag.Performers = ["AC/DC"];
+                audio.Tag.Album = "Back In Black";
+                audio.Save();
+            }
+            var runner = System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(LocalAutoTagRunner));
+            typeof(LocalAutoTagRunner).GetField("_logger", BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(runner,
+                Microsoft.Extensions.Logging.Abstractions.NullLogger<LocalAutoTagRunner>.Instance);
+            var info = (AutoTagAudioInfo)typeof(LocalAutoTagRunner).GetMethod("BuildAudioInfo", BindingFlags.NonPublic | BindingFlags.Instance)!
+                .Invoke(runner, new object?[] { path, root, false, null, null })!;
+            Assert.Equal("AC/DC", info.Artist);
+            Assert.Equal(new[] { "AC/DC" }, info.Artists);
+            using var unchanged = TagLib.File.Create(path);
+            Assert.Equal(new[] { "AC/DC" }, unchanged.Tag.Performers);
+        }
+        finally { System.IO.Directory.Delete(root, true); }
+    }
+
+    [Fact]
+    public void SharedGuestDoesNotProveThePrimaryArtistIdentity()
+    {
+        var source = new AutoTagAudioInfo { Title = "Song", Artist = "Original Lead",
+            Artists = ["Original Lead", "Shared Guest"], Isrc = "USAAA2600001" };
+        var recognized = new DeezSpoTag.Web.Services.ShazamRecognitionInfo {
+            Title = "Song", Artist = "Different Lead", Artists = ["Different Lead", "Shared Guest"], Isrc = source.Isrc };
+        Assert.False((bool)Invoke("IsCompatibleShazamRecording", [source, recognized,
+            new LocalAutoTagRunner.AutoTagRunnerConfig()])!);
+    }
+
+    [Theory]
+    [InlineData("Watch Out", "2 Chainz", "Watch Out (Bonus Track)", "2 Chainz", true)]
+    [InlineData("Party No Dey Stop (with Zinoleesky)", "Adekunle Gold", "Party No Dey Stop", "Adekunle Gold & Zinoleesky", true)]
+    [InlineData("MENU", "Bayanni", "MENU", "Bayanni & Rybeena", true)]
+    [InlineData("Bezerk [Explicit]", "Big Sean", "Bezerk (feat. A$AP Ferg)", "Big Sean & Hit Boy", true)]
+    [InlineData("Back In Black", "AC/DC", "Back In Black", "AC/DC", true)]
+    [InlineData("I'm Coming Out - Maurice's Club Mix", "Diana Ross", "I'm Coming Out (Maurice's Club Mix)", "Diana Ross", true)]
+    [InlineData("My Way", "Harmonize", "Best of Harmonize Made of Us Mix 2023", "Dj majisu", false)]
+    [InlineData("UNAVAILABLE", "Davido", "UNAVAILABLE (feat. Musa Keys) [Latto Remix]", "Davido", false)]
+    [InlineData("Gonna Fly Now", "Bill Conti", "Gonna Fly Now", "Quintessenza Brass", false)]
+    public void NasRecordingComparisonsUseIdentityRatherThanFullCreditStrings(
+        string title, string artist, string candidateTitle, string candidateArtist, bool expected)
+    {
+        var source = new AutoTagAudioInfo { Title = title, Artist = artist,
+            Artists = DeezSpoTag.Core.Utils.ArtistNameNormalizer.ExpandArtistNames([artist]), Isrc = "USAAA2600001" };
+        var candidate = new DeezSpoTag.Web.Services.ShazamRecognitionInfo {
+            Title = candidateTitle, Artist = candidateArtist, Isrc = source.Isrc };
+        var config = new LocalAutoTagRunner.AutoTagRunnerConfig {
+            Strictness = 0.7, Custom = System.Text.Json.Nodes.JsonNode.Parse(
+                "{\"shazam\":{\"min_title_similarity\":72,\"min_artist_similarity\":100,\"max_duration_delta_seconds\":5}}")!.AsObject() };
+        Assert.Equal(expected, (bool)Invoke("IsCompatibleShazamRecording", [source, candidate, config])!);
+    }
+
     [Theory]
     [InlineData("none", true)]
     [InlineData("title", false)]
