@@ -103,6 +103,13 @@ add_tests_matching() {
   done
 }
 
+# Some behavioral fixtures are a second class inside an existing *Test.cs file, so
+# file-name derived selection cannot see them. Add those class names explicitly.
+add_test_names() {
+  local name
+  for name in "$@"; do selected+=("$name"); done
+}
+
 if [[ "$MODE" == "changed" ]]; then
   while IFS= read -r file; do
     [[ -z "$file" ]] && continue
@@ -124,8 +131,9 @@ if [[ "$MODE" == "changed" ]]; then
         add_tests_matching '^(DeezerAuthenticationPathGuardrail|DeezerLoginStatusBehavior|ApiControllerDeezerRecovery|DeezerFallbackBitrateParity|EngineFallbackCoordinatorProviderFailure)Test$' ;;
       DeezSpoTag.Integrations/Jellyfin/JellyfinPlaylistEntryDiff.cs)
         add_tests_matching '^(JellyfinPlaylistBatching|PlatformPlaylistSyncTarget|PlaylistSyncEngine)Test$' ;;
-      DeezSpoTag.Web/Services/AutoTag/LocalAutoTagRunner.Shazam.cs|DeezSpoTag.Web/Services/AutoTag/LocalAutoTagRunner.RunOrchestration.cs|DeezSpoTag.Web/Services/AutoTag/LocalAutoTagRunner.NestedTypes.cs|DeezSpoTag.Web/Services/AutoTag/ShazamMatcher.cs|DeezSpoTag.Web/Services/AutoTagService.DiffSnapshots.cs|DeezSpoTag.Web/Services/AutoTagService.StagePipeline.cs)
-        add_tests_matching '^(ShazamRecognitionReliability|ShazamTrackIdentity|ShazamMatcherPrivateHelpers|ShazamSignatureWindow|PreTagAlbumOrganizationBoundary|AutoTagSharedSongDetails|AutoTagConsistencyLifecycle|AutoTagServiceEligibility|ProviderAlbumIdentityReconciliation)Test$' ;;
+      DeezSpoTag.Web/Services/AutoTag/LocalAutoTagRunner.Shazam.cs|DeezSpoTag.Web/Services/AutoTag/LocalAutoTagRunner.RunOrchestration.cs|DeezSpoTag.Web/Services/AutoTag/LocalAutoTagRunner.NestedTypes.cs|DeezSpoTag.Web/Services/AutoTag/LocalAutoTagRunner.PlatformMatching.cs|DeezSpoTag.Web/Services/AutoTag/ShazamMatcher.cs|DeezSpoTag.Web/Services/ShazamRecognitionService.cs|DeezSpoTag.Web/Services/AutoTagService.DiffSnapshots.cs|DeezSpoTag.Web/Services/AutoTagService.StagePipeline.cs)
+        add_tests_matching '^(ShazamRecognitionReliability|ShazamTrackIdentity|ShazamMatcherPrivateHelpers|ShazamSignatureWindow|PreTagAlbumOrganizationBoundary|AutoTagSharedSongDetails|AutoTagConsistencyLifecycle|AutoTagServiceEligibility|AutoTagTitleIdentity|AutoTagVariantTitleGuard|AutoTagRunnerMultiArtistHandling|ProviderAlbumIdentityReconciliation)Test$'
+        add_test_names 'AutoTagReviewRoutingTest' ;;
       DeezSpoTag.Core/Utils/ArtistNameNormalizer.cs)
         add_tests_matching '^(ArtistNameNormalizer|ArtistAliasService|AutoTagRunnerMultiArtistHandling|ShazamTrackIdentity|ShazamRecognitionReliability|PreTagAlbumOrganizationBoundary)Test$' ;;
       DeezSpoTag.Core/Utils/TrackTitleMatcher.cs)

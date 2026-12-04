@@ -107,6 +107,320 @@ public sealed class AutoTagConsistencyLifecycleTest
         Assert.Equal(platformHistory, JsonSerializer.Serialize(finalDiff.PlatformDiffs.Where(step => step.Platform != "finalization")));
     }
 
+    [Theory]
+    [InlineData("aye")]
+    [InlineData("llcoolj")]
+    [InlineData("isrc-only")]
+    public async Task BenignShazamCandidatesCompleteTheRealLifecycleWithoutReviewMove(string scenario)
+    {
+        using var scope = new TempDataScope();
+        var previousPython = Environment.GetEnvironmentVariable("SHAZAM_PYTHON");
+        Environment.SetEnvironmentVariable("SHAZAM_PYTHON",
+            File.Exists("/usr/bin/python3") ? "/usr/bin/python3" : previousPython);
+        try
+        {
+            var environment = new TestEnvironment(scope.Root);
+            WriteShazamRecognitionScript(scope.Root, scenario);
+            using var shazam = CreateAvailableShazamService(environment);
+            Assert.True(shazam.IsAvailable, "fake recognizer probe must be available");
+            var (catalogTitle, catalogArtist, candidateTitle, candidateIsrc) = scenario switch
+            {
+                "aye" => ("Aye [Explicit]", "Lil Uzi Vert", "Aye (feat. Travis Scott)", "USAT22306849"),
+                "llcoolj" => ("Mama Said Knock You Out", "LL COOL J", "Mama Said Knock You Out", "USDJ29000008"),
+                _ => ("Song Number One", "Test Performer", "Song Number One", "USDJ29000008")
+            };
+            var catalogHandler = new AcceptingItunesHandler(catalogTitle, catalogArtist);
+            using var catalog = new HttpClient(catalogHandler);
+            using var harness = await Harness.CreateAsync(scope.Root, libraryRoot: scope.Root,
+                itunesMatcher: new ItunesMatcher(new ItunesClient(catalog, NullLogger<ItunesClient>.Instance)),
+                shazamRecognition: shazam);
+            var settings = harness.Provider.GetRequiredService<DeezSpoTagSettingsService>();
+            var currentSettings = settings.LoadSettings();
+            currentSettings.ReviewFolderPath = Path.Combine(scope.Root, "review");
+            currentSettings.DownloadLocation = scope.Root;
+            currentSettings.SaveArtwork = false;
+            currentSettings.EmbedMaxQualityCover = false;
+            settings.SaveSettings(currentSettings);
+            await EnableShazamThroughProfile(harness);
+
+            var path = CreateAudio(Path.Combine(scope.Root, "Library", "_incoming"), "track.flac");
+            WriteShazamSourceTags(path, scenario);
+            var before = ReadShazamTags(path);
+            var catalogCallsBefore = catalogHandler.Requests;
+
+            var config = JsonSerializer.Serialize(new
+            {
+                platforms = new[] { "shazam", "itunes" },
+                tags = new[] { "genre", "style", "language", "releaseDate" },
+                targetFiles = new[] { path },
+                enableShazam = true,
+                parseFilename = false,
+                genreIntelligence = new { enabled = true },
+                custom = new { shazam = new { id_first = false } },
+                enhancement = new { }
+            });
+
+            var shazamOptions = new AutoTagService.StartJobOptions
+            {
+                Trigger = "manual",
+                RunIntent = "download_enrichment",
+                SelectedEnhancementFeatures = ["tag-gap-fill"]
+            };
+            var recognitionsBefore = RecognitionCount(scope.Root);
+            var job = await RunJobAsync(harness.Service, scope.Root, config, shazamOptions);
+            Assert.True(RecognitionCount(scope.Root) > recognitionsBefore,
+                "StartJob itself must invoke the synthetic recognizer");
+            Assert.True(string.Equals(job.Status, "completed", StringComparison.OrdinalIgnoreCase),
+                $"status={job.Status} error={job.Error} logs=[{string.Join(" | ", job.Logs)}]");
+            Assert.Null(job.Error);
+            Assert.True(File.Exists(path), "a benign candidate must not move the source file");
+            Assert.Equal(0, job.ReviewCount);
+            Assert.DoesNotContain(job.StatusHistory,
+                status => string.Equals(status.Status?.Status?.Status, "review", StringComparison.OrdinalIgnoreCase));
+            Assert.Contains(job.StatusHistory, status =>
+                string.Equals(status.Status?.Platform, "itunes", StringComparison.OrdinalIgnoreCase)
+                && string.Equals(status.Status?.Status?.Status, "tagged", StringComparison.OrdinalIgnoreCase));
+            Assert.Contains(job.StatusHistory, status =>
+                string.Equals(status.Status?.Status?.Outcome, "genre_intelligence_written", StringComparison.Ordinal));
+
+            var shazamStatuses = job.StatusHistory.Where(status =>
+                string.Equals(status.Status?.Platform, "shazam", StringComparison.OrdinalIgnoreCase)).ToArray();
+            Assert.NotEmpty(shazamStatuses);
+            Assert.Contains(shazamStatuses, status =>
+                !string.Equals(status.Status?.Status?.Status, "review", StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(status.Status?.Status?.Outcome, "fingerprint_conflict", StringComparison.OrdinalIgnoreCase));
+            var recognitionLog = File.ReadAllText(Path.Combine(scope.Root, "recognitions.txt"));
+            Assert.Contains(candidateTitle, recognitionLog, StringComparison.Ordinal);
+            Assert.Contains(candidateIsrc, recognitionLog, StringComparison.Ordinal);
+
+            var forbiddenOutcomes = new[] { "provider_error", "timeout", "unavailable", "recognizer_error", "recognizer_unavailable" };
+            Assert.DoesNotContain(shazamStatuses, status =>
+                string.Equals(status.Status?.Status?.Status, "error", StringComparison.OrdinalIgnoreCase)
+                || (status.Status?.Status?.Outcome is { } outcome
+                    && forbiddenOutcomes.Contains(outcome, StringComparer.OrdinalIgnoreCase)));
+            if (scenario == "aye")
+            {
+                Assert.Contains(shazamStatuses, status =>
+                    string.Equals(status.Status?.Status?.Status, "tagged", StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(status.Status?.Status?.Outcome, "matched_no_changes", StringComparison.OrdinalIgnoreCase));
+            }
+            else
+            {
+                Assert.Contains(shazamStatuses, status =>
+                    string.Equals(status.Status?.Status?.Status, "skipped", StringComparison.OrdinalIgnoreCase)
+                    && !string.Equals(status.Status?.Status?.Outcome, "fingerprint_conflict", StringComparison.OrdinalIgnoreCase));
+            }
+
+            var shazamAt = shazamStatuses.Min(status => status.Timestamp);
+            var itunesTaggedAt = job.StatusHistory
+                .Where(status => string.Equals(status.Status?.Platform, "itunes", StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(status.Status?.Status?.Status, "tagged", StringComparison.OrdinalIgnoreCase))
+                .Min(status => status.Timestamp);
+            Assert.True(shazamAt <= itunesTaggedAt,
+                "recognition and candidate disposition must precede the compatible provider write");
+            var after = ReadShazamTags(path);
+            Assert.Equal(before.Title, after.Title);
+            Assert.Equal(before.Artist, after.Artist);
+            Assert.Equal(before.Album, after.Album);
+            Assert.Equal(before.Isrc, after.Isrc);
+            Assert.Equal(before.Performers, after.Performers);
+            Assert.Equal(before.Artwork, after.Artwork);
+            // The later provider wrote a nonidentity field that was absent before.
+            Assert.Empty(before.Genres);
+            Assert.Contains("Jazz", after.Genres);
+            Assert.True(catalogHandler.Requests > catalogCallsBefore,
+                "the later provider must actually be called after the rejected candidate");
+
+            // A genuinely fresh service has no cached job: everything below is read
+            // from the persisted job, history and archive files.
+            var reopenHandler = new AcceptingItunesHandler(catalogTitle, catalogArtist);
+            using var reopenCatalog = new HttpClient(reopenHandler);
+            using var reopenShazam = CreateAvailableShazamService(new TestEnvironment(scope.Root));
+            using var reopened = await Harness.CreateAsync(scope.Root, libraryRoot: scope.Root,
+                itunesMatcher: new ItunesMatcher(new ItunesClient(reopenCatalog, NullLogger<ItunesClient>.Instance)),
+                shazamRecognition: reopenShazam,
+                reuseData: true);
+            var reopenSettings = reopened.Provider.GetRequiredService<DeezSpoTagSettingsService>();
+            var reopenCurrent = reopenSettings.LoadSettings();
+            reopenCurrent.ReviewFolderPath = Path.Combine(scope.Root, "review");
+            reopenCurrent.DownloadLocation = scope.Root;
+            reopenCurrent.SaveArtwork = false;
+            reopenCurrent.EmbedMaxQualityCover = false;
+            reopenSettings.SaveSettings(reopenCurrent);
+            await EnableShazamThroughProfile(reopened);
+
+            var persisted = reopened.Service.GetJob(job.Id);
+            Assert.NotNull(persisted);
+            Assert.Equal("completed", persisted!.Status, StringComparer.OrdinalIgnoreCase);
+            Assert.Equal(0, persisted.ReviewCount);
+            var archivedStatuses = (List<TaggingStatusSnapshot>)typeof(AutoTagService)
+                .GetMethod("ReadRunStatusHistory", BindingFlags.NonPublic | BindingFlags.Instance)!
+                .Invoke(reopened.Service, [job.Id])!;
+            Assert.Contains(archivedStatuses, status =>
+                string.Equals(status.Status?.Platform, "itunes", StringComparison.OrdinalIgnoreCase)
+                && string.Equals(status.Status?.Status?.Status, "tagged", StringComparison.OrdinalIgnoreCase));
+            Assert.True(File.Exists(path));
+            Assert.False(Directory.Exists(Path.Combine(scope.Root, "review")),
+                "a benign rejection must not create a review report or move");
+            var afterReopen = ReadShazamTags(path);
+            Assert.Equal(before.Title, afterReopen.Title);
+            Assert.Equal(before.Artist, afterReopen.Artist);
+            Assert.Equal(before.Album, afterReopen.Album);
+            Assert.Equal(before.Isrc, afterReopen.Isrc);
+            Assert.Equal(before.Performers, afterReopen.Performers);
+            Assert.Equal(before.Artwork, afterReopen.Artwork);
+
+            var catalogCallsAtReopen = reopenHandler.Requests;
+            var repeatRecognitionsBefore = RecognitionCount(scope.Root);
+            var repeated = await RunJobAsync(reopened.Service, scope.Root, config, shazamOptions);
+            Assert.True(RecognitionCount(scope.Root) > repeatRecognitionsBefore,
+                "the reopened StartJob must invoke the recognizer again");
+            Assert.Equal("completed", repeated.Status, StringComparer.OrdinalIgnoreCase);
+            Assert.Equal(0, repeated.ReviewCount);
+            Assert.True(File.Exists(path));
+            Assert.Equal(before.Performers, ReadShazamTags(path).Performers);
+            Assert.Equal(before.Artwork, ReadShazamTags(path).Artwork);
+            Assert.True(RecognitionCount(scope.Root) - repeatRecognitionsBefore <= 2,
+                "repeat recognition must stay within the bounded two-window budget");
+            Assert.True(reopenHandler.Requests - catalogCallsAtReopen <= 1,
+                "repeat provider lookup must not fan out");
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("SHAZAM_PYTHON", previousPython);
+            SqliteConnection.ClearAllPools();
+        }
+    }
+
+    private sealed class EmptyShazamDiscoveryHandler : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+            => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("{}", System.Text.Encoding.UTF8, "application/json")
+            });
+    }
+
+    private sealed class AcceptingItunesHandler(string title, string artist) : HttpMessageHandler
+    {
+        public int Requests { get; private set; }
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            Requests++;
+            var body = $$"""
+                {"resultCount":1,"results":[{"wrapperType":"track","kind":"song","trackId":991001,
+                "collectionId":991010,"artistId":991020,"trackName":"{{title}}","artistName":"{{artist}}",
+                "collectionName":"Fixture","primaryGenreName":"Jazz","trackTimeMillis":16000,
+                "releaseDate":"2020-01-01T00:00:00Z","trackNumber":1,"trackCount":1,"discNumber":1,"discCount":1}]}
+                """;
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(body, System.Text.Encoding.UTF8, "application/json")
+            });
+        }
+    }
+
+    private static async Task EnableShazamThroughProfile(Harness harness)
+    {
+        var profiles = await harness.Provider.GetRequiredService<TaggingProfileService>().LoadAsync();
+        var profile = profiles.First(item => item.Id == "lifecycle-profile");
+        profile.AutoTag.Data["enableShazam"] = JsonSerializer.SerializeToElement(true);
+        profile.AutoTag.Data["enableShazamFallback"] = JsonSerializer.SerializeToElement(true);
+        profile.AutoTag.Data["forceShazamMatch"] = JsonSerializer.SerializeToElement(true);
+        await harness.Provider.GetRequiredService<TaggingProfileService>().SaveAsync(profiles);
+    }
+
+    private static void WriteShazamRecognitionScript(string root, string scenario)
+    {
+        var script = Path.Combine(root, "Tools", "shazam_port", "recognize.py");
+        Directory.CreateDirectory(Path.GetDirectoryName(script)!);
+        var (id, title, artist, isrc) = scenario switch
+        {
+            "aye" => ("aye", "Aye (feat. Travis Scott)", "Lil Uzi Vert", "USAT22306849"),
+            "llcoolj" => ("6021058", "Mama Said Knock You Out", "LL COOL J", "USDJ29000008"),
+            _ => ("song", "Song Number One", "Test Performer", "USDJ29000008")
+        };
+        var summary = JsonSerializer.Serialize(new { trackId = id, title, artist, isrc });
+        var logPath = Path.Combine(root, "recognitions.txt");
+        File.WriteAllText(script, "import json,sys\n" +
+            "with open(" + JsonSerializer.Serialize(logPath) + ",'a') as f:f.write(sys.argv[1]+'|'+" +
+            JsonSerializer.Serialize(title) + "+'|'+" + JsonSerializer.Serialize(isrc ?? string.Empty) + "+'|'+" +
+            "(sys.argv[sys.argv.index('--signature-seconds')+1] if '--signature-seconds' in sys.argv else '12')+'\\n')\n" +
+            "print(json.dumps({'ok':True,'matched':True,'summary':json.loads(" +
+            JsonSerializer.Serialize(summary) + ")}))");
+    }
+
+    private static int RecognitionCount(string root)
+    {
+        var path = Path.Combine(root, "recognitions.txt");
+        return File.Exists(path) ? File.ReadAllLines(path).Length : 0;
+    }
+
+    private static ShazamRecognitionService CreateAvailableShazamService(TestEnvironment environment)
+    {
+        var discovery = new ShazamDiscoveryService(new HttpClient(new EmptyShazamDiscoveryHandler()),
+            NullLogger<ShazamDiscoveryService>.Instance, environment);
+        var service = new ShazamRecognitionService(environment, discovery, NullLogger<ShazamRecognitionService>.Instance);
+        typeof(ShazamRecognitionService)
+            .GetMethod("RecordRuntimeProbeResult", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .Invoke(service, [true, false, null, DateTimeOffset.UtcNow]);
+        typeof(ShazamRecognitionService)
+            .GetField("_runtimeProbeCheckedAtUtc", BindingFlags.NonPublic | BindingFlags.Instance)!
+            .SetValue(service, DateTimeOffset.UtcNow.AddYears(1));
+        return service;
+    }
+
+    private static void WriteShazamSourceTags(string path, string scenario)
+    {
+        using var audio = TagLib.File.Create(path);
+        if (scenario == "aye")
+        {
+            audio.Tag.Title = "Aye [Explicit]";
+            audio.Tag.Performers = ["Lil Uzi Vert", "Travis Scott"];
+            audio.Tag.Album = "Pluto x Baby Pluto";
+            audio.Tag.ISRC = "USAT22306849";
+        }
+        else if (scenario == "llcoolj")
+        {
+            audio.Tag.Title = "Mama Said Knock You Out";
+            audio.Tag.Performers = ["LL COOL J"];
+            audio.Tag.Album = "Austin City Limits - Live";
+            audio.Tag.ISRC = "FR5R00907805";
+        }
+        else
+        {
+            audio.Tag.Title = "Song Number One";
+            audio.Tag.Performers = ["Test Performer"];
+            audio.Tag.Album = "Original Album";
+            audio.Tag.ISRC = "USAAA2600001";
+        }
+        audio.Tag.Pictures = [new TagLib.Picture(new TagLib.ByteVector(new byte[] { 1, 2, 3, 4, 5 }))
+        {
+            Type = TagLib.PictureType.FrontCover,
+            MimeType = "image/png"
+        }];
+        audio.Save();
+    }
+
+    private sealed record ShazamSourceTags(
+        string Title, string Artist, string Album, string? Isrc,
+        string[] Performers, byte[] Artwork, string[] Genres);
+
+    private static ShazamSourceTags ReadShazamTags(string path)
+    {
+        using var audio = TagLib.File.Create(path);
+        var artwork = audio.Tag.Pictures.FirstOrDefault()?.Data?.Data ?? [];
+        return new ShazamSourceTags(
+            audio.Tag.Title ?? string.Empty,
+            audio.Tag.FirstPerformer ?? string.Empty,
+            audio.Tag.Album ?? string.Empty,
+            audio.Tag.ISRC,
+            (audio.Tag.Performers ?? []).Where(value => !string.IsNullOrWhiteSpace(value)).ToArray(),
+            artwork,
+            (audio.Tag.Genres ?? []).Where(value => !string.IsNullOrWhiteSpace(value)).ToArray());
+    }
+
     [Fact]
     public async Task RealJob_InPlaceEnhancement_ServiceIngestsAndFileAndIndexAgree()
     {
@@ -1034,7 +1348,9 @@ public sealed class AutoTagConsistencyLifecycleTest
         public IConfiguration Configuration { get; }
         public GatedRunner? RunnerGate { get; }
 
-        public static async Task<Harness> CreateAsync(string root, string libraryRoot, bool gatedRunner = false, ItunesMatcher? itunesMatcher = null)
+        public static async Task<Harness> CreateAsync(string root, string libraryRoot, bool gatedRunner = false,
+            ItunesMatcher? itunesMatcher = null, ShazamRecognitionService? shazamRecognition = null,
+            bool reuseData = false)
         {
             var dbPath = Path.Combine(root, "library.db");
             var configuration = new ConfigurationBuilder()
@@ -1043,11 +1359,14 @@ public sealed class AutoTagConsistencyLifecycleTest
                     ["ConnectionStrings:Library"] = $"Data Source={dbPath};Pooling=False"
                 })
                 .Build();
-            await new LibraryDbService(configuration, NullLogger<LibraryDbService>.Instance).EnsureSchemaAsync();
-            await ExecuteSqlAsync(configuration, "INSERT INTO library(id,name) VALUES(1,'Test library');");
-            await ExecuteSqlAsync(configuration,
-                "INSERT INTO folder(id, root_path, display_name, enabled, library_id) VALUES(1, @root, 'Test folder', 1, 1);",
-                ("root", libraryRoot));
+            if (!reuseData)
+            {
+                await new LibraryDbService(configuration, NullLogger<LibraryDbService>.Instance).EnsureSchemaAsync();
+                await ExecuteSqlAsync(configuration, "INSERT INTO library(id,name) VALUES(1,'Test library');");
+                await ExecuteSqlAsync(configuration,
+                    "INSERT INTO folder(id, root_path, display_name, enabled, library_id) VALUES(1, @root, 'Test folder', 1, 1);",
+                    ("root", libraryRoot));
+            }
 
 
             var environment = new TestEnvironment(root);
@@ -1067,8 +1386,11 @@ public sealed class AutoTagConsistencyLifecycleTest
             {
                 profiles.Add(profile);
             }
-            await profileService.SaveAsync(profiles);
-            await ExecuteSqlAsync(configuration, "UPDATE folder SET auto_tag_profile_id='lifecycle-profile' WHERE id=1;");
+            if (!reuseData)
+            {
+                await profileService.SaveAsync(profiles);
+                await ExecuteSqlAsync(configuration, "UPDATE folder SET auto_tag_profile_id='lifecycle-profile' WHERE id=1;");
+            }
 
             var services = new ServiceCollection();
             services.AddLogging();
@@ -1091,7 +1413,7 @@ public sealed class AutoTagConsistencyLifecycleTest
                 : [new FakePlatformDescriptor(), new ItunesPlatform(environment)]));
             if (itunesMatcher is not null) services.AddSingleton(itunesMatcher);
             services.AddSingleton<ShazamRecognitionService>(_ =>
-                new ShazamRecognitionService(null!, null!, NullLogger<ShazamRecognitionService>.Instance));
+                shazamRecognition ?? new ShazamRecognitionService(null!, null!, NullLogger<ShazamRecognitionService>.Instance));
             services.AddSingleton<AutoTagLibraryOrganizer>();
             services.AddSingleton(profileService);
             services.AddSingleton<AutoTagDefaultsStore>();
@@ -1169,6 +1491,8 @@ public sealed class AutoTagConsistencyLifecycleTest
             Set("Logger", NullLogger<LocalAutoTagRunner>.Instance);
             Set("ServiceScopeFactory", provider.GetRequiredService<IServiceScopeFactory>());
             Set("ShazamRecognitionService", provider.GetRequiredService<ShazamRecognitionService>());
+            Set("ShazamMatcher", new ShazamMatcher(provider.GetRequiredService<ShazamRecognitionService>(),
+                NullLogger<ShazamMatcher>.Instance));
             Set("SettingsService", provider.GetRequiredService<DeezSpoTagSettingsService>());
             Set("PlatformRegistry", provider.GetRequiredService<PortedPlatformRegistry>());
             Set("ItunesMatcher", provider.GetService<ItunesMatcher>());

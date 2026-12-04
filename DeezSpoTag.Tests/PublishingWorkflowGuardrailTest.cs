@@ -410,6 +410,8 @@ public sealed class PublishingWorkflowGuardrailTest
     [InlineData("DeezSpoTag.Web/wwwroot/sw.js", new[] { "PwaInstallSupportGuardrailTest", "AssetUrlGuardrailTest", "SecurityHardeningGuardrailTest" })]
     [InlineData("DeezSpoTag.Core/Utils/ArtistNameNormalizer.cs", new[] { "ArtistNameNormalizerTest", "ArtistAliasServiceTest", "ShazamTrackIdentityTest", "PreTagAlbumOrganizationBoundaryTest" })]
     [InlineData("DeezSpoTag.Core/Utils/TrackTitleMatcher.cs", new[] { "TrackTitleMatcherTest", "AutoTagTitleIdentityTest", "ShazamTrackIdentityTest", "PreTagAlbumOrganizationBoundaryTest" })]
+    [InlineData("DeezSpoTag.Web/Services/AutoTag/LocalAutoTagRunner.PlatformMatching.cs", new[] { "ShazamRecognitionReliabilityTest", "AutoTagReviewRoutingTest", "AutoTagServiceEligibilityTest", "PreTagAlbumOrganizationBoundaryTest" })]
+    [InlineData("DeezSpoTag.Web/Services/ShazamRecognitionService.cs", new[] { "ShazamRecognitionReliabilityTest", "ShazamTrackIdentityTest", "PreTagAlbumOrganizationBoundaryTest" })]
     public async Task AppendixAChangedPaths_SelectTheirMappedBehavioralRegressions(string sourcePath, string[] expectedTests)
     {
         using var fixture = await GuardrailFixture.CreateAsync();

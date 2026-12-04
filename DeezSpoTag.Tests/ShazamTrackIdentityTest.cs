@@ -51,6 +51,172 @@ public sealed class ShazamTrackIdentityTest
     }
 
     [Fact]
+    public void DifferentIsrcRejectsCandidateWithoutAuthorizingSourceReview()
+    {
+        var source = new AutoTagAudioInfo
+        {
+            Title = "Aye [Explicit]", Artist = "Lil Uzi Vert",
+            Artists = ["Lil Uzi Vert", "Travis Scott"], Isrc = "USAT22306849", DurationSeconds = 207
+        };
+        var candidate = new DeezSpoTag.Web.Services.ShazamRecognitionInfo
+        {
+            Title = "Aye (feat. Travis Scott)", Artist = "Lil Uzi Vert",
+            Artists = ["Lil Uzi Vert", "Travis Scott"], Isrc = "USAT22306850", DurationMs = 207000
+        };
+
+        var assessment = Assess(source, candidate);
+        Assert.False((bool)assessment.GetType().GetProperty("CandidateCompatible")!.GetValue(assessment)!);
+        Assert.False((bool)assessment.GetType().GetProperty("MaterialSongConflict")!.GetValue(assessment)!);
+        Assert.Contains("ISRC", (string)assessment.GetType().GetProperty("Reason")!.GetValue(assessment)!,
+            StringComparison.Ordinal);
+        Assert.False((bool)Invoke("HasSubstantiveShazamConflict", [source, candidate,
+            new LocalAutoTagRunner.AutoTagRunnerConfig()])!);
+    }
+
+    [Fact]
+    public void AlternateVersionOrDurationRejectsCandidateWithoutAuthorizingSourceReview()
+    {
+        var source = new AutoTagAudioInfo
+        {
+            Title = "Mama Said Knock You Out", Artist = "LL COOL J", Artists = ["LL COOL J"],
+            Album = "Austin City Limits - Live", Isrc = "FR5R00907805", DurationSeconds = 190
+        };
+        var sameWorkDifferentIsrc = new DeezSpoTag.Web.Services.ShazamRecognitionInfo
+        {
+            TrackId = "6021058", Title = "Mama Said Knock You Out", Artist = "LL COOL J",
+            Artists = ["LL COOL J"], Isrc = "USDJ29000008"
+        };
+        var alternateVersion = new DeezSpoTag.Web.Services.ShazamRecognitionInfo
+        {
+            Title = "Mama Said Knock You Out (Live)", Artist = "LL COOL J",
+            Artists = ["LL COOL J"], Isrc = source.Isrc
+        };
+        var longDuration = new DeezSpoTag.Web.Services.ShazamRecognitionInfo
+        {
+            Title = "Mama Said Knock You Out", Artist = "LL COOL J",
+            Artists = ["LL COOL J"], Isrc = source.Isrc, DurationMs = 400000
+        };
+
+        foreach (var candidate in new[] { sameWorkDifferentIsrc, alternateVersion, longDuration })
+        {
+            var assessment = Assess(source, candidate);
+            Assert.False((bool)assessment.GetType().GetProperty("CandidateCompatible")!.GetValue(assessment)!);
+            Assert.False((bool)assessment.GetType().GetProperty("MaterialSongConflict")!.GetValue(assessment)!);
+            Assert.False((bool)Invoke("HasSubstantiveShazamConflict", [source, candidate,
+                new LocalAutoTagRunner.AutoTagRunnerConfig()])!);
+        }
+        Assert.Equal("Austin City Limits - Live", source.Album);
+        Assert.Equal("FR5R00907805", source.Isrc);
+    }
+
+    [Fact]
+    public async Task AyeFeaturedCreditPassesNativeAndVerifiedGuards()
+    {
+        var source = new AutoTagAudioInfo
+        {
+            Title = "Aye [Explicit]", Artist = "Lil Uzi Vert",
+            Artists = ["Lil Uzi Vert", "Travis Scott"], Isrc = "USAT22306849", DurationSeconds = 207
+        };
+        var recognized = new DeezSpoTag.Web.Services.ShazamRecognitionInfo
+        {
+            TrackId = "aye", Title = "Aye (feat. Travis Scott)", Artist = "Lil Uzi Vert",
+            Artists = ["Lil Uzi Vert", "Travis Scott"], Isrc = source.Isrc, DurationMs = 207000
+        };
+        var cache = new Dictionary<string, DeezSpoTag.Web.Services.ShazamRecognitionInfo?> { ["aye.flac"] = recognized };
+        var matching = new AutoTagMatchingConfig { Strictness = 0.7 };
+
+        var match = await CreateMatcher().MatchAsync("aye.flac", source, matching,
+            new ShazamMatchConfig(), cache, CancellationToken.None);
+        Assert.NotNull(match);
+        Assert.Null(Invoke("EvaluateVerifiedRecordingMismatchGuard", [source, match, matching, false]));
+        Assert.Null(Invoke("EvaluateVerifiedRecordingMismatchGuard", [source, match, matching, true]));
+    }
+
+    [Theory]
+    [InlineData("different-isrc")]
+    [InlineData("studio-to-live")]
+    public async Task OrdinaryMatchingRejectsIncompatibleCandidates(string scenario)
+    {
+        var source = new AutoTagAudioInfo
+        {
+            Title = "Mama Said Knock You Out", Artist = "LL COOL J", Artists = ["LL COOL J"],
+            Album = "Austin City Limits - Live", Isrc = "FR5R00907805", DurationSeconds = 190
+        };
+        var candidate = new DeezSpoTag.Web.Services.ShazamRecognitionInfo
+        {
+            TrackId = "6021058",
+            Title = scenario == "studio-to-live" ? "Mama Said Knock You Out (Live)" : source.Title,
+            Artist = "LL COOL J", Artists = ["LL COOL J"],
+            Isrc = scenario == "different-isrc" ? "USDJ29000008" : source.Isrc, DurationMs = 190000
+        };
+        var assessment = Assess(source, candidate);
+        Assert.False((bool)assessment.GetType().GetProperty("CandidateCompatible")!.GetValue(assessment)!);
+
+        var cache = new Dictionary<string, DeezSpoTag.Web.Services.ShazamRecognitionInfo?>
+        {
+            ["candidate.flac"] = candidate
+        };
+        var match = await CreateMatcher().MatchAsync("candidate.flac", source,
+            new AutoTagMatchingConfig { Strictness = 0.7 }, new ShazamMatchConfig(),
+            cache, CancellationToken.None);
+        Assert.Null(match);
+    }
+
+    [Fact]
+    public async Task EquivalentCreditFormattingDoesNotFailTheLaterSimilarityCheck()
+    {
+        var source = new AutoTagAudioInfo
+        {
+            Title = "I'm Coming Out - Maurice's Club Mix", Artist = "Diana Ross",
+            Artists = ["Diana Ross"], Isrc = "USAAA2600002", DurationSeconds = 240
+        };
+        var recognized = new DeezSpoTag.Web.Services.ShazamRecognitionInfo
+        {
+            Title = "I'm Coming Out (Maurice's Club Mix)", Artist = "Diana Ross",
+            Artists = ["Diana Ross"], Isrc = source.Isrc, DurationMs = 240000
+        };
+        var cache = new Dictionary<string, DeezSpoTag.Web.Services.ShazamRecognitionInfo?> { ["coming.flac"] = recognized };
+        var matching = new AutoTagMatchingConfig { Strictness = 0.7 };
+
+        var match = await CreateMatcher().MatchAsync("coming.flac", source, matching,
+            new ShazamMatchConfig(), cache, CancellationToken.None);
+        Assert.NotNull(match);
+        Assert.Null(Invoke("EvaluateVerifiedRecordingMismatchGuard", [source, match, matching, true]));
+    }
+
+    [Fact]
+    public void MaterialSongConflictRequiresIncompatibleCoreTitle()
+    {
+        var source = new AutoTagAudioInfo
+        {
+            Title = "My Way", Artist = "Harmonize", Artists = ["Harmonize"],
+            Isrc = "ZA41S2224787", DurationSeconds = 228
+        };
+        var unrelated = new DeezSpoTag.Web.Services.ShazamRecognitionInfo
+        {
+            Title = "Best of Harmonize Made of Us Mix 2023", Artist = "Dj majisu",
+            Artists = ["Dj majisu"], Isrc = "USAAA2600001"
+        };
+        var sameWorkDifferentWording = new DeezSpoTag.Web.Services.ShazamRecognitionInfo
+        {
+            Title = "My Way (Live at Wembley)", Artist = "Harmonize",
+            Artists = ["Harmonize"], Isrc = source.Isrc
+        };
+
+        var conflict = Assess(source, unrelated);
+        Assert.True((bool)conflict.GetType().GetProperty("MaterialSongConflict")!.GetValue(conflict)!);
+        Assert.False((bool)conflict.GetType().GetProperty("CandidateCompatible")!.GetValue(conflict)!);
+        Assert.True((bool)Invoke("HasSubstantiveShazamConflict", [source, unrelated,
+            new LocalAutoTagRunner.AutoTagRunnerConfig()])!);
+
+        var benign = Assess(source, sameWorkDifferentWording);
+        Assert.False((bool)benign.GetType().GetProperty("MaterialSongConflict")!.GetValue(benign)!);
+        Assert.False((bool)benign.GetType().GetProperty("CandidateCompatible")!.GetValue(benign)!);
+        Assert.False((bool)Invoke("HasSubstantiveShazamConflict", [source, sameWorkDifferentWording,
+            new LocalAutoTagRunner.AutoTagRunnerConfig()])!);
+    }
+
+    [Fact]
     public void SharedGuestDoesNotProveThePrimaryArtistIdentity()
     {
         var source = new AutoTagAudioInfo { Title = "Song", Artist = "Original Lead",
@@ -372,6 +538,27 @@ public sealed class ShazamTrackIdentityTest
 
     private static HashSet<SupportedTag> Attempted(object result)
         => Assert.IsType<HashSet<SupportedTag>>(result.GetType().GetProperty("AttemptedTags")!.GetValue(result));
+
+    private static ShazamMatcher CreateMatcher()
+    {
+        var service = (DeezSpoTag.Web.Services.ShazamRecognitionService)System.Runtime.CompilerServices
+            .RuntimeHelpers.GetUninitializedObject(typeof(DeezSpoTag.Web.Services.ShazamRecognitionService));
+        var probeType = typeof(DeezSpoTag.Web.Services.ShazamRecognitionService)
+            .GetNestedType("RecognizerRuntimeProbe", BindingFlags.NonPublic)!;
+        var probe = Activator.CreateInstance(probeType, true, null!, false);
+        typeof(DeezSpoTag.Web.Services.ShazamRecognitionService)
+            .GetField("_runtimeProbe", BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(service, probe);
+        return new ShazamMatcher(service, Microsoft.Extensions.Logging.Abstractions.NullLogger<ShazamMatcher>.Instance);
+    }
+
+    private static object Assess(AutoTagAudioInfo source, DeezSpoTag.Web.Services.ShazamRecognitionInfo candidate)
+    {
+        var method = typeof(ShazamMatcher).GetMethod("EvaluateSourceIdentity",
+            BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Static);
+        Assert.NotNull(method);
+        return method!.Invoke(null, [source, candidate, new AutoTagMatchingConfig { Strictness = 0.7 },
+            new ShazamMatchConfig()])!;
+    }
 
     private static object? Invoke(string name, object?[] arguments)
     {

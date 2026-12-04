@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Reflection;
@@ -18,7 +19,7 @@ public sealed class ShazamRecognitionReliabilityTest
     [Theory]
     [InlineData("structured-credit", "NoMatch")]
     [InlineData("same-isrc-attribution", "NoMatch")]
-    [InlineData("different-isrc", "IdentityConflict")]
+    [InlineData("different-isrc", "NoMatch")]
     public void ConflictingStructuredCreditsWithMatchingDisplayedIdentityDoNotQuarantineTheFile(string scenario, string expected)
     {
         using var env = new EnvironmentFixture();
@@ -129,6 +130,99 @@ public sealed class ShazamRecognitionReliabilityTest
         var result = service.RecognizeForSource(audio, _ => false, CancellationToken.None);
         Assert.False(result.Matched);
         Assert.False(result.HasIdentityConflict);
+    }
+
+    [Fact]
+    public void RejectedNativeShazamCandidateDoesNotEmitReview()
+    {
+        var runnerType = typeof(DeezSpoTag.Web.Services.AutoTag.LocalAutoTagRunner);
+        var planType = runnerType.GetNestedType("AutoTagRunPlan", BindingFlags.NonPublic)!;
+        var plan = Activator.CreateInstance(planType, nonPublic: true)!;
+        planType.GetProperty("Settings")!.SetValue(plan, new DeezSpoTag.Core.Models.Settings.DeezSpoTagSettings());
+        planType.GetProperty("EffectivePlatforms")!.SetValue(plan, new List<string> { "shazam" });
+        planType.GetProperty("Files")!.SetValue(plan, new List<string> { "song.flac" });
+        var contextType = runnerType.GetNestedType("AutoTagFileRunContext", BindingFlags.NonPublic)!;
+        var statuses = new List<DeezSpoTag.Web.Services.TaggingStatusWrap>();
+        var context = System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(contextType);
+        contextType.GetProperty("Plan")!.SetValue(context, plan);
+        contextType.GetProperty("Platform")!.SetValue(context, "shazam");
+        contextType.GetProperty("File")!.SetValue(context, "song.flac");
+        contextType.GetProperty("StatusCallback")!.SetValue(context,
+            new Action<DeezSpoTag.Web.Services.TaggingStatusWrap>(statuses.Add));
+
+        var source = new DeezSpoTag.Web.Services.AutoTag.AutoTagAudioInfo
+        {
+            Title = "Mama Said Knock You Out", Artist = "LL COOL J", Artists = ["LL COOL J"],
+            Isrc = "FR5R00907805"
+        };
+        var match = new DeezSpoTag.Web.Services.AutoTag.AutoTagMatchResult
+        {
+            Track = new DeezSpoTag.Web.Services.AutoTag.AutoTagTrack
+            {
+                Title = "Mama Said Knock You Out", Artists = ["LL COOL J"], Isrc = "USDJ29000008"
+            },
+            MatchStrategy = "fingerprint"
+        };
+        runnerType.GetMethod("EmitResolvedMismatchStatus", BindingFlags.NonPublic | BindingFlags.Static)!
+            .Invoke(null, [context, source, match, "different ISRC", false, null]);
+
+        var status = Assert.Single(statuses);
+        Assert.Equal("skipped", status.Status!.Status);
+        Assert.Equal("rejected", status.Status.Outcome);
+        Assert.NotEqual("review", status.Status.Status);
+        Assert.Null(status.Status.ReviewDestinationPath);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void RepeatedIsrcOnlyMismatchContinuesTheExistingProviderChain(bool cached)
+    {
+        using var env = new EnvironmentFixture();
+        var script = Path.Combine(env.ContentRootPath, "Tools", "shazam_port", "recognize.py");
+        Directory.CreateDirectory(Path.GetDirectoryName(script)!);
+        File.WriteAllText(script, """
+            import json,sys,pathlib
+            window=int(sys.argv[sys.argv.index('--signature-seconds')+1]) if '--signature-seconds' in sys.argv else 12
+            with open(pathlib.Path(sys.argv[1]).with_name('windows.txt'),'a') as f:f.write(str(window)+'\n')
+            print(json.dumps({'ok':True,'matched':True,'summary':{
+                'trackId':'6021058','title':'Mama Said Knock You Out','artist':'LL COOL J',
+                'isrc':'USDJ29000008'}}))
+            """);
+        using var service = CreateService(env);
+        ApplyProbe(service, true, false, null);
+        var file = Path.Combine(env.ContentRootPath, "Mama Said Knock You Out.flac");
+        File.WriteAllText(file, "synthetic audio handled by the fake recognizer");
+        var info = new DeezSpoTag.Web.Services.AutoTag.AutoTagAudioInfo
+        {
+            Title = "Mama Said Knock You Out", Artist = "LL COOL J", Artists = ["LL COOL J"],
+            Album = "Austin City Limits - Live", Isrc = "FR5R00907805", DurationSeconds = 190,
+            HasEmbeddedTitle = true, HasEmbeddedArtist = true
+        };
+        var runnerType = typeof(DeezSpoTag.Web.Services.AutoTag.LocalAutoTagRunner);
+        var runner = System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(runnerType);
+        runnerType.GetField("_shazamRecognitionService", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(runner, service);
+        runnerType.GetField("_logger", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(runner,
+            NullLogger<DeezSpoTag.Web.Services.AutoTag.LocalAutoTagRunner>.Instance);
+        var cache = new Dictionary<string, ShazamRecognitionInfo?>();
+        if (cached)
+        {
+            cache[file] = new ShazamRecognitionInfo { TrackId = "6021058",
+                Title = "Mama Said Knock You Out", Artist = "LL COOL J", Isrc = "USDJ29000008" };
+        }
+
+        var context = Activator.CreateInstance(runnerType.GetNestedType("ShazamEnrichmentContext", BindingFlags.NonPublic)!,
+            file, info, new DeezSpoTag.Web.Services.AutoTag.LocalAutoTagRunner.AutoTagRunnerConfig { ForceShazam = true },
+            true, true, cache, (Action<string>)(_ => { }))!;
+        var result = runnerType.GetMethod("TryApplyShazam", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .Invoke(runner, [context, CancellationToken.None])!;
+        Assert.False((bool)result.GetType().GetProperty("UsedShazam")!.GetValue(result)!);
+        Assert.Equal("NoMatch", result.GetType().GetProperty("FailureKind")!.GetValue(result)!.ToString());
+        Assert.Null(result.GetType().GetProperty("ConflictingRecognition")!.GetValue(result));
+        Assert.Equal("FR5R00907805", info.Isrc);
+        Assert.Equal("Austin City Limits - Live", info.Album);
+        // A cached rejected answer is re-evaluated through the same bounded windows.
+        Assert.Equal(new[] { "12", "14" }, File.ReadAllLines(Path.Combine(env.ContentRootPath, "windows.txt")));
     }
 
     [Theory]

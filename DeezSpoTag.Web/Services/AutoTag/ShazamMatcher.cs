@@ -53,6 +53,19 @@ public sealed class ShazamMatcher
             return null;
         }
 
+        // Ordinary matching must use the same candidate decision as the prepass. A
+        // rejected ISRC/version/credit candidate cannot supply this file's metadata
+        // even when a later raw similarity score would otherwise accept it.
+        if (trustSourceIdentity && !EvaluateSourceIdentity(info, recognized, matchingConfig, config).CandidateCompatible)
+        {
+            if (_logger.IsEnabled(LogLevel.Information))
+            {
+                _logger.LogInformation("Rejected Shazam candidate by source-identity assessment for {File}",
+                    LogSanitizer.OneLine(filePath));
+            }
+            return null;
+        }
+
         var resolvedConfig = config ?? new ShazamMatchConfig();
         var strictness = Math.Clamp(matchingConfig.Strictness, 0d, 1d);
         var minTitleSimilarity = Math.Max(NormalizeThreshold(resolvedConfig.MinTitleSimilarity), strictness * 0.9d);
@@ -61,7 +74,14 @@ public sealed class ShazamMatcher
         var artistSimilarity = ComputeArtistSimilarity(info, recognized);
         var durationDiffSeconds = ComputeDurationDiffSeconds(info.DurationSeconds, recognized.DurationMs);
         var durationSimilarity = ComputeDurationSimilarity(durationDiffSeconds, resolvedConfig.MaxDurationDeltaSeconds);
-        if (trustSourceIdentity && !TrackTitleMatcher.HasCompatibleTitleIdentity(info.Title, recognized.Title))
+        // Equal core work text only distinguishes quarantine-worthy conflicts; it must
+        // never authorize a different recording version such as studio -> live.
+        var recordingTitlesMatch = !TrackTitleMatcher.HasVersionDrift(info.Title, recognized.Title)
+            && (TrackTitleMatcher.RecordingTitlesMatch(info.Title, recognized.Title)
+                || string.Equals(TrackTitleMatcher.CoreWorkTitle(info.Title),
+                    TrackTitleMatcher.CoreWorkTitle(recognized.Title), StringComparison.Ordinal));
+        if (trustSourceIdentity && !recordingTitlesMatch
+            && !TrackTitleMatcher.HasCompatibleTitleIdentity(info.Title, recognized.Title))
         {
             if (_logger.IsEnabled(LogLevel.Information))
             {
@@ -75,8 +95,16 @@ public sealed class ShazamMatcher
             return null;
         }
 
+        // A catalogue may move a collaborator between the title and the artist field.
+        // Once the recording title agreement is established, compare the credited lead
+        // artist instead of penalizing the extra guest credit in the joined string.
+        if (recordingTitlesMatch)
+        {
+            artistSimilarity = Math.Max(artistSimilarity, ComputeLeadArtistSimilarity(info, recognized));
+        }
+
         if (!PassesQualityGuards(
-                titleSimilarity,
+                recordingTitlesMatch ? 1d : titleSimilarity,
                 artistSimilarity,
                 durationDiffSeconds,
                 minTitleSimilarity,
@@ -142,32 +170,78 @@ public sealed class ShazamMatcher
         };
     }
 
+    /// <summary>
+    /// Comparison result, not a review decision. CandidateCompatible says whether this
+    /// recognition may supply metadata; MaterialSongConflict says whether two independent
+    /// audio windows agreeing on a different core song would justify source review.
+    /// </summary>
+    internal sealed record SourceIdentityAssessment(
+        bool CandidateCompatible, bool MaterialSongConflict, string Reason);
+
     internal static string? GetSourceIdentityConflict(AutoTagAudioInfo source, ShazamRecognitionInfo recognized,
         AutoTagMatchingConfig matching, ShazamMatchConfig config)
     {
-        if (!recognized.HasCoreMetadata) return "missing recording title or artist";
-        if (!string.IsNullOrWhiteSpace(source.Isrc) && !string.IsNullOrWhiteSpace(recognized.Isrc)
-            && !string.Equals(source.Isrc.Trim(), recognized.Isrc.Trim(), StringComparison.OrdinalIgnoreCase))
-            return "different ISRC";
-        if (TrackTitleMatcher.HasVersionDrift(source.Title, recognized.Title)) return "different recording version";
-        if (!TrackTitleMatcher.RecordingTitlesMatch(source.Title, recognized.Title)) return "different recording title";
-
-        // Compare credited artist identities, not the rendering of the complete credit string.
-        // A catalogue may put a collaborator in the title, a separate artist field, or a joined credit.
-        IEnumerable<string> sourceValues = source.Artists.Count > 0 ? source.Artists : new[] { source.Artist };
-        IEnumerable<string> incomingValues = recognized.Artists.Count > 0 ? recognized.Artists : new[] { recognized.Artist ?? string.Empty };
-        var sourceCredits = ArtistNameNormalizer.ExpandArtistNames(sourceValues.Select(ArtistAliasGateway.ResolveCredit));
-        var incomingCredits = ArtistNameNormalizer.ExpandArtistNames(incomingValues.Select(ArtistAliasGateway.ResolveCredit));
-        var artistScore = sourceCredits.Take(1).SelectMany(_ => incomingCredits, (left, right) =>
-            AutoTagSimilarity.ComputeScore(AutoTagSimilarity.NormalizeText(left), AutoTagSimilarity.NormalizeText(right)))
-            .DefaultIfEmpty(0d).Max();
-        var artistThreshold = Math.Max(NormalizeThreshold(config.MinArtistSimilarity), Math.Clamp(matching.Strictness, 0d, 1d) * 0.65d);
-        if (artistScore < artistThreshold) return $"artist identity similarity {artistScore:0.000} < {artistThreshold:0.000}";
-        var durationDifference = ComputeDurationDiffSeconds(source.DurationSeconds, recognized.DurationMs);
-        if (durationDifference > config.MaxDurationDeltaSeconds)
-            return $"duration difference {durationDifference}s > {config.MaxDurationDeltaSeconds}s";
-        return null;
+        var assessment = EvaluateSourceIdentity(source, recognized, matching, config);
+        return assessment.CandidateCompatible ? null : assessment.Reason;
     }
+
+    internal static SourceIdentityAssessment EvaluateSourceIdentity(
+        AutoTagAudioInfo source, ShazamRecognitionInfo recognized,
+        AutoTagMatchingConfig matching, ShazamMatchConfig config)
+    {
+        if (!recognized.HasCoreMetadata)
+            return new(false, false, "missing recording title or artist");
+
+        var sameIsrc = HasMatchingIsrc(source.Isrc, recognized.Isrc);
+        var differentIsrc = !string.IsNullOrWhiteSpace(source.Isrc)
+            && !string.IsNullOrWhiteSpace(recognized.Isrc) && !sameIsrc;
+        var coreTitlesIncompatible = !string.IsNullOrWhiteSpace(TrackTitleMatcher.CoreWorkTitle(source.Title))
+            && !string.IsNullOrWhiteSpace(TrackTitleMatcher.CoreWorkTitle(recognized.Title))
+            && !string.Equals(TrackTitleMatcher.CoreWorkTitle(source.Title),
+                TrackTitleMatcher.CoreWorkTitle(recognized.Title), StringComparison.Ordinal);
+        var materialConflict = coreTitlesIncompatible && !sameIsrc;
+
+        // A rejected candidate is never automatically a defective source. ISRC-only,
+        // version/duration and credit-format differences reject this candidate only.
+        var reject = (string?)null;
+        if (differentIsrc) reject = "different ISRC";
+        else if (coreTitlesIncompatible) reject = sameIsrc
+            ? "matching ISRC contradicts displayed song title"
+            : "different recording title";
+        else if (TrackTitleMatcher.HasVersionDrift(source.Title, recognized.Title))
+            reject = "different recording version";
+        else if (!TrackTitleMatcher.RecordingTitlesMatch(source.Title, recognized.Title))
+            reject = "different recording title";
+
+        if (reject is null)
+        {
+            // Compare credited artist identities, not the rendering of the complete credit
+            // string. A shared guest cannot establish the primary artist identity.
+            IEnumerable<string> sourceValues = source.Artists.Count > 0 ? source.Artists : new[] { source.Artist };
+            IEnumerable<string> incomingValues = recognized.Artists.Count > 0 ? recognized.Artists : new[] { recognized.Artist ?? string.Empty };
+            var sourceCredits = ArtistNameNormalizer.ExpandArtistNames(sourceValues.Select(ArtistAliasGateway.ResolveCredit));
+            var incomingCredits = ArtistNameNormalizer.ExpandArtistNames(incomingValues.Select(ArtistAliasGateway.ResolveCredit));
+            var artistScore = sourceCredits.Take(1).SelectMany(_ => incomingCredits, (left, right) =>
+                AutoTagSimilarity.ComputeScore(AutoTagSimilarity.NormalizeText(left), AutoTagSimilarity.NormalizeText(right)))
+                .DefaultIfEmpty(0d).Max();
+            var artistThreshold = Math.Max(NormalizeThreshold(config.MinArtistSimilarity), Math.Clamp(matching.Strictness, 0d, 1d) * 0.65d);
+            if (artistScore < artistThreshold)
+                reject = $"artist identity similarity {artistScore:0.000} < {artistThreshold:0.000}";
+        }
+
+        if (reject is null)
+        {
+            var durationDifference = ComputeDurationDiffSeconds(source.DurationSeconds, recognized.DurationMs);
+            if (durationDifference > config.MaxDurationDeltaSeconds)
+                reject = $"duration difference {durationDifference}s > {config.MaxDurationDeltaSeconds}s";
+        }
+
+        return new(reject is null, materialConflict, reject ?? "compatible recording");
+    }
+
+    private static bool HasMatchingIsrc(string? source, string? incoming)
+        => !string.IsNullOrWhiteSpace(source) && !string.IsNullOrWhiteSpace(incoming)
+            && string.Equals(source.Trim(), incoming.Trim(), StringComparison.OrdinalIgnoreCase);
 
     private static void AddFingerprintAuditFields(
         AutoTagTrack track,
@@ -231,6 +305,22 @@ public sealed class ShazamMatcher
         var left = AutoTagSimilarity.NormalizeText(OneTaggerMatching.CleanTitleMatching(sourceTitle ?? string.Empty));
         var right = AutoTagSimilarity.NormalizeText(OneTaggerMatching.CleanTitleMatching(recognizedTitle ?? string.Empty));
         return AutoTagSimilarity.ComputeScore(left, right);
+    }
+
+    private static double ComputeLeadArtistSimilarity(AutoTagAudioInfo info, ShazamRecognitionInfo recognized)
+    {
+        IEnumerable<string> sourceValues = info.Artists.Count > 0 ? info.Artists : new[] { info.Artist };
+        IEnumerable<string> incomingValues = recognized.Artists.Count > 0
+            ? recognized.Artists
+            : new[] { recognized.Artist ?? string.Empty };
+        var sourceCredits = ArtistNameNormalizer.ExpandArtistNames(
+            sourceValues.Take(1).Select(ArtistAliasGateway.ResolveCredit));
+        var incomingCredits = ArtistNameNormalizer.ExpandArtistNames(
+            incomingValues.Select(ArtistAliasGateway.ResolveCredit));
+        return sourceCredits.SelectMany(_ => incomingCredits, (left, right) =>
+                AutoTagSimilarity.ComputeScore(AutoTagSimilarity.NormalizeText(left),
+                    AutoTagSimilarity.NormalizeText(right)))
+            .DefaultIfEmpty(0d).Max();
     }
 
     private static double ComputeArtistSimilarity(AutoTagAudioInfo info, ShazamRecognitionInfo recognized)

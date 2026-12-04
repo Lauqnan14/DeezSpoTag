@@ -13,6 +13,75 @@ namespace DeezSpoTag.Tests;
 public sealed class PublicDownloadSessionFreshnessTest
 {
     [Fact]
+    public void ProviderPanelRendersWhileRequestsStallAndCanRetryAfterDeadline()
+    {
+        var root = new DirectoryInfo(AppContext.BaseDirectory);
+        while (root is not null && !File.Exists(Path.Join(root.FullName, "DeezSpoTag.Web", "Views", "Login", "Index.cshtml"))) root = root.Parent;
+        Assert.NotNull(root);
+        const string script = """
+        const fs=require('node:fs'),vm=require('node:vm'),assert=require('node:assert/strict');
+        const source=fs.readFileSync(process.argv[1]+'/DeezSpoTag.Web/Views/Login/Index.cshtml','utf8');
+        const slice=(a,b)=>source.slice(source.indexOf(a),source.indexOf(b,source.indexOf(a)));
+        const timers=new Map();let timerId=0,requests=[];
+        const element=()=>({children:[],dataset:{},textContent:'',setAttribute(){},
+          append(...items){this.children.push(...items)},replaceChildren(...items){this.children=items}});
+        const rows=element(),button=element();
+        const text=()=>rows.children.map(x=>x.textContent).join(' ');
+        const ctx=vm.createContext({console,AbortController,document:{
+          getElementById:id=>id==='amazonMusicProviderRows'?rows:button,createElement:element},
+          window:{setTimeout:(fn,delay)=>{const id=++timerId;timers.set(id,{fn,delay});return id},clearTimeout:id=>timers.delete(id)},
+          fetch:(_url,options)=>new Promise(resolve=>requests.push({resolve,options})),
+          getApiErrorMessage:async()=> 'failed',buildLoginApiHeaders:()=>({}),
+          refreshPublicApiProviderSidebar:()=>{},showToast:()=>{},
+          createPublicApiProviderRow:()=>({textContent:'Zarz'})});
+        vm.runInContext(slice('const PUBLIC_API_PROVIDER_CONFIG =','function isTabPreferenceEnabled')+
+          slice('function getPublicApiProviderState(','function createPublicApiProviderRow(')+
+          slice('async function checkPublicApiProviders(','function buildLoginApiHeaders('),ctx);
+        const response={ok:true,json:async()=>({sessionValid:true,providers:[{id:'zarz-api',name:'Zarz',enabled:true,status:'online'}]})};
+        (async()=>{
+          const state=vm.runInContext('getPublicApiProviderState("amazonmusic")',ctx);
+          const first=ctx.loadPublicApiProviders('amazonmusic',{force:true});
+          const rejected=assert.rejects(first,/timed out|unavailable/i);
+          assert.match(text(),/loading/i,'the panel must render before a slow endpoint responds');
+          assert.equal(requests.length,1);
+          const deadline=[...timers.values()].find(t=>t.delay<=5000);
+          assert.ok(deadline,'initial provider read must have a bounded UI deadline');deadline.fn();
+          await rejected;
+          assert.equal(requests[0].options.signal.aborted,true);
+          assert.equal(state.loadState,'failed');assert.equal(state.requestPromise,null);
+          assert.match(text(),/Retry/);assert.equal(state.summary,null,'timeout cannot invent offline state');
+          const retry=ctx.loadPublicApiProviders('amazonmusic',{force:true});
+          requests[1].resolve(response);await retry;
+          assert.match(text(),/Zarz/);assert.equal(state.summary.sessionValid,true);
+          requests[0].resolve({ok:true,json:async()=>({providers:[],sessionValid:false})});
+          await new Promise(resolve=>setImmediate(resolve));
+          assert.equal(state.summary.sessionValid,true,'late response must not replace the successful retry');
+          const check=ctx.checkPublicApiProviders('amazonmusic');
+          assert.match(text(),/Zarz/,'known provider rows stay visible during health checks');
+          assert.equal(button.disabled,true);
+          for(const timer of [...timers.values()]) timer.fn();
+          await check;
+          assert.equal(button.disabled,false,'timed-out check must release its button');
+          assert.equal(state.summary.sessionValid,true,'health timeout cannot expire a session');
+          assert.match(text(),/timed out|unavailable/i,'a failed check needs visible feedback');
+          // Headers arriving is not completion: stalled JSON bodies must also time out.
+          const body=ctx.loadPublicApiProviders('amazonmusic',{force:true});
+          const bodyRejected=assert.rejects(body,/timed out|unavailable/i);
+          requests[3].resolve({ok:true,json:()=>new Promise(()=>{})});
+          await new Promise(resolve=>setImmediate(resolve));
+          for(const timer of [...timers.values()]) timer.fn();
+          await bodyRejected;assert.equal(state.requestPromise,null);
+        })().catch(error=>{console.error(error);process.exitCode=1});
+        """;
+        var start = new ProcessStartInfo("node") { RedirectStandardError = true };
+        start.ArgumentList.Add("-e"); start.ArgumentList.Add(script); start.ArgumentList.Add(root!.FullName);
+        using var process = Process.Start(start)!;
+        var error = process.StandardError.ReadToEnd();
+        process.WaitForExit();
+        Assert.True(process.ExitCode == 0, error);
+    }
+
+    [Fact]
     public void RealLoginJavaScript_RefreshesAtTheExpiryBoundaryAndCoalescesResumeEvents()
     {
         var root = new DirectoryInfo(AppContext.BaseDirectory);

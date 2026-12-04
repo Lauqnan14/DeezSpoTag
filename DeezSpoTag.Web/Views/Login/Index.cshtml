@@ -421,7 +421,7 @@
                             <button class="btn btn-primary action-btn" id="qobuzCheckProvidersBtn" type="button">Check now</button>
                         </div>
                         <p class="text-muted" id="qobuzPublicDownloadSessionStatus">Public download verification has not been checked.</p>
-                        <div id="qobuzProviderRows" class="public-api-provider-list" aria-live="polite"></div>
+                        <div id="qobuzProviderRows" class="public-api-provider-list" aria-live="polite"><p class="text-muted">Loading public API providers…</p></div>
                     </div>
                 </section>
             </div>
@@ -456,7 +456,7 @@
                             <button class="btn btn-primary action-btn" id="tidalCheckProvidersBtn" type="button">Check now</button>
                         </div>
                         <p class="text-muted" id="tidalPublicDownloadSessionStatus">Public download verification has not been checked.</p>
-                        <div id="tidalProviderRows" class="public-api-provider-list" aria-live="polite"></div>
+                        <div id="tidalProviderRows" class="public-api-provider-list" aria-live="polite"><p class="text-muted">Loading public API providers…</p></div>
                     </div>
                 </section>
             </div>
@@ -626,7 +626,7 @@
                             <button class="btn btn-primary action-btn" id="amazonMusicCheckProvidersBtn" type="button">Check now</button>
                         </div>
                         <p class="text-muted" id="amazonMusicPublicDownloadSessionStatus">Public download verification has not been checked.</p>
-                        <div id="amazonMusicProviderRows" class="public-api-provider-list" aria-live="polite"></div>
+                        <div id="amazonMusicProviderRows" class="public-api-provider-list" aria-live="polite"><p class="text-muted">Loading public API providers…</p></div>
                     </div>
                 </section>
             </div>
@@ -3612,6 +3612,35 @@ function isCurrentPublicApiProviderRequest(state, sequence) {
     return state.requestSequence === sequence;
 }
 
+async function fetchPublicApiProviderSummary(config, request, check = false) {
+    // Bound headers and body together. Reading saved state must not wait indefinitely
+    // behind a slow check or notification; explicit health probes get a separate budget.
+    let deadline;
+    const timeout = new Promise((_, reject) => {
+        deadline = window.setTimeout(() => {
+            reject(new Error(`${config.label} provider status unavailable: request timed out. Retry to check again.`));
+            request.controller.abort();
+        }, check ? 10000 : 5000);
+    });
+    try {
+        const summary = (async () => {
+            const response = await fetch(check ? `${config.endpoint}/check` : config.endpoint, {
+                ...(check ? { method: 'POST' } : { cache: 'no-store' }),
+                credentials: 'same-origin',
+                headers: check ? buildLoginApiHeaders() : { Accept: 'application/json' },
+                signal: request.controller.signal
+            });
+            if (!response.ok) {
+                throw new Error(await getApiErrorMessage(response, `Failed to load ${config.label} providers`));
+            }
+            return normalizePublicApiProviderSummary(await response.json());
+        })();
+        return await Promise.race([summary, timeout]);
+    } finally {
+        window.clearTimeout(deadline);
+    }
+}
+
 async function ensurePublicApiProvidersLoaded(platformId) {
     const state = getPublicApiProviderState(platformId);
     if (state.loadState === 'loaded') {
@@ -3642,17 +3671,7 @@ async function loadPublicApiProviders(platformId, options = {}) {
 
     const promise = (async () => {
         try {
-            const response = await fetch(config.endpoint, {
-                cache: 'no-store',
-                credentials: 'same-origin',
-                headers: { Accept: 'application/json' },
-                signal: request.controller.signal
-            });
-            if (!response.ok) {
-                throw new Error(await getApiErrorMessage(response, `Failed to load ${config.label} providers`));
-            }
-
-            const summary = normalizePublicApiProviderSummary(await response.json());
+            const summary = await fetchPublicApiProviderSummary(config, request);
             if (!isCurrentPublicApiProviderRequest(state, request.sequence)) {
                 return state.summary;
             }
@@ -3686,7 +3705,10 @@ function renderPublicApiProviderLoading(platformId, clearRows) {
     const config = PUBLIC_API_PROVIDER_CONFIG[platformId];
     const container = document.getElementById(config.rowsId);
     if (clearRows && container) {
-        container.replaceChildren();
+        const message = document.createElement('p');
+        message.className = 'text-muted';
+        message.textContent = `Loading ${config.label} public API providers…`;
+        container.replaceChildren(message);
     }
 }
 
@@ -3718,6 +3740,10 @@ function renderPublicApiProviderPanel(platformId, options = {}) {
 
     const summary = normalizePublicApiProviderSummary(state.summary, state.providers);
     state.summary = summary;
+    if (options.checking === true && summary.providers.length === 0) {
+        renderPublicApiProviderLoading(platformId, true);
+        return;
+    }
     container.replaceChildren(...summary.providers.map(provider =>
         createPublicApiProviderRow(
             config,
@@ -3942,17 +3968,7 @@ async function checkPublicApiProviders(platformId, options = {}) {
     renderPublicApiProviderPanel(platformId, { checking: true });
 
     try {
-        const response = await fetch(`${config.endpoint}/check`, {
-            method: 'POST',
-            credentials: 'same-origin',
-            headers: buildLoginApiHeaders(),
-            signal: request.controller.signal
-        });
-        if (!response.ok) {
-            throw new Error(await getApiErrorMessage(response, `${config.label} provider check failed`));
-        }
-
-        const summary = normalizePublicApiProviderSummary(await response.json());
+        const summary = await fetchPublicApiProviderSummary(config, request, true);
         if (!isCurrentPublicApiProviderRequest(state, request.sequence)) {
             return;
         }
@@ -3965,7 +3981,15 @@ async function checkPublicApiProviders(platformId, options = {}) {
         if (error?.name === 'AbortError' || !isCurrentPublicApiProviderRequest(state, request.sequence)) {
             return;
         }
-        renderPublicApiProviderPanel(platformId);
+        if (state.providers.length === 0) {
+            renderPublicApiProviderError(platformId, error);
+        } else {
+            renderPublicApiProviderPanel(platformId);
+            const message = document.createElement('p');
+            message.className = 'text-muted';
+            message.textContent = error.message || `${config.label} provider status unavailable.`;
+            document.getElementById(config.rowsId)?.append(message);
+        }
         if (!options.background) {
             showToast(error.message || `${config.label} provider check failed`, 'error');
         }

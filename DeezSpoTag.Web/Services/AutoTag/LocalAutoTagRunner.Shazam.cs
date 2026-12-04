@@ -494,21 +494,10 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
 
     private static bool HasSubstantiveShazamConflict(AutoTagAudioInfo source, ShazamRecognitionInfo candidate,
         AutoTagRunnerConfig config)
-    {
-        if (!string.IsNullOrWhiteSpace(source.Isrc) && !string.IsNullOrWhiteSpace(candidate.Isrc)
-            && !HasMatchingIsrc(source.Isrc, candidate.Isrc)) return true;
-        if (!TrackTitleMatcher.RecordingTitlesMatch(source.Title, candidate.Title)) return true;
-        var shazam = LoadConfig(config.Custom, ShazamPlatform, new ShazamMatchConfig());
-        if (source.DurationSeconds is > 0 && candidate.DurationMs is > 0
-            && Math.Abs(source.DurationSeconds.Value - candidate.DurationMs.Value / 1000d) > shazam.MaxDurationDeltaSeconds)
-            return true;
-        // Same ISRC and compatible recording/version identify an attribution dispute,
-        // not positive evidence of different audio. Reject the disputed metadata and
-        // retain the file for the existing provider chain rather than quarantining it.
-        if (HasMatchingIsrc(source.Isrc, candidate.Isrc)) return false;
-        return !AreArtistIdentitiesCompatibleForOverwrite(new[] { source.Artist },
-            new[] { candidate.Artist ?? string.Empty }, Math.Clamp(config.Strictness - 0.05d, 0.45d, 0.95d));
-    }
+        => ShazamMatcher.EvaluateSourceIdentity(source, candidate,
+            new AutoTagMatchingConfig { Strictness = config.Strictness, MatchDuration = config.MatchDuration,
+                MaxDurationDifferenceSeconds = config.MaxDurationDifference },
+            LoadConfig(config.Custom, ShazamPlatform, new ShazamMatchConfig())).MaterialSongConflict;
 
     private ShazamRecognitionAttempt? RecognizeWithShazamAttempt(string filePath, AutoTagAudioInfo source,
         AutoTagRunnerConfig config, Action<string> logCallback, CancellationToken token)

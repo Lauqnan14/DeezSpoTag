@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Threading;
 using DeezSpoTag.Web.Services;
 using DeezSpoTag.Web.Services.AutoTag;
 using Microsoft.AspNetCore.Hosting;
@@ -36,6 +37,10 @@ public sealed class PreTagAlbumOrganizationBoundaryTest
     [InlineData("transient-conflict")]
     [InlineData("metadata-variation")]
     [InlineData("disagreeing-conflicts")]
+    [InlineData("isrc-only")]
+    [InlineData("alternate-version")]
+    [InlineData("aye")]
+    [InlineData("llcoolj")]
     public async System.Threading.Tasks.Task FortyFiveExternalFilesAreResolvedInProviderOrderAndReusedWithoutAnotherLookup(string scenario)
     {
         var root = Path.Join(Path.GetTempPath(), "external-enrichment-" + Guid.NewGuid().ToString("N"));
@@ -53,10 +58,22 @@ public sealed class PreTagAlbumOrganizationBoundaryTest
                 DeliveredAudioQualityGuardTest.WriteWave(path, 16);
                 using (var audio = TagLib.File.Create(path))
                 {
-                    audio.Tag.Title = $"Song Number {n:D2}";
-                    audio.Tag.Performers = ["Test Performer"];
-                    audio.Tag.AlbumArtists = ["Test Performer"];
-                    audio.Tag.Album = "Original Album";
+                    var special = n == 1;
+                    audio.Tag.Title = special && scenario == "aye" ? "Aye [Explicit]"
+                        : special && scenario == "llcoolj" ? "Mama Said Knock You Out"
+                        : $"Song Number {n:D2}";
+                    audio.Tag.Performers = special && scenario == "aye"
+                        ? new[] { "Lil Uzi Vert", "Travis Scott" }
+                        : special && scenario == "llcoolj" ? new[] { "LL COOL J" }
+                        : new[] { "Test Performer" };
+                    audio.Tag.AlbumArtists = audio.Tag.Performers;
+                    audio.Tag.Album = special && scenario == "llcoolj"
+                        ? "Austin City Limits - Live" : "Original Album";
+                    if (special && scenario is "aye" or "llcoolj" or "isrc-only")
+                    {
+                        audio.Tag.ISRC = scenario == "aye" ? "USAT22306849"
+                            : scenario == "llcoolj" ? "FR5R00907805" : "USAAA2600001";
+                    }
                     audio.Save();
                 }
                 files.Add(path);
@@ -67,7 +84,7 @@ public sealed class PreTagAlbumOrganizationBoundaryTest
                 recognition[files[0]] = new() { Title = "Completely Different Recording", Artist = "Another Performer" };
 
             var conflicting = scenario == "persistent-conflict";
-            var expectedCount = conflicting ? 44 : 45;
+            var expectedCount = conflicting || scenario is "aye" or "llcoolj" ? 44 : 45;
             var calls = new List<string>();
             using var http = new System.Net.Http.HttpClient(new ExternalCatalogHandler(calls));
             var apple = new ItunesClient(http, NullLogger<ItunesClient>.Instance);
@@ -103,12 +120,32 @@ public sealed class PreTagAlbumOrganizationBoundaryTest
             await (System.Threading.Tasks.Task)prepare.Invoke(runner, new object[] { plan, cache,
                 new Action<DeezSpoTag.Web.Services.TaggingStatusWrap>(statuses.Add), new Action<string>(logs.Add), default(System.Threading.CancellationToken) })!;
 
-            Assert.Equal(expectedCount, logs.Count(line => line.Contains("itunes match starting", StringComparison.Ordinal)));
-            Assert.Equal(expectedCount, logs.Count(line => line.Contains("deezer match starting", StringComparison.Ordinal)));
+            var providerCount = conflicting ? 44 : 45;
+            Assert.Equal(providerCount, logs.Count(line => line.Contains("itunes match starting", StringComparison.Ordinal)));
+            Assert.Equal(providerCount, logs.Count(line => line.Contains("deezer match starting", StringComparison.Ordinal)));
             Assert.True(calls.FindLastIndex(call => call.StartsWith("itunes:", StringComparison.Ordinal))
                 < calls.FindIndex(call => call.StartsWith("deezer:", StringComparison.Ordinal)));
-            Assert.Equal(expectedCount - (scenario == "disagreeing-conflicts" ? 1 : 0), statuses.Count(status => status.Status?.Outcome == "fingerprint_identified"));
+            var rejectedCandidate = scenario is "disagreeing-conflicts" or "isrc-only" or "alternate-version" or "llcoolj";
+            Assert.Equal(providerCount - (rejectedCandidate ? 1 : 0), statuses.Count(status => status.Status?.Outcome == "fingerprint_identified"));
             Assert.Equal(conflicting ? 1 : 0, statuses.Count(status => status.Status?.Outcome == "fingerprint_conflict"));
+
+            if (scenario is "isrc-only" or "alternate-version" or "aye" or "llcoolj")
+            {
+                using var physical = TagLib.File.Create(files[0]);
+                var expectedTitle = scenario == "aye" ? "Aye [Explicit]"
+                    : scenario == "llcoolj" ? "Mama Said Knock You Out" : "Song Number 01";
+                var expectedIsrc = scenario == "aye" ? "USAT22306849"
+                    : scenario == "llcoolj" ? "FR5R00907805"
+                    : scenario == "isrc-only" ? "USAAA2600001" : null;
+                Assert.Equal(expectedTitle, physical.Tag.Title);
+                Assert.Equal(expectedIsrc, physical.Tag.ISRC);
+                if (scenario == "llcoolj") Assert.Equal("Austin City Limits - Live", physical.Tag.Album);
+                if (scenario == "aye")
+                {
+                    Assert.Contains("Lil Uzi Vert", physical.Tag.Performers);
+                    Assert.Contains("Travis Scott", physical.Tag.Performers);
+                }
+            }
 
             var reviewed = (System.Collections.Generic.ISet<string>)planType.GetProperty("ReviewedFiles")!.GetValue(plan)!;
             if (conflicting)
@@ -126,7 +163,8 @@ public sealed class PreTagAlbumOrganizationBoundaryTest
             Assert.True(frozen.Count == expectedCount, $"Expected {expectedCount} frozen releases, got {frozen.Count}.\n" + string.Join("\n", logs));
             for (var index = conflicting ? 1 : 0; index < 45; index++)
             {
-                var release = frozen[index]!;
+                var release = frozen[index];
+                if (release is null) continue; // the special first file has no catalog release in this fixture
                 Assert.Equal(index < 15 ? "album" : "single", release.GetType().GetProperty("ReleaseType")!.GetValue(release));
                 Assert.Equal(index < 15 ? "Verified Album" : $"Single {index + 1:D2}", release.GetType().GetProperty("Album")!.GetValue(release));
             }
@@ -140,9 +178,11 @@ public sealed class PreTagAlbumOrganizationBoundaryTest
             Assert.Equal(recognitionsBefore, RecognitionCount(shazamEnv));
 
             using var unchanged = TagLib.File.Create(files[0]);
-            Assert.Equal("Original Album", unchanged.Tag.Album);
-            Assert.Equal("Song Number 01", unchanged.Tag.Title);
-            Assert.Equal(new[] { "Test Performer" }, unchanged.Tag.Performers);
+            Assert.Equal(scenario == "llcoolj" ? "Austin City Limits - Live" : "Original Album", unchanged.Tag.Album);
+            Assert.Equal(scenario == "aye" ? "Aye [Explicit]"
+                : scenario == "llcoolj" ? "Mama Said Knock You Out" : "Song Number 01", unchanged.Tag.Title);
+            Assert.Equal(scenario == "aye" ? new[] { "Lil Uzi Vert", "Travis Scott" }
+                : scenario == "llcoolj" ? new[] { "LL COOL J" } : new[] { "Test Performer" }, unchanged.Tag.Performers);
         }
         finally { Directory.Delete(root, recursive: true); }
     }
@@ -493,8 +533,17 @@ public sealed class PreTagAlbumOrganizationBoundaryTest
                 track=str(1000+number); title='Song Number %02d'%number; artist='Test Performer'
                 if scenario=='metadata-variation' and number==1:
                     title+=' (Bonus Track)'; artist+=' & Guest'
+            isrc=None
+            if scenario=='isrc-only' and number==1:
+                isrc='USDJ29000008'
+            elif scenario=='alternate-version' and number==1:
+                title='Song Number 01 (Remix)'
+            elif scenario=='aye' and number==1:
+                track='aye'; title='Aye (feat. Travis Scott)'; artist='Lil Uzi Vert'; isrc='USAT22306849'
+            elif scenario=='llcoolj' and number==1:
+                track='6021058'; title='Mama Said Knock You Out'; artist='LL COOL J'; isrc='USDJ29000008'
             print(json.dumps({'ok':True,'matched':True,'summary':{
-                'trackId':track,'title':title,'artist':artist}}))
+                'trackId':track,'title':title,'artist':artist,'isrc':isrc}}))
             """.Replace("__SCENARIO__", scenario, StringComparison.Ordinal));
     }
 

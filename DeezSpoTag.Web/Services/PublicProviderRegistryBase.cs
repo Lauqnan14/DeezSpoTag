@@ -102,6 +102,9 @@ public class PublicProviderRegistryBase<TProvider> where TProvider : class
     private readonly IHttpClientFactory _httpClientFactory;
     private readonly string _path;
     private readonly SemaphoreSlim _gate = new(1, 1);
+    // Notification completion order follows saved-state order without holding _gate.
+    // Every mutation still awaits its notification; no delivery is fire-and-forget.
+    private Task _notificationTail = Task.CompletedTask;
     private readonly ILogger _logger;
     private readonly INotificationSink _notifications;
     private readonly PublicProviderRegistryOptions<TProvider> _options;
@@ -213,6 +216,10 @@ public class PublicProviderRegistryBase<TProvider> where TProvider : class
         DateTimeOffset? cooldownUntil,
         CancellationToken cancellationToken)
     {
+        PublicProviderState? notificationProvider = null;
+        var stillCooling = false;
+        Task previousNotification = Task.CompletedTask;
+        TaskCompletionSource? notificationCompleted = null;
         await _gate.WaitAsync(cancellationToken);
         try
         {
@@ -232,19 +239,29 @@ public class PublicProviderRegistryBase<TProvider> where TProvider : class
                 provider.LastSuccessAt = now;
             }
             await SaveNoLockAsync(state, cancellationToken);
-            var stillCooling = provider.CooldownUntil > now;
-            if (string.IsNullOrWhiteSpace(category))
-            {
-                await NotifyProviderRecovered(provider, ProviderHealthStatus.Online, stillCooling);
-            }
-            else
-            {
-                await NotifyProviderUnhealthy(provider, requireCooldown: true);
-            }
+            stillCooling = provider.CooldownUntil > now;
+            notificationProvider = provider;
+            previousNotification = _notificationTail;
+            notificationCompleted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            _notificationTail = notificationCompleted.Task;
         }
         finally
         {
             _gate.Release();
+        }
+        // Each load creates a separate state object. Await notifications using that
+        // saved snapshot, outside the lock needed by provider-list reads/admission.
+        if (notificationProvider is not null)
+        {
+            try
+            {
+                await previousNotification;
+                if (string.IsNullOrWhiteSpace(category))
+                    await NotifyProviderRecovered(notificationProvider, ProviderHealthStatus.Online, stillCooling);
+                else
+                    await NotifyProviderUnhealthy(notificationProvider, requireCooldown: true);
+            }
+            finally { notificationCompleted!.TrySetResult(); }
         }
     }
 
@@ -257,6 +274,10 @@ public class PublicProviderRegistryBase<TProvider> where TProvider : class
         bool preserveActiveCooldown,
         CancellationToken cancellationToken)
     {
+        PublicProviderState? notificationProvider = null;
+        var activeCooldown = false;
+        Task previousNotification = Task.CompletedTask;
+        TaskCompletionSource? notificationCompleted = null;
         await _gate.WaitAsync(cancellationToken);
         try
         {
@@ -264,7 +285,7 @@ public class PublicProviderRegistryBase<TProvider> where TProvider : class
             var provider = FindProvider(state, providerId);
             if (provider is null) return;
             var now = DateTimeOffset.UtcNow;
-            var activeCooldown = preserveActiveCooldown
+            activeCooldown = preserveActiveCooldown
                 && provider.CooldownUntil.HasValue
                 && provider.CooldownUntil.Value > now;
             provider.Status = provider.Enabled ? status : DisabledStatus;
@@ -275,12 +296,24 @@ public class PublicProviderRegistryBase<TProvider> where TProvider : class
             provider.ResponseTimeMs = Math.Max(0, responseTimeMs);
             provider.CooldownUntil = activeCooldown ? provider.CooldownUntil : cooldownUntil;
             await SaveNoLockAsync(state, cancellationToken);
-            await NotifyProviderRecovered(provider, status, activeCooldown);
-            await NotifyProviderUnhealthy(provider, requireCooldown: false);
+            notificationProvider = provider;
+            previousNotification = _notificationTail;
+            notificationCompleted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            _notificationTail = notificationCompleted.Task;
         }
         finally
         {
             _gate.Release();
+        }
+        if (notificationProvider is not null)
+        {
+            try
+            {
+                await previousNotification;
+                await NotifyProviderRecovered(notificationProvider, status, activeCooldown);
+                await NotifyProviderUnhealthy(notificationProvider, requireCooldown: false);
+            }
+            finally { notificationCompleted!.TrySetResult(); }
         }
     }
 

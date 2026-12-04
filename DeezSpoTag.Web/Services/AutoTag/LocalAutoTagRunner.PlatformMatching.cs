@@ -587,20 +587,10 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
         bool usedShazamForStatus,
         ProviderTagPlan tagPlan)
     {
-        if (string.Equals(context.Platform, ShazamPlatform, StringComparison.OrdinalIgnoreCase))
-        {
-            EmitReviewStatus(
-                context,
-                mismatchReason,
-                usedShazamForStatus,
-                AutoTagReviewMetadata.FromMatch(validationInfo, match.Track),
-                RejectedOutcome,
-                tagPlan,
-                match);
-            context.Plan.ReviewedFiles.Add(context.File);
-            return;
-        }
-
+        // A platform name is not review authority. A rejected Shazam catalog candidate is
+        // a candidate rejection: skip it and continue the chain. Genuine corroborated
+        // material conflicts are routed to review by the fingerprint identity-conflict
+        // path, which carries the two independent audio samples and full evidence.
         EmitSkippedStatus(context, mismatchReason, usedShazamForStatus, RejectedOutcome, tagPlan);
     }
 
@@ -909,7 +899,11 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
             return "match rejected by quality guard (version drift)";
         }
 
-        if (!TrackTitleMatcher.HasCompatibleTitleIdentity(info.Title, incomingFullTitle))
+        var recordingTitlesMatch = !TrackTitleMatcher.HasVersionDrift(info.Title, incomingFullTitle)
+            && (TrackTitleMatcher.RecordingTitlesMatch(info.Title, incomingFullTitle)
+                || string.Equals(TrackTitleMatcher.CoreWorkTitle(info.Title),
+                    TrackTitleMatcher.CoreWorkTitle(incomingFullTitle), StringComparison.Ordinal));
+        if (!recordingTitlesMatch && !TrackTitleMatcher.HasCompatibleTitleIdentity(info.Title, incomingFullTitle))
         {
             return "match rejected by quality guard (title identity)";
         }
@@ -958,12 +952,12 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
         var durationMismatch = HasDurationMismatch(info.DurationSeconds, match.Track.Duration, matchingConfig.MaxDurationDifferenceSeconds);
         var minTitleSimilarity = Math.Clamp(matchingConfig.Strictness - 0.08d, 0.62d, 0.95d);
 
-        if (titleSimilarity < minTitleSimilarity)
+        if (!recordingTitlesMatch && titleSimilarity < minTitleSimilarity)
         {
             return $"match rejected by quality guard (title similarity {titleSimilarity:0.000} < {minTitleSimilarity:0.000})";
         }
 
-        if (durationMismatch && titleSimilarity < 0.90d)
+        if (durationMismatch && !recordingTitlesMatch && titleSimilarity < 0.90d)
         {
             return "match rejected by quality guard (duration mismatch)";
         }

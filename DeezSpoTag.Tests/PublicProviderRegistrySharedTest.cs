@@ -27,6 +27,93 @@ namespace DeezSpoTag.Tests;
 /// </summary>
 public sealed class PublicProviderRegistrySharedTest
 {
+    [Theory]
+    [InlineData("failure")]
+    [InlineData("recovery")]
+    [InlineData("health")]
+    public async Task SlowNotificationDoesNotBlockPersistedProviderReads(string operation)
+    {
+        var root = NewRoot();
+        var sink = new BlockingSink();
+        var handler = new QueueHandler();
+        handler.Responses.Enqueue(new HttpResponseMessage(HttpStatusCode.ServiceUnavailable)
+        {
+            Content = new StringContent("{}")
+        });
+        var registry = new AmazonPublicProviderRegistry(Env(root), DataProtection(root),
+            NullLogger<AmazonPublicProviderRegistry>.Instance, Factory(handler), sink);
+        var id = (await registry.GetProvidersAsync(CancellationToken.None))[0].Id;
+        Task update = operation switch
+        {
+            "health" => registry.CheckEnabledProvidersAsync(CancellationToken.None),
+            "recovery" => registry.RecordSuccessAsync(id, 1, CancellationToken.None),
+            _ => registry.RecordFailureAsync(id, ProviderHealthStatus.Offline, 1,
+                DateTimeOffset.UtcNow.AddMinutes(1), CancellationToken.None)
+        };
+        try
+        {
+            await sink.Entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(1));
+            var providers = await registry.GetProvidersAsync(timeout.Token);
+            Assert.Equal(id, Assert.Single(providers).Id);
+            if (operation == "failure") Assert.NotNull(providers[0].CooldownUntil);
+            Assert.False(update.IsCompleted, "the notification is still deliberately blocked");
+        }
+        finally
+        {
+            sink.Release.TrySetResult();
+            await update;
+        }
+        Assert.Equal(1, sink.Calls);
+    }
+
+    private sealed class BlockingSink : INotificationSink
+    {
+        public TaskCompletionSource Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public int Calls { get; private set; }
+        private async ValueTask WaitAsync()
+        {
+            Calls++;
+            Entered.TrySetResult();
+            await Release.Task;
+        }
+        public ValueTask RaiseAsync(NotificationRaiseContext context, CancellationToken cancellationToken = default)
+            => WaitAsync();
+        public ValueTask ResolveAsync(string dedupeKey, bool manuallyResolved, string? recoveryTitle = null,
+            string? recoveryBody = null, CancellationToken cancellationToken = default) => WaitAsync();
+    }
+
+    [Fact]
+    public async Task NotificationsStayOrderedWhileNewHealthStateRemainsReadable()
+    {
+        var root = NewRoot();
+        var sink = new BlockingSink();
+        var handler = new QueueHandler();
+        handler.Responses.Enqueue(new HttpResponseMessage(HttpStatusCode.ServiceUnavailable) { Content = new StringContent("{}") });
+        handler.Responses.Enqueue(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""{"status":"ok"}""") });
+        var registry = new AmazonPublicProviderRegistry(Env(root), DataProtection(root),
+            NullLogger<AmazonPublicProviderRegistry>.Instance, Factory(handler), sink);
+        var first = registry.CheckEnabledProvidersAsync(CancellationToken.None);
+        Task? second = null;
+        try
+        {
+            await sink.Entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            second = registry.CheckEnabledProvidersAsync(CancellationToken.None);
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+            while (Assert.Single(await registry.GetProvidersAsync(timeout.Token)).Status != "online")
+                await Task.Delay(1, timeout.Token);
+            Assert.Equal(1, sink.Calls); // recovery cannot overtake the pending outage notification
+        }
+        finally
+        {
+            sink.Release.TrySetResult();
+            await first;
+            if (second is not null) await second;
+        }
+        Assert.Equal(2, sink.Calls);
+    }
+
     [Fact]
     public async Task Amazon_DefinitionsAreLoadedWithVerificationFlag()
     {

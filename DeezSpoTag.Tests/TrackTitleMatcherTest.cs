@@ -6,6 +6,16 @@ namespace DeezSpoTag.Tests;
 public sealed class TrackTitleMatcherTest
 {
     [Theory]
+    [InlineData("Aye [Explicit]", "Aye (feat. Travis Scott)", "aye")]
+    [InlineData("I'm Coming Out - Maurice's Club Mix", "I'm Coming Out (Maurice's Club Mix)", "i m coming out")]
+    [InlineData("Mama Said Knock You Out", "Mama Said Knock You Out (Live)", "mama said knock you out")]
+    public void CoreWorkTitle_IgnoresCreditsAndVariantWording(string source, string candidate, string expected)
+    {
+        Assert.Equal(expected, TrackTitleMatcher.CoreWorkTitle(source));
+        Assert.Equal(expected, TrackTitleMatcher.CoreWorkTitle(candidate));
+    }
+
+    [Theory]
     [InlineData("An Entirely Different Song", "Song", false)]
     [InlineData("Watch Out", "Watch Out (Bonus Track)", true)]
     [InlineData("Song (Bonus Track)", "Another Song", false)]

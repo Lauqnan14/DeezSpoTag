@@ -144,6 +144,23 @@ public static class TrackTitleMatcher
         return !string.Equals(sourceRaw, incomingRaw, StringComparison.Ordinal);
     }
 
+    /// <summary>
+    /// Core work title after featured credits, edition markers and variant sections are
+    /// removed. Used only by recording-identity comparisons, never by generic title matching.
+    /// </summary>
+    public static string CoreWorkTitle(string? title)
+    {
+        var value = StripFeaturedCredits(title);
+        // A dash tail naming a mix ("Song - Club Mix") is the same core work as
+        // the parenthesized form ("Song (Club Mix)"); it is not a different song.
+        var dash = value.LastIndexOf(" - ", StringComparison.Ordinal);
+        if (dash >= 0 && value[(dash + 3)..].Contains("mix", StringComparison.OrdinalIgnoreCase))
+        {
+            value = value[..dash];
+        }
+        return BuildCoreTitleWithoutVariantSections(value);
+    }
+
     private static string BuildCoreTitleWithoutVariantSections(string? title)
     {
         var normalized = NormalizeText(title);
