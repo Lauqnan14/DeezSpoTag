@@ -125,7 +125,7 @@ if [[ "$MODE" == "changed" ]]; then
       DeezSpoTag.Integrations/Jellyfin/JellyfinPlaylistEntryDiff.cs)
         add_tests_matching '^(JellyfinPlaylistBatching|PlatformPlaylistSyncTarget|PlaylistSyncEngine)Test$' ;;
       DeezSpoTag.Web/Services/AutoTag/LocalAutoTagRunner.Shazam.cs|DeezSpoTag.Web/Services/AutoTag/LocalAutoTagRunner.RunOrchestration.cs|DeezSpoTag.Web/Services/AutoTag/LocalAutoTagRunner.NestedTypes.cs|DeezSpoTag.Web/Services/AutoTag/ShazamMatcher.cs|DeezSpoTag.Web/Services/AutoTagService.DiffSnapshots.cs|DeezSpoTag.Web/Services/AutoTagService.StagePipeline.cs)
-        add_tests_matching '^(ShazamRecognitionReliability|ShazamTrackIdentity|ShazamMatcherPrivateHelpers|ShazamSignatureWindow|AutoTagSharedSongDetails|AutoTagConsistencyLifecycle|AutoTagServiceEligibility|ProviderAlbumIdentityReconciliation)Test$' ;;
+        add_tests_matching '^(ShazamRecognitionReliability|ShazamTrackIdentity|ShazamMatcherPrivateHelpers|ShazamSignatureWindow|PreTagAlbumOrganizationBoundary|AutoTagSharedSongDetails|AutoTagConsistencyLifecycle|AutoTagServiceEligibility|ProviderAlbumIdentityReconciliation)Test$' ;;
       DeezSpoTag.Web/Services/QobuzMetadataResolver.cs)
         add_tests_matching '^(QobuzMetadataService|DownloadTagSourceHelper|DownloadTagSourceIdentityGuard)Test$' ;;
       DeezSpoTag.Integrations/Qobuz/QobuzApiModels.cs)

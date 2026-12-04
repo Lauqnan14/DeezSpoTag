@@ -42,25 +42,60 @@ public sealed partial class NotificationStore
             return updated;
         });
 
-    internal Task<bool> RemoveOpenWaKeyAsync()
+    internal Task RemoveOpenWaKeyAsync()
         => WithTransactionAsync(async (connection, transaction) =>
         {
             var current = await ReadPreferencesCoreAsync(connection, CancellationToken.None, transaction).ConfigureAwait(false);
             if (current.ProtectedOpenWaApiKey is null)
                 return true;
+            var savedKey = ReadOpenWaApiKey(current.ProtectedOpenWaApiKey);
             await using var command = connection.CreateCommand();
             command.Transaction = transaction;
             command.CommandText = """
-                SELECT protected_destination FROM notification_deliveries
+                SELECT id, entry_id, protected_destination FROM notification_deliveries
                 WHERE status IN ('pending', 'processing', 'failed', 'dead') AND protected_destination IS NOT NULL;
                 """;
+            var affected = new List<(string Id, string EntryId)>();
             await using (var reader = await command.ExecuteReaderAsync().ConfigureAwait(false))
                 while (await reader.ReadAsync().ConfigureAwait(false))
                 {
-                    var destination = DecodeDestination(reader.GetString(0));
-                    if (destination?.ProtectedApiKey == current.ProtectedOpenWaApiKey)
-                        return false;
+                    var destination = DecodeDestination(reader.GetString(2));
+                    if (destination?.Provider == NotificationTransportProvider.OpenWa
+                        && destination.ProtectedApiKey is { } protectedKey
+                        && string.Equals(ReadOpenWaApiKey(protectedKey), savedKey, StringComparison.Ordinal))
+                        affected.Add((reader.GetString(0), reader.GetString(1)));
                 }
+            var now = _clock.GetUtcNow();
+            foreach (var row in affected)
+            {
+                command.CommandText = """
+                    UPDATE notification_deliveries
+                    SET status = 'cancelled', protected_destination = NULL,
+                        lease_owner = NULL, lease_until_utc = NULL, updated_utc = @now,
+                        last_error = 'Cancelled because the saved OpenWA API key was removed.'
+                    WHERE id = @id;
+                    """;
+                command.Parameters.Clear();
+                command.Parameters.AddWithValue("@id", row.Id);
+                command.Parameters.AddWithValue("@now", Format(now));
+                await command.ExecuteNonQueryAsync().ConfigureAwait(false);
+            }
+            foreach (var entryId in affected.Select(row => row.EntryId).Distinct(StringComparer.Ordinal))
+            {
+                command.CommandText = """
+                    SELECT 1 FROM notification_deliveries WHERE entry_id = @entry
+                        AND status IN ('pending', 'processing', 'failed', 'dead') LIMIT 1;
+                    """;
+                command.Parameters.Clear();
+                command.Parameters.AddWithValue("@entry", entryId);
+                if (await command.ExecuteScalarAsync().ConfigureAwait(false) is not null) continue;
+                var entry = await ReadEntryAsync(connection, entryId, CancellationToken.None, transaction).ConfigureAwait(false);
+                if (entry is not null)
+                    await WriteEntryAsync(connection, transaction, entry with
+                    {
+                        WebhookPending = false, WebhookNextAttemptUtc = null
+                    }, CancellationToken.None).ConfigureAwait(false);
+            }
             current.ProtectedOpenWaApiKey = null;
             current.ConfigurationRevision = Guid.NewGuid();
             await WritePreferencesCoreAsync(connection, SerializePreferences(current), CancellationToken.None, transaction)

@@ -150,9 +150,11 @@ public sealed class NotificationsApiController : ControllerBase
 
     [HttpPost("preferences/openwa/remove-key")]
     public async Task<IActionResult> RemoveOpenWaKey()
-        => await _store.RemoveOpenWaKeyAsync()
-            ? Ok(new { removed = true })
-            : Conflict(new { error = "Cancel or reassign outstanding deliveries that use this key before removing it." });
+    {
+        await _store.RemoveOpenWaKeyAsync();
+        _service.NotifyChanged();
+        return Ok(new { removed = true });
+    }
 
     [HttpPost("deliveries/{id}/cancel")]
     public async Task<IActionResult> CancelDelivery([FromRoute] string id)

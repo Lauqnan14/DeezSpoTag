@@ -242,17 +242,42 @@ public sealed class NotificationApiContractTest : IDisposable
         Assert.Equal("private-key", _store.ReadOpenWaApiKey(preferences.ProtectedOpenWaApiKey!));
     }
 
-    [Fact]
-    public async Task CredentialRemovalRequiresOutstandingWorkToBeCancelled()
+    [Theory]
+    [InlineData("pending")]
+    [InlineData("processing")]
+    [InlineData("failed")]
+    [InlineData("dead")]
+    public async Task CredentialRemovalCancelsBoundWorkAndPreservesOtherDestinations(string status)
     {
         var request = new NotificationsApiController.NotificationPreferencesRequest(
             null, null, "openwa", null, null, "http://192.168.1.10:2785", "session-a", "private-chat", "private-key");
         Assert.IsType<OkObjectResult>(await _controller.SavePreferences(request));
         var delivery = await _store.AddOrCoalesceAsync(new(NotificationKinds.DownloadFailed, "Test", "Body"), 30, true);
-        Assert.IsType<ConflictObjectResult>(await _controller.RemoveOpenWaKey());
-        Assert.IsType<OkObjectResult>(await _controller.CancelDelivery(delivery.Entry.Id));
+        Assert.IsType<OkObjectResult>(await _controller.SavePreferences(request with { OpenWaApiKey = "other-private-key" }));
+        var unrelated = await _store.AddOrCoalesceAsync(new(NotificationKinds.DownloadFailed, "Other", "Body", DedupeKey: "unrelated-removal-fixture"), 30, true);
+        // Saving the same key again produces a different encrypted envelope.
+        Assert.IsType<OkObjectResult>(await _controller.SavePreferences(request));
+        await using (var connection = new Microsoft.Data.Sqlite.SqliteConnection("Data Source=" + Path.Join(_root, "notifications", "notifications.db")))
+        {
+            await connection.OpenAsync();
+            await using var command = connection.CreateCommand();
+            command.CommandText = "UPDATE notification_deliveries SET status = @status, lease_owner = 'fixture-worker' WHERE entry_id = @id";
+            command.Parameters.AddWithValue("@status", status);
+            command.Parameters.AddWithValue("@id", delivery.Entry.Id);
+            await command.ExecuteNonQueryAsync();
+        }
         Assert.IsType<OkObjectResult>(await _controller.RemoveOpenWaKey());
-        Assert.Null((await _store.LoadPreferencesAsync()).ProtectedOpenWaApiKey);
+        var reopened = new NotificationStore(new StubEnvironment(_root), NullLogger<NotificationStore>.Instance);
+        Assert.Null((await reopened.LoadPreferencesAsync()).ProtectedOpenWaApiKey);
+        var rows = (await reopened.GetDeliveryStatusAsync()).Items;
+        var cancelled = Assert.Single(rows, row => row.EntryId == delivery.Entry.Id);
+        Assert.Equal("cancelled", cancelled.Status);
+        Assert.Null(cancelled.ProtectedDestination);
+        Assert.False(await reopened.RecordSendStartedAsync(cancelled.Id, "fixture-worker", DateTimeOffset.UtcNow));
+        var other = Assert.Single(rows, row => row.EntryId == unrelated.Entry.Id);
+        Assert.Equal("pending", other.Status);
+        Assert.NotNull(other.ProtectedDestination);
+        Assert.IsType<OkObjectResult>(await _controller.RemoveOpenWaKey());
     }
 
     [Fact]

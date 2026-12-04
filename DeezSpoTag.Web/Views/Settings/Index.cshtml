@@ -4554,15 +4554,35 @@ async function initNotificationPreferences() {
     }
 
     removeOpenWaKey?.addEventListener('click', async () => {
-        if (!window.confirm('Remove the saved OpenWA API key?')) return;
-        const response = await fetch('/api/notifications/preferences/openwa/remove-key', { method: 'POST' });
-        if (!response.ok) {
-            showToast((await response.json().catch(() => null))?.error || 'Could not remove the key.', 'error');
+        if (!window.DeezSpoTag?.ui?.confirm) {
+            showToast('App dialog system is unavailable.', 'error');
             return;
         }
+        const confirmed = await window.DeezSpoTag.ui.confirm('Remove the saved OpenWA API key? Outstanding deliveries using this key will be cancelled.', {
+            title: 'Remove OpenWA API Key',
+            okText: 'Remove',
+            cancelText: 'Cancel'
+        });
+        if (!confirmed) return;
+
         removeOpenWaKey.disabled = true;
-        openWaApiKey.placeholder = '';
-        showToast('Saved OpenWA API key removed.', 'success');
+        try {
+            const headers = {};
+            const csrf = document.querySelector('meta[name="deezspotag-csrf-token"]')?.getAttribute('content')?.trim();
+            if (csrf) headers['X-CSRF-TOKEN'] = csrf;
+            const response = await fetch('/api/notifications/preferences/openwa/remove-key', {
+                method: 'POST', headers, credentials: 'same-origin'
+            });
+            if (!response.ok) {
+                throw new Error((await response.json().catch(() => null))?.error || 'Could not remove the key.');
+            }
+            openWaApiKey.value = '';
+            openWaApiKey.placeholder = '';
+            showToast('Saved OpenWA API key removed.', 'success');
+        } catch (error) {
+            removeOpenWaKey.disabled = false;
+            showToast(error?.message || 'Could not remove the key.', 'error');
+        }
     });
 
     document.querySelectorAll('input[name="notificationProvider"]').forEach((input) => {

@@ -371,7 +371,7 @@ public sealed class PublishingWorkflowGuardrailTest
     [Theory]
     [InlineData("DeezSpoTag.Integrations/Deezer/DeezerApiService.cs", new[] { "DeezerAuthenticationPathGuardrailTest", "DeezerLoginStatusBehaviorTest", "ApiControllerDeezerRecoveryTest", "DeezerFallbackBitrateParityTest", "EngineFallbackCoordinatorProviderFailureTest" })]
     [InlineData("DeezSpoTag.Integrations/Jellyfin/JellyfinPlaylistEntryDiff.cs", new[] { "JellyfinPlaylistBatchingTest", "PlatformPlaylistSyncTargetTest", "PlaylistSyncEngineTest" })]
-    [InlineData("DeezSpoTag.Web/Services/AutoTag/LocalAutoTagRunner.Shazam.cs", new[] { "ShazamRecognitionReliabilityTest", "ShazamTrackIdentityTest", "AutoTagConsistencyLifecycleTest", "AutoTagServiceEligibilityTest" })]
+    [InlineData("DeezSpoTag.Web/Services/AutoTag/LocalAutoTagRunner.Shazam.cs", new[] { "ShazamRecognitionReliabilityTest", "ShazamTrackIdentityTest", "PreTagAlbumOrganizationBoundaryTest", "AutoTagConsistencyLifecycleTest", "AutoTagServiceEligibilityTest" })]
     [InlineData("DeezSpoTag.Web/Services/AutoTagService.DiffSnapshots.cs", new[] { "AutoTagConsistencyLifecycleTest", "AutoTagServiceEligibilityTest" })]
     [InlineData("DeezSpoTag.Web/Services/QobuzMetadataResolver.cs", new[] { "QobuzMetadataServiceTest", "DownloadTagSourceHelperTest", "DownloadTagSourceIdentityGuardTest" })]
     [InlineData("DeezSpoTag.Integrations/Qobuz/QobuzApiModels.cs", new[] { "QobuzMetadataServiceTest", "QobuzTrackResolverTest" })]

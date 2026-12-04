@@ -3,7 +3,11 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using DeezSpoTag.Web.Services;
 using DeezSpoTag.Web.Services.AutoTag;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.Extensions.FileProviders;
+using Microsoft.Extensions.Logging.Abstractions;
 using Xunit;
 
 namespace DeezSpoTag.Tests;
@@ -27,16 +31,20 @@ namespace DeezSpoTag.Tests;
 public sealed class PreTagAlbumOrganizationBoundaryTest
 {
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async System.Threading.Tasks.Task FortyFiveExternalFilesAreResolvedInProviderOrderAndReusedWithoutAnotherLookup(bool conflictingFingerprint)
+    [InlineData("compatible")]
+    [InlineData("persistent-conflict")]
+    [InlineData("transient-conflict")]
+    public async System.Threading.Tasks.Task FortyFiveExternalFilesAreResolvedInProviderOrderAndReusedWithoutAnotherLookup(string scenario)
     {
         var root = Path.Join(Path.GetTempPath(), "external-enrichment-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(root);
+        using var shazamEnv = new ShazamEnvironmentFixture();
         try
         {
+            WriteRecognitionScript(shazamEnv, scenario);
+            using var shazam = CreateShazamService(shazamEnv);
             var files = new List<string>();
-            var recognition = new Dictionary<string, DeezSpoTag.Web.Services.ShazamRecognitionInfo?>(StringComparer.OrdinalIgnoreCase);
+            var recognition = new Dictionary<string, ShazamRecognitionInfo?>(StringComparer.OrdinalIgnoreCase);
             for (var n = 1; n <= 45; n++)
             {
                 var path = Path.Join(root, $"Song Number {n:D2}.wav");
@@ -50,21 +58,25 @@ public sealed class PreTagAlbumOrganizationBoundaryTest
                     audio.Save();
                 }
                 files.Add(path);
-                recognition[path] = new() { Title = $"Song Number {n:D2}", Artist = "Test Performer" };
             }
-            if (conflictingFingerprint) recognition[files[0]] = new() { Title = "Completely Different Recording", Artist = "Another Performer" };
-            var expectedCount = conflictingFingerprint ? 44 : 45;
+            // A conflicting cached answer is not corroboration: the production guard must
+            // discard it and re-run the bounded recognition sequence before deciding.
+            if (scenario is "persistent-conflict" or "transient-conflict")
+                recognition[files[0]] = new() { Title = "Completely Different Recording", Artist = "Another Performer" };
+
+            var conflicting = scenario == "persistent-conflict";
+            var expectedCount = conflicting ? 44 : 45;
             var calls = new List<string>();
             using var http = new System.Net.Http.HttpClient(new ExternalCatalogHandler(calls));
-            var apple = new ItunesClient(http, Microsoft.Extensions.Logging.Abstractions.NullLogger<ItunesClient>.Instance);
+            var apple = new ItunesClient(http, NullLogger<ItunesClient>.Instance);
             apple.SetRateLimit(int.MaxValue);
-            var deezer = new DeezerClient(http, Microsoft.Extensions.Logging.Abstractions.NullLogger<DeezerClient>.Instance);
+            var deezer = new DeezerClient(http, NullLogger<DeezerClient>.Instance);
             var runner = (LocalAutoTagRunner)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(LocalAutoTagRunner));
             void Field(string name, object value) => typeof(LocalAutoTagRunner).GetField(name, BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(runner, value);
-            Field("_logger", Microsoft.Extensions.Logging.Abstractions.NullLogger<LocalAutoTagRunner>.Instance);
+            Field("_logger", NullLogger<LocalAutoTagRunner>.Instance);
             Field("_itunesMatcher", new ItunesMatcher(apple));
-            Field("_deezerMatcher", new DeezerMatcher(deezer, Microsoft.Extensions.Logging.Abstractions.NullLogger<DeezerMatcher>.Instance));
-            Field("_shazamRecognitionService", System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(DeezSpoTag.Web.Services.ShazamRecognitionService)));
+            Field("_deezerMatcher", new DeezerMatcher(deezer, NullLogger<DeezerMatcher>.Instance));
+            Field("_shazamRecognitionService", shazam);
             var config = new LocalAutoTagRunner.AutoTagRunnerConfig
             {
                 ManualReleasePreference = "single", ManualDestinationFolderId = 7, MaterializeToTemplatePath = true,
@@ -87,24 +99,43 @@ public sealed class PreTagAlbumOrganizationBoundaryTest
             var prepare = typeof(LocalAutoTagRunner).GetMethod("PrepareExternalFileEnrichmentAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
             await (System.Threading.Tasks.Task)prepare.Invoke(runner, new object[] { plan, cache,
                 new Action<DeezSpoTag.Web.Services.TaggingStatusWrap>(statuses.Add), new Action<string>(logs.Add), default(System.Threading.CancellationToken) })!;
+
             Assert.Equal(expectedCount, logs.Count(line => line.Contains("itunes match starting", StringComparison.Ordinal)));
             Assert.Equal(expectedCount, logs.Count(line => line.Contains("deezer match starting", StringComparison.Ordinal)));
             Assert.True(calls.FindLastIndex(call => call.StartsWith("itunes:", StringComparison.Ordinal))
                 < calls.FindIndex(call => call.StartsWith("deezer:", StringComparison.Ordinal)));
-            Assert.Equal(45, statuses.Count(status => status.Status?.Outcome == "fingerprint_identified"));
+            Assert.Equal(expectedCount, statuses.Count(status => status.Status?.Outcome == "fingerprint_identified"));
+            Assert.Equal(conflicting ? 1 : 0, statuses.Count(status => status.Status?.Outcome == "fingerprint_conflict"));
+
+            var reviewed = (System.Collections.Generic.ISet<string>)planType.GetProperty("ReviewedFiles")!.GetValue(plan)!;
+            if (conflicting)
+            {
+                Assert.Contains(files[0], reviewed);
+                var resolved = (System.Collections.IDictionary)planType.GetProperty("ResolvedManualInfo")!.GetValue(plan)!;
+                Assert.False(resolved.Contains(files[0]));
+            }
+            else
+            {
+                Assert.Empty(reviewed);
+            }
+
             var frozen = (System.Collections.IDictionary)planType.GetProperty("FrozenManualReleases")!.GetValue(plan)!;
             Assert.True(frozen.Count == expectedCount, $"Expected {expectedCount} frozen releases, got {frozen.Count}.\n" + string.Join("\n", logs));
-            Assert.Equal(conflictingFingerprint, statuses.Any(status => status.Status?.Outcome == "fingerprint_conflict"));
-            for (var index = conflictingFingerprint ? 1 : 0; index < 45; index++)
+            for (var index = conflicting ? 1 : 0; index < 45; index++)
             {
                 var release = frozen[index]!;
                 Assert.Equal(index < 15 ? "album" : "single", release.GetType().GetProperty("ReleaseType")!.GetValue(release));
                 Assert.Equal(index < 15 ? "Verified Album" : $"Single {index + 1:D2}", release.GetType().GetProperty("Album")!.GetValue(release));
             }
-            var count = calls.Count;
+
+            var recognitionsBefore = RecognitionCount(shazamEnv);
+            Assert.True(recognitionsBefore >= expectedCount * 2, "Synthetic recognition must actually run for the files that were not cached.");
+            var lookupCount = calls.Count;
             await (System.Threading.Tasks.Task)prepare.Invoke(runner, new object[] { plan, cache,
                 new Action<DeezSpoTag.Web.Services.TaggingStatusWrap>(statuses.Add), new Action<string>(logs.Add), default(System.Threading.CancellationToken) })!;
-            Assert.Equal(count, calls.Count);
+            Assert.Equal(lookupCount, calls.Count);
+            Assert.Equal(recognitionsBefore, RecognitionCount(shazamEnv));
+
             using var unchanged = TagLib.File.Create(files[0]);
             Assert.Equal("Original Album", unchanged.Tag.Album);
         }
@@ -429,6 +460,58 @@ public sealed class PreTagAlbumOrganizationBoundaryTest
     }
 
     // ─────────────────────────── helpers ───────────────────────────
+
+    /// <summary>
+    /// A real recognition service driven by a deterministic ported-recognizer stand-in.
+    /// The recognizer returns the embedded identity for every file; only the persistent
+    /// conflict scenario keeps a different identity on both signature windows so the
+    /// production conflict safeguard is exercised rather than bypassed.
+    /// </summary>
+    private static void WriteRecognitionScript(ShazamEnvironmentFixture environment, string scenario)
+    {
+        var script = Path.Join(environment.ContentRootPath, "Tools", "shazam_port", "recognize.py");
+        Directory.CreateDirectory(Path.GetDirectoryName(script)!);
+        File.WriteAllText(script, """
+            import json,sys,pathlib,re
+            window=int(sys.argv[sys.argv.index('--signature-seconds')+1]) if '--signature-seconds' in sys.argv else 12
+            name=pathlib.Path(sys.argv[1]).name
+            with open(pathlib.Path(sys.argv[0]).with_name('recognitions.txt'),'a') as log:
+                log.write(name+'|'+str(window)+'\n')
+            match=re.search(r'Song Number (\d+)',name)
+            number=int(match.group(1)) if match else 1
+            scenario='__SCENARIO__'
+            if scenario=='persistent-conflict' and number==1:
+                track='conflict'; title='Completely Different Recording'; artist='Another Performer'
+            else:
+                track=str(1000+number); title='Song Number %02d'%number; artist='Test Performer'
+            print(json.dumps({'ok':True,'matched':True,'summary':{
+                'trackId':track,'title':title,'artist':artist}}))
+            """.Replace("__SCENARIO__", scenario, StringComparison.Ordinal));
+    }
+
+    private static ShazamRecognitionService CreateShazamService(ShazamEnvironmentFixture environment)
+        => new(environment, null!, NullLogger<ShazamRecognitionService>.Instance);
+
+    private static int RecognitionCount(ShazamEnvironmentFixture environment)
+    {
+        var log = Path.Join(environment.ContentRootPath, "Tools", "shazam_port", "recognitions.txt");
+        return File.Exists(log) ? File.ReadAllLines(log).Length : 0;
+    }
+
+    private sealed class ShazamEnvironmentFixture : IWebHostEnvironment, IDisposable
+    {
+        public string ContentRootPath { get; set; } =
+            Path.Join(Path.GetTempPath(), "pretag-shazam-" + Guid.NewGuid().ToString("N"));
+        public string WebRootPath { get; set; } = "";
+        public string ApplicationName { get; set; } = "Tests";
+        public string EnvironmentName { get; set; } = "Development";
+        public IFileProvider ContentRootFileProvider { get; set; } = new NullFileProvider();
+        public IFileProvider WebRootFileProvider { get; set; } = new NullFileProvider();
+        public void Dispose()
+        {
+            if (Directory.Exists(ContentRootPath)) Directory.Delete(ContentRootPath, true);
+        }
+    }
 
     private static bool IsExternalFileOrganizationRun(string? releasePreference, long? destinationFolderId)
     {
