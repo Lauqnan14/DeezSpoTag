@@ -114,7 +114,7 @@ public sealed class WatchlistPlaylistVerificationSafetyTest
         ]);
         var handler = new TargetRouter(request => NavidromeRoute(
             request, entries: [], getPlaylistStatus: null, songCount: 1, omitEntries: true));
-        var service = fixture.CreateSyncService(navidromeHttp: new HttpClient(handler));
+        var service = await fixture.CreateSyncServiceAsync(navidromeHttp: new HttpClient(handler));
         var connection = Activator.CreateInstance(
             typeof(PlaylistSyncService).GetNestedType("NavidromeConnection", BindingFlags.NonPublic)!,
             "http://navidrome.test", "user", "secret")!;
@@ -145,7 +145,7 @@ public sealed class WatchlistPlaylistVerificationSafetyTest
                 request,
                 entries: [],
                 getPlaylistStatus: readStatus == HttpStatusCode.OK ? null : readStatus));
-            var service = fixture.CreateSyncService(navidromeHttp: new HttpClient(handler));
+            var service = await fixture.CreateSyncServiceAsync(navidromeHttp: new HttpClient(handler));
             var connection = Activator.CreateInstance(
                 typeof(PlaylistSyncService).GetNestedType("NavidromeConnection", BindingFlags.NonPublic)!,
                 "http://navidrome.test", "user", "secret")!;
@@ -167,7 +167,7 @@ public sealed class WatchlistPlaylistVerificationSafetyTest
             using var fixture = await VerificationFixture.CreateAsync();
             await fixture.SeedJellyfinAsync();
             var handler = new TargetRouter(request => JellyfinRoute(request, readStatus, confirmedItemIds: []));
-            var sync = fixture.CreateSyncService(jellyfinHttp: new HttpClient(handler));
+            var sync = await fixture.CreateSyncServiceAsync(jellyfinHttp: new HttpClient(handler));
 
             var result = await fixture.SyncAsync(sync);
 
@@ -191,7 +191,7 @@ public sealed class WatchlistPlaylistVerificationSafetyTest
         await fixture.SeedJellyfinAsync();
         var handler = new TargetRouter(request => JellyfinRoute(
             request, HttpStatusCode.OK, confirmedItemIds: [], rawItemsBody: body));
-        var sync = fixture.CreateSyncService(jellyfinHttp: new HttpClient(handler));
+        var sync = await fixture.CreateSyncServiceAsync(jellyfinHttp: new HttpClient(handler));
 
         var result = await fixture.SyncAsync(sync);
 
@@ -207,7 +207,7 @@ public sealed class WatchlistPlaylistVerificationSafetyTest
         using var fixture = await VerificationFixture.CreateAsync();
         await fixture.SeedJellyfinAsync();
         var handler = new TargetRouter(request => JellyfinRoute(request, HttpStatusCode.OK, confirmedItemIds: ["jf-301"]));
-        var sync = fixture.CreateSyncService(jellyfinHttp: new HttpClient(handler));
+        var sync = await fixture.CreateSyncServiceAsync(jellyfinHttp: new HttpClient(handler));
 
         var result = await fixture.SyncAsync(sync);
 
@@ -224,7 +224,7 @@ public sealed class WatchlistPlaylistVerificationSafetyTest
         using var fixture = await VerificationFixture.CreateAsync();
         await fixture.SeedJellyfinAsync();
         var handler = new TargetRouter(request => JellyfinRoute(request, HttpStatusCode.OK, confirmedItemIds: []));
-        var sync = fixture.CreateSyncService(jellyfinHttp: new HttpClient(handler));
+        var sync = await fixture.CreateSyncServiceAsync(jellyfinHttp: new HttpClient(handler));
 
         var result = await fixture.SyncAsync(sync);
 
@@ -238,7 +238,7 @@ public sealed class WatchlistPlaylistVerificationSafetyTest
         using var fixture = await VerificationFixture.CreateAsync();
         await fixture.SeedJellyfinAsync();
         var handler = new TargetRouter(request => JellyfinRoute(request, HttpStatusCode.InternalServerError, confirmedItemIds: ["jf-301"]));
-        var sync = fixture.CreateSyncService(jellyfinHttp: new HttpClient(handler));
+        var sync = await fixture.CreateSyncServiceAsync(jellyfinHttp: new HttpClient(handler));
 
         var result = await fixture.SyncAsync(sync);
 
@@ -396,7 +396,7 @@ public sealed class WatchlistPlaylistVerificationSafetyTest
                 "spotify", "verify-list", "jellyfin", JellyfinPlaylistId);
         }
 
-        public PlaylistSyncService CreateSyncService(HttpClient? jellyfinHttp = null, HttpClient? navidromeHttp = null)
+        public async Task<PlaylistSyncService> CreateSyncServiceAsync(HttpClient? jellyfinHttp = null, HttpClient? navidromeHttp = null)
         {
             var target = new JellyfinLibraryTarget();
             var authRoot = Path.Join(_root, "auth");
@@ -405,11 +405,11 @@ public sealed class WatchlistPlaylistVerificationSafetyTest
                 new IsolatedWebHost(authRoot),
                 NullLogger<PlatformAuthService>.Instance,
                 Microsoft.AspNetCore.DataProtection.DataProtectionProvider.Create(new DirectoryInfo(authRoot)));
-            auth.SaveAsync(new PlatformAuthState
+            await auth.SaveAsync(new PlatformAuthState
             {
                 Jellyfin = new JellyfinAuth { Url = "http://jellyfin.test", ApiKey = "key", UserId = "user" },
                 Navidrome = new NavidromeAuth { Url = "http://navidrome.test", Username = "user", Password = "secret" }
-            }).GetAwaiter().GetResult();
+            });
             return new PlaylistSyncService(new PlaylistSyncService.PlaylistSyncDependencies
             {
                 LibraryRepository = Repository,
