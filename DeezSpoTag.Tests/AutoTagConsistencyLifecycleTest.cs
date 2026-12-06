@@ -563,6 +563,98 @@ public sealed class AutoTagConsistencyLifecycleTest
         }
     }
 
+    private static async Task DropMediaServerRefreshOutboxTableAsync(string root)
+    {
+        await using var db = new SqliteConnection($"Data Source={Path.Join(root, "library.db")}");
+        await db.OpenAsync();
+        await using var command = db.CreateCommand();
+        command.CommandText = "DROP TABLE IF EXISTS media_server_refresh_outbox";
+        await command.ExecuteNonQueryAsync();
+    }
+
+    private static async Task ConfigureFakePlexServerAsync(Harness harness)
+    {
+        var auth = harness.Provider.GetRequiredService<PlatformAuthService>();
+        await auth.SaveAsync(new PlatformAuthState
+        {
+            Plex = new PlexAuth { Url = "http://127.0.0.1:1", Token = "test-token" }
+        });
+    }
+
+    private static async Task RestoreLibrarySchemaAsync(Harness harness)
+    {
+        await new LibraryDbService(harness.Configuration, NullLogger<LibraryDbService>.Instance)
+            .EnsureSchemaAsync(CancellationToken.None);
+    }
+
+    [Fact]
+    public async Task RealJob_OrganizedMove_HousekeepingFailureDoesNotClaimSuccessAndRetryRecovers()
+    {
+        using var scope = new TempDataScope();
+        try
+        {
+            using var harness = await Harness.CreateAsync(scope.Root, libraryRoot: scope.Root);
+            var source = CreateAudio(Path.Combine(scope.Root, "Library"), "track.flac");
+            SeedTags(source);
+            var config = BuildConfig(source, includeFolderUniformity: true);
+
+            // Force the post-verification housekeeping to fail durably: both the
+            // outbox enqueue and its direct fallback write to the dropped table.
+            await ConfigureFakePlexServerAsync(harness);
+            await DropMediaServerRefreshOutboxTableAsync(scope.Root);
+
+            var job = await RunJobAsync(harness.Service, scope.Root, config, OrganizedOptions());
+            Assert.Equal("failed", job.Status, ignoreCase: true);
+            Assert.Contains("could not be retained", job.Error ?? string.Join("\n", job.Logs), StringComparison.OrdinalIgnoreCase);
+
+            // Indexed and refresh work are distinguished: the organized file is
+            // moved and indexed, but the job must not claim success.
+            var organized = FindOrganizedAudio(scope.Root, job);
+            Assert.True(File.Exists(organized));
+            Assert.True(ReadIndexed(harness.Configuration, organized).Present);
+
+            await RestoreLibrarySchemaAsync(harness);
+            var rerunConfig = BuildConfig(organized, includeFolderUniformity: true);
+            var rerun = await RunJobAsync(harness.Service, scope.Root, rerunConfig, OrganizedOptions());
+            Assert.Equal("completed", rerun.Status, StringComparer.OrdinalIgnoreCase);
+            Assert.True(ReadIndexed(harness.Configuration, FindOrganizedAudio(scope.Root, rerun)).Present);
+        }
+        finally
+        {
+            SqliteConnection.ClearAllPools();
+        }
+    }
+
+    [Fact]
+    public async Task RealJob_InPlaceEnhancement_HousekeepingFailureDoesNotClaimSuccessAndRetryRecovers()
+    {
+        using var scope = new TempDataScope();
+        try
+        {
+            using var harness = await Harness.CreateAsync(scope.Root, libraryRoot: scope.Root);
+            var path = CreateAudio(Path.Combine(scope.Root, "Library", "_incoming"), "track.flac");
+            SeedTags(path);
+            var config = BuildConfig(path, includeFolderUniformity: false);
+
+            await ConfigureFakePlexServerAsync(harness);
+            await DropMediaServerRefreshOutboxTableAsync(scope.Root);
+
+            var job = await RunJobAsync(harness.Service, scope.Root, config, InPlaceOptions());
+            Assert.Equal("failed", job.Status, ignoreCase: true);
+            Assert.Contains("could not be retained", job.Error ?? string.Join("\n", job.Logs), StringComparison.OrdinalIgnoreCase);
+            Assert.True(ReadIndexed(harness.Configuration, path).Present);
+
+            await RestoreLibrarySchemaAsync(harness);
+            var rerun = await RunJobAsync(harness.Service, scope.Root, config, InPlaceOptions());
+            Assert.Equal("completed", rerun.Status, StringComparer.OrdinalIgnoreCase);
+            Assert.True(ReadIndexed(harness.Configuration, path).Present);
+        }
+        finally
+        {
+            SqliteConnection.ClearAllPools();
+        }
+    }
+
     [Fact]
     public async Task RealJob_CancelAfterFileSave_DoesNotClaimIndexedSuccess_AndRecoversLater()
     {

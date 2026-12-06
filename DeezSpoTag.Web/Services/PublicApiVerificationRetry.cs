@@ -25,48 +25,106 @@ public static class PublicApiVerificationRetry
         string slug,
         IServiceProvider serviceProvider,
         CancellationToken cancellationToken, bool deferRetry = false, string? verifiedProviders = null)
+        => (await OnVerifiedDetailedAsync(slug, serviceProvider, cancellationToken, deferRetry, verifiedProviders)).Released;
+
+    public static async Task<VerificationRetryService.RecoveryOutcome> OnVerifiedDetailedAsync(
+        string slug,
+        IServiceProvider serviceProvider,
+        CancellationToken cancellationToken, bool deferRetry = false, string? verifiedProviders = null)
     {
-        try
-        {
-            await using var scope = serviceProvider.CreateAsyncScope();
-            if (scope.ServiceProvider.GetService<INotificationSink>() is { } notifications)
-            {
-                var logger = scope.ServiceProvider.GetService<ILoggerFactory>()?.CreateLogger(typeof(PublicApiVerificationRetry))
-                    ?? Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance;
-                var label = slug switch { "amazon" => "Amazon Music", "qobuz" => "Qobuz", "tidal" => "Tidal", _ => null };
-                if (label is not null)
-                    await ResolveVerificationNotificationAsync(notifications, logger, slug, label);
-            }
+        await using var scope = serviceProvider.CreateAsyncScope();
+        var logger = scope.ServiceProvider.GetService<ILoggerFactory>()?.CreateLogger(typeof(PublicApiVerificationRetry))
+            ?? Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance;
 
-            if (deferRetry) return 0;
-            var service = scope.ServiceProvider.GetService<VerificationRetryService>();
-            if (service is null)
-            {
-                return 0;
-            }
-
-            var sessions = scope.ServiceProvider.GetRequiredService<ZarzSignedSessionCoordinator>();
-            var providers = string.IsNullOrWhiteSpace(verifiedProviders) ? new[] { slug } : verifiedProviders.Split(',');
-            var verified = new List<string>();
-            foreach (var provider in providers)
-                if (DeezSpoTag.Services.Download.PublicApiSessionVerificationStore.TryNormalizeSlug(provider, out var normalized)
-                    && await sessions.PeekUsableSessionAsync(normalized, cancellationToken)) verified.Add(normalized);
-            IReadOnlyList<string>? usable = null;
-            return await service.OnSessionsVerifiedAsync(verified, async (uuid, verifiedAt, verifiedProviders, token) =>
-            {
-                usable ??= await scope.ServiceProvider.GetRequiredService<WatchlistPublicApiReadinessService>().GetUsablePublicSourcesAsync(token);
-                return await ReleaseAsync(scope.ServiceProvider, uuid, verifiedAt, verifiedProviders, usable, token);
-            }, cancellationToken);
-        }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        var outcome = new VerificationRetryService.RecoveryOutcome(0, false);
+        var service = scope.ServiceProvider.GetService<VerificationRetryService>();
+        if (!deferRetry && service is null)
         {
-            var logger = serviceProvider.GetService<ILoggerFactory>()?.CreateLogger(typeof(PublicApiVerificationRetry));
-            logger?.LogWarning(
-                ex,
-                "Verification-driven retry could not release items after {Slug} verification.",
-                slug);
-            return 0;
+            logger.LogWarning("Verification recovery infrastructure is unavailable for {Slug}.", slug);
+            outcome = new VerificationRetryService.RecoveryOutcome(0, true);
         }
+        else if (service is not null && !deferRetry)
+        {
+            try
+            {
+                var sessions = scope.ServiceProvider.GetRequiredService<ZarzSignedSessionCoordinator>();
+                var providers = string.IsNullOrWhiteSpace(verifiedProviders) ? new[] { slug } : verifiedProviders.Split(',');
+                var verified = new List<string>();
+                foreach (var provider in providers)
+                    if (DeezSpoTag.Services.Download.PublicApiSessionVerificationStore.TryNormalizeSlug(provider, out var normalized)
+                        && await sessions.PeekUsableSessionAsync(normalized, cancellationToken)) verified.Add(normalized);
+                IReadOnlyList<string>? usable = null;
+                outcome = await service.OnSessionsVerifiedDetailedAsync(verified, async (uuid, verifiedAt, verifiedProviders, token) =>
+                {
+                    var readiness = scope.ServiceProvider.GetRequiredService<WatchlistPublicApiReadinessService>();
+                    usable ??= await readiness.GetUsablePublicSourcesAsync(token);
+                    return await ReleaseAsync(scope.ServiceProvider, uuid, verifiedAt, verifiedProviders, usable, token);
+                }, cancellationToken);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                logger.LogWarning(ex, "Verification recovery infrastructure failed for {Slug}.", slug);
+                outcome = new VerificationRetryService.RecoveryOutcome(outcome.Released, true);
+            }
+        }
+
+        // Notification housekeeping runs after verification recording and recovery and is
+        // not awaited here. A stalled or failed notification operation therefore cannot
+        // block admission or hide the recovery outcome.
+        if (scope.ServiceProvider.GetService<INotificationSink>() is { } notifications)
+        {
+            var label = slug switch { "amazon" => "Amazon Music", "qobuz" => "Qobuz", "tidal" => "Tidal", _ => null };
+            if (label is not null)
+                QueueVerificationNotification(
+                    notifications,
+                    logger,
+                    slug,
+                    label,
+                    scope.ServiceProvider.GetService<IPostDownloadTaskScheduler>());
+        }
+
+        return outcome;
+    }
+
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> PendingVerificationNotifications = new(StringComparer.OrdinalIgnoreCase);
+
+    private static void QueueVerificationNotification(
+        INotificationSink notifications, ILogger logger, string slug, string label,
+        IPostDownloadTaskScheduler? scheduler)
+    {
+        // Bounded, coalesced housekeeping: one pending resolution per provider on
+        // the bounded scheduler (tracked, failure-logged, owned shutdown), with
+        // observable drops when the scheduler is unavailable or full. Scheduling
+        // off the caller thread matters because invoking the sink inline would
+        // run its synchronous prefix here and delay admission.
+        if (!PendingVerificationNotifications.TryAdd(slug, 0))
+        {
+            return;
+        }
+
+        Func<IServiceProvider, CancellationToken, Task> work = async (_, _) =>
+        {
+            try
+            {
+                await ResolveVerificationNotificationAsync(notifications, logger, slug, label);
+            }
+            finally
+            {
+                PendingVerificationNotifications.TryRemove(slug, out _);
+            }
+        };
+
+        if (scheduler is not null && scheduler.TryEnqueue($"verification-resolved:{slug}", slug, work))
+        {
+            return;
+        }
+
+        // No detached fallback: drop observably and clear the coalescing entry
+        // so the next verification/readiness event can schedule again.
+        PendingVerificationNotifications.TryRemove(slug, out _);
+        logger.LogWarning(
+            "Post-download scheduler unavailable or full for verification notification {Slug}; notification housekeeping dropped until the next verification event.",
+            slug);
     }
 
     internal static ValueTask ResolveVerificationNotificationAsync(
@@ -75,13 +133,22 @@ public static class PublicApiVerificationRetry
             $"{label} public API verified", "Downloads can use it again. No action was needed.");
 
     public static async Task<int> RecoverPendingAsync(IServiceProvider serviceProvider, CancellationToken cancellationToken)
+        => (await RecoverPendingDetailedAsync(serviceProvider, cancellationToken).ConfigureAwait(false)).Released;
+
+    public static async Task<VerificationRetryService.RecoveryOutcome> RecoverPendingDetailedAsync(
+        IServiceProvider serviceProvider, CancellationToken cancellationToken)
     {
         await using var scope = serviceProvider.CreateAsyncScope();
-        var service = scope.ServiceProvider.GetRequiredService<VerificationRetryService>();
+        var service = scope.ServiceProvider.GetService<VerificationRetryService>();
+        if (service is null)
+            return new VerificationRetryService.RecoveryOutcome(0, true);
         IReadOnlyList<string>? usable = null;
-        return await service.RecoverPendingAsync(async (uuid, verifiedAt, verifiedProviders, token) =>
+        return await service.RecoverPendingDetailedAsync(async (uuid, verifiedAt, verifiedProviders, token) =>
         {
-            usable ??= await scope.ServiceProvider.GetRequiredService<WatchlistPublicApiReadinessService>().GetUsablePublicSourcesAsync(token);
+            var readiness = scope.ServiceProvider.GetService<WatchlistPublicApiReadinessService>()
+                ?? throw new InvalidOperationException(
+                    "Watchlist public API readiness service is unavailable; verification recovery remains pending.");
+            usable ??= await readiness.GetUsablePublicSourcesAsync(token);
             return await ReleaseAsync(scope.ServiceProvider, uuid, verifiedAt, verifiedProviders, usable, token);
         }, cancellationToken);
     }

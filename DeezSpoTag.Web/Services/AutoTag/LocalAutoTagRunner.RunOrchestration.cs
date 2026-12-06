@@ -199,6 +199,8 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
             plan,
             resumeCursor,
             preferPathAnchor: true);
+        plan.ResumeStartPlatformIndex = startPlatformIndex;
+        plan.ResumeStartFileIndex = startFileIndex;
         var (passPlatformStart, passFileStart) = (startPlatformIndex, startFileIndex);
 
         // Mid-run pickup: files added while the run is in progress join the run when
@@ -1099,13 +1101,51 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
             return false;
         }
 
+        // Snapshot preparation already failed for this file in this run. The
+        // failure was reported once, at file level; every remaining provider
+        // (and the terminal stage) is simply not attempted for this file —
+        // never re-reported as a fresh provider failure.
+        if (context.Plan.GenreIntelligencePreparationFailures.TryGetValue(context.FileIndex, out var preparationFailure))
+        {
+            EmitSkippedStatus(
+                context,
+                "Not attempted: Genre Intelligence could not establish the pre-AutoTag snapshot for this file "
+                + $"({preparationFailure.Outcome}); no provider was run and no tags were changed.",
+                outcome: "provider_not_attempted_genre_intelligence_preparation");
+            return true;
+        }
+
         try
         {
             await CapturePreAutoTagSemanticSnapshotAsync(context).ConfigureAwait(false);
         }
+        catch (GenreIntelligenceCheckpointException ex)
+        {
+            context.Plan.GenreIntelligencePreparationFailures[context.FileIndex] = (ex.Outcome, ex.Message);
+            if (ex.Kind is GenreIntelligenceCheckpointKind.DatabaseContention
+                or GenreIntelligenceCheckpointKind.PersistenceFailure)
+            {
+                // The gate blocked every write, so this failure is affirmative
+                // durable evidence that the file is untouched: record it so a
+                // resumed run may safely capture (cursor position alone is not
+                // such evidence).
+                using var scope = _serviceScopeFactory.CreateScope();
+                var store = scope.ServiceProvider.GetRequiredService<DeezSpoTag.Services.Genre.PersonalGenreStore>();
+                await TryMarkGenreSnapshotFailureAsync(
+                    store, context.Plan.JobId, context.File, "snapshot_retryable_contention", context.Token);
+            }
+
+            EmitErrorStatus(context, ex.Message, false, ex.Outcome);
+            return true;
+        }
         catch (Exception ex) when (ex is not OperationCanceledException && DeezSpoTag.Core.Diagnostics.ExpectedExceptionPolicy.IsRecoverable(ex))
         {
-            EmitErrorStatus(context, ex.Message, false, "genre_intelligence_checkpoint_error");
+            // Defensive: capture classifies its own failures. Anything that
+            // escapes unclassified is still one file-level preparation failure,
+            // reported once, not a reason to stop the file at every provider.
+            const string outcome = "genre_intelligence_checkpoint_error";
+            context.Plan.GenreIntelligencePreparationFailures[context.FileIndex] = (outcome, ex.Message);
+            EmitErrorStatus(context, ex.Message, false, outcome);
             return true;
         }
 
@@ -1265,7 +1305,19 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
             return;
         }
 
-        foreach (var file in plan.Files.Where(file => !plan.PreSkippedFiles.Contains(file) && !plan.TaggedByAnyPlatform.Contains(file)))
+        // A file whose snapshot preparation failed must not receive even this
+        // filename-derived fallback write: no write of any kind is permitted
+        // to it until its original snapshot exists. On a resumed run that also
+        // covers files before the resume start: they were never attempted in
+        // this run, so no preparation failure was recorded for them, yet their
+        // snapshot state is exactly the ambiguous legacy case the capture gate
+        // refuses to trust.
+        foreach (var file in plan.Files.Where((file, index) =>
+                     !plan.PreSkippedFiles.Contains(file)
+                     && !plan.TaggedByAnyPlatform.Contains(file)
+                     && !plan.GenreIntelligencePreparationFailures.ContainsKey(index)
+                     && !(plan.IsResumedRun
+                          && !(plan.ResumeStartPlatformIndex == 0 && index >= plan.ResumeStartFileIndex))))
         {
             await EnsureCoreTagsFromPathAsync(
                 file,

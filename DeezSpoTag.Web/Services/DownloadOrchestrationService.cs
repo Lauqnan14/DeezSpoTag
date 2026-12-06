@@ -1019,13 +1019,21 @@ public sealed class DownloadOrchestrationService : BackgroundService, IDownloadQ
         bool hasPendingPostDownloadEnrichment,
         CancellationToken cancellationToken)
     {
-        if (hasRunnableDownloads) return false;
-        if (await PublicApiVerificationRetry.RecoverPendingAsync(_serviceProvider, cancellationToken) > 0)
+        // Verification recovery is serialized by its own release gate and no longer waits for
+        // worker startup, so it can progress while acquisition work is still running.
+        var recovery = await PublicApiVerificationRetry.RecoverPendingDetailedAsync(_serviceProvider, cancellationToken);
+        if (recovery.Released > 0)
         {
             _queueIdleSince = null;
             SetPhase(OrchestrationPhase.Downloading);
             return true;
         }
+        if (recovery.Failed)
+        {
+            // The verification epoch and failed rows are durable; a later sweep resumes them.
+            return false;
+        }
+        if (hasRunnableDownloads) return false;
         if (!await _retryScheduler.HasPendingRetriesAsync(cancellationToken)) return false;
 
         // At the active-cycle boundary pending enrichment owns the idle countdown: tagging
@@ -1103,10 +1111,54 @@ public sealed class DownloadOrchestrationService : BackgroundService, IDownloadQ
         try
         {
             SetPhase(OrchestrationPhase.Enriching);
-            var finalized = await FinalizePipelineRunAsync(cancellationToken);
-            if (!finalized && await RearmPendingPipelineIfNeededAsync(cancellationToken))
+            bool finalized;
+            try
             {
-                return true;
+                finalized = await FinalizePipelineRunAsync(cancellationToken);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                // Nothing is running any more: report the actual stage instead of
+                // leaving the phase pinned at Enriching, then let shutdown proceed.
+                SetPhase(OrchestrationPhase.Idle);
+                throw;
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                // Any failure inside the pipeline (for example a locked library
+                // database during ingestion, or a faulting profile resolution)
+                // must not escape as a tick failure: the execution gate is
+                // released by RunPipelineAsync's finally, durable pending work
+                // stays pending, and the phase below reflects reality. The tick
+                // loop already treats non-cancellation exceptions as logged,
+                // retryable failures; containing them at this seam additionally
+                // guarantees the reported stage is corrected before returning.
+                _logger.LogWarning(ex, "Post-download enrichment pipeline failed; pending work remains queued for retry.");
+                _configStore.AddLog(new LibraryConfigStore.LibraryLogEntry(
+                    DateTimeOffset.UtcNow,
+                    ErrorLogLevel,
+                    $"Automation: post-download enrichment pipeline failed ({ex.Message}); pending items will be retried."));
+                finalized = false;
+            }
+
+            if (!finalized)
+            {
+                try
+                {
+                    if (await RearmPendingPipelineIfNeededAsync(cancellationToken))
+                    {
+                        return true;
+                    }
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    SetPhase(OrchestrationPhase.Idle);
+                    throw;
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    _logger.LogWarning(ex, "Could not re-evaluate pending post-download work after a pipeline failure; it remains durable for the next tick.");
+                }
             }
 
             SetPhase(OrchestrationPhase.Idle);
@@ -1180,7 +1232,11 @@ public sealed class DownloadOrchestrationService : BackgroundService, IDownloadQ
             var context = await PreparePipelineRunContextAsync(cancellationToken);
             if (context is null)
             {
-                return false;
+                // Zero pending groups are trivially finalized (for example after a
+                // restart correctly excludes already-completed rows). Other null
+                // reasons (downloads became active again) still have pending work
+                // and report not-finalized so the caller rearms the countdown.
+                return !await HasPendingPostDownloadEnrichmentAsync(cancellationToken);
             }
 
             foreach (var group in context.Groups)
@@ -1215,7 +1271,19 @@ public sealed class DownloadOrchestrationService : BackgroundService, IDownloadQ
 
                 if (finalizationCompleted)
                 {
-                    await RunPostAutoTagStagesAsync(group, cancellationToken);
+                    try
+                    {
+                        await RunPostAutoTagStagesAsync(group, cancellationToken);
+                    }
+                    catch (Exception ex) when (ex is not OperationCanceledException
+                        && DeezSpoTag.Core.Diagnostics.ExpectedExceptionPolicy.IsRecoverable(ex))
+                    {
+                        // Post-finalization stages (direct re-ingestion, vibe signal)
+                        // are hardening after a successful finalization. Their failure
+                        // must not abort the group or skip completion-marker
+                        // persistence below; finalization itself already completed.
+                        _logger.LogWarning(ex, "Post-download AutoTag stages failed for destination folder {DestinationFolderId} after successful finalization.", group.DestinationFolderId);
+                    }
                 }
 
                 if (finalizationCompleted)
@@ -1359,13 +1427,21 @@ public sealed class DownloadOrchestrationService : BackgroundService, IDownloadQ
 
             if (HasVerifiedFinalDestination(item, downloadRootPath))
             {
-                await _queueRepository.MarkMoveNotRequiredAsync(item.QueueUuid, cancellationToken);
-                await _queueRepository.SetEnrichmentStatusAsync(item.QueueUuid, EnrichmentStatusNotRequired, cancellationToken);
-                var marker = BuildCompletionMarker(item);
-                if (!string.IsNullOrWhiteSpace(marker))
+                // A destination file on disk proves movement, not ingestion. Only
+                // settle the row once the destination files are verified in the
+                // library DB (and the watchlist outbox is persisted); otherwise it
+                // stays pending work for the next pipeline cycle.
+                if (await TryVerifyAlreadyMovedDestinationAsync(item, cancellationToken))
                 {
-                    closedMarkers[marker] = item.UpdatedAt;
+                    var marker = BuildCompletionMarker(item);
+                    if (!string.IsNullOrWhiteSpace(marker))
+                    {
+                        closedMarkers[marker] = item.UpdatedAt;
+                    }
+                    continue;
                 }
+
+                remaining.Add(item);
                 continue;
             }
 
@@ -1640,17 +1716,25 @@ public sealed class DownloadOrchestrationService : BackgroundService, IDownloadQ
                 return false;
             }
 
+            // Verify ingestion before any terminal marking — including the
+            // not-required branch below. A retry cycle whose files already moved
+            // in an earlier cycle must still prove they are indexed before it may
+            // call finalization complete; unverified files stay durable pending.
+            if (!await IngestMovedFilesBeforeWatchlistFinalizationAsync(group, summary.ChangedFilePaths, cancellationToken))
+            {
+                // The files moved but ingestion is not verified yet: this is durable
+                // pending work for a later pipeline pass, not a terminal failure and
+                // not a completed finalization.
+                await MarkPostDownloadFinalizationPendingAsync(group, cancellationToken);
+                return false;
+            }
+
             if (!sourceFilesRemain && summary.MovedCount == 0 && summary.ChangedFilePaths.Count == 0)
             {
                 await MarkPostDownloadFinalizationNotRequiredAsync(group, cancellationToken);
             }
             else
             {
-                if (!await IngestMovedFilesBeforeWatchlistFinalizationAsync(group, summary.ChangedFilePaths, cancellationToken))
-                {
-                    await MarkPostDownloadFinalizationFailedAsync(group, cancellationToken);
-                    return false;
-                }
                 if (technicalUpgrade.IsTechnicalUpgrade)
                 {
                     await _downloadMoveService.QuarantineReplacedEnhancementSourcesAsync(
@@ -1666,6 +1750,15 @@ public sealed class DownloadOrchestrationService : BackgroundService, IDownloadQ
                     group,
                     summary.ChangedFilePaths,
                     cancellationToken);
+
+                // Ingestion verified the destination files above, so this is the
+                // terminal marking: "verified", not the move service's intermediate
+                // "moved". Without it, a group the move service did not transition
+                // would stay in "running" and re-enter pending work on every pass.
+                foreach (var queueUuid in group.PendingQueueUuids)
+                {
+                    await _queueRepository.MarkMoveVerifiedAsync(queueUuid, cancellationToken);
+                }
             }
 
             _configStore.AddLog(new LibraryConfigStore.LibraryLogEntry(
@@ -1676,12 +1769,40 @@ public sealed class DownloadOrchestrationService : BackgroundService, IDownloadQ
         }
         catch (OperationCanceledException)
         {
-            await MarkPostDownloadFinalizationPendingAsync(group, CancellationToken.None);
+            // Best effort: if the database is the thing that failed/cancelled, the
+            // marking attempt must not replace the cancellation or strand the group
+            // in "running" — a running item is still pending work and is retried.
+            try
+            {
+                await MarkPostDownloadFinalizationPendingAsync(group, CancellationToken.None);
+            }
+            catch (Exception markEx) when (markEx is not OperationCanceledException)
+            {
+                _logger.LogWarning(markEx, "Could not mark post-download finalization pending after cancellation for destination folder {DestinationFolderId}; the item remains pending for recovery.", group.DestinationFolderId);
+            }
             throw;
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            await MarkPostDownloadFinalizationFailedAsync(group, cancellationToken);
+            try
+            {
+                // Recoverable failures (contention, a broken ingestion repository,
+                // transient IO) leave durable pending work for the next pipeline
+                // pass instead of a terminal failure mark; only unrecoverable
+                // faults are recorded as failed.
+                if (DeezSpoTag.Core.Diagnostics.ExpectedExceptionPolicy.IsRecoverable(ex))
+                {
+                    await MarkPostDownloadFinalizationPendingAsync(group, cancellationToken);
+                }
+                else
+                {
+                    await MarkPostDownloadFinalizationFailedAsync(group, cancellationToken);
+                }
+            }
+            catch (Exception markEx) when (markEx is not OperationCanceledException)
+            {
+                _logger.LogWarning(markEx, "Could not mark post-download finalization state for destination folder {DestinationFolderId}; the item remains pending for retry.", group.DestinationFolderId);
+            }
             _logger.LogWarning(ex, "Post-download finalization failed for destination folder {DestinationFolderId}.", group.DestinationFolderId);
             _configStore.AddLog(new LibraryConfigStore.LibraryLogEntry(
                 DateTimeOffset.UtcNow,
@@ -1752,6 +1873,96 @@ public sealed class DownloadOrchestrationService : BackgroundService, IDownloadQ
             cancellationToken);
     }
 
+    /// <summary>
+    ///     Recovery for rows interrupted after movement: the destination files exist
+    ///     (proven by <see cref="HasVerifiedFinalDestination"/>) but ingestion was
+    ///     never verified. Verifies the destination files against the library DB and,
+    ///     only on success, persists the watchlist outbox and writes the terminal
+    ///     "verified" move state. Returns false (leaving the row pending) when the
+    ///     destinations cannot be verified yet.
+    /// </summary>
+    private async Task<bool> TryVerifyAlreadyMovedDestinationAsync(
+        DownloadQueueItem item,
+        CancellationToken cancellationToken)
+    {
+        if (!item.DestinationFolderId.HasValue || string.IsNullOrWhiteSpace(item.QueueUuid))
+        {
+            return false;
+        }
+
+        // Required outputs are the recorded final destinations (values, not the
+        // obsolete staging keys), kept whole: a destination that no longer exists
+        // must remain part of the obligation and fail verification below instead
+        // of being filtered into a successful partial verification.
+        var candidatePaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        CollectFinalDestinationJsonPaths(item.FinalDestinationsJson, candidatePaths);
+        var destinationAudioPaths = candidatePaths
+            .Where(static path => !string.IsNullOrWhiteSpace(path) && KnownLibraryFilePathSet.IsAudioFile(path))
+            .Select(static path => DownloadPathResolver.ResolveIoPath(path) ?? path)
+            .Select(NormalizePathScope)
+            .Where(static path => !string.IsNullOrWhiteSpace(path))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        if (destinationAudioPaths.Count == 0)
+        {
+            return false;
+        }
+
+        KnownLibraryFileIngestionService.KnownFileIngestionSummary ingestion;
+        try
+        {
+            ingestion = await _knownFileIngestionService.IngestAndVerifyAsync(
+                new Dictionary<long, List<string>>
+                {
+                    [item.DestinationFolderId.Value] = destinationAudioPaths
+                },
+                cancellationToken);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogWarning(ex, "Already-moved destination verification failed for download {QueueUuid}; it remains pending.", item.QueueUuid);
+            return false;
+        }
+
+        if (!ingestion.IsComplete)
+        {
+            return false;
+        }
+
+        try
+        {
+            var group = new PipelineWorkGroup(
+                item.DestinationFolderId.Value,
+                null!,
+                string.Empty,
+                new AutoTagStages(false, false),
+                [item],
+                [item.QueueUuid],
+                [],
+                new Dictionary<string, DateTimeOffset>(StringComparer.OrdinalIgnoreCase));
+            await PersistWatchlistFinalizationOutboxAsync(group, destinationAudioPaths, cancellationToken);
+            await _queueRepository.MarkMoveVerifiedAsync(item.QueueUuid, cancellationToken);
+            // Preserve completed enrichment evidence; only settle the enrichment
+            // state when it never ran (matching the previous already-finalized close).
+            var enrichmentStatus = item.EnrichmentStatus?.Trim().ToLowerInvariant();
+            if (enrichmentStatus is not (EnrichmentStatusCompleted or EnrichmentStatusNotRequired))
+            {
+                await _queueRepository.SetEnrichmentStatusAsync(item.QueueUuid, EnrichmentStatusNotRequired, cancellationToken);
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogWarning(ex, "Already-moved destination settlement failed for download {QueueUuid}; it remains pending.", item.QueueUuid);
+            return false;
+        }
+
+        _configStore.AddLog(new LibraryConfigStore.LibraryLogEntry(
+            DateTimeOffset.UtcNow,
+            "info",
+            $"Automation: verified already-moved destination ingestion for completed download {item.QueueUuid} ({destinationAudioPaths.Count} file(s)); marked verified."));
+        return true;
+    }
+
     private async Task<bool> IngestMovedFilesBeforeWatchlistFinalizationAsync(
         PipelineWorkGroup group,
         List<string> changedFilePaths,
@@ -1760,14 +1971,21 @@ public sealed class DownloadOrchestrationService : BackgroundService, IDownloadQ
         var movedFilesByDestination = await GetRecentMovedAudioFilesByDestinationAsync(
             group.PendingQueueUuids,
             cancellationToken);
-        if (movedFilesByDestination.Count == 0
-            && group.DestinationFolderId > 0
-            && changedFilePaths.Count > 0)
+        // The move summary's changed paths are required outputs of this move and
+        // stay in the verification obligation even when the queue-row lookup
+        // resolved only a subset (or none) of them: merge them into the group
+        // destination bucket instead of using them only as an empty fallback.
+        if (group.DestinationFolderId > 0 && changedFilePaths.Count > 0)
         {
-            movedFilesByDestination = new Dictionary<long, List<string>>
-            {
-                [group.DestinationFolderId] = changedFilePaths.ToList()
-            };
+            var bucket = movedFilesByDestination.TryGetValue(group.DestinationFolderId, out var existing)
+                ? existing
+                : new List<string>();
+            movedFilesByDestination[group.DestinationFolderId] = bucket
+                .Concat(changedFilePaths)
+                .Where(static path => !string.IsNullOrWhiteSpace(path))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .OrderBy(path => path, StringComparer.OrdinalIgnoreCase)
+                .ToList();
         }
 
         var changedFileCount = movedFilesByDestination.Sum(pair => pair.Value.Count);
@@ -1781,12 +1999,43 @@ public sealed class DownloadOrchestrationService : BackgroundService, IDownloadQ
             "info",
             $"Automation: verifying direct library DB ingestion for {changedFileCount} finalized file(s) before watchlist sync."));
 
-        var ingestion = await _knownFileIngestionService.IngestAndVerifyAsync(
-            movedFilesByDestination,
-            cancellationToken);
+        KnownLibraryFileIngestionService.KnownFileIngestionSummary ingestion;
+        try
+        {
+            ingestion = await _knownFileIngestionService.IngestAndVerifyAsync(
+                movedFilesByDestination,
+                cancellationToken);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            // Contention or failure inside ingestion (for example a locked library
+            // database) blocks this finalization without completing it: the caller
+            // keeps the group pending for a later pass instead of stranding the
+            // pipeline on an exception.
+            _logger.LogWarning(ex, "Known-file ingestion failed before watchlist finalization for destination folder {DestinationFolderId}.", group.DestinationFolderId);
+            _configStore.AddLog(new LibraryConfigStore.LibraryLogEntry(
+                DateTimeOffset.UtcNow,
+                ErrorLogLevel,
+                $"Automation: post-download finalization blocked because known-file ingestion failed ({ex.Message})."));
+            return false;
+        }
+
         if (ingestion.IsComplete)
         {
             return true;
+        }
+
+        if (ingestion.MissingFilePaths.Count == 0 && ingestion.HousekeepingIncomplete)
+        {
+            // Tracks are verified in the library, but the media-server refresh work
+            // could not be durably retained. Keeping the group pending retains that
+            // work for the next pass; the execution gate is still released by the
+            // pipeline finally, so downloads are not blocked by it.
+            _configStore.AddLog(new LibraryConfigStore.LibraryLogEntry(
+                DateTimeOffset.UtcNow,
+                ErrorLogLevel,
+                "Automation: post-download finalization blocked because media-server refresh work could not be retained in the outbox after verified ingestion."));
+            return false;
         }
 
         _configStore.AddLog(new LibraryConfigStore.LibraryLogEntry(
@@ -2209,9 +2458,28 @@ public sealed class DownloadOrchestrationService : BackgroundService, IDownloadQ
             "info",
             $"Automation: post-download direct library ingestion starting for {changedFileCount} file(s) in folder(s): {string.Join(", ", changedFolderIds)}."));
 
-        var ingestion = await _knownFileIngestionService.IngestAndVerifyAsync(
-            movedFilesByDestination,
-            cancellationToken);
+        // The required ingestion already succeeded inside finalization; this second
+        // pass is post-tagging hardening plus the vibe-analysis signal. Its failure
+        // (for example database contention) must not abort the pipeline or strand
+        // completion-marker persistence for a successfully finalized group.
+        KnownLibraryFileIngestionService.KnownFileIngestionSummary ingestion;
+        try
+        {
+            ingestion = await _knownFileIngestionService.IngestAndVerifyAsync(
+                movedFilesByDestination,
+                cancellationToken);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException
+            && DeezSpoTag.Core.Diagnostics.ExpectedExceptionPolicy.IsRecoverable(ex))
+        {
+            _logger.LogWarning(ex, "Post-download direct library ingestion failed after finalization for folder(s): {FolderIds}.", string.Join(", ", changedFolderIds));
+            _configStore.AddLog(new LibraryConfigStore.LibraryLogEntry(
+                DateTimeOffset.UtcNow,
+                ErrorLogLevel,
+                $"Automation: post-download direct library ingestion failed ({ex.Message}); finalization already verified these files, so the group is not re-opened."));
+            return;
+        }
+
         if (!ingestion.IsComplete)
         {
             _configStore.AddLog(new LibraryConfigStore.LibraryLogEntry(
@@ -2224,7 +2492,17 @@ public sealed class DownloadOrchestrationService : BackgroundService, IDownloadQ
         var vibeSettings = await _vibeSettingsStore.LoadAsync();
         if (vibeSettings.Enabled)
         {
-            var signaled = await _analysisService.TrySignalBackgroundAnalysisAsync(Math.Clamp(vibeSettings.BatchSize, 10, 500));
+            bool signaled;
+            try
+            {
+                signaled = await _analysisService.TrySignalBackgroundAnalysisAsync(Math.Clamp(vibeSettings.BatchSize, 10, 500));
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException
+                && DeezSpoTag.Core.Diagnostics.ExpectedExceptionPolicy.IsRecoverable(ex))
+            {
+                _logger.LogWarning(ex, "Vibe analysis signal failed after direct library ingestion.");
+                return;
+            }
             _configStore.AddLog(new LibraryConfigStore.LibraryLogEntry(
                 DateTimeOffset.UtcNow,
                 signaled ? "info" : "warning",
@@ -4172,7 +4450,12 @@ public sealed class DownloadOrchestrationService : BackgroundService, IDownloadQ
         var normalized = finalizationStatus?.Trim().ToLowerInvariant();
         // "blocked" is terminal for pipeline purposes: the item was parked because its
         // staging artifact is unrecoverable, so no finalization/enrichment work remains.
-        return normalized is "moved" or "not_required" or FinalizationStatusBlocked;
+        // "moved" is deliberately NOT complete: the move service marks it when files
+        // moved and destinations were persisted, before ingestion verification.
+        // Only orchestration's post-verification "verified" marking (or
+        // not_required/blocked) completes finalization, so a crash after movement
+        // re-enters the pipeline and verifies ingestion instead of stranding.
+        return normalized is "verified" or "not_required" or FinalizationStatusBlocked;
     }
 
     private static Dictionary<string, DateTimeOffset> BuildCompletionMarkers(IEnumerable<DownloadQueueItem> items)

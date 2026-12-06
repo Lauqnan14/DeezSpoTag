@@ -266,9 +266,13 @@ public sealed class NotificationApiContractTest : IDisposable
             command.Parameters.AddWithValue("@id", delivery.Entry.Id);
             await command.ExecuteNonQueryAsync();
         }
-        Assert.IsType<OkObjectResult>(await _controller.RemoveOpenWaKey());
+        Assert.IsType<OkObjectResult>(await _controller.DisconnectOpenWa());
         var reopened = new NotificationStore(new StubEnvironment(_root), NullLogger<NotificationStore>.Instance);
-        Assert.Null((await reopened.LoadPreferencesAsync()).ProtectedOpenWaApiKey);
+        var disconnected = await reopened.LoadPreferencesAsync();
+        Assert.Null(disconnected.ProtectedOpenWaApiKey);
+        Assert.Empty(disconnected.OpenWaBaseUrl);
+        Assert.Empty(disconnected.OpenWaSessionId);
+        Assert.Empty(disconnected.OpenWaChatId);
         var rows = (await reopened.GetDeliveryStatusAsync()).Items;
         var cancelled = Assert.Single(rows, row => row.EntryId == delivery.Entry.Id);
         Assert.Equal("cancelled", cancelled.Status);
@@ -277,7 +281,54 @@ public sealed class NotificationApiContractTest : IDisposable
         var other = Assert.Single(rows, row => row.EntryId == unrelated.Entry.Id);
         Assert.Equal("pending", other.Status);
         Assert.NotNull(other.ProtectedDestination);
-        Assert.IsType<OkObjectResult>(await _controller.RemoveOpenWaKey());
+        Assert.IsType<OkObjectResult>(await _controller.DisconnectOpenWa());
+    }
+
+    [Fact]
+    public async Task DisconnectCancelsAlreadyClaimedSummaryWithoutRevivingSavedDestination()
+    {
+        var request = new NotificationsApiController.NotificationPreferencesRequest(
+            null, null, "openwa", null, null, "http://192.168.1.10:2785", "session-a", "private-chat", "private-key");
+        Assert.IsType<OkObjectResult>(await _controller.SavePreferences(request));
+        var preferences = await _store.LoadPreferencesAsync();
+        preferences.Events[NotificationKinds.ProviderUnhealthy] = new NotificationChannelPreference { InApp = true, Webhook = true };
+        await _store.SavePreferencesAsync(preferences);
+        await _store.ApplyWorkAsync(new NotificationService.NotificationWork(
+            new NotificationRequest(NotificationKinds.ProviderUnhealthy, "Offline", "Provider offline",
+                DedupeKey: "provider:disconnect-fixture"), null, false, null));
+        await using (var connection = new Microsoft.Data.Sqlite.SqliteConnection("Data Source=" + Path.Join(_root, "notifications", "notifications.db")))
+        {
+            await connection.OpenAsync();
+            await using var command = connection.CreateCommand();
+            command.CommandText = "UPDATE notification_jobs SET next_attempt_utc = '2000-01-01T00:00:00.0000000+00:00'";
+            await command.ExecuteNonQueryAsync();
+        }
+        var claimed = Assert.Single(await _store.ClaimJobsAsync(10, TimeSpan.FromMinutes(1), "disconnect-worker"));
+        var work = System.Text.Json.JsonSerializer.Deserialize<NotificationService.NotificationWork>(
+            claimed.PayloadJson, new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web))!;
+        Assert.IsType<OkObjectResult>(await _controller.DisconnectOpenWa());
+        Assert.Null(await _store.ApplyJobAsync(claimed, "disconnect-worker", work, CancellationToken.None));
+        Assert.Empty((await _store.GetDeliveryStatusAsync()).Items);
+        Assert.Single(await _store.GetAsync());
+    }
+
+    [Fact]
+    public async Task DisconnectClearsPartialConnectionWithoutSavedKey()
+    {
+        var preferences = await _store.LoadPreferencesAsync();
+        preferences.OpenWaBaseUrl = "http://192.168.1.10:2785";
+        preferences.OpenWaSessionId = "partial-session";
+        preferences.OpenWaChatId = "partial-chat";
+        await _store.SavePreferencesAsync(preferences);
+        Assert.IsType<OkObjectResult>(await _controller.DisconnectOpenWa());
+        var reopened = new NotificationStore(new StubEnvironment(_root), NullLogger<NotificationStore>.Instance);
+        var saved = await reopened.LoadPreferencesAsync();
+        Assert.Empty(saved.OpenWaBaseUrl);
+        Assert.Empty(saved.OpenWaSessionId);
+        Assert.Empty(saved.OpenWaChatId);
+        Assert.Null(saved.ProtectedOpenWaApiKey);
+        Assert.IsType<OkObjectResult>(await _controller.SavePreferences(
+            new NotificationsApiController.NotificationPreferencesRequest(null, null, "openwa", null, null)));
     }
 
     [Fact]

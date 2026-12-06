@@ -49,7 +49,8 @@ VALUES (@job, @path, @stage, @snapshot, @track, @readAt)
 ON CONFLICT(job_id, file_path, stage) DO UPDATE SET
     snapshot_json = excluded.snapshot_json,
     track_id = excluded.track_id,
-    read_at_utc = excluded.read_at_utc;
+    read_at_utc = excluded.read_at_utc
+WHERE personal_genre_snapshot.read_at_utc <= excluded.read_at_utc;
 """, connection);
         command.Parameters.AddWithValue("job", jobId);
         command.Parameters.AddWithValue("path", filePath);
@@ -240,17 +241,43 @@ WHERE job_id = @job AND file_path = @original;
     /// written independently and the failure may be the first thing that touches
     /// this file for the job.
     /// </summary>
-    public async Task MarkAutoTagSnapshotErrorAsync(string jobId, string filePath, CancellationToken cancellationToken = default)
+    public Task MarkAutoTagSnapshotErrorAsync(string jobId, string filePath, CancellationToken cancellationToken = default)
+        => MarkAutoTagSnapshotFailureAsync(jobId, filePath, "snapshot_error", cancellationToken);
+
+    /// <summary>
+    /// Records why a file's snapshot could not be taken or used, keeping the
+    /// reason distinguishable after a restart. Transient database contention
+    /// must never be recorded here as a blocking verdict: a lock is not a
+    /// property of the file. The one exception is the explicitly retryable
+    /// contention record (<c>snapshot_retryable_contention</c>), which is not a
+    /// block: it durably proves the gated capture attempt made no writes, so a
+    /// resumed run may safely capture the file's original tags.
+    /// </summary>
+    public async Task MarkAutoTagSnapshotFailureAsync(
+        string jobId, string filePath, string writeStatus, CancellationToken cancellationToken = default)
     {
         await EnsureSchemaAsync(cancellationToken);
         await using var connection = await OpenAsync(cancellationToken);
         await using var command = new SqliteCommand("""
 INSERT INTO personal_genre_autotag (job_id, file_path, evidence_json, write_status)
-VALUES (@job, @path, '[]', 'snapshot_error')
-ON CONFLICT(job_id, file_path) DO UPDATE SET write_status = 'snapshot_error';
+VALUES (@job, @path, '[]', @status)
+ON CONFLICT(job_id, file_path) DO UPDATE SET write_status = @status
+WHERE (@incomingBlocking = 1
+       AND (personal_genre_autotag.write_status = 'snapshot_retryable_contention'
+            OR personal_genre_autotag.write_status = @status))
+   OR (@incomingBlocking = 0
+       AND personal_genre_autotag.write_status = @status);
 """, connection);
         command.Parameters.AddWithValue("job", jobId);
         command.Parameters.AddWithValue("path", filePath);
+        command.Parameters.AddWithValue("status", writeStatus);
+        // Compare-and-set by marker class: a delayed retryable-contention write
+        // (e.g. an abandoned checkpoint attempt landing after a newer terminal
+        // record) must never overwrite newer evidence, and a blocking verdict
+        // may only replace the retryable record or itself — never a recorded
+        // resolution/write outcome.
+        command.Parameters.AddWithValue("incomingBlocking",
+            string.Equals(writeStatus, "snapshot_retryable_contention", StringComparison.Ordinal) ? 0 : 1);
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
@@ -274,6 +301,15 @@ ON CONFLICT(job_id, file_path) DO UPDATE SET write_status = 'snapshot_error';
     /// re-read a possibly half-written file and start trusting it again.
     /// </summary>
     public async Task<bool> HasSnapshotErrorMarkerAsync(string jobId, string filePath, CancellationToken cancellationToken = default)
+        => await GetAutoTagSnapshotMarkerAsync(jobId, filePath, cancellationToken) is not null;
+
+    /// <summary>
+    /// The recorded snapshot-failure marker for a file, or null when the file
+    /// has no such marker. The marker value keeps the failure kind
+    /// distinguishable (legacy generic, unreadable source, recorded post-write
+    /// state) instead of collapsing every cause into one verdict.
+    /// </summary>
+    public async Task<string?> GetAutoTagSnapshotMarkerAsync(string jobId, string filePath, CancellationToken cancellationToken = default)
     {
         await EnsureSchemaAsync(cancellationToken);
         await using var connection = await OpenAsync(cancellationToken);
@@ -283,7 +319,36 @@ ON CONFLICT(job_id, file_path) DO UPDATE SET write_status = 'snapshot_error';
         command.Parameters.AddWithValue("job", jobId);
         command.Parameters.AddWithValue("path", filePath);
         var status = await command.ExecuteScalarAsync(cancellationToken) as string;
-        return string.Equals(status, "snapshot_error", StringComparison.Ordinal);
+        return status is not null && IsSnapshotMarkerStatus(status) ? status : null;
+    }
+
+    private static bool IsSnapshotMarkerStatus(string status)
+        => status is "snapshot_error" or "snapshot_unreadable" or "snapshot_post_write_unsafe" or "snapshot_retryable_contention";
+
+    /// <summary>
+    /// Whether recorded lifecycle state proves provider/Genre Intelligence
+    /// writes already happened to this file in this job: a post-AutoTag
+    /// snapshot of the file as a provider left it, or a resolution row that
+    /// only exists once the terminal stage ran. This is per-file evidence;
+    /// a run-wide resume cursor says nothing about an individual file.
+    /// </summary>
+    public async Task<bool> HasAutoTagPostWriteEvidenceAsync(string jobId, string filePath, CancellationToken cancellationToken = default)
+    {
+        if (await GetSnapshotAsync(jobId, filePath, GenreSnapshotStage.PostAutoTag, cancellationToken) is not null)
+        {
+            return true;
+        }
+
+        await EnsureSchemaAsync(cancellationToken);
+        await using var connection = await OpenAsync(cancellationToken);
+        await using var command = new SqliteCommand(
+            "SELECT write_status FROM personal_genre_autotag WHERE job_id = @job AND file_path = @path;",
+            connection);
+        command.Parameters.AddWithValue("job", jobId);
+        command.Parameters.AddWithValue("path", filePath);
+        var status = await command.ExecuteScalarAsync(cancellationToken) as string;
+        return status is "resolved" or "write_failed"
+            || status?.StartsWith("written:", StringComparison.Ordinal) == true;
     }
     private readonly string? _connectionString;
     private readonly SemaphoreSlim _schemaGate = new(1, 1);

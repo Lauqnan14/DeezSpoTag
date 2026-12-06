@@ -131,7 +131,7 @@ if [[ "$MODE" == "changed" ]]; then
         add_tests_matching '^(DeezerAuthenticationPathGuardrail|DeezerLoginStatusBehavior|ApiControllerDeezerRecovery|DeezerFallbackBitrateParity|EngineFallbackCoordinatorProviderFailure)Test$' ;;
       DeezSpoTag.Integrations/Jellyfin/JellyfinPlaylistEntryDiff.cs)
         add_tests_matching '^(JellyfinPlaylistBatching|PlatformPlaylistSyncTarget|PlaylistSyncEngine)Test$' ;;
-      DeezSpoTag.Web/Services/AutoTag/LocalAutoTagRunner.Shazam.cs|DeezSpoTag.Web/Services/AutoTag/LocalAutoTagRunner.RunOrchestration.cs|DeezSpoTag.Web/Services/AutoTag/LocalAutoTagRunner.NestedTypes.cs|DeezSpoTag.Web/Services/AutoTag/LocalAutoTagRunner.PlatformMatching.cs|DeezSpoTag.Web/Services/AutoTag/ShazamMatcher.cs|DeezSpoTag.Web/Services/ShazamRecognitionService.cs|DeezSpoTag.Web/Services/AutoTagService.DiffSnapshots.cs|DeezSpoTag.Web/Services/AutoTagService.StagePipeline.cs)
+      DeezSpoTag.Web/Services/AutoTag/LocalAutoTagRunner.Shazam.cs|DeezSpoTag.Web/Services/AutoTag/LocalAutoTagRunner.RunOrchestration.cs|DeezSpoTag.Web/Services/AutoTag/LocalAutoTagRunner.NestedTypes.cs|DeezSpoTag.Web/Services/AutoTag/LocalAutoTagRunner.PlatformMatching.cs|DeezSpoTag.Web/Services/AutoTag/ShazamMatcher.cs|DeezSpoTag.Web/Services/ShazamRecognitionService.cs|DeezSpoTag.Web/Services/AutoTagService.DiffSnapshots.cs|DeezSpoTag.Web/Services/AutoTagService.StagePipeline.cs|DeezSpoTag.Web/Services/AutoTagService.JobLifecycle.cs)
         add_tests_matching '^(ShazamRecognitionReliability|ShazamTrackIdentity|ShazamMatcherPrivateHelpers|ShazamSignatureWindow|EnhancementFingerprintRecoveryGuardrail|PreTagAlbumOrganizationBoundary|AutoTagSharedSongDetails|AutoTagConsistencyLifecycle|AutoTagServiceEligibility|AutoTagTitleIdentity|AutoTagVariantTitleGuard|AutoTagRunnerMultiArtistHandling|ProviderAlbumIdentityReconciliation)Test$'
         add_test_names 'AutoTagReviewRoutingTest' ;;
       DeezSpoTag.Core/Utils/ArtistNameNormalizer.cs)
@@ -389,6 +389,16 @@ if [[ "$MODE" == "changed" ]]; then
         add_tests_matching '^(ActivitiesControllerContract|QueueItemErrorLine|WatchlistSettingsBehavior)Test$' ;;
       DeezSpoTag.Services/Download/Queue/DownloadQueueRepository.cs|DeezSpoTag.Services/Download/Queue/DownloadQueueRecoveryPolicy.cs)
         add_tests_matching '^(WatchlistApiContract|WatchlistDurabilityRepository|WatchlistLoadingPerformanceRegression)Test$' ;;
+      DeezSpoTag.Services/Download/Shared/DeezSpoTagApp.cs|DeezSpoTag.Services/Download/Shared/DeezSpoTagServiceExtensions.cs)
+        add_tests_matching '^(DownloadQueueEnqueueHelper|DownloadCancellationRegistry|ManualUnavailableRetryLifecycle|DownloadResidualContract|ActivitiesControllerContract)Test$' ;;
+      DeezSpoTag.Services/Download/Queue/VerificationRetryService.cs)
+        add_tests_matching '^(VerificationRetryService|DownloadOrchestrationPendingMutation|PublicApiVerificationStart)Test$' ;;
+      DeezSpoTag.Web/Services/PublicApiVerificationStart.cs)
+        add_tests_matching '^(PublicApiVerificationStart|ZarzPublicApiParity)Test$' ;;
+      DeezSpoTag.Web/Services/DownloadOrchestrationService.cs)
+        add_tests_matching '^(DownloadOrchestrationPendingMutation|VerificationRetryService|DownloadWorkloadWindow)Test$' ;;
+      DeezSpoTag.Web/Services/KnownLibraryFileIngestionService.cs|DeezSpoTag.Web/Services/KnownLibraryFilePathSet.cs)
+        add_tests_matching '^(DownloadOrchestrationPendingMutation|LibraryScanTriggerGuardrail)Test$' ;;
       DeezSpoTag.Web/Services/ManualUnavailableRetryService.cs)
         add_tests_matching '^ManualUnavailableRetryLifecycleTest$' ;;
       DeezSpoTag.Web/Views/Activities/Index.cshtml)

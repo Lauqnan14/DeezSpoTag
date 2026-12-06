@@ -13279,10 +13279,10 @@ WHERE lower(outbox.target_service) = lower(@targetService)
         const string sql = @"
 INSERT INTO playlist_watch_track (
     source, source_id, track_source_id, status, local_track_id, identity_status,
-    identity_reason, redirect_track_source_id, redirect_reason, verified_at_utc, created_at, updated_at)
+    identity_reason, redirect_track_source_id, redirect_reason, verified_at_utc, created_at, updated_at, version)
 VALUES (
     @source, @sourceId, @trackSourceId, @initialStatus, @localTrackId, @identityStatus,
-    @identityReason, @redirectTrackSourceId, @redirectReason, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+    @identityReason, @redirectTrackSourceId, @redirectReason, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, strftime('%Y-%m-%d %H:%M:%f', 'now'), 1)
 ON CONFLICT(source, source_id, track_source_id) DO UPDATE SET
     status = CASE
         WHEN @localTrackId IS NOT NULL AND @identityStatus <> 'review' THEN 'completed'
@@ -13295,7 +13295,8 @@ ON CONFLICT(source, source_id, track_source_id) DO UPDATE SET
     redirect_track_source_id = excluded.redirect_track_source_id,
     redirect_reason = excluded.redirect_reason,
     verified_at_utc = CURRENT_TIMESTAMP,
-    updated_at = CURRENT_TIMESTAMP
+    updated_at = strftime('%Y-%m-%d %H:%M:%f', 'now'),
+    version = playlist_watch_track.version + 1
 WHERE playlist_watch_track.local_track_id IS NOT excluded.local_track_id
    OR playlist_watch_track.identity_status IS NOT excluded.identity_status
    OR playlist_watch_track.identity_reason IS NOT excluded.identity_reason
@@ -14004,11 +14005,11 @@ VALUES (@normalizedValue);";
 INSERT INTO playlist_watch_track (
     source, source_id, track_source_id, isrc, status, updated_at,
     source_position, title, artist, album, duration_ms, cover_url,
-    candidate_revision, last_snapshot_id, mapping_status)
+    candidate_revision, last_snapshot_id, mapping_status, version)
 VALUES (
-    @source, @sourceId, @trackSourceId, @isrc, 'missing', CURRENT_TIMESTAMP,
+    @source, @sourceId, @trackSourceId, @isrc, 'missing', strftime('%Y-%m-%d %H:%M:%f', 'now'),
     @sourcePosition, @title, @artist, @album, @durationMs, @coverUrl,
-    @candidateRevision, @snapshotId, @mappingStatus)
+    @candidateRevision, @snapshotId, @mappingStatus, 1)
 ON CONFLICT(source, source_id, track_source_id) DO UPDATE SET
     isrc=COALESCE(excluded.isrc, playlist_watch_track.isrc),
     source_position=COALESCE(excluded.source_position, playlist_watch_track.source_position),
@@ -14020,7 +14021,8 @@ ON CONFLICT(source, source_id, track_source_id) DO UPDATE SET
     candidate_revision=COALESCE(excluded.candidate_revision, playlist_watch_track.candidate_revision),
     last_snapshot_id=COALESCE(excluded.last_snapshot_id, playlist_watch_track.last_snapshot_id),
     mapping_status=COALESCE(excluded.mapping_status, playlist_watch_track.mapping_status),
-    updated_at=CURRENT_TIMESTAMP;";
+    updated_at=strftime('%Y-%m-%d %H:%M:%f', 'now'),
+    version=playlist_watch_track.version + 1;";
         foreach (var track in tracks)
         {
             await using var command = new SqliteCommand(sql, connection, transaction);
@@ -14881,8 +14883,8 @@ WHERE source = @source
 
         await using var connection = await OpenConnectionAsync(cancellationToken);
         const string insertSql = @"
-INSERT OR IGNORE INTO playlist_watch_track (source, source_id, track_source_id, status, updated_at)
-VALUES (@source, @sourceId, @trackSourceId, @status, CURRENT_TIMESTAMP);";
+INSERT OR IGNORE INTO playlist_watch_track (source, source_id, track_source_id, status, updated_at, version)
+VALUES (@source, @sourceId, @trackSourceId, @status, strftime('%Y-%m-%d %H:%M:%f', 'now'), 1);";
         await using (var insertCommand = new SqliteCommand(insertSql, connection))
         {
             insertCommand.Parameters.AddWithValue(SourceField, normalizedSource);
@@ -14901,7 +14903,8 @@ SET status = CASE
           THEN 'completed'
         ELSE @status
     END,
-    updated_at = CURRENT_TIMESTAMP,
+    updated_at = strftime('%Y-%m-%d %H:%M:%f', 'now'),
+    version = version + 1,
     unavailable_reason = CASE WHEN @status = 'unavailable' THEN unavailable_reason ELSE NULL END,
     unavailable_since_utc = CASE WHEN @status = 'unavailable' THEN unavailable_since_utc ELSE NULL END,
     unavailable_last_checked_utc = CASE WHEN @status = 'unavailable' THEN unavailable_last_checked_utc ELSE NULL END,
@@ -14915,6 +14918,176 @@ WHERE source = @source AND source_id = @sourceId AND track_source_id = @trackSou
         updateCommand.Parameters.AddWithValue("trackSourceId", trackSourceId);
         var updated = await updateCommand.ExecuteNonQueryAsync(cancellationToken);
         return updated > 0;
+    }
+
+    /// <summary>
+    /// Guarded variant for delayed housekeeping transitions (for example a committed
+    /// retry's "queued" watchlist update landing after the item already reached a
+    /// newer terminal state): the update is skipped atomically when the stored
+    /// status is terminal, so stale housekeeping can never overwrite a newer
+    /// canceled/failed/completed state. This is the conservative fallback for
+    /// callers that could not capture an expected row version; legitimate
+    /// retries from "failed" use the expected-version variant below.
+    /// </summary>
+    public async Task<bool> UpdatePlaylistWatchTrackStatusUnlessTerminalAsync(
+        string source,
+        string sourceId,
+        string trackSourceId,
+        string status,
+        CancellationToken cancellationToken = default)
+    {
+        if (!TryNormalizePlaylistWatchKey(source, sourceId, out var normalizedSource, out var normalizedSourceId))
+        {
+            return false;
+        }
+
+        await using var connection = await OpenConnectionAsync(cancellationToken);
+        const string insertSql = @"
+INSERT OR IGNORE INTO playlist_watch_track (source, source_id, track_source_id, status, updated_at, version)
+VALUES (@source, @sourceId, @trackSourceId, @status, strftime('%Y-%m-%d %H:%M:%f', 'now'), 1);";
+        await using (var insertCommand = new SqliteCommand(insertSql, connection))
+        {
+            insertCommand.Parameters.AddWithValue(SourceField, normalizedSource);
+            insertCommand.Parameters.AddWithValue(SourceIdField, normalizedSourceId);
+            insertCommand.Parameters.AddWithValue("trackSourceId", trackSourceId);
+            insertCommand.Parameters.AddWithValue("status", status);
+            await insertCommand.ExecuteNonQueryAsync(cancellationToken);
+        }
+
+        const string updateSql = @"
+UPDATE playlist_watch_track
+SET status = CASE
+        WHEN local_track_id IS NOT NULL
+             AND lower(COALESCE(identity_status, '')) <> 'review'
+             AND lower(@status) <> 'review'
+          THEN 'completed'
+        ELSE @status
+    END,
+    updated_at = strftime('%Y-%m-%d %H:%M:%f', 'now'),
+    version = version + 1,
+    unavailable_reason = CASE WHEN @status = 'unavailable' THEN unavailable_reason ELSE NULL END,
+    unavailable_since_utc = CASE WHEN @status = 'unavailable' THEN unavailable_since_utc ELSE NULL END,
+    unavailable_last_checked_utc = CASE WHEN @status = 'unavailable' THEN unavailable_last_checked_utc ELSE NULL END,
+    unavailable_next_retry_utc = CASE WHEN @status = 'unavailable' THEN unavailable_next_retry_utc ELSE NULL END,
+    unavailable_settings_fingerprint = CASE WHEN @status = 'unavailable' THEN unavailable_settings_fingerprint ELSE NULL END
+WHERE source = @source AND source_id = @sourceId AND track_source_id = @trackSourceId
+  AND lower(COALESCE(status, '')) NOT IN ('canceled', 'cancelled', 'failed', 'completed', 'downloaded', 'unavailable', 'error');";
+        await using var updateCommand = new SqliteCommand(updateSql, connection);
+        updateCommand.Parameters.AddWithValue("status", status);
+        updateCommand.Parameters.AddWithValue(SourceField, normalizedSource);
+        updateCommand.Parameters.AddWithValue(SourceIdField, normalizedSourceId);
+        updateCommand.Parameters.AddWithValue("trackSourceId", trackSourceId);
+        var updated = await updateCommand.ExecuteNonQueryAsync(cancellationToken);
+        return updated > 0;
+    }
+
+    /// <summary>
+    /// Reads the current (status, updated_at, version) version of one watch track
+    /// row for use as an expected-version precondition by
+    /// <see cref="UpdatePlaylistWatchTrackStatusIfUnchangedAsync"/>. The version
+    /// increments on every mutation, so it distinguishes successive writes even
+    /// when their timestamps collide. Returns (null, null, 0) when absent.
+    /// </summary>
+    public async Task<(string? Status, string? UpdatedAtUtc, long Version)> GetPlaylistWatchTrackVersionAsync(
+        string source,
+        string sourceId,
+        string trackSourceId,
+        CancellationToken cancellationToken = default)
+    {
+        if (!TryNormalizePlaylistWatchKey(source, sourceId, out var normalizedSource, out var normalizedSourceId))
+        {
+            return (null, null, 0);
+        }
+
+        await using var connection = await OpenConnectionAsync(cancellationToken);
+        await using var command = new SqliteCommand(
+            "SELECT status, updated_at, version FROM playlist_watch_track WHERE source = @source AND source_id = @sourceId AND track_source_id = @trackSourceId;",
+            connection);
+        command.Parameters.AddWithValue(SourceField, normalizedSource);
+        command.Parameters.AddWithValue(SourceIdField, normalizedSourceId);
+        command.Parameters.AddWithValue("trackSourceId", trackSourceId);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        if (!await reader.ReadAsync(cancellationToken))
+        {
+            return (null, null, 0);
+        }
+
+        var status = reader.IsDBNull(0) ? null : reader.GetString(0);
+        var updatedAt = reader.IsDBNull(1) ? null : reader.GetString(1);
+        var version = reader.IsDBNull(2) ? 0L : reader.GetInt64(2);
+        return (status, updatedAt, version);
+    }
+
+    /// <summary>
+    /// Expected-version update for delayed housekeeping: the transition applies
+    /// only when the row still carries exactly the status/updated_at/version the
+    /// caller captured at admission time. The monotonic version increments on
+    /// every mutation, so a newer outcome committed after admission wins
+    /// atomically even within the same timestamp instant; a legitimate retry
+    /// from "failed" succeeds because the captured version IS that failure.
+    /// When the expected version is (null, null, 0) with no captured row the
+    /// row was absent at capture: it is created with the target status only if
+    /// it is still absent (INSERT OR IGNORE), so a row inserted meanwhile is
+    /// never overwritten.
+    /// </summary>
+    public async Task<bool> UpdatePlaylistWatchTrackStatusIfUnchangedAsync(
+        string source,
+        string sourceId,
+        string trackSourceId,
+        string status,
+        string? expectedStatus,
+        string? expectedUpdatedAtUtc,
+        long expectedVersion,
+        CancellationToken cancellationToken = default)
+    {
+        if (!TryNormalizePlaylistWatchKey(source, sourceId, out var normalizedSource, out var normalizedSourceId))
+        {
+            return false;
+        }
+
+        await using var connection = await OpenConnectionAsync(cancellationToken);
+        if (expectedStatus is not null || expectedUpdatedAtUtc is not null)
+        {
+            const string updateSql = @"
+UPDATE playlist_watch_track
+SET status = CASE
+        WHEN local_track_id IS NOT NULL
+             AND lower(COALESCE(identity_status, '')) <> 'review'
+             AND lower(@status) <> 'review'
+          THEN 'completed'
+        ELSE @status
+    END,
+    updated_at = strftime('%Y-%m-%d %H:%M:%f', 'now'),
+    version = version + 1,
+    unavailable_reason = CASE WHEN @status = 'unavailable' THEN unavailable_reason ELSE NULL END,
+    unavailable_since_utc = CASE WHEN @status = 'unavailable' THEN unavailable_since_utc ELSE NULL END,
+    unavailable_last_checked_utc = CASE WHEN @status = 'unavailable' THEN unavailable_last_checked_utc ELSE NULL END,
+    unavailable_next_retry_utc = CASE WHEN @status = 'unavailable' THEN unavailable_next_retry_utc ELSE NULL END,
+    unavailable_settings_fingerprint = CASE WHEN @status = 'unavailable' THEN unavailable_settings_fingerprint ELSE NULL END
+WHERE source = @source AND source_id = @sourceId AND track_source_id = @trackSourceId
+  AND COALESCE(status, '') = COALESCE(@expectedStatus, '')
+  AND COALESCE(updated_at, '') = COALESCE(@expectedUpdatedAtUtc, '')
+  AND version = @expectedVersion;";
+            await using var updateCommand = new SqliteCommand(updateSql, connection);
+            updateCommand.Parameters.AddWithValue("status", status);
+            updateCommand.Parameters.AddWithValue(SourceField, normalizedSource);
+            updateCommand.Parameters.AddWithValue(SourceIdField, normalizedSourceId);
+            updateCommand.Parameters.AddWithValue("trackSourceId", trackSourceId);
+            updateCommand.Parameters.AddWithValue("expectedStatus", (object?)expectedStatus ?? DBNull.Value);
+            updateCommand.Parameters.AddWithValue("expectedUpdatedAtUtc", (object?)expectedUpdatedAtUtc ?? DBNull.Value);
+            updateCommand.Parameters.AddWithValue("expectedVersion", expectedVersion);
+            return await updateCommand.ExecuteNonQueryAsync(cancellationToken) > 0;
+        }
+
+        const string insertSql = @"
+INSERT OR IGNORE INTO playlist_watch_track (source, source_id, track_source_id, status, updated_at, version)
+VALUES (@source, @sourceId, @trackSourceId, @status, strftime('%Y-%m-%d %H:%M:%f', 'now'), 1);";
+        await using var insertCommand = new SqliteCommand(insertSql, connection);
+        insertCommand.Parameters.AddWithValue(SourceField, normalizedSource);
+        insertCommand.Parameters.AddWithValue(SourceIdField, normalizedSourceId);
+        insertCommand.Parameters.AddWithValue("trackSourceId", trackSourceId);
+        insertCommand.Parameters.AddWithValue("status", status);
+        return await insertCommand.ExecuteNonQueryAsync(cancellationToken) > 0;
     }
 
     public async Task<bool> MarkPlaylistWatchTrackUnavailableAsync(
@@ -14947,7 +15120,8 @@ INSERT OR IGNORE INTO playlist_watch_track (
     unavailable_since_utc,
     unavailable_last_checked_utc,
     unavailable_next_retry_utc,
-    unavailable_settings_fingerprint)
+    unavailable_settings_fingerprint,
+    version)
 VALUES (
     @source,
     @sourceId,
@@ -14959,7 +15133,8 @@ VALUES (
     @now,
     @now,
     @nextRecheckUtc,
-    @settingsFingerprint);";
+    @settingsFingerprint,
+    1);";
         await using (var insertCommand = new SqliteCommand(insertSql, connection))
         {
             insertCommand.Parameters.AddWithValue(SourceField, normalizedSource);
@@ -14977,6 +15152,7 @@ VALUES (
 UPDATE playlist_watch_track
 SET status = 'unavailable',
     updated_at = @now,
+    version = version + 1,
     unavailable_reason = @reason,
     unavailable_since_utc = COALESCE(unavailable_since_utc, @now),
     unavailable_last_checked_utc = @now,
@@ -14997,6 +15173,7 @@ WHERE source = @source AND source_id = @sourceId AND track_source_id = @trackSou
 UPDATE playlist_watch_track
 SET status = 'unavailable',
     updated_at = @now,
+    version = version + 1,
     unavailable_reason = @reason,
     unavailable_since_utc = COALESCE(unavailable_since_utc, @now),
     unavailable_last_checked_utc = @now,
@@ -15040,7 +15217,8 @@ SET status='pending',
     unavailable_last_checked_utc=NULL,
     unavailable_next_retry_utc=NULL,
     unavailable_settings_fingerprint=NULL,
-    updated_at=CURRENT_TIMESTAMP
+    updated_at=strftime('%Y-%m-%d %H:%M:%f', 'now'),
+    version=version + 1
 WHERE source=@source
   AND source_id=@sourceId
   AND lower(status)='unavailable'

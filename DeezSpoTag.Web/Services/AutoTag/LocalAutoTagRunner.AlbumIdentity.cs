@@ -252,6 +252,16 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
             }
 
             var filePath = plan.Files[fileIndex];
+            // A file whose snapshot preparation failed is blocked for the whole
+            // job: no album reconciliation or provider-identity write may touch
+            // it, even when an album context was established before the failure
+            // (manual enrichment resolves contexts before capture runs).
+            if (plan.GenreIntelligencePreparationFailures.ContainsKey(fileIndex))
+            {
+                logCallback($"{AutoTagProtocol.LogMarker} skipped album-identity reconcile for snapshot-blocked file {filePath}");
+                continue;
+            }
+
             if (ShouldSkipAlbumIdentityFile(plan.ReviewedFiles, filePath))
             {
                 logCallback($"{AutoTagProtocol.LogMarker} skipped album-identity reconcile for missing or reviewed file {filePath}");

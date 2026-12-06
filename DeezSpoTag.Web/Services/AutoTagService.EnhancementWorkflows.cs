@@ -2285,7 +2285,17 @@ public partial class AutoTagService
             var context = BuildEnhancementBatchContext(batchFiles, batchFiles, enabledFolders);
             if (context.FilesByFolder.Count > 0)
             {
-                await _knownFileIngestionService.IngestAndVerifyAsync(context.FilesByFolder, cancellationToken);
+                var ingestion = await _knownFileIngestionService.IngestAndVerifyAsync(context.FilesByFolder, cancellationToken);
+                if (!ingestion.IsComplete)
+                {
+                    // Auxiliary ingestion for sidecar identity resolution: log the
+                    // distinction instead of discarding it silently. Retention is
+                    // the outbox reconciliation sweep on its next pass.
+                    _logger.LogWarning(
+                        "Enhancement batch ingestion incomplete before sidecar resolution (missing={MissingCount}, housekeepingIncomplete={HousekeepingIncomplete}).",
+                        ingestion.MissingFilePaths.Count,
+                        ingestion.HousekeepingIncomplete);
+                }
             }
 
             return context.CurrentFiles

@@ -6685,7 +6685,18 @@ async function retryTask(taskId) {
         resetQueueProgressCache(taskId);
         resetQueueProgressCache(updatedId);
         scheduleRenderTasks();
-        await loadQueueFromServer({ force: true });
+
+        // The retry is already durably accepted. A queue refresh failure is a display
+        // problem, not a rejected action: never restore Failed or claim Retry failed.
+        // A successful reload reconciles from authoritative queue state; if the item has
+        // already advanced beyond queued, the server response wins over this local value.
+        // The loader reports failure via its result (quiet: no generic load-error
+        // toast from inside the loader), so this branch actually executes.
+        const refreshed = await loadQueueFromServer({ force: true, quiet: true });
+        if (!refreshed) {
+            console.warn(`Retry accepted for ${taskId}; queue refresh failed.`);
+            window.DeezSpoTag?.showNotification?.('Retry accepted; queue refresh will resume automatically.', 'warning');
+        }
     } catch (error) {
         target.status = previousStatus || 'failed';
         target.error = previousError || target.error || null;
@@ -6813,9 +6824,12 @@ async function cancelTask(taskId) {
 
 async function loadQueueFromServer(options) {
     const force = options?.force === true;
+    const quiet = options?.quiet === true;
     if (queuePollInFlight) {
         queuePollRefreshPending ||= force;
-        return;
+        // A refresh is already scheduled (the pending microtask reloads), so
+        // quiet callers must not report a failure for this coalesced call.
+        return true;
     }
     const requestSequence = ++queueLoadRequestSequence;
     queuePollInFlight = true;
@@ -6856,7 +6870,8 @@ async function loadQueueFromServer(options) {
         const existingById = new Map(tasks.map(task => [task.taskId, task]));
 
         if (requestSequence !== queueLoadRequestSequence) {
-            return;
+            // Superseded by a newer load that will reconcile; not a failure.
+            return true;
         }
 
         queueOrder.forEach(uuid => {
@@ -6885,9 +6900,13 @@ async function loadQueueFromServer(options) {
             queueState = deriveQueueState(tasks);
             updateQueueButtons();
         }
+        return true;
     } catch (error) {
         console.error('Failed to load queue:', error);
-        showDownloadActionError(error?.message, 'Failed to load the download queue.');
+        if (!quiet) {
+            showDownloadActionError(error?.message, 'Failed to load the download queue.');
+        }
+        return false;
     } finally {
         queuePollInFlight = false;
         if (queuePollRefreshPending) {

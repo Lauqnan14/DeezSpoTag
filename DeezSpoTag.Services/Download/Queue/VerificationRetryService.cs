@@ -13,6 +13,9 @@ namespace DeezSpoTag.Services.Download.Queue;
 /// </summary>
 public sealed class VerificationRetryService
 {
+    /// <summary>Distinguishes a clean zero-release sweep from a sweep that failed mid-recovery.</summary>
+    public sealed record RecoveryOutcome(int Released, bool Failed);
+
     private readonly SemaphoreSlim _releaseGate = new(1, 1);
     private readonly DownloadQueueRepository _queueRepository;
     private readonly PublicApiSessionVerificationStore _verificationStore;
@@ -118,9 +121,15 @@ public sealed class VerificationRetryService
     public async Task<int> OnSessionsVerifiedAsync(IEnumerable<string> slugs,
         Func<string, DateTimeOffset, IReadOnlyCollection<string>, CancellationToken, Task<bool>> releaseItemAsync,
         CancellationToken cancellationToken = default)
+        => (await OnSessionsVerifiedDetailedAsync(slugs, releaseItemAsync, cancellationToken)
+            .ConfigureAwait(false)).Released;
+
+    public async Task<RecoveryOutcome> OnSessionsVerifiedDetailedAsync(IEnumerable<string> slugs,
+        Func<string, DateTimeOffset, IReadOnlyCollection<string>, CancellationToken, Task<bool>> releaseItemAsync,
+        CancellationToken cancellationToken = default)
     {
         var providers = slugs.Where(slug => PublicApiSessionVerificationStore.TryNormalizeSlug(slug, out _)).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
-        if (providers.Length == 0) return 0;
+        if (providers.Length == 0) return new RecoveryOutcome(0, false);
         await _releaseGate.WaitAsync(cancellationToken);
         try
         {
@@ -133,6 +142,11 @@ public sealed class VerificationRetryService
 
     public async Task<int> RecoverPendingAsync(Func<string, DateTimeOffset, IReadOnlyCollection<string>, CancellationToken, Task<bool>> releaseItemAsync,
         CancellationToken cancellationToken = default)
+        => (await RecoverPendingDetailedAsync(releaseItemAsync, cancellationToken)
+            .ConfigureAwait(false)).Released;
+
+    public async Task<RecoveryOutcome> RecoverPendingDetailedAsync(Func<string, DateTimeOffset, IReadOnlyCollection<string>, CancellationToken, Task<bool>> releaseItemAsync,
+        CancellationToken cancellationToken = default)
     {
         await _releaseGate.WaitAsync(cancellationToken);
         try
@@ -141,27 +155,31 @@ public sealed class VerificationRetryService
             // its own epoch, and an item is eligible only for a provider actually in its saved
             // plan. Verifying Amazon must not reopen a Tidal-only item.
             var released = 0;
+            var releaseFailed = false;
             foreach (var provider in PublicApiSessionVerificationStore.PublicApiSlugs)
             {
                 var verifiedAt = _verificationStore.GetLastVerifiedAtUtc(provider);
                 if (!verifiedAt.HasValue) continue;
-                released += await ReleaseFailedAsync(verifiedAt.Value, new[] { provider }, releaseItemAsync,
+                var outcome = await ReleaseFailedAsync(verifiedAt.Value, new[] { provider }, releaseItemAsync,
                     initialSweep: false, cancellationToken);
+                released += outcome.Released;
+                releaseFailed |= outcome.Failed;
             }
 
-            return released;
+            return new RecoveryOutcome(released, releaseFailed);
         }
         finally { _releaseGate.Release(); }
     }
 
-    private async Task<int> ReleaseFailedAsync(DateTimeOffset verifiedAt, IReadOnlyCollection<string> relevantProviders,
+    private async Task<RecoveryOutcome> ReleaseFailedAsync(DateTimeOffset verifiedAt, IReadOnlyCollection<string> relevantProviders,
         Func<string, DateTimeOffset, IReadOnlyCollection<string>, CancellationToken, Task<bool>> releaseItemAsync,
         bool initialSweep, CancellationToken cancellationToken)
     {
-        var failed = await _queueRepository.GetFailedForVerificationRetryAsync(!initialSweep, verifiedAt, cancellationToken);
+        var failedItems = await _queueRepository.GetFailedForVerificationRetryAsync(!initialSweep, verifiedAt, cancellationToken);
         var waiting = await _queueRepository.GetWaitingForVerificationRetryAsync(verifiedAt, cancellationToken);
-        var candidates = failed.Concat(waiting).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        var candidates = failedItems.Concat(waiting).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
         var released = 0;
+        var releaseFailed = false;
         foreach (var uuid in candidates)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -170,14 +188,14 @@ public sealed class VerificationRetryService
                 continue;
             }
 
-            if (await TryReleaseItemAsync(uuid, verifiedAt, relevantProviders, releaseItemAsync, cancellationToken))
-            {
-                released++;
-            }
+            var (accepted, error) = await TryReleaseItemAsync(uuid, verifiedAt, relevantProviders, releaseItemAsync, cancellationToken);
+            if (accepted) released++;
+            if (error is not null) releaseFailed = true;
         }
-        if (initialSweep && failed.Count > 0 && released == failed.Count) MarkInitialSweepCompleted();
+        if (initialSweep && failedItems.Count > 0 && released == failedItems.Count) MarkInitialSweepCompleted();
         if (released > 0) _activityLog.Info($"Verification retry released {released} item(s).");
-        return released;
+        if (releaseFailed) _activityLog.Warn("Verification retry sweep completed with release failures; a later sweep will resume from the persisted verification epoch.");
+        return new RecoveryOutcome(released, releaseFailed);
     }
 
     private async Task<bool> ShouldReleaseItemAsync(
@@ -254,7 +272,7 @@ public sealed class VerificationRetryService
         return false;
     }
 
-    private async Task<bool> TryReleaseItemAsync(
+    private async Task<(bool Accepted, Exception? Error)> TryReleaseItemAsync(
         string uuid,
         DateTimeOffset verifiedAt,
         IReadOnlyCollection<string> relevantProviders,
@@ -265,7 +283,7 @@ public sealed class VerificationRetryService
         {
             // The callback consumes the epoch in the same guarded transition that requeues the
             // row, carrying the exact verified-provider context that made the row eligible.
-            return await releaseItemAsync(uuid, verifiedAt, relevantProviders, cancellationToken);
+            return (await releaseItemAsync(uuid, verifiedAt, relevantProviders, cancellationToken), null);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -273,7 +291,7 @@ public sealed class VerificationRetryService
             {
                 _logger.LogWarning(ex, "Verification recovery failed for {QueueUuid}.", DeezSpoTag.Core.Security.LogSanitizer.OneLine(uuid));
             }
-            return false;
+            return (false, ex);
         }
     }
 }

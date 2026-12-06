@@ -12,6 +12,41 @@ namespace DeezSpoTag.Tests;
 public sealed class PublishingWorkflowGuardrailTest
 {
     [Fact]
+    public void ReadmeBadges_UseLiveProjectMetricsAndConsistentStyle()
+    {
+        var readme = File.ReadAllText(Path.Join(ResolveSrcRoot(), "README.md"));
+        var badges = System.Text.RegularExpressions.Regex.Matches(readme,
+                "<img src=\"(https://[^\"]+)\" alt=\"([^\"]+)\"")
+            .Cast<System.Text.RegularExpressions.Match>().ToList();
+        Assert.NotEmpty(badges);
+        foreach (var badge in badges)
+        {
+            var url = new Uri(badge.Groups[1].Value);
+            if (url.Host == "img.shields.io")
+                Assert.Contains("style=flat", url.Query, StringComparison.Ordinal);
+            Assert.DoesNotContain("style=for-the-badge", url.Query, StringComparison.Ordinal);
+            Assert.DoesNotContain("/endpoint", url.AbsolutePath, StringComparison.Ordinal);
+        }
+        var release = new Uri(Assert.Single(badges, item => item.Groups[2].Value == "Release").Groups[1].Value);
+        Assert.Equal("/github/v/release/Lauqnan14/DeezSpoTag", release.AbsolutePath);
+        Assert.Contains("include_prereleases", release.Query, StringComparison.Ordinal);
+        var build = new Uri(Assert.Single(badges, item => item.Groups[2].Value == "Build").Groups[1].Value);
+        Assert.Equal("/github/actions/workflow/status/Lauqnan14/DeezSpoTag/docker-publish.yml", build.AbsolutePath);
+        Assert.Contains("branch=main", build.Query, StringComparison.Ordinal);
+        var size = new Uri(Assert.Single(badges, item => item.Groups[2].Value == "Image size").Groups[1].Value);
+        Assert.Equal("ghcr-badge.egpl.dev", size.Host);
+        Assert.Equal("/lauqnan14/deezspotag/size", size.AbsolutePath);
+        Assert.Contains("tag=prerelease", size.Query, StringComparison.Ordinal);
+        var pulls = new Uri(Assert.Single(badges, item => item.Groups[2].Value == "Image pulls").Groups[1].Value);
+        Assert.Equal("/badge/dynamic/json", pulls.AbsolutePath);
+        var decodedQuery = Uri.UnescapeDataString(pulls.Query);
+        Assert.Contains("url=https://ghcr-badge.elias.eu.org/api/Lauqnan14/DeezSpoTag/deezspotag", decodedQuery, StringComparison.Ordinal);
+        Assert.Contains("query=$.downloadCount", decodedQuery, StringComparison.Ordinal);
+        Assert.DoesNotContain(badges, item => item.Groups[2].Value.Contains("Stars", StringComparison.Ordinal));
+        Assert.DoesNotContain("clone-badge.json", readme, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void VibeWorkerSmoke_UsesAudioLongEnoughForMaestAndRetainsModelAssertions()
     {
         var smoke = File.ReadAllText(Path.Join(ResolveSrcRoot(), "scripts", "docker-parity-smoke.sh"));
@@ -414,6 +449,12 @@ public sealed class PublishingWorkflowGuardrailTest
     [InlineData("DeezSpoTag.Web/Services/AutoTag/ShazamMatcher.cs", new[] { "EnhancementFingerprintRecoveryGuardrailTest", "ShazamTrackIdentityTest", "ShazamMatcherPrivateHelpersTest", "AutoTagConsistencyLifecycleTest" })]
     [InlineData("DeezSpoTag.Web/Services/AutoTag/LocalAutoTagRunner.Shazam.cs", new[] { "EnhancementFingerprintRecoveryGuardrailTest", "ShazamRecognitionReliabilityTest", "ShazamTrackIdentityTest", "AutoTagConsistencyLifecycleTest" })]
     [InlineData("DeezSpoTag.Web/Services/ShazamRecognitionService.cs", new[] { "ShazamRecognitionReliabilityTest", "ShazamTrackIdentityTest", "PreTagAlbumOrganizationBoundaryTest" })]
+    [InlineData("DeezSpoTag.Services/Download/Shared/DeezSpoTagApp.cs", new[] { "DownloadQueueEnqueueHelperTest", "DownloadCancellationRegistryTest", "ManualUnavailableRetryLifecycleTest", "ActivitiesControllerContractTest" })]
+    [InlineData("DeezSpoTag.Services/Download/Queue/VerificationRetryService.cs", new[] { "VerificationRetryServiceTest", "DownloadOrchestrationPendingMutationTest", "PublicApiVerificationStartTest" })]
+    [InlineData("DeezSpoTag.Web/Services/PublicApiVerificationStart.cs", new[] { "PublicApiVerificationStartTest", "ZarzPublicApiParityTest" })]
+    [InlineData("DeezSpoTag.Web/Services/DownloadOrchestrationService.cs", new[] { "DownloadOrchestrationPendingMutationTest", "VerificationRetryServiceTest", "DownloadWorkloadWindowTest" })]
+    [InlineData("DeezSpoTag.Web/Services/KnownLibraryFileIngestionService.cs", new[] { "DownloadOrchestrationPendingMutationTest", "LibraryScanTriggerGuardrailTest" })]
+    [InlineData("DeezSpoTag.Web/Services/KnownLibraryFilePathSet.cs", new[] { "DownloadOrchestrationPendingMutationTest", "LibraryScanTriggerGuardrailTest" })]
     public async Task AppendixAChangedPaths_SelectTheirMappedBehavioralRegressions(string sourcePath, string[] expectedTests)
     {
         using var fixture = await GuardrailFixture.CreateAsync();

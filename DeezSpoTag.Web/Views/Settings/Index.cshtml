@@ -2218,7 +2218,7 @@
                             <input type="password" id="notificationOpenWaApiKey" autocomplete="off">
                         </div>
                     </div>
-                    <button type="button" class="action-btn action-btn-sm" id="notificationRemoveOpenWaKey">Remove saved API key</button>
+                    <button type="button" class="action-btn action-btn-sm" id="notificationDisconnectOpenWa">Disconnect OpenWA</button>
                 </div>
                 <div class="notification-section-label">Quiet hours<span class="settings-tooltip-icon" title="In-app alerts remain active. Outbound messages wait until quiet hours end. Session warnings clear automatically after successful verification." aria-label="In-app alerts remain active. Outbound messages wait until quiet hours end. Session warnings clear automatically after successful verification." tabindex="0"><i class="fas fa-question-circle" aria-hidden="true"></i></span></div>
                 <label class="checkbox-group"><input type="checkbox" id="notificationQuietEnabled"><span>Hold outbound notifications during quiet hours</span></label>
@@ -4412,7 +4412,7 @@ async function initNotificationPreferences() {
     });
     const openWaChatId = document.getElementById('notificationOpenWaChatId');
     const openWaApiKey = document.getElementById('notificationOpenWaApiKey');
-    const removeOpenWaKey = document.getElementById('notificationRemoveOpenWaKey');
+    const disconnectOpenWa = document.getElementById('notificationDisconnectOpenWa');
     if (!container) {
         return;
     }
@@ -4475,7 +4475,7 @@ async function initNotificationPreferences() {
         openWaApiKey.value = '';
         openWaChatId.placeholder = payload?.hasOpenWaChatId ? 'Saved — leave blank to keep' : '';
         openWaApiKey.placeholder = payload?.hasOpenWaApiKey ? 'Saved — leave blank to keep' : '';
-        removeOpenWaKey.disabled = !payload?.hasOpenWaApiKey;
+        disconnectOpenWa.disabled = !(payload?.hasOpenWaApiKey || payload?.hasOpenWaChatId || payload?.openWaBaseUrl || payload?.openWaSessionId);
         if (webhookUrl) {
             const defaultPlaceholder = selectedProvider() === 'apprise'
                 ? 'http://host:8180/notify/deezspotag'
@@ -4553,35 +4553,40 @@ async function initNotificationPreferences() {
         });
     }
 
-    removeOpenWaKey?.addEventListener('click', async () => {
+    disconnectOpenWa?.addEventListener('click', async () => {
         if (!window.DeezSpoTag?.ui?.confirm) {
             showToast('App dialog system is unavailable.', 'error');
             return;
         }
-        const confirmed = await window.DeezSpoTag.ui.confirm('Remove the saved OpenWA API key? Outstanding deliveries using this key will be cancelled.', {
-            title: 'Remove OpenWA API Key',
-            okText: 'Remove',
+        const confirmed = await window.DeezSpoTag.ui.confirm('Disconnect OpenWA? The saved URL, session ID, chat ID and API key will be cleared. Outstanding deliveries using this connection will be cancelled.', {
+            title: 'Disconnect OpenWA',
+            okText: 'Disconnect',
             cancelText: 'Cancel'
         });
         if (!confirmed) return;
 
-        removeOpenWaKey.disabled = true;
+        disconnectOpenWa.disabled = true;
         try {
             const headers = {};
             const csrf = document.querySelector('meta[name="deezspotag-csrf-token"]')?.getAttribute('content')?.trim();
             if (csrf) headers['X-CSRF-TOKEN'] = csrf;
-            const response = await fetch('/api/notifications/preferences/openwa/remove-key', {
+            const response = await fetch('/api/notifications/preferences/openwa/disconnect', {
                 method: 'POST', headers, credentials: 'same-origin'
             });
             if (!response.ok) {
-                throw new Error((await response.json().catch(() => null))?.error || 'Could not remove the key.');
+                throw new Error((await response.json().catch(() => null))?.error || 'Could not disconnect OpenWA.');
             }
+            openWaBaseUrl.value = '';
+            openWaSessionId.value = '';
+            setOpenWaSessionVisible(false);
+            openWaChatId.value = '';
+            openWaChatId.placeholder = '';
             openWaApiKey.value = '';
             openWaApiKey.placeholder = '';
-            showToast('Saved OpenWA API key removed.', 'success');
+            showToast('OpenWA disconnected.', 'success');
         } catch (error) {
-            removeOpenWaKey.disabled = false;
-            showToast(error?.message || 'Could not remove the key.', 'error');
+            disconnectOpenWa.disabled = false;
+            showToast(error?.message || 'Could not disconnect OpenWA.', 'error');
         }
     });
 

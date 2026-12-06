@@ -10,13 +10,17 @@ using System.Threading;
 using System.Threading.Tasks;
 using System.Xml.Linq;
 using DeezSpoTag.Core.Utils;
+using DeezSpoTag.Services.Download.SoundCloud;
 using DeezSpoTag.Services.Genre;
 using DeezSpoTag.Services.Library;
 using DeezSpoTag.Web.Services;
 using DeezSpoTag.Web.Services.AutoTag;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.Extensions.FileProviders;
 using Xunit;
 
 namespace DeezSpoTag.Tests;
@@ -750,7 +754,7 @@ public sealed class GenreIntelligenceAutoTagTest
 
         var outcome = await runner.RunAsync(
             new AutoTagRunRequest("job", directory, configPath, onStatus, onLog,
-                (_, _) => Task.CompletedTask, new AutoTagResumeCursor(0, 0, 1, 1)),
+                (_, _) => Task.CompletedTask, null),
             CancellationToken.None);
 
         if (capture is not null)
@@ -1366,20 +1370,18 @@ public sealed class GenreIntelligenceAutoTagTest
                 var plan = tuple.GetType().GetField("Item1")!.GetValue(tuple)!;
                 var contextType = typeof(LocalAutoTagRunner).GetNestedType("AutoTagFileRunContext", BindingFlags.NonPublic)!;
 
-                // A future first-platform file that was never modified may still
-                // establish its own snapshot after a resume.
-                var futurePath = Path.Combine(directory, "future.flac");
-                File.Copy(path, futurePath);
+                // Capture for this file itself on a fresh context establishes its
+                // genuine snapshot, which the resumed main run below then reuses.
+                // (A resumed run without its own snapshot or other per-file
+                // evidence must not capture — cursor position is not evidence.)
                 var future = Activator.CreateInstance(contextType)!;
                 contextType.GetProperty("Plan")!.SetValue(future, plan);
-                contextType.GetProperty("File")!.SetValue(future, futurePath);
+                contextType.GetProperty("File")!.SetValue(future, path);
                 contextType.GetProperty("PlatformIndex")!.SetValue(future, 0);
-                plan.GetType().GetProperty("IsResumedRun")!.SetValue(plan, true);
                 var capture = typeof(LocalAutoTagRunner).GetMethod("CapturePreAutoTagSemanticSnapshotAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
                 await (Task)capture.Invoke(runner, [future])!;
-                var pre = await store.GetSnapshotAsync("job", futurePath, GenreSnapshotStage.PreAutoTag);
+                var pre = await store.GetSnapshotAsync("job", path, GenreSnapshotStage.PreAutoTag);
                 Assert.Contains(pre!.Observations, item => item.RawValue == "My Personal Genre" && item.InputField == PersonalGenreTaxonKind.Genre);
-                File.Delete(futurePath);
 
                 if (breakSnapshot)
                 {
@@ -1444,6 +1446,1232 @@ public sealed class GenreIntelligenceAutoTagTest
     }
 
     /// <summary>
+    /// Builds the real runner over a real (temporary) library database, with the
+    /// SoundCloud matcher stubbed at its client seam so a provider pass writes
+    /// <paramref name="providerGenre"/> offline through the real writer.
+    /// </summary>
+    private static (IConfiguration Configuration, PersonalGenreStore Store, ServiceProvider Services, LocalAutoTagRunner Runner)
+        BuildCheckpointHarness(string directory, string providerGenre)
+    {
+        var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["ConnectionStrings:Library"] = "Data Source=" + Path.Combine(directory, "library.db")
+        }).Build();
+        var store = new PersonalGenreStore(configuration);
+        var services = new ServiceCollection().AddSingleton<IConfiguration>(configuration).AddLogging()
+            .AddSingleton(store).AddSingleton<LibraryRepository>().AddSingleton<PersonalGenreService>().BuildServiceProvider();
+        var collaborators = (LocalAutoTagRunner.LocalAutoTagRunnerCollaborators)Activator.CreateInstance(typeof(LocalAutoTagRunner.LocalAutoTagRunnerCollaborators))!;
+        void Set(string name, object value) => collaborators.GetType().GetProperty(name)!.SetValue(collaborators, value);
+        Set("Logger", NullLogger<LocalAutoTagRunner>.Instance);
+        Set("ServiceScopeFactory", services.GetRequiredService<IServiceScopeFactory>());
+        Set("ShazamRecognitionService", new ShazamRecognitionService(null!, null!, NullLogger<ShazamRecognitionService>.Instance));
+        Set("SoundcloudMatcher", new SoundcloudMatcher(new CheckpointSoundCloudClient(providerGenre), NullLogger<SoundcloudMatcher>.Instance));
+        return (configuration, store, services, new LocalAutoTagRunner(collaborators));
+    }
+
+    private static async Task<string> WriteCheckpointRunConfigAsync(
+        string directory, string path, string[] platforms, bool batched)
+    {
+        var configPath = Path.Combine(directory, "checkpoint-config.json");
+        await File.WriteAllTextAsync(configPath, JsonSerializer.Serialize(new
+        {
+            platforms,
+            tags = new[] { "genre" },
+            overwrite = true,
+            overwriteTags = new[] { "genre" },
+            mergeGenres = false,
+            targetFiles = new[] { path },
+            enableShazam = false,
+            parseFilename = false,
+            libraryWideEnhancementBatchSize = batched ? 1 : 0,
+            genreIntelligence = new { enabled = true }
+        }));
+        return configPath;
+    }
+
+    private static void SeedCheckpointFile(string path)
+    {
+        CreateSilentAudio(path);
+        using var file = TagLib.File.Create(path);
+        file.Tag.Title = "Example";
+        file.Tag.Performers = ["Example Artist"];
+        file.Tag.Album = "Album";
+        file.Tag.Genres = ["My Personal Genre", "Pop"];
+        file.Save();
+    }
+
+    /// <summary>
+    /// Takes a real SQLite write lock on the library database (BEGIN IMMEDIATE
+    /// plus a write), so snapshot persistence genuinely contends.
+    /// </summary>
+    private static async Task<SqliteConnection> BeginLibraryWriteLockAsync(string directory)
+    {
+        var connection = new SqliteConnection("Data Source=" + Path.Combine(directory, "library.db"));
+        await connection.OpenAsync();
+        await using (var begin = new SqliteCommand("BEGIN IMMEDIATE;", connection))
+        {
+            await begin.ExecuteNonQueryAsync();
+        }
+        await using (var write = new SqliteCommand(
+                         "UPDATE personal_genre_settings SET updated_at_utc = updated_at_utc WHERE id = 1;", connection))
+        {
+            await write.ExecuteNonQueryAsync();
+        }
+        return connection;
+    }
+
+    private static async Task ReleaseLibraryWriteLockAsync(SqliteConnection connection)
+    {
+        try
+        {
+            await using var commit = new SqliteCommand("COMMIT;", connection);
+            await commit.ExecuteNonQueryAsync();
+        }
+        finally
+        {
+            await connection.DisposeAsync();
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SnapshotPersistenceRecoversWhenLockReleasesWithinWindow(bool batched)
+    {
+        var directory = Path.Combine(Path.GetTempPath(), "genre-checkpoint-lock-" + Guid.NewGuid());
+        Directory.CreateDirectory(directory);
+        SqliteConnection? writeLock = null;
+        try
+        {
+            var path = Path.Combine(directory, "track.flac");
+            SeedCheckpointFile(path);
+            var (_, store, services, runner) = BuildCheckpointHarness(directory, "Pop");
+            await new LibraryDbService(
+                services.GetRequiredService<IConfiguration>(), NullLogger<LibraryDbService>.Instance).EnsureSchemaAsync();
+            // Materialise the genre schema (and its settings row) before locking.
+            _ = await store.GetSettingsAsync();
+            var configPath = await WriteCheckpointRunConfigAsync(directory, path, ["soundcloud"], batched);
+
+            var statuses = new List<TaggingStatusWrap>();
+            var batches = 0;
+            writeLock = await BeginLibraryWriteLockAsync(directory);
+            var run = runner.RunAsync(
+                new AutoTagRunRequest("job", directory, configPath, statuses.Add, _ => { },
+                    (_, _) => { batches++; return Task.CompletedTask; }, null),
+                CancellationToken.None);
+            // Hold the write lock into the snapshot persistence, then release it
+            // well inside the bounded recovery window.
+            await Task.Delay(1500);
+            await ReleaseLibraryWriteLockAsync(writeLock);
+            writeLock = null;
+            var result = await run;
+            Assert.True(result.Success, result.Error);
+            if (batched)
+            {
+                Assert.Equal(1, batches);
+            }
+
+            // No error was reported for the file at any platform.
+            Assert.DoesNotContain(statuses, status => status.Status?.Status == "error");
+
+            // The provider wrote, and the terminal stage cleaned up exactly once
+            // from the tags the provider left, while the user's own personal
+            // value (only ever recorded in the pre-AutoTag snapshot) came back.
+            using (var tagged = TagLib.File.Create(path))
+            {
+                Assert.Contains("Pop", tagged.Tag.Genres);
+                Assert.Contains("My Personal Genre", tagged.Tag.Genres);
+            }
+
+            var terminal = Assert.Single(statuses, status =>
+                status.Platform == "genre-intelligence" && status.Status?.Status == "tagged");
+            Assert.Equal("genre_intelligence_written", terminal.Status!.Outcome);
+            var pre = await store.GetSnapshotAsync("job", path, GenreSnapshotStage.PreAutoTag);
+            Assert.Contains(pre!.Observations, item => item.RawValue == "My Personal Genre");
+            var post = await store.GetSnapshotAsync("job", path, GenreSnapshotStage.PostAutoTag);
+            Assert.Contains(post!.Observations, item => item.RawValue == "Pop");
+            Assert.DoesNotContain(post.Observations, item => item.RawValue == "My Personal Genre");
+
+            // Reopened persistence: a brand-new store and runner over the same
+            // database find the original snapshot untouched (never overwritten
+            // with post-provider values).
+            services.Dispose();
+            var (_, reopenedStore, reopenedServices, reopenedRunner) = BuildCheckpointHarness(directory, "Pop");
+            using (reopenedServices)
+            {
+                var reopenedPre = await reopenedStore.GetSnapshotAsync("job", path, GenreSnapshotStage.PreAutoTag);
+                Assert.Equal(pre.Observations.Select(item => item.RawValue),
+                    reopenedPre!.Observations.Select(item => item.RawValue));
+                var rerun = await reopenedRunner.RunAsync(
+                    new AutoTagRunRequest("job", directory, configPath, _ => { }, _ => { },
+                        (_, _) => Task.CompletedTask, new AutoTagResumeCursor(0, 0, 2, 1)),
+                    CancellationToken.None);
+                Assert.True(rerun.Success, rerun.Error);
+                var afterRerun = await reopenedStore.GetSnapshotAsync("job", path, GenreSnapshotStage.PreAutoTag);
+                Assert.Equal(pre.Observations.Select(item => item.RawValue),
+                    afterRerun!.Observations.Select(item => item.RawValue));
+            }
+        }
+        finally
+        {
+            if (writeLock is not null)
+            {
+                await ReleaseLibraryWriteLockAsync(writeLock);
+            }
+            SqliteConnection.ClearAllPools();
+            Directory.Delete(directory, true);
+        }
+    }
+
+    [Fact]
+    public async Task SnapshotContentionBeyondWindowBlocksProvidersOnceAndResumeRecovers()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), "genre-checkpoint-busy-" + Guid.NewGuid());
+        Directory.CreateDirectory(directory);
+        var previousWindow = LocalAutoTagRunner.GenreIntelligenceCheckpointRetryWindow;
+        SqliteConnection? writeLock = null;
+        try
+        {
+            LocalAutoTagRunner.GenreIntelligenceCheckpointRetryWindow = TimeSpan.FromMilliseconds(1200);
+            var path = Path.Combine(directory, "track.flac");
+            SeedCheckpointFile(path);
+            var (_, store, services, runner) = BuildCheckpointHarness(directory, "Pop");
+            using (services)
+            {
+                await new LibraryDbService(
+                    services.GetRequiredService<IConfiguration>(), NullLogger<LibraryDbService>.Instance).EnsureSchemaAsync();
+                _ = await store.GetSettingsAsync();
+                var configPath = await WriteCheckpointRunConfigAsync(directory, path, ["soundcloud", "lastfm"], batched: false);
+
+                var statuses = new List<TaggingStatusWrap>();
+                writeLock = await BeginLibraryWriteLockAsync(directory);
+                var result = await runner.RunAsync(
+                    new AutoTagRunRequest("job", directory, configPath, statuses.Add, _ => { },
+                        (_, _) => Task.CompletedTask, null),
+                    CancellationToken.None);
+                Assert.True(result.Success, result.Error);
+
+                // One accurate file-level preparation failure — not one per provider.
+                var failure = Assert.Single(statuses, status => status.Status?.Status == "error");
+                Assert.Equal("genre_intelligence_snapshot_busy", failure.Status!.Outcome);
+                Assert.Contains("locked", failure.Status.Message ?? string.Empty, StringComparison.OrdinalIgnoreCase);
+                Assert.DoesNotContain(statuses, status => status.Status?.Outcome == "provider_error");
+                Assert.DoesNotContain(statuses, status => status.Status?.Outcome == "genre_intelligence_checkpoint_error");
+
+                // Every blocked provider (and the terminal stage) was not attempted.
+                foreach (var platform in new[] { "lastfm", "genre-intelligence" })
+                {
+                    var blocked = Assert.Single(statuses, status => status.Platform == platform);
+                    Assert.Equal("skipped", blocked.Status!.Status);
+                    Assert.Equal("provider_not_attempted_genre_intelligence_preparation", blocked.Status.Outcome);
+                }
+
+                // No provider wrote, and nothing was recorded against the file:
+                // no snapshot, and no sticky marker for a transient lock.
+                using (var untouched = TagLib.File.Create(path))
+                {
+                    Assert.Equal(new[] { "My Personal Genre", "Pop" }, untouched.Tag.Genres);
+                }
+
+                await ReleaseLibraryWriteLockAsync(writeLock);
+                writeLock = null;
+                Assert.Null(await store.GetSnapshotAsync("job", path, GenreSnapshotStage.PreAutoTag));
+                // The lock was held for the whole first run, so even the
+                // retryable-contention record could not be written: no durable
+                // non-write evidence exists for this file.
+                Assert.Null(await store.GetAutoTagSnapshotMarkerAsync("job", path));
+
+                // A resumed run therefore cannot trust cursor position as
+                // evidence: without a snapshot or a durable non-write record it
+                // preserves the file and reports the uncertainty.
+                var resumeConfigPath = await WriteCheckpointRunConfigAsync(directory, path, ["soundcloud"], batched: false);
+                var resumeStatuses = new List<TaggingStatusWrap>();
+                var resumed = await runner.RunAsync(
+                    new AutoTagRunRequest("job", directory, resumeConfigPath, resumeStatuses.Add, _ => { },
+                        (_, _) => Task.CompletedTask, new AutoTagResumeCursor(0, 0, 2, 1)),
+                    CancellationToken.None);
+                Assert.True(resumed.Success, resumed.Error);
+                var ambiguous = Assert.Single(resumeStatuses, status => status.Status?.Status == "error");
+                Assert.Equal("genre_intelligence_snapshot_post_write_unsafe", ambiguous.Status!.Outcome);
+                Assert.Null(await store.GetSnapshotAsync("job", path, GenreSnapshotStage.PreAutoTag));
+                using (var untouched = TagLib.File.Create(path))
+                {
+                    Assert.Equal(new[] { "My Personal Genre", "Pop" }, untouched.Tag.Genres);
+                }
+
+                // A fresh run (no resume cursor) captures safely because the gate
+                // blocked every write in the earlier segments too: nothing was
+                // ever written to this file.
+                var freshStatuses = new List<TaggingStatusWrap>();
+                var fresh = await runner.RunAsync(
+                    new AutoTagRunRequest("job", directory, resumeConfigPath, freshStatuses.Add, _ => { },
+                        (_, _) => Task.CompletedTask, null),
+                    CancellationToken.None);
+                Assert.True(fresh.Success, fresh.Error);
+                Assert.DoesNotContain(freshStatuses, status => status.Status?.Status == "error");
+                using (var tagged = TagLib.File.Create(path))
+                {
+                    Assert.Contains("Pop", tagged.Tag.Genres);
+                    Assert.Contains("My Personal Genre", tagged.Tag.Genres);
+                }
+                var pre = await store.GetSnapshotAsync("job", path, GenreSnapshotStage.PreAutoTag);
+                Assert.Contains(pre!.Observations, item => item.RawValue == "My Personal Genre");
+            }
+        }
+        finally
+        {
+            LocalAutoTagRunner.GenreIntelligenceCheckpointRetryWindow = previousWindow;
+            if (writeLock is not null)
+            {
+                await ReleaseLibraryWriteLockAsync(writeLock);
+            }
+            SqliteConnection.ClearAllPools();
+            Directory.Delete(directory, true);
+        }
+    }
+
+    [Fact]
+    public async Task SnapshotContentionHonoursCancellationAndLeavesFileRetryable()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), "genre-checkpoint-cancel-" + Guid.NewGuid());
+        Directory.CreateDirectory(directory);
+        SqliteConnection? writeLock = null;
+        try
+        {
+            var path = Path.Combine(directory, "track.flac");
+            SeedCheckpointFile(path);
+            var (_, store, services, runner) = BuildCheckpointHarness(directory, "Pop");
+            using (services)
+            {
+                await new LibraryDbService(
+                    services.GetRequiredService<IConfiguration>(), NullLogger<LibraryDbService>.Instance).EnsureSchemaAsync();
+                _ = await store.GetSettingsAsync();
+                var configPath = await WriteCheckpointRunConfigAsync(directory, path, ["soundcloud"], batched: false);
+
+                writeLock = await BeginLibraryWriteLockAsync(directory);
+                using var cancellation = new CancellationTokenSource();
+                var run = runner.RunAsync(
+                    new AutoTagRunRequest("job", directory, configPath, _ => { }, _ => { },
+                        (_, _) => Task.CompletedTask, null),
+                    cancellation.Token);
+                await Task.Delay(600);
+                cancellation.Cancel();
+                var stopped = await run;
+                Assert.Equal(AutoTagRunOutcome.Stopped, stopped.Outcome);
+
+                await ReleaseLibraryWriteLockAsync(writeLock);
+                writeLock = null;
+
+                // Cancellation recorded nothing against the file.
+                Assert.Null(await store.GetSnapshotAsync("job", path, GenreSnapshotStage.PreAutoTag));
+                Assert.Null(await store.GetAutoTagSnapshotMarkerAsync("job", path));
+                using (var untouched = TagLib.File.Create(path))
+                {
+                    Assert.Equal(new[] { "My Personal Genre", "Pop" }, untouched.Tag.Genres);
+                }
+
+                var retried = await runner.RunAsync(
+                    new AutoTagRunRequest("job", directory, configPath, _ => { }, _ => { },
+                        (_, _) => Task.CompletedTask, null),
+                    CancellationToken.None);
+                Assert.True(retried.Success, retried.Error);
+                using (var tagged = TagLib.File.Create(path))
+                {
+                    Assert.Contains("My Personal Genre", tagged.Tag.Genres);
+                }
+            }
+        }
+        finally
+        {
+            if (writeLock is not null)
+            {
+                await ReleaseLibraryWriteLockAsync(writeLock);
+            }
+            SqliteConnection.ClearAllPools();
+            Directory.Delete(directory, true);
+        }
+    }
+
+    [Fact]
+    public async Task ResumeAfterRecordedWritesWithoutOriginalSnapshotBlocksWithoutReconstructing()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), "genre-checkpoint-postwrite-" + Guid.NewGuid());
+        Directory.CreateDirectory(directory);
+        try
+        {
+            var path = Path.Combine(directory, "track.flac");
+            SeedCheckpointFile(path);
+            var (_, store, services, runner) = BuildCheckpointHarness(directory, "Pop");
+            using (services)
+            {
+                await new LibraryDbService(
+                    services.GetRequiredService<IConfiguration>(), NullLogger<LibraryDbService>.Instance).EnsureSchemaAsync();
+                _ = await store.GetSettingsAsync();
+
+                // Simulate actual provider writes from an earlier segment whose
+                // original snapshot was never recorded: the file now holds the
+                // provider's value, and the recorded post-AutoTag snapshot is
+                // the per-file evidence of that write.
+                using (var file = TagLib.File.Create(path))
+                {
+                    file.Tag.Genres = ["Provider Genre"];
+                    file.Save();
+                }
+                var postWrite = PersonalGenreService.ReadFileSnapshot(path);
+                await store.SaveSnapshotAsync("job", path, GenreSnapshotStage.PostAutoTag, postWrite, null);
+                Assert.Null(await store.GetSnapshotAsync("job", path, GenreSnapshotStage.PreAutoTag));
+
+                var configPath = await WriteCheckpointRunConfigAsync(directory, path, ["soundcloud"], batched: false);
+                var statuses = new List<TaggingStatusWrap>();
+                var result = await runner.RunAsync(
+                    new AutoTagRunRequest("job", directory, configPath, statuses.Add, _ => { },
+                        (_, _) => Task.CompletedTask, new AutoTagResumeCursor(0, 0, 2, 1)),
+                    CancellationToken.None);
+                Assert.True(result.Success, result.Error);
+
+                var failure = Assert.Single(statuses, status => status.Status?.Status == "error");
+                Assert.Equal("genre_intelligence_snapshot_post_write_unsafe", failure.Status!.Outcome);
+                // Honest reporting: recorded writes, never a claim that values
+                // "have already been overwritten" inferred from a cursor.
+                Assert.DoesNotContain("already been overwritten", failure.Status.Message ?? string.Empty, StringComparison.OrdinalIgnoreCase);
+                var terminal = Assert.Single(statuses, status => status.Platform == "genre-intelligence");
+                Assert.Equal("provider_not_attempted_genre_intelligence_preparation", terminal.Status!.Outcome);
+
+                // Protection preserved: the altered tags are untouched, no
+                // "original" snapshot was fabricated from them, and the file
+                // stays blocked for this job.
+                using (var untouched = TagLib.File.Create(path))
+                {
+                    Assert.Equal(new[] { "Provider Genre" }, untouched.Tag.Genres);
+                }
+                Assert.Null(await store.GetSnapshotAsync("job", path, GenreSnapshotStage.PreAutoTag));
+                Assert.Equal("snapshot_post_write_unsafe", await store.GetAutoTagSnapshotMarkerAsync("job", path));
+            }
+        }
+        finally
+        {
+            SqliteConnection.ClearAllPools();
+            Directory.Delete(directory, true);
+        }
+    }
+
+    /// <summary>
+    /// Checkpoint harness variant for manual-enrichment runs: manual preparation
+    /// fingerprints through Shazam first, so the recognizer service is backed by
+    /// a fake ported script that always reports a clean no-match.
+    /// </summary>
+    private static (IConfiguration Configuration, PersonalGenreStore Store, ServiceProvider Services, LocalAutoTagRunner Runner)
+        BuildManualCheckpointHarness(string directory, string providerGenre)
+    {
+        var scriptDirectory = Path.Join(directory, "Tools", "shazam_port");
+        Directory.CreateDirectory(scriptDirectory);
+        File.WriteAllText(
+            Path.Join(scriptDirectory, "recognize.py"),
+            "import json\nprint(json.dumps({\"ok\": True, \"matched\": False}))\n");
+
+        var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["ConnectionStrings:Library"] = "Data Source=" + Path.Combine(directory, "library.db")
+        }).Build();
+        var store = new PersonalGenreStore(configuration);
+        var services = new ServiceCollection().AddSingleton<IConfiguration>(configuration).AddLogging()
+            .AddSingleton(store).AddSingleton<LibraryRepository>().AddSingleton<PersonalGenreService>().BuildServiceProvider();
+        var collaborators = (LocalAutoTagRunner.LocalAutoTagRunnerCollaborators)Activator.CreateInstance(typeof(LocalAutoTagRunner.LocalAutoTagRunnerCollaborators))!;
+        void Set(string name, object value) => collaborators.GetType().GetProperty(name)!.SetValue(collaborators, value);
+        Set("Logger", NullLogger<LocalAutoTagRunner>.Instance);
+        Set("ServiceScopeFactory", services.GetRequiredService<IServiceScopeFactory>());
+        Set("ShazamRecognitionService", new ShazamRecognitionService(
+            new CheckpointEnvironment(directory), null!, NullLogger<ShazamRecognitionService>.Instance));
+        Set("SoundcloudMatcher", new SoundcloudMatcher(new CheckpointSoundCloudClient(providerGenre), NullLogger<SoundcloudMatcher>.Instance));
+        return (configuration, store, services, new LocalAutoTagRunner(collaborators));
+    }
+
+    private sealed class CheckpointEnvironment(string contentRootPath) : IWebHostEnvironment
+    {
+        public string ApplicationName { get; set; } = "DeezSpoTag.Tests";
+        public string EnvironmentName { get; set; } = "Test";
+        public string ContentRootPath { get; set; } = contentRootPath;
+        public string WebRootPath { get; set; } = contentRootPath;
+        public IFileProvider ContentRootFileProvider { get; set; } = new NullFileProvider();
+        public IFileProvider WebRootFileProvider { get; set; } = new NullFileProvider();
+    }
+
+    private static void SeedCheckpointFileWith(
+        string path, string album, string[] genres, string[] performers)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        CreateSilentAudio(path);
+        using var file = TagLib.File.Create(path);
+        file.Tag.Title = "Example";
+        file.Tag.Performers = performers;
+        file.Tag.Album = album;
+        file.Tag.Genres = genres;
+        file.Save();
+    }
+
+    private static async Task<string> WriteCustomCheckpointConfigAsync(
+        string directory,
+        string[] targetFiles,
+        string[] tags,
+        bool batched,
+        bool parseFilename,
+        bool manual)
+    {
+        var configPath = Path.Combine(directory, "checkpoint-custom-config-" + Guid.NewGuid().ToString("N") + ".json");
+        await File.WriteAllTextAsync(configPath, JsonSerializer.Serialize(new
+        {
+            platforms = new[] { "soundcloud" },
+            tags,
+            overwrite = true,
+            overwriteTags = tags,
+            mergeGenres = false,
+            targetFiles,
+            enableShazam = false,
+            parseFilename,
+            libraryWideEnhancementBatchSize = batched ? 1 : 0,
+            manualReleasePreference = manual ? "album" : null,
+            manualDestinationFolderId = manual ? (int?)1 : null,
+            genreIntelligence = new { enabled = true }
+        }));
+        return configPath;
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task BlockedFileReceivesNoAlbumReconciliationOrProviderWrites(bool batched)
+    {
+        // Manual enrichment establishes album context for every file before
+        // snapshot capture runs. A file whose capture then fails must receive
+        // no album reconciliation, provider-identity, or provider tag write.
+        var directory = Path.Combine(Path.GetTempPath(), "genre-checkpoint-blocked-album-" + Guid.NewGuid());
+        Directory.CreateDirectory(directory);
+        try
+        {
+            var siblingPath = Path.Combine(directory, "Album", "Sibling.flac");
+            var blockedPath = Path.Combine(directory, "Album", "Blocked.flac");
+            SeedCheckpointFileWith(siblingPath, "Album", ["My Personal Genre"], ["Example Artist"]);
+            SeedCheckpointFileWith(blockedPath, "Blocked Original Album", ["My Personal Genre"], []);
+
+            var (_, store, services, runner) = BuildManualCheckpointHarness(directory, "Pop");
+            using (services)
+            {
+                await new LibraryDbService(
+                    services.GetRequiredService<IConfiguration>(), NullLogger<LibraryDbService>.Instance).EnsureSchemaAsync();
+                _ = await store.GetSettingsAsync();
+                await store.MarkAutoTagSnapshotFailureAsync("job", blockedPath, "snapshot_unreadable");
+
+                var configPath = await WriteCustomCheckpointConfigAsync(
+                    directory,
+                    [siblingPath, blockedPath],
+                    ["genre", "album", "albumArtist"],
+                    batched,
+                    parseFilename: false,
+                    manual: true);
+                var statuses = new List<TaggingStatusWrap>();
+                var result = await runner.RunAsync(
+                    new AutoTagRunRequest("job", directory, configPath, statuses.Add, _ => { },
+                        (_, _) => Task.CompletedTask, null),
+                    CancellationToken.None);
+                Assert.True(result.Success, result.Error);
+
+                // The sibling was processed normally (provider genre written).
+                using (var sibling = TagLib.File.Create(siblingPath))
+                {
+                    Assert.Contains("Pop", sibling.Tag.Genres);
+                }
+
+                // The blocked file is byte-for-byte tag-identical: no provider
+                // genre, no reconciled album title, no reconciled album artist.
+                using var blocked = TagLib.File.Create(blockedPath);
+                Assert.Equal(new[] { "My Personal Genre" }, blocked.Tag.Genres);
+                Assert.Equal("Blocked Original Album", blocked.Tag.Album);
+                Assert.Empty(blocked.Tag.AlbumArtists);
+            }
+        }
+        finally
+        {
+            SqliteConnection.ClearAllPools();
+            Directory.Delete(directory, true);
+        }
+    }
+
+    [Fact]
+    public async Task BlockedFileReceivesNoFilenameFallbackWrites()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), "genre-checkpoint-blocked-fallback-" + Guid.NewGuid());
+        Directory.CreateDirectory(directory);
+        try
+        {
+            var path = Path.Combine(directory, "Fallback Artist - Fallback Title.flac");
+            CreateSilentAudio(path);
+            using (var file = TagLib.File.Create(path))
+            {
+                file.Tag.Title = "Fallback Title";
+                file.Tag.Genres = ["My Personal Genre"];
+                file.Save();
+            }
+
+            var (_, store, services, runner) = BuildCheckpointHarness(directory, "Pop");
+            using (services)
+            {
+                await new LibraryDbService(
+                    services.GetRequiredService<IConfiguration>(), NullLogger<LibraryDbService>.Instance).EnsureSchemaAsync();
+                _ = await store.GetSettingsAsync();
+                await store.MarkAutoTagSnapshotFailureAsync("job", path, "snapshot_unreadable");
+
+                var configPath = await WriteCustomCheckpointConfigAsync(
+                    directory, [path], ["genre"], batched: false, parseFilename: true, manual: false);
+                var result = await runner.RunAsync(
+                    new AutoTagRunRequest("job", directory, configPath, _ => { }, _ => { },
+                        (_, _) => Task.CompletedTask, new AutoTagResumeCursor(0, 0, 2, 1)),
+                    CancellationToken.None);
+                Assert.True(result.Success, result.Error);
+
+                using var untouched = TagLib.File.Create(path);
+                Assert.Equal(new[] { "My Personal Genre" }, untouched.Tag.Genres);
+                Assert.Empty(untouched.Tag.Performers);
+                Assert.Empty(untouched.Tag.AlbumArtists);
+                Assert.True(string.IsNullOrWhiteSpace(untouched.Tag.Album),
+                    $"filename fallback wrote album '{untouched.Tag.Album}' to a snapshot-blocked file");
+            }
+        }
+        finally
+        {
+            SqliteConnection.ClearAllPools();
+            Directory.Delete(directory, true);
+        }
+    }
+
+    [Fact]
+    public async Task ResumePastPersistedFailureMarkerLeavesFileUntouched()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), "genre-checkpoint-resume-marker-" + Guid.NewGuid());
+        Directory.CreateDirectory(directory);
+        try
+        {
+            var path = Path.Combine(directory, "track.flac");
+            SeedCheckpointFile(path);
+            var (_, store, services, runner) = BuildCheckpointHarness(directory, "Pop");
+            using (services)
+            {
+                await new LibraryDbService(
+                    services.GetRequiredService<IConfiguration>(), NullLogger<LibraryDbService>.Instance).EnsureSchemaAsync();
+                _ = await store.GetSettingsAsync();
+                await store.MarkAutoTagSnapshotFailureAsync("job", path, "snapshot_unreadable");
+
+                var configPath = await WriteCheckpointRunConfigAsync(directory, path, ["soundcloud"], batched: false);
+                var statuses = new List<TaggingStatusWrap>();
+                // Cursor already past the only file/platform: the resumed run
+                // never reaches the marker file at all.
+                var result = await runner.RunAsync(
+                    new AutoTagRunRequest("job", directory, configPath, statuses.Add, _ => { },
+                        (_, _) => Task.CompletedTask, new AutoTagResumeCursor(1, 1, 2, 1)),
+                    CancellationToken.None);
+                Assert.True(result.Success, result.Error);
+                Assert.DoesNotContain(statuses, status => status.Status?.Status == "error");
+
+                using var untouched = TagLib.File.Create(path);
+                Assert.Equal(new[] { "My Personal Genre", "Pop" }, untouched.Tag.Genres);
+                Assert.Null(await store.GetSnapshotAsync("job", path, GenreSnapshotStage.PreAutoTag));
+            }
+        }
+        finally
+        {
+            SqliteConnection.ClearAllPools();
+            Directory.Delete(directory, true);
+        }
+    }
+
+    [Fact]
+    public async Task LegacyResumedFileWithoutSnapshotOrEvidenceIsPreservedNotCaptured()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), "genre-checkpoint-legacy-" + Guid.NewGuid());
+        Directory.CreateDirectory(directory);
+        try
+        {
+            var path = Path.Combine(directory, "track.flac");
+            SeedCheckpointFile(path);
+            // Simulate an interrupted legacy provider write: tags already hold the
+            // provider's value, with no original snapshot and no recorded
+            // post-write evidence of any kind.
+            using (var file = TagLib.File.Create(path))
+            {
+                file.Tag.Genres = ["Provider Genre"];
+                file.Save();
+            }
+
+            var (_, store, services, runner) = BuildCheckpointHarness(directory, "Pop");
+            using (services)
+            {
+                await new LibraryDbService(
+                    services.GetRequiredService<IConfiguration>(), NullLogger<LibraryDbService>.Instance).EnsureSchemaAsync();
+                _ = await store.GetSettingsAsync();
+                Assert.Null(await store.GetSnapshotAsync("job", path, GenreSnapshotStage.PreAutoTag));
+                Assert.False(await store.HasAutoTagPostWriteEvidenceAsync("job", path));
+
+                var configPath = await WriteCheckpointRunConfigAsync(directory, path, ["soundcloud"], batched: false);
+                var statuses = new List<TaggingStatusWrap>();
+                // Resume cursor anchored on this file: the interrupted run had
+                // already passed it, so no affirmative safe-capture evidence exists.
+                var result = await runner.RunAsync(
+                    new AutoTagRunRequest("job", directory, configPath, statuses.Add, _ => { },
+                        (_, _) => Task.CompletedTask, new AutoTagResumeCursor(0, 0, 2, 1, path)),
+                    CancellationToken.None);
+                Assert.True(result.Success, result.Error);
+
+                var failureStatus = statuses.FirstOrDefault(status => status.Status?.Status == "error");
+                Assert.True(failureStatus is not null,
+                    $"statuses=[{string.Join(" | ", statuses.Select(status => $"{status.Platform}:{status.Status?.Status}:{status.Status?.Outcome}:{status.Status?.Message}"))}]");
+                var failure = failureStatus!;
+                Assert.Equal("genre_intelligence_snapshot_post_write_unsafe", failure.Status!.Outcome);
+                Assert.Contains("cannot establish", failure.Status.Message ?? string.Empty, StringComparison.OrdinalIgnoreCase);
+                Assert.DoesNotContain("already been overwritten", failure.Status.Message ?? string.Empty, StringComparison.OrdinalIgnoreCase);
+
+                // Preserved exactly as found; nothing manufactured from its tags.
+                using (var untouched = TagLib.File.Create(path))
+                {
+                    Assert.Equal(new[] { "Provider Genre" }, untouched.Tag.Genres);
+                }
+                Assert.Null(await store.GetSnapshotAsync("job", path, GenreSnapshotStage.PreAutoTag));
+                // Ambiguity alone is not persisted as a blocking marker: a later
+                // fresh run of this job can still capture safely (below).
+                Assert.Null(await store.GetAutoTagSnapshotMarkerAsync("job", path));
+
+                // A fresh run (new job, no resume cursor) still captures safely:
+                // the gate blocks every write until a snapshot persists.
+                var freshStatuses = new List<TaggingStatusWrap>();
+                var fresh = await runner.RunAsync(
+                    new AutoTagRunRequest("job2", directory, configPath, freshStatuses.Add, _ => { },
+                        (_, _) => Task.CompletedTask, null),
+                    CancellationToken.None);
+                Assert.True(fresh.Success, fresh.Error);
+                Assert.NotNull(await store.GetSnapshotAsync("job2", path, GenreSnapshotStage.PreAutoTag));
+            }
+        }
+        finally
+        {
+            SqliteConnection.ClearAllPools();
+            Directory.Delete(directory, true);
+        }
+    }
+
+    private static async Task<T> InvokeCheckpointRetryAsync<T>(
+        Func<CancellationToken, Task<T>> operation, CancellationToken token)
+    {
+        var method = typeof(LocalAutoTagRunner).GetMethod(
+            "RetryOnGenreCheckpointDatabaseBusyAsync",
+            BindingFlags.Static | BindingFlags.NonPublic)!.MakeGenericMethod(typeof(T));
+        return await (Task<T>)method.Invoke(null, [operation, token])!;
+    }
+
+    [Fact]
+    public async Task CheckpointRetryBudgetBoundsInFlightOperation()
+    {
+        var previousWindow = LocalAutoTagRunner.GenreIntelligenceCheckpointRetryWindow;
+        try
+        {
+            LocalAutoTagRunner.GenreIntelligenceCheckpointRetryWindow = TimeSpan.FromMilliseconds(800);
+            var stopwatch = System.Diagnostics.Stopwatch.StartNew();
+            var error = await Assert.ThrowsAsync<Microsoft.Data.Sqlite.SqliteException>(async () =>
+                await InvokeCheckpointRetryAsync<bool>(
+                    async ct =>
+                    {
+                        await Task.Delay(TimeSpan.FromSeconds(30), ct);
+                        return true;
+                    },
+                    CancellationToken.None));
+            stopwatch.Stop();
+            Assert.Equal(5, error.SqliteErrorCode);
+            Assert.True(stopwatch.Elapsed < TimeSpan.FromSeconds(4),
+                $"in-flight operation outlived the checkpoint budget: {stopwatch.Elapsed}");
+        }
+        finally
+        {
+            LocalAutoTagRunner.GenreIntelligenceCheckpointRetryWindow = previousWindow;
+        }
+    }
+
+    [Fact]
+    public async Task CheckpointRetryHonoursCancellationPromptly()
+    {
+        using var cancellation = new CancellationTokenSource();
+        var operation = InvokeCheckpointRetryAsync<bool>(
+            async ct =>
+            {
+                await Task.Delay(TimeSpan.FromSeconds(30), ct);
+                return true;
+            },
+            cancellation.Token);
+        await Task.Delay(300);
+        var stopwatch = System.Diagnostics.Stopwatch.StartNew();
+        cancellation.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await operation);
+        stopwatch.Stop();
+        Assert.True(stopwatch.Elapsed < TimeSpan.FromSeconds(4),
+            $"cancellation did not interrupt the in-flight operation promptly: {stopwatch.Elapsed}");
+    }
+
+    [Fact]
+    public async Task CheckpointRetryRetriesBusyThenSucceeds()
+    {
+        var attempts = 0;
+        var result = await InvokeCheckpointRetryAsync<bool>(
+            _ =>
+            {
+                attempts++;
+                return attempts < 3
+                    ? Task.FromException<bool>(new Microsoft.Data.Sqlite.SqliteException("database is locked", 5))
+                    : Task.FromResult(true);
+            },
+            CancellationToken.None);
+        Assert.True(result);
+        Assert.Equal(3, attempts);
+    }
+
+    [Fact]
+    public async Task CheckpointRetryBudgetBoundsRealLockedSqliteOperation()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), "genre-checkpoint-realdb-" + Guid.NewGuid());
+        Directory.CreateDirectory(directory);
+        var previousWindow = LocalAutoTagRunner.GenreIntelligenceCheckpointRetryWindow;
+        SqliteConnection? holder = null;
+        try
+        {
+            LocalAutoTagRunner.GenreIntelligenceCheckpointRetryWindow = TimeSpan.FromMilliseconds(200);
+            var dbPath = Path.Combine(directory, "library.db");
+            var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["ConnectionStrings:Library"] = "Data Source=" + dbPath
+            }).Build();
+            var store = new PersonalGenreStore(configuration);
+            _ = await store.GetSettingsAsync();
+
+            holder = new SqliteConnection($"Data Source={dbPath};Pooling=False");
+            await holder.OpenAsync();
+            await using (var setup = holder.CreateCommand())
+            {
+                setup.CommandText = "CREATE TABLE IF NOT EXISTS lock_probe (v INTEGER); INSERT INTO lock_probe VALUES (0); BEGIN IMMEDIATE; UPDATE lock_probe SET v = 1;";
+                await setup.ExecuteNonQueryAsync();
+            }
+
+            var stopwatch = System.Diagnostics.Stopwatch.StartNew();
+            var error = await Assert.ThrowsAsync<Microsoft.Data.Sqlite.SqliteException>(async () =>
+                await InvokeCheckpointRetryAsync<bool>(
+                    async ct =>
+                    {
+                        await store.MarkAutoTagSnapshotFailureAsync("job", "/nope.flac", "snapshot_retryable_contention", ct);
+                        return true;
+                    },
+                    CancellationToken.None));
+            stopwatch.Stop();
+            Assert.Equal(5, error.SqliteErrorCode);
+            Assert.True(stopwatch.Elapsed < TimeSpan.FromSeconds(4),
+                $"real locked SQLite operation outlived the checkpoint budget: {stopwatch.Elapsed}");
+        }
+        finally
+        {
+            LocalAutoTagRunner.GenreIntelligenceCheckpointRetryWindow = previousWindow;
+            if (holder is not null)
+            {
+                try
+                {
+                    await using var rollback = holder.CreateCommand();
+                    rollback.CommandText = "ROLLBACK;";
+                    await rollback.ExecuteNonQueryAsync();
+                }
+                catch { /* Best effort. */ }
+                await holder.DisposeAsync();
+            }
+            SqliteConnection.ClearAllPools();
+            Directory.Delete(directory, true);
+        }
+    }
+
+    [Fact]
+    public async Task CheckpointRetryCancellationBoundsRealLockedSqliteOperation()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), "genre-checkpoint-realdb-cancel-" + Guid.NewGuid());
+        Directory.CreateDirectory(directory);
+        var previousWindow = LocalAutoTagRunner.GenreIntelligenceCheckpointRetryWindow;
+        SqliteConnection? holder = null;
+        try
+        {
+            LocalAutoTagRunner.GenreIntelligenceCheckpointRetryWindow = TimeSpan.FromSeconds(30);
+            var dbPath = Path.Combine(directory, "library.db");
+            var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["ConnectionStrings:Library"] = "Data Source=" + dbPath
+            }).Build();
+            var store = new PersonalGenreStore(configuration);
+            _ = await store.GetSettingsAsync();
+
+            holder = new SqliteConnection($"Data Source={dbPath};Pooling=False");
+            await holder.OpenAsync();
+            await using (var setup = holder.CreateCommand())
+            {
+                setup.CommandText = "CREATE TABLE IF NOT EXISTS lock_probe (v INTEGER); INSERT INTO lock_probe VALUES (0); BEGIN IMMEDIATE; UPDATE lock_probe SET v = 1;";
+                await setup.ExecuteNonQueryAsync();
+            }
+
+            using var cancellation = new CancellationTokenSource();
+            var operation = InvokeCheckpointRetryAsync<bool>(
+                async ct =>
+                {
+                    await store.MarkAutoTagSnapshotFailureAsync("job", "/nope.flac", "snapshot_retryable_contention", ct);
+                    return true;
+                },
+                cancellation.Token);
+            await Task.Delay(300);
+            var stopwatch = System.Diagnostics.Stopwatch.StartNew();
+            cancellation.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await operation);
+            stopwatch.Stop();
+            Assert.True(stopwatch.Elapsed < TimeSpan.FromSeconds(4),
+                $"cancellation did not bound the real locked operation promptly: {stopwatch.Elapsed}");
+        }
+        finally
+        {
+            LocalAutoTagRunner.GenreIntelligenceCheckpointRetryWindow = previousWindow;
+            if (holder is not null)
+            {
+                try
+                {
+                    await using var rollback = holder.CreateCommand();
+                    rollback.CommandText = "ROLLBACK;";
+                    await rollback.ExecuteNonQueryAsync();
+                }
+                catch { /* Best effort. */ }
+                await holder.DisposeAsync();
+            }
+            SqliteConnection.ClearAllPools();
+            Directory.Delete(directory, true);
+        }
+    }
+
+    [Fact]
+    public async Task ResumedBlockedFileReceivesNoFilenameFallbackWrites()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), "genre-checkpoint-resumed-fallback-" + Guid.NewGuid());
+        Directory.CreateDirectory(directory);
+        try
+        {
+            var path = Path.Combine(directory, "12 - Should Stay Blank.flac");
+            SeedCheckpointFile(path);
+            using (var file = TagLib.File.Create(path))
+            {
+                file.Tag.Title = null;
+                file.Tag.Performers = [];
+                file.Tag.Album = null;
+                file.Tag.AlbumArtists = [];
+                file.Save();
+            }
+
+            var (_, store, services, runner) = BuildCheckpointHarness(directory, "Pop");
+            using (services)
+            {
+                await new LibraryDbService(
+                    services.GetRequiredService<IConfiguration>(), NullLogger<LibraryDbService>.Instance).EnsureSchemaAsync();
+                _ = await store.GetSettingsAsync();
+                await store.MarkAutoTagSnapshotFailureAsync("job", path, "snapshot_unreadable");
+
+                var configPath = await WriteCustomCheckpointConfigAsync(
+                    directory, [path], ["genre"], batched: false, parseFilename: true, manual: false);
+                var result = await runner.RunAsync(
+                    new AutoTagRunRequest("job", directory, configPath, _ => { }, _ => { },
+                        (_, _) => Task.CompletedTask, new AutoTagResumeCursor(1, 1, 2, 1)),
+                    CancellationToken.None);
+                Assert.True(result.Success, result.Error);
+
+                using var untouched = TagLib.File.Create(path);
+                Assert.True(string.IsNullOrWhiteSpace(untouched.Tag.Title),
+                    $"filename fallback wrote title '{untouched.Tag.Title}' to a resumed snapshot-blocked file");
+                Assert.Equal("snapshot_unreadable", await store.GetAutoTagSnapshotMarkerAsync("job", path));
+            }
+        }
+        finally
+        {
+            SqliteConnection.ClearAllPools();
+            Directory.Delete(directory, true);
+        }
+    }
+
+    [Fact]
+    public async Task TimedOutCheckpointMarkerWriteDoesNotOverwriteNewerEvidence()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), "genre-checkpoint-cas-" + Guid.NewGuid());
+        Directory.CreateDirectory(directory);
+        var previousWindow = LocalAutoTagRunner.GenreIntelligenceCheckpointRetryWindow;
+        SqliteConnection? holder = null;
+        try
+        {
+            LocalAutoTagRunner.GenreIntelligenceCheckpointRetryWindow = TimeSpan.FromMilliseconds(200);
+            var dbPath = Path.Combine(directory, "library.db");
+            var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["ConnectionStrings:Library"] = "Data Source=" + dbPath
+            }).Build();
+            var store = new PersonalGenreStore(configuration);
+            _ = await store.GetSettingsAsync();
+            await store.MarkAutoTagSnapshotFailureAsync("job", "/x.flac", "written:genre");
+
+            holder = await BeginLibraryWriteLockAsync(directory);
+            var stopwatch = System.Diagnostics.Stopwatch.StartNew();
+            await Assert.ThrowsAsync<Microsoft.Data.Sqlite.SqliteException>(async () =>
+                await InvokeCheckpointRetryAsync<bool>(
+                    async ct =>
+                    {
+                        await store.MarkAutoTagSnapshotFailureAsync("job", "/x.flac", "snapshot_retryable_contention", ct);
+                        return true;
+                    },
+                    CancellationToken.None));
+            stopwatch.Stop();
+            Assert.True(stopwatch.Elapsed < TimeSpan.FromSeconds(4),
+                $"budget did not bound the locked write: {stopwatch.Elapsed}");
+
+            await ReleaseLibraryWriteLockAsync(holder);
+            holder = null;
+
+            // The abandoned attempt lands after the timeout; its guard must keep
+            // the newer evidence instead of overwriting it with contention.
+            var deadline = DateTimeOffset.UtcNow.AddSeconds(3);
+            while (DateTimeOffset.UtcNow < deadline)
+            {
+                await using var read = new SqliteConnection($"Data Source={dbPath}");
+                await read.OpenAsync();
+                await using var query = read.CreateCommand();
+                query.CommandText = "SELECT write_status FROM personal_genre_autotag WHERE job_id = 'job' AND file_path = '/x.flac';";
+                var status = await query.ExecuteScalarAsync() as string;
+                Assert.Equal("written:genre", status);
+                await Task.Delay(100);
+            }
+        }
+        finally
+        {
+            LocalAutoTagRunner.GenreIntelligenceCheckpointRetryWindow = previousWindow;
+            if (holder is not null)
+            {
+                await ReleaseLibraryWriteLockAsync(holder);
+            }
+            SqliteConnection.ClearAllPools();
+            Directory.Delete(directory, true);
+        }
+    }
+
+    [Fact]
+    public async Task AbandonedOlderSnapshotSaveDoesNotOverwriteNewerSnapshot()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), "genre-checkpoint-snap-cas-" + Guid.NewGuid());
+        Directory.CreateDirectory(directory);
+        var previousWindow = LocalAutoTagRunner.GenreIntelligenceCheckpointRetryWindow;
+        SqliteConnection? holder = null;
+        try
+        {
+            LocalAutoTagRunner.GenreIntelligenceCheckpointRetryWindow = TimeSpan.FromMilliseconds(200);
+            var dbPath = Path.Combine(directory, "library.db");
+            var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["ConnectionStrings:Library"] = "Data Source=" + dbPath
+            }).Build();
+            var store = new PersonalGenreStore(configuration);
+            _ = await store.GetSettingsAsync();
+
+            var newer = new GenreSemanticSnapshot(
+                [new GenreTagObservation("Newer", PersonalGenreTaxonKind.Genre)],
+                DateTimeOffset.UtcNow);
+            await store.SaveSnapshotAsync("job", "/x.flac", GenreSnapshotStage.PreAutoTag, newer, null);
+
+            var older = new GenreSemanticSnapshot(
+                [new GenreTagObservation("Older", PersonalGenreTaxonKind.Genre)],
+                DateTimeOffset.UtcNow.AddHours(-1));
+            holder = await BeginLibraryWriteLockAsync(directory);
+            await Assert.ThrowsAsync<Microsoft.Data.Sqlite.SqliteException>(async () =>
+                await InvokeCheckpointRetryAsync<bool>(
+                    async ct =>
+                    {
+                        await store.SaveSnapshotAsync("job", "/x.flac", GenreSnapshotStage.PreAutoTag, older, null, ct);
+                        return true;
+                    },
+                    CancellationToken.None));
+
+            await ReleaseLibraryWriteLockAsync(holder);
+            holder = null;
+            var deadline = DateTimeOffset.UtcNow.AddSeconds(3);
+            while (DateTimeOffset.UtcNow < deadline)
+            {
+                var saved = await store.GetSnapshotAsync("job", "/x.flac", GenreSnapshotStage.PreAutoTag);
+                Assert.Contains(saved!.Observations, item => item.RawValue == "Newer");
+                Assert.DoesNotContain(saved.Observations, item => item.RawValue == "Older");
+                await Task.Delay(100);
+            }
+        }
+        finally
+        {
+            LocalAutoTagRunner.GenreIntelligenceCheckpointRetryWindow = previousWindow;
+            if (holder is not null)
+            {
+                await ReleaseLibraryWriteLockAsync(holder);
+            }
+            SqliteConnection.ClearAllPools();
+            Directory.Delete(directory, true);
+        }
+    }
+
+    [Fact]
+    public async Task AnchoredSnapshotOfAnotherFileDoesNotAuthorizeResumedCapture()
+    {
+        // Cross-file evidence is not per-file evidence: an anchored file's
+        // snapshot must not authorize capturing a later file's current tags as
+        // originals on a resumed run.
+        var directory = Path.Combine(Path.GetTempPath(), "genre-checkpoint-anchor-" + Guid.NewGuid());
+        Directory.CreateDirectory(directory);
+        try
+        {
+            var anchorPath = Path.Combine(directory, "anchor.flac");
+            var targetPath = Path.Combine(directory, "target.flac");
+            SeedCheckpointFile(anchorPath);
+            SeedCheckpointFile(targetPath);
+            using (var file = TagLib.File.Create(targetPath))
+            {
+                file.Tag.Genres = ["Provider Genre"];
+                file.Save();
+            }
+            var (_, store, services, runner) = BuildCheckpointHarness(directory, "Pop");
+            using (services)
+            {
+                await new LibraryDbService(
+                    services.GetRequiredService<IConfiguration>(), NullLogger<LibraryDbService>.Instance).EnsureSchemaAsync();
+                _ = await store.GetSettingsAsync();
+                await store.SaveSnapshotAsync(
+                    "job", anchorPath, GenreSnapshotStage.PreAutoTag,
+                    PersonalGenreService.ReadFileSnapshot(anchorPath), null);
+                Assert.Null(await store.GetSnapshotAsync("job", targetPath, GenreSnapshotStage.PreAutoTag));
+
+                var configPath = await WriteCustomCheckpointConfigAsync(
+                    directory, [anchorPath, targetPath], ["genre"], batched: false, parseFilename: false, manual: false);
+                var prepare = typeof(LocalAutoTagRunner).GetMethod("PrepareAutoTagRunPlanAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
+                var prepareTask = (Task)prepare.Invoke(runner, ["job", directory, configPath, CancellationToken.None])!;
+                await prepareTask;
+                var tuple = prepareTask.GetType().GetProperty("Result")!.GetValue(prepareTask)!;
+                var plan = tuple.GetType().GetField("Item1")!.GetValue(tuple)!;
+                var planFiles = (List<string>)plan.GetType().GetProperty("Files")!.GetValue(plan)!;
+                var anchorIndex = planFiles.IndexOf(anchorPath);
+                Assert.True(anchorIndex >= 0 && anchorIndex + 1 < planFiles.Count,
+                    $"anchor file not positioned before a later file: files=[{string.Join(",", planFiles)}]");
+                var targetIndex = anchorIndex + 1;
+                var targetFile = planFiles[targetIndex];
+                plan.GetType().GetProperty("IsResumedRun")!.SetValue(plan, true);
+
+                var contextType = typeof(LocalAutoTagRunner).GetNestedType("AutoTagFileRunContext", BindingFlags.NonPublic)!;
+                var context = Activator.CreateInstance(contextType)!;
+                contextType.GetProperty("Plan")!.SetValue(context, plan);
+                contextType.GetProperty("File")!.SetValue(context, targetFile);
+                contextType.GetProperty("FileIndex")!.SetValue(context, targetIndex);
+                contextType.GetProperty("PlatformIndex")!.SetValue(context, 0);
+                contextType.GetProperty("Token")!.SetValue(context, CancellationToken.None);
+                var capture = typeof(LocalAutoTagRunner).GetMethod("CapturePreAutoTagSemanticSnapshotAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
+                var error = await Assert.ThrowsAnyAsync<Exception>(async () => await (Task)capture.Invoke(runner, [context])!);
+                Assert.Contains("GenreIntelligenceCheckpointException", error.GetType().FullName ?? string.Empty);
+
+                Assert.Null(await store.GetSnapshotAsync("job", targetFile, GenreSnapshotStage.PreAutoTag));
+                using var untouched = TagLib.File.Create(targetFile);
+                Assert.Equal(new[] { "Provider Genre" }, untouched.Tag.Genres);
+            }
+        }
+        finally
+        {
+            SqliteConnection.ClearAllPools();
+            Directory.Delete(directory, true);
+        }
+    }
+
+    [Fact]
+    public async Task UnreadableSourceFileReportsSourceFailureOnceAndBlocksProviders()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), "genre-checkpoint-unreadable-" + Guid.NewGuid());
+        Directory.CreateDirectory(directory);
+        try
+        {
+            var path = Path.Combine(directory, "track.flac");
+            var garbage = System.Text.Encoding.ASCII.GetBytes("this is not a flac file at all");
+            await File.WriteAllBytesAsync(path, garbage);
+            var (_, store, services, runner) = BuildCheckpointHarness(directory, "Pop");
+            using (services)
+            {
+                await new LibraryDbService(
+                    services.GetRequiredService<IConfiguration>(), NullLogger<LibraryDbService>.Instance).EnsureSchemaAsync();
+                _ = await store.GetSettingsAsync();
+                var configPath = await WriteCheckpointRunConfigAsync(directory, path, ["soundcloud"], batched: false);
+
+                var statuses = new List<TaggingStatusWrap>();
+                var result = await runner.RunAsync(
+                    new AutoTagRunRequest("job", directory, configPath, statuses.Add, _ => { },
+                        (_, _) => Task.CompletedTask, null),
+                    CancellationToken.None);
+                Assert.True(result.Success, result.Error);
+
+                // A source-read failure is reported once, as itself — not as a
+                // database problem and not repeated per provider.
+                var failure = Assert.Single(statuses, status => status.Status?.Status == "error");
+                Assert.Equal("genre_intelligence_snapshot_unreadable", failure.Status!.Outcome);
+                Assert.Contains("unreadable", failure.Status.Message ?? string.Empty, StringComparison.OrdinalIgnoreCase);
+                var terminal = Assert.Single(statuses, status => status.Platform == "genre-intelligence");
+                Assert.Equal("provider_not_attempted_genre_intelligence_preparation", terminal.Status!.Outcome);
+
+                Assert.Equal(garbage, await File.ReadAllBytesAsync(path));
+                Assert.Null(await store.GetSnapshotAsync("job", path, GenreSnapshotStage.PreAutoTag));
+                Assert.Equal("snapshot_unreadable", await store.GetAutoTagSnapshotMarkerAsync("job", path));
+            }
+        }
+        finally
+        {
+            SqliteConnection.ClearAllPools();
+            Directory.Delete(directory, true);
+        }
+    }
+
+    private sealed class CheckpointSoundCloudClient : ISoundCloudClient
+    {
+        private readonly string _providerGenre;
+
+        public CheckpointSoundCloudClient(string providerGenre) => _providerGenre = providerGenre;
+
+        private SoundCloudTrack Track() => new()
+        {
+            Id = 1,
+            Urn = "soundcloud:tracks:1",
+            Title = "Example",
+            MetadataArtist = "Example Artist",
+            UploaderUsername = "some-artist",
+            Artist = "some-artist",
+            Isrc = "ABCDE1234567",
+            DurationMs = 200_000,
+            Genre = _providerGenre,
+            PermalinkUrl = "https://soundcloud.com/some-artist/some-track"
+        };
+
+        public Task<SoundCloudTrack> ResolveTrackAsync(string url, CancellationToken cancellationToken)
+            => Task.FromResult(Track());
+
+        public Task<SoundCloudTrack?> ResolveTrackByIdAsync(string idOrUrn, CancellationToken cancellationToken)
+            => Task.FromResult<SoundCloudTrack?>(Track());
+
+        public Task<SoundCloudSet> ResolveSetAsync(string url, CancellationToken cancellationToken)
+            => Task.FromResult(new SoundCloudSet());
+
+        public Task<IReadOnlyList<SoundCloudTrack>> SearchTracksAsync(
+            string query, int limit, CancellationToken cancellationToken)
+            => Task.FromResult<IReadOnlyList<SoundCloudTrack>>([Track()]);
+
+        public Task<SoundCloudStream> ResolveStreamAsync(
+            SoundCloudTrack track, string? requestedQuality, CancellationToken cancellationToken)
+            => Task.FromResult(new SoundCloudStream("https://example/playlist.m3u8", "sq"));
+
+        public Task<bool> ValidateCredentialsAsync(string token, CancellationToken cancellationToken)
+            => Task.FromResult(true);
+    }
+
+    /// <summary>
     /// The defining reconciliation case: a platform wrote its own genre and dropped
     /// the user's personal value, and the value came back anyway.
     /// </summary>
@@ -1504,7 +2732,7 @@ public sealed class GenreIntelligenceAutoTagTest
                 var statuses = new List<TaggingStatusWrap>();
                 var result = await runner.RunAsync(
                     new AutoTagRunRequest("job", directory, configPath, statuses.Add, _ => { },
-                        (_, _) => Task.CompletedTask, new AutoTagResumeCursor(0, 0, 1, 1)),
+                        (_, _) => Task.CompletedTask, null),
                     CancellationToken.None);
                 Assert.True(result.Success, result.Error);
 

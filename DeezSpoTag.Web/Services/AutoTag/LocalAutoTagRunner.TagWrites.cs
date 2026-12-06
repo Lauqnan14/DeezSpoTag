@@ -21,6 +21,7 @@ using DeezSpoTag.Services.Download.Utils;
 using DeezSpoTag.Services.Settings;
 using DeezSpoTag.Services.Library;
 using DeezSpoTag.Web.Services;
+using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.DependencyInjection;
 using SixLabors.ImageSharp;
 using SixLabors.ImageSharp.Formats.Jpeg;
@@ -36,49 +37,142 @@ namespace DeezSpoTag.Web.Services.AutoTag;
 public sealed partial class LocalAutoTagRunner : IAutoTagRunner
 {
     /// <summary>
+    /// Bounded window for retrying SQLite contention during snapshot
+    /// preparation. Internal so tests can hold a real lock past the window
+    /// (and cancellation) without waiting the production window out.
+    /// </summary>
+    internal static TimeSpan GenreIntelligenceCheckpointRetryWindow { get; set; } = TimeSpan.FromSeconds(30);
+
+    /// <summary>
     /// Records the file's own semantic tags before any AutoTag platform runs.
     ///
     /// This is not the resolution input — the post-platform read is. It exists so
     /// a value the user wrote themselves cannot be destroyed by a rewrite, and so
-    /// history can show the file's true starting state. A resumed run past the
-    /// first platform cannot reconstruct it, because the file has already been
-    /// overwritten, so that case stops the file rather than guessing.
+    /// history can show the file's true starting state. Capture is the gate for
+    /// every provider write to the file: no snapshot, no write.
+    ///
+    /// Resume handling is evidence-based, per file. A missing snapshot on a
+    /// resumed run is never, by itself, proof that this file was written — a
+    /// run-wide cursor or platform index does not establish that. Recorded
+    /// post-write lifecycle evidence (a post-AutoTag snapshot or a terminal
+    /// resolution row), or a write already made earlier in this run, proves
+    /// the current tags are not the originals and blocks the file without
+    /// reconstructing anything. Without such evidence the current tags are
+    /// captured now only with affirmative safe-capture evidence: a fresh run
+    /// (this gate blocks every write until a snapshot is persisted, so a
+    /// missing snapshot means no write was permitted for this file yet), or
+    /// the durable retryable-contention record (a gated attempt on this file
+    /// that made no writes). A resume cursor position — anchored or not, on
+    /// any platform — and another file's snapshot are never such evidence:
+    /// they say nothing about whether THIS file was written. A resumed file
+    /// with neither a snapshot nor any of that evidence is preserved and
+    /// reported as unsafe — absence of evidence is not proof its tags are
+    /// original.
+    ///
+    /// Database contention is transient infrastructure failure, not a property
+    /// of the file: snapshot operations retry busy/locked errors within a
+    /// bounded, cancellation-aware window, the physical observations are held
+    /// in memory across persistence retries, and exhaustion records the
+    /// retryable-contention marker (affirmative non-write evidence, not a
+    /// block) — the file stays retryable and untouched. Only a genuinely
+    /// unreadable source file or recorded post-write state is marked blocked.
     /// </summary>
     private async Task CapturePreAutoTagSemanticSnapshotAsync(AutoTagFileRunContext context)
     {
         using var scope = _serviceScopeFactory.CreateScope();
         var store = scope.ServiceProvider.GetRequiredService<DeezSpoTag.Services.Genre.PersonalGenreStore>();
-        // A file already marked unusable stays unusable for the whole job. A
-        // retry must not re-read the file and quietly start trusting it again,
-        // because by then the file may have been partially written.
-        if (await HasSnapshotErrorMarkerAsync(context))
+        var jobId = context.Plan.JobId;
+
+        // A file carrying a snapshot-failure marker stays blocked for the whole
+        // job. A retry must not re-read the file and quietly start trusting it
+        // again, because by then the file may have been partially written. The
+        // marker kind decides the reported cause. The one exception is the
+        // retryable-contention record: it proves a gated capture attempt made
+        // no writes, so capture may proceed (and is itself the affirmative
+        // safe-capture evidence for a resumed run).
+        var marker = await RunGenreCheckpointDatabaseOperationAsync(
+            ct => store.GetAutoTagSnapshotMarkerAsync(jobId, context.File, ct),
+            context.Token);
+        var hasRetryablePreparationRecord = string.Equals(marker, "snapshot_retryable_contention", StringComparison.Ordinal);
+        if (marker is not null && !hasRetryablePreparationRecord)
         {
-            throw new InvalidOperationException(
-                "Genre Intelligence has an incomplete semantic snapshot; existing metadata was preserved.");
+            throw marker switch
+            {
+                "snapshot_unreadable" => new GenreIntelligenceCheckpointException(
+                    GenreIntelligenceCheckpointKind.SourceUnreadable,
+                    "genre_intelligence_snapshot_unreadable",
+                    "Genre Intelligence could not read the file's existing semantic tags; the source tags are unreadable, so no snapshot was taken and existing metadata was preserved."),
+                "snapshot_post_write_unsafe" => PostWriteUnsafeCheckpointException(),
+                _ => new GenreIntelligenceCheckpointException(
+                    GenreIntelligenceCheckpointKind.IncompleteSnapshot,
+                    "genre_intelligence_checkpoint_error",
+                    "Genre Intelligence has an incomplete semantic snapshot; existing metadata was preserved.")
+            };
         }
 
-        if (await store.GetSnapshotAsync(
-                context.Plan.JobId, context.File, DeezSpoTag.Services.Genre.GenreSnapshotStage.PreAutoTag, context.Token) is not null)
+        if (await RunGenreCheckpointDatabaseOperationAsync(
+                ct => store.GetSnapshotAsync(
+                    jobId, context.File, DeezSpoTag.Services.Genre.GenreSnapshotStage.PreAutoTag, ct),
+                context.Token) is not null)
         {
             return;
         }
 
-        if (context.Plan.IsResumedRun && context.PlatformIndex > 0)
+        // No snapshot yet. Decide from this file's own recorded evidence —
+        // never from the run-wide resume cursor — whether its current tags
+        // can still be the originals.
+        var hasPostWriteEvidence = context.Plan.TaggedFileIndices.Contains(context.FileIndex)
+            || context.Plan.TaggedByAnyPlatform.Contains(context.File)
+            || await RunGenreCheckpointDatabaseOperationAsync(
+                ct => store.HasAutoTagPostWriteEvidenceAsync(jobId, context.File, ct),
+                context.Token);
+        if (hasPostWriteEvidence)
         {
-            await store.MarkAutoTagSnapshotErrorAsync(context.Plan.JobId, context.File, CancellationToken.None);
-            throw new InvalidOperationException(
-                "Genre Intelligence cannot resume without the pre-AutoTag file snapshot; the file's original " +
-                "semantic values have already been overwritten and cannot be reconstructed.");
+            await TryMarkGenreSnapshotFailureAsync(store, jobId, context.File, "snapshot_post_write_unsafe", context.Token);
+            throw PostWriteUnsafeCheckpointException();
         }
+
+        // Absence of recorded provider-write evidence is not proof that the
+        // current tags are originals, and neither is any cross-file evidence:
+        // a resume cursor position (anchored or not, any platform) and another
+        // file's snapshot say nothing about whether THIS file was written by an
+        // earlier segment. On a resumed run the only affirmative per-file
+        // evidence is the retryable contention record above (a gated attempt on
+        // THIS file that made no writes) or this file's own existing snapshot
+        // (handled above). Without either, preserve the file without
+        // manufacturing an original snapshot from potentially modified tags.
+        if (context.Plan.IsResumedRun && !hasRetryablePreparationRecord)
+        {
+            // Not persisted as a marker: ambiguity alone must not poison a
+            // later fresh run of this job, which can still capture safely
+            // because the gate blocked every write in between.
+            throw new GenreIntelligenceCheckpointException(
+                GenreIntelligenceCheckpointKind.PostWriteUnsafe,
+                "genre_intelligence_snapshot_post_write_unsafe",
+                "Genre Intelligence cannot establish the pre-AutoTag snapshot for this file on a resumed run: "
+                + "no original snapshot exists and no recorded evidence proves its current tags are the originals, "
+                + "so they must not be treated as the starting state or reconstructed from. "
+                + "Existing metadata was preserved in this run; no further writes were made.");
+        }
+
+        // Settings/catalogue access and the physical tag read are separate
+        // phases from persistence: a database failure while loading
+        // preferences must not be recorded as an unreadable file, and a
+        // persistence failure must not discard the observations just read.
+        var preSettings = await RunGenreCheckpointDatabaseOperationAsync(
+            ct => store.GetSettingsAsync(ct),
+            context.Token);
+        var preCatalog = new DeezSpoTag.Services.Genre.PersonalGenreCatalog(
+            await RunGenreCheckpointDatabaseOperationAsync(
+                ct => store.GetCustomTaxaAsync(ct),
+                context.Token),
+            preSettings.TermEdits);
 
         var extension = Path.GetExtension(context.File);
         GenreSemanticSnapshot snapshot;
         try
         {
             using var file = TagLib.File.Create(context.File);
-            var preSettings = await store.GetSettingsAsync(CancellationToken.None);
-            var preCatalog = new DeezSpoTag.Services.Genre.PersonalGenreCatalog(
-                await store.GetCustomTaxaAsync(CancellationToken.None), preSettings.TermEdits);
             snapshot = GenreSemanticTagIo.ReadSnapshot(
                 file,
                 extension,
@@ -86,31 +180,243 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
                 preCatalog,
                 DeezSpoTag.Services.Genre.GenreNormalizationSnapshot.Create(preSettings, catalog: preCatalog));
         }
-        catch
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            // The file could not be read, so the stage must not guess what it
-            // contained. Marking it keeps any later attempt for this job from
-            // treating the file as safe to rewrite.
-            await store.MarkAutoTagSnapshotErrorAsync(context.Plan.JobId, context.File, CancellationToken.None);
-            throw;
+            // The file itself could not be read, so the stage must not guess
+            // what it contained. Marking it keeps any later attempt for this
+            // job from treating the file as safe to rewrite.
+            await TryMarkGenreSnapshotFailureAsync(store, jobId, context.File, "snapshot_unreadable", context.Token);
+            throw new GenreIntelligenceCheckpointException(
+                GenreIntelligenceCheckpointKind.SourceUnreadable,
+                "genre_intelligence_snapshot_unreadable",
+                "Genre Intelligence could not read the file's existing semantic tags "
+                + $"({ex.Message}); the source tags are unreadable, so no snapshot was taken and existing metadata was preserved.",
+                ex);
         }
 
-        var repository = scope.ServiceProvider.GetRequiredService<LibraryRepository>();
-        var trackId = await repository.GetTrackIdForFilePathAsync(context.File, context.Token);
-        await store.SaveSnapshotAsync(
-            context.Plan.JobId,
-            context.File,
-            DeezSpoTag.Services.Genre.GenreSnapshotStage.PreAutoTag,
-            snapshot,
-            trackId,
+        // The track id is optional provenance (the terminal stage re-resolves
+        // it when needed); its lookup must never veto an otherwise-captured
+        // snapshot or strand the file because of transient contention.
+        long? trackId = null;
+        try
+        {
+            var repository = scope.ServiceProvider.GetRequiredService<LibraryRepository>();
+            trackId = await RetryOnGenreCheckpointDatabaseBusyAsync(
+                ct => repository.GetTrackIdForFilePathAsync(context.File, ct),
+                context.Token);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogWarning(ex,
+                "Genre Intelligence snapshot for {File} will be saved without a library track id.",
+                SanitizeLogValue(context.File));
+        }
+
+        await RunGenreCheckpointDatabaseOperationAsync(
+            async ct =>
+            {
+                await store.SaveSnapshotAsync(
+                    jobId,
+                    context.File,
+                    DeezSpoTag.Services.Genre.GenreSnapshotStage.PreAutoTag,
+                    snapshot,
+                    trackId,
+                    ct);
+                return true;
+            },
             context.Token);
+
+        if (context.Plan.IsResumedRun)
+        {
+            // Logging only: never let a missing callback fail capture itself.
+            context.LogCallback?.Invoke(
+                $"Genre Intelligence: established the pre-AutoTag snapshot for {Path.GetFileName(context.File)} "
+                + "on a resumed run; no prior provider-write evidence was recorded for this file.");
+        }
     }
 
-    private async Task<bool> HasSnapshotErrorMarkerAsync(AutoTagFileRunContext context)
+    private static GenreIntelligenceCheckpointException PostWriteUnsafeCheckpointException()
+        => new(
+            GenreIntelligenceCheckpointKind.PostWriteUnsafe,
+            "genre_intelligence_snapshot_post_write_unsafe",
+            "Genre Intelligence cannot establish the pre-AutoTag snapshot for this file: provider writes are "
+            + "already recorded for it, so its current tags cannot be treated as the original values and must "
+            + "not be reconstructed from them. Existing metadata was preserved in this run; no further writes were made.");
+
+    /// <summary>
+    /// Runs one snapshot database operation, retrying SQLite contention within
+    /// the bounded window and classifying exhaustion or other failures as
+    /// checkpoint exceptions (never as file defects).
+    /// </summary>
+    private static async Task<T> RunGenreCheckpointDatabaseOperationAsync<T>(
+        Func<CancellationToken, Task<T>> operation,
+        CancellationToken token)
     {
-        using var scope = _serviceScopeFactory.CreateScope();
-        return await scope.ServiceProvider.GetRequiredService<DeezSpoTag.Services.Genre.PersonalGenreStore>()
-            .HasSnapshotErrorMarkerAsync(context.Plan.JobId, context.File, CancellationToken.None);
+        try
+        {
+            return await RetryOnGenreCheckpointDatabaseBusyAsync(operation, token).ConfigureAwait(false);
+        }
+        catch (SqliteException ex) when (IsGenreCheckpointSqliteBusy(ex))
+        {
+            throw DatabaseContentionCheckpointException(ex);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            throw new GenreIntelligenceCheckpointException(
+                GenreIntelligenceCheckpointKind.PersistenceFailure,
+                "genre_intelligence_checkpoint_error",
+                "Genre Intelligence could not access the library database to establish the pre-AutoTag snapshot "
+                + $"({ex.Message}). No tags were changed; the file can be retried safely.",
+                ex);
+        }
+    }
+
+    private static GenreIntelligenceCheckpointException DatabaseContentionCheckpointException(Exception inner)
+        => new(
+            GenreIntelligenceCheckpointKind.DatabaseContention,
+            "genre_intelligence_snapshot_busy",
+            "Genre Intelligence could not establish the pre-AutoTag snapshot because the library database "
+            + $"stayed locked after bounded retries ({inner.Message}). No tags were changed; the file was left "
+            + "untouched and can be retried safely.",
+            inner);
+
+    private static bool IsGenreCheckpointSqliteBusy(SqliteException ex)
+        => ex.SqliteErrorCode is 5 or 6;
+
+    /// <summary>
+    /// Retries only SQLite busy/locked contention, with bounded exponential
+    /// backoff. Every attempt is bounded by the remaining checkpoint budget:
+    /// the attempt runs under a linked token AND races a budget timer, because
+    /// token cancellation alone does not interrupt a SQLite busy wait in
+    /// Microsoft.Data.Sqlite (verified against a real write lock: a 200 ms
+    /// budget otherwise took the full 30 s command timeout). On budget expiry
+    /// the attempt token is cancelled best-effort and contention is reported
+    /// without awaiting the abandoned operation; checkpoint operations are
+    /// idempotent reads or single-row writes, so a late-landing attempt is
+    /// harmless and is reused or overwritten by the next pass. Caller
+    /// cancellation propagates as cancellation, never as contention.
+    /// </summary>
+    private static async Task<T> RetryOnGenreCheckpointDatabaseBusyAsync<T>(
+        Func<CancellationToken, Task<T>> operation,
+        CancellationToken token)
+    {
+        var deadline = DateTimeOffset.UtcNow + GenreIntelligenceCheckpointRetryWindow;
+        var delay = TimeSpan.FromMilliseconds(100);
+        SqliteException? lastBusy = null;
+        while (true)
+        {
+            token.ThrowIfCancellationRequested();
+            var remaining = deadline - DateTimeOffset.UtcNow;
+            if (remaining <= TimeSpan.Zero)
+            {
+                throw lastBusy ?? new SqliteException("database is locked (checkpoint budget exhausted)", 5);
+            }
+
+            using var attemptCts = CancellationTokenSource.CreateLinkedTokenSource(token);
+            attemptCts.CancelAfter(remaining);
+            // Invoke on the thread pool: Microsoft.Data.Sqlite executes
+            // synchronously on the caller thread until its first incomplete
+            // await, so invoking inline would block this thread inside the busy
+            // wait and the budget race below could never fire.
+            var operationTask = Task.Run(() => operation(attemptCts.Token));
+
+            var budgetTask = Task.Delay(remaining, attemptCts.Token);
+            var completed = await Task.WhenAny(operationTask, budgetTask).ConfigureAwait(false);
+            if (completed != operationTask)
+            {
+                // Budget (or caller cancellation via the linked token) fired first.
+                // Cancel best-effort so the abandoned operation winds down, and
+                // observe its eventual fault so it cannot surface as unobserved.
+                attemptCts.Cancel();
+                _ = operationTask.ContinueWith(
+                    static task => { _ = task.Exception; },
+                    CancellationToken.None,
+                    TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+                    TaskScheduler.Default);
+                if (token.IsCancellationRequested)
+                {
+                    token.ThrowIfCancellationRequested();
+                }
+
+                throw new SqliteException("database is locked (checkpoint budget exhausted)", 5);
+            }
+
+            try
+            {
+                return await operationTask.ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (SqliteException) when (token.IsCancellationRequested)
+            {
+                // Caller cancellation wins over budget synthesis, even when the
+                // operation surfaced it as a SQLite interrupt/busy error.
+                token.ThrowIfCancellationRequested();
+                throw;
+            }
+            catch (SqliteException ex) when (attemptCts.IsCancellationRequested)
+            {
+                // The attempt budget interrupted the operation (busy sleep or
+                // SQLITE_INTERRUPT): report budget exhaustion as contention.
+                throw new SqliteException("database is locked (checkpoint budget exhausted)", 5);
+            }
+            catch (OperationCanceledException) when (attemptCts.IsCancellationRequested)
+            {
+                throw new SqliteException("database is locked (checkpoint budget exhausted)", 5);
+            }
+            catch (SqliteException ex) when (IsGenreCheckpointSqliteBusy(ex))
+            {
+                lastBusy = ex;
+                remaining = deadline - DateTimeOffset.UtcNow;
+                if (remaining <= TimeSpan.Zero)
+                {
+                    throw;
+                }
+
+                await Task.Delay(delay < remaining ? delay : remaining, token).ConfigureAwait(false);
+                delay = TimeSpan.FromMilliseconds(Math.Min(delay.TotalMilliseconds * 2, 2000));
+            }
+        }
+    }
+
+    /// <summary>
+    /// Best-effort durable marking of a genuine snapshot failure. A marking
+    /// failure (for example the same contention that caused the problem) must
+    /// never replace the classified failure being reported.
+    /// </summary>
+    private async Task TryMarkGenreSnapshotFailureAsync(
+        DeezSpoTag.Services.Genre.PersonalGenreStore store,
+        string jobId,
+        string filePath,
+        string writeStatus,
+        CancellationToken token)
+    {
+        try
+        {
+            await RetryOnGenreCheckpointDatabaseBusyAsync(
+                async ct =>
+                {
+                    await store.MarkAutoTagSnapshotFailureAsync(jobId, filePath, writeStatus, ct);
+                    return true;
+                },
+                token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            _logger.LogWarning(
+                "Genre Intelligence could not record the snapshot failure marker ({Status}) for {File} because the run was canceled.",
+                writeStatus,
+                SanitizeLogValue(filePath));
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogWarning(ex,
+                "Genre Intelligence could not record the snapshot failure marker ({Status}) for {File}.",
+                writeStatus,
+                SanitizeLogValue(filePath));
+        }
     }
 
     /// <summary>

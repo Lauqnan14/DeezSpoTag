@@ -265,9 +265,9 @@ public partial class AutoTagService
         {
             return;
         }
-        EnsureInitialEnrichmentResumeCheckpoint(job, stages);
+        var initialEnrichmentCheckpointSeededForThisRun = EnsureInitialEnrichmentResumeCheckpoint(job, stages);
 
-        var execution = await ExecuteStagesAsync(job, stages, path, configPath, fileOutcomes, cancellationToken);
+        var execution = await ExecuteStagesAsync(job, stages, path, configPath, fileOutcomes, cancellationToken, initialEnrichmentCheckpointSeededForThisRun);
         if (!execution.Success || IsTerminalStopStatus(job.Status))
         {
             await FinalizeStageExecution(job, execution.Success);

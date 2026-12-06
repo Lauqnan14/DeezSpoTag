@@ -10,22 +10,23 @@ namespace DeezSpoTag.Tests;
 public sealed class NotificationPreferenceWiringTest
 {
     [Fact]
-    public async System.Threading.Tasks.Task RemoveOpenWaKeyUsesAppDialogAndClearsOnlyAfterSuccessfulRemoval()
+    public async System.Threading.Tasks.Task DisconnectOpenWaUsesAppDialogAndClearsOnlyAfterSuccessfulRemoval()
     {
         const string script = """
             const fs=require('fs'),vm=require('vm'),assert=require('node:assert/strict');
             const source=fs.readFileSync('DeezSpoTag.Web/Views/Settings/Index.cshtml','utf8');
-            const start=source.indexOf("removeOpenWaKey?.addEventListener('click'");
+            const start=source.indexOf("disconnectOpenWa?.addEventListener('click'");
             const handlerSource=source.slice(start,source.indexOf('\n    });',start)+8);
             let handler,confirmed=true,result='success',calls=0;
             const toasts=[],dialogs=[],key={value:'typed-key',placeholder:'Saved — leave blank to keep'};
+            const base={value:'http://host:2785'},session={value:'session'},chat={value:'chat',placeholder:'Saved'};
             const button={disabled:false,addEventListener:(event,fn)=>handler=fn};
-            const context={removeOpenWaKey:button,openWaApiKey:key,
+            const context={disconnectOpenWa:button,openWaApiKey:key,openWaBaseUrl:base,openWaSessionId:session,openWaChatId:chat,setOpenWaSessionVisible:()=>{},
                 window:{DeezSpoTag:{ui:{confirm:async(message,options)=>{dialogs.push(options);return confirmed;}}},
                     confirm:()=>{throw Error('Native confirmation must not be used');}},
                 document:{querySelector:()=>({getAttribute:()=> 'csrf-fixture'})},
                 showToast:(message,type)=>toasts.push({message,type}),
-                fetch:async(url,options)=>{calls++;assert.equal(url,'/api/notifications/preferences/openwa/remove-key');
+                fetch:async(url,options)=>{calls++;assert.equal(url,'/api/notifications/preferences/openwa/disconnect');
                     assert.equal(options.headers['X-CSRF-TOKEN'],'csrf-fixture');
                     if(result==='network')throw Error('Connection lost');
                     return {ok:result==='success',json:async()=>({error:'Outstanding deliveries use this key'})};}};
@@ -35,7 +36,8 @@ public sealed class NotificationPreferenceWiringTest
                 confirmed=true;result='conflict';await handler();assert.equal(key.value,'typed-key');assert.equal(button.disabled,false);assert.equal(toasts.at(-1).type,'error');
                 result='network';await handler();assert.equal(key.value,'typed-key');assert.equal(button.disabled,false);assert.match(toasts.at(-1).message,/Connection lost/);
                 result='success';await handler();assert.equal(key.value,'');assert.equal(key.placeholder,'');assert.equal(button.disabled,true);assert.equal(toasts.at(-1).type,'success');
-                assert.equal(dialogs.at(-1).title,'Remove OpenWA API Key');
+                assert.equal(base.value,'');assert.equal(session.value,'');assert.equal(chat.value,'');assert.equal(chat.placeholder,'');
+                assert.equal(dialogs.at(-1).title,'Disconnect OpenWA');
             })().catch(error=>{console.error(error);process.exitCode=1});
             """;
         await RunNotificationNodeAsync(script);

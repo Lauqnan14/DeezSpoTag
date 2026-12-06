@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Text.Json;
 using DeezSpoTag.Services.Download.Deezer;
@@ -539,6 +540,11 @@ public sealed class DownloadQueueEnqueueHelperTest
     }
 
     private static (DeezSpoTagApp App, DownloadCancellationRegistry Registry) CreateApp(TestContext context)
+        => CreateApp(context, new AlwaysClosedExecutionGate());
+
+    private static (DeezSpoTagApp App, DownloadCancellationRegistry Registry) CreateApp(
+        TestContext context, IDownloadQueueExecutionGate gate, DownloadQueueWakeSignal? wake = null,
+        IServiceProvider? serviceProviderOverride = null)
     {
         var cancellationRegistry = new DownloadCancellationRegistry();
         var listener = new DeezSpoTagListener(null);
@@ -557,8 +563,9 @@ public sealed class DownloadQueueEnqueueHelperTest
                 retryScheduler,
                 context.QueueRepository,
                 cancellationRegistry,
-                new AlwaysClosedExecutionGate()),
-            context.ServiceProvider);
+                gate,
+                wake),
+            serviceProviderOverride ?? context.ServiceProvider);
         return (app, cancellationRegistry);
     }
 
@@ -578,6 +585,531 @@ public sealed class DownloadQueueEnqueueHelperTest
         public Task<DownloadQueueExecutionDecision> EvaluateDownloadExecutionAsync(
             CancellationToken cancellationToken = default)
             => Task.FromResult(new DownloadQueueExecutionDecision(false, "closed", "test harness"));
+    }
+
+    [Fact]
+    public async Task RetryDownloadAsync_PulsesQueueWakeAfterDurableRequeue()
+    {
+        await using var context = await CreateContextAsync();
+        var wake = new DownloadQueueWakeSignal();
+        var (app, _) = CreateApp(context, new AlwaysClosedExecutionGate(), wake);
+        var payload = CreatePayload("wake-after-requeue");
+        payload.AutoIndex = 1;
+        payload.FallbackPlan = [new("step-0", "qobuz", "27", [], "direct_url")];
+        payload.FallbackHistory = [new("step-0", "skipped", "provider_timeout", "qobuz timed out")];
+        await context.QueueRepository.EnqueueAsync(CreateQueueItem(payload, "failed"), CancellationToken.None);
+
+        Assert.True(await app.RetryDownloadAsync(payload.Id, origin: QueueRequeueOrigin.Monitoring));
+        await wake.WaitAsync(TimeSpan.FromMilliseconds(100), CancellationToken.None);
+        Assert.Equal("queued", (await context.QueueRepository.GetByUuidAsync(payload.Id))!.Status);
+    }
+
+    [Fact]
+    public async Task RetryDownloadAsync_WatchlistUpdateFailureDoesNotRejectCommittedRetry()
+    {
+        await using var context = await CreateContextAsync();
+        var missingLibraryDb = Path.Join(context.TempRoot, "missing-directory", "library.db");
+        var libraryConfig = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["ConnectionStrings:Library"] = $"Data Source={missingLibraryDb}"
+            }).Build();
+        var libraryRepository = new LibraryRepository(libraryConfig, NullLogger<LibraryRepository>.Instance);
+        await using var libraryServices = new ServiceCollection().AddSingleton(libraryRepository).BuildServiceProvider();
+        var (app, _) = CreateApp(context, new AlwaysClosedExecutionGate(), serviceProviderOverride: libraryServices);
+
+        var payload = CreatePayload("watchlist-update-failure");
+        payload.WatchlistSource = "youtube";
+        payload.WatchlistPlaylistId = "playlist-1";
+        payload.WatchlistTrackId = "track-1";
+        payload.AutoIndex = 1;
+        payload.FallbackPlan = [new("step-0", "qobuz", "27", [], "direct_url")];
+        payload.FallbackHistory = [new("step-0", "skipped", "provider_timeout", "qobuz timed out")];
+        await context.QueueRepository.EnqueueAsync(CreateQueueItem(payload, "failed"), CancellationToken.None);
+
+        Assert.True(await app.RetryDownloadAsync(payload.Id, origin: QueueRequeueOrigin.Manual));
+        var persisted = (await context.QueueRepository.GetByUuidAsync(payload.Id))!;
+        Assert.Equal("queued", persisted.Status);
+    }
+
+    [Fact]
+    public async Task RetryDownloadAsync_StalledWatchlistUpdateDoesNotDelayAdmissionOrWake()
+    {
+        await using var context = await CreateContextAsync();
+        var libraryDbPath = Path.Join(context.TempRoot, "library.db");
+        var libraryConfig = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["ConnectionStrings:Library"] = $"Data Source={libraryDbPath}"
+            }).Build();
+        var libraryRepository = new LibraryRepository(libraryConfig, NullLogger<LibraryRepository>.Instance);
+        await using var libraryServices = new ServiceCollection()
+            .AddSingleton(libraryRepository)
+            .AddSingleton<PostDownloadTaskScheduler>(sp => new PostDownloadTaskScheduler(
+                sp.GetRequiredService<IServiceScopeFactory>(),
+                NullLogger<PostDownloadTaskScheduler>.Instance))
+            .AddSingleton<IPostDownloadTaskScheduler>(sp => sp.GetRequiredService<PostDownloadTaskScheduler>())
+            .BuildServiceProvider();
+        await libraryServices.GetRequiredService<PostDownloadTaskScheduler>().StartAsync(CancellationToken.None);
+        var wake = new DownloadQueueWakeSignal();
+        var (app, _) = CreateApp(context, new AlwaysClosedExecutionGate(), wake, libraryServices);
+
+        var payload = CreatePayload("watchlist-update-stalled");
+        payload.WatchlistSource = "youtube";
+        payload.WatchlistPlaylistId = "playlist-1";
+        payload.WatchlistTrackId = "track-1";
+        payload.AutoIndex = 1;
+        payload.FallbackPlan = [new("step-0", "qobuz", "27", [], "direct_url")];
+        payload.FallbackHistory = [new("step-0", "skipped", "provider_timeout", "qobuz timed out")];
+        await context.QueueRepository.EnqueueAsync(CreateQueueItem(payload, "failed"), CancellationToken.None);
+
+        // Stall watchlist writes with a real SQLite write lock on the library DB.
+        // The retry's durable housekeeping must continue in the background without
+        // delaying admission or the processor wake.
+        await using var lockConnection = new SqliteConnection($"Data Source={libraryDbPath}");
+        await lockConnection.OpenAsync();
+        await using (var begin = lockConnection.CreateCommand())
+        {
+            begin.CommandText = "BEGIN IMMEDIATE;";
+            await begin.ExecuteNonQueryAsync();
+        }
+        await using (var write = lockConnection.CreateCommand())
+        {
+            write.CommandText = """
+                INSERT OR IGNORE INTO playlist_watch_track (source, source_id, track_source_id, status, updated_at)
+                VALUES ('watchlist-lock', 'watchlist-lock', 'watchlist-lock', 'pending', CURRENT_TIMESTAMP);
+                """;
+            await write.ExecuteNonQueryAsync();
+        }
+
+        var stopwatch = Stopwatch.StartNew();
+        var accepted = await app.RetryDownloadAsync(payload.Id, origin: QueueRequeueOrigin.Manual)
+            .WaitAsync(TimeSpan.FromSeconds(2));
+        stopwatch.Stop();
+
+        Assert.True(accepted);
+        Assert.True(stopwatch.Elapsed < TimeSpan.FromSeconds(2),
+            $"retry waited for the stalled watchlist update: {stopwatch.Elapsed}");
+        Assert.Equal("queued", (await context.QueueRepository.GetByUuidAsync(payload.Id))!.Status);
+        await wake.WaitAsync(TimeSpan.FromMilliseconds(100), CancellationToken.None);
+
+        await using (var commit = lockConnection.CreateCommand())
+        {
+            commit.CommandText = "COMMIT;";
+            await commit.ExecuteNonQueryAsync();
+        }
+
+        // Durable housekeeping lands after the stall clears.
+        var deadline = DateTimeOffset.UtcNow.AddSeconds(10);
+        string? watchlistStatus = null;
+        while (DateTimeOffset.UtcNow < deadline)
+        {
+            await using var poll = new SqliteConnection($"Data Source={libraryDbPath}");
+            await poll.OpenAsync();
+            await using var query = poll.CreateCommand();
+            query.CommandText = """
+                SELECT status FROM playlist_watch_track
+                WHERE source = 'youtube' AND source_id = 'playlist-1' AND track_source_id = 'track-1';
+                """;
+            watchlistStatus = await query.ExecuteScalarAsync() as string;
+            if (watchlistStatus == "queued") break;
+            await Task.Delay(50);
+        }
+        Assert.Equal("queued", watchlistStatus);
+    }
+
+    [Fact]
+    public async Task RetryDownloadAsync_DelayedQueuedHousekeepingDoesNotOverwriteNewerCanceledWatchlistState()
+    {
+        await using var context = await CreateContextAsync();
+        var libraryDbPath = Path.Join(context.TempRoot, "library.db");
+        var libraryConfig = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["ConnectionStrings:Library"] = $"Data Source={libraryDbPath}"
+            }).Build();
+        var libraryRepository = new LibraryRepository(libraryConfig, NullLogger<LibraryRepository>.Instance);
+        await using var libraryServices = new ServiceCollection()
+            .AddSingleton(libraryRepository)
+            .AddSingleton<PostDownloadTaskScheduler>(sp => new PostDownloadTaskScheduler(
+                sp.GetRequiredService<IServiceScopeFactory>(),
+                NullLogger<PostDownloadTaskScheduler>.Instance))
+            .AddSingleton<IPostDownloadTaskScheduler>(sp => sp.GetRequiredService<PostDownloadTaskScheduler>())
+            .BuildServiceProvider();
+        await libraryServices.GetRequiredService<PostDownloadTaskScheduler>().StartAsync(CancellationToken.None);
+        var (app, _) = CreateApp(context, new AlwaysClosedExecutionGate(), serviceProviderOverride: libraryServices);
+
+        var payload = CreatePayload("watchlist-update-delayed-queued");
+        payload.WatchlistSource = "youtube";
+        payload.WatchlistPlaylistId = "playlist-1";
+        payload.WatchlistTrackId = "track-1";
+        payload.AutoIndex = 1;
+        payload.FallbackPlan = [new("step-0", "qobuz", "27", [], "direct_url")];
+        payload.FallbackHistory = [new("step-0", "skipped", "provider_timeout", "qobuz timed out")];
+        await context.QueueRepository.EnqueueAsync(CreateQueueItem(payload, "failed"), CancellationToken.None);
+
+        // Pause the delayed "queued" housekeeping on a real SQLite write lock, then
+        // commit the newer canceled watchlist state inside that same lock
+        // transaction before releasing it. The delayed update must not overwrite it.
+        await using var lockConnection = new SqliteConnection($"Data Source={libraryDbPath}");
+        await lockConnection.OpenAsync();
+        await using (var begin = lockConnection.CreateCommand())
+        {
+            begin.CommandText = "BEGIN IMMEDIATE;";
+            await begin.ExecuteNonQueryAsync();
+        }
+
+        Assert.True(await app.RetryDownloadAsync(payload.Id, origin: QueueRequeueOrigin.Manual)
+            .WaitAsync(TimeSpan.FromSeconds(2)));
+
+        await using (var newer = lockConnection.CreateCommand())
+        {
+            newer.CommandText = """
+                INSERT OR REPLACE INTO playlist_watch_track (source, source_id, track_source_id, status, updated_at)
+                VALUES ('youtube', 'playlist-1', 'track-1', 'canceled', CURRENT_TIMESTAMP);
+                """;
+            await newer.ExecuteNonQueryAsync();
+        }
+        await using (var commit = lockConnection.CreateCommand())
+        {
+            commit.CommandText = "COMMIT;";
+            await commit.ExecuteNonQueryAsync();
+        }
+
+        // Observe long enough for the delayed housekeeping to run against the
+        // released lock; every read must keep showing the newer canceled state.
+        var deadline = DateTimeOffset.UtcNow.AddSeconds(5);
+        while (DateTimeOffset.UtcNow < deadline)
+        {
+            await using var poll = new SqliteConnection($"Data Source={libraryDbPath}");
+            await poll.OpenAsync();
+            await using var query = poll.CreateCommand();
+            query.CommandText = """
+                SELECT status FROM playlist_watch_track
+                WHERE source = 'youtube' AND source_id = 'playlist-1' AND track_source_id = 'track-1';
+                """;
+            var status = await query.ExecuteScalarAsync() as string;
+            Assert.Equal("canceled", status);
+            await Task.Delay(100);
+        }
+    }
+
+    [Fact]
+    public async Task UpdatePlaylistWatchTrackStatusIfUnchanged_SameTimestampNewerFailureWins()
+    {
+        await using var context = await CreateContextAsync();
+        var libraryDbPath = Path.Join(context.TempRoot, "library.db");
+        var libraryConfig = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["ConnectionStrings:Library"] = $"Data Source={libraryDbPath}"
+            }).Build();
+        var repository = new LibraryRepository(libraryConfig, NullLogger<LibraryRepository>.Instance);
+
+        Assert.True(await repository.UpdatePlaylistWatchTrackStatusAsync(
+            "youtube", "playlist-1", "track-1", "failed", CancellationToken.None));
+        var captured = await repository.GetPlaylistWatchTrackVersionAsync(
+            "youtube", "playlist-1", "track-1", CancellationToken.None);
+        Assert.Equal("failed", captured.Status);
+        Assert.True(captured.Version >= 1);
+
+        // A newer failure at the very same timestamp text still bumps the
+        // version, so the stale captured version must be rejected atomically.
+        await using (var conn = new SqliteConnection($"Data Source={libraryDbPath}"))
+        {
+            await conn.OpenAsync();
+            await using var bump = conn.CreateCommand();
+            bump.CommandText = """
+                UPDATE playlist_watch_track
+                SET status = 'failed', updated_at = @capturedUpdatedAt, version = version + 1
+                WHERE source = 'youtube' AND source_id = 'playlist-1' AND track_source_id = 'track-1';
+                """;
+            bump.Parameters.AddWithValue("@capturedUpdatedAt", captured.UpdatedAtUtc);
+            await bump.ExecuteNonQueryAsync();
+        }
+
+        Assert.False(await repository.UpdatePlaylistWatchTrackStatusIfUnchangedAsync(
+            "youtube", "playlist-1", "track-1", "queued",
+            captured.Status, captured.UpdatedAtUtc, captured.Version, CancellationToken.None));
+        var afterStale = await repository.GetPlaylistWatchTrackVersionAsync(
+            "youtube", "playlist-1", "track-1", CancellationToken.None);
+        Assert.Equal("failed", afterStale.Status);
+        Assert.Equal(captured.Version + 1, afterStale.Version);
+        Assert.Equal(captured.UpdatedAtUtc, afterStale.UpdatedAtUtc);
+
+        // A legitimate retry capturing the current version applies cleanly.
+        Assert.True(await repository.UpdatePlaylistWatchTrackStatusIfUnchangedAsync(
+            "youtube", "playlist-1", "track-1", "queued",
+            afterStale.Status, afterStale.UpdatedAtUtc, afterStale.Version, CancellationToken.None));
+        Assert.Equal("queued", (await repository.GetPlaylistWatchTrackVersionAsync(
+            "youtube", "playlist-1", "track-1", CancellationToken.None)).Status);
+    }
+
+    [Fact]
+    public async Task RetryDownloadAsync_LegitimateRetryFromFailedWatchlistStateAppliesQueued()
+    {
+        await using var context = await CreateContextAsync();
+        var libraryDbPath = Path.Join(context.TempRoot, "library.db");
+        var libraryConfig = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["ConnectionStrings:Library"] = $"Data Source={libraryDbPath}"
+            }).Build();
+        var libraryRepository = new LibraryRepository(libraryConfig, NullLogger<LibraryRepository>.Instance);
+        await using var libraryServices = new ServiceCollection()
+            .AddSingleton(libraryRepository)
+            .AddSingleton<PostDownloadTaskScheduler>(sp => new PostDownloadTaskScheduler(
+                sp.GetRequiredService<IServiceScopeFactory>(),
+                NullLogger<PostDownloadTaskScheduler>.Instance))
+            .AddSingleton<IPostDownloadTaskScheduler>(sp => sp.GetRequiredService<PostDownloadTaskScheduler>())
+            .BuildServiceProvider();
+        await libraryServices.GetRequiredService<PostDownloadTaskScheduler>().StartAsync(CancellationToken.None);
+        var (app, _) = CreateApp(context, new AlwaysClosedExecutionGate(), serviceProviderOverride: libraryServices);
+
+        var payload = CreatePayload("watchlist-retry-from-failed");
+        payload.WatchlistSource = "youtube";
+        payload.WatchlistPlaylistId = "playlist-1";
+        payload.WatchlistTrackId = "track-1";
+        payload.AutoIndex = 1;
+        payload.FallbackPlan = [new("step-0", "qobuz", "27", [], "direct_url")];
+        payload.FallbackHistory = [new("step-0", "skipped", "provider_timeout", "qobuz timed out")];
+        await context.QueueRepository.EnqueueAsync(CreateQueueItem(payload, "failed"), CancellationToken.None);
+        Assert.True(await libraryRepository.UpdatePlaylistWatchTrackStatusAsync(
+            "youtube", "playlist-1", "track-1", "failed", CancellationToken.None));
+
+        Assert.True(await app.RetryDownloadAsync(payload.Id, origin: QueueRequeueOrigin.Manual)
+            .WaitAsync(TimeSpan.FromSeconds(2)));
+
+        // The older failed watchlist state is the state being retried from, so the
+        // delayed "queued" housekeeping must apply (not be guard-blocked).
+        var deadline = DateTimeOffset.UtcNow.AddSeconds(10);
+        string? watchlistStatus = null;
+        while (DateTimeOffset.UtcNow < deadline)
+        {
+            await using var poll = new SqliteConnection($"Data Source={libraryDbPath}");
+            await poll.OpenAsync();
+            await using var query = poll.CreateCommand();
+            query.CommandText = """
+                SELECT status FROM playlist_watch_track
+                WHERE source = 'youtube' AND source_id = 'playlist-1' AND track_source_id = 'track-1';
+                """;
+            watchlistStatus = await query.ExecuteScalarAsync() as string;
+            if (watchlistStatus == "queued") break;
+            await Task.Delay(50);
+        }
+        Assert.Equal("queued", watchlistStatus);
+    }
+
+    [Fact]
+    public async Task RetryDownloadAsync_DelayedQueuedHousekeepingDoesNotOverwriteNewerFailedWatchlistState()
+    {
+        await using var context = await CreateContextAsync();
+        var libraryDbPath = Path.Join(context.TempRoot, "library.db");
+        var libraryConfig = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["ConnectionStrings:Library"] = $"Data Source={libraryDbPath}"
+            }).Build();
+        var libraryRepository = new LibraryRepository(libraryConfig, NullLogger<LibraryRepository>.Instance);
+        await using var libraryServices = new ServiceCollection()
+            .AddSingleton(libraryRepository)
+            .AddSingleton<PostDownloadTaskScheduler>(sp => new PostDownloadTaskScheduler(
+                sp.GetRequiredService<IServiceScopeFactory>(),
+                NullLogger<PostDownloadTaskScheduler>.Instance))
+            .AddSingleton<IPostDownloadTaskScheduler>(sp => sp.GetRequiredService<PostDownloadTaskScheduler>())
+            .BuildServiceProvider();
+        await libraryServices.GetRequiredService<PostDownloadTaskScheduler>().StartAsync(CancellationToken.None);
+        var (app, _) = CreateApp(context, new AlwaysClosedExecutionGate(), serviceProviderOverride: libraryServices);
+
+        var payload = CreatePayload("watchlist-newer-failure");
+        payload.WatchlistSource = "youtube";
+        payload.WatchlistPlaylistId = "playlist-1";
+        payload.WatchlistTrackId = "track-1";
+        payload.AutoIndex = 1;
+        payload.FallbackPlan = [new("step-0", "qobuz", "27", [], "direct_url")];
+        payload.FallbackHistory = [new("step-0", "skipped", "provider_timeout", "qobuz timed out")];
+        await context.QueueRepository.EnqueueAsync(CreateQueueItem(payload, "failed"), CancellationToken.None);
+
+        // Seed the older failed watchlist state through the real repository
+        // writer (fractional updated_at), at a well-known value.
+        Assert.True(await libraryRepository.UpdatePlaylistWatchTrackStatusAsync(
+            "youtube", "playlist-1", "track-1", "failed", CancellationToken.None));
+        await using (var seed = new SqliteConnection($"Data Source={libraryDbPath}"))
+        {
+            await seed.OpenAsync();
+            await using var pin = seed.CreateCommand();
+            pin.CommandText = """
+                UPDATE playlist_watch_track SET updated_at = '2000-01-01 00:00:00.000'
+                WHERE source = 'youtube' AND source_id = 'playlist-1' AND track_source_id = 'track-1';
+                """;
+            await pin.ExecuteNonQueryAsync();
+        }
+
+        // Pause the delayed housekeeping on a real write lock. Admission captures
+        // the old (failed, 2000-…) version; inside the lock we then commit a
+        // NEWER failure (distinct version) before releasing it. The queue row
+        // stays queued throughout, so only the atomic version guard can save it.
+        await using var lockConnection = new SqliteConnection($"Data Source={libraryDbPath}");
+        await lockConnection.OpenAsync();
+        await using (var begin = lockConnection.CreateCommand())
+        {
+            begin.CommandText = "BEGIN IMMEDIATE;";
+            await begin.ExecuteNonQueryAsync();
+        }
+        Assert.True(await app.RetryDownloadAsync(payload.Id, origin: QueueRequeueOrigin.Manual)
+            .WaitAsync(TimeSpan.FromSeconds(2)));
+        await using (var newer = lockConnection.CreateCommand())
+        {
+            // Mirror the real repository writer: fractional updated_at from the
+            // same wall clock, still inside the same second as the captured
+            // version would have been under second-resolution timestamps.
+            newer.CommandText = """
+                UPDATE playlist_watch_track
+                SET status = 'failed', updated_at = strftime('%Y-%m-%d %H:%M:%f', 'now'), version = version + 1
+                WHERE source = 'youtube' AND source_id = 'playlist-1' AND track_source_id = 'track-1';
+                """;
+            await newer.ExecuteNonQueryAsync();
+        }
+        await using (var commit = lockConnection.CreateCommand())
+        {
+            commit.CommandText = "COMMIT;";
+            await commit.ExecuteNonQueryAsync();
+        }
+
+        string? expectedVersion;
+        await using (var read = new SqliteConnection($"Data Source={libraryDbPath}"))
+        {
+            await read.OpenAsync();
+            await using var query = read.CreateCommand();
+            query.CommandText = """
+                SELECT status || '@' || updated_at || '@' || version FROM playlist_watch_track
+                WHERE source = 'youtube' AND source_id = 'playlist-1' AND track_source_id = 'track-1';
+                """;
+            expectedVersion = await query.ExecuteScalarAsync() as string;
+        }
+        Assert.StartsWith("failed@", expectedVersion);
+
+        var deadline = DateTimeOffset.UtcNow.AddSeconds(5);
+        while (DateTimeOffset.UtcNow < deadline)
+        {
+            await using var poll = new SqliteConnection($"Data Source={libraryDbPath}");
+            await poll.OpenAsync();
+            await using var query = poll.CreateCommand();
+            query.CommandText = """
+                SELECT status || '@' || updated_at || '@' || version FROM playlist_watch_track
+                WHERE source = 'youtube' AND source_id = 'playlist-1' AND track_source_id = 'track-1';
+                """;
+            var version = await query.ExecuteScalarAsync() as string;
+            Assert.Equal(expectedVersion, version);
+            await Task.Delay(100);
+        }
+    }
+
+    [Fact]
+    public async Task RetryDownloadAsync_BlockingListenerSendDoesNotDelayWakeOrReturn()
+    {
+        await using var context = await CreateContextAsync();
+        await using var schedulerServices = new ServiceCollection()
+            .AddSingleton<PostDownloadTaskScheduler>(sp => new PostDownloadTaskScheduler(
+                sp.GetRequiredService<IServiceScopeFactory>(),
+                NullLogger<PostDownloadTaskScheduler>.Instance))
+            .AddSingleton<IPostDownloadTaskScheduler>(sp => sp.GetRequiredService<PostDownloadTaskScheduler>())
+            .BuildServiceProvider();
+        await schedulerServices.GetRequiredService<PostDownloadTaskScheduler>().StartAsync(CancellationToken.None);
+        var wake = new DownloadQueueWakeSignal();
+        var (app, _) = CreateApp(context, new AlwaysClosedExecutionGate(), wake, schedulerServices);
+        var blockingListener = new BlockingListener();
+        app.Listener = blockingListener;
+
+        var payload = CreatePayload("retry-blocking-listener");
+        payload.AutoIndex = 1;
+        payload.FallbackPlan = [new("step-0", "qobuz", "27", [], "direct_url")];
+        payload.FallbackHistory = [new("step-0", "skipped", "provider_timeout", "qobuz timed out")];
+        await context.QueueRepository.EnqueueAsync(CreateQueueItem(payload, "failed"), CancellationToken.None);
+
+        var accepted = await app.RetryDownloadAsync(payload.Id, origin: QueueRequeueOrigin.Manual)
+            .WaitAsync(TimeSpan.FromSeconds(2));
+        Assert.True(accepted);
+        await blockingListener.Entered.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        await wake.WaitAsync(TimeSpan.FromMilliseconds(100), CancellationToken.None);
+        Assert.Equal("queued", (await context.QueueRepository.GetByUuidAsync(payload.Id))!.Status);
+
+        blockingListener.Release();
+    }
+
+    private sealed class BlockingListener : DeezSpoTag.Services.Download.Shared.Models.IDeezSpoTagListener
+    {
+        private readonly ManualResetEventSlim _gate = new(false);
+        public TaskCompletionSource Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public void Release() => _gate.Set();
+
+        public void Send(string eventName, object? data = null)
+        {
+            Entered.TrySetResult();
+            _gate.Wait(TimeSpan.FromSeconds(30));
+        }
+
+        public void SendAddedToQueue(object data) => Send("updateQueue", data);
+        public void SendTrackProgress(string uuid, string title, int trackIndex, string trackTitle, string state) => Send("trackProgress", null);
+    }
+
+    private sealed class BlockingExecutionGate(
+        TaskCompletionSource entered, Task release) : IDownloadQueueExecutionGate
+    {
+        public async Task<DownloadQueueExecutionDecision> EvaluateDownloadExecutionAsync(
+            CancellationToken cancellationToken = default)
+        {
+            entered.TrySetResult();
+            await release.WaitAsync(cancellationToken);
+            return new DownloadQueueExecutionDecision(true, "open", "test harness");
+        }
+    }
+
+    [Fact]
+    public async Task RetryDownloadAsync_AdmitsSecondRetryWhileProcessorIsStalled()
+    {
+        await using var context = await CreateContextAsync();
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var (app, _) = CreateApp(context, new BlockingExecutionGate(entered, release.Task));
+
+        var first = CreatePayload("stalled-retry-first");
+        first.AutoIndex = 1;
+        first.FallbackPlan = [new("step-0", "qobuz", "27", [], "direct_url")];
+        first.FallbackHistory = [new("step-0", "skipped", "provider_timeout", "qobuz timed out")];
+        var second = CreatePayload("stalled-retry-second");
+        second.Title = "Second Stalled Track";
+        second.Artist = "Second Artist";
+        second.AlbumArtist = "Second Artist";
+        second.Album = "Second Album";
+        second.Isrc = "USSECOND0002";
+        second.QobuzId = "124";
+        second.SourceUrl = "https://play.qobuz.com/track/124";
+        second.AutoIndex = 1;
+        second.FallbackPlan = [new("step-0", "qobuz", "27", [], "direct_url")];
+        second.FallbackHistory = [new("step-0", "skipped", "provider_timeout", "qobuz timed out")];
+        Assert.NotNull(await context.QueueRepository.EnqueueAsync(CreateQueueItem(first, "failed"), CancellationToken.None));
+        Assert.NotNull(await context.QueueRepository.EnqueueAsync(CreateQueueItem(second, "failed"), CancellationToken.None));
+
+        var processor = app.StartQueueAsync();
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        var stopwatch = Stopwatch.StartNew();
+        var firstAccepted = await app.RetryDownloadAsync(first.Id).WaitAsync(TimeSpan.FromSeconds(2));
+        var secondAccepted = await app.RetryDownloadAsync(second.Id).WaitAsync(TimeSpan.FromSeconds(2));
+        stopwatch.Stop();
+
+        Assert.True(firstAccepted);
+        Assert.True(secondAccepted,
+            $"first={firstAccepted} second={secondAccepted} firstStatus={(await context.QueueRepository.GetByUuidAsync(first.Id))?.Status} secondStatus={(await context.QueueRepository.GetByUuidAsync(second.Id))?.Status}");
+        Assert.True(stopwatch.Elapsed < TimeSpan.FromSeconds(2),
+            $"retry waited for the stalled processor: {stopwatch.Elapsed}");
+        Assert.Equal("queued", (await context.QueueRepository.GetByUuidAsync(first.Id))!.Status);
+        Assert.Equal("queued", (await context.QueueRepository.GetByUuidAsync(second.Id))!.Status);
+
+        release.TrySetResult();
+        await processor.WaitAsync(TimeSpan.FromSeconds(5));
     }
 
     [Fact]

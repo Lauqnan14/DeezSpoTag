@@ -42,13 +42,17 @@ public sealed partial class NotificationStore
             return updated;
         });
 
-    internal Task RemoveOpenWaKeyAsync()
+    internal Task DisconnectOpenWaAsync()
         => WithTransactionAsync(async (connection, transaction) =>
         {
             var current = await ReadPreferencesCoreAsync(connection, CancellationToken.None, transaction).ConfigureAwait(false);
-            if (current.ProtectedOpenWaApiKey is null)
-                return true;
-            var savedKey = ReadOpenWaApiKey(current.ProtectedOpenWaApiKey);
+            var savedKey = current.ProtectedOpenWaApiKey is { } key ? ReadOpenWaApiKey(key) : null;
+            bool MatchesConnection(BoundDestination? destination)
+                => destination?.Provider == NotificationTransportProvider.OpenWa
+                    && destination.Url == NotificationTransportAdapter.OpenWaEndpoint(current)
+                    && destination.OpenWaChatId == current.OpenWaChatId
+                    && (savedKey is null || (destination.ProtectedApiKey is { } protectedKey
+                        && string.Equals(ReadOpenWaApiKey(protectedKey), savedKey, StringComparison.Ordinal)));
             await using var command = connection.CreateCommand();
             command.Transaction = transaction;
             command.CommandText = """
@@ -60,9 +64,7 @@ public sealed partial class NotificationStore
                 while (await reader.ReadAsync().ConfigureAwait(false))
                 {
                     var destination = DecodeDestination(reader.GetString(2));
-                    if (destination?.Provider == NotificationTransportProvider.OpenWa
-                        && destination.ProtectedApiKey is { } protectedKey
-                        && string.Equals(ReadOpenWaApiKey(protectedKey), savedKey, StringComparison.Ordinal))
+                    if (MatchesConnection(destination))
                         affected.Add((reader.GetString(0), reader.GetString(1)));
                 }
             var now = _clock.GetUtcNow();
@@ -72,7 +74,7 @@ public sealed partial class NotificationStore
                     UPDATE notification_deliveries
                     SET status = 'cancelled', protected_destination = NULL,
                         lease_owner = NULL, lease_until_utc = NULL, updated_utc = @now,
-                        last_error = 'Cancelled because the saved OpenWA API key was removed.'
+                        last_error = 'Cancelled because OpenWA was disconnected.'
                     WHERE id = @id;
                     """;
                 command.Parameters.Clear();
@@ -96,6 +98,30 @@ public sealed partial class NotificationStore
                         WebhookPending = false, WebhookNextAttemptUtc = null
                     }, CancellationToken.None).ConfigureAwait(false);
             }
+            // Summary jobs carry destination snapshots. Remove them under the same transaction
+            // so a worker that already claimed one cannot recreate a disconnected delivery.
+            command.Parameters.Clear();
+            command.CommandText = "SELECT id, payload_json FROM notification_jobs WHERE kind LIKE 'api-summary:%';";
+            var summaryJobs = new List<string>();
+            await using (var reader = await command.ExecuteReaderAsync().ConfigureAwait(false))
+                while (await reader.ReadAsync().ConfigureAwait(false))
+                {
+                    var work = JsonSerializer.Deserialize<NotificationService.NotificationWork>(reader.GetString(1),
+                        new JsonSerializerOptions(JsonSerializerDefaults.Web));
+                    if (work?.ApiSummary?.ProtectedDestination is { } snapshot
+                        && MatchesConnection(DecodeDestination(snapshot)))
+                        summaryJobs.Add(reader.GetString(0));
+                }
+            foreach (var jobId in summaryJobs)
+            {
+                command.CommandText = "DELETE FROM notification_jobs WHERE id = @id;";
+                command.Parameters.Clear();
+                command.Parameters.AddWithValue("@id", jobId);
+                await command.ExecuteNonQueryAsync().ConfigureAwait(false);
+            }
+            current.OpenWaBaseUrl = string.Empty;
+            current.OpenWaSessionId = string.Empty;
+            current.OpenWaChatId = string.Empty;
             current.ProtectedOpenWaApiKey = null;
             current.ConfigurationRevision = Guid.NewGuid();
             await WritePreferencesCoreAsync(connection, SerializePreferences(current), CancellationToken.None, transaction)

@@ -180,6 +180,11 @@ public sealed class ZarzPublicApiEnhancedDownloadTest
             Assert.True(await run);
             Assert.True(enrichment.Requests > 0);
 
+            // Completion released the execution gate and woke the download
+            // processor without any further user action.
+            Assert.True((await orchestration.EvaluateDownloadGateAsync(CancellationToken.None)).Allowed);
+            Assert.Equal(1, ReadPendingWakeCount(orchestration));
+
             var finalPath = Directory.GetFiles(root, "*.flac", SearchOption.AllDirectories)
                 .First(path => !Path.GetFileName(path).Equals("fixture.flac", StringComparison.Ordinal));
             using (var after = TagLib.File.Create(finalPath))
@@ -324,6 +329,399 @@ public sealed class ZarzPublicApiEnhancedDownloadTest
                 if (Directory.Exists(root)) Directory.Delete(root, recursive: true);
             }
             catch (IOException) { }
+        }
+    }
+
+    /// <summary>
+    /// Reproduces the stranded-gate failure: a real SQLite write lock on the library
+    /// database across the post-download pipeline must surface as a handled,
+    /// retryable failure — gate released, phase reporting the actual stage (never
+    /// stuck at Enriching), pending work preserved — and a retry after the lock
+    /// clears must complete enrichment/finalization exactly once.
+    /// </summary>
+    [Fact]
+    public async Task PipelineLibraryContentionFailureReleasesGateReportsActualPhaseAndRetryCompletes()
+    {
+        if (OperatingSystem.IsWindows()) return;
+        var root = Path.Join(Path.GetTempPath(), "zarz-repro-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        using var configScope = new TestConfigRootScope(root);
+        using var enrichment = new CombinedEnrichmentHandler();
+        using var enrichmentClient = new HttpClient(enrichment);
+        var matcher = new ItunesMatcher(new ItunesClient(enrichmentClient, NullLogger<ItunesClient>.Instance));
+        using var harness = await AutoTagConsistencyLifecycleTest.Harness.CreateAsync(
+            root, Path.Join(root, "library"), itunesMatcher: matcher);
+        SqliteConnection? writeLock = null;
+        try
+        {
+            var queueConfig = harness.Configuration;
+            var queue = harness.Provider.GetRequiredService<DownloadQueueRepository>();
+            var settings = harness.Provider.GetRequiredService<DeezSpoTagSettingsService>();
+            var current = settings.LoadSettings();
+            current.DownloadLocation = root;
+            current.EmbedMaxQualityCover = false;
+            var tags = current.Tags ?? new TagSettings();
+            tags.Cover = tags.Lyrics = tags.SyncedLyrics = false;
+            current.Tags = tags;
+            current.SaveArtwork = current.SaveAnimatedArtwork = current.SaveArtworkArtist = false;
+            current.SaveLyrics = false;
+            current.SyncedLyrics = false;
+            current.LrcType = string.Empty;
+            settings.SaveSettings(current);
+
+            var fixture = Path.Join(root, "fixture.flac");
+            await GenerateFlacAsync(fixture);
+            var mediaBytes = await IOFile.ReadAllBytesAsync(fixture);
+            const string provider = "amazon";
+            var id = "repro-" + provider;
+            var payload = BuildPayload(provider, id, "0");
+            var json = JsonSerializer.Serialize(payload);
+            await SeedRowAsync(queue, provider, id, "queued", json);
+
+            var services = CreateServices(queue, settings, root);
+            var counts = new AcquisitionCounts();
+            var amazon = await CreateAmazonServiceAsync(root, mediaBytes, counts);
+            IQueueEngineProcessor processor = new AmazonEngineProcessor(
+                new EngineProcessorCommonDependencies(services), amazon,
+                new CapturingLogger<AmazonEngineProcessor>());
+            var processorServices = new ServiceCollection().AddSingleton(processor).BuildServiceProvider();
+            var app = new DeezSpoTagApp(new CapturingLogger<DeezSpoTagApp>(),
+                new DeezSpoTagApp.Dependencies(settings, new DeezSpoTagListener(),
+                    services.GetRequiredService<DownloadRetryScheduler>(), queue,
+                    services.GetRequiredService<DownloadCancellationRegistry>(), new OpenExecutionGate()),
+                processorServices);
+            var item = (await queue.GetByUuidAsync(id))!;
+            await app.ProcessQueueItemAsync(item, CancellationToken.None);
+            var acquired = (await queue.GetByUuidAsync(id))!;
+            Assert.Equal("completed", acquired.Status);
+
+            var profileService = harness.Provider.GetRequiredService<TaggingProfileService>();
+            var profiles = await profileService.LoadAsync();
+            var profile = profiles.First(item2 => item2.Id == "lifecycle-profile");
+            profile.TagConfig.Genre = TagSource.AutoTagPlatform;
+            profile.AutoTag.Data["platforms"] = JsonSerializer.SerializeToElement(new[] { "itunes" });
+            profile.AutoTag.Data["gapFillTags"] = JsonSerializer.SerializeToElement(Array.Empty<string>());
+            profile.AutoTag.Data["overwrite"] = JsonSerializer.SerializeToElement(true);
+            profile.AutoTag.Data["forceShazamMatch"] = JsonSerializer.SerializeToElement(false);
+            await profileService.SaveAsync(profiles);
+            var orchestration = BuildOrchestration(queueConfig, queue, settings, harness, root);
+
+            void SetField(string name, object? value)
+                => typeof(DownloadOrchestrationService).GetField(name, BindingFlags.Instance | BindingFlags.NonPublic)!
+                    .SetValue(orchestration, value);
+
+            writeLock = new SqliteConnection($"Data Source={Path.Join(root, "library.db")}");
+            await writeLock.OpenAsync();
+            await using (var begin = writeLock.CreateCommand())
+            {
+                begin.CommandText = "BEGIN IMMEDIATE;";
+                await begin.ExecuteNonQueryAsync();
+            }
+            await using (var write = writeLock.CreateCommand())
+            {
+                write.CommandText = "UPDATE folder SET display_name = display_name WHERE id = 1;";
+                await write.ExecuteNonQueryAsync();
+            }
+
+            SetField("_pipelineRequested", true);
+            SetField("_queueIdleSince", DateTimeOffset.UtcNow.AddMinutes(-1));
+            var pipelineMethod = typeof(DownloadOrchestrationService).GetMethod(
+                "TryRunEnrichmentPipelineAsync", BindingFlags.Instance | BindingFlags.NonPublic)!;
+            var pipelineTask = (Task<bool>)pipelineMethod.Invoke(orchestration,
+                [DateTimeOffset.UtcNow, false, true, CancellationToken.None])!;
+            await Task.Delay(5000);
+            // While the pipeline runs, downloads stay blocked and the stage is honest.
+            var midGate = await orchestration.EvaluateDownloadGateAsync(CancellationToken.None);
+            Assert.False(midGate.Allowed);
+            Assert.Equal("post_download_finalization", midGate.ReasonCode);
+            Assert.Equal(DownloadOrchestrationService.OrchestrationPhase.Enriching, orchestration.GetStatusSnapshot().Phase);
+
+            // The contention failure is handled inside the pipeline seam, not thrown
+            // out of the tick: it returns having released the gate and the lock.
+            var finished = await Task.WhenAny(pipelineTask, Task.Delay(TimeSpan.FromSeconds(90)));
+            Assert.Same(pipelineTask, finished);
+            Assert.True(await pipelineTask);
+
+            var afterGate = await orchestration.EvaluateDownloadGateAsync(CancellationToken.None);
+            Assert.True(afterGate.Allowed, $"gate should reopen after the failed pipeline, got {afterGate.ReasonCode}");
+            // Actual stage, never a stale Enriching after tagging/finalization ended.
+            Assert.NotEqual(DownloadOrchestrationService.OrchestrationPhase.Enriching, orchestration.GetStatusSnapshot().Phase);
+            // The download processor was woken by pipeline completion (finally pulse).
+            Assert.Equal(1, ReadPendingWakeCount(orchestration));
+            // Pending work is preserved, not falsely completed: the failure happened
+            // before enrichment could finish, so nothing is marked complete.
+            var rowAfterLock = await queue.GetByUuidAsync(id);
+            Assert.NotNull(rowAfterLock);
+            Assert.NotEqual("completed", rowAfterLock!.EnrichmentStatus);
+            Assert.True(rowAfterLock.FinalizationStatus is not ("moved" or "not_required"),
+                $"finalization must not be falsely complete after contention, got {rowAfterLock.FinalizationStatus}");
+
+            await using (var commit = writeLock.CreateCommand())
+            {
+                commit.CommandText = "COMMIT;";
+                await commit.ExecuteNonQueryAsync();
+            }
+            await writeLock.DisposeAsync();
+            writeLock = null;
+
+            // Retry after the lock clears: enrichment + finalization complete exactly
+            // once, with the physical file moved and tagged, and no duplicate outputs.
+            SetField("_pipelineRequested", true);
+            SetField("_queueIdleSince", DateTimeOffset.UtcNow.AddMinutes(-1));
+            var secondTask = (Task<bool>)pipelineMethod.Invoke(orchestration,
+                [DateTimeOffset.UtcNow, false, true, CancellationToken.None])!;
+            var secondFinished = await Task.WhenAny(secondTask, Task.Delay(TimeSpan.FromSeconds(90)));
+            Assert.Same(secondTask, secondFinished);
+            Assert.True(await secondTask);
+            Assert.True((await orchestration.EvaluateDownloadGateAsync(CancellationToken.None)).Allowed);
+            Assert.Equal(DownloadOrchestrationService.OrchestrationPhase.Idle, orchestration.GetStatusSnapshot().Phase);
+            var rowFinal = await queue.GetByUuidAsync(id);
+            Assert.Equal("completed", rowFinal!.EnrichmentStatus);
+            Assert.Equal("verified", rowFinal.FinalizationStatus);
+            var outputs = Directory.GetFiles(root, "*.flac", SearchOption.AllDirectories)
+                .Where(path => !Path.GetFileName(path).Equals("fixture.flac", StringComparison.Ordinal))
+                .ToArray();
+            var output = Assert.Single(outputs);
+            using (var tagged = TagLib.File.Create(output))
+            {
+                Assert.Contains("Jazz", tagged.Tag.Genres);
+                Assert.Equal("EnhancedAcquired", tagged.Tag.Title);
+            }
+        }
+        finally
+        {
+            if (writeLock is not null)
+            {
+                try
+                {
+                    await using var rollback = writeLock.CreateCommand();
+                    rollback.CommandText = "ROLLBACK;";
+                    await rollback.ExecuteNonQueryAsync();
+                }
+                catch { }
+                await writeLock.DisposeAsync();
+            }
+            SqliteConnection.ClearAllPools();
+            try { if (Directory.Exists(root)) Directory.Delete(root, recursive: true); } catch (IOException) { }
+        }
+    }
+
+    private static int ReadPendingWakeCount(DownloadOrchestrationService orchestration)
+    {
+        var wakeSignal = typeof(DownloadOrchestrationService).GetField("_queueWakeSignal",
+            BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(orchestration)!;
+        var pending = wakeSignal.GetType().GetField("_pendingWake",
+            BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(wakeSignal)!;
+        return (int)pending.GetType().GetProperty("CurrentCount")!.GetValue(pending)!;
+    }
+
+    private static void SetOrchestrationField(DownloadOrchestrationService orchestration, string name, object? value)
+        => typeof(DownloadOrchestrationService).GetField(name, BindingFlags.Instance | BindingFlags.NonPublic)!
+            .SetValue(orchestration, value);
+
+    private static Task<bool> InvokeTryRunEnrichmentPipelineAsync(
+        DownloadOrchestrationService orchestration, CancellationToken cancellationToken)
+    {
+        SetOrchestrationField(orchestration, "_pipelineRequested", true);
+        SetOrchestrationField(orchestration, "_queueIdleSince", DateTimeOffset.UtcNow.AddMinutes(-1));
+        var method = typeof(DownloadOrchestrationService).GetMethod(
+            "TryRunEnrichmentPipelineAsync", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        return (Task<bool>)method.Invoke(orchestration,
+            [DateTimeOffset.UtcNow, false, true, cancellationToken])!;
+    }
+
+    private static async Task<SqliteConnection> BeginLibraryWriteLockAsync(string root)
+    {
+        var connection = new SqliteConnection($"Data Source={Path.Join(root, "library.db")}");
+        await connection.OpenAsync();
+        await using (var begin = connection.CreateCommand())
+        {
+            begin.CommandText = "BEGIN IMMEDIATE;";
+            await begin.ExecuteNonQueryAsync();
+        }
+        await using (var write = connection.CreateCommand())
+        {
+            write.CommandText = "UPDATE folder SET display_name = display_name WHERE id = 1;";
+            await write.ExecuteNonQueryAsync();
+        }
+        return connection;
+    }
+
+    private static async Task ReleaseLibraryWriteLockAsync(SqliteConnection connection)
+    {
+        try
+        {
+            await using var commit = connection.CreateCommand();
+            commit.CommandText = "COMMIT;";
+            await commit.ExecuteNonQueryAsync();
+        }
+        finally
+        {
+            await connection.DisposeAsync();
+        }
+    }
+
+    /// <summary>
+    /// Arranges one acquired, enrichment-pending download over the real queue,
+    /// move, ingestion and AutoTag pipeline wiring used by the connected tests.
+    /// </summary>
+    private static async Task<(DownloadQueueRepository Queue, DownloadOrchestrationService Orchestration, string Id)>
+        ArrangeAcquiredAmazonPipelineAsync(
+            AutoTagConsistencyLifecycleTest.Harness harness, string root, byte[] mediaBytes)
+    {
+        var queueConfig = harness.Configuration;
+        var queue = harness.Provider.GetRequiredService<DownloadQueueRepository>();
+        var settings = harness.Provider.GetRequiredService<DeezSpoTagSettingsService>();
+        var current = settings.LoadSettings();
+        current.DownloadLocation = root;
+        current.EmbedMaxQualityCover = false;
+        var tags = current.Tags ?? new TagSettings();
+        tags.Cover = tags.Lyrics = tags.SyncedLyrics = false;
+        current.Tags = tags;
+        current.SaveArtwork = current.SaveAnimatedArtwork = current.SaveArtworkArtist = false;
+        current.SaveLyrics = false;
+        current.SyncedLyrics = false;
+        current.LrcType = string.Empty;
+        settings.SaveSettings(current);
+
+        const string provider = "amazon";
+        var id = "arranged-" + provider;
+        var json = JsonSerializer.Serialize(BuildPayload(provider, id, "0"));
+        await SeedRowAsync(queue, provider, id, "queued", json);
+
+        var services = CreateServices(queue, settings, root);
+        var counts = new AcquisitionCounts();
+        var amazon = await CreateAmazonServiceAsync(root, mediaBytes, counts);
+        IQueueEngineProcessor processor = new AmazonEngineProcessor(
+            new EngineProcessorCommonDependencies(services), amazon,
+            new CapturingLogger<AmazonEngineProcessor>());
+        var processorServices = new ServiceCollection().AddSingleton(processor).BuildServiceProvider();
+        var app = new DeezSpoTagApp(new CapturingLogger<DeezSpoTagApp>(),
+            new DeezSpoTagApp.Dependencies(settings, new DeezSpoTagListener(),
+                services.GetRequiredService<DownloadRetryScheduler>(), queue,
+                services.GetRequiredService<DownloadCancellationRegistry>(), new OpenExecutionGate()),
+            processorServices);
+        var item = (await queue.GetByUuidAsync(id))!;
+        await app.ProcessQueueItemAsync(item, CancellationToken.None);
+        Assert.Equal("completed", (await queue.GetByUuidAsync(id))!.Status);
+
+        var profileService = harness.Provider.GetRequiredService<TaggingProfileService>();
+        var profiles = await profileService.LoadAsync();
+        var profile = profiles.First(item2 => item2.Id == "lifecycle-profile");
+        profile.TagConfig.Genre = TagSource.AutoTagPlatform;
+        profile.AutoTag.Data["platforms"] = JsonSerializer.SerializeToElement(new[] { "itunes" });
+        profile.AutoTag.Data["gapFillTags"] = JsonSerializer.SerializeToElement(Array.Empty<string>());
+        profile.AutoTag.Data["overwrite"] = JsonSerializer.SerializeToElement(true);
+        profile.AutoTag.Data["forceShazamMatch"] = JsonSerializer.SerializeToElement(false);
+        await profileService.SaveAsync(profiles);
+
+        return (queue, BuildOrchestration(queueConfig, queue, settings, harness, root), id);
+    }
+
+    [Fact]
+    public async Task PipelineCancellationPreservesPendingWorkAndReleasesGate()
+    {
+        if (OperatingSystem.IsWindows()) return;
+        var root = Path.Join(Path.GetTempPath(), "zarz-cancel-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        using var configScope = new TestConfigRootScope(root);
+        using var enrichment = new CombinedEnrichmentHandler();
+        using var enrichmentClient = new HttpClient(enrichment);
+        var matcher = new ItunesMatcher(new ItunesClient(enrichmentClient, NullLogger<ItunesClient>.Instance));
+        using var harness = await AutoTagConsistencyLifecycleTest.Harness.CreateAsync(
+            root, Path.Join(root, "library"), itunesMatcher: matcher);
+        SqliteConnection? writeLock = null;
+        try
+        {
+            var fixture = Path.Join(root, "fixture.flac");
+            await GenerateFlacAsync(fixture);
+            var mediaBytes = await IOFile.ReadAllBytesAsync(fixture);
+            var (queue, orchestration, id) = await ArrangeAcquiredAmazonPipelineAsync(harness, root, mediaBytes);
+
+            writeLock = await BeginLibraryWriteLockAsync(root);
+            using var cancellation = new CancellationTokenSource();
+            var pipelineTask = InvokeTryRunEnrichmentPipelineAsync(orchestration, cancellation.Token);
+            await Task.Delay(3000);
+            Assert.False((await orchestration.EvaluateDownloadGateAsync(CancellationToken.None)).Allowed);
+            cancellation.Cancel();
+
+            var finished = await Task.WhenAny(pipelineTask, Task.Delay(TimeSpan.FromSeconds(30)));
+            Assert.Same(pipelineTask, finished);
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pipelineTask);
+
+            // Gate released, phase honest, durable pending work preserved untouched.
+            Assert.True((await orchestration.EvaluateDownloadGateAsync(CancellationToken.None)).Allowed);
+            Assert.NotEqual(DownloadOrchestrationService.OrchestrationPhase.Enriching, orchestration.GetStatusSnapshot().Phase);
+            Assert.True(ReadPendingWakeCount(orchestration) >= 1);
+            await ReleaseLibraryWriteLockAsync(writeLock);
+            writeLock = null;
+            var afterCancel = await queue.GetByUuidAsync(id);
+            Assert.Equal("pending", afterCancel!.EnrichmentStatus);
+            Assert.True(afterCancel.FinalizationStatus is "pending" or "running",
+                $"finalization must stay pending-work after cancellation, got {afterCancel.FinalizationStatus}");
+
+            // Retry completes exactly once with no duplicate outputs.
+            Assert.True(await InvokeTryRunEnrichmentPipelineAsync(orchestration, CancellationToken.None));
+            Assert.Equal("completed", (await queue.GetByUuidAsync(id))!.EnrichmentStatus);
+            var outputs = Directory.GetFiles(root, "*.flac", SearchOption.AllDirectories)
+                .Where(path => !Path.GetFileName(path).Equals("fixture.flac", StringComparison.Ordinal))
+                .ToArray();
+            Assert.Single(outputs);
+        }
+        finally
+        {
+            if (writeLock is not null)
+            {
+                try { await ReleaseLibraryWriteLockAsync(writeLock); } catch { await writeLock.DisposeAsync(); }
+            }
+            SqliteConnection.ClearAllPools();
+            try { if (Directory.Exists(root)) Directory.Delete(root, recursive: true); } catch (IOException) { }
+        }
+    }
+
+    [Fact]
+    public async Task VerificationRecoveryReleasesVerifiedProvidersWhileAnotherProviderStaysUnverified()
+    {
+        if (OperatingSystem.IsWindows()) return;
+        var root = Path.Join(Path.GetTempPath(), "zarz-eligibility-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        using var configScope = new TestConfigRootScope(root);
+        using var harness = await AutoTagConsistencyLifecycleTest.Harness.CreateAsync(
+            root, Path.Join(root, "library"));
+        try
+        {
+            var queue = harness.Provider.GetRequiredService<DownloadQueueRepository>();
+            var settings = harness.Provider.GetRequiredService<DeezSpoTagSettingsService>();
+            foreach (var provider in new[] { "amazon", "tidal", "qobuz" })
+            {
+                var providerJson = JsonSerializer.Serialize(BuildPayload(provider, "eligibility-" + provider, "12345"));
+                await SeedRowAsync(queue, provider, "eligibility-" + provider, "failed", providerJson);
+            }
+
+            var store = new PublicApiSessionVerificationStore(settings);
+            store.RecordVerified("amazon", DateTimeOffset.UtcNow);
+            store.RecordVerified("tidal", DateTimeOffset.UtcNow);
+            // Qobuz deliberately remains unverified: it must not disable the
+            // otherwise eligible Amazon/Tidal releases, nor be released itself.
+            var service = new VerificationRetryService(queue, store, settings,
+                new NullActivityLogWriter(), NullLogger<VerificationRetryService>.Instance);
+            var outcome = await service.RecoverPendingDetailedAsync(async (uuid, epoch, providers, token) =>
+            {
+                var observed = await queue.GetByUuidAsync(uuid, token);
+                return observed is not null
+                    && await queue.TryRequeueVerifiedRetryAsync(observed, null, null, 3, epoch, token);
+            });
+
+            Assert.Equal(2, outcome.Released);
+            Assert.False(outcome.Failed);
+            Assert.Equal("queued", (await queue.GetByUuidAsync("eligibility-amazon"))!.Status);
+            Assert.Equal("queued", (await queue.GetByUuidAsync("eligibility-tidal"))!.Status);
+            Assert.Equal("failed", (await queue.GetByUuidAsync("eligibility-qobuz"))!.Status);
+        }
+        finally
+        {
+            SqliteConnection.ClearAllPools();
+            try { if (Directory.Exists(root)) Directory.Delete(root, recursive: true); } catch (IOException) { }
         }
     }
 

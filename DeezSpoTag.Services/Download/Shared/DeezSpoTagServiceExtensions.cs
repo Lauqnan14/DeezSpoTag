@@ -280,13 +280,15 @@ public class DeezSpoTagAppFactory : IDeezSpoTagAppFactory
         var queueRepository = serviceProvider.GetRequiredService<DownloadQueueRepository>();
         var cancellationRegistry = serviceProvider.GetRequiredService<DownloadCancellationRegistry>();
         var executionGate = serviceProvider.GetRequiredService<IDownloadQueueExecutionGate>();
+        var wakeSignal = serviceProvider.GetRequiredService<DownloadQueueWakeSignal>();
         var dependencies = new DeezSpoTagApp.Dependencies(
             settingsService,
             listener,
             retryScheduler,
             queueRepository,
             cancellationRegistry,
-            executionGate);
+            executionGate,
+            wakeSignal);
 
         // Use the root service provider to avoid disposal issues when creating new scopes
         return new DeezSpoTagApp(

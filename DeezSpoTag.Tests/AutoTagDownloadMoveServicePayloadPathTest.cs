@@ -79,7 +79,8 @@ public sealed class AutoTagDownloadMoveServicePayloadPathTest
     [Theory]
     [InlineData("completed", "running", true)]
     [InlineData("not_required", "pending", true)]
-    [InlineData("completed", "moved", false)]
+    [InlineData("completed", "moved", true)]
+    [InlineData("completed", "verified", false)]
     [InlineData("not_required", "not_required", false)]
     public void NeedsEnrichmentPipelineWork_RecoversIncompleteFinalization(
         string enrichmentStatus,

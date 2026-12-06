@@ -13,6 +13,7 @@ using DeezSpoTag.Services.Download.Shared.Models;
 using DeezSpoTag.Services.Settings;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using Xunit;
 
@@ -452,6 +453,96 @@ public sealed class VerificationRetryServiceTest : IDisposable
         Assert.Equal(1, await service.OnSessionVerifiedAsync("qobuz", Release));
         await repository.UpdateStatusAsync("late", "completed");
         Assert.False((await ReadStampAsync(repository, "late")).Flag);
+    }
+
+    [Fact]
+    public async Task RecoveryOutcomeDistinguishesReleaseFailureFromCleanZeroRelease()
+    {
+        using var scope = new TestConfigRootScope(Path.Join(_tempRoot, "outcome"));
+        var settings = new DeezSpoTagSettingsService(NullLogger<DeezSpoTagSettingsService>.Instance);
+        var store = new PublicApiSessionVerificationStore(settings);
+        store.RecordVerified("qobuz", DateTimeOffset.UtcNow);
+        var repository = CreateRepository();
+        await repository.EnqueueAsync(CreateItem("outcome-bad") with
+        {
+            Status = "running", PublicApiUnverifiedWhenQueued = true
+        }, CancellationToken.None);
+        await repository.EnqueueAsync(CreateItem("outcome-good") with
+        {
+            Status = "running", PublicApiUnverifiedWhenQueued = true
+        }, CancellationToken.None);
+
+        var service = new VerificationRetryService(repository, store, settings,
+            new NullActivityLogWriter(), NullLogger<VerificationRetryService>.Instance);
+        Assert.Equal(0, await service.OnSessionVerifiedAsync("qobuz", (_, _, _, _) => Task.FromResult(false)));
+        await repository.UpdateStatusAsync("outcome-bad", "failed");
+        await repository.UpdateStatusAsync("outcome-good", "failed");
+        var first = await service.RecoverPendingDetailedAsync((uuid, _, _, _) =>
+            uuid == "outcome-bad"
+                ? throw new InvalidOperationException("release stalled")
+                : Task.FromResult(true));
+        Assert.Equal(1, first.Released);
+        Assert.True(first.Failed);
+        Assert.Equal("failed", (await repository.GetByUuidAsync("outcome-bad"))!.Status);
+
+        // The failed row and its persisted verification epoch remain available to a later sweep.
+        var reopened = new VerificationRetryService(repository, store, settings,
+            new NullActivityLogWriter(), NullLogger<VerificationRetryService>.Instance);
+        var alreadyReleased = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "outcome-good" };
+        var second = await reopened.RecoverPendingDetailedAsync((uuid, _, _, _) =>
+            Task.FromResult(!alreadyReleased.Contains(uuid)));
+        Assert.Equal(1, second.Released);
+        Assert.False(second.Failed);
+    }
+
+    [Fact]
+    public async Task CancellationPropagatesDirectlyThroughCompatibilityWrappers()
+    {
+        using var scope = new TestConfigRootScope(Path.Join(_tempRoot, "cancelled-wrappers"));
+        var settings = new DeezSpoTagSettingsService(NullLogger<DeezSpoTagSettingsService>.Instance);
+        var repository = CreateRepository();
+        var service = new VerificationRetryService(repository, new PublicApiSessionVerificationStore(settings), settings,
+            new NullActivityLogWriter(), NullLogger<VerificationRetryService>.Instance);
+        using var cts = new CancellationTokenSource();
+        cts.Cancel();
+
+        var recoverError = await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => service.RecoverPendingAsync((_, _, _, _) => Task.FromResult(true), cts.Token));
+        Assert.IsNotType<AggregateException>(recoverError);
+        var verifyError = await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => service.OnSessionsVerifiedAsync(["qobuz"], (_, _, _, _) => Task.FromResult(true), cts.Token));
+        Assert.IsNotType<AggregateException>(verifyError);
+    }
+
+    [Fact]
+    public async Task MissingReadinessInfrastructureReportsRecoveryFailureAndPreservesWork()
+    {
+        using var scope = new TestConfigRootScope(Path.Join(_tempRoot, "missing-readiness"));
+        var settings = new DeezSpoTagSettingsService(NullLogger<DeezSpoTagSettingsService>.Instance);
+        var store = new PublicApiSessionVerificationStore(settings);
+        var repository = CreateRepository();
+        await repository.EnqueueAsync(CreateItem("missing-readiness-row") with
+        {
+            Status = "running", PublicApiUnverifiedWhenQueued = true
+        }, CancellationToken.None);
+        var recorder = new VerificationRetryService(repository, store, settings,
+            new NullActivityLogWriter(), NullLogger<VerificationRetryService>.Instance);
+        Assert.Equal(0, await recorder.OnSessionVerifiedAsync("qobuz", (_, _, _, _) => Task.FromResult(false)));
+        await repository.UpdateStatusAsync("missing-readiness-row", "failed");
+
+        await using var services = new ServiceCollection()
+            .AddSingleton(repository)
+            .AddSingleton(settings)
+            .AddSingleton<VerificationRetryService>(_ => new VerificationRetryService(
+                repository, store, settings, new NullActivityLogWriter(),
+                NullLogger<VerificationRetryService>.Instance))
+            .BuildServiceProvider();
+
+        var outcome = await DeezSpoTag.Web.Services.PublicApiVerificationRetry.RecoverPendingDetailedAsync(
+            services, CancellationToken.None);
+        Assert.Equal(0, outcome.Released);
+        Assert.True(outcome.Failed);
+        Assert.Equal("failed", (await repository.GetByUuidAsync("missing-readiness-row"))!.Status);
     }
 
     [Fact]

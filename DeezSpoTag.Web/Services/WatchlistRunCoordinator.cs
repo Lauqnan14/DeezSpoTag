@@ -1816,7 +1816,16 @@ public sealed class WatchlistRunCoordinator : BackgroundService
 
             if (missingFilesByFolder.Count > 0)
             {
-                await ingestionService.IngestAndVerifyAsync(missingFilesByFolder, cancellationToken);
+                var ingestion = await ingestionService.IngestAndVerifyAsync(missingFilesByFolder, cancellationToken);
+                if (!ingestion.IsComplete)
+                {
+                    // The next watchlist cycle re-refreshes the identity index, which
+                    // retains this work; log the distinction instead of dropping it.
+                    _logger.LogWarning(
+                        "Watchlist identity index ingestion incomplete (missing={MissingCount}, housekeepingIncomplete={HousekeepingIncomplete}); a later cycle will retry.",
+                        ingestion.MissingFilePaths.Count,
+                        ingestion.HousekeepingIncomplete);
+                }
             }
         }
 

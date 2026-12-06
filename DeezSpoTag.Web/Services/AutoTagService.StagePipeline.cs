@@ -157,12 +157,13 @@ public partial class AutoTagService
         string path,
         string configPath,
         Dictionary<string, FileTagOutcome> fileOutcomes,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool initialEnrichmentCheckpointSeededForThisRun = false)
     {
         for (var index = 0; index < stages.Count; index++)
         {
             var stage = stages[index];
-            var stageResult = await ExecuteSingleStageAsync(job, stage, index, stages.Count, path, fileOutcomes, cancellationToken);
+            var stageResult = await ExecuteSingleStageAsync(job, stage, index, stages.Count, path, fileOutcomes, cancellationToken, initialEnrichmentCheckpointSeededForThisRun);
             if (!stageResult.Success)
             {
                 return new StageRunResult(false);
@@ -179,11 +180,29 @@ public partial class AutoTagService
         int totalStages,
         string path,
         Dictionary<string, FileTagOutcome> fileOutcomes,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool initialEnrichmentCheckpointSeededForThisRun = false)
     {
         AppendLog(job, BuildStageStartedLog(stage, stageIndex, totalStages));
         _activeJobStages[job.Id] = stage.Name;
         var resumeCursor = ResolveResumeCursor(job, stage);
+        if (initialEnrichmentCheckpointSeededForThisRun
+            && resumeCursor != null
+            && resumeCursor.PlatformIndex == 0
+            && resumeCursor.FileIndex == 0
+            && resumeCursor.LastPath == null
+            && string.Equals(stage.Name, AutoTagLiterals.EnrichmentStage, StringComparison.OrdinalIgnoreCase))
+        {
+            // This job's initial enrichment checkpoint was seeded by this very
+            // run before its first stage executed; it is not a checkpoint
+            // carried over from an interrupted prior segment. Presenting it to
+            // the runner as a resume cursor would misclassify a fresh run as
+            // resumed (and engage resumed-run evidence rules that do not apply
+            // to a job that has never executed). Genuinely resumed jobs keep
+            // their carried checkpoint here because seeding is a no-op for
+            // them, so this suppression cannot apply to them.
+            resumeCursor = null;
+        }
         if (resumeCursor != null)
         {
             AppendLog(
@@ -294,12 +313,12 @@ public partial class AutoTagService
         return new StageExecutionResult(false);
     }
 
-    private void EnsureInitialEnrichmentResumeCheckpoint(AutoTagJob job, AutoTagStageConfig stage)
+    private bool EnsureInitialEnrichmentResumeCheckpoint(AutoTagJob job, AutoTagStageConfig stage)
     {
         if (job.ResumeCheckpoint != null
             || !string.Equals(stage.Name, AutoTagLiterals.EnrichmentStage, StringComparison.OrdinalIgnoreCase))
         {
-            return;
+            return false;
         }
 
         job.ResumeCheckpoint = new AutoTagResumeCheckpoint
@@ -314,23 +333,24 @@ public partial class AutoTagService
             UpdatedAt = DateTimeOffset.UtcNow
         };
         SaveJob(job);
+        return true;
     }
 
-    private void EnsureInitialEnrichmentResumeCheckpoint(AutoTagJob job, IReadOnlyList<AutoTagStageConfig> stages)
+    private bool EnsureInitialEnrichmentResumeCheckpoint(AutoTagJob job, IReadOnlyList<AutoTagStageConfig> stages)
     {
         if (job.ResumeCheckpoint != null)
         {
-            return;
+            return false;
         }
 
         var stage = stages.FirstOrDefault(stage =>
             string.Equals(stage.Name, AutoTagLiterals.EnrichmentStage, StringComparison.OrdinalIgnoreCase));
         if (stage == null)
         {
-            return;
+            return false;
         }
 
-        EnsureInitialEnrichmentResumeCheckpoint(job, stage);
+        return EnsureInitialEnrichmentResumeCheckpoint(job, stage);
     }
 
     [SuppressMessage("Major Code Smell", "S3776", Justification = "Stage planning intentionally evaluates enrichment and enhancement branches explicitly for deterministic run semantics.")]

@@ -36,7 +36,10 @@ different API.
 4. Enable **Outbound** for each event you want on WhatsApp. **In-app** is a separate
    choice for the app's notification area.
 5. Save the settings. When a key is already saved, leave the API key field blank to
-   keep it; use **Remove saved API key** to remove it.
+   keep it. Use **Disconnect OpenWA** to clear the saved base URL, session ID,
+   chat ID and API key and cancel outstanding deliveries for that connection.
+   The session ID selects the WhatsApp session; the API key authenticates requests
+   to OpenWA. They are separate settings.
 6. After registering the templates, use **Test** and check the recipient's WhatsApp.
    This sends a real test message. A successful test checks the connection; also
    check a notification from the event you intend to use.

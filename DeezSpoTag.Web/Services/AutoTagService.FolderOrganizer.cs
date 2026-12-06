@@ -156,11 +156,19 @@ public partial class AutoTagService
                 cancellationToken);
             if (!ingestion.IsComplete)
             {
+                var incompleteReason = ingestion.MissingFilePaths.Count == 0 && ingestion.HousekeepingIncomplete
+                    ? "media-server refresh work could not be retained in the outbox after verified ingestion"
+                    : $"{ingestion.MissingFilePaths.Count} moved audio file(s) are missing from the library DB";
                 _activityLog.AddLog(new LibraryConfigStore.LibraryLogEntry(
                     DateTimeOffset.UtcNow,
                     "error",
-                    $"Post auto-move direct library ingestion incomplete; {ingestion.MissingFilePaths.Count} moved audio file(s) are missing from the library DB."));
-                AppendLog(job, $"post auto-move direct library ingestion incomplete; {ingestion.MissingFilePaths.Count} moved audio file(s) missing from DB");
+                    $"Post auto-move direct library ingestion incomplete; {incompleteReason}."));
+                AppendLog(job, $"post auto-move direct library ingestion incomplete; {incompleteReason}");
+                // Do not silently finish as though all required work succeeded:
+                // failing the job preserves the recoverable work for a retry,
+                // which re-verifies ingestion idempotently.
+                throw new InvalidOperationException(
+                    $"Post auto-move direct library ingestion incomplete; {incompleteReason}.");
             }
             return;
         }
@@ -210,9 +218,17 @@ public partial class AutoTagService
         }
 
         var ingestion = await _knownFileIngestionService.IngestAndVerifyAsync(byFolder, cancellationToken);
-        if (ingestion.IngestedFilePaths.Count == 0)
+        if (!ingestion.IsComplete)
         {
-            AppendLog(job, "in-place enhancement ingestion reported no verified library paths.");
+            var incompleteReason = ingestion.MissingFilePaths.Count == 0 && ingestion.HousekeepingIncomplete
+                ? "media-server refresh work could not be retained in the outbox after verified ingestion"
+                : $"{ingestion.MissingFilePaths.Count} enhanced audio file(s) are missing from the library DB";
+            AppendLog(job, $"in-place enhancement ingestion incomplete; {incompleteReason}");
+            // Indexed files are not the whole job: retained refresh work is
+            // required too, so an incomplete result fails the job for retry
+            // instead of silently finishing as though everything succeeded.
+            throw new InvalidOperationException(
+                $"In-place enhancement ingestion incomplete; {incompleteReason}.");
         }
     }
 

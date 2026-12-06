@@ -88,6 +88,7 @@ else
 }
 
 builder.Services.AddHostedService<DeezSpoTag.Services.Download.Shared.DeezSpoTagQueueBackgroundService>();
+builder.Services.AddHostedService(sp => sp.GetRequiredService<DeezSpoTag.Services.Download.Shared.PostDownloadTaskScheduler>());
 builder.Services.AddSingleton<DeezSpoTag.Services.Download.Shared.ZarzSignedSessionCoordinator>();
 builder.Services.AddSingleton<DeezSpoTag.Services.Download.Qobuz.IQobuzDownloadService, DeezSpoTag.Services.Download.Qobuz.QobuzDownloadService>();
 builder.Services.AddSingleton<DeezSpoTag.Services.Download.Qobuz.QobuzEngineProcessor>();

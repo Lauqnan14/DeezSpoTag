@@ -34,9 +34,9 @@ public static class KnownLibraryFilePathSet
         return normalized;
     }
 
-    public static bool IsExistingAudioFile(string path)
+    public static bool IsAudioFile(string path)
     {
-        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
+        if (string.IsNullOrWhiteSpace(path))
         {
             return false;
         }
@@ -44,6 +44,9 @@ public static class KnownLibraryFilePathSet
         var extension = Path.GetExtension(path).ToLowerInvariant();
         return extension is ".mp3" or ".flac" or ".m4a" or ".m4b" or ".wav" or ".ogg" or ".opus" or ".aiff" or ".aif" or ".alac" or ".aac";
     }
+
+    public static bool IsExistingAudioFile(string path)
+        => IsAudioFile(path) && File.Exists(path);
 
     public static IngestedFilePathComparison CompareIngestedPaths(
         IReadOnlyList<string> existingAudioFiles,

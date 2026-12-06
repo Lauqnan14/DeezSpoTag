@@ -3537,6 +3537,10 @@ public sealed class AutoTagDownloadMoveService
                 finalDestinationsJson,
                 payloadJson,
                 cancellationToken);
+            // Intermediate state only: files moved and destinations persisted, but
+            // ingestion into the library is not verified yet. Orchestration
+            // finalization owns the terminal "verified" marking after verification;
+            // a crash here leaves "moved" rows that recovery re-verifies.
             await _queueRepository.MarkMoveSucceededAsync(item.QueueUuid, cancellationToken);
         }
     }

@@ -65,6 +65,11 @@ public sealed class DownloadQueueRepository
     private const string QueueStatusCompleted = "completed";
     private const string MoveStatusRunning = QueueStatusRunning;
     private const string MoveStatusMoved = "moved";
+    // Terminal move state owned by orchestration finalization: set only after the
+    // moved files are verified ingested into the library. Plain "moved" (set by
+    // the move service when it persists destinations) means files moved but
+    // ingestion not yet verified, so it is recoverable pending work, not done.
+    private const string MoveStatusVerified = "verified";
     private const string MoveStatusBlocked = "blocked";
     private const string StatusFailed = "failed";
     private const string MoveStatusFailed = StatusFailed;
@@ -770,7 +775,7 @@ WHERE lower(status) IN ('resolving', 'queued', 'inqueue', 'running', 'downloadin
         lower(status) IN ('completed', 'complete')
         AND (
             lower(COALESCE(enrichment_status, '')) NOT IN ('completed', 'not_required')
-            OR lower(COALESCE(move_status, '')) NOT IN ('moved', 'not_required')
+            OR lower(COALESCE(move_status, '')) NOT IN ('verified', 'not_required')
         )
    );";
         await using var command = new SqliteCommand(sql, connection);
@@ -1271,7 +1276,7 @@ SET status = 'completed',
     error = NULL,
     destination_folder_id = COALESCE(@destinationFolderId, destination_folder_id),
     move_status = CASE
-        WHEN lower(COALESCE(move_status, '')) IN ('" + MoveStatusMoved + @"', '" + MoveStatusNotRequired + @"') THEN move_status
+        WHEN lower(COALESCE(move_status, '')) IN ('" + MoveStatusMoved + @"', '" + MoveStatusVerified + @"', '" + MoveStatusNotRequired + @"') THEN move_status
         ELSE '" + MoveStatusPending + @"'
     END,
     enrichment_status = CASE
@@ -1311,7 +1316,7 @@ WHERE queue_uuid = @queueUuid;";
         var enrichment = item.EnrichmentStatus?.Trim().ToLowerInvariant();
         var move = item.FinalizationStatus?.Trim().ToLowerInvariant();
         var enrichmentDone = enrichment is EnrichmentStatusCompleted or EnrichmentStatusNotRequired;
-        var moveDone = move is MoveStatusMoved or MoveStatusNotRequired;
+        var moveDone = move is MoveStatusVerified or MoveStatusNotRequired;
         return !enrichmentDone || !moveDone;
     }
 
@@ -2468,9 +2473,25 @@ WHERE queue_uuid = @queueUuid;";
         await UpdateMoveStatusAsync(queueUuid, MoveStatusRunning, cancellationToken);
     }
 
+    /// <summary>
+    /// Records that files moved and final destinations were persisted. This is an
+    /// intermediate state, not completion: orchestration finalization replaces it
+    /// with <see cref="MarkMoveVerifiedAsync"/> only after ingestion verification.
+    /// </summary>
     public async Task MarkMoveSucceededAsync(string queueUuid, CancellationToken cancellationToken = default)
     {
         await UpdateMoveStatusAsync(queueUuid, MoveStatusMoved, cancellationToken);
+    }
+
+    /// <summary>
+    /// Terminal move state: set by orchestration finalization only after the moved
+    /// files are verified present in the library database. This is the durable
+    /// evidence that distinguishes fully finalized rows from rows interrupted
+    /// after movement (which remain in the intermediate "moved" state).
+    /// </summary>
+    public async Task MarkMoveVerifiedAsync(string queueUuid, CancellationToken cancellationToken = default)
+    {
+        await UpdateMoveStatusAsync(queueUuid, MoveStatusVerified, cancellationToken);
     }
 
     public async Task MarkMoveBlockedAsync(string queueUuid, CancellationToken cancellationToken = default)
@@ -2857,7 +2878,7 @@ DELETE FROM download_task
 WHERE lower(status) = lower(@status)
   AND (
     destination_folder_id IS NULL
-    OR move_status = '" + MoveStatusMoved + @"'
+    OR move_status = '" + MoveStatusVerified + @"'
     OR move_status = '" + MoveStatusNotRequired + @"'
     OR (lower(status) IN ('failed', 'error', 'canceled', 'cancelled', 'unavailable') AND staging_cleanup_status IN ('completed', 'skipped'))
   );";
@@ -2906,7 +2927,7 @@ DELETE FROM download_task
 WHERE queue_uuid = @queueUuid
   AND (
     destination_folder_id IS NULL
-    OR move_status = '" + MoveStatusMoved + @"'
+    OR move_status = '" + MoveStatusVerified + @"'
     OR move_status = '" + MoveStatusNotRequired + @"'
     OR (lower(status) IN ('failed', 'error', 'canceled', 'cancelled', 'unavailable') AND staging_cleanup_status IN ('completed', 'skipped'))
   );";
@@ -2939,7 +2960,7 @@ DELETE FROM download_task
 WHERE lower(status) NOT IN (" + activeStatuses + @")
   AND (
     destination_folder_id IS NULL
-    OR move_status = '" + MoveStatusMoved + @"'
+    OR move_status = '" + MoveStatusVerified + @"'
     OR move_status = '" + MoveStatusNotRequired + @"'
     OR (lower(status) IN ('failed', 'error', 'canceled', 'cancelled', 'unavailable') AND staging_cleanup_status IN ('completed', 'skipped'))
   );";
@@ -4073,6 +4094,12 @@ WHERE lower(trim(COALESCE(enrichment_status, ''))) = 'cancelled';";
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
+    // Identity-only destination maps on terminal-looking rows are reopened as
+    // pending work. Rows orchestration marked "verified" (only after ingestion
+    // verification) are exempt by omission from the reset list below; rows the
+    // move service marked "moved" before verification are reopened even when
+    // enrichment completed, because completed enrichment does not prove the
+    // files were ever ingested.
     private static async Task NormalizeCompletedFinalizationStatusesAsync(
         SqliteConnection connection,
         CancellationToken cancellationToken)

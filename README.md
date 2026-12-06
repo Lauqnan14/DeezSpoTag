@@ -7,7 +7,14 @@
 Bridge streaming services and your local libraries with one web app. DeezSpoTag handles discovery, queueing, downloading, tagging, conversion, and organization workflows for self-hosted music stacks.
 
 <p>
-  <a href="https://github.com/Lauqnan14/DeezSpoTag/actions/workflows/docker-publish.yml"><img src="https://img.shields.io/github/actions/workflow/status/Lauqnan14/DeezSpoTag/docker-publish.yml?branch=main&label=Build&labelColor=black&logo=github" alt="Build" /></a><a href="https://github.com/Lauqnan14/DeezSpoTag#run-with-docker-compose"><img src="https://img.shields.io/badge/Docker-Compose-2496ED?labelColor=black&logo=docker&logoColor=white" alt="Docker Compose" /></a><a href="https://github.com/Lauqnan14/DeezSpoTag#run-with-docker-compose"><img src="https://img.shields.io/badge/Linux-amd64-FCC624?labelColor=black&logo=linux&logoColor=white" alt="Linux amd64" /></a><a href="https://dotnet.microsoft.com/"><img src="https://img.shields.io/badge/.NET-10-512BD4?labelColor=black&logo=dotnet&logoColor=white" alt=".NET 10" /></a><a href="https://t.me/+YbvDmhuy5zQ5MTA0"><img src="https://img.shields.io/badge/Announcements-369eff?labelColor=black&logo=telegram&logoColor=white" alt="Telegram Announcements" /></a><a href="https://github.com/Lauqnan14/DeezSpoTag/tree/traffic-stats"><img src="https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2FLauqnan14%2FDeezSpoTag%2Ftraffic-stats%2Fclone-badge.json" alt="Cumulative tracked clones" /></a>
+  <a href="https://github.com/Lauqnan14/DeezSpoTag/releases"><img src="https://img.shields.io/github/v/release/Lauqnan14/DeezSpoTag?include_prereleases&label=Release&logo=github&style=flat&labelColor=black" alt="Release" /></a>
+  <a href="https://github.com/Lauqnan14/DeezSpoTag/actions/workflows/docker-publish.yml"><img src="https://img.shields.io/github/actions/workflow/status/Lauqnan14/DeezSpoTag/docker-publish.yml?branch=main&label=Build&logo=github&style=flat&labelColor=black" alt="Build" /></a>
+  <a href="https://github.com/Lauqnan14/DeezSpoTag/pkgs/container/deezspotag"><img src="https://ghcr-badge.egpl.dev/lauqnan14/deezspotag/size?tag=prerelease&label=Image%20size" alt="Image size" /></a>
+  <a href="https://github.com/Lauqnan14/DeezSpoTag/pkgs/container/deezspotag"><img src="https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fghcr-badge.elias.eu.org%2Fapi%2FLauqnan14%2FDeezSpoTag%2Fdeezspotag&query=%24.downloadCount&label=Pulls&color=2496ED&logo=docker&logoColor=white&style=flat&labelColor=black" alt="Image pulls" /></a>
+  <a href="https://github.com/Lauqnan14/DeezSpoTag#run-with-docker-compose"><img src="https://img.shields.io/badge/Docker-Compose-2496ED?logo=docker&logoColor=white&style=flat&labelColor=black" alt="Docker Compose" /></a>
+  <a href="https://github.com/Lauqnan14/DeezSpoTag#run-with-docker-compose"><img src="https://img.shields.io/badge/Linux-amd64-FCC624?logo=linux&logoColor=white&style=flat&labelColor=black" alt="Linux amd64" /></a>
+  <a href="https://dotnet.microsoft.com/"><img src="https://img.shields.io/badge/.NET-10-512BD4?logo=dotnet&logoColor=white&style=flat&labelColor=black" alt=".NET 10" /></a>
+  <a href="https://t.me/+YbvDmhuy5zQ5MTA0"><img src="https://img.shields.io/badge/Announcements-369eff?logo=telegram&logoColor=white&style=flat&labelColor=black" alt="Telegram Announcements" /></a>
 </p>
 
 Support: [GitHub Issues](https://github.com/Lauqnan14/DeezSpoTag/issues)
@@ -79,7 +86,7 @@ DeezSpoTag automates music workflows end-to-end:
 
 ## Public Download APIs and Mornye
 
-DeezSpoTag provides access to three public download APIs originally made available through SpotiFLAC Mobile, now [Mornye](https://github.com/mornyeapp/Mornye). These APIs are available from the login tabs for:
+DeezSpoTag provides access to three public download APIs originally made available through [Mornye](https://github.com/mornyeapp/Mornye). These APIs are available from the login tabs for:
 
 - Amazon Music
 - Qobuz
@@ -308,7 +315,6 @@ DeezSpoTag was informed by ideas, architecture patterns, and implementation appr
 - **MusicMover** (GPL) and contributors.
 - **ShazamIO** (MIT) by dotX12.
 - **SoulSync** (MIT-style license text) and contributors.
-- **SpotiFLAC** (MIT) by afkarxyz, zarzet, and contributors.
 - **hifi-api** (MIT) by sachin senal.
 - **Wolframe Spotify Canvas** (MIT) by the Wolframe Team.
 - **boomplay-main** (MIT) by Okoya Usman.

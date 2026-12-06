@@ -685,9 +685,10 @@ CREATE TABLE IF NOT EXISTS artist_server_sync_state (
         await EnsureColumnAsync(connection, PlaylistWatchPreferencesTable, "ignore_rules_json", TextType, cancellationToken);
         await EnsureColumnAsync(connection, PlaylistWatchTrackTable, "status", $"{TextType} DEFAULT 'queued'", cancellationToken);
         await EnsureColumnAsync(connection, PlaylistWatchTrackTable, UpdatedAtColumn, TextType, cancellationToken);
+        await EnsureColumnAsync(connection, PlaylistWatchTrackTable, "version", "INTEGER NOT NULL DEFAULT 0", cancellationToken);
         await ExecuteIfTableExistsAsync(connection, PlaylistWatchTrackTable, @"
 UPDATE playlist_watch_track
-SET updated_at = CURRENT_TIMESTAMP
+SET updated_at = strftime('%Y-%m-%d %H:%M:%f', 'now'), version = version + 1
 WHERE updated_at IS NULL OR TRIM(updated_at) = '';", cancellationToken);
         await EnsureColumnAsync(connection, PlaylistWatchTrackTable, "unavailable_reason", TextType, cancellationToken);
         await EnsureColumnAsync(connection, PlaylistWatchTrackTable, "unavailable_since_utc", TextType, cancellationToken);
@@ -2153,7 +2154,7 @@ FROM artist_biography_cache;";
     {
         await EnsureTableAsync(connection, @"
 UPDATE playlist_watch_track
-SET status='completed', updated_at=CURRENT_TIMESTAMP
+SET status='completed', updated_at=strftime('%Y-%m-%d %H:%M:%f', 'now'), version = version + 1
 WHERE local_track_id IS NOT NULL
   AND lower(COALESCE(identity_status, '')) <> 'review'
   AND lower(COALESCE(status, '')) <> 'completed';
@@ -3371,7 +3372,8 @@ SET status='pending',
     unavailable_last_checked_utc=NULL,
     unavailable_next_retry_utc=NULL,
     unavailable_settings_fingerprint=NULL,
-    updated_at=CURRENT_TIMESTAMP
+    updated_at=strftime('%Y-%m-%d %H:%M:%f', 'now'),
+    version=version + 1
 WHERE lower(status)='unavailable'
   AND EXISTS (
       SELECT 1 FROM playlist_track_candidate_cache cache

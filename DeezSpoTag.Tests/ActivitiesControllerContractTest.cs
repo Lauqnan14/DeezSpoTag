@@ -255,14 +255,16 @@ public sealed class ActivitiesControllerContractTest
         var script = """
             const assert = require('node:assert/strict');
             const vm = require('node:vm');
+            (async () => {
             const src = %VIEW%;
 
             // Brace-balanced function extraction: skips strings, comments and template
             // interpolation so whole function bodies (not duplicated formatters) are executed.
             function extract(name) {
               const needle = 'function ' + name + '(';
-              const i = src.indexOf(needle);
+              let i = src.indexOf(needle);
               assert(i >= 0, 'missing function ' + name);
+              if (i >= 6 && src.slice(i - 6, i) === 'async ') i -= 6;
               let depth = 0, started = false, state = 'code', quote = '';
               for (let p = i; p < src.length; p++) {
                 const c = src[p], n = src[p + 1];
@@ -285,7 +287,7 @@ public sealed class ActivitiesControllerContractTest
             }
 
             const names = ['isQueueDisplayOutcome', 'resolveQueueBadgeOutcome', 'getStatusIcon',
-              'getTaskById', 'endTaskAction',
+              'getTaskById', 'beginTaskAction', 'showDownloadActionError', 'retryTask', 'endTaskAction', 'loadQueueFromServer',
               'getStatusBadgeClass', 'renderQualityBadge', 'normalizeTaskQualityLabel',
               'formatQueueProgressPercent', 'clampQueueProgressPercent', 'renderTasks',
               'smoothQueueProgressBars', 'mapQueueItem', 'getQueueBoolFlag',
@@ -391,6 +393,31 @@ public sealed class ActivitiesControllerContractTest
             assert(stale._retryInFlight === false, 'the original object is cleared as well');
             context.tasks = [];
 
+            // 1e. A retry is accepted before the queue refresh. A refresh failure must not
+            // restore Failed or report that Retry itself failed.
+            const notifications = [];
+            const actionErrors = [];
+            context.window = { DeezSpoTag: { showNotification: (m, t) => notifications.push([m, t]) } };
+            context.ensureJsonActionSuccess = async () => ({ newUuid: 'u1', engine: 'qobuz' });
+            // Exercise the REAL loader: its fetch fails, so the loader's own
+            // failure path (not a stubbed throw) must report failure to the
+            // retry flow without showing the generic load-error toast.
+            context.activityFetch = async () => { throw new Error('queue refresh unavailable'); };
+            context.queuePollInFlight = false;
+            context.queuePollRefreshPending = false;
+            context.queueLoadRequestSequence = 0;
+            context.queueMicrotask = (fn) => fn();
+            context.showDownloadActionError = (m, f) => actionErrors.push(m || f);
+            context.tasks = [{ taskId: 'u1', status: 'failed', error: 'earlier failure' }];
+            await vm.runInContext('retryTask("u1")', context);
+            assert.equal(context.tasks[0].status, 'queued', 'accepted retry stays queued');
+            assert.equal(context.tasks[0].error, null, 'old failure is not restored');
+            assert.equal(actionErrors.length, 0, 'no Retry-failed error on refresh failure');
+            assert(notifications.some(([m, t]) => t === 'warning' && m.includes('Retry accepted')),
+              'refresh failure uses warning feedback');
+            assert.equal(context.tasks[0]._retryInFlight, false, 'duplicate-click guard released');
+            context.tasks = [];
+
             // 2. Distinct Unavailable and Failed badges from the same card structure.
             out = render([
               {...base, uuid: 'u-un', status: 'unavailable', displayOutcome: 'unavailable', failureDetails: []},
@@ -447,6 +474,7 @@ public sealed class ActivitiesControllerContractTest
             assert(!out.includes('>Unresolved<'), 'updated card has no duplicate/stale badge');
             const badges = out.match(/badge (badge-failed|badge-unresolved)">(Unresolved|Unavailable|Failed)</g) || [];
             assert.equal(badges.length, 2, 'exactly one outcome badge per outcome card');
+            })();
             """.Replace("%VIEW%", System.Text.Json.JsonSerializer.Serialize(html));
         var info = new System.Diagnostics.ProcessStartInfo("node")
         {

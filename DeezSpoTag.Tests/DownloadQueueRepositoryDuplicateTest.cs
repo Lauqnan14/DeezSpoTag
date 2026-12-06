@@ -1030,7 +1030,7 @@ WHERE queue_uuid = @queueUuid;";
     }
 
     [Fact]
-    public async Task DeleteClearableByStatusAsync_PreservesCompletedDestinationUntilMoveSucceeded()
+    public async Task DeleteClearableByStatusAsync_PreservesCompletedDestinationUntilMoveVerified()
     {
         await using var context = await CreateContextAsync();
         await context.QueueRepository.EnqueueAsync(
@@ -1048,7 +1048,13 @@ WHERE queue_uuid = @queueUuid;";
         Assert.Equal(0, blockedDeleteCount);
         Assert.NotNull(await context.QueueRepository.GetByUuidAsync("completed-pending-move", CancellationToken.None));
 
+        // "moved" alone is not deletable either: files moved but ingestion is not
+        // yet verified, so the row is still recoverable pending work.
         await context.QueueRepository.MarkMoveSucceededAsync("completed-pending-move", CancellationToken.None);
+        Assert.Equal(0, await context.QueueRepository.DeleteClearableByStatusAsync("completed", CancellationToken.None));
+        Assert.NotNull(await context.QueueRepository.GetByUuidAsync("completed-pending-move", CancellationToken.None));
+
+        await context.QueueRepository.MarkMoveVerifiedAsync("completed-pending-move", CancellationToken.None);
         var deletedCount = await context.QueueRepository.DeleteClearableByStatusAsync("completed", CancellationToken.None);
 
         Assert.Equal(1, deletedCount);
@@ -1068,7 +1074,7 @@ WHERE queue_uuid = @queueUuid;";
         await context.QueueRepository.EnqueueAsync(
             CreateQueueItem("completed-moved", "Artist", "Moved", 66) with { Status = "completed" },
             CancellationToken.None);
-        await context.QueueRepository.MarkMoveSucceededAsync("completed-moved", CancellationToken.None);
+        await context.QueueRepository.MarkMoveVerifiedAsync("completed-moved", CancellationToken.None);
 
         var deletedCount = await context.QueueRepository.DeleteClearableAllAsync(CancellationToken.None);
 

@@ -2675,7 +2675,7 @@ public sealed class WatchlistRunCoordinatorHardeningTest : IAsyncLifetime
             {
                 await _queueRepository.UpdateStatusAsync(item.QueueUuid, "completed");
                 await _queueRepository.SetEnrichmentStatusAsync(item.QueueUuid, "completed");
-                await _queueRepository.MarkMoveSucceededAsync(item.QueueUuid);
+                await _queueRepository.MarkMoveVerifiedAsync(item.QueueUuid);
                 await _repository.UpsertWatchlistFinalizationOutboxAsync(item.QueueUuid, item.PayloadJson,
                     [$"/missing/import/{item.QueueUuid}.flac"]);
             }

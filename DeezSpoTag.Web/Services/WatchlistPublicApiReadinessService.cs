@@ -42,10 +42,12 @@ public sealed class WatchlistPublicApiReadinessService
         IQobuzDownloadService qobuzDownloads,
         TidalDownloadService tidalDownloads,
         DeezSpoTag.Services.Download.Shared.Models.INotificationSink? notifications = null,
-        ILogger<WatchlistPublicApiReadinessService>? logger = null)
+        ILogger<WatchlistPublicApiReadinessService>? logger = null,
+        DeezSpoTag.Services.Download.Shared.IPostDownloadTaskScheduler? postDownloadScheduler = null)
     {
         _notifications = notifications ?? DeezSpoTag.Services.Download.Shared.Models.NullNotificationSink.Instance;
         _logger = logger ?? (ILogger)Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance;
+        _postDownloadScheduler = postDownloadScheduler;
         _settingsService = settingsService;
         _amazonProviders = amazonProviders;
         _qobuzProviders = qobuzProviders;
@@ -119,7 +121,7 @@ public sealed class WatchlistPublicApiReadinessService
         var eligible = providers.Any(provider => DeezSpoTag.Services.Download.Shared.ZarzSignedSessionContract
             .IsPublicRouteEligible(provider.Enabled, provider.RequiresVerification,
                 status.Authenticated, provider.CooldownUntil, DateTimeOffset.UtcNow));
-        await NotifyVerificationRequired("Amazon Music", "amazon", requiresVerification, status.Authenticated);
+        QueueVerificationNotification("Amazon Music", "amazon", requiresVerification, status.Authenticated);
         return eligible;
     }
 
@@ -138,7 +140,7 @@ public sealed class WatchlistPublicApiReadinessService
         var eligible = providers.Any(provider => DeezSpoTag.Services.Download.Shared.ZarzSignedSessionContract
             .IsPublicRouteEligible(provider.Enabled, provider.RequiresVerification,
                 status.Authenticated, provider.CooldownUntil, DateTimeOffset.UtcNow));
-        await NotifyVerificationRequired("Qobuz", "qobuz", requiresVerification, status.Authenticated);
+        QueueVerificationNotification("Qobuz", "qobuz", requiresVerification, status.Authenticated);
         return eligible;
     }
 
@@ -157,11 +159,63 @@ public sealed class WatchlistPublicApiReadinessService
         var eligible = providers.Any(provider => DeezSpoTag.Services.Download.Shared.ZarzSignedSessionContract
             .IsPublicRouteEligible(provider.Enabled, provider.RequiresVerification,
                 status.Authenticated, provider.CooldownUntil, DateTimeOffset.UtcNow));
-        await NotifyVerificationRequired("Tidal", "tidal", requiresVerification, status.Authenticated);
+        QueueVerificationNotification("Tidal", "tidal", requiresVerification, status.Authenticated);
         return eligible;
     }
 
     private readonly DeezSpoTag.Services.Download.Shared.Models.INotificationSink _notifications;
+    private readonly DeezSpoTag.Services.Download.Shared.IPostDownloadTaskScheduler? _postDownloadScheduler;
+    private readonly HashSet<string> _pendingVerificationNotifications = new(StringComparer.OrdinalIgnoreCase);
+    private readonly object _pendingVerificationNotificationsLock = new();
+
+    private void QueueVerificationNotification(string platform, string slug, bool anyRequiresVerification, bool sessionValid)
+    {
+        // Bounded, coalesced housekeeping: repeated readiness evaluations while the
+        // sink is stalled must not pile up unbounded detached tasks. One pending
+        // item per (provider, state) covers the latest observation; the bounded
+        // scheduler logs failures and owns shutdown. Hosts without the scheduler
+        // keep the previous detached continuation.
+        var coalesceKey = $"{slug}|{anyRequiresVerification}|{sessionValid}";
+        lock (_pendingVerificationNotificationsLock)
+        {
+            if (!_pendingVerificationNotifications.Add(coalesceKey))
+            {
+                return;
+            }
+        }
+
+        Func<IServiceProvider, CancellationToken, Task> work = async (_, _) =>
+        {
+            try
+            {
+                await NotifyVerificationRequired(platform, slug, anyRequiresVerification, sessionValid);
+            }
+            finally
+            {
+                lock (_pendingVerificationNotificationsLock)
+                {
+                    _pendingVerificationNotifications.Remove(coalesceKey);
+                }
+            }
+        };
+
+        if (_postDownloadScheduler is not null
+            && _postDownloadScheduler.TryEnqueue($"verification-notification:{slug}", slug, work))
+        {
+            return;
+        }
+
+        // No detached fallback: drop observably and clear the coalescing marker
+        // so the next readiness evaluation can schedule again.
+        lock (_pendingVerificationNotificationsLock)
+        {
+            _pendingVerificationNotifications.Remove(coalesceKey);
+        }
+
+        _logger.LogWarning(
+            "Post-download scheduler unavailable or full for verification notification {Slug}; notification housekeeping dropped until the next readiness evaluation.",
+            slug);
+    }
 
     private async ValueTask NotifyVerificationRequired(string platform, string slug, bool anyRequiresVerification, bool sessionValid)
     {
@@ -170,7 +224,15 @@ public sealed class WatchlistPublicApiReadinessService
         {
             if (sessionValid)
             {
-                await PublicApiVerificationRetry.ResolveVerificationNotificationAsync(_notifications, _logger, slug, platform);
+                // Housekeeping must never change a readiness answer.
+                try
+                {
+                    await PublicApiVerificationRetry.ResolveVerificationNotificationAsync(_notifications, _logger, slug, platform);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    _logger.LogWarning(ex, "Verification notification resolution failed during readiness for {Slug}.", slug);
+                }
             }
 
             return;

@@ -542,10 +542,24 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
         public required List<string> Files { get; init; }
         public required Dictionary<string, ShazamRecognitionInfo?> ShazamCache { get; init; }
         public bool IsResumedRun { get; set; }
+        /// <summary>
+        /// Resolved resume start (platform index, file index) for this run. A file
+        /// at or after this position was not reached by the interrupted run, which
+        /// is affirmative evidence its current tags are still its originals.
+        /// </summary>
+        public int ResumeStartPlatformIndex { get; set; }
+        public int ResumeStartFileIndex { get; set; }
         public required bool EnableShazamFallback { get; init; }
         public required bool ForceShazamMatch { get; init; }
         public required bool ShazamConflictResolution { get; init; }
         public HashSet<string> PreSkippedFiles { get; } = new(StringComparer.OrdinalIgnoreCase);
+        /// <summary>
+        /// File-level Genre Intelligence snapshot-preparation failures recorded
+        /// once per file for this run. A preparation failure blocks every later
+        /// platform for that file (reported as not attempted, not as a provider
+        /// failure) and is excluded from post-loop tag writes.
+        /// </summary>
+        public Dictionary<int, (string Outcome, string Message)> GenreIntelligencePreparationFailures { get; } = new();
         public HashSet<string> TaggedByAnyPlatform { get; } = new(StringComparer.OrdinalIgnoreCase);
         public HashSet<string> ReviewedFiles { get; } = new(StringComparer.OrdinalIgnoreCase);
         public HashSet<int> TaggedFileIndices { get; } = new();
@@ -684,6 +698,38 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
                 track.Art = Art;
             }
         }
+    }
+
+    private enum GenreIntelligenceCheckpointKind
+    {
+        DatabaseContention,
+        SourceUnreadable,
+        IncompleteSnapshot,
+        PostWriteUnsafe,
+        PersistenceFailure
+    }
+
+    /// <summary>
+    /// A classified failure to establish the pre-AutoTag snapshot. Carries the
+    /// truthful outcome to report once for the file, instead of letting every
+    /// provider in the chain re-report the same preparation failure.
+    /// </summary>
+    private sealed class GenreIntelligenceCheckpointException : InvalidOperationException
+    {
+        public GenreIntelligenceCheckpointException(
+            GenreIntelligenceCheckpointKind kind,
+            string outcome,
+            string message,
+            Exception? innerException = null)
+            : base(message, innerException)
+        {
+            Kind = kind;
+            Outcome = outcome;
+        }
+
+        public GenreIntelligenceCheckpointKind Kind { get; }
+
+        public string Outcome { get; }
     }
 
     private sealed class AutoTagFileRunContext

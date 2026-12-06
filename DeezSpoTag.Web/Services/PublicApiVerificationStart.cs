@@ -22,15 +22,16 @@ public static class PublicApiVerificationStart
         try
         {
             var verificationUrl = await beginVerification(cancellationToken, publicAppBaseUrl);
-            var released = string.IsNullOrWhiteSpace(verificationUrl)
-                ? await PublicApiVerificationRetry.OnVerifiedAsync(
+            var outcome = string.IsNullOrWhiteSpace(verificationUrl)
+                ? await PublicApiVerificationRetry.OnVerifiedDetailedAsync(
                     source, serviceProvider, cancellationToken, deferRetry, verifiedProviders)
-                : 0;
+                : new DeezSpoTag.Services.Download.Queue.VerificationRetryService.RecoveryOutcome(0, false);
             return new OkObjectResult(new
             {
                 authenticated = string.IsNullOrWhiteSpace(verificationUrl),
                 verificationUrl,
-                releasedFailedItems = released
+                releasedFailedItems = outcome.Released,
+                recoveryFailed = outcome.Failed
             });
         }
         catch (ZarzSessionRateLimitException ex)

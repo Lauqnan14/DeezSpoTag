@@ -49,6 +49,7 @@ public class DeezSpoTagApp : DeezSpoTag.Services.Download.Deezer.IDeezerQueueCon
     private readonly DownloadQueueRepository _queueRepository;
     private readonly DownloadCancellationRegistry _cancellationRegistry;
     private readonly IDownloadQueueExecutionGate _executionGate;
+    private readonly DownloadQueueWakeSignal? _wakeSignal;
 
     // Serializes the CancelDownloadAsync and RetryDownloadAsync critical sections so a
     // newer cancellation cannot be cleared by older retry preparation work.
@@ -65,7 +66,8 @@ public class DeezSpoTagApp : DeezSpoTag.Services.Download.Deezer.IDeezerQueueCon
         DownloadRetryScheduler RetryScheduler,
         DownloadQueueRepository QueueRepository,
         DownloadCancellationRegistry CancellationRegistry,
-        IDownloadQueueExecutionGate ExecutionGate);
+        IDownloadQueueExecutionGate ExecutionGate,
+        DownloadQueueWakeSignal? WakeSignal = null);
 
     public DeezSpoTagApp(
         ILogger<DeezSpoTagApp> logger,
@@ -79,6 +81,7 @@ public class DeezSpoTagApp : DeezSpoTag.Services.Download.Deezer.IDeezerQueueCon
         _queueRepository = dependencies.QueueRepository;
         _cancellationRegistry = dependencies.CancellationRegistry;
         _executionGate = dependencies.ExecutionGate;
+        _wakeSignal = dependencies.WakeSignal;
         _serviceProvider = serviceProvider;
 
         Settings = LoadSettings();
@@ -706,7 +709,11 @@ public class DeezSpoTagApp : DeezSpoTag.Services.Download.Deezer.IDeezerQueueCon
             return false;
         }
 
-        await _cancelRetryGate.WaitAsync(CancellationToken.None);
+        var committed = false;
+        var committedPayload = string.Empty;
+        var committedEngine = string.Empty;
+        var committedQuality = string.Empty;
+        await _cancelRetryGate.WaitAsync(cancellationToken);
         try
         {
             var queueItem = await _queueRepository.GetByUuidAsync(uuid, cancellationToken);
@@ -787,26 +794,19 @@ public class DeezSpoTagApp : DeezSpoTag.Services.Download.Deezer.IDeezerQueueCon
                 return false;
             }
 
-            await UpdateWatchlistTrackStatusAsync(updatedPayload, "queued", cancellationToken);
-            Listener?.Send(UpdateQueueEvent, new
-            {
-                uuid,
-                status = "inQueue",
-                progress = 0,
-                downloaded = 0,
-                failed = 0,
-                error = default(string),
-                engine = firstStepEngine,
-                quality = firstStepQuality
-            });
-            DeezSpoTagSpeedTracker.Clear(uuid);
-            await EnsureQueueProcessorRunningAsync();
-            return true;
+            committed = true;
+            committedPayload = updatedPayload;
+            committedEngine = firstStepEngine;
+            committedQuality = firstStepQuality;
         }
         finally
         {
             _cancelRetryGate.Release();
         }
+
+        return committed
+            ? await CompleteCommittedRetryAsync(uuid, committedPayload, committedEngine, committedQuality)
+            : false;
     }
 
     public async Task<bool> RetryDownloadAsync(
@@ -824,10 +824,14 @@ public class DeezSpoTagApp : DeezSpoTag.Services.Download.Deezer.IDeezerQueueCon
         }
 
         var requeueOrigin = origin ?? QueueRequeueOrigin.Manual;
+        var committed = false;
+        var committedPayload = string.Empty;
+        var committedEngine = string.Empty;
+        var committedQuality = string.Empty;
 
         // Serialized with CancelDownloadAsync: a cancellation cannot interleave with the
         // accepted requeue transition and its registry update.
-        await _cancelRetryGate.WaitAsync(CancellationToken.None);
+        await _cancelRetryGate.WaitAsync(cancellationToken);
         try
         {
             var queueItem = await _queueRepository.GetByUuidAsync(uuid, cancellationToken);
@@ -930,27 +934,129 @@ public class DeezSpoTagApp : DeezSpoTag.Services.Download.Deezer.IDeezerQueueCon
                 return false;
             }
 
-            await UpdateWatchlistTrackStatusAsync(updatedPayloadForWatchlist, "queued", cancellationToken);
-            Listener?.Send(UpdateQueueEvent, new
-            {
-                uuid,
-                status = "inQueue",
-                progress = 0,
-                downloaded = 0,
-                failed = 0,
-                error = default(string),
-                engine = firstStepEngine,
-                quality = firstStepQuality
-            });
-            DeezSpoTagSpeedTracker.Clear(uuid);
-            await EnsureQueueProcessorRunningAsync();
-
-            return true;
+            committed = true;
+            committedPayload = updatedPayloadForWatchlist;
+            committedEngine = firstStepEngine;
+            committedQuality = firstStepQuality;
         }
         finally
         {
             _cancelRetryGate.Release();
         }
+
+        return committed
+            ? await CompleteCommittedRetryAsync(uuid, committedPayload, committedEngine, committedQuality)
+            : false;
+    }
+
+    private async Task<bool> CompleteCommittedRetryAsync(
+        string uuid, string updatedPayload, string firstStepEngine, string firstStepQuality)
+    {
+        // The retry/cancel gate has already been released: watchlist housekeeping must not
+        // block other retries, and a failure here cannot turn the durable requeue into a
+        // rejected retry.
+        if (_cancellationRegistry.WasUserCanceled(uuid))
+        {
+            DeezSpoTagSpeedTracker.Clear(uuid);
+            return false;
+        }
+
+        // Capture the watchlist row version AT ADMISSION, bounded so a stalled
+        // library read cannot delay the wake: the delayed housekeeping update
+        // later applies only if the row is still at exactly this version, so a
+        // newer failure/cancel/completion committed after admission wins
+        // atomically, while a legitimate retry from "failed" (the captured
+        // version itself) proceeds.
+        (string? Status, string? UpdatedAtUtc, long Version)? expectedVersion = null;
+        if (TryReadWatchlistIds(updatedPayload, out var watchSource, out var watchPlaylistId, out var watchTrackId, out _))
+        {
+            var versionRepository = _serviceProvider.GetService<LibraryRepository>();
+            if (versionRepository is not null && versionRepository.IsConfigured)
+            {
+                var readTask = Task.Run(async () => await versionRepository.GetPlaylistWatchTrackVersionAsync(
+                    watchSource, watchPlaylistId, watchTrackId, CancellationToken.None));
+                var completed = await Task.WhenAny(readTask, Task.Delay(250)).ConfigureAwait(false);
+                if (completed == readTask && readTask.Status == TaskStatus.RanToCompletion)
+                {
+                    expectedVersion = readTask.Result;
+                }
+            }
+        }
+
+        // Durable housekeeping continues off the admission path on the bounded
+        // post-download scheduler (tracked, failure-logged, owned shutdown), so
+        // neither a synchronously stalled watchlist database nor caller
+        // cancellation can delay the processor wake below. There is no detached
+        // fallback: if the scheduler is unavailable or saturated the drop is
+        // logged observably and the queued row remains accepted.
+        var safeUuid = DeezSpoTag.Core.Security.LogSanitizer.OneLine(uuid);
+        Func<IServiceProvider, CancellationToken, Task> housekeeping = async (_, _) =>
+        {
+            if (_cancellationRegistry.WasUserCanceled(uuid)) return;
+            // A newer terminal queue outcome committed after admission wins over
+            // this delayed "queued" watchlist update; a legitimate retry (queue
+            // row queued/in-flight again) proceeds even from a failed watchlist
+            // state.
+            var current = await _queueRepository.GetByUuidAsync(uuid, CancellationToken.None);
+            var currentStatus = current?.Status?.Trim().ToLowerInvariant();
+            if (currentStatus is null or "canceled" or "cancelled" or "failed" or "completed" or "complete") return;
+            await UpdateWatchlistTrackStatusAsync(updatedPayload, "queued", CancellationToken.None, expectedVersion);
+        };
+        var scheduler = _serviceProvider.GetService<IPostDownloadTaskScheduler>();
+        if (scheduler is null || !scheduler.TryEnqueue(uuid, firstStepEngine, housekeeping))
+        {
+            _logger.LogWarning(
+                "Committed retry {QueueUuid} watchlist housekeeping was not scheduled (post-download scheduler unavailable or full); the queued row remains accepted.",
+                safeUuid);
+        }
+
+        if (_cancellationRegistry.WasUserCanceled(uuid))
+        {
+            DeezSpoTagSpeedTracker.Clear(uuid);
+            return false;
+        }
+
+        DeezSpoTagSpeedTracker.Clear(uuid);
+        // Wake first: admission must not wait for notification delivery. The
+        // production listener executes its progress persistence synchronously on
+        // the caller thread before returning, so the completion event is
+        // scheduled on the bounded scheduler after the wake instead of gating it.
+        RequestQueueProcessor();
+        var listener = Listener;
+        if (listener is not null)
+        {
+            Func<IServiceProvider, CancellationToken, Task> sendCompletion = (_, _) =>
+            {
+                try
+                {
+                    listener.Send(UpdateQueueEvent, new
+                    {
+                        uuid,
+                        status = "inQueue",
+                        progress = 0,
+                        downloaded = 0,
+                        failed = 0,
+                        error = default(string),
+                        engine = firstStepEngine,
+                        quality = firstStepQuality
+                    });
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    _logger.LogDebug(ex, "Retry completion notification failed for {QueueUuid}.", safeUuid);
+                }
+
+                return Task.CompletedTask;
+            };
+            if (scheduler is null || !scheduler.TryEnqueue(uuid, firstStepEngine, sendCompletion))
+            {
+                _logger.LogDebug(
+                    "Retry completion notification for {QueueUuid} was not scheduled (post-download scheduler unavailable or full).",
+                    safeUuid);
+            }
+        }
+
+        return true;
     }
 
     private static void ResetPayloadRetryState(JsonObject payloadObj, bool preserveAcquiredAudio)
@@ -1015,7 +1121,11 @@ public class DeezSpoTagApp : DeezSpoTag.Services.Download.Deezer.IDeezerQueueCon
             ?? payload[alternate]?.GetValue<int?>()
             ?? 0;
 
-    private async Task UpdateWatchlistTrackStatusAsync(string payloadJson, string status, CancellationToken cancellationToken)
+    private async Task UpdateWatchlistTrackStatusAsync(
+        string payloadJson,
+        string status,
+        CancellationToken cancellationToken,
+        (string? Status, string? UpdatedAtUtc, long Version)? expectedVersion = null)
     {
         if (string.IsNullOrWhiteSpace(payloadJson))
         {
@@ -1038,12 +1148,43 @@ public class DeezSpoTagApp : DeezSpoTag.Services.Download.Deezer.IDeezerQueueCon
             ? DownloadedStatus
             : status;
 
-        await libraryRepository.UpdatePlaylistWatchTrackStatusAsync(
-            source,
-            playlistId,
-            trackId,
-            watchlistStatus,
-            cancellationToken);
+        // A delayed "queued" housekeeping update must never overwrite a newer
+        // watchlist state committed after the retry was admitted. With an
+        // admission-time expected version the compare-and-set is atomic; without
+        // one (capture timed out) the conservative terminal guard applies.
+        if (string.Equals(watchlistStatus, "queued", StringComparison.OrdinalIgnoreCase))
+        {
+            if (expectedVersion is { } expected)
+            {
+                await libraryRepository.UpdatePlaylistWatchTrackStatusIfUnchangedAsync(
+                    source,
+                    playlistId,
+                    trackId,
+                    watchlistStatus,
+                    expected.Status,
+                    expected.UpdatedAtUtc,
+                    expected.Version,
+                    cancellationToken);
+            }
+            else
+            {
+                await libraryRepository.UpdatePlaylistWatchTrackStatusUnlessTerminalAsync(
+                    source,
+                    playlistId,
+                    trackId,
+                    watchlistStatus,
+                    cancellationToken);
+            }
+        }
+        else
+        {
+            await libraryRepository.UpdatePlaylistWatchTrackStatusAsync(
+                source,
+                playlistId,
+                trackId,
+                watchlistStatus,
+                cancellationToken);
+        }
 
         var queueUuid = ResolveQueueUuid(payloadJson);
         if (string.Equals(status, CompletedStatus, StringComparison.OrdinalIgnoreCase))
@@ -1371,6 +1512,21 @@ public class DeezSpoTagApp : DeezSpoTag.Services.Download.Deezer.IDeezerQueueCon
         {
             CurrentJob = _activeQueueUuids.FirstOrDefault();
         }
+    }
+
+    /// <summary>
+    /// Admits queued work without waiting for the processor to start or drain. The hosted
+    /// recovery loop owns the long-running StartQueueAsync call; a pulse guarantees it does
+    /// not wait for the next polling interval when a retry just published a queued row.
+    /// </summary>
+    private void RequestQueueProcessor()
+    {
+        lock (_queueLock)
+        {
+            _stopRequested = false;
+            _startRequested = true;
+        }
+        _wakeSignal?.Pulse();
     }
 
     public async Task EnsureQueueProcessorRunningAsync()

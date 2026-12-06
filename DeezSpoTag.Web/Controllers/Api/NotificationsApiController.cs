@@ -148,10 +148,10 @@ public sealed class NotificationsApiController : ControllerBase
         return Ok(new { retried = true });
     }
 
-    [HttpPost("preferences/openwa/remove-key")]
-    public async Task<IActionResult> RemoveOpenWaKey()
+    [HttpPost("preferences/openwa/disconnect")]
+    public async Task<IActionResult> DisconnectOpenWa()
     {
-        await _store.RemoveOpenWaKeyAsync();
+        await _store.DisconnectOpenWaAsync();
         _service.NotifyChanged();
         return Ok(new { removed = true });
     }
@@ -271,6 +271,8 @@ public sealed class NotificationsApiController : ControllerBase
                 preferences.ProtectedOpenWaApiKey = _store.ProtectOpenWaApiKey(key);
             }
             if (preferences.ResolvedProvider == NotificationTransportProvider.OpenWa &&
+                (preferences.OpenWaBaseUrl.Length > 0 || preferences.OpenWaSessionId.Length > 0
+                    || preferences.OpenWaChatId.Length > 0 || preferences.ProtectedOpenWaApiKey is not null) &&
                 (NotificationTransportAdapter.OpenWaEndpoint(preferences) is null ||
                     preferences.OpenWaChatId.Length is 0 or > 256 ||
                     preferences.OpenWaChatId.Any(char.IsWhiteSpace) ||
