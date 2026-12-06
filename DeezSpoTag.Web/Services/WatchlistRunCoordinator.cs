@@ -1715,11 +1715,15 @@ public sealed class WatchlistRunCoordinator : BackgroundService
             settings,
             serviceProvider,
             stoppingToken);
+        // Library linking and target sync are independent of download admission. A song already
+        // in the library must be linked even when no public download session is verified; only
+        // admission of genuinely missing downloads waits for that gate.
+        ThrowIfWatchlistStopped(stoppingToken);
+        await repository.ReconcilePlaylistWatchMissingTracksWithLibraryAsync(stoppingToken);
+
         if (queueAdmissionAllowed)
         {
-            ThrowIfWatchlistStopped(stoppingToken);
             var reconciler = serviceProvider.GetRequiredService<PlaylistWatchReconciler>();
-            await repository.ReconcilePlaylistWatchMissingTracksWithLibraryAsync(stoppingToken);
             var playlists = playlistItems
                 .Select(static item => item.Playlist)
                 .Where(static playlist => playlist is not null)

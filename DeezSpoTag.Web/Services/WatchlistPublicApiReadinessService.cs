@@ -6,7 +6,10 @@ using DeezSpoTag.Services.Download.Amazon;
 using DeezSpoTag.Services.Download.Qobuz;
 using DeezSpoTag.Services.Download.Shared.Models;
 using DeezSpoTag.Services.Download.Tidal;
+using DeezSpoTag.Services.Authentication;
+using DeezSpoTag.Services.Download.Soulseek;
 using DeezSpoTag.Services.Settings;
+using DeezSpoTag.Services.Utils;
 
 namespace DeezSpoTag.Web.Services;
 
@@ -21,9 +24,6 @@ public sealed record WatchlistPublicApiReadiness(
 
 public sealed class WatchlistPublicApiReadinessService
 {
-    private static readonly HashSet<string> PublicApiSources =
-        new(["amazon", "qobuz", "tidal"], StringComparer.OrdinalIgnoreCase);
-
     private readonly DeezSpoTagSettingsService _settingsService;
     private readonly IAmazonPublicProviderRegistry _amazonProviders;
     private readonly IQobuzPublicProviderRegistry _qobuzProviders;
@@ -31,6 +31,8 @@ public sealed class WatchlistPublicApiReadinessService
     private readonly IAmazonDownloadService _amazonDownloads;
     private readonly IQobuzDownloadService _qobuzDownloads;
     private readonly TidalDownloadService _tidalDownloads;
+    private readonly ILoginStorageService? _loginStorage;
+    private readonly ISoulseekConnectionService? _soulseek;
     private readonly ILogger _logger;
 
     public WatchlistPublicApiReadinessService(
@@ -43,7 +45,9 @@ public sealed class WatchlistPublicApiReadinessService
         TidalDownloadService tidalDownloads,
         DeezSpoTag.Services.Download.Shared.Models.INotificationSink? notifications = null,
         ILogger<WatchlistPublicApiReadinessService>? logger = null,
-        DeezSpoTag.Services.Download.Shared.IPostDownloadTaskScheduler? postDownloadScheduler = null)
+        DeezSpoTag.Services.Download.Shared.IPostDownloadTaskScheduler? postDownloadScheduler = null,
+        ILoginStorageService? loginStorage = null,
+        ISoulseekConnectionService? soulseek = null)
     {
         _notifications = notifications ?? DeezSpoTag.Services.Download.Shared.Models.NullNotificationSink.Instance;
         _logger = logger ?? (ILogger)Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance;
@@ -55,6 +59,8 @@ public sealed class WatchlistPublicApiReadinessService
         _amazonDownloads = amazonDownloads;
         _qobuzDownloads = qobuzDownloads;
         _tidalDownloads = tidalDownloads;
+        _loginStorage = loginStorage;
+        _soulseek = soulseek;
     }
 
     public async Task<IReadOnlyList<string>> GetUsablePublicSourcesAsync(CancellationToken cancellationToken)
@@ -77,27 +83,33 @@ public sealed class WatchlistPublicApiReadinessService
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToArray();
 
+        if (configuredSources.Length == 0)
+        {
+            return WatchlistPublicApiReadiness.Ready();
+        }
+
+        // One genuinely usable configured source is enough. Each source is judged by its own
+        // existing session/connection contract: public APIs need a verified session, Deezer needs
+        // its saved login, and Soulseek needs its live connection. A configured source that is
+        // not usable must not make the whole gate pass.
         var unavailable = new List<string>();
-        foreach (var source in configuredSources.Where(source => PublicApiSources.Contains(source)))
+        foreach (var source in configuredSources)
         {
             var usable = source.ToLowerInvariant() switch
             {
                 "amazon" => await HasUsableAmazonProviderAsync(cancellationToken),
                 "qobuz" => await HasUsableQobuzProviderAsync(cancellationToken),
                 "tidal" => await HasUsableTidalProviderAsync(cancellationToken),
+                "deezer" => await HasUsableDeezerLoginAsync(cancellationToken),
+                "soulseek" => await HasUsableSoulseekAsync(cancellationToken),
                 _ => true
             };
-            if (!usable)
+            if (usable)
             {
-                unavailable.Add(source);
+                return WatchlistPublicApiReadiness.Ready();
             }
-        }
 
-        if (configuredSources.Length == 0
-            || configuredSources.Any(source => !PublicApiSources.Contains(source))
-            || unavailable.Count < configuredSources.Length)
-        {
-            return WatchlistPublicApiReadiness.Ready();
+            unavailable.Add(source);
         }
 
         return new WatchlistPublicApiReadiness(
@@ -162,6 +174,21 @@ public sealed class WatchlistPublicApiReadinessService
         QueueVerificationNotification("Tidal", "tidal", requiresVerification, status.Authenticated);
         return eligible;
     }
+
+    private async Task<bool> HasUsableDeezerLoginAsync(CancellationToken cancellationToken)
+    {
+        if (_loginStorage is null)
+        {
+            return false;
+        }
+
+        var login = await _loginStorage.LoadLoginCredentialsAsync();
+        return login?.User is not null
+            && DeezerAuthUtils.IsValidArlLength(DeezerAuthUtils.NormalizeArl(login.Arl));
+    }
+
+    private async Task<bool> HasUsableSoulseekAsync(CancellationToken cancellationToken)
+        => _soulseek is not null && await _soulseek.IsAvailableAsync(cancellationToken);
 
     private readonly DeezSpoTag.Services.Download.Shared.Models.INotificationSink _notifications;
     private readonly DeezSpoTag.Services.Download.Shared.IPostDownloadTaskScheduler? _postDownloadScheduler;

@@ -16109,6 +16109,36 @@ WHERE id=@id AND lease_owner=@leaseOwner;", connection);
     }
 
     /// <summary>
+    /// Records a completed download whose recorded audio is gone as blocked instead of silently
+    /// skipping it. The row stays in the existing outbox/status surface and never enqueues a retry
+    /// or a replacement download.
+    /// </summary>
+    public async Task<int> BlockMissingWatchlistFinalizationEvidenceAsync(
+        string queueUuid,
+        string? payloadJson,
+        string reason,
+        CancellationToken cancellationToken = default)
+    {
+        var normalized = queueUuid?.Trim();
+        if (string.IsNullOrWhiteSpace(normalized) || string.IsNullOrWhiteSpace(reason))
+        {
+            return 0;
+        }
+
+        await using var connection = await OpenConnectionAsync(cancellationToken);
+        await using var command = new SqliteCommand(@"
+INSERT INTO watchlist_finalization_outbox (
+    queue_uuid, payload_json, final_file_paths_json, status, next_attempt_utc, last_error, updated_at)
+SELECT @queueUuid, @payloadJson, '[]', 'blocked', CURRENT_TIMESTAMP, @reason, CURRENT_TIMESTAMP
+WHERE NOT EXISTS (
+    SELECT 1 FROM watchlist_finalization_outbox WHERE queue_uuid=@queueUuid);", connection);
+        command.Parameters.AddWithValue("queueUuid", normalized);
+        command.Parameters.AddWithValue("payloadJson", string.IsNullOrWhiteSpace(payloadJson) ? DBNull.Value : payloadJson);
+        command.Parameters.AddWithValue("reason", reason.Trim());
+        return await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    /// <summary>
     /// Terminally blocks an unresolved finalization row (attempt ceiling reached, or explicit
     /// unresolved work) while preserving its reason, attempt counter and row for attention. The
     /// row keeps its error but stops retrying and does not hold admission.
@@ -17292,7 +17322,19 @@ WHERE lower(track_id)='playlist'
         AND state.source_id=watchlist_sync_job.playlist_id
         AND lower(state.target_service)=lower(watchlist_sync_job.target_service)
         AND lower(state.status)='applied'
-        AND state.applied_snapshot_id=watchlist_sync_job.snapshot_id);", connection, transaction))
+        AND state.applied_snapshot_id=watchlist_sync_job.snapshot_id
+        AND NOT EXISTS (
+            SELECT 1 FROM playlist_watch_track track
+            WHERE track.source=watchlist_sync_job.source
+              AND track.source_id=watchlist_sync_job.playlist_id
+              AND track.local_track_id IS NOT NULL
+              AND NOT EXISTS (
+                  SELECT 1 FROM playlist_watch_target_membership membership
+                  WHERE membership.source=track.source
+                    AND membership.source_id=track.source_id
+                    AND membership.track_source_id=track.track_source_id
+                    AND lower(membership.target_service)=lower(watchlist_sync_job.target_service)
+                    AND lower(membership.sync_status)='playlist_synced')));", connection, transaction))
         {
             repaired += await removeFinalizedJobs.ExecuteNonQueryAsync(cancellationToken);
         }

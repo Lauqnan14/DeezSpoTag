@@ -878,11 +878,47 @@ public class JellyfinApiClient
             .ToList();
 
     /// <summary>
+    /// Reads playlist entries while preserving the difference between a confirmed empty playlist
+    /// and a failed read. Callers that delete stored evidence must use this overload, because an
+    /// empty list from a failed request is not evidence that the tracks left the playlist.
+    /// </summary>
+    public async Task<TargetPlaylistLookup<List<JellyfinPlaylistEntry>>> GetPlaylistEntriesResultAsync(
+        string serverUrl,
+        string apiKey,
+        string userId,
+        string playlistId,
+        CancellationToken cancellationToken = default)
+    {
+        var items = await GetPlaylistItemsResultAsync(serverUrl, apiKey, userId, playlistId, cancellationToken);
+        if (items.Status != TargetLookupStatus.Success || items.Value is null)
+        {
+            return new TargetPlaylistLookup<List<JellyfinPlaylistEntry>>(items.Status, null, items.HttpStatusCode);
+        }
+
+        return TargetPlaylistLookup<List<JellyfinPlaylistEntry>>.Found(
+            items.Value
+                .Select(static item => new JellyfinPlaylistEntry(
+                    item.Id!,
+                    string.IsNullOrWhiteSpace(item.PlaylistItemId) ? item.Id! : item.PlaylistItemId))
+                .ToList(),
+            items.HttpStatusCode);
+    }
+
+    /// <summary>
     /// Returns the full items of a playlist in playlist order. The playlist items endpoint
     /// already returns complete track metadata, so rendering a tracklist costs one request
     /// rather than one per track.
     /// </summary>
     public async Task<List<JellyfinMediaItem>> GetPlaylistItemsAsync(
+        string serverUrl,
+        string apiKey,
+        string userId,
+        string playlistId,
+        CancellationToken cancellationToken = default)
+        => (await GetPlaylistItemsResultAsync(serverUrl, apiKey, userId, playlistId, cancellationToken)).Value
+           ?? new List<JellyfinMediaItem>();
+
+    public async Task<TargetPlaylistLookup<List<JellyfinMediaItem>>> GetPlaylistItemsResultAsync(
         string serverUrl,
         string apiKey,
         string userId,
@@ -894,7 +930,7 @@ public class JellyfinApiClient
             || string.IsNullOrWhiteSpace(userId)
             || string.IsNullOrWhiteSpace(playlistId))
         {
-            return new List<JellyfinMediaItem>();
+            return TargetPlaylistLookup<List<JellyfinMediaItem>>.Unavailable();
         }
 
         var query = $"/Playlists/{Uri.EscapeDataString(playlistId)}/Items?UserId={Uri.EscapeDataString(userId)}"
@@ -902,15 +938,36 @@ public class JellyfinApiClient
         using var request = new HttpRequestMessage(HttpMethod.Get, BuildUrl(serverUrl, query));
         ApplyAuthorization(request, apiKey);
         using var response = await _httpClient.SendAsync(request, cancellationToken);
-        if (!response.IsSuccessStatusCode)
+        var status = TargetLookupClassifier.FromHttpStatus(response.StatusCode);
+        if (status != TargetLookupStatus.Success)
         {
-            return new List<JellyfinMediaItem>();
+            return new TargetPlaylistLookup<List<JellyfinMediaItem>>(status, null, (int)response.StatusCode);
         }
 
-        var payload = await response.Content.ReadFromJsonAsync<JellyfinItemsResponse>(cancellationToken: cancellationToken);
-        return (payload?.Items ?? new List<JellyfinMediaItem>())
-            .Where(static item => !string.IsNullOrWhiteSpace(item.Id))
-            .ToList();
+        JellyfinItemsResponse? payload;
+        try
+        {
+            payload = await response.Content.ReadFromJsonAsync<JellyfinItemsResponse>(cancellationToken: cancellationToken);
+        }
+        catch (JsonException)
+        {
+            return TargetPlaylistLookup<List<JellyfinMediaItem>>.Unavailable((int)response.StatusCode);
+        }
+
+        // A successful status with no Items property (or a null body) is an incomplete response,
+        // not a confirmed empty playlist. Only an explicit Items array can prove emptiness, and
+        // only when every supplied entry carries a usable id: an entry without one (for example
+        // `{}`) is evidence the response was truncated or corrupt, so the whole read is
+        // inconclusive rather than filtered down to a misleading empty list.
+        if (payload?.Items is null
+            || payload.Items.Any(static item => item is null || string.IsNullOrWhiteSpace(item.Id)))
+        {
+            return TargetPlaylistLookup<List<JellyfinMediaItem>>.Unavailable((int)response.StatusCode);
+        }
+
+        return TargetPlaylistLookup<List<JellyfinMediaItem>>.Found(
+            payload.Items,
+            (int)response.StatusCode);
     }
 
     /// <summary>Reads a playlist's own metadata, used for the tracklist header.</summary>

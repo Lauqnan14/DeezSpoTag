@@ -104,17 +104,19 @@ public sealed class JellyfinPlaylistSyncTarget : IPlaylistSyncTarget
             return TargetPlaylistItemsRead.Unreadable;
         }
 
-        var entries = await _client.GetPlaylistEntriesAsync(
+        var lookup = await _client.GetPlaylistEntriesResultAsync(
             jellyfin.Url,
             jellyfin.ApiKey,
             jellyfin.UserId,
             playlistId,
             cancellationToken);
-        if (entries is null)
+        if (lookup.Status != DeezSpoTag.Integrations.TargetLookupStatus.Success || lookup.Value is null)
         {
-            // A failed read is not an empty playlist.
+            // A failed or incomplete read is not an empty playlist.
             return TargetPlaylistItemsRead.Unreadable;
         }
+
+        var entries = lookup.Value;
 
         return TargetPlaylistItemsRead.Ok(
             entries.Select(static entry => entry.ItemId)
@@ -132,17 +134,19 @@ public sealed class JellyfinPlaylistSyncTarget : IPlaylistSyncTarget
             return PlaylistMembershipWriteResult.Failed("Jellyfin is not configured.");
         }
 
-        var entries = await _client.GetPlaylistEntriesAsync(
+        var lookup = await _client.GetPlaylistEntriesResultAsync(
             jellyfin.Url,
             jellyfin.ApiKey,
             jellyfin.UserId,
             write.PlaylistId,
             cancellationToken);
-        if (entries is null)
+        if (lookup.Status != DeezSpoTag.Integrations.TargetLookupStatus.Success || lookup.Value is null)
         {
             return PlaylistMembershipWriteResult.Failed(
                 "Jellyfin playlist could not be read, so nothing was written.");
         }
+
+        var entries = lookup.Value;
 
         var (success, message, _) = write.AppendMissingOnly
             ? await AppendMissingAsync(jellyfin, write, entries, cancellationToken)

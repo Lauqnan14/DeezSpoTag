@@ -1,6 +1,7 @@
 using DeezSpoTag.Services.Download.Shared;
 using DeezSpoTag.Services.Library;
 using DeezSpoTag.Services.Settings;
+using System.IO;
 using System.Text.Json;
 
 namespace DeezSpoTag.Web.Services;
@@ -493,6 +494,87 @@ public sealed class WatchlistPostDownloadSyncService : IWatchlistPostDownloadSyn
             var paths = DeezSpoTag.Services.Download.Queue.DownloadQueueRepository.GetExistingMaterializedFilePaths(item);
             if (paths.Count == 0)
             {
+                // The recorded destination is gone, but the same recording may already exist in the
+                // library (moved, renamed, or downloaded by another playlist). Recover from that
+                // verified match instead of blocking; only block when no usable file exists anywhere.
+                var identityInputs = new List<LibraryRepository.LibraryExistenceInput>
+                {
+                    new(item.Isrc, item.TrackTitle, item.ArtistName, item.DurationMs)
+                };
+                if (!string.IsNullOrWhiteSpace(item.SpotifyTrackId))
+                {
+                    identityInputs.Add(new LibraryRepository.LibraryExistenceInput(
+                        item.Isrc, item.TrackTitle, item.ArtistName, item.DurationMs, "spotify", item.SpotifyTrackId));
+                }
+
+                if (!string.IsNullOrWhiteSpace(item.DeezerTrackId))
+                {
+                    identityInputs.Add(new LibraryRepository.LibraryExistenceInput(
+                        item.Isrc, item.TrackTitle, item.ArtistName, item.DurationMs, "deezer", item.DeezerTrackId));
+                }
+
+                if (!string.IsNullOrWhiteSpace(item.AppleTrackId))
+                {
+                    identityInputs.Add(new LibraryRepository.LibraryExistenceInput(
+                        item.Isrc, item.TrackTitle, item.ArtistName, item.DurationMs, "apple", item.AppleTrackId));
+                }
+
+                if (!string.IsNullOrWhiteSpace(item.QobuzTrackId))
+                {
+                    identityInputs.Add(new LibraryRepository.LibraryExistenceInput(
+                        item.Isrc, item.TrackTitle, item.ArtistName, item.DurationMs, "qobuz", item.QobuzTrackId));
+                }
+
+                if (!string.IsNullOrWhiteSpace(item.TidalTrackId))
+                {
+                    identityInputs.Add(new LibraryRepository.LibraryExistenceInput(
+                        item.Isrc, item.TrackTitle, item.ArtistName, item.DurationMs, "tidal", item.TidalTrackId));
+                }
+
+                if (!string.IsNullOrWhiteSpace(item.AmazonTrackId))
+                {
+                    identityInputs.Add(new LibraryRepository.LibraryExistenceInput(
+                        item.Isrc, item.TrackTitle, item.ArtistName, item.DurationMs, "amazon", item.AmazonTrackId));
+                }
+
+                var identities = await repository.ResolveLocalTrackIdentitiesAsync(identityInputs, cancellationToken);
+                var identity = identities.FirstOrDefault(candidate => candidate.LocalTrackId.HasValue && !candidate.IsAmbiguous);
+                if (identity?.LocalTrackId is > 0)
+                {
+                    var libraryPath = await repository.GetTrackPrimaryFilePathAsync(identity.LocalTrackId.Value, cancellationToken);
+                    var ioPath = string.IsNullOrWhiteSpace(libraryPath)
+                        ? null
+                        : DeezSpoTag.Services.Download.Utils.DownloadPathResolver.ResolveIoPath(libraryPath);
+                    if (!string.IsNullOrWhiteSpace(ioPath) && File.Exists(ioPath))
+                    {
+                        await repository.UpsertWatchlistFinalizationOutboxAsync(
+                            item.QueueUuid,
+                            item.PayloadJson,
+                            [ioPath],
+                            cancellationToken);
+                        continue;
+                    }
+                }
+
+                // No usable file exists at the recorded destination or in the library. Record it on
+                // the existing outbox/status surface with the evidence we do have; never silently
+                // skip it and never enqueue a replacement download.
+                var libraryNote = identity is not null
+                    ? $"library match found (local track {identity.LocalTrackId?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "ambiguous"})"
+                    : identities.Any(candidate => candidate.IsAmbiguous)
+                        ? "library match is ambiguous"
+                        : identities.Count == 0
+                            ? "no library lookup was available"
+                            : "no library match found";
+                var reason = string.Concat(
+                    "Completed download has no materialized audio at its recorded destination. ",
+                    "Recorded destinations: ",
+                    string.IsNullOrWhiteSpace(item.FinalDestinationsJson) ? "none" : item.FinalDestinationsJson,
+                    ". ",
+                    libraryNote,
+                    ". No replacement download was enqueued.");
+                await repository.BlockMissingWatchlistFinalizationEvidenceAsync(
+                    item.QueueUuid, item.PayloadJson, reason, cancellationToken);
                 continue;
             }
             await repository.UpsertWatchlistFinalizationOutboxAsync(

@@ -767,7 +767,13 @@ public sealed class NavidromeApiClient
             return await CreatePlaylistAsync(connection, playlistName, targetIds, playlistComment, cancellationToken);
         }
 
-        var existingEntries = await GetPlaylistEntriesAsync(serverUrl, username, password, playlistId, cancellationToken);
+        var entriesLookup = await GetPlaylistEntriesResultAsync(serverUrl, username, password, playlistId, cancellationToken);
+        if (entriesLookup.Status != TargetLookupStatus.Success || entriesLookup.Value is null)
+        {
+            return null;
+        }
+
+        var existingEntries = entriesLookup.Value;
         var (missingIds, removalIndexes) = PreparePlaylistChanges(existingEntries, targetIds, appendMissingOnly);
         targetIds = missingIds;
 
@@ -1085,10 +1091,37 @@ public sealed class NavidromeApiClient
         string playlistId,
         CancellationToken cancellationToken = default)
     {
-        var playlist = await GetPlaylistAsync(serverUrl, username, password, playlistId, cancellationToken);
-        return playlist?.Entries?
-            .Select(static entry => new NavidromePlaylistEntry(entry.ItemId))
-            .ToList() ?? new List<NavidromePlaylistEntry>();
+        var lookup = await GetPlaylistEntriesResultAsync(serverUrl, username, password, playlistId, cancellationToken);
+        return lookup.Value ?? new List<NavidromePlaylistEntry>();
+    }
+
+    /// <summary>
+    /// Reads playlist entries while preserving the difference between a confirmed empty playlist
+    /// and a failed read. Callers that delete stored evidence must use this overload.
+    /// </summary>
+    public async Task<TargetPlaylistLookup<List<NavidromePlaylistEntry>>> GetPlaylistEntriesResultAsync(
+        string serverUrl,
+        string username,
+        string password,
+        string playlistId,
+        CancellationToken cancellationToken = default)
+    {
+        var lookup = await GetPlaylistResult(serverUrl, username, password, playlistId, cancellationToken);
+        if (lookup.Status != TargetLookupStatus.Success || lookup.Value is null)
+        {
+            return new TargetPlaylistLookup<List<NavidromePlaylistEntry>>(lookup.Status, null, lookup.HttpStatusCode);
+        }
+
+        if (!lookup.Value.HasCompleteEntries)
+        {
+            return TargetPlaylistLookup<List<NavidromePlaylistEntry>>.Unavailable(lookup.HttpStatusCode);
+        }
+
+        return TargetPlaylistLookup<List<NavidromePlaylistEntry>>.Found(
+            lookup.Value.Entries?
+                .Select(static entry => new NavidromePlaylistEntry(entry.ItemId))
+                .ToList() ?? new List<NavidromePlaylistEntry>(),
+            lookup.HttpStatusCode);
     }
 
     public async Task<NavidromePlaylistDetails?> GetPlaylistAsync(
@@ -1146,6 +1179,12 @@ public sealed class NavidromeApiClient
                 entry.MusicFolderId?.ToString(System.Globalization.CultureInfo.InvariantCulture)))
             .ToList() ?? new List<NavidromePlaylistTrack>();
 
+        if (!HasCompleteEntryList(
+                playlist.SongCount, playlist.Entries is not null, playlist.Entries?.Count ?? 0, tracks.Count))
+        {
+            return (null, Array.Empty<NavidromePlaylistTrack>());
+        }
+
         var details = new NavidromePlaylistDetails(
             playlist.Id,
             string.IsNullOrWhiteSpace(playlist.Name) ? playlist.Id : playlist.Name,
@@ -1153,6 +1192,18 @@ public sealed class NavidromeApiClient
             playlist.SongCount ?? tracks.Count,
             tracks.Select(static track => new NavidromePlaylistEntry(track.Id)).ToList());
         return (details, tracks);
+    }
+
+    private static bool HasCompleteEntryList(int? songCount, bool hasEntryList, int suppliedCount, int validEntryCount)
+    {
+        if (!hasEntryList)
+        {
+            return songCount == 0;
+        }
+
+        return songCount is int expectedCount
+            ? validEntryCount == expectedCount
+            : validEntryCount == suppliedCount;
     }
 
     public async Task<TargetPlaylistLookup<NavidromePlaylistDetails>> GetPlaylistResult(
@@ -1211,6 +1262,14 @@ public sealed class NavidromeApiClient
                 return TargetPlaylistLookup<NavidromePlaylistDetails>.Missing(statusCode);
             }
 
+            // A reported song count without the matching entry list is incomplete membership
+            // evidence, not an empty playlist. The playlist identity itself is still usable for
+            // lookups, so completeness is carried on the result instead of failing the lookup.
+            var suppliedEntries = playlist.Entries;
+            var validEntryCount = suppliedEntries?.Count(static entry => !string.IsNullOrWhiteSpace(entry.Id)) ?? 0;
+            var hasCompleteEntries = HasCompleteEntryList(
+                playlist.SongCount, suppliedEntries is not null, suppliedEntries?.Count ?? 0, validEntryCount);
+
             var entries = playlist.Entries?
                 .Where(static entry => !string.IsNullOrWhiteSpace(entry.Id))
                 .Select(static entry => new NavidromePlaylistEntry(entry.Id!))
@@ -1221,7 +1280,8 @@ public sealed class NavidromeApiClient
                     playlist.Name ?? playlist.Id ?? string.Empty,
                     playlist.Comment,
                     playlist.SongCount,
-                    entries),
+                    entries,
+                    hasCompleteEntries),
                 statusCode);
         }
         catch (Exception ex) when (TargetLookupClassifier.IsTransientTransport(ex, cancellationToken))
@@ -1248,7 +1308,7 @@ public sealed class NavidromeApiClient
         }
 
         var initial = await GetPlaylistResult(serverUrl, username, password, playlistId, cancellationToken);
-        if (initial.Status != TargetLookupStatus.Success || initial.Value is null)
+        if (initial.Status != TargetLookupStatus.Success || initial.Value is null || !initial.Value.HasCompleteEntries)
         {
             return false;
         }
@@ -1291,7 +1351,8 @@ public sealed class NavidromeApiClient
 
         var verified = await GetPlaylistResult(serverUrl, username, password, playlistId, cancellationToken);
         return verified.Status == TargetLookupStatus.Success
-            && verified.Value?.Entries.Select(static entry => entry.ItemId)
+            && verified.Value is { HasCompleteEntries: true }
+            && verified.Value.Entries.Select(static entry => entry.ItemId)
                 .SequenceEqual(orderedIds, StringComparer.Ordinal) == true;
     }
 
@@ -1765,7 +1826,8 @@ public sealed record NavidromePlaylistDetails(
     string Name,
     string? Comment,
     int? TrackCount,
-    IReadOnlyList<NavidromePlaylistEntry> Entries);
+    IReadOnlyList<NavidromePlaylistEntry> Entries,
+    bool HasCompleteEntries = true);
 public sealed record NavidromePlaylistEntry(string ItemId);
 
 /// <summary>

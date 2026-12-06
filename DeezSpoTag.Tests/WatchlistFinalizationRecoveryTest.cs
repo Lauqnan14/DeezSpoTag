@@ -539,6 +539,68 @@ public sealed class WatchlistFinalizationRecoveryTest : IAsyncLifetime
     }
 
     [Fact]
+    public async Task CompletedDownloadWithMissingAudioIsBlockedAndNeverRedownloaded()
+    {
+        const string queueUuid = "q-missing-audio";
+        var payload = FinalizationPayload(
+            title: "Missing Song",
+            artist: "Artist One",
+            isrc: "ISRC-MISSING-0001",
+            durationMs: 180000,
+            deezerTrackId: "dz-missing-1",
+            watchlistSource: "deezer",
+            watchlistPlaylistId: "missing-file-list",
+            watchlistTrackId: "dz-missing-1");
+        var item = CompletedQueueItem(
+            queueUuid, payload, deezerTrackId: "dz-missing-1", isrc: "ISRC-MISSING-0001")
+            with { FinalDestinationsJson = """["/definitely/missing/missing-song.flac"]""" };
+        await _queueRepository.EnqueueAsync(item);
+
+        await _syncService.ProcessFinalizationWorkAsync(CancellationToken.None);
+
+        var row = await ReadFinalizationRowAsync(queueUuid);
+        Assert.NotNull(row);
+        Assert.Equal("blocked", row!.Status);
+        Assert.Contains("no materialized audio", row.LastError, StringComparison.Ordinal);
+        Assert.Contains("No replacement download was enqueued", row.LastError, StringComparison.Ordinal);
+        Assert.Single(await _queueRepository.GetTasksAsync());
+    }
+
+    [Fact]
+    public async Task CompletedDownloadWithObsoletePathRecoversFromExistingLibraryFile()
+    {
+        var seeded = await SeedLibraryAsync(("Verify Song", "dz-recovered-1", "sp-recovered-1", "am-recovered-1"));
+        await AddWatchlistAsync("deezer", "recover-existing-list");
+        await ConfigureDestinationAsync("deezer", "recover-existing-list");
+        var candidates = new[]
+        {
+            new PlaylistTrackCandidate("dz-recovered-1", seeded.IsrcByTitle["Verify Song"], "Verify Song", "Artist One", "Album One", null, 180000, null, Array.Empty<string>())
+        };
+        await UpsertCandidateCacheAsync("deezer", "recover-existing-list", candidates);
+        await _repository.UpsertPlaylistWatchDownloadClaimsAsync(
+            "deezer", "recover-existing-list", "dz-recovered-1", ["q-recovered-existing"], _destinationFolderId);
+        var payload = FinalizationPayload(
+            title: "Verify Song", artist: "Artist One", isrc: seeded.IsrcByTitle["Verify Song"],
+            durationMs: 180000, deezerTrackId: "dz-recovered-1",
+            watchlistSource: "deezer", watchlistPlaylistId: "recover-existing-list", watchlistTrackId: "dz-recovered-1");
+        var obsoletePath = Path.Join(_tempRoot, "obsolete", "missing.flac");
+        var item = CompletedQueueItem(
+                "q-recovered-existing", payload, deezerTrackId: "dz-recovered-1", isrc: seeded.IsrcByTitle["Verify Song"])
+            with { FinalDestinationsJson = JsonSerializer.Serialize(new[] { obsoletePath }) };
+        await _queueRepository.EnqueueAsync(item);
+
+        await RunFinalizationPassAsync();
+
+        var row = await ReadFinalizationRowAsync("q-recovered-existing");
+        Assert.NotNull(row);
+        Assert.Equal("completed", row!.Status);
+        Assert.Contains(seeded.TrackPathsByTitle["Verify Song"], row.FinalFilePaths, StringComparer.OrdinalIgnoreCase);
+        var claims = await _repository.GetPlaylistWatchDownloadClaimsAsync("q-recovered-existing");
+        Assert.All(claims, claim => Assert.Equal("completed", claim.Status));
+        Assert.Single(await _queueRepository.GetTasksAsync());
+    }
+
+    [Fact]
     public async Task UnmonitoredOwnedWorkIsObsoleteNotCompletedAndNotDeleted()
     {
         var seeded = await SeedLibraryAsync(("Obsolete Song", "dz-obsolete-1", "sp-obsolete-1", "am-obsolete-1"));

@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Reflection;
 using System.Linq;
+using System.Net;
 using System.Net.Http;
 using System.Threading;
 using System.Threading.Tasks;
@@ -14,6 +15,8 @@ using DeezSpoTag.Services.Runtime;
 using DeezSpoTag.Services.Settings;
 using DeezSpoTag.Web.Controllers.Api;
 using DeezSpoTag.Web.Services;
+using DeezSpoTag.Integrations;
+using DeezSpoTag.Integrations.Plex;
 using DeezSpoTag.Integrations.Tidal;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc;
@@ -2283,6 +2286,403 @@ public sealed class WatchlistRunCoordinatorHardeningTest : IAsyncLifetime
         Assert.Contains("TryProcessItemAsync(", loopBody, StringComparison.Ordinal);
         Assert.Contains("GetWatchlistReconciliationRequestCountAsync", hostedSource, StringComparison.Ordinal);
         Assert.DoesNotContain("IsSnapshotExpandedAsync", hostedSource, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void LibraryLinkingRunsOutsideTheDownloadAdmissionGate()
+    {
+        var source = File.ReadAllText(Path.Combine(
+            AppContext.BaseDirectory, "..", "..", "..", "..",
+            "DeezSpoTag.Web", "Services", "WatchlistRunCoordinator.cs"));
+        var start = source.IndexOf(
+            "private async Task<PlaylistRunResult> RunWatchCycleCoreAsync(", StringComparison.Ordinal);
+        var end = source.IndexOf("private void ThrowIfWatchlistStopped(", start, StringComparison.Ordinal);
+        Assert.True(start >= 0 && end > start);
+        var body = source[start..end];
+        var link = body.IndexOf("ReconcilePlaylistWatchMissingTracksWithLibraryAsync(", StringComparison.Ordinal);
+        var gate = body.IndexOf("if (queueAdmissionAllowed)", StringComparison.Ordinal);
+        Assert.True(link >= 0 && gate > link);
+        Assert.DoesNotContain("ReconcilePlaylistWatchMissingTracksWithLibraryAsync(", body[gate..], StringComparison.Ordinal);
+        Assert.Contains("AdmitDueMissingTracksFromLedgerAsync(", body[gate..], StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task RunOnce_WhileDownloadAdmissionClosed_LinksLibraryTrackAndSyncsMembership()
+    {
+        var (localTrackId, filePath) = await SeedPausedAdmissionLibraryTrackAsync();
+        await _repository.AddPlaylistWatchlistAsync(
+            "spotify", "paused-list", new PlaylistWatchlistMetadataInput("Paused", null, null, 1));
+        await _repository.UpsertPlaylistWatchPreferenceAsync(new LibraryRepository.PlaylistWatchPreferenceUpsertInput(
+            Source: "spotify",
+            SourceId: "paused-list",
+            DestinationFolderId: _destinationFolderId,
+            Service: "plex",
+            SyncTargets: ["plex"],
+            PreferredEngine: null,
+            DownloadEngineOrder: null,
+            DownloadVariantMode: null,
+            SyncMode: "append",
+            UpdateArtwork: false,
+            ReuseSavedArtwork: false));
+        await _repository.UpsertPlaylistWatchMissingTracksAsync(
+            "spotify",
+            "paused-list",
+            [new PlaylistWatchMissingTrackUpsert(
+                "track-paused",
+                "ISRCPAUSED01",
+                SourcePosition: 1,
+                Title: "Paused Song",
+                Artist: "Artist One",
+                Album: "Album One",
+                DurationMs: 180000,
+                CoverUrl: null,
+                DeezerId: "dz-paused-1",
+                MappingStatus: "matched",
+                SnapshotId: null,
+                CandidateRevision: null,
+                ProviderReadinessRevision: null)]);
+        // The recording already has a stored Plex identity, and an earlier partial sync left an
+        // applied snapshot behind. Once the cycle links the track, recovery in the next cycle must
+        // turn that into a catch-up job and sync it — all without download admission.
+        await _repository.UpsertMediaServerTrackMetadataAsync([
+            new MediaServerTrackMetadataUpsertDto(localTrackId, "plex", "rating-paused", filePath, DateTimeOffset.UtcNow, "stereo")
+        ]);
+        await using (var connection = new Microsoft.Data.Sqlite.SqliteConnection("Data Source=" + Path.Join(_tempRoot, "library.db")))
+        {
+            await connection.OpenAsync();
+            await using var command = connection.CreateCommand();
+            command.CommandText = @"
+INSERT INTO playlist_watch_target_sync_state
+    (source, source_id, target_service, applied_snapshot_id, status, last_error, applied_kind, applied_membership_hash, applied_source_playlist_id)
+VALUES ('spotify', 'paused-list', 'plex', 'snap-paused', 'applied', NULL, 'partial', NULL, NULL);";
+            await command.ExecuteNonQueryAsync();
+        }
+
+        var settings = _settingsService.LoadSettings();
+        settings.Service = "deezer";
+        _settingsService.SaveSettings(settings);
+
+        await UpsertPausedCandidateCacheAsync();
+
+        var readiness = new WatchlistPublicApiReadinessService(
+            _settingsService, null!, null!, null!, null!, null!, null!,
+            logger: NullLogger<WatchlistPublicApiReadinessService>.Instance,
+            loginStorage: null,
+            soulseek: null);
+        var closedAdmission = new WatchlistQueueAdmissionService(
+            readiness, NullLogger<WatchlistQueueAdmissionService>.Instance);
+        Assert.False((await closedAdmission.EvaluateQueueGateAsync(_queueRepository, CancellationToken.None)).Allowed);
+
+        var auth = new PlatformAuthService(
+            new StubWebHostEnvironment(_tempRoot),
+            NullLogger<PlatformAuthService>.Instance,
+            Microsoft.AspNetCore.DataProtection.DataProtectionProvider.Create(new DirectoryInfo(_tempRoot)));
+        await auth.SaveAsync(new PlatformAuthState
+        {
+            Plex = new PlexAuth { Url = "http://plex.test", Token = "token", MachineIdentifier = "machine" }
+        });
+        var recordingTarget = new PausedRecordingLibraryTarget("plex");
+        var workerLogger = new ListLogger<WatchlistPostDownloadSyncService>();
+        var syncLogger = new ListLogger<PlaylistSyncService>();
+        var coordinatorLogger = new ListLogger<WatchlistRunCoordinator>();
+        EnableRealQueueAdmissionFixture(services =>
+        {
+            services.AddSingleton<WatchlistQueueAdmissionService>(closedAdmission);
+            services.AddSingleton<PlaylistSyncService>(sp => new PlaylistSyncService(new PlaylistSyncService.PlaylistSyncDependencies
+            {
+                LibraryRepository = _repository,
+                LocalIdentityResolver = new PassthroughLocalTrackAmbiguityResolver(),
+                SpotifyMetadataService = null!,
+                PlexApiClient = new PlexApiClient(NullLogger<PlexApiClient>.Instance, new HttpClient(new PausedPlexHandler())),
+                JellyfinApiClient = null!,
+                NavidromeApiClient = null!,
+                PlaylistSyncEngine = new PlaylistSyncEngine(
+                    new PlaylistSyncTargetRegistry([recordingTarget]),
+                    (service, binding, ct) => _repository.GetPlaylistSyncTargetPlaylistIdAsync(binding.SourceService, binding.SourcePlaylistId, service, ct),
+                    (service, binding, playlistId, ct) => _repository.UpdatePlaylistWatchTargetPlaylistIdAsync(binding.SourceService, binding.SourcePlaylistId, service, playlistId, ct),
+                    (service, playlistId, ct) => Task.FromResult<int?>(null)),
+                AuthService = auth,
+                PlaylistVisualService = _playlistVisualService,
+                MediaServerRefreshService = null!,
+                MediaServerRefreshOutboxService = new MediaServerRefreshOutboxService(
+                    _repository, null!, NullLogger<MediaServerRefreshOutboxService>.Instance),
+                SharedIdentityResolver = new SharedIdentityResolver(_repository),
+                Logger = syncLogger
+            }));
+            services.AddSingleton<WatchlistPostDownloadSyncService>(sp => new WatchlistPostDownloadSyncService(
+                sp, _settingsService, new WatchlistRunSignal(), workerLogger));
+        });
+
+        // Give the concurrent target-sync worker a deterministic window: the (failing) source head
+        // fetch takes five seconds, so a claimed sync attempt can finish before the cycle ends
+        // instead of being cancelled with the cycle.
+        _snapshotHttp.AsyncResponse = async (_, token) =>
+        {
+            await Task.Delay(TimeSpan.FromSeconds(5), token);
+            return new HttpResponseMessage(HttpStatusCode.ServiceUnavailable);
+        };
+
+        var hosted = new WatchlistRunCoordinator(_provider, coordinatorLogger);
+
+        // Cycle 1 links the already-present library file even though download admission is closed.
+        // No sync job can exist yet (the track was unlinked when recovery ran), and no download
+        // may be queued for it.
+        await InvokeRunOnceAsync(hosted);
+
+        var linked = Assert.Single(
+            await _repository.GetPlaylistWatchTrackStatusesAsync("spotify", "paused-list"),
+            item => item.TrackSourceId == "track-paused");
+        Assert.Equal(localTrackId, linked.LocalTrackId);
+        Assert.Equal("identity_verified", linked.IdentityStatus);
+        Assert.Empty(await _repository.GetWatchlistSyncJobsAsync("spotify", "paused-list"));
+        Assert.Empty(await _queueRepository.GetTasksAsync());
+        Assert.False((await closedAdmission.EvaluateQueueGateAsync(_queueRepository, CancellationToken.None)).Allowed);
+
+        // Cycle 2: recovery turns the linked track into a catch-up job from the applied snapshot,
+        // and the active target work completes a real successful membership — still with admission
+        // closed throughout.
+        await InvokeRunOnceAsync(hosted);
+
+        var jobsAfterCycle2 = await _repository.GetWatchlistSyncJobsAsync("spotify", "paused-list");
+        Assert.True(recordingTarget.CreateCount == 1,
+            $"CreateCount={recordingTarget.CreateCount}; Jobs={System.Text.Json.JsonSerializer.Serialize(jobsAfterCycle2)}; " +
+            $"WorkerLogs={string.Join(" || ", workerLogger.Entries.Select(entry => entry.Message))}; " +
+            $"SyncLogs={string.Join(" || ", syncLogger.Entries.Select(entry => entry.Message))}; " +
+            $"CoordinatorLogs={string.Join(" || ", coordinatorLogger.Entries.Select(entry => entry.Message))}");
+        Assert.Equal(["rating-paused"], recordingTarget.CreatedItemIds);
+        Assert.Equal("created-plex", await _repository.GetPlaylistSyncTargetPlaylistIdAsync("spotify", "paused-list", "plex"));
+        var synced = Assert.Single(
+            await _repository.GetPlaylistWatchTrackStatusesAsync("spotify", "paused-list"),
+            item => item.TrackSourceId == "track-paused");
+        Assert.Equal(localTrackId, synced.LocalTrackId);
+        Assert.Equal("playlist_synced", synced.SyncStatus);
+        var summary = Assert.Single(await _repository.GetPlaylistWatchlistAsync());
+        Assert.Equal(1, summary.SyncedTrackCount);
+        Assert.Equal(0, summary.IncompleteTrackCount);
+        Assert.Empty(await _repository.GetWatchlistSyncJobsAsync("spotify", "paused-list"));
+        Assert.Empty(await _queueRepository.GetTasksAsync());
+        Assert.False(string.IsNullOrWhiteSpace(hosted.GetRuntimeHealth().LastAdmissionBlockReason));
+    }
+
+    private async Task UpsertPausedCandidateCacheAsync()
+    {
+        var candidates = new[]
+        {
+            new PlaylistTrackCandidate(
+                "track-paused", "ISRCPAUSED01", "Paused Song", "Artist One", "Album One", null, 180000, false, Array.Empty<string>(), SourcePosition: 1)
+        };
+        var engine = _provider.GetRequiredService<WatchlistEngine>();
+        var revision = await (Task<string>)typeof(WatchlistEngine)
+            .GetMethod("BuildProviderReadinessRevisionAsync", BindingFlags.NonPublic | BindingFlags.Instance)!
+            .Invoke(engine, new object[] { "spotify" })!;
+        await _repository.UpsertPlaylistTrackCandidateCacheAsync(
+            "spotify",
+            "paused-list",
+            "snap-paused",
+            System.Text.Json.JsonSerializer.Serialize(candidates),
+            PlaylistCandidateContract.CurrentCacheSchemaVersion,
+            PlaylistCandidateContract.BuildIdentityRevision("spotify", candidates),
+            revision,
+            isComplete: true,
+            cancellationToken: CancellationToken.None,
+            sourceItemsObserved: candidates.Length);
+    }
+
+    private async Task<(long TrackId, string FilePath)> SeedPausedAdmissionLibraryTrackAsync()
+    {
+        var folder = Assert.Single(await _repository.GetFoldersAsync(), item => item.Id == _destinationFolderId);
+        var filePath = Path.Join(folder.RootPath, "Artist One", "Album One", "01 - Paused Song.flac");
+        Directory.CreateDirectory(Path.GetDirectoryName(filePath)!);
+        await File.WriteAllTextAsync(filePath, "audio placeholder");
+        var track = new LocalTrackScanDto(
+            ArtistName: "Artist One",
+            AlbumTitle: "Album One",
+            Title: "Paused Song",
+            FilePath: filePath,
+            TagTitle: "Paused Song",
+            TagArtist: "Artist One",
+            TagAlbum: "Album One",
+            TagAlbumArtist: "Artist One",
+            TagVersion: null,
+            TagLabel: "Label One",
+            TagCatalogNumber: "CAT-001",
+            TagBpm: 120,
+            TagKey: "C#m",
+            TagTrackTotal: 1,
+            TagDurationMs: 180000,
+            TagYear: 2025,
+            TagTrackNo: 1,
+            TagDisc: 1,
+            TagGenre: "Soundtrack",
+            TagIsrc: "ISRCPAUSED01",
+            TagReleaseDate: "2025-01-01",
+            TagPublishDate: "2025-01-01",
+            TagUrl: null,
+            TagReleaseId: null,
+            TagTrackId: null,
+            TagMetaTaggedDate: null,
+            LyricsUnsynced: null,
+            LyricsSynced: null,
+            TagGenres: ["Soundtrack"],
+            TagStyles: Array.Empty<string>(),
+            TagMoods: Array.Empty<string>(),
+            TagRemixers: Array.Empty<string>(),
+            TagOtherTags: Array.Empty<LocalTrackOtherTag>(),
+            TrackNo: 1,
+            Disc: 1,
+            DurationMs: 180000,
+            LyricsStatus: null,
+            LyricsType: null,
+            Codec: "flac",
+            BitrateKbps: 1000,
+            SampleRateHz: 48000,
+            BitsPerSample: 24,
+            Channels: 2,
+            QualityRank: 4,
+            AudioVariant: "stereo",
+            DeezerTrackId: "dz-paused-1",
+            Isrc: "ISRCPAUSED01",
+            DeezerAlbumId: null,
+            DeezerArtistId: null,
+            SpotifyTrackId: "sp-paused-1",
+            SpotifyAlbumId: null,
+            SpotifyArtistId: null,
+            AppleTrackId: "am-paused-1",
+            AppleAlbumId: null,
+            AppleArtistId: null,
+            Source: "spotify",
+            SourceId: "sp-paused-1");
+        await _repository.IngestLocalScanAsync(
+            await _repository.GetFoldersAsync(),
+            [new LocalArtistScanDto("Artist One", "/covers/artist-one.jpg")],
+            [new LocalAlbumScanDto(
+                ArtistName: "Artist One",
+                Title: "Album One",
+                PreferredCoverPath: "/covers/album-one.jpg",
+                LocalFolders: [folder.DisplayName],
+                HasAnimatedArtwork: false)],
+            [track],
+            pruneMissingArtists: true);
+        var trackId = await _repository.GetTrackIdForFilePathAsync(filePath);
+        Assert.NotNull(trackId);
+        return (trackId!.Value, filePath);
+    }
+
+    private sealed class PausedRecordingLibraryTarget(string targetId) : IPlaylistSyncTarget
+    {
+        private readonly Dictionary<string, List<string>> _items = new(StringComparer.Ordinal);
+
+        public string TargetId { get; } = targetId;
+        public PlaylistTargetKind TargetKind => PlaylistTargetKind.Library;
+        public int CreateCount { get; private set; }
+        public IReadOnlyList<string> CreatedItemIds { get; private set; } = [];
+
+        public Task<bool> IsConnectedAsync(CancellationToken cancellationToken) => Task.FromResult(true);
+
+        public Task<TargetPlaylistLookup<string>> FindPlaylistAsync(string? playlistId, string name, CancellationToken cancellationToken)
+            => Task.FromResult(string.IsNullOrWhiteSpace(playlistId) || !_items.ContainsKey(playlistId)
+                ? TargetPlaylistLookup<string>.Missing()
+                : TargetPlaylistLookup<string>.Found(playlistId));
+
+        public Task<string?> CreatePlaylistAsync(string name, string? description, CancellationToken cancellationToken)
+            => Task.FromResult<string?>(null);
+
+        public Task<string?> CreateMissingPlaylistAsync(string name, string? description, IReadOnlyList<string> orderedItemIds, CancellationToken cancellationToken)
+        {
+            if (orderedItemIds.Count == 0)
+            {
+                return Task.FromResult<string?>(null);
+            }
+
+            CreateCount++;
+            CreatedItemIds = orderedItemIds.ToList();
+            _items["created-plex"] = orderedItemIds.ToList();
+            return Task.FromResult<string?>("created-plex");
+        }
+
+        public Task<TargetPlaylistItemsRead> ReadItemIdsAsync(string playlistId, CancellationToken cancellationToken)
+            => Task.FromResult(TargetPlaylistItemsRead.Ok(_items.TryGetValue(playlistId, out var items) ? items : []));
+
+        public Task<PlaylistMembershipWriteResult> WriteMembershipAsync(PlaylistMembershipWrite write, CancellationToken cancellationToken)
+        {
+            _items[write.PlaylistId] = write.OrderedItemIds.ToList();
+            return Task.FromResult(PlaylistMembershipWriteResult.Ok(write.OrderedItemIds.Count, 0));
+        }
+    }
+
+    private sealed class PausedPlexHandler : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+            => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("<MediaContainer size=\"1\"><Track ratingKey=\"rating-paused\" /></MediaContainer>")
+            });
+    }
+
+    [Fact]
+    public async Task StartupRecovery_KeepsCatchUpJobsWhoseMembershipsAreStillMissing()
+    {
+        const string playlistId = "recovery-cycle-list";
+        await _repository.AddPlaylistWatchlistAsync(
+            "spotify", playlistId, new PlaylistWatchlistMetadataInput("Recovery", null, null, 3));
+        await _repository.UpsertPlaylistWatchPreferenceAsync(new LibraryRepository.PlaylistWatchPreferenceUpsertInput(
+            Source: "spotify",
+            SourceId: playlistId,
+            DestinationFolderId: _destinationFolderId,
+            Service: "plex",
+            SyncTargets: ["plex"],
+            PreferredEngine: null,
+            DownloadEngineOrder: null,
+            DownloadVariantMode: null,
+            SyncMode: "mirror",
+            UpdateArtwork: false,
+            ReuseSavedArtwork: false));
+        await _repository.AddPlaylistWatchTracksAsync(
+            "spotify",
+            playlistId,
+            Enumerable.Range(1, 3)
+                .Select(index => new PlaylistWatchTrackInsert($"track-{index}", $"ISRCRECOVER{index:0000}"))
+                .ToArray());
+        for (var index = 1; index <= 3; index++)
+        {
+            var localId = 200 + index;
+            await _repository.UpdatePlaylistWatchTrackVerificationAsync(
+                "spotify", playlistId, new PlaylistWatchTrackVerification($"track-{index}", localId, "verified"));
+            await _repository.UpsertMediaServerTrackMetadataAsync([
+                new MediaServerTrackMetadataUpsertDto(localId, "plex", $"plex-{localId}", null, DateTimeOffset.UtcNow)
+            ]);
+        }
+
+        await _repository.ReplacePlaylistWatchTargetMembershipAsync(
+            "spotify",
+            playlistId,
+            "plex",
+            "plex-playlist",
+            Enumerable.Range(1, 3)
+                .Select(index => new PlaylistWatchTargetMembershipWrite(
+                    $"track-{index}",
+                    200 + index,
+                    $"plex-{200 + index}",
+                    index == 1 ? "playlist_synced" : "waiting_for_target"))
+                .ToArray());
+        await _repository.EnqueueWatchlistPlaylistSyncJobsAsync("spotify", playlistId, "snapshot-applied");
+        var claimed = Assert.Single(await _repository.ClaimDueWatchlistSyncJobsAsync(
+            1, TimeSpan.FromMinutes(1), "seed-worker"));
+        Assert.True(await _repository.CompleteWatchlistPlaylistSyncJobAsync(
+            claimed, "seed-worker", WatchlistAppliedKind.Partial, null, null));
+
+        Assert.True(await _repository.EnqueueMembershipCatchUpForIncompletePlaylistsAsync() > 0);
+        Assert.Single(await _repository.GetWatchlistSyncJobsAsync("spotify", playlistId));
+
+        var hosted = new WatchlistRunCoordinator(_provider, NullLogger<WatchlistRunCoordinator>.Instance);
+        var recovery = typeof(WatchlistRunCoordinator).GetMethod(
+            "RecoverCoordinatorStateAsync", BindingFlags.Instance | BindingFlags.NonPublic);
+        Assert.NotNull(recovery);
+        await (Task)recovery!.Invoke(hosted, [CancellationToken.None])!;
+
+        var afterRecovery = Assert.Single(await _repository.GetWatchlistSyncJobsAsync("spotify", playlistId));
+        Assert.Equal("pending", afterRecovery.Status);
+        Assert.StartsWith("snapshot-applied", afterRecovery.SnapshotId, StringComparison.Ordinal);
     }
 
     [Fact]

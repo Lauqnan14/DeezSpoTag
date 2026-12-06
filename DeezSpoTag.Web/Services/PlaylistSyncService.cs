@@ -3050,7 +3050,7 @@ public sealed class PlaylistSyncService
                     playlistId);
             }
         }
-        var verifiedMemberships = await ReadVerifiedJellyfinMembershipsAsync(
+        var (membershipReadConfirmed, verifiedMemberships) = await ReadVerifiedJellyfinMembershipsAsync(
             jellyfin,
             playlistId,
             jellyfinMatches,
@@ -3070,7 +3070,8 @@ public sealed class PlaylistSyncService
             writeComplete: true,
             successBaseMessage: $"Playlist synced ({modeLabel}).",
             extraSuccessSuffix: JoinSyncSuffixes(removalHold, fullSyncIssues),
-            cancellationToken);
+            cancellationToken,
+            membershipReadSucceeded: membershipReadConfirmed);
     }
 
     private static string? JoinSyncSuffixes(string? removalHold, IReadOnlyList<string> issues)
@@ -3199,7 +3200,7 @@ public sealed class PlaylistSyncService
         var metadataSynced = !(string.IsNullOrWhiteSpace(existingPlaylistId)
             || !string.Equals(existingPlaylistId, playlistId, StringComparison.OrdinalIgnoreCase))
             || await SyncNavidromePlaylistMetadataAsync(navidrome, playlist, playlistId, cancellationToken);
-        var verifiedMemberships = await ReadVerifiedNavidromeMembershipsAsync(
+        var (membershipReadConfirmed, verifiedMemberships) = await ReadVerifiedNavidromeMembershipsAsync(
             navidrome,
             playlistId,
             navidromeMatches,
@@ -3217,7 +3218,8 @@ public sealed class PlaylistSyncService
             writeComplete: true,
             successBaseMessage: $"Playlist synced to Navidrome ({modeLabel}).",
             extraSuccessSuffix: JoinSyncSuffixes(BuildEngineHoldSuffix(outcome), fullSyncIssues),
-            cancellationToken);
+            cancellationToken,
+            membershipReadSucceeded: membershipReadConfirmed);
     }
 
     private async Task<List<PlaylistWatchTargetMembership>> ReadVerifiedPlexMembershipsAsync(
@@ -3272,18 +3274,24 @@ public sealed class PlaylistSyncService
         }
     }
 
-    private async Task<List<PlaylistWatchTargetMembership>> ReadVerifiedJellyfinMembershipsAsync(
+    private async Task<(bool Confirmed, List<PlaylistWatchTargetMembership> Verified)> ReadVerifiedJellyfinMembershipsAsync(
         JellyfinConnection jellyfin,
         string playlistId,
         IReadOnlyCollection<PlaylistWatchTargetMembership> expectedMemberships,
         CancellationToken cancellationToken)
     {
-        var actualTargetIds = (await _jellyfinApiClient.GetPlaylistEntriesAsync(
-                jellyfin.Url,
-                jellyfin.ApiKey,
-                jellyfin.UserId,
-                playlistId,
-                cancellationToken))
+        var lookup = await _jellyfinApiClient.GetPlaylistEntriesResultAsync(
+            jellyfin.Url,
+            jellyfin.ApiKey,
+            jellyfin.UserId,
+            playlistId,
+            cancellationToken);
+        if (lookup.Status != TargetLookupStatus.Success || lookup.Value is null)
+        {
+            return (false, []);
+        }
+
+        var actualTargetIds = lookup.Value
             .Select(static item => item.ItemId)
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
         var verified = expectedMemberships
@@ -3293,21 +3301,27 @@ public sealed class PlaylistSyncService
             JellyfinService,
             expectedMemberships.Except(verified).Select(static item => item.LocalTrackId).ToList(),
             cancellationToken);
-        return verified;
+        return (true, verified);
     }
 
-    private async Task<List<PlaylistWatchTargetMembership>> ReadVerifiedNavidromeMembershipsAsync(
+    private async Task<(bool Confirmed, List<PlaylistWatchTargetMembership> Verified)> ReadVerifiedNavidromeMembershipsAsync(
         NavidromeConnection navidrome,
         string playlistId,
         IReadOnlyCollection<PlaylistWatchTargetMembership> expectedMemberships,
         CancellationToken cancellationToken)
     {
-        var actualTargetIds = (await _navidromeApiClient.GetPlaylistEntriesAsync(
-                navidrome.Url,
-                navidrome.Username,
-                navidrome.Password,
-                playlistId,
-                cancellationToken))
+        var lookup = await _navidromeApiClient.GetPlaylistEntriesResultAsync(
+            navidrome.Url,
+            navidrome.Username,
+            navidrome.Password,
+            playlistId,
+            cancellationToken);
+        if (lookup.Status != TargetLookupStatus.Success || lookup.Value is null)
+        {
+            return (false, []);
+        }
+
+        var actualTargetIds = lookup.Value
             .Select(static item => item.ItemId)
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
         var verified = expectedMemberships
@@ -3317,7 +3331,7 @@ public sealed class PlaylistSyncService
             NavidromeService,
             expectedMemberships.Except(verified).Select(static item => item.LocalTrackId).ToList(),
             cancellationToken);
-        return verified;
+        return (true, verified);
     }
 
     private async Task<string?> EnsureJellyfinPlaylistContainerAsync(
@@ -3406,8 +3420,31 @@ public sealed class PlaylistSyncService
         bool writeComplete,
         string successBaseMessage,
         string? extraSuccessSuffix,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool membershipReadSucceeded = true)
     {
+        if (!membershipReadSucceeded)
+        {
+            // An unconfirmed read is not evidence of absence. Keep every stored identity and
+            // membership row untouched and let the job retry through the existing write-lag path.
+            // Classified as a retry so the worker treats it as a transport failure: it counts toward
+            // the target circuit breaker and burns the job's attempt budget, instead of deferring
+            // forever as an identity miss.
+            // The message must not carry the "Source tracks:" summary: the failure classifier reads
+            // that phrase as an identity miss. Counts travel in the result fields instead.
+            return PlaylistSyncResult.Failed(
+                string.Concat(FormatTargetServiceLabel(targetService), " playlist verification is inconclusive; stored identities were preserved."),
+                PlaylistSyncResultKind.Retry,
+                playlistId,
+                verifiedMemberships.Count,
+                matchSummary.SourceTracks,
+                matchSummary.LocalMatches,
+                matchSummary.TargetMatches,
+                matchSummary.MissingTracks,
+                matchSummary.MetadataMatches,
+                matchSummary.SearchMatches);
+        }
+
         await PersistTargetMembershipRowsAsync(
             playlist,
             targetService,

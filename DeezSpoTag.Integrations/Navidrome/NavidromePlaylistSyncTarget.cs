@@ -135,7 +135,7 @@ public sealed class NavidromePlaylistSyncTarget : IPlaylistSyncTarget
             navidrome.Password,
             playlistId,
             cancellationToken);
-        if (details is null)
+        if (details is null || !details.HasCompleteEntries)
         {
             return TargetPlaylistItemsRead.Unreadable;
         }

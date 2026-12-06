@@ -1660,6 +1660,142 @@ SET status='blocked', attempt_count=20000, last_error='needs attention', updated
     }
 
     [Fact]
+    public async Task PlaylistWithOneUnconfirmedTarget_IsNotReportedAsFullySynced()
+    {
+        const string playlistId = "status-all-targets";
+        var targets = new[] { "plex", "jellyfin", "navidrome" };
+        await AddPlaylistWithTargetsAsync(playlistId, targets);
+        await _repository.AddPlaylistWatchTracksAsync(
+            "spotify", playlistId, [new PlaylistWatchTrackInsert("track-1", "ISRCSTATUS0001")]);
+        await _repository.UpdatePlaylistWatchTrackVerificationAsync(
+            "spotify", playlistId, new PlaylistWatchTrackVerification("track-1", 400, "verified"));
+        await _repository.UpsertMediaServerTrackMetadataAsync(targets
+            .Select(target => new MediaServerTrackMetadataUpsertDto(400, target, $"{target}-400", null, DateTimeOffset.UtcNow))
+            .ToArray());
+
+        foreach (var target in targets.Take(2))
+        {
+            await _repository.ReplacePlaylistWatchTargetMembershipAsync(
+                "spotify",
+                playlistId,
+                target,
+                $"{target}-playlist",
+                [new PlaylistWatchTargetMembershipWrite("track-1", 400, $"{target}-400", "playlist_synced")]);
+        }
+        await _repository.ReplacePlaylistWatchTargetMembershipAsync(
+            "spotify",
+            playlistId,
+            "navidrome",
+            "navidrome-playlist",
+            [new PlaylistWatchTargetMembershipWrite("track-1", 400, null, "waiting_for_target")]);
+
+        var partial = Assert.Single(await _repository.GetPlaylistWatchlistAsync());
+        Assert.Equal(0, partial.SyncedTrackCount);
+        Assert.Equal(1, partial.IncompleteTrackCount);
+
+        await _repository.ReplacePlaylistWatchTargetMembershipAsync(
+            "spotify",
+            playlistId,
+            "navidrome",
+            "navidrome-playlist",
+            [new PlaylistWatchTargetMembershipWrite("track-1", 400, "navidrome-400", "playlist_synced")]);
+
+        var complete = Assert.Single(await _repository.GetPlaylistWatchlistAsync());
+        Assert.Equal(1, complete.SyncedTrackCount);
+        Assert.Equal(0, complete.IncompleteTrackCount);
+    }
+
+    [Fact]
+    public async Task CatchUpJobsSurviveRepairWhileMembershipsAreMissing_ThenSettleOnConfirmedSync()
+    {
+        const string playlistId = "discover-weekly-recovery";
+        const string snapshot = "snapshot-applied";
+        var targets = new[] { "plex", "jellyfin", "navidrome" };
+        await AddPlaylistWithTargetsAsync(playlistId, targets);
+        await _repository.AddPlaylistWatchTracksAsync(
+            "spotify",
+            playlistId,
+            Enumerable.Range(1, 30)
+                .Select(index => new PlaylistWatchTrackInsert($"track-{index}", $"ISRCRECOVERY{index:0000}"))
+                .ToArray());
+
+        for (var index = 1; index <= 30; index++)
+        {
+            var localId = 100 + index;
+            await _repository.UpdatePlaylistWatchTrackVerificationAsync(
+                "spotify",
+                playlistId,
+                new PlaylistWatchTrackVerification($"track-{index}", localId, "identity_verified"));
+            await _repository.UpsertMediaServerTrackMetadataAsync(targets
+                .Select(target => new MediaServerTrackMetadataUpsertDto(
+                    localId, target, $"{target}-track-{index}", FilePath: null, UpdatedAtUtc: DateTimeOffset.UtcNow))
+                .ToArray());
+        }
+
+        foreach (var target in targets)
+        {
+            var writes = Enumerable.Range(1, 30)
+                .Select(index => new PlaylistWatchTargetMembershipWrite(
+                    $"track-{index}",
+                    100 + index,
+                    $"{target}-track-{index}",
+                    index <= 15 ? "playlist_synced" : "waiting_for_target"))
+                .ToArray();
+            await _repository.ReplacePlaylistWatchTargetMembershipAsync(
+                "spotify", playlistId, target, $"{target}-playlist", writes);
+            await _repository.EnqueueWatchlistPlaylistSyncJobsAsync("spotify", playlistId, snapshot);
+            var claimed = Assert.Single(await _repository.ClaimDueWatchlistSyncJobsAsync(
+                1, TimeSpan.FromMinutes(1), "initial-worker"));
+            Assert.True(await _repository.CompleteWatchlistPlaylistSyncJobAsync(
+                claimed, "initial-worker", WatchlistAppliedKind.Partial, null, null));
+        }
+
+        var driftBeforeRecovery = await _repository.DetectWatchlistStateDriftAsync(10);
+        Assert.Equal(targets.Length, driftBeforeRecovery.AppliedWithIncompleteMembership);
+
+        var catchUpCount = await _repository.EnqueueMembershipCatchUpForIncompletePlaylistsAsync();
+        Assert.True(catchUpCount >= targets.Length);
+        var beforeRepair = await _repository.GetWatchlistSyncJobsAsync("spotify", playlistId);
+        Assert.Equal(targets.Length, beforeRepair.Count);
+        Assert.All(beforeRepair, job => Assert.Equal("pending", job.Status));
+
+        await _repository.RepairWatchlistSyncBacklogAsync(10);
+
+        var afterRepair = await _repository.GetWatchlistSyncJobsAsync("spotify", playlistId);
+        Assert.Equal(targets.Length, afterRepair.Count);
+        Assert.All(afterRepair, job => Assert.Equal("pending", job.Status));
+        Assert.Equal(
+            45L,
+            Convert.ToInt64(await QueryScalarAsync(@"
+SELECT COUNT(*) FROM playlist_watch_target_membership
+WHERE source='spotify' AND source_id='discover-weekly-recovery' AND lower(sync_status)<>'playlist_synced';"),
+                System.Globalization.CultureInfo.InvariantCulture));
+
+        foreach (var target in targets)
+        {
+            var claimed = Assert.Single(await _repository.ClaimDueWatchlistSyncJobsAsync(
+                1, TimeSpan.FromMinutes(1), "recovery-worker"));
+            Assert.Equal(target, claimed.TargetService);
+            await _repository.ReplacePlaylistWatchTargetMembershipAsync(
+                "spotify",
+                playlistId,
+                target,
+                $"{target}-playlist",
+                Enumerable.Range(1, 30)
+                    .Select(index => new PlaylistWatchTargetMembershipWrite(
+                        $"track-{index}", 100 + index, $"{target}-track-{index}", "playlist_synced"))
+                    .ToArray());
+            Assert.True(await _repository.CompleteWatchlistPlaylistSyncJobAsync(
+                claimed, "recovery-worker", WatchlistAppliedKind.Full, null, null));
+        }
+
+        Assert.Empty(await _repository.GetWatchlistSyncJobsAsync("spotify", playlistId));
+        var drift = await _repository.DetectWatchlistStateDriftAsync(10);
+        Assert.Equal(0, drift.AppliedWithIncompleteMembership);
+        Assert.Equal(0, drift.AppliedWithoutMembership);
+    }
+
+    [Fact]
     public async Task RepairWatchlistSyncBacklog_ReopensBlockedJobsBelowAttemptCap()
     {
         await AddPlaylistWithTargetsAsync("blocked-before-cap-list", ["plex"]);
