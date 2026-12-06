@@ -180,6 +180,7 @@ public sealed class SecurityHardeningGuardrailTest
     ///         <item>QueueArtworkRetentionTest.cs - synchronous repository setup helpers returning seeded queue rows.</item>
     ///         <item>SpotifyHomeFeedMvcActivationTest.cs - reads a buffered response body inside a synchronous assertion helper.</item>
     ///         <item>PublicApiSessionStatusControllerTest.cs - xUnit constructor serializes a DEEZSPOTAG_DATA_DIR override with a gate; constructors cannot await.</item>
+    ///         <item>PublicApiVerificationStartTest.cs - SynchronouslyBlockingResolveSink deliberately blocks its calling thread inside ResolveAsync to simulate a notification sink that stalls synchronously; the test proves verification-retry scheduling on the bounded post-download scheduler is not blocked by such a sink. Making the fake async would remove the behavior under test.</item>
     ///         <item>ZarzPublicApiParityTest.cs - same synchronous environment gate in an xUnit constructor.</item>
     ///         <item>ZarzSignedSessionCoordinatorTest.cs - same synchronous environment gate in an xUnit constructor.</item>
     ///     </list>
@@ -193,6 +194,7 @@ public sealed class SecurityHardeningGuardrailTest
         "LibraryAlbumMergeTest.cs",
         "LibraryConfigStore.cs",
         "PublicApiSessionStatusControllerTest.cs",
+        "PublicApiVerificationStartTest.cs",
         "QueueArtworkRetentionTest.cs",
         "ShazamRecognitionService.cs",
         "SoulseekConnectionService.cs",
@@ -223,12 +225,29 @@ public sealed class SecurityHardeningGuardrailTest
     ///         store instances and awaits both through Task.WhenAll to exercise concurrency.
     ///     </para>
     ///     <para>
+    ///         DeezSpoTagApp.cs captures the watchlist row version during committed-retry admission
+    ///         under a 250 ms Task.WhenAny budget so a library read stalled in SQLite's synchronous
+    ///         busy-wait cannot delay the processor wake. The read is invoked via Task.Run precisely
+    ///         so the race can abandon it (invoking inline would block the admission thread inside
+    ///         the busy-wait and the budget could never fire); the result is consumed immediately
+    ///         through the race, and a lost race falls back to the terminal-state guard on the
+    ///         delayed housekeeping update. It is raced and observed, not detached.
+    ///         LocalAutoTagRunner.TagWrites.cs does the same for Genre Intelligence checkpoint
+    ///         operations (RetryOnGenreCheckpointDatabaseBusyAsync): Microsoft.Data.Sqlite ignores
+    ///         token cancellation while busy-waiting on the caller thread, so each attempt is
+    ///         invoked via Task.Run and raced against its budget timer, with abandoned attempts
+    ///         observed and harmless because checkpoint operations are idempotent reads or
+    ///         single-row compare-and-swap writes. Verified against a real SQLite write lock.
+    ///     </para>
+    ///     <para>
     ///         A new entry must carry its reason here rather than being added silently. Anything not
     ///         listed has to await its work or hand it to a service that does.
     ///     </para>
     /// </remarks>
     private static readonly string[] DetachedWorkAllowlist =
     {
+        "DeezSpoTagApp.cs",
+        "LocalAutoTagRunner.TagWrites.cs",
         "NotificationWebhookOutboxTest.cs",
         "PlaylistPlatformSnapshotTest.cs",
         "RecommendationCacheServingTest.cs",
