@@ -98,19 +98,19 @@ function buildWatchlistRuntimeHealthSummary(runtime) {
         + Number(syncJobHealth.repairRequired || 0)
         + Number(syncJobHealth.blocked || 0);
     if (targetSyncWork > 0) {
-        parts.push(`${targetSyncWork} target sync job(s)`);
+        parts.push(`${targetSyncWork} target sync request(s)`);
     }
     if (Number(syncJobHealth.expiredProcessing || 0) > 0) {
-        parts.push(`${syncJobHealth.expiredProcessing} expired target lease(s)`);
+        parts.push(`${syncJobHealth.expiredProcessing} target sync request(s) awaiting retry after an expired lease`);
     }
     if (Number(syncJobHealth.repairRequired || 0) > 0) {
-        parts.push(`${syncJobHealth.repairRequired} target job(s) awaiting automatic repair`);
+        parts.push(`${syncJobHealth.repairRequired} target sync request(s) awaiting retry`);
     }
     if (Number(syncJobHealth.blocked || 0) > 0) {
-        parts.push(`${syncJobHealth.blocked} blocked target job(s)`);
+        parts.push(`${syncJobHealth.blocked} blocked target sync request(s)`);
     }
     if (syncJobHealth.oldestPendingUtc) {
-        parts.push(`oldest target job ${formatRelativeTime(syncJobHealth.oldestPendingUtc)}`);
+        parts.push(`oldest target sync request ${formatRelativeTime(syncJobHealth.oldestPendingUtc)}`);
     }
     if (syncJobHealth.lastError) {
         parts.push(`Last target sync result: ${syncJobHealth.lastError}`);
@@ -216,7 +216,7 @@ async function loadWatchlist() {
                 ? appendCacheKey(`/api/library/image?path=${encodeURIComponent(item.artistImagePath)}&size=300`)
                 : '';
             const artContent = cover
-                ? `<img src="${escapeHtml(cover)}" alt="${escapeHtml(item.artistName)}" />`
+                ? `<img src="${escapeHtml(cover)}" alt="${escapeHtml(item.artistName)}" loading="lazy" decoding="async" />`
                 : `<div class="watchlist-card-art-placeholder"><i class="fa-solid fa-music"></i></div>`;
 
             const badges = [
@@ -1606,23 +1606,9 @@ function resolvePlaylistWatchlistPresentation(item) {
         mappingRetryCount: toNonNegativeCount(item.mappingRetryCount),
         blockedTrackCount: toNonNegativeCount(item.blockedTrackCount),
         failedTrackCount: toNonNegativeCount(item.failedTrackCount),
-        hasIncompleteSync: incompleteTrackCount > 0 && totalTrackCount > syncedTrackCount
+        hasIncompleteSync: incompleteTrackCount > 0 && totalTrackCount > syncedTrackCount,
+        isDisabled: 'destinationFolderId' in item && !(Number(item.destinationFolderId) > 0)
     };
-}
-
-function formatPlaylistWatchlistSnapshotStatus(item) {
-    switch (String(item.snapshotStatus || '').toLowerCase()) {
-        case 'complete': return 'Snapshot: complete';
-        case 'incomplete': return 'Snapshot: incomplete';
-        case 'changed': return 'Snapshot changed; processing pending';
-        case 'pending': return 'Snapshot: processing pending';
-        default: return 'Snapshot completion not checked';
-    }
-}
-
-function formatPlaylistWatchlistMappingStatus(item) {
-    const count = toNonNegativeCount(item.mappingRetryCount);
-    return count > 0 ? `${count} unmapped track${count === 1 ? '' : 's'}` : '';
 }
 
 function formatPlaylistWatchlistSyncStatus(item) {
@@ -1631,6 +1617,43 @@ function formatPlaylistWatchlistSyncStatus(item) {
     if (counts.totalTrackCount === 0) return 'No tracked tracks';
     const label = `Target sync: ${counts.syncedTrackCount}/${counts.totalTrackCount} synced`;
     return counts.incompleteTrackCount > 0 ? `${label} · ${counts.incompleteTrackCount} not synced` : label;
+}
+
+function isWithinLast24Hours(value) {
+    if (!value) {
+        return false;
+    }
+
+    const parsed = Date.parse(value);
+    return Number.isFinite(parsed) && Date.now() - parsed < 24 * 3600 * 1000;
+}
+
+function renderPlaylistWatchlistStatusMessages(item, isActive = false) {
+    // Transient status only. Per-server missing counts and not-targeted servers are
+    // already covered by the artwork counters and the Files line, so they are not
+    // repeated here. The queued message clears once those files are downloaded and
+    // synced (queued count returns to zero) or after 24 hours; the artwork message
+    // clears after 24 hours. Unmapped is carried only by its state-badge icon
+    // (with the hover definition) — never repeated as a text line.
+    const counts = resolvePlaylistWatchlistPresentation(item);
+    if (counts.isDisabled) {
+        return `<div class="watchlist-card-meta watchlist-card-statusmsg watchlist-card-statusmsg--disabled">Disabled — no destination folder</div>`;
+    }
+
+    const messages = [];
+    if (isActive) {
+        messages.push(`<div class="watchlist-card-meta watchlist-card-statusmsg watchlist-card-statusmsg--queued"><span class="watchlist-card-statusmsg-dot"></span>Checking playlist…</div>`);
+    }
+    const queued = toNonNegativeCount(item.queuedTrackCount);
+    if (queued > 0 && (!item.queuedSinceUtc || isWithinLast24Hours(item.queuedSinceUtc))) {
+        messages.push(`<div class="watchlist-card-meta watchlist-card-statusmsg watchlist-card-statusmsg--queued"><span class="watchlist-card-statusmsg-dot"></span>Changes detected — ${queued} ${queued === 1 ? 'file' : 'files'} queued</div>`);
+    }
+
+    if (isWithinLast24Hours(item.artworkChangedUtc)) {
+        messages.push(`<div class="watchlist-card-meta watchlist-card-statusmsg watchlist-card-statusmsg--artwork"><span class="watchlist-card-statusmsg-dot"></span>Artwork changed</div>`);
+    }
+
+    return messages.join('');
 }
 
 function getWatchlistSourceCircuitPresentation(circuit, referenceUtc) {
@@ -1655,13 +1678,477 @@ function getWatchlistSourceCircuitPresentation(circuit, referenceUtc) {
     };
 }
 
-function formatPlaylistWatchlistRunStatus(item) {
-    const runStatus = String(item.lastRunStatus || '').trim().toLowerCase();
-    if (!runStatus) {
-        return 'Not checked yet';
+const playlistWatchlistTargetLabels = { plex: 'Plex', jellyfin: 'Jellyfin', navidrome: 'Navidrome' };
+const playlistWatchlistTargetOrder = ['plex', 'jellyfin', 'navidrome'];
+
+function getPlaylistWatchlistTargetCounts(item) {
+    if (!Array.isArray(item?.targetSyncCounts)) {
+        return null;
     }
 
-    return `Last check: ${runStatus.replaceAll('_', ' ')}`;
+    const counts = new Map();
+    for (const entry of item.targetSyncCounts) {
+        const target = String(entry?.targetService || '').trim().toLowerCase();
+        if (target) {
+            counts.set(target, toNonNegativeCount(entry.syncedTrackCount));
+        }
+    }
+
+    return counts;
+}
+
+function getPlaylistWatchlistConfiguredTargets(item) {
+    if (Array.isArray(item?.configuredTargets)) {
+        return item.configuredTargets
+            .map(target => String(target || '').trim().toLowerCase())
+            .filter(Boolean);
+    }
+
+    const counts = getPlaylistWatchlistTargetCounts(item);
+    return counts ? Array.from(counts.keys()) : [];
+}
+
+function renderPlaylistWatchlistTargetBadges(item, totalTrackCount) {
+    const counts = getPlaylistWatchlistTargetCounts(item);
+    if (!counts) {
+        return null;
+    }
+
+    if (totalTrackCount <= 0) {
+        return '';
+    }
+
+    const configured = new Set(getPlaylistWatchlistConfiguredTargets(item));
+    const chips = [];
+    for (const target of playlistWatchlistTargetOrder) {
+        const label = playlistWatchlistTargetLabels[target];
+        const icon = `<img class="playlist-watchlist-target-icon" src="/images/icons/${target}.png" alt="" loading="lazy" decoding="async" />`;
+        // A counter shows only when the server is both currently logged in (same connected
+        // determination the playlist target selection uses) and pointed at by this playlist.
+        // Either condition failing means no chip at all.
+        if (configured.has(target) && (!playlistWatchlistConnectedTargets || playlistWatchlistConnectedTargets.has(target))) {
+            const synced = Math.min(counts.get(target) || 0, totalTrackCount);
+            chips.push(`<span class="playlist-watchlist-target-badge" title="${label}: ${synced} of ${totalTrackCount} tracks synced">${icon}<span>${synced}/${totalTrackCount}</span></span>`);
+        }
+    }
+
+    return chips.length ? `<div class="playlist-watchlist-target-badges">${chips.join('')}</div>` : '';
+}
+
+function renderPlaylistWatchlistSkeletonCards() {
+    return Array.from({ length: 8 }, () => `<article class="watchlist-playlist-card-v2 watchlist-skeleton-card" aria-hidden="true"><div class="watchlist-card-art"><div class="watchlist-skeleton-block"></div></div><div class="watchlist-card-strip"><div class="watchlist-skeleton-line watchlist-skeleton-line--title"></div><div class="watchlist-skeleton-line watchlist-skeleton-line--meta"></div><div class="watchlist-skeleton-line watchlist-skeleton-line--meta short"></div></div></article>`).join('');
+}
+
+function buildWatchlistRuntimeHealthCards(runtime) {
+    const esc = typeof escapeHtml === 'function' ? escapeHtml : (value => String(value ?? ''));
+    if (!runtime) {
+        return `<div class="watchlist-runtime-health">${esc(buildWatchlistRuntimeHealthSummary(runtime).join(' • '))}</div>`;
+    }
+
+    const runtimeHealth = runtime.runtime || {};
+    const claimHealth = runtime.claims || {};
+    const syncJobHealth = runtime.targetSyncJobs || {};
+    const scheduler = runtime.scheduler || {};
+    const presentation = runtime.presentation || {};
+    const clockOf = value => {
+        if (!value) {
+            return '—';
+        }
+
+        const parsed = new Date(value);
+        return Number.isNaN(parsed.getTime())
+            ? '—'
+            : parsed.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false });
+    };
+    const row = (key, value, title = '') => `<div class="watchlist-summary-row"><span class="watchlist-summary-key">${key}</span><span class="watchlist-summary-value"${title ? ` title="${esc(title)}"` : ''}>${value}</span></div>`;
+    const dot = kind => `<span class="watchlist-summary-dot watchlist-summary-dot--${kind}"></span>`;
+
+    const workerState = String(runtimeHealth.workerState || '').trim().toLowerCase();
+    const watchEnabled = runtime.watchEnabled !== false;
+    let stateHtml;
+    if (!watchEnabled) {
+        // The State row respects the Settings preference: disabled means disabled,
+        // whatever the last cycle's bookkeeping says.
+        stateHtml = `${dot('bad')}Disabled`;
+    } else if (workerState === 'failed') {
+        stateHtml = `${dot('bad')}Failed${runtimeHealth.workerFailureStage ? ` (${esc(runtimeHealth.workerFailureStage)})` : ''}`;
+    } else if (workerState === 'retrying') {
+        stateHtml = `${dot('waiting')}Retrying`;
+    } else if (workerState === 'stopped') {
+        stateHtml = `${dot('bad')}Stopped`;
+    } else if (runtimeHealth.isRunning) {
+        stateHtml = `${dot('ok')}Running`;
+    } else if (workerState === 'waiting' || runtimeHealth.lastCycleCompletedUtc || scheduler.cycleCompletedUtc) {
+        stateHtml = `${dot('waiting')}Waiting`;
+    } else {
+        stateHtml = `${dot('waiting')}Not run yet`;
+    }
+
+    // After a restart the in-memory health resets, but the persisted scheduler/playlist rows
+    // still describe the last completed cycle. Fall back to those so the cards are live
+    // immediately instead of showing "Not run yet".
+    const startedValue = runtimeHealth.lastCycleStartedUtc || scheduler.cycleStartedUtc;
+    const completedValue = runtimeHealth.lastCycleCompletedUtc || scheduler.cycleCompletedUtc;
+    const started = startedValue ? new Date(startedValue) : null;
+    const completed = completedValue ? new Date(completedValue) : null;
+    const formatDuration = (start, end) => {
+        const totalSeconds = Math.max(0, Math.round((end - start) / 1000));
+        if (totalSeconds < 60) {
+            return `${totalSeconds} sec`;
+        }
+
+        const minutes = Math.floor(totalSeconds / 60);
+        const seconds = totalSeconds % 60;
+        if (minutes < 60) {
+            return `${minutes}m ${String(seconds).padStart(2, '0')}s`;
+        }
+
+        return `${Math.floor(minutes / 60)}h ${minutes % 60}m`;
+    };
+    let lastRun = 'Not run yet';
+    let lastRunTitle = '';
+    if (completed && !Number.isNaN(completed.getTime())) {
+        lastRun = clockOf(completedValue);
+        lastRunTitle = formatRelativeTime(completedValue);
+        if (started && !Number.isNaN(started.getTime()) && completed > started) {
+            lastRun += ` · ${formatDuration(started, completed)}`;
+        }
+    }
+
+    let nextRun = '—';
+    if (!watchEnabled) {
+        // Disabled: nothing is scheduled. Enabling from Settings starts the run.
+        nextRun = 'Not scheduled';
+    } else if (runtimeHealth.isRunning) {
+        nextRun = 'After this run';
+    } else if (scheduler.nextCycleUtc) {
+        const next = new Date(scheduler.nextCycleUtc);
+        if (!Number.isNaN(next.getTime())) {
+            const remainingMs = next.getTime() - Date.now();
+            if (remainingMs <= 0) {
+                nextRun = 'Due now';
+            } else {
+                const totalMinutes = Math.max(1, Math.ceil(remainingMs / 60000));
+                const hours = Math.floor(totalMinutes / 60);
+                const minutes = totalMinutes % 60;
+                nextRun = `in ${hours > 0 ? `${hours}h ${minutes}m` : `${minutes}m`}`;
+            }
+        }
+    }
+
+    const platforms = Array.isArray(runtime.platforms) ? runtime.platforms.filter(Boolean) : [];
+    const checkedTotal = platforms.reduce((sum, platform) => sum + toNonNegativeCount(platform.totalPlaylists || platform.completed), 0);
+    const checkedDone = platforms.reduce((sum, platform) => sum + toNonNegativeCount(platform.completed), 0);
+    const checkedChanged = platforms.reduce((sum, platform) => sum + toNonNegativeCount(platform.changed) + toNonNegativeCount(platform.new), 0);
+    const playlistsForFallback = Array.isArray(runtime.playlists) ? runtime.playlists : [];
+    // Checked counts only playlists the cycle can actually check (destination folder
+    // selected), and only those checked in the last completed cycle. Disabled
+    // playlists checked months ago must not inflate either side of the fraction.
+    const eligiblePlaylists = playlistsForFallback.filter(item =>
+        !('destinationFolderId' in item) || Number(item.destinationFolderId) > 0);
+    const lastCycleStartMs = Date.parse(scheduler.cycleStartedUtc || runtimeHealth.lastCycleStartedUtc || '');
+    const isCheckedInLastCycle = item => {
+        if (!item.lastCheckedUtc) {
+            return false;
+        }
+
+        if (!Number.isFinite(lastCycleStartMs)) {
+            return true;
+        }
+
+        const checkedMs = Date.parse(item.lastCheckedUtc);
+        return Number.isFinite(checkedMs) && checkedMs >= lastCycleStartMs;
+    };
+    const fallbackCheckedDone = eligiblePlaylists.filter(isCheckedInLastCycle).length;
+    const checked = checkedTotal > 0
+        ? `${checkedDone}/${checkedTotal} · ${checkedChanged > 0 ? `${checkedChanged} changed` : 'no changes'}`
+        : eligiblePlaylists.length
+            ? `${fallbackCheckedDone}/${eligiblePlaylists.length} checked`
+            : '—';
+
+    const lastCycleTrackChanges = toNonNegativeCount(scheduler.lastCycleTrackChanges);
+    const lastCycleArtworkChanges = toNonNegativeCount(scheduler.lastCycleArtworkChanges);
+    const trackChanges = runtimeHealth.isRunning && platforms.length ? checkedChanged : lastCycleTrackChanges;
+    const changesText = !completedValue && !platforms.length
+        ? '—'
+        : [
+            trackChanges > 0 ? `${trackChanges} tracklist` : null,
+            lastCycleArtworkChanges > 0 ? `${lastCycleArtworkChanges} artwork` : null
+        ].filter(Boolean).join(' · ') || 'None detected';
+
+    const cycleRows = [
+        row('State', stateHtml),
+        row('Last run', esc(lastRun), lastRunTitle),
+        row('Next run', esc(nextRun)),
+        row('Checked', esc(checked)),
+        row('Changes', esc(changesText))
+    ];
+    if (runtimeHealth.workerLastError) {
+        cycleRows.push(row('Last error', esc(String(runtimeHealth.workerLastError).slice(0, 48)), runtimeHealth.workerLastError));
+    }
+
+    const admissionReason = String(runtimeHealth.lastAdmissionBlockReason || '').trim();
+    let admissionHtml;
+    if (admissionReason) {
+        const waitingMatch = admissionReason.match(/^Waiting for (\d+)/);
+        const shortReason = waitingMatch
+            ? /paused watchlist/i.test(admissionReason)
+                ? `${waitingMatch[1]} paused watchlist`
+                : `${waitingMatch[1]} watchlist downloading`
+            : admissionReason.slice(0, 48);
+        // The blocked count must read as the queue rows do: these are live queue
+        // rows owning claims (queued/running/retry-waiting), not a claim guess.
+        admissionHtml = `${dot('bad')}Blocked — ${esc(shortReason)}`;
+    } else {
+        admissionHtml = `${dot('ok')}Open`;
+    }
+
+    const jobRows = [];
+    if (runtime?.queueStatusAvailable === false) {
+        jobRows.push(row('Queue status', `${dot('bad')}Unavailable — persisted counts`));
+    }
+
+    jobRows.push(row('Download admission', admissionHtml, admissionReason));
+    const syncJobParts = [];
+    if (Number(syncJobHealth.due || 0) > 0) syncJobParts.push(`${Number(syncJobHealth.due)} due`);
+    if (Number(syncJobHealth.processing || 0) > 0) syncJobParts.push(`${Number(syncJobHealth.processing)} processing`);
+    if (Number(syncJobHealth.retryWaiting || 0) > 0) syncJobParts.push(`${Number(syncJobHealth.retryWaiting)} retry-waiting`);
+    if (Number(syncJobHealth.blocked || 0) > 0) syncJobParts.push(`${Number(syncJobHealth.blocked)} blocked`);
+    const syncJobLastError = String(syncJobHealth.lastError || '').trim();
+    const syncJobsValue = syncJobParts.length || syncJobLastError
+        ? `${syncJobParts.join(' · ')}${syncJobHealth.oldestPendingUtc ? ` · oldest ${esc(formatRelativeTime(syncJobHealth.oldestPendingUtc))}` : ''}${syncJobLastError ? ` · ${esc(syncJobLastError.slice(0, 48))}` : ''}`
+        : 'None';
+    jobRows.push(row('Target sync requests', syncJobsValue, syncJobLastError));
+    if (Number(runtimeHealth.lastRecoveredClaimCount || 0) > 0) {
+        jobRows.push(row('Recovered claims', `${runtimeHealth.lastRecoveredClaimCount} stale`));
+    }
+
+    const orphaned = claimHealth.orphanedPending;
+    jobRows.push(row('Pending claims', orphaned !== null && orphaned !== undefined
+        ? `${orphaned} orphaned`
+        : claimHealth.pending !== null && claimHealth.pending !== undefined
+            ? `${claimHealth.pending} pending`
+            : '—'));
+    if (Number(syncJobHealth.repairRequired || 0) > 0) {
+        jobRows.push(row('Sync requests awaiting retry', `${syncJobHealth.repairRequired}`));
+    }
+
+    const pendingRequests = Number(runtimeHealth.pendingReconciliationRequests || 0);
+    jobRows.push(row('Reconciliation', pendingRequests > 0
+        ? `${pendingRequests} waiting`
+        : runtimeHealth.triggerPending
+            ? 'Trigger queued'
+            : 'None'));
+
+    const sourceRows = platforms.length
+        ? platforms.map(platform => {
+            const label = String(platform.label || platform.source || '').trim();
+            if (!label) {
+                return '';
+            }
+
+            const phase = runtimeHealth.isRunning && !platform.completedUtc ? 'checking' : 'checked';
+            const total = toNonNegativeCount(platform.totalPlaylists || platform.completed);
+            const done = toNonNegativeCount(platform.completed);
+            const when = platform.completedUtc ? ` · ${clockOf(platform.completedUtc)}` : '';
+            return row(`${esc(label)} ${phase}`, `${done}/${total}${when}`);
+        }).filter(Boolean).join('')
+        : (() => {
+            // Same definition as the Checked row above: enabled playlists only, and
+            // checked within the last cycle. Disabled playlists checked months ago
+            // must not inflate the per-source totals or masquerade as recent checks.
+            const bySource = new Map();
+            for (const item of eligiblePlaylists) {
+                const key = String(item.source || '').trim().toLowerCase();
+                if (!key) {
+                    continue;
+                }
+
+                if (!bySource.has(key)) {
+                    bySource.set(key, { total: 0, done: 0, latest: null });
+                }
+
+                const bucket = bySource.get(key);
+                bucket.total++;
+                if (isCheckedInLastCycle(item)) {
+                    bucket.done++;
+                    if (!bucket.latest || item.lastCheckedUtc > bucket.latest) {
+                        bucket.latest = item.lastCheckedUtc;
+                    }
+                }
+            }
+
+            if (!bySource.size) {
+                return row('Sources checked', '—');
+            }
+
+            const sourceLabels = { spotify: 'Spotify', boomplay: 'Boomplay', deezer: 'Deezer', apple: 'Apple Music', tidal: 'Tidal', ytmusic: 'YouTube Music' };
+            return Array.from(bySource.entries())
+                .sort((left, right) => left[0].localeCompare(right[0]))
+                .map(([sourceKey, bucket]) => row(
+                    `${esc(sourceLabels[sourceKey] || sourceKey)} checked`,
+                    `${bucket.done}/${bucket.total}${bucket.latest ? ` · ${clockOf(bucket.latest)}` : ''}`))
+                .join('');
+        })();
+
+    let lastSync = '—';
+    if (syncJobHealth.lastError) {
+        const appended = String(syncJobHealth.lastError).match(/Appended (\d+) track/);
+        lastSync = appended ? `OK · appended ${appended[1]}` : String(syncJobHealth.lastError).slice(0, 44);
+    }
+    if (lastSync === '—' && syncJobHealth.lastSuccessUtc) {
+        lastSync = clockOf(syncJobHealth.lastSuccessUtc);
+    }
+
+    const problemParts = [
+        [presentation.missing, 'missing'],
+        [presentation.mappingRetry, 'unmapped'],
+        [presentation.blocked, 'blocked'],
+        [presentation.failed, 'failed'],
+        [presentation.review, 'review']
+    ].filter(([count]) => Number(count || 0) > 0)
+        .map(([count, label]) => `${count} ${label}`);
+
+    const targetRows = [
+        sourceRows,
+        row('Last sync', esc(lastSync), syncJobHealth.lastError || ''),
+        row('Problems', problemParts.length ? esc(problemParts.join(' · ')) : 'None')
+    ].join('');
+
+    return `<div class="watchlist-summary-grid">`
+        + `<section class="watchlist-summary-card"><h3>Watchlist cycle</h3>${cycleRows.join('')}</section>`
+        + `<section class="watchlist-summary-card"><h3>Downloads &amp; sync jobs</h3>${jobRows.join('')}</section>`
+        + `<section class="watchlist-summary-card"><h3>Sources &amp; targets</h3>${targetRows}</section>`
+        + `</div>`;
+}
+
+function getPlaylistWatchlistFilterState(item) {
+    const counts = resolvePlaylistWatchlistPresentation(item);
+    if (counts.isDisabled) {
+        return 'waiting';
+    }
+
+    if (!counts.totalTrackCount) {
+        return 'waiting';
+    }
+
+    const targetCounts = getPlaylistWatchlistTargetCounts(item);
+    const configured = getPlaylistWatchlistConfiguredTargets(item);
+    const fullySynced = targetCounts && configured.length
+        ? configured.every(target => Math.min(targetCounts.get(target) || 0, counts.totalTrackCount) >= counts.totalTrackCount)
+        : counts.syncedTrackCount >= counts.totalTrackCount;
+    if (fullySynced) {
+        return 'synced';
+    }
+
+    if (counts.blockedTrackCount > 0
+        || counts.failedTrackCount > 0
+        || counts.reviewTrackCount > 0
+        || counts.mappingRetryCount > 0
+        || counts.missingTrackCount > 0
+        || Number(item.consecutiveFailures || 0) > 0) {
+        return 'attention';
+    }
+
+    return 'waiting';
+}
+
+function refreshPlaylistWatchlistSourceFilter(items) {
+    const container = document.getElementById('playlistWatchlistSourcePills');
+    if (!container) {
+        return;
+    }
+
+    const current = container.querySelector('.soundtrack-pill.is-active')?.dataset?.watchlistSourceFilter || 'all';
+    const sources = Array.from(new Set(
+        (Array.isArray(items) ? items : [])
+            .map(item => String(item.source || '').trim().toLowerCase())
+            .filter(Boolean)
+    )).sort();
+    const labels = { spotify: 'Spotify', boomplay: 'Boomplay', deezer: 'Deezer', apple: 'Apple Music', tidal: 'Tidal', ytmusic: 'YouTube Music' };
+    const active = sources.includes(current) ? current : 'all';
+    container.innerHTML = `<button type="button" class="soundtrack-pill watchlist-filter-button${active === 'all' ? ' is-active' : ''}" data-watchlist-source-filter="all" aria-pressed="${active === 'all'}">All sources</button>`
+        + sources.map(source => `<button type="button" class="soundtrack-pill watchlist-filter-button${source === active ? ' is-active' : ''}" data-watchlist-source-filter="${escapeHtml(source)}" aria-pressed="${source === active}">${escapeHtml(labels[source] || source)}</button>`).join('');
+}
+
+function applyPlaylistWatchlistFilters() {
+    const container = document.getElementById('playlistWatchlistContainer');
+    if (!container) {
+        return;
+    }
+
+    const searchInput = document.getElementById('playlistWatchlistSearchInput');
+    const query = searchInput ? searchInput.value.trim().toLowerCase() : '';
+    const activeSourcePill = typeof document.querySelector === 'function'
+        ? document.querySelector('#playlistWatchlistSourcePills .soundtrack-pill.is-active')
+        : null;
+    const source = activeSourcePill?.dataset?.watchlistSourceFilter || 'all';
+    const activeChip = typeof document.querySelector === 'function'
+        ? document.querySelector('.watchlist-filter-chips .soundtrack-pill.is-active')
+        : null;
+    const filter = activeChip?.dataset?.watchlistFilter || 'all';
+    let visible = 0;
+    let total = 0;
+    container.querySelectorAll('.watchlist-playlist-card-v2').forEach(card => {
+        const isManual = card.hasAttribute('data-manual-unavailable-card');
+        const name = (card.querySelector('.watchlist-card-name')?.textContent || '').toLowerCase();
+        let show;
+        if (isManual) {
+            show = filter === 'all' && source === 'all' && (!query || name.includes(query));
+        } else {
+            total++;
+            const state = card.getAttribute('data-watchlist-filter-state') || 'waiting';
+            const cardSource = card.getAttribute('data-watchlist-source') || '';
+            show = (filter === 'all'
+                || (filter === 'not-synced' && state !== 'synced')
+                || (filter === 'attention' && state === 'attention')
+                || (filter === 'synced' && state === 'synced'))
+                && (source === 'all' || cardSource === source)
+                && (!query || name.includes(query));
+            if (show) {
+                visible++;
+            }
+        }
+
+        card.style.display = show ? '' : 'none';
+    });
+    const count = document.getElementById('playlistWatchlistFilterCount');
+    if (count) {
+        count.textContent = total ? `Showing ${visible} of ${total} playlists` : '';
+    }
+}
+
+function bindPlaylistWatchlistFilters() {
+    const row = document.querySelector('.watchlist-filter-row');
+    if (!row || row.dataset.filtersBound === 'true') {
+        return;
+    }
+
+    row.dataset.filtersBound = 'true';
+    document.getElementById('playlistWatchlistSearchInput')
+        ?.addEventListener('input', () => applyPlaylistWatchlistFilters());
+    row.querySelectorAll('[data-watchlist-filter]').forEach(chip => {
+        chip.addEventListener('click', () => {
+            row.querySelectorAll('[data-watchlist-filter]').forEach(other => {
+                other.classList.toggle('is-active', other === chip);
+                other.setAttribute('aria-pressed', String(other === chip));
+            });
+            applyPlaylistWatchlistFilters();
+        });
+    });
+    document.getElementById('playlistWatchlistSourcePills')
+        ?.addEventListener('click', event => {
+            const chip = event.target.closest('[data-watchlist-source-filter]');
+            if (!chip) {
+                return;
+            }
+
+            row.querySelectorAll('#playlistWatchlistSourcePills .soundtrack-pill').forEach(other => {
+                other.classList.toggle('is-active', other === chip);
+                other.setAttribute('aria-pressed', String(other === chip));
+            });
+            applyPlaylistWatchlistFilters();
+        });
 }
 
 function renderPlaylistWatchlistPresentationBadges(item) {
@@ -1675,17 +2162,26 @@ function renderPlaylistWatchlistPresentationBadges(item) {
         mappingRetryCount,
         blockedTrackCount,
         failedTrackCount,
-        hasIncompleteSync
+        hasIncompleteSync,
+        isDisabled
     } = resolvePlaylistWatchlistPresentation(item);
-    const syncBadge = hasIncompleteSync ? renderPlaylistWatchlistSyncBadge(syncedTrackCount, totalTrackCount) : '';
+    // Central enable/disable gate: a disabled playlist (no destination folder)
+    // renders no counters and no state badges at all.
+    if (isDisabled) {
+        return '';
+    }
+    const targetBadges = renderPlaylistWatchlistTargetBadges(item, totalTrackCount);
+    const syncBadge = targetBadges !== null
+        ? targetBadges
+        : (hasIncompleteSync ? renderPlaylistWatchlistSyncBadge(syncedTrackCount, totalTrackCount) : '');
     const stateBadges = [
-        renderPlaylistWatchlistStateBadge(reviewTrackCount, 'review', 'track requiring review', 'fa-magnifying-glass'),
-        renderPlaylistWatchlistStateBadge(missingTrackCount, 'missing', 'missing downloadable track', 'fa-download'),
-        renderPlaylistWatchlistStateBadge(mappingRetryCount, 'mapping-retry', 'unmapped track', 'fa-link-slash'),
-        renderPlaylistWatchlistStateBadge(blockedTrackCount, 'blocked', 'blocked track', 'fa-ban'),
-        renderPlaylistWatchlistStateBadge(Math.max(0, ignoredBlockedTrackCount - blockedTrackCount), 'ignored', 'ignored track', 'fa-eye-slash'),
-        renderPlaylistWatchlistStateBadge(failedTrackCount, 'failed', 'failed track', 'fa-triangle-exclamation'),
-        renderPlaylistWatchlistStateBadge(reroutedTrackCount, 'rerouted', 'rerouted track', 'fa-route')
+        renderPlaylistWatchlistStateBadge(reviewTrackCount, 'review', 'track requiring review — identity not confirmed', 'tracks requiring review — identity not confirmed', 'fa-magnifying-glass'),
+        renderPlaylistWatchlistStateBadge(missingTrackCount, 'missing', 'missing downloadable track', 'missing downloadable tracks', 'fa-download'),
+        renderPlaylistWatchlistStateBadge(mappingRetryCount, 'mapping-retry', 'unmapped track — cannot be downloaded until mapped', 'unmapped tracks — cannot be downloaded until mapped', 'fa-link-slash'),
+        renderPlaylistWatchlistStateBadge(blockedTrackCount, 'blocked', 'blocked track', 'blocked tracks', 'fa-ban'),
+        renderPlaylistWatchlistStateBadge(Math.max(0, ignoredBlockedTrackCount - blockedTrackCount), 'ignored', 'ignored track — excluded from download and sync', 'ignored tracks — excluded from download and sync', 'fa-eye-slash'),
+        renderPlaylistWatchlistStateBadge(failedTrackCount, 'failed', 'failed track', 'failed tracks', 'fa-triangle-exclamation'),
+        renderPlaylistWatchlistStateBadge(reroutedTrackCount, 'rerouted', 'rerouted track', 'rerouted tracks', 'fa-route')
     ].filter(Boolean).join('');
 
     if (!syncBadge && !stateBadges) {
@@ -1701,13 +2197,17 @@ function renderPlaylistWatchlistSyncBadge(syncedTrackCount, totalTrackCount) {
     return `<div class="library-badge library-badge--partial playlist-watchlist-sync-badge" title="Target sync: ${label} tracks. Incomplete is not the same as missing downloads.">${escapeHtml(label)}</div>`;
 }
 
-function renderPlaylistWatchlistStateBadge(count, state, label, icon) {
+function renderPlaylistWatchlistStateBadge(count, state, singularLabel, pluralLabel, icon) {
     if (count <= 0) {
         return '';
     }
 
-    const pluralSuffix = count === 1 ? '' : 's';
-    return `<span class="playlist-watchlist-state-badge playlist-watchlist-state-badge--${state}" title="${count} ${label}${pluralSuffix}"><i class="fa-solid ${icon}"></i></span>`;
+    // The hover text is the symbol's definition: count + what the state means.
+    // Rendered by CSS from data-definition (the badge row itself is pointer-events
+    // transparent so card clicks pass through; the badge re-enables them for hover).
+    const label = count === 1 ? singularLabel : pluralLabel;
+    const definition = `${count} ${label}`;
+    return `<span class="playlist-watchlist-state-badge playlist-watchlist-state-badge--${state}" role="img" aria-label="${escapeHtml(definition)}" data-definition="${escapeHtml(definition)}"><i class="fa-solid ${icon}"></i></span>`;
 }
 
 function renderPlaylistWatchlistPriorityBadge(priorityNumber) {
@@ -1722,6 +2222,10 @@ function isPlaylistWatchlistPaneActiveForRefresh() {
         && (playlistPane.classList.contains('active') || playlistPane.classList.contains('show'))
         && (!watchlistPane || watchlistPane.classList.contains('active') || watchlistPane.classList.contains('show')));
 }
+
+const WATCHLIST_RUNTIME_REFRESH_INTERVAL_MS = 10000;
+let playlistWatchlistRuntimeRefreshTimerId = null;
+let playlistWatchlistRuntimeRefreshInFlight = false;
 
 function bindPlaylistWatchlistRealtimeRefresh() {
     if (globalThis.__deezspotagPlaylistWatchlistRealtimeRefreshBound === true) {
@@ -1742,6 +2246,84 @@ function bindPlaylistWatchlistRealtimeRefresh() {
 
         container.dataset.stale = 'true';
     });
+}
+
+async function refreshPlaylistWatchlistRuntimeCards() {
+    if (playlistWatchlistRuntimeRefreshInFlight || document.hidden || !isPlaylistWatchlistPaneActiveForRefresh()) {
+        return;
+    }
+
+    const container = document.getElementById('playlistWatchlistContainer');
+    const findRuntimeCards = () => container?.querySelector?.('.watchlist-summary-grid')
+        || container?.querySelector?.('.watchlist-runtime-health');
+    if (!container || typeof container.querySelector !== 'function') {
+        return;
+    }
+
+    if (!findRuntimeCards()) {
+        // The initial load failed outright (e.g. the app was restarting and rendered
+        // only the empty state). Reload in full so the page recovers on its own once
+        // the app is reachable again, instead of waiting for a manual refresh.
+        if (!playlistWatchlistLoadPromise) {
+            void loadPlaylistWatchlist();
+        }
+
+        return;
+    }
+
+    playlistWatchlistRuntimeRefreshInFlight = true;
+    try {
+        const runtime = await fetchJson('/api/library/playlists/watch-runtime').catch(() => null);
+        if (!runtime) {
+            return;
+        }
+
+        if (Array.isArray(runtime.connectedTargets)) {
+            playlistWatchlistConnectedTargets = new Set(
+                runtime.connectedTargets.map(target => String(target || '').trim().toLowerCase()));
+        }
+
+        const grid = findRuntimeCards();
+        if (grid) {
+            grid.outerHTML = buildWatchlistRuntimeHealthCards(runtime);
+        }
+    } finally {
+        playlistWatchlistRuntimeRefreshInFlight = false;
+    }
+}
+
+function startPlaylistWatchlistRuntimeRefresh() {
+    if (playlistWatchlistRuntimeRefreshTimerId !== null) {
+        return;
+    }
+
+    const timerId = globalThis.setInterval(() => { void refreshPlaylistWatchlistRuntimeCards(); }, WATCHLIST_RUNTIME_REFRESH_INTERVAL_MS);
+    timerId?.unref?.();
+    playlistWatchlistRuntimeRefreshTimerId = timerId;
+}
+
+function stopPlaylistWatchlistRuntimeRefresh() {
+    if (playlistWatchlistRuntimeRefreshTimerId === null) {
+        return;
+    }
+
+    globalThis.clearInterval(playlistWatchlistRuntimeRefreshTimerId);
+    playlistWatchlistRuntimeRefreshTimerId = null;
+}
+
+function syncPlaylistWatchlistRuntimeRefreshState() {
+    if (!document.hidden && isPlaylistWatchlistPaneActiveForRefresh()) {
+        startPlaylistWatchlistRuntimeRefresh();
+        return;
+    }
+
+    stopPlaylistWatchlistRuntimeRefresh();
+}
+
+if (typeof document !== 'undefined' && typeof document.addEventListener === 'function'
+    && globalThis.__deezspotagWatchlistRuntimeRefreshBound !== true) {
+    globalThis.__deezspotagWatchlistRuntimeRefreshBound = true;
+    document.addEventListener('visibilitychange', () => syncPlaylistWatchlistRuntimeRefreshState());
 }
 
 function refreshPlaylistWatchlistPriorityBadges(container) {
@@ -1834,10 +2416,12 @@ function bindPlaylistWatchlistDragOrdering(container) {
 let playlistWatchlistLoadPromise = null;
 let playlistWatchlistRefreshQueued = false;
 let playlistWatchlistAbortController = null;
+let playlistWatchlistConnectedTargets = null;
 
 if (typeof globalThis.addEventListener === 'function') {
     globalThis.addEventListener('pagehide', () => {
         playlistWatchlistAbortController?.abort();
+        stopPlaylistWatchlistRuntimeRefresh();
     });
 }
 
@@ -1861,6 +2445,10 @@ function loadPlaylistWatchlist() {
                 container.dataset.stale = 'true';
             }
         }
+
+        if (typeof syncPlaylistWatchlistRuntimeRefreshState === 'function') {
+            syncPlaylistWatchlistRuntimeRefreshState();
+        }
     });
     return playlistWatchlistLoadPromise;
 }
@@ -1871,7 +2459,7 @@ async function loadPlaylistWatchlistCore(signal) {
     if (!container) return;
     container.dataset.loadState = 'loading';
     container.ondragover = null;
-    container.innerHTML = '<div class="watchlist-empty-state">Loading monitored playlists...</div>';
+    container.innerHTML = renderPlaylistWatchlistSkeletonCards();
     const mergeButton = document.getElementById('mergePlaylistWatchlistBtn');
     const resetRuntimeButton = document.getElementById('resetPlaylistWatchlistRuntimeBtn');
     if (mergeButton) {
@@ -1883,7 +2471,13 @@ async function loadPlaylistWatchlistCore(signal) {
         resetRuntimeButton.onclick = null;
     }
     try {
-        if (!Array.isArray(libraryState.folders) || !libraryState.folders.length) {
+        // Folders and the runtime payload load in parallel; the (slow) runtime response no
+        // longer waits for the folders response first.
+        const foldersPromise = (async () => {
+            if (Array.isArray(libraryState.folders) && libraryState.folders.length) {
+                return;
+            }
+
             try {
                 const folders = await fetchJson('/api/library/folders?downloadOnly=true&contentType=music', { signal });
                 libraryState.folders = Array.isArray(folders)
@@ -1892,13 +2486,17 @@ async function loadPlaylistWatchlistCore(signal) {
             } catch {
                 libraryState.folders = [];
             }
-        }
-        if (signal.aborted) return;
+        })();
         const [runtime, manualUnavailable] = await Promise.all([
             fetchJson('/api/library/playlists/watch-runtime', { signal }).catch(() => null),
             fetchJson('/api/library/playlists/manual-unavailable/summary', { signal }).catch(() => null)
         ]);
+        await foldersPromise;
         if (signal.aborted) return;
+        if (Array.isArray(runtime?.connectedTargets)) {
+            playlistWatchlistConnectedTargets = new Set(
+                runtime.connectedTargets.map(target => String(target || '').trim().toLowerCase()));
+        }
         let items = Array.isArray(runtime?.playlists) ? runtime.playlists : null;
         if (items === null) {
             const itemsRaw = await fetchJson('/api/library/playlists', { signal }).catch(() => []);
@@ -1930,8 +2528,7 @@ async function loadPlaylistWatchlistCore(signal) {
                 .map(circuit => [String(circuit.source || '').trim().toLowerCase(), circuit])
                 .filter(entry => Boolean(entry[0]))
         );
-        const runtimeHealthParts = buildWatchlistRuntimeHealthSummary(runtime);
-        const runtimeHealthHtml = `<div class="watchlist-runtime-health">${escapeHtml(runtimeHealthParts.join(' • '))}</div>`;
+        const runtimeHealthHtml = buildWatchlistRuntimeHealthCards(runtime);
         if (mergeButton) {
             mergeButton.disabled = items.length < 2;
             mergeButton.onclick = async () => {
@@ -1974,43 +2571,19 @@ async function loadPlaylistWatchlistCore(signal) {
         container.innerHTML = runtimeHealthHtml + items.map((item, index) => {
             const imageUrl = toSafeHttpUrl(item.imageUrl || '');
             const artContent = imageUrl
-                ? `<img src="${escapeHtml(imageUrl)}" alt="${escapeHtml(item.name)}" />`
+                ? `<img src="${escapeHtml(imageUrl)}" alt="${escapeHtml(item.name)}" loading="lazy" decoding="async" />`
                 : `<div class="watchlist-card-art-placeholder"><i class="fa-solid fa-list-music"></i></div>`;
             const presentationBadges = renderPlaylistWatchlistPresentationBadges(item);
-            const priorityBadge = renderPlaylistWatchlistPriorityBadge(index + 1);
-            const trackCount = item.trackCount === null || item.trackCount === undefined
-                ? ''
-                : `${item.trackCount} tracks`;
+            const presentation = resolvePlaylistWatchlistPresentation(item);
+            const priorityBadge = presentation.isDisabled ? '' : renderPlaylistWatchlistPriorityBadge(index + 1);
             const source = String(item.source || '').trim().toLowerCase();
             const sourceId = String(item.sourceId || '').trim();
             const isActive = runtime?.runtime?.isRunning === true
                 && activeSource && activeSourceId && source === activeSource && sourceId === activeSourceId;
             const circuit = getWatchlistSourceCircuitPresentation(circuitBySource.get(source), runtime?.utcNow);
-            const runMessage = String(item.lastRunMessage || '').trim();
-            const consecutiveFailures = Number(item.consecutiveFailures || 0);
-            const nextAttempt = item.nextAttemptUtc
-                ? formatRelativeTime(item.nextAttemptUtc)
-                : '';
-            const statusLabel = formatPlaylistWatchlistSnapshotStatus(item);
-            const syncStatus = formatPlaylistWatchlistSyncStatus(item);
-            const mappingStatus = formatPlaylistWatchlistMappingStatus(item);
-            const statusParts = [statusLabel];
-            if (isActive) {
-                statusParts.push('checking playlist');
-            }
-            if (circuit.label) {
-                statusParts.push(circuit.label);
-            }
-            if (consecutiveFailures > 0) {
-                statusParts.push(`recorded failures ${consecutiveFailures}`);
-            }
-            if (nextAttempt) {
-                statusParts.push(`recorded retry time ${nextAttempt}`);
-            }
-            const statusMeta = statusParts.join(' • ');
+            const statusMessages = renderPlaylistWatchlistStatusMessages(item, isActive);
             const circuitMeta = circuit.detail;
-            const lastCheck = formatPlaylistWatchlistRunStatus(item);
-            return `<div class="watchlist-playlist-card-v2" draggable="true" data-playlist-source="${escapeHtml(item.source)}" data-playlist-id="${escapeHtml(item.sourceId)}" data-playlist-track-count="${escapeHtml(String(item.trackCount ?? ''))}">
+            return `<div class="watchlist-playlist-card-v2" draggable="true" data-playlist-source="${escapeHtml(item.source)}" data-playlist-id="${escapeHtml(item.sourceId)}" data-playlist-track-count="${escapeHtml(String(item.trackCount ?? ''))}" data-watchlist-source="${escapeHtml(source)}" data-watchlist-filter-state="${escapeHtml(getPlaylistWatchlistFilterState(item))}">
                 <button class="watchlist-card-art" type="button"
                     data-playlist-open="${escapeHtml(item.sourceId)}"
                     data-playlist-source="${escapeHtml(item.source)}">
@@ -2033,16 +2606,23 @@ async function loadPlaylistWatchlistCore(signal) {
                 </div>
                 <div class="watchlist-card-strip">
                     <div class="watchlist-card-name">${escapeHtml(item.name)}</div>
-                    ${trackCount ? `<div class="watchlist-card-meta">${escapeHtml(trackCount)}</div>` : ''}
-                    <div class="watchlist-card-meta">${escapeHtml(statusMeta)}</div>
-                    <div class="watchlist-card-meta">${escapeHtml(syncStatus)}</div>
-                    ${mappingStatus ? `<div class="watchlist-card-meta">${escapeHtml(mappingStatus)}</div>` : ''}
-                    <div class="watchlist-card-meta">${escapeHtml(lastCheck)}</div>
-                    ${runMessage ? `<div class="watchlist-card-meta">Last check details: ${escapeHtml(runMessage)}</div>` : ''}
-                    ${circuitMeta ? `<div class="watchlist-card-meta">${escapeHtml(circuitMeta)}</div>` : ''}
+                    ${statusMessages}
+                    ${!presentation.isDisabled && circuit.label ? `<div class="watchlist-card-meta">${escapeHtml(circuit.label)}</div>` : ''}
+                    ${!presentation.isDisabled && circuitMeta ? `<div class="watchlist-card-meta">${escapeHtml(circuitMeta)}</div>` : ''}
                 </div>
             </div>`;
         }).join('') + manualUnavailableCard;
+
+        // Server counters are either fully visible in the single top-right row or hidden
+        // entirely — never clipped by the card edge.
+        container.querySelectorAll('.playlist-watchlist-target-badges').forEach(badges => {
+            if (badges.scrollWidth > badges.clientWidth + 1) {
+                badges.style.display = 'none';
+            }
+        });
+
+        refreshPlaylistWatchlistSourceFilter(items);
+        applyPlaylistWatchlistFilters();
 
         bindPlaylistWatchlistDragOrdering(container);
 
@@ -2279,7 +2859,7 @@ function renderManualUnavailablePlaylistCard(count, imageUrl) {
     const trackLabel = `${normalizedCount} unavailable track${normalizedCount === 1 ? '' : 's'}`;
     return `<div class="watchlist-playlist-card-v2 watchlist-playlist-card-v2--manual-unavailable" data-manual-unavailable-card="true">
         <button class="watchlist-card-art" type="button" data-manual-unavailable-open="true">
-            <img src="${escapeHtml(safeImageUrl)}" alt="Unavailable Tracks" />
+            <img src="${escapeHtml(safeImageUrl)}" alt="Unavailable Tracks" loading="lazy" decoding="async" />
             <div class="playlist-watchlist-presentation-slot">
                 <span class="playlist-watchlist-state-badge playlist-watchlist-state-badge--unavailable" title="${escapeHtml(trackLabel)}"><i class="fa-solid fa-triangle-exclamation"></i></span>
             </div>
@@ -2356,6 +2936,7 @@ function bindPlaylistWatchlistTabHydration() {
     playlistSubTab?.addEventListener('shown.bs.tab', ensurePlaylistWatchlistLoaded);
     blockedSubTab?.addEventListener('shown.bs.tab', ensureBlockedWatchlistLoaded);
 
+    bindPlaylistWatchlistFilters();
     ensureActiveWatchlistSubTabLoaded();
 
     playlistPane.dataset.playlistHydrationBound = 'true';

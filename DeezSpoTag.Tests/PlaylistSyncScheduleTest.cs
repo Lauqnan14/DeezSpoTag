@@ -116,7 +116,7 @@ public sealed class PlaylistSyncScheduleTest : IDisposable
             LibraryRepository = repository, LocalIdentityResolver = new PassthroughLocalTrackAmbiguityResolver(),
             SpotifyMetadataService = null!, PlexApiClient = null!, JellyfinApiClient = null!, NavidromeApiClient = null!, AuthService = null!,
             PlaylistVisualService = new PlaylistVisualService(new ArtworkHttpFactory(), new TestEnvironment { ContentRootPath = _dataRoot }, NullLogger<PlaylistVisualService>.Instance),
-            MediaServerRefreshService = null!, MediaServerRefreshOutboxService = null!, SharedIdentityResolver = new SharedIdentityResolver(repository),
+            MediaServerRefreshService = null!, SharedIdentityResolver = new SharedIdentityResolver(repository),
             PlaylistSyncTargetRegistry = registry,
             PlaylistSyncEngine = new PlaylistSyncEngine(registry, (_, _, _) => Task.FromResult<string?>(target.Exists ? "remote-1" : null), (_, _, _, _) => Task.CompletedTask),
             Logger = NullLogger<PlaylistSyncService>.Instance
@@ -151,6 +151,92 @@ public sealed class PlaylistSyncScheduleTest : IDisposable
         Assert.Equal("Scheduled description", target.MetadataWrites[1].Description);
         Assert.NotNull(target.MetadataWrites[1].Artwork);
         Assert.Equal(PlaylistMetadataFieldStatus.Applied, Assert.Single(scheduled.Targets).MetadataResult!.ArtworkStatus);
+    }
+
+    [Fact]
+    public async Task ScheduledPass_SkipsWatchedPlaylistsButStillRunsUnwatchedOnes()
+    {
+        // Watched playlists have exactly two automatic sync triggers (the Watchlist run
+        // and stored target ids); a cadence pass over one would be a third trigger.
+        Directory.CreateDirectory(_dataRoot);
+        var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        { ["ConnectionStrings:Library"] = "Data Source=" + Path.Join(_dataRoot, "library.db") }).Build();
+        await new LibraryDbService(configuration, NullLogger<LibraryDbService>.Instance).EnsureSchemaAsync();
+        var repository = new LibraryRepository(configuration, NullLogger<LibraryRepository>.Instance);
+
+        var target = new MetadataTarget();
+        var registry = new PlaylistSyncTargetRegistry(new[] { target });
+        var service = new PlaylistSyncService(new PlaylistSyncService.PlaylistSyncDependencies
+        {
+            LibraryRepository = repository, LocalIdentityResolver = new PassthroughLocalTrackAmbiguityResolver(),
+            SpotifyMetadataService = null!, PlexApiClient = null!, JellyfinApiClient = null!, NavidromeApiClient = null!, AuthService = null!,
+            PlaylistVisualService = new PlaylistVisualService(new ArtworkHttpFactory(), new TestEnvironment { ContentRootPath = _dataRoot }, NullLogger<PlaylistVisualService>.Instance),
+            MediaServerRefreshService = null!, SharedIdentityResolver = new SharedIdentityResolver(repository),
+            PlaylistSyncTargetRegistry = registry,
+            PlaylistSyncEngine = new PlaylistSyncEngine(registry, (_, _, _) => Task.FromResult<string?>(target.Exists ? "remote-1" : null), (_, _, _, _) => Task.CompletedTask),
+            Logger = NullLogger<PlaylistSyncService>.Instance
+        });
+
+        async Task SeedPlaylistAsync(string sourceId, long localTrackId, bool watched)
+        {
+            await repository.UpsertMediaServerTrackMetadataAsync(new[]
+            {
+                new MediaServerTrackMetadataUpsertDto(localTrackId, "spotify", $"song-{localTrackId}", "", DateTimeOffset.UtcNow),
+                new MediaServerTrackMetadataUpsertDto(1, "spotify", "song-1", "", DateTimeOffset.UtcNow)
+            });
+            await repository.AddPlaylistWatchTracksAsync("plex", sourceId, new[]
+            {
+                new PlaylistWatchTrackInsert($"track-{localTrackId}", null),
+                new PlaylistWatchTrackInsert("track-1", null)
+            });
+            await repository.ReplacePlaylistWatchTargetMembershipAsync("plex", sourceId, "spotify", "remote-1", new[]
+            {
+                new PlaylistWatchTargetMembership($"track-{localTrackId}", localTrackId, $"song-{localTrackId}"),
+                new PlaylistWatchTargetMembership("track-1", 1, "song-1")
+            });
+            if (watched)
+            {
+                await repository.AddPlaylistWatchlistAsync("plex", sourceId,
+                    new PlaylistWatchlistMetadataInput(sourceId, null, null, 1));
+            }
+        }
+
+        await SeedPlaylistAsync("watched-1", 11, watched: true);
+        await SeedPlaylistAsync("plain-1", 12, watched: false);
+
+        var store = NewStore();
+        await store.SaveAsync("plex", "watched-1", PlaylistSyncCadence.Hourly, new[] { "spotify" }, null, null, null, "append");
+        await store.SaveAsync("plex", "plain-1", PlaylistSyncCadence.Hourly, new[] { "spotify" }, null, null, null, "append");
+        foreach (var id in new[] { "watched-1", "plain-1" })
+        {
+            (await store.GetAsync("plex", id))!.NextRunAtUtc = DateTimeOffset.UtcNow.AddMinutes(-1);
+        }
+
+        var resolvedSources = new List<string>();
+        var scheduler = new PlaylistSyncSchedulerService(
+            store,
+            (server, id, _) =>
+            {
+                resolvedSources.Add(id);
+                return Task.FromResult<PlaylistSyncPassSource?>(
+                    new(new PlaylistWatchlistDto(0, server, id, "Road", null, null, 1, DateTimeOffset.UtcNow)));
+            },
+            (_, _, _) => Task.FromResult<IReadOnlyList<PlaylistTrackCandidate>>(MetadataCandidates()),
+            service,
+            NullLogger<PlaylistSyncSchedulerService>.Instance,
+            repository);
+
+        await scheduler.RunDuePassesAsync(CancellationToken.None);
+
+        // The watched playlist is skipped before its source is even resolved; the
+        // unwatched one syncs on cadence exactly as before.
+        Assert.Equal(new[] { "plain-1" }, resolvedSources);
+        var watchedEntry = (await store.GetAsync("plex", "watched-1"))!;
+        Assert.False(watchedEntry.LastRunSucceeded);
+        Assert.Contains("Watched playlists sync automatically", watchedEntry.LastRunMessage);
+        var plainEntry = (await store.GetAsync("plex", "plain-1"))!;
+        Assert.True(plainEntry.LastRunSucceeded, plainEntry.LastRunMessage);
+        Assert.Single(target.Items);
     }
 
     [Fact]

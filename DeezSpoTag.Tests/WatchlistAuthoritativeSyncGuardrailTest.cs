@@ -33,6 +33,70 @@ public sealed class WatchlistAuthoritativeSyncGuardrailTest
     }
 
     [Fact]
+    public void SyncPlatformTargets_UsesStoredIdsOnlyWithoutCatalogReResolution()
+    {
+        // Simple sync model: track in library + server ID stored -> recreate the
+        // playlist on the target from those stored IDs. Sync never re-resolves
+        // identities through catalog searches; tracks without a stored ID are
+        // excluded (partial) and sync when their ID is later stored.
+        var source = File.ReadAllText(Path.Combine(
+            Root,
+            "DeezSpoTag.Web",
+            "Services",
+            "PlaylistSyncService.cs"));
+
+        var start = source.IndexOf("private async Task<IReadOnlyList<PlaylistMergeTargetResult>> SyncPlatformTargetsAsync(", StringComparison.Ordinal);
+        Assert.True(start >= 0);
+        var body = source[start..(start + 5200)];
+        Assert.DoesNotContain("_platformIdentityResolver.ResolveAsync", body, StringComparison.Ordinal);
+        Assert.Contains("ResolveTargetItemIdsAsync", body, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void AdmissionDispatch_IsOneGlobalOrderedPassOverSelectedRows()
+    {
+        // One batch = one pass over the globally ordered selected rows (UI
+        // playlist order). Dispatch must not re-group per playlist with its own
+        // quota break between groups.
+        var source = File.ReadAllText(Path.Combine(
+            Root,
+            "DeezSpoTag.Web",
+            "Services",
+            "WatchlistEngine.cs"));
+
+        var start = source.IndexOf("private async Task<List<PlaylistReconciliationResult>> DispatchAdmissionRowsAsync(", StringComparison.Ordinal);
+        Assert.True(start >= 0);
+        var end = source.IndexOf("private async Task<Dictionary<long, WatchlistArtistDto>> LoadArtistWatchByIdAsync(", start, StringComparison.Ordinal);
+        Assert.True(end > start);
+        var body = source[start..end];
+        Assert.Contains("DispatchSelectedRowsGloballyAsync", body, StringComparison.Ordinal);
+        Assert.Contains("QueueWatchIntentTracksAsync", body, StringComparison.Ordinal);
+        // Dispatch walks the eligible rows in their original UI order; preselected
+        // rows must never be concatenated ahead of the remaining eligible rows.
+        Assert.Contains("DispatchSelectedRowsGloballyAsync(\n            eligibleRows,", body, StringComparison.Ordinal);
+        Assert.DoesNotContain(".Concat(eligibleRows", body, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void DuplicateQueueLinkage_NeverCreatesClaimWithoutMissingRow()
+    {
+        // A queue duplicate (same file already queued/downloading) must never
+        // create a watch claim when the track has no missing-table row: claims
+        // come only from rows the missing table holds.
+        var source = File.ReadAllText(Path.Combine(
+            Root,
+            "DeezSpoTag.Web",
+            "Services",
+            "WatchlistEngine.cs"));
+
+        var start = source.IndexOf("private async Task<PreQueueDedupeHandledResult> TryHandleQueueDuplicateForWatchlistAsync(", StringComparison.Ordinal);
+        Assert.True(start >= 0);
+        var body = source[start..(start + 2600)];
+        Assert.Contains("GetPlaylistWatchMissingTracksAsync", body, StringComparison.Ordinal);
+        Assert.Contains("TryRecordWatchDownloadClaimsAsync", body, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void RecreateMissingTargetPlaylistAsync_IsCalledOnlyOnNotFound()
     {
         var source = File.ReadAllText(Path.Combine(
@@ -85,7 +149,8 @@ public sealed class WatchlistAuthoritativeSyncGuardrailTest
         // every attempt runs under a per-operation deadline and is reported as a retryable
         // transport failure (which also feeds the target circuit breaker).
         Assert.Contains("TargetSyncAttemptDeadline", worker, StringComparison.Ordinal);
-        Assert.Contains("CancelAfter(TargetSyncAttemptDeadline)", worker, StringComparison.Ordinal);
+        Assert.Contains("RunBoundedAttemptAsync", worker, StringComparison.Ordinal);
+        Assert.Contains("CancelAfter(deadline)", worker, StringComparison.Ordinal);
         Assert.Contains("SyncFailureClass.Transport", worker, StringComparison.Ordinal);
         Assert.Contains("TargetSyncBudget", worker, StringComparison.Ordinal);
         // Deliberately a job count rather than a wall-clock budget, so the amount of cycle-end
@@ -289,8 +354,8 @@ public sealed class WatchlistAuthoritativeSyncGuardrailTest
         Assert.Contains("IsResolvedMembershipVerified(", service, StringComparison.Ordinal);
         Assert.Contains("PlaylistSyncResultKind.IdentityGap", service, StringComparison.Ordinal);
         Assert.DoesNotContain("TryApplyOrScheduleMembershipArtworkAsync", service, StringComparison.Ordinal);
-        Assert.Contains("GetMediaServerIdentityRefreshFilesAsync", service, StringComparison.Ordinal);
-        Assert.Contains("EnqueueTargetAsync", service, StringComparison.Ordinal);
+        Assert.DoesNotContain("GetMediaServerIdentityRefreshFilesAsync", service, StringComparison.Ordinal);
+        Assert.DoesNotContain("EnqueueTargetAsync", service, StringComparison.Ordinal);
         Assert.DoesNotContain("RequestLibraryRefreshAsync", service, StringComparison.Ordinal);
         Assert.DoesNotContain("await _mediaServerRefreshService.RefreshAsync(targetService, cancellationToken)", service, StringComparison.Ordinal);
         Assert.DoesNotContain("HasNoTargetCoverage", service, StringComparison.Ordinal);
@@ -317,9 +382,10 @@ public sealed class WatchlistAuthoritativeSyncGuardrailTest
     }
 
     [Fact]
-    public void PlaylistVisit_AppliesArtworkInlineAndQueuesOnlyFailedTargetWork()
+    public void PlaylistVisit_RecordsSyncOnlyAfterLibraryDeterminationAndStoredIds()
     {
         var engine = File.ReadAllText(Path.Combine(Root, "DeezSpoTag.Web", "Services", "WatchlistEngine.cs"));
+        var coordinator = File.ReadAllText(Path.Combine(Root, "DeezSpoTag.Web", "Services", "WatchlistRunCoordinator.cs"));
         var repository = File.ReadAllText(Path.Combine(Root, "DeezSpoTag.Services", "Library", "LibraryRepository.cs"));
         var sync = File.ReadAllText(Path.Combine(Root, "DeezSpoTag.Web", "Services", "PlaylistSyncService.cs"));
 
@@ -329,16 +395,26 @@ public sealed class WatchlistAuthoritativeSyncGuardrailTest
             "Playlist artwork must be cached before initial target synchronization.",
             engine,
             StringComparison.Ordinal);
-        Assert.Contains("SchedulePlaylistTargetSyncAsync", engine, StringComparison.Ordinal);
-        Assert.Contains("EnqueueWatchlistPlaylistSyncJobsAsync", engine, StringComparison.Ordinal);
-        Assert.Contains("ScheduleArtworkForTargetAsync", engine, StringComparison.Ordinal);
+        // The per-playlist visit never schedules target sync (neither membership nor
+        // artwork): trigger 1 is recorded by the coordinator after the run reconciles
+        // the library, trigger 2 by stored ids in the repository transaction.
+        Assert.DoesNotContain("SchedulePlaylistTargetSyncAsync", engine, StringComparison.Ordinal);
+        Assert.DoesNotContain("EnqueueWatchlistPlaylistSyncJobsAsync", engine, StringComparison.Ordinal);
+        Assert.DoesNotContain("ScheduleArtworkForTargetAsync", engine, StringComparison.Ordinal);
+        Assert.Contains("RequestTargetSyncAfterLibraryReconciliationAsync", coordinator, StringComparison.Ordinal);
+        Assert.Contains("RequestWatchlistTargetSyncAsync", repository, StringComparison.Ordinal);
         Assert.DoesNotContain("await WatchlistPerformanceMeasurement.TimeAsync(\"target_membership\", () => ApplyKnownTargetMembershipInlineAsync(", engine, StringComparison.Ordinal);
-        Assert.Contains("EnqueueMembershipJobsForNewlyResolvedIdentityAsync", File.ReadAllText(Path.Combine(Root, "DeezSpoTag.Web", "Services", "MediaServerRefreshOutboxService.cs")), StringComparison.Ordinal);
-        Assert.Contains("SyncPlaylistArtworkToTargetAsync", engine, StringComparison.Ordinal);
-        Assert.Contains("EnqueueMembershipJobsForResolvedUnsyncedIdentitiesAsync", engine, StringComparison.Ordinal);
-        Assert.Contains("EnqueueWatchlistPlaylistSyncJobAsync", engine, StringComparison.Ordinal);
-        Assert.Contains("EnqueueWatchlistPlaylistArtworkSyncJobAsync", engine, StringComparison.Ordinal);
-        Assert.Contains("ScheduleArtworkForTargetAsync", sync, StringComparison.Ordinal);
+        Assert.DoesNotContain("EnqueueMembershipJobsForNewlyResolvedIdentityAsync", File.ReadAllText(Path.Combine(Root, "DeezSpoTag.Web", "Services", "MediaServerRefreshOutboxService.cs")), StringComparison.Ordinal);
+        Assert.Contains("EnqueueMembershipJobsForNewlyResolvedIdentityAsync", repository, StringComparison.Ordinal);
+        Assert.DoesNotContain("SyncPlaylistArtworkToTargetAsync", engine, StringComparison.Ordinal);
+        Assert.DoesNotContain("EnqueueMembershipJobsForResolvedUnsyncedIdentitiesAsync", engine, StringComparison.Ordinal);
+        // Partial completions do not enqueue follow-up work from the execution service.
+        Assert.DoesNotContain("EnqueueMembershipJobsForResolvedUnsyncedIdentitiesAsync", File.ReadAllText(Path.Combine(Root, "DeezSpoTag.Web", "Services", "WatchlistPostDownloadSyncService.cs")), StringComparison.Ordinal);
+        Assert.DoesNotContain("EnqueueWatchlistPlaylistSyncJobAsync", engine, StringComparison.Ordinal);
+        Assert.DoesNotContain("EnqueueWatchlistPlaylistArtworkSyncJobAsync", engine, StringComparison.Ordinal);
+        // Artwork is applied inside the playlist sync pass itself; there is no separate
+        // artwork scheduler or artwork job producer in the sync service.
+        Assert.DoesNotContain("ScheduleArtworkForTargetAsync", sync, StringComparison.Ordinal);
         Assert.Contains("SyncPlaylistArtworkToTargetAsync", sync, StringComparison.Ordinal);
         Assert.DoesNotContain("PlaylistArtworkTargetSyncScheduler", sync, StringComparison.Ordinal);
         Assert.Contains("EnqueueWatchlistPlaylistArtworkSyncJobAsync", repository, StringComparison.Ordinal);

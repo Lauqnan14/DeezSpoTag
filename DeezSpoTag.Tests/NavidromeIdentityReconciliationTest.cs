@@ -377,6 +377,9 @@ INSERT INTO track_local(track_id,audio_file_id) VALUES(1902,1),(1902,2),(1902,3)
         var syncJob = Assert.Single(await _repository.GetWatchlistSyncJobsAsync("spotify", "playlist-recovery"));
         Assert.Equal("plex", syncJob.TargetService);
         Assert.Equal("pending", syncJob.Status);
+        Assert.True(
+            syncJob.NextAttemptUtc <= DateTimeOffset.UtcNow.AddSeconds(30),
+            $"Batch sync should be due immediately after the id fetch, was {syncJob.NextAttemptUtc:o}.");
 
         await _repository.ReplacePlaylistWatchTargetMembershipAsync(
             "spotify", "playlist-recovery", "plex", "plex-playlist-1",
@@ -439,6 +442,79 @@ INSERT INTO track_local(track_id,audio_file_id) VALUES(1902,1),(1902,2),(1902,3)
         Assert.Equal("completed", (await _repository.GetMediaServerRefreshOutboxAsync(job.Id))!.Status);
         var identities = await _repository.GetMediaServerItemIdsByTrackIdsAsync("plex", [1]);
         Assert.Equal("plex-track-1", identities[1]);
+    }
+
+    [Fact]
+    public async Task MixedCoveragePlexRefresh_ImportsCoveredIdsWithoutWaitingForUnmappablePaths()
+    {
+        await SeedRefreshLibraryAsync();
+        await _repository.UpsertMediaServerPathMappingAsync("plex", "/music", "/music", CancellationToken.None);
+        var auth = await CreatePlexAuthAsync();
+        using var handler = new ScopedPlexHandler();
+        var service = new MediaServerLibraryRefreshService(auth,
+            new PlexApiClient(NullLogger<PlexApiClient>.Instance, new HttpClient(handler)),
+            null!, null!, _repository, NullLogger<MediaServerLibraryRefreshService>.Instance);
+        var outbox = new MediaServerRefreshOutboxService(_repository, service,
+            NullLogger<MediaServerRefreshOutboxService>.Instance);
+        var owner = (string)typeof(MediaServerRefreshOutboxService).GetField(
+            "_leaseOwner", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(outbox)!;
+        var process = typeof(MediaServerRefreshOutboxService).GetMethod(
+            "ProcessJobAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
+
+        // One covered file and one file no section/mapping covers, in a single batch.
+        // The unmappable file must not prevent the covered file's scan and id import.
+        await _repository.EnqueueMediaServerRefreshAsync(
+            7, "plex", ["/music/Song.flac", "/bogus/Other.flac"], [1, 2], TimeSpan.Zero);
+        var job = Assert.Single(await _repository.ClaimDueMediaServerRefreshesAsync(
+            1, TimeSpan.FromMinutes(5), owner));
+        await (Task)process.Invoke(outbox, [job, CancellationToken.None])!;
+
+        await using (var connection = new SqliteConnection($"Data Source={_dbPath}"))
+        {
+            await connection.OpenAsync();
+            await using var command = connection.CreateCommand();
+            command.CommandText = "UPDATE media_server_refresh_outbox SET next_attempt_utc=datetime('now','-1 second');";
+            await command.ExecuteNonQueryAsync();
+        }
+        var identityJob = Assert.Single(await _repository.ClaimDueMediaServerRefreshesAsync(
+            1, TimeSpan.FromMinutes(5), owner));
+        await (Task)process.Invoke(outbox, [identityJob, CancellationToken.None])!;
+
+        var identities = await _repository.GetMediaServerItemIdsByTrackIdsAsync("plex", [1]);
+        Assert.Equal("plex-track-1", identities[1]);
+    }
+
+    [Fact]
+    public async Task PlexRefreshWithoutAnyCoveringMapping_RetriesOnPollIntervalWithoutBurningAttempts()
+    {
+        await SeedRefreshLibraryAsync();
+        // Deliberately no Plex path mapping covers the changed file, and the only
+        // section lives elsewhere, so neither mapping nor identity cover applies.
+        var auth = await CreatePlexAuthAsync();
+        using var handler = new ScopedPlexHandler { SectionLocation = "/other-root" };
+        var service = new MediaServerLibraryRefreshService(auth,
+            new PlexApiClient(NullLogger<PlexApiClient>.Instance, new HttpClient(handler)),
+            null!, null!, _repository, NullLogger<MediaServerLibraryRefreshService>.Instance);
+        var outbox = new MediaServerRefreshOutboxService(_repository, service,
+            NullLogger<MediaServerRefreshOutboxService>.Instance);
+        var owner = (string)typeof(MediaServerRefreshOutboxService).GetField(
+            "_leaseOwner", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(outbox)!;
+        var process = typeof(MediaServerRefreshOutboxService).GetMethod(
+            "ProcessJobAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
+
+        await _repository.EnqueueMediaServerRefreshAsync(7, "plex", ["/music/Song.flac"], [1], TimeSpan.Zero);
+        var job = Assert.Single(await _repository.ClaimDueMediaServerRefreshesAsync(
+            1, TimeSpan.FromMinutes(5), owner));
+        await (Task)process.Invoke(outbox, [job, CancellationToken.None])!;
+
+        // No mapping can appear by itself, but the job must not burn attempts or hot-loop:
+        // it stays retryable on the poll interval (attempt count unchanged) so a mapping
+        // learned later can still unblock it.
+        var persisted = (await _repository.GetMediaServerRefreshOutboxAsync(job.Id))!;
+        Assert.Equal("retry", persisted.Status);
+        Assert.Equal(0, persisted.AttemptCount);
+        Assert.True(persisted.NextAttemptUtc > DateTimeOffset.UtcNow);
+        Assert.Contains("no library section or root mapping covers", persisted.LastError);
     }
 
     [Fact]
@@ -675,6 +751,27 @@ INSERT INTO track_local(track_id,audio_file_id) VALUES(1902,1),(1902,2),(1902,3)
     }
 
     [Fact]
+    public async Task WholeLibraryRefreshSuccess_MarksScanSubmittedInsteadOfSubmissionRetry()
+    {
+        await SeedRefreshLibraryAsync();
+        var auth = await CreateJellyfinAuthAsync();
+        using var handler = new IdentityListingHandler(false);
+        var service = new MediaServerLibraryRefreshService(auth, null!,
+            new JellyfinApiClient(new HttpClient(handler)), null!, _repository,
+            NullLogger<MediaServerLibraryRefreshService>.Instance);
+        var outbox = new MediaServerRefreshOutboxService(_repository, service, NullLogger<MediaServerRefreshOutboxService>.Instance);
+        var owner = (string)typeof(MediaServerRefreshOutboxService).GetField("_leaseOwner", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(outbox)!;
+        await _repository.EnqueueMediaServerRefreshAsync(7, "jellyfin", ["/music/Song.flac"], [1], TimeSpan.Zero);
+        var job = Assert.Single(await _repository.ClaimDueMediaServerRefreshesAsync(1, TimeSpan.FromMinutes(5), owner));
+        var process = typeof(MediaServerRefreshOutboxService).GetMethod("ProcessJobAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
+
+        await (Task)process.Invoke(outbox, [job, CancellationToken.None])!;
+
+        var persisted = (await _repository.GetMediaServerRefreshOutboxAsync(job.Id))!;
+        Assert.NotNull(persisted.ScanSubmittedUtc);
+    }
+
+    [Fact]
     public async Task UnmappedPlexScope_StaysPendingAndNeverScansAllLibraries()
     {
         await SeedRefreshLibraryAsync();
@@ -735,11 +832,112 @@ INSERT INTO track_local(track_id,audio_file_id) VALUES(1902,1),(1902,2),(1902,3)
         Assert.Contains(handler.Urls, url => url.Contains("/library/sections/7/all", StringComparison.Ordinal));
     }
 
+    [Fact]
+    public async Task IdentityCoverPlexChain_ScansWithoutAnyStoredMapping()
+    {
+        await SeedRefreshLibraryAsync();
+        // No mapping row: same-host section location /music literally covers the
+        // changed file, so the scoped scan submits by identity cover.
+        var auth = await CreatePlexAuthAsync();
+        using var handler = new ScopedPlexHandler();
+        var service = new MediaServerLibraryRefreshService(auth,
+            new PlexApiClient(NullLogger<PlexApiClient>.Instance, new HttpClient(handler)),
+            null!, null!, _repository, NullLogger<MediaServerLibraryRefreshService>.Instance);
+        var outbox = new MediaServerRefreshOutboxService(_repository, service, NullLogger<MediaServerRefreshOutboxService>.Instance);
+        var owner = (string)typeof(MediaServerRefreshOutboxService).GetField("_leaseOwner", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(outbox)!;
+        await _repository.EnqueueMediaServerRefreshAsync(7, "plex", ["/music/Song.flac"], [1], TimeSpan.Zero);
+        var job = Assert.Single(await _repository.ClaimDueMediaServerRefreshesAsync(1, TimeSpan.FromMinutes(5), owner));
+        var process = typeof(MediaServerRefreshOutboxService).GetMethod("ProcessJobAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
+
+        await (Task)process.Invoke(outbox, [job, CancellationToken.None])!;
+
+        var afterSubmit = (await _repository.GetMediaServerRefreshOutboxAsync(job.Id))!;
+        Assert.NotNull(afterSubmit.ScanSubmittedUtc);
+        Assert.Equal(1, handler.RefreshCount);
+        Assert.Contains("path=%2Fmusic", handler.RefreshUrl, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task PlexScanSubmittedLongAgo_DoesNotFailAtSubmissionDeadlineAfterScanFinishes()
+    {
+        await SeedRefreshLibraryAsync();
+        await _repository.UpsertMediaServerPathMappingAsync("plex", "/music", "/music", CancellationToken.None);
+        var auth = await CreatePlexAuthAsync();
+        using var handler = new ScopedPlexHandler();
+        var service = new MediaServerLibraryRefreshService(auth,
+            new PlexApiClient(NullLogger<PlexApiClient>.Instance, new HttpClient(handler)),
+            null!, null!, _repository, NullLogger<MediaServerLibraryRefreshService>.Instance);
+        var outbox = new MediaServerRefreshOutboxService(_repository, service, NullLogger<MediaServerRefreshOutboxService>.Instance);
+        var owner = (string)typeof(MediaServerRefreshOutboxService).GetField("_leaseOwner", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(outbox)!;
+        await _repository.EnqueueMediaServerRefreshAsync(7, "plex", ["/music/Other.flac"], [2], TimeSpan.Zero);
+
+        // A large destination scan was submitted 30 minutes ago and has only just
+        // finished indexing: its submission-based deadline is already in the past,
+        // but the post-scan identity window must run from the finish, not fail at once.
+        var submittedAt = DateTimeOffset.UtcNow.AddMinutes(-30);
+        await using (var connection = new SqliteConnection($"Data Source={_dbPath}"))
+        {
+            await connection.OpenAsync();
+            await using var command = connection.CreateCommand();
+            command.CommandText = "UPDATE media_server_refresh_outbox SET scan_submitted_utc=@submitted, deadline_utc=@deadline;";
+            command.Parameters.AddWithValue("@submitted", submittedAt.ToString("O"));
+            command.Parameters.AddWithValue("@deadline", submittedAt.AddMinutes(10).ToString("O"));
+            await command.ExecuteNonQueryAsync();
+        }
+
+        var job = Assert.Single(await _repository.ClaimDueMediaServerRefreshesAsync(1, TimeSpan.FromMinutes(5), owner));
+        var process = typeof(MediaServerRefreshOutboxService).GetMethod("ProcessJobAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        await (Task)process.Invoke(outbox, [job, CancellationToken.None])!;
+
+        var persisted = (await _repository.GetMediaServerRefreshOutboxAsync(job.Id))!;
+        Assert.Equal("retry", persisted.Status);
+        Assert.True(persisted.DeadlineUtc > DateTimeOffset.UtcNow,
+            $"Deadline was not extended from scan finish: {persisted.DeadlineUtc:O}");
+    }
+
+    [Fact]
+    public async Task PlexScanStillRunning_BindsAlreadyIndexedTrackIdsIncrementally()
+    {
+        await SeedRefreshLibraryAsync();
+        await _repository.UpsertMediaServerPathMappingAsync("plex", "/music", "/music", CancellationToken.None);
+        var auth = await CreatePlexAuthAsync();
+        using var handler = new ScopedPlexHandler { SectionRefreshing = true };
+        var service = new MediaServerLibraryRefreshService(auth,
+            new PlexApiClient(NullLogger<PlexApiClient>.Instance, new HttpClient(handler)),
+            null!, null!, _repository, NullLogger<MediaServerLibraryRefreshService>.Instance);
+        var outbox = new MediaServerRefreshOutboxService(_repository, service, NullLogger<MediaServerRefreshOutboxService>.Instance);
+        var owner = (string)typeof(MediaServerRefreshOutboxService).GetField("_leaseOwner", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(outbox)!;
+        await _repository.EnqueueMediaServerRefreshAsync(7, "plex", ["/music/Song.flac", "/music/Other.flac"], [1, 2], TimeSpan.Zero);
+        await using (var connection = new SqliteConnection($"Data Source={_dbPath}"))
+        {
+            await connection.OpenAsync();
+            await using var command = connection.CreateCommand();
+            command.CommandText = "UPDATE media_server_refresh_outbox SET scan_submitted_utc=@submitted, deadline_utc=@deadline;";
+            command.Parameters.AddWithValue("@submitted", DateTimeOffset.UtcNow.AddMinutes(-1).ToString("O"));
+            command.Parameters.AddWithValue("@deadline", DateTimeOffset.UtcNow.AddMinutes(9).ToString("O"));
+            await command.ExecuteNonQueryAsync();
+        }
+        var job = Assert.Single(await _repository.ClaimDueMediaServerRefreshesAsync(1, TimeSpan.FromMinutes(5), owner));
+        var process = typeof(MediaServerRefreshOutboxService).GetMethod("ProcessJobAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
+
+        await (Task)process.Invoke(outbox, [job, CancellationToken.None])!;
+
+        // The scan is still running, but the already-indexed track must be bound now
+        // instead of waiting for the whole scan to finish.
+        var mapped = await _repository.GetMediaServerItemIdsByTrackIdsAsync("plex", [1, 2]);
+        Assert.True(mapped.TryGetValue(1, out var plexId) && !string.IsNullOrWhiteSpace(plexId));
+        var persisted = (await _repository.GetMediaServerRefreshOutboxAsync(job.Id))!;
+        Assert.Equal("retry", persisted.Status);
+        Assert.Contains("Waiting for the plex scan to finish indexing", persisted.LastError, StringComparison.Ordinal);
+    }
+
     private sealed class ScopedPlexHandler : HttpMessageHandler
     {
         public int RefreshCount { get; private set; }
         public string? RefreshUrl { get; private set; }
         public List<string> Urls { get; } = new();
+        public string SectionLocation { get; set; } = "/music";
+        public bool SectionRefreshing { get; set; }
 
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
@@ -748,7 +946,7 @@ INSERT INTO track_local(track_id,audio_file_id) VALUES(1902,1),(1902,2),(1902,3)
             string payload;
             if (url.Contains("/library/sections?", StringComparison.Ordinal) && !url.Contains("/all", StringComparison.Ordinal))
             {
-                payload = "<MediaContainer><Directory key='7' type='artist' title='Music'><Location path='/music'/></Directory></MediaContainer>";
+                payload = $"<MediaContainer><Directory key='7' type='artist' title='Music' refreshing='{(SectionRefreshing ? "1" : "0")}'><Location path='{SectionLocation}'/></Directory></MediaContainer>";
             }
             else if (url.Contains("/refresh", StringComparison.Ordinal))
             {

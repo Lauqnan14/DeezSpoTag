@@ -254,7 +254,7 @@ public sealed class MonitoredPlaylistPresentationGuardrailTest
             assert.ok(summary.includes('Last target sync result: Playlist synced (append). Removals held.'), summary);
             assert.ok(summary.includes('106 unmapped') && summary.includes('5 blocked'), summary);
             assert.ok(summary.includes('19 orphaned pending claim(s)'), summary);
-            assert.ok(summary.includes('6 target sync job(s)'), summary);
+            assert.ok(summary.includes('6 target sync request(s)'), summary);
             const running = buildWatchlistRuntimeHealthSummary({runtime:{workerState:'running',isRunning:true},
                 platforms:[{label:'Spotify',summary:'1/28 checked · 1 prepared'}]});
             assert.ok(running.includes('Spotify (current check) · 1/28 checked · 1 snapshots prepared'), running);
@@ -265,21 +265,33 @@ public sealed class MonitoredPlaylistPresentationGuardrailTest
     public async System.Threading.Tasks.Task Watchlist_cards_use_current_sync_counts_and_preserve_last_check_and_elapsed_restrictions()
     {
         await RunMessageHarnessAsync("""
-            assert.equal(formatPlaylistWatchlistSnapshotStatus({snapshotStatus:'complete',lastRunStatus:'incomplete',mappingRetryCount:5}), 'Snapshot: complete');
-            assert.equal(formatPlaylistWatchlistSnapshotStatus({snapshotStatus:'changed'}), 'Snapshot changed; processing pending');
-            assert.equal(formatPlaylistWatchlistSnapshotStatus({snapshotStatus:'incomplete'}), 'Snapshot: incomplete');
-            assert.equal(formatPlaylistWatchlistMappingStatus({mappingRetryCount:5}), '5 unmapped tracks');
-            assert.equal(formatPlaylistWatchlistMappingStatus({mappingRetryCount:0}), '');
+            assert.equal(typeof formatPlaylistWatchlistSnapshotStatus, 'undefined');
+            assert.equal(typeof formatPlaylistWatchlistRunStatus, 'undefined');
+            const recentChange = new Date(Date.now() - 3600e3).toISOString();
+            const oldChange = new Date(Date.now() - 25*3600e3).toISOString();
+            assert.ok(renderPlaylistWatchlistStatusMessages({trackCount:30,queuedTrackCount:2,queuedSinceUtc:recentChange}).includes('Changes detected — 2 files queued'));
+            assert.equal(renderPlaylistWatchlistStatusMessages({trackCount:30,queuedTrackCount:2,queuedSinceUtc:oldChange}), '');
+            assert.ok(renderPlaylistWatchlistStatusMessages({trackCount:30,artworkChangedUtc:recentChange}).includes('Artwork changed'));
+            assert.equal(renderPlaylistWatchlistStatusMessages({trackCount:30,artworkChangedUtc:oldChange}), '');
+            assert.ok(!renderPlaylistWatchlistStatusMessages({trackCount:30,mappingRetryCount:5}).includes('unmapped'));
+            assert.ok(renderPlaylistWatchlistStatusMessages({trackCount:250,destinationFolderId:null}).includes('Disabled — no destination folder'));
+            assert.ok(renderPlaylistWatchlistStatusMessages({trackCount:30}, true).includes('Checking playlist'));
+            assert.equal(renderPlaylistWatchlistStatusMessages({trackCount:30,destinationFolderId:7}), '');
             const synced = {trackCount:129,syncedTrackCount:129,incompleteTrackCount:0,lastRunStatus:'incomplete'};
             assert.equal(formatPlaylistWatchlistSyncStatus(synced), 'Target sync: 129/129 synced');
-            assert.equal(formatPlaylistWatchlistRunStatus(synced), 'Last check: incomplete');
             const pending = {trackCount:74,syncedTrackCount:72,incompleteTrackCount:2,lastRunStatus:'completed'};
             assert.equal(formatPlaylistWatchlistSyncStatus(pending), 'Target sync: 72/74 synced · 2 not synced');
-            assert.equal(formatPlaylistWatchlistRunStatus(pending), 'Last check: completed');
-            assert.equal(formatPlaylistWatchlistRunStatus({...synced,lastRunStatus:'source_failure'}), 'Last check: source failure');
             assert.equal(formatPlaylistWatchlistSyncStatus({trackCount:null}), 'Target sync not checked');
             assert.equal(formatPlaylistWatchlistSyncStatus({trackCount:0,syncedTrackCount:0}), 'No tracked tracks');
             assert.equal(formatPlaylistWatchlistSyncStatus({trackCount:10,ignoredBlockedTrackCount:2,syncedTrackCount:8}), 'Target sync: 8/8 synced');
+            playlistWatchlistConnectedTargets = new Set(['plex','jellyfin','navidrome']);
+            const discoverWeekly = {trackCount:30,syncedTrackCount:24,missingTrackCount:1,configuredTargets:['plex','jellyfin','navidrome'],targetSyncCounts:[{targetService:'plex',syncedTrackCount:24},{targetService:'jellyfin',syncedTrackCount:24},{targetService:'navidrome',syncedTrackCount:24}]};
+            assert.equal(typeof formatPlaylistWatchlistReason, 'undefined');
+            assert.equal(renderPlaylistWatchlistStatusMessages(discoverWeekly), '');
+            const discoverBadges = renderPlaylistWatchlistTargetBadges(discoverWeekly, 30);
+            assert.ok(discoverBadges.includes('24/30') && discoverBadges.includes('/images/icons/plex.png') && discoverBadges.includes('/images/icons/jellyfin.png') && discoverBadges.includes('/images/icons/navidrome.png'), discoverBadges);
+            const plexOnlyBadges = renderPlaylistWatchlistTargetBadges({...discoverWeekly,configuredTargets:['plex'],targetSyncCounts:[{targetService:'plex',syncedTrackCount:30}]}, 30);
+            assert.ok(plexOnlyBadges.includes('/images/icons/plex.png') && !plexOnlyBadges.includes('/images/icons/jellyfin.png') && !plexOnlyBadges.includes('/images/icons/navidrome.png') && !plexOnlyBadges.includes('muted'), plexOnlyBadges);
             const expired = getWatchlistSourceCircuitPresentation({isOpen:true,openUntilUtc:'2026-11-13T20:30:37Z',reason:'Empty source snapshot'}, '2026-11-13T22:29:42Z');
             assert.equal(expired.isActive, false);
             assert.equal(expired.label, 'Source cooldown elapsed; awaiting next check');
@@ -290,6 +302,37 @@ public sealed class MonitoredPlaylistPresentationGuardrailTest
             assert.ok(active.detail.includes('Rate limited'), active);
             assert.equal(getWatchlistSourceCircuitPresentation({isOpen:true}, '2026-11-13T22:29:42Z').isActive, true);
             assert.equal(getWatchlistSourceCircuitPresentation({isOpen:false}, '2026-11-13T22:29:42Z').label, '');
+            const healthCards = buildWatchlistRuntimeHealthCards({
+                runtime:{workerState:'waiting',isRunning:false,lastCycleStartedUtc:'2026-11-13T20:00:00Z',lastCycleCompletedUtc:'2026-11-13T20:13:00Z',lastAdmissionBlockReason:'Waiting for 1 watchlist download claim(s) owned by live queue rows to finish downloading and importing.',pendingReconciliationRequests:1},
+                scheduler:{nextCycleUtc:'2026-11-14T02:13:00Z',lastCycleTrackChanges:3,lastCycleArtworkChanges:2},
+                claims:{pending:12,orphanedPending:12},
+                targetSyncJobs:{due:5,oldestPendingUtc:'2026-11-01T00:00:00Z',lastError:'Playlist synced (append). Appended 99 track(s).'},
+                platforms:[{label:'Spotify',completed:28,totalPlaylists:28,changed:0,new:0,completedUtc:'2026-11-13T20:10:00Z'}],
+                presentation:{missing:13,mappingRetry:88,blocked:4,failed:5}});
+            assert.ok(healthCards.includes('Watchlist cycle') && healthCards.includes('Downloads &amp; sync jobs') && healthCards.includes('Sources &amp; targets'), healthCards);
+            assert.ok(healthCards.includes('28/28') && healthCards.includes('no changes') && !healthCards.includes('(6h interval)'), healthCards);
+            assert.ok(healthCards.includes('Blocked — 1 watchlist downloading') && healthCards.includes('5 due') && healthCards.includes('oldest 2026-11-01T00:00:00Z'), healthCards);
+            assert.ok(healthCards.includes('OK · appended 99') && healthCards.includes('13 missing · 88 unmapped · 4 blocked · 5 failed'), healthCards);
+            assert.ok(healthCards.includes('13m 00s'), healthCards);
+            const lastRunText = healthCards.split('Last run')[1].split('Next run')[0].replace(/title="[^"]*"/, '');
+            assert.ok(!/:\d\d:\d\d/.test(lastRunText), lastRunText);
+            assert.ok(healthCards.includes('Due now') && !healthCards.includes('(6h interval)'), healthCards);
+            const pausedCards = buildWatchlistRuntimeHealthCards({
+                runtime:{workerState:'waiting',isRunning:false,lastAdmissionBlockReason:'Waiting for 2 paused watchlist download(s) to resume.'},
+                scheduler:{},claims:{},targetSyncJobs:{},platforms:[],
+                playlists:[{source:'spotify',sourceId:'p1',destinationFolderId:7}],presentation:{}});
+            assert.ok(pausedCards.includes('Blocked — 2 paused watchlist') && !pausedCards.includes('2 finalizing'), pausedCards);
+            assert.ok(healthCards.includes('Changes') && healthCards.includes('3 tracklist') && healthCards.includes('2 artwork'), healthCards);
+            const fallbackCards = buildWatchlistRuntimeHealthCards({
+                runtime:{workerState:'waiting',isRunning:false,lastCycleStartedUtc:'2026-11-13T20:00:00Z',lastCycleCompletedUtc:'2026-11-13T20:13:00Z'},
+                scheduler:{cycleStartedUtc:'2026-11-13T20:00:00Z',lastCycleTrackChanges:0,lastCycleArtworkChanges:0},
+                claims:{},targetSyncJobs:{},platforms:[],
+                playlists:[
+                    {source:'spotify',sourceId:'a',destinationFolderId:7,lastCheckedUtc:'2026-11-13T20:05:00Z'},
+                    {source:'spotify',sourceId:'b',destinationFolderId:7,lastCheckedUtc:'2026-11-13T19:00:00Z'},
+                    {source:'apple',sourceId:'c',destinationFolderId:null,lastCheckedUtc:'2026-09-22T16:14:24Z'}]});
+            assert.ok(fallbackCards.includes('1/2 checked'), fallbackCards);
+            assert.ok(fallbackCards.includes('Spotify checked') && !fallbackCards.includes('Apple Music checked'), fallbackCards);
             """);
     }
 
@@ -324,11 +367,12 @@ public sealed class MonitoredPlaylistPresentationGuardrailTest
             (async()=>{
                 await loadPlaylistWatchlist();
                 assert.equal(container.dataset.loadState,'ready',container.innerHTML);
-                assert.ok(container.innerHTML.includes('Target sync: 72/74 synced · 2 not synced'),container.innerHTML);
-                assert.ok(container.innerHTML.includes('Snapshot: complete'),container.innerHTML);
-                assert.ok(container.innerHTML.includes('2 unmapped tracks'),container.innerHTML);
-                assert.ok(container.innerHTML.includes('Last check: completed'),container.innerHTML);
-                assert.ok(container.innerHTML.includes('Last check details: Sync scheduled &lt;unsafe&gt;'),container.innerHTML);
+                assert.ok(!container.innerHTML.includes('Files 74/74'),container.innerHTML);
+                assert.ok(!container.innerHTML.includes('Target sync: 72/74 synced'),container.innerHTML);
+                assert.ok(!container.innerHTML.includes('Snapshot:'),container.innerHTML);
+                assert.ok(!container.innerHTML.includes('unmapped — cannot be downloaded'),container.innerHTML);
+                assert.ok(!container.innerHTML.includes('Last check:'),container.innerHTML);
+                assert.ok(!container.innerHTML.includes('Last check details'),container.innerHTML);
                 assert.ok(!container.innerHTML.includes('<unsafe>'),container.innerHTML);
                 assert.ok(container.innerHTML.includes('Source cooldown elapsed; awaiting next check'),container.innerHTML);
                 assert.ok(!container.innerHTML.includes('checking playlist'),container.innerHTML);
@@ -337,11 +381,12 @@ public sealed class MonitoredPlaylistPresentationGuardrailTest
                 item.syncedTrackCount=74; item.incompleteTrackCount=0; item.lastRunStatus='source_failure';
                 await loadPlaylistWatchlist();
                 assert.equal(container.dataset.loadState,'ready',container.innerHTML);
-                assert.ok(container.innerHTML.includes('Target sync: 74/74 synced'),container.innerHTML);
-                assert.ok(container.innerHTML.includes('Snapshot: complete'),container.innerHTML);
-                assert.ok(container.innerHTML.includes('Last check: source failure'),container.innerHTML);
+                assert.ok(!container.innerHTML.includes('Files 74/74'),container.innerHTML);
+                assert.ok(!container.innerHTML.includes('Missing:'),container.innerHTML);
+                assert.ok(!container.innerHTML.includes('Snapshot:'),container.innerHTML);
+                assert.ok(!container.innerHTML.includes('Last check:'),container.innerHTML);
                 assert.ok(container.innerHTML.includes('Source cooling down'),container.innerHTML);
-                assert.ok(container.innerHTML.includes('checking playlist'),container.innerHTML);
+                assert.ok(container.innerHTML.includes('Checking playlist'),container.innerHTML);
                 delete runtime.playlists;
                 await loadPlaylistWatchlist();
                 assert.equal(container.dataset.loadState,'ready',container.innerHTML);
@@ -459,6 +504,297 @@ public sealed class MonitoredPlaylistPresentationGuardrailTest
                 await blockedLoad;
                 assert.notEqual(blockedContainer.dataset.loadState,'error');
             })().catch(error=>{console.error(error);process.exitCode=1;});
+            """);
+    }
+
+    [Fact]
+    public async System.Threading.Tasks.Task WatchlistRuntimeCards_RefreshPeriodicallyWithoutReloadingPlaylists()
+    {
+        await RunFullWatchlistHarnessAsync("""
+            const assert = require('node:assert/strict');
+            const grid = {outerHTML:''};
+            const playlistContainer = {dataset:{},innerHTML:'',querySelectorAll:()=>[],querySelector:selector=>selector==='.watchlist-summary-grid'?grid:null};
+            const watchlistPane = {classList:{contains:()=>true}};
+            const playlistPane = {classList:{contains:()=>true}};
+            globalThis.document = {
+                hidden:false,
+                getElementById:id => id==='playlistWatchlistContainer' ? playlistContainer
+                    : id==='watchlist-content' ? watchlistPane
+                    : id==='watchlist-playlists-content' ? playlistPane : null,
+                addEventListener:()=>{}
+            };
+            globalThis.libraryState = {folders:[{id:1}]};
+            globalThis.hydratePlaylistPreferences = async()=>({});
+            let intervalCallback = null;
+            let intervalMs = null;
+            let cleared = false;
+            globalThis.setInterval = (callback, ms) => { intervalCallback = callback; intervalMs = ms; return 123; };
+            globalThis.clearInterval = () => { cleared = true; intervalCallback = null; };
+            let runtimeCalls = 0;
+            globalThis.fetchJson = async url => {
+                if (url==='/api/library/playlists/watch-runtime') {
+                    runtimeCalls++;
+                    return runtimeCalls === 1
+                        ? {playlists:[],queueStatusAvailable:true,runtime:{},claims:{},targetSyncJobs:{due:3},scheduler:{}}
+                        : {playlists:[],queueStatusAvailable:true,runtime:{},claims:{},targetSyncJobs:{due:0},scheduler:{}};
+                }
+                if (url==='/api/library/playlists/manual-unavailable/summary') return {count:0};
+                throw new Error('Unexpected request '+url);
+            };
+            (async()=>{
+                await loadPlaylistWatchlist();
+                assert.ok(intervalCallback, 'runtime refresh timer must start after load');
+                assert.equal(intervalMs, 10000);
+                assert.equal(runtimeCalls, 1);
+
+                intervalCallback();
+                await new Promise(resolve=>setImmediate(resolve));
+                await new Promise(resolve=>setImmediate(resolve));
+                assert.equal(runtimeCalls, 2, 'timer tick must re-fetch only the runtime payload');
+                assert.ok(grid.outerHTML.includes('Target sync requests'), grid.outerHTML);
+                assert.ok(grid.outerHTML.includes('None'), grid.outerHTML);
+
+                // A failed first load leaves only the telemetry fallback bar; the next
+                // poll must heal it into the full cards instead of giving up forever.
+                const fallback = {outerHTML:'Watchlist runtime telemetry unavailable'};
+                playlistContainer.querySelector = selector => selector==='.watchlist-runtime-health' ? fallback : null;
+                await refreshPlaylistWatchlistRuntimeCards();
+                assert.ok(fallback.outerHTML.includes('Target sync requests'), fallback.outerHTML);
+                playlistContainer.querySelector = selector=>selector==='.watchlist-summary-grid'?grid:null;
+
+                // Neither grid nor fallback present (app was down at first load):
+                // the poll must recover by reloading in full, not give up forever.
+                playlistContainer.querySelector = () => null;
+                await refreshPlaylistWatchlistRuntimeCards();
+                await new Promise(resolve=>setImmediate(resolve));
+                await new Promise(resolve=>setImmediate(resolve));
+                assert.ok(runtimeCalls > 3, 'poll must reload when neither cards nor fallback exist');
+                playlistContainer.querySelector = selector=>selector==='.watchlist-summary-grid'?grid:null;
+
+                globalThis.document.hidden = true;
+                intervalCallback();
+                await new Promise(resolve=>setImmediate(resolve));
+                assert.equal(runtimeCalls, 4, 'hidden tab must not poll');
+
+                globalThis.__pagehideHandlers.forEach(handler=>handler());
+                assert.equal(cleared, true, 'pagehide must stop the runtime refresh timer');
+            })().catch(error=>{console.error(error);process.exitCode=1;});
+            """);
+    }
+
+    [Fact]
+    public void WatchlistView_HasNoBadgeKeySection_SymbolsCarryTheirDefinitions()
+    {
+        var view = File.ReadAllText(FindSourceFile("DeezSpoTag.Web", "Views", "MediaManagement", "Index.cshtml"));
+        Assert.DoesNotContain("watchlist-badge-key", view, StringComparison.Ordinal);
+
+        // Hover definitions only work if the badges receive pointer events again
+        // (their row is pointer-transparent so card clicks pass through) and the
+        // tooltip is rendered from data-definition.
+        var css = File.ReadAllText(FindSourceFile("DeezSpoTag.Web", "wwwroot", "css", "library.css"));
+        Assert.Contains(".playlist-watchlist-state-badge:hover::after", css, StringComparison.Ordinal);
+        Assert.Contains("content: attr(data-definition)", css, StringComparison.Ordinal);
+        Assert.Contains("pointer-events: auto", css, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async System.Threading.Tasks.Task WatchlistStateBadges_CarryDefinitionsForHover()
+    {
+        await RunFullWatchlistHarnessAsync("""
+            const assert = require('node:assert/strict');
+            playlistWatchlistConnectedTargets = new Set(['plex']);
+            const badges = renderPlaylistWatchlistPresentationBadges({
+                trackCount: 20, syncedTrackCount: 0, missingTrackCount: 1, mappingRetryCount: 2,
+                blockedTrackCount: 1, ignoredBlockedTrackCount: 2, failedTrackCount: 1,
+                reviewTrackCount: 1, reroutedTrackCount: 1,
+                configuredTargets: ['plex'],
+                targetSyncCounts: [{targetService: 'plex', syncedTrackCount: 0}]});
+            assert.ok(badges.includes('data-definition="1 track requiring review — identity not confirmed"'), badges);
+            assert.ok(badges.includes('data-definition="1 missing downloadable track"'), badges);
+            assert.ok(badges.includes('data-definition="2 unmapped tracks — cannot be downloaded until mapped"'), badges);
+            assert.ok(badges.includes('data-definition="1 ignored track — excluded from download and sync"'), badges);
+            assert.ok(badges.includes('data-definition="1 failed track"'), badges);
+            assert.ok(badges.includes('data-definition="1 rerouted track"'), badges);
+            """);
+    }
+
+    [Fact]
+    public async System.Threading.Tasks.Task RuntimePanel_ShowsAccurateSyncBreakdownAndVisibleFailureReasons()
+    {
+        await RunFullWatchlistHarnessAsync("""
+            const assert = require('node:assert/strict');
+            globalThis.formatRelativeTime = value => String(value);
+            const threeHoursAgo = new Date(Date.now() - 3 * 3600e3).toISOString();
+            const html = buildWatchlistRuntimeHealthCards({
+                utcNow: new Date().toISOString(),
+                runtime: { workerState: 'waiting', isRunning: false, pendingReconciliationRequests: 0,
+                    lastAdmissionBlockReason: 'Waiting for 6 watchlist download claim(s) owned by live queue rows to finish downloading and importing.' },
+                scheduler: { cycleCompletedUtc: new Date().toISOString(), nextCycleUtc: new Date(Date.now() + 3600e3).toISOString() },
+                claims: { orphanedPending: 0, pending: 2 },
+                targetSyncJobs: { due: 1, processing: 1, retryWaiting: 1, repairRequired: 0, blocked: 0,
+                    oldestPendingUtc: threeHoursAgo,
+                    lastError: 'plex did not expose the requested track IDs within 10 minutes of the scan finishing.' },
+                platforms: []
+            });
+            assert.ok(html.includes('6 watchlist downloading'), html);
+            assert.ok(html.includes('1 due'), html);
+            assert.ok(html.includes('1 processing'), html);
+            assert.ok(html.includes('plex did not expose'), html);
+            """);
+    }
+
+    [Fact]
+    public async System.Threading.Tasks.Task RuntimePanel_BlockedCountUsesVisibleQueueRowText()
+    {
+        await RunFullWatchlistHarnessAsync("""
+            const assert = require('node:assert/strict');
+            globalThis.formatRelativeTime = value => String(value);
+            const html = buildWatchlistRuntimeHealthCards({
+                utcNow: new Date().toISOString(),
+                runtime: { workerState: 'waiting', isRunning: false, pendingReconciliationRequests: 0,
+                    lastAdmissionBlockReason: 'Waiting for 19 watchlist download claim(s) owned by live queue rows to finish downloading and importing.' },
+                scheduler: { cycleCompletedUtc: new Date().toISOString(), nextCycleUtc: new Date(Date.now() + 3600e3).toISOString() },
+                claims: { orphanedPending: 0, pending: 2 },
+                targetSyncJobs: {},
+                platforms: []
+            });
+            assert.ok(html.includes('Blocked — 19 watchlist downloading'), html);
+            """);
+    }
+
+    [Fact]
+    public async System.Threading.Tasks.Task RuntimePanel_StateShowsDisabledWhenWatchPreferenceOff()
+    {
+        await RunFullWatchlistHarnessAsync("""
+            const assert = require('node:assert/strict');
+            globalThis.formatRelativeTime = value => String(value);
+            const html = buildWatchlistRuntimeHealthCards({
+                utcNow: new Date().toISOString(),
+                runtime: { workerState: 'waiting', isRunning: false, pendingReconciliationRequests: 0 },
+                scheduler: { cycleCompletedUtc: new Date().toISOString(), nextCycleUtc: new Date(Date.now() + 3600e3).toISOString() },
+                claims: { orphanedPending: 0, pending: 0 },
+                targetSyncJobs: {},
+                watchEnabled: false,
+                platforms: []
+            });
+            assert.ok(html.includes('Disabled'), html);
+            assert.ok(!html.includes('· Waiting</span>'), html);
+            const nextRunCell = html.split('Next run')[1].split('</div>')[0];
+            assert.ok(!/in \\d+h/.test(nextRunCell) && !nextRunCell.includes('Due now'), nextRunCell);
+            """);
+    }
+
+    [Fact]
+    public async System.Threading.Tasks.Task DisabledPlaylistBadges_RenderNothing()
+    {
+        await RunFullWatchlistHarnessAsync("""
+            const assert = require('node:assert/strict');
+            playlistWatchlistConnectedTargets = new Set(['plex']);
+            const badges = renderPlaylistWatchlistPresentationBadges({
+                trackCount: 163, syncedTrackCount: 2, missingTrackCount: 5, mappingRetryCount: 2,
+                blockedTrackCount: 1, failedTrackCount: 1, destinationFolderId: null,
+                configuredTargets: ['plex'],
+                targetSyncCounts: [{targetService: 'plex', syncedTrackCount: 2}]});
+            assert.equal(badges, '', badges);
+            """);
+    }
+
+    [Fact]
+    public async System.Threading.Tasks.Task WatchlistSourceFilter_RendersYouTubeMusicNameAndPreservesSourceKey()
+    {
+        await RunFullWatchlistHarnessAsync("""
+            const assert = require('node:assert/strict');
+            const container = {
+                innerHTML: '',
+                querySelector: () => ({ dataset: { watchlistSourceFilter: 'ytmusic' } })
+            };
+            document.getElementById = id => id === 'playlistWatchlistSourcePills' ? container : null;
+            refreshPlaylistWatchlistSourceFilter([{ source: 'ytmusic' }, { source: 'spotify' }]);
+            assert.match(container.innerHTML, /class="soundtrack-pill watchlist-filter-button is-active" data-watchlist-source-filter="ytmusic" aria-pressed="true">YouTube Music<\/button>/);
+            assert.ok(!container.innerHTML.includes('>ytmusic</button>'), container.innerHTML);
+            assert.match(container.innerHTML, /data-watchlist-source-filter="spotify" aria-pressed="false">Spotify<\/button>/);
+            assert.ok(!container.innerHTML.includes('Boomplay'), container.innerHTML);
+            """);
+    }
+
+    [Fact]
+    public void WatchlistFilters_SitInOneTrackWithAmberAttentionAndGreenSyncedStates()
+    {
+        var view = File.ReadAllText(FindSourceFile("DeezSpoTag.Web", "Views", "MediaManagement", "Index.cshtml"));
+        var track = view.IndexOf("watchlist-filter-track", StringComparison.Ordinal);
+        var statusGroup = view.IndexOf("watchlist-filter-chips", StringComparison.Ordinal);
+        var sourceGroup = view.IndexOf("playlistWatchlistSourcePills", StringComparison.Ordinal);
+        Assert.True(track >= 0 && track < statusGroup && statusGroup < sourceGroup,
+            "Both filter groups must sit inside the single enclosing filter track.");
+
+        var css = File.ReadAllText(FindSourceFile("DeezSpoTag.Web", "wwwroot", "css", "library.css"));
+        foreach (var (selector, token) in new[]
+        {
+            ("[data-watchlist-filter=\"attention\"]:not(.is-active)", "--warning-color"),
+            ("[data-watchlist-filter=\"synced\"]:not(.is-active)", "--success-color")
+        })
+        {
+            var start = css.IndexOf(selector, StringComparison.Ordinal);
+            Assert.True(start >= 0, $"Missing filter state rule for {selector}.");
+            var block = css[start..Math.Min(css.Length, start + 480)];
+            Assert.Contains(token, block, StringComparison.Ordinal);
+            Assert.Contains("--filter-text:", block, StringComparison.Ordinal);
+            Assert.Contains("--filter-surface:", block, StringComparison.Ordinal);
+            Assert.Contains("--filter-edge:", block, StringComparison.Ordinal);
+        }
+    }
+
+    [Fact]
+    public async System.Threading.Tasks.Task WatchlistFilterGroups_KeepIndependentSelectionAndPressedState()
+    {
+        await RunFullWatchlistHarnessAsync("""
+            const assert = require('node:assert/strict');
+            const button = (key, active = false) => ({
+                dataset: key, pressed: String(active), active,
+                classList: { toggle(_, on) { this.owner.active = on; } },
+                setAttribute(name, value) { if (name === 'aria-pressed') this.pressed = value; },
+                addEventListener(_, handler) { this.click = handler; }
+            });
+            const status = [
+                button({ watchlistFilter: 'all' }, true),
+                button({ watchlistFilter: 'attention' })
+            ];
+            const sources = [
+                button({ watchlistSourceFilter: 'all' }, true),
+                button({ watchlistSourceFilter: 'ytmusic' })
+            ];
+            [...status, ...sources].forEach(b => { b.classList.owner = b; });
+            const row = {
+                dataset: {},
+                querySelectorAll(selector) {
+                    return selector === '[data-watchlist-filter]' ? status : sources;
+                }
+            };
+            const sourceGroup = {
+                addEventListener(_, handler) { this.click = handler; }
+            };
+            const cards = { querySelectorAll() { return []; } };
+            document.querySelector = selector => {
+                if (selector === '.watchlist-filter-row') return row;
+                if (selector.includes('SourcePills')) return sources.find(b => b.active);
+                return status.find(b => b.active);
+            };
+            document.getElementById = id => ({
+                playlistWatchlistSearchInput: { value: '', addEventListener() {} },
+                playlistWatchlistSourcePills: sourceGroup,
+                playlistWatchlistContainer: cards,
+                playlistWatchlistFilterCount: { textContent: '' }
+            })[id] || null;
+            bindPlaylistWatchlistFilters();
+            status[1].click();
+            assert.equal(status[1].pressed, 'true');
+            assert.equal(status[0].pressed, 'false');
+            assert.equal(sources[0].pressed, 'true');
+            sourceGroup.click({ target: { closest: () => sources[1] } });
+            assert.equal(status[1].pressed, 'true');
+            assert.equal(sources[0].pressed, 'false');
+            assert.equal(sources[1].pressed, 'true');
+            assert.equal(row.dataset.filtersBound, 'true');
             """);
     }
 

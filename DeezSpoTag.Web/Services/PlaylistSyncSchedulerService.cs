@@ -41,6 +41,7 @@ public sealed class PlaylistSyncSchedulerService : BackgroundService
     private readonly Func<string, string, CancellationToken, Task<PlaylistSyncPassSource?>> _sourceResolver;
     private readonly Func<string, string, CancellationToken, Task<IReadOnlyList<PlaylistTrackCandidate>>> _candidateResolver;
     private readonly PlaylistSyncService _playlistSyncService;
+    private readonly LibraryRepository? _libraryRepository;
     private readonly SemaphoreSlim _passGate = new(1, 1);
     private readonly ILogger<PlaylistSyncSchedulerService> _logger;
 
@@ -49,13 +50,15 @@ public sealed class PlaylistSyncSchedulerService : BackgroundService
         Func<string, string, CancellationToken, Task<PlaylistSyncPassSource?>> sourceResolver,
         Func<string, string, CancellationToken, Task<IReadOnlyList<PlaylistTrackCandidate>>> candidateResolver,
         PlaylistSyncService playlistSyncService,
-        ILogger<PlaylistSyncSchedulerService> logger)
+        ILogger<PlaylistSyncSchedulerService> logger,
+        LibraryRepository? libraryRepository = null)
     {
         _store = store;
         _sourceResolver = sourceResolver;
         _candidateResolver = candidateResolver;
         _playlistSyncService = playlistSyncService;
         _logger = logger;
+        _libraryRepository = libraryRepository;
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -136,6 +139,21 @@ public sealed class PlaylistSyncSchedulerService : BackgroundService
 
         try
         {
+            // Watched playlists have exactly two automatic sync triggers (the Watchlist run
+            // and stored target ids). A cadence pass over one would be a third, so it is
+            // skipped and recorded; schedules for unwatched playlists are unaffected.
+            if (_libraryRepository is { IsConfigured: true }
+                && await _libraryRepository.IsPlaylistWatchlistedAsync(
+                    entry.SourceService, entry.SourcePlaylistId, cancellationToken))
+            {
+                _logger.LogInformation(
+                    "Scheduled sync for {Key} skipped: the playlist is Watchlist-monitored and syncs automatically.",
+                    entry.Key);
+                await _store.RecordRunAsync(
+                    entry, false, "Watched playlists sync automatically; scheduled sync was skipped.", cancellationToken);
+                return;
+            }
+
             // The playlist is re-read live, exactly as a manual sync does. A schedule stores only the
             // identity, never a snapshot of the contents, so an unattended pass copies what the
             // playlist holds now rather than whatever it held when the schedule was set.

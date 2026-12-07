@@ -36,7 +36,6 @@ public sealed class PlaylistSyncService
     /// this; a deployment that does not register the registry still syncs to its libraries.
     /// </summary>
     private readonly PlaylistSyncTargetRegistry? _targetRegistry;
-    private readonly PlatformTrackIdentityResolver? _platformIdentityResolver;
 
     private sealed record SyncTrackSummary(
         string SourceTrackId,
@@ -161,7 +160,6 @@ public sealed class PlaylistSyncService
     private readonly PlatformAuthService _authService;
     private readonly PlaylistVisualService _playlistVisualService;
     private readonly MediaServerLibraryRefreshService _mediaServerRefreshService;
-    private readonly MediaServerRefreshOutboxService _mediaServerRefreshOutboxService;
     private readonly SharedIdentityResolver _sharedIdentityResolver;
     private readonly CrossDeviceSyncService? _crossDeviceSyncService;
     private readonly WatchlistRunSignal? _runSignal;
@@ -180,12 +178,10 @@ public sealed class PlaylistSyncService
         _authService = dependencies.AuthService;
         _playlistVisualService = dependencies.PlaylistVisualService;
         _mediaServerRefreshService = dependencies.MediaServerRefreshService;
-        _mediaServerRefreshOutboxService = dependencies.MediaServerRefreshOutboxService;
         _sharedIdentityResolver = dependencies.SharedIdentityResolver;
         _crossDeviceSyncService = dependencies.CrossDeviceSyncService;
         _runSignal = dependencies.WatchlistRunSignal;
         _targetRegistry = dependencies.PlaylistSyncTargetRegistry;
-        _platformIdentityResolver = dependencies.PlatformTrackIdentityResolver;
         _logger = dependencies.Logger;
     }
 
@@ -216,7 +212,6 @@ public sealed class PlaylistSyncService
         public required PlatformAuthService AuthService { get; init; }
         public required PlaylistVisualService PlaylistVisualService { get; init; }
         public required MediaServerLibraryRefreshService MediaServerRefreshService { get; init; }
-        public required MediaServerRefreshOutboxService MediaServerRefreshOutboxService { get; init; }
         public required SharedIdentityResolver SharedIdentityResolver { get; init; }
         public CrossDeviceSyncService? CrossDeviceSyncService { get; init; }
         public WatchlistRunSignal? WatchlistRunSignal { get; init; }
@@ -396,7 +391,7 @@ public sealed class PlaylistSyncService
 
         if (request.Monitor)
         {
-            _runSignal?.Request(WatchlistWakeReason.Reconciliation | WatchlistWakeReason.TargetSync);
+            _runSignal?.Request(WatchlistWakeReason.Reconciliation);
         }
 
         return new SpotifyRecommendationPlaylistSyncResult(
@@ -977,14 +972,6 @@ public sealed class PlaylistSyncService
         int MergedTracks,
         IReadOnlyList<PlaylistMergeTargetResult> Targets);
 
-    public sealed record PlaylistTrackSyncReadiness(
-        bool Ready,
-        bool Terminal,
-        string Message,
-        string? Service = null,
-        long? LocalTrackId = null,
-        string? TargetId = null);
-
     public sealed record PlaylistTrackAvailability(
         string SourceTrackId,
         bool Eligible,
@@ -1318,51 +1305,17 @@ public sealed class PlaylistSyncService
                 .ToList();
         }
 
-        // A platform can only be written to per track, so every track needs the id THAT platform
-        // knows it by. The local id is the join key the identity store is keyed on, and it is
-        // resolved once here rather than per target.
-        var orderedLocalTrackIds = await ResolveOrderedTrackIdsAsync(source.Source, tracks, cancellationToken);
-        var identityTracks = tracks
-            .Select((track, index) => new PlatformIdentityTrack(
-                index < orderedLocalTrackIds.Count ? orderedLocalTrackIds[index] : 0L,
-                track.Isrc,
-                track.Name,
-                track.Artists,
-                track.Album,
-                track.DurationMs))
-            .ToList();
-
-        // Resolve every track against every target in one pass, so a track missing on one platform
-        // does not fail the others.
+        // Simple sync model: a track syncs to a target only when its server ID has
+        // already been fetched and stored for that target (the identity fetch owns
+        // ID resolution; sync never re-resolves through catalog searches). Tracks
+        // without a stored ID are excluded below as a partial sync and sync when
+        // their ID is later stored (the per-ID trigger enqueues that follow-up).
         var resolvedByTarget = new Dictionary<string, IReadOnlyDictionary<string, string>>(StringComparer.OrdinalIgnoreCase);
         foreach (var target in platformTargets)
         {
             var trackIds = tracks.Select(static track => track.SourceTrackId).ToList();
-            var recorded = await _libraryRepository.ResolveTargetItemIdsAsync(
+            resolvedByTarget[target] = await _libraryRepository.ResolveTargetItemIdsAsync(
                 trackIds, target, cancellationToken);
-
-            if (_platformIdentityResolver is null)
-            {
-                resolvedByTarget[target] = recorded;
-                continue;
-            }
-
-            // Recorded first so a search only runs for what is genuinely new, and so a membership
-            // recorded by an earlier pass outranks anything a search turns up today.
-            var byLocalId = await _platformIdentityResolver.ResolveAsync(target, identityTracks, cancellationToken);
-            var merged = new Dictionary<string, string>(recorded, StringComparer.OrdinalIgnoreCase);
-            for (var index = 0; index < identityTracks.Count && index < tracks.Count; index++)
-            {
-                var localTrackId = identityTracks[index].LocalTrackId;
-                if (localTrackId > 0
-                    && byLocalId.TryGetValue(localTrackId, out var itemId)
-                    && !string.IsNullOrWhiteSpace(itemId))
-                {
-                    merged[tracks[index].SourceTrackId] = itemId;
-                }
-            }
-
-            resolvedByTarget[target] = merged;
         }
 
         foreach (var target in platformTargets)
@@ -2368,10 +2321,11 @@ public sealed class PlaylistSyncService
 
         if (results.Count == 1)
         {
-            var single = results[0].Result;
-            return single.Kind == PlaylistSyncResultKind.Completed
-                ? single
-                : single with { Success = false };
+            // A single-target partial (IdentityGap: every stored id was appended and
+            // verified, some tracks have no id yet) is a successful partial for that
+            // target's sync job. Flipping it to failure made the job retry forever
+            // without ever completing or blocking.
+            return results[0].Result;
         }
 
         var successfulResults = results
@@ -2702,74 +2656,6 @@ public sealed class PlaylistSyncService
         }
 
         return false;
-    }
-
-    public async Task<PlaylistTrackSyncReadiness> CheckTrackReadyForAutomaticSyncAsync(
-        PlaylistWatchlistDto playlist,
-        PlaylistWatchPreferenceDto? preference,
-        PlaylistTrackCandidate candidate,
-        CancellationToken cancellationToken)
-    {
-        if (playlist == null || candidate == null)
-        {
-            return new PlaylistTrackSyncReadiness(false, true, "Playlist or track candidate is unavailable.");
-        }
-
-        var service = await ResolveTargetServiceAsync(preference, cancellationToken);
-        if (string.IsNullOrWhiteSpace(service))
-        {
-            return new PlaylistTrackSyncReadiness(false, true, NoTargetServerSelectedMessage);
-        }
-
-        if (string.Equals(service, "none", StringComparison.OrdinalIgnoreCase))
-        {
-            return new PlaylistTrackSyncReadiness(false, true, "Playlist sync target is disabled.", service);
-        }
-
-        var track = ToSyncTrackSummary(candidate);
-        var localTrackId = await ResolveLocalTrackIdAsync(playlist.Source, track, cancellationToken);
-        if (!localTrackId.HasValue)
-        {
-            return new PlaylistTrackSyncReadiness(
-                false,
-                false,
-                "Track is not visible in the DeezSpoTag library yet.",
-                service);
-        }
-
-        return service switch
-        {
-            PlexService => await CheckPlexTrackReadyAsync(localTrackId.Value, track, cancellationToken),
-            JellyfinService => await CheckJellyfinTrackReadyAsync(localTrackId.Value, track, cancellationToken),
-            NavidromeService => await CheckNavidromeTrackReadyAsync(localTrackId.Value, track, cancellationToken),
-            _ => new PlaylistTrackSyncReadiness(false, true, UnsupportedPlaylistSyncTargetMessage, service, localTrackId)
-        };
-    }
-
-    private async Task<PlaylistTrackSyncReadiness> CheckTargetTrackReadyAsync(
-        PlaylistWatchPreferenceDto? preference,
-        SyncTrackSummary track,
-        long localTrackId,
-        CancellationToken cancellationToken)
-    {
-        var service = await ResolveTargetServiceAsync(preference, cancellationToken);
-        if (string.IsNullOrWhiteSpace(service))
-        {
-            return new PlaylistTrackSyncReadiness(false, true, NoTargetServerSelectedMessage);
-        }
-
-        if (string.Equals(service, "none", StringComparison.OrdinalIgnoreCase))
-        {
-            return new PlaylistTrackSyncReadiness(false, true, "Playlist sync target is disabled.", service, localTrackId);
-        }
-
-        return service switch
-        {
-            PlexService => await CheckPlexTrackReadyAsync(localTrackId, track, cancellationToken),
-            JellyfinService => await CheckJellyfinTrackReadyAsync(localTrackId, track, cancellationToken),
-            NavidromeService => await CheckNavidromeTrackReadyAsync(localTrackId, track, cancellationToken),
-            _ => new PlaylistTrackSyncReadiness(false, true, UnsupportedPlaylistSyncTargetMessage, service, localTrackId)
-        };
     }
 
     private async Task<(IReadOnlyList<SyncTrackSummary> Tracks, string? ErrorMessage)> LoadTracksForSyncAsync(
@@ -4192,79 +4078,6 @@ public sealed class PlaylistSyncService
     private static bool ShouldSyncPlaylistArtwork(PlaylistWatchPreferenceDto? preference)
         => preference?.UpdateArtwork == true;
 
-    public async Task ScheduleArtworkForTargetAsync(
-        string source,
-        string sourceId,
-        string targetService,
-        CancellationToken cancellationToken = default)
-    {
-        if (!_libraryRepository.IsConfigured
-            || string.IsNullOrWhiteSpace(source)
-            || string.IsNullOrWhiteSpace(sourceId)
-            || string.IsNullOrWhiteSpace(targetService))
-        {
-            return;
-        }
-
-        var preference = await _libraryRepository.GetPlaylistWatchPreferenceAsync(
-            source,
-            sourceId,
-            cancellationToken);
-        if (!ShouldSyncPlaylistArtwork(preference))
-        {
-            return;
-        }
-
-        var revision = _playlistVisualService.GetTargetArtworkRevision(
-            source,
-            sourceId,
-            targetService);
-        if (string.IsNullOrWhiteSpace(revision))
-        {
-            return;
-        }
-
-        if (await _libraryRepository.IsPlaylistWatchArtworkRevisionAppliedAsync(
-                source,
-                sourceId,
-                targetService,
-                revision,
-                cancellationToken))
-        {
-            return;
-        }
-
-        var job = await _libraryRepository.EnqueueWatchlistPlaylistArtworkSyncJobAsync(
-            source,
-            sourceId,
-            targetService,
-            revision,
-            cancellationToken);
-        if (job != null)
-        {
-            _runSignal?.Request(WatchlistWakeReason.TargetSync);
-        }
-    }
-
-    private async Task EnqueueCatchUpForNewlyResolvedIdentitiesAsync(
-        string targetService,
-        IReadOnlyCollection<MediaServerTrackMetadataUpsertDto> newlyResolved,
-        CancellationToken cancellationToken)
-    {
-        foreach (var item in newlyResolved)
-        {
-            if (item.TrackId <= 0)
-            {
-                continue;
-            }
-
-            await _libraryRepository.EnqueueMembershipJobsForNewlyResolvedIdentityAsync(
-                item.TrackId,
-                targetService,
-                cancellationToken);
-        }
-    }
-
     internal static bool IsResolvedMembershipVerified(
         int resolvedIdentities,
         int verifiedMembershipCount,
@@ -5185,194 +4998,6 @@ public sealed class PlaylistSyncService
         return decision.IsAmbiguous ? null : decision.LocalTrackId;
     }
 
-    private async Task<PlaylistTrackSyncReadiness> CheckPlexTrackReadyAsync(
-        long localTrackId,
-        SyncTrackSummary track,
-        CancellationToken cancellationToken)
-    {
-        var (plex, configurationError) = await TryLoadConfiguredPlexAsync();
-        if (configurationError != null)
-        {
-            return new PlaylistTrackSyncReadiness(false, true, configurationError.Message, PlexService, localTrackId);
-        }
-
-        if (plex == null)
-        {
-            return new PlaylistTrackSyncReadiness(false, true, PlexNotConfiguredMessage, PlexService, localTrackId);
-        }
-
-        var mapped = await _libraryRepository.GetMediaServerItemIdsByTrackIdsAsync(
-            PlexService,
-            new[] { localTrackId },
-            cancellationToken);
-        if (mapped.TryGetValue(localTrackId, out var mappedRatingKey)
-            && !string.IsNullOrWhiteSpace(mappedRatingKey))
-        {
-            return new PlaylistTrackSyncReadiness(
-                true,
-                false,
-                "Track is visible in Plex metadata mapping.",
-                PlexService,
-                localTrackId,
-                mappedRatingKey);
-        }
-
-        var filePath = await _libraryRepository.GetTrackPrimaryFilePathAsync(localTrackId, cancellationToken);
-        var identity = await _libraryRepository.GetLocalTrackIdentityAsync(localTrackId, cancellationToken);
-        var searchTrack = EnrichSearchTrackFromLocalIdentity(track, identity);
-        var ratingKey = await ResolvePlexRatingKeyAsync(
-            plex,
-            searchTrack,
-            filePath,
-            new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase),
-            cancellationToken);
-        if (string.IsNullOrWhiteSpace(ratingKey))
-        {
-            return new PlaylistTrackSyncReadiness(
-                false,
-                false,
-                "Track is not visible in Plex yet.",
-                PlexService,
-                localTrackId);
-        }
-
-        var plexMetadata = new[]
-        {
-            new MediaServerTrackMetadataUpsertDto(
-                localTrackId,
-                PlexService,
-                ratingKey,
-                filePath,
-                DateTimeOffset.UtcNow)
-        };
-        await _libraryRepository.UpsertMediaServerTrackMetadataAsync(plexMetadata, cancellationToken);
-        await EnqueueCatchUpForNewlyResolvedIdentitiesAsync(PlexService, plexMetadata, cancellationToken);
-        return new PlaylistTrackSyncReadiness(
-            true,
-            false,
-            "Track is visible in Plex search.",
-            PlexService,
-            localTrackId,
-            ratingKey);
-    }
-
-    private async Task<PlaylistTrackSyncReadiness> CheckJellyfinTrackReadyAsync(
-        long localTrackId,
-        SyncTrackSummary track,
-        CancellationToken cancellationToken)
-    {
-        var (jellyfin, configurationError) = await TryLoadConfiguredJellyfinAsync();
-        if (configurationError != null)
-        {
-            return new PlaylistTrackSyncReadiness(false, true, configurationError.Message, JellyfinService, localTrackId);
-        }
-
-        if (jellyfin == null)
-        {
-            return new PlaylistTrackSyncReadiness(false, true, JellyfinNotConfiguredMessage, JellyfinService, localTrackId);
-        }
-
-        var mapped = await _libraryRepository.GetMediaServerItemIdsByTrackIdsAsync(
-            JellyfinService,
-            new[] { localTrackId },
-            cancellationToken);
-        if (mapped.TryGetValue(localTrackId, out var cachedItemId)
-            && !string.IsNullOrWhiteSpace(cachedItemId))
-        {
-            return new PlaylistTrackSyncReadiness(
-                true,
-                false,
-                "Track is visible in Jellyfin metadata mapping.",
-                JellyfinService,
-                localTrackId,
-                cachedItemId);
-        }
-
-        var filePath = await _libraryRepository.GetTrackPrimaryFilePathAsync(localTrackId, cancellationToken);
-        var identity = await _libraryRepository.GetLocalTrackIdentityAsync(localTrackId, cancellationToken);
-        var searchTrack = EnrichSearchTrackFromLocalIdentity(track, identity);
-        var itemId = await ResolveJellyfinItemIdAsync(
-            jellyfin,
-            searchTrack,
-            filePath,
-            new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase),
-            cancellationToken);
-        if (!string.IsNullOrWhiteSpace(itemId))
-        {
-            var jellyfinMetadata = new[]
-            {
-                new MediaServerTrackMetadataUpsertDto(
-                    localTrackId,
-                    JellyfinService,
-                    itemId,
-                    filePath,
-                    DateTimeOffset.UtcNow)
-            };
-            await _libraryRepository.UpsertMediaServerTrackMetadataAsync(jellyfinMetadata, cancellationToken);
-            await EnqueueCatchUpForNewlyResolvedIdentitiesAsync(JellyfinService, jellyfinMetadata, cancellationToken);
-        }
-
-        return string.IsNullOrWhiteSpace(itemId)
-            ? new PlaylistTrackSyncReadiness(false, false, "Track is not visible in Jellyfin yet.", JellyfinService, localTrackId)
-            : new PlaylistTrackSyncReadiness(true, false, "Track is visible in Jellyfin search.", JellyfinService, localTrackId, itemId);
-    }
-
-    private async Task<PlaylistTrackSyncReadiness> CheckNavidromeTrackReadyAsync(
-        long localTrackId,
-        SyncTrackSummary track,
-        CancellationToken cancellationToken)
-    {
-        var (navidrome, configurationError) = await TryLoadConfiguredNavidromeAsync();
-        if (configurationError is not null)
-        {
-            return new PlaylistTrackSyncReadiness(false, true, configurationError.Message, NavidromeService, localTrackId);
-        }
-
-        var mapped = await _libraryRepository.GetMediaServerItemIdsByTrackIdsAsync(
-            NavidromeService,
-            new[] { localTrackId },
-            cancellationToken);
-        if (mapped.TryGetValue(localTrackId, out var cachedItemId)
-            && !string.IsNullOrWhiteSpace(cachedItemId))
-        {
-            return new PlaylistTrackSyncReadiness(
-                true,
-                false,
-                "Track is visible in Navidrome metadata mapping.",
-                NavidromeService,
-                localTrackId,
-                cachedItemId);
-        }
-
-        var filePath = await _libraryRepository.GetTrackPrimaryFilePathAsync(localTrackId, cancellationToken);
-        var identity = await _libraryRepository.GetLocalTrackIdentityAsync(localTrackId, cancellationToken);
-        var searchTrack = EnrichSearchTrackFromLocalIdentity(track, identity);
-        var itemId = await ResolveNavidromeItemIdAsync(
-            navidrome!,
-            searchTrack,
-            filePath,
-            new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase),
-            cancellationToken);
-        if (!string.IsNullOrWhiteSpace(itemId))
-        {
-            var navidromeMetadata = new[]
-            {
-                new MediaServerTrackMetadataUpsertDto(
-                    localTrackId,
-                    NavidromeService,
-                    itemId,
-                    filePath,
-                    DateTimeOffset.UtcNow)
-            };
-            await _libraryRepository.UpsertMediaServerTrackMetadataAsync(navidromeMetadata, cancellationToken);
-            await EnqueueCatchUpForNewlyResolvedIdentitiesAsync(NavidromeService, navidromeMetadata, cancellationToken);
-        }
-
-        return string.IsNullOrWhiteSpace(itemId)
-            ? new PlaylistTrackSyncReadiness(false, false, "Track is not visible in Navidrome yet.", NavidromeService, localTrackId)
-            : new PlaylistTrackSyncReadiness(true, false, "Track is visible in Navidrome search.", NavidromeService, localTrackId, itemId);
-    }
-
     private async Task<SyncMatchSummary> ResolvePlexRatingKeysAsync(
         PlexConnection plex,
         IReadOnlyList<SyncTrackSummary> tracks,
@@ -5388,44 +5013,6 @@ public sealed class PlaylistSyncService
         return BuildResolvedMatchSummary(tracks, orderedTrackIds, resolved);
     }
 
-    private async Task<string?> ResolvePlexRatingKeyAsync(
-        PlexConnection plex,
-        SyncTrackSummary track,
-        string? localFilePath,
-        Dictionary<string, string?> cache,
-        CancellationToken cancellationToken)
-    {
-        if (string.IsNullOrWhiteSpace(track.Name))
-        {
-            return null;
-        }
-
-        var query = $"{track.Name} {track.Artists}".Trim();
-        if (cache.TryGetValue(query, out var cached))
-        {
-            return cached;
-        }
-
-        var results = await _plexApiClient.SearchTracksAsync(
-            plex.Url,
-            plex.Token,
-            query,
-            cancellationToken);
-
-        var match = SelectBestMediaServerMatch(
-            results,
-            track,
-            localFilePath,
-            static result => result.FilePath,
-            static result => result.RatingKey,
-            IsTitleArtistMatch,
-            static (candidate, result) => IsDurationMatch(candidate.DurationMs, result.DurationMs));
-
-        var ratingKey = match?.RatingKey;
-        cache[query] = ratingKey;
-        return ratingKey;
-    }
-
     private async Task<List<PlaylistWatchTargetMembership>> ResolveJellyfinItemIdsAsync(
         JellyfinConnection jellyfin,
         IReadOnlyList<SyncTrackSummary> tracks,
@@ -5439,78 +5026,6 @@ public sealed class PlaylistSyncService
             orderedTrackIds,
             cancellationToken);
         return BuildResolvedMemberships(tracks, orderedTrackIds, resolved);
-    }
-
-    private async Task<string?> ResolveJellyfinItemIdAsync(
-        JellyfinConnection jellyfin,
-        SyncTrackSummary track,
-        string? localFilePath,
-        Dictionary<string, string?> cache,
-        CancellationToken cancellationToken)
-    {
-        if (string.IsNullOrWhiteSpace(track.Name))
-        {
-            return null;
-        }
-
-        var query = $"{track.Name} {track.Artists}".Trim();
-        if (cache.TryGetValue(query, out var cached))
-        {
-            return cached;
-        }
-
-        var results = await SearchJellyfinTrackCandidatesAsync(jellyfin, track, query, cache, cancellationToken);
-
-        var match = SelectBestMediaServerMatch(
-            results,
-            track,
-            localFilePath,
-            static result => result.FilePath,
-            static result => result.Id,
-            IsTitleArtistMatch,
-            static (candidate, result) => IsDurationMatch(candidate.DurationMs, result.DurationMs));
-
-        var itemId = match?.Id;
-        cache[query] = itemId;
-        return itemId;
-    }
-
-    private async Task<List<JellyfinAudioTrack>> SearchJellyfinTrackCandidatesAsync(
-        JellyfinConnection jellyfin,
-        SyncTrackSummary track,
-        string primaryQuery,
-        Dictionary<string, string?> cache,
-        CancellationToken cancellationToken)
-    {
-        var candidates = new List<JellyfinAudioTrack>();
-        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var query in BuildServerSearchQueries(track, primaryQuery))
-        {
-            if (cache.TryGetValue(query, out var cached) && !string.IsNullOrWhiteSpace(cached))
-            {
-                candidates.Add(new JellyfinAudioTrack(cached, track.Name, track.Artists, track.Album, track.DurationMs));
-                continue;
-            }
-
-            var results = await _jellyfinApiClient.SearchTracksAsync(
-                jellyfin.Url,
-                jellyfin.ApiKey,
-                jellyfin.UserId,
-                query,
-                cancellationToken);
-            foreach (var result in results
-                         .Where(candidate => !string.IsNullOrWhiteSpace(candidate.Id) && seen.Add(candidate.Id)))
-            {
-                candidates.Add(result);
-            }
-
-            if (results.Count == 0)
-            {
-                cache[query] = null;
-            }
-        }
-
-        return candidates;
     }
 
     private async Task<List<PlaylistWatchTargetMembership>> ResolveNavidromeItemIdsAsync(
@@ -5552,34 +5067,12 @@ public sealed class PlaylistSyncService
             return [];
         }
 
-        var resolved = await _sharedIdentityResolver.ResolveAsync(
+        // Read-only reuse of stored ids. Scans are requested by verified file
+        // delivery/enrichment, never by a sync attempt that finds an id missing.
+        return await _sharedIdentityResolver.ResolveAsync(
             targetService,
             items,
             cancellationToken);
-        var pendingIds = resolved
-            .Where(static item => string.IsNullOrWhiteSpace(item.TargetItemId))
-            .Select(static item => item.LocalTrackId)
-            .ToList();
-        // Plex scans are requested by verified file delivery/enrichment, not by playlist
-        // polling for missing IDs. Keep the identity pending and reuse it once imported.
-        if (pendingIds.Count > 0
-            && !string.Equals(targetService, PlexService, StringComparison.OrdinalIgnoreCase))
-        {
-            var refreshFiles = await _libraryRepository.GetMediaServerIdentityRefreshFilesAsync(
-                pendingIds,
-                targetService,
-                cancellationToken);
-            foreach (var folder in refreshFiles.GroupBy(static item => item.FolderId))
-            {
-                await _mediaServerRefreshOutboxService.EnqueueTargetAsync(
-                    folder.Key,
-                    targetService,
-                    folder.Select(static item => item.FilePath).ToList(),
-                    cancellationToken);
-            }
-        }
-
-        return resolved;
     }
 
     private static List<PlaylistWatchTargetMembership> BuildResolvedMemberships(
@@ -5629,207 +5122,6 @@ public sealed class PlaylistSyncService
             MissingTracks: Math.Max(0, tracks.Count - targetIds.Count),
             MetadataMatches: targetIds.Count,
             SearchMatches: 0);
-    }
-
-    private async Task<string?> ResolveNavidromeItemIdAsync(
-        NavidromeConnection navidrome,
-        SyncTrackSummary track,
-        string? localFilePath,
-        Dictionary<string, string?> cache,
-        CancellationToken cancellationToken)
-    {
-        if (string.IsNullOrWhiteSpace(track.Name))
-        {
-            return null;
-        }
-
-        var query = $"{track.Name} {track.Artists}".Trim();
-        if (cache.TryGetValue(query, out var cached))
-        {
-            return cached;
-        }
-
-        var results = await SearchNavidromeTrackCandidatesAsync(navidrome, track, query, cache, cancellationToken);
-        var match = SelectBestMediaServerMatch(
-            results,
-            track,
-            localFilePath,
-            static result => result.FilePath,
-            static result => result.Id,
-            IsTitleArtistMatch,
-            static (candidate, result) => IsDurationMatch(candidate.DurationMs, result.DurationMs));
-        var itemId = match?.Id;
-        cache[query] = itemId;
-        return itemId;
-    }
-
-    private static SyncTrackSummary EnrichSearchTrackFromLocalIdentity(
-        SyncTrackSummary source,
-        LocalTrackIdentityDto? identity)
-    {
-        if (identity is null)
-        {
-            return source;
-        }
-
-        return new SyncTrackSummary(
-            source.SourceTrackId,
-            string.IsNullOrWhiteSpace(identity.Isrc) ? source.Isrc : identity.Isrc,
-            string.IsNullOrWhiteSpace(identity.Title) ? source.Name : identity.Title,
-            string.IsNullOrWhiteSpace(identity.Artist) ? source.Artists : identity.Artist,
-            string.IsNullOrWhiteSpace(identity.Album) ? source.Album : identity.Album,
-            source.ReleaseDate,
-            source.Explicit,
-            source.Genres,
-            identity.DurationMs ?? source.DurationMs,
-            source.IdentitySource,
-            source.IdentityTrackId);
-    }
-
-    private static TResult? SelectBestMediaServerMatch<TResult>(
-        IReadOnlyList<TResult> results,
-        SyncTrackSummary track,
-        string? localFilePath,
-        Func<TResult, string?> filePathSelector,
-        Func<TResult, string?> idSelector,
-        Func<SyncTrackSummary, TResult, bool> titleArtistMatch,
-        Func<SyncTrackSummary, TResult, bool> durationMatch)
-    {
-        if (results.Count == 0)
-        {
-            return default;
-        }
-
-        // Prefer the candidate whose path matches the DeezSpoTag-indexed file for this local track id.
-        if (!string.IsNullOrWhiteSpace(localFilePath))
-        {
-            var pathMatch = results.FirstOrDefault(result =>
-                !string.IsNullOrWhiteSpace(idSelector(result))
-                && MediaServerPathsReferToSameFile(localFilePath, filePathSelector(result)));
-            if (pathMatch is not null)
-            {
-                return pathMatch;
-            }
-        }
-
-        return results.FirstOrDefault(result =>
-            !string.IsNullOrWhiteSpace(idSelector(result))
-            && titleArtistMatch(track, result)
-            && durationMatch(track, result));
-    }
-
-    internal static bool MediaServerPathsReferToSameFile(string? localPath, string? serverPath)
-    {
-        if (string.IsNullOrWhiteSpace(localPath) || string.IsNullOrWhiteSpace(serverPath))
-        {
-            return false;
-        }
-
-        var left = NormalizeMediaServerPath(localPath);
-        var right = NormalizeMediaServerPath(serverPath);
-        if (left.Length == 0 || right.Length == 0)
-        {
-            return false;
-        }
-
-        if (string.Equals(left, right, StringComparison.OrdinalIgnoreCase))
-        {
-            return true;
-        }
-
-        // Tolerate different mount roots (/music/... vs /data/media/...) by matching trailing path.
-        var longer = left.Length >= right.Length ? left : right;
-        var shorter = left.Length >= right.Length ? right : left;
-        if (longer.EndsWith("/" + shorter.TrimStart('/'), StringComparison.OrdinalIgnoreCase))
-        {
-            return true;
-        }
-
-        var leftFile = Path.GetFileName(left);
-        var rightFile = Path.GetFileName(right);
-        if (!string.Equals(leftFile, rightFile, StringComparison.OrdinalIgnoreCase)
-            || string.IsNullOrWhiteSpace(leftFile))
-        {
-            return false;
-        }
-
-        var leftParent = Path.GetFileName(Path.GetDirectoryName(left.Replace('/', Path.DirectorySeparatorChar)) ?? string.Empty);
-        var rightParent = Path.GetFileName(Path.GetDirectoryName(right.Replace('/', Path.DirectorySeparatorChar)) ?? string.Empty);
-        return !string.IsNullOrWhiteSpace(leftParent)
-               && string.Equals(leftParent, rightParent, StringComparison.OrdinalIgnoreCase);
-    }
-
-    private static string NormalizeMediaServerPath(string path)
-    {
-        var normalized = path.Trim();
-        if (normalized.StartsWith("file:", StringComparison.OrdinalIgnoreCase)
-            && Uri.TryCreate(normalized, UriKind.Absolute, out var fileUri)
-            && fileUri.IsFile)
-        {
-            normalized = fileUri.LocalPath;
-        }
-
-        normalized = normalized.Replace('\\', '/');
-        while (normalized.Contains("//", StringComparison.Ordinal))
-        {
-            normalized = normalized.Replace("//", "/", StringComparison.Ordinal);
-        }
-
-        return normalized.TrimEnd('/');
-    }
-
-    private async Task<List<NavidromeAudioTrack>> SearchNavidromeTrackCandidatesAsync(
-        NavidromeConnection navidrome,
-        SyncTrackSummary track,
-        string primaryQuery,
-        Dictionary<string, string?> cache,
-        CancellationToken cancellationToken)
-    {
-        var candidates = new List<NavidromeAudioTrack>();
-        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var query in BuildServerSearchQueries(track, primaryQuery))
-        {
-            if (cache.TryGetValue(query, out var cached) && !string.IsNullOrWhiteSpace(cached))
-            {
-                candidates.Add(new NavidromeAudioTrack(cached, track.Name, track.Artists, track.DurationMs));
-                continue;
-            }
-
-            var results = await _navidromeApiClient.SearchTracksAsync(
-                navidrome.Url,
-                navidrome.Username,
-                navidrome.Password,
-                query,
-                cancellationToken);
-            foreach (var result in results
-                         .Where(candidate => !string.IsNullOrWhiteSpace(candidate.Id) && seen.Add(candidate.Id)))
-            {
-                candidates.Add(result);
-            }
-
-            if (results.Count == 0)
-            {
-                cache[query] = null;
-            }
-        }
-
-        return candidates;
-    }
-
-    private static IEnumerable<string> BuildServerSearchQueries(SyncTrackSummary track, string primaryQuery)
-    {
-        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var normalized in new[]
-                 {
-                     primaryQuery,
-                     track.Name,
-                     $"{track.Artists} {track.Name}".Trim()
-                 }
-                 .Select(query => (query ?? string.Empty).Trim())
-                 .Where(normalized => !string.IsNullOrWhiteSpace(normalized) && seen.Add(normalized)))
-        {
-            yield return normalized;
-        }
     }
 
     private static PlaylistSyncResult BuildCompletedResult(
@@ -5913,40 +5205,6 @@ public sealed class PlaylistSyncService
             ". Missing tracks: ",
             matchSummary.MissingTracks.ToString(CultureInfo.InvariantCulture),
             ".");
-    }
-
-    private static bool IsTitleArtistMatch(SyncTrackSummary track, PlexTrack result)
-        => TrackTitleMatcher.TitlesMatch(track.Name, result.Title)
-           && TrackTitleMatcher.ArtistsMatch(track.Artists, result.Artist);
-
-    private static bool IsTitleArtistMatch(SyncTrackSummary track, JellyfinAudioTrack result)
-        => TrackTitleMatcher.TitlesMatch(track.Name, result.Name)
-           && TrackTitleMatcher.ArtistsMatch(track.Artists, result.Artist);
-
-    private static bool IsTitleArtistMatch(SyncTrackSummary track, NavidromeAudioTrack result)
-        => TrackTitleMatcher.TitlesMatch(track.Name, result.Title)
-           && TrackTitleMatcher.ArtistsMatch(track.Artists, result.Artist);
-
-    private static bool IsDurationMatch(int? durationMs, long durationCandidate)
-    {
-        if (!durationMs.HasValue || durationCandidate <= 0)
-        {
-            return true;
-        }
-
-        var delta = Math.Abs(durationMs.Value - durationCandidate);
-        return delta <= DurationToleranceMs;
-    }
-
-    private static bool IsDurationMatch(int? durationMs, int? durationCandidateMs)
-    {
-        if (!durationMs.HasValue || !durationCandidateMs.HasValue || durationCandidateMs <= 0)
-        {
-            return true;
-        }
-
-        var delta = Math.Abs(durationMs.Value - durationCandidateMs.Value);
-        return delta <= DurationToleranceMs;
     }
 
     private static string BuildMergeTrackDedupKey(SyncTrackSummary track)

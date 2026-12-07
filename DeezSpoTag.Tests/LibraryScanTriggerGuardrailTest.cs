@@ -114,6 +114,23 @@ public sealed class LibraryScanTriggerGuardrailTest
     }
 
     [Fact]
+    public void MediaServerRefreshOutbox_RestoresAutomaticMissingIdentityFetchLoop()
+    {
+        var outbox = ReadSource("DeezSpoTag.Web", "Services", "MediaServerRefreshOutboxService.cs");
+        var refresh = ReadSource("DeezSpoTag.Web", "Services", "MediaServerLibraryRefreshService.cs");
+
+        // The automatic identity fetch loop must keep re-queuing missing target identities for
+        // already-indexed library content and watched playlist tracks until they resolve.
+        Assert.Contains("private DateTimeOffset _nextIdentityReconciliationUtc;", outbox, StringComparison.Ordinal);
+        Assert.Contains("if (DateTimeOffset.UtcNow >= _nextIdentityReconciliationUtc)", outbox, StringComparison.Ordinal);
+        Assert.Contains("await _refreshService.IngestConfiguredTargetIdentitiesAsync(cancellationToken);", outbox, StringComparison.Ordinal);
+        Assert.Contains("await QueueMissingFolderIdentitiesAsync(cancellationToken);", outbox, StringComparison.Ordinal);
+        Assert.Contains("await QueueMissingPlaylistIdentitiesAsync(configuredServices, cancellationToken);", outbox, StringComparison.Ordinal);
+        Assert.Contains("public async Task<MediaServerIdentityIngestSummary> IngestConfiguredTargetIdentitiesAsync", refresh, StringComparison.Ordinal);
+        Assert.Contains("return new MediaServerIdentityIngestSummary(services.Count, ingestedServers, failures);", refresh, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void LibraryTargetIdentityRefresh_IsFirstClassLibraryAction()
     {
         var controller = ReadSource("DeezSpoTag.Web", "Controllers", "Api", "LibraryTargetIdentitiesApiController.cs");
@@ -494,25 +511,28 @@ public sealed class LibraryScanTriggerGuardrailTest
         Assert.DoesNotContain("RunChangedFoldersAsync", source, StringComparison.Ordinal);
         Assert.DoesNotContain("RunChangedFilesAsync", source, StringComparison.Ordinal);
         Assert.Contains("selection.MissingTracks", source, StringComparison.Ordinal);
-        Assert.Contains("WatchlistHistoryStatus.MissingTracksQueued", source, StringComparison.Ordinal);
+        // History stages are still recorded in this flow (the admission redesign replaced
+        // the old MissingTracksQueued stage with the ledger-admission history path).
+        Assert.Contains("AddPlaylistWatchHistoryStageAsync", source, StringComparison.Ordinal);
         Assert.DoesNotContain("candidates.Select(candidate => new PlaylistWatchTrackInsert(candidate.TrackSourceId, candidate.Isrc))", source, StringComparison.Ordinal);
     }
 
     [Fact]
-    public void PlaylistSync_QueuesOnlyMissingTargetIdentitiesThroughTheOutbox()
+    public void PlaylistSync_DoesNotQueueTargetIdentities_DeliveryAndIdleSweepDo()
     {
         var source = ReadSource("DeezSpoTag.Web", "Services", "PlaylistSyncService.cs");
         var outbox = ReadSource("DeezSpoTag.Web", "Services", "MediaServerRefreshOutboxService.cs");
         var controller = ReadSource("DeezSpoTag.Web", "Controllers", "Api", "LibraryTargetIdentitiesApiController.cs");
         var refresh = ReadSource("DeezSpoTag.Web", "Services", "MediaServerLibraryRefreshService.cs");
 
-        Assert.Contains("GetMediaServerIdentityRefreshFilesAsync", source, StringComparison.Ordinal);
-        Assert.Contains("EnqueueTargetAsync", source, StringComparison.Ordinal);
+        Assert.DoesNotContain("GetMediaServerIdentityRefreshFilesAsync", source, StringComparison.Ordinal);
+        Assert.DoesNotContain("EnqueueTargetAsync", source, StringComparison.Ordinal);
         Assert.DoesNotContain("RequestTargetLibraryRefreshAsync", source, StringComparison.Ordinal);
         Assert.Contains("job.DestinationFolderId", outbox, StringComparison.Ordinal);
         Assert.Contains("job.RequestedTrackIds", outbox, StringComparison.Ordinal);
         Assert.DoesNotContain("if (unresolvedPaths.Count > 0 || trackIds.Count == 0)", outbox, StringComparison.Ordinal);
         Assert.Contains("QueueMissingFolderIdentitiesAsync", outbox, StringComparison.Ordinal);
+        Assert.Contains("QueueMissingPlaylistIdentitiesAsync", outbox, StringComparison.Ordinal);
         Assert.DoesNotContain("still missing {coverage.MissingTracks} library track IDs", outbox, StringComparison.Ordinal);
         Assert.Contains("job.ScanSubmittedUtc is null", outbox, StringComparison.Ordinal);
         Assert.Contains("waiting for the server to finish indexing", outbox, StringComparison.Ordinal);
@@ -530,7 +550,12 @@ public sealed class LibraryScanTriggerGuardrailTest
         Assert.Contains("ResolveIdentityImportRetryDelay", outbox, StringComparison.Ordinal);
         Assert.Contains("TimeSpan.FromMinutes(10)", outbox, StringComparison.Ordinal);
         Assert.Contains("TimeSpan.FromSeconds(20)", outbox, StringComparison.Ordinal);
-        Assert.Contains("WatchlistWakeReason.TargetSync", outbox, StringComparison.Ordinal);
+        // Storing fetched ids records the sync request transactionally inside the
+        // returning-new upsert and wakes the independent worker from the ingest path;
+        // the outbox no longer wakes the Watchlist coordinator for target sync.
+        Assert.DoesNotContain("WatchlistWakeReason.TargetSync", outbox, StringComparison.Ordinal);
+        Assert.Contains("UpsertMediaServerTrackMetadataReturningNewAsync", refresh, StringComparison.Ordinal);
+        Assert.Contains("_targetSyncSignal?.Request()", refresh, StringComparison.Ordinal);
         Assert.DoesNotContain("AddMinutes(delayMinutes)", outbox, StringComparison.Ordinal);
         Assert.DoesNotContain("attempt == 1 ? 5 : Math.Min(30, attempt * 5)", outbox, StringComparison.Ordinal);
     }
@@ -617,7 +642,7 @@ public sealed class LibraryScanTriggerGuardrailTest
         Assert.DoesNotContain("ResolvePlexRatingKeyAsync", methodBody, StringComparison.Ordinal);
         Assert.Contains("GetMediaServerItemIdsByTrackIdsAsync", resolver, StringComparison.Ordinal);
         Assert.DoesNotContain("UpsertMediaServerTrackMetadataAsync", resolver, StringComparison.Ordinal);
-        Assert.Contains("SelectBestMediaServerMatch", source, StringComparison.Ordinal);
+        Assert.DoesNotContain("SelectBestMediaServerMatch", source, StringComparison.Ordinal);
         Assert.DoesNotContain("UpsertPlexTrackMetadataAsync", source, StringComparison.Ordinal);
     }
 

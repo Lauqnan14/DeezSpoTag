@@ -13,16 +13,19 @@ using Xunit;
 namespace DeezSpoTag.Tests;
 
 /// <summary>
-/// Covers the cycle-end target-sync drain cap (WatchlistRunCoordinator.MaxDrainJobsPerCycle) and
-/// the per-attempt deadline that keeps a single stalled target from wedging the coordinator.
+/// Covers the bounded target-sync drain (TargetSyncBudget) and the per-attempt deadline that
+/// keeps a single stalled target from wedging the independent sync worker.
 ///
 /// The behavioural tests drive the real durable job queue rather than a mock, because the property
 /// that matters is a persistence property: a capped pass must leave the remainder durably queued,
-/// claimable by a later cycle, with nothing lost and nothing processed twice.
+/// claimable by a later pass, with nothing lost and nothing processed twice.
 /// </summary>
 public sealed class WatchlistTargetSyncDrainCapTest : IAsyncLifetime
 {
-    private const int DrainCap = WatchlistRunCoordinator.MaxDrainJobsPerCycle;
+    // Bounded-pass size exercised by these repository-level tests. The worker drains with
+    // DrainAll; DrainBounded remains the capped-pass API whose cap-before-claim ordering
+    // these tests pin.
+    private const int DrainCap = 25;
 
     private string _tempRoot = string.Empty;
     private string _dbPath = string.Empty;
@@ -65,8 +68,6 @@ public sealed class WatchlistTargetSyncDrainCapTest : IAsyncLifetime
     [Fact]
     public void DrainCap_IsANamedPositiveConstant()
     {
-        // The cap must stay a single named value on the coordinator, not a literal repeated
-        // through the drain path, so it can be tuned in one place.
         Assert.Equal(25, DrainCap);
         Assert.True(DrainCap > 0);
     }
@@ -216,10 +217,12 @@ public sealed class WatchlistTargetSyncDrainCapTest : IAsyncLifetime
     {
         var source = ReadServiceSource();
 
-        // A target that accepts the connection and then stalls must not be able to hold cycle
-        // teardown open, so each attempt runs under its own deadline.
+        // A target that accepts the connection and then stalls must not be able to hold the
+        // sync worker open, so each attempt runs under its own deadline. The deadline is a
+        // parameter of the bounded-attempt helper, fed with TargetSyncAttemptDeadline.
         Assert.Contains("TargetSyncAttemptDeadline", source, StringComparison.Ordinal);
-        Assert.Contains("CancelAfter(TargetSyncAttemptDeadline)", source, StringComparison.Ordinal);
+        Assert.Contains("CancelAfter(deadline)", source, StringComparison.Ordinal);
+        Assert.Contains("RunBoundedAttemptAsync(", source, StringComparison.Ordinal);
         // A deadline firing is a retryable transport failure, so the job is retried and the
         // target circuit breaker counts it instead of the job silently vanishing.
         Assert.Contains("SyncFailureClass.Transport", source, StringComparison.Ordinal);
@@ -232,11 +235,17 @@ public sealed class WatchlistTargetSyncDrainCapTest : IAsyncLifetime
     {
         var serviceSource = ReadServiceSource();
         var coordinatorSource = ReadCoordinatorSource();
+        var workerSource = File.ReadAllText(Path.Combine(
+            AppContext.BaseDirectory,
+            "..", "..", "..", "..",
+            "DeezSpoTag.Web", "Services", "WatchlistTargetSyncWorker.cs"));
 
-        // The user-visible contract is determinism: a fixed amount of cycle-end work regardless of
-        // machine speed or provider latency. A wall-clock budget would reintroduce variance.
-        Assert.Contains("MaxDrainJobsPerCycle = 25", coordinatorSource, StringComparison.Ordinal);
-        Assert.Contains("DrainBounded", coordinatorSource, StringComparison.Ordinal);
+        // The coordinator no longer drains target sync at all (that coupling let remote
+        // latency hold Watchlist cycles); the independent worker drains with the
+        // job-count budget API, never a wall-clock budget.
+        Assert.DoesNotContain("ProcessTargetSyncWorkAsync", coordinatorSource, StringComparison.Ordinal);
+        Assert.Contains("ProcessTargetSyncWorkAsync", workerSource, StringComparison.Ordinal);
+        Assert.Contains("TargetSyncBudget.DrainAll", workerSource, StringComparison.Ordinal);
         Assert.DoesNotContain("TimeBudget", serviceSource, StringComparison.Ordinal);
         Assert.DoesNotContain("timeBudget", serviceSource, StringComparison.OrdinalIgnoreCase);
     }

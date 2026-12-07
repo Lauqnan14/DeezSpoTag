@@ -685,7 +685,8 @@ public partial class Program
                             Array.Empty<DeezSpoTag.Web.Services.PlaylistTrackCandidate>()))
                       : candidates.GetPlaylistTrackCandidatesAsync,
                   sp.GetRequiredService<DeezSpoTag.Web.Services.PlaylistSyncService>(),
-                  sp.GetRequiredService<ILogger<DeezSpoTag.Web.Services.PlaylistSyncSchedulerService>>());
+                  sp.GetRequiredService<ILogger<DeezSpoTag.Web.Services.PlaylistSyncSchedulerService>>(),
+                  sp.GetRequiredService<DeezSpoTag.Services.Library.LibraryRepository>());
           });
           // One transport PER PLATFORM, not one shared instance. The transport paces requests
           // because each provider's rate limit is per account, and a shared pacer would let a long
@@ -1895,7 +1896,6 @@ app.MapHub<DeezSpoTag.Web.Hubs.SoulseekHub>("/hubs/soulseek");
                 AuthService = sp.GetRequiredService<DeezSpoTag.Web.Services.PlatformAuthService>(),
                 PlaylistVisualService = sp.GetRequiredService<DeezSpoTag.Web.Services.PlaylistVisualService>(),
                 MediaServerRefreshService = sp.GetRequiredService<DeezSpoTag.Web.Services.MediaServerLibraryRefreshService>(),
-                MediaServerRefreshOutboxService = sp.GetRequiredService<DeezSpoTag.Web.Services.MediaServerRefreshOutboxService>(),
                 SharedIdentityResolver = sp.GetRequiredService<DeezSpoTag.Web.Services.SharedIdentityResolver>(),
                 CrossDeviceSyncService = sp.GetRequiredService<DeezSpoTag.Web.Services.CrossDeviceSyncService>(),
                 WatchlistRunSignal = sp.GetService<DeezSpoTag.Web.Services.WatchlistRunSignal>(),
@@ -2012,6 +2012,10 @@ app.MapHub<DeezSpoTag.Web.Hubs.SoulseekHub>("/hubs/soulseek");
                 sp.GetRequiredService<DeezSpoTag.Web.Services.WatchlistEngine>()));
         services.AddSingleton<DeezSpoTag.Web.Services.WatchlistPostDownloadSyncService>();
         services.AddSingleton<DeezSpoTag.Web.Services.WatchlistRunSignal>();
+        // Target-sync execution runs in its own worker, woken only through this signal.
+        // The Watchlist coordinator records requests; it never drains them inline.
+        services.AddSingleton<DeezSpoTag.Web.Services.WatchlistTargetSyncSignal>();
+        services.AddHostedService<DeezSpoTag.Web.Services.WatchlistTargetSyncWorker>();
         services.AddSingleton<DeezSpoTag.Web.Services.PlaylistPlatformSnapshotCoordinator>();
         services.AddSingleton<DeezSpoTag.Services.Download.Shared.IWatchlistPostDownloadSyncNotifier>(
             sp => sp.GetRequiredService<DeezSpoTag.Web.Services.WatchlistPostDownloadSyncService>());

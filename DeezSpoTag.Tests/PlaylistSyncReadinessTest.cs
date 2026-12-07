@@ -106,10 +106,6 @@ public sealed class PlaylistSyncReadinessTest : IAsyncLifetime
             AuthService = authService,
             PlaylistVisualService = null!,
             MediaServerRefreshService = null!,
-            MediaServerRefreshOutboxService = new MediaServerRefreshOutboxService(
-                _repository,
-                null!,
-                NullLogger<MediaServerRefreshOutboxService>.Instance),
             SharedIdentityResolver = new SharedIdentityResolver(_repository),
             Logger = NullLogger<PlaylistSyncService>.Instance
         });
@@ -130,51 +126,6 @@ public sealed class PlaylistSyncReadinessTest : IAsyncLifetime
         }
 
         return Task.CompletedTask;
-    }
-
-    [Fact]
-    public async Task CheckTrackReadyForAutomaticSyncAsync_ReturnsTerminal_WhenNoTargetServerSelected()
-    {
-        var readiness = await _syncService.CheckTrackReadyForAutomaticSyncAsync(
-            CreatePlaylist(),
-            preference: null,
-            CreateCandidate(),
-            CancellationToken.None);
-
-        Assert.False(readiness.Ready);
-        Assert.True(readiness.Terminal);
-        Assert.Equal("No target server selected.", readiness.Message);
-    }
-
-    [Fact]
-    public async Task CheckTrackReadyForAutomaticSyncAsync_Waits_WhenTrackIsMissingFromLocalLibrary()
-    {
-        var readiness = await _syncService.CheckTrackReadyForAutomaticSyncAsync(
-            CreatePlaylist(),
-            new PlaylistWatchPreferenceDto(
-                Source: "spotify",
-                SourceId: "playlist-1",
-                DestinationFolderId: 12,
-                Service: "plex",
-                SyncTargets: null,
-                PreferredEngine: null,
-                DownloadEngineOrder: null,
-                DownloadVariantMode: null,
-                SyncMode: "mirror",
-                UpdateArtwork: false,
-                ReuseSavedArtwork: false,
-                CreatedAt: DateTimeOffset.UtcNow,
-                UpdatedAt: DateTimeOffset.UtcNow,
-                RoutingRules: null,
-                IgnoreRules: null,
-                AtmosDestinationFolderId: null),
-            CreateCandidate(),
-            CancellationToken.None);
-
-        Assert.False(readiness.Ready);
-        Assert.False(readiness.Terminal);
-        Assert.Equal("plex", readiness.Service);
-        Assert.Equal("Track is not visible in the DeezSpoTag library yet.", readiness.Message);
     }
 
     [Fact]
@@ -291,11 +242,11 @@ public sealed class PlaylistSyncReadinessTest : IAsyncLifetime
             CreatedAt: DateTimeOffset.UtcNow);
 
     [Theory]
-    [InlineData("plex", false)]
-    [InlineData("jellyfin", true)]
-    [InlineData("navidrome", true)]
-    public async Task MissingTargetIdentity_DoesNotRequestPlexScanWithoutFileDelivery(
-        string targetService, bool expectsRefresh)
+    [InlineData("plex")]
+    [InlineData("jellyfin")]
+    [InlineData("navidrome")]
+    public async Task MissingTargetIdentity_DoesNotRequestAnyScanWithoutFileDelivery(
+        string targetService)
     {
         await using (var connection = new Microsoft.Data.Sqlite.SqliteConnection(
             $"Data Source={Path.Join(_tempRoot, "library.db")}"))
@@ -334,14 +285,7 @@ public sealed class PlaylistSyncReadinessTest : IAsyncLifetime
         }
 
         var refreshes = await _repository.GetMediaServerRefreshOutboxSummariesAsync();
-        if (expectsRefresh)
-        {
-            Assert.Equal(targetService, Assert.Single(refreshes).Service);
-        }
-        else
-        {
-            Assert.Empty(refreshes);
-        }
+        Assert.Empty(refreshes);
 
         await _repository.UpsertMediaServerTrackMetadataAsync([
             new MediaServerTrackMetadataUpsertDto(1, targetService, "stored-id", "/music/Song.flac", DateTimeOffset.UtcNow)

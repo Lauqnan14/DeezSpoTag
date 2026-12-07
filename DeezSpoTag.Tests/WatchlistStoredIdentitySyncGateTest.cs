@@ -24,8 +24,11 @@ using Xunit;
 namespace DeezSpoTag.Tests;
 
 /// <summary>
-/// A Watchlist sync job must not call Plex, Jellyfin, or Navidrome until the existing
-/// server-id fetch has stored an id. Storing that id is what makes exactly one job due.
+/// A Watchlist sync job must not call Plex, Jellyfin, or Navidrome until a server id
+/// has been stored and 120 seconds have passed since the last id was fetched. Storing
+/// ids is what creates the one batch job, due 120 seconds after the most recent fetch;
+/// the timer, not completeness, is the trigger, so a track whose id never arrives does
+/// not block the sync forever.
 /// </summary>
 [Collection("Settings Config Isolation")]
 public sealed class WatchlistStoredIdentitySyncGateTest : IAsyncLifetime
@@ -99,9 +102,12 @@ public sealed class WatchlistStoredIdentitySyncGateTest : IAsyncLifetime
         Assert.Equal(0, calls.Count);
         var deferred = await _repository.GetWatchlistSyncJobsAsync("spotify", "before-id");
         Assert.Equal(3, deferred.Count);
-        Assert.All(deferred, job => Assert.Equal(
-            "Waiting for a stored server id before target sync.",
-            job.LastError));
+        Assert.All(deferred, job =>
+        {
+            Assert.Equal("Waiting for a stored server id before target sync.", job.LastError);
+            Assert.Equal(0, job.AttemptCount);
+            Assert.True(job.NextAttemptUtc > DateTimeOffset.UtcNow.AddSeconds(60));
+        });
         Assert.Empty(await DueJobsAsync("spotify", "before-id"));
     }
 
@@ -118,24 +124,156 @@ public sealed class WatchlistStoredIdentitySyncGateTest : IAsyncLifetime
     }
 
     [Fact]
-    public async Task StoringServerIdCreatesExactlyOneDueSyncJob()
+    public async Task PreviouslyQueuedSyncJobsBecomeObsoleteWhenUserDeselectsAllTargets()
+    {
+        var calls = new TargetCallCounter();
+        await SeedPlaylistAsync("spotify", "deselected", localTrackId: 43);
+        await _repository.EnqueueWatchlistPlaylistSyncJobsAsync("spotify", "deselected", "snap-deselected");
+        Assert.Equal(3, (await DueJobsAsync("spotify", "deselected")).Count);
+
+        // The user saves the playlist with every sync target deselected: an
+        // explicitly empty target list means sync is off (stored as no targets
+        // with the legacy service "none"). Jobs queued before the save are
+        // deleted as obsolete for the deselected targets.
+        await _repository.UpsertPlaylistWatchPreferenceAsync(
+            new LibraryRepository.PlaylistWatchPreferenceUpsertInput(
+                Source: "spotify",
+                SourceId: "deselected",
+                DestinationFolderId: 7,
+                Service: "none",
+                SyncTargets: [],
+                PreferredEngine: null,
+                DownloadEngineOrder: null,
+                DownloadVariantMode: null,
+                SyncMode: "mirror",
+                UpdateArtwork: false,
+                ReuseSavedArtwork: false));
+        Assert.Empty(await _repository.GetWatchlistSyncJobsAsync("spotify", "deselected"));
+
+        // A legacy/racing job row that survived the save (e.g. claimed before
+        // it) must still be completed as obsolete at execution time instead of
+        // running against a deselected server.
+        await using (var connection = new Microsoft.Data.Sqlite.SqliteConnection("Data Source=" + _dbPath))
+        {
+            await connection.OpenAsync();
+            await using var command = connection.CreateCommand();
+            command.CommandText =
+                "INSERT INTO watchlist_sync_job (source, playlist_id, track_id, target_service, status, next_attempt_utc) " +
+                "VALUES ('spotify', 'deselected', 'playlist', 'plex', 'pending', CURRENT_TIMESTAMP);";
+            Assert.Equal(1, await command.ExecuteNonQueryAsync());
+        }
+
+        Assert.Equal(1, await ProcessDueJobsAsync(calls));
+        Assert.Empty(await _repository.GetWatchlistSyncJobsAsync("spotify", "deselected"));
+        Assert.Equal(0, calls.Count);
+    }
+
+    [Fact]
+    public async Task StoringServerIdCreatesExactlyOneSyncJobDueImmediatelyAfterTheFetch()
     {
         await SeedPlaylistAsync("spotify", "after-id", localTrackId: 77);
         Assert.Empty(await DueJobsAsync("spotify", "after-id"));
 
+        var fetchedAt = DateTimeOffset.UtcNow;
         await _repository.UpsertMediaServerTrackMetadataAsync([
-            new MediaServerTrackMetadataUpsertDto(77, "plex", "rating-77", "/music/77.flac", DateTimeOffset.UtcNow, "stereo")
+            new MediaServerTrackMetadataUpsertDto(77, "plex", "rating-77", "/music/77.flac", fetchedAt, "stereo")
         ]);
 
-        var due = await DueJobsAsync("spotify", "after-id");
-        var job = Assert.Single(due);
+        var job = Assert.Single(await _repository.GetWatchlistSyncJobsAsync("spotify", "after-id"));
         Assert.Equal("plex", job.TargetService);
         Assert.Equal("playlist", job.TrackId);
+        // Due immediately: storing the id is the trigger, and the worker owns timing.
+        Assert.Single(await DueJobsAsync("spotify", "after-id"));
+        Assert.InRange(job.NextAttemptUtc, fetchedAt.AddSeconds(-10), fetchedAt.AddSeconds(30));
 
+        // Re-storing the same id is not a new fetch: still exactly one job, due time unchanged.
         await _repository.UpsertMediaServerTrackMetadataAsync([
-            new MediaServerTrackMetadataUpsertDto(77, "plex", "rating-77", "/music/77.flac", DateTimeOffset.UtcNow, "stereo")
+            new MediaServerTrackMetadataUpsertDto(77, "plex", "rating-77", "/music/77.flac", fetchedAt, "stereo")
         ]);
-        Assert.Equal(job.Id, Assert.Single(await DueJobsAsync("spotify", "after-id")).Id);
+        var unchanged = Assert.Single(await _repository.GetWatchlistSyncJobsAsync("spotify", "after-id"));
+        Assert.Equal(job.Id, unchanged.Id);
+        Assert.Equal(job.NextAttemptUtc, unchanged.NextAttemptUtc);
+    }
+
+    [Fact]
+    public async Task EachNewlyFetchedIdCoalescesIntoTheSingleImmediateBatchJob()
+    {
+        await SeedPlaylistAsync("spotify", "batch-ids", localTrackId: 81);
+        await _repository.UpdatePlaylistWatchTrackVerificationsAsync(
+            "spotify",
+            "batch-ids",
+            [new PlaylistWatchTrackVerification("82", 82, "verified")]);
+
+        var firstFetch = DateTimeOffset.UtcNow.AddSeconds(-60);
+        await _repository.UpsertMediaServerTrackMetadataAsync([
+            new MediaServerTrackMetadataUpsertDto(81, "plex", "rating-81", "/music/81.flac", firstFetch, "stereo")
+        ]);
+        var firstJob = Assert.Single(await _repository.GetWatchlistSyncJobsAsync("spotify", "batch-ids"));
+        Assert.InRange(firstJob.NextAttemptUtc, firstFetch.AddSeconds(-10), DateTimeOffset.UtcNow.AddSeconds(30));
+
+        var secondFetch = DateTimeOffset.UtcNow;
+        await _repository.UpsertMediaServerTrackMetadataAsync([
+            new MediaServerTrackMetadataUpsertDto(82, "plex", "rating-82", "/music/82.flac", secondFetch, "stereo")
+        ]);
+        var pushed = Assert.Single(await _repository.GetWatchlistSyncJobsAsync("spotify", "batch-ids"));
+        Assert.Equal(firstJob.Id, pushed.Id);
+        Assert.InRange(pushed.NextAttemptUtc, secondFetch.AddSeconds(-10), secondFetch.AddSeconds(30));
+        Assert.Single(await DueJobsAsync("spotify", "batch-ids"));
+    }
+
+    [Fact]
+    public async Task SyncJobProceedsOnceIdsAreStoredEvenWhenSomeIdsAreMissing()
+    {
+        var calls = new TargetCallCounter();
+        await SeedPlaylistAsync("spotify", "partial-ids", localTrackId: 91);
+        await _repository.UpdatePlaylistWatchTrackVerificationsAsync(
+            "spotify",
+            "partial-ids",
+            [new PlaylistWatchTrackVerification("92", 92, "verified")]);
+        await _repository.UpsertMediaServerTrackMetadataAsync([
+            new MediaServerTrackMetadataUpsertDto(91, "plex", "rating-91", "/music/91.flac", DateTimeOffset.UtcNow.AddSeconds(-300), "stereo")
+        ]);
+        await _repository.EnqueueWatchlistPlaylistSyncJobsAsync("spotify", "partial-ids", "snap-partial", force: true);
+
+        Assert.Equal(3, await ProcessDueJobsAsync(calls));
+
+        var jobs = await _repository.GetWatchlistSyncJobsAsync("spotify", "partial-ids");
+        Assert.Equal(3, jobs.Count);
+        // Plex has one stored id: the job proceeds into a real sync attempt (which fails
+        // in this harness at the first unregistered service) instead of waiting forever
+        // for the missing second id.
+        var plexJob = jobs.Single(job => job.TargetService == "plex");
+        Assert.Contains("No service for type", plexJob.LastError);
+        Assert.True(plexJob.NextAttemptUtc > DateTimeOffset.UtcNow.AddMinutes(5));
+        // Targets with no stored id at all still wait without calling anything.
+        Assert.All(
+            jobs.Where(job => job.TargetService != "plex"),
+            job => Assert.Equal("Waiting for a stored server id before target sync.", job.LastError));
+    }
+
+    [Fact]
+    public async Task SyncJobProceedsImmediatelyWhenAllIdsAreStored()
+    {
+        var calls = new TargetCallCounter();
+        await SeedPlaylistAsync("spotify", "debounce-list", localTrackId: 95);
+        var fetchedAt = DateTimeOffset.UtcNow;
+        await _repository.UpsertMediaServerTrackMetadataAsync([
+            new MediaServerTrackMetadataUpsertDto(95, "plex", "rating-95", "/music/95.flac", fetchedAt, "stereo")
+        ]);
+        await _repository.EnqueueWatchlistPlaylistSyncJobsAsync("spotify", "debounce-list", "snap-debounce", force: true);
+
+        Assert.Equal(3, await ProcessDueJobsAsync(calls));
+
+        // No debounce: the plex job proceeds into a real attempt right away (failing in
+        // this harness at the first unregistered service, before any target call), and
+        // the other targets still wait for a stored id without calling anything.
+        Assert.Equal(0, calls.Count);
+        var plexJob = Assert.Single(
+            (await _repository.GetWatchlistSyncJobsAsync("spotify", "debounce-list"))
+                .Where(job => job.TargetService == "plex"));
+        Assert.Contains("No service for type", plexJob.LastError);
+        Assert.True(plexJob.NextAttemptUtc > fetchedAt, plexJob.NextAttemptUtc.ToString("O"));
+        Assert.Empty(await DueJobsAsync("spotify", "debounce-list"));
     }
 
     [Fact]
@@ -199,7 +337,7 @@ public sealed class WatchlistStoredIdentitySyncGateTest : IAsyncLifetime
                 "create-once",
                 [new PlaylistWatchTrackVerification("77", 77, "verified")]);
             await repository.UpsertMediaServerTrackMetadataAsync([
-                new MediaServerTrackMetadataUpsertDto(77, "plex", "rating-77", "/music/77.flac", DateTimeOffset.UtcNow, "stereo")
+                new MediaServerTrackMetadataUpsertDto(77, "plex", "rating-77", "/music/77.flac", DateTimeOffset.UtcNow.AddSeconds(-121), "stereo")
             ]);
 
             var target = new RecordingLibraryTarget("plex");
@@ -227,7 +365,6 @@ public sealed class WatchlistStoredIdentitySyncGateTest : IAsyncLifetime
                 AuthService = auth,
                 PlaylistVisualService = null!,
                 MediaServerRefreshService = null!,
-                MediaServerRefreshOutboxService = new MediaServerRefreshOutboxService(repository, null!, NullLogger<MediaServerRefreshOutboxService>.Instance),
                 SharedIdentityResolver = new SharedIdentityResolver(repository),
                 Logger = NullLogger<PlaylistSyncService>.Instance
             });
@@ -251,6 +388,152 @@ public sealed class WatchlistStoredIdentitySyncGateTest : IAsyncLifetime
             Assert.Equal(1, await worker.ProcessTargetSyncWorkAsync(TargetSyncBudget.DrainBounded(WatchlistSyncJobKind.All, 5), CancellationToken.None));
             Assert.Equal(1, target.CreateCount);
             Assert.Equal(0, target.EmptyCreateCount);
+        }
+        finally
+        {
+            await fixture.DisposeAsync();
+        }
+    }
+
+    [Fact]
+    public async Task PlaylistWithoutDestinationFolder_GetsNoSyncJobsAndExistingOnesAreObsoleted()
+    {
+        var calls = new TargetCallCounter();
+        await SeedPlaylistAsync("spotify", "no-folder-list", localTrackId: 97);
+        Assert.Equal(3, (await _repository.EnqueueWatchlistPlaylistSyncJobsAsync("spotify", "no-folder-list", "snap-folder")).Count);
+
+        // The playlist is disabled by not selecting a destination folder.
+        await using (var connection = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={_dbPath}"))
+        {
+            await connection.OpenAsync();
+            await using var command = connection.CreateCommand();
+            command.CommandText = "UPDATE playlist_watch_preferences SET destination_folder_id=NULL WHERE source='spotify' AND source_id='no-folder-list';";
+            await command.ExecuteNonQueryAsync();
+        }
+
+        // No new jobs are created for a folder-less playlist, by enqueue or by id storage.
+        Assert.Empty(await _repository.EnqueueWatchlistPlaylistSyncJobsAsync("spotify", "no-folder-list", "snap-folder-2", force: true));
+        await _repository.UpsertMediaServerTrackMetadataAsync([
+            new MediaServerTrackMetadataUpsertDto(97, "plex", "rating-97", "/music/97.flac", DateTimeOffset.UtcNow.AddSeconds(-121), "stereo")
+        ]);
+        // Only the three pre-existing jobs remain (about to be obsoleted on claim).
+        Assert.Equal(3, (await _repository.GetWatchlistSyncJobsAsync("spotify", "no-folder-list")).Count);
+
+        Assert.Equal(3, await ProcessDueJobsAsync(calls));
+
+        Assert.Equal(0, calls.Count);
+        Assert.Empty(await _repository.GetWatchlistSyncJobsAsync("spotify", "no-folder-list"));
+    }
+
+    [Fact]
+    public async Task PartialSyncWithStoredIds_CompletesTheJobAndLeavesMissingTracksWaitingForIdentity()
+    {
+        var fixture = new WatchlistRunCoordinatorHardeningTest();
+        await fixture.InitializeAsync();
+        var authRoot = Path.Join(_tempRoot, "auth-partial");
+        Directory.CreateDirectory(authRoot);
+        try
+        {
+            var repository = fixture.MeasurementTestServices.GetRequiredService<LibraryRepository>();
+            var reconciler = fixture.MeasurementTestServices.GetRequiredService<PlaylistWatchReconciler>();
+            await repository.AddPlaylistWatchlistAsync(
+                "unsupported",
+                "partial-once",
+                new PlaylistWatchlistMetadataInput("Partial Once", null, null, 2));
+            await repository.UpsertPlaylistWatchPreferenceAsync(new LibraryRepository.PlaylistWatchPreferenceUpsertInput(
+                Source: "unsupported",
+                SourceId: "partial-once",
+                DestinationFolderId: 7,
+                Service: "plex",
+                SyncTargets: ["plex"],
+                PreferredEngine: null,
+                DownloadEngineOrder: null,
+                DownloadVariantMode: null,
+                SyncMode: "append",
+                UpdateArtwork: false,
+                ReuseSavedArtwork: false));
+            var playlist = (await repository.GetPlaylistWatchlistAsync()).Single(item => item.SourceId == "partial-once");
+            var prepared = await reconciler.PreparePlaylistSnapshotAsync(playlist, null, CancellationToken.None);
+            var candidates = new[]
+            {
+                new PlaylistTrackCandidate("77", "ISRC77", "Stored", "Artist", "Album", null, 180000, false, Array.Empty<string>(), SourcePosition: 1),
+                new PlaylistTrackCandidate("78", "ISRC78", "Unstored", "Artist", "Album", null, 180000, false, Array.Empty<string>(), SourcePosition: 2)
+            };
+            prepared = prepared with
+            {
+                Candidates = candidates,
+                SnapshotId = "snap-partial-once",
+                Name = "Partial Once",
+                TrackCount = 2,
+                IsComplete = true,
+                SourceItemsObserved = 2,
+                IdentityRevision = PlaylistCandidateContract.BuildIdentityRevision("unsupported", candidates),
+                WasExpanded = true
+            };
+            var reconciled = await reconciler.ReconcilePlaylistAsync(playlist, CancellationToken.None, preparedSnapshot: prepared);
+            Assert.True(reconciled.Success, reconciled.Message);
+            await repository.UpdatePlaylistWatchTrackVerificationsAsync(
+                "unsupported",
+                "partial-once",
+                [
+                    new PlaylistWatchTrackVerification("77", 77, "verified"),
+                    new PlaylistWatchTrackVerification("78", 78, "verified")
+                ]);
+            // Only the first track has a stored Plex id (fetched long enough ago to pass the debounce).
+            await repository.UpsertMediaServerTrackMetadataAsync([
+                new MediaServerTrackMetadataUpsertDto(77, "plex", "rating-77", "/music/77.flac", DateTimeOffset.UtcNow.AddSeconds(-121), "stereo")
+            ]);
+
+            var target = new RecordingLibraryTarget("plex");
+            var auth = new PlatformAuthService(
+                new IsolatedWebHost(authRoot),
+                NullLogger<PlatformAuthService>.Instance,
+                Microsoft.AspNetCore.DataProtection.DataProtectionProvider.Create(new DirectoryInfo(authRoot)));
+            await auth.SaveAsync(new PlatformAuthState
+            {
+                Plex = new PlexAuth { Url = "http://plex.test", Token = "token", MachineIdentifier = "machine" }
+            });
+            var sync = new PlaylistSyncService(new PlaylistSyncService.PlaylistSyncDependencies
+            {
+                LibraryRepository = repository,
+                LocalIdentityResolver = new PassthroughLocalTrackAmbiguityResolver(),
+                SpotifyMetadataService = null!,
+                PlexApiClient = new PlexApiClient(NullLogger<PlexApiClient>.Instance, new HttpClient(new RecordingHandler())),
+                JellyfinApiClient = new JellyfinApiClient(new HttpClient(new RecordingHandler())),
+                NavidromeApiClient = new NavidromeApiClient(new HttpClient(new RecordingHandler())),
+                PlaylistSyncEngine = new PlaylistSyncEngine(
+                    new PlaylistSyncTargetRegistry([target]),
+                    (service, binding, ct) => repository.GetPlaylistSyncTargetPlaylistIdAsync(binding.SourceService, binding.SourcePlaylistId, service, ct),
+                    (service, binding, playlistId, ct) => repository.UpdatePlaylistWatchTargetPlaylistIdAsync(binding.SourceService, binding.SourcePlaylistId, service, playlistId, ct),
+                    (service, playlistId, ct) => Task.FromResult<int?>(null)),
+                AuthService = auth,
+                PlaylistVisualService = null!,
+                MediaServerRefreshService = null!,
+                SharedIdentityResolver = new SharedIdentityResolver(repository),
+                Logger = NullLogger<PlaylistSyncService>.Instance
+            });
+            var services = new ServiceCollection();
+            services.AddSingleton(repository);
+            services.AddSingleton(reconciler);
+            services.AddSingleton(sync);
+            var provider = services.BuildServiceProvider();
+            var worker = new WatchlistPostDownloadSyncService(
+                provider,
+                fixture.MeasurementTestServices.GetRequiredService<DeezSpoTagSettingsService>(),
+                new WatchlistRunSignal(),
+                NullLogger<WatchlistPostDownloadSyncService>.Instance);
+
+            // The stored id already enqueued the one job; a partial sync completes and clears it.
+            Assert.Equal(1, await worker.ProcessTargetSyncWorkAsync(TargetSyncBudget.DrainBounded(WatchlistSyncJobKind.All, 5), CancellationToken.None));
+            Assert.Equal(1, target.CreateCount);
+            Assert.Equal(["rating-77"], target.CreatedItemIds);
+            Assert.Empty(await repository.GetWatchlistSyncJobsAsync("unsupported", "partial-once"));
+
+            var statuses = await repository.GetPlaylistWatchTrackStatusesAsync("unsupported", "partial-once");
+            Assert.Equal("playlist_synced", statuses.Single(item => item.TrackSourceId == "77").SyncStatus);
+            // No stored id yet: no membership row, so the track reads as library-only
+            // (incomplete) until its id is fetched and the next sync includes it.
+            Assert.Equal("library", statuses.Single(item => item.TrackSourceId == "78").SyncStatus);
         }
         finally
         {
@@ -321,7 +604,7 @@ public sealed class WatchlistStoredIdentitySyncGateTest : IAsyncLifetime
             LocalIdentityResolver = null!, SpotifyMetadataService = null!,
             PlexApiClient = null!, JellyfinApiClient = null!, NavidromeApiClient = null!,
             PlaylistVisualService = null!, MediaServerRefreshService = null!,
-            MediaServerRefreshOutboxService = null!, SharedIdentityResolver = null!,
+            SharedIdentityResolver = null!,
             Logger = NullLogger<PlaylistSyncService>.Instance
         }));
         services.AddSingleton(calls.Reject<PlexApiClient>());

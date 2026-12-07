@@ -362,7 +362,9 @@ public sealed class WatchlistSettingsBehaviorTest : IDisposable
         Assert.Contains("BuildCurrentPlaylistDto(playlist, source, sourceId, liveSnapshot, liveTrackCount)", source, StringComparison.Ordinal);
         Assert.Contains("HasPlaylistSourceChanged(", source, StringComparison.Ordinal);
         Assert.Contains("artworkInspection?.Changed == true", source, StringComparison.Ordinal);
-        Assert.Contains("SchedulePlaylistTargetSyncAsync", source, StringComparison.Ordinal);
+        // The snapshot visit itself never schedules target sync; the coordinator records
+        // the request only after the run has stored snapshots and reconciled the library.
+        Assert.DoesNotContain("SchedulePlaylistTargetSyncAsync", source, StringComparison.Ordinal);
         Assert.DoesNotContain("SyncPlaylistAsync(", source, StringComparison.Ordinal);
         Assert.DoesNotContain("BuildMediaSyncNotReadyStatus", source, StringComparison.Ordinal);
         Assert.DoesNotContain("media_sync_not_ready_", source, StringComparison.Ordinal);
@@ -410,13 +412,13 @@ public sealed class WatchlistSettingsBehaviorTest : IDisposable
             source.IndexOf(": await SelectMissingPlaylistTracksAsync(", StringComparison.Ordinal)
             < source.IndexOf("UpsertPlaylistWatchMissingTracksAsync(", StringComparison.Ordinal),
             "Missing-track selection must populate the durable missing-track ledger.");
+        var coordinatorSource = File.ReadAllText(Path.Join(repoRoot, "DeezSpoTag.Web", "Services", "WatchlistRunCoordinator.cs"));
         Assert.True(
-            source.IndexOf("UpsertPlaylistWatchMissingTracksAsync(", StringComparison.Ordinal)
-            < source.IndexOf("SchedulePlaylistTargetSyncAsync(", StringComparison.Ordinal),
-            "Watchlist sync is scheduled only after the current snapshot has populated the missing-track ledger.");
+            coordinatorSource.IndexOf("ReconcilePlaylistWatchMissingTracksWithLibraryAsync(stoppingToken)", StringComparison.Ordinal)
+            < coordinatorSource.IndexOf("RequestTargetSyncAfterLibraryReconciliationAsync(", StringComparison.Ordinal),
+            "Watchlist sync is requested only after the run has reconciled the library contents.");
         Assert.True(
-            source.IndexOf("public async Task<IReadOnlyList<PlaylistReconciliationResult>> AdmitDueMissingTracksFromLedgerAsync(", StringComparison.Ordinal)
-            > source.IndexOf("SchedulePlaylistTargetSyncAsync(", StringComparison.Ordinal),
+            source.IndexOf("public async Task<IReadOnlyList<PlaylistReconciliationResult>> AdmitDueMissingTracksFromLedgerAsync(", StringComparison.Ordinal) > 0,
             "Queue admission must use the cached missing-track ledger and must not wait for target sync.");
         Assert.DoesNotContain("AdmitMissing" + "TrackRowsAsync", source, StringComparison.Ordinal);
         Assert.DoesNotContain("PlaylistReconciliationMode.QueueMissingOnly", source, StringComparison.Ordinal);
@@ -441,7 +443,7 @@ public sealed class WatchlistSettingsBehaviorTest : IDisposable
         Assert.Contains("WatchlistPlaylistState.Incomplete", engine, StringComparison.Ordinal);
         Assert.Contains("WatchQueueStopReason.Incomplete", engine, StringComparison.Ordinal);
         Assert.Contains("remainingQueueableTracks > 0", engine, StringComparison.Ordinal);
-        Assert.Contains("SchedulePlaylistTargetSyncAsync", engine, StringComparison.Ordinal);
+        Assert.DoesNotContain("SchedulePlaylistTargetSyncAsync", engine, StringComparison.Ordinal);
         Assert.DoesNotContain("hasIncompleteTargetSync", engine, StringComparison.Ordinal);
         Assert.Contains("Incomplete,", admission, StringComparison.Ordinal);
         Assert.DoesNotContain("const visitFinished =", ui, StringComparison.Ordinal);
@@ -456,15 +458,17 @@ public sealed class WatchlistSettingsBehaviorTest : IDisposable
 
         Assert.Contains("PlaylistSyncDisabledDownloadMonitoringMessage", source, StringComparison.Ordinal);
         Assert.Contains("\"Playlist sync disabled; continuing with download monitoring.\"", source, StringComparison.Ordinal);
-        Assert.Contains("await SchedulePlaylistTargetSyncAsync(", source, StringComparison.Ordinal);
+        Assert.DoesNotContain("await SchedulePlaylistTargetSyncAsync(", source, StringComparison.Ordinal);
         Assert.Contains("var forcedSyncWithoutTargets = forceMediaServerSync && !hasConfiguredPlaylistSyncTargets;", source, StringComparison.Ordinal);
         Assert.Contains("NoTargetServerSelectedMessage", source, StringComparison.Ordinal);
-        Assert.Contains("EnqueueWatchlistPlaylistSyncJobsAsync", source, StringComparison.Ordinal);
+        // Download-only playlists (no configured targets/destination) record no sync
+        // request at trigger 1 and keep planning downloads exactly as before.
+        Assert.DoesNotContain("EnqueueWatchlistPlaylistSyncJobsAsync", source, StringComparison.Ordinal);
         Assert.DoesNotContain("No playlist sync targets configured", source, StringComparison.Ordinal);
         Assert.DoesNotContain("TrySyncAvailablePlaylistTracksAsync(", source, StringComparison.Ordinal);
         Assert.DoesNotContain("await WatchlistPerformanceMeasurement.TimeAsync(\"target_membership\", () => ApplyKnownTargetMembershipInlineAsync(", source, StringComparison.Ordinal);
 
-        var syncCallIndex = source.IndexOf("SchedulePlaylistTargetSyncAsync(", StringComparison.Ordinal);
+        var syncCallIndex = source.IndexOf("PlaylistSyncDisabledDownloadMonitoringMessage", StringComparison.Ordinal);
         var queueAdmissionIndex = source.IndexOf("public async Task<IReadOnlyList<PlaylistReconciliationResult>> AdmitDueMissingTracksFromLedgerAsync(", StringComparison.Ordinal);
         Assert.True(syncCallIndex >= 0);
         Assert.True(queueAdmissionIndex > syncCallIndex);
@@ -510,7 +514,8 @@ public sealed class WatchlistSettingsBehaviorTest : IDisposable
         Assert.DoesNotContain("ResolutionBudget", serviceSource, StringComparison.Ordinal);
         Assert.DoesNotContain("if (result.QueuedTracks <= 0)", hostedSource, StringComparison.Ordinal);
         Assert.DoesNotContain("if (result.KeepActivePlaylist)", hostedSource, StringComparison.Ordinal);
-        Assert.Contains("_queueAdmission.GetRemaining() <= 0", serviceSource, StringComparison.Ordinal);
+        Assert.Contains("var remainingQuota = _queueAdmission.GetRemaining();", serviceSource, StringComparison.Ordinal);
+        Assert.Contains("if (remainingQuota <= 0)", serviceSource, StringComparison.Ordinal);
         Assert.DoesNotContain("ResolveInitialPlaylistItem", hostedSource, StringComparison.Ordinal);
         Assert.DoesNotContain("AdvanceToNextPlaylistAsync", hostedSource, StringComparison.Ordinal);
         Assert.DoesNotContain("ResolveNextPlaylistItemAfter", hostedSource, StringComparison.Ordinal);
@@ -570,6 +575,35 @@ public sealed class WatchlistSettingsBehaviorTest : IDisposable
         Assert.Equal(
             "blocked",
             WatchlistApiController.ResolvePlaylistTrackLocationStatus(true, synced, "running").Status);
+    }
+
+    [Fact]
+    public void PlaylistTrackStatus_UnmappedShowsUnmappedState()
+    {
+        var unmapped = CreatePlaylistTrackStatus(status: "failed", syncStatus: "unmapped");
+        var location = WatchlistApiController.ResolvePlaylistTrackLocationStatus(false, unmapped, null);
+        Assert.Equal("unmapped", location.Status);
+        Assert.Equal("Unmapped", location.Label);
+    }
+
+    [Fact]
+    public void PlaylistTrackStatus_NotDownloadedRendersBlankMissingState()
+    {
+        // Design on every platform: a file that has not downloaded shows no State pill
+        // ("missing" renders blank). A stale watch-status of failed/canceled must not
+        // resurrect a Failed pill for a never-queued missing track.
+        Assert.Equal("missing", WatchlistApiController.ResolvePlaylistTrackLocationStatus(
+            false, CreatePlaylistTrackStatus(status: "failed", syncStatus: "missing"), null).Status);
+        Assert.Equal("missing", WatchlistApiController.ResolvePlaylistTrackLocationStatus(
+            false, CreatePlaylistTrackStatus(status: "failed", syncStatus: "failed"), null).Status);
+        Assert.Equal("missing", WatchlistApiController.ResolvePlaylistTrackLocationStatus(
+            false, CreatePlaylistTrackStatus(status: "missing", syncStatus: "missing"), null).Status);
+        Assert.Equal("missing", WatchlistApiController.ResolvePlaylistTrackLocationStatus(
+            false, CreatePlaylistTrackStatus(status: "canceled", syncStatus: "missing"), null).Status);
+
+        // A live claimed queue failure is still surfaced as Failed.
+        Assert.Equal("failed", WatchlistApiController.ResolvePlaylistTrackLocationStatus(
+            false, CreatePlaylistTrackStatus(status: "failed", syncStatus: "missing"), "failed").Status);
     }
 
     [Fact]
@@ -677,12 +711,16 @@ public sealed class WatchlistSettingsBehaviorTest : IDisposable
         Assert.DoesNotContain("Mirror sync blocked because", syncSource, StringComparison.Ordinal);
         Assert.DoesNotContain("\"sync_incomplete\"", watchSource, StringComparison.Ordinal);
         Assert.DoesNotContain("\"sync_failed\"", watchSource, StringComparison.Ordinal);
-        Assert.Contains("var success = queueResult.FailedCount == 0", watchSource, StringComparison.Ordinal);
-        Assert.Contains("SchedulePlaylistTargetSyncAsync", watchSource, StringComparison.Ordinal);
-        Assert.Contains("ScheduleArtworkForTargetAsync", watchSource, StringComparison.Ordinal);
+        Assert.Contains("queueResult.FailedCount == 0,", watchSource, StringComparison.Ordinal);
+        // Neither the snapshot visit nor artwork refresh schedules sync work inline; the
+        // coordinator records requests after reconciliation and the worker executes them,
+        // so admission is never behind a remote target call.
+        Assert.DoesNotContain("SchedulePlaylistTargetSyncAsync", watchSource, StringComparison.Ordinal);
+        Assert.DoesNotContain("ScheduleArtworkForTargetAsync", watchSource, StringComparison.Ordinal);
         Assert.DoesNotContain("await WatchlistPerformanceMeasurement.TimeAsync(\"target_membership\", () => ApplyKnownTargetMembershipInlineAsync(", watchSource, StringComparison.Ordinal);
-        Assert.Contains("EnqueueMembershipJobsForResolvedUnsyncedIdentitiesAsync", watchSource, StringComparison.Ordinal);
-        Assert.Contains("EnqueueWatchlistPlaylistSyncJobAsync", watchSource, StringComparison.Ordinal);
+        Assert.DoesNotContain("EnqueueMembershipJobsForResolvedUnsyncedIdentitiesAsync", watchSource, StringComparison.Ordinal);
+        Assert.DoesNotContain("EnqueueMembershipJobsForResolvedUnsyncedIdentitiesAsync", postDownloadSource, StringComparison.Ordinal);
+        Assert.DoesNotContain("EnqueueWatchlistPlaylistSyncJobAsync", watchSource, StringComparison.Ordinal);
         Assert.DoesNotContain("WatchlistPlaylistState.WaitingForTargetSync", watchSource, StringComparison.Ordinal);
         Assert.DoesNotContain("IsTerminalPlaylistSyncFailure", watchSource, StringComparison.Ordinal);
         Assert.Contains("SyncAvailablePlaylistTracksAsync", postDownloadSource, StringComparison.Ordinal);
@@ -793,7 +831,10 @@ public sealed class WatchlistSettingsBehaviorTest : IDisposable
         Assert.DoesNotContain("ScheduleArtworkForActiveRevisionAsync", syncSource, StringComparison.Ordinal);
         Assert.DoesNotContain("PlaylistArtworkTargetSyncScheduler", syncSource, StringComparison.Ordinal);
         Assert.DoesNotContain("HasPlaylistImageAsync", syncSource, StringComparison.Ordinal);
-        Assert.Contains("ApplyArtworkInlineForTargetAsync", watchSource, StringComparison.Ordinal);
+        Assert.DoesNotContain("ApplyArtworkInlineForTargetAsync", watchSource, StringComparison.Ordinal);
+        // Artwork refresh in the engine never schedules target sync; artwork reaches
+        // targets inside the requested playlist sync pass (asserted above).
+        Assert.DoesNotContain("ScheduleArtworkForTargetAsync", watchSource, StringComparison.Ordinal);
         Assert.Contains("IsStreamingPlaylistArtworkSource(source)", watchSource, StringComparison.Ordinal);
         Assert.Contains("fullSnapshotForArtwork = await WatchlistPerformanceMeasurement.TimeAsync(\"snapshot_expand\", () => FetchLivePlaylistSnapshotAsync(", watchSource, StringComparison.Ordinal);
         Assert.Contains("fullSnapshotForArtwork?.IsComplete == true", watchSource, StringComparison.Ordinal);
@@ -1198,11 +1239,12 @@ public sealed class WatchlistSettingsBehaviorTest : IDisposable
     }
 
     [Fact]
-    public void Watchlist_FinalizationAndTargetSyncRunOnlyInsideCoordinator()
+    public void Watchlist_FinalizationRunsInCoordinatorAndTargetSyncOnlyInWorker()
     {
         var repoRoot = ResolveRepoRoot();
         var syncSource = File.ReadAllText(Path.Join(repoRoot, "DeezSpoTag.Web", "Services", "WatchlistPostDownloadSyncService.cs"));
         var coordinatorSource = File.ReadAllText(Path.Join(repoRoot, "DeezSpoTag.Web", "Services", "WatchlistRunCoordinator.cs"));
+        var workerSource = File.ReadAllText(Path.Join(repoRoot, "DeezSpoTag.Web", "Services", "WatchlistTargetSyncWorker.cs"));
         var engineSource = File.ReadAllText(Path.Join(repoRoot, "DeezSpoTag.Web", "Services", "WatchlistEngine.cs"));
         var programSource = File.ReadAllText(Path.Join(repoRoot, "DeezSpoTag.Web", "Program.cs"));
         var notifyBody = ExtractMethodBody(syncSource, "public async ValueTask RequestPlaylistSyncAsync(");
@@ -1213,7 +1255,11 @@ public sealed class WatchlistSettingsBehaviorTest : IDisposable
         Assert.Contains("public async Task ProcessFinalizationWorkAsync(", syncSource, StringComparison.Ordinal);
         Assert.Contains("public async Task<int> ProcessTargetSyncWorkAsync(", syncSource, StringComparison.Ordinal);
         Assert.Contains("ProcessFinalizationWorkAsync(", coordinatorSource, StringComparison.Ordinal);
-        Assert.Contains("ProcessTargetSyncWorkAsync(", coordinatorSource, StringComparison.Ordinal);
+        // Target sync execution lives only in the independent worker; the coordinator
+        // records requests and never drains them on a Watchlist loop.
+        Assert.DoesNotContain("ProcessTargetSyncWorkAsync(", coordinatorSource, StringComparison.Ordinal);
+        Assert.Contains("ProcessTargetSyncWorkAsync(", workerSource, StringComparison.Ordinal);
+        Assert.Contains("RequestWatchlistTargetSyncAsync", coordinatorSource, StringComparison.Ordinal);
         Assert.Contains("WatchlistPostDownloadSyncService", coordinatorSource, StringComparison.Ordinal);
         Assert.Contains("TargetSyncBudget", syncSource, StringComparison.Ordinal);
         Assert.DoesNotContain("TimeBudget", syncSource, StringComparison.Ordinal);
@@ -1229,7 +1275,8 @@ public sealed class WatchlistSettingsBehaviorTest : IDisposable
         Assert.Contains("RenewWatchlistSyncJobLeaseAsync", syncSource, StringComparison.Ordinal);
         Assert.DoesNotContain("Task.WhenAll(jobs", syncSource, StringComparison.Ordinal);
         Assert.DoesNotContain("TrySyncAvailablePlaylistTracksAsync", engineSource, StringComparison.Ordinal);
-        Assert.Contains("EnqueueWatchlistPlaylistSyncJobAsync", engineSource, StringComparison.Ordinal);
+        Assert.DoesNotContain("EnqueueWatchlistPlaylistSyncJobAsync", engineSource, StringComparison.Ordinal);
+        Assert.DoesNotContain("EnqueueWatchlistPlaylistSyncJobsAsync", engineSource, StringComparison.Ordinal);
         Assert.DoesNotContain("target_service', 'all'", File.ReadAllText(Path.Join(repoRoot, "DeezSpoTag.Services", "Library", "LibraryRepository.cs")), StringComparison.Ordinal);
     }
 
@@ -1319,7 +1366,8 @@ public sealed class WatchlistSettingsBehaviorTest : IDisposable
         // The direct artist queuing facade was removed; artist tracks flow through the shared
         // ledger admission owned by the reconciler.
         Assert.DoesNotContain("WatchlistQueueService", playlist, StringComparison.Ordinal);
-        Assert.Contains("AdmitArtistWatchMissingTracksFromLedgerAsync", playlist, StringComparison.Ordinal);
+        Assert.DoesNotContain("AdmitArtistWatchMissingTracksFromLedgerAsync", playlist, StringComparison.Ordinal);
+        Assert.Contains("AdmitDueMissingTracksFromLedgerAsync", playlist, StringComparison.Ordinal);
         Assert.Contains("IPlaylistSourceAdapter", playlist, StringComparison.Ordinal);
         Assert.Contains("WatchlistSelectionPolicy", playlist, StringComparison.Ordinal);
     }

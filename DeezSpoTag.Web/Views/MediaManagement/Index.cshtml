@@ -106,6 +106,26 @@
                             <button id="mergePlaylistWatchlistBtn" class="btn btn-primary action-btn btn-sm" type="button">Merge Playlists</button>
                         </div>
                     </div>
+                    <div class="watchlist-filter-row">
+                        <div class="watchlist-search-group">
+                            <label class="soundtrack-search-wrapper" for="playlistWatchlistSearchInput">
+                                <i class="fa-solid fa-magnifying-glass" aria-hidden="true"></i>
+                                <input id="playlistWatchlistSearchInput" type="search" placeholder="Search playlists..." autocomplete="off" aria-label="Search playlists">
+                            </label>
+                        </div>
+                        <div class="watchlist-filter-track">
+                            <div class="soundtrack-pill-row watchlist-filter-chips" role="group" aria-label="Filter playlists">
+                                <button type="button" class="soundtrack-pill watchlist-filter-button is-active" data-watchlist-filter="all" aria-pressed="true">All</button>
+                                <button type="button" class="soundtrack-pill watchlist-filter-button" data-watchlist-filter="not-synced" aria-pressed="false">Not synced</button>
+                                <button type="button" class="soundtrack-pill watchlist-filter-button" data-watchlist-filter="attention" aria-pressed="false">Needs attention</button>
+                                <button type="button" class="soundtrack-pill watchlist-filter-button" data-watchlist-filter="synced" aria-pressed="false">Fully synced</button>
+                            </div>
+                            <div id="playlistWatchlistSourcePills" class="soundtrack-pill-row watchlist-filter-sources" role="group" aria-label="Source">
+                                <button type="button" class="soundtrack-pill watchlist-filter-button is-active" data-watchlist-source-filter="all" aria-pressed="true">All sources</button>
+                            </div>
+                        </div>
+                        <span id="playlistWatchlistFilterCount" class="watchlist-filter-count" aria-live="polite"></span>
+                    </div>
                     <div id="playlistWatchlistContainer" class="watchlist-playlist-grid"></div>
                 </div>
                 <div class="tab-pane fade" id="watchlist-artists-content" role="tabpanel" aria-labelledby="watchlist-artists-tab">

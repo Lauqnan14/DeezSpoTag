@@ -42,6 +42,23 @@ public sealed class PlaylistSyncTargetAggregationTest
     }
 
     [Fact]
+    public void CombinePlaylistSyncTargetResults_SingleIdentityGapStaysSuccessfulPartial()
+    {
+        // One sync job serves one target. A partial result (everything stored was
+        // appended, some tracks have no id yet) is a completed partial sync for that
+        // job, not a failure: flipping it to Success=false made the job retry forever
+        // without ever clearing or blocking.
+        var result = PlaylistSyncService.CombinePlaylistSyncTargetResults(new List<(string Service, PlaylistSyncResult Result)>
+        {
+            ("plex", PlaylistSyncResult.IdentityGap("Playlist synced (append).", "plex-1", syncedTracks: 25, sourceTracks: 30, localMatches: 30, targetMatches: 25))
+        });
+
+        Assert.True(result.Success);
+        Assert.Equal(PlaylistSyncResultKind.IdentityGap, result.Kind);
+        Assert.Equal(25, result.SyncedTracks);
+    }
+
+    [Fact]
     public void CombinePlaylistSyncTargetResults_TreatsIdentityGapWithCompletedAsIncomplete()
     {
         var result = PlaylistSyncService.CombinePlaylistSyncTargetResults(new List<(string Service, PlaylistSyncResult Result)>
@@ -55,17 +72,16 @@ public sealed class PlaylistSyncTargetAggregationTest
     }
 
     [Fact]
-    public void InlineWatchlistSync_AggregatesEveryConfiguredTargetResult()
+    public void InlineWatchlistSync_IsRemoved_TargetSyncRunsThroughTheDurableJobOnly()
     {
         var source = File.ReadAllText(Path.Join(
             FindRepoRoot(), "DeezSpoTag.Web", "Services", "WatchlistEngine.cs"));
-        var start = source.IndexOf("private async Task<PlaylistSyncResult?> ApplyKnownTargetMembershipInlineAsync(", StringComparison.Ordinal);
-        Assert.True(start > 0);
-        var body = source[start..(start + 3400)];
 
-        Assert.Contains("results.Add((target, targetResult))", body, StringComparison.Ordinal);
-        Assert.Contains("PlaylistSyncService.CombinePlaylistSyncTargetResults(results)", body, StringComparison.Ordinal);
-        Assert.DoesNotContain("result = targetResult", body, StringComparison.Ordinal);
+        Assert.DoesNotContain("ApplyKnownTargetMembershipInlineAsync", source, StringComparison.Ordinal);
+        // The visit schedules nothing: requests are recorded by the coordinator after
+        // library reconciliation (trigger 1) or by stored ids (trigger 2), and executed
+        // only by the independent worker through the durable job.
+        Assert.DoesNotContain("SchedulePlaylistTargetSyncAsync", source, StringComparison.Ordinal);
     }
 
     [Fact]

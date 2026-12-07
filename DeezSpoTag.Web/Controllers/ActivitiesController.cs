@@ -14,6 +14,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using DeezSpoTag.Core.Security;
 using DeezSpoTag.Services.Download.Fallback;
+using DeezSpoTag.Web.Services;
 
 namespace DeezSpoTag.Web.Controllers;
 
@@ -365,6 +366,7 @@ public class ActivitiesController : Controller
     public async Task<IActionResult> ClearCompleted()
         => await ClearByStatusesAsync(
             CompletedActivityStatuses,
+            abandonPendingWatchlistClaims: false,
             "completed",
             "Completed downloads cleared",
             "No completed downloads to clear",
@@ -374,6 +376,7 @@ public class ActivitiesController : Controller
     public async Task<IActionResult> ClearCanceled()
         => await ClearByStatusesAsync(
             CanceledActivityStatuses,
+            abandonPendingWatchlistClaims: true,
             "canceled",
             "Canceled downloads cleared",
             "No canceled downloads to clear",
@@ -381,6 +384,7 @@ public class ActivitiesController : Controller
 
     private async Task<IActionResult> ClearByStatusesAsync(
         IReadOnlyCollection<string> statuses,
+        bool abandonPendingWatchlistClaims,
         string logLabel,
         string successMessage,
         string emptyMessage,
@@ -388,12 +392,33 @@ public class ActivitiesController : Controller
     {
         try
         {
+            var statusSet = new HashSet<string>(statuses, StringComparer.OrdinalIgnoreCase);
+            var beforeTasks = (await _queueRepository.GetTasksAsync(cancellationToken: HttpContext.RequestAborted))
+                .Where(item => !string.IsNullOrWhiteSpace(item.QueueUuid)
+                    && item.Status is not null
+                    && statusSet.Contains(item.Status.Trim()))
+                .ToList();
             var hidden = await _queueRepository.MarkActivitiesClearedByStatusesAsync(
                 statuses,
                 HttpContext.RequestAborted);
             var deleted = await _queueRepository.DeleteClearableByStatusesAsync(
                 statuses,
                 HttpContext.RequestAborted);
+            if (deleted > 0 && beforeTasks.Count > 0)
+            {
+                var remainingUuids = (await _queueRepository.GetTasksAsync(cancellationToken: HttpContext.RequestAborted))
+                    .Select(static item => item.QueueUuid)
+                    .Where(static uuid => !string.IsNullOrWhiteSpace(uuid))
+                    .ToHashSet(StringComparer.OrdinalIgnoreCase);
+                var removedUuids = beforeTasks
+                    .Select(static item => item.QueueUuid)
+                    .Where(uuid => !remainingUuids.Contains(uuid))
+                    .ToList();
+                await ClearWatchlistQueueStateForRemovedQueueItemsAsync(
+                    abandonPendingWatchlistClaims ? removedUuids : [],
+                    abandonPendingWatchlistClaims ? [] : removedUuids,
+                    HttpContext.RequestAborted);
+            }
             if (hidden > 0 || deleted > 0)
             {
                 _deezspotagListener.SendRemovedFinishedDownloads();
@@ -526,6 +551,10 @@ public class ActivitiesController : Controller
             }
 
             await _queueRepository.MarkActivitiesClearedByUuidAsync(request.Uuid, HttpContext.RequestAborted);
+            await ClearWatchlistQueueStateForRemovedQueueItemsAsync(
+                [request.Uuid],
+                [],
+                HttpContext.RequestAborted);
             if (_logger.IsEnabled(LogLevel.Information))
             {
                 _logger.LogInformation("Removed failed download {Uuid} from queue", LogSanitizer.OneLine(request.Uuid));
@@ -662,6 +691,26 @@ public class ActivitiesController : Controller
             var (canceled, cancelFailed) = await CancelActivityItemsAsync(tasks, "ClearAll");
             var hidden = await _queueRepository.MarkTerminalActivitiesClearedAsync(HttpContext.RequestAborted);
             var deleted = await _queueRepository.DeleteClearableAllAsync(HttpContext.RequestAborted);
+            if (deleted > 0)
+            {
+                var remainingUuids = (await _queueRepository.GetTasksAsync(cancellationToken: HttpContext.RequestAborted))
+                    .Select(static item => item.QueueUuid)
+                    .Where(static uuid => !string.IsNullOrWhiteSpace(uuid))
+                    .ToHashSet(StringComparer.OrdinalIgnoreCase);
+                var removedItems = tasks
+                    .Where(item => !string.IsNullOrWhiteSpace(item.QueueUuid)
+                        && !remainingUuids.Contains(item.QueueUuid))
+                    .ToList();
+                await ClearWatchlistQueueStateForRemovedQueueItemsAsync(
+                    removedItems
+                        .Where(static item => GetActivityStatus(item.Status) != ActivityStatus.Complete)
+                        .Select(static item => item.QueueUuid),
+                    removedItems
+                        .Where(static item => GetActivityStatus(item.Status) == ActivityStatus.Complete)
+                        .Select(static item => item.QueueUuid),
+                    HttpContext.RequestAborted);
+            }
+
             if (hidden > 0 || deleted > 0 || canceled > 0)
             {
                 _deezspotagListener.SendRemovedAllDownloads(null);
@@ -814,6 +863,86 @@ public class ActivitiesController : Controller
             or ActivityStatus.Running
             or ActivityStatus.Paused
             or ActivityStatus.Retrying;
+    }
+
+    private async Task ClearWatchlistQueueStateForRemovedQueueItemsAsync(
+        IEnumerable<string> abandonedQueueUuids,
+        IEnumerable<string> completedQueueUuids,
+        CancellationToken cancellationToken)
+    {
+        var abandoned = abandonedQueueUuids
+            .Where(static uuid => !string.IsNullOrWhiteSpace(uuid))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        var completed = completedQueueUuids
+            .Where(static uuid => !string.IsNullOrWhiteSpace(uuid))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        if (abandoned.Count == 0 && completed.Count == 0)
+        {
+            return;
+        }
+
+        var repository = _serviceProvider.GetService<LibraryRepository>();
+        if (repository is null || !repository.IsConfigured)
+        {
+            return;
+        }
+
+        try
+        {
+            if (abandoned.Count > 0)
+            {
+                await repository.ClearWatchlistQueueOwnershipForRemovedQueueUuidsAsync(
+                    abandoned,
+                    abandonPendingClaims: true,
+                    cancellationToken);
+            }
+
+            if (completed.Count > 0)
+            {
+                await repository.ClearWatchlistQueueOwnershipForRemovedQueueUuidsAsync(
+                    completed,
+                    abandonPendingClaims: false,
+                    cancellationToken);
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            // The queue rows are already gone, so the clear itself succeeded; only
+            // the Watchlist ownership update failed. Run the same removed-queue
+            // recovery used at startup/app admission right now (it derives the
+            // removed uuids from the live queue, so it also covers partial updates
+            // above), instead of leaving stale failed ownership behind until the
+            // next restart.
+            _logger.LogWarning(
+                ex,
+                "Cleared {AbandonedCount} abandoned and {CompletedCount} completed queue row(s), but Watchlist ownership could not be updated directly; running removed-queue recovery",
+                abandoned.Count,
+                completed.Count);
+            try
+            {
+                var reconciler = _serviceProvider.GetService<PlaylistWatchReconciler>();
+                if (reconciler is not null)
+                {
+                    await reconciler.RecoverInvalidPendingWatchClaimsAsync(cancellationToken);
+                }
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception recoveryEx) when (recoveryEx is not OperationCanceledException)
+            {
+                _logger.LogWarning(
+                    recoveryEx,
+                    "Removed-queue Watchlist recovery after clear also failed; startup/admission reconciliation will retry it");
+            }
+        }
     }
 
     private async Task<(int Canceled, int Failed)> CancelActivityItemsAsync(

@@ -7,6 +7,59 @@ public static class DownloadQueueRecoveryPolicy
     public static readonly TimeSpan PostDownloadPendingLease = TimeSpan.FromMinutes(30);
     public static readonly TimeSpan AcquisitionStageLease = TimeSpan.FromMinutes(5);
 
+    /// <summary>
+    /// Destination arrival is the Watchlist batch success signal. The move service
+    /// records "moved" (and persists the final destination paths) as soon as the files
+    /// are at their destination; orchestration later upgrades that to "verified" after
+    /// library ingestion. Enrichment is deliberately not part of this trigger, because
+    /// a user may disable enrichment runs.
+    /// </summary>
+    public static bool HasDestinationMove(DownloadQueueItem item)
+    {
+        var moveStatus = Normalize(item.FinalizationStatus);
+        if (moveStatus is "moved" or "verified")
+        {
+            return true;
+        }
+
+        return moveStatus == "not_required" && item.DestinationFolderId is null;
+    }
+
+    /// <summary>
+    /// The one batch-gate settlement rule, shared by every Watchlist admission trigger:
+    /// a queued file keeps its batch unsettled until it arrives at its destination
+    /// folder, fails terminally without a scheduled short retry, or is parked by the
+    /// post-download pipeline ("blocked" move). Active downloads, paused rows, rows
+    /// waiting for their short retry, and completed downloads still in staging keep
+    /// the gate closed. A terminally failed row with no scheduled retry is parked:
+    /// it no longer holds the gate, stays visible with its failure badge, and keeps
+    /// blocking a duplicate enqueue of the same file through queue dedupe until the
+    /// user clears it or retries it. Unknown statuses fail safe as unsettled.
+    /// </summary>
+    public static bool IsWatchlistBatchQueueItemUnsettled(DownloadQueueItem item)
+    {
+        if (HasDestinationMove(item))
+        {
+            return false;
+        }
+
+        if (item.RetryNextAtUtc is not null)
+        {
+            return true;
+        }
+
+        var status = Normalize(item.Status);
+        switch (status)
+        {
+            case "failed" or "unavailable" or "canceled" or "cancelled":
+                return false;
+            case "completed" or "complete":
+                return Normalize(item.FinalizationStatus) != "blocked";
+            default:
+                return true;
+        }
+    }
+
     public static string BuildAcquisitionStallMessage(string engine, string? provider, string? stage)
     {
         var normalizedEngine = Normalize(engine) is { Length: > 0 } value ? value : "download";
@@ -34,7 +87,7 @@ public static class DownloadQueueRecoveryPolicy
         }
 
         var queueStatus = Normalize(state.Status);
-        if (queueStatus is "queued" or "resolving" or "preparing" or "prepared" or "inqueue" or "running" or "downloading" or "paused" or "retrying")
+        if (queueStatus is "queued" or "resolving" or "preparing" or "prepared" or "inqueue" or "running" or "downloading" or "paused" or "retrying" or "retry_waiting" or "waiting")
         {
             return true;
         }

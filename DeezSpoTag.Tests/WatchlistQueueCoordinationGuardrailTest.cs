@@ -9,18 +9,22 @@ namespace DeezSpoTag.Tests;
 public sealed class WatchlistQueueCoordinationGuardrailTest
 {
     [Fact]
-    public void ActiveWatchCycle_DrainsTargetJobsWithoutWaitingForSourceReconciliationToFinish()
+    public void ActiveWatchCycle_RunsFinalizationAlongsideSourceReconciliation()
     {
         var hostedSource = ReadSource("DeezSpoTag.Web/Services/WatchlistRunCoordinator.cs");
         var cycleStart = hostedSource.IndexOf("private async Task RunOneWatchCycleAsync(", StringComparison.Ordinal);
         Assert.True(cycleStart > 0);
-        var cycleBody = hostedSource[cycleStart..(cycleStart + 7500)];
-        var targetPump = cycleBody.IndexOf("RunActiveCycleTargetWorkAsync(", StringComparison.Ordinal);
+        var cycleBody = hostedSource[cycleStart..(cycleStart + 9500)];
+        var finalizationPump = cycleBody.IndexOf("RunActiveCycleFinalizationWorkAsync(", StringComparison.Ordinal);
         var sourceRun = cycleBody.IndexOf("await RunWatchCycleCoreAsync(", StringComparison.Ordinal);
 
-        Assert.True(targetPump > 0 && sourceRun > targetPump);
-        Assert.Contains("activeTargetWorkCancellation.Cancel()", cycleBody, StringComparison.Ordinal);
-        Assert.Contains("await activeTargetWork", cycleBody, StringComparison.Ordinal);
+        Assert.True(finalizationPump > 0 && sourceRun > finalizationPump);
+        Assert.Contains("activeFinalizationCancellation.Cancel()", cycleBody, StringComparison.Ordinal);
+        Assert.Contains("await activeFinalizationWork", cycleBody, StringComparison.Ordinal);
+        // Target sync is not pumped by the cycle at all: the independent worker owns it, so
+        // remote latency can never hold source reconciliation behind it.
+        Assert.DoesNotContain("RunActiveCycleTargetWorkAsync", hostedSource, StringComparison.Ordinal);
+        Assert.DoesNotContain("ProcessTargetSyncWorkAsync", hostedSource, StringComparison.Ordinal);
     }
     private static readonly string RepoRoot = Path.GetFullPath(
         Path.Combine(AppContext.BaseDirectory, "..", "..", "..", ".."));
@@ -30,12 +34,25 @@ public sealed class WatchlistQueueCoordinationGuardrailTest
     {
         var source = ReadSource("DeezSpoTag.Web/Services/WatchlistEngine.cs");
 
-        Assert.Contains("_queueAdmission.TryAdmitTrack()", source, StringComparison.Ordinal);
-        Assert.Contains("_queueAdmission.Release(1)", source, StringComparison.Ordinal);
+        Assert.Contains("_queueAdmission.TryAdmitTrack(1, options.AdmissionAlbumKey, out var albumContinuation)", source, StringComparison.Ordinal);
+        Assert.Contains("_queueAdmission.Release(1, albumContinuation)", source, StringComparison.Ordinal);
         Assert.Contains("result.Queued.Count", source, StringComparison.Ordinal);
         Assert.Contains("allowAutomaticSecondaryQuality: false", source, StringComparison.Ordinal);
         Assert.DoesNotContain("GetActiveDownloadCountAsync", source, StringComparison.Ordinal);
         Assert.DoesNotContain("WatchQueueCapacity", source, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void AdmissionDispatch_FillsBatchFromAllEligibleRowsAndReleasesNonQueuedReservations()
+    {
+        var source = ReadSource("DeezSpoTag.Web/Services/WatchlistEngine.cs");
+
+        Assert.Contains("DispatchAdmissionRowsAsync(eligibleRows", source, StringComparison.Ordinal);
+        Assert.Contains("ShouldDispatchNextAdmissionRow", source, StringComparison.Ordinal);
+        Assert.Contains("RecordDispatchedAdmissionAlbum", source, StringComparison.Ordinal);
+        Assert.Contains("startedAlbumKeys", source, StringComparison.Ordinal);
+        Assert.Contains("if (primaryQueuedCount == 0)", source, StringComparison.Ordinal);
+        Assert.DoesNotContain("var queuedByTrack = primaryQueuedCount + trackResult.QueuedCount;", source, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -63,10 +80,10 @@ public sealed class WatchlistQueueCoordinationGuardrailTest
 
         Assert.DoesNotContain("GetUnfinishedWatchlistDownloadCountAsync", watchSource, StringComparison.Ordinal);
         Assert.DoesNotContain("GetActiveWatchlistDownloadCountAsync", watchSource, StringComparison.Ordinal);
-        Assert.Contains("_queueAdmission.TryAdmitTrack()", watchSource, StringComparison.Ordinal);
+        Assert.Contains("_queueAdmission.TryAdmitTrack(1, options.AdmissionAlbumKey, out var albumContinuation)", watchSource, StringComparison.Ordinal);
         Assert.Contains("_queueAdmission.HasAnyAttemptedIdentity(identityKeys)", watchSource, StringComparison.Ordinal);
         Assert.Contains("_queueAdmission.RememberAttemptedIdentities(identityKeys)", watchSource, StringComparison.Ordinal);
-        var reserveIndex = watchSource.IndexOf("var admission = _queueAdmission.TryAdmitTrack()", StringComparison.Ordinal);
+        var reserveIndex = watchSource.IndexOf("var admission = _queueAdmission.TryAdmitTrack(1, options.AdmissionAlbumKey, out var albumContinuation)", StringComparison.Ordinal);
         var rememberIndex = watchSource.IndexOf("_queueAdmission.RememberAttemptedIdentities(identityKeys)", reserveIndex, StringComparison.Ordinal);
         var enqueueIndex = watchSource.IndexOf("await TryQueuePrimaryIntentAsync(", reserveIndex, StringComparison.Ordinal);
         Assert.True(reserveIndex >= 0 && rememberIndex > reserveIndex && enqueueIndex > rememberIndex);
@@ -172,12 +189,14 @@ public sealed class WatchlistQueueCoordinationGuardrailTest
         Assert.True(beginRunIndex >= 0 && beginRunIndex < snapshotIndex);
         Assert.True(admissionIndex >= 0);
         Assert.True(loopIndex >= 0);
-        Assert.Contains("AdmitDueMissingTracksWhenQuotaReadyAsync", loopBody, StringComparison.Ordinal);
-        Assert.Contains("AdmitDueMissingTracksFromLedgerAsync", cycleCoreBody, StringComparison.Ordinal);
+        Assert.Contains("QueueQuotaReadyAdmission(stoppingToken)", loopBody, StringComparison.Ordinal);
+        Assert.Contains("AdmitMissingTracksOnceAsync(", cycleCoreBody, StringComparison.Ordinal);
+        Assert.Contains("allowBelowQuota: snapshotCoverageComplete", cycleCoreBody, StringComparison.Ordinal);
         Assert.DoesNotContain("AdmitDueMissingTracksFromLedgerAsync", loopBody, StringComparison.Ordinal);
+        Assert.DoesNotContain("AdmitDueMissingTracksWhenQuotaReadyAsync", loopBody, StringComparison.Ordinal);
         Assert.Contains("SelectAdmissionBatch(", engineSource, StringComparison.Ordinal);
-        Assert.Contains("allowBelowQuota: false", engineSource, StringComparison.Ordinal);
-        Assert.Contains("allowBelowQuota: true", engineSource, StringComparison.Ordinal);
+        Assert.Contains("bool allowBelowQuota = false", engineSource, StringComparison.Ordinal);
+        Assert.Contains("HasUnsettledWatchlistBatchAsync(cancellationToken)", engineSource, StringComparison.Ordinal);
         Assert.DoesNotContain("AdmitCached" + "MissingTracksAsync", loopBody, StringComparison.Ordinal);
         Assert.DoesNotContain("GetDuePlaylistWatchMissingTracksInPriorityOrderAsync", loopBody, StringComparison.Ordinal);
         Assert.Contains("repository.GetPlaylistWatchlistAsync", hostedSource, StringComparison.Ordinal);
@@ -199,20 +218,23 @@ public sealed class WatchlistQueueCoordinationGuardrailTest
         var artistLoopStart = hostedSource.IndexOf("foreach (var item in artistItems)", StringComparison.Ordinal);
         var artistLoopEnd = hostedSource.IndexOf("private async Task<WatchItemExecutionOutcome> TryProcessItemAsync", artistLoopStart, StringComparison.Ordinal);
         Assert.Contains(
-            "AdmitDueMissingTracksWhenQuotaReadyAsync",
+            "QueueQuotaReadyAdmission(stoppingToken)",
             hostedSource[artistLoopStart..artistLoopEnd],
             StringComparison.Ordinal);
     }
 
     [Fact]
-    public void HostedCycle_ProcessesTargetSyncJobsThroughSingleCoordinator()
+    public void HostedCycle_RecordsTargetSyncRequestsAndWorkerDrainsThem()
     {
         var hostedSource = ReadSource("DeezSpoTag.Web/Services/WatchlistRunCoordinator.cs");
         var postDownloadSource = ReadSource("DeezSpoTag.Web/Services/WatchlistPostDownloadSyncService.cs");
+        var workerSource = ReadSource("DeezSpoTag.Web/Services/WatchlistTargetSyncWorker.cs");
         var programSource = ReadSource("DeezSpoTag.Web/Program.cs");
 
         Assert.Contains("ProcessFinalizationWorkAsync", hostedSource, StringComparison.Ordinal);
-        Assert.Contains("ProcessTargetSyncWorkAsync", hostedSource, StringComparison.Ordinal);
+        // The coordinator records sync requests after reconciliation; it never drains them.
+        Assert.DoesNotContain("ProcessTargetSyncWorkAsync", hostedSource, StringComparison.Ordinal);
+        Assert.Contains("RequestTargetSyncAfterLibraryReconciliationAsync", hostedSource, StringComparison.Ordinal);
         Assert.Contains("WatchlistPostDownloadSyncService", hostedSource, StringComparison.Ordinal);
         Assert.Contains("AdmitDueMissingTracksFromLedgerAsync", hostedSource, StringComparison.Ordinal);
         Assert.DoesNotContain("MergeVisitAdmission", hostedSource, StringComparison.Ordinal);
@@ -221,14 +243,15 @@ public sealed class WatchlistQueueCoordinationGuardrailTest
         Assert.DoesNotContain("protected override async Task ExecuteAsync", postDownloadSource, StringComparison.Ordinal);
         Assert.DoesNotContain("while (!stoppingToken.IsCancellationRequested)", postDownloadSource, StringComparison.Ordinal);
         Assert.DoesNotContain("AddDeferredHostedService<DeezSpoTag.Web.Services.WatchlistPostDownloadSyncService>", programSource, StringComparison.Ordinal);
+        Assert.Contains("services.AddHostedService<DeezSpoTag.Web.Services.WatchlistTargetSyncWorker>()", programSource, StringComparison.Ordinal);
         Assert.DoesNotContain("No playlist sync targets configured", hostedSource, StringComparison.Ordinal);
         Assert.DoesNotContain("RunBudgetedTargetSyncAsync(", hostedSource, StringComparison.Ordinal);
         Assert.DoesNotContain("ResolvePreSweepDrainBudget(", hostedSource, StringComparison.Ordinal);
-        // The cycle-end drain is bounded by a fixed, named job count so cycle teardown always
-        // reaches its end. Jobs past the cap are never claimed, so they stay durably queued.
-        Assert.Contains("MaxDrainJobsPerCycle", hostedSource, StringComparison.Ordinal);
-        Assert.Contains("MaxDrainJobsPerCycle = 25", hostedSource, StringComparison.Ordinal);
-        Assert.Contains("DrainBounded", hostedSource, StringComparison.Ordinal);
+        // The independent worker is the single drainer, bounded by the job-count budget API:
+        // jobs past a cap are never claimed, so they stay durably queued for the next pass.
+        Assert.Contains("ProcessTargetSyncWorkAsync", workerSource, StringComparison.Ordinal);
+        Assert.Contains("TargetSyncBudget.DrainAll", workerSource, StringComparison.Ordinal);
+        Assert.DoesNotContain("DrainBounded", hostedSource, StringComparison.Ordinal);
         Assert.Contains("MaxJobs", postDownloadSource, StringComparison.Ordinal);
         Assert.DoesNotContain("RunResidualTargetSyncAsync", hostedSource, StringComparison.Ordinal);
         Assert.DoesNotContain("RunInterleavedPlaylistSliceAsync", hostedSource, StringComparison.Ordinal);
@@ -265,7 +288,8 @@ public sealed class WatchlistQueueCoordinationGuardrailTest
         Assert.DoesNotContain("HasActiveDownloadPipelineAsync", admissionSource, StringComparison.Ordinal);
         Assert.DoesNotContain("Task.WhenAll(jobs", postDownloadSource, StringComparison.Ordinal);
         Assert.Contains("TargetSyncAttemptDeadline", postDownloadSource, StringComparison.Ordinal);
-        Assert.Contains("CancelAfter(TargetSyncAttemptDeadline)", postDownloadSource, StringComparison.Ordinal);
+        Assert.Contains("RunBoundedAttemptAsync", postDownloadSource, StringComparison.Ordinal);
+        Assert.Contains("CancelAfter(deadline)", postDownloadSource, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -974,31 +998,32 @@ public sealed class WatchlistQueueCoordinationGuardrailTest
         var playlistProcess = cycleCore.IndexOf("await ProcessPlaylistWatchItemsAsync(", StringComparison.Ordinal);
         var artistDiscovery = cycleCore.IndexOf("await ProcessArtistWatchItemsAsync(", StringComparison.Ordinal);
         var finalAdmission = cycleCore.IndexOf(
-            "await reconciler.AdmitDueMissingTracksFromLedgerAsync(",
+            "await AdmitMissingTracksOnceAsync(",
             StringComparison.Ordinal);
 
         Assert.True(playlistProcess >= 0);
         Assert.True(artistDiscovery > playlistProcess);
         Assert.True(finalAdmission > artistDiscovery);
         Assert.DoesNotContain("AdmitArtistWatchMissingTracksFromLedgerAsync(", cycleCore, StringComparison.Ordinal);
-        Assert.Contains(
-            "await reconciler.AdmitDueMissingTracksWhenQuotaReadyAsync(",
+        Assert.DoesNotContain(
+            "AdmitDueMissingTracksWhenQuotaReadyAsync",
             coordinator,
             StringComparison.Ordinal);
+        Assert.Contains("QueueQuotaReadyAdmission(stoppingToken)", coordinator, StringComparison.Ordinal);
     }
 
     [Fact]
     public void LedgerAdmission_ReconcilesLiveQueueOwnershipBeforeOrdering()
     {
         // Stale 'queued' ledger rows must be validated against the live download queue before
-        // ordered admission reads the due rows, from both admission entry points.
+        // ordered admission reads the due rows, from the single admission path.
         var engine = ReadSource("DeezSpoTag.Web/Services/WatchlistEngine.cs");
         Assert.Contains(
             "private async Task<int> ReconcileLedgerOwnershipWithLiveQueueAsync(",
             engine,
             StringComparison.Ordinal);
         Assert.Equal(
-            3,
+            1,
             engine.Split("await ReconcileLedgerOwnershipWithLiveQueueAsync(cancellationToken);").Length - 1);
     }
 

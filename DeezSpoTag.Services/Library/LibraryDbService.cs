@@ -37,6 +37,8 @@ public sealed class LibraryDbService
     private const string BoomplayDeezerTrackMappingTable = "boomplay_deezer_track_mapping";
     private const string BoomplaySlugMappingTable = "boomplay_slug_mapping";
     private const string WatchlistHistoryTable = "watchlist_history";
+    private const string PlaylistWatchCheckRunTable = "playlist_watch_check_run";
+    private const string PlaylistWatchCheckTrackEventTable = "playlist_watch_check_track_event";
     private const string ArtistWatchlistTable = "artist_watchlist";
     private const string TrackAnalysisTable = "track_analysis";
     private const string LibraryTable = "library";
@@ -186,6 +188,14 @@ public sealed class LibraryDbService
             ["idx_watchlist_history_source_created"] = (WatchlistHistoryTable, "source, created_at", false)
             ,
             ["idx_watchlist_history_item_created"] = (WatchlistHistoryTable, "item_key, created_at", false)
+            ,
+            ["idx_watchlist_history_run_id"] = (WatchlistHistoryTable, "run_id", false)
+            ,
+            ["idx_playlist_watch_check_run_playlist_started"] = (PlaylistWatchCheckRunTable, "source, source_id, started_at_utc DESC, id DESC", false)
+            ,
+            ["idx_playlist_watch_check_run_started"] = (PlaylistWatchCheckRunTable, "started_at_utc DESC, id DESC", false)
+            ,
+            ["idx_playlist_watch_check_track_event_run_category"] = (PlaylistWatchCheckTrackEventTable, "run_id, category, id", false)
         };
     private readonly IConfiguration _configuration;
     private readonly ILogger<LibraryDbService> _logger;
@@ -733,10 +743,14 @@ CREATE TABLE IF NOT EXISTS playlist_watch_missing_track (
     queue_uuid TEXT,
     last_error TEXT,
     retry_after_utc TEXT,
+    identity_resolution_json TEXT,
+    identity_resolved_at_utc TEXT,
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     UNIQUE(source, source_id, track_source_id)
 );", cancellationToken);
+        await EnsureColumnAsync(connection, PlaylistWatchMissingTrackTable, "identity_resolution_json", TextType, cancellationToken);
+        await EnsureColumnAsync(connection, PlaylistWatchMissingTrackTable, "identity_resolved_at_utc", TextType, cancellationToken);
         await EnsureIndexAsync(connection, "idx_playlist_watch_missing_track_playlist", PlaylistWatchMissingTrackTable, "source, source_id, status, source_position", unique: false, cancellationToken);
         await EnsureIndexAsync(connection, "idx_playlist_watch_missing_track_due", PlaylistWatchMissingTrackTable, "status, retry_after_utc, source, source_id, source_position", unique: false, cancellationToken);
         await EnsureIndexAsync(connection, "idx_playlist_watch_missing_track_queue", PlaylistWatchMissingTrackTable, "queue_uuid, status", unique: false, cancellationToken);
@@ -809,6 +823,7 @@ CREATE TABLE IF NOT EXISTS watchlist_sync_job (
     final_file_paths_json TEXT,
     attempt_count INTEGER NOT NULL DEFAULT 0,
     status TEXT NOT NULL DEFAULT 'pending',
+    dirty INTEGER NOT NULL DEFAULT 0,
     lease_owner TEXT,
     lease_until_utc TEXT,
     next_attempt_utc TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -895,7 +910,9 @@ CREATE TABLE IF NOT EXISTS media_server_refresh_outbox (
         await EnsureColumnAsync(connection, "watchlist_sync_job", "queue_uuid", TextType, cancellationToken);
         await EnsureColumnAsync(connection, "watchlist_sync_job", "lease_owner", TextType, cancellationToken);
         await EnsureColumnAsync(connection, "watchlist_sync_job", "snapshot_id", TextType, cancellationToken);
+        await EnsureColumnAsync(connection, "watchlist_sync_job", "dirty", "INTEGER NOT NULL DEFAULT 0", cancellationToken);
         await MigrateWatchlistSyncJobsToPerTargetPlaylistScopeAsync(connection, cancellationToken);
+        await EnsureColumnAsync(connection, "watchlist_sync_job", "dirty", "INTEGER NOT NULL DEFAULT 0", cancellationToken);
         await DropIndexIfExistsAsync(connection, "idx_watchlist_sync_job_due", cancellationToken);
         await EnsureIndexAsync(connection, "idx_watchlist_sync_job_due", "watchlist_sync_job", "status, next_attempt_utc, lease_until_utc, id", unique: false, cancellationToken);
         await EnsureTableAsync(connection, @"
@@ -938,6 +955,9 @@ CREATE TABLE IF NOT EXISTS watchlist_scheduler_state (
     cycle_started_utc TEXT,
     cycle_completed_utc TEXT,
     next_cycle_utc TEXT,
+    last_cycle_track_changes INTEGER NOT NULL DEFAULT 0,
+    last_cycle_artwork_changes INTEGER NOT NULL DEFAULT 0,
+    last_cycle_platforms_json TEXT,
     zero_queue_streak INTEGER NOT NULL DEFAULT 0,
     updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );", cancellationToken);
@@ -946,6 +966,9 @@ CREATE TABLE IF NOT EXISTS watchlist_scheduler_state (
         await EnsureColumnAsync(connection, watchlistSchedulerStateTable, "cycle_started_utc", TextType, cancellationToken);
         await EnsureColumnAsync(connection, watchlistSchedulerStateTable, "cycle_completed_utc", TextType, cancellationToken);
         await EnsureColumnAsync(connection, watchlistSchedulerStateTable, "next_cycle_utc", TextType, cancellationToken);
+        await EnsureColumnAsync(connection, watchlistSchedulerStateTable, "last_cycle_track_changes", "INTEGER NOT NULL DEFAULT 0", cancellationToken);
+        await EnsureColumnAsync(connection, watchlistSchedulerStateTable, "last_cycle_artwork_changes", "INTEGER NOT NULL DEFAULT 0", cancellationToken);
+        await EnsureColumnAsync(connection, watchlistSchedulerStateTable, "last_cycle_platforms_json", TextType, cancellationToken);
         await EnsureTableAsync(connection, @"
 CREATE TABLE IF NOT EXISTS watchlist_source_circuit_state (
     watch_type TEXT NOT NULL,
@@ -1008,6 +1031,55 @@ CREATE TABLE IF NOT EXISTS watchlist_target_capability (
         await EnsureColumnAsync(connection, PlaylistWatchIgnoreTable, SourceIdColumn, TextType, cancellationToken);
         await EnsureColumnAsync(connection, WatchlistHistoryTable, SourceIdColumn, TextType, cancellationToken);
         await EnsureColumnAsync(connection, WatchlistHistoryTable, "item_key", TextType, cancellationToken);
+        await EnsureColumnAsync(connection, WatchlistHistoryTable, "run_id", BigIntType, cancellationToken);
+        await EnsureColumnAsync(connection, WatchlistHistoryTable, "display_name", TextType, cancellationToken);
+        await EnsureTableAsync(connection, @"
+CREATE TABLE IF NOT EXISTS playlist_watch_check_run (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    source TEXT NOT NULL,
+    source_id TEXT NOT NULL,
+    playlist_name TEXT NOT NULL,
+    watch_type TEXT NOT NULL DEFAULT 'playlist',
+    started_at_utc TEXT NOT NULL,
+    completed_at_utc TEXT,
+    status TEXT NOT NULL DEFAULT 'running',
+    message TEXT,
+    source_track_count INTEGER NOT NULL DEFAULT 0,
+    observed_track_count INTEGER NOT NULL DEFAULT 0,
+    already_local_count INTEGER NOT NULL DEFAULT 0,
+    selected_for_admission_count INTEGER NOT NULL DEFAULT 0,
+    queued_count INTEGER NOT NULL DEFAULT 0,
+    shared_queue_linked_count INTEGER NOT NULL DEFAULT 0,
+    blocked_count INTEGER NOT NULL DEFAULT 0,
+    unavailable_count INTEGER NOT NULL DEFAULT 0,
+    unmapped_count INTEGER NOT NULL DEFAULT 0,
+    failed_count INTEGER NOT NULL DEFAULT 0,
+    deferred_count INTEGER NOT NULL DEFAULT 0,
+    snapshot_id TEXT,
+    candidate_revision TEXT,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);", cancellationToken);
+        await EnsureTableAsync(connection, @"
+CREATE TABLE IF NOT EXISTS playlist_watch_check_track_event (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id BIGINT NOT NULL REFERENCES playlist_watch_check_run(id) ON DELETE CASCADE,
+    source TEXT NOT NULL,
+    source_id TEXT NOT NULL,
+    track_source_id TEXT NOT NULL,
+    title TEXT,
+    artist TEXT,
+    category TEXT NOT NULL,
+    reason TEXT,
+    source_position INTEGER,
+    created_at_utc TEXT NOT NULL,
+    UNIQUE(run_id, track_source_id, category)
+);", cancellationToken);
+        await EnsureIndexAsync(connection, "idx_watchlist_history_run_id", WatchlistHistoryTable, "run_id", unique: false, cancellationToken);
+        await EnsureIndexAsync(connection, "idx_playlist_watch_check_run_playlist_started", PlaylistWatchCheckRunTable, "source, source_id, started_at_utc DESC, id DESC", unique: false, cancellationToken);
+        await EnsureIndexAsync(connection, "idx_playlist_watch_check_run_started", PlaylistWatchCheckRunTable, "started_at_utc DESC, id DESC", unique: false, cancellationToken);
+        await EnsureIndexAsync(connection, "idx_playlist_watch_check_track_event_run_category", PlaylistWatchCheckTrackEventTable, "run_id, category, id", unique: false, cancellationToken);
+        await RepairPlaylistWatchCheckTrackEventOutcomesAsync(connection, cancellationToken);
         await EnsureTableAsync(connection, @"
 CREATE TABLE IF NOT EXISTS playlist_track_candidate_cache (
     source TEXT NOT NULL,
@@ -2153,13 +2225,16 @@ FROM artist_biography_cache;";
         CancellationToken cancellationToken)
     {
         await EnsureTableAsync(connection, @"
+UPDATE playlist_watch_missing_track
+SET status='queued', updated_at=CURRENT_TIMESTAMP
+WHERE lower(COALESCE(status, '')) = 'downloading';
 UPDATE playlist_watch_track
 SET status='completed', updated_at=strftime('%Y-%m-%d %H:%M:%f', 'now'), version = version + 1
 WHERE local_track_id IS NOT NULL
   AND lower(COALESCE(identity_status, '')) <> 'review'
   AND lower(COALESCE(status, '')) <> 'completed';
 DELETE FROM playlist_watch_missing_track
-WHERE lower(COALESCE(status, '')) NOT IN ('missing', 'failed', 'queued', 'downloading')
+WHERE lower(COALESCE(status, '')) NOT IN ('missing', 'failed', 'queued')
   AND EXISTS (
     SELECT 1
     FROM playlist_watch_track track
@@ -2222,7 +2297,7 @@ SELECT playlist_watch_track.source AS source,
        playlist_watch_track.track_source_id AS track_source_id,
        CASE
          WHEN lower(COALESCE(identity_status, '')) = 'review' THEN 'review'
-         WHEN lower(COALESCE(missing.status, '')) IN ('failed', 'missing')
+         WHEN lower(COALESCE(missing.status, '')) IN ('failed', 'missing', 'unmapped')
            THEN missing.status
          WHEN local_track_id IS NOT NULL
               AND COALESCE(progress.configured_target_count, 0) > 0
@@ -2549,6 +2624,84 @@ END;", connection))
         var sql = ResolveBackfillLegacySql(table, column, legacyColumn);
         await using var command = new SqliteCommand(sql, connection);
         await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    /// <summary>
+    /// Keeps only the latest outcome per track within a playlist check. Runs recorded
+    /// before queue outcomes superseded check-time outcomes could contain both, which
+    /// would count one track twice in the summary. Idempotent: after the repair the
+    /// duplicate probe matches nothing and the method returns without writing.
+    /// </summary>
+    private static async Task RepairPlaylistWatchCheckTrackEventOutcomesAsync(
+        SqliteConnection connection,
+        CancellationToken cancellationToken)
+    {
+        if (!await TableExistsAsync(connection, PlaylistWatchCheckTrackEventTable, cancellationToken))
+        {
+            return;
+        }
+
+        await using var probe = new SqliteCommand(@"
+SELECT EXISTS(
+    SELECT 1
+    FROM playlist_watch_check_track_event older
+    JOIN playlist_watch_check_track_event newer
+      ON newer.run_id = older.run_id
+     AND newer.track_source_id = older.track_source_id
+     AND newer.id > older.id);", connection);
+        var needsRepair = await probe.ExecuteScalarAsync(cancellationToken) is long value && value != 0;
+        if (!needsRepair)
+        {
+            return;
+        }
+
+        var categoryColumns = new[]
+        {
+            ("queued", "queued_count"),
+            ("shared_queue_linked", "shared_queue_linked_count"),
+            ("already_local", "already_local_count"),
+            ("selected_for_admission", "selected_for_admission_count"),
+            ("blocked", "blocked_count"),
+            ("unavailable", "unavailable_count"),
+            ("unmapped", "unmapped_count"),
+            ("failed", "failed_count"),
+            ("deferred", "deferred_count")
+        };
+        foreach (var (category, column) in categoryColumns)
+        {
+            var supersededCount = $@"
+(SELECT COUNT(*)
+ FROM playlist_watch_check_track_event e
+ WHERE e.run_id = playlist_watch_check_run.id
+   AND e.category = '{category}'
+   AND EXISTS (
+       SELECT 1 FROM playlist_watch_check_track_event newer
+       WHERE newer.run_id = e.run_id
+         AND newer.track_source_id = e.track_source_id
+         AND newer.id > e.id))";
+            await using var update = new SqliteCommand($@"
+UPDATE playlist_watch_check_run
+SET {column} = MAX({column} - {supersededCount}, 0)
+WHERE EXISTS (
+    SELECT 1 FROM playlist_watch_check_track_event e
+    WHERE e.run_id = playlist_watch_check_run.id
+      AND e.category = '{category}'
+      AND EXISTS (
+          SELECT 1 FROM playlist_watch_check_track_event newer
+          WHERE newer.run_id = e.run_id
+            AND newer.track_source_id = e.track_source_id
+            AND newer.id > e.id));", connection);
+            await update.ExecuteNonQueryAsync(cancellationToken);
+        }
+
+        await using var delete = new SqliteCommand(@"
+DELETE FROM playlist_watch_check_track_event
+WHERE EXISTS (
+    SELECT 1 FROM playlist_watch_check_track_event newer
+    WHERE newer.run_id = playlist_watch_check_track_event.run_id
+      AND newer.track_source_id = playlist_watch_check_track_event.track_source_id
+      AND newer.id > playlist_watch_check_track_event.id);", connection);
+        await delete.ExecuteNonQueryAsync(cancellationToken);
     }
 
     private static async Task BackfillWatchlistHistoryItemKeysAsync(

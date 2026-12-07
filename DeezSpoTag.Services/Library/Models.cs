@@ -838,7 +838,14 @@ public sealed record PlaylistWatchlistDto(
     int? MappingRetryCount = null,
     int? BlockedTrackCount = null,
     int? FailedTrackCount = null,
-    string? SnapshotStatus = null);
+    string? SnapshotStatus = null,
+    IReadOnlyList<string>? ConfiguredTargets = null,
+    IReadOnlyList<PlaylistWatchTargetSyncCountDto>? TargetSyncCounts = null,
+    long? DestinationFolderId = null,
+    DateTimeOffset? QueuedSinceUtc = null,
+    DateTimeOffset? ArtworkChangedUtc = null);
+
+public sealed record PlaylistWatchTargetSyncCountDto(string TargetService, int SyncedTrackCount);
 
 public sealed record PlaylistWatchIgnoredTrackDto(
     string Source,
@@ -950,7 +957,10 @@ public sealed record WatchlistSchedulerStateDto(
     DateTimeOffset? CycleStartedUtc,
     DateTimeOffset? CycleCompletedUtc,
     DateTimeOffset? NextCycleUtc,
-    DateTimeOffset UpdatedAt);
+    DateTimeOffset UpdatedAt,
+    int LastCycleTrackChanges = 0,
+    int LastCycleArtworkChanges = 0,
+    string? LastCyclePlatformsJson = null);
 
 public sealed record WatchlistSourceCircuitStateDto(
     string WatchType,
@@ -1121,7 +1131,11 @@ public sealed record PlaylistWatchMissingTrackDto(
     string? CandidateRevision,
     string? ProviderReadinessRevision,
     string? QueueUuid,
-    DateTimeOffset UpdatedAt);
+    DateTimeOffset UpdatedAt,
+    string? IdentityResolutionJson = null,
+    DateTimeOffset? IdentityResolvedAtUtc = null,
+    DateTimeOffset? RetryAfterUtc = null,
+    string? LastError = null);
 
 public sealed record PlaylistWatchDownloadClaimDto(
     string Source,
@@ -1156,7 +1170,8 @@ public sealed record WatchlistSyncJobStatusCounts(
     int RepairRequired = 0,
     int Blocked = 0,
     DateTimeOffset? OldestPendingUtc = null,
-    string? LastError = null);
+    string? LastError = null,
+    DateTimeOffset? LastSuccessUtc = null);
 
 public sealed record WatchlistFinalizationOutboxDto(
     long Id,
@@ -1172,17 +1187,16 @@ public sealed record WatchlistFinalizationOutboxDto(
     DateTimeOffset UpdatedAt);
 
 /// <summary>
-/// Finalization backlog disposition counts. <see cref="BlockingAdmission"/> is the admitted-work
-/// blocking count using the same current-watchlist-ownership scope as the coordinator gate, so
-/// diagnostics and the gate can never disagree.
+/// Finalization backlog disposition counts. Diagnostic only: finalization state
+/// never gates admission (admission is held by active downloading/enriching and
+/// paused watchlist downloads in the coordinator batch gate).
 /// </summary>
 public sealed record WatchlistFinalizationBacklogDto(
     int PendingRetry,
     int Processing,
     int Completed,
     int Blocked,
-    int Obsolete,
-    int BlockingAdmission)
+    int Obsolete)
 {
     public int Unresolved => PendingRetry + Processing;
 }
@@ -1281,7 +1295,9 @@ public sealed record WatchlistHistoryDto(
     string Status,
     string? ArtistName,
     DateTimeOffset CreatedAt,
-    string? ItemKey = null);
+    string? ItemKey = null,
+    long? RunId = null,
+    string? DisplayName = null);
 
 public sealed record WatchlistHistoryInsert(
     string Source,
@@ -1292,7 +1308,91 @@ public sealed record WatchlistHistoryInsert(
     int TrackCount,
     string Status,
     string? ArtistName,
-    string? ItemKey = null);
+    string? ItemKey = null,
+    long? RunId = null);
+
+public sealed record PlaylistWatchCheckRunDto(
+    long Id,
+    string Source,
+    string SourceId,
+    string PlaylistName,
+    string WatchType,
+    DateTimeOffset StartedAtUtc,
+    DateTimeOffset? CompletedAtUtc,
+    string Status,
+    string? Message,
+    int SourceTrackCount,
+    int ObservedTrackCount,
+    int AlreadyLocalCount,
+    int SelectedForAdmissionCount,
+    int QueuedCount,
+    int SharedQueueLinkedCount,
+    int BlockedCount,
+    int UnavailableCount,
+    int UnmappedCount,
+    int FailedCount,
+    int DeferredCount,
+    string? SnapshotId = null,
+    string? CandidateRevision = null);
+
+public sealed record PlaylistWatchCheckRunInsert(
+    string Source,
+    string SourceId,
+    string PlaylistName,
+    string WatchType,
+    string? SnapshotId = null,
+    string? CandidateRevision = null);
+
+public sealed record PlaylistWatchCheckRunCompletion(
+    string Status,
+    string? Message,
+    int SourceTrackCount,
+    int ObservedTrackCount,
+    int AlreadyLocalCount,
+    int SelectedForAdmissionCount,
+    int BlockedCount,
+    int UnavailableCount,
+    int UnmappedCount,
+    int FailedCount,
+    int DeferredCount,
+    string? SnapshotId = null,
+    string? CandidateRevision = null);
+
+public sealed record PlaylistWatchCheckTrackEventDto(
+    long Id,
+    long RunId,
+    string Source,
+    string SourceId,
+    string TrackSourceId,
+    string? Title,
+    string? Artist,
+    string Category,
+    string? Reason,
+    DateTimeOffset CreatedAtUtc,
+    int? SourcePosition = null);
+
+public sealed record PlaylistWatchCheckTrackEventInsert(
+    string TrackSourceId,
+    string? Title,
+    string? Artist,
+    string Category,
+    string? Reason = null,
+    int? SourcePosition = null);
+
+public sealed record PlaylistWatchTargetDeliveryDto(
+    string TargetService,
+    int SyncedCount,
+    int PendingCount);
+
+public sealed record PlaylistWatchCurrentDeliveryDto(
+    string Source,
+    string SourceId,
+    string PlaylistName,
+    int DownloadedOrLocalCount,
+    int QueuedCount,
+    int MissingCount,
+    int UnmappedCount,
+    IReadOnlyList<PlaylistWatchTargetDeliveryDto> Targets);
 
 public sealed record LocalArtistScanDto(string Name, string? ImagePath);
 

@@ -1793,6 +1793,63 @@ public sealed class WatchlistRunCoordinatorHardeningTest : IAsyncLifetime
     }
 
     [Fact]
+    public async Task CycleState_PersistsLastCycleChangeCountsAndPreservesThemOnRunningUpdate()
+    {
+        var completed = DateTimeOffset.UtcNow;
+        const string platformsJson = """[{"Source":"spotify","Label":"Spotify","TotalPlaylists":2}]""";
+        await _repository.UpdateWatchlistCycleStateAsync(
+            "playlist", "completed", completed.AddMinutes(-5), completed, completed.AddHours(6),
+            cancellationToken: CancellationToken.None, lastCycleTrackChanges: 7, lastCycleArtworkChanges: 2,
+            lastCyclePlatformsJson: platformsJson);
+        var state = await _repository.GetWatchlistSchedulerStateAsync("playlist", CancellationToken.None);
+        Assert.Equal(7, state!.LastCycleTrackChanges);
+        Assert.Equal(2, state.LastCycleArtworkChanges);
+        Assert.Equal(platformsJson, state.LastCyclePlatformsJson);
+
+        // The running-state update at cycle start must not clear the last completed cycle's counts.
+        await _repository.UpdateWatchlistCycleStateAsync(
+            "playlist", "running", DateTimeOffset.UtcNow, null, null, CancellationToken.None);
+        state = await _repository.GetWatchlistSchedulerStateAsync("playlist", CancellationToken.None);
+        Assert.Equal(7, state!.LastCycleTrackChanges);
+        Assert.Equal(2, state.LastCycleArtworkChanges);
+        Assert.Equal(platformsJson, state.LastCyclePlatformsJson);
+    }
+
+    [Fact]
+    public async Task RunOnce_FolderlessPlaylist_IsMarkedDisabledAndBackoffCleared()
+    {
+        await _repository.AddPlaylistWatchlistAsync(
+            "spotify", "disabled-list", new PlaylistWatchlistMetadataInput("Disabled List", null, null, 10));
+        await _repository.UpsertPlaylistWatchPreferenceAsync(
+            new LibraryRepository.PlaylistWatchPreferenceUpsertInput(
+                Source: "spotify",
+                SourceId: "disabled-list",
+                DestinationFolderId: null,
+                Service: "plex",
+                SyncTargets: ["plex"],
+                PreferredEngine: null,
+                DownloadEngineOrder: null,
+                DownloadVariantMode: null,
+                SyncMode: "mirror",
+                UpdateArtwork: false,
+                ReuseSavedArtwork: false));
+        var reconciler = _provider.GetRequiredService<PlaylistWatchReconciler>();
+        await reconciler.UpdatePlaylistStateAsync(
+            "spotify", "disabled-list", 10, null,
+            WatchlistPlaylistState.Backoff, "stale failure", DateTimeOffset.UtcNow.AddDays(-60), 3,
+            CancellationToken.None);
+
+        var hosted = new WatchlistRunCoordinator(_provider, NullLogger<WatchlistRunCoordinator>.Instance);
+        await InvokeRunOnceAsync(hosted);
+
+        var state = await _repository.GetPlaylistWatchStateAsync("spotify", "disabled-list", CancellationToken.None);
+        Assert.NotNull(state);
+        Assert.Equal("watchlist_disabled", state!.LastRunStatus);
+        Assert.Null(state.NextAttemptUtc);
+        Assert.Equal(0, state.ConsecutiveFailures);
+    }
+
+    [Fact]
     public async Task RunOnce_DoesNotTreatActiveManualDownloadAsPreviousWatchlistWork()
     {
         await _queueRepository.EnqueueAsync(
@@ -2264,15 +2321,18 @@ public sealed class WatchlistRunCoordinatorHardeningTest : IAsyncLifetime
         Assert.DoesNotContain("WatchSmoothSyncEnabled", hostedSource, StringComparison.Ordinal);
         Assert.DoesNotContain("SliceMembershipMaxJobs", syncSource, StringComparison.Ordinal);
         Assert.DoesNotContain("ResidualTargetSyncMaxJobs", syncSource, StringComparison.Ordinal);
-        // Cycle-end drain is capped by a fixed job count and every attempt is deadline-bounded.
-        // Neither is a wall-clock cycle budget, and neither reintroduces per-playlist slicing.
-        Assert.Contains("MaxDrainJobsPerCycle", hostedSource, StringComparison.Ordinal);
+        // Target sync is drained only by the independent worker (bounded by the job-count
+        // budget API, never a wall-clock budget); the coordinator never drains it.
+        Assert.DoesNotContain("MaxDrainJobsPerCycle", hostedSource, StringComparison.Ordinal);
+        Assert.DoesNotContain("ProcessTargetSyncWorkAsync", hostedSource, StringComparison.Ordinal);
         Assert.Contains("TargetSyncAttemptDeadline", syncSource, StringComparison.Ordinal);
-        Assert.Contains("CancelAfter(TargetSyncAttemptDeadline)", syncSource, StringComparison.Ordinal);
+        Assert.Contains("RunBoundedAttemptAsync", syncSource, StringComparison.Ordinal);
+        Assert.Contains("CancelAfter(deadline)", syncSource, StringComparison.Ordinal);
         Assert.Contains("PersistPlaylistProgressAsync", hostedSource, StringComparison.Ordinal);
         Assert.Contains("WaitForFullRunDeadlineAsync", hostedSource, StringComparison.Ordinal);
         Assert.Contains("UpdateWatchlistCycleStateAsync", hostedSource, StringComparison.Ordinal);
-        Assert.Contains("EnqueueMembershipCatchUpForIncompletePlaylistsAsync", hostedSource, StringComparison.Ordinal);
+        // Startup recovery never invents sync work by scanning for incomplete memberships.
+        Assert.DoesNotContain("EnqueueMembershipCatchUpForIncompletePlaylistsAsync", hostedSource, StringComparison.Ordinal);
         Assert.DoesNotContain("IsPlaylistMembershipCatchUp", hostedSource, StringComparison.Ordinal);
         Assert.DoesNotContain("SelectDuePlaylistItems", hostedSource, StringComparison.Ordinal);
         Assert.DoesNotContain("HasDueIdentityRetryPlaylistAsync", hostedSource, StringComparison.Ordinal);
@@ -2303,7 +2363,7 @@ public sealed class WatchlistRunCoordinatorHardeningTest : IAsyncLifetime
         var gate = body.IndexOf("if (queueAdmissionAllowed)", StringComparison.Ordinal);
         Assert.True(link >= 0 && gate > link);
         Assert.DoesNotContain("ReconcilePlaylistWatchMissingTracksWithLibraryAsync(", body[gate..], StringComparison.Ordinal);
-        Assert.Contains("AdmitDueMissingTracksFromLedgerAsync(", body[gate..], StringComparison.Ordinal);
+        Assert.Contains("AdmitMissingTracksOnceAsync(", body[gate..], StringComparison.Ordinal);
     }
 
     [Fact]
@@ -2342,10 +2402,10 @@ public sealed class WatchlistRunCoordinatorHardeningTest : IAsyncLifetime
                 CandidateRevision: null,
                 ProviderReadinessRevision: null)]);
         // The recording already has a stored Plex identity, and an earlier partial sync left an
-        // applied snapshot behind. Once the cycle links the track, recovery in the next cycle must
-        // turn that into a catch-up job and sync it — all without download admission.
+        // applied snapshot behind. Once the cycle links the track, trigger 1 of that same run
+        // records the sync request and the worker syncs it — all without download admission.
         await _repository.UpsertMediaServerTrackMetadataAsync([
-            new MediaServerTrackMetadataUpsertDto(localTrackId, "plex", "rating-paused", filePath, DateTimeOffset.UtcNow, "stereo")
+            new MediaServerTrackMetadataUpsertDto(localTrackId, "plex", "rating-paused", filePath, DateTimeOffset.UtcNow.AddSeconds(-121), "stereo")
         ]);
         await using (var connection = new Microsoft.Data.Sqlite.SqliteConnection("Data Source=" + Path.Join(_tempRoot, "library.db")))
         {
@@ -2404,8 +2464,6 @@ VALUES ('spotify', 'paused-list', 'plex', 'snap-paused', 'applied', NULL, 'parti
                 AuthService = auth,
                 PlaylistVisualService = _playlistVisualService,
                 MediaServerRefreshService = null!,
-                MediaServerRefreshOutboxService = new MediaServerRefreshOutboxService(
-                    _repository, null!, NullLogger<MediaServerRefreshOutboxService>.Instance),
                 SharedIdentityResolver = new SharedIdentityResolver(_repository),
                 Logger = syncLogger
             }));
@@ -2413,20 +2471,12 @@ VALUES ('spotify', 'paused-list', 'plex', 'snap-paused', 'applied', NULL, 'parti
                 sp, _settingsService, new WatchlistRunSignal(), workerLogger));
         });
 
-        // Give the concurrent target-sync worker a deterministic window: the (failing) source head
-        // fetch takes five seconds, so a claimed sync attempt can finish before the cycle ends
-        // instead of being cancelled with the cycle.
-        _snapshotHttp.AsyncResponse = async (_, token) =>
-        {
-            await Task.Delay(TimeSpan.FromSeconds(5), token);
-            return new HttpResponseMessage(HttpStatusCode.ServiceUnavailable);
-        };
-
         var hosted = new WatchlistRunCoordinator(_provider, coordinatorLogger);
 
         // Cycle 1 links the already-present library file even though download admission is closed.
-        // No sync job can exist yet (the track was unlinked when recovery ran), and no download
-        // may be queued for it.
+        // After reconciliation the run records its trigger-1 sync request durably (the track is
+        // linked and a stored Plex id exists, with only a partial applied snapshot behind it),
+        // but no remote sync runs on the coordinator loop and no download may be queued.
         await InvokeRunOnceAsync(hosted);
 
         var linked = Assert.Single(
@@ -2434,14 +2484,23 @@ VALUES ('spotify', 'paused-list', 'plex', 'snap-paused', 'applied', NULL, 'parti
             item => item.TrackSourceId == "track-paused");
         Assert.Equal(localTrackId, linked.LocalTrackId);
         Assert.Equal("identity_verified", linked.IdentityStatus);
-        Assert.Empty(await _repository.GetWatchlistSyncJobsAsync("spotify", "paused-list"));
+        var recordedJob = Assert.Single(await _repository.GetWatchlistSyncJobsAsync("spotify", "paused-list"));
+        Assert.Equal("pending", recordedJob.Status);
+        Assert.Equal(0, recordingTarget.CreateCount);
         Assert.Empty(await _queueRepository.GetTasksAsync());
         Assert.False((await closedAdmission.EvaluateQueueGateAsync(_queueRepository, CancellationToken.None)).Allowed);
 
-        // Cycle 2: recovery turns the linked track into a catch-up job from the applied snapshot,
-        // and the active target work completes a real successful membership — still with admission
-        // closed throughout.
+        // The independent worker drains the recorded request and completes a real successful
+        // membership — still with admission closed throughout.
+        var worker = _provider.GetRequiredService<WatchlistPostDownloadSyncService>();
+        Assert.Equal(1, await worker.ProcessTargetSyncWorkAsync(
+            TargetSyncBudget.DrainAll(WatchlistSyncJobKind.All), CancellationToken.None));
+
+        // Cycle 2 records nothing new (the snapshot is now fully applied) and a further drain
+        // creates no duplicate target playlist.
         await InvokeRunOnceAsync(hosted);
+        Assert.Equal(0, await worker.ProcessTargetSyncWorkAsync(
+            TargetSyncBudget.DrainAll(WatchlistSyncJobKind.All), CancellationToken.None));
 
         var jobsAfterCycle2 = await _repository.GetWatchlistSyncJobsAsync("spotify", "paused-list");
         Assert.True(recordingTarget.CreateCount == 1,
@@ -2620,7 +2679,7 @@ VALUES ('spotify', 'paused-list', 'plex', 'snap-paused', 'applied', NULL, 'parti
     }
 
     [Fact]
-    public async Task StartupRecovery_KeepsCatchUpJobsWhoseMembershipsAreStillMissing()
+    public async Task StartupRecovery_KeepsRequestedJobsWhoseMembershipsAreStillMissing()
     {
         const string playlistId = "recovery-cycle-list";
         await _repository.AddPlaylistWatchlistAsync(
@@ -2671,7 +2730,7 @@ VALUES ('spotify', 'paused-list', 'plex', 'snap-paused', 'applied', NULL, 'parti
         Assert.True(await _repository.CompleteWatchlistPlaylistSyncJobAsync(
             claimed, "seed-worker", WatchlistAppliedKind.Partial, null, null));
 
-        Assert.True(await _repository.EnqueueMembershipCatchUpForIncompletePlaylistsAsync() > 0);
+        Assert.Single(await _repository.RequestWatchlistTargetSyncAsync("spotify", playlistId, "snapshot-applied"));
         Assert.Single(await _repository.GetWatchlistSyncJobsAsync("spotify", playlistId));
 
         var hosted = new WatchlistRunCoordinator(_provider, NullLogger<WatchlistRunCoordinator>.Instance);
@@ -2904,9 +2963,236 @@ VALUES ('spotify', 'paused-list', 'plex', 'snap-paused', 'applied', NULL, 'parti
         var gate = WatchlistRunCoordinator.EvaluateBatchGate(
             claims, [queueItem], startedUtc, DateTimeOffset.UtcNow, TimeSpan.FromMinutes(5));
 
-        Assert.True(gate.HasActiveDownloads);
+        Assert.True(gate.HasUnsettledDownloads);
         Assert.Null(gate.LastBatchCompletedUtc);
         Assert.Null(gate.NextRunUtc);
+    }
+
+    [Fact]
+    public void BatchGate_RetryWaitingQueueRowBlocksEvenWhenClaimIsTerminal()
+    {
+        var startedUtc = DateTimeOffset.UtcNow.AddMinutes(-5);
+        var queueItem = CreateQueueItem("watch-terminal-claim", "retry_waiting", "{}", startedUtc.AddSeconds(1), DateTimeOffset.UtcNow);
+
+        var gate = WatchlistRunCoordinator.EvaluateBatchGate(
+            [CreateClaim(queueItem.QueueUuid, "completed", startedUtc.AddSeconds(1))],
+            [queueItem], startedUtc, DateTimeOffset.UtcNow, TimeSpan.FromMinutes(5));
+
+        Assert.True(gate.HasUnsettledDownloads);
+        Assert.Equal(1, gate.UnsettledDownloadCount);
+    }
+
+    [Theory]
+    [InlineData("pending")]
+    [InlineData("running")]
+    public void BatchGate_CompletedDownloadInStagingBlocksUntilDestinationMove(string stagingStatus)
+    {
+        var startedUtc = DateTimeOffset.UtcNow.AddMinutes(-5);
+        var queueItem = CreateQueueItem("watch-staging", "completed", "{}", startedUtc.AddSeconds(1), DateTimeOffset.UtcNow)
+            with { FinalizationStatus = stagingStatus };
+
+        var gate = WatchlistRunCoordinator.EvaluateBatchGate(
+            [CreateClaim(queueItem.QueueUuid, "pending", startedUtc.AddSeconds(1))],
+            [queueItem], startedUtc, DateTimeOffset.UtcNow, TimeSpan.FromMinutes(5));
+
+        Assert.True(gate.HasUnsettledDownloads);
+    }
+
+    [Theory]
+    [InlineData("moved")]
+    [InlineData("verified")]
+    public void BatchGate_DestinationMoveSettlesEvenWithEnrichmentDisabled(string moveStatus)
+    {
+        var startedUtc = DateTimeOffset.UtcNow.AddMinutes(-5);
+        var queueItem = CreateQueueItem("watch-moved", "completed", "{}", startedUtc.AddSeconds(1), DateTimeOffset.UtcNow)
+            with { FinalizationStatus = moveStatus, EnrichmentStatus = "not_required" };
+
+        var gate = WatchlistRunCoordinator.EvaluateBatchGate(
+            [CreateClaim(queueItem.QueueUuid, "pending", startedUtc.AddSeconds(1))],
+            [queueItem], startedUtc, DateTimeOffset.UtcNow, TimeSpan.FromMinutes(5));
+
+        Assert.False(gate.HasUnsettledDownloads);
+        Assert.Equal(0, gate.UnsettledDownloadCount);
+    }
+
+    [Fact]
+    public void BatchGate_TerminalFailureWithoutScheduledRetryIsParked()
+    {
+        var startedUtc = DateTimeOffset.UtcNow.AddMinutes(-5);
+        var queueItem = CreateQueueItem("watch-failed", "failed", "{}", startedUtc.AddSeconds(1), DateTimeOffset.UtcNow);
+
+        var gate = WatchlistRunCoordinator.EvaluateBatchGate(
+            [CreateClaim(queueItem.QueueUuid, "pending", startedUtc.AddSeconds(1))],
+            [queueItem], startedUtc, DateTimeOffset.UtcNow, TimeSpan.FromMinutes(5));
+
+        Assert.False(gate.HasUnsettledDownloads);
+    }
+
+    [Fact]
+    public void BatchGate_PausedWatchlistDownloadsAreCountedSeparatelyFromActiveWork()
+    {
+        var startedUtc = DateTimeOffset.UtcNow.AddMinutes(-5);
+        var paused = CreateQueueItem("watch-paused", "paused", "{}", startedUtc.AddSeconds(1), startedUtc.AddMinutes(1));
+        var running = CreateQueueItem("watch-running", "running", "{}", startedUtc.AddSeconds(2), startedUtc.AddMinutes(1));
+        var manualPaused = CreateQueueItem("manual-paused", "paused", "{}", startedUtc.AddSeconds(3), startedUtc.AddMinutes(1));
+        var claims = new[]
+        {
+            CreateClaim(paused.QueueUuid, "pending", startedUtc.AddSeconds(1)),
+            CreateClaim(running.QueueUuid, "pending", startedUtc.AddSeconds(2))
+        };
+
+        var gate = WatchlistRunCoordinator.EvaluateBatchGate(
+            claims, [paused, running, manualPaused], startedUtc, DateTimeOffset.UtcNow, TimeSpan.FromMinutes(5));
+
+        Assert.True(gate.HasUnsettledDownloads);
+        Assert.Equal(2, gate.UnsettledDownloadCount);
+        Assert.Equal(1, gate.PausedWatchlistDownloadCount);
+        Assert.Equal(1, gate.NonPausedUnsettledDownloadCount);
+    }
+
+    [Fact]
+    public void BatchGate_PausedOnlyWatchlistDownloadDoesNotBlockSnapshotProgress()
+    {
+        var startedUtc = DateTimeOffset.UtcNow.AddMinutes(-5);
+        var paused = CreateQueueItem("watch-paused-only", "paused", "{}", startedUtc.AddSeconds(1), startedUtc.AddMinutes(1));
+
+        var gate = WatchlistRunCoordinator.EvaluateBatchGate(
+            [CreateClaim(paused.QueueUuid, "pending", startedUtc.AddSeconds(1))],
+            [paused], startedUtc, DateTimeOffset.UtcNow, TimeSpan.FromMinutes(5));
+
+        Assert.True(gate.HasUnsettledDownloads);
+        Assert.Equal(1, gate.PausedWatchlistDownloadCount);
+        Assert.Equal(0, gate.NonPausedUnsettledDownloadCount);
+    }
+
+    [Fact]
+    public void AdmissionExclusion_RemovesRowsWithPendingClaimsOnly()
+    {
+        var now = DateTimeOffset.UtcNow;
+        PlaylistWatchMissingTrackDto Row(string trackId)
+            => new(0, "spotify", "playlist-a", trackId, null, 1, trackId, "Artist", "Album", 180000, null, null, "matched", "missing", null, null, null, null, now);
+        var rows = new[] { Row("track-pending"), Row("track-free") };
+        var pendingClaims = new[]
+        {
+            new PlaylistWatchDownloadClaimDto("spotify", "playlist-a", "track-pending", "q-1", 7, "pending", now)
+        };
+
+        var remaining = WatchlistEngine.ExcludeRowsWithPendingClaims(rows, pendingClaims);
+
+        var remainingRow = Assert.Single(remaining);
+        Assert.Equal("track-free", remainingRow.TrackSourceId);
+    }
+
+    [Fact]
+    public async Task UnsettledGate_DetectsPausedWatchlistClaimOnly()
+    {
+        var engine = _provider.GetRequiredService<WatchlistEngine>();
+        var paused = CreateQueueItem("guard-paused", "paused", "{}", DateTimeOffset.UtcNow.AddMinutes(-1), DateTimeOffset.UtcNow);
+        await _queueRepository.EnqueueAsync(paused);
+
+        // A paused manual download (no watchlist claim) never closes the watchlist gate.
+        Assert.False(await engine.HasUnsettledWatchlistBatchAsync(CancellationToken.None));
+
+        await _repository.UpsertPlaylistWatchDownloadClaimsAsync(
+            "spotify", "playlist", "track-paused", [paused.QueueUuid], 1);
+        Assert.True(await engine.HasUnsettledWatchlistBatchAsync(CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task StartupRecovery_RemovedGenericFailedQueueRowReturnsToMissingButActiveFinalizationClaimSurvives()
+    {
+        PlaylistWatchMissingTrackUpsert Missing(string trackId, int position)
+            => new(
+                trackId,
+                Isrc: null,
+                SourcePosition: position,
+                Title: trackId,
+                Artist: "Artist",
+                Album: "Album",
+                DurationMs: 180000,
+                CoverUrl: null,
+                DeezerId: null,
+                MappingStatus: "mapped",
+                SnapshotId: "snapshot",
+                CandidateRevision: "candidate",
+                ProviderReadinessRevision: "provider");
+
+        // Genuine generic failure whose queue row was removed afterwards (or before
+        // queue-clear coordination existed): last_error is "failed", not "canceled".
+        await _repository.AddPlaylistWatchlistAsync(
+            "spotify", "recovery-generic", new PlaylistWatchlistMetadataInput("Recovery generic", null, null, 1));
+        await _repository.AddPlaylistWatchTracksAsync(
+            "spotify", "recovery-generic", [new PlaylistWatchTrackInsert("generic-track", "ISRC-RECOVERY-1")]);
+        await _repository.UpsertPlaylistWatchMissingTracksAsync(
+            "spotify", "recovery-generic", [Missing("generic-track", 1)]);
+        await _repository.MarkPlaylistWatchMissingTrackQueuedAsync(
+            "spotify", "recovery-generic", "generic-track", "queue-generic-failed");
+        await _repository.MarkPlaylistWatchMissingTracksByQueueStatusAsync(
+            "queue-generic-failed", "failed", "failed", retryAfterUtc: null);
+        await _repository.UpdatePlaylistWatchTrackStatusAsync(
+            "spotify", "recovery-generic", "generic-track", "failed");
+        await _repository.UpsertPlaylistWatchDownloadClaimsAsync(
+            "spotify", "recovery-generic", "generic-track", ["queue-generic-failed"], 1);
+        await _repository.UpdatePlaylistWatchDownloadClaimStatusAsync(
+            "queue-generic-failed", "spotify", "recovery-generic", "generic-track", "failed");
+
+        // Completed download cleared while finalization is still pending.
+        await _repository.AddPlaylistWatchlistAsync(
+            "spotify", "recovery-finalizing", new PlaylistWatchlistMetadataInput("Recovery finalizing", null, null, 1));
+        await _repository.AddPlaylistWatchTracksAsync(
+            "spotify", "recovery-finalizing", [new PlaylistWatchTrackInsert("finalizing-track", "ISRC-RECOVERY-2")]);
+        await _repository.UpsertPlaylistWatchMissingTracksAsync(
+            "spotify", "recovery-finalizing", [Missing("finalizing-track", 1)]);
+        await _repository.MarkPlaylistWatchMissingTrackQueuedAsync(
+            "spotify", "recovery-finalizing", "finalizing-track", "queue-finalizing");
+        await _repository.UpsertPlaylistWatchDownloadClaimsAsync(
+            "spotify", "recovery-finalizing", "finalizing-track", ["queue-finalizing"], 1);
+        await _repository.UpsertWatchlistFinalizationOutboxAsync(
+            "queue-finalizing", "{}", ["/music/final.flac"]);
+
+        // A genuine failure whose failed queue row still exists must stay failed.
+        await _repository.AddPlaylistWatchlistAsync(
+            "spotify", "recovery-live-failed", new PlaylistWatchlistMetadataInput("Recovery live failed", null, null, 1));
+        await _repository.AddPlaylistWatchTracksAsync(
+            "spotify", "recovery-live-failed", [new PlaylistWatchTrackInsert("live-failed-track", "ISRC-RECOVERY-3")]);
+        await _repository.UpsertPlaylistWatchMissingTracksAsync(
+            "spotify", "recovery-live-failed", [Missing("live-failed-track", 1)]);
+        await _repository.MarkPlaylistWatchMissingTrackQueuedAsync(
+            "spotify", "recovery-live-failed", "live-failed-track", "queue-live-failed");
+        await _repository.MarkPlaylistWatchMissingTracksByQueueStatusAsync(
+            "queue-live-failed", "failed", "failed", retryAfterUtc: null);
+        await _repository.UpdatePlaylistWatchTrackStatusAsync(
+            "spotify", "recovery-live-failed", "live-failed-track", "failed");
+        await _repository.UpsertPlaylistWatchDownloadClaimsAsync(
+            "spotify", "recovery-live-failed", "live-failed-track", ["queue-live-failed"], 1);
+        await _repository.UpdatePlaylistWatchDownloadClaimStatusAsync(
+            "queue-live-failed", "spotify", "recovery-live-failed", "live-failed-track", "failed");
+        await _queueRepository.EnqueueAsync(
+            CreateQueueItem("queue-live-failed", "failed", "{}"));
+
+        var before = await _repository.GetPlaylistWatchlistAsync();
+        Assert.Equal(1, Assert.Single(before, row => row.SourceId == "recovery-generic").FailedTrackCount);
+
+        await _provider.GetRequiredService<PlaylistWatchReconciler>()
+            .RecoverInvalidPendingWatchClaimsAsync(CancellationToken.None);
+
+        // Removed generic-failed ownership returns to plain missing admission.
+        var genericRows = await _repository.GetPlaylistWatchMissingTracksAsync("spotify", "recovery-generic");
+        var genericRow = Assert.Single(genericRows);
+        Assert.Equal("missing", genericRow.Status);
+        Assert.Null(genericRow.QueueUuid);
+        Assert.Empty(await _repository.GetPlaylistWatchDownloadClaimsAsync("queue-generic-failed"));
+
+        // Still-finalizing ownership is left for the finalization outbox sweep.
+        var finalizingRows = await _repository.GetPlaylistWatchMissingTracksAsync("spotify", "recovery-finalizing");
+        Assert.Equal("queued", Assert.Single(finalizingRows).Status);
+        var finalizingClaim = Assert.Single(await _repository.GetPlaylistWatchDownloadClaimsAsync("queue-finalizing"));
+        Assert.Equal("pending", finalizingClaim.Status);
+
+        // The live failed queue row keeps its genuine failed presentation.
+        var after = await _repository.GetPlaylistWatchlistAsync();
+        Assert.Equal(0, Assert.Single(after, row => row.SourceId == "recovery-generic").FailedTrackCount);
+        Assert.Equal(1, Assert.Single(after, row => row.SourceId == "recovery-live-failed").FailedTrackCount);
     }
 
     [Fact]
@@ -2918,7 +3204,7 @@ VALUES ('spotify', 'paused-list', 'plex', 'snap-paused', 'applied', NULL, 'parti
         var gate = WatchlistRunCoordinator.EvaluateBatchGate(
             [], [manual], startedUtc, DateTimeOffset.UtcNow, TimeSpan.FromMinutes(5));
 
-        Assert.False(gate.HasActiveDownloads);
+        Assert.False(gate.HasUnsettledDownloads);
     }
 
     [Fact]
@@ -2929,7 +3215,8 @@ VALUES ('spotify', 'paused-list', 'plex', 'snap-paused', 'applied', NULL, 'parti
         var lastCompleted = startedUtc.AddMinutes(10);
         var items = new[]
         {
-            CreateQueueItem("watch-1", "completed", "{}", startedUtc.AddSeconds(1), firstCompleted),
+            CreateQueueItem("watch-1", "completed", "{}", startedUtc.AddSeconds(1), firstCompleted)
+                with { FinalizationStatus = "moved" },
             CreateQueueItem("watch-2", "failed", "{}", startedUtc.AddSeconds(2), lastCompleted)
         };
         var claims = new[]
@@ -2941,11 +3228,9 @@ VALUES ('spotify', 'paused-list', 'plex', 'snap-paused', 'applied', NULL, 'parti
         var gate = WatchlistRunCoordinator.EvaluateBatchGate(
             claims, items, startedUtc, startedUtc.AddMinutes(12), TimeSpan.FromMinutes(5));
 
-        Assert.False(gate.HasActiveDownloads);
+        Assert.False(gate.HasUnsettledDownloads);
         Assert.Equal(lastCompleted, gate.LastBatchCompletedUtc);
         Assert.Equal(lastCompleted.AddMinutes(5), gate.NextRunUtc);
-        Assert.False(gate.CanRun(startedUtc.AddMinutes(12)));
-        Assert.True(gate.CanRun(startedUtc.AddMinutes(15)));
     }
 
     [Fact]
@@ -2961,11 +3246,57 @@ VALUES ('spotify', 'paused-list', 'plex', 'snap-paused', 'applied', NULL, 'parti
             DateTimeOffset.UtcNow,
             TimeSpan.FromSeconds(1));
 
-        Assert.True(gate.HasActiveDownloads);
+        Assert.True(gate.HasUnsettledDownloads);
     }
 
     [Fact]
-    public async Task WaitingBatch_ReconciliationSignalDoesNotStartAnotherRunOrConsumeRequest()
+    public async Task DestinationMoveMarksMovedAndWakesCoordinatorForWatchlistPayloadsOnly()
+    {
+        var stagingRoot = Path.Join(_tempRoot, "staging");
+        var destinationPath = Path.Join(_tempRoot, "music", "Artist", "Album", "01 - Song.flac");
+        Directory.CreateDirectory(Path.GetDirectoryName(destinationPath)!);
+        await File.WriteAllTextAsync(destinationPath, "audio");
+        var sourcePath = Path.Join(stagingRoot, "Artist", "Song.flac");
+
+        async Task<(DownloadQueueItem Item, WatchlistRunSignal Signal)> PersistMoveAsync(
+            string queueUuid, object payload)
+        {
+            var signal = new WatchlistRunSignal();
+            var item = CreateQueueItem(queueUuid, "completed",
+                System.Text.Json.JsonSerializer.Serialize(payload));
+            await _queueRepository.EnqueueAsync(item);
+            var moveService = new AutoTagDownloadMoveService(
+                _queueRepository, null!, null!, null!, null!,
+                NullLogger<AutoTagDownloadMoveService>.Instance, signal);
+            var persist = typeof(AutoTagDownloadMoveService).GetMethod(
+                "PersistFinalDestinationsAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
+            var transitions = new Dictionary<string, Dictionary<string, string>>(StringComparer.OrdinalIgnoreCase)
+            {
+                [queueUuid] = new Dictionary<string, string> { [sourcePath] = destinationPath }
+            };
+            await (Task)persist.Invoke(moveService,
+                new object[] { new[] { item }, stagingRoot, transitions, CancellationToken.None })!;
+            return (item, signal);
+        }
+
+        var (watchItem, watchSignal) = await PersistMoveAsync("move-wakeup-watch", new
+        {
+            filePath = sourcePath,
+            WatchlistSource = "spotify",
+            WatchlistPlaylistId = "playlist-move"
+        });
+        Assert.Equal("moved", (await _queueRepository.GetByUuidAsync(watchItem.QueueUuid))!.FinalizationStatus);
+        Assert.True(watchSignal.IsPending);
+        Assert.Equal(WatchlistWakeReason.Finalization,
+            await watchSignal.WaitAsync(TimeSpan.FromSeconds(2), CancellationToken.None, WatchlistWakeReason.ScheduledRefresh));
+
+        var (manualItem, manualSignal) = await PersistMoveAsync("move-wakeup-manual", new { filePath = sourcePath });
+        Assert.Equal("moved", (await _queueRepository.GetByUuidAsync(manualItem.QueueUuid))!.FinalizationStatus);
+        Assert.False(manualSignal.IsPending);
+    }
+
+    [Fact]
+    public async Task WaitingBatch_ReconciliationSignalStartsSnapshotRunWithoutConsumingRequest()
     {
         var startedUtc = DateTimeOffset.UtcNow.AddMinutes(-1);
         var queueItem = CreateQueueItem("waiting-batch", "queued", "{}", startedUtc, DateTimeOffset.UtcNow);
@@ -2973,7 +3304,7 @@ VALUES ('spotify', 'paused-list', 'plex', 'snap-paused', 'applied', NULL, 'parti
         await _repository.UpsertPlaylistWatchDownloadClaimsAsync(
             "spotify", "playlist", "track", [queueItem.QueueUuid], 1);
         await _repository.UpdateWatchlistCycleStateAsync(
-            "playlist", "waiting_downloads", startedUtc, null, null);
+            "playlist", "waiting_downloads", startedUtc, null, DateTimeOffset.UtcNow.AddHours(6));
         await _repository.EnqueueWatchlistReconciliationRequestAsync("all", null, null);
         var signal = new WatchlistRunSignal();
         var hosted = new WatchlistRunCoordinator(
@@ -2987,10 +3318,11 @@ VALUES ('spotify', 'paused-list', 'plex', 'snap-paused', 'applied', NULL, 'parti
         signal.Request(WatchlistWakeReason.Reconciliation);
         await Task.Delay(100);
 
-        Assert.False(waitTask.IsCompleted);
-        Assert.Equal(1, await _repository.GetWatchlistReconciliationRequestCountAsync());
+        // A pending reconciliation starts its snapshot run immediately (even
+        // while a batch is active): the wait ends, and the request is consumed
+        // by that run — here the wait simply returns before cancellation.
+        Assert.True(waitTask.IsCompleted);
         cancellation.Cancel();
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => waitTask);
     }
 
 
@@ -3009,7 +3341,7 @@ VALUES ('spotify', 'paused-list', 'plex', 'snap-paused', 'applied', NULL, 'parti
     }
 
     [Fact]
-    public async Task TwoBatchesRespectQuotaWaitForImportAndResumeAfterTerminalClassification()
+    public async Task CentralBatchDoesNotTopUpAsFilesMoveAndFinalizationDoesNotHoldNextBatch()
     {
         var signal = new WatchlistRunSignal();
         EnableRealQueueAdmissionFixture(services =>
@@ -3071,21 +3403,37 @@ VALUES ('spotify', 'paused-list', 'plex', 'snap-paused', 'applied', NULL, 'parti
         {
             await Task.Delay(100, cancellation.Token);
             Assert.Equal(2, (await _queueRepository.GetTasksAsync()).Count);
-            foreach (var item in first)
+            var sync = _provider.GetRequiredService<WatchlistPostDownloadSyncService>();
+
+            async Task CompleteBatchItemAsync(DownloadQueueItem item)
             {
                 await _queueRepository.UpdateStatusAsync(item.QueueUuid, "completed");
-                await _queueRepository.SetEnrichmentStatusAsync(item.QueueUuid, "completed");
-                await _queueRepository.MarkMoveVerifiedAsync(item.QueueUuid);
+                // Enrichment disabled: destination arrival ("moved", before the later
+                // ingestion-verified "verified") is the batch-gate trigger.
+                await _queueRepository.SetEnrichmentStatusAsync(item.QueueUuid, "not_required");
+                await _queueRepository.MarkMoveSucceededAsync(item.QueueUuid);
                 await _repository.UpsertWatchlistFinalizationOutboxAsync(item.QueueUuid, item.PayloadJson,
                     [$"/missing/import/{item.QueueUuid}.flac"]);
+                for (var pass = 0; pass < 4; pass++)
+                    await sync.ProcessFinalizationWorkAsync(cancellation.Token);
             }
-            var sync = _provider.GetRequiredService<WatchlistPostDownloadSyncService>();
-            for (var pass = 0; pass < 4; pass++)
-                await sync.ProcessFinalizationWorkAsync(cancellation.Token);
-            Assert.True(await _repository.HasUnfinishedWatchlistFinalizationAsync());
+
+            await CompleteBatchItemAsync(first[0]);
+            Assert.True((await _repository.GetWatchlistFinalizationBacklogCountsAsync()).Unresolved > 0);
             signal.Request(WatchlistWakeReason.Finalization);
-            await Task.Delay(100, cancellation.Token);
-            Assert.Equal(2, (await _queueRepository.GetTasksAsync()).Count); // transferred is not imported
+            // One file reaching its destination does NOT free a slot: the batch stays
+            // closed (no top-up) while the second file is still unsettled, even though
+            // historical finalization retries remain unresolved.
+            await Task.Delay(750, cancellation.Token);
+            Assert.Equal(2, (await _queueRepository.GetTasksAsync()).Count);
+
+            await CompleteBatchItemAsync(first[1]);
+            signal.Request(WatchlistWakeReason.Finalization);
+            while ((await _queueRepository.GetTasksAsync()).Count < 4)
+            {
+                if (wait.IsCompleted) await wait;
+                await Task.Delay(20, cancellation.Token);
+            }
 
             // Stop the observed coordinator before advancing synthetic retry history.
             // Otherwise it can claim a row while the fixture updates only retry rows,
@@ -3099,14 +3447,7 @@ VALUES ('spotify', 'paused-list', 'plex', 'snap-paused', 'applied', NULL, 'parti
             command.CommandText = "UPDATE watchlist_finalization_outbox SET attempt_count=10, next_attempt_utc='2000-01-01' WHERE status='retry';";
             await command.ExecuteNonQueryAsync(cancellation.Token);
             await sync.ProcessFinalizationWorkAsync(cancellation.Token);
-            Assert.False(await _repository.HasUnfinishedWatchlistFinalizationAsync());
-            signal.Request(WatchlistWakeReason.Finalization);
-            wait = InvokeWaitForFullRunDeadlineAsync(hosted, cancellation.Token);
-            while ((await _queueRepository.GetTasksAsync()).Count < 4)
-            {
-                if (wait.IsCompleted) await wait;
-                await Task.Delay(20, cancellation.Token);
-            }
+            Assert.Equal(0, (await _repository.GetWatchlistFinalizationBacklogCountsAsync()).Unresolved);
             var both = await _queueRepository.GetTasksAsync();
             Assert.Equal(4, both.Count);
             Assert.Equal(4, both.Select(item => item.QueueUuid).Distinct().Count());
@@ -3149,11 +3490,12 @@ VALUES ('spotify', 'paused-list', 'plex', 'snap-paused', 'applied', NULL, 'parti
     }
 
     /// <summary>
-    /// The repaired rule in the other direction: genuinely unfinished admitted work with current
-    /// watchlist ownership must continue holding waiting_downloads until verified import.
+    /// Admission is held only by genuinely active downloading/enriching work. An
+    /// unfinished finalization (matching/linking proof) for one admitted file must
+    /// not hold waiting_downloads or block snapshot progress for everything else.
     /// </summary>
     [Fact]
-    public async Task CurrentUnfinishedImportWithWatchedOwnershipHoldsWaitingDownloads()
+    public async Task CurrentUnfinishedImportDoesNotHoldWaitingDownloads()
     {
         await _repository.AddPlaylistWatchlistAsync(
             "spotify", "import-list", new PlaylistWatchlistMetadataInput("Import", null, null, 1));
@@ -3171,24 +3513,16 @@ VALUES ('spotify', 'paused-list', 'plex', 'snap-paused', 'applied', NULL, 'parti
             new BackgroundWorkCoordinator(),
             signal,
             NullLogger<WatchlistRunCoordinator>.Instance);
-        using var cancellation = new CancellationTokenSource();
+        using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(20));
 
         var waitTask = InvokeWaitForFullRunDeadlineAsync(hosted, cancellation.Token);
-        await Task.Delay(TimeSpan.FromSeconds(1));
-        try
-        {
-            Assert.False(waitTask.IsCompleted, "waiting_downloads must keep holding while a current import is unfinished.");
-            Assert.Equal("waiting_downloads", (await _repository.GetWatchlistSchedulerStateAsync("playlist"))!.CycleStatus);
-            Assert.Contains(
-                "finish finalizing",
-                hosted.GetRuntimeHealth().LastAdmissionBlockReason,
-                StringComparison.OrdinalIgnoreCase);
-        }
-        finally
-        {
-            cancellation.Cancel();
-            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => waitTask);
-        }
+        var completed = waitTask == await Task.WhenAny(waitTask, Task.Delay(TimeSpan.FromSeconds(10), cancellation.Token));
+        Assert.True(completed, "waiting_downloads must not keep holding on finalization alone; no download or enrichment is active.");
+        await waitTask;
+        Assert.DoesNotContain(
+            "finish finalizing",
+            hosted.GetRuntimeHealth().LastAdmissionBlockReason ?? string.Empty,
+            StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]

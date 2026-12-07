@@ -38,22 +38,6 @@ public sealed class WatchlistQueueAdmissionServiceTest
         Assert.False(WatchlistEngine.HasDownloadDestination(preference));
     }
 
-    [Theory]
-    [InlineData(19, 20, false)]
-    [InlineData(20, 20, true)]
-    [InlineData(9, 10, false)]
-    [InlineData(10, 10, true)]
-    [InlineData(20, 0, false)]
-    public void QuotaAwareAdmission_TriggersOnlyWhenEligibleRowsFillRemainingQuota(
-        int eligibleRows,
-        int remainingQuota,
-        bool expected)
-    {
-        Assert.Equal(
-            expected,
-            WatchlistQueueAdmissionService.ShouldAdmitBeforeRunEnd(eligibleRows, remainingQuota));
-    }
-
     [Fact]
     public void SelectAdmissionBatch_WaitsUntilQuotaIsFilled()
     {
@@ -113,6 +97,113 @@ public sealed class WatchlistQueueAdmissionServiceTest
     }
 
     [Fact]
+    public void SelectAdmissionBatch_CompletesInterleavedAlbumWithoutSplittingIt()
+    {
+        var rows = CreateMissingRows(
+            ("playlist-a", "album-1", 1, "Same Album"),
+            ("playlist-a", "other-1", 2, "Other Album"),
+            ("playlist-a", "album-2", 3, "Same Album"),
+            ("playlist-a", "album-3", 4, "Same Album"));
+
+        var selected = WatchlistEngine.SelectAdmissionBatch(rows, remainingQuota: 2, allowBelowQuota: false);
+
+        Assert.Equal(["album-1", "album-2", "album-3"], selected.Select(static row => row.TrackSourceId));
+    }
+
+    [Fact]
+    public void AdmissionDispatchPlanner_ZeroQueuedAttemptsDoNotStopTheBatchFilling()
+    {
+        // The first two prepared rows queue nothing. Dispatch must keep walking the
+        // globally ordered eligible rows until two files have actually queued, then
+        // finish only the album that crossed the quota.
+        var rows = CreateMissingRows(
+            ("playlist-a", "failed-1", 1, "First"),
+            ("playlist-a", "failed-2", 2, "First"),
+            ("playlist-a", "album-1", 3, "Crossing Album"),
+            ("playlist-a", "album-2", 4, "Crossing Album"),
+            ("playlist-a", "album-3", 5, "Crossing Album"),
+            ("playlist-a", "next-album-1", 6, "Next Album"));
+        var queuedByTrackId = new Dictionary<string, int>
+        {
+            ["failed-1"] = 0,
+            ["failed-2"] = 0,
+            ["album-1"] = 1,
+            ["album-2"] = 1,
+            ["album-3"] = 1,
+            ["next-album-1"] = 1
+        };
+        var queuedFiles = 0;
+        var startedAlbumKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var dispatched = new List<string>();
+
+        foreach (var row in rows)
+        {
+            var albumKey = WatchlistEngine.BuildAdmissionAlbumGroupKey(row);
+            if (!WatchlistEngine.ShouldDispatchNextAdmissionRow(queuedFiles, 2, startedAlbumKeys, albumKey))
+            {
+                continue;
+            }
+
+            dispatched.Add(row.TrackSourceId);
+            WatchlistEngine.RecordDispatchedAdmissionAlbum(startedAlbumKeys, albumKey, queuedFiles, 2);
+            queuedFiles += queuedByTrackId[row.TrackSourceId];
+        }
+
+        Assert.Equal(["failed-1", "failed-2", "album-1", "album-2", "album-3"], dispatched);
+        Assert.Equal(3, queuedFiles);
+    }
+
+    [Fact]
+    public void SelectAdmissionBatch_PreservesUiOrderAcrossInterleavedAlbums()
+    {
+        // Both albums are taken whole, but the returned batch keeps the exact
+        // globally ordered (UI playlist) row order; grouping must not reorder.
+        var rows = CreateMissingRows(
+            ("playlist-a", "album-a-1", 1, "Album A"),
+            ("playlist-a", "album-b-1", 2, "Album B"),
+            ("playlist-a", "album-a-2", 3, "Album A"),
+            ("playlist-a", "album-b-2", 4, "Album B"));
+
+        var selected = WatchlistEngine.SelectAdmissionBatch(rows, remainingQuota: 3, allowBelowQuota: false);
+
+        Assert.Equal(
+            ["album-a-1", "album-b-1", "album-a-2", "album-b-2"],
+            selected.Select(static row => row.TrackSourceId));
+    }
+
+    [Fact]
+    public void AdmissionDispatchPlanner_InterleavedStartedAlbumsFinishInUiOrder()
+    {
+        // Quota crosses on album-b-1. album-a-2 still dispatches because album A
+        // was already started, in its original UI position; album-c-1 must not
+        // start a new album after the quota is filled.
+        var rows = CreateMissingRows(
+            ("playlist-a", "album-a-1", 1, "Album A"),
+            ("playlist-a", "album-b-1", 2, "Album B"),
+            ("playlist-a", "album-a-2", 3, "Album A"),
+            ("playlist-a", "album-c-1", 4, "Album C"));
+        var queuedFiles = 0;
+        var startedAlbumKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var dispatched = new List<string>();
+
+        foreach (var row in rows)
+        {
+            var albumKey = WatchlistEngine.BuildAdmissionAlbumGroupKey(row);
+            if (!WatchlistEngine.ShouldDispatchNextAdmissionRow(queuedFiles, 2, startedAlbumKeys, albumKey))
+            {
+                continue;
+            }
+
+            dispatched.Add(row.TrackSourceId);
+            WatchlistEngine.RecordDispatchedAdmissionAlbum(startedAlbumKeys, albumKey, queuedFiles, 2);
+            queuedFiles++;
+        }
+
+        Assert.Equal(["album-a-1", "album-b-1", "album-a-2"], dispatched);
+        Assert.Equal(3, queuedFiles);
+    }
+
+    [Fact]
     public void SelectAdmissionBatch_DistinctPlaylistAlbumsDoNotExceedLimit()
     {
         var rows = CreateMissingRows(
@@ -126,19 +217,73 @@ public sealed class WatchlistQueueAdmissionServiceTest
     }
 
     [Fact]
-    public void AllowQuotaOverflow_LetsAlbumRemainderReserveBeyondTheOriginalBudget()
+    public void AlbumContinuation_LetsStartedAlbumFinishBeyondTheOriginalBudget()
     {
         var service = new WatchlistQueueAdmissionService();
         _ = service.BeginRun(2);
 
-        Assert.True(service.TryReserve(2));
+        Assert.True(service.TryAdmitTrack(1, "album:a", out var firstContinuation).Allowed);
+        Assert.False(firstContinuation);
+        // The Atmos sidecar of the same track counts against the same album.
+        Assert.True(service.TryAdmitTrack(1, "album:a", out var sidecarContinuation).Allowed);
+        Assert.False(sidecarContinuation);
+        Assert.Equal(0, service.GetRemaining());
+
+        // The next track of the album started before the quota crossed is exempt.
+        Assert.True(service.TryAdmitTrack(1, "album:a", out var continuation).Allowed);
+        Assert.True(continuation);
+        Assert.Equal(0, service.GetRemaining());
+        Assert.Equal(3, service.GetBatchActiveCount());
+
+        // The exemption never becomes usable quota for another album.
+        Assert.False(service.TryAdmitTrack(1, "album:b", out var otherContinuation).Allowed);
+        Assert.False(otherContinuation);
+        Assert.False(service.TryAdmitTrack().Allowed);
+
+        // Releasing a failed continuation does not refund normal quota.
+        service.Release(1, continuation);
+        Assert.Equal(0, service.GetRemaining());
+        Assert.Equal(2, service.GetBatchActiveCount());
+        Assert.False(service.TryAdmitTrack(1, "album:b", out _).Allowed);
+    }
+
+    [Fact]
+    public void BeginRun_GrantsTheFullHardQuotaWithNoTopUpCapacity()
+    {
+        var service = new WatchlistQueueAdmissionService();
+
+        _ = service.BeginRun(50);
+
+        Assert.Equal(50, service.GetBatchLimit());
+        Assert.Equal(50, service.GetRemaining());
+        Assert.Equal(0, service.GetBatchActiveCount());
+        Assert.True(service.TryReserve(50));
+        Assert.Equal(50, service.GetBatchActiveCount());
         Assert.Equal(0, service.GetRemaining());
         Assert.False(service.TryReserve(1));
+        Assert.False(service.TryAdmitTrack().Allowed);
+    }
 
-        service.AllowQuotaOverflow(3);
+    [Fact]
+    public void BuildBatchUnsettledBlockReason_DescribesDestinationWait()
+    {
+        Assert.Equal(
+            "Waiting for 50 watchlist download claim(s) owned by live queue rows to finish downloading or move to their destination folder.",
+            WatchlistQueueAdmissionService.BuildBatchUnsettledBlockReason(50));
+    }
+
+    [Fact]
+    public void Release_ReturnsOnlyReservedCapacityUpToTheLimit()
+    {
+        var service = new WatchlistQueueAdmissionService();
+        _ = service.BeginRun(3);
+
+        Assert.True(service.TryReserve(2));
+        service.Release(1);
+        service.Release(5);
+
         Assert.Equal(3, service.GetRemaining());
-        Assert.True(service.TryReserve(3));
-        Assert.Equal(0, service.GetRemaining());
+        Assert.Equal(0, service.GetBatchActiveCount());
     }
 
     private static List<PlaylistWatchMissingTrackDto> CreateMissingRows(

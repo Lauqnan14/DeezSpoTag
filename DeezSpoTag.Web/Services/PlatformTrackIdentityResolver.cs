@@ -136,6 +136,7 @@ public sealed class PlatformTrackIdentityResolver
     /// </para>
     /// </summary>
     private readonly Func<CancellationToken, Task<AppleTargetCredentials?>>? _appleCredentials;
+    private readonly WatchlistTargetSyncSignal? _targetSyncSignal;
 
     public PlatformTrackIdentityResolver(
         LibraryRepository libraryRepository,
@@ -146,8 +147,10 @@ public sealed class PlatformTrackIdentityResolver
         TidalCatalogClient? tidal = null,
         YouTubeMusicSearchClient? youtubeMusic = null,
         ILogger<PlatformTrackIdentityResolver>? logger = null,
-        Func<CancellationToken, Task<AppleTargetCredentials?>>? appleCredentials = null)
+        Func<CancellationToken, Task<AppleTargetCredentials?>>? appleCredentials = null,
+        WatchlistTargetSyncSignal? targetSyncSignal = null)
     {
+        _targetSyncSignal = targetSyncSignal;
         _libraryRepository = libraryRepository;
         _spotify = spotify;
         _deezer = deezer;
@@ -273,8 +276,14 @@ public sealed class PlatformTrackIdentityResolver
 
         if (discovered.Count > 0)
         {
-            await _libraryRepository.UpsertMediaServerTrackMetadataAsync(discovered, cancellationToken)
+            // As in the media-server ingest path: the upsert transactionally records any
+            // affected playlist sync requests; wake the independent worker, never sync here.
+            var newlyResolved = await _libraryRepository.UpsertMediaServerTrackMetadataReturningNewAsync(discovered, cancellationToken)
                 .ConfigureAwait(false);
+            if (newlyResolved.Count > 0)
+            {
+                _targetSyncSignal?.Request();
+            }
         }
 
         return resolved;

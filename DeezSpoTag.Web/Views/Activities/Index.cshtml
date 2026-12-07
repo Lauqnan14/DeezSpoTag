@@ -1799,6 +1799,127 @@ span.badge.badge-artwork-animated {
     background-color: transparent;
 }
 
+.watchlist-history-controls {
+    display: grid;
+    gap: 12px;
+    margin-bottom: 14px;
+}
+
+.watchlist-history-mode-row,
+.watchlist-history-pagination {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+}
+
+.watchlist-history-filters {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 10px;
+}
+
+.watchlist-history-filters label {
+    display: grid;
+    gap: 5px;
+    color: var(--text-secondary);
+    font-size: 12px;
+    font-weight: 600;
+}
+
+.watchlist-history-filters .form-control,
+.watchlist-history-filters .form-select {
+    min-height: 38px;
+}
+
+.watchlist-history-playlist-name {
+    color: var(--text-primary);
+    font-weight: 650;
+    overflow-wrap: anywhere;
+}
+
+.watchlist-history-secondary {
+    color: var(--text-muted);
+    font-size: 12px;
+}
+
+.watchlist-history-summary {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px 14px;
+}
+
+.watchlist-history-detail-cell {
+    background: var(--bg-tertiary);
+}
+
+.watchlist-history-detail {
+    display: grid;
+    gap: 14px;
+    padding: 4px 0;
+}
+
+.watchlist-history-detail h6 {
+    margin: 0 0 6px;
+    color: var(--text-primary);
+    font-size: 13px;
+}
+
+.watchlist-history-track-list {
+    display: grid;
+    gap: 8px;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+}
+
+.watchlist-history-track-list li {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 8px;
+    align-items: baseline;
+}
+
+.watchlist-history-track-reason {
+    color: var(--text-secondary);
+    font-size: 12px;
+    overflow-wrap: anywhere;
+}
+
+.watchlist-history-delivery {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px 16px;
+    color: var(--text-secondary);
+}
+
+.watchlist-history-details-button {
+    min-height: 36px;
+    white-space: nowrap;
+}
+
+@@media (max-width: 992px) {
+    .watchlist-history-filters {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+}
+
+@@media (max-width: 576px) {
+    .watchlist-history-filters {
+        grid-template-columns: 1fr;
+    }
+
+    .watchlist-history-mode-row,
+    .watchlist-history-pagination {
+        align-items: stretch;
+    }
+
+    .watchlist-history-track-list li {
+        grid-template-columns: 1fr;
+    }
+}
+
 /* Mobile adjustments for watchlist tables */
 @@media (max-width: 768px) {
     .autotag-history-table thead {
@@ -4440,7 +4561,73 @@ span.badge.badge-artwork-animated {
                     </h5>
                 </div>
                 <div class="card-body">
-                    <div class="watchlist-history-table mt-3">
+                    <div class="watchlist-history-controls" aria-label="Watchlist history controls">
+                        <div class="watchlist-history-mode-row">
+                            <div class="btn-group" role="group" aria-label="Watchlist history view">
+                                <button type="button" class="btn btn-secondary active" id="watchlist-history-mode-runs" aria-pressed="true">Playlist checks</button>
+                                <button type="button" class="btn btn-outline-secondary" id="watchlist-history-mode-legacy" aria-pressed="false">Legacy events</button>
+                            </div>
+                            <button type="button" class="btn btn-outline-secondary" id="watchlist-history-clear-filters">Clear filters</button>
+                        </div>
+                        <div class="watchlist-history-filters">
+                            <label>
+                                Source
+                                <select class="form-select" id="watchlist-history-source-filter">
+                                    <option value="">All sources</option>
+                                    <option value="spotify">Spotify</option>
+                                    <option value="deezer">Deezer</option>
+                                    <option value="apple">Apple Music</option>
+                                    <option value="boomplay">Boomplay</option>
+                                    <option value="ytmusic">YouTube Music</option>
+                                    <option value="qobuz">Qobuz</option>
+                                    <option value="tidal">Tidal</option>
+                                    <option value="plex">Plex</option>
+                                    <option value="jellyfin">Jellyfin</option>
+                                    <option value="navidrome">Navidrome</option>
+                                    <option value="recommendations">Recommendations</option>
+                                    <option value="smarttracklist">Smart tracklist</option>
+                                </select>
+                            </label>
+                            <label>
+                                Playlist
+                                <input class="form-control" id="watchlist-history-playlist-filter" type="search" placeholder="Playlist name" autocomplete="off">
+                            </label>
+                            <label>
+                                Outcome
+                                <select class="form-select" id="watchlist-history-status-filter"></select>
+                            </label>
+                            <label>
+                                From
+                                <input class="form-control" id="watchlist-history-from-filter" type="date">
+                            </label>
+                            <label>
+                                To
+                                <input class="form-control" id="watchlist-history-to-filter" type="date">
+                            </label>
+                        </div>
+                        <div class="text-muted small" id="watchlist-history-mode-note">Each row summarizes one playlist check. Expand a row for recorded track outcomes and current delivery; a check alone does not prove a server sync completed.</div>
+                    </div>
+
+                    <div class="watchlist-history-table" id="watchlist-history-runs-table">
+                        <table class="table mb-0">
+                            <thead>
+                                <tr>
+                                    <th scope="col">Playlist check</th>
+                                    <th scope="col">Source</th>
+                                    <th scope="col">Outcome</th>
+                                    <th scope="col">Check summary</th>
+                                    <th scope="col"><span class="visually-hidden">Details</span></th>
+                                </tr>
+                            </thead>
+                            <tbody id="watchlist-history-runs-body">
+                                <tr>
+                                    <td colspan="5">No playlist checks recorded yet.</td>
+                                </tr>
+                            </tbody>
+                        </table>
+                    </div>
+
+                    <div class="watchlist-history-table mt-3 d-none" id="watchlist-history-legacy-table">
                         <table class="table mb-0">
                             <thead>
                                 <tr>
@@ -4448,7 +4635,7 @@ span.badge.badge-artwork-animated {
                                     <th scope="col">Source</th>
                                     <th scope="col">Watch</th>
                                     <th scope="col">Name</th>
-                                    <th scope="col">Tracks</th>
+                                    <th scope="col">Tracks affected</th>
                                     <th scope="col">Status</th>
                                 </tr>
                             </thead>
@@ -4458,6 +4645,16 @@ span.badge.badge-artwork-animated {
                                 </tr>
                             </tbody>
                         </table>
+                        <div class="text-muted small mt-2">Legacy events predate playlist-check runs. Their counts describe only that event; individual tracks were not recorded for older rows.</div>
+                    </div>
+
+                    <div class="watchlist-history-pagination mt-3">
+                        <div id="watchlist-history-status" class="text-muted small">--</div>
+                        <div class="btn-group" role="group" aria-label="Watchlist history pagination">
+                            <button type="button" class="btn btn-outline-secondary" id="watchlist-history-refresh">Refresh</button>
+                            <button type="button" class="btn btn-outline-secondary" id="watchlist-history-prev">Previous</button>
+                            <button type="button" class="btn btn-outline-secondary" id="watchlist-history-next">Next</button>
+                        </div>
                     </div>
                 </div>
             </div>

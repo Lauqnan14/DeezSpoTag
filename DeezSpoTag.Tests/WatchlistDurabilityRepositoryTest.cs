@@ -6,6 +6,7 @@ using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using DeezSpoTag.Services.Download;
+using DeezSpoTag.Services.Download.Identity;
 using DeezSpoTag.Services.Download.Queue;
 using DeezSpoTag.Services.Library;
 using DeezSpoTag.Web.Services;
@@ -353,7 +354,11 @@ public sealed class WatchlistDurabilityRepositoryTest : IAsyncLifetime
 
         Assert.Equal(["not-eligible", "eligible"], dueRows.Select(static row => row.TrackSourceId));
         Assert.Equal(["eligible"], eligibleRows.Select(static row => row.TrackSourceId));
-        Assert.False(WatchlistQueueAdmissionService.ShouldAdmitBeforeRunEnd(eligibleRows.Count, remainingQuota: 2));
+        Assert.Empty(WatchlistEngine.SelectAdmissionBatch(eligibleRows, remainingQuota: 2, allowBelowQuota: false));
+        Assert.Equal(
+            ["eligible"],
+            WatchlistEngine.SelectAdmissionBatch(eligibleRows, remainingQuota: 2, allowBelowQuota: true)
+                .Select(static row => row.TrackSourceId));
     }
 
     [Fact]
@@ -380,6 +385,134 @@ public sealed class WatchlistDurabilityRepositoryTest : IAsyncLifetime
         Assert.Equal("track-1", reopened.TrackSourceId);
         Assert.Equal("missing", reopened.Status);
         Assert.Null(reopened.QueueUuid);
+    }
+
+    [Fact]
+    public async Task ClearRemovedQueueOwnership_ReopensCanceledTrackAndPreservesOtherPlaylistClaim()
+    {
+        await _repository.AddPlaylistWatchlistAsync(
+            "spotify",
+            "clear-first",
+            new PlaylistWatchlistMetadataInput("Clear first", null, null, 1));
+        await _repository.AddPlaylistWatchlistAsync(
+            "spotify",
+            "clear-second",
+            new PlaylistWatchlistMetadataInput("Clear second", null, null, 1));
+        await _repository.AddPlaylistWatchTracksAsync(
+            "spotify",
+            "clear-first",
+            [new PlaylistWatchTrackInsert("shared-track", "ISRC-CLEAR-1")]);
+        await _repository.AddPlaylistWatchTracksAsync(
+            "spotify",
+            "clear-second",
+            [new PlaylistWatchTrackInsert("shared-track", "ISRC-CLEAR-1")]);
+        await _repository.UpsertPlaylistWatchMissingTracksAsync(
+            "spotify", "clear-first", [MissingTrack("shared-track", 1)]);
+        await _repository.UpsertPlaylistWatchMissingTracksAsync(
+            "spotify", "clear-second", [MissingTrack("shared-track", 1)]);
+        await _repository.MarkPlaylistWatchMissingTrackQueuedAsync(
+            "spotify", "clear-first", "shared-track", "queue-cleared");
+        await _repository.MarkPlaylistWatchMissingTrackQueuedAsync(
+            "spotify", "clear-second", "shared-track", "queue-retained");
+        await _repository.MarkPlaylistWatchMissingTracksByQueueStatusAsync(
+            "queue-cleared", "failed", "canceled", retryAfterUtc: null);
+        await _repository.UpdatePlaylistWatchTrackStatusAsync(
+            "spotify", "clear-first", "shared-track", "failed");
+        await _repository.UpsertPlaylistWatchDownloadClaimsAsync(
+            "spotify", "clear-first", "shared-track", ["queue-cleared"], 42);
+        await _repository.UpsertPlaylistWatchDownloadClaimsAsync(
+            "spotify", "clear-second", "shared-track", ["queue-retained"], 42);
+
+        var before = await _repository.GetPlaylistWatchlistAsync();
+        Assert.Equal(1, Assert.Single(before, row => row.SourceId == "clear-first").FailedTrackCount);
+
+        var cleared = await _repository.ClearWatchlistQueueOwnershipForRemovedQueueUuidsAsync(
+            ["queue-cleared"],
+            abandonPendingClaims: true);
+
+        Assert.Equal(1, cleared);
+        var after = await _repository.GetPlaylistWatchlistAsync();
+        var first = Assert.Single(after, row => row.SourceId == "clear-first");
+        Assert.Equal(0, first.FailedTrackCount);
+        Assert.Equal(1, first.MissingTrackCount);
+        Assert.Empty(await _repository.GetPlaylistWatchDownloadClaimsAsync("queue-cleared"));
+        Assert.Single(await _repository.GetPlaylistWatchDownloadClaimsAsync("queue-retained"));
+
+        var secondRows = await _repository.GetPlaylistWatchMissingTracksAsync("spotify", "clear-second");
+        Assert.Equal("queued", Assert.Single(secondRows).Status);
+    }
+
+    [Fact]
+    public async Task StaleOwnershipCandidates_IncludeGenericFailedRowsAndActiveFinalizationUuids()
+    {
+        // A queue-derived failure whose recorded error is the generic "failed"
+        // (not "canceled") must still be a recovery candidate once its queue row
+        // is gone; otherwise the playlist keeps a failed badge forever.
+        await _repository.AddPlaylistWatchlistAsync(
+            "spotify",
+            "recovery-generic",
+            new PlaylistWatchlistMetadataInput("Recovery generic", null, null, 1));
+        await _repository.AddPlaylistWatchTracksAsync(
+            "spotify",
+            "recovery-generic",
+            [new PlaylistWatchTrackInsert("generic-track", "ISRC-RECOVERY-1")]);
+        await _repository.UpsertPlaylistWatchMissingTracksAsync(
+            "spotify", "recovery-generic", [MissingTrack("generic-track", 1)]);
+        await _repository.MarkPlaylistWatchMissingTrackQueuedAsync(
+            "spotify", "recovery-generic", "generic-track", "queue-generic-failed");
+        await _repository.MarkPlaylistWatchMissingTracksByQueueStatusAsync(
+            "queue-generic-failed", "failed", "failed", retryAfterUtc: null);
+        await _repository.UpdatePlaylistWatchTrackStatusAsync(
+            "spotify", "recovery-generic", "generic-track", "failed");
+        await _repository.UpsertPlaylistWatchDownloadClaimsAsync(
+            "spotify", "recovery-generic", "generic-track", ["queue-generic-failed"], 42);
+        await _repository.UpdatePlaylistWatchDownloadClaimStatusAsync(
+            "queue-generic-failed", "spotify", "recovery-generic", "generic-track", "failed");
+
+        // A completed download cleared while finalization is still pending: the
+        // outbox row is live, so recovery must not abandon its pending claim.
+        await _repository.AddPlaylistWatchlistAsync(
+            "spotify",
+            "recovery-finalizing",
+            new PlaylistWatchlistMetadataInput("Recovery finalizing", null, null, 1));
+        await _repository.AddPlaylistWatchTracksAsync(
+            "spotify",
+            "recovery-finalizing",
+            [new PlaylistWatchTrackInsert("finalizing-track", "ISRC-RECOVERY-2")]);
+        await _repository.UpsertPlaylistWatchMissingTracksAsync(
+            "spotify", "recovery-finalizing", [MissingTrack("finalizing-track", 1)]);
+        await _repository.MarkPlaylistWatchMissingTrackQueuedAsync(
+            "spotify", "recovery-finalizing", "finalizing-track", "queue-finalizing");
+        await _repository.UpsertPlaylistWatchDownloadClaimsAsync(
+            "spotify", "recovery-finalizing", "finalizing-track", ["queue-finalizing"], 42);
+        await _repository.UpsertWatchlistFinalizationOutboxAsync(
+            "queue-finalizing", "{}", ["/music/final.flac"]);
+
+        var before = await _repository.GetPlaylistWatchlistAsync();
+        Assert.Equal(1, Assert.Single(before, row => row.SourceId == "recovery-generic").FailedTrackCount);
+
+        var candidates = await _repository.GetStaleOwnershipPlaylistWatchMissingTrackQueueUuidsAsync();
+        Assert.Contains("queue-generic-failed", candidates);
+        Assert.Contains("queue-finalizing", candidates);
+
+        var activeFinalization = await _repository.GetActiveFinalizationQueueUuidsAsync(
+            ["queue-generic-failed", "queue-finalizing"]);
+        Assert.Equal(["queue-finalizing"], activeFinalization);
+
+        var cleared = await _repository.ClearWatchlistQueueOwnershipForRemovedQueueUuidsAsync(
+            ["queue-generic-failed"],
+            abandonPendingClaims: true);
+        Assert.Equal(1, cleared);
+
+        var after = await _repository.GetPlaylistWatchlistAsync();
+        var generic = Assert.Single(after, row => row.SourceId == "recovery-generic");
+        Assert.Equal(0, generic.FailedTrackCount);
+        Assert.Equal(1, generic.MissingTrackCount);
+        Assert.Empty(await _repository.GetPlaylistWatchDownloadClaimsAsync("queue-generic-failed"));
+
+        // The still-finalizing claim survives untouched.
+        var finalizingClaim = Assert.Single(await _repository.GetPlaylistWatchDownloadClaimsAsync("queue-finalizing"));
+        Assert.Equal("pending", finalizingClaim.Status);
     }
 
     [Fact]
@@ -598,6 +731,24 @@ INSERT INTO track_local (track_id, audio_file_id) VALUES (9001, 9001);",
         Assert.Equal(0, resumed.AttemptCount);
         Assert.Null(resumed.LastError);
         Assert.True(await _repository.CompleteWatchlistSyncJobAsync(resumed.Id, "worker-d"));
+    }
+
+    [Fact]
+    public async Task SyncJobCounts_OldestPendingUtcIsParsedAsUtcNotLocalTime()
+    {
+        await AddPlaylistWithTargetsAsync("oldest-utc", ["plex"]);
+        var beforeUtc = DateTimeOffset.UtcNow.AddMinutes(-1);
+        await _repository.EnqueueWatchlistPlaylistSyncJobsAsync("spotify", "oldest-utc", "snapshot-oldest");
+        var afterUtc = DateTimeOffset.UtcNow.AddMinutes(1);
+
+        var counts = await _repository.GetWatchlistSyncJobStatusCountsAsync();
+
+        // created_at is SQLite CURRENT_TIMESTAMP (UTC, no offset). Parsing it as
+        // local time shifts the instant by the machine offset (the "oldest 3h
+        // ago" label on a UTC+3 machine), so the count must parse it as UTC.
+        Assert.NotNull(counts.OldestPendingUtc);
+        Assert.Equal(TimeSpan.Zero, counts.OldestPendingUtc!.Value.Offset);
+        Assert.InRange(counts.OldestPendingUtc.Value, beforeUtc, afterUtc);
     }
 
     [Fact]
@@ -1215,7 +1366,373 @@ SET status='blocked', attempt_count=20000, last_error='needs attention', updated
     }
 
     [Fact]
-    public async Task FinalizationOutbox_ScopedBlockingGateFollowsCurrentOwnership()
+    public async Task MissingTrackIdentityMarker_PersistsAndSurvivesReUpsert()
+    {
+        await AddPlaylistWithTargetsAsync("identity-marker-list", ["plex"]);
+        await _repository.UpsertPlaylistWatchMissingTracksAsync(
+            "spotify", "identity-marker-list", [MissingTrack("track-1", 1)]);
+        var resolvedAt = DateTimeOffset.UtcNow;
+        await _repository.MarkPlaylistWatchMissingTrackIdentityAsync(
+            "spotify", "identity-marker-list", "track-1",
+            "{\"SpotifyId\":\"sp-1\"}", resolvedAt, "resolved");
+
+        var row = Assert.Single(await _repository.GetPlaylistWatchMissingTracksAsync("spotify", "identity-marker-list"));
+        Assert.Equal("{\"SpotifyId\":\"sp-1\"}", row.IdentityResolutionJson);
+        Assert.Equal("resolved", row.MappingStatus);
+        Assert.NotNull(row.IdentityResolvedAtUtc);
+        Assert.True(Math.Abs((row.IdentityResolvedAtUtc!.Value - resolvedAt).TotalSeconds) < 5);
+
+        // Re-selection upserts the same track every cycle; the stored matrix
+        // resolution must survive (it is only replaced by a fresh resolution).
+        await _repository.UpsertPlaylistWatchMissingTracksAsync(
+            "spotify", "identity-marker-list", [MissingTrack("track-1", 1)]);
+        row = Assert.Single(await _repository.GetPlaylistWatchMissingTracksAsync("spotify", "identity-marker-list"));
+        Assert.Equal("{\"SpotifyId\":\"sp-1\"}", row.IdentityResolutionJson);
+        Assert.Equal("resolved", row.MappingStatus);
+        Assert.NotNull(row.IdentityResolvedAtUtc);
+    }
+
+    [Fact]
+    public async Task YouTubeMissingTrack_MarkedUnmapped_StaysUnmappedNotDueAndCountsAsUnmapped()
+    {
+        await _repository.AddPlaylistWatchlistAsync(
+            "ytmusic", "yt-unmapped-list", new PlaylistWatchlistMetadataInput("YT Unmapped", null, null, 1));
+        await _repository.UpsertPlaylistWatchPreferenceAsync(
+            new LibraryRepository.PlaylistWatchPreferenceUpsertInput(
+                Source: "ytmusic",
+                SourceId: "yt-unmapped-list",
+                DestinationFolderId: 42,
+                Service: "plex",
+                SyncTargets: ["plex"],
+                PreferredEngine: null,
+                DownloadEngineOrder: null,
+                DownloadVariantMode: null,
+                SyncMode: "mirror",
+                UpdateArtwork: false,
+                ReuseSavedArtwork: false));
+        await _repository.AddPlaylistWatchTracksAsync(
+            "ytmusic", "yt-unmapped-list",
+            [new PlaylistWatchTrackInsert("yt-video-1", null, 1, "Some Video Title", "Some Artist", "Album", 200000, null, "candidate", "snapshot")]);
+        await _repository.UpsertPlaylistWatchMissingTracksAsync(
+            "ytmusic", "yt-unmapped-list", [MissingTrack("yt-video-1", 1)]);
+
+        var retryAfter = DateTimeOffset.UtcNow.AddHours(24);
+        Assert.Equal(1, await _repository.MarkPlaylistWatchMissingTrackUnmappedAsync(
+            "ytmusic", "yt-unmapped-list", "yt-video-1",
+            "{\"ResolvedYouTubeSongId\":\"song-1\"}",
+            DateTimeOffset.UtcNow,
+            "YouTube Music song entry could not be resolved (no_validated_song_entry:title_mismatch).",
+            retryAfter));
+
+        var row = Assert.Single(await _repository.GetPlaylistWatchMissingTracksAsync("ytmusic", "yt-unmapped-list"));
+        Assert.Equal("unmapped", row.Status);
+        Assert.Equal("unmapped", row.MappingStatus);
+        Assert.NotNull(row.RetryAfterUtc);
+        Assert.True(Math.Abs((row.RetryAfterUtc!.Value - retryAfter).TotalSeconds) < 5);
+
+        // Never due for admission, and not outstanding operational work.
+        Assert.Empty(await _repository.GetDuePlaylistWatchMissingTracksInPriorityOrderAsync());
+        Assert.False(await _repository.HasOutstandingPlaylistWatchOperationalWorkAsync("ytmusic", "yt-unmapped-list"));
+
+        // Counts in the existing unmapped bucket (like Boomplay mapping_retry), not as missing.
+        var summary = Assert.Single(await _repository.GetPlaylistWatchlistAsync(),
+            item => item.Source == "ytmusic" && item.SourceId == "yt-unmapped-list");
+        Assert.Equal(1, summary.MappingRetryCount);
+        Assert.Equal(0, summary.MissingTrackCount);
+
+        // Re-selection upserts every cycle; unmapped state and its recheck time survive.
+        await _repository.UpsertPlaylistWatchMissingTracksAsync(
+            "ytmusic", "yt-unmapped-list", [MissingTrack("yt-video-1", 1)]);
+        row = Assert.Single(await _repository.GetPlaylistWatchMissingTracksAsync("ytmusic", "yt-unmapped-list"));
+        Assert.Equal("unmapped", row.Status);
+        Assert.NotNull(row.RetryAfterUtc);
+        Assert.True(Math.Abs((row.RetryAfterUtc!.Value - retryAfter).TotalSeconds) < 5);
+
+        // A later successful resolution (song now available elsewhere) returns the
+        // row to ordinary missing admission with its recheck time cleared.
+        await _repository.MarkPlaylistWatchMissingTrackIdentityAsync(
+            "ytmusic", "yt-unmapped-list", "yt-video-1",
+            "{\"DeezerId\":\"dz-1\"}", DateTimeOffset.UtcNow, "resolved");
+        row = Assert.Single(await _repository.GetPlaylistWatchMissingTracksAsync("ytmusic", "yt-unmapped-list"));
+        Assert.Equal("missing", row.Status);
+        Assert.Null(row.RetryAfterUtc);
+        Assert.Contains("yt-video-1",
+            (await _repository.GetDuePlaylistWatchMissingTracksInPriorityOrderAsync()).Select(static item => item.TrackSourceId));
+    }
+
+    [Fact]
+    public async Task MissingTracksNeedingIdentityResolution_SelectsUnresolvedAndDueUnmappedOnly()
+    {
+        await AddPlaylistWithTargetsAsync("needs-resolution-list", ["plex"]);
+        await _repository.UpsertPlaylistWatchMissingTracksAsync(
+            "spotify", "needs-resolution-list",
+            [
+                MissingTrack("missing-unresolved", 1),
+                MissingTrack("missing-marked", 2),
+                MissingTrack("unmapped-due", 3),
+                MissingTrack("unmapped-waiting", 4),
+                MissingTrack("queued-row", 5)
+            ]);
+        await _repository.MarkPlaylistWatchMissingTrackIdentityAsync(
+            "spotify", "needs-resolution-list", "missing-marked",
+            "{\"SpotifyId\":\"sp-1\"}", DateTimeOffset.UtcNow, "resolved");
+        var now = DateTimeOffset.UtcNow;
+        Assert.Equal(1, await _repository.MarkPlaylistWatchMissingTrackUnmappedAsync(
+            "spotify", "needs-resolution-list", "unmapped-due",
+            null, null, "no match", now.AddHours(-1)));
+        Assert.Equal(1, await _repository.MarkPlaylistWatchMissingTrackUnmappedAsync(
+            "spotify", "needs-resolution-list", "unmapped-waiting",
+            null, null, "no match", now.AddHours(1)));
+        await _repository.MarkPlaylistWatchMissingTrackQueuedAsync(
+            "spotify", "needs-resolution-list", "queued-row", "queue-1");
+
+        var rows = await _repository.GetPlaylistWatchMissingTracksNeedingIdentityResolutionAsync();
+        Assert.Equal(
+            ["missing-unresolved", "unmapped-due"],
+            rows.Select(static row => row.TrackSourceId).OrderBy(static id => id, StringComparer.Ordinal));
+    }
+
+    [Fact]
+    public async Task ClearMissingTracks_RemovesOnlyDisabledPlaylistsRows_EnabledSameTrackWins()
+    {
+        await AddPlaylistWithTargetsAsync("clear-disabled", ["plex"]);
+        await _repository.AddPlaylistWatchlistAsync(
+            "spotify", "clear-enabled", new PlaylistWatchlistMetadataInput("Enabled", null, null, 1));
+        await _repository.UpsertPlaylistWatchMissingTracksAsync(
+            "spotify", "clear-disabled",
+            [MissingTrack("shared-track", 1), MissingTrack("disabled-only", 2)]);
+        await _repository.UpsertPlaylistWatchMissingTracksAsync(
+            "spotify", "clear-enabled",
+            [MissingTrack("shared-track", 1)]);
+
+        Assert.Equal(2, await _repository.ClearPlaylistWatchMissingTracksAsync("spotify", "clear-disabled"));
+
+        Assert.Empty(await _repository.GetPlaylistWatchMissingTracksAsync("spotify", "clear-disabled"));
+        var enabledRow = Assert.Single(await _repository.GetPlaylistWatchMissingTracksAsync("spotify", "clear-enabled"));
+        Assert.Equal("shared-track", enabledRow.TrackSourceId);
+    }
+
+    [Fact]
+    public async Task EnablingPlaylist_ClearsStaleMissingRowsBeforeFreshSnapshot()
+    {
+        // Disabled playlist: no destination folder, stale missing rows present.
+        await _repository.AddPlaylistWatchlistAsync(
+            "spotify", "enable-clear-list", new PlaylistWatchlistMetadataInput("Enable Clear", null, null, 2));
+        await _repository.UpsertPlaylistWatchPreferenceAsync(
+            new LibraryRepository.PlaylistWatchPreferenceUpsertInput(
+                Source: "spotify", SourceId: "enable-clear-list", DestinationFolderId: null,
+                Service: "plex", SyncTargets: ["plex"], PreferredEngine: null,
+                DownloadEngineOrder: null, DownloadVariantMode: null, SyncMode: "mirror",
+                UpdateArtwork: false, ReuseSavedArtwork: false));
+        await _repository.UpsertPlaylistWatchMissingTracksAsync(
+            "spotify", "enable-clear-list",
+            [MissingTrack("stale-track", 1), MissingTrack("shared-track", 2)]);
+        await _repository.AddPlaylistWatchlistAsync(
+            "spotify", "enable-clear-other", new PlaylistWatchlistMetadataInput("Other", null, null, 1));
+        await _repository.UpsertPlaylistWatchMissingTracksAsync(
+            "spotify", "enable-clear-other", [MissingTrack("shared-track", 1)]);
+        await _repository.UpsertPlaylistTrackCandidateCacheAsync(
+            "spotify", "enable-clear-list", "stale-snapshot", "[]", 4, "identity", "provider", true);
+
+        // Enabling (destination folder set) clears this playlist's stale rows so
+        // the next batch can only come from a fresh snapshot's rows. The other
+        // playlist's same-track row wins and stays.
+        await _repository.UpsertPlaylistWatchPreferenceAsync(
+            new LibraryRepository.PlaylistWatchPreferenceUpsertInput(
+                Source: "spotify", SourceId: "enable-clear-list", DestinationFolderId: 7,
+                Service: "plex", SyncTargets: ["plex"], PreferredEngine: null,
+                DownloadEngineOrder: null, DownloadVariantMode: null, SyncMode: "mirror",
+                UpdateArtwork: false, ReuseSavedArtwork: false));
+
+        Assert.Empty(await _repository.GetPlaylistWatchMissingTracksAsync("spotify", "enable-clear-list"));
+        var otherRow = Assert.Single(await _repository.GetPlaylistWatchMissingTracksAsync("spotify", "enable-clear-other"));
+        Assert.Equal("shared-track", otherRow.TrackSourceId);
+
+        // The stale candidate cache is invalidated too, so the next reconcile
+        // fetches a fresh snapshot instead of re-selecting from the old list.
+        Assert.Null(await _repository.GetPlaylistTrackCandidateCacheAsync("spotify", "enable-clear-list"));
+    }
+
+    [Fact]
+    public async Task MissingTracksNeedingResolution_FollowUiPlaylistOrder()
+    {
+        await _repository.AddPlaylistWatchlistAsync(
+            "spotify", "ui-order-a", new PlaylistWatchlistMetadataInput("A", null, null, 1));
+        await _repository.AddPlaylistWatchlistAsync(
+            "spotify", "ui-order-b", new PlaylistWatchlistMetadataInput("B", null, null, 1));
+        await ExecuteSqlAsync("UPDATE playlist_watchlist SET sync_priority=2 WHERE source_id='ui-order-a';");
+        await ExecuteSqlAsync("UPDATE playlist_watchlist SET sync_priority=1 WHERE source_id='ui-order-b';");
+        await _repository.UpsertPlaylistWatchMissingTracksAsync(
+            "spotify", "ui-order-a", [MissingTrack("a-track", 1)]);
+        await _repository.UpsertPlaylistWatchMissingTracksAsync(
+            "spotify", "ui-order-b", [MissingTrack("b-track", 1)]);
+
+        var rows = await _repository.GetPlaylistWatchMissingTracksNeedingIdentityResolutionAsync();
+        Assert.Equal(
+            ["b-track", "a-track"],
+            rows.Where(static row => row.TrackSourceId.EndsWith("-track", StringComparison.Ordinal))
+                .Select(static row => row.TrackSourceId));
+    }
+
+    [Fact]
+    public void ResolutionRows_FilterToEnabledMonitorsOnly()
+    {
+        PlaylistWatchMissingTrackDto Row(string source, string sourceId, string trackId) => new(
+            1, source, sourceId, trackId, null, 1, "Title", "Artist", "Album", 180000,
+            null, null, null, "missing", null, null, null, null, DateTimeOffset.UtcNow);
+        var rows = new[]
+        {
+            Row("ytmusic", "enabled-list", "yt-1"),
+            Row("spotify", "disabled-list", "sp-1"),
+            Row("deezer", "artist:42", "dz-1")
+        };
+        var destinationKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "ytmusic:enabled-list", "deezer:artist:42"
+        };
+
+        var selected = WatchlistEngine.SelectEnabledResolutionRows(rows, destinationKeys);
+        Assert.Equal(["yt-1", "dz-1"], selected.Select(static row => row.TrackSourceId));
+    }
+
+    [Fact]
+    public void AdmissionBatch_AlbumExemptFromQuotaBoundary()
+    {
+        PlaylistWatchMissingTrackDto Row(string trackId, string album) => new(
+            1, "spotify", "list", trackId, null, 1, "Title", "Artist", album, 180000,
+            null, null, null, "missing", null, null, null, null, DateTimeOffset.UtcNow);
+        // 40 singles, then a 24-track album crossing the quota line at 50:
+        // the started album is taken whole (exempt), its remainder follows next batch.
+        var rows = Enumerable.Range(1, 40)
+            .Select(i => Row($"single-{i}", $"Single {i}"))
+            .Concat(Enumerable.Range(1, 24).Select(i => Row($"album-{i}", "Big Album")))
+            .ToList();
+
+        var selected = WatchlistEngine.SelectAdmissionBatch(rows, remainingQuota: 50, allowBelowQuota: true);
+        Assert.Equal(64, selected.Count);
+    }
+
+    [Fact]
+    public void YouTubeAdmission_StoredResolutionWithoutCatalogIdentity_IsNeverEligible()
+    {
+        var resolvedSongOnly = JsonSerializer.Serialize(new TrackIdentityResolution(
+            Title: "Song Title", Artist: "Song Artist", Album: "Song Album", Isrc: null, DurationMs: 180000,
+            SpotifyId: null, SpotifyUrl: null, DeezerId: null, DeezerUrl: null,
+            AppleId: null, AppleUrl: null, AppleAlbumId: null, AppleAlbumName: null,
+            AppleArtistName: null, AppleIsrc: null, AppleDurationMs: null,
+            QobuzId: null, QobuzUrl: null, TidalId: null, TidalUrl: null, AmazonId: null, AmazonUrl: null,
+            Candidates: [], ResolvedYouTubeSongId: "song-only"));
+        var mapped = JsonSerializer.Serialize(new TrackIdentityResolution(
+            Title: "Song Title", Artist: "Song Artist", Album: "Song Album", Isrc: null, DurationMs: 180000,
+            SpotifyId: null, SpotifyUrl: null, DeezerId: "dz-1", DeezerUrl: null,
+            AppleId: null, AppleUrl: null, AppleAlbumId: null, AppleAlbumName: null,
+            AppleArtistName: null, AppleIsrc: null, AppleDurationMs: null,
+            QobuzId: null, QobuzUrl: null, TidalId: null, TidalUrl: null, AmazonId: null, AmazonUrl: null,
+            Candidates: [], ResolvedYouTubeSongId: "song-mapped"));
+
+        PlaylistWatchMissingTrackDto YtRow(string trackId, string json) => new(
+            1, "ytmusic", "yt-list", trackId, null, 1, "Video Title", "Video Artist", "Album", 200000,
+            null, null, "unresolved", "missing", null, "candidate", null, null, DateTimeOffset.UtcNow,
+            IdentityResolutionJson: json, IdentityResolvedAtUtc: DateTimeOffset.UtcNow);
+        var rows = new[]
+        {
+            YtRow("yt-unmapped", resolvedSongOnly),
+            YtRow("yt-mapped", mapped),
+            new PlaylistWatchMissingTrackDto(
+                2, "spotify", "sp-list", "sp-1", null, 1, "Title", "Artist", "Album", 180000,
+                null, null, null, "missing", null, "candidate", null, null, DateTimeOffset.UtcNow)
+        };
+        var eligible = WatchlistEngine.SelectEarlyAdmissionEligibleRows(
+            rows,
+            new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "ytmusic:yt-list", "spotify:sp-list" },
+            static _ => false);
+
+        Assert.Equal(["yt-mapped", "sp-1"], eligible.Select(static row => row.TrackSourceId));
+    }
+
+    [Theory]
+    [InlineData("YouTube Music song entry for the selected video could not be resolved (no_validated_song_entry:title_mismatch). Download blocked.", true)]
+    [InlineData("YouTube Music song entry for the selected video could not be resolved (song_search_empty). Download blocked.", true)]
+    [InlineData("YouTube Music song entry for the selected video could not be resolved (ambiguous_song_candidates). Download blocked.", true)]
+    [InlineData("YouTube recording artist/duration could not be verified. Download blocked.", true)]
+    [InlineData("Conflicting recording identities across catalogs. Download blocked.", true)]
+    [InlineData("YouTube metadata client unavailable.", false)]
+    [InlineData("Could not find a verified match for this YouTube Music song. Download blocked.", false)]
+    public void YouTubeUnmappedFailureClassification_IsDeterministicOnly(string message, bool expected)
+        => Assert.Equal(expected,
+            WatchlistEngine.IsDeterministicYouTubeMusicUnmappedFailure(new InvalidOperationException(message)));
+
+    [Fact]
+    public void YouTubeUnmappedFailureClassification_TransientFailuresStayRetryable()
+    {
+        Assert.False(WatchlistEngine.IsDeterministicYouTubeMusicUnmappedFailure(
+            new System.Net.Http.HttpRequestException("connection reset")));
+        Assert.False(WatchlistEngine.IsDeterministicYouTubeMusicUnmappedFailure(
+            new TaskCanceledException("internal metadata deadline")));
+    }
+
+    [Fact]
+    public void CatalogIdentity_YouTubeSongIdAloneIsNotMapped()
+    {
+        TrackIdentityResolution Resolution(string? deezerId, string? songId) => new(
+            Title: "Song", Artist: "Artist", Album: "Album", Isrc: null, DurationMs: 180000,
+            SpotifyId: null, SpotifyUrl: null, DeezerId: deezerId, DeezerUrl: null,
+            AppleId: null, AppleUrl: null, AppleAlbumId: null, AppleAlbumName: null,
+            AppleArtistName: null, AppleIsrc: null, AppleDurationMs: null,
+            QobuzId: null, QobuzUrl: null, TidalId: null, TidalUrl: null, AmazonId: null, AmazonUrl: null,
+            Candidates: [], ResolvedYouTubeSongId: songId);
+
+        Assert.False(WatchlistEngine.HasCatalogPlatformIdentity(Resolution(null, "song-1")));
+        Assert.False(WatchlistEngine.HasCatalogPlatformIdentity(Resolution(null, null)));
+        Assert.True(WatchlistEngine.HasCatalogPlatformIdentity(Resolution("dz-1", "song-1")));
+    }
+
+    [Fact]
+    public void MissingIdentitySweep_SelectsUnresolvedAndDueUnmappedRowsOnly()
+    {
+        var now = DateTimeOffset.UtcNow;
+        PlaylistWatchMissingTrackDto Row(string trackId, string status, bool marked, DateTimeOffset? retryAfter = null) => new(
+            1, "ytmusic", "yt-list", trackId, null, 1, "Title", "Artist", "Album", 180000,
+            null, null, null, status, null, "candidate", null, null, now,
+            IdentityResolutionJson: marked ? "{}" : null,
+            IdentityResolvedAtUtc: marked ? now : null,
+            RetryAfterUtc: retryAfter);
+
+        var rows = new[]
+        {
+            Row("missing-unresolved", "missing", marked: false),
+            Row("missing-resolved", "missing", marked: true),
+            Row("failed-unresolved", "failed", marked: false),
+            Row("unmapped-due", "unmapped", marked: true, retryAfter: now.AddHours(-1)),
+            Row("unmapped-waiting", "unmapped", marked: true, retryAfter: now.AddHours(1)),
+            Row("unmapped-no-retry", "unmapped", marked: false),
+            Row("queued-row", "queued", marked: false),
+            Row("review-row", "review", marked: false),
+            Row("resolved-row", "resolved", marked: true)
+        };
+
+        var sweep = WatchlistEngine.SelectMissingTrackIdentitySweepRows(rows, now);
+        Assert.Equal(
+            ["missing-unresolved", "failed-unresolved", "unmapped-due", "unmapped-no-retry"],
+            sweep.Select(static row => row.TrackSourceId));
+    }
+
+    [Fact]
+    public async Task SyncJobCounts_ExposeLastAppliedSyncTimeForLastSyncRow()
+    {
+        await ExecuteSqlAsync(@"
+INSERT INTO playlist_watch_target_sync_state(source,source_id,target_service,applied_snapshot_id,status,updated_at)
+VALUES('spotify','list-1','plex','snap-1','applied','2026-12-09 23:13:55');");
+
+        var counts = await _repository.GetWatchlistSyncJobStatusCountsAsync();
+        Assert.NotNull(counts.LastSuccessUtc);
+        Assert.Equal(
+            new DateTimeOffset(2026, 12, 9, 23, 13, 55, TimeSpan.Zero),
+            counts.LastSuccessUtc!.Value.ToUniversalTime());
+    }
+
+    [Fact]
+    public async Task FinalizationBacklog_CountsRowsByDispositionRegardlessOfClaims()
     {
         await _repository.AddPlaylistWatchlistAsync(
             "spotify", "scoped-list", new PlaylistWatchlistMetadataInput("Scoped", null, null, 1));
@@ -1223,15 +1740,14 @@ SET status='blocked', attempt_count=20000, last_error='needs attention', updated
             "queue-scoped", "{\"WatchlistOrigin\":\"playlist\"}", ["/music/scoped.flac"]);
         var backlog = await _repository.GetWatchlistFinalizationBacklogCountsAsync();
 
-        // Historical retry row with no claims for the watched playlist: never holds admission.
+        // Backlog counts are disposition diagnostics only; claim ownership no longer
+        // changes them (finalization state does not gate admission anymore).
         Assert.Equal(1, backlog.PendingRetry);
-        Assert.Equal(0, backlog.BlockingAdmission);
-        Assert.False(await _repository.HasUnfinishedWatchlistFinalizationAsync());
+        Assert.Equal(1, backlog.Unresolved);
 
         await _repository.UpsertPlaylistWatchDownloadClaimsAsync(
             "spotify", "scoped-list", "sp-track-1", ["queue-scoped"], null);
-        Assert.Equal(1, (await _repository.GetWatchlistFinalizationBacklogCountsAsync()).BlockingAdmission);
-        Assert.True(await _repository.HasUnfinishedWatchlistFinalizationAsync());
+        Assert.Equal(1, (await _repository.GetWatchlistFinalizationBacklogCountsAsync()).Unresolved);
     }
 
     [Fact]
@@ -1470,7 +1986,7 @@ SET status='blocked', attempt_count=20000, last_error='needs attention', updated
     }
 
     [Fact]
-    public async Task PartialAppliedSnapshot_IsNotScheduledAgainUntilSnapshotChanges()
+    public async Task PartialAppliedSnapshot_IsReRequestedForTheSameSnapshot()
     {
         await AddPlaylistWithTargetsAsync("partial-revision-list", ["jellyfin"]);
         await _repository.EnqueueWatchlistPlaylistSyncJobsAsync(
@@ -1480,7 +1996,9 @@ SET status='blocked', attempt_count=20000, last_error='needs attention', updated
 
         Assert.True(await _repository.CompleteWatchlistPlaylistSyncJobAsync(
             claimed, "partial-worker", WatchlistAppliedKind.Partial, "hash-s", "source-s"));
-        Assert.Empty(await _repository.EnqueueWatchlistPlaylistSyncJobsAsync(
+        // A partial applied state is not synced: the next trigger re-requests the same
+        // snapshot instead of waiting for a snapshot change (or a catch-up scan).
+        Assert.Single(await _repository.EnqueueWatchlistPlaylistSyncJobsAsync(
             "spotify", "partial-revision-list", "snapshot-s"));
         var forced = Assert.Single(await _repository.EnqueueWatchlistPlaylistSyncJobsAsync(
             "spotify", "partial-revision-list", "snapshot-s", force: true));
@@ -1497,7 +2015,7 @@ SET status='blocked', attempt_count=20000, last_error='needs attention', updated
     }
 
     [Fact]
-    public async Task NewMediaServerIdentity_EnqueuesCatchUpForPartialAppliedPlaylist()
+    public async Task NewMediaServerIdentity_RequestsSyncForPartialAppliedPlaylist()
     {
         await AddPlaylistWithTargetsAsync("catchup-list", ["jellyfin"]);
         await _repository.AddPlaylistWatchTracksAsync(
@@ -1535,12 +2053,72 @@ SET status='blocked', attempt_count=20000, last_error='needs attention', updated
         Assert.Equal("jellyfin", catchUp.TargetService);
         Assert.Equal("pending", catchUp.Status);
         Assert.Equal("snapshot-s", catchUp.SnapshotId);
-        Assert.Empty(await _repository.EnqueueWatchlistPlaylistSyncJobsAsync(
+        // Re-requesting coalesces onto the same durable row instead of duplicating it.
+        Assert.Single(await _repository.EnqueueWatchlistPlaylistSyncJobsAsync(
             "spotify", "catchup-list", "snapshot-s"));
     }
 
     [Fact]
-    public async Task IncompleteTargetMembership_EnqueuesCatchUpWithoutWaitingForSnapshotChange()
+    public async Task IdIngestBeforePlaylistLink_ReRequestsOnlyTargetWithUnsyncedMembership()
+    {
+        const string playlist = "id-before-link";
+        const string snapshot = "snapshot-stable";
+        await AddPlaylistWithTargetsAsync(playlist, ["navidrome", "plex"]);
+        await _repository.AddPlaylistWatchTracksAsync(
+            "spotify", playlist,
+            [new PlaylistWatchTrackInsert("first", "ISRCFIRST0001"),
+             new PlaylistWatchTrackInsert("later", "ISRCLATER0001")]);
+        await _repository.UpdatePlaylistWatchTrackVerificationAsync(
+            "spotify", playlist, new PlaylistWatchTrackVerification("first", 701, "identity_verified"));
+        await _repository.UpsertMediaServerTrackMetadataAsync([
+            new MediaServerTrackMetadataUpsertDto(701, "navidrome", "nav-701", null, DateTimeOffset.UtcNow),
+            new MediaServerTrackMetadataUpsertDto(701, "plex", "plex-701", null, DateTimeOffset.UtcNow)
+        ]);
+        await _repository.ReplacePlaylistWatchTargetMembershipAsync(
+            "spotify", playlist, "navidrome", "nav-playlist",
+            [new PlaylistWatchTargetMembershipWrite("first", 701, "nav-701", "playlist_synced")]);
+        await _repository.ReplacePlaylistWatchTargetMembershipAsync(
+            "spotify", playlist, "plex", "plex-playlist",
+            [new PlaylistWatchTargetMembershipWrite("first", 701, "plex-701", "playlist_synced")]);
+        await _repository.EnqueueWatchlistPlaylistSyncJobsAsync("spotify", playlist, snapshot);
+        for (var index = 0; index < 2; index++)
+        {
+            var job = Assert.Single(await _repository.ClaimDueWatchlistSyncJobsAsync(
+                1, TimeSpan.FromMinutes(1), "initial-worker"));
+            Assert.True(await _repository.CompleteWatchlistPlaylistSyncJobAsync(
+                job, "initial-worker", WatchlistAppliedKind.Full, "initial-hash", snapshot));
+        }
+        Assert.Empty(await _repository.RequestWatchlistTargetSyncAsync("spotify", playlist, snapshot));
+
+        // Both servers have IDs before reconciliation links the second track. Ingest
+        // cannot enqueue for a local track not yet attached to this playlist.
+        await _repository.UpsertMediaServerTrackMetadataAsync([
+            new MediaServerTrackMetadataUpsertDto(702, "navidrome", "nav-702", null, DateTimeOffset.UtcNow),
+            new MediaServerTrackMetadataUpsertDto(702, "plex", "plex-702", null, DateTimeOffset.UtcNow)
+        ]);
+        Assert.Empty(await _repository.GetWatchlistSyncJobsAsync("spotify", playlist));
+        await _repository.UpdatePlaylistWatchTrackVerificationAsync(
+            "spotify", playlist, new PlaylistWatchTrackVerification("later", 702, "identity_verified"));
+        await _repository.ReplacePlaylistWatchTargetMembershipAsync(
+            "spotify", playlist, "plex", "plex-playlist",
+            [new PlaylistWatchTargetMembershipWrite("first", 701, "plex-701", "playlist_synced"),
+             new PlaylistWatchTargetMembershipWrite("later", 702, "plex-702", "playlist_synced")]);
+
+        var requested = Assert.Single(await _repository.RequestWatchlistTargetSyncAsync(
+            "spotify", playlist, snapshot));
+        Assert.Equal("navidrome", requested.TargetService);
+        Assert.Equal(snapshot, requested.SnapshotId);
+        Assert.Single(await _repository.GetWatchlistSyncJobsAsync("spotify", playlist));
+
+        await _repository.ReplacePlaylistWatchTargetMembershipAsync(
+            "spotify", playlist, "navidrome", "nav-playlist",
+            [new PlaylistWatchTargetMembershipWrite("first", 701, "nav-701", "playlist_synced"),
+             new PlaylistWatchTargetMembershipWrite("later", 702, "nav-702", "playlist_synced")]);
+        Assert.Empty(await _repository.RequestWatchlistTargetSyncAsync("spotify", playlist, snapshot));
+    }
+
+    [Fact]
+    public async Task IncompleteTargetMembership_RunTriggerReRequestsWithoutWaitingForSnapshotChange()
     {
         await AddPlaylistWithTargetsAsync("stale-applied-list", ["jellyfin"]);
         await _repository.AddPlaylistWatchTracksAsync(
@@ -1571,15 +2149,19 @@ SET status='blocked', attempt_count=20000, last_error='needs attention', updated
         Assert.True(await _repository.CompleteWatchlistPlaylistSyncJobAsync(
             claimed, "stale-worker", WatchlistAppliedKind.Partial, null, null));
         Assert.Empty(await _repository.GetWatchlistSyncJobsAsync("spotify", "stale-applied-list"));
-        Assert.Empty(await _repository.EnqueueWatchlistPlaylistSyncJobsAsync(
-            "spotify", "stale-applied-list", "snapshot-applied"));
 
-        Assert.True(await _repository.EnqueueMembershipCatchUpForIncompletePlaylistsAsync() > 0);
+        // Trigger 1 (the next Watchlist run) re-requests the partial target for the same
+        // snapshot; requesting again coalesces onto the same row.
+        var requested = await _repository.RequestWatchlistTargetSyncAsync(
+            "spotify", "stale-applied-list", "snapshot-applied");
+        Assert.Single(requested);
         var job = Assert.Single(await _repository.GetWatchlistSyncJobsAsync("spotify", "stale-applied-list"));
         Assert.Equal("playlist", job.TrackId);
         Assert.Equal("jellyfin", job.TargetService);
         Assert.Equal("snapshot-applied", job.SnapshotId);
-        Assert.Equal(0, await _repository.EnqueueMembershipCatchUpForIncompletePlaylistsAsync());
+        Assert.Single(await _repository.RequestWatchlistTargetSyncAsync(
+            "spotify", "stale-applied-list", "snapshot-applied"));
+        Assert.Single(await _repository.GetWatchlistSyncJobsAsync("spotify", "stale-applied-list"));
     }
 
     [Fact]
@@ -1601,6 +2183,10 @@ SET status='blocked', attempt_count=20000, last_error='needs attention', updated
             "spotify",
             "partial-target-list",
             new PlaylistWatchTrackVerification("track-2", 102, "identity_verified"));
+        await _repository.UpsertMediaServerTrackMetadataAsync([
+            new MediaServerTrackMetadataUpsertDto(101, "plex", "plex-track-1", null, DateTimeOffset.UtcNow),
+            new MediaServerTrackMetadataUpsertDto(102, "plex", "plex-track-2", null, DateTimeOffset.UtcNow)
+        ]);
         await _repository.ReplacePlaylistWatchTargetMembershipAsync(
             "spotify",
             "partial-target-list",
@@ -1625,14 +2211,14 @@ SET status='blocked', attempt_count=20000, last_error='needs attention', updated
             null,
             null));
         Assert.Empty(await _repository.GetWatchlistSyncJobsAsync("spotify", "partial-target-list"));
-        Assert.Empty(await _repository.EnqueueWatchlistPlaylistSyncJobsAsync(
+
+        // Trigger 1 re-requests the partially applied target for the same snapshot.
+        var requested = await _repository.RequestWatchlistTargetSyncAsync(
             "spotify",
             "partial-target-list",
-            "snapshot-1"));
+            "snapshot-1");
 
-        var repaired = await _repository.EnqueueMembershipCatchUpForIncompletePlaylistsAsync();
-
-        Assert.True(repaired > 0);
+        Assert.Single(requested);
         var catchUp = Assert.Single(await _repository.GetWatchlistSyncJobsAsync("spotify", "partial-target-list"));
         Assert.Equal("playlist", catchUp.TrackId);
         Assert.Equal("plex", catchUp.TargetService);
@@ -1647,7 +2233,7 @@ SET status='blocked', attempt_count=20000, last_error='needs attention', updated
             WatchlistAppliedKind.Partial,
             null,
             null));
-        Assert.Empty(await _repository.EnqueueWatchlistPlaylistSyncJobsAsync(
+        Assert.Single(await _repository.EnqueueWatchlistPlaylistSyncJobsAsync(
             "spotify",
             "partial-target-list",
             "snapshot-1"));
@@ -1657,6 +2243,117 @@ SET status='blocked', attempt_count=20000, last_error='needs attention', updated
             WatchlistAppliedKind.Partial,
             null,
             null));
+    }
+
+    [Fact]
+    public async Task NewMediaServerIdentities_BatchIntoOneImmediateSyncRequestPerPlaylistTarget()
+    {
+        await AddPlaylistWithTargetsAsync("batch-id-list", ["jellyfin"]);
+        await _repository.AddPlaylistWatchTracksAsync(
+            "spotify",
+            "batch-id-list",
+            [
+                new PlaylistWatchTrackInsert("track-a", "ISRCBATCH00001"),
+                new PlaylistWatchTrackInsert("track-b", "ISRCBATCH00002"),
+                new PlaylistWatchTrackInsert("track-c", "ISRCBATCH00003")
+            ]);
+        for (var index = 0; index < 3; index++)
+        {
+            await _repository.UpdatePlaylistWatchTrackVerificationAsync(
+                "spotify",
+                "batch-id-list",
+                new PlaylistWatchTrackVerification(
+                    $"track-{(char)('a' + index)}", 501 + index, "identity_verified"));
+        }
+
+        var before = DateTimeOffset.UtcNow;
+        await _repository.UpsertMediaServerTrackMetadataReturningNewAsync([
+            new MediaServerTrackMetadataUpsertDto(501, "jellyfin", "jf-501", null, DateTimeOffset.UtcNow),
+            new MediaServerTrackMetadataUpsertDto(502, "jellyfin", "jf-502", null, DateTimeOffset.UtcNow),
+            new MediaServerTrackMetadataUpsertDto(503, "jellyfin", "jf-503", null, DateTimeOffset.UtcNow)
+        ]);
+
+        // One coalesced request for the playlist-target, due immediately (no debounce):
+        // the upsert transaction stored the ids and recorded the request together.
+        var job = Assert.Single(await _repository.GetWatchlistSyncJobsAsync("spotify", "batch-id-list"));
+        Assert.Equal("playlist", job.TrackId);
+        Assert.Equal("pending", job.Status);
+        Assert.True(
+            job.NextAttemptUtc <= before.AddSeconds(30),
+            $"Expected an immediate due time, got {job.NextAttemptUtc:O} (before={before:O}).");
+    }
+
+    [Fact]
+    public async Task SyncRequestWhileProcessing_IsNotLostOnCompletion()
+    {
+        await AddPlaylistWithTargetsAsync("dirty-list", ["jellyfin"]);
+        await _repository.AddPlaylistWatchTracksAsync(
+            "spotify",
+            "dirty-list",
+            [new PlaylistWatchTrackInsert("track-dirty", "ISRCdirty00001")]);
+        await _repository.UpdatePlaylistWatchTrackVerificationAsync(
+            "spotify",
+            "dirty-list",
+            new PlaylistWatchTrackVerification("track-dirty", 601, "identity_verified"));
+        await _repository.UpsertMediaServerTrackMetadataAsync([
+            new MediaServerTrackMetadataUpsertDto(601, "jellyfin", "jf-601", null, DateTimeOffset.UtcNow)
+        ]);
+
+        var claimed = Assert.Single(await _repository.ClaimDueWatchlistSyncJobsAsync(
+            1, TimeSpan.FromMinutes(1), "worker-a"));
+        Assert.Equal("processing", claimed.Status);
+
+        // A new trigger records its request while the attempt is in flight.
+        var requested = await _repository.RequestWatchlistTargetSyncAsync(
+            "spotify", "dirty-list", claimed.SnapshotId ?? string.Empty);
+        Assert.Single(requested);
+
+        Assert.True(await _repository.CompleteWatchlistSyncJobAsync(claimed.Id, "worker-a"));
+
+        // The in-flight completion must not erase the newer request.
+        var survived = Assert.Single(await _repository.GetWatchlistSyncJobsAsync("spotify", "dirty-list"));
+        Assert.Equal("pending", survived.Status);
+        Assert.Equal(0, survived.AttemptCount);
+
+        var reclaimed = Assert.Single(await _repository.ClaimDueWatchlistSyncJobsAsync(
+            1, TimeSpan.FromMinutes(1), "worker-b"));
+        Assert.True(await _repository.CompleteWatchlistSyncJobAsync(reclaimed.Id, "worker-b"));
+        Assert.Empty(await _repository.GetWatchlistSyncJobsAsync("spotify", "dirty-list"));
+    }
+
+    [Fact]
+    public async Task RequestWatchlistTargetSync_RequiresStoredIdentityAndSelectedTarget()
+    {
+        await AddPlaylistWithTargetsAsync("gate-list", ["jellyfin"]);
+        await _repository.AddPlaylistWatchTracksAsync(
+            "spotify",
+            "gate-list",
+            [new PlaylistWatchTrackInsert("track-gate", "ISRCgate000001")]);
+        await _repository.UpdatePlaylistWatchTrackVerificationAsync(
+            "spotify",
+            "gate-list",
+            new PlaylistWatchTrackVerification("track-gate", 701, "identity_verified"));
+
+        // No stored jellyfin id yet: the run trigger records nothing (trigger 2 will
+        // request the sync when the id is stored).
+        Assert.Empty(await _repository.RequestWatchlistTargetSyncAsync("spotify", "gate-list", "snapshot-gate"));
+        Assert.Empty(await _repository.GetWatchlistSyncJobsAsync("spotify", "gate-list"));
+
+        // A playlist with every target deselected never requests sync, even with an id.
+        await AddPlaylistWithTargetsAsync("gate-off-list", []);
+        await _repository.AddPlaylistWatchTracksAsync(
+            "spotify",
+            "gate-off-list",
+            [new PlaylistWatchTrackInsert("track-off", "ISRCgate000002")]);
+        await _repository.UpdatePlaylistWatchTrackVerificationAsync(
+            "spotify",
+            "gate-off-list",
+            new PlaylistWatchTrackVerification("track-off", 702, "identity_verified"));
+        await _repository.UpsertMediaServerTrackMetadataAsync([
+            new MediaServerTrackMetadataUpsertDto(702, "jellyfin", "jf-702", null, DateTimeOffset.UtcNow)
+        ]);
+        Assert.Empty(await _repository.RequestWatchlistTargetSyncAsync("spotify", "gate-off-list", "snapshot-gate"));
+        Assert.Empty(await _repository.GetWatchlistSyncJobsAsync("spotify", "gate-off-list"));
     }
 
     [Fact]
@@ -1706,7 +2403,7 @@ SET status='blocked', attempt_count=20000, last_error='needs attention', updated
     }
 
     [Fact]
-    public async Task CatchUpJobsSurviveRepairWhileMembershipsAreMissing_ThenSettleOnConfirmedSync()
+    public async Task RequestedJobsSurviveRepairWhileMembershipsAreMissing_ThenSettleOnConfirmedSync()
     {
         const string playlistId = "discover-weekly-recovery";
         const string snapshot = "snapshot-applied";
@@ -1728,7 +2425,7 @@ SET status='blocked', attempt_count=20000, last_error='needs attention', updated
                 new PlaylistWatchTrackVerification($"track-{index}", localId, "identity_verified"));
             await _repository.UpsertMediaServerTrackMetadataAsync(targets
                 .Select(target => new MediaServerTrackMetadataUpsertDto(
-                    localId, target, $"{target}-track-{index}", FilePath: null, UpdatedAtUtc: DateTimeOffset.UtcNow))
+                    localId, target, $"{target}-track-{index}", FilePath: null, UpdatedAtUtc: DateTimeOffset.UtcNow.AddSeconds(-121)))
                 .ToArray());
         }
 
@@ -1743,18 +2440,26 @@ SET status='blocked', attempt_count=20000, last_error='needs attention', updated
                 .ToArray();
             await _repository.ReplacePlaylistWatchTargetMembershipAsync(
                 "spotify", playlistId, target, $"{target}-playlist", writes);
-            await _repository.EnqueueWatchlistPlaylistSyncJobsAsync("spotify", playlistId, snapshot);
+        }
+
+        await _repository.EnqueueWatchlistPlaylistSyncJobsAsync("spotify", playlistId, snapshot);
+        var partiallyCompletedTargets = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        for (var index = 0; index < targets.Length; index++)
+        {
             var claimed = Assert.Single(await _repository.ClaimDueWatchlistSyncJobsAsync(
                 1, TimeSpan.FromMinutes(1), "initial-worker"));
+            Assert.True(partiallyCompletedTargets.Add(claimed.TargetService));
             Assert.True(await _repository.CompleteWatchlistPlaylistSyncJobAsync(
                 claimed, "initial-worker", WatchlistAppliedKind.Partial, null, null));
         }
 
+        Assert.Equal(targets.Length, partiallyCompletedTargets.Count);
+
         var driftBeforeRecovery = await _repository.DetectWatchlistStateDriftAsync(10);
         Assert.Equal(targets.Length, driftBeforeRecovery.AppliedWithIncompleteMembership);
 
-        var catchUpCount = await _repository.EnqueueMembershipCatchUpForIncompletePlaylistsAsync();
-        Assert.True(catchUpCount >= targets.Length);
+        var requested = await _repository.RequestWatchlistTargetSyncAsync("spotify", playlistId, snapshot);
+        Assert.Equal(targets.Length, requested.Count);
         var beforeRepair = await _repository.GetWatchlistSyncJobsAsync("spotify", playlistId);
         Assert.Equal(targets.Length, beforeRepair.Count);
         Assert.All(beforeRepair, job => Assert.Equal("pending", job.Status));
@@ -1793,6 +2498,87 @@ WHERE source='spotify' AND source_id='discover-weekly-recovery' AND lower(sync_s
         var drift = await _repository.DetectWatchlistStateDriftAsync(10);
         Assert.Equal(0, drift.AppliedWithIncompleteMembership);
         Assert.Equal(0, drift.AppliedWithoutMembership);
+    }
+
+    [Fact]
+    public async Task PlaylistWatchlist_IncludesDestinationFolderAndQueuedSince()
+    {
+        await AddPlaylistWithTargetsAsync("folder-state-list", ["plex"]);
+        await _repository.UpsertPlaylistWatchDownloadClaimsAsync(
+            "spotify", "folder-state-list", "track-claimed", ["queue-claim-1"], 42);
+
+        var dto = Assert.Single(await _repository.GetPlaylistWatchlistAsync(),
+            item => item.SourceId == "folder-state-list");
+        Assert.Equal(42, dto.DestinationFolderId);
+        Assert.NotNull(dto.QueuedSinceUtc);
+        Assert.True(dto.QueuedSinceUtc!.Value > DateTimeOffset.UtcNow.AddMinutes(-5));
+
+        await _repository.AddPlaylistWatchlistAsync(
+            "spotify", "no-folder-dto-list", new PlaylistWatchlistMetadataInput("No Folder", null, null, 1));
+        await _repository.UpsertPlaylistWatchPreferenceAsync(
+            new LibraryRepository.PlaylistWatchPreferenceUpsertInput(
+                Source: "spotify",
+                SourceId: "no-folder-dto-list",
+                DestinationFolderId: null,
+                Service: "plex",
+                SyncTargets: ["plex"],
+                PreferredEngine: null,
+                DownloadEngineOrder: null,
+                DownloadVariantMode: null,
+                SyncMode: "mirror",
+                UpdateArtwork: false,
+                ReuseSavedArtwork: false));
+        var folderless = Assert.Single(await _repository.GetPlaylistWatchlistAsync(),
+            item => item.SourceId == "no-folder-dto-list");
+        Assert.Null(folderless.DestinationFolderId);
+        Assert.Null(folderless.QueuedSinceUtc);
+    }
+
+    [Fact]
+    public async Task PlaylistWatchlist_IncludesPerTargetSyncCounts()
+    {
+        await AddPlaylistWithTargetsAsync("target-counts-list", ["plex", "jellyfin"]);
+        await _repository.AddPlaylistWatchTracksAsync(
+            "spotify",
+            "target-counts-list",
+            Enumerable.Range(1, 3)
+                .Select(index => new PlaylistWatchTrackInsert($"track-{index}", $"ISRC{index:00000000}"))
+                .ToArray());
+        for (var index = 1; index <= 3; index++)
+        {
+            await _repository.UpdatePlaylistWatchTrackVerificationAsync(
+                "spotify",
+                "target-counts-list",
+                new PlaylistWatchTrackVerification($"track-{index}", 500 + index, "identity_verified"));
+        }
+
+        await _repository.ReplacePlaylistWatchTargetMembershipAsync(
+            "spotify",
+            "target-counts-list",
+            "plex",
+            "plex-playlist",
+            [
+                new PlaylistWatchTargetMembershipWrite("track-1", 501, "plex-501", "playlist_synced"),
+                new PlaylistWatchTargetMembershipWrite("track-2", 502, "plex-502", "playlist_synced"),
+                new PlaylistWatchTargetMembershipWrite("track-3", 503, "plex-503", "waiting_for_target")
+            ]);
+        await _repository.ReplacePlaylistWatchTargetMembershipAsync(
+            "spotify",
+            "target-counts-list",
+            "jellyfin",
+            "jellyfin-playlist",
+            [
+                new PlaylistWatchTargetMembershipWrite("track-1", 501, "jellyfin-501", "playlist_synced"),
+                new PlaylistWatchTargetMembershipWrite("track-2", 502, "jellyfin-502", "waiting_for_target"),
+                new PlaylistWatchTargetMembershipWrite("track-3", 503, "jellyfin-503", "waiting_for_target")
+            ]);
+
+        var playlist = Assert.Single(await _repository.GetPlaylistWatchlistAsync());
+
+        Assert.Contains("plex", playlist.ConfiguredTargets!);
+        Assert.Contains("jellyfin", playlist.ConfiguredTargets!);
+        Assert.Equal(2, Assert.Single(playlist.TargetSyncCounts!, count => count.TargetService == "plex").SyncedTrackCount);
+        Assert.Equal(1, Assert.Single(playlist.TargetSyncCounts!, count => count.TargetService == "jellyfin").SyncedTrackCount);
     }
 
     [Fact]
@@ -2323,7 +3109,7 @@ VALUES
         var liveStatuses = await _queueRepository.GetLiveQueueUuidStatusesAsync(
             ["queue-live", "queue-vanished"]);
         Assert.Single(liveStatuses);
-        var ownedUuids = await _repository.GetQueuedPlaylistWatchMissingTrackQueueUuidsAsync();
+        var ownedUuids = await _repository.GetStaleOwnershipPlaylistWatchMissingTrackQueueUuidsAsync();
         Assert.Equal(2, ownedUuids.Count);
 
         var stale = ownedUuids.Where(uuid => !liveStatuses.ContainsKey(uuid)).ToList();

@@ -380,6 +380,57 @@ public sealed class AutoTagStatusRefreshGuardrailTest
         Assert.Contains("watchlistHistoryChanged", source, StringComparison.Ordinal);
         Assert.Contains("sinceId", source, StringComparison.Ordinal);
         Assert.Contains("loadChangedHistory", source, StringComparison.Ordinal);
+        // Filter dates are viewer-local calendar days, not UTC days.
+        Assert.Contains("function localDayBoundaryIso(value, endOfDay)", source, StringComparison.Ordinal);
+        Assert.Contains("new Date(parts[0], parts[1] - 1, parts[2], 23, 59, 59, 999)", source, StringComparison.Ordinal);
+        // Failed detail loads are shown with a retry instead of reading as an empty check.
+        Assert.Contains("data-run-retry=", source, StringComparison.Ordinal);
+        Assert.Contains("Failed to load this check's details:", source, StringComparison.Ordinal);
+        Assert.Contains("detail.loadMoreError", source, StringComparison.Ordinal);
+        // Expanded rows refetch current delivery on every list reload.
+        Assert.Contains("async function refreshExpandedRunDeliveries()", source, StringComparison.Ordinal);
+        Assert.Contains("WATCHLIST_HISTORY_URL}/current-delivery?", source, StringComparison.Ordinal);
+        // Playlist names open the playlist in-app via the Tracklist page, by retained source id.
+        Assert.Contains("function inAppPlaylistUrl(source, sourceId)", source, StringComparison.Ordinal);
+        Assert.Contains("/Tracklist?id=${encodedId}&type=playlist&source=spotify", source, StringComparison.Ordinal);
+        Assert.Contains("type=playlist&source=ytmusic", source, StringComparison.Ordinal);
+        Assert.Contains("type=playlist&source=boomplay", source, StringComparison.Ordinal);
+        Assert.DoesNotContain("open.spotify.com/playlist/", source, StringComparison.Ordinal);
+        Assert.DoesNotContain("target=\"_blank\"", source, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void WatchlistHistory_UsesPlaylistCheckRunsLegacyFallbackAndCurrentDelivery()
+    {
+        var repoRoot = ResolveRepoRoot();
+        var scriptPath = Path.Join(repoRoot, "DeezSpoTag.Web", "wwwroot", "js", "watchlist-history.js");
+        var viewPath = Path.Join(repoRoot, "DeezSpoTag.Web", "Views", "Activities", "Index.cshtml");
+        var enginePath = Path.Join(repoRoot, "DeezSpoTag.Web", "Services", "WatchlistEngine.cs");
+        var historyServicePath = Path.Join(repoRoot, "DeezSpoTag.Web", "Services", "WatchlistPostDownloadSyncService.cs");
+
+        var script = File.ReadAllText(scriptPath);
+        var view = File.ReadAllText(viewPath);
+        var engine = File.ReadAllText(enginePath);
+        var historyService = File.ReadAllText(historyServicePath);
+
+        Assert.Contains("const WATCHLIST_CHECK_RUNS_URL = \"/api/history/watchlist/runs\";", script, StringComparison.Ordinal);
+        Assert.Contains("function buildRunRow(run)", script, StringComparison.Ordinal);
+        Assert.Contains("function deliveryText(delivery)", script, StringComparison.Ordinal);
+        Assert.Contains("Current delivery is separate from this check", script, StringComparison.Ordinal);
+        Assert.Contains("id=\"watchlist-history-mode-runs\"", view, StringComparison.Ordinal);
+        Assert.Contains("id=\"watchlist-history-mode-legacy\"", view, StringComparison.Ordinal);
+        Assert.Contains("id=\"watchlist-history-playlist-filter\"", view, StringComparison.Ordinal);
+        Assert.Contains("StartPlaylistCheckAsync", engine, StringComparison.Ordinal);
+        Assert.Contains("RecordWatchQueueTrackOutcomeAsync", engine, StringComparison.Ordinal);
+        Assert.Contains("ResolvePlaylistDisplayNameAsync", historyService, StringComparison.Ordinal);
+        Assert.Contains("PrunePlaylistWatchCheckRunsAsync", historyService, StringComparison.Ordinal);
+        // Selected-for-admission tracks carry a per-track event so queue outcomes supersede them.
+        Assert.Contains("category = \"selected_for_admission\";", engine, StringComparison.Ordinal);
+        // Queue outcomes outside an active check require an exact candidate-revision
+        // match instead of falling back to the newest run of the same playlist.
+        Assert.DoesNotContain("runId ??= await _watchlistHistory.ResolveLatestPlaylistCheckRunIdAsync", engine, StringComparison.Ordinal);
+        // Retention runs from check-run entry points, not only legacy history writes.
+        Assert.Contains("TryPruneHistoryAndRunsAsync(cancellationToken)", historyService, StringComparison.Ordinal);
     }
 
     [Fact]

@@ -245,7 +245,9 @@ public sealed class WatchlistPlatformProgressTest
     public void ProgressIsExposedByTheExistingRuntimeEndpoint()
     {
         var controller = ControllerSource();
-        Assert.Contains("platforms = runtime?.PlatformProgress", controller, StringComparison.Ordinal);
+        Assert.Contains("runtime?.PlatformProgress", controller, StringComparison.Ordinal);
+        Assert.Contains("platformsForPayload", controller, StringComparison.Ordinal);
+        Assert.Contains("LastCyclePlatformsJson", controller, StringComparison.Ordinal);
 
         // The UI contract must include the summary plus the actionable counters.
         Assert.Contains("summary = platform.Summary", controller, StringComparison.Ordinal);
@@ -298,7 +300,8 @@ public sealed class WatchlistPlatformProgressTest
                      ("apple", "Apple Music"),
                      ("tidal", "Tidal"),
                      ("qobuz", "Qobuz"),
-                     ("boomplay", "Boomplay")
+                     ("boomplay", "Boomplay"),
+                     ("ytmusic", "YouTube Music")
                  })
         {
             Assert.Equal(expected, WatchlistRunCoordinator.PlatformLabel(source));

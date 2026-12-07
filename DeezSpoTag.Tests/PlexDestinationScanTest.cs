@@ -29,13 +29,14 @@ public sealed class PlexDestinationScanTest
             Mapping("/srv/music2", "/music2")
         };
 
-        var scope = MediaServerLibraryRefreshService.ResolvePlexScanScope(
+        var resolution = MediaServerLibraryRefreshService.ResolvePlexScanScope(
             sections, mappings, null, ["/srv/music/Album A/file.flac", "/srv/music2/Other/file.flac"]);
 
-        Assert.Equal(2, scope.Count);
-        Assert.Contains(scope, item => item.SectionKey == "7" && item.Directory == "/music/Album A");
-        Assert.Contains(scope, item => item.SectionKey == "7" && item.Directory == "/music2/Other");
-        Assert.DoesNotContain(scope, item => item.SectionKey == "8");
+        Assert.Empty(resolution.FailedPaths);
+        Assert.Equal(2, resolution.Scopes.Count);
+        Assert.Contains(resolution.Scopes, item => item.SectionKey == "7" && item.Directory == "/music/Album A");
+        Assert.Contains(resolution.Scopes, item => item.SectionKey == "7" && item.Directory == "/music2/Other");
+        Assert.DoesNotContain(resolution.Scopes, item => item.SectionKey == "8");
     }
 
     [Fact]
@@ -45,7 +46,7 @@ public sealed class PlexDestinationScanTest
         var mappings = new[] { Mapping("/srv/music", "/music"), Mapping("/srv/music2", "/music2") };
 
         var scope = MediaServerLibraryRefreshService.ResolvePlexScanScope(
-            sections, mappings, "/srv/music2", ["/srv/music2/Artist/file.flac"]);
+            sections, mappings, "/srv/music2", ["/srv/music2/Artist/file.flac"]).Scopes;
 
         var item = Assert.Single(scope);
         Assert.Equal("9", item.SectionKey);
@@ -60,34 +61,76 @@ public sealed class PlexDestinationScanTest
 
         var scope = MediaServerLibraryRefreshService.ResolvePlexScanScope(
             sections, mappings, "/srv/music",
-            ["/srv/music/Artist/file.flac", "/srv/music/Artist/file.flac"]);
+            ["/srv/music/Artist/file.flac", "/srv/music/Artist/file.flac"]).Scopes;
 
         var item = Assert.Single(scope);
         Assert.Equal("/music/Artist", item.Directory);
     }
 
     [Fact]
-    public void ResolveScope_RejectsMissingMappingAndUnmappedSection()
+    public void ResolveScope_CollectsUnmappablePathsAsFailuresWithoutPoisoningCoveredPaths()
     {
         var sections = new[] { Section("7", "/music") };
         var mappings = new[] { Mapping("/srv/music", "/music") };
 
-        Assert.Throws<InvalidOperationException>(() => MediaServerLibraryRefreshService.ResolvePlexScanScope(
-            sections, mappings, "/srv/music", ["/elsewhere/file.flac"]));
-        Assert.Throws<InvalidOperationException>(() => MediaServerLibraryRefreshService.ResolvePlexScanScope(
-            sections, mappings, "/srv/music", ["/srv/music2/file.flac"]));
-        Assert.Empty(MediaServerLibraryRefreshService.ResolvePlexScanScope(
-            sections, mappings, "/srv/music", Array.Empty<string>()));
+        var resolution = MediaServerLibraryRefreshService.ResolvePlexScanScope(
+            sections,
+            mappings,
+            "/srv/music",
+            ["/srv/music/Album/file.flac", "/elsewhere/file.flac", "/srv/music2/file.flac"]);
+
+        var scope = Assert.Single(resolution.Scopes);
+        Assert.Equal("/music/Album", scope.Directory);
+        Assert.Contains("/srv/music/Album/file.flac", scope.ChangedPaths);
+        Assert.Equal(2, resolution.FailedPaths.Count);
+        Assert.Contains("/elsewhere/file.flac", resolution.FailedPaths);
+        Assert.Contains("/srv/music2/file.flac", resolution.FailedPaths);
     }
 
     [Fact]
-    public void ResolveScope_RejectsAmbiguousEqualRootMapping()
+    public void ResolveScope_EmptyInputYieldsNoScopesOrFailures()
+    {
+        var sections = new[] { Section("7", "/music") };
+        var mappings = new[] { Mapping("/srv/music", "/music") };
+
+        var resolution = MediaServerLibraryRefreshService.ResolvePlexScanScope(
+            sections, mappings, "/srv/music", Array.Empty<string>());
+
+        Assert.Empty(resolution.Scopes);
+        Assert.Empty(resolution.FailedPaths);
+    }
+
+    [Fact]
+    public void ResolveScope_CollectsAmbiguousEqualRootMappingAsFailure()
     {
         var sections = new[] { Section("7", "/music"), Section("9", "/other") };
         var mappings = new[] { Mapping("/srv/music", "/music"), Mapping("/srv/music", "/other") };
 
-        Assert.Throws<InvalidOperationException>(() => MediaServerLibraryRefreshService.ResolvePlexScanScope(
-            sections, mappings, "/srv/music", ["/srv/music/file.flac"]));
+        var resolution = MediaServerLibraryRefreshService.ResolvePlexScanScope(
+            sections, mappings, "/srv/music", ["/srv/music/file.flac"]);
+
+        Assert.Empty(resolution.Scopes);
+        Assert.Equal(["/srv/music/file.flac"], resolution.FailedPaths);
+    }
+
+    [Fact]
+    public void ResolveScope_IdentitySectionCoverWithoutMappingSubmitsDirectory()
+    {
+        // Same-host Plex libraries: server paths are identical to local paths, so
+        // ingest binds by exact path and never learns a root mapping. The section
+        // location itself is then the cover: submit the changed directory scoped
+        // to that section instead of rejecting every file forever.
+        var sections = new[] { Section("7", "/music") };
+        var mappings = Array.Empty<MediaServerPathMappingDto>();
+
+        var resolution = MediaServerLibraryRefreshService.ResolvePlexScanScope(
+            sections, mappings, "/music",
+            ["/music/Artist/Album/file.flac", "/elsewhere/file.flac"]);
+
+        var scope = Assert.Single(resolution.Scopes);
+        Assert.Equal("7", scope.SectionKey);
+        Assert.Equal("/music/Artist/Album", scope.Directory);
+        Assert.Equal(["/elsewhere/file.flac"], resolution.FailedPaths);
     }
 
     [Fact]

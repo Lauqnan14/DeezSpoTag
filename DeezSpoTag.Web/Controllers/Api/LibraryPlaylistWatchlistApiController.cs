@@ -1,3 +1,4 @@
+using System.Text.Json;
 using DeezSpoTag.Integrations;
 using DeezSpoTag.Services.Library;
 using DeezSpoTag.Web.Services;
@@ -240,7 +241,11 @@ public partial class WatchlistApiController : ControllerBase
                         claim.TrackSourceId,
                         State = queueByUuid.GetValueOrDefault(claim.QueueUuid)
                     })
-                    .Where(entry => entry.State != null)
+                    .Where(entry =>
+                        entry.State != null
+                        && DownloadQueueRecoveryPolicy.IsWatchlistClaimOwnedByQueue(
+                            entry.State,
+                            DateTimeOffset.UtcNow))
                     .ToList();
                 var downloading = active
                     .Where(entry => NormalizeStatusText(entry.State!.Status) is "running" or "downloading")
@@ -248,7 +253,7 @@ public partial class WatchlistApiController : ControllerBase
                     .Distinct(StringComparer.OrdinalIgnoreCase)
                     .Count();
                 var queued = active
-                    .Where(entry => NormalizeStatusText(entry.State!.Status) is "queued" or "inqueue" or "pending" or "paused" or "retrying")
+                    .Where(entry => NormalizeStatusText(entry.State!.Status) is not ("running" or "downloading"))
                     .Select(entry => entry.TrackSourceId)
                     .Distinct(StringComparer.OrdinalIgnoreCase)
                     .Count();
@@ -293,6 +298,22 @@ public partial class WatchlistApiController : ControllerBase
         if (runtime != null)
         {
             runtime = runtime with { PendingReconciliationRequests = pendingReconciliationRequests };
+        }
+
+        // Live platform progress only exists in memory (gone after a restart). When it
+        // is absent, fall back to the snapshot persisted at the last cycle completion
+        // so the Sources rows keep the same definition as the Checked row.
+        IReadOnlyList<WatchlistPlatformProgress> platformsForPayload = runtime?.PlatformProgress ?? [];
+        if (platformsForPayload.Count == 0 && !string.IsNullOrWhiteSpace(scheduler?.LastCyclePlatformsJson))
+        {
+            try
+            {
+                platformsForPayload = JsonSerializer.Deserialize<IReadOnlyList<WatchlistPlatformProgress>>(scheduler.LastCyclePlatformsJson) ?? [];
+            }
+            catch (JsonException)
+            {
+                platformsForPayload = [];
+            }
         }
         var sources = playlists
             .Select(item => WatchlistPreferenceNormalizer.PlaylistSource(item.Source))
@@ -346,9 +367,17 @@ public partial class WatchlistApiController : ControllerBase
             });
         }
 
+        var connectedTargets = _playlistSyncService is null
+            ? new List<string>()
+            : (await _playlistSyncService.GetConfiguredTargetServicesAsync(cancellationToken))
+                .Select(static target => target.ToLowerInvariant())
+                .Where(static target => target is "plex" or "jellyfin" or "navidrome")
+                .ToList();
+
         return Ok(new
         {
             playlists,
+            connectedTargets,
             queueStatusAvailable,
             scheduler = scheduler == null
                 ? null
@@ -358,13 +387,20 @@ public partial class WatchlistApiController : ControllerBase
                     activeSource = scheduler.ActiveSource,
                     activeSourceId = scheduler.ActiveSourceId,
                     activeStartedUtc = scheduler.ActiveStartedUtc,
-                    lastProgressUtc = scheduler.LastProgressUtc
+                    lastProgressUtc = scheduler.LastProgressUtc,
+                    cycleStatus = scheduler.CycleStatus,
+                    cycleStartedUtc = scheduler.CycleStartedUtc,
+                    cycleCompletedUtc = scheduler.CycleCompletedUtc,
+                    nextCycleUtc = scheduler.NextCycleUtc,
+                    lastCycleTrackChanges = scheduler.LastCycleTrackChanges,
+                    lastCycleArtworkChanges = scheduler.LastCycleArtworkChanges
                 },
             circuits,
             targetCircuits,
             // Platform-level snapshot progress, so the UI reports one line per platform instead of
-            // an activity message per playlist head request. Empty whenever no cycle is in flight.
-            platforms = runtime?.PlatformProgress
+            // an activity message per playlist head request. Live in-memory progress while a
+            // cycle runs; the snapshot persisted at the last cycle completion otherwise.
+            platforms = platformsForPayload
                 .Select(static platform => new
                 {
                     source = platform.Source,
@@ -402,6 +438,7 @@ public partial class WatchlistApiController : ControllerBase
                 orphanedPending = orphanedPendingClaims
             },
             targetSyncJobs = syncJobs,
+            watchEnabled = _settingsService?.LoadSettings().WatchEnabled ?? true,
             finalization = new
             {
                 pendingRetry = finalizationBacklog.PendingRetry,
@@ -409,18 +446,19 @@ public partial class WatchlistApiController : ControllerBase
                 blocked = finalizationBacklog.Blocked,
                 obsolete = finalizationBacklog.Obsolete,
                 completed = finalizationBacklog.Completed,
-                unresolved = finalizationBacklog.Unresolved,
-                blockingAdmission = finalizationBacklog.BlockingAdmission
+                unresolved = finalizationBacklog.Unresolved
             },
+            // Problems cover enabled playlists only (destination folder selected);
+            // disabled playlists can never download, so their counts are not problems.
             presentation = new
             {
-                review = playlists.Sum(static item => item.ReviewTrackCount ?? 0),
-                missing = playlists.Sum(static item => item.MissingTrackCount ?? 0),
-                mappingRetry = playlists.Sum(static item => item.MappingRetryCount ?? 0),
-                blocked = playlists.Sum(static item => item.BlockedTrackCount ?? 0),
-                failed = playlists.Sum(static item => item.FailedTrackCount ?? 0),
-                queued = playlists.Sum(static item => item.QueuedTrackCount ?? 0),
-                downloading = playlists.Sum(static item => item.DownloadingTrackCount ?? 0)
+                review = playlists.Where(static item => item.DestinationFolderId is > 0).Sum(static item => item.ReviewTrackCount ?? 0),
+                missing = playlists.Where(static item => item.DestinationFolderId is > 0).Sum(static item => item.MissingTrackCount ?? 0),
+                mappingRetry = playlists.Where(static item => item.DestinationFolderId is > 0).Sum(static item => item.MappingRetryCount ?? 0),
+                blocked = playlists.Where(static item => item.DestinationFolderId is > 0).Sum(static item => item.BlockedTrackCount ?? 0),
+                failed = playlists.Where(static item => item.DestinationFolderId is > 0).Sum(static item => item.FailedTrackCount ?? 0),
+                queued = playlists.Where(static item => item.DestinationFolderId is > 0).Sum(static item => item.QueuedTrackCount ?? 0),
+                downloading = playlists.Where(static item => item.DestinationFolderId is > 0).Sum(static item => item.DownloadingTrackCount ?? 0)
             },
             utcNow = DateTimeOffset.UtcNow
         });
@@ -436,7 +474,13 @@ public partial class WatchlistApiController : ControllerBase
                 : item;
         }
 
-        return item with { ImageUrl = visual.Url };
+        return item with
+        {
+            ImageUrl = visual.Url,
+            ArtworkChangedUtc = System.IO.File.Exists(visual.FilePath)
+                ? new DateTimeOffset(DateTime.SpecifyKind(System.IO.File.GetLastWriteTimeUtc(visual.FilePath), DateTimeKind.Utc))
+                : null
+        };
     }
 
     private static bool IsLocalPlaylistVisualUrl(string? value)
@@ -1961,7 +2005,9 @@ public partial class WatchlistApiController : ControllerBase
             SyncedTargetServices = synced,
             MissingTargetServices = missing,
             SyncStatus = missing.Length == 0
-                ? (synced.Length > 0 ? "playlist_synced" : null)
+                ? (synced.Length > 0
+                    ? "playlist_synced"
+                    : status.SyncStatus is "playlist_synced" or "pending" ? null : status.SyncStatus)
                 : status.SyncStatus
         };
     }
@@ -2065,6 +2111,28 @@ public partial class WatchlistApiController : ControllerBase
                     "synced",
                     "Synced",
                     $"Verified in {status?.TargetService ?? "the target server"} playlist.");
+        }
+
+        // Same State-column design on every platform: a file that has not downloaded
+        // (missing, or a stale failed/canceled watch status with no live queue claim)
+        // renders blank. Only downloaded/synced/library and the explicit play states
+        // (review, unmapped, mapping_retry, unavailable, live queue states) get a pill.
+        if ((syncStatus is "missing" or "failed" or "canceled" or "cancelled")
+            && status?.LocalTrackId.HasValue != true
+            && NormalizeStatusText(status?.Status) != "downloaded")
+        {
+            return new PlaylistTrackLocationStatus(
+                "missing",
+                "Missing",
+                "Not downloaded and not currently queued.");
+        }
+
+        if (syncStatus == "unmapped")
+        {
+            return new PlaylistTrackLocationStatus(
+                "unmapped",
+                "Unmapped",
+                "Not available on Spotify, Deezer, Apple Music, Qobuz, Tidal or Amazon. This track cannot be downloaded.");
         }
 
         if (status?.LocalTrackId.HasValue == true)
@@ -2440,7 +2508,9 @@ public partial class WatchlistApiController : ControllerBase
         string? requestedService,
         PlaylistWatchPreferenceDto? existing)
     {
-        var candidates = requestedTargets is { Count: > 0 }
+        // A provided list is authoritative, including an explicitly empty one (sync
+        // off). Only an omitted list falls back to the legacy single-service field.
+        var candidates = requestedTargets is not null
             ? requestedTargets
             : BuildLegacyPlaylistSyncTargetCandidates(requestedService, existing);
         var normalized = new List<string>(3);

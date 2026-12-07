@@ -8,7 +8,10 @@ namespace DeezSpoTag.Web.Services;
 
 public sealed class WatchlistPostDownloadSyncService : IWatchlistPostDownloadSyncNotifier
 {
-    private static readonly TimeSpan ProcessingLease = TimeSpan.FromMinutes(15);
+    // Slightly above the 2-minute attempt deadline: a live attempt renews well before expiry,
+    // and a crashed worker's row stops reading as "processing" within minutes, not a quarter
+    // of an hour. Claim logic reclaims the row as soon as the lease lapses.
+    private static readonly TimeSpan ProcessingLease = TimeSpan.FromMinutes(3);
     private const int TargetSyncClaimBatchSize = 1;
     private static readonly TimeSpan MaximumRetryDelay = TimeSpan.FromMinutes(10);
     // Backoff is 15 * 2^(attempt-1) capped at MaximumRetryDelay (10 min from attempt 7 on), so 10
@@ -115,7 +118,6 @@ public sealed class WatchlistPostDownloadSyncService : IWatchlistPostDownloadSyn
         var hitJobCap = false;
         try
         {
-            await RepairIncompleteJobsIfNeededAsync(cancellationToken);
             if (!IsWatchlistEnabled())
             {
                 return processed;
@@ -355,7 +357,7 @@ public sealed class WatchlistPostDownloadSyncService : IWatchlistPostDownloadSyn
                     work.Id,
                     _leaseOwner,
                     attempt,
-                    $"Gave up after {attempt} attempts: {outcome.Reason}",
+                    attempt > 0 ? $"Gave up after {attempt} attempts: {outcome.Reason}" : outcome.Reason,
                     cancellationToken))
             {
                 _logger.LogWarning(
@@ -588,25 +590,6 @@ public sealed class WatchlistPostDownloadSyncService : IWatchlistPostDownloadSyn
             cancellationToken);
     }
 
-    private async Task RepairIncompleteJobsIfNeededAsync(CancellationToken cancellationToken)
-    {
-        using var scope = _serviceProvider.CreateScope();
-        var repository = scope.ServiceProvider.GetRequiredService<LibraryRepository>();
-        if (!repository.IsConfigured)
-        {
-            return;
-        }
-        var counts = await repository.GetWatchlistSyncJobStatusCountsAsync(cancellationToken);
-        if (counts.RepairRequired <= 0)
-        {
-            return;
-        }
-
-        var playlists = await repository.GetPlaylistWatchlistAsync(cancellationToken);
-        var repairService = scope.ServiceProvider.GetRequiredService<WatchlistFinalizationService>();
-        await repairService.RepairPlaylistsAsync(playlists, cancellationToken);
-    }
-
     private bool IsWatchlistEnabled()
     {
         var settings = _settingsService.LoadSettings();
@@ -653,7 +636,10 @@ public sealed class WatchlistPostDownloadSyncService : IWatchlistPostDownloadSyn
             {
                 case SyncAttemptOutcomeKind.Completed:
                     await ResetTargetCircuitAsync(repository, job.TargetService, targetCircuit, cancellationToken);
-                    var completed = IsPlaylistJob(job.TrackId)
+                    // A partial completion records its applied state and finishes this request.
+                    // It does not enqueue a follow-up: only the two automatic triggers (the
+                    // next Watchlist run, or the next stored target id) may request sync again.
+                    _ = IsPlaylistJob(job.TrackId)
                         ? await repository.CompleteWatchlistPlaylistSyncJobAsync(
                             job,
                             _leaseOwner,
@@ -662,18 +648,6 @@ public sealed class WatchlistPostDownloadSyncService : IWatchlistPostDownloadSyn
                             outcome.SourcePlaylistId,
                             cancellationToken)
                         : await repository.CompleteWatchlistSyncJobAsync(job.Id, _leaseOwner, cancellationToken);
-                    if (completed
-                        && IsPlaylistJob(job.TrackId)
-                        && outcome.AppliedKind is WatchlistAppliedKind.Partial
-                            or WatchlistAppliedKind.WaitingForSeed)
-                    {
-                        await repository.EnqueueMembershipJobsForResolvedUnsyncedIdentitiesAsync(
-                            job.Source,
-                            job.PlaylistId,
-                            job.TargetService,
-                            job.SnapshotId ?? string.Empty,
-                            cancellationToken);
-                    }
                     return;
                 case SyncAttemptOutcomeKind.Obsolete:
                     await repository.DeleteObsoleteWatchlistSyncJobAsync(job, _leaseOwner, cancellationToken);
@@ -720,15 +694,17 @@ public sealed class WatchlistPostDownloadSyncService : IWatchlistPostDownloadSyn
 
             // Identity-miss defers do not burn attempts, so without a floor they would poll at a
             // fixed cadence forever. 15 minutes keeps the wait patient while identities resolve
-            // through library ingestion or target index refreshes.
+            // through library ingestion or target index refreshes. An outcome may carry an
+            // explicit due time, which wins.
             var retryDelay = deferWithoutBurningAttempts
                 ? TimeSpan.FromMinutes(15)
                 : TimeSpan.FromSeconds(Math.Min(MaximumRetryDelay.TotalSeconds, 15 * Math.Pow(2, Math.Min(Math.Max(attempt, 1) - 1, 6))));
+            var nextAttemptUtc = outcome.NextAttemptUtc ?? DateTimeOffset.UtcNow + retryDelay;
             await repository.RetryWatchlistSyncJobAsync(
                 job.Id,
                 _leaseOwner,
                 attempt,
-                DateTimeOffset.UtcNow + retryDelay,
+                nextAttemptUtc,
                 outcome.Message,
                 cancellationToken);
         }
@@ -785,19 +761,38 @@ public sealed class WatchlistPostDownloadSyncService : IWatchlistPostDownloadSyn
         var interval = TimeSpan.FromTicks(ProcessingLease.Ticks / 3);
         while (!cancellationToken.IsCancellationRequested)
         {
-            await Task.Delay(interval, cancellationToken);
-            if (!await repository.RenewWatchlistSyncJobLeaseAsync(job.Id, _leaseOwner, ProcessingLease, cancellationToken))
+            try
+            {
+                await Task.Delay(interval, cancellationToken);
+                if (!await repository.RenewWatchlistSyncJobLeaseAsync(job.Id, _leaseOwner, ProcessingLease, cancellationToken))
+                {
+                    _logger.LogWarning(
+                        "Watchlist sync job {JobId} lease renewal was refused; the job may be reclaimed at lease expiry.",
+                        job.Id);
+                    return;
+                }
+
+                if (IsPlaylistJob(job.TrackId))
+                {
+                    await repository.TouchPlaylistWatchHeartbeatAsync(
+                        job.Source,
+                        job.PlaylistId,
+                        TimeSpan.FromMinutes(45),
+                        cancellationToken);
+                }
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
                 return;
             }
-
-            if (IsPlaylistJob(job.TrackId))
+            catch (Exception ex)
             {
-                await repository.TouchPlaylistWatchHeartbeatAsync(
-                    job.Source,
-                    job.PlaylistId,
-                    TimeSpan.FromMinutes(45),
-                    cancellationToken);
+                // Never die silently: a faulted renewal task leaves the job
+                // processing until lease expiry with no visible reason.
+                _logger.LogWarning(
+                    ex,
+                    "Watchlist sync job {JobId} lease renewal failed; retrying on the next interval.",
+                    job.Id);
             }
         }
     }
@@ -808,16 +803,62 @@ public sealed class WatchlistPostDownloadSyncService : IWatchlistPostDownloadSyn
     /// membership sync -- inherits it, and so that a stalled target is reported as a retryable
     /// transport failure instead of silently never returning.
     /// </summary>
+    /// <summary>
+    /// Runs one sync attempt under a hard deadline: if the attempt ignores its
+    /// cancellation token and overruns, the deadline wins the race and the attempt
+    /// is abandoned as a timeout instead of holding the job lease indefinitely.
+    /// The abandoned attempt observes the cancelled token and unwinds; its writes
+    /// are membership-idempotent (same desired playlist), so a retry converges.
+    /// </summary>
+    internal static async Task<T> RunBoundedAttemptAsync<T>(
+        Func<CancellationToken, Task<T>> attempt,
+        TimeSpan deadline,
+        CancellationToken cancellationToken)
+    {
+        using var attemptCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        attemptCancellation.CancelAfter(deadline);
+        // Run the attempt on a thread-pool thread: an attempt that blocks its
+        // caller synchronously (sync-over-async, thread-pool starvation) must not
+        // be able to suppress the deadline race below.
+        var attemptTask = Task.Run(() => attempt(attemptCancellation.Token), CancellationToken.None);
+        var deadlineTask = Task.Delay(deadline, cancellationToken);
+        if (await Task.WhenAny(attemptTask, deadlineTask).ConfigureAwait(false) == deadlineTask
+            && !attemptTask.IsCompleted)
+        {
+            _ = attemptTask.ContinueWith(
+                static completed => { _ = completed.Exception; },
+                CancellationToken.None,
+                TaskContinuationOptions.OnlyOnFaulted,
+                TaskScheduler.Default);
+            throw new TimeoutException("Sync attempt exceeded its deadline.");
+        }
+
+        return await attemptTask.ConfigureAwait(false);
+    }
+
     private async Task<SyncAttemptOutcome> TrySyncOnceAsync(
         SyncRequest request,
         int attempt,
         CancellationToken cancellationToken)
     {
-        using var attemptCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        attemptCancellation.CancelAfter(TargetSyncAttemptDeadline);
         try
         {
-            return await TrySyncOnceCoreAsync(request, attempt, attemptCancellation.Token);
+            return await RunBoundedAttemptAsync(
+                token => TrySyncOnceCoreAsync(request, attempt, token),
+                TargetSyncAttemptDeadline,
+                cancellationToken);
+        }
+        catch (TimeoutException)
+        {
+            _logger.LogWarning(
+                "Watchlist playlist sync attempt {Attempt} for {Source}:{PlaylistId} exceeded the {DeadlineSeconds}s attempt deadline and was abandoned.",
+                attempt,
+                request.Source,
+                request.PlaylistId,
+                (int)TargetSyncAttemptDeadline.TotalSeconds);
+            return SyncAttemptOutcome.Retry(
+                $"{FormatTargetServiceLabel(request.TargetService)} sync exceeded the {(int)TargetSyncAttemptDeadline.TotalSeconds}s attempt deadline.",
+                SyncFailureClass.Transport);
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
@@ -867,6 +908,13 @@ public sealed class WatchlistPostDownloadSyncService : IWatchlistPostDownloadSyn
                     request.Source,
                     request.PlaylistId);
                 return SyncAttemptOutcome.Obsolete("Target server is no longer selected.");
+            }
+
+            if (preference.DestinationFolderId is not > 0)
+            {
+                // No destination folder selected: the playlist is disabled for
+                // download and sync. Clear legacy jobs instead of retrying them.
+                return SyncAttemptOutcome.Obsolete("Destination folder is not selected; sync is disabled.");
             }
 
             var playlistSync = scope.ServiceProvider.GetRequiredService<PlaylistSyncService>();
@@ -1026,7 +1074,7 @@ public sealed class WatchlistPostDownloadSyncService : IWatchlistPostDownloadSyn
 
         if (syncResult.Kind == PlaylistSyncResultKind.WriteLag)
         {
-            return SyncFailureClass.IdentityMiss;
+            return SyncFailureClass.Verification;
         }
 
         return ClassifyRetryFailureClass(syncResult.Message);
@@ -1115,7 +1163,9 @@ public sealed class WatchlistPostDownloadSyncService : IWatchlistPostDownloadSyn
             return false;
         }
 
-        var targets = preference.SyncTargets is { Count: > 0 }
+        // An explicitly saved target list is authoritative, including an empty list
+        // (sync off) — a job queued before the user deselected the target must not run.
+        var targets = preference.SyncTargets is not null
             ? preference.SyncTargets
             : [preference.Service ?? string.Empty];
         return targets.Any(target => string.Equals(
@@ -1306,7 +1356,8 @@ public sealed class WatchlistPostDownloadSyncService : IWatchlistPostDownloadSyn
         WatchlistAppliedKind? AppliedKind = null,
         string? MembershipHash = null,
         string? SourcePlaylistId = null,
-        SyncFailureClass FailureClass = SyncFailureClass.None)
+        SyncFailureClass FailureClass = SyncFailureClass.None,
+        DateTimeOffset? NextAttemptUtc = null)
     {
         public static SyncAttemptOutcome Completed(string message)
             => Completed(message, WatchlistAppliedKind.Full, null, null);
@@ -1323,8 +1374,11 @@ public sealed class WatchlistPostDownloadSyncService : IWatchlistPostDownloadSyn
                 membershipHash,
                 sourcePlaylistId);
 
-        public static SyncAttemptOutcome Retry(string message, SyncFailureClass failureClass = SyncFailureClass.None)
-            => new(SyncAttemptOutcomeKind.Retry, message, FailureClass: failureClass);
+        public static SyncAttemptOutcome Retry(
+            string message,
+            SyncFailureClass failureClass = SyncFailureClass.None,
+            DateTimeOffset? nextAttemptUtc = null)
+            => new(SyncAttemptOutcomeKind.Retry, message, FailureClass: failureClass, NextAttemptUtc: nextAttemptUtc);
 
         public static SyncAttemptOutcome Obsolete(string message) => new(SyncAttemptOutcomeKind.Obsolete, message);
 
@@ -1381,7 +1435,8 @@ public enum SyncFailureClass
     Auth,
     Transport,
     IdentityMiss,
-    ReorderUnsupported
+    ReorderUnsupported,
+    Verification
 }
 
 public enum WatchlistHistoryStatus
@@ -1416,7 +1471,8 @@ public sealed record WatchlistHistoryWrite(
     string CollectionType,
     int TrackCount,
     WatchlistHistoryStatus Status,
-    string? ArtistName);
+    string? ArtistName,
+    long? RunId = null);
 
 public sealed class WatchlistHistoryService
 {
@@ -1441,20 +1497,22 @@ public sealed class WatchlistHistoryService
             throw new ArgumentException("A stable Watchlist item key is required.", nameof(write));
         }
 
+        var effectiveWrite = await ResolvePlaylistDisplayNameAsync(write, cancellationToken);
         WatchlistHistoryDto? entry;
         try
         {
             entry = await _repository.AddWatchlistHistoryAsync(
                 new WatchlistHistoryInsert(
-                    write.Source,
-                    write.WatchType,
-                    write.SourceId,
-                    write.Name,
-                    write.CollectionType,
-                    Math.Max(0, write.TrackCount),
-                    ToPersistedStatus(write.Status),
-                    write.ArtistName,
-                    write.ItemKey),
+                    effectiveWrite.Source,
+                    effectiveWrite.WatchType,
+                    effectiveWrite.SourceId,
+                    effectiveWrite.Name,
+                    effectiveWrite.CollectionType,
+                    Math.Max(0, effectiveWrite.TrackCount),
+                    ToPersistedStatus(effectiveWrite.Status),
+                    effectiveWrite.ArtistName,
+                    effectiveWrite.ItemKey,
+                    effectiveWrite.RunId),
                 cancellationToken);
         }
         catch (OperationCanceledException)
@@ -1474,14 +1532,7 @@ public sealed class WatchlistHistoryService
                 _activitiesRealtime?.PublishWatchlistHistoryChanged(entry);
             }
 
-            if (DateTimeOffset.UtcNow - _lastPrunedUtc >= TimeSpan.FromHours(24))
-            {
-                await _repository.PruneWatchlistHistoryAsync(
-                    DateTimeOffset.UtcNow.AddDays(-90),
-                    maximumRows: 50_000,
-                    cancellationToken);
-                _lastPrunedUtc = DateTimeOffset.UtcNow;
-            }
+            await TryPruneHistoryAndRunsAsync(cancellationToken);
         }
         catch (OperationCanceledException)
         {
@@ -1494,6 +1545,173 @@ public sealed class WatchlistHistoryService
         }
 
         return entry;
+    }
+
+    private async Task TryPruneHistoryAndRunsAsync(CancellationToken cancellationToken)
+    {
+        // Best-effort retention shared by legacy writes and check-run writes. Swallowing
+        // failures here keeps an audit projection from ever failing the reconciliation,
+        // queue, or sync work that triggered it; the next entry point retries.
+        try
+        {
+            if (DateTimeOffset.UtcNow - _lastPrunedUtc < TimeSpan.FromHours(24))
+            {
+                return;
+            }
+
+            await _repository.PruneWatchlistHistoryAsync(
+                DateTimeOffset.UtcNow.AddDays(-90),
+                maximumRows: 50_000,
+                cancellationToken);
+            await _repository.PrunePlaylistWatchCheckRunsAsync(
+                DateTimeOffset.UtcNow.AddDays(-90),
+                maximumRows: 50_000,
+                cancellationToken);
+            _lastPrunedUtc = DateTimeOffset.UtcNow;
+        }
+        catch (Exception ex) when (ex is OperationCanceledException
+            || DeezSpoTag.Core.Diagnostics.ExpectedExceptionPolicy.IsRecoverable(ex))
+        {
+        }
+    }
+
+    public async Task<PlaylistWatchCheckRunDto?> StartPlaylistCheckAsync(
+        string source,
+        string sourceId,
+        string? playlistName,
+        string? snapshotId = null,
+        string? candidateRevision = null,
+        CancellationToken cancellationToken = default)
+    {
+        try
+        {
+            var run = await _repository.CreatePlaylistWatchCheckRunAsync(
+                new PlaylistWatchCheckRunInsert(
+                    source,
+                    sourceId,
+                    playlistName ?? string.Empty,
+                    "playlist",
+                    snapshotId,
+                    candidateRevision),
+                cancellationToken);
+            // Retention must not depend on legacy history writes happening alongside runs.
+            await TryPruneHistoryAndRunsAsync(cancellationToken);
+            return run;
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex) when (DeezSpoTag.Core.Diagnostics.ExpectedExceptionPolicy.IsRecoverable(ex))
+        {
+            return null;
+        }
+    }
+
+    public async Task<bool> CompletePlaylistCheckAsync(
+        long runId,
+        PlaylistWatchCheckRunCompletion completion,
+        CancellationToken cancellationToken = default)
+    {
+        try
+        {
+            var completed = await _repository.CompletePlaylistWatchCheckRunAsync(runId, completion, cancellationToken);
+            await TryPruneHistoryAndRunsAsync(cancellationToken);
+            return completed;
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex) when (DeezSpoTag.Core.Diagnostics.ExpectedExceptionPolicy.IsRecoverable(ex))
+        {
+            return false;
+        }
+    }
+
+    public async Task<int> RecordPlaylistCheckTrackEventsAsync(
+        long runId,
+        IReadOnlyCollection<PlaylistWatchCheckTrackEventInsert> events,
+        CancellationToken cancellationToken = default)
+    {
+        if (runId <= 0 || events.Count == 0)
+        {
+            return 0;
+        }
+
+        try
+        {
+            return await _repository.AddPlaylistWatchCheckTrackEventsAsync(runId, events, cancellationToken);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex) when (DeezSpoTag.Core.Diagnostics.ExpectedExceptionPolicy.IsRecoverable(ex))
+        {
+            return 0;
+        }
+    }
+
+    public async Task<long?> ResolveLatestPlaylistCheckRunIdAsync(
+        string source,
+        string sourceId,
+        string? candidateRevision = null,
+        string? snapshotId = null,
+        CancellationToken cancellationToken = default)
+    {
+        try
+        {
+            return await _repository.GetLatestPlaylistWatchCheckRunIdAsync(
+                source, sourceId, candidateRevision, snapshotId, cancellationToken);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex) when (DeezSpoTag.Core.Diagnostics.ExpectedExceptionPolicy.IsRecoverable(ex))
+        {
+            return null;
+        }
+    }
+
+    private async Task<WatchlistHistoryWrite> ResolvePlaylistDisplayNameAsync(
+        WatchlistHistoryWrite write,
+        CancellationToken cancellationToken)
+    {
+        if (!string.Equals(write.WatchType, "playlist", StringComparison.OrdinalIgnoreCase))
+        {
+            return write;
+        }
+
+        var suppliedName = write.Name?.Trim() ?? string.Empty;
+        var sourceId = write.SourceId?.Trim() ?? string.Empty;
+        if (!string.IsNullOrWhiteSpace(suppliedName)
+            && !string.Equals(suppliedName, sourceId, StringComparison.Ordinal))
+        {
+            return write;
+        }
+
+        try
+        {
+            var playlist = await _repository.GetPlaylistWatchlistEntryAsync(write.Source, sourceId, cancellationToken);
+            var savedName = playlist?.Name?.Trim();
+            return write with
+            {
+                Name = !string.IsNullOrWhiteSpace(savedName)
+                    && !string.Equals(savedName, sourceId, StringComparison.Ordinal)
+                    ? savedName
+                    : "Unknown playlist"
+            };
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex) when (DeezSpoTag.Core.Diagnostics.ExpectedExceptionPolicy.IsRecoverable(ex))
+        {
+            return write with { Name = "Unknown playlist" };
+        }
     }
 
     public static string PlaylistItemKey(string source, string sourceId)

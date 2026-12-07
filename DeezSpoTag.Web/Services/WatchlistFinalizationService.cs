@@ -181,12 +181,18 @@ public sealed class WatchlistFinalizationService
 
         if (sent > 0 && _settingsService.LoadSettings().WatchEnabled)
         {
-            _runSignal.Request(WatchlistWakeReason.Reconciliation | WatchlistWakeReason.TargetSync);
+            // Download finalization reconciles library state; it never requests target sync.
+            // Sync is requested by the Watchlist run or by stored target ids only.
+            _runSignal.Request(WatchlistWakeReason.Reconciliation);
         }
 
+        // The payload identity already verified against the downloaded file, so a
+        // candidate mismatch here is deterministic: retrying the same candidate
+        // cannot change the answer. Terminate immediately (track goes to review)
+        // instead of burning ten attempts over ~an hour while holding admission.
         return sent > 0
             ? WatchlistFinalizationOutcome.Completed(sent, "Finalized audio verified and reconciled.")
-            : WatchlistFinalizationOutcome.TemporaryFailure(
+            : WatchlistFinalizationOutcome.UnresolvedWork(
                 "Finalized audio identity does not match the monitored playlist track(s).");
     }
 

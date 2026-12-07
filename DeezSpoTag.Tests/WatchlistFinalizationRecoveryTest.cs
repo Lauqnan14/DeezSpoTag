@@ -31,6 +31,49 @@ namespace DeezSpoTag.Tests;
 [Collection("Settings Config Isolation")]
 public sealed class WatchlistFinalizationRecoveryTest : IAsyncLifetime
 {
+    [Fact]
+    public async System.Threading.Tasks.Task BoundedAttempt_TimesOutHangingAttemptAtDeadline()
+    {
+        var started = DateTimeOffset.UtcNow;
+        await Assert.ThrowsAnyAsync<TimeoutException>(() => WatchlistPostDownloadSyncService.RunBoundedAttemptAsync(
+            async token =>
+            {
+                await System.Threading.Tasks.Task.Delay(System.Threading.Timeout.Infinite, CancellationToken.None);
+                return 0;
+            },
+            TimeSpan.FromMilliseconds(200),
+            CancellationToken.None));
+        Assert.True(DateTimeOffset.UtcNow - started < TimeSpan.FromSeconds(5));
+    }
+
+    [Fact]
+    public async System.Threading.Tasks.Task BoundedAttempt_ReturnsCompletedAttemptResult()
+    {
+        var result = await WatchlistPostDownloadSyncService.RunBoundedAttemptAsync(
+            token => System.Threading.Tasks.Task.FromResult(42),
+            TimeSpan.FromSeconds(30),
+            CancellationToken.None);
+        Assert.Equal(42, result);
+    }
+
+    [Fact]
+    public async System.Threading.Tasks.Task BoundedAttempt_TimesOutAttemptBlockedSynchronously()
+    {
+        var started = DateTimeOffset.UtcNow;
+        await Assert.ThrowsAnyAsync<TimeoutException>(() => WatchlistPostDownloadSyncService.RunBoundedAttemptAsync<object?>(
+            token =>
+            {
+                // An attempt blocked synchronously (sync-over-async / thread-pool
+                // starvation) never observes the token; the deadline must still win.
+                var gate = new ManualResetEventSlim(false);
+                gate.Wait();
+                return System.Threading.Tasks.Task.FromResult<object?>(null);
+            },
+            TimeSpan.FromMilliseconds(200),
+            CancellationToken.None));
+        Assert.True(DateTimeOffset.UtcNow - started < TimeSpan.FromSeconds(5));
+    }
+
     private string _tempRoot = string.Empty;
     private string _dbPath = string.Empty;
     private TestConfigRootScope _configScope = default!;
@@ -186,11 +229,12 @@ public sealed class WatchlistFinalizationRecoveryTest : IAsyncLifetime
     // ---------------------------------------------------------------------------
 
     [Fact]
-    public async Task HistoricalRetryBacklogWithoutOwnedPendingWorkDoesNotHoldAdmission()
+    public async Task HistoricalRetryBacklogIsCountedWithoutOwnedPendingWork()
     {
         await AddWatchlistAsync("deezer", "current-list");
         // 88 historical retry jobs like the NAS backlog: no active batch owns their claims, their
         // original queue rows are absent, and no pending claim remains for the watched playlist.
+        // Finalization backlog is diagnostic only now: it never gates admission.
         for (var n = 0; n < 88; n++)
         {
             await SeedFinalizationRowAsync(
@@ -204,13 +248,12 @@ public sealed class WatchlistFinalizationRecoveryTest : IAsyncLifetime
 
         var backlog = await _repository.GetWatchlistFinalizationBacklogCountsAsync();
         Assert.Equal(88, backlog.PendingRetry);
-        Assert.Equal(0, backlog.BlockingAdmission);
-        Assert.False(await _repository.HasUnfinishedWatchlistFinalizationAsync());
+        Assert.Equal(88, backlog.Unresolved);
         Assert.NotEmpty((await _repository.GetPlaylistWatchlistAsync()).Where(static playlist => playlist.SourceId == "current-list"));
     }
 
     [Fact]
-    public async Task AdmittedDownloadWithCurrentWatchlistOwnershipStillHoldsAdmission()
+    public async Task AdmittedDownloadFinalizationStaysUnresolvedUntilReceiptCompletes()
     {
         await AddWatchlistAsync("deezer", "current-list");
         await SeedFinalizationRowAsync(
@@ -221,21 +264,22 @@ public sealed class WatchlistFinalizationRecoveryTest : IAsyncLifetime
             attemptCount: 0,
             lastError: null);
         // The claim is still pending: the audio is downloaded (network finished) but the verified
-        // import and receipt are not, so this batch stays meaningfully busy.
+        // import and receipt are not. The finalization row stays counted unresolved until a
+        // finalization pass terminates it; claim state does not affect the count.
         await _repository.UpsertPlaylistWatchDownloadClaimsAsync(
             "deezer", "current-list", "dz-track-1", ["q-import"], _destinationFolderId);
 
-        Assert.True(await _repository.HasUnfinishedWatchlistFinalizationAsync());
-        Assert.Equal(1, (await _repository.GetWatchlistFinalizationBacklogCountsAsync()).BlockingAdmission);
+        Assert.Equal(1, (await _repository.GetWatchlistFinalizationBacklogCountsAsync()).Unresolved);
+        Assert.Equal("pending", (await ReadFinalizationRowAsync("q-import"))!.Status);
 
-        // As soon as the verified receipt completes the claim, admission releases.
         await _repository.UpdatePlaylistWatchDownloadClaimStatusAsync(
             "q-import", "deezer", "current-list", "dz-track-1", "completed");
-        Assert.False(await _repository.HasUnfinishedWatchlistFinalizationAsync());
+        Assert.Equal("pending", (await ReadFinalizationRowAsync("q-import"))!.Status);
+        Assert.Equal(1, (await _repository.GetWatchlistFinalizationBacklogCountsAsync()).Unresolved);
     }
 
     [Fact]
-    public async Task SharedDownloadKeepsBlockingWhileAnotherWatchedOwnerOwesWork()
+    public async Task SharedDownloadFinalizationStaysPendingUntilProcessed()
     {
         await AddWatchlistAsync("deezer", "owner-kept");
         await AddWatchlistAsync("deezer", "owner-removed");
@@ -253,15 +297,15 @@ public sealed class WatchlistFinalizationRecoveryTest : IAsyncLifetime
         // Removing one playlist's watch row must not discard the other watched owner's unfinished work.
         await ExecuteSqlAsync("DELETE FROM playlist_watchlist WHERE source='deezer' AND source_id='owner-removed';");
 
-        Assert.True(await _repository.HasUnfinishedWatchlistFinalizationAsync());
+        Assert.Equal("pending", (await ReadFinalizationRowAsync("q-shared"))!.Status);
 
         await _repository.UpdatePlaylistWatchDownloadClaimStatusAsync(
             "q-shared", "deezer", "owner-kept", "dz-shared", "completed");
-        Assert.False(await _repository.HasUnfinishedWatchlistFinalizationAsync());
+        Assert.Equal("pending", (await ReadFinalizationRowAsync("q-shared"))!.Status);
     }
 
     [Fact]
-    public async Task OwnerlessHistoricalClaimsForWatchedPlaylistsDoNotBlock()
+    public async Task OwnerlessHistoricalRowIsCountedInBacklog()
     {
         await AddWatchlistAsync("deezer", "current-list");
         // Historical job whose claims are resolved/failed through the normal recovery paths.
@@ -277,8 +321,7 @@ public sealed class WatchlistFinalizationRecoveryTest : IAsyncLifetime
         await _repository.UpdatePlaylistWatchDownloadClaimStatusAsync(
             "q-history", "deezer", "current-list", "dz-old", "failed");
 
-        Assert.False(await _repository.HasUnfinishedWatchlistFinalizationAsync());
-        Assert.Equal(0, (await _repository.GetWatchlistFinalizationBacklogCountsAsync()).BlockingAdmission);
+        Assert.Equal(1, (await _repository.GetWatchlistFinalizationBacklogCountsAsync()).Unresolved);
     }
 
     [Fact]
@@ -300,7 +343,6 @@ public sealed class WatchlistFinalizationRecoveryTest : IAsyncLifetime
         Assert.Equal(1, backlog.Completed);
         Assert.Equal(1, backlog.Blocked);
         Assert.Equal(1, backlog.Obsolete);
-        Assert.Equal(1, backlog.BlockingAdmission);
         Assert.Equal(3, backlog.Unresolved);
     }
 
@@ -368,7 +410,7 @@ public sealed class WatchlistFinalizationRecoveryTest : IAsyncLifetime
         Assert.Null(failed.LeaseOwner);
         Assert.Contains("Regex", failed.LastError, StringComparison.OrdinalIgnoreCase);
         Assert.Equal(1, (await ReadFinalizationRowAsync("q-next"))!.AttemptCount);
-        Assert.False(await _repository.HasUnfinishedWatchlistFinalizationAsync());
+        Assert.Equal(2, (await _repository.GetWatchlistFinalizationBacklogCountsAsync()).Unresolved);
     }
 
     [Fact]
@@ -512,7 +554,7 @@ public sealed class WatchlistFinalizationRecoveryTest : IAsyncLifetime
             watchlistSource: "deezer", watchlistPlaylistId: "verify-list", watchlistTrackId: "dz-verified-1");
         await _repository.UpsertWatchlistFinalizationOutboxAsync("q-verify", payload, [seeded.TrackPathsByTitle["Verify Song"]]);
 
-        Assert.True(await _repository.HasUnfinishedWatchlistFinalizationAsync());
+        Assert.Equal(1, (await _repository.GetWatchlistFinalizationBacklogCountsAsync()).Unresolved);
         var path = seeded.TrackPathsByTitle["Verify Song"];
         var originalAudio = await File.ReadAllBytesAsync(path);
         if (temporarilyUnavailable)
@@ -520,7 +562,7 @@ public sealed class WatchlistFinalizationRecoveryTest : IAsyncLifetime
             File.Delete(path); // simulate a temporarily unavailable mounted audio file
             await RunFinalizationPassAsync();
             Assert.Equal("retry", (await ReadFinalizationRowAsync("q-verify"))!.Status);
-            Assert.True(await _repository.HasUnfinishedWatchlistFinalizationAsync());
+            Assert.Equal(1, (await _repository.GetWatchlistFinalizationBacklogCountsAsync()).Unresolved);
             await File.WriteAllBytesAsync(path, originalAudio);
             await ForceRowsDueAsync();
         }
@@ -531,8 +573,7 @@ public sealed class WatchlistFinalizationRecoveryTest : IAsyncLifetime
         Assert.Equal("completed", row!.Status);
         var claims = await _repository.GetPlaylistWatchDownloadClaimsAsync("q-verify");
         Assert.All(claims, claim => Assert.Equal("completed", claim.Status));
-        Assert.False(await _repository.HasUnfinishedWatchlistFinalizationAsync());
-        Assert.Equal(0, (await _repository.GetWatchlistFinalizationBacklogCountsAsync()).BlockingAdmission);
+        Assert.Equal(0, (await _repository.GetWatchlistFinalizationBacklogCountsAsync()).Unresolved);
         Assert.Equal(1, (await _repository.GetWatchlistFinalizationBacklogCountsAsync()).Completed);
         Assert.Equal(originalAudio, await File.ReadAllBytesAsync(path));
         Assert.Empty(await _queueRepository.GetTasksAsync()); // payload recovery did not redownload
@@ -635,7 +676,7 @@ public sealed class WatchlistFinalizationRecoveryTest : IAsyncLifetime
         var backlog = await _repository.GetWatchlistFinalizationBacklogCountsAsync();
         Assert.Equal(1, backlog.Obsolete);
         Assert.Equal(0, backlog.Completed);
-        Assert.Equal(0, backlog.BlockingAdmission);
+        Assert.Equal(0, backlog.Unresolved);
 
         // A repeated repair sweep must leave the obsolete disposition untouched.
         var before = JsonSerializer.Serialize(row);
@@ -643,6 +684,40 @@ public sealed class WatchlistFinalizationRecoveryTest : IAsyncLifetime
             "q-obsolete", payload, [seeded.TrackPathsByTitle["Obsolete Song"]]);
         var after = await ReadFinalizationRowAsync("q-obsolete");
         Assert.Equal(before, JsonSerializer.Serialize(after));
+    }
+
+    [Fact]
+    public async Task IdentityMismatch_IsTerminalOnFirstAttemptAndDoesNotBlockAdmission()
+    {
+        var seeded = await SeedLibraryAsync(("Mismatch Song", "dz-mismatch-1", "sp-mismatch-1", "am-mismatch-1"));
+        await AddWatchlistAsync("deezer", "mismatch-list");
+        await ConfigureDestinationAsync("deezer", "mismatch-list");
+        // Same title/artist as the downloaded file, but a different source identity and a
+        // duration 10 seconds longer with no ISRC — the deterministic mismatch shape.
+        await UpsertCandidateCacheAsync("deezer", "mismatch-list", new[]
+        {
+            new PlaylistTrackCandidate("dz-other-1", null, "Mismatch Song", "Artist One", "Album One", null, 190000, null, Array.Empty<string>())
+        });
+        await _repository.UpsertPlaylistWatchDownloadClaimsAsync(
+            "deezer", "mismatch-list", "dz-other-1", ["q-mismatch"], _destinationFolderId);
+        var payload = FinalizationPayload(
+            title: "Mismatch Song", artist: "Artist One", isrc: seeded.IsrcByTitle["Mismatch Song"],
+            durationMs: 180000, deezerTrackId: "dz-mismatch-1",
+            watchlistSource: "deezer", watchlistPlaylistId: "mismatch-list", watchlistTrackId: "dz-other-1");
+        await _queueRepository.EnqueueAsync(CompletedQueueItem(
+            "q-mismatch", payload, deezerTrackId: "dz-mismatch-1", isrc: seeded.IsrcByTitle["Mismatch Song"]));
+        await _repository.UpsertWatchlistFinalizationOutboxAsync(
+            "q-mismatch", payload, [seeded.TrackPathsByTitle["Mismatch Song"]]);
+
+        await RunFinalizationPassAsync();
+
+        var row = await ReadFinalizationRowAsync("q-mismatch");
+        Assert.NotNull(row);
+        Assert.Equal("blocked", row!.Status);
+        Assert.Contains("does not match the monitored playlist track", row.LastError, StringComparison.Ordinal);
+        Assert.DoesNotContain("Gave up after 0 attempts", row.LastError, StringComparison.Ordinal);
+        // Terminal finalization no longer holds admission for every other playlist.
+        Assert.Equal(0, (await _repository.GetWatchlistFinalizationBacklogCountsAsync()).Unresolved);
     }
 
     [Fact]
@@ -662,8 +737,9 @@ public sealed class WatchlistFinalizationRecoveryTest : IAsyncLifetime
         Assert.Equal("retry", row!.Status);
         Assert.Equal(1, row.AttemptCount);
         Assert.Contains("missing or not indexed", row.LastError, StringComparison.Ordinal);
-        // Still owned admitted work: blocked admission, but bounded rather than infinite.
-        Assert.True(await _repository.HasUnfinishedWatchlistFinalizationAsync());
+        // Still unresolved finalization work (bounded retry); admission itself is
+        // gated only by active downloading/enriching, not by this row.
+        Assert.Equal(1, (await _repository.GetWatchlistFinalizationBacklogCountsAsync()).Unresolved);
     }
 
     // ---------------------------------------------------------------------------

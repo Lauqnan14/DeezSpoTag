@@ -3176,6 +3176,25 @@ public sealed class DownloadIntentService
                        .Any(source => string.Equals(source, ApplePlatform, StringComparison.OrdinalIgnoreCase)));
     }
 
+    /// <summary>
+    /// Resolves the full identity matrix for a watchlist track at missing-table insert
+    /// time, reusing the exact central resolution path downloads use today. The matrix
+    /// design is unchanged; the result is stored on the missing row so admission can
+    /// transfer the track to the download queue with all platform IDs already resolved.
+    /// </summary>
+    internal Task<TrackIdentityResolution> ResolveIdentityForWatchlistTrackAsync(
+        DownloadIntent intent,
+        CancellationToken cancellationToken)
+        => ResolveCentralIdentityAsync(intent, _settingsService.LoadSettings(), AllIdentityEngines, cancellationToken);
+
+    /// <summary>
+    /// Applies a previously stored identity-matrix resolution onto a dispatch intent.
+    /// Identical to <see cref="ApplyResolvedIdentity"/>; exposed so missing-table
+    /// admission can reuse the stored resolution instead of re-resolving live.
+    /// </summary>
+    internal static void ApplyStoredIdentityResolution(DownloadIntent intent, TrackIdentityResolution resolution)
+        => ApplyResolvedIdentity(intent, resolution);
+
     private Task<TrackIdentityResolution> ResolveCentralIdentityAsync(
         DownloadIntent intent,
         DeezSpoTagSettings settings,

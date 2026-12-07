@@ -2087,7 +2087,9 @@ public sealed class DownloadOrchestrationService : BackgroundService, IDownloadQ
         if (queued)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            _watchlistRunSignal?.Request(WatchlistWakeReason.Finalization | WatchlistWakeReason.TargetSync);
+            // A finished download wakes finalization only. It is not a target-sync trigger:
+            // the next Watchlist run (or a stored target id) requests the sync.
+            _watchlistRunSignal?.Request(WatchlistWakeReason.Finalization);
         }
     }
 

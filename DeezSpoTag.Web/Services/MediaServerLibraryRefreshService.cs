@@ -41,6 +41,7 @@ public sealed class MediaServerLibraryRefreshService
     private readonly JellyfinApiClient _jellyfinApiClient;
     private readonly NavidromeApiClient _navidromeApiClient;
     private readonly LibraryRepository _libraryRepository;
+    private readonly WatchlistTargetSyncSignal? _targetSyncSignal;
     private readonly ISettingsService? _settingsService;
     private readonly ILogger<MediaServerLibraryRefreshService> _logger;
     private readonly ConcurrentDictionary<string, SemaphoreSlim> _identityRefreshGates = new(StringComparer.OrdinalIgnoreCase);
@@ -460,7 +461,8 @@ public sealed class MediaServerLibraryRefreshService
         NavidromeApiClient navidromeApiClient,
         LibraryRepository libraryRepository,
         ILogger<MediaServerLibraryRefreshService> logger,
-        ISettingsService? settingsService = null)
+        ISettingsService? settingsService = null,
+        WatchlistTargetSyncSignal? targetSyncSignal = null)
     {
         _authService = authService;
         _plexApiClient = plexApiClient;
@@ -469,6 +471,7 @@ public sealed class MediaServerLibraryRefreshService
         _libraryRepository = libraryRepository;
         _logger = logger;
         _settingsService = settingsService;
+        _targetSyncSignal = targetSyncSignal;
     }
 
     private static string NormalizePathForIdentity(string? path)
@@ -792,11 +795,16 @@ public sealed class MediaServerLibraryRefreshService
 
     internal sealed record PlexScanScope(string SectionKey, string Directory, List<string> ChangedPaths);
 
+    internal sealed record PlexScanScopeResolution(
+        IReadOnlyList<PlexScanScope> Scopes,
+        IReadOnlyList<string> FailedPaths);
+
     public sealed record DestinationRefreshSubmission(
         bool AllSucceeded,
         IReadOnlyList<string> FailedPaths,
         IReadOnlyList<string> SubmittedScopes,
-        IReadOnlyDictionary<string, IReadOnlyDictionary<string, string>> SubmittedPaths);
+        IReadOnlyDictionary<string, IReadOnlyDictionary<string, string>> SubmittedPaths,
+        IReadOnlyList<string> UncoveredPaths = null!);
 
     private static readonly DestinationRefreshSubmission FullSuccess =
         new(true, Array.Empty<string>(), Array.Empty<string>(),
@@ -858,8 +866,8 @@ public sealed class MediaServerLibraryRefreshService
         var mappings = await _libraryRepository.GetMediaServerPathMappingsAsync(PlexService, cancellationToken);
         var sections = await _plexApiClient.GetLibrarySectionsAsync(
             state.Plex!.Url!, state.Plex.Token!, cancellationToken);
-        var scope = ResolvePlexScanScope(sections, mappings, folderRoot, changedPaths);
-        if (scope.Count == 0)
+        var resolution = ResolvePlexScanScope(sections, mappings, folderRoot, changedPaths);
+        if (resolution.Scopes.Count == 0)
         {
             _logger.LogWarning("No destination-scoped Plex library directory matched the changed files.");
             return new DestinationRefreshSubmission(false, changedPaths.ToList(), [], EmptyCoverage());
@@ -875,7 +883,7 @@ public sealed class MediaServerLibraryRefreshService
             : new Dictionary<string, IReadOnlyDictionary<string, string>>(submittedScopePaths, StringComparer.OrdinalIgnoreCase);
         var currentVersions = await _libraryRepository.GetAudioFileVersionsByPathsAsync(
             changedPaths, cancellationToken);
-        foreach (var item in scope)
+        foreach (var item in resolution.Scopes)
         {
             var key = ScopeKey(item);
             if (scopeCoverage.TryGetValue(key, out var coveredPaths)
@@ -902,53 +910,21 @@ public sealed class MediaServerLibraryRefreshService
         var submittedScopes = scopeCoverage.Keys.ToList();
         _logger.LogInformation(
             "Submitted {Count}/{Total} scoped Plex scan(s) for destination folder {FolderId}.",
-            submitted, scope.Count, destinationFolderId);
-        return failedPaths.Count == 0
+            submitted, resolution.Scopes.Count, destinationFolderId);
+        return failedPaths.Count == 0 && resolution.FailedPaths.Count == 0
             ? new DestinationRefreshSubmission(true, [], submittedScopes, scopeCoverage)
             : new DestinationRefreshSubmission(false,
-                failedPaths.Distinct(StringComparer.OrdinalIgnoreCase).ToList(), submittedScopes, scopeCoverage);
+                failedPaths.Distinct(StringComparer.OrdinalIgnoreCase).ToList(), submittedScopes, scopeCoverage,
+                resolution.FailedPaths.Distinct(StringComparer.OrdinalIgnoreCase).ToList());
     }
 
     private static Dictionary<string, IReadOnlyDictionary<string, string>> EmptyCoverage()
         => new(StringComparer.OrdinalIgnoreCase);
 
-    /// <summary>
-    /// True when the path is settled for identity waiting: at least one accepted scope is
-    /// responsible for it, and every responsible scope covers its current file version.
-    /// A scope that previously accepted an older version stays responsible for the path, so a
-    /// partially rejected rescan keeps the path unsettled until that scope accepts the new
-    /// version. A path no scope has accepted yet (a newly arrived file) is unsettled.
-    /// </summary>
-    internal static bool IsPathVersionSettledForIdentityWait(
-        IReadOnlyDictionary<string, IReadOnlyDictionary<string, string>>? scopeCoverage,
-        string path,
-        string currentVersion)
-    {
-        if (scopeCoverage is null || scopeCoverage.Count == 0)
-        {
-            return false;
-        }
-        var isResponsible = false;
-        foreach (var entry in scopeCoverage.Values)
-        {
-            if (!entry.ContainsKey(path))
-            {
-                continue;
-            }
-            isResponsible = true;
-            if (!entry.TryGetValue(path, out var coveredVersion)
-                || !string.Equals(coveredVersion, currentVersion, StringComparison.Ordinal))
-            {
-                return false;
-            }
-        }
-        return isResponsible;
-    }
-
     private static string VersionOf(IReadOnlyDictionary<string, string> versions, string path)
         => versions.TryGetValue(path, out var version) ? version : string.Empty;
 
-    internal static IReadOnlyList<PlexScanScope> ResolvePlexScanScope(
+    internal static PlexScanScopeResolution ResolvePlexScanScope(
         IEnumerable<PlexLibrarySection> sections,
         IEnumerable<DeezSpoTag.Services.Library.MediaServerPathMappingDto> mappings,
         string? folderRoot,
@@ -962,13 +938,14 @@ public sealed class MediaServerLibraryRefreshService
                 || IsUnderRoot(mapping.Local, TrimPath(folderRoot)))
             .ToList();
         var scopes = new List<PlexScanScope>();
+        var failedPaths = new List<string>();
         foreach (var path in changedPaths.Where(path => !string.IsNullOrWhiteSpace(path)))
         {
             var local = TrimPath(path);
             if (!string.IsNullOrWhiteSpace(folderRoot) && !IsUnderRoot(local, folderRoot))
             {
-                throw new InvalidOperationException(
-                    $"Changed file '{local}' is outside destination folder '{TrimPath(folderRoot)}'; no Plex scan submitted.");
+                failedPaths.Add(path);
+                continue;
             }
             var matches = roots
                 .Where(root => IsUnderRoot(local, root.Local))
@@ -976,32 +953,46 @@ public sealed class MediaServerLibraryRefreshService
                 .Select(group => (Server: group.Key, LocalLength: group.Max(root => root.Local.Length)))
                 .OrderByDescending(candidate => candidate.LocalLength)
                 .ToList();
+            string serverDirectory;
+            List<PlexLibrarySection> matchingSections;
             if (matches.Count == 0)
             {
-                throw new InvalidOperationException($"No Plex root mapping covers changed file '{local}'.");
+                // Same-host identity cover: ingest binds these files by exact path,
+                // so no root mapping is ever learned for them. A section location
+                // that literally covers the local directory sees the same path, so
+                // submit scoped to it directly instead of rejecting forever.
+                var identitySeparator = Math.Max(local.LastIndexOf('/'), local.LastIndexOf('\\'));
+                serverDirectory = identitySeparator > 0 ? local[..identitySeparator] : local;
+                matchingSections = sections
+                    .Where(section => section.Locations.Any(location =>
+                        IsUnderRoot(serverDirectory, TrimPath(location))))
+                    .ToList();
             }
-            if (matches.Count > 1 && matches[1].LocalLength == matches[0].LocalLength)
+            else
             {
-                throw new InvalidOperationException(
-                    $"Plex root mapping for '{local}' is ambiguous; no scan submitted.");
+                if (matches.Count > 1 && matches[1].LocalLength == matches[0].LocalLength)
+                {
+                    failedPaths.Add(path);
+                    continue;
+                }
+                var serverRoot = matches[0].Server;
+                var separator = Math.Max(local.LastIndexOf('/'), local.LastIndexOf('\\'));
+                var fileDirectory = separator > 0 ? local[..separator] : local;
+                var relative = fileDirectory.Length > matches[0].LocalLength
+                    ? fileDirectory[matches[0].LocalLength..].TrimStart('/', '\\')
+                    : string.Empty;
+                serverDirectory = relative.Length == 0
+                    ? serverRoot
+                    : serverRoot.TrimEnd('/', '\\') + "/" + relative.Replace('\\', '/');
+                matchingSections = sections
+                    .Where(section => section.Locations.Any(location =>
+                        IsUnderRoot(serverDirectory, TrimPath(location))))
+                    .ToList();
             }
-            var serverRoot = matches[0].Server;
-            var separator = Math.Max(local.LastIndexOf('/'), local.LastIndexOf('\\'));
-            var fileDirectory = separator > 0 ? local[..separator] : local;
-            var relative = fileDirectory.Length > matches[0].LocalLength
-                ? fileDirectory[matches[0].LocalLength..].TrimStart('/', '\\')
-                : string.Empty;
-            var serverDirectory = relative.Length == 0
-                ? serverRoot
-                : serverRoot.TrimEnd('/', '\\') + "/" + relative.Replace('\\', '/');
-            var matchingSections = sections
-                .Where(section => section.Locations.Any(location =>
-                    IsUnderRoot(serverDirectory, TrimPath(location))))
-                .ToList();
             if (matchingSections.Count == 0)
             {
-                throw new InvalidOperationException(
-                    $"Plex directory '{serverDirectory}' is outside every section location; no scan submitted.");
+                failedPaths.Add(path);
+                continue;
             }
             foreach (var section in matchingSections)
             {
@@ -1017,7 +1008,7 @@ public sealed class MediaServerLibraryRefreshService
                 }
             }
         }
-        return scopes;
+        return new PlexScanScopeResolution(scopes, failedPaths);
     }
 
     private static string TrimPath(string path)
@@ -1733,7 +1724,10 @@ public sealed class MediaServerLibraryRefreshService
             return;
         }
 
-        await _libraryRepository.UpsertMediaServerTrackMetadataAsync(
+        // Storing the ids transactionally records the affected playlist sync requests;
+        // wake the independent worker so they drain promptly. This path never waits on
+        // remote sync itself.
+        var newlyResolved = await _libraryRepository.UpsertMediaServerTrackMetadataReturningNewAsync(
             mappedTracks
                 .Select(track => new MediaServerTrackMetadataUpsertDto(
                     track.LocalTrackId,
@@ -1743,6 +1737,10 @@ public sealed class MediaServerLibraryRefreshService
                     now))
                 .ToList(),
             cancellationToken);
+        if (newlyResolved.Count > 0)
+        {
+            _targetSyncSignal?.Request();
+        }
     }
 
     private static bool IsJellyfinMusicLibrary(JellyfinLibrarySection library)

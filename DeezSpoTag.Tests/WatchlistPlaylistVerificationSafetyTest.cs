@@ -426,7 +426,6 @@ public sealed class WatchlistPlaylistVerificationSafetyTest
                 AuthService = auth,
                 PlaylistVisualService = null!,
                 MediaServerRefreshService = null!,
-                MediaServerRefreshOutboxService = new MediaServerRefreshOutboxService(Repository, null!, NullLogger<MediaServerRefreshOutboxService>.Instance),
                 SharedIdentityResolver = new SharedIdentityResolver(Repository),
                 Logger = NullLogger<PlaylistSyncService>.Instance
             });

@@ -198,6 +198,7 @@ public sealed class AutoTagDownloadMoveService
     private readonly IServiceScopeFactory _scopeFactory;
     private readonly QuickTagService _quickTagService;
     private readonly ILogger<AutoTagDownloadMoveService> _logger;
+    private readonly WatchlistRunSignal? _watchlistRunSignal;
 
     public AutoTagDownloadMoveService(
         DownloadQueueRepository queueRepository,
@@ -205,7 +206,8 @@ public sealed class AutoTagDownloadMoveService
         LibraryRepository libraryRepository,
         IServiceScopeFactory scopeFactory,
         QuickTagService quickTagService,
-        ILogger<AutoTagDownloadMoveService> logger)
+        ILogger<AutoTagDownloadMoveService> logger,
+        WatchlistRunSignal? watchlistRunSignal = null)
     {
         _queueRepository = queueRepository;
         _settingsService = settingsService;
@@ -213,6 +215,7 @@ public sealed class AutoTagDownloadMoveService
         _scopeFactory = scopeFactory;
         _quickTagService = quickTagService;
         _logger = logger;
+        _watchlistRunSignal = watchlistRunSignal;
     }
 
     public Task MoveForRootAsync(string rootPath, CancellationToken cancellationToken)
@@ -835,6 +838,24 @@ public sealed class AutoTagDownloadMoveService
                 _logger.LogDebug(ex, "Failed to read audio tags for post-enrichment routing from {Path}", DeezSpoTag.Core.Security.LogSanitizer.OneLine(audioFilePath));
             }
             return (Array.Empty<string>(), null);
+        }
+    }
+
+    private static bool HasWatchlistContext(string? payloadJson)
+    {
+        if (string.IsNullOrWhiteSpace(payloadJson))
+        {
+            return false;
+        }
+
+        try
+        {
+            using var document = JsonDocument.Parse(payloadJson);
+            return TryReadWatchlistContext(document.RootElement, out _, out _);
+        }
+        catch (JsonException)
+        {
+            return false;
         }
     }
 
@@ -3542,6 +3563,13 @@ public sealed class AutoTagDownloadMoveService
             // finalization owns the terminal "verified" marking after verification;
             // a crash here leaves "moved" rows that recovery re-verifies.
             await _queueRepository.MarkMoveSucceededAsync(item.QueueUuid, cancellationToken);
+            // Destination arrival is the Watchlist batch-gate trigger: wake the
+            // coordinator now (not after ingestion verification) so it can re-evaluate
+            // the gate. Enrichment may be disabled, so this must not wait on it.
+            if (_watchlistRunSignal is not null && HasWatchlistContext(item.PayloadJson))
+            {
+                _watchlistRunSignal.Request(WatchlistWakeReason.Finalization);
+            }
         }
     }
 

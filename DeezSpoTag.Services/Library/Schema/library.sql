@@ -775,6 +775,7 @@ CREATE TABLE IF NOT EXISTS watchlist_sync_job (
     final_file_paths_json TEXT,
     attempt_count INTEGER NOT NULL DEFAULT 0,
     status TEXT NOT NULL DEFAULT 'pending',
+    dirty INTEGER NOT NULL DEFAULT 0,
     lease_owner TEXT,
     lease_until_utc TEXT,
     next_attempt_utc TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -1006,11 +1007,67 @@ CREATE TABLE IF NOT EXISTS watchlist_history (
     status TEXT NOT NULL,
     artist_name TEXT,
     item_key TEXT,
-    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    run_id BIGINT,
+    display_name TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_watchlist_history_created
     ON watchlist_history (created_at);
+
+CREATE INDEX IF NOT EXISTS idx_watchlist_history_run_id
+    ON watchlist_history (run_id);
+
+CREATE TABLE IF NOT EXISTS playlist_watch_check_run (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    source TEXT NOT NULL,
+    source_id TEXT NOT NULL,
+    playlist_name TEXT NOT NULL,
+    watch_type TEXT NOT NULL DEFAULT 'playlist',
+    started_at_utc TEXT NOT NULL,
+    completed_at_utc TEXT,
+    status TEXT NOT NULL DEFAULT 'running',
+    message TEXT,
+    source_track_count INTEGER NOT NULL DEFAULT 0,
+    observed_track_count INTEGER NOT NULL DEFAULT 0,
+    already_local_count INTEGER NOT NULL DEFAULT 0,
+    selected_for_admission_count INTEGER NOT NULL DEFAULT 0,
+    queued_count INTEGER NOT NULL DEFAULT 0,
+    shared_queue_linked_count INTEGER NOT NULL DEFAULT 0,
+    blocked_count INTEGER NOT NULL DEFAULT 0,
+    unavailable_count INTEGER NOT NULL DEFAULT 0,
+    unmapped_count INTEGER NOT NULL DEFAULT 0,
+    failed_count INTEGER NOT NULL DEFAULT 0,
+    deferred_count INTEGER NOT NULL DEFAULT 0,
+    snapshot_id TEXT,
+    candidate_revision TEXT,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_playlist_watch_check_run_playlist_started
+    ON playlist_watch_check_run (source, source_id, started_at_utc DESC, id DESC);
+
+CREATE INDEX IF NOT EXISTS idx_playlist_watch_check_run_started
+    ON playlist_watch_check_run (started_at_utc DESC, id DESC);
+
+CREATE TABLE IF NOT EXISTS playlist_watch_check_track_event (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id BIGINT NOT NULL REFERENCES playlist_watch_check_run(id) ON DELETE CASCADE,
+    source TEXT NOT NULL,
+    source_id TEXT NOT NULL,
+    track_source_id TEXT NOT NULL,
+    title TEXT,
+    artist TEXT,
+    category TEXT NOT NULL,
+    reason TEXT,
+    source_position INTEGER,
+    created_at_utc TEXT NOT NULL,
+    UNIQUE(run_id, track_source_id, category)
+);
+
+CREATE INDEX IF NOT EXISTS idx_playlist_watch_check_track_event_run_category
+    ON playlist_watch_check_track_event (run_id, category, id);
 
 CREATE TABLE IF NOT EXISTS download_artist (
     id INTEGER PRIMARY KEY AUTOINCREMENT,

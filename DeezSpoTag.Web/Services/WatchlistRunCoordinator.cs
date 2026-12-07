@@ -140,14 +140,12 @@ public enum WatchlistWaitAction
 }
 
 public readonly record struct WatchlistBatchGate(
-    bool HasActiveDownloads,
+    bool HasUnsettledDownloads,
     DateTimeOffset? LastBatchCompletedUtc,
     DateTimeOffset? NextRunUtc,
-    int ActiveDownloadCount = 0)
-{
-    public bool CanRun(DateTimeOffset nowUtc)
-        => !HasActiveDownloads && (!NextRunUtc.HasValue || NextRunUtc.Value <= nowUtc);
-}
+    int UnsettledDownloadCount = 0,
+    int PausedWatchlistDownloadCount = 0,
+    int NonPausedUnsettledDownloadCount = 0);
 
 public sealed class WatchlistRunCoordinator : BackgroundService
 {
@@ -157,16 +155,6 @@ public sealed class WatchlistRunCoordinator : BackgroundService
     private const string ArtistWatchType = "artist";
     private const int SourceCircuitFailureThreshold = 2;
     private const int SourceCircuitCooldownSeconds = 300;
-    /// <summary>
-    /// Upper bound on how many target-sync jobs the cycle-end drain may claim in one cycle.
-    /// The drain previously ran until the queue was empty, so a large backlog (or a target
-    /// server answering slowly) made cycle teardown wait on unbounded work and stopped the
-    /// coordinator scheduling altogether. Jobs past the cap are never claimed, so they stay
-    /// durably queued and the next cycle resumes them -- losing nothing, and guaranteeing the
-    /// cycle always ends. Deliberately a job count and not a wall-clock budget so the amount
-    /// of work per cycle does not vary with machine speed or provider latency.
-    /// </summary>
-    internal const int MaxDrainJobsPerCycle = 25;
     /// <summary>
     /// Worker-level recovery backoff: 5, 10, 20, 40, then a 60-second ceiling. This
     /// bounds how often the worker retries a recoverable lifecycle failure; it is
@@ -189,6 +177,9 @@ public sealed class WatchlistRunCoordinator : BackgroundService
     private readonly object _runtimeHealthGate = new();
     private readonly object _activeCycleGate = new();
     private readonly SemaphoreSlim _cycleGate = new(1, 1);
+    private readonly SemaphoreSlim _missingTableAdmissionGate = new(1, 1);
+    private Task? _quotaReadyAdmissionTask;
+    private int _snapshotCoverageComplete;
     private CancellationTokenSource? _activeCycleCancellation;
     private int _runtimeResetRequested;
     private WatchlistRuntimeHealth _runtimeHealth = new(false, false, null, null, null, 0);
@@ -584,32 +575,127 @@ public sealed class WatchlistRunCoordinator : BackgroundService
         return TimeSpan.FromSeconds(seconds);
     }
 
+    private int GetWatchMaxItemsPerRun()
+    {
+        using var scope = _serviceProvider.CreateScope();
+        var settingsService = scope.ServiceProvider.GetRequiredService<DeezSpoTagSettingsService>();
+        return Math.Max(1, settingsService.LoadSettings().WatchMaxItemsPerRun);
+    }
+
     /// <summary>
-    /// A snapshot fetch is at least six hours after the previous one, and it does not start while
-    /// the current 50-track batch is still downloading or waiting to be imported. Between snapshot
-    /// fetches, a finished imported batch releases the next 50 from the existing missing list.
+    /// Queues quota-ready admission in the background so snapshot reconciliation can
+    /// keep populating the missing-tracks table while the batch is dispatched. The
+    /// admission itself runs through the same single missing-table gate
+    /// (<see cref="AdmitMissingTracksOnceAsync"/>); if one is already running, this
+    /// wakeup is a no-op because that run re-reads the table when it dispatches.
+    /// </summary>
+    private void QueueQuotaReadyAdmission(CancellationToken stoppingToken)
+    {
+        if (_quotaReadyAdmissionTask is { IsCompleted: false })
+        {
+            return;
+        }
+
+        _quotaReadyAdmissionTask = Task.Run(async () =>
+        {
+            try
+            {
+                await AdmitMissingTracksOnceAsync(_serviceProvider, allowBelowQuota: false, stoppingToken);
+            }
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+            {
+                // Shutdown: the next run re-reads the missing table from durable state.
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                _logger.LogWarning(ex, "Background quota-ready Watchlist admission failed; the next admission pass will retry.");
+            }
+        }, stoppingToken);
+    }
+
+    private async Task AwaitQuotaReadyAdmissionAsync()
+    {
+        var task = _quotaReadyAdmissionTask;
+        if (task is not null)
+        {
+            await task.ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
+    /// The one admission dispatch used by every trigger. Serialized so concurrent
+    /// wakeups (quota reached during snapshots, snapshot coverage complete, a
+    /// destination move releasing the gate) can never dispatch two batches at once.
+    /// </summary>
+    private async Task AdmitMissingTracksOnceAsync(
+        IServiceProvider serviceProvider,
+        bool allowBelowQuota,
+        CancellationToken cancellationToken)
+    {
+        await _missingTableAdmissionGate.WaitAsync(cancellationToken);
+        try
+        {
+            using var scope = serviceProvider.CreateScope();
+            var repository = scope.ServiceProvider.GetRequiredService<LibraryRepository>();
+            if (!repository.IsConfigured)
+            {
+                return;
+            }
+
+            var playlists = await repository.GetPlaylistWatchlistAsync(cancellationToken);
+            var reconciler = scope.ServiceProvider.GetRequiredService<PlaylistWatchReconciler>();
+            await reconciler.AdmitDueMissingTracksFromLedgerAsync(playlists, cancellationToken, allowBelowQuota);
+        }
+        finally
+        {
+            _missingTableAdmissionGate.Release();
+        }
+    }
+
+    /// <summary>
+    /// A snapshot fetch is at least six hours after the previous one. Snapshots are
+    /// read-only playlist checks that populate the missing table, so a due snapshot
+    /// always starts on schedule — a closed batch gate never defers it.
+    /// <paramref name="batchGateClosed"/> means the previous batch still has unsettled
+    /// files (not yet at their destination folders); while it is closed no new batch
+    /// is admitted, and there is no top-up of the running batch.
     /// </summary>
     internal static WatchlistWaitAction DecideWaitAction(
         DateTimeOffset nowUtc,
         DateTimeOffset? nextSnapshotUtc,
-        bool batchBusy,
-        bool missingTracksRemain)
+        bool batchGateClosed,
+        bool missingTracksRemain,
+        bool hasPendingReconciliation = false,
+        bool watchEnabled = true)
     {
-        if (batchBusy)
+        // Disabled in Settings: no snapshots are taken at all. Enabling from
+        // Settings starts the run (StartEnabledWatchlistAsync); until then the
+        // coordinator waits without fetching, whatever is due or pending.
+        if (!watchEnabled)
         {
             return WatchlistWaitAction.Wait;
         }
 
         var snapshotDue = !nextSnapshotUtc.HasValue || nextSnapshotUtc.Value <= nowUtc;
-        if (snapshotDue)
+        if (snapshotDue || hasPendingReconciliation)
         {
             return WatchlistWaitAction.StartSnapshotRun;
+        }
+
+        if (batchGateClosed)
+        {
+            return WatchlistWaitAction.Wait;
         }
 
         return missingTracksRemain
             ? WatchlistWaitAction.ReleaseNextBatch
             : WatchlistWaitAction.Wait;
     }
+
+    internal static string BuildPausedWatchlistBlockReason(int pausedCount, int activeDownloadCount)
+        => pausedCount >= activeDownloadCount
+            ? $"Waiting for {pausedCount} paused watchlist download(s) to resume."
+            : $"Waiting for {activeDownloadCount} watchlist download(s) ({pausedCount} paused) to finish downloading or move to their destination folder.";
 
     private async Task WaitForFullRunDeadlineAsync(CancellationToken cancellationToken)
     {
@@ -625,16 +711,25 @@ public sealed class WatchlistRunCoordinator : BackgroundService
 
             var scheduler = await repository.GetWatchlistSchedulerStateAsync(PlaylistWatchType, cancellationToken);
             var gate = await EvaluateBatchGateAsync(repository, scheduler?.CycleStartedUtc, cancellationToken);
-            // Scoped, admitted-work finalization gate. Historical retry rows without current
-            // watchlist ownership never hold admission; genuinely downloading/importing work does.
-            var finalizationBacklog = await repository.GetWatchlistFinalizationBacklogCountsAsync(cancellationToken);
-            var importPending = finalizationBacklog.BlockingAdmission > 0;
+            // The batch gate is closed while any file from the current batch is still
+            // unsettled (not yet at its destination folder, or terminally settled).
+            // There is no top-up: a partially finished batch does not reopen admission.
+            // Snapshots are never deferred by batch state (DecideWaitAction checks due first).
+            var batchGateClosed = gate.HasUnsettledDownloads;
             var missingTracksRemain = await repository.CountDuePlaylistWatchMissingTracksAsync(cancellationToken) > 0;
+            // A triggered reconciliation (new/enabled playlist, manual check) starts
+            // its snapshot run immediately: library lookup and missing-table
+            // population never wait for the next scheduled cycle. Snapshots are
+            // read-only, so this is not deferred by an active download batch.
+            var hasPendingReconciliation =
+                await repository.GetWatchlistReconciliationRequestCountAsync(cancellationToken) > 0;
             var action = DecideWaitAction(
                 DateTimeOffset.UtcNow,
                 scheduler?.NextCycleUtc,
-                gate.HasActiveDownloads || importPending,
-                missingTracksRemain);
+                batchGateClosed,
+                missingTracksRemain,
+                hasPendingReconciliation,
+                IsWatchlistEnabled());
             if (action == WatchlistWaitAction.StartSnapshotRun)
             {
                 return;
@@ -646,19 +741,28 @@ public sealed class WatchlistRunCoordinator : BackgroundService
                 continue;
             }
 
-            if (gate.HasActiveDownloads || importPending)
+            if (gate.PausedWatchlistDownloadCount > 0)
             {
-                var blockReason = gate.HasActiveDownloads
-                    ? $"Waiting for {gate.ActiveDownloadCount} watchlist download claim(s) owned by live queue rows to finish downloading and importing."
-                    : $"Waiting for {finalizationBacklog.BlockingAdmission} admitted download(s)/import(s) with current watchlist ownership to finish finalizing.";
-                UpdateRuntimeHealth(health => health with { LastAdmissionBlockReason = blockReason });
+                UpdateRuntimeHealth(health => health with
+                {
+                    LastAdmissionBlockReason = BuildPausedWatchlistBlockReason(
+                        gate.PausedWatchlistDownloadCount, gate.UnsettledDownloadCount)
+                });
+            }
+            else if (gate.HasUnsettledDownloads)
+            {
+                UpdateRuntimeHealth(health => health with
+                {
+                    LastAdmissionBlockReason = WatchlistQueueAdmissionService.BuildBatchUnsettledBlockReason(
+                        gate.UnsettledDownloadCount)
+                });
             }
             else
             {
                 UpdateRuntimeHealth(health => health with { LastAdmissionBlockReason = null });
             }
 
-            if ((gate.HasActiveDownloads || importPending)
+            if (batchGateClosed
                 && scheduler is not null
                 && !string.Equals(scheduler.CycleStatus, "waiting_downloads", StringComparison.OrdinalIgnoreCase))
             {
@@ -671,7 +775,7 @@ public sealed class WatchlistRunCoordinator : BackgroundService
                     cancellationToken);
             }
 
-            if (gate.HasActiveDownloads || importPending)
+            if (batchGateClosed)
             {
                 await ProcessWaitSignalAsync(
                     DateTimeOffset.UtcNow.AddSeconds(15),
@@ -684,15 +788,13 @@ public sealed class WatchlistRunCoordinator : BackgroundService
             {
                 return;
             }
-            var nextTargetSyncUtc = await repository.GetNextWatchlistSyncJobDueUtcAsync(cancellationToken);
-            var wakeUtc = nextTargetSyncUtc.HasValue && nextTargetSyncUtc.Value < deadlineUtc
-                ? nextTargetSyncUtc.Value
-                : deadlineUtc;
+            // Target sync no longer wakes or runs on this loop at all: the independent
+            // sync worker owns due-time waking for recorded requests.
             await ProcessWaitSignalAsync(
                 deadlineUtc,
-                Max(TimeSpan.Zero, wakeUtc - DateTimeOffset.UtcNow),
+                Max(TimeSpan.Zero, deadlineUtc - DateTimeOffset.UtcNow),
                 cancellationToken,
-                wakeUtc < deadlineUtc ? WatchlistWakeReason.TargetSync : WatchlistWakeReason.ScheduledRefresh);
+                WatchlistWakeReason.ScheduledRefresh);
         }
     }
 
@@ -703,18 +805,25 @@ public sealed class WatchlistRunCoordinator : BackgroundService
         var sync = _serviceProvider.GetService<WatchlistPostDownloadSyncService>();
         if (sync is not null)
         {
+            // Finalization only. Target sync is drained by the independent worker, so a
+            // slow target server can never delay admission batch release.
             await sync.ProcessFinalizationWorkAsync(cancellationToken);
-            await sync.ProcessTargetSyncWorkAsync(
-                TargetSyncBudget.DrainBounded(WatchlistSyncJobKind.All, 25),
-                cancellationToken);
         }
 
-        if (await repository.HasUnfinishedWatchlistFinalizationAsync(cancellationToken))
+        // The gate is closed while any file from the current batch is unsettled.
+        // Paused files are unsettled too, so they pause admission here (never manual
+        // downloads, which have no Watchlist claim). Destination moves re-wake this
+        // loop; a partially finished batch is never topped up.
+        var batchGate = await EvaluateBatchGateAsync(repository, null, cancellationToken);
+        if (batchGate.HasUnsettledDownloads)
         {
-            var backlog = await repository.GetWatchlistFinalizationBacklogCountsAsync(cancellationToken);
             UpdateRuntimeHealth(health => health with
             {
-                LastAdmissionBlockReason = $"Waiting for {backlog.BlockingAdmission} admitted download(s)/import(s) with current watchlist ownership to finish finalizing."
+                LastAdmissionBlockReason = batchGate.PausedWatchlistDownloadCount > 0
+                    ? BuildPausedWatchlistBlockReason(
+                        batchGate.PausedWatchlistDownloadCount, batchGate.UnsettledDownloadCount)
+                    : WatchlistQueueAdmissionService.BuildBatchUnsettledBlockReason(
+                        batchGate.UnsettledDownloadCount)
             });
             await ProcessWaitSignalAsync(
                 DateTimeOffset.UtcNow.AddSeconds(15),
@@ -723,14 +832,35 @@ public sealed class WatchlistRunCoordinator : BackgroundService
             return;
         }
 
-        var settings = _serviceProvider.GetRequiredService<DeezSpoTagSettingsService>().LoadSettings();
+        // An unverified download session stops queue admission (public-API-only
+        // downloads cannot proceed), but the missing table stays populated from
+        // snapshots, so admission resumes immediately once a session verifies.
         var admission = _serviceProvider.GetRequiredService<WatchlistQueueAdmissionService>();
-        var reconciler = _serviceProvider.GetRequiredService<PlaylistWatchReconciler>();
-        var token = admission.BeginRun(Math.Max(1, settings.WatchMaxItemsPerRun));
+        var queueRepository = _serviceProvider.GetRequiredService<DownloadQueueRepository>();
+        var orchestrationService = _serviceProvider.GetService<DownloadOrchestrationService>();
+        var queueGate = orchestrationService is null
+            ? await admission.EvaluateQueueGateAsync(queueRepository, cancellationToken)
+            : await admission.EvaluateQueueGateAsync(queueRepository, orchestrationService, cancellationToken);
+        if (!queueGate.Allowed)
+        {
+            UpdateRuntimeHealth(health => health with { LastAdmissionBlockReason = queueGate.Message });
+            await ProcessWaitSignalAsync(
+                DateTimeOffset.UtcNow.AddSeconds(15),
+                TimeSpan.FromSeconds(15),
+                cancellationToken);
+            return;
+        }
+
+        UpdateRuntimeHealth(health => health with { LastAdmissionBlockReason = null });
+
+        var batchLimit = GetWatchMaxItemsPerRun();
+        var token = admission.BeginRun(batchLimit);
         try
         {
-            var playlists = await repository.GetPlaylistWatchlistAsync(cancellationToken);
-            await reconciler.AdmitDueMissingTracksFromLedgerAsync(playlists, cancellationToken);
+            await AdmitMissingTracksOnceAsync(
+                _serviceProvider,
+                allowBelowQuota: Volatile.Read(ref _snapshotCoverageComplete) != 0,
+                cancellationToken);
         }
         finally
         {
@@ -750,10 +880,9 @@ public sealed class WatchlistRunCoordinator : BackgroundService
         WatchlistWakeReason timeoutReason = WatchlistWakeReason.Finalization)
     {
         var reason = await _runSignal.WaitAsync(delay, cancellationToken, timeoutReason);
-        if (reason.HasFlag(WatchlistWakeReason.Finalization)
-            || reason.HasFlag(WatchlistWakeReason.TargetSync))
+        if (reason.HasFlag(WatchlistWakeReason.Finalization))
         {
-            await ProcessCountdownTargetWorkAsync(workDeadlineUtc, cancellationToken);
+            await ProcessCountdownFinalizationWorkAsync(workDeadlineUtc, cancellationToken);
         }
     }
 
@@ -776,16 +905,30 @@ public sealed class WatchlistRunCoordinator : BackgroundService
         TimeSpan watchInterval)
     {
         var queueByUuid = queueItems.ToDictionary(static item => item.QueueUuid, StringComparer.OrdinalIgnoreCase);
-        var activeClaimUuids = claims
-            .Where(claim =>
-                queueByUuid.TryGetValue(claim.QueueUuid, out var item)
-                && WatchlistEngine.IsPendingWatchClaimStillOwnedByQueue(item, nowUtc))
+        // Every queue row linked to a Watchlist claim belongs to a batch, whatever the
+        // claim's own status: a retried row is unsettled again, a moved row is settled
+        // even while its claim still awaits finalization matching. Claim lease expiry
+        // is deliberately not used — only destination arrival (or terminal settlement)
+        // opens the gate, because a lease can expire while the file is still moving.
+        var unsettledQueueItems = claims
             .Select(static claim => claim.QueueUuid)
             .Distinct(StringComparer.OrdinalIgnoreCase)
-            .Count();
-        if (activeClaimUuids > 0)
+            .Where(uuid => queueByUuid.TryGetValue(uuid, out var item)
+                && DownloadQueueRecoveryPolicy.IsWatchlistBatchQueueItemUnsettled(item))
+            .Select(uuid => queueByUuid[uuid])
+            .ToList();
+        var unsettledCount = unsettledQueueItems.Count;
+        if (unsettledCount > 0)
         {
-            return new WatchlistBatchGate(true, null, null, activeClaimUuids);
+            // Paused watchlist downloads pause admission only: they count toward the
+            // admission gate but must not block snapshot progress or missing-table
+            // population, so they are reported separately from other unsettled work.
+            var pausedCount = unsettledQueueItems.Count(static item =>
+                string.Equals(NormalizeStatus(item.Status), "paused", StringComparison.Ordinal));
+            return new WatchlistBatchGate(
+                true, null, null, unsettledCount,
+                PausedWatchlistDownloadCount: pausedCount,
+                NonPausedUnsettledDownloadCount: unsettledCount - pausedCount);
         }
 
         if (!batchStartedUtc.HasValue)
@@ -819,7 +962,7 @@ public sealed class WatchlistRunCoordinator : BackgroundService
     private static TimeSpan Max(TimeSpan left, TimeSpan right)
         => left >= right ? left : right;
 
-    private async Task ProcessCountdownTargetWorkAsync(
+    private async Task ProcessCountdownFinalizationWorkAsync(
         DateTimeOffset fullRunDeadlineUtc,
         CancellationToken cancellationToken)
     {
@@ -839,15 +982,9 @@ public sealed class WatchlistRunCoordinator : BackgroundService
         await WatchlistPerformanceMeasurement.TimeAsync("finalization_work", () => coordinatorWork.ProcessFinalizationWorkAsync(
             cancellationToken,
             shouldStop: () => DateTimeOffset.UtcNow >= fullRunDeadlineUtc));
-        await WatchlistPerformanceMeasurement.TimeAsync("target_sync_work", () => coordinatorWork.ProcessTargetSyncWorkAsync(
-            TargetSyncBudget.DrainBounded(
-                WatchlistSyncJobKind.All,
-                MaxDrainJobsPerCycle,
-                shouldStop: () => DateTimeOffset.UtcNow >= fullRunDeadlineUtc),
-            cancellationToken));
     }
 
-    private static async Task RunActiveCycleTargetWorkAsync(
+    private static async Task RunActiveCycleFinalizationWorkAsync(
         WatchlistPostDownloadSyncService coordinatorWork,
         CancellationToken cancellationToken)
     {
@@ -856,18 +993,10 @@ public sealed class WatchlistRunCoordinator : BackgroundService
             await WatchlistPerformanceMeasurement.TimeAsync("finalization_work", () => coordinatorWork.ProcessFinalizationWorkAsync(
                 cancellationToken,
                 shouldStop: () => cancellationToken.IsCancellationRequested));
-            var processed = await WatchlistPerformanceMeasurement.TimeAsync("target_sync_work", () => coordinatorWork.ProcessTargetSyncWorkAsync(
-                TargetSyncBudget.DrainAll(
-                    WatchlistSyncJobKind.All,
-                    shouldStop: () => cancellationToken.IsCancellationRequested),
-                cancellationToken));
-            if (processed == 0)
-            {
-                // Idle backoff: an empty drain is the common case during long cycles, and polling
-                // claims every second only adds SQLite chatter. Jobs enqueued mid-cycle (for
-                // example by inline membership work) wait at most this long before draining.
-                await Task.Delay(TimeSpan.FromSeconds(15), cancellationToken);
-            }
+            // Idle backoff between finalization passes: polling outbox claims every second
+            // only adds SQLite chatter during long cycles. Target sync is not part of this
+            // loop; the independent sync worker drains recorded requests.
+            await Task.Delay(TimeSpan.FromSeconds(15), cancellationToken);
         }
     }
 
@@ -1268,15 +1397,29 @@ public sealed class WatchlistRunCoordinator : BackgroundService
                         var batchGate = await EvaluateBatchGateAsync(repository, cycleStartedUtc, stoppingToken);
                         var completionAnchorUtc = batchGate.LastBatchCompletedUtc ?? cycleCompletedUtc;
                         var nextCycleUtc = completionAnchorUtc + GetWatchInterval();
+                        string? lastCyclePlatformsJson = null;
+                        lock (_runtimeHealthGate)
+                        {
+                            var platforms = _runtimeHealth.PlatformProgress;
+                            if (platforms.Count > 0)
+                            {
+                                lastCyclePlatformsJson = JsonSerializer.Serialize(platforms);
+                            }
+                        }
+
                         await repository.UpdateWatchlistCycleStateAsync(
                             PlaylistWatchType,
-                            batchGate.HasActiveDownloads
+                            batchGate.HasUnsettledDownloads
                                 ? "waiting_downloads"
                                 : cycleCompleted ? "completed" : "failed",
                             cycleStartedUtc,
                             completionAnchorUtc,
                             nextCycleUtc,
-                            stoppingToken);
+                            stoppingToken,
+                            lastCycleTrackChanges: (int)((runMeasurement.Values.TryGetValue("heads_changed", out var headsChanged) ? headsChanged : 0)
+                                + (runMeasurement.Values.TryGetValue("heads_new", out var headsNew) ? headsNew : 0)),
+                            lastCycleArtworkChanges: (int)(runMeasurement.Values.TryGetValue("artwork_changes", out var artworkChanges) ? artworkChanges : 0),
+                            lastCyclePlatformsJson: lastCyclePlatformsJson);
                     }
                 }
                 catch (Exception schedulingError) when (!stoppingToken.IsCancellationRequested)
@@ -1443,21 +1586,40 @@ public sealed class WatchlistRunCoordinator : BackgroundService
             ? await WatchlistPerformanceMeasurement.TimeAsync("queue_gate", () => queueAdmission.EvaluateQueueGateAsync(queueRepository, stoppingToken))
             : await WatchlistPerformanceMeasurement.TimeAsync("queue_gate", () => queueAdmission.EvaluateQueueGateAsync(queueRepository, orchestrationService, stoppingToken));
         var queueAdmissionToken = 0L;
+        WatchlistBatchGate? admissionGate = queueGate.Allowed
+            ? await EvaluateBatchGateAsync(repository, null, stoppingToken)
+            : null;
+        var batchLimit = Math.Max(1, settings.WatchMaxItemsPerRun);
         if (queueGate.Allowed)
         {
-            UpdateRuntimeHealth(health => health with { LastAdmissionBlockReason = null });
-            queueAdmissionToken = queueAdmission.BeginRun(Math.Max(1, settings.WatchMaxItemsPerRun));
+            // One centralized batch budget for this run. The missing-table admission
+            // path itself refuses to dispatch while the previous batch is unsettled,
+            // so beginning the run here never tops anything up: if the gate opens
+            // mid-cycle (files reaching their destination folders), later passes in
+            // this same run may admit the next batch.
+            queueAdmissionToken = queueAdmission.BeginRun(batchLimit);
+            UpdateRuntimeHealth(health => health with
+            {
+                LastAdmissionBlockReason = admissionGate!.Value.HasUnsettledDownloads
+                    ? admissionGate.Value.PausedWatchlistDownloadCount > 0
+                        ? BuildPausedWatchlistBlockReason(
+                            admissionGate.Value.PausedWatchlistDownloadCount,
+                            admissionGate.Value.UnsettledDownloadCount)
+                        : WatchlistQueueAdmissionService.BuildBatchUnsettledBlockReason(
+                            admissionGate.Value.UnsettledDownloadCount)
+                    : null
+            });
         }
         else
         {
             UpdateRuntimeHealth(health => health with { LastAdmissionBlockReason = queueGate.Message });
         }
 
-        using var activeTargetWorkCancellation = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
-        var targetSyncWork = scope.ServiceProvider.GetService<WatchlistPostDownloadSyncService>();
-        var activeTargetWork = targetSyncWork is null
+        using var activeFinalizationCancellation = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+        var coordinatorFinalizationWork = scope.ServiceProvider.GetService<WatchlistPostDownloadSyncService>();
+        var activeFinalizationWork = coordinatorFinalizationWork is null
             ? Task.CompletedTask
-            : RunActiveCycleTargetWorkAsync(targetSyncWork, activeTargetWorkCancellation.Token);
+            : RunActiveCycleFinalizationWorkAsync(coordinatorFinalizationWork, activeFinalizationCancellation.Token);
         try
         {
             await RunWatchCycleCoreAsync(
@@ -1470,14 +1632,14 @@ public sealed class WatchlistRunCoordinator : BackgroundService
         finally
         {
             _leasedRequests.Clear();
-            activeTargetWorkCancellation.Cancel();
+            activeFinalizationCancellation.Cancel();
             try
             {
-                await activeTargetWork;
+                await activeFinalizationWork;
             }
-            catch (OperationCanceledException) when (activeTargetWorkCancellation.IsCancellationRequested)
+            catch (OperationCanceledException) when (activeFinalizationCancellation.IsCancellationRequested)
             {
-                // Expected: this run's own token cancelled the target work, so there is nothing to report.
+                // Expected: this run's own token cancelled the finalization work, so there is nothing to report.
             }
             leaseRenewalCancellation.Cancel();
             try
@@ -1513,15 +1675,9 @@ public sealed class WatchlistRunCoordinator : BackgroundService
             _logger.LogWarning("Applied Watchlist smooth-sync recovery to clear stale backoff, identity jobs, and identity circuits.");
         }
 
-        var membershipCatchUpJobs = await repository.EnqueueMembershipCatchUpForIncompletePlaylistsAsync(cancellationToken);
-        if (membershipCatchUpJobs > 0)
-        {
-            _logger.LogInformation(
-                "Enqueued {JobCount} Watchlist membership catch-up job(s) for library tracks still missing from a target playlist.",
-                membershipCatchUpJobs);
-            _runSignal.Request(WatchlistWakeReason.TargetSync);
-        }
-
+        // Startup recovery resumes already-recorded sync requests (below); it never scans
+        // for unsynced library tracks to invent new ones. New automatic requests come only
+        // from a Watchlist run or from stored target ids.
         var staleWorkRecovered = await repository.RecoverStaleWatchlistWorkAsync(cancellationToken);
         var expiredTargetCircuitsClosed = await repository.CloseExpiredWatchlistTargetCircuitsAsync(cancellationToken);
         var expiredTargetJobsRecovered = await repository.RepairWatchlistSyncBacklogAsync(
@@ -1567,9 +1723,9 @@ public sealed class WatchlistRunCoordinator : BackgroundService
                 expiredTargetCircuitsClosed);
         }
 
-        if (smoothSyncRecoveryApplied || staleWorkRecovered > 0 || expiredTargetJobsRecovered > 0 || expiredTargetCircuitsClosed > 0 || recoveredClaims > 0)
+        if (smoothSyncRecoveryApplied || staleWorkRecovered > 0 || recoveredClaims > 0)
         {
-            _runSignal.Request(WatchlistWakeReason.TargetSync | WatchlistWakeReason.Reconciliation);
+            _runSignal.Request(WatchlistWakeReason.Reconciliation);
         }
     }
 
@@ -1677,14 +1833,18 @@ public sealed class WatchlistRunCoordinator : BackgroundService
         var playlistItems = await FilterEligibleWatchItemsAsync(
             BuildPlaylistWatchItems(await repository.GetPlaylistWatchlistAsync(stoppingToken)),
             repository,
-            stoppingToken);
+            stoppingToken,
+            serviceProvider.GetService<PlaylistWatchReconciler>());
         var artistItems = await FilterEligibleWatchItemsAsync(
             BuildArtistWatchItems(await repository.GetWatchlistAsync(stoppingToken)),
             repository,
-            stoppingToken);
+            stoppingToken,
+            serviceProvider.GetService<PlaylistWatchReconciler>());
         var allItems = BuildCombinedWatchItems(playlistItems, artistItems);
+        Volatile.Write(ref _snapshotCoverageComplete, 0);
         if (allItems.Count == 0)
         {
+            Volatile.Write(ref _snapshotCoverageComplete, 1);
             CleanupStaleState(Array.Empty<WatchItem>());
             await repository.CompleteClaimedWatchlistReconciliationRequestsAsync(
                 reconciliationRequests,
@@ -1709,31 +1869,40 @@ public sealed class WatchlistRunCoordinator : BackgroundService
         }
 
         ThrowIfWatchlistStopped(stoppingToken);
-        var processedArtistIds = await ProcessArtistWatchItemsAsync(
+        var (processedArtistIds, artistSnapshotComplete) = await ProcessArtistWatchItemsAsync(
             artistItems,
             playlistItems,
             settings,
             serviceProvider,
             stoppingToken);
+        var snapshotCoverageComplete = playlistRunResult.SnapshotCoverageComplete && artistSnapshotComplete;
+        Volatile.Write(ref _snapshotCoverageComplete, snapshotCoverageComplete ? 1 : 0);
         // Library linking and target sync are independent of download admission. A song already
         // in the library must be linked even when no public download session is verified; only
         // admission of genuinely missing downloads waits for that gate.
         ThrowIfWatchlistStopped(stoppingToken);
         await repository.ReconcilePlaylistWatchMissingTracksWithLibraryAsync(stoppingToken);
 
+        // Automatic-sync trigger 1: this run has now saved its snapshots and determined
+        // what is in the library. Record one durable sync request per watched playlist
+        // target (the repository skips fully-applied snapshots and targets without a
+        // stored id or destination) and wake the independent worker; remote sync never
+        // runs on this loop.
+        await RequestTargetSyncAfterLibraryReconciliationAsync(repository, stoppingToken);
+
         if (queueAdmissionAllowed)
         {
-            var reconciler = serviceProvider.GetRequiredService<PlaylistWatchReconciler>();
-            var playlists = playlistItems
-                .Select(static item => item.Playlist)
-                .Where(static playlist => playlist is not null)
-                .Select(static playlist => playlist!)
-                .ToList();
-            // Admission waits for the missing table to fill the run quota, except when every
-            // monitored playlist and artist has already been visited and still cannot fill it.
-            // Playlist and artist rows share this pass so a below-quota remainder is judged
-            // against the full ledger, not dumped after playlists and before artist discovery.
-            await reconciler.AdmitDueMissingTracksFromLedgerAsync(playlists, stoppingToken);
+            // Final pass of this run: at quota this dispatches once snapshots are done;
+            // below quota it proceeds only when every playlist and artist item was
+            // visited to a terminal outcome this cycle (snapshotCoverageComplete), so
+            // no further missing rows will appear until the next cycle. Playlist and
+            // artist rows share the missing table, so a below-quota remainder is judged
+            // against the full ledger, not dumped after playlists and before artists.
+            await AdmitMissingTracksOnceAsync(
+                serviceProvider,
+                allowBelowQuota: snapshotCoverageComplete,
+                stoppingToken);
+            await AwaitQuotaReadyAdmissionAsync();
         }
         var completedRequests = reconciliationRequests.Where(request =>
                 request.Kind == "all"
@@ -1762,6 +1931,51 @@ public sealed class WatchlistRunCoordinator : BackgroundService
         var remainingRequests = await repository.GetWatchlistReconciliationRequestCountAsync(stoppingToken);
         UpdateRuntimeHealth(health => health with { PendingReconciliationRequests = remainingRequests });
         return playlistRunResult;
+    }
+
+    /// <summary>
+    /// Records automatic-sync trigger 1 after the run's snapshots are saved and the library
+    /// contents are reconciled, using the freshly loaded playlist rows (their SnapshotId
+    /// reflects this run's saved snapshot). Every watched playlist is considered: a playlist
+    /// whose source fetch failed this run still has a determined library state after
+    /// reconciliation, and a partially synced target must be re-requestable without waiting
+    /// for a successful source round-trip. The repository coalesces repeat requests and
+    /// skips fully-applied snapshots, deselected targets, missing destinations, and targets
+    /// with no stored id (those are picked up by trigger 2). Recording is a short durable
+    /// write; the independent worker performs the remote calls. A recording failure is
+    /// logged and left for the next run rather than aborting this run's remaining work.
+    /// </summary>
+    private async Task RequestTargetSyncAfterLibraryReconciliationAsync(
+        LibraryRepository repository,
+        CancellationToken stoppingToken)
+    {
+        try
+        {
+            var playlists = await repository.GetPlaylistWatchlistAsync(stoppingToken);
+            var signal = _serviceProvider.GetService<WatchlistTargetSyncSignal>();
+            foreach (var playlist in playlists)
+            {
+                var jobs = await repository.RequestWatchlistTargetSyncAsync(
+                    playlist.Source,
+                    playlist.SourceId,
+                    playlist.SnapshotId ?? string.Empty,
+                    stoppingToken);
+                if (jobs.Count > 0)
+                {
+                    signal?.Request();
+                }
+            }
+        }
+        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(
+                ex,
+                "Watchlist target sync requests could not be recorded for this run; the next run will request them again.");
+        }
     }
 
     private void ThrowIfWatchlistStopped(CancellationToken cancellationToken)
@@ -1912,6 +2126,7 @@ public sealed class WatchlistRunCoordinator : BackgroundService
             "tidal" => "Tidal",
             "qobuz" => "Qobuz",
             "boomplay" => "Boomplay",
+            "ytmusic" => "YouTube Music",
             "smarttracklist" => "Smart Tracklists",
             "recommendations" => "Recommendations",
             _ => string.IsNullOrWhiteSpace(source) ? "Unknown" : source.Trim()
@@ -1995,15 +2210,18 @@ public sealed class WatchlistRunCoordinator : BackgroundService
         var runTimer = Stopwatch.StartNew();
         if (playlistItems.Count == 0)
         {
-            return PlaylistRunResult.Empty;
+            return new PlaylistRunResult(
+                AbortedRun: false,
+                new HashSet<string>(StringComparer.Ordinal),
+                SnapshotCoverageComplete: true);
         }
 
         var processedKeys = new HashSet<string>(StringComparer.Ordinal);
+        var visitedItemKeys = new HashSet<string>(StringComparer.Ordinal);
         var processed = 0;
         var succeeded = 0;
         var failed = 0;
         var skippedByLockBusy = 0;
-        var reconciler = serviceProvider.GetRequiredService<PlaylistWatchReconciler>();
         var playlists = playlistItems
             .Select(static item => item.Playlist)
             .Where(static playlist => playlist is not null)
@@ -2125,7 +2343,9 @@ public sealed class WatchlistRunCoordinator : BackgroundService
                     await PersistPlaylistProgressAsync(repository, activeItem, pipelineToken);
                     using (WatchlistPerformanceMeasurement.Current?.Measure("queue_admission"))
                     {
-                        await reconciler.AdmitDueMissingTracksWhenQuotaReadyAsync(playlists, pipelineToken);
+                        // Background dispatch: snapshot reconciliation keeps writing the
+                        // missing table while the quota-ready batch is admitted.
+                        QueueQuotaReadyAdmission(stoppingToken);
                     }
                     if (execution.Outcome == WatchItemRunOutcome.LockBusy)
                     {
@@ -2148,6 +2368,10 @@ public sealed class WatchlistRunCoordinator : BackgroundService
                     processed++;
                     WatchlistPerformanceMeasurement.Current?.Increment("playlists_processed");
                     processedKeys.Add(activeItem.Key);
+                    // The snapshot attempt reached a terminal outcome (success or a
+                    // recorded failure): this item has been visited for this cycle, so
+                    // no further missing rows will appear from it until the next cycle.
+                    visitedItemKeys.Add(activeItem.Key);
                     if (execution.Outcome == WatchItemRunOutcome.Success)
                     {
                         succeeded++;
@@ -2228,7 +2452,10 @@ public sealed class WatchlistRunCoordinator : BackgroundService
                         elapsedMs);
                 }
 
-                return new PlaylistRunResult(AbortedRun: false, processedKeys);
+                return new PlaylistRunResult(
+                    AbortedRun: false,
+                    processedKeys,
+                    SnapshotCoverageComplete: visitedItemKeys.Count == playlistItems.Count);
             }
             catch { pipelineCancellation.Cancel(); throw; }
         }
@@ -2431,7 +2658,7 @@ public sealed class WatchlistRunCoordinator : BackgroundService
             cancellationToken);
     }
 
-    private async Task<IReadOnlySet<long>> ProcessArtistWatchItemsAsync(
+    private async Task<(IReadOnlySet<long> ProcessedArtistIds, bool SnapshotComplete)> ProcessArtistWatchItemsAsync(
         IReadOnlyList<WatchItem> artistItems,
         IReadOnlyList<WatchItem> playlistItems,
         DeezSpoTag.Core.Models.Settings.DeezSpoTagSettings settings,
@@ -2442,16 +2669,11 @@ public sealed class WatchlistRunCoordinator : BackgroundService
         WatchlistPerformanceMeasurement.Current?.Increment("artists_total", artistItems.Count);
         if (artistItems.Count == 0)
         {
-            return new HashSet<long>();
+            return (new HashSet<long>(), true);
         }
 
         var processedArtistIds = new HashSet<long>();
-        var reconciler = serviceProvider.GetRequiredService<PlaylistWatchReconciler>();
-        var playlists = playlistItems
-            .Select(static item => item.Playlist)
-            .Where(static playlist => playlist is not null)
-            .Select(static playlist => playlist!)
-            .ToList();
+        var visitedArtistIds = new HashSet<long>();
         foreach (var item in artistItems)
         {
             stoppingToken.ThrowIfCancellationRequested();
@@ -2499,10 +2721,14 @@ public sealed class WatchlistRunCoordinator : BackgroundService
             if (item.Artist != null)
             {
                 processedArtistIds.Add(item.Artist.ArtistId);
+                if (execution.Outcome != WatchItemRunOutcome.LockBusy)
+                {
+                    visitedArtistIds.Add(item.Artist.ArtistId);
+                }
             }
             using (WatchlistPerformanceMeasurement.Current?.Measure("queue_admission"))
             {
-                await reconciler.AdmitDueMissingTracksWhenQuotaReadyAsync(playlists, stoppingToken);
+                QueueQuotaReadyAdmission(stoppingToken);
             }
 
             if (execution.Outcome == WatchItemRunOutcome.Failure
@@ -2519,7 +2745,7 @@ public sealed class WatchlistRunCoordinator : BackgroundService
             }
         }
 
-        return processedArtistIds;
+        return (processedArtistIds, visitedArtistIds.Count == artistItems.Count);
     }
 
     private async Task<WatchItemExecutionOutcome> TryProcessItemAsync(
@@ -2790,7 +3016,8 @@ public sealed class WatchlistRunCoordinator : BackgroundService
     private static async Task<List<WatchItem>> FilterEligibleWatchItemsAsync(
         IReadOnlyList<WatchItem> items,
         LibraryRepository repository,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        PlaylistWatchReconciler? reconciler = null)
     {
         var eligible = new List<WatchItem>(items.Count);
         foreach (var item in items)
@@ -2808,6 +3035,36 @@ public sealed class WatchlistRunCoordinator : BackgroundService
             if (HasExplicitDestination(item, playlistPreference))
             {
                 eligible.Add(item);
+            }
+            else if (item.Playlist is not null)
+            {
+                // No destination folder selected: the playlist is disabled. Only
+                // enabled monitored playlists populate the missing table, so a
+                // disabled playlist's missing rows auto-clear (scoped to this
+                // playlist only; the same track on an enabled playlist keeps its
+                // own row and wins).
+                await repository.ClearPlaylistWatchMissingTracksAsync(
+                    NormalizeSource(item.Playlist.Source),
+                    item.Playlist.SourceId,
+                    cancellationToken);
+
+                if (reconciler is not null
+                    && !string.Equals(NormalizeStatus(item.Playlist.LastRunStatus), "watchlist_disabled", StringComparison.Ordinal))
+                {
+                    // Record the disabled state once instead of leaving a stale
+                    // backoff state on the card forever.
+                    await reconciler.UpdatePlaylistStateAsync(
+                        NormalizeSource(item.Playlist.Source),
+                        item.Playlist.SourceId,
+                        item.Playlist.TrackCount,
+                        item.Playlist.SnapshotId,
+                        WatchlistPlaylistState.WatchlistDisabled,
+                        "No destination folder selected.",
+                        nextAttemptUtc: null,
+                        consecutiveFailures: 0,
+                        cancellationToken,
+                        touchLastChecked: false);
+                }
             }
         }
 
@@ -2996,7 +3253,8 @@ public sealed class WatchlistRunCoordinator : BackgroundService
         WatchlistArtistDto? Artist);
     private sealed record PlaylistRunResult(
         bool AbortedRun,
-        IReadOnlySet<string> ProcessedKeys)
+        IReadOnlySet<string> ProcessedKeys,
+        bool SnapshotCoverageComplete = false)
     {
         public static PlaylistRunResult Empty { get; } = new(
             false,

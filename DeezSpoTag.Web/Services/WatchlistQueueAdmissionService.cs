@@ -223,6 +223,9 @@ public sealed class WatchlistQueueAdmissionService
     private long _activeGeneration;
     private int _limit;
     private int _remaining;
+    private int _reservedCount;
+    private int _albumContinuationCount;
+    private readonly HashSet<string> _startedAlbumKeys = new(StringComparer.OrdinalIgnoreCase);
 
     public WatchlistQueueAdmissionService()
     {
@@ -236,31 +239,8 @@ public sealed class WatchlistQueueAdmissionService
         _logger = logger ?? NullLogger<WatchlistQueueAdmissionService>.Instance;
     }
 
-    internal static bool ShouldAdmitBeforeRunEnd(int eligibleRows, int remainingQuota)
-        => remainingQuota > 0 && eligibleRows >= remainingQuota;
-
-    /// <summary>
-    /// Extends the active run budget so a selected album can finish instead of being
-    /// cut off at the quota boundary. No-op when no run is active.
-    /// </summary>
-    public void AllowQuotaOverflow(int additionalTracks)
-    {
-        if (additionalTracks <= 0)
-        {
-            return;
-        }
-
-        lock (_gate)
-        {
-            if (!IsActiveRunLocked())
-            {
-                return;
-            }
-
-            _limit += additionalTracks;
-            _remaining += additionalTracks;
-        }
-    }
+    internal static string BuildBatchUnsettledBlockReason(int unsettledDownloadCount)
+        => $"Waiting for {Math.Max(0, unsettledDownloadCount)} watchlist download claim(s) owned by live queue rows to finish downloading or move to their destination folder.";
 
     public async Task<WatchlistQueueAdmissionDecision> EvaluateDownloadGateAsync(
         DownloadOrchestrationService orchestrationService,
@@ -313,20 +293,76 @@ public sealed class WatchlistQueueAdmissionService
     }
 
     public WatchlistQueueAdmissionDecision TryAdmitTrack(int queueItemCount = 1)
+        => TryAdmitTrack(queueItemCount, albumKey: null, out _);
+
+    /// <summary>
+    /// Reserves one batch slot. When the quota is already filled, a file belonging to
+    /// an album that was started before the quota crossed is admitted as an album
+    /// continuation instead: the exemption is tied to that specific album (including
+    /// its Atmos sidecar for the same track) and never becomes usable quota for any
+    /// other file. Callers pass the returned <paramref name="albumContinuation"/>
+    /// flag back to <see cref="Release"/> so a failed continuation does not refund
+    /// normal quota.
+    /// </summary>
+    public WatchlistQueueAdmissionDecision TryAdmitTrack(
+        int queueItemCount,
+        string? albumKey,
+        out bool albumContinuation)
     {
-        if (TryReserve(queueItemCount))
+        albumContinuation = false;
+        if (queueItemCount <= 0)
         {
-            return WatchlistQueueAdmissionDecision.Allow();
+            return BudgetDenied();
         }
 
-        return new WatchlistQueueAdmissionDecision(
+        lock (_gate)
+        {
+            if (!IsActiveRunLocked())
+            {
+                return BudgetDenied();
+            }
+
+            if (_remaining >= queueItemCount)
+            {
+                _remaining -= queueItemCount;
+                _reservedCount += queueItemCount;
+                if (!string.IsNullOrWhiteSpace(albumKey))
+                {
+                    _startedAlbumKeys.Add(albumKey.Trim());
+                }
+
+                return WatchlistQueueAdmissionDecision.Allow();
+            }
+
+            if (queueItemCount == 1
+                && !string.IsNullOrWhiteSpace(albumKey)
+                && _startedAlbumKeys.Contains(albumKey.Trim()))
+            {
+                _albumContinuationCount++;
+                albumContinuation = true;
+                return WatchlistQueueAdmissionDecision.Allow();
+            }
+
+            return BudgetDenied();
+        }
+    }
+
+    private static WatchlistQueueAdmissionDecision BudgetDenied()
+        => new(
             false,
             WatchQueueStopReason.RunBudget,
             null,
             false,
             "Watchlist run queue budget reached.");
-    }
 
+    /// <summary>
+    /// Starts the single centralized watchlist batch with a hard cap: at most
+    /// <paramref name="queueBudget"/> queue files may be admitted until the run ends,
+    /// plus the files needed to finish an album that crosses the cap (see
+    /// <see cref="TryAdmitTrack(int, string?, out bool)"/>). The missing-table
+    /// admission path refuses to dispatch while the previous batch is unsettled, so
+    /// there is no top-up of a partly settled batch.
+    /// </summary>
     public long BeginRun(int queueBudget)
     {
         lock (_gate)
@@ -336,6 +372,9 @@ public sealed class WatchlistQueueAdmissionService
             _executionGeneration.Value = _activeGeneration;
             _limit = Math.Max(0, queueBudget);
             _remaining = _limit;
+            _reservedCount = 0;
+            _albumContinuationCount = 0;
+            _startedAlbumKeys.Clear();
             _attemptedIdentities.Clear();
             return _activeGeneration;
         }
@@ -354,6 +393,9 @@ public sealed class WatchlistQueueAdmissionService
             _executionGeneration.Value = 0;
             _limit = 0;
             _remaining = 0;
+            _reservedCount = 0;
+            _albumContinuationCount = 0;
+            _startedAlbumKeys.Clear();
             _attemptedIdentities.Clear();
         }
     }
@@ -415,6 +457,22 @@ public sealed class WatchlistQueueAdmissionService
         }
     }
 
+    public int GetBatchLimit()
+    {
+        lock (_gate)
+        {
+            return IsActiveRunLocked() ? _limit : 0;
+        }
+    }
+
+    public int GetBatchActiveCount()
+    {
+        lock (_gate)
+        {
+            return IsActiveRunLocked() ? _reservedCount + _albumContinuationCount : 0;
+        }
+    }
+
     private long _contextFlowWarningGeneration;
 
     private void WarnExecutionContextNotFlowed(long activeGeneration)
@@ -444,6 +502,7 @@ public sealed class WatchlistQueueAdmissionService
             }
 
             _remaining -= queueItemCount;
+            _reservedCount += queueItemCount;
             return true;
         }
     }
@@ -451,7 +510,7 @@ public sealed class WatchlistQueueAdmissionService
     private bool IsActiveRunLocked()
         => _activeGeneration != 0 && _executionGeneration.Value == _activeGeneration;
 
-    public void Release(int queueItemCount)
+    public void Release(int queueItemCount, bool albumContinuation = false)
     {
         if (queueItemCount <= 0)
         {
@@ -465,7 +524,15 @@ public sealed class WatchlistQueueAdmissionService
                 return;
             }
 
-            _remaining = Math.Min(_limit, _remaining + queueItemCount);
+            if (albumContinuation)
+            {
+                _albumContinuationCount = Math.Max(0, _albumContinuationCount - queueItemCount);
+                return;
+            }
+
+            var releasedCount = Math.Min(queueItemCount, _reservedCount);
+            _reservedCount -= releasedCount;
+            _remaining = Math.Min(_limit, _remaining + releasedCount);
         }
     }
 }

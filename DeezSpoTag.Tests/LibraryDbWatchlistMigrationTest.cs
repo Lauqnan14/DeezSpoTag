@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using DeezSpoTag.Services.Library;
 using Microsoft.Data.Sqlite;
@@ -1116,6 +1117,398 @@ VALUES (
         var single = Assert.Single(newer);
         Assert.Equal(second!.Id, single.Id);
         Assert.Equal("two", single.SourceId);
+    }
+
+    [Fact]
+    public async Task PlaylistWatchCheckRuns_PersistEventsCountsFiltersCurrentDeliveryAndPruneCoherently()
+    {
+        var dbService = new LibraryDbService(_configuration, NullLogger<LibraryDbService>.Instance);
+        await dbService.EnsureSchemaAsync();
+        await dbService.EnsureSchemaAsync();
+        var repository = new LibraryRepository(_configuration, NullLogger<LibraryRepository>.Instance);
+
+        await using (var connection = new SqliteConnection($"Data Source={_dbPath}"))
+        {
+            await connection.OpenAsync();
+            Assert.True(await TableExistsAsync(connection, "playlist_watch_check_run"));
+            Assert.True(await TableExistsAsync(connection, "playlist_watch_check_track_event"));
+            Assert.True(await IndexExistsAsync(connection, "idx_playlist_watch_check_run_playlist_started"));
+            Assert.True(await IndexExistsAsync(connection, "idx_playlist_watch_check_track_event_run_category"));
+            Assert.True(await IndexExistsAsync(connection, "idx_watchlist_history_run_id"));
+            var historyColumns = await ReadColumnNamesAsync(connection, "watchlist_history");
+            Assert.Contains("run_id", historyColumns);
+            Assert.Contains("display_name", historyColumns);
+        }
+
+        await repository.AddPlaylistWatchlistAsync(
+            "boomplay", "545", new PlaylistWatchlistMetadataInput("Top Favourites", null, null, 3));
+        await repository.UpsertPlaylistWatchPreferenceAsync(
+            new LibraryRepository.PlaylistWatchPreferenceUpsertInput(
+                Source: "boomplay",
+                SourceId: "545",
+                DestinationFolderId: null,
+                Service: null,
+                SyncTargets: ["plex", "navidrome"],
+                PreferredEngine: null,
+                DownloadEngineOrder: null,
+                DownloadVariantMode: null,
+                SyncMode: "mirror",
+                UpdateArtwork: true,
+                ReuseSavedArtwork: false));
+
+        var legacy = await repository.AddWatchlistHistoryAsync(new WatchlistHistoryInsert(
+            "boomplay", "playlist", "545", "545", "playlist", 1,
+            "duplicate_shared_track_linked", ArtistName: null));
+        Assert.NotNull(legacy);
+        var legacyRows = await repository.GetWatchlistHistoryAsync(
+            10, 0, playlistName: "favourites");
+        var legacyRow = Assert.Single(legacyRows);
+        Assert.Equal("Top Favourites", legacyRow.Name);
+        Assert.Equal("Top Favourites", legacyRow.DisplayName);
+        Assert.Null(legacyRow.RunId);
+
+        var run = await repository.CreatePlaylistWatchCheckRunAsync(new PlaylistWatchCheckRunInsert(
+            "boomplay", "545", "545", "playlist", SnapshotId: "snap-1", CandidateRevision: "rev-1"));
+        Assert.NotNull(run);
+        Assert.Equal("Top Favourites", run!.PlaylistName);
+
+        var inserted = await repository.AddPlaylistWatchCheckTrackEventsAsync(run.Id, [
+            new PlaylistWatchCheckTrackEventInsert("track-1", "One", "Artist", "queued", "Queued", 1),
+            new PlaylistWatchCheckTrackEventInsert("track-2", "Two", "Artist", "shared_queue_linked", "Existing queue row", 2),
+            new PlaylistWatchCheckTrackEventInsert("track-3", "Three", "Artist", "unmapped", "No matching recording", 3)
+        ]);
+        var duplicateInserted = await repository.AddPlaylistWatchCheckTrackEventsAsync(run.Id, [
+            new PlaylistWatchCheckTrackEventInsert("track-1", "One", "Artist", "queued", "Queued again", 1)
+        ]);
+        Assert.Equal(3, inserted);
+        Assert.Equal(0, duplicateInserted);
+
+        Assert.True(await repository.CompletePlaylistWatchCheckRunAsync(
+            run.Id,
+            new PlaylistWatchCheckRunCompletion(
+                "incomplete", "2 tracks need attention", SourceTrackCount: 3, ObservedTrackCount: 3,
+                AlreadyLocalCount: 0, SelectedForAdmissionCount: 2, BlockedCount: 0,
+                UnavailableCount: 0, UnmappedCount: 1, FailedCount: 0, DeferredCount: 0,
+                SnapshotId: "snap-1", CandidateRevision: "rev-1")));
+
+        var completedRun = await repository.GetPlaylistWatchCheckRunAsync(run.Id);
+        Assert.NotNull(completedRun);
+        Assert.Equal("incomplete", completedRun!.Status);
+        Assert.Equal(1, completedRun.QueuedCount);
+        Assert.Equal(1, completedRun.SharedQueueLinkedCount);
+        Assert.Equal(1, completedRun.UnmappedCount);
+        Assert.Equal(run.Id, await repository.GetLatestPlaylistWatchCheckRunIdAsync("boomplay", "545", "rev-1"));
+
+        var replacementInserted = await repository.AddPlaylistWatchCheckTrackEventsAsync(run.Id, [
+            new PlaylistWatchCheckTrackEventInsert("track-3", "Three", "Artist", "shared_queue_linked", "Existing queue row", 3)
+        ]);
+        Assert.Equal(1, replacementInserted);
+        var updatedRun = await repository.GetPlaylistWatchCheckRunAsync(run.Id);
+        Assert.NotNull(updatedRun);
+        Assert.Equal(0, updatedRun!.UnmappedCount);
+        Assert.Equal(2, updatedRun.SharedQueueLinkedCount);
+
+        var filteredRuns = await repository.GetPlaylistWatchCheckRunsAsync(
+            10, 0, status: "incomplete", playlistName: "favourites");
+        Assert.Single(filteredRuns);
+        Assert.Equal(1, await repository.GetPlaylistWatchCheckRunCountAsync(status: "incomplete", playlistName: "favourites"));
+        var queuedEvents = await repository.GetPlaylistWatchCheckTrackEventsAsync(run.Id, 10, 0, "queued");
+        Assert.Single(queuedEvents);
+        Assert.Equal("track-1", queuedEvents[0].TrackSourceId);
+
+        await using (var connection = new SqliteConnection($"Data Source={_dbPath}"))
+        {
+            await connection.OpenAsync();
+            await using var command = connection.CreateCommand();
+            command.CommandText = @"
+INSERT INTO playlist_watch_track (source, source_id, track_source_id, status, local_track_id, identity_status, title, artist)
+VALUES ('boomplay', '545', 'local-1', 'completed', 42, 'identity_verified', 'Local', 'Artist'),
+       ('boomplay', '545', 'queued-1', 'queued', NULL, NULL, 'Queued', 'Artist');
+INSERT INTO playlist_watch_missing_track (source, source_id, track_source_id, status, title, artist, last_error)
+VALUES ('boomplay', '545', 'track-3', 'unmapped', 'Three', 'Artist', 'No matching recording');
+INSERT INTO playlist_watch_target_membership (source, source_id, track_source_id, target_service, target_playlist_id, target_item_id, local_track_id, sync_status)
+VALUES ('boomplay', '545', 'local-1', 'plex', 'plex-list', 'plex-item', 42, 'playlist_synced'),
+       ('boomplay', '545', 'local-1', 'navidrome', 'nav-list', 'nav-item', 42, 'waiting_for_target');";
+            await command.ExecuteNonQueryAsync();
+        }
+
+        var delivery = await repository.GetPlaylistWatchCurrentDeliveryAsync("boomplay", "545");
+        Assert.NotNull(delivery);
+        Assert.Equal("Top Favourites", delivery!.PlaylistName);
+        Assert.Equal(1, delivery.DownloadedOrLocalCount);
+        Assert.Equal(1, delivery.QueuedCount);
+        Assert.Equal(1, delivery.UnmappedCount);
+        Assert.Equal(1, delivery.Targets.Single(target => target.TargetService == "plex").SyncedCount);
+        Assert.Equal(1, delivery.Targets.Single(target => target.TargetService == "navidrome").PendingCount);
+
+        Assert.True(await repository.PrunePlaylistWatchCheckRunsAsync(DateTimeOffset.UtcNow.AddDays(1), 50_000) >= 1);
+        Assert.Null(await repository.GetPlaylistWatchCheckRunAsync(run.Id));
+        Assert.Equal(0, await repository.GetPlaylistWatchCheckTrackEventCountAsync(run.Id));
+        Assert.Equal(0, await repository.GetPlaylistWatchCheckRunCountAsync());
+    }
+
+    [Fact]
+    public async Task EnsureSchema_RepairsSupersededPlaylistWatchCheckTrackEvents()
+    {
+        var dbService = new LibraryDbService(_configuration, NullLogger<LibraryDbService>.Instance);
+        await dbService.EnsureSchemaAsync();
+        var repository = new LibraryRepository(_configuration, NullLogger<LibraryRepository>.Instance);
+        var run = await repository.CreatePlaylistWatchCheckRunAsync(new PlaylistWatchCheckRunInsert(
+            "spotify", "repair-list", "Repair List", "playlist"));
+        Assert.NotNull(run);
+
+        await using (var connection = new SqliteConnection($"Data Source={_dbPath}"))
+        {
+            await connection.OpenAsync();
+            await using var command = connection.CreateCommand();
+            command.CommandText = @"
+INSERT INTO playlist_watch_check_track_event (run_id, source, source_id, track_source_id, title, artist, category, created_at_utc)
+VALUES (@runId, 'spotify', 'repair-list', 'track-1', 'One', 'Artist', 'failed', '2026-12-11T00:00:00Z'),
+       (@runId, 'spotify', 'repair-list', 'track-1', 'One', 'Artist', 'shared_queue_linked', '2026-12-11T00:01:00Z');
+UPDATE playlist_watch_check_run SET failed_count = 1, shared_queue_linked_count = 1 WHERE id = @runId;";
+            command.Parameters.AddWithValue("runId", run!.Id);
+            await command.ExecuteNonQueryAsync();
+        }
+
+        await dbService.EnsureSchemaAsync();
+
+        var repairedRun = await repository.GetPlaylistWatchCheckRunAsync(run.Id);
+        Assert.NotNull(repairedRun);
+        Assert.Equal(0, repairedRun!.FailedCount);
+        Assert.Equal(1, repairedRun.SharedQueueLinkedCount);
+        var events = await repository.GetPlaylistWatchCheckTrackEventsAsync(run.Id, 10, 0);
+        var repairedEvent = Assert.Single(events);
+        Assert.Equal("shared_queue_linked", repairedEvent.Category);
+
+        // Idempotent: a second schema pass leaves the repaired rows untouched.
+        await dbService.EnsureSchemaAsync();
+        Assert.Equal(0, (await repository.GetPlaylistWatchCheckRunAsync(run.Id))!.FailedCount);
+        Assert.Single(await repository.GetPlaylistWatchCheckTrackEventsAsync(run.Id, 10, 0));
+    }
+
+    [Fact]
+    public async Task GetWatchlistHistorySince_FiltersLikePagedQueryAndBatchesOldestFirstWithoutSkipping()
+    {
+        var dbService = new LibraryDbService(_configuration, NullLogger<LibraryDbService>.Instance);
+        await dbService.EnsureSchemaAsync();
+        var repository = new LibraryRepository(_configuration, NullLogger<LibraryRepository>.Instance);
+
+        async Task<long> AddHistory(string source, string sourceId, string name, string status)
+        {
+            var entry = await repository.AddWatchlistHistoryAsync(new WatchlistHistoryInsert(
+                source, "playlist", sourceId, name, "playlist", 1, status, ArtistName: null));
+            Assert.NotNull(entry);
+            return entry!.Id;
+        }
+
+        var a = await AddHistory("spotify", "list-a", "Alpha", "queued");
+        _ = await AddHistory("deezer", "list-b", "Alpha", "queued");
+        _ = await AddHistory("spotify", "list-c", "Alpha", "failed");
+        var d = await AddHistory("spotify", "list-d", "Alpha", "queued");
+        _ = await AddHistory("spotify", "list-e", "Beta", "queued");
+        var f = await AddHistory("spotify", "list-f", "Alpha", "queued");
+
+        // Filtered incremental query: only spotify/queued/Alpha rows after a, oldest first.
+        var batch = await repository.GetWatchlistHistorySinceAsync(
+            a, 10, CancellationToken.None, source: "spotify", status: "queued", playlistName: "alpha");
+        Assert.Equal(new[] { d, f }, batch.Select(row => row.Id).ToArray());
+
+        // One-row batches page forward without skipping or repeating rows.
+        var first = await repository.GetWatchlistHistorySinceAsync(
+            a, 1, CancellationToken.None, source: "spotify", status: "queued", playlistName: "alpha");
+        Assert.Equal(new[] { d }, first.Select(row => row.Id).ToArray());
+        var second = await repository.GetWatchlistHistorySinceAsync(
+            d, 1, CancellationToken.None, source: "spotify", status: "queued", playlistName: "alpha");
+        Assert.Equal(new[] { f }, second.Select(row => row.Id).ToArray());
+        var exhausted = await repository.GetWatchlistHistorySinceAsync(
+            f, 1, CancellationToken.None, source: "spotify", status: "queued", playlistName: "alpha");
+        Assert.Empty(exhausted);
+    }
+
+    [Fact]
+    public async Task GetWatchlistHistory_SearchMatchesStoredDisplayNameWhenSavedPlaylistIsGone()
+    {
+        var dbService = new LibraryDbService(_configuration, NullLogger<LibraryDbService>.Instance);
+        await dbService.EnsureSchemaAsync();
+        var repository = new LibraryRepository(_configuration, NullLogger<LibraryRepository>.Instance);
+
+        var inserted = await repository.AddWatchlistHistoryAsync(new WatchlistHistoryInsert(
+            "spotify", "playlist", "gone-1", "Archived Mix", "playlist", 1, "queued", ArtistName: null));
+        Assert.NotNull(inserted);
+
+        // Simulate a legacy row whose stored name regressed to the bare ID while the
+        // resolved display name survives and the saved playlist no longer exists.
+        await using (var connection = new SqliteConnection($"Data Source={_dbPath}"))
+        {
+            await connection.OpenAsync();
+            await using var command = connection.CreateCommand();
+            command.CommandText = "UPDATE watchlist_history SET name = 'gone-1' WHERE id = @id;";
+            command.Parameters.AddWithValue("id", inserted!.Id);
+            await command.ExecuteNonQueryAsync();
+        }
+
+        var rows = await repository.GetWatchlistHistoryAsync(10, 0, playlistName: "archived");
+        var row = Assert.Single(rows);
+        Assert.Equal("Archived Mix", row.DisplayName);
+        Assert.Equal(1, await repository.GetWatchlistHistoryCountAsync(
+            CancellationToken.None, playlistName: "archived"));
+    }
+
+    [Fact]
+    public async Task PlaylistWatchCheckTrackEvents_SelectedForAdmissionIsSupersededByQueueOutcome()
+    {
+        var dbService = new LibraryDbService(_configuration, NullLogger<LibraryDbService>.Instance);
+        await dbService.EnsureSchemaAsync();
+        var repository = new LibraryRepository(_configuration, NullLogger<LibraryRepository>.Instance);
+        await repository.AddPlaylistWatchlistAsync(
+            "spotify", "sel-list", new PlaylistWatchlistMetadataInput("Selected List", null, null, 2));
+        var run = await repository.CreatePlaylistWatchCheckRunAsync(new PlaylistWatchCheckRunInsert(
+            "spotify", "sel-list", "Selected List", "playlist", CandidateRevision: "rev-sel"));
+        Assert.NotNull(run);
+
+        // Mirror the engine: check-time selected events are recorded, then the run is
+        // completed with the aggregate selected count.
+        await repository.AddPlaylistWatchCheckTrackEventsAsync(run!.Id, [
+            new PlaylistWatchCheckTrackEventInsert("track-1", "One", "Artist", "selected_for_admission", null, 1),
+            new PlaylistWatchCheckTrackEventInsert("track-2", "Two", "Artist", "selected_for_admission", null, 2)
+        ]);
+        Assert.True(await repository.CompletePlaylistWatchCheckRunAsync(
+            run.Id,
+            new PlaylistWatchCheckRunCompletion(
+                "incomplete", "2 selected", SourceTrackCount: 2, ObservedTrackCount: 2,
+                AlreadyLocalCount: 0, SelectedForAdmissionCount: 2, BlockedCount: 0,
+                UnavailableCount: 0, UnmappedCount: 0, FailedCount: 0, DeferredCount: 0,
+                CandidateRevision: "rev-sel")));
+        Assert.Equal(2, (await repository.GetPlaylistWatchCheckRunAsync(run.Id))!.SelectedForAdmissionCount);
+
+        await repository.AddPlaylistWatchCheckTrackEventsAsync(run.Id, [
+            new PlaylistWatchCheckTrackEventInsert("track-1", "One", "Artist", "queued", "Queued", 1)
+        ]);
+        var afterQueue = await repository.GetPlaylistWatchCheckRunAsync(run.Id);
+        Assert.Equal(1, afterQueue!.SelectedForAdmissionCount);
+        Assert.Equal(1, afterQueue.QueuedCount);
+
+        await repository.AddPlaylistWatchCheckTrackEventsAsync(run.Id, [
+            new PlaylistWatchCheckTrackEventInsert("track-2", "Two", "Artist", "shared_queue_linked", "Linked", 2),
+            new PlaylistWatchCheckTrackEventInsert("track-1", "One", "Artist", "shared_queue_linked", "Linked", 1)
+        ]);
+        var afterShared = await repository.GetPlaylistWatchCheckRunAsync(run.Id);
+        Assert.Equal(0, afterShared!.SelectedForAdmissionCount);
+        Assert.Equal(0, afterShared.QueuedCount);
+        Assert.Equal(2, afterShared.SharedQueueLinkedCount);
+        Assert.Equal(2, await repository.GetPlaylistWatchCheckTrackEventCountAsync(run.Id));
+
+        // Legacy aggregate-only runs have no selected event to supersede: a queue
+        // outcome for a track still in the missing ledger moves it out of the
+        // selected bucket, while a track with neither decrements nothing.
+        var legacyRun = await repository.CreatePlaylistWatchCheckRunAsync(new PlaylistWatchCheckRunInsert(
+            "spotify", "sel-list", "Selected List", "playlist", CandidateRevision: "rev-legacy"));
+        Assert.NotNull(legacyRun);
+        await using (var connection = new SqliteConnection($"Data Source={_dbPath}"))
+        {
+            await connection.OpenAsync();
+            await using var command = connection.CreateCommand();
+            command.CommandText = """
+                INSERT INTO playlist_watch_missing_track (source, source_id, track_source_id, status, title, artist, last_error)
+                VALUES ('spotify', 'sel-list', 'track-9', 'missing', 'Nine', 'Artist', NULL);
+                """;
+            await command.ExecuteNonQueryAsync();
+        }
+        Assert.True(await repository.CompletePlaylistWatchCheckRunAsync(
+            legacyRun!.Id,
+            new PlaylistWatchCheckRunCompletion(
+                "incomplete", "1 selected", SourceTrackCount: 1, ObservedTrackCount: 1,
+                AlreadyLocalCount: 0, SelectedForAdmissionCount: 1, BlockedCount: 0,
+                UnavailableCount: 0, UnmappedCount: 0, FailedCount: 0, DeferredCount: 0,
+                CandidateRevision: "rev-legacy")));
+        await repository.AddPlaylistWatchCheckTrackEventsAsync(legacyRun.Id, [
+            new PlaylistWatchCheckTrackEventInsert("track-9", "Nine", "Artist", "queued", "Queued", 9)
+        ]);
+        var legacyAfter = await repository.GetPlaylistWatchCheckRunAsync(legacyRun.Id);
+        Assert.Equal(0, legacyAfter!.SelectedForAdmissionCount);
+        Assert.Equal(1, legacyAfter.QueuedCount);
+
+        Assert.True(await repository.CompletePlaylistWatchCheckRunAsync(
+            legacyRun.Id,
+            new PlaylistWatchCheckRunCompletion(
+                "incomplete", "1 selected", SourceTrackCount: 1, ObservedTrackCount: 1,
+                AlreadyLocalCount: 0, SelectedForAdmissionCount: 1, BlockedCount: 0,
+                UnavailableCount: 0, UnmappedCount: 0, FailedCount: 0, DeferredCount: 0,
+                CandidateRevision: "rev-legacy")));
+        await repository.AddPlaylistWatchCheckTrackEventsAsync(legacyRun.Id, [
+            new PlaylistWatchCheckTrackEventInsert("track-10", "Ten", "Artist", "queued", "Queued", 10)
+        ]);
+        var legacyFinal = await repository.GetPlaylistWatchCheckRunAsync(legacyRun.Id);
+        Assert.Equal(1, legacyFinal!.SelectedForAdmissionCount);
+        Assert.Equal(2, legacyFinal.QueuedCount);
+    }
+
+    [Fact]
+    public async Task GetPlaylistWatchCurrentDelivery_ReportsOnlyConfiguredTargetsUnlessNoneConfigured()
+    {
+        var dbService = new LibraryDbService(_configuration, NullLogger<LibraryDbService>.Instance);
+        await dbService.EnsureSchemaAsync();
+        var repository = new LibraryRepository(_configuration, NullLogger<LibraryRepository>.Instance);
+        await repository.AddPlaylistWatchlistAsync(
+            "spotify", "cfg-list", new PlaylistWatchlistMetadataInput("Configured List", null, null, 1));
+        await repository.UpsertPlaylistWatchPreferenceAsync(
+            new LibraryRepository.PlaylistWatchPreferenceUpsertInput(
+                Source: "spotify",
+                SourceId: "cfg-list",
+                DestinationFolderId: null,
+                Service: null,
+                SyncTargets: ["plex"],
+                PreferredEngine: null,
+                DownloadEngineOrder: null,
+                DownloadVariantMode: null,
+                SyncMode: "mirror",
+                UpdateArtwork: true,
+                ReuseSavedArtwork: false));
+        await repository.AddPlaylistWatchlistAsync(
+            "spotify", "legacy-list", new PlaylistWatchlistMetadataInput("Legacy List", null, null, 1));
+
+        await using (var connection = new SqliteConnection($"Data Source={_dbPath}"))
+        {
+            await connection.OpenAsync();
+            await using var command = connection.CreateCommand();
+            command.CommandText = """
+                INSERT INTO playlist_watch_target_membership (source, source_id, track_source_id, target_service, target_playlist_id, target_item_id, local_track_id, sync_status)
+                VALUES ('spotify', 'cfg-list', 'local-1', 'plex', 'plex-list', 'plex-item', 42, 'playlist_synced'),
+                       ('spotify', 'cfg-list', 'local-1', 'jellyfin', 'jf-list', 'jf-item', 42, 'playlist_synced'),
+                       ('spotify', 'legacy-list', 'local-2', 'navidrome', 'nav-list', 'nav-item', 43, 'waiting_for_target');
+                """;
+            await command.ExecuteNonQueryAsync();
+        }
+
+        var configured = await repository.GetPlaylistWatchCurrentDeliveryAsync("spotify", "cfg-list");
+        Assert.NotNull(configured);
+        var configuredTarget = Assert.Single(configured!.Targets);
+        Assert.Equal("plex", configuredTarget.TargetService);
+        Assert.Equal(1, configuredTarget.SyncedCount);
+
+        var legacy = await repository.GetPlaylistWatchCurrentDeliveryAsync("spotify", "legacy-list");
+        Assert.NotNull(legacy);
+        var legacyTarget = Assert.Single(legacy!.Targets);
+        Assert.Equal("navidrome", legacyTarget.TargetService);
+        Assert.Equal(1, legacyTarget.PendingCount);
+    }
+
+    [Fact]
+    public async Task GetLatestPlaylistWatchCheckRunId_IsScopedToCandidateRevision()
+    {
+        var dbService = new LibraryDbService(_configuration, NullLogger<LibraryDbService>.Instance);
+        await dbService.EnsureSchemaAsync();
+        var repository = new LibraryRepository(_configuration, NullLogger<LibraryRepository>.Instance);
+        var older = await repository.CreatePlaylistWatchCheckRunAsync(new PlaylistWatchCheckRunInsert(
+            "spotify", "rev-list", "Revision List", "playlist", CandidateRevision: "rev-old"));
+        var newer = await repository.CreatePlaylistWatchCheckRunAsync(new PlaylistWatchCheckRunInsert(
+            "spotify", "rev-list", "Revision List", "playlist", CandidateRevision: "rev-new"));
+        Assert.NotNull(older);
+        Assert.NotNull(newer);
+
+        Assert.Equal(older!.Id, await repository.GetLatestPlaylistWatchCheckRunIdAsync("spotify", "rev-list", "rev-old"));
+        Assert.Equal(newer!.Id, await repository.GetLatestPlaylistWatchCheckRunIdAsync("spotify", "rev-list", "rev-new"));
+        Assert.Null(await repository.GetLatestPlaylistWatchCheckRunIdAsync("spotify", "rev-list", "rev-absent"));
     }
 
     [Fact]

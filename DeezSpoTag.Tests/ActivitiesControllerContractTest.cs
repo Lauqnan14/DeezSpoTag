@@ -1608,6 +1608,39 @@ public sealed class ActivitiesControllerContractTest
     }
 
     [Fact]
+    public void QueueClearRoutes_ClearRemovedWatchlistQueueOwnership()
+    {
+        var source = File.ReadAllText(Path.Combine(
+            AppContext.BaseDirectory,
+            "../../../../DeezSpoTag.Web/Controllers/ActivitiesController.cs"));
+
+        Assert.Contains("ClearWatchlistQueueStateForRemovedQueueItemsAsync", source, StringComparison.Ordinal);
+        Assert.Contains("ClearWatchlistQueueOwnershipForRemovedQueueUuidsAsync", source, StringComparison.Ordinal);
+
+        var clearByStatuses = ExtractMethodSource(source, "ClearByStatusesAsync");
+        Assert.Contains("GetTasksAsync", clearByStatuses, StringComparison.Ordinal);
+
+        var deleteFailed = ExtractMethodSource(source, "DeleteFailed");
+        var deleteIndex = deleteFailed.IndexOf("DeleteClearableByUuidAsync", StringComparison.Ordinal);
+        var watchlistClearIndex = deleteFailed.IndexOf("ClearWatchlistQueueStateForRemovedQueueItemsAsync", StringComparison.Ordinal);
+        Assert.True(deleteIndex >= 0 && watchlistClearIndex > deleteIndex,
+            "DeleteFailed must clear Watchlist ownership only after the queue row was actually removed.");
+
+        var clearAll = ExtractMethodSource(source, "ClearAll");
+        Assert.Contains("ClearWatchlistQueueStateForRemovedQueueItemsAsync", clearAll, StringComparison.Ordinal);
+
+        // If the direct Watchlist update fails after the queue rows are gone, the
+        // route must run the same recovery reconciliation used at startup instead
+        // of leaving stale failed ownership behind.
+        var clearStart = source.IndexOf("private async Task ClearWatchlistQueueStateForRemovedQueueItemsAsync(", StringComparison.Ordinal);
+        Assert.True(clearStart >= 0, "ClearWatchlistQueueStateForRemovedQueueItemsAsync was not found.");
+        var clearEnd = source.IndexOf("private async Task<(int Canceled, int Failed)> CancelActivityItemsAsync(", clearStart, StringComparison.Ordinal);
+        Assert.True(clearEnd > clearStart);
+        var clearWatchlist = source[clearStart..clearEnd];
+        Assert.Contains("RecoverInvalidPendingWatchClaimsAsync", clearWatchlist, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void PauseTask_DelegatesToDownloadAppPauseSoRetryScheduleIsCleared()
     {
         var source = File.ReadAllText(Path.Combine(

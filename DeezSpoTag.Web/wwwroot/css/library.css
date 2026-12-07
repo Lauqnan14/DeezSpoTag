@@ -883,6 +883,7 @@
 }
 
 .playlist-watchlist-state-badge {
+    position: relative;
     width: 24px;
     height: 24px;
     border-radius: 50%;
@@ -891,6 +892,41 @@
     color: #fff;
     font-size: 11px;
     box-shadow: 0 2px 6px rgba(0, 0, 0, 0.3);
+    /* The badges row is pointer-transparent (card clicks pass through); each badge
+       re-enables pointer events so its hover definition can actually appear. */
+    pointer-events: auto;
+}
+
+.playlist-watchlist-state-badge::after {
+    content: attr(data-definition);
+    position: absolute;
+    bottom: calc(100% + 8px);
+    left: 0;
+    width: max-content;
+    max-width: 180px;
+    padding: 6px 8px;
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    border-radius: 6px;
+    background: rgba(5, 10, 8, 0.92);
+    color: #fff;
+    font-size: 11px;
+    font-weight: 600;
+    line-height: 1.35;
+    text-align: left;
+    white-space: normal;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.12s ease;
+    z-index: 5;
+}
+
+.playlist-watchlist-state-badge:hover::after,
+.playlist-watchlist-state-badge:focus-visible::after {
+    opacity: 1;
+}
+
+.playlist-watchlist-state-badge--review {
+    background: #6d28d9;
 }
 
 .playlist-watchlist-state-badge--blocked {
@@ -923,6 +959,348 @@
 
 .playlist-watchlist-state-badge--failed {
     background: #b91c1c;
+}
+
+/* Per-target sync counters (top-right of art, replacing the general counter badge) */
+.playlist-watchlist-target-badges {
+    position: absolute;
+    top: 8px;
+    right: 8px;
+    display: flex;
+    flex-direction: row;
+    flex-wrap: nowrap;
+    justify-content: flex-end;
+    gap: 4px;
+    align-items: center;
+    max-width: calc(100% - 46px);
+    overflow: hidden;
+    z-index: 2;
+    pointer-events: none;
+}
+
+.playlist-watchlist-target-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    flex: none;
+    /* Re-enable hover (its title tooltip) over the pointer-transparent row. */
+    pointer-events: auto;
+    background: rgba(0, 0, 0, 0.62);
+    backdrop-filter: blur(4px);
+    color: #fff;
+    border-radius: 999px;
+    padding: 2px 8px 2px 5px;
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.02em;
+    line-height: 1.4;
+    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.3);
+    white-space: nowrap;
+}
+
+.playlist-watchlist-target-badge img.playlist-watchlist-target-icon {
+    width: 16px;
+    height: 16px;
+    object-fit: contain;
+    flex: none;
+}
+
+/* Watchlist loading skeleton (mirrors the soundtrack skeleton pattern) */
+.watchlist-skeleton-card {
+    pointer-events: none;
+}
+
+.watchlist-skeleton-block,
+.watchlist-skeleton-line {
+    background: linear-gradient(
+        90deg,
+        color-mix(in srgb, var(--bg-secondary) 70%, transparent) 0%,
+        color-mix(in srgb, var(--bg-secondary) 88%, transparent) 45%,
+        color-mix(in srgb, var(--bg-secondary) 70%, transparent) 100%
+    );
+    background-size: 220% 100%;
+    animation: watchlistSkeletonPulse 1.2s ease-in-out infinite;
+}
+
+.watchlist-skeleton-block {
+    width: 100%;
+    height: 100%;
+    min-height: 120px;
+}
+
+.watchlist-skeleton-line {
+    height: 12px;
+    border-radius: 8px;
+    margin: 6px 0;
+}
+
+.watchlist-skeleton-line--title {
+    width: 80%;
+    height: 14px;
+}
+
+.watchlist-skeleton-line--meta {
+    width: 62%;
+}
+
+.watchlist-skeleton-line.short {
+    width: 40%;
+}
+
+@keyframes watchlistSkeletonPulse {
+    0% {
+        background-position: 100% 0;
+    }
+    100% {
+        background-position: -100% 0;
+    }
+}
+
+/* Watchlist summary cards + filter row (Watchlist tab only; theme variables throughout) */
+.watchlist-summary-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+    gap: 12px;
+    margin: 0 0 14px;
+    grid-column: 1 / -1;
+}
+
+.watchlist-summary-card {
+    background: var(--bg-secondary);
+    border: 1px solid var(--border-secondary);
+    border-radius: 12px;
+    padding: 12px 14px;
+}
+
+.watchlist-summary-card h3 {
+    margin: 0 0 8px;
+    font-size: 12px;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--text-muted);
+}
+
+.watchlist-summary-row {
+    display: flex;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 5px 0;
+    border-top: 1px dashed var(--border-secondary);
+    font-size: 13px;
+}
+
+.watchlist-summary-row:first-of-type {
+    border-top: 0;
+}
+
+.watchlist-summary-key {
+    color: var(--text-muted);
+}
+
+.watchlist-summary-value {
+    font-weight: 600;
+    text-align: right;
+}
+
+.watchlist-summary-dot {
+    display: inline-block;
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    margin-right: 7px;
+    vertical-align: 1px;
+}
+
+.watchlist-summary-dot--ok {
+    background: var(--success-color, #2ee06f);
+}
+
+.watchlist-summary-dot--waiting {
+    background: var(--warning-color, #ffb020);
+}
+
+.watchlist-summary-dot--bad {
+    background: var(--error-color, #ff6b6b);
+}
+
+.watchlist-filter-row {
+    --watchlist-filter-surface: color-mix(in srgb, var(--bg-secondary) 88%, #16263f);
+    --watchlist-filter-edge: color-mix(in srgb, var(--border-secondary) 78%, var(--primary-color) 22%);
+    --watchlist-filter-selected: color-mix(in srgb, var(--primary-color) 66%, #0a3d63);
+    --watchlist-filter-text: color-mix(in srgb, var(--text-primary) 8%, #c3cedd);
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px 16px;
+    align-items: center;
+    margin: 0 0 14px;
+}
+
+.watchlist-filter-track {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 14px;
+    min-width: 0;
+    padding: 5px 9px;
+    border: 1px solid color-mix(in srgb, var(--border-secondary) 72%, var(--primary-color) 18%);
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--bg-secondary) 64%, transparent);
+}
+
+.watchlist-filter-chips,
+.watchlist-filter-sources {
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+}
+
+.watchlist-filter-sources {
+    margin-left: 2px;
+}
+
+.watchlist-search-group {
+    display: flex;
+    flex: 0 1 300px;
+    min-width: 200px;
+}
+
+.watchlist-search-group .soundtrack-search-wrapper {
+    width: 100%;
+}
+
+#playlistWatchlistSearchInput {
+    width: 100%;
+    min-height: 40px;
+    padding: 8px 14px 8px 36px;
+    border: 1px solid var(--border-secondary);
+    border-radius: 6px;
+    background: var(--bg-secondary);
+    color: var(--text-primary);
+    font-size: 14px;
+}
+
+#playlistWatchlistSearchInput:focus {
+    outline: none;
+    border-color: var(--primary-color);
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--primary-color) 24%, transparent);
+}
+
+.watchlist-filter-row .watchlist-filter-button {
+    --filter-edge: var(--watchlist-filter-edge);
+    --filter-surface: var(--watchlist-filter-surface);
+    position: relative;
+    isolation: isolate;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: 0 0 auto;
+    height: 34px;
+    min-height: 34px;
+    min-width: 0;
+    padding: 0 17px;
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+    box-shadow: none;
+    color: var(--filter-text, var(--watchlist-filter-text));
+    font-size: 13px;
+    font-weight: 500;
+    line-height: 1;
+    white-space: nowrap;
+    transition: color 150ms ease, filter 150ms ease;
+}
+
+.watchlist-filter-row .soundtrack-pill.watchlist-filter-button {
+    color: var(--filter-text, var(--watchlist-filter-text));
+}
+
+.watchlist-filter-row .watchlist-filter-button::before {
+    content: "";
+    position: absolute;
+    z-index: -1;
+    inset: 0 5px;
+    border: 1px solid var(--filter-edge);
+    border-radius: 9px;
+    background: var(--filter-surface);
+    transform: skewX(-20deg);
+    transition: background-color 150ms ease, border-color 150ms ease, box-shadow 150ms ease;
+}
+
+.watchlist-filter-row .watchlist-filter-button[data-watchlist-filter="attention"]:not(.is-active) {
+    --filter-edge: color-mix(in srgb, var(--warning-color, #f0a832) 74%, #6b4a17);
+    --filter-surface: color-mix(in srgb, var(--warning-color, #f0a832) 17%, var(--bg-secondary));
+    --filter-text: color-mix(in srgb, var(--warning-color, #f0a832) 84%, #ffd88a);
+}
+
+.watchlist-filter-row .watchlist-filter-button[data-watchlist-filter="synced"]:not(.is-active) {
+    --filter-edge: color-mix(in srgb, var(--success-color, #2fdc68) 68%, #14532d);
+    --filter-surface: color-mix(in srgb, var(--success-color, #2fdc68) 15%, var(--bg-secondary));
+    --filter-text: color-mix(in srgb, var(--success-color, #2fdc68) 86%, #baffd2);
+}
+
+.watchlist-filter-row .watchlist-filter-button.is-active {
+    --filter-edge: color-mix(in srgb, var(--primary-color) 72%, white);
+    --filter-surface: var(--watchlist-filter-selected);
+    color: #fff;
+    font-weight: 600;
+}
+
+.watchlist-filter-row .watchlist-filter-button.is-active::before {
+    background: linear-gradient(180deg, color-mix(in srgb, var(--primary-color) 86%, white), color-mix(in srgb, var(--primary-color) 66%, #08314c));
+    box-shadow: 0 3px 10px color-mix(in srgb, var(--primary-color) 22%, transparent);
+}
+
+.watchlist-filter-row .watchlist-filter-button:hover {
+    --filter-edge: var(--primary-color);
+    --filter-surface: color-mix(in srgb, var(--primary-color) 13%, var(--bg-secondary));
+    --filter-text: color-mix(in srgb, var(--text-primary) 16%, #dbe4ef);
+}
+
+.watchlist-filter-row .watchlist-filter-button.is-active:hover {
+    --filter-surface: color-mix(in srgb, var(--primary-color) 66%, #08314c);
+    color: #fff;
+}
+
+.watchlist-filter-row .watchlist-filter-button.is-active:hover::before {
+    background: linear-gradient(180deg, color-mix(in srgb, var(--primary-color) 94%, white), color-mix(in srgb, var(--primary-color) 74%, #08314c));
+}
+
+.watchlist-filter-row .watchlist-filter-button:active {
+    filter: brightness(0.88) !important;
+}
+
+.watchlist-filter-row .watchlist-filter-button:focus-visible {
+    outline: 2px solid var(--primary-color) !important;
+    outline-offset: 2px;
+}
+
+@media (max-width: 720px) {
+    .watchlist-filter-track {
+        flex: 1 1 100%;
+        border-radius: 22px;
+    }
+
+    .watchlist-filter-chips,
+    .watchlist-filter-sources {
+        width: 100%;
+    }
+
+    .watchlist-filter-sources {
+        margin-left: 0;
+    }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .watchlist-filter-row .watchlist-filter-button,
+    .watchlist-filter-row .watchlist-filter-button::before {
+        transition: none;
+    }
+}
+
+.watchlist-filter-count {
+    color: var(--text-muted);
+    font-size: 12px;
+    margin-left: auto;
 }
 
 /* Stats overlay (bottom of art, shown on hover) */
@@ -977,6 +1355,42 @@
     font-size: 12px;
     color: #15caff;
     opacity: 0.9;
+}
+
+.watchlist-card-statusmsg {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    font-weight: 600;
+    opacity: 1;
+}
+
+.watchlist-card-statusmsg-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    flex: none;
+}
+
+.watchlist-card-statusmsg--queued {
+    color: #ffb020;
+}
+
+.watchlist-card-statusmsg--queued .watchlist-card-statusmsg-dot {
+    background: #ffb020;
+}
+
+.watchlist-card-statusmsg--artwork {
+    color: #b48cff;
+}
+
+.watchlist-card-statusmsg--artwork .watchlist-card-statusmsg-dot {
+    background: #b48cff;
+}
+
+.watchlist-card-statusmsg--disabled {
+    color: var(--text-secondary, #9db8a4);
+    font-weight: 500;
 }
 
 .watchlist-card-folder-select {

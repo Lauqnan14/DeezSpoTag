@@ -7,6 +7,18 @@ namespace DeezSpoTag.Tests;
 
 public sealed class WatchlistCircuitClassificationTest
 {
+    [Theory]
+    [InlineData("retry_waiting")]
+    [InlineData("waiting")]
+    [InlineData("queued")]
+    [InlineData("running")]
+    public void RetryWaitingClaim_IsOwnedByQueue(string status)
+    {
+        var state = new DeezSpoTag.Services.Download.Queue.WatchlistQueueState(
+            "uuid-1", status, "pending", null, DateTimeOffset.UtcNow);
+        Assert.True(DeezSpoTag.Services.Download.Queue.DownloadQueueRecoveryPolicy.IsWatchlistClaimOwnedByQueue(state, DateTimeOffset.UtcNow));
+    }
+
     private static string Root => Path.GetFullPath(
         Path.Combine(AppContext.BaseDirectory, "..", "..", "..", ".."));
 
@@ -27,7 +39,9 @@ public sealed class WatchlistCircuitClassificationTest
             StringComparison.Ordinal);
         Assert.DoesNotContain("repeated failures: {targetCircuit.Reason}", worker, StringComparison.Ordinal);
         Assert.DoesNotContain("HasNoTargetCoverage", worker, StringComparison.Ordinal);
-        Assert.Contains("EnqueueMembershipJobsForResolvedUnsyncedIdentitiesAsync", worker, StringComparison.Ordinal);
+        // A partial completion must not enqueue follow-up sync work: only the two recorded
+        // triggers (Watchlist run, stored ids) may request target sync.
+        Assert.DoesNotContain("EnqueueMembershipJobsForResolvedUnsyncedIdentitiesAsync", worker, StringComparison.Ordinal);
         Assert.DoesNotContain("PlaylistSyncResultKind.IdentityGap or PlaylistSyncResultKind.NoLocalTracks", worker, StringComparison.Ordinal);
         Assert.Contains("SyncFailureClass.IdentityMiss", worker, StringComparison.Ordinal);
         Assert.Contains("deferWithoutBurningAttempts", worker, StringComparison.Ordinal);
@@ -51,6 +65,20 @@ public sealed class WatchlistCircuitClassificationTest
         Assert.False(
             WatchlistPostDownloadSyncService.ClassifySyncFailureClass(result) is SyncFailureClass.Transport
                 or SyncFailureClass.Auth);
+    }
+
+    [Fact]
+    public void VerificationFailureClass_IsVerificationNotIdentityMiss()
+    {
+        // Read-back verification disagreement burns the job's own attempts (and
+        // eventually blocks it) without pretending an identity is merely pending,
+        // and without tripping the target circuit.
+        var result = PlaylistSyncResult.Failed(
+            "Plex playlist verification is incomplete; unresolved target identities will be refreshed and retried.",
+            PlaylistSyncResultKind.WriteLag);
+
+        Assert.Equal(SyncFailureClass.Verification, WatchlistPostDownloadSyncService.ClassifySyncFailureClass(result));
+        Assert.False(WatchlistPostDownloadSyncService.ClassifySyncFailureClass(result) is SyncFailureClass.Transport or SyncFailureClass.Auth);
     }
 
     [Theory]
