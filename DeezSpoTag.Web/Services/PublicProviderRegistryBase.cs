@@ -4,6 +4,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using DeezSpoTag.Core.Constants;
 using DeezSpoTag.Integrations.Amazon;
+using DeezSpoTag.Integrations.Deezer;
 using DeezSpoTag.Integrations.Qobuz;
 using DeezSpoTag.Integrations.Tidal;
 using DeezSpoTag.Services.Download.Shared.Models;
@@ -66,6 +67,9 @@ public sealed class PublicProviderRegistryOptions<TProvider>
     public required string FileName { get; init; }
     public required string ProtectionPurpose { get; init; }
     public required IReadOnlyList<PublicProviderRegistryDefinition> Definitions { get; init; }
+
+    /// <summary>When set, definitions are resolved from here on every load (runtime-updatable definitions); otherwise <see cref="Definitions"/> is used.</summary>
+    public Func<IReadOnlyList<PublicProviderRegistryDefinition>>? ResolveDefinitions { get; init; }
 
     /// <summary>Maps persisted state to the provider-specific public record.</summary>
     public required Func<PublicProviderState, TProvider> ToPublicProvider { get; init; }
@@ -205,6 +209,7 @@ public class PublicProviderRegistryBase<TProvider> where TProvider : class
     protected virtual bool IsEnabled(TProvider provider) => provider switch
     {
         AmazonPublicProvider amazon => amazon.Enabled,
+        DeezerPublicProvider deezer => deezer.Enabled,
         TidalPublicProvider tidal => tidal.Enabled,
         QobuzPublicProvider qobuz => qobuz.Enabled,
         _ => false
@@ -523,9 +528,12 @@ public class PublicProviderRegistryBase<TProvider> where TProvider : class
         }
     }
 
+    private IReadOnlyList<PublicProviderRegistryDefinition> EffectiveDefinitions
+        => _options.ResolveDefinitions?.Invoke() ?? _options.Definitions;
+
     private bool ReconcileDefaults(PublicProviderRegistryState state)
     {
-        var definitions = _options.Definitions;
+        var definitions = EffectiveDefinitions;
         var allowedIds = definitions.Select(definition => definition.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
         var changed = state.Providers.RemoveAll(provider => !allowedIds.Contains(provider.Id)) > 0;
         foreach (var definition in definitions)
@@ -580,6 +588,7 @@ public class PublicProviderRegistryBase<TProvider> where TProvider : class
         => provider switch
         {
             AmazonPublicProvider amazon => amazon.Id,
+            DeezerPublicProvider deezer => deezer.Id,
             TidalPublicProvider tidal => tidal.Id,
             QobuzPublicProvider qobuz => qobuz.Id,
             _ => throw new InvalidOperationException($"Unknown public provider type {typeof(TProvider).Name}.")
@@ -589,6 +598,7 @@ public class PublicProviderRegistryBase<TProvider> where TProvider : class
         => provider switch
         {
             AmazonPublicProvider amazon => amazon.HealthEndpoint,
+            DeezerPublicProvider deezer => deezer.HealthEndpoint,
             TidalPublicProvider tidal => tidal.HealthEndpoint,
             QobuzPublicProvider qobuz => qobuz.HealthEndpoint,
             _ => null
@@ -598,6 +608,7 @@ public class PublicProviderRegistryBase<TProvider> where TProvider : class
         => provider switch
         {
             AmazonPublicProvider amazon => amazon.HealthServiceKey,
+            DeezerPublicProvider deezer => deezer.HealthServiceKey,
             TidalPublicProvider tidal => tidal.HealthServiceKey,
             QobuzPublicProvider qobuz => qobuz.HealthServiceKey,
             _ => null

@@ -285,7 +285,8 @@ public class DecryptionStreamProcessor
         DownloadObject downloadObject,
         IDownloadListener? listener,
         StreamTrackRetryPolicy retryPolicy,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        bool? isCryptedOverride = null)
     {
         if (downloadObject.IsCanceled)
         {
@@ -305,7 +306,8 @@ public class DecryptionStreamProcessor
 
         var chunkLength = 0L;
         var complete = 0L;
-        var isCryptedStream = downloadUrl.Contains("/mobile/") || downloadUrl.Contains("/media/");
+        var isCryptedStream = isCryptedOverride
+            ?? (downloadUrl.Contains("/mobile/") || downloadUrl.Contains("/media/"));
         string? blowfishKey = null;
 
         using var outputStream = new FileStream(writePath, FileMode.Create, FileAccess.Write, FileShare.Read, 8192, useAsync: true);

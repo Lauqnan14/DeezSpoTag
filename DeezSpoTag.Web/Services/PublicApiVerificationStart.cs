@@ -46,5 +46,19 @@ public static class PublicApiVerificationStart
                 StatusCode = StatusCodes.Status429TooManyRequests
             };
         }
+        catch (InvalidOperationException ex)
+        {
+            // Bootstrap/exchange gateway failures (e.g. transient 503 "Temporarily busy"
+            // after bounded retries) surface as a JSON 502 the verify UI can retry from,
+            // instead of an unhandled 500 HTML page.
+            return new ObjectResult(new
+            {
+                authenticated = false,
+                error = ex.Message
+            })
+            {
+                StatusCode = StatusCodes.Status502BadGateway
+            };
+        }
     }
 }

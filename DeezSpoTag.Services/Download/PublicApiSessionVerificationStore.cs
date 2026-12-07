@@ -26,7 +26,7 @@ namespace DeezSpoTag.Services.Download;
 public sealed class PublicApiSessionVerificationStore
 {
     /// <summary>Public download APIs that require a verified session before they can serve audio.</summary>
-    public static readonly IReadOnlyList<string> PublicApiSlugs = new[] { "qobuz", "tidal", "amazon" };
+    public static readonly IReadOnlyList<string> PublicApiSlugs = new[] { "qobuz", "tidal", "amazon", "deezer" };
 
     private readonly DeezSpoTagSettingsService _settingsService;
     private readonly object _sync = new();

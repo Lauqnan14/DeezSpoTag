@@ -2242,6 +2242,26 @@
             </div>
         </div>
 
+        <div class="settings-section" id="public-api-updates-settings">
+            <div class="settings-header">
+                <span class="material-icons">system_update_alt</span>
+                Public API Updates
+            </div>
+            <div class="settings-content">
+                <p class="warning-text">Checks the Mornye extension registry for newer public download API definitions (app version and endpoints) for Amazon, Qobuz, Tidal and Deezer. Updates are data-only: applying one may require signing in to verify that provider again under the Login tab. APIs whose update needs a newer app version are flagged instead of being applied automatically.</p>
+                <div class="checkbox-group">
+                    <div class="checkbox-item"><input type="checkbox" id="publicApiAutoUpdate">
+                    <label for="publicApiAutoUpdate">Automatically update public APIs when new definitions are published</label></div>
+                </div>
+                <div class="form-group">
+                    <button class="btn btn-primary action-btn" type="button" id="publicApiUpdatesCheckBtn">Check now</button>
+                    <button class="btn btn-secondary action-btn" type="button" id="publicApiUpdatesApplyAllBtn">Update all</button>
+                    <p class="warning-text" id="publicApiUpdatesLastChecked"></p>
+                </div>
+                <div id="publicApiUpdatesList"><p class="warning-text">Loading public API update status…</p></div>
+            </div>
+        </div>
+
         <div class="settings-section" id="download-path-settings">
             <div class="settings-header">
                 <span class="material-icons">folder</span>
@@ -6005,6 +6025,195 @@ async function resetSettings() {
 
     renderSelected();
     loadGroups();
+})();
+</script>
+
+<script>
+(function () {
+    const list = document.getElementById('publicApiUpdatesList');
+    const checkBtn = document.getElementById('publicApiUpdatesCheckBtn');
+    const applyAllBtn = document.getElementById('publicApiUpdatesApplyAllBtn');
+    const autoToggle = document.getElementById('publicApiAutoUpdate');
+    const lastChecked = document.getElementById('publicApiUpdatesLastChecked');
+    if (!list || !checkBtn) return;
+
+    function headers(extra) {
+        const result = Object.assign({ 'Accept': 'application/json' }, extra || {});
+        const token = document.querySelector('meta[name="deezspotag-csrf-token"]')?.getAttribute('content')?.trim();
+        if (token) result['X-CSRF-TOKEN'] = token;
+        return result;
+    }
+
+    async function readError(response, fallback) {
+        try {
+            const payload = await response.json();
+            return payload?.error || fallback;
+        } catch {
+            return fallback;
+        }
+    }
+
+    function statusText(provider) {
+        if (provider.error) return provider.error;
+        if (!provider.updateAvailable) return 'Up to date';
+        if (provider.protocolBlocked) return 'Update requires a newer app version';
+        return `Update available: ${provider.latestAppVersion || provider.latestExtensionVersion}`;
+    }
+
+    function render(status) {
+        if (status?.autoUpdateEnabled !== undefined && autoToggle) {
+            autoToggle.checked = status.autoUpdateEnabled === true;
+        }
+        if (lastChecked) {
+            lastChecked.textContent = status?.checkedUtc
+                ? `Last checked: ${new Date(status.checkedUtc).toLocaleString()}${status.isStale ? ' (cached)' : ''}`
+                : 'Not checked yet.';
+        }
+        list.innerHTML = '';
+        const providers = status?.providers || [];
+        providers.forEach(provider => {
+            const row = document.createElement('div');
+            row.className = 'form-row';
+            const info = document.createElement('div');
+            info.className = 'form-group';
+            const title = document.createElement('label');
+            title.textContent = provider.serviceName;
+            const detail = document.createElement('div');
+            detail.className = 'warning-text';
+            const current = provider.currentExtensionVersion
+                ? `${provider.currentAppVersion} (extension ${provider.currentExtensionVersion})`
+                : provider.currentAppVersion;
+            detail.textContent = `Current: ${current} — ${statusText(provider)}`;
+            info.append(title, detail);
+            const actions = document.createElement('div');
+            actions.className = 'form-group';
+            if (provider.updateAvailable) {
+                const updateBtn = document.createElement('button');
+                updateBtn.type = 'button';
+                updateBtn.className = 'btn btn-primary action-btn';
+                updateBtn.textContent = 'Update';
+                updateBtn.addEventListener('click', () => applyProvider(provider, updateBtn));
+                actions.appendChild(updateBtn);
+            }
+            if (provider.hasPreviousDefinition) {
+                const rollbackBtn = document.createElement('button');
+                rollbackBtn.type = 'button';
+                rollbackBtn.className = 'btn btn-secondary action-btn';
+                rollbackBtn.textContent = 'Roll back';
+                rollbackBtn.addEventListener('click', () => rollbackProvider(provider, rollbackBtn));
+                actions.appendChild(rollbackBtn);
+            }
+            row.append(info, actions);
+            list.appendChild(row);
+        });
+        if (applyAllBtn) {
+            applyAllBtn.disabled = !providers.some(p => p.updateAvailable && !p.protocolBlocked);
+        }
+    }
+
+    async function postJson(url, body) {
+        const response = await fetch(url, {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: headers({ 'Content-Type': 'application/json' }),
+            body: JSON.stringify(body || {})
+        });
+        if (!response.ok) {
+            throw new Error(await readError(response, 'Public API update request failed.'));
+        }
+        return response.json();
+    }
+
+    async function applyProvider(provider, button) {
+        let acknowledge = false;
+        if (provider.protocolBlocked) {
+            acknowledge = window.confirm(
+                `${provider.serviceName} ${provider.latestAppVersion} needs a newer signed-session protocol than this app implements. Apply it anyway? Downloads for this provider may stop working until the app is updated, and you can roll back here.`);
+            if (!acknowledge) return;
+        }
+        if (button) button.disabled = true;
+        try {
+            const status = await postJson(`/api/public-api-updates/apply/${encodeURIComponent(provider.slug)}`, { acknowledgeProtocolChange: acknowledge });
+            render(status);
+            showToast(`${provider.serviceName} public API updated. Re-verify it under the Login tab if prompted.`, 'success');
+        } catch (error) {
+            showToast(error.message || 'Public API update failed.', 'error');
+        } finally {
+            if (button) button.disabled = false;
+        }
+    }
+
+    async function rollbackProvider(provider, button) {
+        if (button) button.disabled = true;
+        try {
+            const status = await postJson(`/api/public-api-updates/rollback/${encodeURIComponent(provider.slug)}`, {});
+            render(status);
+            showToast(`${provider.serviceName} public API definition rolled back.`, 'success');
+        } catch (error) {
+            showToast(error.message || 'Rollback failed.', 'error');
+        } finally {
+            if (button) button.disabled = false;
+        }
+    }
+
+    checkBtn.addEventListener('click', async () => {
+        checkBtn.disabled = true;
+        try {
+            render(await postJson('/api/public-api-updates/check', {}));
+        } catch (error) {
+            showToast(error.message || 'Public API update check failed.', 'error');
+        } finally {
+            checkBtn.disabled = false;
+        }
+    });
+
+    if (applyAllBtn) {
+        applyAllBtn.addEventListener('click', async () => {
+            applyAllBtn.disabled = true;
+            try {
+                let status = await postJson('/api/public-api-updates/check', {});
+                for (const provider of (status.providers || []).filter(p => p.updateAvailable && !p.protocolBlocked)) {
+                    status = await postJson(`/api/public-api-updates/apply/${encodeURIComponent(provider.slug)}`, {});
+                }
+                render(status);
+                showToast('Public API updates applied. Re-verify providers under the Login tab if prompted.', 'success');
+            } catch (error) {
+                showToast(error.message || 'Public API update failed.', 'error');
+                loadStatus();
+            } finally {
+                applyAllBtn.disabled = false;
+            }
+        });
+    }
+
+    if (autoToggle) {
+        autoToggle.addEventListener('change', async () => {
+            try {
+                const result = await postJson('/api/public-api-updates/auto-update', { enabled: autoToggle.checked });
+                render(result.status);
+                showToast(autoToggle.checked ? 'Automatic public API updates on.' : 'Automatic public API updates off.', 'success');
+            } catch (error) {
+                autoToggle.checked = !autoToggle.checked;
+                showToast(error.message || 'Could not save the setting.', 'error');
+            }
+        });
+    }
+
+    async function loadStatus() {
+        try {
+            const response = await fetch('/api/public-api-updates/status', { credentials: 'same-origin', headers: headers() });
+            if (!response.ok) throw new Error(await readError(response, 'Public API update status unavailable.'));
+            render(await response.json());
+        } catch (error) {
+            list.innerHTML = '';
+            const message = document.createElement('p');
+            message.className = 'warning-text';
+            message.textContent = error.message || 'Public API update status unavailable.';
+            list.appendChild(message);
+        }
+    }
+
+    loadStatus();
 })();
 </script>
 }

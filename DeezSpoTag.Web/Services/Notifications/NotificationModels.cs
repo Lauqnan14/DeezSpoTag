@@ -32,6 +32,7 @@ public static class NotificationKinds
     public const string ProviderRecovered = "provider_recovered";
     public const string DownloadBlocked = "download_blocked";
     public const string AppUpdateAvailable = "app_update_available";
+    public const string PublicApiUpdateAvailable = "public_api_update_available";
     public const string GenreReviewRequired = "genre_review_required";
 
     /// <summary>

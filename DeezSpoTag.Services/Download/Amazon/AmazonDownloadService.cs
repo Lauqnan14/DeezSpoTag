@@ -24,7 +24,7 @@ public sealed class AmazonDownloadService : IAmazonDownloadService
         Path = "v2"
     }.Uri.AbsoluteUri;
     private const string ZarzDownloadPath = "/dl/amazeamazeamaze";
-    private const string ZarzAppVersion = "amzn@2.2.0";
+    private const string ZarzAppVersion = "amzn@2.3.12";
     private const string FlacExtension = ".flac";
     private const string ErrorLogLevel = "error";
     private const string TransientFailureCategory = "transient";
@@ -59,7 +59,8 @@ public sealed class AmazonDownloadService : IAmazonDownloadService
         ILogger<AmazonDownloadService> logger,
         IAmazonPublicProviderRegistry publicProviderRegistry,
         ZarzSignedSessionCoordinator zarzSessions,
-        IAmazonFallbackTrackResolver? catalogResolver = null)
+        IAmazonFallbackTrackResolver? catalogResolver = null,
+        Func<ZarzSessionClientOptions>? zarzOptionsResolver = null)
     {
         _logger = logger;
         _publicProviderRegistry = publicProviderRegistry;
@@ -75,7 +76,7 @@ public sealed class AmazonDownloadService : IAmazonDownloadService
                 ZarzSignedSessionContract.ResolveVerificationUrl,
                 ZarzSignedSessionContract.ExchangeGrantAsync,
                 ZarzSignedSessionContract.RefreshPath),
-            () => _client, zarzSessions);
+            () => _client, zarzSessions, zarzOptionsResolver);
     }
 
     public async Task<string> DownloadAsync(

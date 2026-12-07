@@ -227,7 +227,7 @@ public sealed class PublicApiProviderRenderingGuardrailTest
         Assert.Contains("/api/platform-auth/public-providers/status?check=true", site, StringComparison.Ordinal);
         Assert.Contains("const [authResult, publicApiResult] = await Promise.allSettled", site, StringComparison.Ordinal);
         Assert.Contains("await this.applyPublicApiStatus(", site, StringComparison.Ordinal);
-        Assert.Contains("publicApiStatus: ['qobuz', 'tidal', 'amazonmusic'].includes(id) ? 'unknown' : null", site, StringComparison.Ordinal);
+        Assert.Contains("publicApiStatus: ['qobuz', 'tidal', 'amazonmusic', 'deezer'].includes(id) ? 'unknown' : null", site, StringComparison.Ordinal);
         Assert.Contains("publicApiCheckedAt: Number(parsed.publicApiCheckedAt || 0) || null", site, StringComparison.Ordinal);
         Assert.Contains("const publicApiCheckDue = options?.checkPublicApis === true", site, StringComparison.Ordinal);
         Assert.DoesNotContain("refreshPublicApiSidebarStatus", site, StringComparison.Ordinal);

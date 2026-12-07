@@ -60,7 +60,7 @@ public sealed class TidalDownloadService
     private const string ZarzBootstrapPath = "/bootstrap";
     private const string ZarzChallengePath = "/challenge";
     private const string ZarzExchangePath = "/session/exchange";
-    private const string ZarzAppVersion = "tidal-web@1.1.0";
+    private const string ZarzAppVersion = "tidal-web@1.2.5";
     private const string ZarzPlatform = ZarzSignedSessionContract.Platform;
     private const string ZarzSchemeLabel = ZarzSignedSessionContract.SchemeLabel;
     private const string ZarzRefreshPath = ZarzSignedSessionContract.RefreshPath;
@@ -138,7 +138,8 @@ public sealed class TidalDownloadService
         TidalApiProviderSource providerSource,
         ITidalAccessTokenProvider accessTokenProvider,
         ZarzSignedSessionCoordinator zarzSessions,
-        DeezSpoTag.Integrations.Tidal.TidalCatalogClient? catalogClient = null)
+        DeezSpoTag.Integrations.Tidal.TidalCatalogClient? catalogClient = null,
+        Func<ZarzSessionClientOptions>? zarzOptionsResolver = null)
     {
         _logger = logger;
         _providerSource = providerSource;
@@ -163,7 +164,7 @@ public sealed class TidalDownloadService
                 ZarzSignedSessionContract.ExchangeGrantAsync,
                 ZarzSignedSessionContract.RefreshPath),
             () => _client,
-            _zarzSessions);
+            _zarzSessions, zarzOptionsResolver);
     }
 
     public async Task<string> DownloadAsync(

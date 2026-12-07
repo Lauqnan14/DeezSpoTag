@@ -52,7 +52,7 @@ public sealed class QobuzDownloadService : IQobuzDownloadService
         Path = "v2"
     }.Uri.AbsoluteUri;
     private const string ZarzDownloadPath = "/dl/qbz";
-    private const string ZarzAppVersion = "qobuz-web@1.1.0";
+    private const string ZarzAppVersion = "qobuz-web@1.2.21";
     private const string ApplicationJsonContentType = "application/json";
     private const string DownloadUrlUnavailableMessage = "Qobuz download URL not available";
 
@@ -99,7 +99,8 @@ public sealed class QobuzDownloadService : IQobuzDownloadService
         IOptions<QobuzApiConfig> qobuzOptions,
         IQobuzCredentialProvider credentialProvider,
         ZarzSignedSessionCoordinator zarzSessions,
-        IQobuzPublicProviderRegistry? publicProviderRegistry = null)
+        IQobuzPublicProviderRegistry? publicProviderRegistry = null,
+        Func<ZarzSessionClientOptions>? zarzOptionsResolver = null)
     {
         _logger = logger;
         _publicProviderRegistry = publicProviderRegistry
@@ -122,7 +123,7 @@ public sealed class QobuzDownloadService : IQobuzDownloadService
                 ZarzSignedSessionContract.ResolveVerificationUrl,
                 ZarzSignedSessionContract.ExchangeGrantAsync,
                 ZarzSignedSessionContract.RefreshPath),
-            () => _apiClient, zarzSessions);
+            () => _apiClient, zarzSessions, zarzOptionsResolver);
     }
 
     public async Task<string> DownloadByUrlAsync(QobuzDownloadRequest request, CancellationToken cancellationToken)

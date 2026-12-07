@@ -366,6 +366,20 @@ public sealed partial class DeezerEngineProcessor : IQueueEngineProcessor
         }
 
         var isEpisodePayload = payload != null && IsEpisodePayload(payload);
+        if (payload is not null && !isEpisodePayload && !conclusiveAnswerRecorded
+            && ex is not DeliveredAudioQualityBelowPlanStepException)
+        {
+            FallbackAttemptRecorder.RecordCurrent(new(
+                payload, FailedStatus, FallbackFailureClassifier.Classify(ex), ex.Message)
+            {
+                FailureStage = FallbackFailureClassifier.AcquisitionStage,
+                ValidatedIdentity = EngineAudioPostDownloadHelper.ResolveValidatedAudioIdentity(payload, EngineName),
+                HttpStatusCode = FallbackFailureClassifier.GetHttpStatusCode(ex),
+                ProviderContract = FallbackFailureClassifier.GetProviderContract(ex)
+            });
+            await QueueHelperUtils.UpdatePayloadAsync(_queueRepository, queueUuid, payload, cancellationToken);
+        }
+
         var fallbackAdvanced = payload != null
             && !isEpisodePayload
             && await TryFallbackAsync(queueUuid, currentEngine, payload, cancellationToken);
@@ -382,7 +396,8 @@ public sealed partial class DeezerEngineProcessor : IQueueEngineProcessor
                 await FailQueueAsync(queueUuid, ex.Message, notify: true, cancellationToken);
                 if (!isEpisodePayload)
                 {
-                    await _retryScheduler.ScheduleRetryAsync(queueUuid, EngineName, ex.Message, cancellationToken);
+                    await _retryScheduler.ScheduleRetryAsync(queueUuid, EngineName, ex.Message,
+                        FallbackFailureClassifier.MinimumRetryDelay(ex), cancellationToken);
                 }
             }
         }
@@ -443,6 +458,7 @@ public sealed partial class DeezerEngineProcessor : IQueueEngineProcessor
         TrackPayloadProcessingRequest request,
         CancellationToken cancellationToken)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         if (DownloadLifecycleCheckpoint.TryResume(request.Payload, out var acquiredPath))
         {
             await QueueHelperUtils.UpdatePayloadAsync(_queueRepository, request.QueueUuid, request.Payload, cancellationToken);
@@ -465,14 +481,64 @@ public sealed partial class DeezerEngineProcessor : IQueueEngineProcessor
             return true;
         }
 
-        if (!await EnsureAuthenticatedForTrackDownloadAsync(request, cancellationToken))
+        if (!await _authenticatedDeezerService.EnsureAuthenticatedAsync())
         {
+            if (await TryExecuteZarzPublicDownloadAsync(request, cancellationToken) is { } completed)
+            {
+                return completed;
+            }
+
+            if (await TryFallbackAsync(request.QueueUuid, request.QueueItem.Engine, request.Payload, cancellationToken))
+            {
+                return false;
+            }
+
+            await FailQueueWithRetryAsync(
+                request.QueueUuid,
+                DeezerLoginRequiredMessage,
+                "not logged in",
+                notify: false,
+                cancellationToken);
             return false;
         }
 
-        var track = await ResolveTrackForDownloadAsync(request, cancellationToken);
+        CoreTrack? track;
+        try
+        {
+            track = await ResolveTrackForDownloadAsync(request, cancellationToken);
+        }
+        catch (Exception ex) when (ShouldAttemptPublicApiFallback(ex, request.Payload))
+        {
+            // ARL metadata resolution (track lookup / gateway enrichment) failed before
+            // the download attempt even started. The public route needs only the
+            // payload's Deezer id, so try it before conceding the step.
+            if (await TryExecuteZarzPublicDownloadAsync(request, cancellationToken) is { } completed)
+            {
+                return completed;
+            }
+
+            throw;
+        }
+
         if (track == null)
         {
+            if (ShouldAttemptPublicApiFallback("Track metadata unavailable", request.Payload)
+                && await TryExecuteZarzPublicDownloadAsync(request, cancellationToken) is { } completed)
+            {
+                return completed;
+            }
+
+            if (await TryFallbackAsync(request.QueueUuid, request.QueueItem.Engine, request.Payload, cancellationToken))
+            {
+                return false;
+            }
+
+            await FailQueueWithRetryAsync(
+                request.QueueUuid,
+                "Track metadata unavailable",
+                "metadata missing",
+                notify: false,
+                cancellationToken);
             return false;
         }
 
@@ -481,22 +547,49 @@ public sealed partial class DeezerEngineProcessor : IQueueEngineProcessor
         var trackContext = await BuildAndPersistTrackContextAsync(request, preparation.Track, cancellationToken);
         await QueueDeezerPrefetchAsync(request, trackContext, cancellationToken);
 
-        var result = await ExecuteTrackDownloadAsync(request, preparation, cancellationToken);
+        // Route order for this step is strict: the logged-in (ARL) route first — including
+        // delivering the requested quality — and only when it fails for any reason other
+        // than cancellation or already-acquired audio does the public API route get its
+        // attempt, before the step is conceded to the next fallback engine. The downloader's
+        // internal public-API URL seam is disabled for this attempt (AllowPublicApiFallback:
+        // false) so the public route is tried exactly once, here, with a fresh descriptor.
+        TrackDownloadResult result;
+        try
+        {
+            result = await ExecuteTrackDownloadAsync(request, preparation, cancellationToken);
+            if (!string.IsNullOrWhiteSpace(result.Path))
+            {
+                await SyncEffectiveQualityAsync(request.QueueUuid, request.Payload, preparation.Track.Bitrate, cancellationToken);
+                await DeliveredAudioQualityGuard.EnsurePlanStepSatisfiedAsync(
+                    request.Payload,
+                    result.Path,
+                    request.QueueUuid,
+                    _queueRepository,
+                    _listener,
+                    cancellationToken);
+            }
+        }
+        catch (Exception ex) when (ShouldAttemptPublicApiFallback(ex, request.Payload))
+        {
+            if (await TryExecuteZarzPublicDownloadAsync(request, cancellationToken) is { } completed)
+            {
+                return completed;
+            }
+
+            throw;
+        }
 
         if (string.IsNullOrWhiteSpace(result.Path))
         {
+            if (ShouldAttemptPublicApiFallback(result.Error?.Message, request.Payload)
+                && await TryExecuteZarzPublicDownloadAsync(request, cancellationToken) is { } completed)
+            {
+                return completed;
+            }
+
             await HandleTrackDownloadFailureAsync(request, result, cancellationToken);
             return false;
         }
-
-        await SyncEffectiveQualityAsync(request.QueueUuid, request.Payload, preparation.Track.Bitrate, cancellationToken);
-        await DeliveredAudioQualityGuard.EnsurePlanStepSatisfiedAsync(
-            request.Payload,
-            result.Path,
-            request.QueueUuid,
-            _queueRepository,
-            _listener,
-            cancellationToken);
         await DownloadLifecycleCheckpoint.PersistAcquiredAsync(
             _queueRepository,
             request.QueueUuid,
@@ -513,51 +606,190 @@ public sealed partial class DeezerEngineProcessor : IQueueEngineProcessor
         return true;
     }
 
-    private async Task<bool> EnsureAuthenticatedForTrackDownloadAsync(
+    private IDeezerPublicDownloadService? DeezerPublicDownloads
+        => _serviceProvider.GetService<IDeezerPublicDownloadService>();
+
+    /// <summary>
+    /// Returns null if no public route can be selected, false if audio was acquired but
+    /// finalization is pending, and true when the queue item completed.
+    /// </summary>
+    private async Task<bool?> TryExecuteZarzPublicDownloadAsync(
         TrackPayloadProcessingRequest request,
         CancellationToken cancellationToken)
     {
-        if (await _authenticatedDeezerService.EnsureAuthenticatedAsync())
-        {
-            return true;
-        }
-
-        if (await TryFallbackAsync(request.QueueUuid, request.QueueItem.Engine, request.Payload, cancellationToken))
-        {
-            return false;
-        }
-
-        await FailQueueWithRetryAsync(
-            request.QueueUuid,
-            DeezerLoginRequiredMessage,
-            "not logged in",
-            notify: false,
-            cancellationToken);
-        return false;
-    }
-
-    private async Task<CoreTrack?> ResolveTrackForDownloadAsync(
-        TrackPayloadProcessingRequest request,
-        CancellationToken cancellationToken)
-    {
-        var track = await BuildTrackAsync(request.Payload, request.ResolvedDownloadTagSource);
-        if (track != null)
-        {
-            return track;
-        }
-
-        if (await TryFallbackAsync(request.QueueUuid, request.QueueItem.Engine, request.Payload, cancellationToken))
+        cancellationToken.ThrowIfCancellationRequested();
+        var downloads = DeezerPublicDownloads;
+        var payload = request.Payload;
+        var trackId = (payload.DeezerId ?? string.Empty).Trim();
+        if (downloads is null || trackId.Length == 0
+            || (payload.AudioAcquired && !string.IsNullOrWhiteSpace(payload.AcquiredAudioPath)))
         {
             return null;
         }
 
-        await FailQueueWithRetryAsync(
+        var descriptor = await downloads.ResolveDownloadAsync(trackId, cancellationToken);
+        var track = await ResolveTrackForZarzFallbackAsync(request, cancellationToken);
+        var preparation = BuildTrackDownloadPreparation(request, track);
+        var bitrateCode = ResolveZarzDescriptorBitrateCode(descriptor.SourceFormat, preparation.Track.Bitrate);
+        preparation.Track.Bitrate = bitrateCode;
+        preparation.DownloadObject.Bitrate = bitrateCode;
+
+        _activityLog.Info($"Download start (zarz public API): {request.QueueUuid} engine=deezer bitrate={bitrateCode}");
+        var trackContext = await BuildAndPersistTrackContextAsync(request, preparation.Track, cancellationToken);
+        await QueueDeezerPrefetchAsync(request, trackContext, cancellationToken);
+
+        var extension = StagingExtensions.TryGetValue(bitrateCode, out var mappedExtension)
+            ? mappedExtension
+            : ".mp3";
+        var outputPath = Path.Join(trackContext.PathResult.FilePath, $"{trackContext.PathResult.Filename}{extension}");
+        await downloads.AcquireToFileAsync(descriptor, outputPath, cancellationToken);
+
+        await SyncEffectiveQualityAsync(request.QueueUuid, request.Payload, bitrateCode, cancellationToken);
+        await DeliveredAudioQualityGuard.EnsurePlanStepSatisfiedAsync(
+            request.Payload,
+            outputPath,
             request.QueueUuid,
-            "Track metadata unavailable",
-            "metadata missing",
-            notify: false,
+            _queueRepository,
+            _listener,
             cancellationToken);
-        return null;
+        await DownloadLifecycleCheckpoint.PersistAcquiredAsync(
+            _queueRepository,
+            request.QueueUuid,
+            request.Payload,
+            outputPath,
+            cancellationToken);
+        if (!await TryFinalizeAcquiredTrackAsync(request, trackContext, outputPath, cancellationToken))
+        {
+            return false;
+        }
+
+        EngineAudioPostDownloadHelper.UpdateAudioPayloadFiles(request.Payload, trackContext.PathResult, outputPath);
+        await UpdateCompletedTrackQueueStateAsync(request, outputPath, cancellationToken);
+        return true;
+    }
+
+    /// <summary>
+    ///     Whether an ARL-route failure is a "cannot deliver at the requested quality"
+    ///     bitrate-selection failure (licence, region, or quality unavailable on the
+    ///     account) rather than a downstream download failure. Those failures throw before
+    ///     the track downloader's public-API URL fallback can run, so the processor tries
+    ///     the public route itself. Transient token/network availability failures are
+    ///     included: the logged-in route could not even establish deliverability.
+    /// </summary>
+    private static bool ShouldTryPublicApiFallback(DeezSpoTag.Core.Exceptions.DownloadException failure)
+    {
+        return failure.ErrorId is
+            BitrateSelector.ErrorMappedButLicenseBlocked
+            or BitrateSelector.ErrorMappedButGeoBlocked
+            or BitrateSelector.ErrorMappedButQualityUnavailable
+            or BitrateSelector.ErrorMappedButQualityUnavailable360
+            or BitrateSelector.ErrorTransientTokenFailure
+            or BitrateSelector.ErrorTransientNetworkFailure;
+    }
+
+    /// <summary>
+    /// Whether a failed ARL attempt should fall back to the public API within this
+    /// Deezer step: any failure (auth, bitrate/quality selection, URL resolution,
+    /// streaming, preview rejection, delivered-quality guard) except cancellation
+    /// and failures after audio was already acquired (finalization territory, where
+    /// re-acquiring would duplicate work). Conclusive ARL answers (quality/region/
+    /// licence restrictions on this account) still try the public route, which
+    /// resolves through a different account.
+    /// </summary>
+    private static bool ShouldAttemptPublicApiFallback(Exception failure, DeezerQueueItem payload)
+        => ShouldAttemptPublicApiFallback(failure.Message, payload)
+           && failure is not OperationCanceledException;
+
+    private static bool ShouldAttemptPublicApiFallback(string? failureMessage, DeezerQueueItem payload)
+    {
+        if (payload.AudioAcquired && !string.IsNullOrWhiteSpace(payload.AcquiredAudioPath))
+        {
+            return false;
+        }
+        _ = failureMessage;
+        return true;
+    }
+
+    private static int ResolveZarzDescriptorBitrateCode(string? sourceFormat, int fallback)
+    {
+        var format = (sourceFormat ?? string.Empty).Trim().ToUpperInvariant();
+        if (format.StartsWith("MP3", StringComparison.Ordinal)) return 3;
+        if (format.StartsWith("FLAC", StringComparison.Ordinal)) return 9;
+        return fallback;
+    }
+
+    private async Task<CoreTrack> ResolveTrackForZarzFallbackAsync(
+        TrackPayloadProcessingRequest request,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            var track = await BuildTrackAsync(request.Payload, request.ResolvedDownloadTagSource);
+            if (track is not null) return track;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Authenticated Deezer track build unavailable for Zarz fallback {QueueUuid}.", request.QueueUuid);
+        }
+
+        try
+        {
+            var apiTrack = await _deezerClient.GetTrack(request.Payload.DeezerId, cancellationToken);
+            if (apiTrack is not null && !string.IsNullOrWhiteSpace(apiTrack.Id) && apiTrack.Id != "0")
+            {
+                var track = new CoreTrack { Id = apiTrack.Id.ToString() };
+                track.ParseTrack(apiTrack);
+                ApplyTrackUrlsFromPayload(track, request.Payload);
+                if (ShouldPreferPayloadMetadata(request.ResolvedDownloadTagSource))
+                {
+                    ApplyPayloadMetadataOverrides(track, request.Payload);
+                }
+                return track;
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Public Deezer track lookup unavailable for Zarz fallback {QueueUuid}.", request.QueueUuid);
+        }
+
+        return BuildPayloadOnlyTrack(request.Payload);
+    }
+
+    private static CoreTrack BuildPayloadOnlyTrack(DeezerQueueItem payload)
+    {
+        var track = new CoreTrack
+        {
+            Id = (payload.DeezerId ?? string.Empty).Trim(),
+            Title = payload.Title ?? string.Empty,
+            MainArtist = new CoreArtist
+            {
+                Id = "0",
+                Name = payload.Artist ?? string.Empty
+            },
+            Album = new CoreAlbum(payload.DeezerAlbumId ?? string.Empty, payload.Album ?? string.Empty)
+        };
+        ApplyTrackUrlsFromPayload(track, payload);
+        return track;
+    }
+
+    /// <summary>
+    /// Account-based track resolution only. A null result is returned to the caller
+    /// without advancing the fallback plan or failing the item, so the caller can
+    /// attempt the public API route first (see ProcessTrackPayloadAsync).
+    /// </summary>
+    private async Task<CoreTrack?> ResolveTrackForDownloadAsync(
+        TrackPayloadProcessingRequest request,
+        CancellationToken cancellationToken)
+    {
+        return await BuildTrackAsync(request.Payload, request.ResolvedDownloadTagSource);
     }
 
     private static TrackDownloadPreparation BuildTrackDownloadPreparation(
@@ -605,7 +837,10 @@ public sealed partial class DeezerEngineProcessor : IQueueEngineProcessor
             Settings: request.Settings,
             Listener: new DownloadListenerAdapter(_listener),
             AllowInEngineBitrateFallback: false,
-            CancellationToken: cancellationToken));
+            CancellationToken: cancellationToken,
+            // The processor orchestrates route order (ARL first, public API second);
+            // the downloader's internal URL seam must not pre-empt or duplicate it.
+            AllowPublicApiFallback: false));
     }
 
     private async Task<EngineAudioPostDownloadHelper.EngineTrackContext> BuildAndPersistTrackContextAsync(
@@ -838,8 +1073,10 @@ public sealed partial class DeezerEngineProcessor : IQueueEngineProcessor
         }
 
         var apiTrack = await _deezerClient.GetTrackAsync(payload.DeezerId);
-        if (apiTrack == null)
+        if (apiTrack == null || string.IsNullOrWhiteSpace(apiTrack.Id) || apiTrack.Id == "0")
         {
+            // No usable account metadata (missing track, or a default ApiTrack from an
+            // empty/error payload). The caller falls back to the public API route.
             return null;
         }
 

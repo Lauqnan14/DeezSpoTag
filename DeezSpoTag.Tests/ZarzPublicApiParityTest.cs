@@ -154,6 +154,7 @@ public sealed class ZarzPublicApiParityTest : IDisposable
         yield return ["amazeamazeamaze", "B0TEST0001", "09bd4d137c8395e3fb4ed778df12796b7998bc66081114ad9903f4d160bba549"];
         yield return ["qbz", "https://open.qobuz.com/track/12345", "f1e5062ccbf13365f84232cecd339b8accbd10c6f9d92e9973c5e76e551e1528"];
         yield return ["tid", "98765", "628835f69776a800d64a8d598d08c0c34c26b08512a4ed165753e20d521e7b32"];
+        yield return ["dzr", "https://www.deezer.com/track/12345", "912a1b7044b7f31030c2a61f26fd1c42be40040bc6634836f83e0e494a2923a8"];
     }
 
     [Theory]
@@ -179,13 +180,13 @@ public sealed class ZarzPublicApiParityTest : IDisposable
 
         Assert.Equal("amazon", amazon.Source);
         Assert.Equal("amazeamazeamaze", amazon.ResourcePrefix);
-        Assert.Equal("amzn@2.2.0", amazon.AppVersion);
+        Assert.Equal("amzn@2.3.12", amazon.AppVersion);
         Assert.Equal("qobuz", qobuz.Source);
         Assert.Equal("qbz", qobuz.ResourcePrefix);
-        Assert.Equal("qobuz-web@1.1.0", qobuz.AppVersion);
+        Assert.Equal("qobuz-web@1.2.21", qobuz.AppVersion);
         Assert.Equal("tidal", tidal.Source);
         Assert.Equal("tid", tidal.ResourcePrefix);
-        Assert.Equal("tidal-web@1.1.0", tidal.AppVersion);
+        Assert.Equal("tidal-web@1.2.5", tidal.AppVersion);
         Assert.Equal("/dl/tid", tidal.DownloadPath);
         Assert.Equal("https://api.zarz.moe/v2", tidal.BaseUrl);
         Assert.All(new[] { amazon, qobuz, tidal }, options =>
@@ -533,6 +534,8 @@ public sealed class ZarzPublicApiParityTest : IDisposable
             "f1e5062ccbf13365f84232cecd339b8accbd10c6f9d92e9973c5e76e551e1528"];
         yield return ["tidal", "Tidal", "tidal-web@1.1.0", "/dl/tid", "tid", "98765",
             "628835f69776a800d64a8d598d08c0c34c26b08512a4ed165753e20d521e7b32"];
+        yield return ["deezer", "Deezer", "deezer@1.3.5", "/dl/dzr", "dzr", "https://www.deezer.com/track/12345",
+            "912a1b7044b7f31030c2a61f26fd1c42be40040bc6634836f83e0e494a2923a8"];
     }
 
     [Theory]
@@ -827,6 +830,11 @@ public sealed class ZarzPublicApiParityTest : IDisposable
 
     private void Seed(string provider, ZarzSignedSession session)
     {
+        if (provider == "deezer")
+        {
+            // Deezer has no legacy, unscoped session identity.
+            session.ScopeFingerprint = "d96e619bbf28620c921d9de119ac5f30760b37a72ed798cfa984238acb86fa68";
+        }
         var path = Path.Join(_root, provider, "zarz-signed-session.json");
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         File.WriteAllText(path, JsonSerializer.Serialize(session));
@@ -843,6 +851,7 @@ public sealed class ZarzPublicApiParityTest : IDisposable
         yield return ["amazon"];
         yield return ["qobuz"];
         yield return ["tidal"];
+        yield return ["deezer"];
     }
 
     private static (string BodyHash, string CanonicalText, string Signature) BuildVector(
@@ -852,7 +861,11 @@ public sealed class ZarzPublicApiParityTest : IDisposable
         string appVersion)
     {
         var build = typeof(ZarzSessionClient).GetMethod(
-            "BuildSignedVector", BindingFlags.Public | BindingFlags.Static);
+            "BuildSignedVector",
+            BindingFlags.Public | BindingFlags.Static,
+            binder: null,
+            types: [typeof(string), typeof(string), typeof(string), typeof(HttpMethod), typeof(string), typeof(byte[]), typeof(DateTimeOffset), typeof(string)],
+            modifiers: null);
         Assert.NotNull(build);
         var result = build!.Invoke(null, [
             SessionId, Secret, appVersion, new HttpMethod(method), path,

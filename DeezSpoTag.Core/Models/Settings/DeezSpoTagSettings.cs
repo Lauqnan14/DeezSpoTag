@@ -254,6 +254,12 @@ public class DeezSpoTagSettings
     /// </summary>
     public bool VerificationRetryInitialSweepCompleted { get; set; } = false;
 
+    /// <summary>When true, public download API definitions are updated automatically (data-only) when the upstream Mornye extension registry publishes newer manifests.</summary>
+    public bool PublicApiAutoUpdateEnabled { get; set; } = false;
+
+    /// <summary>When the public API update check last completed a live fetch (not a cached answer).</summary>
+    public DateTimeOffset? PublicApiLastUpdateCheckUtc { get; set; }
+
     // Spotizerr-phoenix compatibility (currently used by Settings UI)
     public int LibrespotConcurrency { get; set; } = 2;
 

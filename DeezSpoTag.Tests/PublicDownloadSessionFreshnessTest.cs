@@ -215,4 +215,138 @@ public sealed class PublicDownloadSessionFreshnessTest
         process.WaitForExit();
         Assert.True(process.ExitCode == 0, error);
     }
+
+    [Fact]
+    public void CollapsedDeezerPanel_ShowsVerificationAndRefreshesExpiredSession()
+    {
+        var root = new DirectoryInfo(AppContext.BaseDirectory);
+        while (root is not null && !File.Exists(Path.Join(root.FullName, "DeezSpoTag.Web", "Views", "Login", "Index.cshtml")))
+            root = root.Parent;
+        Assert.NotNull(root);
+
+        const string script = """
+        const fs=require('node:fs'),vm=require('node:vm'),assert=require('node:assert/strict');
+        const source=fs.readFileSync(process.argv[1]+'/DeezSpoTag.Web/Views/Login/Index.cshtml','utf8');
+        const slice=(start,end)=>{
+          const a=source.indexOf(start),b=source.indexOf(end,a);
+          assert.ok(a>=0&&b>a,'missing JS marker '+start);
+          return source.slice(a,b);
+        };
+        const pane={hidden:false},editor={hidden:true,closest:()=>pane};
+        const toggle={textContent:'Edit providers',setAttribute(_key,value){this.expanded=value}};
+        const status={textContent:'',dataset:{}};
+        const elements={deezerProviderEditor:editor,deezerPublicDownloadSessionStatus:status,
+          deezerProviderToggle:toggle};
+        const timers=new Map();let id=0,now=1_800_000,requests=0,fail=false,verified=false,providerLoads=0;
+        const DateReal=Date,Clock=class extends DateReal{static now(){return now;}};
+        const ctx=vm.createContext({console,Date:Clock,
+          clearTimeout:key=>timers.delete(key),
+          document:{getElementById:key=>elements[key]||null},
+          window:{setTimeout:(fn,delay)=>{const key=++id;timers.set(key,{fn,delay});return key},
+                  clearTimeout:key=>timers.delete(key)},
+          fetch:async()=>{requests++;return fail?{ok:false}:{
+            ok:true,json:async()=>({authenticated:verified,status:verified?'verified':'expired',
+              expiresAtUtc:new DateReal(now-5000).toISOString()})}},
+          getApiErrorMessage:async()=> 'status failed',
+          updatePublicDownloadSessionValidity:()=>{},
+          setProviderPanelExpanded:(button,section,expanded)=>{
+            section.hidden=!expanded;button.textContent=expanded?'Done':'Edit providers';
+            button.setAttribute('aria-expanded',expanded?'true':'false')},
+          ensurePublicApiProvidersLoaded:async()=>{providerLoads++}});
+        vm.runInContext(slice('const PUBLIC_API_PROVIDER_CONFIG =','const publicApiProviderStates')+
+          slice('const publicApiProviderStates','function isTabPreferenceEnabled')+
+          slice('function getPublicApiProviderState(','function normalizePublicApiProviderSummary')+
+          slice('async function loadPublicDownloadSession(','function updatePublicDownloadSessionValidity')+
+          slice('const PUBLIC_SESSION_REFRESH_MS','// The verification itself')+
+          slice('async function startPublicDownloadVerification(config)','// One click covering every platform'),ctx);
+        (async()=>{
+          const state=vm.runInContext('getPublicApiProviderState("deezer")',ctx);
+          state.sessionVisible=true;
+          assert.equal(ctx.isPublicApiPanelVisible('deezer'),true,'collapsed editor must not hide session refresh');
+          await ctx.refreshPublicDownloadSession('deezer','open');
+          assert.match(status.textContent,/expired/i);
+          assert.equal(editor.hidden,false,'existing Verify controls must surface in the provider row');
+          assert.equal(toggle.expanded,'true');
+          assert.equal(providerLoads,1);
+          assert.equal([...timers.values()][0].delay,30000,'expired session uses bounded refresh cadence');
+          editor.hidden=true;
+          await ctx.refreshPublicDownloadSession('deezer','manual');
+          assert.equal(editor.hidden,true,'polling must respect a user-dismissed provider section');
+          pane.hidden=true;
+          assert.equal(ctx.isPublicApiPanelVisible('deezer'),false);
+          pane.hidden=false;verified=true;now+=30000;
+          const pending=[...timers.values()][0];timers.clear();pending.fn();
+          if(state.sessionPromise) await state.sessionPromise;
+          assert.equal(requests,3);
+          assert.equal(editor.hidden,true,'verified status does not expand the editor');
+          verified=false;
+          await ctx.refreshPublicDownloadSession('deezer','manual');
+          assert.equal(editor.hidden,false,'a new verification-needed transition must surface Verify again');
+          editor.hidden=true;
+          pane.hidden=true;verified=true;
+          await ctx.refreshPublicDownloadSession('deezer','manual');
+          assert.equal(editor.hidden,true,'hidden tabs must not open on a background status response');
+          verified=false;pane.hidden=false;
+          await ctx.refreshPublicDownloadSession('deezer','open');
+          assert.equal(editor.hidden,false,'returning to Deezer surfaces outstanding verification');
+          verified=false;fail=true;
+          await assert.rejects(()=>ctx.refreshPublicDownloadSession('deezer','manual'));
+          assert.equal(editor.hidden,false,'a failed probe must not invent a verified state');
+        })().catch(error=>{console.error(error);process.exitCode=1});
+        """;
+        var startInfo = new ProcessStartInfo("node") { RedirectStandardError = true };
+        startInfo.ArgumentList.Add("-e");
+        startInfo.ArgumentList.Add(script);
+        startInfo.ArgumentList.Add(root!.FullName);
+        using var process = Process.Start(startInfo)!;
+        var error = process.StandardError.ReadToEnd();
+        process.WaitForExit();
+        Assert.True(process.ExitCode == 0, error);
+    }
+
+    [Fact]
+    public void DeezerProviderToggle_CannotTurnOn_ButCanTurnOff()
+    {
+        var root = new DirectoryInfo(AppContext.BaseDirectory);
+        while (root is not null && !File.Exists(Path.Join(root.FullName, "DeezSpoTag.Web", "Views", "Login", "Index.cshtml")))
+            root = root.Parent;
+        Assert.NotNull(root);
+
+        const string script = """
+        const fs=require('node:fs'),vm=require('node:vm'),assert=require('node:assert/strict');
+        const source=fs.readFileSync(process.argv[1]+'/DeezSpoTag.Web/Views/Login/Index.cshtml','utf8');
+        const start=source.indexOf('function createPublicApiProviderRow(');
+        const end=source.indexOf('function formatPublicApiProviderHealth(',start);
+        assert.ok(start>=0&&end>start);
+        const element=(tag)=>({tag,children:[],dataset:{},className:'',textContent:'',
+          append(...items){this.children.push(...items)},setAttribute(){}});
+        const ctx=vm.createContext({document:{createElement:element},
+          formatPublicApiProviderDetail:()=>'',isPublicApiProviderCoolingDown:()=>false,
+          resolvePublicApiCooldownHealth:()=>'',formatPublicApiProviderHealth:()=> 'Unknown'});
+        vm.runInContext(source.slice(start,end),ctx);
+        const toggle=(platformId,enabled,pending=false)=>{
+          const row=ctx.createPublicApiProviderRow(
+            {platformId,label:platformId,verificationProviderId:'zarz-api'},
+            {id:'zarz-api',name:'Zarz',enabled,status:enabled?'online':'disabled'},
+            true,false,pending);
+          return row.children[1].children[1].children[0];
+        };
+        assert.equal(toggle('deezer',false).disabled,true,'Deezer cannot be enabled');
+        assert.equal(toggle('deezer',false).checked,false);
+        assert.equal(toggle('deezer',true).disabled,false,'an existing Deezer provider can still be disabled');
+        assert.equal(toggle('deezer',true).checked,true);
+        assert.equal(toggle('qobuz',false).disabled,false,'other providers are unchanged');
+        assert.equal(toggle('tidal',false).disabled,false);
+        assert.equal(toggle('amazonmusic',false).disabled,false);
+        assert.equal(toggle('deezer',true,true).disabled,true,'pending mutations stay locked');
+        """;
+        var startInfo = new ProcessStartInfo("node") { RedirectStandardError = true };
+        startInfo.ArgumentList.Add("-e");
+        startInfo.ArgumentList.Add(script);
+        startInfo.ArgumentList.Add(root!.FullName);
+        using var process = Process.Start(startInfo)!;
+        var error = process.StandardError.ReadToEnd();
+        process.WaitForExit();
+        Assert.True(process.ExitCode == 0, error);
+    }
 }

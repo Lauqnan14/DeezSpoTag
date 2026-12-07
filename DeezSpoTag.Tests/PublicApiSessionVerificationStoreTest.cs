@@ -79,12 +79,12 @@ public sealed class PublicApiSessionVerificationStoreTest : IDisposable
     {
         var store = NewStore();
 
-        store.RecordVerified("deezer");
+        store.RecordVerified("apple");
         store.RecordVerified("soulseek");
         store.RecordVerified("   ");
 
         // None of these are public download APIs, so none may create a record.
-        Assert.Null(store.GetLastVerifiedAtUtc("deezer"));
+        Assert.Null(store.GetLastVerifiedAtUtc("apple"));
         Assert.Null(store.GetLastVerifiedAtUtc("soulseek"));
         Assert.True(store.HasAnyUnverifiedPublicApi());
     }
@@ -110,6 +110,10 @@ public sealed class PublicApiSessionVerificationStoreTest : IDisposable
         Assert.True(store.HasAnyUnverifiedPublicApi());
 
         store.RecordVerified("amazon");
+
+        Assert.True(store.HasAnyUnverifiedPublicApi());
+
+        store.RecordVerified("deezer");
 
         Assert.False(store.HasAnyUnverifiedPublicApi());
     }
@@ -142,6 +146,7 @@ public sealed class PublicApiSessionVerificationStoreTest : IDisposable
     [InlineData("QOBUZ", "qobuz")]
     [InlineData("  tidal  ", "tidal")]
     [InlineData("Amazon", "amazon")]
+    [InlineData("DEEZER", "deezer")]
     public void TryNormalizeSlug_AcceptsPublicApiSlugsCaseInsensitively(string input, string expected)
     {
         Assert.True(PublicApiSessionVerificationStore.TryNormalizeSlug(input, out var normalized));
@@ -149,7 +154,7 @@ public sealed class PublicApiSessionVerificationStoreTest : IDisposable
     }
 
     [Theory]
-    [InlineData("deezer")]
+    [InlineData("apple")]
     [InlineData("soulseek")]
     [InlineData("")]
     [InlineData("   ")]

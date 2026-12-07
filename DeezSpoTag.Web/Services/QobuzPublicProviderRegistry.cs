@@ -1,6 +1,6 @@
-using System.Text;
 using DeezSpoTag.Core.Constants;
 using DeezSpoTag.Integrations.Qobuz;
+using DeezSpoTag.Services.Download.Shared;
 using DeezSpoTag.Services.Download.Shared.Models;
 using DeezSpoTag.Services.Security;
 using Microsoft.AspNetCore.DataProtection;
@@ -9,26 +9,26 @@ namespace DeezSpoTag.Web.Services;
 
 public sealed class QobuzPublicProviderRegistry : PublicProviderRegistryBase<QobuzPublicProvider>, IQobuzPublicProviderRegistry
 {
-    private const string SignedProviderKind = "zarz-v2";
     private static readonly IReadOnlyList<PublicProviderRegistryDefinition> Definitions =
-    [
-        new()
+        QobuzPublicProviderDefaults.Providers.Select(static definition => new PublicProviderRegistryDefinition
         {
-            Id = "zarz-v2",
-            DisplayName = "zarz",
-            Kind = SignedProviderKind,
-            Endpoint = Decode("aHR0cHM6Ly9hcGkuemFyei5tb2UvdjIvZGwvcWJ6"),
-            HealthEndpoint = Decode("aHR0cHM6Ly9hcGkuemFyei5tb2UvdjEvaGVhbHRo"),
-            HealthServiceKey = "qobuz"
-        }
-    ];
+            Id = definition.Id,
+            DisplayName = definition.DisplayName,
+            Kind = definition.Kind,
+            Endpoint = definition.Endpoint,
+            Region = definition.Region,
+            HealthEndpoint = definition.HealthEndpoint,
+            HealthServiceKey = definition.HealthServiceKey,
+            RequiresVerification = definition.RequiresVerification
+        }).ToArray();
 
     public QobuzPublicProviderRegistry(
         IWebHostEnvironment environment,
         IDataProtectionProvider dataProtectionProvider,
         ILogger<QobuzPublicProviderRegistry> logger,
         IHttpClientFactory httpClientFactory,
-        INotificationSink? notifications = null)
+        INotificationSink? notifications = null,
+        PublicApiDefinitionCatalog? catalog = null)
         : base(new PublicProviderRegistryOptions<QobuzPublicProvider>
         {
             Name = "Qobuz",
@@ -37,6 +37,7 @@ public sealed class QobuzPublicProviderRegistry : PublicProviderRegistryBase<Qob
             FileName = "qobuz-public-providers.json",
             ProtectionPurpose = "DeezSpoTag.Qobuz.PublicProviders",
             Definitions = Definitions,
+            ResolveDefinitions = catalog is null ? null : () => [MapDefinition(catalog.Get("qobuz"))],
             MatchByEndpoint = false,
             PreserveOnlineStatusWhenEnabled = true,
             ReorderByDefinitions = false,
@@ -70,7 +71,8 @@ public sealed class QobuzPublicProviderRegistry : PublicProviderRegistryBase<Qob
                 provider.FailureMessage,
                 provider.ResponseTimeMs,
                 provider.CooldownUntil,
-                RequiresVerification: string.Equals(provider.Kind, SignedProviderKind, StringComparison.OrdinalIgnoreCase))
+                RequiresVerification: catalog?.Get("qobuz").RequiresVerification
+                    ?? FindDefinition(provider.Id)?.RequiresVerification ?? false)
         }, environment, dataProtectionProvider, logger, httpClientFactory, notifications)
     {
     }
@@ -78,5 +80,19 @@ public sealed class QobuzPublicProviderRegistry : PublicProviderRegistryBase<Qob
     private static string NotifyProviderRecoveredTitle(PublicProviderState provider)
         => $"Qobuz provider {provider.DisplayName} is back online";
 
-    private static string Decode(string encoded) => Encoding.UTF8.GetString(Convert.FromBase64String(encoded));
+    private static PublicProviderRegistryDefinition MapDefinition(PublicApiDefinition definition) => new()
+    {
+        Id = definition.ProviderId,
+        DisplayName = definition.DisplayName,
+        Kind = definition.Kind,
+        Endpoint = definition.Endpoint,
+        Region = definition.Region,
+        HealthEndpoint = definition.HealthEndpoint,
+        HealthServiceKey = definition.HealthServiceKey,
+        RequiresVerification = definition.RequiresVerification,
+        Capabilities = definition.Capabilities
+    };
+
+    private static PublicProviderRegistryDefinition? FindDefinition(string id)
+        => Definitions.FirstOrDefault(definition => string.Equals(definition.Id, id, StringComparison.OrdinalIgnoreCase));
 }

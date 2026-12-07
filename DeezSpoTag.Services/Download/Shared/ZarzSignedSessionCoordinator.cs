@@ -105,15 +105,29 @@ public sealed class ZarzSignedSessionCoordinator
                 {
                     if (record.HasCredentials && !IsUnchangedPrePlanIdentity(provider, options))
                     {
-                        throw new InvalidOperationException(
-                            $"{DisplayName(provider)} signed session belongs to a different scope and must be verified.");
+                        // Legacy credentials belong to a different scope. Throwing here would
+                        // deadlock verification itself (every entry point registers scope
+                        // first), so wipe them exactly like a fingerprinted mismatch below:
+                        // the install id survives, the session must be re-verified.
+                        var previous = record.Copy();
+                        record.SessionId = string.Empty;
+                        record.SessionSecret = string.Empty;
+                        record.ExpiresAt = null;
+                        record.BlockedGeneration = null;
+                        record.VerificationUrl = null;
+                        record.ChallengeCreatedAtUtc = null;
+                        record.ScopeFingerprint = fingerprint;
+                        record.InvalidationVersion = Math.Max(0, record.InvalidationVersion);
+                        await SaveAndPublishNoLockAsync(provider, previous, record, cancellationToken);
                     }
-
-                    // Associate legacy credentials with their unchanged configuration. This is
-                    // not a migration: the identifier, secret and server expiry stay byte-identical.
-                    record.ScopeFingerprint = fingerprint;
-                    record.InvalidationVersion = Math.Max(0, record.InvalidationVersion);
-                    await SaveAndPublishNoLockAsync(provider, record, record, cancellationToken);
+                    else
+                    {
+                        // Associate legacy credentials with their unchanged configuration. This is
+                        // not a migration: the identifier, secret and server expiry stay byte-identical.
+                        record.ScopeFingerprint = fingerprint;
+                        record.InvalidationVersion = Math.Max(0, record.InvalidationVersion);
+                        await SaveAndPublishNoLockAsync(provider, record, record, cancellationToken);
+                    }
                 }
                 else if (!string.Equals(stored, fingerprint, StringComparison.Ordinal))
                 {
@@ -1096,6 +1110,7 @@ public sealed class ZarzSignedSessionCoordinator
             "amazon" => "amazon",
             "qobuz" => "qobuz",
             "tidal" => "tidal",
+            "deezer" => "deezer",
             _ => throw new ArgumentOutOfRangeException(nameof(provider), provider, "Unsupported Zarz session provider.")
         };
 
@@ -1104,6 +1119,7 @@ public sealed class ZarzSignedSessionCoordinator
         {
             "amazon" => "Amazon",
             "qobuz" => "Qobuz",
+            "deezer" => "Deezer",
             _ => "Tidal"
         };
 
@@ -1573,7 +1589,13 @@ public static class ZarzSignedSessionContract
 
         if (status == 503 && contract is { Code: "PROVIDER_UNAVAILABLE", Origin: "provider" })
         {
-            return new("provider_unavailable", "provider_unavailable", retryAt, false);
+            // The gateway advertises retry_after_seconds in the contract body; descriptor
+            // failures attach the contract but no native retry instant, so synthesise one
+            // here (as the rate-limited branch does) or the registry records no cooldown
+            // and every subsequent item hammers the unavailable provider immediately.
+            var seconds = contract.RetryAfterSeconds > 0 ? contract.RetryAfterSeconds : 1;
+            return new("provider_unavailable", "provider_unavailable",
+                retryAt ?? utcNow.AddSeconds(seconds), false);
         }
 
         if (IsTerminalRecordingEvidence(status, contract, message))
@@ -1702,7 +1724,7 @@ public static class ZarzSignedSessionContract
                 return lastBody;
             }
 
-            if (response.StatusCode == HttpStatusCode.TooManyRequests && attempt < ExchangeMaxAttempts)
+            if (response.StatusCode is HttpStatusCode.TooManyRequests or HttpStatusCode.ServiceUnavailable && attempt < ExchangeMaxAttempts)
             {
                 var retryAfter = ReadRetryAfterSeconds(response, lastBody);
                 await DelayForRetryAsync(retryAfter, cancellationToken);

@@ -56,12 +56,12 @@ public sealed class ZarzSessionClientSharedTest
         var amazon = CreateClient(typeof(AmazonDownloadService), CreateAmazonService());
         var qobuz = CreateClient(typeof(QobuzDownloadService), CreateQobuzService());
         Assert.Equal("amazon", amazon.Source);
-        Assert.Equal("amzn@2.2.0", amazon.AppVersion);
+        Assert.Equal("amzn@2.3.12", amazon.AppVersion);
         Assert.Equal("/dl/amazeamazeamaze", amazon.DownloadPath);
         Assert.Equal("amazeamazeamaze", amazon.ResourcePrefix);
         Assert.Equal("Amazon", amazon.ProviderName);
         Assert.Equal("qobuz", qobuz.Source);
-        Assert.Equal("qobuz-web@1.1.0", qobuz.AppVersion);
+        Assert.Equal("qobuz-web@1.2.21", qobuz.AppVersion);
         Assert.Equal("/dl/qbz", qobuz.DownloadPath);
         Assert.Equal("qbz", qobuz.ResourcePrefix);
         Assert.Equal("Qobuz", qobuz.ProviderName);
@@ -82,7 +82,7 @@ public sealed class ZarzSessionClientSharedTest
         Assert.Equal(new[] { "amazon", "qobuz", "tidal" }, new[] { amazon.Source, qobuz.Source, tidal.Source });
         Assert.Equal(new[] { "amazeamazeamaze", "qbz", "tid" },
             new[] { amazon.ResourcePrefix, qobuz.ResourcePrefix, tidal.ResourcePrefix });
-        Assert.Equal(new[] { "amzn@2.2.0", "qobuz-web@1.1.0", "tidal-web@1.1.0" },
+        Assert.Equal(new[] { "amzn@2.3.12", "qobuz-web@1.2.21", "tidal-web@1.2.5" },
             new[] { amazon.AppVersion, qobuz.AppVersion, tidal.AppVersion });
         Assert.All(new[] { amazon, qobuz, tidal }, options =>
             Assert.Equal("https://api.zarz.moe/v2", options.BaseUrl));

@@ -29,7 +29,7 @@ namespace DeezSpoTag.Tests;
 public sealed class AmazonAcquisitionRootCauseTest
 {
     private const string Asin = "B09B93HVG2";
-    private const string AppVersion = "amzn@2.2.0";
+    private const string AppVersion = "amzn@2.3.12";
 
     [Fact]
     public async Task KnownGoodControlAndFatuma404_AreIdenticalRequests_DifferOnlyInResponse()
@@ -78,7 +78,7 @@ public sealed class AmazonAcquisitionRootCauseTest
             Assert.Equal("""{"asin":"B09B93HVG2","codec":"flac"}""", download.Body);
             Assert.Equal(AppVersion, download.StableHeaders["X-Zarz-App-Version"]);
             Assert.Equal("extension", download.StableHeaders["X-Zarz-Platform"]);
-            Assert.Equal("SpotiFLAC-Mobile/amzn@2.2.0", download.StableHeaders["User-Agent"]);
+            Assert.Equal("SpotiFLAC-Mobile/amzn@2.3.12", download.StableHeaders["User-Agent"]);
             Assert.True(download.StableHeaders.ContainsKey("X-Zarz-Ticket"));
             var rawDownload = Assert.Single(handler.Requests.Where(
                 request => request.Path.EndsWith("/amazeamazeamaze", StringComparison.Ordinal)));
@@ -187,6 +187,8 @@ public sealed class AmazonAcquisitionRootCauseTest
     private static (AmazonDownloadService Service, RecordingHandler Handler) BuildService(string root)
     {
         var sessions = new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance);
+        sessions.RegisterScopeAsync(
+            new PublicApiDefinitionCatalog().Get("amazon").ToZarzOptions(), CancellationToken.None).GetAwaiter().GetResult();
         sessions.EnsureSessionAsync("amazon", (_, _) => Task.FromResult(
             new ZarzSessionBootstrapResult(
                 new ZarzSignedSession

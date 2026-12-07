@@ -1799,13 +1799,13 @@ LIMIT 1;";
     // One parameterized fragment. Callers bind @engine/@payload/@status; DBNull means "use the
     // stored column", so no SQL text is ever built from values.
     private const string PublicApiDependencySql =
-        @"(lower(trim(COALESCE(@engine, engine))) IN ('qobuz', 'tidal', 'amazon') OR EXISTS (
+        @"(lower(trim(COALESCE(@engine, engine))) IN ('qobuz', 'tidal', 'amazon', 'deezer') OR EXISTS (
             SELECT 1 FROM json_each(CASE WHEN json_valid(COALESCE(@payload, payload))
                 THEN COALESCE(json_extract(COALESCE(@payload, payload), '$.FallbackPlan'), json_extract(COALESCE(@payload, payload), '$.fallbackPlan'), '[]')
                 ELSE '[]' END) step
             WHERE CASE WHEN json_valid(step.value)
                 THEN lower(trim(COALESCE(json_extract(step.value, '$.Engine'), json_extract(step.value, '$.engine'))))
-                ELSE '' END IN ('qobuz', 'tidal', 'amazon')))";
+                ELSE '' END IN ('qobuz', 'tidal', 'amazon', 'deezer')))";
 
     private const string PublicApiRetryEligibilityAssignment =
         @"public_api_unverified_when_queued = CASE

@@ -1718,6 +1718,8 @@ app.MapHub<DeezSpoTag.Web.Hubs.SoulseekHub>("/hubs/soulseek");
                 QobuzDownloadService = sp.GetRequiredService<DeezSpoTag.Services.Download.Qobuz.IQobuzDownloadService>(),
                 TidalDownloadService = sp.GetRequiredService<DeezSpoTag.Services.Download.Tidal.TidalDownloadService>(),
                 TidalAccessTokenProvider = sp.GetRequiredService<DeezSpoTag.Integrations.Tidal.ITidalAccessTokenProvider>(),
+                DeezerPublicProviderRegistry = sp.GetRequiredService<DeezSpoTag.Integrations.Deezer.IDeezerPublicProviderRegistry>(),
+                DeezerPublicDownloadService = sp.GetRequiredService<DeezSpoTag.Services.Download.Deezer.IDeezerPublicDownloadService>(),
                 SoulseekConnectionService = sp.GetRequiredService<DeezSpoTag.Web.Services.SoulseekConnectionService>(),
                 SoulseekEligibility = sp.GetService<DeezSpoTag.Services.Download.Soulseek.ISoulseekConnectionService>(),
                 SoundCloudClient = sp.GetService<DeezSpoTag.Services.Download.SoundCloud.ISoundCloudClient>(),
@@ -1730,6 +1732,7 @@ app.MapHub<DeezSpoTag.Web.Hubs.SoulseekHub>("/hubs/soulseek");
         services.AddSingleton<DeezSpoTag.Integrations.Qobuz.IQobuzPublicProviderRegistry, DeezSpoTag.Web.Services.QobuzPublicProviderRegistry>();
         services.AddSingleton<DeezSpoTag.Integrations.Tidal.ITidalCredentialProvider, DeezSpoTag.Web.Services.PlatformAuthTidalCredentialProvider>();
         services.AddSingleton<DeezSpoTag.Integrations.Tidal.ITidalPublicProviderRegistry, DeezSpoTag.Web.Services.TidalPublicProviderRegistry>();
+        services.AddSingleton<DeezSpoTag.Integrations.Deezer.IDeezerPublicProviderRegistry, DeezSpoTag.Web.Services.DeezerPublicProviderRegistry>();
 
         services.AddSingleton<DeezSpoTag.Integrations.Tidal.ITidalAccessTokenProvider, DeezSpoTag.Web.Services.TidalAccessTokenProvider>();
         services.AddSingleton<DeezSpoTag.Web.Services.CrossDeviceSyncService>();
@@ -1939,7 +1942,9 @@ app.MapHub<DeezSpoTag.Web.Hubs.SoulseekHub>("/hubs/soulseek");
                 sp.GetRequiredService<DeezSpoTag.Services.Download.Shared.DeezSpoTagApp>(),
                 sp.GetRequiredService<DeezSpoTag.Services.Settings.DeezSpoTagSettingsService>(),
                 sp.GetRequiredService<DeezSpoTag.Integrations.Deezer.DeezerGatewayService>(),
-                sp.GetRequiredService<DeezSpoTag.Web.Services.BoomplayMetadataService>()));
+                sp.GetRequiredService<DeezSpoTag.Web.Services.BoomplayMetadataService>(),
+                sp,
+                sp.GetRequiredService<DeezSpoTag.Services.Download.Deezer.IDeezerPublicDownloadService>()));
         services.AddSingleton<DeezSpoTag.Web.Services.Audiomack.AudiomackWebCredentialsProvider>();
         services.AddSingleton<DeezSpoTag.Web.Services.Audiomack.AudiomackApiClient>();
         services.AddSingleton<DeezSpoTag.Web.Services.Audiomack.AudiomackArtistLocationService>();
@@ -2078,11 +2083,44 @@ app.MapHub<DeezSpoTag.Web.Hubs.SoulseekHub>("/hubs/soulseek");
         services.AddSingleton<DeezSpoTag.Services.Download.Queue.VerificationRetryService>();
         services.AddSingleton<DeezSpoTag.Web.Services.SystemStatsService>();
         services.AddSingleton<DeezSpoTag.Services.Download.Shared.ZarzSignedSessionCoordinator>();
-        services.AddSingleton<DeezSpoTag.Services.Download.Qobuz.IQobuzDownloadService, DeezSpoTag.Services.Download.Qobuz.QobuzDownloadService>();
+        services.AddSingleton<DeezSpoTag.Services.Download.Shared.PublicApiDefinitionCatalog>(sp =>
+            new DeezSpoTag.Services.Download.Shared.PublicApiDefinitionCatalog(
+                new DeezSpoTag.Services.Security.ProtectedCredentialFileStore(
+                    sp.GetRequiredService<Microsoft.AspNetCore.DataProtection.IDataProtectionProvider>(),
+                    "DeezSpoTag.PublicApi.Definitions"),
+                Path.Join(AppDataPaths.GetDataRoot(sp.GetRequiredService<IWebHostEnvironment>()), "autotag", "public-api-definition-overrides.json")));
+        services.AddSingleton<DeezSpoTag.Services.Download.Qobuz.IQobuzDownloadService>(sp =>
+            new DeezSpoTag.Services.Download.Qobuz.QobuzDownloadService(
+                sp.GetRequiredService<ILogger<DeezSpoTag.Services.Download.Qobuz.QobuzDownloadService>>(),
+                sp.GetRequiredService<IOptions<DeezSpoTag.Integrations.Qobuz.QobuzApiConfig>>(),
+                sp.GetRequiredService<DeezSpoTag.Integrations.Qobuz.IQobuzCredentialProvider>(),
+                sp.GetRequiredService<DeezSpoTag.Services.Download.Shared.ZarzSignedSessionCoordinator>(),
+                sp.GetRequiredService<DeezSpoTag.Integrations.Qobuz.IQobuzPublicProviderRegistry>(),
+                sp.GetRequiredService<DeezSpoTag.Services.Download.Shared.PublicApiDefinitionCatalog>().BuildOptionsResolver("qobuz")));
         services.AddSingleton<DeezSpoTag.Services.Download.Qobuz.QobuzEngineProcessor>();
-        services.AddSingleton<DeezSpoTag.Services.Download.Amazon.IAmazonDownloadService, DeezSpoTag.Services.Download.Amazon.AmazonDownloadService>();
+        services.AddSingleton<DeezSpoTag.Services.Download.Amazon.IAmazonDownloadService>(sp =>
+            new DeezSpoTag.Services.Download.Amazon.AmazonDownloadService(
+                sp.GetRequiredService<ILogger<DeezSpoTag.Services.Download.Amazon.AmazonDownloadService>>(),
+                sp.GetRequiredService<DeezSpoTag.Integrations.Amazon.IAmazonPublicProviderRegistry>(),
+                sp.GetRequiredService<DeezSpoTag.Services.Download.Shared.ZarzSignedSessionCoordinator>(),
+                sp.GetService<DeezSpoTag.Services.Download.Fallback.IAmazonFallbackTrackResolver>(),
+                sp.GetRequiredService<DeezSpoTag.Services.Download.Shared.PublicApiDefinitionCatalog>().BuildOptionsResolver("amazon")));
         services.AddSingleton<DeezSpoTag.Services.Download.Amazon.AmazonEngineProcessor>();
-        services.AddSingleton<DeezSpoTag.Services.Download.Tidal.TidalDownloadService>();
+        services.AddSingleton<DeezSpoTag.Services.Download.Deezer.IDeezerPublicDownloadService>(sp =>
+            new DeezSpoTag.Services.Download.Deezer.DeezerPublicDownloadService(
+                sp.GetRequiredService<ILogger<DeezSpoTag.Services.Download.Deezer.DeezerPublicDownloadService>>(),
+                sp.GetRequiredService<DeezSpoTag.Integrations.Deezer.IDeezerPublicProviderRegistry>(),
+                sp.GetRequiredService<DeezSpoTag.Services.Download.Shared.ZarzSignedSessionCoordinator>(),
+                sp,
+                sp.GetRequiredService<DeezSpoTag.Services.Download.Shared.PublicApiDefinitionCatalog>().BuildOptionsResolver("deezer")));
+        services.AddSingleton<DeezSpoTag.Services.Download.Tidal.TidalDownloadService>(sp =>
+            new DeezSpoTag.Services.Download.Tidal.TidalDownloadService(
+                sp.GetRequiredService<ILogger<DeezSpoTag.Services.Download.Tidal.TidalDownloadService>>(),
+                sp.GetRequiredService<DeezSpoTag.Services.Download.Tidal.TidalApiProviderSource>(),
+                sp.GetRequiredService<DeezSpoTag.Integrations.Tidal.ITidalAccessTokenProvider>(),
+                sp.GetRequiredService<DeezSpoTag.Services.Download.Shared.ZarzSignedSessionCoordinator>(),
+                sp.GetService<DeezSpoTag.Integrations.Tidal.TidalCatalogClient>(),
+                sp.GetRequiredService<DeezSpoTag.Services.Download.Shared.PublicApiDefinitionCatalog>().BuildOptionsResolver("tidal")));
         services.AddSingleton<DeezSpoTag.Services.Download.Tidal.TidalEngineProcessor>();
         services.AddSingleton<DeezSpoTag.Services.Download.Apple.IAppleDownloadService, DeezSpoTag.Services.Download.Apple.AppleDownloadService>();
         services.AddSingleton<DeezSpoTag.Services.Download.Apple.AppleWebPlaybackClient>();
@@ -2264,6 +2302,17 @@ app.MapHub<DeezSpoTag.Web.Hubs.SoulseekHub>("/hubs/soulseek");
             services,
             StartupWorkerCategory.Deferred,
             "Release check for the configured branch after HTTP readiness.");
+        services.AddHttpClient("PublicApiUpdates", client =>
+        {
+            client.Timeout = TimeSpan.FromSeconds(30);
+            client.DefaultRequestHeaders.UserAgent.ParseAdd("DeezSpoTag-PublicApiUpdates");
+        });
+        services.AddSingleton<DeezSpoTag.Web.Services.Updates.PublicApiUpdateService>();
+        services.AddSingleton<DeezSpoTag.Web.Services.Updates.PublicApiUpdateHostedService>();
+        AddDeferredHostedService<DeezSpoTag.Web.Services.Updates.PublicApiUpdateHostedService>(
+            services,
+            StartupWorkerCategory.Deferred,
+            "Public download API definition update check after HTTP readiness.");
         services.AddSingleton<DeezSpoTag.Web.Services.MelodayService>();
         services.AddSingleton<DeezSpoTag.Web.Services.MelodaySettingsStore>();
         services.AddSingleton<DeezSpoTag.Web.Services.MelodayRunStateStore>();

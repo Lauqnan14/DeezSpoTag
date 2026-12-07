@@ -8,6 +8,7 @@ using System.Threading.Tasks;
 using DeezSpoTag.Integrations.Amazon;
 using DeezSpoTag.Integrations.Qobuz;
 using DeezSpoTag.Services.Download.Amazon;
+using DeezSpoTag.Services.Download.Deezer;
 using DeezSpoTag.Services.Download.Qobuz;
 using DeezSpoTag.Services.Download.Shared;
 using DeezSpoTag.Services.Download.Tidal;
@@ -79,15 +80,17 @@ public sealed class PublicApiSessionStatusControllerTest : IDisposable
     public async Task TidalPublicSession_ExposesStatusWithoutAnyGrantMaterial()
     {
         var coordinator = new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance);
-        var path = Path.Join(_root, "tidal", "zarz-signed-session.json");
-        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-        await File.WriteAllTextAsync(path, JsonSerializer.Serialize(new ZarzSignedSession
-        {
-            InstallId = "install-fixture",
-            SessionId = "session-fixture",
-            SessionSecret = "secret-fixture",
-            ExpiresAt = Expires
-        }));
+        await coordinator.RegisterScopeAsync(
+            new PublicApiDefinitionCatalog().Get("tidal").ToZarzOptions(), CancellationToken.None);
+        await coordinator.EnsureSessionAsync("tidal", (_, _) => Task.FromResult(
+            new ZarzSessionBootstrapResult(
+                new ZarzSignedSession
+                {
+                    InstallId = "install-fixture",
+                    SessionId = "session-fixture",
+                    SessionSecret = "secret-fixture",
+                    ExpiresAt = Expires
+                }, null)), CancellationToken.None);
         var tidal = new TidalDownloadService(NullLogger<TidalDownloadService>.Instance, null!, null!, coordinator);
         var controller = new TidalDownloadApiController(
             Services(), tidal, NullLogger<TidalDownloadApiController>.Instance);
@@ -102,13 +105,24 @@ public sealed class PublicApiSessionStatusControllerTest : IDisposable
     }
 
     [Fact]
+    public async Task DeezerPublicSession_ExposesStatusWithoutAnyGrantMaterial()
+    {
+        var collaborators = new DeezerDownloadCollaborators(
+            null!, null!, null!, null!, null!, null!, Services().ServiceProvider, new DeezerStub(Status()));
+        var controller = new DeezerDownloadApiController(
+            NullLogger<DeezerDownloadApiController>.Instance, null!, null!, collaborators);
+        await AssertPayloadAsync(controller.GetPublicSession(CancellationToken.None), "Deezer");
+    }
+
+    [Fact]
     public async Task AllThreeRoutes_KeepAuthorizationAndAntiforgeryDeclarations()
     {
         foreach (var type in new[]
                  {
                      typeof(AmazonDownloadApiController),
                      typeof(QobuzDownloadApiController),
-                     typeof(TidalDownloadApiController)
+                     typeof(TidalDownloadApiController),
+                     typeof(DeezerDownloadApiController)
                  })
         {
             Assert.Contains(type.GetCustomAttributes<AuthorizeAttribute>(inherit: true), _ => true);
@@ -158,6 +172,26 @@ public sealed class PublicApiSessionStatusControllerTest : IDisposable
         {
             Assert.DoesNotContain(forbidden, serialized, StringComparison.OrdinalIgnoreCase);
         }
+    }
+
+    private sealed class DeezerStub(ZarzSessionStatus status) : IDeezerPublicDownloadService
+    {
+        public Task<ZarzSessionStatus> GetPublicDownloadSessionStatusAsync(CancellationToken cancellationToken)
+            => Task.FromResult(status);
+
+        public Task<bool> HasPublicDownloadSessionAsync(CancellationToken cancellationToken) => Task.FromResult(true);
+        public Task<bool> PeekPublicDownloadSessionAsync(CancellationToken cancellationToken) => Task.FromResult(true);
+        public Task<string?> BeginPublicDownloadVerificationAsync(CancellationToken cancellationToken, string? publicAppBaseUrl = null)
+            => Task.FromResult<string?>(null);
+        public Task CompletePublicDownloadVerificationAsync(string grant, CancellationToken cancellationToken)
+            => Task.CompletedTask;
+        public Task<bool> IsEligibleAsync(CancellationToken cancellationToken) => Task.FromResult(true);
+        public Task<DeezerPublicDownloadDescriptor> ResolveDownloadAsync(string trackId, CancellationToken cancellationToken)
+            => throw new NotSupportedException();
+        public Task<(string Path, DeezerPublicDownloadDescriptor Descriptor)> AcquireToFileAsync(string trackId, string outputPath, CancellationToken cancellationToken)
+            => throw new NotSupportedException();
+        public Task<string> AcquireToFileAsync(DeezerPublicDownloadDescriptor descriptor, string outputPath, CancellationToken cancellationToken)
+            => throw new NotSupportedException();
     }
 
     private sealed class AmazonStub(ZarzSessionStatus status) : IAmazonDownloadService

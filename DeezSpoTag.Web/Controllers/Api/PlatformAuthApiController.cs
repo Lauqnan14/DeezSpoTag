@@ -8,6 +8,7 @@ using DeezSpoTag.Integrations.Amazon;
 using DeezSpoTag.Integrations.Qobuz;
 using DeezSpoTag.Integrations.Tidal;
 using DeezSpoTag.Integrations.Deezer;
+using DeezSpoTag.Services.Download.Deezer;
 using DeezSpoTag.Integrations.YouTube;
 using DeezSpoTag.Services.Download.Shared;
 using DeezSpoTag.Services.Download.SoundCloud;
@@ -52,6 +53,8 @@ public sealed class PlatformAuthApiDependencies
     public required IQobuzDownloadService QobuzDownloadService { get; init; }
     public required TidalDownloadService TidalDownloadService { get; init; }
     public required ITidalAccessTokenProvider TidalAccessTokenProvider { get; init; }
+    public IDeezerPublicProviderRegistry? DeezerPublicProviderRegistry { get; init; }
+    public IDeezerPublicDownloadService? DeezerPublicDownloadService { get; init; }
     public required DeezSpoTag.Web.Services.SoulseekConnectionService SoulseekConnectionService { get; init; }
 
     /// <summary>
@@ -113,6 +116,8 @@ public class PlatformAuthApiController : ControllerBase
     private readonly IQobuzDownloadService _qobuzDownloadService;
     private readonly TidalDownloadService _tidalDownloadService;
     private readonly ITidalAccessTokenProvider _tidalAccessTokenProvider;
+    private readonly IDeezerPublicProviderRegistry? _deezerPublicProviderRegistry;
+    private readonly IDeezerPublicDownloadService? _deezerPublicDownloads;
     private readonly DeezSpoTag.Web.Services.SoulseekConnectionService _soulseekConnectionService;
     private readonly ISoulseekConnectionService? _soulseekEligibility;
     private readonly ISoundCloudClient? _soundCloudClient;
@@ -137,6 +142,8 @@ public class PlatformAuthApiController : ControllerBase
         _qobuzDownloadService = dependencies.QobuzDownloadService;
         _tidalDownloadService = dependencies.TidalDownloadService;
         _tidalAccessTokenProvider = dependencies.TidalAccessTokenProvider;
+        _deezerPublicProviderRegistry = dependencies.DeezerPublicProviderRegistry;
+        _deezerPublicDownloads = dependencies.DeezerPublicDownloadService;
         _soulseekConnectionService = dependencies.SoulseekConnectionService;
         _soulseekEligibility = dependencies.SoulseekEligibility;
         _soundCloudClient = dependencies.SoundCloudClient;
@@ -336,6 +343,56 @@ public class PlatformAuthApiController : ControllerBase
             token => _qobuzPublicProviderRegistry.CheckEnabledProvidersAsync(token),
             cancellationToken);
         return Ok(await GetPublicQobuzProvidersAsync(cancellationToken, liveSession: true));
+    }
+
+    [HttpGet("deezer/providers")]
+    public async Task<IActionResult> GetDeezerProviders(CancellationToken cancellationToken)
+    {
+        var gate = EnsureAccess();
+        if (gate != null) return gate;
+        if (_deezerPublicProviderRegistry is null)
+        {
+            return StatusCode(StatusCodes.Status503ServiceUnavailable, new { error = "Deezer public download API is unavailable." });
+        }
+        return Ok(await GetPublicDeezerProvidersAsync(cancellationToken, liveSession: false));
+    }
+
+    [HttpPut("deezer/providers/{providerId}/enabled")]
+    public async Task<IActionResult> SetDeezerProviderEnabled(
+        string providerId,
+        [FromBody] DeezerProviderEnabledRequest request,
+        CancellationToken cancellationToken)
+    {
+        var gate = EnsureAccess();
+        if (gate != null) return gate;
+        if (_deezerPublicProviderRegistry is null)
+        {
+            return StatusCode(StatusCodes.Status503ServiceUnavailable, new { error = "Deezer public download API is unavailable." });
+        }
+        if (request.Enabled is not { } enabled)
+        {
+            return BadRequest("Enabled is required.");
+        }
+
+        var updated = await _deezerPublicProviderRegistry.SetEnabledAsync(providerId, enabled, cancellationToken);
+        return updated is null ? NotFound("Unknown Deezer provider.") : Ok(ToPublicDeezerProvider(updated));
+    }
+
+    [ValidateAntiForgeryToken]
+    [HttpPost("deezer/providers/check")]
+    public async Task<IActionResult> CheckDeezerProviders(CancellationToken cancellationToken)
+    {
+        var gate = EnsureAccess();
+        if (gate != null) return gate;
+        if (_deezerPublicProviderRegistry is null)
+        {
+            return StatusCode(StatusCodes.Status503ServiceUnavailable, new { error = "Deezer public download API is unavailable." });
+        }
+        await RunProviderStageAsync(
+            DeezerSource,
+            token => _deezerPublicProviderRegistry.CheckEnabledProvidersAsync(token),
+            cancellationToken);
+        return Ok(await GetPublicDeezerProvidersAsync(cancellationToken, liveSession: true));
     }
 
     [HttpGet("qobuz/account")]
@@ -616,6 +673,10 @@ public class PlatformAuthApiController : ControllerBase
                 RunProviderStageAsync(
                     TidalSource,
                     token => _tidalPublicProviderRegistry.CheckEnabledProvidersAsync(token),
+                    cancellationToken),
+                RunProviderStageAsync(
+                    DeezerSource,
+                    token => _deezerPublicProviderRegistry?.CheckEnabledProvidersAsync(token) ?? Task.CompletedTask,
                     cancellationToken));
         }
 
@@ -634,16 +695,23 @@ public class PlatformAuthApiController : ControllerBase
             token => GetPublicTidalProvidersAsync(token, liveSession: check),
             summary => (summary.Status, summary.OnlineCount),
             cancellationToken);
+        var deezerTask = ResolveProviderStatusAsync(
+            DeezerSource,
+            token => GetPublicDeezerProvidersAsync(token, liveSession: check),
+            summary => (summary.Status, summary.OnlineCount),
+            cancellationToken);
 
-        await Task.WhenAll(qobuzTask, amazonTask, tidalTask);
+        await Task.WhenAll(qobuzTask, amazonTask, tidalTask, deezerTask);
         var qobuz = qobuzTask.Result;
         var amazon = amazonTask.Result;
         var tidal = tidalTask.Result;
+        var deezer = deezerTask.Result;
         return Ok(new
         {
             qobuz = new { status = qobuz.Status, onlineCount = qobuz.OnlineCount },
             amazonMusic = new { status = amazon.Status, onlineCount = amazon.OnlineCount },
-            tidal = new { status = tidal.Status, onlineCount = tidal.OnlineCount }
+            tidal = new { status = tidal.Status, onlineCount = tidal.OnlineCount },
+            deezer = new { status = deezer.Status, onlineCount = deezer.OnlineCount }
         });
     }
 
@@ -1713,6 +1781,8 @@ public class PlatformAuthApiController : ControllerBase
     /// </remarks>
     private const string QobuzSource = DownloadTagSourceHelper.QobuzSource;
 
+    private const string DeezerSource = DownloadTagSourceHelper.DeezerSource;
+
     private const string AmazonSource = DownloadTagSourceHelper.AmazonSource;
 
     private const string TidalSource = DownloadTagSourceHelper.TidalSource;
@@ -1806,6 +1876,9 @@ public class PlatformAuthApiController : ControllerBase
         => provider.Status == "online"
            && (!provider.CooldownUntil.HasValue || provider.CooldownUntil.Value <= DateTimeOffset.UtcNow);
 
+    // Sidebar ring design: orange ("offline") whenever an enabled provider needs
+    // verification or is cooling down, even if its health endpoint answers — the
+    // ring is the at-a-glance "can downloads actually use this API" signal.
     private static string ResolvePublicApiStatus(
         int enabledProviderCount,
         bool online,
@@ -1834,6 +1907,12 @@ public class PlatformAuthApiController : ControllerBase
 
     private static bool IsCoolingDown(AmazonProviderView provider)
         => provider.CooldownUntil.HasValue && provider.CooldownUntil.Value > DateTimeOffset.UtcNow;
+
+    private static bool IsCoolingDown(DeezerProviderView provider)
+        => provider.CooldownUntil.HasValue && provider.CooldownUntil.Value > DateTimeOffset.UtcNow;
+
+
+
 
     private static string? ResolveSubmittedSecret(string? submitted, string? existing)
         => string.IsNullOrWhiteSpace(submitted) ? existing : submitted.Trim();
@@ -2042,6 +2121,48 @@ public class PlatformAuthApiController : ControllerBase
             .Trim('/');
         return string.IsNullOrWhiteSpace(host) ? "music.amazon.com" : host;
     }
+
+    private async Task<DeezerProviderSummary> GetPublicDeezerProvidersAsync(CancellationToken cancellationToken, bool liveSession = false)
+    {
+        if (_deezerPublicProviderRegistry is null)
+        {
+            return new DeezerProviderSummary(false, 0, "unknown", false, []);
+        }
+
+        var providers = (await _deezerPublicProviderRegistry.GetProvidersAsync(cancellationToken)).Select(ToPublicDeezerProvider).ToArray();
+        var enabledProviders = providers.Where(static provider => provider.Enabled).ToArray();
+        var onlineCount = enabledProviders.Count(IsDownloadAvailable);
+        var zarzSessionValid = _deezerPublicDownloads is not null && (liveSession
+            ? await _deezerPublicDownloads.HasPublicDownloadSessionAsync(cancellationToken)
+            : await _deezerPublicDownloads.PeekPublicDownloadSessionAsync(cancellationToken));
+        // Same sidebar design as the other platforms: the ring reflects the public
+        // download session. Orange whenever that session requires verification (or a
+        // provider is cooling down), even if the health endpoint answers and even if
+        // the separate ARL login is valid — the ARL login must not paint this ring
+        // green while the public API still needs verification.
+        var online = onlineCount > 0 && zarzSessionValid;
+        return new DeezerProviderSummary(
+            online,
+            online ? onlineCount : 0,
+            ResolvePublicApiStatus(enabledProviders.Length, online, enabledProviders.All(IsChecked), zarzSessionValid, enabledProviders.Any(IsCoolingDown)),
+            zarzSessionValid,
+            providers);
+    }
+
+    private static DeezerProviderView ToPublicDeezerProvider(DeezerPublicProvider provider)
+        => new(provider.Id, provider.DisplayName, provider.Enabled, provider.Status, provider.LastCheckedAt, provider.LastSuccessAt, provider.FailureCategory, provider.FailureMessage, provider.ResponseTimeMs, provider.CooldownUntil);
+
+    private static bool IsDownloadAvailable(DeezerProviderView provider)
+        => provider.Status == "online"
+           && (!provider.CooldownUntil.HasValue || provider.CooldownUntil.Value <= DateTimeOffset.UtcNow);
+
+    private static bool IsChecked(DeezerProviderView provider)
+        => provider.LastCheckedAt.HasValue && provider.Status != "unknown";
+
+
+    public sealed record DeezerProviderEnabledRequest(bool? Enabled);
+    private sealed record DeezerProviderSummary(bool Online, int OnlineCount, string Status, bool SessionValid, DeezerProviderView[] Providers);
+    private sealed record DeezerProviderView(string Id, string Name, bool Enabled, string Status, DateTimeOffset? LastCheckedAt, DateTimeOffset? LastSuccessAt, string? FailureCategory, string? FailureMessage, long? ResponseTimeMs, DateTimeOffset? CooldownUntil);
 
     private UnauthorizedObjectResult? EnsureAccess()
     {

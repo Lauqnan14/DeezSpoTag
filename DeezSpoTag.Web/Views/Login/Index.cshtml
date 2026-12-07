@@ -269,8 +269,25 @@
                         </div>
                     </div>
                 </div>
+                <section class="public-api-provider-panel" aria-labelledby="deezerProviderHeading">
+                    <div class="public-api-provider-panel__header">
+                        <div>
+                            <h4 id="deezerProviderHeading">Public API Providers</h4>
+                        </div>
+                        <button class="btn btn-secondary action-btn action-btn-sm public-api-provider-toggle" id="deezerProviderToggle" type="button" aria-expanded="false">Edit providers</button>
+                    </div>
+                    <div class="public-api-provider-editor" id="deezerProviderEditor" hidden>
+                        <div class="public-api-provider-actions">
+                            <button class="btn btn-primary action-btn" id="deezerCheckProvidersBtn" type="button">Check now</button>
+                        </div>
+                        <p class="text-muted" id="deezerPublicDownloadSessionStatus">Public download verification has not been checked.</p>
+                        <div id="deezerProviderRows" class="public-api-provider-list" aria-live="polite"><p class="text-muted">Loading public API providers…</p></div>
+                    </div>
+                </section>
+
             </div>
         </div>
+
 
         <div class="tab-pane" id="spotify-login" role="tabpanel" hidden>
             <div class="settings-group spotify-login-group">
@@ -1725,6 +1742,21 @@ const PUBLIC_API_PROVIDER_CONFIG = Object.freeze({
         sessionStatusId: 'amazonMusicPublicDownloadSessionStatus',
         sessionEndpoint: '/api/amazon/download/public-session',
         popupName: 'amazon-public-download-verification'
+    }),
+    deezer: Object.freeze({
+        platformId: 'deezer',
+        tabId: 'deezer-login',
+        label: 'Deezer',
+        endpoint: '/api/platform-auth/deezer/providers',
+        rowsId: 'deezerProviderRows',
+        toggleButtonId: 'deezerProviderToggle',
+        editorId: 'deezerProviderEditor',
+        checkButtonId: 'deezerCheckProvidersBtn',
+        verifyButtonId: 'deezerVerifyPublicDownloadsBtn',
+        verificationProviderId: 'zarz-api',
+        sessionStatusId: 'deezerPublicDownloadSessionStatus',
+        sessionEndpoint: '/api/deezer/download/public-session',
+        popupName: 'deezer-public-download-verification'
     })
 });
 const publicApiProviderStates = new Map(
@@ -1934,7 +1966,7 @@ document.addEventListener('DOMContentLoaded', function() {
         const editor = document.getElementById(config.editorId);
         editorToggle?.addEventListener('click', () => {
             const open = Boolean(editor && !editor.hidden);
-            setPublicSessionPanelVisibility(platformId, open);
+            setPublicSessionPanelVisibility(platformId, open || (platformId === 'deezer' && isPublicApiPanelVisible(platformId)));
             if (open) {
                 void ensurePublicApiProvidersLoaded(platformId);
             }
@@ -2915,6 +2947,9 @@ async function bootstrapLoginTab(tabId) {
         .find(config => config.tabId === tabId);
     if (providerConfig) {
         tasks.push(ensurePublicApiProvidersLoaded(providerConfig.platformId));
+        if (providerConfig.platformId === 'deezer') {
+            getPublicApiProviderState('deezer').sessionVisible = true;
+        }
         tasks.push(ensurePublicDownloadSessionLoaded(providerConfig.platformId));
     }
     if (tabId === 'qobuz-login') {
@@ -3791,7 +3826,7 @@ function createPublicApiProviderRow(config, provider, sessionValid, checking, mu
     const toggle = document.createElement('input');
     toggle.type = 'checkbox';
     toggle.checked = enabled;
-    toggle.disabled = mutationPending;
+    toggle.disabled = mutationPending || (config.platformId === 'deezer' && !enabled);
     toggle.dataset.publicApiProviderId = provider?.id || '';
     toggle.setAttribute('aria-label', `${enabled ? 'Disable' : 'Enable'} ${provider?.name || `${config.label} provider`}`);
     const slider = document.createElement('span');
@@ -4047,6 +4082,20 @@ async function loadPublicDownloadSession(config) {
             message = `Public ${config.label} downloads need verification before use.`;
         }
         status.textContent = message;
+        if (config.platformId === 'deezer') {
+            const needsVerification = !authenticated;
+            const editor = document.getElementById(config.editorId);
+            const pane = editor?.closest('.tab-pane');
+            if (needsVerification && state.sessionVerificationNeeded !== true
+                && editor?.hidden && (!pane || !pane.hidden)) {
+                const toggle = document.getElementById(config.toggleButtonId);
+                if (toggle) {
+                    setProviderPanelExpanded(toggle, editor, true);
+                    void ensurePublicApiProvidersLoaded(config.platformId);
+                }
+            }
+            state.sessionVerificationNeeded = needsVerification;
+        }
         delete status.dataset.stale;
         updatePublicDownloadSessionValidity(config.platformId, authenticated);
         return result;
@@ -4075,7 +4124,7 @@ const PUBLIC_SESSION_MIN_EXPIRY_DELAY_MS = 1_000;
 function isPublicApiPanelVisible(platformId) {
     const config = PUBLIC_API_PROVIDER_CONFIG[platformId];
     const editor = config && document.getElementById(config.editorId);
-    if (!editor || editor.hidden) {
+    if (!editor || (editor.hidden && platformId !== 'deezer')) {
         return false;
     }
     const pane = editor.closest('.tab-pane');

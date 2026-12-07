@@ -73,7 +73,7 @@ public static class PublicApiVerificationRetry
         // block admission or hide the recovery outcome.
         if (scope.ServiceProvider.GetService<INotificationSink>() is { } notifications)
         {
-            var label = slug switch { "amazon" => "Amazon Music", "qobuz" => "Qobuz", "tidal" => "Tidal", _ => null };
+            var label = slug switch { "amazon" => "Amazon Music", "qobuz" => "Qobuz", "tidal" => "Tidal", "deezer" => "Deezer", _ => null };
             if (label is not null)
                 QueueVerificationNotification(
                     notifications,

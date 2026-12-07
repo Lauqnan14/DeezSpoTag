@@ -84,7 +84,14 @@ public sealed class AmazonDownloadApiController : ControllerBase
             return BadRequest(new { error = "Amazon public download verification grant is required." });
         }
 
-        await _amazonDownloadService.CompletePublicDownloadVerificationAsync(request.Grant, cancellationToken);
+        try
+        {
+            await _amazonDownloadService.CompletePublicDownloadVerificationAsync(request.Grant, cancellationToken);
+        }
+        catch (InvalidOperationException ex)
+        {
+            return StatusCode(StatusCodes.Status502BadGateway, new { error = ex.Message });
+        }
         var released = await PublicApiVerificationRetry
             .OnVerifiedAsync("amazon", _serviceProvider, cancellationToken, request.DeferRetry);
         return Ok(new { authenticated = true, releasedFailedItems = released });

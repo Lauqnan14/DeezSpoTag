@@ -1,3 +1,5 @@
+using System.Text;
+
 namespace DeezSpoTag.Integrations.Qobuz;
 
 public sealed record QobuzPublicProvider(
@@ -29,4 +31,38 @@ public interface IQobuzPublicProviderRegistry
     /// <summary>Authoritative persisted cooldown gate. Registries override this default.</summary>
     Task<bool> IsCoolingDownAsync(string providerId, CancellationToken cancellationToken)
         => Task.FromResult(false);
+}
+
+public sealed record QobuzPublicProviderDefinition(
+    string Id,
+    string DisplayName,
+    string Kind,
+    string Endpoint,
+    string? Region,
+    string? HealthEndpoint,
+    string? HealthServiceKey,
+    bool RequiresVerification = false);
+
+public static class QobuzPublicProviderDefaults
+{
+    public const string SignedProviderKind = "zarz-v2";
+
+    private static readonly (string Id, string DisplayName, string Kind, string EncodedEndpoint, string? EncodedHealthEndpoint, string? HealthServiceKey)[] EncodedProviders =
+    [
+        ("zarz-v2", "zarz", SignedProviderKind, "aHR0cHM6Ly9hcGkuemFyei5tb2UvdjIvZGwvcWJ6", "aHR0cHM6Ly9hcGkuemFyei5tb2UvdjEvaGVhbHRo", "qobuz")
+    ];
+
+    public static IReadOnlyList<QobuzPublicProviderDefinition> Providers { get; } = EncodedProviders
+        .Select(static provider => new QobuzPublicProviderDefinition(
+            provider.Id,
+            provider.DisplayName,
+            provider.Kind,
+            Decode(provider.EncodedEndpoint),
+            null,
+            string.IsNullOrWhiteSpace(provider.EncodedHealthEndpoint) ? null : Decode(provider.EncodedHealthEndpoint),
+            provider.HealthServiceKey,
+            RequiresVerification: true))
+        .ToArray();
+
+    private static string Decode(string encoded) => Encoding.UTF8.GetString(Convert.FromBase64String(encoded));
 }

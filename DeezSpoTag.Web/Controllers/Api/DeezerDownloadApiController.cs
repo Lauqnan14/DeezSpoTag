@@ -2,6 +2,7 @@ using System.Text.Json;
 using DeezSpoTag.Integrations.Deezer;
 using DeezSpoTag.Services.Download;
 using DeezSpoTag.Services.Download.Apple;
+using DeezSpoTag.Services.Download.Deezer;
 using DeezSpoTag.Services.Download.Shared;
 using DeezSpoTag.Services.Download.Shared.Models;
 using DeezSpoTag.Services.Download.Shared.Utils;
@@ -37,6 +38,8 @@ namespace DeezSpoTag.Web.Controllers.Api
         private readonly DeezSpoTagSettingsService _settingsService;
         private readonly DeezerGatewayService _deezerGatewayService;
         private readonly BoomplayMetadataService _boomplayMetadataService;
+        private readonly IServiceProvider? _serviceProvider;
+        private readonly IDeezerPublicDownloadService? _deezerPublicDownloads;
 
         public DeezerDownloadApiController(
             ILogger<DeezerDownloadApiController> logger,
@@ -53,6 +56,75 @@ namespace DeezSpoTag.Web.Controllers.Api
             _settingsService = collaborators.SettingsService;
             _deezerGatewayService = collaborators.DeezerGatewayService;
             _boomplayMetadataService = collaborators.BoomplayMetadataService;
+            _serviceProvider = collaborators.ServiceProvider;
+            _deezerPublicDownloads = collaborators.DeezerPublicDownloads;
+        }
+
+        [HttpGet("public-session")]
+        public async Task<IActionResult> GetPublicSession(CancellationToken cancellationToken)
+        {
+            if (_deezerPublicDownloads is null)
+            {
+                return StatusCode(StatusCodes.Status503ServiceUnavailable, new { error = "Deezer public download API is unavailable." });
+            }
+
+            var session = await _deezerPublicDownloads.GetPublicDownloadSessionStatusAsync(cancellationToken);
+            return Ok(new
+            {
+                authenticated = session.Authenticated,
+                status = session.Status,
+                expiresAtUtc = session.ExpiresAtUtc,
+                checkedAtUtc = session.CheckedAtUtc
+            });
+        }
+
+        [HttpPost("public-session/start")]
+        public Task<IActionResult> StartPublicSession(CancellationToken cancellationToken, [FromQuery] bool deferRetry = false, [FromQuery] string? verifiedProviders = null)
+        {
+            if (_deezerPublicDownloads is null || _serviceProvider is null)
+            {
+                return Task.FromResult<IActionResult>(StatusCode(StatusCodes.Status503ServiceUnavailable, new { error = "Deezer public download API is unavailable." }));
+            }
+
+            return PublicApiVerificationStart.StartAsync(
+                DeezerSource,
+                (token, baseUrl) => _deezerPublicDownloads.BeginPublicDownloadVerificationAsync(token, baseUrl),
+                _serviceProvider,
+                BuildPublicAppBaseUrl(),
+                cancellationToken,
+                deferRetry,
+                verifiedProviders);
+        }
+
+        private string BuildPublicAppBaseUrl()
+            => $"{Request.Scheme}://{Request.Host}{Request.PathBase}".TrimEnd('/');
+
+        [HttpPost("public-session/complete")]
+        public async Task<IActionResult> CompletePublicSession(
+            [FromBody] DeezerPublicDownloadGrantRequest request,
+            CancellationToken cancellationToken)
+        {
+            if (_deezerPublicDownloads is null || _serviceProvider is null)
+            {
+                return StatusCode(StatusCodes.Status503ServiceUnavailable, new { error = "Deezer public download API is unavailable." });
+            }
+
+            if (string.IsNullOrWhiteSpace(request.Grant))
+            {
+                return BadRequest(new { error = "Deezer public download verification grant is required." });
+            }
+
+            try
+            {
+                await _deezerPublicDownloads.CompletePublicDownloadVerificationAsync(request.Grant, cancellationToken);
+            }
+            catch (InvalidOperationException ex)
+            {
+                return StatusCode(StatusCodes.Status502BadGateway, new { error = ex.Message });
+            }
+            var released = await PublicApiVerificationRetry
+                .OnVerifiedAsync(DeezerSource, _serviceProvider, cancellationToken, request.DeferRetry);
+            return Ok(new { authenticated = true, releasedFailedItems = released });
         }
 
         [HttpPost("add-with-settings")]
@@ -1247,8 +1319,12 @@ namespace DeezSpoTag.Web.Controllers.Api
             DeezSpoTagApp deezSpoTagApp,
             DeezSpoTagSettingsService settingsService,
             DeezerGatewayService deezerGatewayService,
-            BoomplayMetadataService boomplayMetadataService)
+            BoomplayMetadataService boomplayMetadataService,
+            IServiceProvider? serviceProvider = null,
+            IDeezerPublicDownloadService? deezerPublicDownloads = null)
         {
+            ServiceProvider = serviceProvider;
+            DeezerPublicDownloads = deezerPublicDownloads;
             OrchestrationService = orchestrationService;
             QueueRepository = queueRepository;
             DeezSpoTagApp = deezSpoTagApp;
@@ -1263,6 +1339,14 @@ namespace DeezSpoTag.Web.Controllers.Api
         public DeezSpoTagSettingsService SettingsService { get; }
         public DeezerGatewayService DeezerGatewayService { get; }
         public BoomplayMetadataService BoomplayMetadataService { get; }
+        public IServiceProvider? ServiceProvider { get; }
+        public IDeezerPublicDownloadService? DeezerPublicDownloads { get; }
+    }
+
+    public sealed class DeezerPublicDownloadGrantRequest
+    {
+        public bool DeferRetry { get; set; }
+        public string? Grant { get; set; }
     }
 
     public sealed class ParseUrlRequest

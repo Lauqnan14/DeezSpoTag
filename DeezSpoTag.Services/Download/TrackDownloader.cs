@@ -10,6 +10,7 @@ using DeezSpoTag.Services.Download.Shared;
 using DeezSpoTag.Services.Download.Shared.Models;
 using DeezSpoTag.Services.Download.Shared.Utils;
 using DeezSpoTag.Services.Download.Apple;
+using DeezSpoTag.Services.Download.Deezer;
 using DeezSpoTag.Services.Apple;
 using DeezerModels = DeezSpoTag.Integrations.Deezer;
 using Microsoft.Extensions.Logging;
@@ -53,6 +54,7 @@ public class TrackDownloader
     private readonly AppleMusicCatalogService _appleCatalogService;
     private readonly IDownloadTagSettingsResolver _tagSettingsResolver;
     private readonly IServiceProvider _serviceProvider;
+    private readonly IDeezerPublicDownloadService? _deezerPublicDownloads;
 
     // File extensions mapping (ported from deezspotag extensions)
     private static readonly Dictionary<int, string> Extensions = new()
@@ -137,6 +139,7 @@ public class TrackDownloader
         public required string Extension { get; init; }
         public required string WritePath { get; set; }
         public required int SelectedFormat { get; init; }
+        public bool AllowPublicApiFallback { get; init; } = true;
         public required CancellationToken CancellationToken { get; init; }
     }
 
@@ -148,7 +151,8 @@ public class TrackDownloader
         DeezSpoTagSettings Settings,
         IDownloadListener? Listener,
         bool AllowInEngineBitrateFallback = true,
-        CancellationToken CancellationToken = default);
+        CancellationToken CancellationToken = default,
+        bool AllowPublicApiFallback = true);
 
     public TrackDownloader(
         ILogger<TrackDownloader> logger,
@@ -171,6 +175,7 @@ public class TrackDownloader
         _lastFmArtistImageResolver = serviceProvider.GetService<ILastFmArtistImageResolver>();
         _appleCatalogService = serviceProvider.GetRequiredService<AppleMusicCatalogService>();
         _tagSettingsResolver = serviceProvider.GetRequiredService<IDownloadTagSettingsResolver>();
+        _deezerPublicDownloads = serviceProvider.GetService<IDeezerPublicDownloadService>();
 
         _tempDir = Path.Join(Path.GetTempPath(), "deezspotag-imgs");
         Directory.CreateDirectory(_tempDir);
@@ -251,6 +256,7 @@ public class TrackDownloader
                     Extension = extension,
                     WritePath = writePath,
                     SelectedFormat = selectedFormat,
+                    AllowPublicApiFallback = request.AllowPublicApiFallback,
                     CancellationToken = cancellationToken
                 };
 
@@ -386,15 +392,16 @@ public class TrackDownloader
         }
 
 
-        var downloadUrl = await ResolveRequiredDownloadUrlAsync(context.Track, context.SelectedFormat);
+        var downloadResolution = await ResolveRequiredDownloadUrlAsync(context.Track, context.SelectedFormat, context.CancellationToken, context.AllowPublicApiFallback);
         await StreamTrackToFileAsync(
-            downloadUrl,
+            downloadResolution.Url,
             context.WritePath,
             context.Track,
             context.DownloadObject,
             context.Settings,
             context.Listener,
-            context.CancellationToken);
+            context.CancellationToken,
+            downloadResolution.RequiresDecryption);
 
         EnsureTrackOutputExists(context.WritePath);
         ValidateDownloadedTrackDuration(context);
@@ -463,18 +470,52 @@ public class TrackDownloader
         }
     }
 
-    private async Task<string> ResolveRequiredDownloadUrlAsync(Track track, int selectedFormat)
+    private sealed record TrackDownloadUrlResolution(string Url, bool? RequiresDecryption, string? MediaTrackId);
+
+    private async Task<TrackDownloadUrlResolution> ResolveRequiredDownloadUrlAsync(Track track, int selectedFormat, CancellationToken cancellationToken, bool allowPublicApiFallback)
     {
-        var downloadUrl = await GetTrackDownloadUrlAsync(track, selectedFormat);
-        if (!string.IsNullOrEmpty(downloadUrl))
+        var resolution = await GetTrackDownloadUrlAsync(track, selectedFormat, cancellationToken, allowPublicApiFallback);
+        if (resolution is not null)
         {
-            return downloadUrl;
+            return resolution;
         }
 
         throw new DownloadException(
             "Mapped track exists, but a playable media URL could not be resolved.",
             BitrateSelector.ErrorMappedButQualityUnavailable,
             track);
+    }
+
+    /// <summary>Zarz fallback after the ARL gateway route cannot produce a URL. Verification failures propagate preserving their message so the fallback classifier can record typed evidence; other failures return null and preserve the original ARL outcome.</summary>
+    private async Task<TrackDownloadUrlResolution?> TryResolveZarzDownloadUrlAsync(Track track, CancellationToken cancellationToken, bool allowPublicApiFallback = true)
+    {
+        if (!allowPublicApiFallback || _deezerPublicDownloads is null || string.IsNullOrWhiteSpace(track.Id)) return null;
+        try
+        {
+            var descriptor = await _deezerPublicDownloads.ResolveDownloadAsync(track.Id, cancellationToken);
+            if (int.TryParse(descriptor.MediaTrackId, out var mediaId) && mediaId > 0
+                && !string.Equals(descriptor.MediaTrackId, track.Id, StringComparison.Ordinal))
+            {
+                // The CDN may serve a different Deezer entry for this recording; the
+                // patterned Blowfish key must be that entry's (ResolveStreamTrackId
+                // prefers FallbackID).
+                track.FallbackID = mediaId;
+            }
+            return new TrackDownloadUrlResolution(descriptor.Url, descriptor.RequiresDecryption, descriptor.MediaTrackId);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex) when (ex.Message.Contains("verification", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new DownloadException(ex.Message, "downloadUrlError", track);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Deezer public API fallback could not resolve track {TrackId}.", track.Id);
+            return null;
+        }
     }
 
     private static void EnsureTrackOutputExists(string outputPath)
@@ -1731,14 +1772,14 @@ public class TrackDownloader
     /// <summary>
     /// Get track download URL using media API (fallback method)
     /// </summary>
-    private async Task<string?> GetTrackDownloadUrlAsync(Track track, int format)
+    private async Task<TrackDownloadUrlResolution?> GetTrackDownloadUrlAsync(Track track, int format, CancellationToken cancellationToken, bool allowPublicApiFallback = true)
     {
         try
         {
             if (string.IsNullOrEmpty(track.TrackToken))
             {
                 _logger.LogError("Track {TrackId} has no track token", track.Id);
-                return null;
+                return await TryResolveZarzDownloadUrlAsync(track, cancellationToken, allowPublicApiFallback);
             }
 
             var formatString = ResolveDownloadFormatName(format);
@@ -1754,18 +1795,27 @@ public class TrackDownloader
             if (string.IsNullOrEmpty(downloadUrl) && mediaResult.ErrorCode == 2002)
             {
                 _logger.LogWarning("Track {TrackId} is geolocked for format {Format}", track.Id, formatString);
-                return null;
+                return await TryResolveZarzDownloadUrlAsync(track, cancellationToken, allowPublicApiFallback);
             }
 
             if (string.IsNullOrEmpty(downloadUrl))
             {
-                return TryBuildCryptedFallbackUrl(track, format, formatString);
+                var cryptedFallbackUrl = TryBuildCryptedFallbackUrl(track, format, formatString);
+                return string.IsNullOrEmpty(cryptedFallbackUrl)
+                    ? await TryResolveZarzDownloadUrlAsync(track, cancellationToken, allowPublicApiFallback)
+                    : new TrackDownloadUrlResolution(cryptedFallbackUrl, null, null);
             }
 
             if (_logger.IsEnabled(LogLevel.Debug))
             {
                 _logger.LogDebug("Got download URL for track {TrackId}: {Url}", track.Id, downloadUrl);            }
-            return downloadUrl;
+            return new TrackDownloadUrlResolution(downloadUrl, null, null);
+        }
+        catch (DownloadException ex) when (ex.ErrorId is "notAuthenticated" or "downloadUrlError")
+        {
+            var zarzResolution = await TryResolveZarzDownloadUrlAsync(track, cancellationToken, allowPublicApiFallback);
+            if (zarzResolution is not null) return zarzResolution;
+            throw;
         }
         catch (DownloadException)
         {
@@ -1774,6 +1824,8 @@ public class TrackDownloader
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             _logger.LogError(ex, "Failed to get download URL for track {TrackId}", track.Id);
+            var zarzResolution = await TryResolveZarzDownloadUrlAsync(track, cancellationToken, allowPublicApiFallback);
+            if (zarzResolution is not null) return zarzResolution;
             throw new DownloadException($"Failed to get download URL: {ex.Message}", "downloadUrlError");
         }
     }
@@ -1859,7 +1911,8 @@ public class TrackDownloader
         DownloadObject downloadObject,
         DeezSpoTagSettings settings,
         IDownloadListener? listener,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        bool? isCryptedOverride = null)
     {
         await _streamProcessor.StreamTrackAsync(
             writePath,
@@ -1871,7 +1924,8 @@ public class TrackDownloader
                 settings.MaxRetries,
                 settings.RetryDelaySeconds,
                 settings.RetryDelayIncrease),
-            cancellationToken: cancellationToken);
+            cancellationToken: cancellationToken,
+            isCryptedOverride: isCryptedOverride);
     }
 
     private async Task EnsureLyricsForTaggingAsync(

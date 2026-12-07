@@ -396,11 +396,13 @@ public sealed class ZarzSignedSessionCoordinatorTest : IDisposable
         var coordinator = NewCoordinator();
         var options = Options(provider) with { AppVersion = "amzn@9.9.9" };
 
-        await Assert.ThrowsAsync<InvalidOperationException>(async () =>
-            await coordinator.RegisterScopeAsync(options, CancellationToken.None));
+        await coordinator.RegisterScopeAsync(options, CancellationToken.None);
 
-        Assert.Equal(string.Empty, ReadSession(provider)!.ScopeFingerprint);
-        Assert.True(ReadSession(provider)!.IsUsableAt(_clock.UtcNow));
+        var stored = ReadSession(provider)!;
+        Assert.False(string.IsNullOrEmpty(stored.ScopeFingerprint));
+        Assert.False(stored.HasCredentials);
+        Assert.False(stored.IsUsableAt(_clock.UtcNow));
+        Assert.Equal("install-fixture", stored.InstallId);
     }
 
     [Theory]

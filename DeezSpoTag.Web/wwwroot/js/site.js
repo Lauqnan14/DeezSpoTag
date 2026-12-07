@@ -1548,7 +1548,7 @@ globalThis.DeezSpoTag = {
             states[id] = {
                 active: false,
                 reason: null,
-                publicApiStatus: ['qobuz', 'tidal', 'amazonmusic'].includes(id) ? 'unknown' : null,
+                publicApiStatus: ['qobuz', 'tidal', 'amazonmusic', 'deezer'].includes(id) ? 'unknown' : null,
                 publicApiOnlineCount: null
             };
         });
@@ -1570,7 +1570,7 @@ globalThis.DeezSpoTag = {
     },
 
     setPlatformPublicApiStatus(states, id, status, onlineCount = null) {
-        if (!states?.[id] || !['qobuz', 'tidal', 'amazonmusic'].includes(id)) {
+        if (!states?.[id] || !['qobuz', 'tidal', 'amazonmusic', 'deezer'].includes(id)) {
             return;
         }
 
@@ -1623,7 +1623,7 @@ globalThis.DeezSpoTag = {
                     merged[id].reason = value.reason;
                 }
                 const publicApiStatus = String(value?.publicApiStatus || '').trim().toLowerCase();
-                if (['qobuz', 'tidal', 'amazonmusic'].includes(id) && ['online', 'offline', 'unknown'].includes(publicApiStatus)) {
+                if (['qobuz', 'tidal', 'amazonmusic', 'deezer'].includes(id) && ['online', 'offline', 'unknown'].includes(publicApiStatus)) {
                     merged[id].publicApiStatus = publicApiStatus;
                     const parsedCount = Number(value?.publicApiOnlineCount);
                     merged[id].publicApiOnlineCount = Number.isInteger(parsedCount) && parsedCount >= 0
@@ -2070,6 +2070,7 @@ globalThis.DeezSpoTag = {
         }
 
         this.setPlatformPublicApiStatus(platformStates, 'qobuz', data.qobuz?.status, data.qobuz?.onlineCount);
+        this.setPlatformPublicApiStatus(platformStates, 'deezer', data.deezer?.status, data.deezer?.onlineCount);
         this.setPlatformPublicApiStatus(platformStates, 'tidal', data.tidal?.status, data.tidal?.onlineCount);
         this.setPlatformPublicApiStatus(
             platformStates,
@@ -2225,7 +2226,7 @@ globalThis.DeezSpoTag = {
             const stateLabel = id === 'deezer' && deezerStateLabels[status?.reason]
                 ? deezerStateLabels[status.reason]
                 : isActive ? 'Connected' : 'Not connected';
-            const publicApiStatus = ['qobuz', 'tidal', 'amazonmusic'].includes(id)
+            const publicApiStatus = ['qobuz', 'tidal', 'amazonmusic', 'deezer'].includes(id)
                 && ['online', 'offline', 'unknown'].includes(status?.publicApiStatus)
                 ? status.publicApiStatus
                 : null;

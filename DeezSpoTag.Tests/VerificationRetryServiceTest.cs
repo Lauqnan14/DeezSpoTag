@@ -65,7 +65,7 @@ public sealed class VerificationRetryServiceTest : IDisposable
         configuration.VerificationRetryInitialSweepCompleted = true;
         settings.SaveSettings(configuration);
         var repository = CreateRepository();
-        var item = CreateItem("changed-plan") with { Engine = "deezer" };
+        var item = CreateItem("changed-plan") with { Engine = "apple" };
         await repository.EnqueueAsync(item);
         var before = await ReadStampAsync(repository, item.QueueUuid);
         Assert.False(before.Flag);
@@ -75,7 +75,7 @@ public sealed class VerificationRetryServiceTest : IDisposable
         {
             case "payload": await repository.UpdatePayloadAsync(item.QueueUuid, plan); break;
             case "engine": await repository.UpdateEngineAsync(item.QueueUuid, "tidal"); break;
-            case "combined": await repository.UpdatePayloadAndEngineAsync(item.QueueUuid, "deezer", plan); break;
+            case "combined": await repository.UpdatePayloadAndEngineAsync(item.QueueUuid, "apple", plan); break;
             case "conditional-payload": Assert.True(await repository.TryUpdateQueuedPayloadIfCurrentAsync(item.QueueUuid, "{}", plan)); break;
             case "conditional-identity": Assert.True(await repository.TryUpdateQueuedIdentityIfCurrentAsync(changed, "{}")); break;
             case "identity": await repository.UpdateQueueIdentityAsync(changed); break;
@@ -134,11 +134,11 @@ public sealed class VerificationRetryServiceTest : IDisposable
         vm.runInContext(source.slice(configStart,configEnd)+source.slice(runStart,runEnd)+source.slice(allStart,allEnd)+source.slice(grantStart,grantEnd)+'\nglobalThis.testConfig=PUBLIC_API_PROVIDER_CONFIG;',ctx);
         (async()=>{
           await ctx.startAllPublicDownloadVerifications();
-          assert.equal(calls.length,4);assert(calls.slice(0,3).every(url=>url.endsWith('?deferRetry=true')));
-          assert.equal(new URLSearchParams(calls[3].split('?')[1]).get('verifiedProviders'),'qobuz,tidal,amazon');assert.equal(reloads,3);
+          assert.equal(calls.length,5);assert(calls.slice(0,4).every(url=>url.endsWith('?deferRetry=true')));
+          assert.equal(new URLSearchParams(calls[4].split('?')[1]).get('verifiedProviders'),'qobuz,tidal,amazon,deezer');assert.equal(reloads,4);
           calls=[];failTidal=true;
           await ctx.startAllPublicDownloadVerifications();
-          assert.equal(calls.length,4);assert.equal(new URLSearchParams(calls[3].split('?')[1]).get('verifiedProviders'),'qobuz,amazon');
+          assert.equal(calls.length,5);assert.equal(new URLSearchParams(calls[4].split('?')[1]).get('verifiedProviders'),'qobuz,amazon,deezer');
           calls=[];failTidal=false;
           await ctx.runPublicDownloadVerification(ctx.testConfig.qobuz);
           assert(calls[0].endsWith('?deferRetry=false'),'Already-authenticated single verification must invoke recovery');
@@ -173,7 +173,7 @@ public sealed class VerificationRetryServiceTest : IDisposable
     public async Task EnqueueAsync_DefaultsToNotStampedAndRecordsQueuedAt()
     {
         var repository = CreateRepository();
-        await repository.EnqueueAsync(CreateItem("unstamped") with { Engine = "deezer" }, CancellationToken.None);
+        await repository.EnqueueAsync(CreateItem("unstamped") with { Engine = "apple" }, CancellationToken.None);
 
         var (flag, queuedAt) = await ReadStampAsync(repository, "unstamped");
 
@@ -223,7 +223,7 @@ public sealed class VerificationRetryServiceTest : IDisposable
             CreateItem("stamped-failed") with { Status = "failed", PublicApiUnverifiedWhenQueued = true },
             CancellationToken.None);
         await repository.EnqueueAsync(
-            CreateItem("unstamped-failed") with { Engine = "deezer", Status = "failed" },
+            CreateItem("unstamped-failed") with { Engine = "apple", Status = "failed" },
             CancellationToken.None);
         await repository.EnqueueAsync(
             CreateItem("stamped-queued") with { Status = "queued", PublicApiUnverifiedWhenQueued = true },
@@ -244,7 +244,7 @@ public sealed class VerificationRetryServiceTest : IDisposable
             CreateItem("stamped-failed") with { Status = "failed", PublicApiUnverifiedWhenQueued = true },
             CancellationToken.None);
         await repository.EnqueueAsync(
-            CreateItem("unstamped-failed") with { Engine = "deezer", Status = "failed" },
+            CreateItem("unstamped-failed") with { Engine = "apple", Status = "failed" },
             CancellationToken.None);
 
         var candidates = await repository.GetFailedForVerificationRetryAsync(
@@ -420,12 +420,12 @@ public sealed class VerificationRetryServiceTest : IDisposable
             NullLogger<VerificationRetryService>.Instance);
 
         var released = await service.OnSessionVerifiedAsync(
-            "deezer",
+            "apple",
             (_, _, _, _) => Task.FromResult(true),
             CancellationToken.None);
 
         Assert.Equal(0, released);
-        Assert.Null(store.GetLastVerifiedAtUtc("deezer"));
+        Assert.Null(store.GetLastVerifiedAtUtc("apple"));
     }
 
     [Fact]

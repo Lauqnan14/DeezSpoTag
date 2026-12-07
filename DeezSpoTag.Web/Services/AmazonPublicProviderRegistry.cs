@@ -1,5 +1,6 @@
 using DeezSpoTag.Core.Constants;
 using DeezSpoTag.Integrations.Amazon;
+using DeezSpoTag.Services.Download.Shared;
 using DeezSpoTag.Services.Download.Shared.Models;
 using Microsoft.AspNetCore.DataProtection;
 
@@ -24,7 +25,8 @@ public sealed class AmazonPublicProviderRegistry : PublicProviderRegistryBase<Am
         IDataProtectionProvider dataProtectionProvider,
         ILogger<AmazonPublicProviderRegistry> logger,
         IHttpClientFactory httpClientFactory,
-        INotificationSink? notifications = null)
+        INotificationSink? notifications = null,
+        PublicApiDefinitionCatalog? catalog = null)
         : base(new PublicProviderRegistryOptions<AmazonPublicProvider>
         {
             Name = "Amazon",
@@ -33,6 +35,7 @@ public sealed class AmazonPublicProviderRegistry : PublicProviderRegistryBase<Am
             FileName = "amazon-public-providers.json",
             ProtectionPurpose = "DeezSpoTag.Amazon.PublicProviders",
             Definitions = Definitions,
+            ResolveDefinitions = catalog is null ? null : () => [MapDefinition(catalog.Get("amazon"))],
             MatchByEndpoint = true,
             ResolveCooldown = category => category is ProviderHealthStatus.RateLimited
                 or ProviderHealthStatus.Offline or "empty_response"
@@ -53,13 +56,26 @@ public sealed class AmazonPublicProviderRegistry : PublicProviderRegistryBase<Am
                 provider.FailureMessage,
                 provider.ResponseTimeMs,
                 provider.CooldownUntil,
-                RequiresVerification: FindDefinition(provider.Id)?.RequiresVerification == true)
+                RequiresVerification: catalog?.Get("amazon").RequiresVerification ?? FindDefinition(provider.Id)?.RequiresVerification ?? false)
         }, environment, dataProtectionProvider, logger, httpClientFactory, notifications)
     {
     }
 
     private static string NotifyProviderRecoveredTitle(PublicProviderState provider)
         => $"Amazon provider {provider.DisplayName} is back online";
+
+    private static PublicProviderRegistryDefinition MapDefinition(PublicApiDefinition definition) => new()
+    {
+        Id = definition.ProviderId,
+        DisplayName = definition.DisplayName,
+        Kind = definition.Kind,
+        Endpoint = definition.Endpoint,
+        Region = definition.Region,
+        HealthEndpoint = definition.HealthEndpoint,
+        HealthServiceKey = definition.HealthServiceKey,
+        RequiresVerification = definition.RequiresVerification,
+        Capabilities = definition.Capabilities
+    };
 
     private static PublicProviderRegistryDefinition? FindDefinition(string id)
         => Definitions.FirstOrDefault(definition => string.Equals(definition.Id, id, StringComparison.OrdinalIgnoreCase));

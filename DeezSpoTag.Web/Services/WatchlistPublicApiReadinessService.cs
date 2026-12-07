@@ -1,10 +1,12 @@
 using DeezSpoTag.Integrations.Amazon;
+using DeezSpoTag.Integrations.Deezer;
 using DeezSpoTag.Integrations.Qobuz;
 using DeezSpoTag.Integrations.Tidal;
 using DeezSpoTag.Services.Download;
 using DeezSpoTag.Services.Download.Amazon;
 using DeezSpoTag.Services.Download.Qobuz;
 using DeezSpoTag.Services.Download.Shared.Models;
+using DeezSpoTag.Services.Download.Deezer;
 using DeezSpoTag.Services.Download.Tidal;
 using DeezSpoTag.Services.Authentication;
 using DeezSpoTag.Services.Download.Soulseek;
@@ -33,6 +35,8 @@ public sealed class WatchlistPublicApiReadinessService
     private readonly TidalDownloadService _tidalDownloads;
     private readonly ILoginStorageService? _loginStorage;
     private readonly ISoulseekConnectionService? _soulseek;
+    private readonly IDeezerPublicProviderRegistry? _deezerProviders;
+    private readonly IDeezerPublicDownloadService? _deezerDownloads;
     private readonly ILogger _logger;
 
     public WatchlistPublicApiReadinessService(
@@ -47,7 +51,9 @@ public sealed class WatchlistPublicApiReadinessService
         ILogger<WatchlistPublicApiReadinessService>? logger = null,
         DeezSpoTag.Services.Download.Shared.IPostDownloadTaskScheduler? postDownloadScheduler = null,
         ILoginStorageService? loginStorage = null,
-        ISoulseekConnectionService? soulseek = null)
+        ISoulseekConnectionService? soulseek = null,
+        IDeezerPublicProviderRegistry? deezerProviders = null,
+        IDeezerPublicDownloadService? deezerDownloads = null)
     {
         _notifications = notifications ?? DeezSpoTag.Services.Download.Shared.Models.NullNotificationSink.Instance;
         _logger = logger ?? (ILogger)Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance;
@@ -61,6 +67,8 @@ public sealed class WatchlistPublicApiReadinessService
         _tidalDownloads = tidalDownloads;
         _loginStorage = loginStorage;
         _soulseek = soulseek;
+        _deezerProviders = deezerProviders;
+        _deezerDownloads = deezerDownloads;
     }
 
     public async Task<IReadOnlyList<string>> GetUsablePublicSourcesAsync(CancellationToken cancellationToken)
@@ -69,6 +77,7 @@ public sealed class WatchlistPublicApiReadinessService
         if (await HasUsableQobuzProviderAsync(cancellationToken)) sources.Add("qobuz");
         if (await HasUsableTidalProviderAsync(cancellationToken)) sources.Add("tidal");
         if (await HasUsableAmazonProviderAsync(cancellationToken)) sources.Add("amazon");
+        if (await HasUsableDeezerZarzProviderAsync(cancellationToken)) sources.Add("deezer");
         return sources;
     }
 
@@ -100,7 +109,8 @@ public sealed class WatchlistPublicApiReadinessService
                 "amazon" => await HasUsableAmazonProviderAsync(cancellationToken),
                 "qobuz" => await HasUsableQobuzProviderAsync(cancellationToken),
                 "tidal" => await HasUsableTidalProviderAsync(cancellationToken),
-                "deezer" => await HasUsableDeezerLoginAsync(cancellationToken),
+                "deezer" => await HasUsableDeezerLoginAsync(cancellationToken)
+                    || await HasUsableDeezerZarzProviderAsync(cancellationToken),
                 "soulseek" => await HasUsableSoulseekAsync(cancellationToken),
                 _ => true
             };
@@ -172,6 +182,30 @@ public sealed class WatchlistPublicApiReadinessService
             .IsPublicRouteEligible(provider.Enabled, provider.RequiresVerification,
                 status.Authenticated, provider.CooldownUntil, DateTimeOffset.UtcNow));
         QueueVerificationNotification("Tidal", "tidal", requiresVerification, status.Authenticated);
+        return eligible;
+    }
+
+    private async Task<bool> HasUsableDeezerZarzProviderAsync(CancellationToken cancellationToken)
+    {
+        if (_deezerProviders is null || _deezerDownloads is null)
+        {
+            return false;
+        }
+
+        var providers = (await _deezerProviders.GetProvidersAsync(cancellationToken))
+            .Where(static provider => provider.Enabled)
+            .ToArray();
+        if (providers.Length == 0)
+        {
+            return false;
+        }
+
+        var requiresVerification = providers.Any(static provider => provider.RequiresVerification);
+        var status = await _deezerDownloads.GetPublicDownloadSessionStatusAsync(cancellationToken);
+        var eligible = providers.Any(provider => DeezSpoTag.Services.Download.Shared.ZarzSignedSessionContract
+            .IsPublicRouteEligible(provider.Enabled, provider.RequiresVerification,
+                status.Authenticated, provider.CooldownUntil, DateTimeOffset.UtcNow));
+        QueueVerificationNotification("Deezer", "deezer", requiresVerification, status.Authenticated);
         return eligible;
     }
 

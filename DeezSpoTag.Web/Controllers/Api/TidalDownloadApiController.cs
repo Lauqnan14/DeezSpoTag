@@ -83,7 +83,14 @@ public sealed class TidalDownloadApiController : ControllerBase
             return BadRequest(new { error = "Tidal public download verification grant is required." });
         }
 
-        await _tidalDownloadService.CompletePublicDownloadVerificationAsync(request.Grant, cancellationToken);
+        try
+        {
+            await _tidalDownloadService.CompletePublicDownloadVerificationAsync(request.Grant, cancellationToken);
+        }
+        catch (InvalidOperationException ex)
+        {
+            return StatusCode(StatusCodes.Status502BadGateway, new { error = ex.Message });
+        }
         var released = await PublicApiVerificationRetry
             .OnVerifiedAsync("tidal", _serviceProvider, cancellationToken, request.DeferRetry);
         return Ok(new { authenticated = true, releasedFailedItems = released });

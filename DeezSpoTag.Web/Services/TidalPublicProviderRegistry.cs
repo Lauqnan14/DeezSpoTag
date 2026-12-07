@@ -1,5 +1,6 @@
 using DeezSpoTag.Core.Constants;
 using DeezSpoTag.Integrations.Tidal;
+using DeezSpoTag.Services.Download.Shared;
 using DeezSpoTag.Services.Download.Shared.Models;
 using Microsoft.AspNetCore.DataProtection;
 
@@ -25,7 +26,8 @@ public sealed class TidalPublicProviderRegistry : PublicProviderRegistryBase<Tid
         IDataProtectionProvider dataProtectionProvider,
         ILogger<TidalPublicProviderRegistry> logger,
         IHttpClientFactory httpClientFactory,
-        INotificationSink? notifications = null)
+        INotificationSink? notifications = null,
+        PublicApiDefinitionCatalog? catalog = null)
         : base(new PublicProviderRegistryOptions<TidalPublicProvider>
         {
             Name = "Tidal",
@@ -34,6 +36,7 @@ public sealed class TidalPublicProviderRegistry : PublicProviderRegistryBase<Tid
             FileName = "tidal-public-providers.json",
             ProtectionPurpose = "DeezSpoTag.Tidal.PublicProviders",
             Definitions = Definitions,
+            ResolveDefinitions = catalog is null ? null : () => [MapDefinition(catalog.Get("tidal"))],
             MatchByEndpoint = true,
             ResolveCooldown = category => category is ProviderHealthStatus.RateLimited
                 or ProviderHealthStatus.Offline or "empty_response"
@@ -41,7 +44,9 @@ public sealed class TidalPublicProviderRegistry : PublicProviderRegistryBase<Tid
                 : null,
             ToPublicProvider = provider =>
             {
-                var definition = FindDefinition(provider.Id);
+                var definition = catalog?.Get("tidal") is { } current
+                    ? MapDefinition(current)
+                    : FindDefinition(provider.Id);
                 return new TidalPublicProvider(
                     provider.Id,
                     provider.DisplayName,
@@ -66,6 +71,19 @@ public sealed class TidalPublicProviderRegistry : PublicProviderRegistryBase<Tid
 
     private static string NotifyProviderRecoveredTitle(PublicProviderState provider)
         => $"Tidal provider {provider.DisplayName} is back online";
+
+    private static PublicProviderRegistryDefinition MapDefinition(PublicApiDefinition definition) => new()
+    {
+        Id = definition.ProviderId,
+        DisplayName = definition.DisplayName,
+        Kind = definition.Kind,
+        Endpoint = definition.Endpoint,
+        Region = definition.Region,
+        HealthEndpoint = definition.HealthEndpoint,
+        HealthServiceKey = definition.HealthServiceKey,
+        RequiresVerification = definition.RequiresVerification,
+        Capabilities = definition.Capabilities
+    };
 
     private static PublicProviderRegistryDefinition? FindDefinition(string id)
         => Definitions.FirstOrDefault(definition => string.Equals(definition.Id, id, StringComparison.OrdinalIgnoreCase));

@@ -1,0 +1,84 @@
+using System;
+using System.Collections.Generic;
+using System.Net;
+using System.Net.Http;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+using DeezSpoTag.Services.Download.Shared;
+using Microsoft.Extensions.Logging.Abstractions;
+using Xunit;
+
+namespace DeezSpoTag.Tests;
+
+/// <summary>
+/// The gateway answers transient 503 "Temporarily busy" under load. Bootstrap must
+/// retry those (bounded) instead of surfacing a verification failure, and must still
+/// fail with the gateway's message once retries are exhausted.
+/// </summary>
+public sealed class ZarzBootstrapRetryTest
+{
+    [Fact]
+    public async Task Bootstrap_RetriesTransient503_ThenSucceeds()
+    {
+        var handler = new QueueHandler(
+            Busy(),
+            Json("""{"challenge_id":"chl_fixture","server_nonce":"nonce","expires_in":300,"turnstile_site_key":"key"}"""));
+        var client = CreateClient(handler);
+
+        var result = await client.BootstrapSessionAsync(
+            null, "https://app.example", CancellationToken.None);
+
+        Assert.Equal(2, handler.Calls);
+        Assert.NotNull(result.VerificationUrl);
+        Assert.Contains("/challenge?id=chl_fixture", result.VerificationUrl, StringComparison.Ordinal);
+        Assert.Contains("cb=https%3A%2F%2Fapp.example%2Fapi%2Fpublic-download%2Fsession-grant", result.VerificationUrl, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Bootstrap_ExhaustsRetries_ThenThrowsGatewayFailure()
+    {
+        var handler = new QueueHandler(Busy(), Busy(), Busy(), Busy());
+        var client = CreateClient(handler);
+
+        var ex = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            client.BootstrapSessionAsync(null, "https://app.example", CancellationToken.None));
+
+        Assert.Equal(3, handler.Calls);
+        Assert.Contains("503", ex.Message, StringComparison.Ordinal);
+        Assert.Contains("Temporarily busy", ex.Message, StringComparison.Ordinal);
+    }
+
+    private static ZarzSessionClient CreateClient(HttpMessageHandler handler)
+    {
+        var options = new PublicApiDefinitionCatalog().Get("deezer").ToZarzOptions();
+        var httpClient = new HttpClient(handler, disposeHandler: false);
+        return new ZarzSessionClient(
+            options,
+            () => httpClient,
+            new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance));
+    }
+
+    private static HttpResponseMessage Busy()
+        => Json("""{"error":"Temporarily busy"}""", HttpStatusCode.ServiceUnavailable);
+
+    private static HttpResponseMessage Json(string body, HttpStatusCode status = HttpStatusCode.OK)
+        => new(status) { Content = new StringContent(body, Encoding.UTF8, "application/json") };
+
+    private sealed class QueueHandler(params HttpResponseMessage[] responses) : HttpMessageHandler
+    {
+        private readonly Queue<HttpResponseMessage> _responses = new(responses);
+        public int Calls { get; private set; }
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            Calls++;
+            return Task.FromResult(_responses.Count > 0
+                ? _responses.Dequeue()
+                : new HttpResponseMessage(HttpStatusCode.ServiceUnavailable)
+                {
+                    Content = new StringContent("""{"error":"Temporarily busy"}""", Encoding.UTF8, "application/json")
+                });
+        }
+    }
+}

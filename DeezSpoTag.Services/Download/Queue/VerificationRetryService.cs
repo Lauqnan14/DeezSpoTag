@@ -214,6 +214,17 @@ public sealed class VerificationRetryService
             return HasVerificationRequiredEvidence(item, relevantProviders);
         }
 
+        // Deezer rows are only released by a Deezer verification when the row carries
+        // typed verification evidence from the Zarz route; pure ARL failures must not be
+        // released by an unrelated public-API verification.
+        if (relevantProviders.Contains("deezer", StringComparer.OrdinalIgnoreCase)
+            && PublicApiSessionVerificationStore.TryNormalizeSlug(item.Engine, out var engineSlug)
+            && string.Equals(engineSlug, "deezer", StringComparison.Ordinal)
+            && !HasVerificationRequiredEvidence(item, relevantProviders))
+        {
+            return false;
+        }
+
         if (initialSweep) return true;
 
         // Failed rows keep the existing relevance compatibility behavior.
