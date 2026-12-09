@@ -282,7 +282,7 @@ if [[ "$MODE" == "changed" ]]; then
         add_tests_matching '^(NotificationPreferenceWiring|NotificationSinkDispatch)Test$' ;;
       DeezSpoTag.Web/wwwroot/js/user-preferences.js)
         add_tests_matching '^(ArtistMetadataAutomationResilience|TabPreferenceConsolidationGuardrail|DailyRecommendationSettings)Test$' ;;
-      Tools/AppleMusicWrapper/runv2/go.mod)
+      Tools/AppleMusicWrapper/runv2/go.mod|Tools/AppleMusicWrapper/runv2/go.sum)
         add_tests_matching '^PublishingWorkflowGuardrailTest$' ;;
       'navidrome plugin/deezspotag-metadata/'*)
         add_tests_matching '^(MetadataAgentArtistResolution|NavidromeApiClientArtistLookup)Test$' ;;
@@ -446,6 +446,14 @@ if [[ "$MODE" == "changed" ]]; then
         add_tests_matching '(PwaInstall|TabPreference|AssetUrlGuardrail)' ;;
       *Views/Settings/*) add_tests_matching '(Settings|AuthenticationStatus|PublicApiProviderRendering)' ;;
       DeezSpoTag.Web/Program.cs) add_tests_matching '(StartupBackgroundWork|PwaInstall|LocalApiAccessSecurity|AssetUrlGuardrail|BoomplayTaggingDisabled|LibraryAlbumMerge)' ;;
+      scripts/vibe-runtime-requirements.txt)
+        add_tests_matching '^PublishingWorkflowGuardrailTest$' ;;
+      DeezSpoTag.Web/Tools/shazam_port/requirements-modern.txt)
+        add_tests_matching '^(ShazamRecognitionReliability|ShazamRelatedRuntime)Test$' ;;
+      DeezSpoTag.Web/Tools/spotify_librespot/spotizerr-phoenix/requirements.txt)
+        add_tests_matching '^(SpotifyCredentialsGenerationGuardrail|TidalSpotifyResolutionGuardrail)Test$' ;;
+      *.csproj)
+        add_tests_matching '^PublishingWorkflowGuardrailTest$' ;;
     esac
     # Reuse conventional source-to-test names in addition to the area mappings.
     stem="${file##*/}"

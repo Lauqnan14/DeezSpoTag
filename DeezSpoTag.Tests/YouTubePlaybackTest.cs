@@ -54,10 +54,10 @@ public sealed class YouTubePlaybackTest
             using var manifest = JsonDocument.Parse(File.ReadAllText(Path.Join(directory, "package.json")));
             var overrides = manifest.RootElement.GetProperty("overrides");
             Assert.Equal("2.4.0", overrides.GetProperty("body-parser").GetString());
-            Assert.Equal("10.7.5", overrides.GetProperty("ip-address").GetString());
+            Assert.Equal("10.7.7", overrides.GetProperty("ip-address").GetString());
             Assert.Equal("6.17.1", overrides.GetProperty("qs").GetString());
-            Assert.Equal("7.30.1", overrides.GetProperty("undici").GetString());
-            Assert.Equal("1.16.2", overrides.GetProperty("follow-redirects").GetString());
+            Assert.Equal("7.30.5", overrides.GetProperty("undici").GetString());
+            Assert.Equal("1.16.3", overrides.GetProperty("follow-redirects").GetString());
             Assert.Equal("6.2.1", overrides.GetProperty("basic-ftp").GetString());
             Assert.Equal("^5.2.1", manifest.RootElement.GetProperty("dependencies").GetProperty("express").GetString());
         }

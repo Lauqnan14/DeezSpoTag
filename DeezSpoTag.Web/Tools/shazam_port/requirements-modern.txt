@@ -1,3 +1,3 @@
-shazamio==0.8.1
-shazamio_core==1.1.2
-anyio==4.14.2
+shazamio==0.9.0
+shazamio_core==2.0.0
+anyio==4.16.0
