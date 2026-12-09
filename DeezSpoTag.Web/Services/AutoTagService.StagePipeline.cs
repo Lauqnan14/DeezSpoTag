@@ -393,8 +393,14 @@ public partial class AutoTagService
         // Metadata enhancement belongs to library runs. External-file enrichment still
         // owns its template organization, sidecars and final move in post-processing.
         var shouldRunEnhancement = IsEnhancementRunIntent(runIntent);
+        // Folder uniformity is a standalone tidy-up workflow: it works from the tags
+        // already on disk and must not drag a file through the provider tagging stage
+        // (which Genre Intelligence would otherwise keep alive even with no gap-fill
+        // tags selected).
+        var folderUniformityOnly = shouldRunEnhancement && IsFolderUniformityOnlyRun(job);
         var enhancementSkipReason = "gap-fill tags not configured";
-        if (shouldRunEnhancement
+        if (!folderUniformityOnly
+            && shouldRunEnhancement
             && TryBuildEnhancementStage(
                 root,
                 platformCaps,
@@ -409,7 +415,11 @@ public partial class AutoTagService
         }
         else
         {
-            if (shouldRunEnhancement && HasConfiguredEnhancementWorkflows(root))
+            if (folderUniformityOnly)
+            {
+                AppendLog(job, "gap-fill tagging skipped: folder uniformity runs on its own");
+            }
+            else if (shouldRunEnhancement && HasConfiguredEnhancementWorkflows(root))
             {
                 AppendLog(job, $"gap-fill tagging skipped: {enhancementSkipReason}");
             }
@@ -423,6 +433,32 @@ public partial class AutoTagService
         }
 
         return stages;
+    }
+
+    /// <summary>
+    /// True when this run was started for folder uniformity alone, so no provider
+    /// tagging or Genre Intelligence pass belongs in front of the tidy-up workflow.
+    /// The persisted run mode is authoritative; the feature list is the fallback for
+    /// jobs written before the mode was stored.
+    /// </summary>
+    private static bool IsFolderUniformityOnlyRun(AutoTagJob job)
+    {
+        if (string.Equals(
+                job.FolderUniformityRunMode,
+                EnhancementWorkflowSelection.FolderUniformityModeLibraryWide,
+                StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        if (job.SelectedEnhancementFeatures.Count == 0)
+        {
+            return false;
+        }
+
+        var selected = EnhancementWorkflowSelection.NormalizeSelectedFeatures(job.SelectedEnhancementFeatures);
+        return selected.Count == 1
+            && selected.Contains(EnhancementWorkflowSelection.FolderUniformity);
     }
 
     private bool TryBuildEnhancementStage(

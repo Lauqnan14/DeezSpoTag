@@ -79,6 +79,58 @@ public sealed class AutoTagEnrichmentTagSelectionTest
         finally { Directory.Delete(directory, recursive: true); }
     }
 
+    [Fact]
+    public async System.Threading.Tasks.Task FolderUniformityOnlyRun_SkipsProviderTaggingStageEvenWhenGenreIntelligenceIsEnabled()
+    {
+        var directory = Path.Join(Path.GetTempPath(), "folder-only-stage-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(directory);
+        try
+        {
+            var serviceType = typeof(AutoTagService);
+            var service = (AutoTagService)RuntimeHelpers.GetUninitializedObject(serviceType);
+            void Set(string name, object value) => serviceType.GetField(name, BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(service, value);
+            Set("_runtimeConfigDir", directory);
+            Set("_logger", Microsoft.Extensions.Logging.Abstractions.NullLogger<AutoTagService>.Instance);
+            var job = new AutoTagJob
+            {
+                Id = "folder-only-stage-test",
+                RunIntent = "enhancement_only",
+                FolderUniformityRunMode = "library-wide",
+                SelectedEnhancementFeatures = ["folder-uniformity"]
+            };
+            var saves = new System.Collections.Concurrent.ConcurrentDictionary<string, DateTimeOffset>();
+            saves[job.Id] = DateTimeOffset.UtcNow;
+            Set("_lastJobFullSaveUtc", saves);
+            var metadata = new AutoTagMetadataService(null!, Microsoft.Extensions.Logging.Abstractions.NullLogger<AutoTagMetadataService>.Instance);
+            typeof(AutoTagMetadataService).GetField("_cachedJson", BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(metadata,
+                "[{\"id\":\"shazam\",\"supportedTags\":[\"title\",\"artist\",\"album\"],\"requiresAuth\":false},{\"id\":\"itunes\",\"supportedTags\":[\"title\",\"artist\",\"album\"],\"requiresAuth\":false}]");
+            typeof(AutoTagMetadataService).GetField("_cacheExpiresAt", BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(metadata, DateTimeOffset.UtcNow.AddHours(1));
+            Set("_metadataService", metadata);
+            var root = new JsonObject
+            {
+                ["platforms"] = new JsonArray("shazam", "itunes"),
+                ["tags"] = new JsonArray("title", "artist", "album"),
+                // ApplyFeatureSelection clears gap-fill tags for a folder-uniformity-only run.
+                ["gapFillTags"] = new JsonArray(),
+                ["genreIntelligence"] = new JsonObject { ["enabled"] = true },
+                ["enhancement"] = new JsonObject
+                {
+                    ["folderUniformity"] = new JsonObject { ["enabled"] = true, ["enforceFolderStructure"] = true },
+                    ["gapFilling"] = new JsonObject { ["enabled"] = false }
+                }
+            };
+            var path = Path.Join(directory, "config.json");
+            File.WriteAllText(path, root.ToJsonString());
+            var task = (System.Threading.Tasks.Task)serviceType.GetMethod(
+                "BuildStageConfigsAsync", BindingFlags.NonPublic | BindingFlags.Instance)!.Invoke(service, new object[] { job, path })!;
+            await task;
+            var result = (IEnumerable)task.GetType().GetProperty("Result")!.GetValue(task)!;
+            Assert.Empty(result.Cast<object>());
+            Assert.Contains(job.Logs, line => line.Contains("folder uniformity runs on its own", StringComparison.Ordinal));
+        }
+        finally { Directory.Delete(directory, recursive: true); }
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
