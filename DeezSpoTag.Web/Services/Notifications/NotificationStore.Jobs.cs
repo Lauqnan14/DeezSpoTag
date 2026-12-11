@@ -7,21 +7,85 @@ namespace DeezSpoTag.Web.Services.Notifications;
 public sealed partial class NotificationStore
 {
     /// <summary>Persists dispatch work before it is signalled to the in-process pump, so a crash
-    /// between enqueue and processing cannot drop a notification.</summary>
-    public Task<string> EnqueueJobAsync(string kind, string payloadJson, CancellationToken cancellationToken = default)
+    /// between enqueue and processing cannot drop a notification. When a deterministic id is
+    /// supplied (provider confirmations), enqueueing is idempotent: a live row with that id is
+    /// kept as the single pending confirmation, a dead-lettered row is revived, and concurrent
+    /// or repeated attempts from retries, restarts and other workers cannot create duplicates.
+    /// Once the job completes and its row is removed, the same id may be enqueued again.</summary>
+    public Task<string> EnqueueJobAsync(string kind, string payloadJson, CancellationToken cancellationToken = default,
+        DateTimeOffset? dueUtc = null, string? deterministicId = null)
+        => deterministicId is null
+            ? EnqueueJobCoreAsync(kind, payloadJson, Guid.NewGuid().ToString("N"), dueUtc, cancellationToken)
+            : WithTransactionAsync(async (connection, transaction) =>
+            {
+                var now = Format(_clock.GetUtcNow());
+                var due = Format(dueUtc ?? _clock.GetUtcNow());
+                string? existingStatus;
+                await using (var select = connection.CreateCommand())
+                {
+                    select.Transaction = transaction;
+                    select.CommandText = "SELECT status FROM notification_jobs WHERE id = @id LIMIT 1;";
+                    select.Parameters.AddWithValue("@id", deterministicId);
+                    existingStatus = await select.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) as string;
+                }
+
+                if (existingStatus == "dead")
+                {
+                    await using var revive = connection.CreateCommand();
+                    revive.Transaction = transaction;
+                    revive.CommandText = """
+                        UPDATE notification_jobs
+                        SET kind = @kind, payload_json = @payload, status = 'pending', attempts = 0,
+                            next_attempt_utc = @due, lease_owner = NULL, lease_until_utc = NULL,
+                            last_error = NULL, updated_utc = @now
+                        WHERE id = @id;
+                        """;
+                    revive.Parameters.AddWithValue("@id", deterministicId);
+                    revive.Parameters.AddWithValue("@kind", kind);
+                    revive.Parameters.AddWithValue("@payload", payloadJson);
+                    revive.Parameters.AddWithValue("@due", due);
+                    revive.Parameters.AddWithValue("@now", now);
+                    await revive.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+                    return deterministicId;
+                }
+
+                if (existingStatus is not null)
+                {
+                    return deterministicId;
+                }
+
+                await using var command = connection.CreateCommand();
+                command.Transaction = transaction;
+                command.CommandText = """
+                    INSERT OR IGNORE INTO notification_jobs(id, kind, payload_json, status, attempts, next_attempt_utc,
+                                                          lease_owner, lease_until_utc, last_error, created_utc, updated_utc)
+                    VALUES (@id, @kind, @payload, 'pending', 0, @due, NULL, NULL, NULL, @now, @now);
+                    """;
+                command.Parameters.AddWithValue("@id", deterministicId);
+                command.Parameters.AddWithValue("@kind", kind);
+                command.Parameters.AddWithValue("@payload", payloadJson);
+                command.Parameters.AddWithValue("@due", due);
+                command.Parameters.AddWithValue("@now", now);
+                // INSERT OR IGNORE makes a racing writer's row the single live confirmation.
+                await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+                return deterministicId;
+            }, cancellationToken);
+
+    private Task<string> EnqueueJobCoreAsync(string kind, string payloadJson, string id, DateTimeOffset? dueUtc,
+        CancellationToken cancellationToken)
         => WithConnectionAsync(async connection =>
         {
-            var id = Guid.NewGuid().ToString("N");
             var now = Format(_clock.GetUtcNow());
             await using var command = connection.CreateCommand();
             command.CommandText = """
                 INSERT INTO notification_jobs(id, kind, payload_json, status, attempts, next_attempt_utc,
                                               lease_owner, lease_until_utc, last_error, created_utc, updated_utc)
-                VALUES (@id, @kind, @payload, 'pending', 0, @now, NULL, NULL, NULL, @now, @now);
+                VALUES (@id, @kind, @payload, 'pending', 0, @due, NULL, NULL, NULL, @now, @now);
                 """;
             command.Parameters.AddWithValue("@id", id);
             command.Parameters.AddWithValue("@kind", kind);
             command.Parameters.AddWithValue("@payload", payloadJson);
+            command.Parameters.AddWithValue("@due", Format(dueUtc ?? _clock.GetUtcNow()));
             command.Parameters.AddWithValue("@now", now);
             await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
             return id;
@@ -130,6 +194,20 @@ public sealed partial class NotificationStore
 
         if (request is null)
             return null;
+
+        // Durable-application gate: a queued health alert whose public download session is no
+        // longer verified is dropped here, even if it was eligible when produced. Recovery
+        // requests reach this point only after their incident was resolved above, so dropping
+        // the request resolves silently instead of fabricating a recovery announcement.
+        // Verification-required and public API update notices bypass this gate by kind.
+        if (request.Kind is NotificationKinds.ProviderUnhealthy or NotificationKinds.ProviderRecovered)
+        {
+            var platform = request.Platform
+                ?? ParsePublicApiPlatform(request.DedupeKey)
+                ?? ParsePublicApiPlatform(work.ResolveKey);
+            if (!await IsPublicApiSessionEligibleAsync(platform, CancellationToken.None).ConfigureAwait(false))
+                return null;
+        }
 
         var preferences = await ReadPreferencesCoreAsync(connection, CancellationToken.None, transaction).ConfigureAwait(false);
         var channels = preferences.Resolve(request.Kind);

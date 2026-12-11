@@ -68,7 +68,7 @@ public sealed class PublicProviderResilienceTest
         Assert.Contains("PublicProviderStatusTimeout", controller, StringComparison.Ordinal);
         Assert.Contains("ResolveProviderStatusAsync(", controller, StringComparison.Ordinal);
         Assert.Contains("return (PublicApiDegradedStatus, 0);", controller, StringComparison.Ordinal);
-        Assert.Contains("await Task.WhenAll(qobuzTask, amazonTask, tidalTask);", controller, StringComparison.Ordinal);
+        Assert.Contains("await Task.WhenAll(qobuzTask, amazonTask, tidalTask, deezerTask);", controller, StringComparison.Ordinal);
     }
 
     [Fact]

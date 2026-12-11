@@ -26,10 +26,14 @@ public sealed class DeezerPublicProviderRegistry : PublicProviderRegistryBase<De
         ILogger<DeezerPublicProviderRegistry> logger,
         IHttpClientFactory httpClientFactory,
         INotificationSink? notifications = null,
-        PublicApiDefinitionCatalog? catalog = null)
+        PublicApiDefinitionCatalog? catalog = null,
+        TimeProvider? clock = null,
+        Func<string, CancellationToken, Task<bool>>? sessionEligibility = null,
+        Func<CancellationToken, Task<ProviderOutageTiming>>? alertTiming = null)
         : base(new PublicProviderRegistryOptions<DeezerPublicProvider>
         {
             Name = "Deezer",
+            PlatformSlug = "deezer",
             NotificationKind = "provider_unhealthy",
             RecoveryTitle = NotifyProviderRecoveredTitle,
             FileName = "deezer-public-providers.json",
@@ -57,12 +61,12 @@ public sealed class DeezerPublicProviderRegistry : PublicProviderRegistryBase<De
                 provider.ResponseTimeMs,
                 provider.CooldownUntil,
                 RequiresVerification: catalog?.Get("deezer").RequiresVerification ?? FindDefinition(provider.Id)?.RequiresVerification ?? false)
-        }, environment, dataProtectionProvider, logger, httpClientFactory, notifications)
+        }, environment, dataProtectionProvider, logger, httpClientFactory, notifications, clock, sessionEligibility, alertTiming)
     {
     }
 
     private static string NotifyProviderRecoveredTitle(PublicProviderState provider)
-        => $"Deezer provider {provider.DisplayName} is back online";
+        => $"Deezer provider {provider.DisplayName} is usable again";
 
     private static PublicProviderRegistryDefinition MapDefinition(PublicApiDefinition definition) => new()
     {

@@ -210,3 +210,6 @@ tests-js/artifacts/
 # Rebuildable Navidrome plugin binaries can embed local build paths.
 /navidrome plugin/deezspotag-metadata/plugin.wasm
 /navidrome plugin/deezspotag-metadata/*.ndp
+
+# Notification repair plan required for implementation handoff.
+!docs/notifications/2026-12-11-notification-repair-plan.md

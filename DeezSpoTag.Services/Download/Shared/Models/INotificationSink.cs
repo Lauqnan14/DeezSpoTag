@@ -31,6 +31,19 @@ public interface INotificationSink
         IReadOnlyList<string> signatures,
         CancellationToken cancellationToken = default)
         => ValueTask.CompletedTask;
+
+    /// <summary>
+    /// Schedules one bounded provider health confirmation for when a suspected outage has lasted
+    /// long enough to be announced, or when a recovery candidate has been stable long enough to
+    /// be confirmed. Implementations must coalesce duplicate schedules for the same
+    /// platform/provider/due. Hosts without a durable notification pump ignore this.
+    /// </summary>
+    ValueTask ScheduleProviderOutageConfirmationAsync(
+        string platform,
+        string providerId,
+        DateTimeOffset dueUtc,
+        CancellationToken cancellationToken = default)
+        => ValueTask.CompletedTask;
 }
 
 public sealed class NotificationPersistenceException()
@@ -65,6 +78,12 @@ public sealed record NotificationRaiseContext(string Kind, string Title, string 
     public string? EntityType { get; init; }
     public string? EntityId { get; init; }
     public string? Link { get; init; }
+
+    /// <summary>
+    /// Structured public API platform slug (amazon, tidal, qobuz, deezer) for provider health
+    /// alerts, so session-eligibility gating never has to infer identity from display text.
+    /// </summary>
+    public string? Platform { get; init; }
 }
 
 public sealed class NullNotificationSink : INotificationSink

@@ -18,10 +18,11 @@ public sealed class NotificationPreferenceWiringTest
             const start=source.indexOf("disconnectOpenWa?.addEventListener('click'");
             const handlerSource=source.slice(start,source.indexOf('\n    });',start)+8);
             let handler,confirmed=true,result='success',calls=0;
-            const toasts=[],dialogs=[],key={value:'typed-key',placeholder:'Saved — leave blank to keep'};
+            const toasts=[],dialogs=[],keyStatuses=[],key={value:'typed-key',placeholder:'Saved — leave blank to keep'};
             const base={value:'http://host:2785'},session={value:'session'},chat={value:'chat',placeholder:'Saved'};
             const button={disabled:false,addEventListener:(event,fn)=>handler=fn};
             const context={disconnectOpenWa:button,openWaApiKey:key,openWaBaseUrl:base,openWaSessionId:session,openWaChatId:chat,setOpenWaSessionVisible:()=>{},
+                setOpenWaApiKeyStatus:(status)=>keyStatuses.push(status),
                 window:{DeezSpoTag:{ui:{confirm:async(message,options)=>{dialogs.push(options);return confirmed;}}},
                     confirm:()=>{throw Error('Native confirmation must not be used');}},
                 document:{querySelector:()=>({getAttribute:()=> 'csrf-fixture'})},
@@ -37,6 +38,7 @@ public sealed class NotificationPreferenceWiringTest
                 result='network';await handler();assert.equal(key.value,'typed-key');assert.equal(button.disabled,false);assert.match(toasts.at(-1).message,/Connection lost/);
                 result='success';await handler();assert.equal(key.value,'');assert.equal(key.placeholder,'');assert.equal(button.disabled,true);assert.equal(toasts.at(-1).type,'success');
                 assert.equal(base.value,'');assert.equal(session.value,'');assert.equal(chat.value,'');assert.equal(chat.placeholder,'');
+                assert.deepEqual(keyStatuses,['missing']);
                 assert.equal(dialogs.at(-1).title,'Disconnect OpenWA');
             })().catch(error=>{console.error(error);process.exitCode=1});
             """;
@@ -65,7 +67,7 @@ public sealed class NotificationPreferenceWiringTest
             assert.match(source, /<input type="password" id="notificationOpenWaSessionId" autocomplete="off">/);
             const quietEnabled={checked:true},quietStart={value:'22:00'},quietEnd={value:'07:00'};
             const selectedProvider=()=> 'openwa',selectedAppriseMode=()=> 'universalCompatibility',collectNotificationEventRows=()=>({});
-            const retention={value:'30'},openWaBaseUrl={value:'http://fixture:2785'},openWaSessionId={value:'session'},openWaChatId={value:''},openWaApiKey={value:''};
+            const retention={value:'30'},openWaBaseUrl={value:'http://fixture:2785'},openWaSessionId={value:'session'},openWaChatId={value:''},openWaApiKey={value:''},outageGrace={value:'7'},recoveryStability={value:'3'};
             // The rendered form must not contain the removed setting at all.
             assert.doesNotMatch(source,/notificationPublicAppBaseUrl|publicAppBaseUrl/);
             const start=source.indexOf('function collectPreferences()');
@@ -73,10 +75,56 @@ public sealed class NotificationPreferenceWiringTest
             const payload=JSON.parse(collectPreferences());
             assert.deepEqual(payload.quietHours,{enabled:true,start:'22:00',end:'07:00'});
             assert.equal(payload.openWaApiKey,'');
+            assert.equal(payload.outageGraceMinutes,7);
+            assert.equal(payload.recoveryStabilityMinutes,3);
             // The collected browser request omits the setting even for OpenWA.
             assert.equal(Object.hasOwn(payload,'publicAppBaseUrl'),false);
             quietEnabled.checked=false;
             assert.equal(JSON.parse(collectPreferences()).quietHours.enabled,false);
+            """;
+        await RunNotificationNodeAsync(script);
+    }
+
+    [Fact]
+    public async System.Threading.Tasks.Task OpenWaCredentialStatusIsExplicitAndMaskIsDisplayOnly()
+    {
+        const string script = """
+            const assert=require('node:assert/strict'),fs=require('fs');
+            const source=fs.readFileSync('DeezSpoTag.Web/Views/Settings/Index.cshtml','utf8');
+            assert.doesNotMatch(source,/id="notificationOpenWaApiKeyStatus"/);
+            assert.match(source,/id="notificationReplaceOpenWaApiKey"/);
+            assert.doesNotMatch(source,/notificationOpenWaConnectionStatus|setOpenWaConnectionStatus|not delivery-tested/);
+            const openWaApiKey={value:'',dataset:{},readOnly:false,focus(){this.focused=true;}};
+            let replace;
+            const replaceOpenWaApiKey={hidden:false,textContent:'',addEventListener:(event,fn)=>replace=fn};
+            const start=source.indexOf('function setOpenWaApiKeyStatus(status)');
+            const end=source.indexOf('    if (!container)',start);
+            eval(source.slice(start,end));
+            setOpenWaApiKeyStatus('configured');
+            assert.equal(openWaApiKey.value,'••••••••••••');
+            assert.equal(openWaApiKey.readOnly,true);
+            assert.equal(replaceOpenWaApiKey.textContent,'Replace');
+            assert.equal(replaceOpenWaApiKey.hidden,false);
+            // Run the real browser serializer: the displayed mask must never become a key.
+            const quietEnabled={checked:false},quietStart={value:'21:00'},quietEnd={value:'08:00'},
+                retention={value:30},outageGrace={value:5},recoveryStability={value:2},
+                openWaBaseUrl={value:'http://fixture:2785'},openWaSessionId={value:'session'},openWaChatId={value:''};
+            const selectedProvider=()=> 'openwa',selectedAppriseMode=()=> 'universalCompatibility',
+                collectNotificationEventRows=()=>({});
+            const cStart=source.indexOf('function collectPreferences()');
+            const cEnd=source.indexOf('\n    }',cStart)+6;
+            eval(source.slice(cStart,cEnd));
+            assert.equal(JSON.parse(collectPreferences()).openWaApiKey,'');
+            replace();assert.equal(openWaApiKey.value,'');assert.equal(openWaApiKey.readOnly,false);
+            assert.equal(replaceOpenWaApiKey.textContent,'Cancel');
+            openWaApiKey.value='new-private-fixture';
+            assert.equal(JSON.parse(collectPreferences()).openWaApiKey,'new-private-fixture');
+            replace();assert.equal(openWaApiKey.value,'••••••••••••');assert.equal(openWaApiKey.readOnly,true);
+            assert.equal(JSON.parse(collectPreferences()).openWaApiKey,'');
+            setOpenWaApiKeyStatus('unreadable');assert.equal(openWaApiKey.value,'');
+            assert.equal(openWaApiKey.readOnly,false);assert.match(openWaApiKey.placeholder,/cannot be read/);
+            setOpenWaApiKeyStatus('missing');assert.equal(openWaApiKey.value,'');
+            assert.equal(openWaApiKey.readOnly,false);assert.equal(replaceOpenWaApiKey.hidden,true);
             """;
         await RunNotificationNodeAsync(script);
     }
@@ -303,7 +351,7 @@ public sealed class NotificationPreferenceWiringTest
             const source = fs.readFileSync('DeezSpoTag.Web/Views/Settings/Index.cshtml', 'utf8');
             const elements = new Map(), requests = [], toasts = [];
             const field = id => {
-                if (!elements.has(id)) elements.set(id, { value: '', type: 'password', handlers: {}, addEventListener(event, handler) { this.handlers[event] = handler; }, setAttribute(name, value) { this[name] = value; } });
+                if (!elements.has(id)) elements.set(id, { value: '', type: 'password', dataset: {}, handlers: {}, addEventListener(event, handler) { this.handlers[event] = handler; }, setAttribute(name, value) { this[name] = value; } });
                 return elements.get(id);
             };
             field('notificationProviderApprise').value = 'apprise';

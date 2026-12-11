@@ -66,6 +66,10 @@ public interface ITidalPublicProviderRegistry
     /// <summary>Authoritative persisted cooldown gate. Registries override this default.</summary>
     Task<bool> IsCoolingDownAsync(string providerId, CancellationToken cancellationToken)
         => Task.FromResult(false);
+
+    /// <summary>Re-enqueues any persisted confirmation whose durable job never landed. Registries override this default.</summary>
+    Task EnsurePendingConfirmationsAsync(CancellationToken cancellationToken)
+        => Task.CompletedTask;
 }
 
 public sealed record TidalPublicProviderDefinition(

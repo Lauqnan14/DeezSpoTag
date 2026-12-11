@@ -56,6 +56,31 @@ public sealed class PublicProviderState
     public string? FailureMessage { get; set; }
     public long? ResponseTimeMs { get; set; }
     public DateTimeOffset? CooldownUntil { get; set; }
+
+    // Sustained-outage evidence for notification tolerance. Nullable fields are omitted from
+    // existing registry files, and files written before this state existed simply start with
+    // no candidate; a historic outage is never treated as newly observed failures.
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public DateTimeOffset? OutageFirstFailureAt { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public DateTimeOffset? OutageLastFailureAt { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? OutageFailureObservations { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public DateTimeOffset? OutageAnnouncedAt { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public DateTimeOffset? RecoveryCandidateAt { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public DateTimeOffset? OutageConfirmationDueAt { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public DateTimeOffset? RecoveryConfirmationDueAt { get; set; }
+}
+
+/// <summary>How long a provider outage must persist, and a recovery must stay stable, before
+/// either is announced. Produced from notification preferences by the host.</summary>
+public readonly record struct ProviderOutageTiming(TimeSpan OutageGrace, TimeSpan RecoveryStability)
+{
+    public static ProviderOutageTiming Default { get; } = new(TimeSpan.FromMinutes(5), TimeSpan.FromMinutes(2));
 }
 
 /// <summary>Everything that differs between the Amazon, Tidal, and Qobuz registries.</summary>
@@ -70,6 +95,9 @@ public sealed class PublicProviderRegistryOptions<TProvider>
 
     /// <summary>When set, definitions are resolved from here on every load (runtime-updatable definitions); otherwise <see cref="Definitions"/> is used.</summary>
     public Func<IReadOnlyList<PublicProviderRegistryDefinition>>? ResolveDefinitions { get; init; }
+
+    /// <summary>Structured platform slug used for session-eligibility checks. Defaults to the lowercased name.</summary>
+    public string? PlatformSlug { get; init; }
 
     /// <summary>Maps persisted state to the provider-specific public record.</summary>
     public required Func<PublicProviderState, TProvider> ToPublicProvider { get; init; }
@@ -112,6 +140,9 @@ public class PublicProviderRegistryBase<TProvider> where TProvider : class
     private readonly ILogger _logger;
     private readonly INotificationSink _notifications;
     private readonly PublicProviderRegistryOptions<TProvider> _options;
+    private readonly TimeProvider _clock;
+    private readonly Func<string, CancellationToken, Task<bool>>? _sessionEligibility;
+    private readonly Func<CancellationToken, Task<ProviderOutageTiming>>? _alertTiming;
 
     protected PublicProviderRegistryBase(
         PublicProviderRegistryOptions<TProvider> options,
@@ -119,15 +150,27 @@ public class PublicProviderRegistryBase<TProvider> where TProvider : class
         IDataProtectionProvider dataProtectionProvider,
         ILogger logger,
         IHttpClientFactory httpClientFactory,
-        INotificationSink? notifications = null)
+        INotificationSink? notifications = null,
+        TimeProvider? clock = null,
+        Func<string, CancellationToken, Task<bool>>? sessionEligibility = null,
+        Func<CancellationToken, Task<ProviderOutageTiming>>? alertTiming = null)
     {
         _options = options;
         _logger = logger;
         _httpClientFactory = httpClientFactory;
         _notifications = notifications ?? NullNotificationSink.Instance;
+        _clock = clock ?? TimeProvider.System;
+        _sessionEligibility = sessionEligibility;
+        _alertTiming = alertTiming;
         _store = new ProtectedCredentialFileStore(dataProtectionProvider, options.ProtectionPurpose);
         _path = Path.Join(AppDataPaths.GetDataRoot(environment), "autotag", options.FileName);
     }
+
+    private string PlatformSlug => _options.PlatformSlug ?? _options.Name.ToLowerInvariant();
+
+    private enum ProviderObservation { Failure, Success, Unknown }
+
+    private enum ProviderAlertAction { None, RaiseUnhealthy, ResolveRecovered }
 
     public async Task<IReadOnlyList<TProvider>> GetProvidersAsync(CancellationToken cancellationToken)
     {
@@ -152,6 +195,9 @@ public class PublicProviderRegistryBase<TProvider> where TProvider : class
             var provider = state.Providers.FirstOrDefault(item => string.Equals(item.Id, providerId, StringComparison.OrdinalIgnoreCase));
             if (provider is null) return null;
             provider.Enabled = enabled;
+            // Toggling resets any unannounced outage candidate; an already-announced incident
+            // stays open in the notification store until a stable recovery resolves it.
+            ResetOutageCandidate(provider);
             if (!enabled)
             {
                 provider.Status = DisabledStatus;
@@ -179,6 +225,52 @@ public class PublicProviderRegistryBase<TProvider> where TProvider : class
         return await GetProvidersAsync(cancellationToken);
     }
 
+    /// <summary>
+    /// Re-drives confirmations whose due marker was persisted but whose durable job never
+    /// landed (a crash or failed enqueue between saving provider state and enqueueing the
+    /// confirmation), or whose job was consumed without producing a usable observation.
+    /// The persisted due markers are the recovery record: this method only reads them, and
+    /// the notification store deduplicates the resulting confirmation jobs, so calling it
+    /// on startup, periodically and from concurrent workers is safe. A provider that is
+    /// disabled or no longer eligible has its candidate reset here instead of being
+    /// scheduled, mirroring a fresh ineligible observation.
+    /// </summary>
+    public async Task EnsurePendingConfirmationsAsync(CancellationToken cancellationToken)
+    {
+        var pending = new List<(string ProviderId, DateTimeOffset DueUtc)>();
+        await _gate.WaitAsync(cancellationToken);
+        try
+        {
+            var state = await LoadNoLockAsync(cancellationToken);
+            var changed = false;
+            foreach (var provider in state.Providers)
+            {
+                var due = provider.OutageConfirmationDueAt ?? provider.RecoveryConfirmationDueAt;
+                if (due is null) continue;
+                if (!provider.Enabled || !await IsSessionEligibleAsync(provider, cancellationToken))
+                {
+                    ResetOutageCandidate(provider);
+                    changed = true;
+                    continue;
+                }
+                pending.Add((provider.Id, due.Value));
+            }
+            if (changed)
+            {
+                await SaveNoLockAsync(state, cancellationToken);
+            }
+        }
+        finally
+        {
+            _gate.Release();
+        }
+
+        foreach (var (providerId, dueUtc) in pending)
+        {
+            await ScheduleConfirmationAsync(providerId, dueUtc);
+        }
+    }
+
     public Task RecordSuccessAsync(string providerId, long responseTimeMs, CancellationToken cancellationToken)
         => UpdateDownloadOutcomeAsync(providerId, null, null, cancellationToken);
 
@@ -198,7 +290,7 @@ public class PublicProviderRegistryBase<TProvider> where TProvider : class
         try
         {
             var provider = FindProvider(await LoadNoLockAsync(cancellationToken), providerId);
-            return provider?.CooldownUntil > DateTimeOffset.UtcNow;
+            return provider?.CooldownUntil > _clock.GetUtcNow();
         }
         finally
         {
@@ -221,8 +313,10 @@ public class PublicProviderRegistryBase<TProvider> where TProvider : class
         DateTimeOffset? cooldownUntil,
         CancellationToken cancellationToken)
     {
+        var timing = await ResolveTimingAsync(cancellationToken);
         PublicProviderState? notificationProvider = null;
-        var stillCooling = false;
+        var action = ProviderAlertAction.None;
+        DateTimeOffset? scheduleConfirmationDue = null;
         Task previousNotification = Task.CompletedTask;
         TaskCompletionSource? notificationCompleted = null;
         await _gate.WaitAsync(cancellationToken);
@@ -231,7 +325,7 @@ public class PublicProviderRegistryBase<TProvider> where TProvider : class
             var state = await LoadNoLockAsync(cancellationToken);
             var provider = FindProvider(state, providerId);
             if (provider is null) return;
-            var now = DateTimeOffset.UtcNow;
+            var now = _clock.GetUtcNow();
             var active = provider.CooldownUntil > now ? provider.CooldownUntil : null;
             provider.FailureCategory = category;
             provider.FailureMessage = ResolveFailureMessage(category);
@@ -243,8 +337,13 @@ public class PublicProviderRegistryBase<TProvider> where TProvider : class
             {
                 provider.LastSuccessAt = now;
             }
+            var cooling = provider.CooldownUntil > now;
+            var eligible = await IsSessionEligibleAsync(provider, cancellationToken);
+            var observation = string.IsNullOrWhiteSpace(category)
+                ? (cooling ? ProviderObservation.Unknown : ProviderObservation.Success)
+                : ProviderObservation.Failure;
+            (action, scheduleConfirmationDue) = ApplyObservation(provider, observation, now, timing, eligible, announceGate: cooling);
             await SaveNoLockAsync(state, cancellationToken);
-            stillCooling = provider.CooldownUntil > now;
             notificationProvider = provider;
             previousNotification = _notificationTail;
             notificationCompleted = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -261,10 +360,12 @@ public class PublicProviderRegistryBase<TProvider> where TProvider : class
             try
             {
                 await previousNotification;
-                if (string.IsNullOrWhiteSpace(category))
-                    await NotifyProviderRecovered(notificationProvider, ProviderHealthStatus.Online, stillCooling);
-                else
-                    await NotifyProviderUnhealthy(notificationProvider, requireCooldown: true);
+                if (action == ProviderAlertAction.RaiseUnhealthy)
+                    await NotifyProviderUnhealthy(notificationProvider, _clock.GetUtcNow());
+                else if (action == ProviderAlertAction.ResolveRecovered)
+                    await NotifyProviderRecovered(notificationProvider);
+                if (scheduleConfirmationDue is { } due)
+                    await ScheduleConfirmationAsync(notificationProvider.Id, due);
             }
             finally { notificationCompleted!.TrySetResult(); }
         }
@@ -279,8 +380,10 @@ public class PublicProviderRegistryBase<TProvider> where TProvider : class
         bool preserveActiveCooldown,
         CancellationToken cancellationToken)
     {
+        var timing = await ResolveTimingAsync(cancellationToken);
         PublicProviderState? notificationProvider = null;
-        var activeCooldown = false;
+        var action = ProviderAlertAction.None;
+        DateTimeOffset? scheduleConfirmationDue = null;
         Task previousNotification = Task.CompletedTask;
         TaskCompletionSource? notificationCompleted = null;
         await _gate.WaitAsync(cancellationToken);
@@ -289,8 +392,8 @@ public class PublicProviderRegistryBase<TProvider> where TProvider : class
             var state = await LoadNoLockAsync(cancellationToken);
             var provider = FindProvider(state, providerId);
             if (provider is null) return;
-            var now = DateTimeOffset.UtcNow;
-            activeCooldown = preserveActiveCooldown
+            var now = _clock.GetUtcNow();
+            var activeCooldown = preserveActiveCooldown
                 && provider.CooldownUntil.HasValue
                 && provider.CooldownUntil.Value > now;
             provider.Status = provider.Enabled ? status : DisabledStatus;
@@ -300,6 +403,15 @@ public class PublicProviderRegistryBase<TProvider> where TProvider : class
             provider.FailureMessage = activeCooldown ? provider.FailureMessage : ResolveFailureMessage(category);
             provider.ResponseTimeMs = Math.Max(0, responseTimeMs);
             provider.CooldownUntil = activeCooldown ? provider.CooldownUntil : cooldownUntil;
+            var eligible = await IsSessionEligibleAsync(provider, cancellationToken);
+            var isOnline = string.Equals(status, ProviderHealthStatus.Online, StringComparison.OrdinalIgnoreCase);
+            var isFailureStatus = !isOnline
+                && !string.Equals(status, DisabledStatus, StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(status, UnknownStatus, StringComparison.OrdinalIgnoreCase);
+            var observation = isOnline
+                ? (activeCooldown ? ProviderObservation.Unknown : ProviderObservation.Success)
+                : isFailureStatus ? ProviderObservation.Failure : ProviderObservation.Unknown;
+            (action, scheduleConfirmationDue) = ApplyObservation(provider, observation, now, timing, eligible, announceGate: isFailureStatus);
             await SaveNoLockAsync(state, cancellationToken);
             notificationProvider = provider;
             previousNotification = _notificationTail;
@@ -315,8 +427,12 @@ public class PublicProviderRegistryBase<TProvider> where TProvider : class
             try
             {
                 await previousNotification;
-                await NotifyProviderRecovered(notificationProvider, status, activeCooldown);
-                await NotifyProviderUnhealthy(notificationProvider, requireCooldown: false);
+                if (action == ProviderAlertAction.RaiseUnhealthy)
+                    await NotifyProviderUnhealthy(notificationProvider, _clock.GetUtcNow());
+                else if (action == ProviderAlertAction.ResolveRecovered)
+                    await NotifyProviderRecovered(notificationProvider);
+                if (scheduleConfirmationDue is { } due)
+                    await ScheduleConfirmationAsync(notificationProvider.Id, due);
             }
             finally { notificationCompleted!.TrySetResult(); }
         }
@@ -332,9 +448,168 @@ public class PublicProviderRegistryBase<TProvider> where TProvider : class
                 || string.Equals(item.HealthEndpoint, normalized, StringComparison.OrdinalIgnoreCase))));
     }
 
-    private async ValueTask NotifyProviderRecovered(PublicProviderState provider, string status, bool activeCooldown)
+    /// <summary>
+    /// The sustained-outage state machine. One incident stays open through flapping until a
+    /// stable recovery; repeated observations update evidence, never the announcement count.
+    /// Eligibility and announcement gates are evaluated by the caller at observation time, and
+    /// again downstream at job application and immediately before sending.
+    /// </summary>
+    private (ProviderAlertAction Action, DateTimeOffset? ScheduleConfirmationDue) ApplyObservation(
+        PublicProviderState provider,
+        ProviderObservation observation,
+        DateTimeOffset now,
+        ProviderOutageTiming timing,
+        bool eligible,
+        bool announceGate)
     {
-        if (!provider.Enabled || activeCooldown || !string.Equals(status, ProviderHealthStatus.Online, StringComparison.OrdinalIgnoreCase))
+        if (!provider.Enabled || !eligible)
+        {
+            // A disabled provider, a switch away from the public session, or an unverified
+            // session resets an unannounced candidate. An announced incident stays announced;
+            // its recovery is simply not fabricated while ineligible.
+            ResetOutageCandidate(provider);
+            return (ProviderAlertAction.None, null);
+        }
+
+        switch (observation)
+        {
+            case ProviderObservation.Unknown:
+                // Unknown health cannot start or mature an outage, and cannot confirm a
+                // recovery: only affirmative usable evidence can do either.
+                provider.RecoveryCandidateAt = null;
+                provider.RecoveryConfirmationDueAt = null;
+                return (ProviderAlertAction.None, null);
+
+            case ProviderObservation.Success:
+                if (provider.OutageAnnouncedAt is null)
+                {
+                    ResetOutageCandidate(provider);
+                    return (ProviderAlertAction.None, null);
+                }
+                provider.RecoveryCandidateAt ??= now;
+                if (now - provider.RecoveryCandidateAt.Value < timing.RecoveryStability)
+                {
+                    // Schedule the durable confirmation probe for the end of the stability
+                    // period instead of waiting for another download or Settings visit.
+                    // The marker persists with the candidate; the job probe re-enters this
+                    // state machine, so a failure, loss of eligibility or a disable that
+                    // lands first invalidates the pending recovery just like a fresh
+                    // observation would.
+                    if (timing.RecoveryStability > TimeSpan.Zero && provider.RecoveryConfirmationDueAt is null)
+                    {
+                        provider.RecoveryConfirmationDueAt = provider.RecoveryCandidateAt.Value + timing.RecoveryStability;
+                        return (ProviderAlertAction.None, provider.RecoveryConfirmationDueAt);
+                    }
+                    break;
+                }
+                ResetOutageCandidate(provider);
+                provider.OutageAnnouncedAt = null;
+                provider.OutageFirstFailureAt = null;
+                provider.OutageLastFailureAt = null;
+                return (ProviderAlertAction.ResolveRecovered, null);
+
+            case ProviderObservation.Failure:
+                provider.RecoveryCandidateAt = null;
+                provider.RecoveryConfirmationDueAt = null;
+                provider.OutageLastFailureAt = now;
+                if (provider.OutageAnnouncedAt is not null) break;
+                if (provider.OutageFirstFailureAt is null)
+                {
+                    provider.OutageFirstFailureAt = now;
+                    provider.OutageFailureObservations = 1;
+                }
+                else
+                {
+                    provider.OutageFailureObservations = (provider.OutageFailureObservations ?? 1) + 1;
+                }
+                var mature = provider.OutageFailureObservations >= 2
+                    && now - provider.OutageFirstFailureAt.Value >= timing.OutageGrace;
+                if (mature && announceGate)
+                {
+                    provider.OutageAnnouncedAt = now;
+                    provider.OutageConfirmationDueAt = null;
+                    return (ProviderAlertAction.RaiseUnhealthy, null);
+                }
+                if (timing.OutageGrace > TimeSpan.Zero && provider.OutageConfirmationDueAt is null)
+                {
+                    provider.OutageConfirmationDueAt = now + timing.OutageGrace;
+                    return (ProviderAlertAction.None, provider.OutageConfirmationDueAt);
+                }
+                break;
+        }
+
+        return (ProviderAlertAction.None, null);
+    }
+
+    private static void ResetOutageCandidate(PublicProviderState provider)
+    {
+        provider.OutageFirstFailureAt = null;
+        provider.OutageLastFailureAt = null;
+        provider.OutageFailureObservations = null;
+        provider.RecoveryCandidateAt = null;
+        provider.OutageConfirmationDueAt = null;
+        provider.RecoveryConfirmationDueAt = null;
+    }
+
+    /// <summary>
+    /// Eligibility requires this public source to be enabled and to actually use a verified
+    /// session. Definitions without a verification requirement keep their non-session contract.
+    /// The peek never initiates verification or refresh work.
+    /// </summary>
+    private async Task<bool> IsSessionEligibleAsync(PublicProviderState provider, CancellationToken cancellationToken)
+    {
+        if (!provider.Enabled) return false;
+        var definition = EffectiveDefinitions.FirstOrDefault(candidate =>
+            string.Equals(candidate.Id, provider.Id, StringComparison.OrdinalIgnoreCase));
+        if (definition is not { RequiresVerification: true } || _sessionEligibility is null)
+            return true;
+        try
+        {
+            return await _sessionEligibility(PlatformSlug, cancellationToken);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogDebug(ex, "{Name} public session eligibility peek failed for {ProviderId}.", _options.Name, provider.Id);
+            return false;
+        }
+    }
+
+    private async Task<ProviderOutageTiming> ResolveTimingAsync(CancellationToken cancellationToken)
+    {
+        if (_alertTiming is null) return ProviderOutageTiming.Default;
+        try
+        {
+            var timing = await _alertTiming(cancellationToken);
+            return new(
+                timing.OutageGrace < TimeSpan.Zero ? TimeSpan.Zero : timing.OutageGrace,
+                timing.RecoveryStability < TimeSpan.Zero ? TimeSpan.Zero : timing.RecoveryStability);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogDebug(ex, "Provider alert timing lookup failed; using defaults.");
+            return ProviderOutageTiming.Default;
+        }
+    }
+
+    private async Task ScheduleConfirmationAsync(string providerId, DateTimeOffset dueUtc)
+    {
+        try
+        {
+            await _notifications.ScheduleProviderOutageConfirmationAsync(PlatformSlug, providerId, dueUtc);
+        }
+        catch (NotificationPersistenceException)
+        {
+            // The due marker stays in the persisted provider state, so
+            // EnsurePendingConfirmationsAsync (invoked on startup and periodically by the
+            // notification dispatcher) retries the enqueue until it lands. The warning is
+            // diagnostic only; it is never the recovery mechanism.
+            _logger.LogWarning("Could not persist the provider confirmation for {ProviderId}; it will be retried from the persisted due marker.", providerId);
+        }
+    }
+
+    private async ValueTask NotifyProviderRecovered(PublicProviderState provider)
+    {
+        if (!provider.Enabled)
         {
             return;
         }
@@ -342,35 +617,32 @@ public class PublicProviderRegistryBase<TProvider> where TProvider : class
             NotificationKey(provider.Id),
             manuallyResolved: false,
             _options.RecoveryTitle(provider),
-            "Downloads can use it again. No action was needed.");
+            "Downloads can use it again after stable, verified checks. No action was needed.");
     }
 
-    private async ValueTask NotifyProviderUnhealthy(PublicProviderState provider, bool requireCooldown)
+    private async ValueTask NotifyProviderUnhealthy(PublicProviderState provider, DateTimeOffset now)
     {
-        var onCooldown = provider.CooldownUntil.HasValue && provider.CooldownUntil.Value > DateTimeOffset.UtcNow;
-        if (!provider.Enabled || (requireCooldown ? !onCooldown
-            : string.Equals(provider.Status, ProviderHealthStatus.Online, StringComparison.OrdinalIgnoreCase)
-              || string.Equals(provider.Status, DisabledStatus, StringComparison.OrdinalIgnoreCase)
-              || string.Equals(provider.Status, UnknownStatus, StringComparison.OrdinalIgnoreCase)))
+        if (!provider.Enabled)
         {
             return;
         }
         await _notifications.TryRaiseAsync(new NotificationRaiseContext(
             _options.NotificationKind,
             $"{_options.Name} provider {provider.DisplayName} is unavailable",
-            $"{ResolveFailureMessage(provider.FailureCategory)}{BuildProviderUnhealthyDetail(provider)}")
+            $"{ResolveFailureMessage(provider.FailureCategory)}{BuildProviderUnhealthyDetail(provider, now)}")
         {
             Severity = "Warning",
             DedupeKey = NotificationKey(provider.Id),
             EntityType = "provider",
-            EntityId = provider.Id
+            EntityId = provider.Id,
+            Platform = PlatformSlug
         }, _logger);
     }
 
     private string NotificationKey(string providerId) => $"{_options.NotificationKind}:{_options.Name.ToLowerInvariant()}:{providerId}";
 
-    private static string BuildProviderUnhealthyDetail(PublicProviderState provider)
-        => provider.CooldownUntil is { } until && until > DateTimeOffset.UtcNow
+    private string BuildProviderUnhealthyDetail(PublicProviderState provider, DateTimeOffset now)
+        => provider.CooldownUntil is { } until && until > now
             ? $" Downloads route around it until {until.ToUniversalTime():HH:mm:ss} UTC."
             : " Downloads will route around it until it recovers.";
 

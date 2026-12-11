@@ -354,6 +354,141 @@ public sealed class GroupedNotificationDeliveryTest : IDisposable
         Assert.Empty((await store.GetDeliveryStatusAsync()).Items);
     }
 
+    [Fact]
+    public async Task HealthAlertsAreGatedByVerifiedSessionAtJobApplicationButVerificationRequiredBypasses()
+    {
+        var clock = new SettableClock(QuietLocalInstant("2026-12-03T12:00:00"));
+        var eligible = false;
+        var store = new NotificationStore(new StubEnvironment(_root), NullLogger<NotificationStore>.Instance,
+            clock: clock, publicApiSessionEligibility: (_, _) => Task.FromResult(eligible));
+        await store.SavePreferencesAsync(NotificationPreferences.CreateDefault());
+
+        Assert.Null(await store.ApplyWorkAsync(new(new NotificationRequest(
+            NotificationKinds.ProviderUnhealthy, "Amazon provider offline", "Provider is unavailable.",
+            NotificationSeverity.Warning, "provider_unhealthy:amazon:zarz-amzn", "provider", "zarz-amzn",
+            Platform: "amazon"), null, false, null)));
+        Assert.Empty(await store.GetAsync());
+
+        Assert.NotNull(await store.ApplyWorkAsync(new(new NotificationRequest(
+            NotificationKinds.VerificationRequired, "Amazon public API needs verification", "Verify the session.",
+            NotificationSeverity.ActionRequired, "verification_required:amazon", "platform", "amazon"), null, false, null)));
+        Assert.Equal(NotificationKinds.VerificationRequired, Assert.Single(await store.GetAsync()).Kind);
+
+        eligible = true;
+        Assert.NotNull(await store.ApplyWorkAsync(new(new NotificationRequest(
+            NotificationKinds.ProviderUnhealthy, "Tidal provider offline", "Provider is unavailable.",
+            NotificationSeverity.Warning, "provider_unhealthy:tidal:zarz-tidal", "provider", "zarz-tidal",
+            Platform: "tidal"), null, false, null)));
+    }
+
+    [Fact]
+    public async Task GeneratedSummaryRevalidationExcludesProvidersWhoseSessionExpired()
+    {
+        var clock = new SettableClock(QuietLocalInstant("2026-12-03T12:00:00"));
+        var eligible = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "amazon", "qobuz" };
+        var store = new NotificationStore(new StubEnvironment(_root), NullLogger<NotificationStore>.Instance,
+            clock: clock,
+            publicApiSessionEligibility: (slug, _) => Task.FromResult(eligible.Contains(slug)));
+        var prefs = NotificationPreferences.CreateDefault();
+        prefs.WebhookUrl = "http://192.168.1.10/outbox";
+        prefs.QuietHours.Enabled = false;
+        prefs.Events[NotificationKinds.ProviderUnhealthy].Webhook = true;
+        await store.SavePreferencesAsync(prefs);
+
+        foreach (var (platform, providerId) in new[] { ("amazon", "zarz-amzn"), ("qobuz", "zarz-qbz") })
+        {
+            Assert.NotNull(await store.ApplyWorkAsync(new(new NotificationRequest(
+                NotificationKinds.ProviderUnhealthy, $"{platform} provider offline", $"{platform} fixture body",
+                NotificationSeverity.Warning, $"provider_unhealthy:{platform}:{providerId}", "provider", providerId,
+                Platform: platform), null, false, null)));
+        }
+        clock.Advance(TimeSpan.FromSeconds(60));
+        await ApplyNextApiSummaryAsync(store);
+
+        eligible.Remove("amazon");
+        var row = Assert.Single(await store.ClaimDeliveriesAsync(1, NotificationStore.DeliveryLease, "worker"));
+        var result = await store.RevalidateGeneratedSummaryAsync(row, "worker");
+        Assert.False(result.Cancelled);
+        Assert.NotNull(result.PayloadJson);
+        Assert.Contains("qobuz fixture body", result.PayloadJson!, StringComparison.Ordinal);
+        Assert.DoesNotContain("amazon fixture body", result.PayloadJson!, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task PrivateDownloadModeSuppressesHealthAlertsAtJobApplicationWhileVerificationAndUnrelatedBypass()
+    {
+        var clock = new SettableClock(QuietLocalInstant("2026-12-03T12:00:00"));
+        // Deezer is selected, but the saved private login is the download route, and the
+        // public session is still verified. Health alerts for every public source must be
+        // suppressed at durable job application; verification-required and unrelated kinds
+        // keep their existing behaviour.
+        var eligibility = new PublicApiNotificationEligibility(
+            peekUsableSession: (_, _) => Task.FromResult(true),
+            selectedSourceSlugs: () => ["deezer"],
+            hasPrivateDeezerLogin: _ => Task.FromResult(true));
+        var store = new NotificationStore(new StubEnvironment(_root), NullLogger<NotificationStore>.Instance,
+            clock: clock, publicApiSessionEligibility: eligibility.IsEligibleAsync);
+        await store.SavePreferencesAsync(NotificationPreferences.CreateDefault());
+
+        Assert.Null(await store.ApplyWorkAsync(new(new NotificationRequest(
+            NotificationKinds.ProviderUnhealthy, "Deezer provider offline", "Provider is unavailable.",
+            NotificationSeverity.Warning, "provider_unhealthy:deezer:zarz-dzr", "provider", "zarz-dzr",
+            Platform: "deezer"), null, false, null)));
+        Assert.Null(await store.ApplyWorkAsync(new(new NotificationRequest(
+            NotificationKinds.ProviderRecovered, "Deezer provider recovered", "Online",
+            NotificationSeverity.Info, "provider_unhealthy:deezer:zarz-dzr:recovered", "provider", "zarz-dzr",
+            Platform: "deezer"), null, false, null)));
+        Assert.Empty(await store.GetAsync());
+
+        Assert.NotNull(await store.ApplyWorkAsync(new(new NotificationRequest(
+            NotificationKinds.VerificationRequired, "Deezer public API needs verification", "Verify the session.",
+            NotificationSeverity.ActionRequired, "verification_required:deezer", "platform", "deezer"), null, false, null)));
+        Assert.NotNull(await store.ApplyWorkAsync(new(new NotificationRequest(
+            NotificationKinds.DownloadFailed, "Download failed", "Track unavailable",
+            NotificationSeverity.Warning, "download_failed:private-mode-fixture", "track", "one"), null, false, null)));
+    }
+
+    [Fact]
+    public async Task IndividualHealthAlertExpiresBeforeSendingIsCancelledAtPreSendGateButVerificationStillSends()
+    {
+        var clock = new SettableClock(QuietLocalInstant("2026-12-03T12:00:00"));
+        var selected = new List<string> { "amazon" };
+        var eligibility = new PublicApiNotificationEligibility(
+            peekUsableSession: (_, _) => Task.FromResult(true),
+            selectedSourceSlugs: () => selected.ToArray());
+        var store = new NotificationStore(new StubEnvironment(_root), NullLogger<NotificationStore>.Instance,
+            clock: clock, publicApiSessionEligibility: eligibility.IsEligibleAsync);
+        var prefs = NotificationPreferences.CreateDefault();
+        prefs.WebhookUrl = "http://192.168.1.10/outbox";
+        prefs.QuietHours.Enabled = false;
+        prefs.Events[NotificationKinds.ProviderUnhealthy].Webhook = true;
+        prefs.Events[NotificationKinds.VerificationRequired].Webhook = true;
+        await store.SavePreferencesAsync(prefs);
+
+        var unhealthy = await store.AddOrCoalesceAsync(new NotificationRequest(
+            NotificationKinds.ProviderUnhealthy, "Amazon provider offline", "Provider is unavailable.",
+            NotificationSeverity.Warning, "provider_unhealthy:amazon:zarz-amzn", "provider", "zarz-amzn",
+            Platform: "amazon"), 30, webhookRequested: true);
+        var healthRow = Assert.Single(await store.ClaimDeliveriesAsync(1, NotificationStore.DeliveryLease, "worker"));
+        Assert.Equal(unhealthy.Entry.Id, healthRow.EntryId);
+
+        // The selected mode changes after the alert was queued but before it is sent.
+        selected.Clear();
+        Assert.False(await store.RecordSendStartedAsync(
+            healthRow.Id, "worker", clock.GetUtcNow(), markStarted: false));
+        Assert.Equal("cancelled",
+            Assert.Single((await store.GetDeliveryStatusAsync()).Items, item => item.Id == healthRow.Id).Status);
+
+        var verification = await store.AddOrCoalesceAsync(new NotificationRequest(
+            NotificationKinds.VerificationRequired, "Amazon public API needs verification", "Verify the session.",
+            NotificationSeverity.ActionRequired, "verification_required:amazon", "platform", "amazon"), 30, webhookRequested: true);
+        var verificationRow = Assert.Single(
+            await store.ClaimDeliveriesAsync(1, NotificationStore.DeliveryLease, "worker"),
+            row => row.EntryId == verification.Entry.Id);
+        Assert.True(await store.RecordSendStartedAsync(
+            verificationRow.Id, "worker", clock.GetUtcNow(), markStarted: false));
+    }
+
     private static async Task ApplyNextApiSummaryAsync(NotificationStore store)
     {
         var job = Assert.Single(await store.ClaimJobsAsync(1, NotificationStore.JobLease, "summary"));
@@ -849,7 +984,7 @@ public sealed class GroupedNotificationDeliveryTest : IDisposable
         Assert.True(end > start);
         using var document = JsonDocument.Parse(guide[start..end]);
         var records = document.RootElement.EnumerateArray().ToArray();
-        Assert.Equal(12, records.Length);
+        Assert.Equal(13, records.Length);
 
         var expectedNames = NotificationKinds.All
             .Select(NotificationTransportAdapter.ResolveOpenWaTemplateName)

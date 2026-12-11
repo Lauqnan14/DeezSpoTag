@@ -242,6 +242,98 @@ public sealed class NotificationApiContractTest : IDisposable
         Assert.Equal("private-key", _store.ReadOpenWaApiKey(preferences.ProtectedOpenWaApiKey!));
     }
 
+    [Fact]
+    public async Task PreferencesReportOpenWaCredentialStatusWithoutExposingTheKey()
+    {
+        var fresh = System.Text.Json.JsonSerializer.Serialize(
+            Assert.IsType<OkObjectResult>(await _controller.GetPreferences()).Value);
+        Assert.Contains("\"openWaApiKeyStatus\":\"missing\"", fresh, StringComparison.Ordinal);
+        Assert.Contains("\"openWaConfigured\":false", fresh, StringComparison.Ordinal);
+        Assert.Contains("\"hasOpenWaApiKey\":false", fresh, StringComparison.Ordinal);
+
+        Assert.IsType<OkObjectResult>(await _controller.SavePreferences(
+            new(null, null, "openwa", null, null, "http://192.168.1.10:2785", "session-a", "chat-a", "private-key")));
+        var configured = System.Text.Json.JsonSerializer.Serialize(
+            Assert.IsType<OkObjectResult>(await _controller.GetPreferences()).Value);
+        Assert.Contains("\"openWaApiKeyStatus\":\"configured\"", configured, StringComparison.Ordinal);
+        Assert.Contains("\"openWaConfigured\":true", configured, StringComparison.Ordinal);
+        Assert.Contains("\"hasOpenWaApiKey\":true", configured, StringComparison.Ordinal);
+        Assert.DoesNotContain("private-key", configured, StringComparison.Ordinal);
+
+        var preferences = await _store.LoadPreferencesAsync();
+        preferences.ProtectedOpenWaApiKey = "unreadable-blob";
+        await _store.SavePreferencesAsync(preferences);
+        var unreadable = System.Text.Json.JsonSerializer.Serialize(
+            Assert.IsType<OkObjectResult>(await _controller.GetPreferences()).Value);
+        Assert.Contains("\"openWaApiKeyStatus\":\"unreadable\"", unreadable, StringComparison.Ordinal);
+        Assert.Contains("\"openWaConfigured\":false", unreadable, StringComparison.Ordinal);
+        Assert.Contains("\"hasOpenWaApiKey\":false", unreadable, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task PartialOpenWaSaveNamesMissingFieldsAndPreservesSavedPreferences()
+    {
+        Assert.IsType<OkObjectResult>(await _controller.SavePreferences(
+            new(null, null, "openwa", null, null, "http://192.168.1.10:2785", "session-a", "chat-a", "private-key")));
+
+        var rejected = Assert.IsType<BadRequestObjectResult>(await _controller.SavePreferences(
+            new(null, null, "openwa", null, null, "", "session-b", null, null)));
+        Assert.Contains("valid OpenWA base URL and session ID", rejected.Value?.ToString(), StringComparison.Ordinal);
+        var preserved = await _store.LoadPreferencesAsync();
+        Assert.Equal("http://192.168.1.10:2785", preserved.OpenWaBaseUrl);
+        Assert.Equal("session-a", preserved.OpenWaSessionId);
+
+        preserved.ProtectedOpenWaApiKey = null;
+        await _store.SavePreferencesAsync(preserved);
+        var missingKey = Assert.IsType<BadRequestObjectResult>(await _controller.SavePreferences(
+            new(null, null, "openwa", null, null, null, null, null, null)));
+        Assert.Contains("an OpenWA API key", missingKey.Value?.ToString(), StringComparison.Ordinal);
+
+        preserved.ProtectedOpenWaApiKey = "unreadable-blob";
+        await _store.SavePreferencesAsync(preserved);
+        var unreadableKey = Assert.IsType<BadRequestObjectResult>(await _controller.SavePreferences(
+            new(null, null, "openwa", null, null, null, null, null, null)));
+        Assert.Contains("replacement OpenWA API key", unreadableKey.Value?.ToString(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task DisconnectWorksWhenSavedKeyCannotBeRead()
+    {
+        var preferences = await _store.LoadPreferencesAsync();
+        preferences.Provider = NotificationTransportProvider.OpenWa;
+        preferences.OpenWaBaseUrl = "http://192.168.1.10:2785";
+        preferences.OpenWaSessionId = "session-a";
+        preferences.OpenWaChatId = "chat-a";
+        preferences.ProtectedOpenWaApiKey = "unreadable-blob";
+        await _store.SavePreferencesAsync(preferences);
+
+        Assert.IsType<OkObjectResult>(await _controller.DisconnectOpenWa());
+        var disconnected = await _store.LoadPreferencesAsync();
+        Assert.Empty(disconnected.OpenWaBaseUrl);
+        Assert.Empty(disconnected.OpenWaSessionId);
+        Assert.Empty(disconnected.OpenWaChatId);
+        Assert.Null(disconnected.ProtectedOpenWaApiKey);
+    }
+
+    [Fact]
+    public async Task OutageTimingSettingsRoundTripAndValidate()
+    {
+        var saved = Assert.IsType<OkObjectResult>(await _controller.SavePreferences(
+            new(null, null, null, null, null, OutageGraceMinutes: 7, RecoveryStabilityMinutes: 3)));
+        var json = System.Text.Json.JsonSerializer.Serialize(saved.Value);
+        Assert.Contains("\"outageGraceMinutes\":7", json, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("\"recoveryStabilityMinutes\":3", json, StringComparison.OrdinalIgnoreCase);
+        var preferences = await _store.LoadPreferencesAsync();
+        Assert.Equal(7, preferences.OutageGraceMinutes);
+        Assert.Equal(3, preferences.RecoveryStabilityMinutes);
+
+        Assert.IsType<BadRequestObjectResult>(await _controller.SavePreferences(
+            new(null, null, null, null, null, OutageGraceMinutes: -1)));
+        Assert.IsType<BadRequestObjectResult>(await _controller.SavePreferences(
+            new(null, null, null, null, null, RecoveryStabilityMinutes: 1441)));
+        Assert.Equal(7, (await _store.LoadPreferencesAsync()).OutageGraceMinutes);
+    }
+
     [Theory]
     [InlineData("pending")]
     [InlineData("processing")]

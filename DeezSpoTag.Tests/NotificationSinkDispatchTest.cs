@@ -111,6 +111,197 @@ public sealed class NotificationSinkDispatchTest : IDisposable
         public string EnvironmentName { get; set; }
     }
 
+    [Theory]
+    [InlineData(null, "OpenWA API key is missing")]
+    [InlineData("unreadable-blob", "Saved OpenWA API key cannot be read")]
+    public async Task IncompleteOpenWaCredentialDeadLettersWithoutHttpAttempt(string? protectedKey, string expectedReason)
+    {
+        var preferences = NotificationPreferences.CreateDefault();
+        preferences.Provider = NotificationTransportProvider.OpenWa;
+        preferences.OpenWaBaseUrl = "http://192.168.1.10:2785";
+        preferences.OpenWaSessionId = "session";
+        preferences.OpenWaChatId = "chat";
+        preferences.ProtectedOpenWaApiKey = protectedKey;
+        preferences.Events[NotificationKinds.DownloadFailed].Webhook = true;
+        await _store.SavePreferencesAsync(preferences);
+
+        await _service.StartAsync(CancellationToken.None);
+        try
+        {
+            INotificationSink sink = _service;
+            await sink.RaiseAsync(new NotificationRaiseContext(
+                NotificationKinds.DownloadFailed, "Fixture", "Body")
+            {
+                DedupeKey = "incomplete-credential-fixture"
+            });
+            NotificationStore.DeliveryStatus? status = null;
+            for (var attempt = 0; attempt < 100; attempt++)
+            {
+                status = await _store.GetDeliveryStatusAsync();
+                if (status.Items.Any(item => item.Status == "dead")) break;
+                await Task.Delay(20);
+            }
+
+            var row = Assert.Single(status!.Items);
+            Assert.Equal("dead", row.Status);
+            Assert.Contains(expectedReason, row.LastError, StringComparison.Ordinal);
+        }
+        finally
+        {
+            await _service.StopAsync(CancellationToken.None);
+        }
+    }
+
+    [Fact]
+    public async Task OutageConfirmationJobInvokesProviderProbeOnce()
+    {
+        var probes = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        using var service = new NotificationService(
+            _store,
+            new ThrowingHttpClientFactory(),
+            _listener,
+            NullLogger<NotificationService>.Instance,
+            providerOutageProbe: (slug, _) =>
+            {
+                probes.Enqueue(slug);
+                return Task.CompletedTask;
+            });
+        await service.ScheduleProviderOutageConfirmationAsync(
+            "amazon", "zarz-v2", DateTimeOffset.UtcNow);
+        await service.StartAsync(CancellationToken.None);
+        try
+        {
+            for (var attempt = 0; attempt < 100 && probes.IsEmpty; attempt++)
+                await Task.Delay(20);
+            Assert.Equal("amazon", Assert.Single(probes));
+        }
+        finally
+        {
+            await service.StopAsync(CancellationToken.None);
+        }
+        Assert.Empty(await _store.ClaimJobsAsync(10, TimeSpan.FromMinutes(1), "probe-check"));
+    }
+
+    [Fact]
+    public async Task DuplicateConfirmationEnqueuesCoalesceToOneDurableJobAcrossRetriesAndWorkers()
+    {
+        var probes = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        using var service = new NotificationService(
+            _store,
+            new ThrowingHttpClientFactory(),
+            _listener,
+            NullLogger<NotificationService>.Instance,
+            providerOutageProbe: (slug, _) =>
+            {
+                probes.Enqueue(slug);
+                return Task.CompletedTask;
+            });
+        var due = DateTimeOffset.UtcNow;
+        for (var attempt = 0; attempt < 3; attempt++)
+            await service.ScheduleProviderOutageConfirmationAsync("amazon", "zarz-v2", due);
+        await Task.WhenAll(Enumerable.Range(0, 5)
+            .Select(_ => service.ScheduleProviderOutageConfirmationAsync("amazon", "zarz-v2", due).AsTask()));
+
+        await service.StartAsync(CancellationToken.None);
+        try
+        {
+            for (var attempt = 0; attempt < 100 && probes.IsEmpty; attempt++)
+                await Task.Delay(20);
+            await Task.Delay(200);
+            Assert.Equal("amazon", Assert.Single(probes));
+        }
+        finally
+        {
+            await service.StopAsync(CancellationToken.None);
+        }
+        Assert.Empty(await _store.ClaimJobsAsync(10, TimeSpan.FromMinutes(1), "probe-check"));
+    }
+
+    [Fact]
+    public async Task ProviderConfirmationReconcilerRunsWhenServiceStarts()
+    {
+        var reconciled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var service = new NotificationService(
+            _store,
+            new ThrowingHttpClientFactory(),
+            _listener,
+            NullLogger<NotificationService>.Instance,
+            providerConfirmationReconciler: _ =>
+            {
+                reconciled.TrySetResult();
+                return Task.CompletedTask;
+            });
+        await service.StartAsync(CancellationToken.None);
+        try
+        {
+            await reconciled.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        }
+        finally
+        {
+            await service.StopAsync(CancellationToken.None);
+        }
+    }
+
+    [Fact]
+    public async Task FailedConfirmationEnqueueCanBeRetriedAndThenProbesExactlyOnce()
+    {
+        await _store.LoadPreferencesAsync();
+        using (var connection = new Microsoft.Data.Sqlite.SqliteConnection(
+            "Data Source=" + Path.Join(_root, "notifications", "notifications.db")))
+        {
+            await connection.OpenAsync();
+            using var fixture = connection.CreateCommand();
+            fixture.CommandText = """
+                CREATE TRIGGER fail_enqueue BEFORE INSERT ON notification_jobs
+                BEGIN SELECT RAISE(ABORT, 'private fixture detail'); END;
+                """;
+            await fixture.ExecuteNonQueryAsync();
+        }
+
+        using var failing = new NotificationService(
+            _store, new ThrowingHttpClientFactory(), _listener, NullLogger<NotificationService>.Instance);
+        var due = DateTimeOffset.UtcNow;
+        var error = await Assert.ThrowsAsync<NotificationPersistenceException>(() =>
+            failing.ScheduleProviderOutageConfirmationAsync("amazon", "zarz-v2", due).AsTask());
+        Assert.DoesNotContain("private", error.ToString(), StringComparison.OrdinalIgnoreCase);
+
+        using (var connection = new Microsoft.Data.Sqlite.SqliteConnection(
+            "Data Source=" + Path.Join(_root, "notifications", "notifications.db")))
+        {
+            await connection.OpenAsync();
+            using var fixture = connection.CreateCommand();
+            fixture.CommandText = "DROP TRIGGER fail_enqueue;";
+            await fixture.ExecuteNonQueryAsync();
+        }
+
+        var probes = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        var restartedStore = new NotificationStore(new StubEnvironment(_root), NullLogger<NotificationStore>.Instance);
+        using var restarted = new NotificationService(
+            restartedStore,
+            new ThrowingHttpClientFactory(),
+            _listener,
+            NullLogger<NotificationService>.Instance,
+            providerOutageProbe: (slug, _) =>
+            {
+                probes.Enqueue(slug);
+                return Task.CompletedTask;
+            });
+        await restarted.ScheduleProviderOutageConfirmationAsync("amazon", "zarz-v2", due);
+        await restarted.ScheduleProviderOutageConfirmationAsync("amazon", "zarz-v2", due);
+        await restarted.StartAsync(CancellationToken.None);
+        try
+        {
+            for (var attempt = 0; attempt < 100 && probes.IsEmpty; attempt++)
+                await Task.Delay(20);
+            await Task.Delay(200);
+            Assert.Equal("amazon", Assert.Single(probes));
+        }
+        finally
+        {
+            await restarted.StopAsync(CancellationToken.None);
+        }
+    }
+
     private async Task DrainAsync()
     {
         await _service.StartAsync(CancellationToken.None);

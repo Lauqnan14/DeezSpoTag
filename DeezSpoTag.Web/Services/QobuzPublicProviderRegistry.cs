@@ -28,10 +28,14 @@ public sealed class QobuzPublicProviderRegistry : PublicProviderRegistryBase<Qob
         ILogger<QobuzPublicProviderRegistry> logger,
         IHttpClientFactory httpClientFactory,
         INotificationSink? notifications = null,
-        PublicApiDefinitionCatalog? catalog = null)
+        PublicApiDefinitionCatalog? catalog = null,
+        TimeProvider? clock = null,
+        Func<string, CancellationToken, Task<bool>>? sessionEligibility = null,
+        Func<CancellationToken, Task<ProviderOutageTiming>>? alertTiming = null)
         : base(new PublicProviderRegistryOptions<QobuzPublicProvider>
         {
             Name = "Qobuz",
+            PlatformSlug = "qobuz",
             NotificationKind = "provider_unhealthy",
             RecoveryTitle = NotifyProviderRecoveredTitle,
             FileName = "qobuz-public-providers.json",
@@ -73,12 +77,12 @@ public sealed class QobuzPublicProviderRegistry : PublicProviderRegistryBase<Qob
                 provider.CooldownUntil,
                 RequiresVerification: catalog?.Get("qobuz").RequiresVerification
                     ?? FindDefinition(provider.Id)?.RequiresVerification ?? false)
-        }, environment, dataProtectionProvider, logger, httpClientFactory, notifications)
+        }, environment, dataProtectionProvider, logger, httpClientFactory, notifications, clock, sessionEligibility, alertTiming)
     {
     }
 
     private static string NotifyProviderRecoveredTitle(PublicProviderState provider)
-        => $"Qobuz provider {provider.DisplayName} is back online";
+        => $"Qobuz provider {provider.DisplayName} is usable again";
 
     private static PublicProviderRegistryDefinition MapDefinition(PublicApiDefinition definition) => new()
     {

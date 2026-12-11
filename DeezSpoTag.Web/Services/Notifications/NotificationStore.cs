@@ -29,6 +29,7 @@ public sealed partial class NotificationStore
     private readonly ILogger<NotificationStore> _logger;
     private readonly IDataProtector _destinations;
     private readonly TimeProvider _clock;
+    private readonly Func<string, CancellationToken, Task<bool>>? _publicApiSessionEligibility;
     private readonly JsonSerializerOptions _jsonOptions = new()
     {
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
@@ -38,11 +39,50 @@ public sealed partial class NotificationStore
     internal DateTimeOffset UtcNow => _clock.GetUtcNow();
     private bool _initialized;
 
+    /// <summary>
+    /// Whether a public download session is currently verified for the platform, which is what
+    /// makes public API health information relevant to the user. Unknown platforms and hosts
+    /// without an eligibility check stay eligible; the check itself only peeks at saved session
+    /// state and never initiates verification or refresh work.
+    /// </summary>
+    internal async Task<bool> IsPublicApiSessionEligibleAsync(string? platform, CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(platform) || _publicApiSessionEligibility is null)
+            return true;
+        try
+        {
+            return await _publicApiSessionEligibility(platform.Trim().ToLowerInvariant(), cancellationToken)
+                .ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogDebug(ex, "Public API session eligibility peek failed; suppressing the health alert.");
+            return false;
+        }
+    }
+
+    internal static readonly string[] PublicApiPlatformSlugs = ["amazon", "tidal", "qobuz", "deezer"];
+
+    /// <summary>
+    /// Reads the structured platform segment from a provider-health dedupe key
+    /// ({kind}:{platform}:{providerId}). Display text is never used for identity.
+    /// </summary>
+    internal static string? ParsePublicApiPlatform(string? dedupeKey)
+    {
+        if (string.IsNullOrWhiteSpace(dedupeKey)) return null;
+        var parts = dedupeKey.Split(':');
+        if (parts.Length < 2) return null;
+        var platform = parts[1].Trim().ToLowerInvariant();
+        return PublicApiPlatformSlugs.Contains(platform, StringComparer.Ordinal) ? platform : null;
+    }
+
     public NotificationStore(IWebHostEnvironment env, ILogger<NotificationStore> logger,
-        IDataProtectionProvider? protection = null, TimeProvider? clock = null)
+        IDataProtectionProvider? protection = null, TimeProvider? clock = null,
+        Func<string, CancellationToken, Task<bool>>? publicApiSessionEligibility = null)
     {
         _logger = logger;
         _clock = clock ?? TimeProvider.System;
+        _publicApiSessionEligibility = publicApiSessionEligibility;
         var dataDir = Path.Join(AppDataPaths.GetDataRoot(env), NotificationsFolderName);
         Directory.CreateDirectory(dataDir);
         _destinations = (protection ?? DataProtectionProvider.Create(new DirectoryInfo(Path.Join(dataDir, "keys"))))

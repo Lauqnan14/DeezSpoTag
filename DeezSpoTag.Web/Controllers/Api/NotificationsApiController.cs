@@ -257,6 +257,20 @@ public sealed class NotificationsApiController : ControllerBase
                 preferences.RetentionDays = Math.Clamp(retention, 1, 365);
             }
 
+            if (request.OutageGraceMinutes is { } outageGrace)
+            {
+                if (outageGrace is < 0 or > 1440)
+                    throw new InvalidOpenWaSettings("The API outage grace must be between 0 and 1440 minutes.");
+                preferences.OutageGraceMinutes = outageGrace;
+            }
+
+            if (request.RecoveryStabilityMinutes is { } recoveryStability)
+            {
+                if (recoveryStability is < 0 or > 1440)
+                    throw new InvalidOpenWaSettings("The recovery stability must be between 0 and 1440 minutes.");
+                preferences.RecoveryStabilityMinutes = recoveryStability;
+            }
+
             if (request.OpenWaBaseUrl is not null)
                 preferences.OpenWaBaseUrl = request.OpenWaBaseUrl.Trim();
             if (request.OpenWaSessionId is not null)
@@ -272,13 +286,31 @@ public sealed class NotificationsApiController : ControllerBase
             }
             if (preferences.ResolvedProvider == NotificationTransportProvider.OpenWa &&
                 (preferences.OpenWaBaseUrl.Length > 0 || preferences.OpenWaSessionId.Length > 0
-                    || preferences.OpenWaChatId.Length > 0 || preferences.ProtectedOpenWaApiKey is not null) &&
-                (NotificationTransportAdapter.OpenWaEndpoint(preferences) is null ||
-                    preferences.OpenWaChatId.Length is 0 or > 256 ||
-                    preferences.OpenWaChatId.Any(char.IsWhiteSpace) ||
-                    preferences.OpenWaSessionId.Length > 256 ||
-                    preferences.ProtectedOpenWaApiKey is null))
-                throw new InvalidOpenWaSettings("Set a valid OpenWA base URL, session, chat destination and API key.");
+                    || preferences.OpenWaChatId.Length > 0 || preferences.ProtectedOpenWaApiKey is not null))
+            {
+                // Reject partial connections atomically with the exact missing parts; the
+                // surrounding transaction leaves the previously saved preferences untouched.
+                // A fully disconnected connection (every field empty) remains valid above.
+                var missing = new List<string>();
+                if (NotificationTransportAdapter.OpenWaEndpoint(preferences) is null)
+                    missing.Add("a valid OpenWA base URL and session ID");
+                if (preferences.OpenWaSessionId.Length > 256)
+                    missing.Add("a session ID of at most 256 characters");
+                if (preferences.OpenWaChatId.Length is 0 or > 256 || preferences.OpenWaChatId.Any(char.IsWhiteSpace))
+                    missing.Add("a chat destination");
+                switch (_store.GetOpenWaApiKeyStatus(preferences))
+                {
+                    case NotificationStore.OpenWaApiKeyStatus.Missing:
+                        missing.Add("an OpenWA API key");
+                        break;
+                    case NotificationStore.OpenWaApiKeyStatus.Unreadable:
+                        missing.Add("a replacement OpenWA API key (the saved key cannot be read)");
+                        break;
+                }
+                if (missing.Count > 0)
+                    throw new InvalidOpenWaSettings(
+                        $"OpenWA connection is incomplete: missing {string.Join(", ", missing)}. Complete every field or disconnect OpenWA.");
+            }
 
             return preferences;
         }
@@ -327,8 +359,12 @@ public sealed class NotificationsApiController : ControllerBase
             openWaBaseUrl = preferences.OpenWaBaseUrl,
             openWaSessionId = preferences.OpenWaSessionId,
             hasOpenWaChatId = !string.IsNullOrWhiteSpace(preferences.OpenWaChatId),
-            hasOpenWaApiKey = preferences.ProtectedOpenWaApiKey is not null,
+            hasOpenWaApiKey = _store.GetOpenWaApiKeyStatus(preferences) == NotificationStore.OpenWaApiKeyStatus.Configured,
+            openWaApiKeyStatus = _store.GetOpenWaApiKeyStatus(preferences).ToString().ToLowerInvariant(),
+            openWaConfigured = _store.IsOpenWaConnectionConfigured(preferences),
             preferences.RetentionDays,
+            preferences.OutageGraceMinutes,
+            preferences.RecoveryStabilityMinutes,
             quietHours = preferences.QuietHours,
             quietHoursActive = preferences.QuietHours.ResumeUtc(_store.UtcNow) is not null,
             quietHoursResumeAtUtc = preferences.QuietHours.ResumeUtc(_store.UtcNow)
@@ -347,5 +383,7 @@ public sealed class NotificationsApiController : ControllerBase
         string? OpenWaSessionId = null,
         string? OpenWaChatId = null,
         string? OpenWaApiKey = null,
-        NotificationQuietHours? QuietHours = null);
+        NotificationQuietHours? QuietHours = null,
+        int? OutageGraceMinutes = null,
+        int? RecoveryStabilityMinutes = null);
 }

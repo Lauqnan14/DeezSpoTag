@@ -1682,8 +1682,54 @@ app.MapHub<DeezSpoTag.Web.Hubs.SoulseekHub>("/hubs/soulseek");
         services.AddSingleton<DeezSpoTag.Web.Services.TagSettingsMigrationService>();
         services.AddSingleton<DeezSpoTag.Web.Services.DownloadVerificationService>();
         services.AddSingleton<DeezSpoTag.Web.Services.AutoTagDefaultsStore>();
-        services.AddSingleton<DeezSpoTag.Web.Services.Notifications.NotificationStore>();
-        services.AddSingleton<DeezSpoTag.Web.Services.Notifications.NotificationService>();
+        services.AddSingleton<DeezSpoTag.Web.Services.PublicApiNotificationEligibility>();
+        services.AddSingleton<DeezSpoTag.Web.Services.Notifications.NotificationStore>(sp =>
+            new DeezSpoTag.Web.Services.Notifications.NotificationStore(
+                sp.GetRequiredService<IWebHostEnvironment>(),
+                sp.GetRequiredService<ILogger<DeezSpoTag.Web.Services.Notifications.NotificationStore>>(),
+                sp.GetService<IDataProtectionProvider>(),
+                publicApiSessionEligibility: (slug, token) =>
+                    sp.GetRequiredService<DeezSpoTag.Web.Services.PublicApiNotificationEligibility>()
+                        .IsEligibleAsync(slug, token)));
+        services.AddSingleton<DeezSpoTag.Web.Services.Notifications.NotificationService>(sp =>
+            new DeezSpoTag.Web.Services.Notifications.NotificationService(
+                sp.GetRequiredService<DeezSpoTag.Web.Services.Notifications.NotificationStore>(),
+                sp.GetRequiredService<IHttpClientFactory>(),
+                sp.GetRequiredService<DeezSpoTag.Services.Download.Shared.Models.IDeezSpoTagListener>(),
+                sp.GetRequiredService<ILogger<DeezSpoTag.Web.Services.Notifications.NotificationService>>(),
+                providerOutageProbe: async (slug, token) =>
+                {
+                    switch (slug)
+                    {
+                        case "amazon":
+                            await sp.GetRequiredService<DeezSpoTag.Integrations.Amazon.IAmazonPublicProviderRegistry>()
+                                .CheckEnabledProvidersAsync(token);
+                            break;
+                        case "qobuz":
+                            await sp.GetRequiredService<DeezSpoTag.Integrations.Qobuz.IQobuzPublicProviderRegistry>()
+                                .CheckEnabledProvidersAsync(token);
+                            break;
+                        case "tidal":
+                            await sp.GetRequiredService<DeezSpoTag.Integrations.Tidal.ITidalPublicProviderRegistry>()
+                                .CheckEnabledProvidersAsync(token);
+                            break;
+                        case "deezer":
+                            await sp.GetRequiredService<DeezSpoTag.Integrations.Deezer.IDeezerPublicProviderRegistry>()
+                                .CheckEnabledProvidersAsync(token);
+                            break;
+                    }
+                },
+                providerConfirmationReconciler: async token =>
+                {
+                    await sp.GetRequiredService<DeezSpoTag.Integrations.Amazon.IAmazonPublicProviderRegistry>()
+                        .EnsurePendingConfirmationsAsync(token);
+                    await sp.GetRequiredService<DeezSpoTag.Integrations.Qobuz.IQobuzPublicProviderRegistry>()
+                        .EnsurePendingConfirmationsAsync(token);
+                    await sp.GetRequiredService<DeezSpoTag.Integrations.Tidal.ITidalPublicProviderRegistry>()
+                        .EnsurePendingConfirmationsAsync(token);
+                    await sp.GetRequiredService<DeezSpoTag.Integrations.Deezer.IDeezerPublicProviderRegistry>()
+                        .EnsurePendingConfirmationsAsync(token);
+                }));
         services.AddHostedService(provider =>
             provider.GetRequiredService<DeezSpoTag.Web.Services.Notifications.NotificationService>());
         services.AddSingleton<DeezSpoTag.Services.Download.Shared.Models.INotificationSink>(provider =>
@@ -1727,12 +1773,84 @@ app.MapHub<DeezSpoTag.Web.Hubs.SoulseekHub>("/hubs/soulseek");
                 LoginStorage = sp.GetRequiredService<DeezSpoTag.Services.Authentication.ILoginStorageService>(),
                 Logger = sp.GetRequiredService<ILogger<DeezSpoTag.Web.Controllers.Api.PlatformAuthApiController>>()
             });
-        services.AddSingleton<DeezSpoTag.Integrations.Amazon.IAmazonPublicProviderRegistry, DeezSpoTag.Web.Services.AmazonPublicProviderRegistry>();
+        services.AddSingleton<DeezSpoTag.Integrations.Amazon.IAmazonPublicProviderRegistry>(sp =>
+            new DeezSpoTag.Web.Services.AmazonPublicProviderRegistry(
+                sp.GetRequiredService<IWebHostEnvironment>(),
+                sp.GetRequiredService<IDataProtectionProvider>(),
+                sp.GetRequiredService<ILogger<DeezSpoTag.Web.Services.AmazonPublicProviderRegistry>>(),
+                sp.GetRequiredService<IHttpClientFactory>(),
+                sp.GetRequiredService<DeezSpoTag.Services.Download.Shared.Models.INotificationSink>(),
+                sp.GetService<DeezSpoTag.Services.Download.Shared.PublicApiDefinitionCatalog>(),
+                sessionEligibility: (slug, token) =>
+                    sp.GetRequiredService<DeezSpoTag.Web.Services.PublicApiNotificationEligibility>()
+                        .IsEligibleAsync(slug, token),
+                alertTiming: async token =>
+                {
+                    var prefs = await sp.GetRequiredService<DeezSpoTag.Web.Services.Notifications.NotificationStore>()
+                        .LoadPreferencesAsync();
+                    return new DeezSpoTag.Web.Services.ProviderOutageTiming(
+                        TimeSpan.FromMinutes(prefs.OutageGraceMinutes),
+                        TimeSpan.FromMinutes(prefs.RecoveryStabilityMinutes));
+                }));
         services.AddSingleton<DeezSpoTag.Integrations.Qobuz.IQobuzCredentialProvider, DeezSpoTag.Web.Services.PlatformAuthQobuzCredentialProvider>();
-        services.AddSingleton<DeezSpoTag.Integrations.Qobuz.IQobuzPublicProviderRegistry, DeezSpoTag.Web.Services.QobuzPublicProviderRegistry>();
+        services.AddSingleton<DeezSpoTag.Integrations.Qobuz.IQobuzPublicProviderRegistry>(sp =>
+            new DeezSpoTag.Web.Services.QobuzPublicProviderRegistry(
+                sp.GetRequiredService<IWebHostEnvironment>(),
+                sp.GetRequiredService<IDataProtectionProvider>(),
+                sp.GetRequiredService<ILogger<DeezSpoTag.Web.Services.QobuzPublicProviderRegistry>>(),
+                sp.GetRequiredService<IHttpClientFactory>(),
+                sp.GetRequiredService<DeezSpoTag.Services.Download.Shared.Models.INotificationSink>(),
+                sp.GetService<DeezSpoTag.Services.Download.Shared.PublicApiDefinitionCatalog>(),
+                sessionEligibility: (slug, token) =>
+                    sp.GetRequiredService<DeezSpoTag.Web.Services.PublicApiNotificationEligibility>()
+                        .IsEligibleAsync(slug, token),
+                alertTiming: async token =>
+                {
+                    var prefs = await sp.GetRequiredService<DeezSpoTag.Web.Services.Notifications.NotificationStore>()
+                        .LoadPreferencesAsync();
+                    return new DeezSpoTag.Web.Services.ProviderOutageTiming(
+                        TimeSpan.FromMinutes(prefs.OutageGraceMinutes),
+                        TimeSpan.FromMinutes(prefs.RecoveryStabilityMinutes));
+                }));
         services.AddSingleton<DeezSpoTag.Integrations.Tidal.ITidalCredentialProvider, DeezSpoTag.Web.Services.PlatformAuthTidalCredentialProvider>();
-        services.AddSingleton<DeezSpoTag.Integrations.Tidal.ITidalPublicProviderRegistry, DeezSpoTag.Web.Services.TidalPublicProviderRegistry>();
-        services.AddSingleton<DeezSpoTag.Integrations.Deezer.IDeezerPublicProviderRegistry, DeezSpoTag.Web.Services.DeezerPublicProviderRegistry>();
+        services.AddSingleton<DeezSpoTag.Integrations.Tidal.ITidalPublicProviderRegistry>(sp =>
+            new DeezSpoTag.Web.Services.TidalPublicProviderRegistry(
+                sp.GetRequiredService<IWebHostEnvironment>(),
+                sp.GetRequiredService<IDataProtectionProvider>(),
+                sp.GetRequiredService<ILogger<DeezSpoTag.Web.Services.TidalPublicProviderRegistry>>(),
+                sp.GetRequiredService<IHttpClientFactory>(),
+                sp.GetRequiredService<DeezSpoTag.Services.Download.Shared.Models.INotificationSink>(),
+                sp.GetService<DeezSpoTag.Services.Download.Shared.PublicApiDefinitionCatalog>(),
+                sessionEligibility: (slug, token) =>
+                    sp.GetRequiredService<DeezSpoTag.Web.Services.PublicApiNotificationEligibility>()
+                        .IsEligibleAsync(slug, token),
+                alertTiming: async token =>
+                {
+                    var prefs = await sp.GetRequiredService<DeezSpoTag.Web.Services.Notifications.NotificationStore>()
+                        .LoadPreferencesAsync();
+                    return new DeezSpoTag.Web.Services.ProviderOutageTiming(
+                        TimeSpan.FromMinutes(prefs.OutageGraceMinutes),
+                        TimeSpan.FromMinutes(prefs.RecoveryStabilityMinutes));
+                }));
+        services.AddSingleton<DeezSpoTag.Integrations.Deezer.IDeezerPublicProviderRegistry>(sp =>
+            new DeezSpoTag.Web.Services.DeezerPublicProviderRegistry(
+                sp.GetRequiredService<IWebHostEnvironment>(),
+                sp.GetRequiredService<IDataProtectionProvider>(),
+                sp.GetRequiredService<ILogger<DeezSpoTag.Web.Services.DeezerPublicProviderRegistry>>(),
+                sp.GetRequiredService<IHttpClientFactory>(),
+                sp.GetRequiredService<DeezSpoTag.Services.Download.Shared.Models.INotificationSink>(),
+                sp.GetService<DeezSpoTag.Services.Download.Shared.PublicApiDefinitionCatalog>(),
+                sessionEligibility: (slug, token) =>
+                    sp.GetRequiredService<DeezSpoTag.Web.Services.PublicApiNotificationEligibility>()
+                        .IsEligibleAsync(slug, token),
+                alertTiming: async token =>
+                {
+                    var prefs = await sp.GetRequiredService<DeezSpoTag.Web.Services.Notifications.NotificationStore>()
+                        .LoadPreferencesAsync();
+                    return new DeezSpoTag.Web.Services.ProviderOutageTiming(
+                        TimeSpan.FromMinutes(prefs.OutageGraceMinutes),
+                        TimeSpan.FromMinutes(prefs.RecoveryStabilityMinutes));
+                }));
 
         services.AddSingleton<DeezSpoTag.Integrations.Tidal.ITidalAccessTokenProvider, DeezSpoTag.Web.Services.TidalAccessTokenProvider>();
         services.AddSingleton<DeezSpoTag.Web.Services.CrossDeviceSyncService>();

@@ -201,6 +201,13 @@ public sealed partial class NotificationStore
                 check.Parameters.AddWithValue("@key", source.Key);
                 check.Parameters.AddWithValue("@kind", source.Kind);
                 if (await check.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) is null) continue;
+                // A source whose public download session is no longer verified must not be
+                // released by a later grouping, quiet-hours reconciliation or restart.
+                // Verification-required sources bypass this health gate.
+                if (source.Kind is NotificationKinds.ProviderUnhealthy or NotificationKinds.ProviderRecovered
+                    && ParsePublicApiPlatform(source.Key) is { } sourcePlatform
+                    && !await IsPublicApiSessionEligibleAsync(sourcePlatform, cancellationToken).ConfigureAwait(false))
+                    continue;
                 if (source.Kind == NotificationKinds.ProviderRecovered)
                 {
                     // A recovery that waited in the queue is obsolete if the same provider
@@ -300,6 +307,20 @@ public sealed partial class NotificationStore
 
     internal string ProtectOpenWaApiKey(string key) => _destinations.Protect(key);
     internal string ReadOpenWaApiKey(string key) => _destinations.Unprotect(key);
+
+    /// <summary>Reads a protected API key when possible; a missing or undecryptable blob reads as null.</summary>
+    internal string? TryReadOpenWaApiKey(string? protectedKey)
+    {
+        if (protectedKey is null) return null;
+        try
+        {
+            return _destinations.Unprotect(protectedKey);
+        }
+        catch (Exception ex) when (ex is System.Security.Cryptography.CryptographicException or FormatException)
+        {
+            return null;
+        }
+    }
 
     private async Task EnsureDeliveryAsync(
         SqliteConnection connection,
@@ -757,23 +778,36 @@ public sealed partial class NotificationStore
             }
             var preferences = await ReadPreferencesCoreAsync(connection, CancellationToken.None, transaction).ConfigureAwait(false);
             var quiet = preferences.QuietHours.ResumeUtc(now) is not null;
-            if (verified || quiet || resolutionPending)
+            // Last pre-send gate for individual (non-summary) health alerts: a session that
+            // expired after grouping, during quiet hours or before a restart must not release
+            // a stale warning. Generated summaries are filtered per source in revalidation.
+            string? healthSuppressionReason = null;
+            if (entry is { Kind: NotificationKinds.ProviderUnhealthy or NotificationKinds.ProviderRecovered, SourceItems: not { Count: > 0 } }
+                && ParsePublicApiPlatform(entry.DedupeKey) is { } platform
+                && !await IsPublicApiSessionEligibleAsync(platform, CancellationToken.None).ConfigureAwait(false))
+            {
+                healthSuppressionReason = "Public download session is not verified; API health alert suppressed.";
+            }
+            if (verified || quiet || resolutionPending || healthSuppressionReason is not null)
             {
                 command.CommandText = """
                     UPDATE notification_deliveries
-                    SET status = CASE WHEN @verified = 1 THEN
+                    SET status = CASE WHEN @verified = 1 OR @suppress = 1 THEN
                             CASE WHEN duplicate_risk = 1 OR accepted_parts > 0 THEN 'dead' ELSE 'cancelled' END
                             ELSE 'pending' END,
                         lease_owner = NULL, lease_until_utc = NULL, updated_utc = @now,
                         next_attempt_utc = CASE WHEN @waiting = 1 THEN @later ELSE next_attempt_utc END,
-                        last_error = CASE WHEN @verified = 1 THEN 'Session verified before deferred delivery.' ELSE last_error END
+                        last_error = CASE WHEN @verified = 1 THEN 'Session verified before deferred delivery.'
+                            WHEN @suppress = 1 THEN @suppressReason ELSE last_error END
                     WHERE id = @id AND status = 'processing' AND lease_owner = @owner;
                     """;
                 command.Parameters.AddWithValue("@verified", verified ? 1 : 0);
+                command.Parameters.AddWithValue("@suppress", healthSuppressionReason is not null ? 1 : 0);
+                command.Parameters.AddWithValue("@suppressReason", (object?)healthSuppressionReason ?? DBNull.Value);
                 command.Parameters.AddWithValue("@waiting", resolutionPending ? 1 : 0);
                 command.Parameters.AddWithValue("@later", Format(now.AddSeconds(1)));
                 await command.ExecuteNonQueryAsync().ConfigureAwait(false);
-                if (verified && entry is not null)
+                if ((verified || healthSuppressionReason is not null) && entry is not null)
                     await WriteEntryAsync(connection, transaction, entry with
                     { WebhookPending = false, WebhookNextAttemptUtc = null }, CancellationToken.None).ConfigureAwait(false);
                 return false;

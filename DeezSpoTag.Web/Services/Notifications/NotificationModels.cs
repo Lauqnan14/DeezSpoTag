@@ -101,7 +101,8 @@ public sealed record NotificationRequest(
     string? EntityId = null,
     string? Link = null,
     bool SuppressGenreRecap = false,
-    IReadOnlyList<NotificationIncidentSnapshot>? SourceItems = null);
+    IReadOnlyList<NotificationIncidentSnapshot>? SourceItems = null,
+    string? Platform = null);
 
 public sealed class NotificationChannelPreference
 {
@@ -127,6 +128,14 @@ public sealed class NotificationPreferences
     public ApprisePayloadMode? AppriseMode { get; set; }
     public int RetentionDays { get; set; } = 30;
     public NotificationQuietHours QuietHours { get; set; } = new();
+
+    /// <summary>Minutes a verified-session provider outage must persist, with confirming failed
+    /// observations, before an alert is announced. Zero announces on the second failed observation.</summary>
+    public int OutageGraceMinutes { get; set; } = 5;
+
+    /// <summary>Minutes of stable healthy evidence required before an announced outage is
+    /// reported recovered. Zero recovers on the first healthy observation after the alert.</summary>
+    public int RecoveryStabilityMinutes { get; set; } = 2;
 
     [JsonIgnore]
     public NotificationTransportProvider ResolvedProvider
@@ -170,6 +179,9 @@ public sealed class NotificationPreferences
         {
             RetentionDays = 30;
         }
+
+        OutageGraceMinutes = Math.Clamp(OutageGraceMinutes, 0, 1440);
+        RecoveryStabilityMinutes = Math.Clamp(RecoveryStabilityMinutes, 0, 1440);
 
         Provider ??= LooksLikeAppriseEndpoint(WebhookUrl)
             ? NotificationTransportProvider.Apprise

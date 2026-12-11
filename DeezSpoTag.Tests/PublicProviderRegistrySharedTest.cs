@@ -40,16 +40,43 @@ public sealed class PublicProviderRegistrySharedTest
         {
             Content = new StringContent("{}")
         });
-        var registry = new AmazonPublicProviderRegistry(Env(root), DataProtection(root),
-            NullLogger<AmazonPublicProviderRegistry>.Instance, Factory(handler), sink);
-        var id = (await registry.GetProvidersAsync(CancellationToken.None))[0].Id;
-        Task update = operation switch
+        handler.Responses.Enqueue(new HttpResponseMessage(HttpStatusCode.ServiceUnavailable)
         {
-            "health" => registry.CheckEnabledProvidersAsync(CancellationToken.None),
-            "recovery" => registry.RecordSuccessAsync(id, 1, CancellationToken.None),
-            _ => registry.RecordFailureAsync(id, ProviderHealthStatus.Offline, 1,
-                DateTimeOffset.UtcNow.AddMinutes(1), CancellationToken.None)
-        };
+            Content = new StringContent("{}")
+        });
+        var clock = new ManualClock(DateTimeOffset.UtcNow);
+        var registry = AmazonRegistry(root, sink, clock, ImmediateTiming(), factory: Factory(handler));
+        var id = (await registry.GetProvidersAsync(CancellationToken.None))[0].Id;
+
+        async Task FailTwiceAsync()
+        {
+            await registry.RecordFailureAsync(id, ProviderHealthStatus.Offline, 1,
+                DateTimeOffset.UtcNow.AddMinutes(1), CancellationToken.None);
+            await registry.RecordFailureAsync(id, ProviderHealthStatus.Offline, 1,
+                DateTimeOffset.UtcNow.AddMinutes(1), CancellationToken.None);
+        }
+
+        Task update;
+        var expectedCalls = 1;
+        switch (operation)
+        {
+            case "recovery":
+                await FailTwiceAsync();
+                clock.Advance(TimeSpan.FromMinutes(2));
+                sink.BlockNextCall = true;
+                update = registry.RecordSuccessAsync(id, 1, CancellationToken.None);
+                expectedCalls = 2;
+                break;
+            case "health":
+                await registry.CheckEnabledProvidersAsync(CancellationToken.None);
+                sink.BlockNextCall = true;
+                update = registry.CheckEnabledProvidersAsync(CancellationToken.None);
+                break;
+            default:
+                sink.BlockNextCall = true;
+                update = FailTwiceAsync();
+                break;
+        }
         try
         {
             await sink.Entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
@@ -64,17 +91,20 @@ public sealed class PublicProviderRegistrySharedTest
             sink.Release.TrySetResult();
             await update;
         }
-        Assert.Equal(1, sink.Calls);
+        Assert.Equal(expectedCalls, sink.Calls);
     }
 
     private sealed class BlockingSink : INotificationSink
     {
         public TaskCompletionSource Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public bool BlockNextCall { get; set; }
         public int Calls { get; private set; }
         private async ValueTask WaitAsync()
         {
             Calls++;
+            if (!BlockNextCall) return;
+            BlockNextCall = false;
             Entered.TrySetResult();
             await Release.Task;
         }
@@ -91,9 +121,12 @@ public sealed class PublicProviderRegistrySharedTest
         var sink = new BlockingSink();
         var handler = new QueueHandler();
         handler.Responses.Enqueue(new HttpResponseMessage(HttpStatusCode.ServiceUnavailable) { Content = new StringContent("{}") });
+        handler.Responses.Enqueue(new HttpResponseMessage(HttpStatusCode.ServiceUnavailable) { Content = new StringContent("{}") });
         handler.Responses.Enqueue(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""{"status":"ok"}""") });
-        var registry = new AmazonPublicProviderRegistry(Env(root), DataProtection(root),
-            NullLogger<AmazonPublicProviderRegistry>.Instance, Factory(handler), sink);
+        var clock = new ManualClock(DateTimeOffset.UtcNow);
+        var registry = AmazonRegistry(root, sink, clock, ImmediateTiming(), factory: Factory(handler));
+        await registry.CheckEnabledProvidersAsync(CancellationToken.None);
+        sink.BlockNextCall = true;
         var first = registry.CheckEnabledProvidersAsync(CancellationToken.None);
         Task? second = null;
         try
@@ -112,6 +145,31 @@ public sealed class PublicProviderRegistrySharedTest
             if (second is not null) await second;
         }
         Assert.Equal(2, sink.Calls);
+    }
+
+    private static ProviderOutageTiming ImmediateTiming() => new(TimeSpan.Zero, TimeSpan.Zero);
+
+    private static AmazonPublicProviderRegistry AmazonRegistry(
+        string root,
+        INotificationSink sink,
+        ManualClock clock,
+        ProviderOutageTiming timing,
+        Func<string, CancellationToken, Task<bool>>? eligible = null,
+        IHttpClientFactory? factory = null,
+        IDataProtectionProvider? protection = null)
+        => new(Env(root), protection ?? DataProtection(root),
+            NullLogger<AmazonPublicProviderRegistry>.Instance,
+            factory ?? Factory(new QueueHandler()), sink,
+            clock: clock,
+            sessionEligibility: eligible ?? ((_, _) => Task.FromResult(true)),
+            alertTiming: _ => Task.FromResult(timing));
+
+    private sealed class ManualClock(DateTimeOffset start) : TimeProvider
+    {
+        private DateTimeOffset _now = start;
+        public DateTimeOffset Now => _now;
+        public void Advance(TimeSpan by) => _now += by;
+        public override DateTimeOffset GetUtcNow() => _now;
     }
 
     [Fact]
@@ -202,21 +260,24 @@ public sealed class PublicProviderRegistrySharedTest
     }
 
     [Fact]
-    public async Task RecordFailure_RaisesProviderScopedNotification()
+    public async Task RecordFailure_RaisesProviderScopedNotificationAfterConfirmingFailure()
     {
         var root = NewRoot();
         var sink = new RecordingSink();
-        var registry = new AmazonPublicProviderRegistry(
-            Env(root), DataProtection(root), NullLogger<AmazonPublicProviderRegistry>.Instance,
-            Factory(new QueueHandler()), sink);
+        var clock = new ManualClock(DateTimeOffset.UtcNow);
+        var registry = AmazonRegistry(root, sink, clock, ImmediateTiming());
         var id = (await registry.GetProvidersAsync(CancellationToken.None))[0].Id;
+        await registry.RecordFailureAsync(id, ProviderHealthStatus.Offline, 12, CancellationToken.None);
+        Assert.Empty(sink.Raised);
         await registry.RecordFailureAsync(id, ProviderHealthStatus.Offline, 12, CancellationToken.None);
         var raised = Assert.Single(sink.Raised);
         Assert.Equal("provider_unhealthy", raised.Kind);
         Assert.Equal($"provider_unhealthy:amazon:{id}", raised.DedupeKey);
         Assert.Equal("Warning", raised.Severity);
+        Assert.Equal("amazon", raised.Platform);
         Assert.Contains("Amazon provider", raised.Title, StringComparison.Ordinal);
         Assert.Contains("Provider is unavailable.", raised.Body, StringComparison.Ordinal);
+        Assert.Empty(sink.Confirmations);
     }
 
     [Fact]
@@ -224,15 +285,18 @@ public sealed class PublicProviderRegistrySharedTest
     {
         var root = NewRoot();
         var sink = new RecordingSink();
-        var registry = new TidalPublicProviderRegistry(
-            Env(root), DataProtection(root), NullLogger<TidalPublicProviderRegistry>.Instance,
-            Factory(new QueueHandler()), sink);
+        var clock = new ManualClock(DateTimeOffset.UtcNow);
+        var registry = AmazonRegistry(root, sink, clock, ImmediateTiming());
         var id = (await registry.GetProvidersAsync(CancellationToken.None))[0].Id;
+        await registry.RecordFailureAsync(id, ProviderHealthStatus.Offline, 3, clock.Now.AddSeconds(30), CancellationToken.None);
+        await registry.RecordFailureAsync(id, ProviderHealthStatus.Offline, 3, clock.Now.AddSeconds(30), CancellationToken.None);
+        Assert.Single(sink.Raised);
+        clock.Advance(TimeSpan.FromMinutes(1));
         await registry.RecordSuccessAsync(id, 3, CancellationToken.None);
         var resolved = Assert.Single(sink.Resolved);
-        Assert.Equal($"provider_unhealthy:tidal:{id}", resolved.DedupeKey);
+        Assert.Equal($"provider_unhealthy:amazon:{id}", resolved.DedupeKey);
         Assert.False(resolved.ManuallyResolved);
-        Assert.Contains("back online", resolved.Title, StringComparison.Ordinal);
+        Assert.Contains("usable again", resolved.Title, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -240,16 +304,472 @@ public sealed class PublicProviderRegistrySharedTest
     {
         var root = NewRoot();
         var sink = new RecordingSink();
+        var clock = new ManualClock(DateTimeOffset.UtcNow);
         var registry = new TidalPublicProviderRegistry(
             Env(root), DataProtection(root), NullLogger<TidalPublicProviderRegistry>.Instance,
-            Factory(new QueueHandler()), sink);
+            Factory(new QueueHandler()), sink,
+            clock: clock,
+            sessionEligibility: (_, _) => Task.FromResult(true),
+            alertTiming: _ => Task.FromResult(ImmediateTiming()));
         var id = (await registry.GetProvidersAsync(CancellationToken.None))[0].Id;
+        await registry.RecordFailureAsync(id, ProviderHealthStatus.Offline, 3, clock.Now.AddSeconds(30), CancellationToken.None);
+        await registry.RecordFailureAsync(id, ProviderHealthStatus.Offline, 3, clock.Now.AddSeconds(30), CancellationToken.None);
+        Assert.Single(sink.Raised);
         Assert.NotNull(await registry.SetEnabledAsync(id, false, CancellationToken.None));
+        clock.Advance(TimeSpan.FromMinutes(1));
         await registry.RecordSuccessAsync(id, 3, CancellationToken.None);
         Assert.NotNull(await registry.SetEnabledAsync(id, true, CancellationToken.None));
         Assert.Empty(sink.Resolved);
         await registry.RecordSuccessAsync(id, 3, CancellationToken.None);
         Assert.Equal($"provider_unhealthy:tidal:{id}", Assert.Single(sink.Resolved).DedupeKey);
+    }
+
+    [Fact]
+    public async Task BriefOutageIsToleratedSustainedOutageAnnouncesOnceAndRecoveryMustBeStable()
+    {
+        var root = NewRoot();
+        var sink = new RecordingSink();
+        var start = DateTimeOffset.UtcNow;
+        var clock = new ManualClock(start);
+        var registry = AmazonRegistry(root, sink, clock,
+            new ProviderOutageTiming(TimeSpan.FromMinutes(5), TimeSpan.FromMinutes(2)));
+        var id = (await registry.GetProvidersAsync(CancellationToken.None))[0].Id;
+
+        async Task FailAsync()
+            => await registry.RecordFailureAsync(id, ProviderHealthStatus.Offline, 1,
+                clock.Now.AddSeconds(30), CancellationToken.None);
+        async Task SucceedAsync() => await registry.RecordSuccessAsync(id, 1, CancellationToken.None);
+
+        await FailAsync();
+        clock.Advance(TimeSpan.FromMinutes(1));
+        await SucceedAsync();
+        Assert.Empty(sink.Raised);
+
+        clock.Advance(TimeSpan.FromMinutes(1));
+        await FailAsync();
+        clock.Advance(TimeSpan.FromMinutes(6));
+        await FailAsync();
+        Assert.Single(sink.Raised);
+
+        clock.Advance(TimeSpan.FromMinutes(1));
+        await FailAsync();
+        Assert.Single(sink.Raised);
+
+        clock.Advance(TimeSpan.FromMinutes(1));
+        await SucceedAsync();
+        clock.Advance(TimeSpan.FromMinutes(1));
+        await FailAsync();
+        Assert.Empty(sink.Resolved);
+
+        clock.Advance(TimeSpan.FromMinutes(1));
+        await SucceedAsync();
+        clock.Advance(TimeSpan.FromMinutes(1));
+        await SucceedAsync();
+        Assert.Empty(sink.Resolved);
+
+        clock.Advance(TimeSpan.FromMinutes(1));
+        await SucceedAsync();
+        var resolved = Assert.Single(sink.Resolved);
+        Assert.Contains("usable again", resolved.Title, StringComparison.Ordinal);
+
+        clock.Advance(TimeSpan.FromMinutes(1));
+        await SucceedAsync();
+        Assert.Single(sink.Resolved);
+        Assert.Equal(
+            [start.AddMinutes(5), start.AddMinutes(7), start.AddMinutes(12), start.AddMinutes(14)],
+            sink.Confirmations.Select(item => item.DueUtc).ToArray());
+    }
+
+    [Fact]
+    public async Task UnverifiedSessionSuppressesAlertsAndResetsTheOutageCandidate()
+    {
+        var root = NewRoot();
+        var sink = new RecordingSink();
+        var clock = new ManualClock(DateTimeOffset.UtcNow);
+        var eligible = false;
+        var registry = AmazonRegistry(root, sink, clock,
+            new ProviderOutageTiming(TimeSpan.FromMinutes(5), TimeSpan.FromMinutes(2)),
+            eligible: (_, _) => Task.FromResult(eligible));
+        var id = (await registry.GetProvidersAsync(CancellationToken.None))[0].Id;
+
+        async Task FailAsync()
+            => await registry.RecordFailureAsync(id, ProviderHealthStatus.Offline, 1,
+                clock.Now.AddSeconds(30), CancellationToken.None);
+
+        await FailAsync();
+        clock.Advance(TimeSpan.FromMinutes(6));
+        await FailAsync();
+        Assert.Empty(sink.Raised);
+
+        eligible = true;
+        await FailAsync();
+        Assert.Empty(sink.Raised);
+        clock.Advance(TimeSpan.FromMinutes(6));
+        await FailAsync();
+        Assert.Single(sink.Raised);
+    }
+
+    [Fact]
+    public async Task UnknownHealthDoesNotMatureAnOutage()
+    {
+        var root = NewRoot();
+        var sink = new RecordingSink();
+        var handler = new QueueHandler();
+        handler.Responses.Enqueue(new HttpResponseMessage(HttpStatusCode.NotFound));
+        var clock = new ManualClock(DateTimeOffset.UtcNow);
+        var registry = AmazonRegistry(root, sink, clock,
+            new ProviderOutageTiming(TimeSpan.FromMinutes(5), TimeSpan.FromMinutes(2)),
+            factory: Factory(handler));
+        var id = (await registry.GetProvidersAsync(CancellationToken.None))[0].Id;
+
+        await registry.RecordFailureAsync(id, ProviderHealthStatus.Offline, 1,
+            clock.Now.AddSeconds(30), CancellationToken.None);
+        clock.Advance(TimeSpan.FromMinutes(10));
+        await registry.CheckEnabledProvidersAsync(CancellationToken.None);
+        Assert.Empty(sink.Raised);
+
+        await registry.RecordFailureAsync(id, ProviderHealthStatus.Offline, 1,
+            clock.Now.AddSeconds(30), CancellationToken.None);
+        Assert.Single(sink.Raised);
+    }
+
+    [Fact]
+    public async Task OutageEvidenceSurvivesRegistryReloadMidGrace()
+    {
+        var root = NewRoot();
+        var protection = DataProtection(root);
+        var clock = new ManualClock(DateTimeOffset.UtcNow);
+        var timing = new ProviderOutageTiming(TimeSpan.FromMinutes(5), TimeSpan.FromMinutes(2));
+        var firstSink = new RecordingSink();
+        var first = AmazonRegistry(root, firstSink, clock, timing, protection: protection);
+        var id = (await first.GetProvidersAsync(CancellationToken.None))[0].Id;
+        await first.RecordFailureAsync(id, ProviderHealthStatus.Offline, 1,
+            clock.Now.AddSeconds(30), CancellationToken.None);
+
+        var secondSink = new RecordingSink();
+        var second = AmazonRegistry(root, secondSink, clock, timing, protection: protection);
+        clock.Advance(TimeSpan.FromMinutes(6));
+        await second.RecordFailureAsync(id, ProviderHealthStatus.Offline, 1,
+            clock.Now.AddSeconds(30), CancellationToken.None);
+        Assert.Single(secondSink.Raised);
+        Assert.Empty(firstSink.Raised);
+    }
+
+    [Fact]
+    public async Task DisabledProviderResetsUnannouncedOutageCandidate()
+    {
+        var root = NewRoot();
+        var sink = new RecordingSink();
+        var clock = new ManualClock(DateTimeOffset.UtcNow);
+        var registry = AmazonRegistry(root, sink, clock, ImmediateTiming());
+        var id = (await registry.GetProvidersAsync(CancellationToken.None))[0].Id;
+
+        await registry.RecordFailureAsync(id, ProviderHealthStatus.Offline, 1, CancellationToken.None);
+        Assert.Empty(sink.Raised);
+        Assert.NotNull(await registry.SetEnabledAsync(id, false, CancellationToken.None));
+        Assert.NotNull(await registry.SetEnabledAsync(id, true, CancellationToken.None));
+
+        await registry.RecordFailureAsync(id, ProviderHealthStatus.Offline, 1, CancellationToken.None);
+        Assert.Empty(sink.Raised);
+        await registry.RecordFailureAsync(id, ProviderHealthStatus.Offline, 1, CancellationToken.None);
+        Assert.Single(sink.Raised);
+    }
+
+    [Fact]
+    public async Task SustainedOutageSchedulesExactlyOneConfirmationPerCandidate()
+    {
+        var root = NewRoot();
+        var sink = new RecordingSink();
+        var start = DateTimeOffset.UtcNow;
+        var clock = new ManualClock(start);
+        var registry = AmazonRegistry(root, sink, clock,
+            new ProviderOutageTiming(TimeSpan.FromMinutes(5), TimeSpan.FromMinutes(2)));
+        var id = (await registry.GetProvidersAsync(CancellationToken.None))[0].Id;
+
+        async Task FailAsync()
+            => await registry.RecordFailureAsync(id, ProviderHealthStatus.Offline, 1,
+                clock.Now.AddSeconds(30), CancellationToken.None);
+
+        await FailAsync();
+        var confirmation = Assert.Single(sink.Confirmations);
+        Assert.Equal("amazon", confirmation.Platform);
+        Assert.Equal(id, confirmation.ProviderId);
+        Assert.Equal(start.AddMinutes(5), confirmation.DueUtc);
+
+        clock.Advance(TimeSpan.FromMinutes(1));
+        await FailAsync();
+        Assert.Single(sink.Confirmations);
+
+        clock.Advance(TimeSpan.FromMinutes(5));
+        await FailAsync();
+        Assert.Single(sink.Raised);
+        Assert.Single(sink.Confirmations);
+    }
+
+    [Fact]
+    public async Task RecoveryCandidateSchedulesConfirmationDueAfterStabilityPeriod()
+    {
+        var root = NewRoot();
+        var sink = new RecordingSink();
+        var start = DateTimeOffset.UtcNow;
+        var clock = new ManualClock(start);
+        var registry = AmazonRegistry(root, sink, clock,
+            new ProviderOutageTiming(TimeSpan.FromMinutes(5), TimeSpan.FromMinutes(2)));
+        var id = (await registry.GetProvidersAsync(CancellationToken.None))[0].Id;
+
+        async Task FailAsync()
+            => await registry.RecordFailureAsync(id, ProviderHealthStatus.Offline, 1,
+                clock.Now.AddSeconds(30), CancellationToken.None);
+        async Task SucceedAsync() => await registry.RecordSuccessAsync(id, 1, CancellationToken.None);
+
+        await FailAsync();
+        clock.Advance(TimeSpan.FromMinutes(6));
+        await FailAsync();
+        Assert.Single(sink.Raised);
+
+        clock.Advance(TimeSpan.FromMinutes(1));
+        await SucceedAsync();
+        Assert.Empty(sink.Resolved);
+        Assert.Equal(
+            [start.AddMinutes(5), start.AddMinutes(9)],
+            sink.Confirmations.Select(item => item.DueUtc).ToArray());
+        Assert.All(sink.Confirmations, confirmation =>
+        {
+            Assert.Equal("amazon", confirmation.Platform);
+            Assert.Equal(id, confirmation.ProviderId);
+        });
+
+        clock.Advance(TimeSpan.FromMinutes(2));
+        await SucceedAsync();
+        Assert.Single(sink.Resolved);
+    }
+
+    [Fact]
+    public async Task InterruptedRecoveryClearsCandidateAndRequiresFreshStabilityPeriod()
+    {
+        var root = NewRoot();
+        var sink = new RecordingSink();
+        var start = DateTimeOffset.UtcNow;
+        var clock = new ManualClock(start);
+        var registry = AmazonRegistry(root, sink, clock,
+            new ProviderOutageTiming(TimeSpan.FromMinutes(5), TimeSpan.FromMinutes(2)));
+        var id = (await registry.GetProvidersAsync(CancellationToken.None))[0].Id;
+
+        async Task FailAsync()
+            => await registry.RecordFailureAsync(id, ProviderHealthStatus.Offline, 1,
+                clock.Now.AddSeconds(30), CancellationToken.None);
+        async Task SucceedAsync() => await registry.RecordSuccessAsync(id, 1, CancellationToken.None);
+
+        await FailAsync();
+        clock.Advance(TimeSpan.FromMinutes(6));
+        await FailAsync();
+        Assert.Single(sink.Raised);
+
+        clock.Advance(TimeSpan.FromMinutes(1));
+        await SucceedAsync();
+        clock.Advance(TimeSpan.FromMinutes(1));
+        await FailAsync();
+        Assert.Empty(sink.Resolved);
+
+        clock.Advance(TimeSpan.FromMinutes(5));
+        await SucceedAsync();
+        Assert.Empty(sink.Resolved);
+        clock.Advance(TimeSpan.FromMinutes(2));
+        await SucceedAsync();
+        Assert.Single(sink.Resolved);
+        Assert.Equal(
+            [start.AddMinutes(5), start.AddMinutes(9), start.AddMinutes(15)],
+            sink.Confirmations.Select(item => item.DueUtc).ToArray());
+    }
+
+    [Fact]
+    public async Task EligibilityEndingDuringRecoveryCandidateInvalidatesItWithoutFabricatingRecovery()
+    {
+        var root = NewRoot();
+        var sink = new RecordingSink();
+        var start = DateTimeOffset.UtcNow;
+        var clock = new ManualClock(start);
+        var eligible = true;
+        var registry = AmazonRegistry(root, sink, clock,
+            new ProviderOutageTiming(TimeSpan.FromMinutes(5), TimeSpan.FromMinutes(2)),
+            eligible: (_, _) => Task.FromResult(eligible));
+        var id = (await registry.GetProvidersAsync(CancellationToken.None))[0].Id;
+
+        async Task FailAsync()
+            => await registry.RecordFailureAsync(id, ProviderHealthStatus.Offline, 1,
+                clock.Now.AddSeconds(30), CancellationToken.None);
+        async Task SucceedAsync() => await registry.RecordSuccessAsync(id, 1, CancellationToken.None);
+
+        await FailAsync();
+        clock.Advance(TimeSpan.FromMinutes(6));
+        await FailAsync();
+        Assert.Single(sink.Raised);
+
+        clock.Advance(TimeSpan.FromMinutes(1));
+        await SucceedAsync();
+        Assert.Empty(sink.Resolved);
+
+        eligible = false;
+        clock.Advance(TimeSpan.FromMinutes(3));
+        await SucceedAsync();
+        Assert.Empty(sink.Resolved);
+
+        eligible = true;
+        await SucceedAsync();
+        Assert.Empty(sink.Resolved);
+        clock.Advance(TimeSpan.FromMinutes(2));
+        await SucceedAsync();
+        Assert.Single(sink.Resolved);
+        Assert.Equal(
+            [start.AddMinutes(5), start.AddMinutes(9), start.AddMinutes(12)],
+            sink.Confirmations.Select(item => item.DueUtc).ToArray());
+    }
+
+    [Fact]
+    public async Task DisablingProviderDuringRecoveryCandidateInvalidatesItWithoutFabricatingRecovery()
+    {
+        var root = NewRoot();
+        var sink = new RecordingSink();
+        var start = DateTimeOffset.UtcNow;
+        var clock = new ManualClock(start);
+        var registry = AmazonRegistry(root, sink, clock,
+            new ProviderOutageTiming(TimeSpan.FromMinutes(5), TimeSpan.FromMinutes(2)));
+        var id = (await registry.GetProvidersAsync(CancellationToken.None))[0].Id;
+
+        async Task FailAsync()
+            => await registry.RecordFailureAsync(id, ProviderHealthStatus.Offline, 1,
+                clock.Now.AddSeconds(30), CancellationToken.None);
+        async Task SucceedAsync() => await registry.RecordSuccessAsync(id, 1, CancellationToken.None);
+
+        await FailAsync();
+        clock.Advance(TimeSpan.FromMinutes(6));
+        await FailAsync();
+        Assert.Single(sink.Raised);
+
+        clock.Advance(TimeSpan.FromMinutes(1));
+        await SucceedAsync();
+        Assert.NotNull(await registry.SetEnabledAsync(id, false, CancellationToken.None));
+        clock.Advance(TimeSpan.FromMinutes(5));
+        await SucceedAsync();
+        Assert.Empty(sink.Resolved);
+
+        Assert.NotNull(await registry.SetEnabledAsync(id, true, CancellationToken.None));
+        await SucceedAsync();
+        Assert.Empty(sink.Resolved);
+        clock.Advance(TimeSpan.FromMinutes(2));
+        await SucceedAsync();
+        Assert.Single(sink.Resolved);
+        Assert.Equal(
+            [start.AddMinutes(5), start.AddMinutes(9), start.AddMinutes(14)],
+            sink.Confirmations.Select(item => item.DueUtc).ToArray());
+    }
+
+    [Fact]
+    public async Task FailedConfirmationEnqueueIsRetriedFromPersistedMarker()
+    {
+        var root = NewRoot();
+        var sink = new RecordingSink { FailNextConfirmations = 1 };
+        var start = DateTimeOffset.UtcNow;
+        var clock = new ManualClock(start);
+        var registry = AmazonRegistry(root, sink, clock,
+            new ProviderOutageTiming(TimeSpan.FromMinutes(5), TimeSpan.FromMinutes(2)));
+        var id = (await registry.GetProvidersAsync(CancellationToken.None))[0].Id;
+
+        async Task FailAsync()
+            => await registry.RecordFailureAsync(id, ProviderHealthStatus.Offline, 1,
+                clock.Now.AddSeconds(30), CancellationToken.None);
+
+        await FailAsync();
+        Assert.Equal(1, sink.ConfirmationAttempts);
+        Assert.Empty(sink.Confirmations);
+
+        await registry.EnsurePendingConfirmationsAsync(CancellationToken.None);
+        var confirmation = Assert.Single(sink.Confirmations);
+        Assert.Equal(start.AddMinutes(5), confirmation.DueUtc);
+        Assert.Equal(id, confirmation.ProviderId);
+
+        clock.Advance(TimeSpan.FromMinutes(6));
+        await FailAsync();
+        Assert.Single(sink.Raised);
+    }
+
+    [Fact]
+    public async Task CrashBetweenStateSaveAndEnqueueRecoversOutageAndRecoveryConfirmationsOnRestart()
+    {
+        var root = NewRoot();
+        var protection = DataProtection(root);
+        var start = DateTimeOffset.UtcNow;
+        var clock = new ManualClock(start);
+        var timing = new ProviderOutageTiming(TimeSpan.FromMinutes(5), TimeSpan.FromMinutes(2));
+
+        var crashingSink = new RecordingSink { FailNextConfirmations = 99 };
+        var first = AmazonRegistry(root, crashingSink, clock, timing, protection: protection);
+        var id = (await first.GetProvidersAsync(CancellationToken.None))[0].Id;
+        await first.RecordFailureAsync(id, ProviderHealthStatus.Offline, 1,
+            clock.Now.AddSeconds(30), CancellationToken.None);
+        Assert.Empty(crashingSink.Confirmations);
+
+        var outageSink = new RecordingSink();
+        var second = AmazonRegistry(root, outageSink, clock, timing, protection: protection);
+        await second.EnsurePendingConfirmationsAsync(CancellationToken.None);
+        Assert.Equal(start.AddMinutes(5), Assert.Single(outageSink.Confirmations).DueUtc);
+
+        clock.Advance(TimeSpan.FromMinutes(6));
+        await second.RecordFailureAsync(id, ProviderHealthStatus.Offline, 1,
+            clock.Now.AddSeconds(30), CancellationToken.None);
+        Assert.Single(outageSink.Raised);
+
+        outageSink.FailNextConfirmations = 1;
+        clock.Advance(TimeSpan.FromMinutes(1));
+        await second.RecordSuccessAsync(id, 1, CancellationToken.None);
+        Assert.Empty(outageSink.Resolved);
+
+        var recoverySink = new RecordingSink();
+        var third = AmazonRegistry(root, recoverySink, clock, timing, protection: protection);
+        clock.Advance(TimeSpan.FromMinutes(3));
+        await third.EnsurePendingConfirmationsAsync(CancellationToken.None);
+        Assert.Equal(start.AddMinutes(9), Assert.Single(recoverySink.Confirmations).DueUtc);
+
+        await third.RecordSuccessAsync(id, 1, CancellationToken.None);
+        Assert.Single(recoverySink.Resolved);
+    }
+
+    [Fact]
+    public async Task ReconcilerResetsCandidateWhenEligibilityHasEnded()
+    {
+        var root = NewRoot();
+        var sink = new RecordingSink();
+        var start = DateTimeOffset.UtcNow;
+        var clock = new ManualClock(start);
+        var eligible = true;
+        var registry = AmazonRegistry(root, sink, clock,
+            new ProviderOutageTiming(TimeSpan.FromMinutes(5), TimeSpan.FromMinutes(2)),
+            eligible: (_, _) => Task.FromResult(eligible));
+        var id = (await registry.GetProvidersAsync(CancellationToken.None))[0].Id;
+
+        async Task FailAsync()
+            => await registry.RecordFailureAsync(id, ProviderHealthStatus.Offline, 1,
+                clock.Now.AddSeconds(30), CancellationToken.None);
+
+        await FailAsync();
+        Assert.Single(sink.Confirmations);
+
+        eligible = false;
+        await registry.EnsurePendingConfirmationsAsync(CancellationToken.None);
+        Assert.Single(sink.Confirmations);
+
+        eligible = true;
+        await registry.EnsurePendingConfirmationsAsync(CancellationToken.None);
+        Assert.Single(sink.Confirmations);
+
+        await FailAsync();
+        Assert.Empty(sink.Raised);
+        Assert.Equal(2, sink.Confirmations.Count);
+        Assert.Equal(start.AddMinutes(5), sink.Confirmations[1].DueUtc);
+
+        clock.Advance(TimeSpan.FromMinutes(6));
+        await FailAsync();
+        Assert.Single(sink.Raised);
     }
 
     [Theory]
@@ -391,12 +911,28 @@ public sealed class PublicProviderRegistrySharedTest
 
     private sealed class RecordingSink : INotificationSink
     {
-        public List<(string Kind, string Title, string Body, string Severity, string? DedupeKey)> Raised { get; } = new();
+        public List<(string Kind, string Title, string Body, string Severity, string? DedupeKey, string? Platform)> Raised { get; } = new();
         public List<(string DedupeKey, bool ManuallyResolved, string? Title)> Resolved { get; } = new();
+        public List<(string Platform, string ProviderId, DateTimeOffset DueUtc)> Confirmations { get; } = new();
+        public int FailNextConfirmations { get; set; }
+        public int ConfirmationAttempts { get; private set; }
 
         public ValueTask RaiseAsync(NotificationRaiseContext context, CancellationToken cancellationToken = default)
         {
-            Raised.Add((context.Kind, context.Title, context.Body, context.Severity, context.DedupeKey));
+            Raised.Add((context.Kind, context.Title, context.Body, context.Severity, context.DedupeKey, context.Platform));
+            return ValueTask.CompletedTask;
+        }
+
+        public ValueTask ScheduleProviderOutageConfirmationAsync(
+            string platform, string providerId, DateTimeOffset dueUtc, CancellationToken cancellationToken = default)
+        {
+            ConfirmationAttempts++;
+            if (FailNextConfirmations > 0)
+            {
+                FailNextConfirmations--;
+                throw new NotificationPersistenceException();
+            }
+            Confirmations.Add((platform, providerId, dueUtc));
             return ValueTask.CompletedTask;
         }
 

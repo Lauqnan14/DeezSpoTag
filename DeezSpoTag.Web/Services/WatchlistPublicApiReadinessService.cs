@@ -217,9 +217,18 @@ public sealed class WatchlistPublicApiReadinessService
         }
 
         var login = await _loginStorage.LoadLoginCredentialsAsync();
-        return login?.User is not null
-            && DeezerAuthUtils.IsValidArlLength(DeezerAuthUtils.NormalizeArl(login.Arl));
+        return IsUsableDeezerLogin(login);
     }
+
+    /// <summary>
+    /// The one saved-private-Deezer-login decision shared with notification eligibility:
+    /// a saved user plus a valid-length ARL means the Deezer download engine authenticates
+    /// with the private login first (see AuthenticatedDeezerService), so the public route
+    /// is not the route in use for that source.
+    /// </summary>
+    internal static bool IsUsableDeezerLogin(LoginData? login)
+        => login?.User is not null
+           && DeezerAuthUtils.IsValidArlLength(DeezerAuthUtils.NormalizeArl(login.Arl));
 
     private async Task<bool> HasUsableSoulseekAsync(CancellationToken cancellationToken)
         => _soulseek is not null && await _soulseek.IsAvailableAsync(cancellationToken);

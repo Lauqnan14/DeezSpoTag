@@ -42,17 +42,46 @@ public sealed partial class NotificationStore
             return updated;
         });
 
+    /// <summary>How the saved OpenWA API key should be described to the user without exposing it.</summary>
+    internal enum OpenWaApiKeyStatus
+    {
+        /// <summary>No key is saved.</summary>
+        Missing,
+        /// <summary>A key is saved and can be read back.</summary>
+        Configured,
+        /// <summary>A key blob is saved but cannot be decrypted (for example after losing the
+        /// Data Protection keys); it is not usable and must be replaced.</summary>
+        Unreadable
+    }
+
+    internal OpenWaApiKeyStatus GetOpenWaApiKeyStatus(NotificationPreferences preferences)
+    {
+        if (preferences.ProtectedOpenWaApiKey is null) return OpenWaApiKeyStatus.Missing;
+        return string.IsNullOrWhiteSpace(TryReadOpenWaApiKey(preferences.ProtectedOpenWaApiKey))
+            ? OpenWaApiKeyStatus.Unreadable
+            : OpenWaApiKeyStatus.Configured;
+    }
+
+    /// <summary>True only when the whole connection is present: valid endpoint/session, chat
+    /// destination and a readable saved key. This says nothing about delivery being tested.</summary>
+    internal bool IsOpenWaConnectionConfigured(NotificationPreferences preferences)
+        => NotificationTransportAdapter.OpenWaEndpoint(preferences) is not null
+            && !string.IsNullOrWhiteSpace(preferences.OpenWaChatId)
+            && GetOpenWaApiKeyStatus(preferences) == OpenWaApiKeyStatus.Configured;
+
     internal Task DisconnectOpenWaAsync()
         => WithTransactionAsync(async (connection, transaction) =>
         {
             var current = await ReadPreferencesCoreAsync(connection, CancellationToken.None, transaction).ConfigureAwait(false);
-            var savedKey = current.ProtectedOpenWaApiKey is { } key ? ReadOpenWaApiKey(key) : null;
+            // An unreadable saved key must not make disconnect fail: fall back to matching by
+            // endpoint and chat, exactly like a missing key.
+            var savedKey = current.ProtectedOpenWaApiKey is { } key ? TryReadOpenWaApiKey(key) : null;
             bool MatchesConnection(BoundDestination? destination)
                 => destination?.Provider == NotificationTransportProvider.OpenWa
                     && destination.Url == NotificationTransportAdapter.OpenWaEndpoint(current)
                     && destination.OpenWaChatId == current.OpenWaChatId
                     && (savedKey is null || (destination.ProtectedApiKey is { } protectedKey
-                        && string.Equals(ReadOpenWaApiKey(protectedKey), savedKey, StringComparison.Ordinal)));
+                        && string.Equals(TryReadOpenWaApiKey(protectedKey), savedKey, StringComparison.Ordinal)));
             await using var command = connection.CreateCommand();
             command.Transaction = transaction;
             command.CommandText = """

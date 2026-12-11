@@ -35,11 +35,22 @@ different API.
 
 4. Enable **Outbound** for each event you want on WhatsApp. **In-app** is a separate
    choice for the app's notification area.
-5. Save the settings. When a key is already saved, leave the API key field blank to
-   keep it. Use **Disconnect OpenWA** to clear the saved base URL, session ID,
-   chat ID and API key and cancel outstanding deliveries for that connection.
-   The session ID selects the WhatsApp session; the API key authenticates requests
-   to OpenWA. They are separate settings.
+5. Save the settings. When a key is saved, the **API key** field itself contains a
+   constant mask and is read-only. Choose **Replace** to enter a new key, or **Cancel**
+   to restore the saved-key mask without changing the stored credential. Saving
+   without a replacement preserves the saved key. The real key is never sent to the
+   browser, and the displayed mask is never submitted as a replacement. Missing or
+   unreadable keys show an empty editable field with the corresponding prompt. A connection is only saved complete: the base URL, session
+   ID, chat ID and a readable API key are all required, and an incomplete save is
+   rejected with the missing part named instead of replacing your saved settings.
+   Use **Disconnect OpenWA** to clear the saved base URL, session ID, chat ID and
+   API key together and cancel outstanding deliveries for that connection; there is
+   no separate key-removal action. The fields have separate jobs: the base URL locates
+   the OpenWA server, the session ID selects the WhatsApp connection, the chat ID
+   selects the recipient and the API key authenticates requests to OpenWA. A complete
+   connection does not by itself prove a message was delivered; use **Test** and check
+   the recipient separately. If a saved key cannot be read (for example after losing
+   the deployment's Data Protection keys), enter a replacement key or disconnect.
 6. After registering the templates, use **Test** and check the recipient's WhatsApp.
    This sends a real test message. A successful test checks the connection; also
    check a notification from the event you intend to use.
@@ -72,6 +83,7 @@ sending; you do not create a separate template for each track, provider or batch
   {"name":"deezspotag_run_completed","body":"*{{title}}*\n\n{{body}}","header":"*DeezSpoTag · Run completed*","footer":null},
   {"name":"deezspotag_provider_recovered","body":"*{{title}}*\n\n{{body}}","header":"*DeezSpoTag · Provider recovered*","footer":null},
   {"name":"deezspotag_app_update_available","body":"*{{title}}*\n\n{{body}}","header":"*DeezSpoTag · Update available*","footer":null},
+  {"name":"deezspotag_public_api_update_available","body":"*{{title}}*\n\n{{body}}","header":"*DeezSpoTag · Public API update*","footer":null},
   {"name":"deezspotag_genre_review_required","body":"*{{title}}*\n\n{{body}}","header":"*DeezSpoTag · Genre review required*","footer":null}
 ]
 ```
@@ -93,7 +105,13 @@ installed in your OpenWA instance.
   messages go outbound; individual incidents remain in the app. Waiting groups
   survive app restarts. A recovery is sent at most once per resolved incident,
   only after its warning was accepted. Recoveries without a linked warning, or
-  for a provider that has gone offline again, are omitted.
+  for a provider that has gone offline again, are omitted. Offline and recovery
+  alerts are only sent while that provider's public download session is verified
+  and the provider is enabled; verification-required notices still apply while a
+  session is unverified. Brief outages are tolerated: an outage alert needs repeated
+  failed checks spanning the outage grace (5 minutes by default), and a recovery is
+  announced only after healthy checks stay stable for the recovery stability period
+  (2 minutes by default). Both periods can be changed in the notification settings.
 - **Downloads:** final failures are summarised after the whole download workload
   drains, including active processing and pending retries. Individual failure
   records can still appear in the app without producing individual outbound messages.

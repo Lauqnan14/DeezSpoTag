@@ -1490,6 +1490,40 @@ public sealed class NotificationWebhookOutboxTest : IDisposable
         }
     }
 
+    [Fact]
+    public async Task OpenWaAuthenticationFailureIsPermanent()
+    {
+        var sender = new NotificationWebhookSender(
+            new HandlerFactory(new FixedStatusHandler(HttpStatusCode.Unauthorized)),
+            NullLogger.Instance);
+        var result = await sender.PostAsync(
+            "http://192.168.1.10:2785/api/sessions/session/messages/send-template",
+            "{}", "delivery-1", CancellationToken.None, "secret-key");
+        Assert.Equal(NotificationSendOutcome.PermanentFailure, result.Outcome);
+        Assert.Equal(401, result.HttpStatus);
+        Assert.Contains("refused authentication", result.Reason, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task AppriseHttp424StaysPermanentAndDistinct()
+    {
+        var sender = new NotificationWebhookSender(
+            new HandlerFactory(new FixedStatusHandler((HttpStatusCode)424)),
+            NullLogger.Instance);
+        var result = await sender.PostAsync(
+            "http://192.168.1.10/notify", "{}", null, CancellationToken.None);
+        Assert.Equal(NotificationSendOutcome.PermanentFailure, result.Outcome);
+        Assert.Equal(424, result.HttpStatus);
+        Assert.Contains("HTTP 424", result.Reason, StringComparison.Ordinal);
+    }
+
+    private sealed class FixedStatusHandler(HttpStatusCode status) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request, CancellationToken cancellationToken)
+            => Task.FromResult(new HttpResponseMessage(status) { Content = new StringContent("{}") });
+    }
+
     private sealed class OutageClock(DateTimeOffset now) : TimeProvider
     {
         private long _ticks = now.UtcTicks;

@@ -55,7 +55,9 @@ public sealed class NotificationService : BackgroundService, INotificationSink
             context.EntityType,
             context.EntityId,
             context.Link,
-            context.SuppressGenreRecap);
+            context.SuppressGenreRecap,
+            SourceItems: null,
+            Platform: context.Platform);
 
     /// <summary>
     /// Persists a grouped summary and cancels only the still-safe outbound deliveries of its
@@ -101,7 +103,9 @@ public sealed class NotificationService : BackgroundService, INotificationSink
         NotificationRequest? Recovery,
         IReadOnlyList<string>? IncidentKeys = null,
         bool SuppressOutbound = false,
-        ApiSummaryContext? ApiSummary = null);
+        ApiSummaryContext? ApiSummary = null,
+        string? ConfirmOutagePlatform = null,
+        string? ConfirmOutageProviderId = null);
 
     internal sealed record ApiSummaryContext(bool InApp, bool Outbound, string? ProtectedDestination);
 
@@ -121,13 +125,17 @@ public sealed class NotificationService : BackgroundService, INotificationSink
     private readonly IDeezSpoTagListener _events;
     private readonly ILogger<NotificationService> _logger;
     private readonly TimeProvider _clock;
+    private readonly Func<string, CancellationToken, Task>? _providerOutageProbe;
+    private readonly Func<CancellationToken, Task>? _providerConfirmationReconciler;
     public NotificationService(
         NotificationStore store,
         IHttpClientFactory httpClientFactory,
         IDeezSpoTagListener events,
         ILogger<NotificationService> logger,
         TimeProvider? clock = null,
-        PersonalGenreStore? genreStore = null)
+        PersonalGenreStore? genreStore = null,
+        Func<string, CancellationToken, Task>? providerOutageProbe = null,
+        Func<CancellationToken, Task>? providerConfirmationReconciler = null)
     {
         _store = store;
         _genreStore = genreStore;
@@ -135,6 +143,57 @@ public sealed class NotificationService : BackgroundService, INotificationSink
         _events = events;
         _logger = logger;
         _clock = clock ?? TimeProvider.System;
+        _providerOutageProbe = providerOutageProbe;
+        _providerConfirmationReconciler = providerConfirmationReconciler;
+    }
+
+    /// <summary>
+    /// Persists the single bounded confirmation probe for a suspected provider outage, or
+    /// for the end of a recovery candidate's stability period. The existing job pump claims
+    /// it at its due time and invokes the injected provider probe, which records a fresh
+    /// health observation instead of announcing on elapsed time alone. Enqueues are
+    /// idempotent by (platform, provider, due), so registry retries, the periodic
+    /// reconciler and concurrent workers coalesce to one durable job.
+    /// </summary>
+    public ValueTask ScheduleProviderOutageConfirmationAsync(
+        string platform,
+        string providerId,
+        DateTimeOffset dueUtc,
+        CancellationToken cancellationToken = default)
+        => EnqueueAsync(
+            new NotificationWork(null, null, false, null, ConfirmOutagePlatform: platform, ConfirmOutageProviderId: providerId),
+            cancellationToken,
+            dueUtc);
+
+    private async ValueTask EnqueueAsync(NotificationWork work, CancellationToken cancellationToken, DateTimeOffset? dueUtc)
+    {
+        await _acceptanceGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (!_accepting)
+                throw new NotificationPersistenceException();
+            var payload = JsonSerializer.Serialize(work, _jsonOptions);
+            var kind = work.ConfirmOutagePlatform is { } platform
+                ? $"provider-outage-confirmation:{platform}:{work.ConfirmOutageProviderId ?? string.Empty}"
+                : work.Raise?.Kind ?? "resolve";
+            // Confirmations are enqueued idempotently by (platform, provider, due): the
+            // registry, its startup/periodic reconciler, retries and concurrent workers may
+            // all attempt the same confirmation, and exactly one durable job must result.
+            var deterministicId = work.ConfirmOutagePlatform is { } confirmPlatform && dueUtc is { } due
+                ? ConfirmationJobId(confirmPlatform, work.ConfirmOutageProviderId ?? string.Empty, due)
+                : null;
+            await _store.EnqueueJobAsync(kind, payload, cancellationToken, dueUtc, deterministicId).ConfigureAwait(false);
+            Release(_jobWake);
+        }
+        catch (Exception ex) when (ex is not (OperationCanceledException or NotificationPersistenceException))
+        {
+            _logger.LogWarning("Could not persist notification work ({ErrorType}).", ex.GetType().Name);
+            throw new NotificationPersistenceException();
+        }
+        finally
+        {
+            _acceptanceGate.Release();
+        }
     }
 
     public void NotifyChanged() => _events.Send("notificationsChanged", new { });
@@ -157,6 +216,12 @@ public sealed class NotificationService : BackgroundService, INotificationSink
         return EnqueueAsync(new NotificationWork(request, null, false, null), cancellationToken);
     }
 
+    internal static string ConfirmationJobId(string platform, string providerId, DateTimeOffset dueUtc)
+    {
+        var identity = $"{platform}|{providerId}|{dueUtc.ToUniversalTime():O}";
+        return "pconfirm-" + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(identity)))[..32];
+    }
+
     private async ValueTask EnqueueAsync(NotificationWork work, CancellationToken cancellationToken)
     {
         if (work.Raise is not null && !NotificationKinds.IsKnown(work.Raise.Kind))
@@ -164,25 +229,7 @@ public sealed class NotificationService : BackgroundService, INotificationSink
             return;
         }
 
-        await _acceptanceGate.WaitAsync(cancellationToken).ConfigureAwait(false);
-        try
-        {
-            if (!_accepting)
-                throw new NotificationPersistenceException();
-            var payload = JsonSerializer.Serialize(work, _jsonOptions);
-            await _store.EnqueueJobAsync(
-                work.Raise?.Kind ?? "resolve", payload, cancellationToken).ConfigureAwait(false);
-            Release(_jobWake);
-        }
-        catch (Exception ex) when (ex is not (OperationCanceledException or NotificationPersistenceException))
-        {
-            _logger.LogWarning("Could not persist notification work ({ErrorType}).", ex.GetType().Name);
-            throw new NotificationPersistenceException();
-        }
-        finally
-        {
-            _acceptanceGate.Release();
-        }
+        await EnqueueAsync(work, cancellationToken, dueUtc: null).ConfigureAwait(false);
     }
 
     private static void Release(SemaphoreSlim semaphore)
@@ -246,7 +293,12 @@ public sealed class NotificationService : BackgroundService, INotificationSink
             ? TryReadOpenWaKey(transport.ProtectedOpenWaApiKey) : null;
         if (transport.ResolvedProvider == NotificationTransportProvider.OpenWa
             && (key is null || string.IsNullOrWhiteSpace(transport.OpenWaChatId)))
-            return new(NotificationSendOutcome.PermanentFailure, Reason: "Configure an OpenWA API key and chat destination first.");
+        {
+            var reason = transport.ProtectedOpenWaApiKey is not null && key is null
+                ? "The saved OpenWA API key cannot be read. Enter a replacement API key first."
+                : "Configure an OpenWA API key and chat destination first.";
+            return new(NotificationSendOutcome.PermanentFailure, Reason: reason);
+        }
         if (await _store.QueueTestIfQuietAsync(probe, transport, url, cancellationToken).ConfigureAwait(false) is { } resume)
         {
             WakeDelivery();
@@ -306,6 +358,19 @@ public sealed class NotificationService : BackgroundService, INotificationSink
         {
             var work = JsonSerializer.Deserialize<NotificationWork>(job.PayloadJson, _jsonOptions)
                 ?? throw new JsonException("Missing notification work.");
+
+            // Outage confirmations only produce a fresh bounded health observation through the
+            // injected probe; the registry state machine decides whether that observation
+            // matures an alert. Elapsed time alone never announces anything, and a missing
+            // probe (hosts without provider registries) simply consumes the job.
+            if (work.ConfirmOutagePlatform is { } confirmPlatform)
+            {
+                if (_providerOutageProbe is not null)
+                    await _providerOutageProbe(confirmPlatform, cancellationToken).ConfigureAwait(false);
+                await _store.ApplyJobAsync(job, _leaseOwner,
+                    new NotificationWork(null, null, false, null), cancellationToken).ConfigureAwait(false);
+                return;
+            }
 
             // The ordinary-run genre recap has its own channel preferences. Schedule its
             // durable job before committing the run-completed job so a crash at this seam
@@ -433,6 +498,12 @@ public sealed class NotificationService : BackgroundService, INotificationSink
             {
                 await _store.CloseStaleIncidentsAsync().ConfigureAwait(false);
                 await _store.PruneFinishedDeliveriesAsync().ConfigureAwait(false);
+                // Re-drive any provider confirmation whose due marker was persisted but whose
+                // durable job never landed (crash or failed enqueue between the two writes).
+                // Runs immediately on startup and then with this maintenance loop; the store
+                // deduplicates confirmation jobs, so repeated cycles cannot duplicate work.
+                if (_providerConfirmationReconciler is not null)
+                    await _providerConfirmationReconciler(stoppingToken).ConfigureAwait(false);
             }
             catch (Exception ex) when (ex is not OperationCanceledException || !stoppingToken.IsCancellationRequested)
             {
@@ -635,9 +706,15 @@ public sealed class NotificationService : BackgroundService, INotificationSink
         var key = isOpenWa ? TryReadOpenWaKey(destination?.ProtectedApiKey) : null;
         if (destination is null || (isOpenWa && key is null))
         {
+            // Name the exact configuration problem in the delivery history; no HTTP request is
+            // attempted and the row dead-letters instead of retrying a broken credential.
+            var configurationReason = destination is null
+                ? "Delivery destination is unavailable or unreadable. Review the saved notification destination."
+                : destination.ProtectedApiKey is null
+                    ? "OpenWA API key is missing. Save a valid API key, then retry or reassign this delivery."
+                    : "Saved OpenWA API key cannot be read. Replace the API key, then retry or reassign this delivery.";
             await _store.RecordWebhookAttemptAsync(row.Id, false, null, _leaseOwner,
-                "Original destination or credential is unavailable. Review the delivery configuration.",
-                duplicateRisk: row.DuplicateRisk).ConfigureAwait(false);
+                configurationReason, duplicateRisk: row.DuplicateRisk).ConfigureAwait(false);
             return;
         }
 
@@ -687,16 +764,7 @@ public sealed class NotificationService : BackgroundService, INotificationSink
     }
 
     private string? TryReadOpenWaKey(string? protectedKey)
-    {
-        try
-        {
-            return protectedKey is null ? null : _store.ReadOpenWaApiKey(protectedKey);
-        }
-        catch (System.Security.Cryptography.CryptographicException)
-        {
-            return null;
-        }
-    }
+        => _store.TryReadOpenWaApiKey(protectedKey);
 
     internal static TimeSpan? ResolveRetryDelay(
         int previousAttempts, DateTimeOffset created, DateTimeOffset now, NotificationSendResult result, double jitter)

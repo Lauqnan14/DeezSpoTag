@@ -27,10 +27,14 @@ public sealed class TidalPublicProviderRegistry : PublicProviderRegistryBase<Tid
         ILogger<TidalPublicProviderRegistry> logger,
         IHttpClientFactory httpClientFactory,
         INotificationSink? notifications = null,
-        PublicApiDefinitionCatalog? catalog = null)
+        PublicApiDefinitionCatalog? catalog = null,
+        TimeProvider? clock = null,
+        Func<string, CancellationToken, Task<bool>>? sessionEligibility = null,
+        Func<CancellationToken, Task<ProviderOutageTiming>>? alertTiming = null)
         : base(new PublicProviderRegistryOptions<TidalPublicProvider>
         {
             Name = "Tidal",
+            PlatformSlug = "tidal",
             NotificationKind = "provider_unhealthy",
             RecoveryTitle = NotifyProviderRecoveredTitle,
             FileName = "tidal-public-providers.json",
@@ -65,12 +69,12 @@ public sealed class TidalPublicProviderRegistry : PublicProviderRegistryBase<Tid
                     RequiresVerification: definition?.RequiresVerification == true,
                     Capabilities: definition?.Capabilities as TidalPublicProviderCapabilities);
             }
-        }, environment, dataProtectionProvider, logger, httpClientFactory, notifications)
+        }, environment, dataProtectionProvider, logger, httpClientFactory, notifications, clock, sessionEligibility, alertTiming)
     {
     }
 
     private static string NotifyProviderRecoveredTitle(PublicProviderState provider)
-        => $"Tidal provider {provider.DisplayName} is back online";
+        => $"Tidal provider {provider.DisplayName} is usable again";
 
     private static PublicProviderRegistryDefinition MapDefinition(PublicApiDefinition definition) => new()
     {

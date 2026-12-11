@@ -105,7 +105,7 @@ public sealed class NotificationTransportAdapterTest
     [Fact]
     public void OpenWaMapsEveryEventAndPreservesTheGeneratedTitleAndBody()
     {
-        Assert.Equal(12, NotificationKinds.All.Count);
+        Assert.Equal(13, NotificationKinds.All.Count);
         foreach (var kind in NotificationKinds.All)
         {
             var entry = Entry("Could not download One Dance — Drake",
