@@ -72,6 +72,13 @@ public sealed class SpotifyArtistService
     private readonly JsonSerializerOptions _jsonOptions = new(JsonSerializerDefaults.Web);
     private readonly ConcurrentDictionary<long, (DateTimeOffset Stamp, HashSet<string> Titles)> _localAlbumTitleSetCache = new();
     private readonly ConcurrentDictionary<long, (DateTimeOffset Stamp, IReadOnlyList<string> Paths)> _sampleTrackPathsCache = new();
+    public void ClearLibraryArtistCache()
+    {
+        // A rescan may reuse artist ids; never reuse album evidence or local paths
+        // collected for the previous library generation.
+        _localAlbumTitleSetCache.Clear();
+        _sampleTrackPathsCache.Clear();
+    }
     private static string ReplaceWithTimeout(string input, string pattern, string replacement, System.Text.RegularExpressions.RegexOptions options = System.Text.RegularExpressions.RegexOptions.None)
         => System.Text.RegularExpressions.Regex.Replace(input, pattern, replacement, options, RegexTimeout);
     private static string BuildSpotifyArtistUrl(string spotifyArtistId)
@@ -127,8 +134,8 @@ public sealed class SpotifyArtistService
                 .Where(candidate => targets.Any(target => IsEquivalentArtistName(candidate.Name, target))).ToList();
             var id = await TrySelectExactCandidateArtistIdAsync(candidates, albums, targets, artistName, cancellationToken);
             if (string.IsNullOrWhiteSpace(id)) continue;
-            if (artistId > 0)
-                await AttachResolvedSpotifyIdAsync(artistId, artistName, id, cancellationToken);
+            if (artistId > 0 && !await AttachResolvedSpotifyIdAsync(artistId, artistName, id, cancellationToken))
+                continue;
             return id;
         }
         return null;
@@ -139,7 +146,7 @@ public sealed class SpotifyArtistService
     /// that is not this artist, as "22 Savage" held the 21 Savage profile. That row does not own
     /// the profile. Two library rows that actually share the name still have to be merged by hand.
     /// </summary>
-    private async Task AttachResolvedSpotifyIdAsync(
+    private async Task<bool> AttachResolvedSpotifyIdAsync(
         long artistId,
         string artistName,
         string spotifyId,
@@ -148,6 +155,7 @@ public sealed class SpotifyArtistService
         try
         {
             await _libraryRepository.UpsertArtistSourceIdAsync(artistId, SpotifySource, spotifyId, cancellationToken);
+            return true;
         }
         catch (InvalidOperationException ex) when (ex.Message.Contains("belongs to another library artist", StringComparison.Ordinal))
         {
@@ -160,6 +168,25 @@ public sealed class SpotifyArtistService
                 throw;
             }
 
+            // Track-evidence resolution can return another artist's profile when the
+            // only local evidence is a mis-tagged track (for example a 21 Savage
+            // recording filed under "22 Savage" or "Tay Savage"). Never steal the id
+            // from that owner: move it only when the profile actually matches the
+            // requesting artist (or alias group) and does not match the owner.
+            var profileName = await TryFetchSpotifyArtistNameAsync(spotifyId, cancellationToken);
+            var requesterAliasMatch = await IsAliasGroupSiblingAsync(artistName, profileName, cancellationToken);
+            var ownerAliasMatch = await IsAliasGroupSiblingAsync(owner.Name, profileName, cancellationToken);
+            var ownerUserConfirmed = (await _libraryRepository.GetArtistSourceIdentitiesAsync(
+                owner.Id, SpotifySource, cancellationToken)).Any(identity =>
+                    identity.SourceId == spotifyId
+                    && string.Equals(identity.VerificationState, "user_confirmed", StringComparison.OrdinalIgnoreCase));
+            if (!ShouldMoveSpotifyOwnership(profileName, artistName, owner.Name,
+                    requesterAliasMatch, ownerAliasMatch, ownerUserConfirmed))
+            {
+                AddActivity("warn", $"[spotify] kept id {spotifyId} with {owner.Name}; profile '{profileName}' does not belong to {artistName}.");
+                return false;
+            }
+
             await _libraryRepository.UpsertArtistSourceIdAsync(
                 artistId,
                 SpotifySource,
@@ -167,8 +194,27 @@ public sealed class SpotifyArtistService
                 cancellationToken,
                 preserveExistingOwner: false);
             AddActivity("info", $"[spotify] moved id {spotifyId} to {artistName}; '{owner.Name}' does not match that profile.");
+            return true;
         }
     }
+
+    /// <summary>
+    /// Ownership-conflict rule for a resolved Spotify id: the profile may move from its
+    /// current library owner to the requesting artist only when the profile name matches
+    /// the requester (directly or through an alias group) and does not match the owner.
+    /// Anything else — unknown profile, owner match, or both matching — keeps the owner.
+    /// </summary>
+    internal static bool ShouldMoveSpotifyOwnership(
+        string? profileName,
+        string artistName,
+        string ownerName,
+        bool requesterAliasMatch,
+        bool ownerAliasMatch,
+        bool ownerUserConfirmed = false)
+        => !string.IsNullOrWhiteSpace(profileName)
+            && !ownerUserConfirmed
+            && (ArtistIdentityTextNormalizer.NamesEquivalent(artistName, profileName) || requesterAliasMatch)
+            && !(ArtistIdentityTextNormalizer.NamesEquivalent(ownerName, profileName) || ownerAliasMatch);
 
     public async Task<string?> EnsureSpotifyArtistIdAsync(long artistId, string artistName, CancellationToken cancellationToken)
     {
@@ -189,7 +235,8 @@ public sealed class SpotifyArtistService
         spotifyId = await ResolveArtistIdBySpotiflacSearchAsync(artistName, artistId, cancellationToken);
         if (!string.IsNullOrWhiteSpace(spotifyId))
         {
-            await AttachResolvedSpotifyIdAsync(artistId, artistName, spotifyId, cancellationToken);
+            if (!await AttachResolvedSpotifyIdAsync(artistId, artistName, spotifyId, cancellationToken))
+                return null;
             await TryRewriteArtistFoldersToCanonicalNameAsync(artistId, artistName, spotifyId, cancellationToken);
             AddActivity("info", $"[spotify] artist id resolved: {artistName} -> {spotifyId}.");
             return spotifyId;
@@ -285,7 +332,8 @@ public sealed class SpotifyArtistService
             spotifyId = await ResolveArtistIdBySpotiflacSearchAsync(artistName, artistId, cancellationToken);
             if (!string.IsNullOrWhiteSpace(spotifyId))
             {
-                await AttachResolvedSpotifyIdAsync(artistId, artistName, spotifyId, cancellationToken);
+                if (!await AttachResolvedSpotifyIdAsync(artistId, artistName, spotifyId, cancellationToken))
+                    spotifyId = null;
             }
         }
         if (string.IsNullOrWhiteSpace(spotifyId))
@@ -316,7 +364,8 @@ public sealed class SpotifyArtistService
 
         if (!string.Equals(rematchedSpotifyId, spotifyId, StringComparison.Ordinal))
         {
-            await AttachResolvedSpotifyIdAsync(artistId, artistName, rematchedSpotifyId, cancellationToken);
+            if (!await AttachResolvedSpotifyIdAsync(artistId, artistName, rematchedSpotifyId, cancellationToken))
+                return null;
             await TryRewriteArtistFoldersToCanonicalNameAsync(artistId, artistName, rematchedSpotifyId, cancellationToken);
             AddActivity("info", $"[spotify] rematched artist id: {artistName} -> {rematchedSpotifyId} (was {spotifyId}).");
         }
@@ -423,7 +472,8 @@ public sealed class SpotifyArtistService
                 continue;
             }
 
-            await AttachResolvedSpotifyIdAsync(artistId, name, resolved, cancellationToken);
+            if (!await AttachResolvedSpotifyIdAsync(artistId, name, resolved, cancellationToken))
+                continue;
             AddActivity("info", $"[spotify] alias identity kept: {name} -> {resolved}.");
             if (string.Equals(ArtistAliasService.NormalizeName(name), preferredNormalizedName, StringComparison.Ordinal))
             {

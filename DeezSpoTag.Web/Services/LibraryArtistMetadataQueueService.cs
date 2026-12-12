@@ -18,6 +18,7 @@ public sealed class LibraryArtistMetadataQueueService : BackgroundService
     private readonly Dictionary<string, ArtistMetadataOutcomeJournal> _journals = new();
     private readonly object _queueLock = new();
     private readonly SemaphoreSlim _completionGate = new(1, 1);
+    private readonly SemaphoreSlim _processingGate = new(1, 1);
     private readonly string _queuePath;
     private long _nextManualQueueKey;
     private long _activeQueueKey;
@@ -50,7 +51,9 @@ public sealed class LibraryArtistMetadataQueueService : BackgroundService
 
     public void EnqueueArtists(IEnumerable<NewlyIndexedArtist> artists)
     {
-        var enqueued = artists.Count(artist => artist.Id > 0 && !string.IsNullOrWhiteSpace(artist.Name)
+        var enqueued = artists.OrderBy(artist => artist.Name, StringComparer.OrdinalIgnoreCase)
+            .ThenBy(artist => artist.Id)
+            .Count(artist => artist.Id > 0 && !string.IsNullOrWhiteSpace(artist.Name)
             && TryEnqueue(new QueueItem(artist.Id, artist.Name)));
         if (enqueued > 0) LogEnqueued(enqueued);
     }
@@ -231,6 +234,64 @@ public sealed class LibraryArtistMetadataQueueService : BackgroundService
         finally { _completionGate.Release(); }
     }
 
+    /// <summary>
+    /// Drops every queued and retained artist cache-refresh item for a full library
+    /// clear: cancels the active artist, empties the in-memory and persisted queues,
+    /// and removes outcome journals so work for deleted artist ids cannot replay
+    /// after a rescan assigns different ids.
+    /// </summary>
+    public async Task ClearAllAsync(CancellationToken token)
+    {
+        // Wait for any in-flight cache write to finish before deleting its journal
+        // and returning control to the database purge.
+        lock (_queueLock) _activeCancellation?.Cancel();
+        await _processingGate.WaitAsync(token);
+        try
+        {
+            await _completionGate.WaitAsync(token);
+            try
+            {
+                List<string> runIds;
+                lock (_queueLock)
+                {
+                    runIds = _queueItems.Values.Select(item => item.RunId)
+                        .Concat(_journals.Keys)
+                        .Where(id => !string.IsNullOrWhiteSpace(id))
+                        .Cast<string>()
+                        .Distinct(StringComparer.Ordinal)
+                        .ToList();
+                    _queueItems.Clear();
+                    _outcomes.Clear();
+                    _attempted.Clear();
+                    _priorityYieldKey = null;
+                    _activeQueueKey = 0;
+                    _currentArtist = null;
+                    _activeCancellation = null;
+                    _lastLibraryStatus = null;
+                    PersistentArtistQueueStore.PersistQueueSnapshot(_queueItems, _queueLock, _queuePath);
+                }
+
+                foreach (var runId in runIds)
+                {
+                    await CloseJournalAsync(runId);
+                    File.Delete(JournalPath(runId));
+                }
+
+                // Older crashes can leave a journal with no queue entry. It is still
+                // library-derived run data and must not survive a full clear.
+                var journalDirectory = Path.Join(Path.GetDirectoryName(_queuePath)!, "artist-cache-runs");
+                if (Directory.Exists(journalDirectory))
+                    foreach (var path in Directory.EnumerateFiles(journalDirectory, "*.ndjson"))
+                        File.Delete(path);
+
+                lock (_queueLock) _journals.Clear();
+                while (_channel.Reader.TryRead(out _)) { }
+            }
+            finally { _completionGate.Release(); }
+        }
+        finally { _processingGate.Release(); }
+    }
+
     private static void ResetRetry(ArtistMetadataActiveRun run)
     {
         run.Paused = false;
@@ -255,18 +316,31 @@ public sealed class LibraryArtistMetadataQueueService : BackgroundService
             && !(pending.NextAttemptUtc > DateTimeOffset.UtcNow))
         .OrderByDescending(candidate => candidate.Key).FirstOrDefault();
 
+    // Notifications wake the worker; their arrival order may reflect filesystem
+    // discovery rather than artist names. Pick the next ready artist by name.
+    private QueueItem? NextAlphabeticalRequest() => _queueItems.Values
+        .Where(candidate => !candidate.NeedsAttention && candidate.Run?.Paused != true
+            && !(candidate.NextAttemptUtc > DateTimeOffset.UtcNow)
+            && !(candidate.Run?.NextAttemptUtc > DateTimeOffset.UtcNow))
+        .OrderBy(candidate => candidate.ArtistName, StringComparer.OrdinalIgnoreCase)
+        .ThenBy(candidate => candidate.Key)
+        .FirstOrDefault();
+
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         await foreach (var notification in _channel.Reader.ReadAllAsync(stoppingToken))
         {
+            await _processingGate.WaitAsync(stoppingToken);
+            try
+            {
             QueueItem item;
             lock (_queueLock)
             {
                 // Yield between artists. One artist button must not sit behind a whole library sweep.
                 var manual = NextManualRequest();
-                if (manual is null && !_queueItems.ContainsKey(notification.Key)) continue;
-                item = manual ?? _queueItems[notification.Key];
-                if (manual is not null && manual.Key != notification.Key && _queueItems.ContainsKey(notification.Key))
+                item = manual ?? NextAlphabeticalRequest() ?? notification;
+                if (!_queueItems.ContainsKey(item.Key)) continue;
+                if (item.Key != notification.Key && _queueItems.ContainsKey(notification.Key))
                     _channel.Writer.TryWrite(notification);
             }
             using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
@@ -370,6 +444,8 @@ public sealed class LibraryArtistMetadataQueueService : BackgroundService
                     { _outcomes.Remove(removedId); _attempted.Remove(removedId); }
                 }
             }
+            }
+            finally { _processingGate.Release(); }
         }
     }
 

@@ -960,7 +960,33 @@ VALUES (@timestampUtc, @level, @message);";
             // second is the durable marker that the one-time import of the legacy
             // normalization values has already happened, and clearing it would let a
             // later startup re-import the old file over the user's current settings.
+            //
+            // Library-derived artist caches are cleared explicitly as well: with
+            // foreign keys disabled above, cascade-owned rows (artwork, biography,
+            // policy, visual usage, location overrides, server sync state) would
+            // otherwise survive as orphans, and the keyed-by-provider-id caches
+            // (artist_page_cache Spotify catalogues and refresh manifests,
+            // artist_page_genre, spotify_metadata_cache) would be silently reused
+            // by a later rescan, resurrecting catalogues for whichever artist row
+            // re-acquired the provider id first. Artist aliases, watchlist
+            // definitions, folders, library settings, and genre configuration are
+            // user configuration and are deliberately preserved; only watchlist
+            // progress rows keyed to the deleted artist ids are removed.
             const string sql = $@"
+DELETE FROM artist_page_cache;
+DELETE FROM artist_page_genre;
+DELETE FROM spotify_metadata_cache;
+DELETE FROM artist_metadata_policy;
+DELETE FROM artist_artwork_cache;
+DELETE FROM artist_biography_cache;
+DELETE FROM artist_biography_rotation;
+DELETE FROM artist_server_sync_state;
+DELETE FROM artist_visual_usage;
+DELETE FROM artist_location_override;
+DELETE FROM track_sonic_embedding;
+DELETE FROM media_server_refresh_outbox;
+DELETE FROM artist_watch_state;
+DELETE FROM artist_watch_album;
 DELETE FROM personal_genre_observation_history;
 DELETE FROM personal_genre_snapshot;
 DELETE FROM personal_genre_autotag;

@@ -29,6 +29,9 @@ public sealed class LibrarySpotifyArtistQueueService : BackgroundService
     private readonly Channel<QueueItem> _channel = Channel.CreateUnbounded<QueueItem>();
     private readonly Dictionary<long, QueueItem> _queueItems = new();
     private readonly object _queueLock = new();
+    private readonly SemaphoreSlim _batchGate = new(1, 1);
+    private CancellationTokenSource? _activeBatchCancellation;
+    private long _clearGeneration;
     private readonly SemaphoreSlim _dispatchGate = new(1, 1);
     private DateTimeOffset _lastDispatchUtc = DateTimeOffset.MinValue;
     private DateTimeOffset _lastAuthUnavailableLogUtc = DateTimeOffset.MinValue;
@@ -98,6 +101,30 @@ public sealed class LibrarySpotifyArtistQueueService : BackgroundService
         return base.StartAsync(cancellationToken);
     }
 
+    /// <summary>
+    /// Drops every queued Spotify artist item for a full library clear. The generation
+    /// stamp makes items already sitting in the channel, delayed retries, and in-flight
+    /// batches harmless: they are skipped instead of resurrecting work for artist ids
+    /// that no longer exist.
+    /// </summary>
+    public async Task ClearAllAsync(CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        Interlocked.Increment(ref _clearGeneration);
+        lock (_queueLock) _activeBatchCancellation?.Cancel();
+        await _batchGate.WaitAsync(cancellationToken);
+        try
+        {
+            lock (_queueLock)
+            {
+                _queueItems.Clear();
+                PersistentArtistQueueStore.PersistQueueSnapshot(_queueItems, _queueLock, QueuePath);
+            }
+            while (_channel.Reader.TryRead(out _)) { }
+        }
+        finally { _batchGate.Release(); }
+    }
+
     private void RestorePersistentQueue()
     {
         PersistentArtistQueueStore.RestoreAndReplaySnapshot(
@@ -134,37 +161,63 @@ public sealed class LibrarySpotifyArtistQueueService : BackgroundService
             }
 
             configuredBatchSize = ResolveConfiguredBatchSize();
-            var batch = new List<QueueItem>(configuredBatchSize)
+            await _batchGate.WaitAsync(stoppingToken);
+            try
             {
-                firstItem
-            };
-
-            while (batch.Count < configuredBatchSize && _channel.Reader.TryRead(out var nextItem))
-            {
-                batch.Add(nextItem);
+                List<QueueItem> batch;
+                lock (_queueLock)
+                {
+                    // The channel signals pending work, but discovery and persisted snapshot
+                    // order are not alphabetical. Select the next ready batch by artist name.
+                    batch = SelectAlphabeticalBatch(_queueItems.Values, configuredBatchSize, DateTimeOffset.UtcNow);
+                }
+                if (batch.Count == 0)
+                {
+                    // Preserve the existing retry/attention handling for a delayed notification.
+                    lock (_queueLock)
+                    {
+                        if (_queueItems.TryGetValue(firstItem.ArtistId, out var current)
+                            && current.ClearGeneration == firstItem.ClearGeneration)
+                            batch.Add(current);
+                    }
+                }
+                if (batch.Count == 0) continue;
+                using var batchCancellation = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+                lock (_queueLock) _activeBatchCancellation = batchCancellation;
+                try
+                {
+                    await Parallel.ForEachAsync(batch,
+                        new ParallelOptions
+                        {
+                            CancellationToken = batchCancellation.Token,
+                            MaxDegreeOfParallelism = ResolveParallelWorkers(configuredBatchSize)
+                        },
+                        async (item, token) => await ProcessQueueItemAsync(item, token));
+                }
+                catch (OperationCanceledException) when (batchCancellation.IsCancellationRequested && !stoppingToken.IsCancellationRequested)
+                {
+                    // The full library clear canceled this batch and waits for this gate.
+                }
+                finally { lock (_queueLock) _activeBatchCancellation = null; }
             }
-
-            var parallelWorkers = ResolveParallelWorkers(configuredBatchSize);
-            await Parallel.ForEachAsync(
-                batch,
-                new ParallelOptions
-                {
-                    CancellationToken = stoppingToken,
-                    MaxDegreeOfParallelism = parallelWorkers
-                },
-                async (item, token) =>
-                {
-                    await ProcessQueueItemAsync(item, token);
-                });
+            finally { _batchGate.Release(); }
 
             await Task.Delay(BatchInterval, stoppingToken);
         }
     }
 
+    private static List<QueueItem> SelectAlphabeticalBatch(
+        IEnumerable<QueueItem> items, int batchSize, DateTimeOffset now)
+        => items.Where(item => !item.NeedsAttention && !(item.NextAttemptUtc > now))
+            .OrderBy(item => item.ArtistName, StringComparer.OrdinalIgnoreCase)
+            .ThenBy(item => item.ArtistId)
+            .Take(batchSize).ToList();
+
     private async Task ProcessQueueItemAsync(QueueItem item, CancellationToken cancellationToken)
     {
         try
         {
+            if (item.ClearGeneration != Volatile.Read(ref _clearGeneration)) return;
             if (item.NeedsAttention) return;
             if (item.NextAttemptUtc > DateTimeOffset.UtcNow)
             {
@@ -221,6 +274,7 @@ public sealed class LibrarySpotifyArtistQueueService : BackgroundService
 
     private void ScheduleRetry(QueueItem item, string reason)
     {
+        if (item.ClearGeneration != Volatile.Read(ref _clearGeneration)) return;
         var nextRetry = item.Retry + 1;
         if (nextRetry > MaxRetries)
         {
@@ -231,6 +285,7 @@ public sealed class LibrarySpotifyArtistQueueService : BackgroundService
                 $"Spotify fetch gave up for {item.ArtistName} after {MaxRetries} retries ({reason})."));
             lock (_queueLock)
             {
+                if (item.ClearGeneration != _clearGeneration) return;
                 _queueItems[item.ArtistId] = item with { NeedsAttention = true, Reason = reason, Retry = nextRetry };
                 PersistentArtistQueueStore.PersistRetainedQueueSnapshot(_queueItems, _queueLock, QueuePath, _logger);
             }
@@ -246,6 +301,7 @@ public sealed class LibrarySpotifyArtistQueueService : BackgroundService
         var retryItem = item with { Retry = nextRetry, NextAttemptUtc = DateTimeOffset.UtcNow + delay, Reason = reason };
         lock (_queueLock)
         {
+            if (item.ClearGeneration != _clearGeneration) return;
             _queueItems[retryItem.ArtistId] = retryItem;
             PersistentArtistQueueStore.PersistRetainedQueueSnapshot(_queueItems, _queueLock, QueuePath, _logger);
         }
@@ -255,8 +311,10 @@ public sealed class LibrarySpotifyArtistQueueService : BackgroundService
 
     private void RequeueWithoutRetry(QueueItem item, TimeSpan delay)
     {
+        if (item.ClearGeneration != Volatile.Read(ref _clearGeneration)) return;
         lock (_queueLock)
         {
+            if (item.ClearGeneration != _clearGeneration) return;
             item = item with { NextAttemptUtc = DateTimeOffset.UtcNow + delay };
             _queueItems[item.ArtistId] = item;
             PersistentArtistQueueStore.PersistRetainedQueueSnapshot(_queueItems, _queueLock, QueuePath, _logger);
@@ -308,6 +366,7 @@ public sealed class LibrarySpotifyArtistQueueService : BackgroundService
 
     private bool TryEnqueue(QueueItem item)
     {
+        item = item with { ClearGeneration = Volatile.Read(ref _clearGeneration) };
         return PersistentArtistQueueStore.TryEnqueue(
             item,
             _channel,
@@ -319,6 +378,7 @@ public sealed class LibrarySpotifyArtistQueueService : BackgroundService
 
     private void CompleteItem(QueueItem item)
     {
+        if (item.ClearGeneration != Volatile.Read(ref _clearGeneration)) return;
         PersistentArtistQueueStore.CompleteItem(
             item,
             _queueItems,
@@ -377,5 +437,5 @@ public sealed class LibrarySpotifyArtistQueueService : BackgroundService
         return Math.Clamp(Math.Min(DefaultParallelWorkers, batchSize), 1, MaxParallelWorkers);
     }
 
-    private sealed record QueueItem(long ArtistId, string ArtistName, int Retry = 0, DateTimeOffset? NextAttemptUtc = null, bool NeedsAttention = false, string? Reason = null);
+    private sealed record QueueItem(long ArtistId, string ArtistName, int Retry = 0, DateTimeOffset? NextAttemptUtc = null, bool NeedsAttention = false, string? Reason = null, long ClearGeneration = 0);
 }

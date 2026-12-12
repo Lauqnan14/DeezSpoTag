@@ -18,6 +18,9 @@ public sealed class LibraryArtistImageQueueService : BackgroundService
     private readonly Channel<QueueItem> _channel = Channel.CreateUnbounded<QueueItem>();
     private readonly Dictionary<long, QueueItem> _queueItems = new();
     private readonly object _queueLock = new();
+    private readonly SemaphoreSlim _processingGate = new(1, 1);
+    private CancellationTokenSource? _activeCancellation;
+    private long _clearGeneration;
     private readonly string _dataRoot;
     private string QueuePath => Path.Join(_dataRoot, "artist-image-queue.json");
 
@@ -133,23 +136,57 @@ public sealed class LibraryArtistImageQueueService : BackgroundService
         return base.StartAsync(cancellationToken);
     }
 
+    /// <summary>
+    /// Drops every queued artist-image item for a full library clear. The generation
+    /// stamp makes items already sitting in the channel, delayed replays, and
+    /// in-flight retries harmless: they are skipped instead of resurrecting work
+    /// for artist ids that no longer exist.
+    /// </summary>
+    public async Task ClearAllAsync(CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        Interlocked.Increment(ref _clearGeneration);
+        lock (_queueLock) _activeCancellation?.Cancel();
+        await _processingGate.WaitAsync(cancellationToken);
+        try
+        {
+            lock (_queueLock)
+            {
+                _queueItems.Clear();
+                PersistentArtistQueueStore.PersistQueueSnapshot(_queueItems, _queueLock, QueuePath);
+            }
+            while (_channel.Reader.TryRead(out _)) { }
+        }
+        finally { _processingGate.Release(); }
+    }
+
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         await foreach (var item in _channel.Reader.ReadAllAsync(stoppingToken))
         {
-            if (item.NeedsAttention) continue;
-            if (item.NextAttemptUtc > DateTimeOffset.UtcNow) { _ = ReplayWhenDueAsync(item, stoppingToken); continue; }
+            await _processingGate.WaitAsync(stoppingToken);
             try
             {
-                if (await ProcessQueueItemAsync(item, stoppingToken)) CompleteItem(item);
+            if (item.ClearGeneration != Volatile.Read(ref _clearGeneration)) continue;
+            if (item.NeedsAttention) continue;
+            if (item.NextAttemptUtc > DateTimeOffset.UtcNow) { _ = ReplayWhenDueAsync(item, stoppingToken); continue; }
+            using var activeCancellation = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+            lock (_queueLock) _activeCancellation = activeCancellation;
+            try
+            {
+                if (await ProcessQueueItemAsync(item, activeCancellation.Token)) CompleteItem(item);
                 else Retain(item, "Artwork collection remains incomplete.", stoppingToken);
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { throw; }
+            catch (OperationCanceledException) when (activeCancellation.IsCancellationRequested) { }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
                 _logger.LogWarning(ex, "Artist image fetch failed for {ArtistName}; work retained.", item.ArtistName);
                 Retain(item, ex.GetType().Name, stoppingToken);
             }
+            finally { lock (_queueLock) _activeCancellation = null; }
+            }
+            finally { _processingGate.Release(); }
         }
     }
 
@@ -162,10 +199,12 @@ public sealed class LibraryArtistImageQueueService : BackgroundService
 
     private void Retain(QueueItem item, string reason, CancellationToken token)
     {
+        if (item.ClearGeneration != Volatile.Read(ref _clearGeneration)) return;
         var retained = item with { Attempts = item.Attempts + 1, NextAttemptUtc = DateTimeOffset.UtcNow.AddMinutes(30),
             NeedsAttention = item.Attempts + 1 >= 3, Reason = reason };
         lock (_queueLock)
         {
+            if (item.ClearGeneration != _clearGeneration) return;
             _queueItems[item.ArtistId] = retained;
             PersistentArtistQueueStore.PersistRetainedQueueSnapshot(_queueItems, _queueLock, QueuePath, _logger);
         }
@@ -187,6 +226,7 @@ public sealed class LibraryArtistImageQueueService : BackgroundService
 
     private bool TryEnqueue(QueueItem item)
     {
+        item = item with { ClearGeneration = Volatile.Read(ref _clearGeneration) };
         return PersistentArtistQueueStore.TryEnqueue(
             item,
             _channel,
@@ -202,6 +242,7 @@ public sealed class LibraryArtistImageQueueService : BackgroundService
 
     private void CompleteItem(QueueItem item)
     {
+        if (item.ClearGeneration != Volatile.Read(ref _clearGeneration)) return;
         PersistentArtistQueueStore.CompleteItem(
             item,
             _queueItems,
@@ -210,7 +251,7 @@ public sealed class LibraryArtistImageQueueService : BackgroundService
             static queuedItem => queuedItem.ArtistId);
     }
 
-    private sealed record QueueItem(long ArtistId, string ArtistName, int Attempts = 0, DateTimeOffset? NextAttemptUtc = null, bool NeedsAttention = false, string? Reason = null);
+    private sealed record QueueItem(long ArtistId, string ArtistName, int Attempts = 0, DateTimeOffset? NextAttemptUtc = null, bool NeedsAttention = false, string? Reason = null, long ClearGeneration = 0);
 }
 
 public sealed record ArtistArtworkRefreshPlan(

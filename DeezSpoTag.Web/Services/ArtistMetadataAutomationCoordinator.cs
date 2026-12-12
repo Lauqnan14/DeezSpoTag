@@ -425,6 +425,19 @@ public sealed class ArtistMetadataAutomationCoordinator : BackgroundService
         return await CacheQueue.EnqueueRefreshAsync(request, cancellationToken, automatic: automatic);
     }
 
+    /// <summary>
+    /// Drops all queued/retained artist cache-refresh work for a full library clear,
+    /// so runs recorded against deleted artist ids cannot replay after a rescan.
+    /// No-op when the cache queue was not wired (tests/hosts without the queue).
+    /// </summary>
+    public async Task ClearAllArtistWorkAsync(CancellationToken cancellationToken)
+    {
+        if (_artistQueue is not null)
+        {
+            await _artistQueue.ClearAllAsync(cancellationToken);
+        }
+    }
+
     private LibraryArtistMetadataQueueService CacheQueue => _artistQueue
         ?? throw new InvalidOperationException("Artist cache queue is unavailable.");
 

@@ -1241,8 +1241,10 @@ async function cleanupMissingLibraryFiles() {
     try {
         const url = buildCleanupMissingUrl(selectedFolderId);
         const result = await fetchJson(url, { method: 'POST' });
-        if (result?.ok === false) {
-            showToast('Library DB not configured.', true);
+        if (result?.ok !== true) {
+            showToast(result?.reason === 'library_db_not_configured'
+                ? 'Library DB not configured.'
+                : 'Cleanup did not complete on the server.', true);
             return;
         }
         const removed = result?.removed ?? 0;
@@ -1269,8 +1271,10 @@ async function clearLibraryData() {
             clearButton.disabled = true;
         }
         const result = await fetchJson('/api/library/maintenance/clear', { method: 'POST' });
-        if (result?.ok === false) {
-            showToast('Library DB not configured.', true);
+        if (result?.ok !== true) {
+            showToast(result?.reason === 'library_db_not_configured'
+                ? 'Library DB not configured.'
+                : 'Library clear did not complete on the server.', true);
             return;
         }
         const counts = getClearLibraryCounts(result);
@@ -1294,6 +1298,8 @@ async function clearLibraryData() {
 }
 
 function resetLibraryLandingAfterClear() {
+    clearStoredSpotifyArtistState();
+    bumpImageCacheKey();
     if (libraryState.artistLoadAbortController) {
         libraryState.artistLoadAbortController.abort();
         libraryState.artistLoadAbortController = null;
@@ -1325,24 +1331,42 @@ function resetLibraryLandingAfterClear() {
     if (lastScan) lastScan.textContent = 'Library metadata cleared';
 }
 
+const CLEAR_LIBRARY_CONFIRM_TEXT = 'Clear Library';
+
 function getClearLibraryConfirmMessage() {
-    return 'Clear all library metadata? Your music files will not be deleted.';
+    return 'Type Clear Library to clear all library metadata. Your music files will not be deleted. Aliases, watchlists, and settings will be kept.';
 }
 
 async function confirmClearLibraryData() {
     const message = getClearLibraryConfirmMessage();
     try {
-        if (globalThis.DeezSpoTag?.ui?.confirm) {
-            return await DeezSpoTag.ui.confirm(message, {
-                title: 'Clear Library',
-                okText: 'Clear Library',
-                cancelText: 'Cancel'
-            });
+        // Fail closed: without the typed-confirmation dialog there is no safe way to
+        // confirm this destructive action, so never fall back to a plain OK/Cancel.
+        if (typeof globalThis.DeezSpoTag?.ui?.confirmTyped !== 'function') {
+            console.error('Typed clear-library confirmation is unavailable; clear aborted.');
+            return false;
         }
-        return globalThis.confirm(message);
+        return await DeezSpoTag.ui.confirmTyped(message, {
+            title: 'Clear Library',
+            requiredText: CLEAR_LIBRARY_CONFIRM_TEXT,
+            placeholder: `Type ${CLEAR_LIBRARY_CONFIRM_TEXT} to confirm`,
+            okText: 'Clear Library',
+            cancelText: 'Cancel',
+            danger: true
+        });
     } catch (dialogError) {
         console.error('Clear library confirm dialog failed:', dialogError);
-        return globalThis.confirm(message);
+        return false;
+    }
+}
+
+function clearStoredSpotifyArtistState() {
+    try {
+        const prefixes = ['library-artist-spotify:', 'library-artist-spotify-id:', 'library-artist-media:'];
+        Object.keys(globalThis.localStorage)
+            .filter((key) => prefixes.some((prefix) => key.startsWith(prefix)))
+            .forEach((key) => globalThis.localStorage.removeItem(key));
+    } catch {
     }
 }
 

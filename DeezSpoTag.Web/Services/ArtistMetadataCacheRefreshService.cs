@@ -404,7 +404,13 @@ public sealed class ArtistMetadataCacheRefreshService
                 if (previous is { Version: 1, Outcome.IsComplete: true }
                     && (!request.ForceProviderRefresh || (request.RefreshRunId is not null && previous.RefreshRunId == request.RefreshRunId))
                     && previous.Fingerprint == fingerprint && previous.CompletedAtUtc > DateTimeOffset.UtcNow.AddDays(-7)
-                    && (stage != "artwork" || previous.Outcome.Status == ArtistCacheWorkStatus.Disabled || await _artworkCatalog.HasCompleteArtworkAsync(artistId, provider, token)))
+                    && (stage != "artwork" || previous.Outcome.Status == ArtistCacheWorkStatus.Disabled || await _artworkCatalog.HasCompleteArtworkAsync(artistId, provider, token))
+                    // A recorded metadata success is only reusable while a fully validated
+                    // Spotify catalogue for this artist's identity is actually stored;
+                    // the manifest alone must never mask a missing catalogue.
+                    && (provider != "spotify" || stage != "metadata"
+                        || previous.Outcome.Status == ArtistCacheWorkStatus.Disabled
+                        || await _spotify.TryReadArtistCatalogueStatusAsync(artistId, artist.Name, token) is { IsComplete: true }))
                 {
                     work.Add(previous.Outcome);
                     return;

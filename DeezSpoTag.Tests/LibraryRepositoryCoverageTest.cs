@@ -981,6 +981,77 @@ ORDER BY service;";
     }
 
     [Fact]
+    public async Task ClearLibraryData_FullyPurgesLibraryCachesButPreservesAliasesAndWatchlists()
+    {
+        var seeded = await SeedLibraryAsync(("Song One", "dz-song-1", "sp-song-1", "am-song-1"));
+        var trackId = seeded.TrackIdsByTitle["Song One"];
+        var audioFile = Path.Join(seeded.Folder.RootPath, "Artist One", "Album One", "01 - Song One.flac");
+
+        await using (var connection = new SqliteConnection($"Data Source={_dbPath}"))
+        {
+            await connection.OpenAsync();
+            await using var command = connection.CreateCommand();
+            command.CommandText = """
+                INSERT INTO artist_alias_group(preferred_name) VALUES('Seed Artist');
+                INSERT INTO artist_alias(group_id,name,normalized_name)
+                    VALUES((SELECT id FROM artist_alias_group WHERE preferred_name='Seed Artist'),'Seed Alias','seed alias');
+                INSERT INTO artist_watchlist(artist_id,artist_name) VALUES($artistId,'Seed Artist');
+                INSERT INTO artist_watch_state(artist_id) VALUES($artistId);
+                INSERT INTO artist_watch_album(artist_id,source,album_source_id) VALUES($artistId,'spotify','album-1');
+                INSERT INTO artist_page_cache(source,source_id,payload_json,fetched_utc) VALUES('spotify','sp-artist','{}','2026-01-01T00:00:00Z');
+                INSERT INTO artist_page_cache(source,source_id,payload_json,fetched_utc) VALUES('artist-refresh',$artistId || ':spotify:metadata','{}','2026-01-01T00:00:00Z');
+                INSERT INTO artist_page_genre(source,source_id,genre) VALUES('spotify','sp-artist','rap');
+                INSERT INTO spotify_metadata_cache(type,source_id,payload_json,fetched_utc) VALUES('artist','sp-artist','{}','2026-01-01T00:00:00Z');
+                INSERT INTO artist_metadata_policy(artist_id) VALUES($artistId);
+                INSERT INTO artist_artwork_cache(artist_id,role,identity) VALUES($artistId,'avatar','identity-1');
+                INSERT INTO artist_biography_cache(artist_id,source,source_id) VALUES($artistId,'spotify','sp-artist');
+                INSERT INTO artist_biography_rotation(artist_id,last_source) VALUES($artistId,'spotify');
+                INSERT INTO artist_server_sync_state(artist_id,server) VALUES($artistId,'plex');
+                INSERT INTO artist_visual_usage(artist_id,slot,content_hash) VALUES($artistId,'avatar','hash-1');
+                INSERT INTO artist_location_override(artist_id,city) VALUES($artistId,'Nairobi');
+                INSERT INTO track_sonic_embedding(track_id,model_id,model_version,embedding_version,dimensions,pooling_method,normalization_method,distance_metric,vector_blob,analyzed_at_utc)
+                    VALUES($trackId,'m1','v1','e1',1,'mean','l2','cosine',x'00000000','2026-01-01T00:00:00Z');
+                INSERT INTO media_server_refresh_outbox(destination_folder_id,target_service,changed_file_paths_json)
+                    VALUES($folderId,'plex','[]');
+                """;
+            command.Parameters.AddWithValue("$artistId", seeded.ArtistId);
+            command.Parameters.AddWithValue("$trackId", trackId);
+            command.Parameters.AddWithValue("$folderId", seeded.Folder.Id);
+            await command.ExecuteNonQueryAsync();
+        }
+
+        var result = await _repository.ClearLibraryDataAsync();
+        Assert.Equal(1, result.ArtistsRemoved);
+        Assert.Equal(1, result.AlbumsRemoved);
+        Assert.Equal(1, result.TracksRemoved);
+        Assert.True(File.Exists(audioFile), "Clearing metadata must not delete music files.");
+
+        await using var verify = new SqliteConnection($"Data Source={_dbPath}");
+        await verify.OpenAsync();
+        foreach (var table in new[]
+        {
+            "artist", "album", "track", "artist_source", "artist_page_cache", "artist_page_genre",
+            "spotify_metadata_cache", "artist_metadata_policy", "artist_artwork_cache", "artist_biography_cache",
+            "artist_biography_rotation", "artist_server_sync_state", "artist_visual_usage",
+            "artist_location_override", "track_sonic_embedding", "media_server_refresh_outbox",
+            "artist_watch_state", "artist_watch_album"
+        })
+        {
+            await using var count = verify.CreateCommand();
+            count.CommandText = $"SELECT COUNT(*) FROM {table};";
+            Assert.Equal(0L, await count.ExecuteScalarAsync());
+        }
+
+        // User configuration survives a library clear: aliases and watchlist definitions.
+        foreach (var table in new[] { "artist_alias_group", "artist_alias", "artist_watchlist", "folder", "library" })
+        {
+            await using var count = verify.CreateCommand();
+            count.CommandText = $"SELECT COUNT(*) FROM {table};";
+            Assert.Equal(1L, await count.ExecuteScalarAsync());
+        }
+    }
+
+    [Fact]
     public async Task LocalScanIngest_PopulatesSearch_Links_AndLookups()
     {
         var seeded = await SeedLibraryAsync(

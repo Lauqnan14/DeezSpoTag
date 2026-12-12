@@ -203,7 +203,8 @@ public sealed class LocalLibraryScanner
             cancellationToken.ThrowIfCancellationRequested();
             var first = albumGroup.First();
             var artistNameRaw = Path.GetFileName(first.ArtistDir);
-            var artistName = NormalizePrimaryArtistName(artistNameRaw, context.UsePrimaryArtistFolders);
+            var artistName = ResolveIndexedArtistName(artistNameRaw,
+                albumGroup.Select(item => item.FilePath), context.UsePrimaryArtistFolders);
             if (string.IsNullOrWhiteSpace(artistName))
             {
                 continue;
@@ -444,18 +445,51 @@ public sealed class LocalLibraryScanner
     private void ScanArtistDirectory(FolderDto folder, string artistDir, ScanContext context, CancellationToken cancellationToken)
     {
         var artistNameRaw = Path.GetFileName(artistDir);
-        var artistName = NormalizePrimaryArtistName(artistNameRaw, context.UsePrimaryArtistFolders);
-        if (string.IsNullOrWhiteSpace(artistName))
-        {
-            return;
-        }
-
-        var artist = GetOrCreateArtist(context, artistName, artistDir);
+        var folderArtistName = NormalizePrimaryArtistName(artistNameRaw, context.UsePrimaryArtistFolders);
+        if (string.IsNullOrWhiteSpace(folderArtistName)) return;
+        var folderArtist = folderArtistName.StartsWith(".", StringComparison.Ordinal)
+            ? null : GetOrCreateArtist(context, folderArtistName, artistDir);
         foreach (var albumDir in Directory.GetDirectories(artistDir))
         {
             cancellationToken.ThrowIfCancellationRequested();
+            var artistName = folderArtist is null
+                ? ResolveIndexedArtistName(artistNameRaw, EnumerateAudioFiles(albumDir), context.UsePrimaryArtistFolders)
+                : folderArtistName;
+            if (string.IsNullOrWhiteSpace(artistName)) continue;
+            var artist = folderArtist ?? GetOrCreateArtist(context, artistName, artistDir);
             ScanAlbumDirectory(folder, artistName, artist, albumDir, context, cancellationToken);
         }
+    }
+
+    private static string ResolveIndexedArtistName(string folderName, IEnumerable<string> files, bool usePrimaryArtist)
+    {
+        var name = NormalizePrimaryArtistName(folderName, usePrimaryArtist);
+        if (name.Length < 2 || !name.StartsWith(".", StringComparison.Ordinal)) return name;
+
+        // A truncated folder such as ".O" must not create a second artist when every
+        // tagged track in the album identifies the same full album artist ("X.O").
+        // Unreadable, missing, or conflicting tags keep the folder-derived name.
+        string? taggedName = null;
+        foreach (var file in files)
+        {
+            try
+            {
+                using var tagged = TagLib.File.Create(file);
+                var albumArtists = tagged.Tag.AlbumArtists;
+                if (albumArtists.Length != 1) return name;
+                var candidate = NormalizePrimaryArtistName(albumArtists[0], usePrimaryArtist);
+                if (!candidate.EndsWith(name, StringComparison.OrdinalIgnoreCase)
+                    || candidate.Length <= name.Length
+                    || (taggedName is not null && !string.Equals(taggedName, candidate, StringComparison.OrdinalIgnoreCase)))
+                    return name;
+                taggedName = candidate;
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                return name;
+            }
+        }
+        return taggedName ?? name;
     }
 
     private static LibraryConfigStore.LibraryArtist GetOrCreateArtist(ScanContext context, string artistName, string artistDir)

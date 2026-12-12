@@ -494,6 +494,24 @@ globalThis.DeezSpoTag = {
             footerEl.replaceChildren();
 
             let inputEl = null;
+            // When requiredText is set, the primary action stays disabled until the
+            // typed input matches it exactly. Used for destructive
+            // confirmations that require typing a phrase instead of a plain click.
+            const requiredText = typeof input?.requiredText === 'string' && input.requiredText.length > 0
+                ? input.requiredText
+                : null;
+            if (requiredText && typeof message === 'string') {
+                const phraseIndex = message.indexOf(requiredText);
+                if (phraseIndex !== -1) {
+                    const emphasis = document.createElement('strong');
+                    emphasis.textContent = requiredText;
+                    messageEl.replaceChildren(
+                        document.createTextNode(message.slice(0, phraseIndex)),
+                        emphasis,
+                        document.createTextNode(message.slice(phraseIndex + requiredText.length))
+                    );
+                }
+            }
             if (input) {
                 inputEl = document.createElement('input');
                 inputEl.className = 'app-modal-input';
@@ -520,6 +538,8 @@ globalThis.DeezSpoTag = {
 
             return new Promise((resolve) => {
                 let actionInFlight = false;
+                let primaryAction = null;
+                let requiredTextListener = null;
                 const closeElements = Array.from(modal.querySelectorAll('[data-modal-close]'));
 
                 const setActionBusy = (busy, activeAction = null, busyLabel = '') => {
@@ -559,6 +579,9 @@ globalThis.DeezSpoTag = {
                     });
                     this.setDialogResizable(dialogEl, false);
                     delete modal.dataset.dialogClass;
+                    if (inputEl && requiredTextListener) {
+                        inputEl.removeEventListener('input', requiredTextListener);
+                    }
                     if (inputEl) inputEl.remove();
                     if (contentHost) contentHost.remove();
                 };
@@ -579,7 +602,7 @@ globalThis.DeezSpoTag = {
                     if (event.key === 'Enter' && inputEl) {
                         event.preventDefault();
                         const primary = footerEl.querySelector('.app-modal-action.primary');
-                        if (primary) {
+                        if (primary && !primary.disabled) {
                             primary.click();
                         }
                     }
@@ -591,6 +614,10 @@ globalThis.DeezSpoTag = {
                     action.className = 'app-modal-action';
                     if (button.primary) {
                         action.classList.add('primary');
+                        primaryAction = action;
+                        if (requiredText) {
+                            action.disabled = true;
+                        }
                     }
                     if (button.danger) {
                         action.classList.add('danger');
@@ -598,6 +625,11 @@ globalThis.DeezSpoTag = {
                     action.textContent = button.label;
                     action.addEventListener('click', async () => {
                         if (actionInFlight) {
+                            return;
+                        }
+
+                        if (requiredText && button.primary
+                            && (inputEl?.value || '') !== requiredText) {
                             return;
                         }
 
@@ -623,6 +655,14 @@ globalThis.DeezSpoTag = {
                     });
                     footerEl.appendChild(action);
                 });
+
+                if (requiredText && inputEl && primaryAction) {
+                    requiredTextListener = () => {
+                        primaryAction.disabled = inputEl.value !== requiredText;
+                    };
+                    inputEl.addEventListener('input', requiredTextListener);
+                    requiredTextListener();
+                }
 
                 modal.querySelectorAll('[data-modal-close]').forEach((el) => {
                     el.addEventListener('click', onCancel);
@@ -667,6 +707,30 @@ globalThis.DeezSpoTag = {
                 buttons: [
                     { label: options.cancelText || 'Cancel', value: false },
                     { label: options.okText || 'OK', value: true, primary: true }
+                ]
+            }).then(result => Boolean(result.value));
+        },
+
+        confirmTyped(message, options = {}) {
+            const requiredText = options.requiredText || '';
+            return this.showModal({
+                title: options.title || 'Confirm',
+                message,
+                input: {
+                    type: 'text',
+                    placeholder: options.placeholder || (requiredText ? `Type ${requiredText} to confirm` : ''),
+                    value: '',
+                    autocomplete: 'off',
+                    requiredText
+                },
+                buttons: [
+                    { label: options.cancelText || 'Cancel', value: false },
+                    {
+                        label: options.okText || 'OK',
+                        value: true,
+                        primary: true,
+                        danger: options.danger === true
+                    }
                 ]
             }).then(result => Boolean(result.value));
         },

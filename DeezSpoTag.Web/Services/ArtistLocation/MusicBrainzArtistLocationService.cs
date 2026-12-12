@@ -70,6 +70,7 @@ public sealed class MusicBrainzArtistLocationService : IArtistLocationSource
     public string SourceName => MusicBrainzSourceName;
 
     public void InvalidateArtist(long artistId) => _memoryCache.TryRemove(artistId, out _);
+    public void ClearLibraryArtistCache() => _memoryCache.Clear();
 
     public async Task<ArtistLocationResult?> ResolveAsync(
         long artistId,

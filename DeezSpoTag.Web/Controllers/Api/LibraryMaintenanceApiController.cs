@@ -1,5 +1,6 @@
 using DeezSpoTag.Services.Library;
 using DeezSpoTag.Web.Services;
+using DeezSpoTag.Web.Services.ArtistLocation;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Authorization;
 
@@ -14,15 +15,30 @@ public class LibraryMaintenanceApiController : ControllerBase
     private readonly LibraryRepository _repository;
     private readonly LibraryConfigStore _configStore;
     private readonly ILogger<LibraryMaintenanceApiController> _logger;
+    private readonly ArtistMetadataAutomationCoordinator _coordinator;
+    private readonly LibraryArtistImageQueueService _artistImageQueue;
+    private readonly LibrarySpotifyArtistQueueService _spotifyArtistQueue;
+    private readonly SpotifyArtistService _spotifyArtists;
+    private readonly MusicBrainzArtistLocationService _artistLocations;
 
     public LibraryMaintenanceApiController(
         LibraryRepository repository,
         LibraryConfigStore configStore,
-        ILogger<LibraryMaintenanceApiController> logger)
+        ILogger<LibraryMaintenanceApiController> logger,
+        ArtistMetadataAutomationCoordinator coordinator,
+        LibraryArtistImageQueueService artistImageQueue,
+        LibrarySpotifyArtistQueueService spotifyArtistQueue,
+        SpotifyArtistService spotifyArtists,
+        MusicBrainzArtistLocationService artistLocations)
     {
         _repository = repository;
         _configStore = configStore;
         _logger = logger;
+        _coordinator = coordinator;
+        _artistImageQueue = artistImageQueue;
+        _spotifyArtistQueue = spotifyArtistQueue;
+        _spotifyArtists = spotifyArtists;
+        _artistLocations = artistLocations;
     }
 
     [HttpPost("cleanup-missing")]
@@ -59,10 +75,31 @@ public class LibraryMaintenanceApiController : ControllerBase
             });
         }
 
+        // Once the user confirms a full wipe, a page reload or browser disconnect
+        // must not cancel it after queue cleanup but before the database transaction.
+        // Folder-scoped maintenance remains cancellable with the request.
+        var clearToken = SelectClearCancellationToken(folderId, cancellationToken);
+        if (!folderId.HasValue)
+        {
+            // Full library purge: stop and drop queued artist work first so no worker
+            // can write back rows for artist ids this clear is about to delete.
+            // Folder-scoped clears keep their local-only behaviour and do not touch
+            // global caches or queues.
+            // Never report a successful purge if stale queued work could restore it.
+            await _coordinator.ClearAllArtistWorkAsync(clearToken);
+            await _artistImageQueue.ClearAllAsync(clearToken);
+            await _spotifyArtistQueue.ClearAllAsync(clearToken);
+        }
+
         var result = folderId.HasValue
-            ? await _repository.ClearFolderLocalContentAsync(folderId.Value, cancellationToken)
-            : await _repository.ClearLibraryDataAsync(cancellationToken);
-        var scopeLabel = await ResolveFolderScopeLabelAsync(folderId, cancellationToken);
+            ? await _repository.ClearFolderLocalContentAsync(folderId.Value, clearToken)
+            : await _repository.ClearLibraryDataAsync(clearToken);
+        if (!folderId.HasValue)
+        {
+            _spotifyArtists.ClearLibraryArtistCache();
+            _artistLocations.ClearLibraryArtistCache();
+        }
+        var scopeLabel = await ResolveFolderScopeLabelAsync(folderId, clearToken);
         if (_logger.IsEnabled(LogLevel.Information))
         {
             _logger.LogInformation(
@@ -85,6 +122,9 @@ public class LibraryMaintenanceApiController : ControllerBase
             tracksRemoved = result.TracksRemoved
         });
     }
+
+    internal static CancellationToken SelectClearCancellationToken(long? folderId, CancellationToken requestToken)
+        => folderId.HasValue ? requestToken : CancellationToken.None;
 
     private async Task<string> ResolveFolderScopeLabelAsync(long? folderId, CancellationToken cancellationToken)
     {

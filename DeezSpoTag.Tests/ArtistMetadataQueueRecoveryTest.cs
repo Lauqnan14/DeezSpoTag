@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Reflection;
 using System.Threading.Channels;
 using DeezSpoTag.Web.Services;
@@ -95,6 +96,47 @@ public sealed class ArtistMetadataQueueRecoveryTest
     private static object? Property(object item, string name) => item.GetType().GetProperty(name)!.GetValue(item);
 
     [Fact]
+    public void MetadataQueueSelectsReadyArtistsAlphabeticallyAcrossPersistedOrder()
+    {
+        var type = typeof(LibraryArtistMetadataQueueService);
+        var service = System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(type);
+        var itemType = type.GetNestedType("QueueItem", BindingFlags.NonPublic)!;
+        var items = Activator.CreateInstance(typeof(Dictionary<,>).MakeGenericType(typeof(long), itemType))!;
+        var add = items.GetType().GetMethod("Add")!;
+        foreach (var json in new[]
+        {
+            """{"ArtistId":3,"ArtistName":"Zulu"}""",
+            """{"ArtistId":2,"ArtistName":"alpha"}""",
+            """{"ArtistId":1,"ArtistName":"Able","NextAttemptUtc":"2999-01-01T00:00:00Z"}"""
+        })
+        {
+            var item = System.Text.Json.JsonSerializer.Deserialize(json, itemType)!;
+            add.Invoke(items, new[] { Property(item, "ArtistId"), item });
+        }
+        type.GetField("_queueItems", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(service, items);
+        var next = type.GetMethod("NextAlphabeticalRequest", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(service, null)!;
+        Assert.Equal("alpha", Property(next, "ArtistName"));
+    }
+
+    [Fact]
+    public void SpotifyBatchSelectsAlphabeticallyRatherThanChannelOrSnapshotOrder()
+    {
+        var type = typeof(LibrarySpotifyArtistQueueService);
+        var itemType = type.GetNestedType("QueueItem", BindingFlags.NonPublic)!;
+        var items = Array.CreateInstance(itemType, 3);
+        foreach (var (index, json) in new[]
+        {
+            """{"ArtistId":3,"ArtistName":"Zulu"}""",
+            """{"ArtistId":2,"ArtistName":"alpha"}""",
+            """{"ArtistId":1,"ArtistName":"Able","NextAttemptUtc":"2999-01-01T00:00:00Z"}"""
+        }.Select((json, index) => (index, json)))
+            items.SetValue(System.Text.Json.JsonSerializer.Deserialize(json, itemType), index);
+        var selected = (System.Collections.IEnumerable)type.GetMethod("SelectAlphabeticalBatch", BindingFlags.Static | BindingFlags.NonPublic)!
+            .Invoke(null, new object[] { items, 25, DateTimeOffset.UtcNow })!;
+        Assert.Equal(new[] { "alpha", "Zulu" }, selected.Cast<object>().Select(item => Property(item, "ArtistName")));
+    }
+
+    [Fact]
     public void RetainedRetryStateSurvivesQueueRestart()
     {
         var root=Path.Combine(Path.GetTempPath(),"artist-replay-"+Guid.NewGuid().ToString("N"));
@@ -128,12 +170,13 @@ public sealed class ArtistMetadataQueueRecoveryTest
             var type=typeof(LibraryArtistImageQueueService);var flags=BindingFlags.Instance|BindingFlags.NonPublic;
             var service=System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(type);
             var itemType=type.GetNestedType("QueueItem",BindingFlags.NonPublic)!;
-            var item=Activator.CreateInstance(itemType,new object?[]{7L,"Artist",0,DateTimeOffset.UtcNow.AddHours(1),false,null})!;
+            var item=Activator.CreateInstance(itemType,new object?[]{7L,"Artist",0,DateTimeOffset.UtcNow.AddHours(1),false,null,0L})!;
             var dictionary=Activator.CreateInstance(typeof(Dictionary<,>).MakeGenericType(typeof(long),itemType))!;
             var channelFactory=System.Linq.Enumerable.Single(typeof(Channel).GetMethods(),m=>m.Name=="CreateUnbounded" && m.GetParameters().Length==0);
             var channel=channelFactory.MakeGenericMethod(itemType).Invoke(null,null)!;
             void Set(string name,object value)=>type.GetField(name,flags)!.SetValue(service,value);
             Set("_dataRoot",root);Set("_queueItems",dictionary);Set("_queueLock",new object());Set("_channel",channel);
+            Set("_processingGate",new System.Threading.SemaphoreSlim(1,1));
             Set("_logger",Microsoft.Extensions.Logging.Abstractions.NullLogger<LibraryArtistImageQueueService>.Instance);
             Assert.True((bool)type.GetMethod("TryEnqueue",flags)!.Invoke(service,new[]{item})!);
             var path=Path.Combine(root,"artist-image-queue.json");var before=File.ReadAllText(path);
@@ -148,6 +191,107 @@ public sealed class ArtistMetadataQueueRecoveryTest
             Assert.Equal(0,itemType.GetProperty("Attempts")!.GetValue(item));
         }
         finally{Directory.Delete(root,true);}
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async System.Threading.Tasks.Task FullClearDrainsSnapshotAndWaitsForActiveWork(bool spotify)
+    {
+        var root = Path.Combine(Path.GetTempPath(), "artist-clear-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        try
+        {
+            var type = spotify ? typeof(LibrarySpotifyArtistQueueService) : typeof(LibraryArtistImageQueueService);
+            var flags = BindingFlags.Instance | BindingFlags.NonPublic;
+            var service = System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(type);
+            var itemType = type.GetNestedType("QueueItem", BindingFlags.NonPublic)!;
+            var item = System.Text.Json.JsonSerializer.Deserialize(
+                """{"ArtistId":7,"ArtistName":"Artist"}""", itemType)!;
+            var dictionary = Activator.CreateInstance(typeof(Dictionary<,>).MakeGenericType(typeof(long), itemType))!;
+            var factory = System.Linq.Enumerable.Single(typeof(Channel).GetMethods(),
+                method => method.Name == "CreateUnbounded" && method.GetParameters().Length == 0);
+            var channel = factory.MakeGenericMethod(itemType).Invoke(null, null)!;
+            void Set(string name, object value) => (type.GetField(name, flags)
+                ?? throw new InvalidOperationException($"Missing {type.Assembly.Location}:{type.Name}.{name}; fields: {string.Join(",", type.GetFields(flags).Select(field => field.Name))}")).SetValue(service, value);
+            Set("_queueItems", dictionary);
+            Set("_queueLock", new object());
+            Set("_channel", channel);
+            if (spotify) Set("_environment", new TestEnvironment(root));
+            else Set("_dataRoot", root);
+            using var gate = new System.Threading.SemaphoreSlim(0, 1);
+            Set(spotify ? "_batchGate" : "_processingGate", gate);
+            Assert.True((bool)type.GetMethod("TryEnqueue", flags)!.Invoke(service, new[] { item })!);
+            var clear = (System.Threading.Tasks.Task)type.GetMethod("ClearAllAsync")!
+                .Invoke(service, new object[] { System.Threading.CancellationToken.None })!;
+            Assert.False(clear.IsCompleted);
+            gate.Release();
+            await clear.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Empty((System.Collections.IDictionary)dictionary);
+            var reader = channel.GetType().GetProperty("Reader")!.GetValue(channel)!;
+            Assert.Equal(0, (int)reader.GetType().GetProperty("Count")!.GetValue(reader)!);
+            var path = Path.Combine(root, spotify ? "spotify-artist-queue.json" : "artist-image-queue.json");
+            Assert.Equal("[]", File.ReadAllText(path));
+            var retain = type.GetMethod(spotify ? "ScheduleRetry" : "Retain", flags)!;
+            if (spotify) retain.Invoke(service, new[] { item, "stale retry" });
+            else retain.Invoke(service, new object[] { item, "stale retry", System.Threading.CancellationToken.None });
+            Assert.Empty((System.Collections.IDictionary)dictionary);
+            Assert.True((bool)type.GetMethod("TryEnqueue", flags)!.Invoke(service, new[] { item })!);
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    private sealed class TestEnvironment(string root) : Microsoft.AspNetCore.Hosting.IWebHostEnvironment, IAppDataRootOverride
+    {
+        public string? AppDataRoot => root;
+        public string ApplicationName { get; set; } = "";
+        public Microsoft.Extensions.FileProviders.IFileProvider WebRootFileProvider { get; set; } = null!;
+        public string WebRootPath { get; set; } = root;
+        public string EnvironmentName { get; set; } = "Development";
+        public string ContentRootPath { get; set; } = root;
+        public Microsoft.Extensions.FileProviders.IFileProvider ContentRootFileProvider { get; set; } = null!;
+    }
+
+    [Fact]
+    public async System.Threading.Tasks.Task FullClearWaitsForMetadataWorkerAndDeletesItsSnapshot()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "artist-metadata-clear-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        try
+        {
+            var type = typeof(LibraryArtistMetadataQueueService);
+            var flags = BindingFlags.Instance | BindingFlags.NonPublic;
+            var service = System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(type);
+            var itemType = type.GetNestedType("QueueItem", BindingFlags.NonPublic)!;
+            var dictionary = Activator.CreateInstance(typeof(Dictionary<,>).MakeGenericType(typeof(long), itemType))!;
+            var factory = System.Linq.Enumerable.Single(typeof(Channel).GetMethods(),
+                method => method.Name == "CreateUnbounded" && method.GetParameters().Length == 0);
+            var channel = factory.MakeGenericMethod(itemType).Invoke(null, null)!;
+            void Set(string name, object value) => type.GetField(name, flags)!.SetValue(service, value);
+            var path = Path.Combine(root, "artist-metadata-queue.json");
+            File.WriteAllText(path, """[{"ArtistId":7,"ArtistName":"Artist"}]""");
+            var journals = Path.Combine(root, "artist-cache-runs");
+            Directory.CreateDirectory(journals);
+            var orphanJournal = Path.Combine(journals, Guid.NewGuid().ToString("N") + ".ndjson");
+            File.WriteAllText(orphanJournal, """{"ArtistId":7}""");
+            Set("_queuePath", path);
+            Set("_queueItems", dictionary);
+            Set("_queueLock", new object());
+            Set("_channel", channel);
+            Set("_outcomes", new Dictionary<string, Dictionary<long, ArtistRunOutcomeRecord>>());
+            Set("_attempted", new Dictionary<string, HashSet<long>>());
+            Set("_journals", new Dictionary<string, ArtistMetadataOutcomeJournal>());
+            Set("_completionGate", new System.Threading.SemaphoreSlim(1, 1));
+            using var gate = new System.Threading.SemaphoreSlim(0, 1);
+            Set("_processingGate", gate);
+            var clear = ((LibraryArtistMetadataQueueService)service).ClearAllAsync(System.Threading.CancellationToken.None);
+            Assert.False(clear.IsCompleted);
+            gate.Release();
+            await clear.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal("[]", File.ReadAllText(path));
+            Assert.False(File.Exists(orphanJournal));
+        }
+        finally { Directory.Delete(root, true); }
     }
 
     [Fact]
