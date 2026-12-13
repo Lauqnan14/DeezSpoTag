@@ -521,7 +521,7 @@ public sealed class AudiomackBrowseApiController(
             source = AudiomackApiClient.SourceName,
             type = normalizedType,
             externalUrl = details.CanonicalUrl ?? string.Empty,
-            tracks = details.Tracks.Select((track, index) => TrackItem(track, fallbackAlbum, fallbackAlbumId, fallbackAlbumSlug, fallbackAlbumArtist, index)).ToArray()
+            tracks = details.Tracks.Select((track, index) => TrackItem(track, fallbackAlbum, fallbackAlbumId, fallbackAlbumSlug, fallbackAlbumArtist, index, details.Image)).ToArray()
         };
     }
 
@@ -577,10 +577,20 @@ public sealed class AudiomackBrowseApiController(
         string? fallbackAlbumId = null,
         string? fallbackAlbumSlug = null,
         string? fallbackAlbumArtist = null,
-        int? position = null)
+        int? position = null,
+        string? fallbackCover = null)
     {
         var albumTitle = !string.IsNullOrWhiteSpace(track.Album) ? track.Album : fallbackAlbum ?? string.Empty;
-        var cover = track.ArtworkUrl ?? string.Empty;
+        // Album payloads often carry no per-song artwork; without falling back
+        // to the collection image every row renders thumbnail-less, unlike
+        // every other source's tracklist.
+        var cover = !string.IsNullOrWhiteSpace(track.ArtworkUrl)
+            ? track.ArtworkUrl
+            : fallbackCover ?? string.Empty;
+        var explicitLyrics =
+            string.Equals(track.Explicit?.Trim(), "yes", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(track.Explicit?.Trim(), "true", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(track.Explicit?.Trim(), "1", StringComparison.Ordinal);
         return new
         {
             id = track.Id ?? string.Empty,
@@ -600,6 +610,7 @@ public sealed class AudiomackBrowseApiController(
             },
             link = AudiomackApiClient.BuildCanonicalSongUrl(track) ?? string.Empty,
             isrc = track.Isrc ?? string.Empty,
+            explicit_lyrics = explicitLyrics,
             duration = track.DurationSeconds ?? 0,
             // Mirror Deezer album/playlist payloads so the shared tracklist
             // renders the same numbering (album design included) for Audiomack.

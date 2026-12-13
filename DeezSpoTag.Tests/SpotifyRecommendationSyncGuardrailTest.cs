@@ -8,15 +8,20 @@ namespace DeezSpoTag.Tests;
 public sealed class SpotifyRecommendationSyncGuardrailTest
 {
     [Fact]
-    public void SpotifyRecommendationCardsExposeNavidromeSyncAndMonitorActions()
+    public void SpotifyRecommendationCardsHaveNoSyncOrMonitorButtons()
     {
         var view = ReadSource("DeezSpoTag.Web", "Views", "Tracklist", "Index.cshtml");
 
-        Assert.Contains("function syncSpotifyRecommendationPlaylistToNavidrome(button)", view, StringComparison.Ordinal);
-        Assert.Contains("Sync to Navidrome", view, StringComparison.Ordinal);
-        Assert.Contains("data-action=\"monitor\"", view, StringComparison.Ordinal);
-        Assert.Contains("/api/spotify/recommendations/playlists/${encodeURIComponent(playlistId)}/sync", view, StringComparison.Ordinal);
-        Assert.Contains("event.target.closest('#spotify-recommendations .spotify-recommendation-sync-btn')", view, StringComparison.Ordinal);
+        // The Sync to Navidrome / Monitor buttons were removed entirely from
+        // recommendation cards (albums and playlists alike): no markup, no
+        // handler, no click delegation, no styling — while the cards
+        // themselves still render and navigate.
+        Assert.Contains("function renderSpotifyRecommendationItem(item)", view, StringComparison.Ordinal);
+        Assert.DoesNotContain("Sync to Navidrome", view, StringComparison.Ordinal);
+        Assert.DoesNotContain("spotify-recommendation-sync-btn", view, StringComparison.Ordinal);
+        Assert.DoesNotContain("spotify-recommendation-actions", view, StringComparison.Ordinal);
+        Assert.DoesNotContain("function syncSpotifyRecommendationPlaylistToNavidrome(button)", view, StringComparison.Ordinal);
+        Assert.DoesNotContain("data-action=\"monitor\"", view, StringComparison.Ordinal);
     }
 
     [Fact]
