@@ -424,6 +424,17 @@ CREATE TABLE IF NOT EXISTS spotify_metadata_cache (
 
 CREATE INDEX IF NOT EXISTS idx_spotify_metadata_cache_fetched ON spotify_metadata_cache (fetched_utc);
 
+CREATE TABLE IF NOT EXISTS discovery_spotlight_history (
+    user_scope TEXT NOT NULL,
+    generation_id TEXT NOT NULL,
+    canonical_key TEXT NOT NULL,
+    seen_at_utc TEXT NOT NULL,
+    PRIMARY KEY (user_scope, generation_id, canonical_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_discovery_spotlight_history_seen
+    ON discovery_spotlight_history (user_scope, generation_id, seen_at_utc DESC);
+
 CREATE TABLE IF NOT EXISTS artist_watchlist (
     artist_id BIGINT NOT NULL UNIQUE,
     artist_name TEXT NOT NULL,

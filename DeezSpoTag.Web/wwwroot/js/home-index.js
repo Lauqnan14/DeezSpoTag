@@ -243,10 +243,65 @@ function findHomeTrendingButtonBySourceKey(buttons, sourceKey) {
         return findHomeTrendingButtonByDatasetValue(buttons, 'spotifyUrl', key.slice('source:'.length));
     }
 
+    if (lowerKey.startsWith('audiomack:')) {
+        const rest = key.slice('audiomack:'.length);
+        const byUrl = findHomeTrendingButtonByDatasetValue(buttons, 'audiomackUrl', rest);
+        if (byUrl) {
+            return byUrl;
+        }
+        // Fallback sourceKey form is audiomack:{title}:{artist}.
+        const separator = rest.indexOf(':');
+        if (separator > 0) {
+            const wantedTitle = normalizeHomeTrendingMatchText(rest.slice(0, separator));
+            const wantedArtist = normalizeHomeTrendingMatchText(rest.slice(separator + 1));
+            return buttons.find(button =>
+                normalizeHomeTrendingMatchText(button.dataset?.trackTitle) === wantedTitle
+                && normalizeHomeTrendingMatchText(button.dataset?.trackArtist).includes(wantedArtist)) || null;
+        }
+        return null;
+    }
+
     return buttons.find((button) =>
         String(button.dataset?.spotifyUrl || '').trim() === key
         || String(button.dataset?.previewUrl || '').trim() === key
         || String(button.dataset?.deezerId || '').trim() === key) || null;
+}
+
+function normalizeHomeTrendingMatchText(value) {
+    return String(value || '')
+        .toLowerCase()
+        .replace(/&/g, ' and ')
+        .replace(/[^a-z0-9]+/g, ' ')
+        .trim()
+        .replace(/\s+/g, ' ');
+}
+
+function homeTrendingArtistMatchKey(value) {
+    // Compare on the primary artist only: providers credit featuring and
+    // additional artists inconsistently for the same track.
+    const first = String(value || '')
+        .split(/\s+feat\.?\s+/i)[0]
+        .split(',')[0]
+        .split('&')[0]
+        .split(';')[0];
+    return normalizeHomeTrendingMatchText(first);
+}
+
+function findHomeTrendingButtonByTrackIdentity(buttons, sourceButton) {
+    // Cross-platform restore: the detached button that started playback
+    // still carries its track title/artist datasets, and every provider's
+    // trending buttons expose the same fields. Matching on normalized
+    // title + primary artist finds the same track in another platform's
+    // list even when deezer/source ids differ or are not mapped yet.
+    const wantedTitle = normalizeHomeTrendingMatchText(sourceButton?.dataset?.trackTitle);
+    if (!wantedTitle) {
+        return null;
+    }
+
+    const wantedArtist = homeTrendingArtistMatchKey(sourceButton?.dataset?.trackArtist);
+    return buttons.find(button =>
+        normalizeHomeTrendingMatchText(button.dataset?.trackTitle) === wantedTitle
+        && (!wantedArtist || homeTrendingArtistMatchKey(button.dataset?.trackArtist) === wantedArtist)) || null;
 }
 
 function findHomeTrendingPlaybackButtonFromSession(session) {
@@ -269,7 +324,12 @@ function findHomeTrendingPlaybackButtonFromSession(session) {
         return deezerButton;
     }
 
-    return findHomeTrendingButtonBySourceKey(buttons, session.sourceKey);
+    const sourceKeyButton = findHomeTrendingButtonBySourceKey(buttons, session.sourceKey);
+    if (sourceKeyButton) {
+        return sourceKeyButton;
+    }
+
+    return findHomeTrendingButtonByTrackIdentity(buttons, sessionButton);
 }
 
 function syncHomeTrendingPlaybackFromSession() {
@@ -548,7 +608,8 @@ function getHomeTrendingMatcher() {
             if (resolveKey) {
                 homeTrendingUnmappedCooldownUntil.delete(resolveKey);
             }
-            void warmHomeTrendingPlaybackContext(button, deezerId);
+            void warmHomeTrendingPlaybackContext(button, deezerId)
+                .then(() => syncHomeTrendingPlaybackFromSession());
         },
         onUnmatched: (button) => {
             const resolveKey = buildHomeTrendingResolveKey(button);
@@ -608,6 +669,9 @@ async function primeHomeTrendingTrackMappings(options = {}) {
     }
 
     await startHomeTrendingPlaylistStyleMatching(pending);
+    // Deezer ids landed by warmup may be the match the playback sync needs
+    // (e.g. after a platform switch re-rendered the list).
+    syncHomeTrendingPlaybackFromSession();
 }
 
 function scheduleHomeTrendingTrackMappingWarmup() {
@@ -674,6 +738,7 @@ function primeAudiomackTrendingTrackMappings() {
         for (let index = 0; index < pending.length; index += 4) {
             await Promise.all(pending.slice(index, index + 4).map(button => resolveAudiomackTrendingButton(button)));
         }
+        syncHomeTrendingPlaybackFromSession();
     })();
 }
 

@@ -1,12 +1,30 @@
 @{
     ViewData["Title"] = "Automated Music Experience";
     Layout = "~/Views/Shared/_Layout.cshtml";
+    var initialCandidate = ViewData["DiscoverySpotlightInitialCandidate"] as DeezSpoTag.Web.Services.DiscoverySpotlight.DiscoveryCandidate;
+    var spotlightEnabled = (ViewData["DiscoverySpotlightEnabled"] as bool?) != false;
+    var initialKey = initialCandidate is null
+        ? ""
+        : (string.IsNullOrWhiteSpace(initialCandidate.CanonicalKey) ? initialCandidate.Id : initialCandidate.CanonicalKey);
+    var initialBackdrop = initialCandidate?.BackdropUrl ?? initialCandidate?.ArtworkUrl;
+    var initialLayout = initialCandidate is not null
+        && (initialCandidate.Layout == "cinema" || initialCandidate.Layout == "collage")
+        ? initialCandidate.Layout
+        : "";
+    var initialVisuals = initialLayout == "collage"
+        ? (initialCandidate!.CollageUrls.Count > 0
+            ? initialCandidate.CollageUrls.Take(4).ToList()
+            : (string.IsNullOrWhiteSpace(initialCandidate.ArtworkUrl) ? new List<string>() : new List<string> { initialCandidate.ArtworkUrl }))
+        : new List<string>();
 }
 
 @section Styles {
 <link rel="stylesheet" href="@AssetUrl.Versioned(ViewContext, Url, "~/css/home-top-genres.css")" />
 <link rel="stylesheet" href="@AssetUrl.Versioned(ViewContext, Url, "~/css/home-index.css")" />
+<link rel="stylesheet" href="@AssetUrl.Versioned(ViewContext, Url, "~/css/discovery-spotlight.css")" />
 }
+
+<div class="discovery-ambient" id="discoveryAmbient" aria-hidden="true"></div>
 
 <header class="header">
     <div id="home-greeting" class="spotify-home-greeting">Loading greeting...</div>
@@ -28,6 +46,126 @@
     </div>
 </section>
 
+<section class="discovery-spotlight" id="discoverySpotlight" aria-label="Discovery Spotlight"
+         style="@(spotlightEnabled ? null : "display:none")"
+         data-discovery-generation="@(ViewData["DiscoverySpotlightGeneration"] ?? "")"
+         data-discovery-enabled="@((ViewData["DiscoverySpotlightEnabled"] as bool?) == false ? "false" : "true")"
+         data-discovery-autorotate="@((ViewData["DiscoverySpotlightAutoRotate"] as bool?) == false ? "false" : "true")"
+         data-discovery-rotation-seconds="@(ViewData["DiscoverySpotlightRotationSeconds"] ?? 15)"
+         data-discovery-categories="@(ViewData["DiscoverySpotlightCategories"] ?? "")">
+    <div class="home-section-title discovery-section-head">
+        <button type="button" class="discovery-prefs-link" id="discoveryPrefsBtn" aria-label="Discovery Spotlight preferences">
+            Preferences
+            <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8z M12 2v3 M12 19v3 M2 12h3 M19 12h3 M5 5l2 2 M17 17l2 2 M5 19l2-2 M17 7l2-2" /></svg>
+        </button>
+    </div>
+    <div class="hero-shell">
+        <article class="hero" id="discoveryHero" aria-roledescription="carousel" aria-label="Featured music discoveries" tabindex="0">
+            <div class="hero-stage" id="discoveryStage">
+                @if (initialCandidate is not null)
+                {
+                    <div class="hero-scene @initialLayout active" data-feature="@initialCandidate.Id" data-canonical-key="@initialKey">
+                        @if (!string.IsNullOrWhiteSpace(initialBackdrop))
+                        {
+                            <div class="hero-artbg"><img src="@initialBackdrop" alt="" onerror="this.parentElement.style.display='none'"></div>
+                        }
+                        <div class="hero-content">
+                            @if (!string.IsNullOrWhiteSpace(initialCandidate.Eyebrow))
+                            {
+                                <p class="hero-eyebrow">@initialCandidate.Eyebrow</p>
+                            }
+                            <h3>@initialCandidate.Title</h3>
+                            @if (!string.IsNullOrWhiteSpace(initialCandidate.Subtitle))
+                            {
+                                <p class="hero-sub">@initialCandidate.Subtitle</p>
+                            }
+                            @if (!string.IsNullOrWhiteSpace(initialCandidate.Description))
+                            {
+                                <p class="hero-desc">@initialCandidate.Description</p>
+                            }
+                            @if (initialCandidate.Actions.Count > 0)
+                            {
+                                <div class="hero-actions">
+                                    @for (var i = 0; i < initialCandidate.Actions.Count; i++)
+                                    {
+                                        var action = initialCandidate.Actions[i];
+                                        if (string.IsNullOrWhiteSpace(action.Label)
+                                            || (string.IsNullOrWhiteSpace(action.Href) && string.IsNullOrWhiteSpace(action.YoutubeId)))
+                                        {
+                                            continue;
+                                        }
+                                        var actionClass = i == 0 ? "primary" : "secondary";
+                                        if (!string.IsNullOrWhiteSpace(action.YoutubeId))
+                                        {
+                                            <button type="button" class="@actionClass" data-discovery-youtube-id="@action.YoutubeId" data-track-title="@action.TrackTitle" data-track-artist="@action.TrackArtist" data-cover="@action.CoverUrl">@if (i > 0)
+                                            {<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M5 12h14" /></svg>}@action.Label@if (i == 0)
+                                            {<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h15M13 6l6 6-6 6" /></svg>}</button>
+                                        }
+                                        else
+                                        {
+                                            <a class="@actionClass" href="@action.Href" target="@(action.External ? "_blank" : null)" rel="@(action.External ? "noopener noreferrer" : null)">@if (i > 0)
+                                            {<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M5 12h14" /></svg>}@action.Label@if (i == 0)
+                                            {<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h15M13 6l6 6-6 6" /></svg>}</a>
+                                        }
+                                    }
+                                </div>
+                            }
+                            @if (!string.IsNullOrWhiteSpace(initialCandidate.SourceLabel))
+                            {
+                                <div class="hero-meta">@initialCandidate.SourceLabel</div>
+                            }
+                        </div>
+                        @if (initialVisuals.Count > 0)
+                        {
+                            <div class="hero-visual">
+                                @foreach (var visualUrl in initialVisuals)
+                                {
+                                    <img src="@visualUrl" alt="@initialCandidate.Title artwork" onerror="this.style.display='none'">
+                                }
+                            </div>
+                        }
+                    </div>
+                }
+                else if (spotlightEnabled)
+                {
+                    <div class="hero-scene active discovery-waiting" data-feature="pending" data-canonical-key="pending">
+                        <div class="hero-content">
+                            <p class="hero-eyebrow">Made for you</p>
+                            <h3>Preparing discoveries</h3>
+                            <p class="hero-desc">Your next listen is on its way.</p>
+                        </div>
+                    </div>
+                }
+            </div>
+            <div class="hero-footer" id="discoveryControls"></div>
+        </article>
+    </div>
+</section>
+
+<template id="discoveryPrefsTemplate">
+    <div class="discovery-preferences playlist-settings-panel watchlist-playlist-settings">
+        <p class="discovery-dialog-intro">Choose what appears in your Spotlight and how often it changes.</p>
+        <section class="discovery-settings-section">
+            <div class="discovery-settings-title">Playback &amp; visibility</div>
+            <label class="discovery-option"><input type="checkbox" id="discoveryPrefEnabled"> <span>Enable Discovery Spotlight</span></label>
+            <label class="discovery-option"><input type="checkbox" id="discoveryPrefAutoRotate"> <span>Auto-rotate discoveries</span></label>
+            <label class="discovery-interval" for="discoveryPrefRotationSeconds">Rotation interval (seconds)
+                <input class="app-modal-input" type="number" id="discoveryPrefRotationSeconds" min="5" max="60" step="1">
+            </label>
+        </section>
+        <section class="discovery-settings-section">
+            <div class="discovery-settings-title" id="discoveryCategoriesTitle">Discovery categories</div>
+            <div class="discovery-categories" role="group" aria-labelledby="discoveryCategoriesTitle">
+                @foreach (var category in new[] { "soundtrack", "release", "watchlist", "catalogue", "rediscovery", "genre", "style", "mood", "trending", "personalized", "regional", "recommendation" })
+                {
+                    <label class="discovery-option"><input type="checkbox" class="discovery-category" data-category="@category"> <span>@(category == "soundtrack" ? "Soundtracks from enabled libraries" : category == "release" ? "New music by library artists" : category == "catalogue" ? "Discography discoveries" : category == "rediscovery" ? "Library rediscovery" : category == "genre" ? "Genre spotlight" : category == "style" ? "Style spotlight" : category == "mood" ? "Mood discovery" : category == "trending" ? "Trending music" : category == "personalized" ? "Personalized playlists" : category == "regional" ? "Regional discovery" : category == "recommendation" ? "Recommendations" : category)</span></label>
+                }
+            </div>
+            <p class="discovery-dialog-note" role="status">Soundtrack discoveries only come from libraries enabled for soundtrack discovery in <a href="/MediaManagement?tab=soundtracks-content">Media Management</a>.</p>
+        </section>
+    </div>
+</template>
+
 <section class="home-sections">
     <div
         id="home-sections"
@@ -42,4 +180,5 @@
 <script src="@AssetUrl.Versioned(ViewContext, Url, "~/js/download-client.js")"></script>
 <script src="@AssetUrl.Versioned(ViewContext, Url, "~/js/home-view-helpers.js")"></script>
 <script src="@AssetUrl.Versioned(ViewContext, Url, "~/js/home-index.js")"></script>
+<script src="@AssetUrl.Versioned(ViewContext, Url, "~/js/discovery-spotlight.js")"></script>
 }

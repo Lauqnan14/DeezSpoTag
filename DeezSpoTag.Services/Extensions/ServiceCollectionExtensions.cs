@@ -65,6 +65,7 @@ public static class ServiceCollectionExtensions
 
         services.AddSingleton<ArtistPageCacheRepository>();
         services.AddSingleton<SpotifyMetadataCacheRepository>();
+        services.AddSingleton<DiscoverySpotlightHistoryRepository>();
         services.AddScoped<TrackMatchService>();
 
         // Track services (TrackServices.TrackEnrichmentService removed - was duplicate)

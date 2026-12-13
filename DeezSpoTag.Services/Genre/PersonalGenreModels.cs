@@ -230,6 +230,21 @@ public sealed record PersonalGenreTrackScope(
     long ArtistId);
 
 /// <summary>
+/// Aggregated per-track genre/style/mood counts for discovery surfaces.
+/// Kind is one of "genre", "style" or "mood"; the representative fields
+/// describe one track carrying the taxon (for artwork/context display).
+/// </summary>
+public sealed record PersonalGenreTaxonCount(
+    string Kind,
+    string Name,
+    int TrackCount,
+    long ArtistId,
+    string? ArtistName,
+    long AlbumId,
+    string? AlbumTitle,
+    string? CoverPath);
+
+/// <summary>
 /// One user-defined spelling preference: a value the file may contain, and the
 /// form the user wants instead.
 ///

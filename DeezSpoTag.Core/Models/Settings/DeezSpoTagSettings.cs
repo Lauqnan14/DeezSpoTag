@@ -272,6 +272,17 @@ public class DeezSpoTagSettings
     public bool SpotifyHomeFeedAutoRefreshEnabled { get; set; } = true;
     public int SpotifyHomeFeedAutoRefreshHours { get; set; } = 2;
     public int SpotifyBrowseCacheMinutes { get; set; } = 30;
+
+    // Discovery Spotlight (homepage hero). Soundtrack eligibility is NOT
+    // stored here; it remains MediaServerSoundtrackStore library enablement.
+    public bool DiscoverySpotlightEnabled { get; set; } = true;
+    public bool DiscoverySpotlightAutoRotate { get; set; } = true;
+    public int DiscoverySpotlightRotationSeconds { get; set; } = 15;
+    public List<string> DiscoverySpotlightCategories { get; set; } = new()
+    {
+        "soundtrack", "release", "watchlist", "catalogue", "rediscovery",
+        "genre", "style", "mood", "trending", "personalized", "regional", "recommendation"
+    };
     public int SpotifyArtistMetadataFetchBatchSize { get; set; } = 25;
     public bool StrictSpotifyDeezerMode { get; set; } = true;
 

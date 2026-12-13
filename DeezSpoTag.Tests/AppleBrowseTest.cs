@@ -317,6 +317,29 @@ public sealed class AppleBrowseTest
                         assert.equal(button.row.classList.contains('is-playing'), false);
                     }
                 }
+                // Cross-platform restore: same track in another provider's
+                // list (no shared deezer/source ids) must regain the
+                // playing animation via title + primary-artist identity.
+                const appleOld = new Button({ homeTrendingTrack: 'true', appleId: '123', appleType: 'track', trackTitle: 'Song', trackArtist: 'The Artist feat. Guest' });
+                appleOld.isConnected = false;
+                const spotifyNew = new Button({ homeTrendingTrack: 'true', spotifyUrl: 'https://open.spotify.com/track/abc', trackTitle: 'Song', trackArtist: 'The Artist' });
+                buttons = [spotifyNew];
+                assert.equal(ctx.findHomeTrendingPlaybackButtonFromSession({ button: appleOld, sourceKey: 'apple:track:123' }), spotifyNew,
+                    'cross-platform redraw must restore by track identity');
+                ctx.setHomeTrendingPlaybackState(spotifyNew, 'playing');
+                assert.deepEqual(state(spotifyNew), playing);
+
+                // Audiomack source keys: URL form and title:artist form.
+                const audiomackOld = new Button({ homeTrendingTrack: 'true', audiomackUrl: 'https://audiomack.com/a/song-1', trackTitle: 'AM Song', trackArtist: 'AM Artist' });
+                audiomackOld.isConnected = false;
+                const audiomackNew = new Button({ homeTrendingTrack: 'true', audiomackUrl: 'https://audiomack.com/a/song-1', trackTitle: 'AM Song', trackArtist: 'AM Artist' });
+                buttons = [audiomackNew];
+                assert.equal(ctx.findHomeTrendingPlaybackButtonFromSession({ button: audiomackOld, sourceKey: 'audiomack:https://audiomack.com/a/song-1' }), audiomackNew,
+                    'audiomack URL sourceKey must restore the redrawn button');
+                const audiomackNew2 = new Button({ homeTrendingTrack: 'true', trackTitle: 'AM Song', trackArtist: 'AM Artist' });
+                buttons = [audiomackNew2];
+                assert.equal(ctx.findHomeTrendingPlaybackButtonFromSession({ button: audiomackOld, sourceKey: 'audiomack:AM Song:AM Artist' }), audiomackNew2,
+                    'audiomack title:artist sourceKey must restore the redrawn button');
             })().catch(error => { console.error(error); process.exitCode = 1; });
             """;
         var start = new System.Diagnostics.ProcessStartInfo("node") { RedirectStandardError = true };
@@ -579,7 +602,7 @@ public sealed class AppleBrowseTest
         function load(name){const start=home.indexOf('function '+name+'(');assert(start>=0,name+' is missing'); let end=home.indexOf('\nfunction ',start+1);vm.runInContext(home.slice(start,end<0?undefined:end),ctx);}
         ctx.renderHomeItem=i=>i.title;ctx.renderHomeTrendingSongItem=i=>'spotify:'+i.title;ctx.renderHomeSectionCardItem=i=>i.title;
         vm.runInContext("let homeAppleSections=[], homeAppleStatus='loading', homeTrendingProvider='spotify', homeLatestSections=[];const homeDeferredRowRenders=new Map();let homeDeferredRowSeq=0;",ctx);
-        load('renderDeferredHomeRow'); load('renderHomeTrendingProviders'); load('renderAppleHomeRows'); load('renderAppleHomeTrending'); load('selectHomeTrendingProvider'); load('renderHomeSectionEntry');
+        load('renderDeferredHomeRow'); load('renderHomeTrendingProviders'); load('renderHomeTrendingHeading'); load('renderAppleHomeRows'); load('renderAppleHomeTrending'); load('selectHomeTrendingProvider'); load('renderHomeSectionEntry');
         vm.runInContext("homeAppleSections=[{role:'videos',title:'Videos',items:[{source:'apple',type:'video',title:'Video',id:'456'}]},{role:'updated-playlists',title:'Updated',items:[{title:'Playlist'}]},{role:'new-this-week',title:'New',items:[{title:'Album'}]},{role:'trending',title:'Trending Songs',items:[{source:'apple',type:'track',title:'Apple Song',id:'123'}]},{role:'recent-releases',title:'Recent',items:[{title:'Release'}]}];homeAppleStatus='ready';",ctx);
         const rows=ctx.renderAppleHomeRows(); assert(rows.indexOf('New')<rows.indexOf('Recent'));assert(rows.indexOf('Recent')<rows.indexOf('Updated'));assert(rows.indexOf('Updated')<rows.indexOf('Videos'));
         let rerenders=0;ctx.refreshHomeTrendingSection=()=>rerenders++;ctx.refreshAppleHomeSectionsIfDue=()=>{};
@@ -1201,7 +1224,7 @@ public sealed class AppleBrowseTest
         const seed=ctx=>vm.runInContext("let homeLoadRequestSeq=1,homeLatestSections=[],homeAppleSections=[],homeAppleStatus='loading',homeTrendingProvider='spotify',homeSpotifyStatus='loading';const homeAppleRefresh={intervalMs:14400000,loadedAt:0,retryAt:0,inFlight:null,timer:null};const homeDeferredRowRenders=new Map();let homeDeferredRowSeq=0;let homeDeferredRowObserver;const homeCategoryStatus={};",ctx);
         const names=['loadHomeData','buildHomeRequestUrl','fetchHomeSections','loadAppleHomeSections','scheduleAppleHomeRefresh',
           'refreshAppleHomeSectionsIfDue','nextAppleHomeRefreshAt','mountAppleHomeSectionsWithoutBase','renderHomeTrendingSectionContent','refreshHomeProviderSections',
-          'renderAppleHomeRows','renderAppleHomeTrending','renderHomeTrendingProviders','renderDeferredHomeRow','removeHomeProviderSections','observeHomeDeferredRows'];
+          'renderAppleHomeRows','renderAppleHomeTrending','renderHomeTrendingProviders','renderHomeTrendingHeading','renderDeferredHomeRow','removeHomeProviderSections','observeHomeDeferredRows'];
         const track=ctx=>{const pending=[];const loadApple=ctx.loadAppleHomeSections;
           ctx.loadAppleHomeSections=(...args)=>{const p=loadApple(...args);pending.push(p);return p;};
           ctx.pendingApple=async()=>await Promise.all(pending);};

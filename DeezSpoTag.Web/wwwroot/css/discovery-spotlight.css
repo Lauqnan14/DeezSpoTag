@@ -1,0 +1,736 @@
+/* Discovery Spotlight — borderless immersive hero.
+   The hero is a natural extension of the application canvas: no card,
+   panel, frame or visible boundary. --art-tone/--art-alt/--art-light are
+   set per scene from artwork pixel analysis (discovery-spotlight.js) and
+   blended with the active theme tokens below; theme tokens themselves are
+   never overridden. */
+
+.discovery-ambient {
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 0;
+    height: 850px;
+    z-index: 0;
+    pointer-events: none;
+    overflow: hidden;
+    mask-image: linear-gradient(to bottom, #000 0%, #000 47%, #0009 69%, transparent 100%);
+    -webkit-mask-image: linear-gradient(to bottom, #000 0%, #000 47%, #0009 69%, transparent 100%);
+}
+
+.discovery-ambient ~ * {
+    position: relative;
+    z-index: 1;
+}
+
+.discovery-ambient-layer {
+    position: absolute;
+    inset: 0;
+    opacity: 0;
+    transition: opacity 1.05s cubic-bezier(.22, .65, .25, 1);
+    background:
+        radial-gradient(ellipse 65% 56% at 78% 36%, color-mix(in oklab, color-mix(in oklab, var(--art-tone, var(--primary-color)) 88%, var(--primary-color)) 24%, transparent), transparent 76%),
+        radial-gradient(ellipse 52% 45% at 92% 3%, color-mix(in oklab, var(--art-alt, var(--secondary-color)) 30%, transparent), transparent 72%),
+        radial-gradient(ellipse 55% 40% at 8% 12%, color-mix(in oklab, var(--art-tone, var(--primary-color)) 14%, transparent), transparent 70%);
+}
+
+.discovery-ambient-layer.active {
+    opacity: 1;
+}
+
+.discovery-spotlight {
+    position: relative;
+    /* Leave room for the artwork to dissolve below the hero, before Trending. */
+    margin-bottom: 88px;
+}
+
+/* Preferences keeps the spot it occupied below the search card (30px under
+   it) while the artwork boundary moves up to just below the search card
+   and bleeds underneath the button. */
+.discovery-section-head {
+    position: absolute;
+    top: 30px;
+    right: 0;
+    z-index: 6;
+    margin: 0;
+    justify-content: flex-end;
+}
+
+.discovery-prefs-link {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    /* The button now sits over the artwork bleed, so it carries a subtle
+       pill surface to stay legible on bright artwork. */
+    background: color-mix(in srgb, var(--bg-secondary) 58%, transparent);
+    border: 1px solid var(--border-secondary);
+    border-radius: 999px;
+    color: var(--text-muted);
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    padding: 6px 11px;
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+}
+
+.discovery-prefs-link svg {
+    width: 14px;
+    height: 14px;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 1.8;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+}
+
+.discovery-prefs-link:hover,
+.discovery-prefs-link:focus-visible {
+    color: var(--primary-color);
+}
+
+.hero-shell {
+    display: block;
+    /* No top padding: the artwork's upper boundary is flush with the
+       search card's lower boundary. */
+}
+
+.hero {
+    position: relative;
+    min-height: 395px;
+    isolation: isolate;
+    overflow: visible;
+    background: none;
+    border: 0;
+    border-radius: 0;
+    box-shadow: none;
+    outline: none;
+}
+
+.hero:focus-visible {
+    outline: 2px solid var(--primary-color);
+    outline-offset: 4px;
+    border-radius: 12px;
+}
+
+.hero-stage {
+    position: absolute;
+    inset: 0;
+    overflow: visible;
+}
+
+.hero-scene {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    /* Fixed text level: slides are top-anchored so the eyebrow/title
+       start on the same line regardless of each slide's text length
+       (centering displaced them by half the height difference). */
+    align-items: flex-start;
+    opacity: 0;
+    transition: opacity .95s cubic-bezier(.22, .65, .25, 1);
+    pointer-events: none;
+}
+
+.hero-scene.active {
+    opacity: 1;
+    pointer-events: auto;
+}
+
+/* The artwork box starts flush at the hero's top edge — the same line as
+   the search card's lower boundary — with no top offset and no top fade,
+   so no empty band sits between the search bar and the art. Faces at the
+   very top of the source image stay in frame via object-position. The
+   bottom fade still dissolves the bleed into the page below. */
+.hero-artbg {
+    position: absolute;
+    top: 0;
+    right: 0;
+    bottom: -72px;
+    /* Cap the bleed width so square artwork is not cropped into an
+       ever-thinner horizontal band on very wide viewports. */
+    width: min(57%, 640px);
+    pointer-events: none;
+    z-index: -1;
+    overflow: hidden;
+    -webkit-mask-image: linear-gradient(180deg, #000 0%, #000 85%, transparent 100%);
+    mask-image: linear-gradient(180deg, #000 0%, #000 85%, transparent 100%);
+}
+
+.hero-artbg img {
+    position: relative;
+    top: 0;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    object-position: var(--art-focus-x, 72%) var(--art-focus-y, 30%);
+    -webkit-mask-image: linear-gradient(90deg, transparent 0%, rgba(0, 0, 0, .16) 28%, rgba(0, 0, 0, .65) 58%, #000 82%);
+    mask-image: linear-gradient(90deg, transparent 0%, rgba(0, 0, 0, .16) 28%, rgba(0, 0, 0, .65) 58%, #000 82%);
+}
+
+.hero-scene.cinema .hero-artbg {
+    width: min(60%, 640px);
+}
+
+.hero-scene.cinema .hero-artbg img {
+    object-position: var(--art-focus-x, 50%) var(--art-focus-y, 24%);
+}
+
+/* In a collage the backdrop is only a faint colour field behind the
+   bleeding mosaic; it must not compete with the individual tiles. */
+.hero-scene.collage .hero-artbg img {
+    filter: blur(46px) saturate(1.2);
+    transform: scale(1.12);
+    opacity: .16;
+}
+
+.hero-content {
+    padding: 64px 0 68px 0;
+    max-width: 52%;
+    position: relative;
+    z-index: 2;
+}
+
+.hero-eyebrow {
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: .12em;
+    text-transform: uppercase;
+    color: var(--text-secondary);
+    margin: 0 0 10px;
+}
+
+.hero h3 {
+    font-size: clamp(34px, 4.1vw, 67px);
+    line-height: 1.02;
+    letter-spacing: -.04em;
+    margin: 0 0 15px;
+    text-wrap: balance;
+    font-weight: 700;
+    color: var(--text-primary);
+    text-shadow: 0 2px 22px rgba(6, 9, 18, .27);
+    overflow-wrap: anywhere;
+}
+
+.hero-sub {
+    color: var(--text-primary);
+    font-size: 15px;
+    font-weight: 600;
+    margin: 0 0 8px;
+}
+
+.hero-desc {
+    font-size: 13px;
+    line-height: 1.65;
+    color: color-mix(in srgb, var(--text-primary) 72%, var(--text-muted));
+    margin: 0;
+    max-width: 440px;
+}
+
+.hero-actions {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+    margin-top: 25px;
+}
+
+.hero-actions .primary {
+    background: var(--primary-color);
+    color: var(--bg-primary);
+    border: 0;
+    font: inherit;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 12px;
+    padding: 12px 18px;
+    border-radius: 9px;
+    font-weight: 700;
+    font-size: 13px;
+    text-decoration: none;
+    box-shadow: 0 7px 24px color-mix(in srgb, var(--primary-color) 17%, transparent);
+}
+
+.hero-actions .primary:hover,
+.hero-actions .primary:focus-visible {
+    color: var(--bg-primary);
+    filter: brightness(1.08);
+}
+
+.hero-actions .secondary {
+    font: inherit;
+    cursor: pointer;
+    background: color-mix(in srgb, var(--bg-secondary) 55%, transparent);
+    border: 1px solid var(--border-secondary);
+    color: var(--text-primary);
+    border-radius: 9px;
+    padding: 11px 15px;
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 12px;
+    font-weight: 600;
+    text-decoration: none;
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+}
+
+.hero-actions .secondary:hover,
+.hero-actions .secondary:focus-visible {
+    border-color: var(--primary-color);
+}
+
+/* Standard and cinema candidates use the sharp bleed layer above, so
+   no separate floating artwork card is rendered for them. */
+.hero-scene:not(.collage) .hero-visual,
+.hero-scene.cinema .hero-visual {
+    display: none;
+}
+
+/* Collages bleed as one mosaic mass to the right edge. */
+.hero-scene.collage .hero-visual {
+    position: absolute;
+    /* Aligned with the standard artwork boundary (the hero top); the
+       mosaic still bleeds 72px below the hero. */
+    top: 0;
+    right: 0;
+    width: min(56%, 680px);
+    height: calc(100% + 72px);
+    aspect-ratio: auto;
+    transform: none;
+    z-index: 1;
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-auto-rows: minmax(0, 1fr);
+    gap: 0;
+    overflow: hidden;
+    -webkit-mask-image:
+        linear-gradient(90deg, transparent 0%, rgba(0, 0, 0, .16) 28%, rgba(0, 0, 0, .65) 58%, #000 82%),
+        linear-gradient(180deg, #000 0%, #000 85%, transparent 100%);
+    mask-image:
+        linear-gradient(90deg, transparent 0%, rgba(0, 0, 0, .16) 28%, rgba(0, 0, 0, .65) 58%, #000 82%),
+        linear-gradient(180deg, #000 0%, #000 85%, transparent 100%);
+    -webkit-mask-composite: source-in;
+    mask-composite: intersect;
+}
+
+.hero-scene.collage .hero-visual::before {
+    display: none;
+}
+
+.hero-scene.collage .hero-visual img {
+    width: 100%;
+    height: 100%;
+    min-width: 0;
+    min-height: 0;
+    object-fit: cover;
+    object-position: center;
+    border-radius: 0;
+    box-shadow: none;
+    transform: none;
+}
+
+.hero-scene.collage .hero-visual img:only-child {
+    grid-column: 1 / -1;
+}
+
+.hero-meta {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 11px;
+    color: var(--text-muted);
+    margin-top: 13px;
+}
+
+.hero-meta::before {
+    content: '';
+    width: 4px;
+    height: 4px;
+    border-radius: 100%;
+    background: var(--primary-color);
+    flex: none;
+}
+
+.hero-footer {
+    position: absolute;
+    bottom: 8px;
+    left: 0;
+    right: 0;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    z-index: 3;
+}
+
+.hero-dots {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    max-width: 60%;
+}
+
+/* site.css forces min-height:44px on all buttons below 768px; the dots
+   and round icon buttons keep their intended fixed size on mobile. */
+.hero-dot {
+    width: 8px;
+    height: 8px;
+    min-height: 0;
+    align-self: center;
+    padding: 0;
+    border-radius: 100%;
+    border: none;
+    background: color-mix(in srgb, var(--text-primary) 28%, transparent);
+    cursor: pointer;
+}
+
+.hero-dot.active {
+    background: var(--primary-color);
+}
+
+.hero-controls {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+}
+
+.hero-slidecount {
+    font-size: 11px;
+    color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
+    margin-right: 4px;
+}
+
+.discovery-iconbutton {
+    width: 32px;
+    height: 32px;
+    min-height: 0;
+    border-radius: 50%;
+    border: 1px solid var(--border-secondary);
+    background: color-mix(in srgb, var(--bg-secondary) 60%, transparent);
+    color: var(--text-primary);
+    display: inline-grid;
+    place-items: center;
+    cursor: pointer;
+    font-size: 13px;
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+}
+
+.discovery-iconbutton:hover,
+.discovery-iconbutton:focus-visible {
+    border-color: var(--primary-color);
+    color: var(--primary-color);
+}
+
+.discovery-empty {
+    padding: 28px 0 40px;
+    color: var(--text-muted);
+    font-size: 13px;
+}
+
+/* Follow the shared watchlist settings modal, without loading library.css on Home. */
+.app-modal-dialog.discovery-settings-modal {
+    width: min(720px, 96vw);
+    max-height: 92dvh;
+    grid-template-rows: auto minmax(0, 1fr) auto;
+}
+
+.discovery-settings-modal .app-modal-body {
+    min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+}
+
+.discovery-preferences {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+}
+
+.discovery-dialog-intro,
+.discovery-dialog-note {
+    margin: 0;
+    color: var(--text-muted);
+    font-size: 12px;
+    line-height: 1.4;
+}
+
+.discovery-settings-section {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 12px;
+    border-radius: 12px;
+    border: 1px solid color-mix(in srgb, var(--primary-color) 18%, transparent);
+    background: color-mix(in srgb, var(--bg-secondary) 94%, black 6%);
+}
+
+.discovery-settings-title {
+    color: var(--text-muted);
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: .08em;
+    text-transform: uppercase;
+}
+
+.discovery-categories {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+}
+
+.discovery-option {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-height: 36px;
+    padding: 8px 10px;
+    border: 1px solid var(--border-secondary);
+    border-radius: 10px;
+    background: var(--bg-tertiary);
+    color: var(--text-primary);
+    cursor: pointer;
+    font-size: 14px;
+    font-weight: 500;
+    line-height: 1.35;
+}
+
+.discovery-option:hover {
+    border-color: var(--border-accent);
+    background: var(--bg-quaternary);
+}
+
+.discovery-option:focus-within {
+    border-color: var(--primary-color);
+}
+
+.discovery-option input[type="checkbox"] {
+    width: 16px;
+    height: 16px;
+    margin: 0;
+    flex: 0 0 auto;
+    accent-color: var(--primary-color);
+}
+
+.discovery-interval {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    font-size: 14px;
+}
+
+.discovery-interval input {
+    width: 84px;
+}
+
+@media (max-width: 768px) {
+    .app-modal-dialog.discovery-settings-modal {
+        width: min(100%, 720px);
+        max-height: calc(100dvh - 16px);
+    }
+}
+
+@media (max-width: 540px) {
+    .discovery-categories {
+        grid-template-columns: 1fr;
+    }
+}
+
+/* AMOLED Inverse (light): darken artwork tints so ambient stays legible. */
+html[data-theme="amoled-inverse"] .discovery-ambient-layer {
+    background:
+        radial-gradient(ellipse 65% 56% at 78% 36%, color-mix(in oklab, color-mix(in oklab, var(--art-tone, var(--primary-color)) 70%, black) 30%, transparent), transparent 76%),
+        radial-gradient(ellipse 52% 45% at 92% 3%, color-mix(in oklab, var(--art-alt, var(--secondary-color)) 45%, transparent), transparent 72%);
+}
+
+html[data-theme="amoled-inverse"] .hero-artbg img {
+    opacity: .16;
+}
+
+html[data-theme="amoled-inverse"] .hero h3 {
+    text-shadow: none;
+}
+
+@media (forced-colors: active) {
+    .discovery-ambient,
+    .hero-artbg {
+        display: none;
+    }
+}
+
+@media (prefers-reduced-transparency: reduce) {
+    .discovery-ambient-layer {
+        display: none;
+    }
+}
+
+@media (max-width: 1100px) {
+    .hero {
+        min-height: 365px;
+    }
+
+    .hero h3 {
+        font-size: clamp(32px, 4.5vw, 56px);
+    }
+
+    .hero-scene.collage .hero-visual {
+        width: min(56%, 560px);
+    }
+
+    .hero-content {
+        max-width: 56%;
+    }
+
+    .hero-artbg {
+        width: min(60%, 560px);
+    }
+
+    .hero-scene.cinema .hero-artbg {
+        width: min(62%, 560px);
+    }
+}
+
+@media (max-width: 900px) {
+    .hero {
+        min-height: 350px;
+    }
+
+    .hero-scene.collage .hero-visual {
+        width: 58%;
+    }
+
+    .hero h3 {
+        font-size: clamp(30px, 4.8vw, 48px);
+    }
+
+    .hero-content {
+        max-width: 62%;
+    }
+
+    .hero-desc {
+        max-width: 330px;
+    }
+
+    .discovery-ambient {
+        height: 780px;
+    }
+}
+
+@media (max-width: 640px) {
+    .discovery-spotlight {
+        margin-bottom: 22px;
+    }
+
+    .hero {
+        min-height: 0;
+    }
+
+    .hero-stage {
+        position: relative;
+        inset: auto;
+        overflow: visible;
+    }
+
+    .hero-scene {
+        align-items: stretch;
+        flex-direction: column;
+        padding-top: 340px;
+    }
+
+    .hero-scene.active {
+        position: relative;
+    }
+
+    .hero-content {
+        padding: 0 0 14px;
+        max-width: 100%;
+        width: 100%;
+    }
+
+    .hero h3 {
+        font-size: clamp(34px, 9vw, 46px);
+        max-width: 100%;
+        margin-bottom: 10px;
+    }
+
+    .hero-sub {
+        font-size: 13px;
+    }
+
+    .hero-desc {
+        font-size: 12px;
+        max-width: 100%;
+    }
+
+    .hero-scene.collage .hero-visual {
+        top: 0;
+        right: 0;
+        transform: none;
+        width: 100%;
+        height: 340px;
+    }
+
+    .hero-artbg,
+    .hero-scene.cinema .hero-artbg {
+        inset: 0 auto auto 0;
+        height: 340px;
+        width: 100%;
+    }
+
+    .hero-artbg,
+    .hero-scene.collage .hero-visual {
+        -webkit-mask-image: linear-gradient(180deg, #000 0%, #000 52%, transparent 100%);
+        mask-image: linear-gradient(180deg, #000 0%, #000 52%, transparent 100%);
+    }
+
+    .hero-artbg img {
+        top: 0;
+        -webkit-mask-image: none;
+        mask-image: none;
+        object-position: var(--art-focus-x, 50%) var(--art-focus-y, 30%);
+    }
+
+    .hero-scene.cinema .hero-artbg img {
+        object-position: var(--art-focus-x, 50%) var(--art-focus-y, 18%);
+    }
+
+    .hero-meta {
+        margin-top: 8px;
+        font-size: 10px;
+    }
+
+    .hero-actions {
+        margin-top: 16px;
+        gap: 7px;
+    }
+
+    .hero-actions .primary,
+    .hero-actions .secondary {
+        padding: 9px 10px;
+        font-size: 11px;
+    }
+
+    .hero-footer {
+        position: relative;
+        bottom: auto;
+        padding: 8px 0 12px;
+        gap: 5px;
+    }
+
+    .discovery-ambient {
+        height: 890px;
+    }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .hero-scene,
+    .discovery-ambient-layer {
+        transition: none !important;
+        transform: none !important;
+    }
+}

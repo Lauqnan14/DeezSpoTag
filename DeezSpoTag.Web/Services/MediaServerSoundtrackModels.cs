@@ -176,6 +176,13 @@ public sealed class MediaServerSoundtrackItemDto : MediaServerLibraryContentBase
     public MediaServerSoundtrackMatchDto? Soundtrack { get; set; }
 }
 
+/// <summary>
+/// One enabled Soundtracks-tab library. Repository discovery queries use
+/// these keys so they can never surface rows from a library the user has
+/// not enabled for the tab.
+/// </summary>
+public sealed record MediaServerSoundtrackLibraryKey(string ServerType, string LibraryId, string Category);
+
 public sealed class MediaServerSoundtrackResolveRequest
 {
     public string? ServerType { get; set; }

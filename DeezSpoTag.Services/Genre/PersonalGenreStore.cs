@@ -2046,6 +2046,103 @@ LIMIT 1;
             : null;
     }
 
+    /// <summary>
+    /// Aggregates resolved per-track genre/style/mood values across the
+    /// library for discovery surfaces. Returns the strongest taxa per kind
+    /// with one representative album/artist for artwork and context.
+    /// </summary>
+    public async Task<IReadOnlyList<PersonalGenreTaxonCount>> GetTaxonCountsAsync(
+        int limitPerKind = 5,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(_connectionString))
+        {
+            return Array.Empty<PersonalGenreTaxonCount>();
+        }
+
+        await EnsureSchemaAsync(cancellationToken);
+        await using var connection = await OpenAsync(cancellationToken);
+        const string sql = """
+SELECT pgt.genres_json, pgt.styles_json, pgt.moods_json,
+       a.artist_id, ar.name, a.id, a.title, a.preferred_cover_path
+FROM personal_genre_track pgt
+JOIN track t ON t.id = pgt.track_id
+JOIN album a ON a.id = t.album_id
+JOIN artist ar ON ar.id = a.artist_id
+LIMIT 10000;
+""";
+        await using var command = new SqliteCommand(sql, connection);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+
+        var counts = new Dictionary<string, PersonalGenreTaxonCount>(StringComparer.OrdinalIgnoreCase);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            var artistId = reader.GetInt64(3);
+            var artistName = reader.IsDBNull(4) ? null : reader.GetString(4);
+            var albumId = reader.GetInt64(5);
+            var albumTitle = reader.IsDBNull(6) ? null : reader.GetString(6);
+            var coverPath = reader.IsDBNull(7) ? null : reader.GetString(7);
+            AddTaxa(counts, "genre", ReadJsonStringList(reader, 0), artistId, artistName, albumId, albumTitle, coverPath);
+            AddTaxa(counts, "style", ReadJsonStringList(reader, 1), artistId, artistName, albumId, albumTitle, coverPath);
+            AddTaxa(counts, "mood", ReadJsonStringList(reader, 2), artistId, artistName, albumId, albumTitle, coverPath);
+        }
+
+        var safeLimit = Math.Clamp(limitPerKind, 1, 25);
+        return counts.Values
+            .GroupBy(item => item.Kind, StringComparer.OrdinalIgnoreCase)
+            .SelectMany(group => group.OrderByDescending(item => item.TrackCount).Take(safeLimit))
+            .ToList();
+    }
+
+    private static List<string> ReadJsonStringList(SqliteDataReader reader, int ordinal)
+    {
+        if (reader.IsDBNull(ordinal))
+        {
+            return new List<string>();
+        }
+
+        try
+        {
+            return JsonSerializer.Deserialize<List<string>>(reader.GetString(ordinal)) ?? new List<string>();
+        }
+        catch (JsonException)
+        {
+            return new List<string>();
+        }
+    }
+
+    private static void AddTaxa(
+        Dictionary<string, PersonalGenreTaxonCount> counts,
+        string kind,
+        List<string> names,
+        long artistId,
+        string? artistName,
+        long albumId,
+        string? albumTitle,
+        string? coverPath)
+    {
+        foreach (var name in names)
+        {
+            var trimmed = name?.Trim();
+            if (string.IsNullOrWhiteSpace(trimmed))
+            {
+                continue;
+            }
+
+            var key = $"{kind}|{trimmed}";
+            if (counts.TryGetValue(key, out var existing))
+            {
+                counts[key] = string.IsNullOrWhiteSpace(existing.CoverPath) && !string.IsNullOrWhiteSpace(coverPath)
+                    ? existing with { TrackCount = existing.TrackCount + 1, CoverPath = coverPath, AlbumId = albumId, AlbumTitle = albumTitle, ArtistId = artistId, ArtistName = artistName }
+                    : existing with { TrackCount = existing.TrackCount + 1 };
+            }
+            else
+            {
+                counts[key] = new PersonalGenreTaxonCount(kind, trimmed, 1, artistId, artistName, albumId, albumTitle, coverPath);
+            }
+        }
+    }
+
     private static void BindTrackResult(
         SqliteCommand command,
         PersonalGenreTrackResult result,

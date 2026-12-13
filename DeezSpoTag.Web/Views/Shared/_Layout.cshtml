@@ -199,6 +199,10 @@
                     // Keys that describe this device's browser rather than the account. They still have to
                     // survive a reload, but the shadow above is in-memory, so these fall
                     // through to the real localStorage instead of the server-backed store.
+                    // Discovery Spotlight history is server-owned; the
+                    // legacy device keys are read once by the Spotlight
+                    // script for migration and then removed, so they no
+                    // longer need a device-local fall-through.
                     var deviceLocalKeys = {
                         'pwa-installed': true
                     };
@@ -862,26 +866,6 @@
                 </div>
                 <span class="menu-text">Library</span>
             </a>
-            <a href="/MediaManagement" class="menu-item media-management" data-tooltip="Media Management">
-                <div class="menu-icon">
-                    <svg width="24" height="24" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-width="2">
-                        <rect x="2" y="4" width="20" height="16" rx="2" ry="2"/>
-                        <polygon points="10 8 16 12 10 16 10 8"/>
-                    </svg>
-                </div>
-                <span class="menu-text">Media Management</span>
-            </a>
-            <a href="/AutoTag" class="menu-item autotag" data-tooltip="AutoTag">
-                <div class="menu-icon">
-                    <svg width="24" height="24" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-width="2">
-                        <path d="M4 5h16v4H4z"/>
-                        <path d="M4 11h16v8H4z"/>
-                        <path d="M8 8h8"/>
-                        <path d="M9 15h6"/>
-                    </svg>
-                </div>
-                <span class="menu-text">AutoTag</span>
-            </a>
             <a href="/Activities" class="menu-item activities" data-tooltip="Activities">
                 <div class="menu-icon">
                     <svg width="24" height="24" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-width="2">
@@ -894,16 +878,14 @@
                 </div>
                 <span class="menu-text">Activities</span>
             </a>
-            <a href="/Statistics" class="menu-item statistics" data-tooltip="Statistics">
+            <a href="/MediaManagement" class="menu-item media-management" data-tooltip="Media Management">
                 <div class="menu-icon">
                     <svg width="24" height="24" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-width="2">
-                        <path d="M4 20V10"/>
-                        <path d="M10 20V6"/>
-                        <path d="M16 20V14"/>
-                        <path d="M22 20V4"/>
+                        <rect x="2" y="4" width="20" height="16" rx="2" ry="2"/>
+                        <polygon points="10 8 16 12 10 16 10 8"/>
                     </svg>
                 </div>
-                <span class="menu-text">Statistics</span>
+                <span class="menu-text">Media Management</span>
             </a>
             <a href="/Settings" class="menu-item settings" data-tooltip="Settings">
                 <div class="menu-icon">
@@ -913,6 +895,17 @@
                     </svg>
                 </div>
                 <span class="menu-text">Settings</span>
+            </a>
+            <a href="/AutoTag" class="menu-item autotag" data-tooltip="AutoTag">
+                <div class="menu-icon">
+                    <svg width="24" height="24" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-width="2">
+                        <path d="M4 5h16v4H4z"/>
+                        <path d="M4 11h16v8H4z"/>
+                        <path d="M8 8h8"/>
+                        <path d="M9 15h6"/>
+                    </svg>
+                </div>
+                <span class="menu-text">AutoTag</span>
             </a>
             <a href="/Login" class="menu-item login" data-tooltip="Login">
                 <div class="menu-icon">
@@ -929,6 +922,17 @@
                     </svg>
                 </div>
                 <span class="menu-text">Login</span>
+            </a>
+            <a href="/Statistics" class="menu-item statistics" data-tooltip="Statistics">
+                <div class="menu-icon">
+                    <svg width="24" height="24" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-width="2">
+                        <path d="M4 20V10"/>
+                        <path d="M10 20V6"/>
+                        <path d="M16 20V14"/>
+                        <path d="M22 20V4"/>
+                    </svg>
+                </div>
+                <span class="menu-text">Statistics</span>
             </a>
             <a href="/About" class="menu-item about" data-tooltip="About">
                 <div class="menu-icon">

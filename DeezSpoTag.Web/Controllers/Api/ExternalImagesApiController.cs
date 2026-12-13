@@ -23,13 +23,27 @@ namespace DeezSpoTag.Web.Controllers.Api;
 public class ExternalImagesApiController : ControllerBase
 {
     /// <summary>
-    /// Hosts that may be proxied. Both serve the Spotify image CDN.
+    /// Hosts that may be proxied. Spotify/Deezer/YouTube image CDNs plus the
+    /// Apple artwork CDN suffix (e.g. is1-ssl.mzstatic.com). Discovery
+    /// Spotlight palette sampling needs same-origin artwork from each source
+    /// the homepage already displays; display URLs elsewhere are unchanged.
     /// </summary>
     private static readonly HashSet<string> AllowedImageHosts = new(StringComparer.OrdinalIgnoreCase)
     {
         "i.scdn.co",
-        "image-cdn-ak.spotifycdn.com"
+        "image-cdn-ak.spotifycdn.com",
+        "pickasso.spotifycdn.com",
+        "e-cdns-images.dzcdn.net",
+        "cdns-images.dzcdn.net",
+        "i.ytimg.com",
+        "lh3.googleusercontent.com"
     };
+
+    private static readonly string[] AllowedImageHostSuffixes = { ".mzstatic.com" };
+
+    private static bool IsAllowedImageHost(string host) =>
+        AllowedImageHosts.Contains(host)
+        || AllowedImageHostSuffixes.Any(suffix => host.EndsWith(suffix, StringComparison.OrdinalIgnoreCase));
 
     private const int MaxImageBytes = 10 * 1024 * 1024;
 
@@ -63,7 +77,7 @@ public class ExternalImagesApiController : ControllerBase
         }
 
         if (!string.Equals(target.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)
-            || !AllowedImageHosts.Contains(target.Host))
+            || !IsAllowedImageHost(target.Host))
         {
             return BadRequest("Host is not allowed.");
         }

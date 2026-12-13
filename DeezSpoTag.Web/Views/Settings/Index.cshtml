@@ -665,6 +665,51 @@ html {
     vertical-align: middle;
 }
 
+.public-api-provider-row {
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    padding: 10px 4px;
+    border-bottom: 1px solid var(--border-secondary);
+}
+
+.public-api-provider-row:last-child {
+    border-bottom: 0;
+}
+
+.public-api-provider-info {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+}
+
+.public-api-provider-icon {
+    width: 22px;
+    height: 22px;
+    object-fit: contain;
+    flex: none;
+    border-radius: 4px;
+}
+
+.public-api-provider-actions {
+    display: flex;
+    gap: 10px;
+    margin-left: auto;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+}
+
+@@media (max-width: 640px) {
+    .public-api-provider-row {
+        flex-wrap: wrap;
+    }
+
+    .public-api-provider-actions {
+        margin-left: 0;
+    }
+}
+
 
 .loading {
     text-align: center;
@@ -1498,6 +1543,48 @@ html {
 
                 <div class="form-row">
                     <div class="form-group">
+                        <div class="checkbox-group">
+                            <div class="checkbox-item"><input type="checkbox" id="discoverySpotlightEnabled">
+                            <label for="discoverySpotlightEnabled">Enable Discovery Spotlight</label></div>
+                        </div>
+                        <div class="warning-text">Immersive discovery hero between search and your home sections.</div>
+                    </div>
+                    <div class="form-group">
+                        <div class="checkbox-group">
+                            <div class="checkbox-item"><input type="checkbox" id="discoverySpotlightAutoRotate">
+                            <label for="discoverySpotlightAutoRotate">Auto-rotate discoveries</label></div>
+                        </div>
+                        <div class="warning-text">Automatically cycles discoveries when the hero is idle.</div>
+                    </div>
+                </div>
+
+                <div class="form-row">
+                    <div class="form-group">
+                        <label for="discoverySpotlightRotationSeconds">Discovery rotation interval (seconds)</label>
+                        <input type="number" id="discoverySpotlightRotationSeconds" min="5" max="60" value="15">
+                    </div>
+                    <div class="form-group">
+                        <label>Discovery categories</label>
+                        <div class="checkbox-group">
+                            <div class="checkbox-item"><input type="checkbox" class="discovery-spotlight-category" data-category="soundtrack"><label>Soundtracks from enabled libraries</label></div>
+                            <div class="checkbox-item"><input type="checkbox" class="discovery-spotlight-category" data-category="release"><label>New music by library artists</label></div>
+                            <div class="checkbox-item"><input type="checkbox" class="discovery-spotlight-category" data-category="watchlist"><label>Watchlist</label></div>
+                            <div class="checkbox-item"><input type="checkbox" class="discovery-spotlight-category" data-category="catalogue"><label>Discography discoveries</label></div>
+                            <div class="checkbox-item"><input type="checkbox" class="discovery-spotlight-category" data-category="rediscovery"><label>Library rediscovery</label></div>
+                            <div class="checkbox-item"><input type="checkbox" class="discovery-spotlight-category" data-category="genre"><label>Genre spotlight</label></div>
+                            <div class="checkbox-item"><input type="checkbox" class="discovery-spotlight-category" data-category="style"><label>Style spotlight</label></div>
+                            <div class="checkbox-item"><input type="checkbox" class="discovery-spotlight-category" data-category="mood"><label>Mood discovery</label></div>
+                            <div class="checkbox-item"><input type="checkbox" class="discovery-spotlight-category" data-category="trending"><label>Trending music</label></div>
+                            <div class="checkbox-item"><input type="checkbox" class="discovery-spotlight-category" data-category="personalized"><label>Personalized playlists</label></div>
+                            <div class="checkbox-item"><input type="checkbox" class="discovery-spotlight-category" data-category="regional"><label>Regional discovery</label></div>
+                            <div class="checkbox-item"><input type="checkbox" class="discovery-spotlight-category" data-category="recommendation"><label>Recommendations</label></div>
+                        </div>
+                        <div class="warning-text">Soundtrack libraries themselves are configured in Media Management.</div>
+                    </div>
+                </div>
+
+                <div class="form-row">
+                    <div class="form-group">
                         <label for="spotifyBrowseCacheMinutes">Spotify browse cache (minutes)</label>
                         <input type="number" id="spotifyBrowseCacheMinutes" min="1" max="1440" value="30">
                         <div class="warning-text">Caches Spotify browse categories/playlists to reduce rate limits.</div>
@@ -2278,7 +2365,7 @@ html {
                 Public API Updates
             </div>
             <div class="settings-content">
-                <p class="warning-text">Checks the Mornye extension registry for newer public download API definitions (app version and endpoints) for Amazon, Qobuz, Tidal and Deezer. Updates are data-only: applying one may require signing in to verify that provider again under the Login tab. APIs whose update needs a newer app version are flagged instead of being applied automatically.</p>
+                <p class="warning-text" data-tooltip-target="publicApiAutoUpdate">Checks the Mornye extension registry for newer public download API definitions (app version and endpoints) for Amazon, Qobuz, Tidal and Deezer. Updates are data-only: applying one may require signing in to verify that provider again under the Login tab. APIs whose update needs a newer app version are flagged instead of being applied automatically.</p>
                 <div class="checkbox-group">
                     <div class="checkbox-item"><input type="checkbox" id="publicApiAutoUpdate">
                     <label for="publicApiAutoUpdate">Automatically update public APIs when new definitions are published</label></div>
@@ -2286,7 +2373,6 @@ html {
                 <div class="form-group">
                     <button class="btn btn-primary action-btn" type="button" id="publicApiUpdatesCheckBtn">Check now</button>
                     <button class="btn btn-secondary action-btn" type="button" id="publicApiUpdatesApplyAllBtn">Update all</button>
-                    <p class="warning-text" id="publicApiUpdatesLastChecked"></p>
                 </div>
                 <div id="publicApiUpdatesList"><p class="warning-text">Loading public API update status…</p></div>
             </div>
@@ -5155,6 +5241,15 @@ function loadSettings(settings) {
     setFieldValue('spotifyPlaylistTrackSource', spotifyPlaylistTrackSource);
     setCheckboxValue('spotifyHomeFeedCacheEnabled', settings.spotifyHomeFeedCacheEnabled ?? true);
     setCheckboxValue('spotifyHomeFeedAutoRefreshEnabled', settings.spotifyHomeFeedAutoRefreshEnabled ?? true);
+    setCheckboxValue('discoverySpotlightEnabled', settings.discoverySpotlightEnabled ?? true);
+    setCheckboxValue('discoverySpotlightAutoRotate', settings.discoverySpotlightAutoRotate ?? true);
+    setFieldValue('discoverySpotlightRotationSeconds', settings.discoverySpotlightRotationSeconds ?? 15);
+    const discoveryCategories = Array.isArray(settings.discoverySpotlightCategories) && settings.discoverySpotlightCategories.length
+        ? settings.discoverySpotlightCategories
+        : ['soundtrack', 'release', 'watchlist', 'catalogue', 'rediscovery', 'genre', 'style', 'mood', 'trending', 'personalized', 'regional', 'recommendation'];
+    document.querySelectorAll('.discovery-spotlight-category').forEach(input => {
+        input.checked = discoveryCategories.some(category => String(category).toLowerCase() === input.dataset.category);
+    });
     setFieldValue('spotifyHomeFeedAutoRefreshHours', settings.spotifyHomeFeedAutoRefreshHours ?? 2);
     setFieldValue('spotifyBrowseCacheMinutes', settings.spotifyBrowseCacheMinutes ?? 30);
     setFieldValue('spotifyArtistMetadataFetchBatchSize', settings.spotifyArtistMetadataFetchBatchSize ?? 25);
@@ -5529,6 +5624,10 @@ function collectFormData() {
         spotifyPlaylistTrackSource: getValue('spotifyPlaylistTrackSource', ((baseSettings.spotifyPlaylistTrackSource || 'pathfinder').toLowerCase() === 'spotiflac' ? 'pathfinder' : (baseSettings.spotifyPlaylistTrackSource || 'pathfinder'))),
         spotifyHomeFeedCacheEnabled: getChecked('spotifyHomeFeedCacheEnabled', baseSettings.spotifyHomeFeedCacheEnabled ?? true),
         spotifyHomeFeedAutoRefreshEnabled: getChecked('spotifyHomeFeedAutoRefreshEnabled', baseSettings.spotifyHomeFeedAutoRefreshEnabled ?? true),
+        discoverySpotlightEnabled: getChecked('discoverySpotlightEnabled', baseSettings.discoverySpotlightEnabled ?? true),
+        discoverySpotlightAutoRotate: getChecked('discoverySpotlightAutoRotate', baseSettings.discoverySpotlightAutoRotate ?? true),
+        discoverySpotlightRotationSeconds: Math.min(60, Math.max(5, getNumber('discoverySpotlightRotationSeconds', baseSettings.discoverySpotlightRotationSeconds ?? 15))),
+        discoverySpotlightCategories: [...document.querySelectorAll('.discovery-spotlight-category:checked')].map(input => input.dataset.category),
         spotifyHomeFeedAutoRefreshHours: getNumber('spotifyHomeFeedAutoRefreshHours', baseSettings.spotifyHomeFeedAutoRefreshHours ?? 2),
         spotifyBrowseCacheMinutes: getNumber('spotifyBrowseCacheMinutes', baseSettings.spotifyBrowseCacheMinutes ?? 30),
         spotifyArtistMetadataFetchBatchSize: getNumber('spotifyArtistMetadataFetchBatchSize', baseSettings.spotifyArtistMetadataFetchBatchSize ?? 25),
@@ -6197,7 +6296,6 @@ async function resetSettings() {
     const checkBtn = document.getElementById('publicApiUpdatesCheckBtn');
     const applyAllBtn = document.getElementById('publicApiUpdatesApplyAllBtn');
     const autoToggle = document.getElementById('publicApiAutoUpdate');
-    const lastChecked = document.getElementById('publicApiUpdatesLastChecked');
     if (!list || !checkBtn) return;
 
     function headers(extra) {
@@ -6227,29 +6325,40 @@ async function resetSettings() {
         if (status?.autoUpdateEnabled !== undefined && autoToggle) {
             autoToggle.checked = status.autoUpdateEnabled === true;
         }
-        if (lastChecked) {
-            lastChecked.textContent = status?.checkedUtc
-                ? `Last checked: ${new Date(status.checkedUtc).toLocaleString()}${status.isStale ? ' (cached)' : ''}`
-                : 'Not checked yet.';
-        }
+        upsertSettingsTooltip(checkBtn, status?.checkedUtc
+            ? `Last checked: ${new Date(status.checkedUtc).toLocaleString()}${status.isStale ? ' (cached)' : ''}`
+            : 'Not checked yet.', 'publicApiUpdatesLastCheckedTooltip');
         list.innerHTML = '';
         const providers = status?.providers || [];
+        const providerIcons = {
+            amazon: { key: 'amazonmusic', fallback: '/images/icons/amazon-music.png' },
+            qobuz: { key: 'qobuz', fallback: '/images/icons/qobuz.png' },
+            tidal: { key: 'tidal', fallback: '/images/icons/tidal.png' },
+            deezer: { key: 'deezer', fallback: '/images/icons/deezer.png' }
+        };
         providers.forEach(provider => {
             const row = document.createElement('div');
-            row.className = 'form-row';
+            row.className = 'public-api-provider-row';
             const info = document.createElement('div');
-            info.className = 'form-group';
+            info.className = 'public-api-provider-info';
+            const iconSpec = providerIcons[String(provider.slug || '').toLowerCase()];
+            if (iconSpec) {
+                const icon = document.createElement('img');
+                icon.className = 'public-api-provider-icon';
+                icon.src = globalThis.DeezSpoTag?.resolvePlatformIcon?.(iconSpec.key, iconSpec.fallback) || iconSpec.fallback;
+                icon.alt = '';
+                icon.setAttribute('aria-hidden', 'true');
+                info.appendChild(icon);
+            }
             const title = document.createElement('label');
             title.textContent = provider.serviceName;
-            const detail = document.createElement('div');
-            detail.className = 'warning-text';
             const current = provider.currentExtensionVersion
                 ? `${provider.currentAppVersion} (extension ${provider.currentExtensionVersion})`
                 : provider.currentAppVersion;
-            detail.textContent = `Current: ${current} — ${statusText(provider)}`;
-            info.append(title, detail);
+            upsertSettingsTooltip(title, `Current: ${current} — ${statusText(provider)}`, '');
+            info.appendChild(title);
             const actions = document.createElement('div');
-            actions.className = 'form-group';
+            actions.className = 'public-api-provider-actions';
             if (provider.updateAvailable) {
                 const updateBtn = document.createElement('button');
                 updateBtn.type = 'button';

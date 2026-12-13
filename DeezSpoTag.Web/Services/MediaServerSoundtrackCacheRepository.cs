@@ -346,6 +346,145 @@ LIMIT $limit OFFSET $offset;
         }
     }
 
+    /// <summary>
+    /// Loads a rotated, bounded sample of the Soundtracks tab's persisted
+    /// rows for the supplied libraries. Only active movie/TV-show rows with
+    /// a resolved soundtrack match and the media item's own poster are
+    /// eligible. The rotation is applied inside each library partition, so
+    /// later generations can reach rows beyond the first alphabetical page
+    /// without the caller scanning or resolving anything itself.
+    /// </summary>
+    public async Task<List<MediaServerSoundtrackItemDto>> GetResolvedSoundtrackItemsAsync(
+        IReadOnlyList<MediaServerSoundtrackLibraryKey> libraries,
+        int perLibraryLimit,
+        int rotationSeed,
+        CancellationToken cancellationToken)
+    {
+        var normalizedLibraries = (libraries ?? Array.Empty<MediaServerSoundtrackLibraryKey>())
+            .Where(library => library is not null)
+            .Select(library => new MediaServerSoundtrackLibraryKey(
+                Normalize(library.ServerType).ToLowerInvariant(),
+                Normalize(library.LibraryId),
+                NormalizeDiscoveryCategory(library.Category)))
+            .Where(library => !string.IsNullOrWhiteSpace(library.ServerType)
+                && !string.IsNullOrWhiteSpace(library.LibraryId)
+                && !string.IsNullOrWhiteSpace(library.Category))
+            .Distinct()
+            .ToList();
+        if (normalizedLibraries.Count == 0)
+        {
+            return new List<MediaServerSoundtrackItemDto>();
+        }
+
+        await EnsureInitializedAsync(cancellationToken);
+
+        var libraryFilter = new StringBuilder();
+        for (var index = 0; index < normalizedLibraries.Count; index++)
+        {
+            if (index > 0)
+            {
+                libraryFilter.Append(" OR ");
+            }
+
+            libraryFilter.Append(
+                $"(server_type COLLATE NOCASE = $discovery_server_{index} AND library_id = $discovery_library_{index} AND category COLLATE NOCASE = $discovery_category_{index})");
+        }
+
+        var sql = $"""
+WITH eligible AS (
+    SELECT
+        {CacheItemSelectColumnsSql}
+    FROM {SoundtrackMediaCacheTableName}
+    WHERE is_active = 1
+      AND LOWER(category) IN ('movie', 'tv_show')
+      AND TRIM(COALESCE(image_url, '')) <> ''
+      AND TRIM(COALESCE(soundtrack_title, '')) <> ''
+      AND (
+          (
+              TRIM(COALESCE(soundtrack_deezer_id, '')) <> ''
+              AND LOWER(TRIM(COALESCE(soundtrack_kind, 'search'))) <> 'search'
+          )
+          OR (
+              LOWER(TRIM(COALESCE(soundtrack_kind, ''))) LIKE 'spotify_%'
+              AND TRIM(COALESCE(soundtrack_url, '')) <> ''
+          )
+      )
+      AND NOT (
+          LOWER(category) = 'movie'
+          AND LOWER(TRIM(COALESCE(soundtrack_kind, ''))) IN ('track', 'spotify_track')
+      )
+      AND ({libraryFilter})
+), ranked AS (
+    SELECT
+        eligible.*,
+        ROW_NUMBER() OVER (
+            PARTITION BY LOWER(server_type), library_id, LOWER(category)
+            ORDER BY title COLLATE NOCASE, COALESCE(year, 0), item_id
+        ) AS discovery_source_rank,
+        COUNT(*) OVER (
+            PARTITION BY LOWER(server_type), library_id, LOWER(category)
+        ) AS discovery_source_count
+    FROM eligible
+), rotated AS (
+    SELECT
+        ranked.*,
+        ROW_NUMBER() OVER (
+            PARTITION BY LOWER(server_type), library_id, LOWER(category)
+            ORDER BY
+                (((discovery_source_rank - 1 - ((($discovery_seed % discovery_source_count) + discovery_source_count) % discovery_source_count)) % discovery_source_count) + discovery_source_count) % discovery_source_count,
+                title COLLATE NOCASE,
+                COALESCE(year, 0),
+                item_id
+        ) AS discovery_rotated_rank
+    FROM ranked
+)
+SELECT
+    {CacheItemSelectColumnsSql}
+FROM rotated
+WHERE discovery_rotated_rank <= $discovery_per_library_limit
+ORDER BY LOWER(category), LOWER(server_type), library_id, discovery_rotated_rank;
+""";
+
+        try
+        {
+            await using var connection = new SqliteConnection(_connectionString);
+            await connection.OpenAsync(cancellationToken);
+            await using var command = new SqliteCommand(sql, connection);
+            for (var index = 0; index < normalizedLibraries.Count; index++)
+            {
+                var library = normalizedLibraries[index];
+                command.Parameters.AddWithValue($"$discovery_server_{index}", library.ServerType);
+                command.Parameters.AddWithValue($"$discovery_library_{index}", library.LibraryId);
+                command.Parameters.AddWithValue($"$discovery_category_{index}", library.Category);
+            }
+
+            command.Parameters.AddWithValue("$discovery_seed", rotationSeed);
+            command.Parameters.AddWithValue("$discovery_per_library_limit", Math.Clamp(perLibraryLimit, 1, 12));
+
+            var rows = new List<MediaServerSoundtrackItemDto>();
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+            while (await reader.ReadAsync(cancellationToken))
+            {
+                rows.Add(BuildItemRow(reader));
+            }
+
+            return rows;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogWarning(ex, "Failed loading resolved media server soundtrack discovery rows.");
+            return new List<MediaServerSoundtrackItemDto>();
+        }
+    }
+
+    private static string NormalizeDiscoveryCategory(string? value)
+        => Normalize(value).ToLowerInvariant() switch
+        {
+            "tvshow" or "tv_show" or "show" or "series" => MediaServerSoundtrackConstants.TvShowCategory,
+            "movie" => MediaServerSoundtrackConstants.MovieCategory,
+            _ => string.Empty
+        };
+
     public async Task<Dictionary<string, MediaServerSoundtrackItemDto>> GetItemsByIdsAsync(
         string serverType,
         string libraryId,

@@ -348,4 +348,26 @@ public sealed class DailyRecommendationSettingsTest
         }
         finally { Directory.Delete(root, true); }
     }
+
+    [Fact]
+    public void PublicApiUpdateHelpersRenderAsTooltips()
+    {
+        var root = new DirectoryInfo(AppContext.BaseDirectory);
+        while (root is not null && !Directory.Exists(Path.Join(root.FullName, "DeezSpoTag.Web", "Views"))) root = root.Parent;
+        Assert.NotNull(root);
+        var view = File.ReadAllText(Path.Join(root!.FullName, "DeezSpoTag.Web", "Views", "Settings", "Index.cshtml"));
+        Assert.Contains("data-tooltip-target=\"publicApiAutoUpdate\"", view, StringComparison.Ordinal);
+        Assert.Contains("Checks the Mornye extension registry", view, StringComparison.Ordinal);
+        Assert.DoesNotContain("id=\"publicApiUpdatesLastChecked\"", view, StringComparison.Ordinal);
+        Assert.Contains("upsertSettingsTooltip(checkBtn,", view, StringComparison.Ordinal);
+        Assert.Contains("publicApiUpdatesLastCheckedTooltip", view, StringComparison.Ordinal);
+        Assert.Contains("upsertSettingsTooltip(title,", view, StringComparison.Ordinal);
+        Assert.DoesNotContain("info.append(title, detail)", view, StringComparison.Ordinal);
+        Assert.Contains("row.className = 'public-api-provider-row'", view, StringComparison.Ordinal);
+        Assert.Contains("actions.className = 'public-api-provider-actions'", view, StringComparison.Ordinal);
+        Assert.Contains("public-api-provider-icon", view, StringComparison.Ordinal);
+        Assert.Contains("resolvePlatformIcon", view, StringComparison.Ordinal);
+        Assert.Contains(".public-api-provider-actions {", view, StringComparison.Ordinal);
+        Assert.Contains("gap: 10px;", view, StringComparison.Ordinal);
+    }
 }

@@ -1861,6 +1861,7 @@ app.MapHub<DeezSpoTag.Web.Hubs.SoulseekHub>("/hubs/soulseek");
         services.AddSingleton<DeezSpoTag.Services.Apple.AppleMusicCatalogService>();
         services.AddHostedService<DeezSpoTag.Web.Services.AppleBrowseRefreshHostedService>();
         services.AddHostedService<DeezSpoTag.Web.Services.YouTubeBrowseRefreshHostedService>();
+        services.AddHostedService<DeezSpoTag.Web.Services.DiscoverySpotlight.DiscoverySpotlightRefreshHostedService>();
         services.AddHostedService<DeezSpoTag.Web.Services.PublicSessionRefreshHostedService>();
         services.AddSingleton<DeezSpoTag.Web.Services.SpotifyBlobService>();
         services.AddSingleton<
@@ -2182,6 +2183,7 @@ app.MapHub<DeezSpoTag.Web.Hubs.SoulseekHub>("/hubs/soulseek");
                 HttpClientFactory = sp.GetRequiredService<IHttpClientFactory>()
             });
         services.AddSingleton<DeezSpoTag.Web.Services.MediaServerSoundtrackService>();
+        services.AddScoped<DeezSpoTag.Web.Services.DiscoverySpotlight.DiscoverySpotlightService>();
         services.AddSingleton<DeezSpoTag.Web.Services.MediaServerSoundtrackMonitorService>();
         AddDeferredHostedService<DeezSpoTag.Web.Services.MediaServerSoundtrackMonitorService>(
             services,

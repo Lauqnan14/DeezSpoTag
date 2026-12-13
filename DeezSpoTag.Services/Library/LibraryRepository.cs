@@ -20008,6 +20008,40 @@ LIMIT 200;";
         return results;
     }
 
+    /// <summary>One locally owned track row used to build content-identity indexes.</summary>
+    public sealed record LocalContentIndexEntry(string Title, string Artist, string AlbumTitle);
+
+    /// <summary>
+    /// Distinct (track title, artist, album title) rows for tracks with a local
+    /// audio file in an enabled folder. This is the "already in the library"
+    /// identity set consumers (e.g. Discovery Spotlight) filter against.
+    /// </summary>
+    public async Task<IReadOnlyList<LocalContentIndexEntry>> GetLocalContentIndexAsync(CancellationToken cancellationToken = default)
+    {
+        await using var connection = await OpenConnectionAsync(cancellationToken);
+        const string sql = @"
+SELECT DISTINCT t.title, ar.name, al.title
+FROM track t
+JOIN album al ON al.id = t.album_id
+JOIN artist ar ON ar.id = al.artist_id
+JOIN track_local tl ON tl.track_id = t.id
+JOIN audio_file af ON af.id = tl.audio_file_id
+JOIN folder f ON f.id = af.folder_id
+WHERE f.enabled = 1;";
+        await using var command = new SqliteCommand(sql, connection);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        var results = new List<LocalContentIndexEntry>();
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            results.Add(new LocalContentIndexEntry(
+                reader.GetString(0),
+                reader.GetString(1),
+                reader.GetString(2)));
+        }
+
+        return results;
+    }
+
     public async Task<TrackAudioInfoDto?> GetTrackAudioInfoAsync(long trackId, CancellationToken cancellationToken = default)
     {
         const string sql = @"

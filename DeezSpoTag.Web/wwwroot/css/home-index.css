@@ -8,13 +8,14 @@
     color: var(--primary-color);
 }
 .search-section {
-    margin-bottom: 30px;
+    /* The Discovery hero artwork starts just below the search card. */
+    margin-bottom: 0;
 }
 .search-card {
     padding: 20px;
     background: var(--bg-tertiary);
     border-radius: 12px;
-    margin-bottom: 20px;
+    margin-bottom: 0;
 }
 
 /* Unified Search Bar Styles (like deezspotag) */
@@ -767,15 +768,130 @@ body[data-home-layout='categories'] #home-trending {
     }
 }
 
-.home-trending-providers {
+.home-trending-heading {
     display: flex;
-    gap: 8px;
-    margin-bottom: 12px;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    margin-bottom: 14px;
+}
+.home-trending-heading > .home-section-title {
+    width: auto;
+    margin-bottom: 0;
+    flex: 0 1 auto;
+}
+.home-trending-providers {
+    --trending-pill-surface: color-mix(in srgb, var(--bg-secondary) 88%, #16263f);
+    --trending-pill-edge: color-mix(in srgb, var(--border-secondary) 78%, var(--primary-color) 22%);
+    --trending-pill-text: color-mix(in srgb, var(--text-primary) 8%, #c3cedd);
+    display: flex;
+    gap: 6px;
+    align-items: center;
+    margin-left: auto;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+}
+.home-trending-providers .home-filter-btn {
+    position: relative;
+    isolation: isolate;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: 0 0 auto;
+    height: 34px;
+    min-height: 34px;
+    min-width: 0;
+    padding: 0 17px;
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+    box-shadow: none;
+    color: var(--trending-pill-text);
+    font-size: 13px;
+    font-weight: 500;
+    line-height: 1;
+    white-space: nowrap;
+    transition: color 150ms ease, filter 150ms ease;
+}
+.home-trending-providers .home-filter-btn::before {
+    content: "";
+    position: absolute;
+    z-index: -1;
+    inset: 0 7px;
+    border: 1px solid var(--trending-pill-edge);
+    border-radius: 9px;
+    background: var(--trending-pill-surface);
+    transform: skewX(-20deg);
+    transition: background-color 150ms ease, border-color 150ms ease, box-shadow 150ms ease;
+}
+.home-trending-providers .home-filter-btn img {
+    width: 16px;
+    height: 16px;
+    flex: 0 0 auto;
+    object-fit: contain;
+}
+.home-trending-providers .home-filter-btn:hover {
+    --trending-pill-edge: var(--primary-color);
+    --trending-pill-surface: color-mix(in srgb, var(--primary-color) 13%, var(--bg-secondary));
+    --trending-pill-text: color-mix(in srgb, var(--text-primary) 16%, #dbe4ef);
 }
 .home-trending-providers button[aria-pressed="true"] {
-    color: var(--primary-color);
+    color: #fff;
+    font-weight: 600;
+}
+.home-trending-providers button[aria-pressed="true"]::before {
     border-color: var(--primary-color);
-    background: var(--bg-tertiary);
+    background: var(--primary-color);
+    /* Clamp the selected pill's lightness/chroma so extreme primaries (e.g.
+       amoled-neon's #39ff14) stay a readable saturated pill instead of a
+       blown-out neon block under the white label. */
+    background: linear-gradient(180deg, oklch(from var(--primary-color) min(l, 0.64) min(c, 0.24) h), oklch(from var(--primary-color) min(l, 0.52) min(c, 0.22) h));
+    box-shadow: 0 3px 10px color-mix(in srgb, var(--primary-color) 22%, transparent);
+}
+.home-trending-providers button[aria-pressed="true"]:hover::before {
+    background: linear-gradient(180deg, oklch(from var(--primary-color) min(l, 0.68) min(c, 0.24) h), oklch(from var(--primary-color) min(l, 0.56) min(c, 0.22) h));
+}
+.home-trending-providers .home-filter-btn:active {
+    filter: brightness(0.88);
+}
+.home-trending-providers .home-filter-btn:focus-visible {
+    outline: 2px solid var(--primary-color);
+    outline-offset: 2px;
+}
+@media (max-width: 600px) {
+    .home-trending-heading {
+        flex-wrap: wrap;
+    }
+    .home-trending-providers {
+        flex-wrap: nowrap;
+        width: 100%;
+        margin-left: 0;
+        justify-content: space-between;
+    }
+    .home-trending-providers .home-filter-btn span {
+        display: none;
+    }
+    .home-trending-providers .home-filter-btn {
+        flex: 1 1 0;
+        height: 44px;
+        min-height: 44px;
+        padding: 0 10px;
+    }
+    .home-trending-providers .home-filter-btn img {
+        width: 22px;
+        height: 22px;
+    }
+    /* The taller pill skews further sideways; keep its visible edge
+       inside the touch target so the row cannot overflow. */
+    .home-trending-providers .home-filter-btn::before {
+        inset: 0 9px;
+    }
+}
+@media (prefers-reduced-motion: reduce) {
+    .home-trending-providers .home-filter-btn,
+    .home-trending-providers .home-filter-btn::before {
+        transition: none;
+    }
 }
 .home-apple-provider {
     color: var(--text-muted);
