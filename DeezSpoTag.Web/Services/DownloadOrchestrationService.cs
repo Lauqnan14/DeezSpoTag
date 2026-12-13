@@ -880,7 +880,7 @@ public sealed class DownloadOrchestrationService : BackgroundService, IDownloadQ
             _pipelineRequested = true;
         }
 
-        if (await TryRunRetrySweepAsync(hasRunnableDownloads, hasPendingPostDownloadEnrichment, cancellationToken))
+        if (await TryRunRetrySweepAsync(hasRunnableDownloads, cancellationToken))
         {
             return;
         }
@@ -986,7 +986,12 @@ public sealed class DownloadOrchestrationService : BackgroundService, IDownloadQ
         // A completed queue row can precede the processor's final cleanup. Ownership, including
         // cancellation in flight, must be released before enrichment's idle countdown can begin.
         var databaseActive = await _queueRepository.HasActiveAcquisitionWorkAsync(cancellationToken);
-        return databaseActive || _cancellationRegistry.HasActiveProcessors;
+        // A scheduled retry is unfinished download work, even before its due time.
+        // Otherwise the idle countdown admits enrichment while the retry sweep is
+        // waiting to release the remaining files in this download cycle.
+        return databaseActive
+            || _cancellationRegistry.HasActiveProcessors
+            || await _retryScheduler.HasPendingRetriesAsync(cancellationToken);
     }
 
     private void UpdateQueueActivityState(DateTimeOffset now, bool hasActiveDownloads)
@@ -1016,7 +1021,6 @@ public sealed class DownloadOrchestrationService : BackgroundService, IDownloadQ
 
     private async Task<bool> TryRunRetrySweepAsync(
         bool hasRunnableDownloads,
-        bool hasPendingPostDownloadEnrichment,
         CancellationToken cancellationToken)
     {
         // Verification recovery is serialized by its own release gate and no longer waits for
@@ -1036,10 +1040,9 @@ public sealed class DownloadOrchestrationService : BackgroundService, IDownloadQ
         if (hasRunnableDownloads) return false;
         if (!await _retryScheduler.HasPendingRetriesAsync(cancellationToken)) return false;
 
-        // At the active-cycle boundary pending enrichment owns the idle countdown: tagging
-        // must complete before a later (deferred) retry cycle is admitted. A future due time
-        // is not active acquisition and must not reset the countdown or block enrichment.
-        if (_pipelineRequested && hasPendingPostDownloadEnrichment) return false;
+        // Due retries belong to the download cycle, regardless of pending enrichment.
+        // Future retries keep enrichment gated via HasActiveDownloadWorkAsync, while
+        // this sweep leaves their configured retry delay intact.
 
         if (!await _pipelineLock.WaitAsync(0, cancellationToken))
         {

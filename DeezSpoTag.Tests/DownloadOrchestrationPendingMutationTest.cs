@@ -178,7 +178,7 @@ public sealed class DownloadOrchestrationPendingMutationTest : IDisposable
         Assert.Equal(before.Error, after.Error);
     }
 
-    // ---- Task 5: a future retry is not active acquisition and must not starve enrichment ----
+    // ---- Pending retries remain download work until released and settled ----
 
     private static void SetOrchestrationField(DownloadOrchestrationService orchestration, string name, object? value)
         => typeof(DownloadOrchestrationService).GetField(name, BindingFlags.Instance | BindingFlags.NonPublic)!
@@ -207,33 +207,37 @@ public sealed class DownloadOrchestrationPendingMutationTest : IDisposable
         await command.ExecuteNonQueryAsync();
     }
 
-    private Task<bool> InvokeRetrySweepAsync(bool hasPendingEnrichment, bool hasRunnableDownloads = false)
+    private Task<bool> InvokeRetrySweepAsync(bool hasRunnableDownloads = false)
     {
         var method = typeof(DownloadOrchestrationService).GetMethod(
             "TryRunRetrySweepAsync", BindingFlags.Instance | BindingFlags.NonPublic)!;
         return (Task<bool>)method.Invoke(_orchestration,
-            new object[] { hasRunnableDownloads, hasPendingEnrichment, CancellationToken.None })!;
+            new object[] { hasRunnableDownloads, CancellationToken.None })!;
     }
 
     [Fact]
-    public async Task FutureRetryDoesNotReportWorkOrResetTheIdleCountdown()
+    public async Task FutureRetryKeepsDownloadWorkActiveWithoutReleasingItEarly()
     {
         await SeedFutureRetryAsync("future-retry-idle");
         var idle = DateTimeOffset.UtcNow.AddSeconds(-7);
         SetOrchestrationField(_orchestration, "_queueIdleSince", idle);
         SetOrchestrationField(_orchestration, "_pipelineRequested", true);
 
-        Assert.False(await InvokeRetrySweepAsync(hasPendingEnrichment: false));
+        Assert.True(await InvokeHasActiveDownloadWorkAsync());
+        Assert.False(await InvokeRetrySweepAsync());
 
         Assert.Equal(idle, GetOrchestrationField<DateTimeOffset?>(_orchestration, "_queueIdleSince"));
         Assert.Equal("retry_waiting", (await _queueRepository.GetByUuidAsync("future-retry-idle", CancellationToken.None))!.Status);
+        await _queueRepository.UpdateStatusAsync("future-retry-idle", "failed", "retry exhausted");
+        await _queueRepository.ClearRetryScheduleAsync("future-retry-idle", resetAttempts: false);
+        Assert.False(await InvokeHasActiveDownloadWorkAsync());
     }
 
     [Fact]
     public async Task IdleOrchestratorWithScheduledRetriesKeepsTheRetryWakeCadence()
     {
         await SeedFutureRetryAsync("future-retry-wake");
-        Assert.False(await InvokeRetrySweepAsync(hasPendingEnrichment: false));
+        Assert.False(await InvokeRetrySweepAsync());
         var method = typeof(DownloadOrchestrationService).GetMethod(
             "GetNextWakeDelay", BindingFlags.Instance | BindingFlags.NonPublic)!;
 
@@ -243,22 +247,54 @@ public sealed class DownloadOrchestrationPendingMutationTest : IDisposable
         Assert.Equal("retry_waiting", (await _queueRepository.GetByUuidAsync("future-retry-wake"))!.Status);
         await _queueRepository.ClearRetryScheduleAsync("future-retry-wake", resetAttempts: false);
         await _queueRepository.UpdateStatusAsync("future-retry-wake", "failed", "retry cleared");
-        Assert.False(await InvokeRetrySweepAsync(hasPendingEnrichment: false));
+        Assert.False(await InvokeRetrySweepAsync());
         var idleDelay = (TimeSpan)method.Invoke(_orchestration, null)!;
         Assert.InRange(idleDelay, TimeSpan.FromMinutes(14), TimeSpan.FromMinutes(15));
     }
 
     [Fact]
-    public async Task PendingEnrichmentAtTheCycleBoundaryDefersTheRetrySweep()
+    public async Task PendingEnrichmentCannotStartDuringAFutureRetry()
     {
         await SeedFutureRetryAsync("future-retry-enrichment");
         var idle = DateTimeOffset.UtcNow.AddSeconds(-7);
         SetOrchestrationField(_orchestration, "_queueIdleSince", idle);
         SetOrchestrationField(_orchestration, "_pipelineRequested", true);
 
-        Assert.False(await InvokeRetrySweepAsync(hasPendingEnrichment: true));
+        Assert.True(await InvokeHasActiveDownloadWorkAsync());
+        Assert.False(await InvokeRetrySweepAsync());
 
         Assert.Equal(idle, GetOrchestrationField<DateTimeOffset?>(_orchestration, "_queueIdleSince"));
+        Assert.Equal("retry_waiting", (await _queueRepository.GetByUuidAsync("future-retry-enrichment"))!.Status);
+    }
+
+    [Fact]
+    public async Task RetryWaitingBlocksEnrichmentUntilTerminalThenRestartsIdleCountdown()
+    {
+        await SeedFutureRetryAsync("retry-before-enrichment");
+        SetOrchestrationField(_orchestration, "_pipelineRequested", true);
+        SetOrchestrationField(_orchestration, "_queueIdleSince", DateTimeOffset.UtcNow.AddMinutes(-1));
+
+        var active = await InvokeHasActiveDownloadWorkAsync();
+        Assert.True(active);
+        var run = typeof(DownloadOrchestrationService).GetMethod(
+            "TryRunEnrichmentPipelineAsync", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        Assert.True(await (Task<bool>)run.Invoke(_orchestration,
+            [DateTimeOffset.UtcNow, active, true, CancellationToken.None])!);
+        Assert.Equal(DownloadOrchestrationService.OrchestrationPhase.Downloading,
+            GetOrchestrationField<DownloadOrchestrationService.OrchestrationPhase>(_orchestration, "_phase"));
+
+        await _queueRepository.UpdateStatusAsync("retry-before-enrichment", "failed", "retries exhausted");
+        Assert.False(await InvokeHasActiveDownloadWorkAsync());
+        var now = DateTimeOffset.UtcNow;
+        SetOrchestrationField(_orchestration, "_wasQueueActive", true);
+        var update = typeof(DownloadOrchestrationService).GetMethod(
+            "UpdateQueueActivityState", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        update.Invoke(_orchestration, [now, false]);
+        Assert.Equal(now, GetOrchestrationField<DateTimeOffset?>(_orchestration, "_queueIdleSince"));
+        Assert.True(await (Task<bool>)run.Invoke(_orchestration,
+            [now, false, true, CancellationToken.None])!);
+        Assert.Equal(DownloadOrchestrationService.OrchestrationPhase.EnrichmentCountdown,
+            GetOrchestrationField<DownloadOrchestrationService.OrchestrationPhase>(_orchestration, "_phase"));
     }
 
 
@@ -408,22 +444,51 @@ public sealed class DownloadOrchestrationPendingMutationTest : IDisposable
         await MakeDueAsync("due-retry", DateTimeOffset.UtcNow.AddMinutes(-1));
         SetOrchestrationField(_orchestration, "_pipelineRequested", true);
 
-        // An unrelated paused row must not make the orchestration report active acquisition work.
-        Assert.False(await InvokeHasActiveDownloadWorkAsync());
+        // The paused row is excluded; the scheduled retry is unfinished download work.
+        Assert.True(await InvokeHasActiveDownloadWorkAsync());
         Assert.False(await InvokeHasActiveAcquisitionWorkAsync());
 
-        // At the active cycle boundary pending enrichment owns the idle countdown.
-        Assert.False(await InvokeRetrySweepAsync(hasPendingEnrichment: true));
-        Assert.Equal("retry_waiting", (await _queueRepository.GetByUuidAsync("due-retry"))!.Status);
-
-        // Once enrichment completes, the deferred retry is released exactly once.
-        Assert.True(await InvokeRetrySweepAsync(hasPendingEnrichment: false));
+        // Pending enrichment cannot defer a due download retry.
+        Assert.True(await InvokeRetrySweepAsync());
         Assert.Equal("queued", (await _queueRepository.GetByUuidAsync("due-retry"))!.Status);
-        Assert.False(await InvokeRetrySweepAsync(hasPendingEnrichment: false));
+        Assert.True(await InvokeHasActiveDownloadWorkAsync());
+        Assert.False(await InvokeRetrySweepAsync(hasRunnableDownloads: true));
+        await _queueRepository.UpdateStatusAsync("due-retry", "failed", "retry exhausted");
+        Assert.False(await InvokeHasActiveDownloadWorkAsync());
 
         var paused = (await _queueRepository.GetByUuidAsync("paused-unrelated"))!;
         Assert.Equal("paused", paused.Status);
         Assert.Equal(0, paused.RetryAttemptCount);
+    }
+
+    [Fact]
+    public async Task SeventeenOverdueRetriesAreReleasedBeforePendingEnrichment()
+    {
+        var uuids = Enumerable.Range(0, 17)
+            .Select(index => $"overdue-retry-{index}")
+            .ToArray();
+        foreach (var uuid in uuids)
+        {
+            await SeedRowAsync(uuid, "failed");
+            Assert.True(await _queueRepository.ScheduleRetryAsync(uuid, "qobuz", "provider failed", 3));
+            await MakeDueAsync(uuid, DateTimeOffset.UtcNow.AddMinutes(-1));
+        }
+        SetOrchestrationField(_orchestration, "_pipelineRequested", true);
+
+        Assert.True(await InvokeHasActiveDownloadWorkAsync());
+        Assert.True(await InvokeRetrySweepAsync());
+        foreach (var uuid in uuids)
+        {
+            var item = (await _queueRepository.GetByUuidAsync(uuid))!;
+            Assert.Equal("queued", item.Status);
+            Assert.Equal(1, item.RetryAttemptCount);
+        }
+        Assert.True(await InvokeHasActiveDownloadWorkAsync());
+        foreach (var uuid in uuids)
+        {
+            await _queueRepository.UpdateStatusAsync(uuid, "failed", "retries exhausted");
+        }
+        Assert.False(await InvokeHasActiveDownloadWorkAsync());
     }
 
     [Fact]
@@ -447,7 +512,7 @@ public sealed class DownloadOrchestrationPendingMutationTest : IDisposable
 
         Assert.DoesNotContain("paused-own", await _queueRepository.GetDueRetryQueueUuidsAsync(CancellationToken.None));
         Assert.False(await InvokeHasActiveDownloadWorkAsync());
-        Assert.False(await InvokeRetrySweepAsync(hasPendingEnrichment: false));
+        Assert.False(await InvokeRetrySweepAsync());
         var row = (await _queueRepository.GetByUuidAsync("paused-own"))!;
         Assert.Equal("paused", row.Status);
         Assert.Equal(1, row.RetryAttemptCount);
@@ -525,7 +590,7 @@ public sealed class DownloadOrchestrationPendingMutationTest : IDisposable
         var (_, store) = CreateVerificationService();
         store.RecordVerified("qobuz", DateTimeOffset.UtcNow);
 
-        Assert.True(await InvokeRetrySweepAsync(hasPendingEnrichment: false, hasRunnableDownloads: true));
+        Assert.True(await InvokeRetrySweepAsync(hasRunnableDownloads: true));
         Assert.Equal("queued", (await _queueRepository.GetByUuidAsync("runnable-recovery"))!.Status);
 
         var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
@@ -551,7 +616,7 @@ public sealed class DownloadOrchestrationPendingMutationTest : IDisposable
         var pausedBefore = (await _queueRepository.GetByUuidAsync("combined-paused"))!;
         var canceledBefore = (await _queueRepository.GetByUuidAsync("combined-canceled"))!;
         Assert.False(await InvokeHasActiveAcquisitionWorkAsync());
-        Assert.False(await InvokeRetrySweepAsync(hasPendingEnrichment: true));
+        Assert.False(await InvokeRetrySweepAsync());
 
         var (service, store) = CreateVerificationService();
         Assert.Equal(1, await service.OnSessionVerifiedAsync("qobuz", GuardedVerificationRelease(3)));
@@ -593,7 +658,7 @@ public sealed class DownloadOrchestrationPendingMutationTest : IDisposable
         await SeedRowAsync("combined-finalization", "failed", FinalizationOnlyPayload());
         await SetRetryColumnsAsync("combined-finalization", 3, null);
 
-        await InvokeRetrySweepAsync(hasPendingEnrichment: false);
+        await InvokeRetrySweepAsync();
         var exhausted = (await _queueRepository.GetByUuidAsync("combined-above-cap"))!;
         Assert.Equal("failed", exhausted.Status);
         Assert.Equal(1768, exhausted.RetryAttemptCount);
