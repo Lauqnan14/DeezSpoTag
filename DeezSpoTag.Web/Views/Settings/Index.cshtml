@@ -31,6 +31,15 @@
 <link rel="stylesheet" href="@Url.Content("~/css/library.css")" />
 <link rel="stylesheet" href="@Url.Content("~/css/dropdown-select.css")" />
 <style>
+/* Reserve the root scrollbar gutter so expanding/collapsing a section
+   cannot shift the page sideways when the scrollbar appears or drops.
+   Scroll anchoring is off on this page: the accordion pins the clicked
+   header itself, and the browser must not adjust scroll a second time. */
+html {
+    scrollbar-gutter: stable;
+    overflow-anchor: none;
+}
+
 .settings-page {
     padding: 20px;
     padding-bottom: 120px;
@@ -108,6 +117,13 @@
 
 .settings-content.active {
     display: block;
+}
+
+/* While the accordion animates a panel's height, clip it and ignore
+   pointer input so half-height controls cannot be hit mid-transition. */
+.settings-content.settings-content--animating {
+    overflow: hidden;
+    pointer-events: none;
 }
 
 .settings-subsection {
@@ -3493,21 +3509,116 @@ function fetchSoulseekAvailability() {
 }
 
 function setupAccordionToggle() {
+    const animationDurationMs = 260;
+    let pendingAnimation = null;
+
+    function prefersReducedMotion() {
+        return globalThis.matchMedia
+            && globalThis.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    }
+
+    function finishPendingAnimation() {
+        if (!pendingAnimation) {
+            return;
+        }
+
+        const animation = pendingAnimation;
+        pendingAnimation = null;
+        cancelAnimationFrame(animation.frame);
+        clearTimeout(animation.timeout);
+        animation.contents.forEach(entry => {
+            entry.content.classList.remove('settings-content--animating');
+            entry.content.style.height = '';
+            entry.content.style.overflow = '';
+            entry.content.style.transition = '';
+            if (!entry.open) {
+                entry.content.classList.remove('active');
+            }
+        });
+    }
+
     document.querySelectorAll('.settings-header').forEach(header => {
         header.addEventListener('click', function() {
             const content = this.nextElementSibling;
             if (!content || !content.classList.contains('settings-content')) {
                 return;
             }
-            const isActive = content.classList.contains('active');
 
+            // Settle any in-flight toggle first so this click is measured
+            // against the final layout, not a half-animated one.
+            finishPendingAnimation();
+
+            const isActive = content.classList.contains('active');
             // Scope to the enclosing settings-width so the two columns are independent.
             const settingsWidth = this.closest('.settings-width') || document;
-            settingsWidth.querySelectorAll('.settings-content').forEach(c => c.classList.remove('active'));
+            // The clicked header is the scroll anchor: collapsing the
+            // previously open section above it would otherwise carry it
+            // (and the whole view) up by that section's full height.
+            const anchorTop = this.getBoundingClientRect().top;
+            const pinHeaderInPlace = () => {
+                const rect = this.getBoundingClientRect();
+                if (!rect.height) {
+                    return;
+                }
+                const delta = rect.top - anchorTop;
+                if (delta) {
+                    // Instant, explicitly: Bootstrap sets smooth scrolling
+                    // on :root, and smooth corrections retarget every frame,
+                    // lagging behind the animation and overshooting.
+                    window.scrollBy({ top: delta, left: 0, behavior: 'instant' });
+                }
+            };
+
+            const closingContents = isActive
+                ? [content]
+                : [...settingsWidth.querySelectorAll('.settings-content.active')];
+
+            if (prefersReducedMotion()) {
+                closingContents.forEach(c => c.classList.remove('active'));
+                if (!isActive) {
+                    content.classList.add('active');
+                }
+                pinHeaderInPlace();
+                return;
+            }
+
+            const animatedContents = closingContents.map(c => ({ content: c, open: false, targetHeight: 0 }));
+            closingContents.forEach(c => {
+                c.classList.add('settings-content--animating');
+                c.style.height = `${c.offsetHeight}px`;
+                c.style.overflow = 'hidden';
+            });
 
             if (!isActive) {
                 content.classList.add('active');
+                const targetHeight = content.offsetHeight;
+                animatedContents.push({ content, open: true, targetHeight });
+                content.classList.add('settings-content--animating');
+                content.style.height = '0px';
+                content.style.overflow = 'hidden';
             }
+
+            // Force layout so the start heights are registered, then
+            // transition every panel to its target height in one frame.
+            void content.offsetHeight;
+            animatedContents.forEach(entry => {
+                entry.content.style.transition = `height ${animationDurationMs}ms ease`;
+                entry.content.style.height = `${entry.targetHeight}px`;
+            });
+
+            pendingAnimation = { frame: 0, timeout: 0, contents: animatedContents };
+            const pinHeaderPerFrame = () => {
+                if (!pendingAnimation) {
+                    return;
+                }
+                pinHeaderInPlace();
+                pendingAnimation.frame = requestAnimationFrame(pinHeaderPerFrame);
+            };
+            pendingAnimation.frame = requestAnimationFrame(pinHeaderPerFrame);
+            pendingAnimation.timeout = setTimeout(() => {
+                finishPendingAnimation();
+                pinHeaderInPlace();
+            }, animationDurationMs + 60);
         });
     });
 
