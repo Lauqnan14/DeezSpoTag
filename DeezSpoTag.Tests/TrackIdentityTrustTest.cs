@@ -233,6 +233,9 @@ public sealed class TrackIdentityTrustTest
         var result = await resolver.ResolveAsync(request, CancellationToken.None);
 
         Assert.Equal("4249878541", result.DeezerId);
+        Assert.Equal("2", result.DeezerAlbumId);
+        Assert.Equal("Album", result.DeezerAlbumTitle);
+        Assert.Equal("https://e-cdns-images.dzcdn.net/images/cover/abc/250x250-000000-80-0-0.jpg", result.DeezerAlbumCoverUrl);
         Assert.Contains(result.Candidates,
             candidate => candidate.Platform == "deezer" && candidate.Accepted);
     }
@@ -1065,6 +1068,8 @@ public sealed class TrackIdentityTrustTest
         // neither that predating ISRC nor the rejected Deezer attempt starts a recovery pass,
         // so Tidal is queried with the hydrated ISRC once and no second pass follows.
         Assert.Equal(AmazonIsrc, resolution.Isrc);
+        Assert.Equal("2", resolution.DeezerAlbumId);
+        Assert.Equal("Album", resolution.DeezerAlbumTitle);
         Assert.False(string.IsNullOrWhiteSpace(resolution.AmazonId));
         Assert.Null(resolution.TidalId);
         Assert.Equal(new[] { (string?)AmazonIsrc }, harness.TidalIsrcArgs);
@@ -1334,7 +1339,7 @@ public sealed class TrackIdentityTrustTest
             "{\"id\":\"4249878541\",\"title\":\"Song Title\",\"title_short\":\"Song Title\","
             + "\"isrc\":\"" + AmazonIsrc + "\",\"duration\":180,"
             + "\"link\":\"https://www.deezer.com/track/4249878541\","
-            + "\"artist\":{\"id\":\"1\",\"name\":\"Artist Name\"},\"album\":{\"id\":\"2\",\"title\":\"Album\"}}";
+            + "\"artist\":{\"id\":\"1\",\"name\":\"Artist Name\"},\"album\":{\"id\":\"2\",\"title\":\"Album\",\"cover_big\":\"https://e-cdns-images.dzcdn.net/images/cover/abc/250x250-000000-80-0-0.jpg\"}}";
     }
 
     private sealed class StubLoginStorage : ILoginStorageService

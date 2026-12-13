@@ -128,7 +128,13 @@ public sealed record TrackIdentityResolution(
     string? ResolvedYouTubeSongUrl = null,
     int? ResolvedYouTubeSongDurationMs = null,
     string? OriginalYouTubeMusicId = null,
-    string? OriginalYouTubeMusicUrl = null)
+    string? OriginalYouTubeMusicUrl = null,
+    /// <summary>Deezer album containing the accepted Deezer recording, when the resolver observed one.</summary>
+    string? DeezerAlbumId = null,
+    /// <summary>Title of <see cref="DeezerAlbumId"/> as returned by the accepted Deezer recording.</summary>
+    string? DeezerAlbumTitle = null,
+    /// <summary>Cover artwork for <see cref="DeezerAlbumId"/>, when the accepted Deezer recording carried one.</summary>
+    string? DeezerAlbumCoverUrl = null)
 {
     public static TrackIdentityResolution Empty(TrackIdentityResolutionRequest request)
         => new(

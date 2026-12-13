@@ -228,6 +228,15 @@ if [[ "$MODE" == "changed" ]]; then
       DeezSpoTag.Web/wwwroot/js/auto-playlists.js|DeezSpoTag.Web/wwwroot/js/home-index.js|DeezSpoTag.Web/wwwroot/js/home-view-helpers.js|DeezSpoTag.Web/wwwroot/js/library-artist-hero.js|DeezSpoTag.Web/wwwroot/js/library-watchlists.js|DeezSpoTag.Web/wwwroot/js/library.js|DeezSpoTag.Web/wwwroot/js/lrc-editor.js|DeezSpoTag.Web/wwwroot/js/personal-genre.js|DeezSpoTag.Web/wwwroot/js/site.js)
         add_tests_matching '^(SecurityHardeningGuardrail|LibraryArtistCatalogueBrowser|NotificationPreferenceWiring)Test$' ;;
     esac
+    # Audiomack browse surface: market-aware charts, categories, tracklists, link routing.
+    case "$file" in
+      DeezSpoTag.Web/Services/Audiomack/AudiomackBrowseModels.cs|DeezSpoTag.Web/Services/Audiomack/AudiomackMarketResolver.cs|DeezSpoTag.Web/Services/Audiomack/AudiomackIdNormalizer.cs|DeezSpoTag.Web/Controllers/Api/AudiomackBrowseApiController.cs|DeezSpoTag.Web/Services/LinkMapping/ExternalLinkClassifier.cs|DeezSpoTag.Web/Services/LinkMapping/ExternalLinkSource.cs|DeezSpoTag.Web/Services/LinkMapping/DeezerLinkMappingService.cs|DeezSpoTag.Web/wwwroot/images/availability/audiomack.svg|DeezSpoTag.Web/Views/Categories/Index.cshtml)
+        add_tests_matching '^(AudiomackBrowse|AudiomackHomeCategoriesGuardrail)Test$' ;;
+    esac
+    case "$file" in
+      DeezSpoTag.Web/wwwroot/js/home-index.js|DeezSpoTag.Web/wwwroot/js/home-view-helpers.js|DeezSpoTag.Web/Views/Home/Index.cshtml|DeezSpoTag.Web/Views/Search/Index.cshtml|DeezSpoTag.Web/Views/Tracklist/Index.cshtml)
+        add_tests_matching '^AudiomackHomeCategoriesGuardrailTest$' ;;
+    esac
     case "$file" in
       DeezSpoTag.Tests/*Test.cs)
         # Removed tests have nothing left to execute; CI still checks the full suite.
@@ -267,7 +276,7 @@ if [[ "$MODE" == "changed" ]]; then
       DeezSpoTag.Web/Controllers/Api/AutoPlaylistsApiController.cs)
         add_tests_matching '^(AutoPlaylistsControllerBehavior|RecommendationCacheServing)Test$' ;;
       DeezSpoTag.Web/Services/Audiomack/AudiomackApiClient.cs|DeezSpoTag.Web/Services/Audiomack/AudiomackNextDataExtractor.cs|DeezSpoTag.Web/Services/AutoTag/AudiomackMatcher.cs|DeezSpoTag.Web/Services/Audiomack/AudiomackVibeMetadataService.cs)
-        add_tests_matching '^(AudiomackPlatform|AutoTagMoodLeakage|VibeAudiomackPayload|VibeAudiomackMatching|AudiomackArtistLocation|ArtistMetadataAliasLookup)Test$' ;;
+        add_tests_matching '^(AudiomackPlatform|AudiomackBrowse|AutoTagMoodLeakage|VibeAudiomackPayload|VibeAudiomackMatching|AudiomackArtistLocation|ArtistMetadataAliasLookup)Test$' ;;
       DeezSpoTag.Web/Services/PlatformSyncConnectionProvider.cs)
         add_tests_matching '^(PlaylistSyncReadiness|PlatformPlaylistSyncTarget|NavidromeApiClientPlaylist)Test$' ;;
       DeezSpoTag.Web/Controllers/Api/ShazamDiscoveryApiController.cs|DeezSpoTag.Web/Services/Shazam*.cs|DeezSpoTag.Web/Tools/shazam_port/discover.py|DeezSpoTag.Web/Tools/shazam_port/recognize.py|DeezSpoTag.Web/wwwroot/js/shazam-listen.js|DeezSpoTag.Web/Tools/shazam_related/*|DeezSpoTag.Web/Views/Shazam/Results.cshtml)

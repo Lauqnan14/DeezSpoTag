@@ -4,6 +4,7 @@ using System.Net;
 using System.Text;
 using System.Text.Json;
 using DeezSpoTag.Core.Utils;
+using DeezSpoTag.Web.Services.Audiomack;
 
 namespace DeezSpoTag.Web.Services.LinkMapping;
 
@@ -20,15 +21,18 @@ public sealed class DeezerLinkMappingService
 
     private readonly ITrackIdentityResolver _trackIdentityResolver;
     private readonly IHttpClientFactory _httpClientFactory;
+    private readonly AudiomackApiClient _audiomackClient;
     private readonly ILogger<DeezerLinkMappingService> _logger;
 
     public DeezerLinkMappingService(
         ITrackIdentityResolver trackIdentityResolver,
         IHttpClientFactory httpClientFactory,
+        AudiomackApiClient audiomackClient,
         ILogger<DeezerLinkMappingService> logger)
     {
         _trackIdentityResolver = trackIdentityResolver;
         _httpClientFactory = httpClientFactory;
+        _audiomackClient = audiomackClient;
         _logger = logger;
     }
 
@@ -55,6 +59,17 @@ public sealed class DeezerLinkMappingService
         if (DeezerLinkParser.TryParse(normalizedUrl, out var directDeezer))
         {
             return DeezerLinkMappingResult.Success(source, directDeezer);
+        }
+
+        if (source == ExternalLinkSource.Audiomack)
+        {
+            var audiomackMapped = await TryMapAudiomackSongAsync(normalizedUrl, cancellationToken).ConfigureAwait(false);
+            if (audiomackMapped != null)
+            {
+                return DeezerLinkMappingResult.Success(source, audiomackMapped);
+            }
+
+            return DeezerLinkMappingResult.Unavailable(source, "No Deezer mapping found for this Audiomack link.");
         }
 
         PlatformLinkResult? mapped = null;
@@ -89,6 +104,69 @@ public sealed class DeezerLinkMappingService
         }
 
         return DeezerLinkMappingResult.Unavailable(source, "No Deezer mapping found.");
+    }
+
+    /// <summary>
+    /// Audiomack song links hydrate through the Audiomack API, then resolve to
+    /// Deezer through the strict identity resolver (ISRC/title/artist/duration).
+    /// Album and playlist links are collections: they resolve per-track in
+    /// their source tracklist flow, never to a single Deezer item here.
+    /// </summary>
+    private async Task<DeezerLinkDescriptor?> TryMapAudiomackSongAsync(
+        string normalizedUrl,
+        CancellationToken cancellationToken)
+    {
+        if (!AudiomackIdNormalizer.TryParseAudiomackUrl(normalizedUrl, out var link)
+            || !link.Type.Equals("song", StringComparison.Ordinal))
+        {
+            return null;
+        }
+
+        try
+        {
+            var song = await _audiomackClient.GetSongAsync(link.ArtistSlug, link.Slug, cancellationToken).ConfigureAwait(false);
+            if (song == null)
+            {
+                return null;
+            }
+
+            var resolution = await _trackIdentityResolver.ResolveAsync(
+                new TrackIdentityResolutionRequest(
+                    SourcePlatform: "audiomack",
+                    SourceUrl: normalizedUrl,
+                    Title: song.Title,
+                    Artist: string.IsNullOrWhiteSpace(song.Artist) ? song.UploaderName : song.Artist,
+                    Album: song.Album,
+                    Isrc: song.Isrc,
+                    DurationMs: song.DurationSeconds is > 0 ? song.DurationSeconds * 1000 : null,
+                    TargetPlatforms: new[] { "deezer" }),
+                cancellationToken).ConfigureAwait(false);
+
+            var deezerAlbumId = resolution.DeezerAlbumId?.Trim();
+            if (string.IsNullOrWhiteSpace(deezerAlbumId) || !long.TryParse(deezerAlbumId, out _))
+            {
+                deezerAlbumId = null;
+            }
+
+            if (DeezerLinkParser.TryParse(resolution.DeezerUrl, out var descriptor))
+            {
+                return descriptor with { DeezerAlbumId = deezerAlbumId };
+            }
+
+            var deezerId = resolution.DeezerId?.Trim();
+            return !string.IsNullOrWhiteSpace(deezerId) && long.TryParse(deezerId, out _)
+                ? new DeezerLinkDescriptor("track", deezerId, $"https://www.deezer.com/track/{deezerId}", deezerAlbumId)
+                : null;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            if (_logger.IsEnabled(LogLevel.Debug))
+            {
+                _logger.LogDebug(ex, "Audiomack Deezer mapping failed for url {Url}", DeezSpoTag.Core.Security.LogSanitizer.OneLine(normalizedUrl));
+            }
+
+            return null;
+        }
     }
 
     private async Task<PlatformLinkResult?> ResolveMappedIdentityAsync(
@@ -141,6 +219,7 @@ public sealed class DeezerLinkMappingService
             // platform is resolved. Without this arm the resolver receives a null platform, hydrates nothing,
             // and every target is reported unresolved.
             ExternalLinkSource.SoundCloud => "soundcloud",
+            ExternalLinkSource.Audiomack => "audiomack",
             _ => null
         };
 
@@ -153,7 +232,7 @@ public sealed class DeezerLinkMappingService
     ///     afterwards would amount to a third, weaker resolver able to overturn a deliberate rejection.
     /// </remarks>
     private static bool IsStrictlyResolvedSource(ExternalLinkSource source)
-        => source == ExternalLinkSource.SoundCloud;
+        => source is ExternalLinkSource.SoundCloud or ExternalLinkSource.Audiomack;
 
     private async Task<DeezerLinkDescriptor?> TryMapByMetadataSearchAsync(
         string normalizedUrl,
@@ -427,6 +506,9 @@ public sealed record DeezerLinkMappingResult(
     string DeezerUrl,
     string Reason)
 {
+    /// <summary>Deezer album containing the mapped track, when the resolver observed one.</summary>
+    public string DeezerAlbumId { get; init; } = string.Empty;
+
     public static DeezerLinkMappingResult Success(ExternalLinkSource source, DeezerLinkDescriptor deezer)
         => new(
             Available: true,
@@ -434,7 +516,10 @@ public sealed record DeezerLinkMappingResult(
             DeezerType: deezer.Type,
             DeezerId: deezer.Id,
             DeezerUrl: deezer.Url,
-            Reason: string.Empty);
+            Reason: string.Empty)
+        {
+            DeezerAlbumId = deezer.DeezerAlbumId ?? string.Empty
+        };
 
     public static DeezerLinkMappingResult Unavailable(ExternalLinkSource source, string reason)
         => new(

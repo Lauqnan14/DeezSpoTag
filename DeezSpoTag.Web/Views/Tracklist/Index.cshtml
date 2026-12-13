@@ -1665,7 +1665,8 @@ const deezerMatchedExternalSources = new Set([
     'qobuz',
     'amazon',
     'bandcamp',
-    'soundcloud'
+    'soundcloud',
+    'audiomack'
 ]);
 
 function isSpotifyArtistTopTracksView() {
@@ -1731,7 +1732,7 @@ function getTracklistManualMatchTargetUrl() {
     const normalizedId = String(tracklistId || '').trim();
     const externalUrl = String(tracklistExternalUrl || tracklistAppleUrl || '').trim();
 
-    if (externalUrl && /(?:open\.spotify\.com|deezer\.com)/i.test(externalUrl)) {
+    if (externalUrl && /(?:open\.spotify\.com|deezer\.com|audiomack\.com)/i.test(externalUrl)) {
         return externalUrl;
     }
 
@@ -2428,25 +2429,40 @@ function scheduleTracklistNoticeAutoHide(messageKey) {
 
 function isHomeTrendingTracklistView() {
     return isSpotifyHomeTrendingSourceId(tracklistId)
-        && ['spotify', 'apple', 'ytmusic'].includes(tracklistSource);
+        && ['spotify', 'apple', 'ytmusic', 'audiomack'].includes(tracklistSource);
 }
 
 function renderHomeTrendingPlatformTabs() {
     if (!isHomeTrendingTracklistView()) return '';
     return `<div class="tracklist-actions" aria-label="Trending songs platform">${[
-        ['spotify', 'Spotify'], ['apple', 'Apple Music'], ['ytmusic', 'YouTube Music']
+        ['spotify', 'Spotify'], ['apple', 'Apple Music'], ['ytmusic', 'YouTube Music'], ['audiomack', 'Audiomack']
     ].map(([source, label]) => `<a class="btn ${source === tracklistSource ? 'btn-primary' : 'btn-secondary'} action-btn" ${source === tracklistSource ? 'aria-current="page"' : ''} href="/Tracklist?id=home-trending-songs&type=playlist&source=${source}">${label}</a>`).join('')}</div>`;
 }
 
 async function loadBrowseTrendingTracklist() {
     resetSpotifyState();
-    const provider = tracklistSource === 'apple' ? 'apple' : 'youtube';
-    const response = await fetch(`/api/${provider}/browse/sections`);
+    const provider = tracklistSource === 'apple' ? 'apple' : tracklistSource === 'audiomack' ? 'audiomack' : 'youtube';
+    const trendingUrl = provider === 'audiomack'
+        ? `/api/audiomack/browse/trending?timeZone=${encodeURIComponent(Intl.DateTimeFormat?.().resolvedOptions?.().timeZone || 'America/New_York')}`
+        : `/api/${provider}/browse/sections`;
+    const response = await fetch(trendingUrl);
     if (!response.ok) throw new Error('Trending songs unavailable');
     const payload = await response.json();
     const section = (payload.sections || []).find(section => section.role === 'trending');
     if (!section) throw new Error('Trending songs unavailable');
     const tracks = (section.items || []).map(item => {
+        if (tracklistSource === 'audiomack') {
+            return {
+                id: String(item.id || ''),
+                title: item.title || '',
+                artist: { name: item.artist || item.subtitle || '' },
+                album: { audiomack_id: item.audiomackAlbumId || '', audiomack_slug: item.audiomackAlbumSlug || '', audiomack_artist: item.albumArtist || '', title: item.albumName || item.album || '', cover_medium: item.coverUrl || item.image || '', cover_big: item.coverUrl || item.image || '' },
+                link: item.url || '',
+                isrc: item.isrc || '',
+                duration: item.duration || 0,
+                source: 'audiomack'
+            };
+        }
         const youtubeId = String(item.id || item.videoId || '');
         const apple = tracklistSource === 'apple';
         return {
@@ -2461,8 +2477,10 @@ async function loadBrowseTrendingTracklist() {
         };
     });
     await loadIgnoredTracks();
-    renderTracklist({ title: 'Trending songs', creator: { name: tracklistSource === 'apple' ? 'Apple Music' : 'YouTube Music' }, cover_big: tracks[0]?.album.cover_big || '', tracks, nb_tracks: tracks.length }, { allowEmptyTracks: true });
-    await hydrateBrowseTrackMetadata(tracks, section.items || [], payload.storefront);
+    renderTracklist({ title: 'Trending songs', creator: { name: tracklistSource === 'apple' ? 'Apple Music' : tracklistSource === 'audiomack' ? 'Audiomack' : 'YouTube Music' }, cover_big: tracks[0]?.album.cover_big || '', tracks, nb_tracks: tracks.length }, { allowEmptyTracks: true });
+    if (tracklistSource !== 'audiomack') {
+        await hydrateBrowseTrackMetadata(tracks, section.items || [], payload.storefront);
+    }
 }
 
 async function hydrateBrowseTrackMetadata(tracks, items, storefront) {
@@ -2568,6 +2586,11 @@ async function loadTracklist() {
 
         if (tracklistSource === 'amazon') {
             await loadAmazonTracklist();
+            return;
+        }
+
+        if (tracklistSource === 'audiomack') {
+            await loadAudiomackTracklist();
             return;
         }
 
@@ -2858,6 +2881,37 @@ async function loadAmazonTracklist() {
 
     await loadIgnoredTracks();
     renderTracklist(payload.tracklist, { allowEmptyTracks: true });
+}
+
+async function loadAudiomackTracklist() {
+    resetSpotifyState();
+    const qs = new URLSearchParams();
+    qs.set('type', tracklistType);
+    if (tracklistId) {
+        qs.set('id', tracklistId);
+    }
+    const sourceUrl = resolveExternalPlaylistUrl();
+    if (sourceUrl) {
+        qs.set('externalUrl', sourceUrl);
+    }
+
+    const response = await fetch(`/api/audiomack/tracklist?${qs.toString()}`);
+    if (!response.ok) {
+        let message = `Failed to load Audiomack tracklist (HTTP ${response.status})`;
+        try {
+            const errorPayload = await response.json();
+            if (errorPayload?.error) message = errorPayload.error;
+        } catch { /* keep the default message */ }
+        throw new Error(message);
+    }
+
+    const payload = await response.json();
+    if (!payload?.available) {
+        throw new Error(payload?.error || 'Audiomack tracklist unavailable.');
+    }
+
+    await loadIgnoredTracks();
+    renderTracklist(payload, { allowEmptyTracks: true });
 }
 
 function appendAmazonTrackMetadataToQuery(qs) {
@@ -4778,6 +4832,9 @@ async function resolveExternalRequestToDeezer(current, source, row, options = {}
     if (!inFlightEntry || shouldPromotePriority) {
         const inFlightPromise = runExternalResolverTask(async () => {
             let deezerId = '';
+            let deezerAlbumId = '';
+            let deezerAlbumTitle = '';
+            let deezerAlbumCoverUrl = '';
             if (source === 'spotify') {
                 const facade = getTracklistPlaybackFacade();
                 const request = buildSpotifyTrackResolveRequestFromRow(row);
@@ -4793,14 +4850,23 @@ async function resolveExternalRequestToDeezer(current, source, row, options = {}
                 const qs = buildBoomplayDurableResolveQuery(current);
                 const data = await fetchJsonWithRetry(`/api/boomplay/resolve-deezer?${qs.toString()}`, 3);
                 deezerId = data?.deezerId || '';
+            } else if (!deezerId && source === 'audiomack') {
+                const qs = buildExternalDeezerResolveQuery(current, source);
+                const data = await fetchJsonWithRetry(`/api/audiomack/resolve-deezer?${qs.toString()}`, 3);
+                deezerId = data?.available ? (data?.deezerId || '') : '';
+                const albumId = String(data?.deezerAlbumId || '').trim();
+                deezerAlbumId = /^\d+$/.test(albumId) ? albumId : '';
+                deezerAlbumTitle = String(data?.deezerAlbumTitle || '').trim();
+                deezerAlbumCoverUrl = String(data?.deezerAlbumCoverUrl || '').trim();
             } else if (!deezerId) {
                 const qs = buildExternalDeezerResolveQuery(current, source);
                 const data = await fetchJsonWithRetry(`/api/resolve/deezer?${qs.toString()}`, 3);
                 deezerId = data?.deezerId || '';
             }
 
-            externalDeezerMatchCache.set(cacheKey, deezerId);
-            return { deezerId };
+            const matchDetails = { deezerId, deezerAlbumId, deezerAlbumTitle, deezerAlbumCoverUrl };
+            externalDeezerMatchCache.set(cacheKey, matchDetails);
+            return matchDetails;
         }, priority);
 
         inFlightEntry = {
@@ -4814,7 +4880,7 @@ async function resolveExternalRequestToDeezer(current, source, row, options = {}
         const result = await inFlightEntry.promise;
         const deezerId = String(result?.deezerId || '').trim();
         if (deezerId && row) {
-            applyExternalMatchToRow(row, deezerId);
+            applyExternalMatchToRow(row, deezerId, result);
         }
         return deezerId;
     } finally {
@@ -4864,12 +4930,41 @@ async function resolveDeezerPlaybackUrlForRow(row, deezerId, playbackType = '') 
         : streamUrl;
 }
 
-function applyExternalMatchToRow(row, deezerId) {
-    applySpotifyMatchToRow(row, deezerId);
+function applyExternalMatchToRow(row, deezerId, matchDetails = null) {
+    applySpotifyMatchToRow(row, deezerId, matchDetails);
 }
 
-function applySpotifyMatchToRow(row, deezerId) {
-    applyMatchedRowState(row, deezerId);
+function applySpotifyMatchToRow(row, deezerId, matchDetails = null) {
+    applyMatchedRowState(row, deezerId, matchDetails);
+}
+
+function applyDeezerAlbumToRow(row, matchDetails) {
+    if (!row || !matchDetails) return;
+    const albumId = String(matchDetails.deezerAlbumId || '').trim();
+    const albumTitle = String(matchDetails.deezerAlbumTitle || '').trim();
+    const albumCoverUrl = String(matchDetails.deezerAlbumCoverUrl || '').trim();
+    if (!/^\d+$/.test(albumId) && !albumTitle && !albumCoverUrl) return;
+
+    const checkbox = row.querySelector('.track-checkbox');
+    if (checkbox) {
+        // data-track-album-id is the id download metadata builders read as the
+        // Deezer album id, so the matched album must land here, not just in the cell.
+        if (/^\d+$/.test(albumId)) checkbox.dataset.trackAlbumId = albumId;
+        if (albumTitle) checkbox.dataset.trackAlbum = albumTitle;
+        if (albumCoverUrl) checkbox.dataset.trackCover = normalizeCoverUrl(albumCoverUrl);
+    }
+    if (/^\d+$/.test(albumId)) row.dataset.availabilityDeezerAlbumId = albumId;
+
+    const albumCell = row.querySelector('td.track-album');
+    if (albumCell) {
+        const albumText = albumCell.querySelector('.track-cell-text');
+        if (albumTitle && albumText) albumText.textContent = albumTitle;
+        if (/^\d+$/.test(albumId)) albumCell.setAttribute('onclick', `openAlbum('${albumId}')`);
+    }
+    if (albumCoverUrl) {
+        const art = row.querySelector('.track-album-art');
+        if (art) art.setAttribute('src', normalizeCoverUrl(albumCoverUrl));
+    }
 }
 
 function updateMatchedRowPreviewControl(row, deezerId) {
@@ -4908,7 +5003,7 @@ function updateMatchedRowPreviewControl(row, deezerId) {
     previewControl.setAttribute('title', canRetryMatch ? 'Resolving Deezer match' : 'No Deezer match');
 }
 
-function applyMatchedRowState(row, deezerId) {
+function applyMatchedRowState(row, deezerId, matchDetails = null) {
     if (!row || !isDeezerMatchedExternalSource(getRowTrackSource(row))) {
         return;
     }
@@ -4925,6 +5020,7 @@ function applyMatchedRowState(row, deezerId) {
 
     if (deezerId) {
         row.classList.remove('track-row-source-downloadable');
+        applyDeezerAlbumToRow(row, matchDetails);
         const availabilityTrack = buildAvailabilityTrackFromRow(row, deezerId);
         if (availabilityTrack) {
             const availabilityKey = buildAvailabilityKeyFromTrack(availabilityTrack);
@@ -5122,11 +5218,13 @@ async function resolveExternalTracklistMatches(tracks, source, options = {}) {
         }
         const cacheKey = request.link;
         if (externalDeezerMatchCache.has(cacheKey)) {
-            const cached = externalDeezerMatchCache.get(cacheKey) || '';
+            const cachedEntry = externalDeezerMatchCache.get(cacheKey) || '';
+            const cachedDetails = cachedEntry && typeof cachedEntry === 'object' ? cachedEntry : null;
+            const cached = String(cachedDetails?.deezerId || cachedEntry || '').trim();
             const row = document.querySelector(`tr[data-track-index="${request.index}"]`);
             if (cached) {
                 if (row) {
-                    applyExternalMatchToRow(row, cached);
+                    applyExternalMatchToRow(row, cached, cachedDetails);
                 }
                 return;
             }
@@ -5147,6 +5245,7 @@ async function resolveExternalTracklistMatches(tracks, source, options = {}) {
         || normalizedSource === 'youtube'
         || normalizedSource === 'soundcloud'
         || normalizedSource === 'qobuz'
+        || normalizedSource === 'audiomack'
         || normalizedSource === 'bandcamp'
         || normalizedSource === 'pandora';
     if (showProgress) {
@@ -6672,6 +6771,7 @@ function renderTrackRows(tracks, isPlaylistLike, isLocalSource, fallbackAlbumTit
         || playbackSource === 'tidal'
         || playbackSource === 'qobuz'
         || playbackSource === 'amazon'
+        || playbackSource === 'audiomack'
         || playbackSource === 'bandcamp'
         || playbackSource === 'pandora';
 
@@ -7940,6 +8040,9 @@ async function downloadTracks(trackElements, triggerButton) {
                     deezerId: (normalizedSource === 'deezer' || normalizedSource === 'spotify' || normalizedSource === 'boomplay')
                         ? deezerId
                         : '',
+                    deezerAlbumId: /^\d+$/.test(String(trackElement.dataset.trackAlbumId || '').trim())
+                        ? String(trackElement.dataset.trackAlbumId).trim()
+                        : undefined,
                     isrc: isrc || undefined,
                     cover: trackElement.dataset.trackCover || '',
 	                    durationMs: Number.isFinite(durationMs) ? durationMs : 0,

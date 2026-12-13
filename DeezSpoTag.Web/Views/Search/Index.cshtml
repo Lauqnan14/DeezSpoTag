@@ -1845,6 +1845,7 @@ function classifyExternalSource(url) {
         if (host.includes('bandcamp.com')) return 'bandcamp';
         if (host.includes('pandora.com')) return 'pandora';
         if (host.includes('boomplay.com')) return 'boomplay';
+        if (host === 'audiomack.com' || host.endsWith('.audiomack.com')) return 'audiomack';
         if (host.includes('deezer.com') || host.includes('deezer.page.link')) return 'deezer';
     } catch {
     }
@@ -2038,6 +2039,17 @@ async function routeSearchUrlDirectly(input) {
         }
 
         navigateToTracklist(itemId, itemType, 'boomplay', { externalUrl: parsed?.canonicalUrl || normalizedInput });
+        return true;
+    }
+
+    if (classifyExternalSource(normalizedInput) === 'audiomack') {
+        const response = await fetch(`/api/audiomack/parse-link?url=${encodeURIComponent(normalizedInput)}`);
+        const parsed = await response.json().catch(() => null);
+        if (!response.ok || !parsed?.success || !parsed?.type || !parsed?.externalUrl) {
+            throw new Error(parsed?.error || 'Invalid Audiomack link. Supported links are Audiomack song, album, and playlist URLs.');
+        }
+
+        navigateToTracklist(parsed.id || '', parsed.type === 'song' ? 'track' : parsed.type, 'audiomack', { externalUrl: parsed.externalUrl });
         return true;
     }
 

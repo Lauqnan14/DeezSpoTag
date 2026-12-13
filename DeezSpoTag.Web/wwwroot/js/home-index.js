@@ -40,7 +40,12 @@ let homeLoadRequestSeq = 0;
 let spotifyHomeCategories = [];
 let homeAppleCategories = [];
 let homeYouTubeCategories = [];
-const homeCategoryStatus = { apple: 'loading', ytmusic: 'loading', spotify: 'loading' };
+let homeAudiomackCategories = [];
+let homeAudiomackSections = [];
+let homeAudiomackPlaylistsSections = [];
+let homeAudiomackStatus = 'loading';
+let homeAudiomackPlaylistsStatus = 'loading';
+const homeCategoryStatus = { apple: 'loading', ytmusic: 'loading', spotify: 'loading', audiomack: 'loading' };
 let homeYouTubeSections = [];
 let homeYouTubeStatus = 'loading';
 let homeYouTubeBrowseStatus = 'loading';
@@ -609,6 +614,69 @@ function scheduleHomeTrendingTrackMappingWarmup() {
     void primeHomeTrendingTrackMappings({ visibleFirst: true });
 }
 
+async function resolveAudiomackTrendingButton(button) {
+    const audiomackUrl = String(button?.dataset?.audiomackUrl || '').trim();
+    const existingDeezerId = getValidHomeTrendingDeezerId(button);
+    if (!button || !audiomackUrl || existingDeezerId) {
+        return existingDeezerId;
+    }
+
+    try {
+        const qs = new URLSearchParams({ url: audiomackUrl });
+        const title = String(button.dataset.trackTitle || '').trim();
+        const artist = String(button.dataset.trackArtist || '').trim();
+        const album = String(button.dataset.trackAlbum || '').trim();
+        const isrc = String(button.dataset.trackIsrc || '').trim();
+        const durationMs = String(button.dataset.trackDurationMs || '').trim();
+        if (title) qs.set('title', title);
+        if (artist) qs.set('artist', artist);
+        if (album) qs.set('album', album);
+        if (isrc) qs.set('isrc', isrc);
+        if (durationMs && Number(durationMs) > 0) qs.set('durationMs', durationMs);
+        const response = await fetch(`/api/audiomack/resolve-deezer?${qs.toString()}`);
+        const data = await response.json().catch(() => null);
+        const deezerId = String(data?.deezerId || '').trim();
+        if (response.ok && /^\d+$/.test(deezerId)) {
+            button.dataset.deezerId = deezerId;
+            const deezerAlbumId = String(data?.deezerAlbumId || '').trim();
+            if (/^\d+$/.test(deezerAlbumId)) {
+                button.dataset.deezerAlbumId = deezerAlbumId;
+            }
+            const deezerAlbumTitle = String(data?.deezerAlbumTitle || '').trim();
+            if (deezerAlbumTitle) {
+                button.dataset.trackAlbum = deezerAlbumTitle;
+            }
+            const deezerAlbumCoverUrl = String(data?.deezerAlbumCoverUrl || '').trim();
+            if (deezerAlbumCoverUrl) {
+                button.dataset.cover = deezerAlbumCoverUrl;
+            }
+            await warmHomeTrendingPlaybackContext(button, deezerId);
+            return deezerId;
+        }
+    } catch {
+        // Unmatched Audiomack songs stay visible but unplayable; playback
+        // handlers surface the unavailable message instead of a wrong track.
+    }
+
+    return '';
+}
+
+function primeAudiomackTrendingTrackMappings() {
+    const buttons = Array.from(document.querySelectorAll('#home-trending .home-top-song-item__play[data-home-trending-track="true"][data-audiomack-url]'))
+        .filter(button => !getValidHomeTrendingDeezerId(button));
+    if (!buttons.length) {
+        return;
+    }
+
+    const visible = buttons.filter(isHomeTrendingMappingButtonVisible);
+    const pending = (visible.length ? visible : buttons).slice(0, Math.max(visible.length + 4, 8));
+    void (async () => {
+        for (let index = 0; index < pending.length; index += 4) {
+            await Promise.all(pending.slice(index, index + 4).map(button => resolveAudiomackTrendingButton(button)));
+        }
+    })();
+}
+
 function buildHomeTrendingPlaybackRequest(playButton) {
     if (!playButton) {
         return null;
@@ -754,6 +822,10 @@ async function playHomeTrendingTrackInApp(button) {
         return;
     }
 
+    if (playButton.dataset.audiomackUrl && !getValidHomeTrendingDeezerId(playButton)) {
+        await resolveAudiomackTrendingButton(playButton);
+    }
+
     const ready = ensureHomeTrendingButtonReadyForPlayback(playButton, {
         notifyOnUnmatched: true
     });
@@ -809,8 +881,8 @@ document.getElementById('unified-search').addEventListener('keypress', function(
 
 const searchInput = document.getElementById('unified-search');
 
-const SEARCH_LINK_PLACEHOLDER = 'Search Deezer, Spotify, Tidal, Amazon and Apple Music tracks, albums, artists,... or paste Spotify/Apple Music/Boomplay/Tidal/Qobuz links';
-const SUPPORTED_LINK_SOURCES = 'Spotify, Apple Music, Boomplay, Tidal, Qobuz, Bandcamp, Deezer';
+const SEARCH_LINK_PLACEHOLDER = 'Search Deezer, Spotify, Tidal, Amazon and Apple Music tracks, albums, artists,... or paste Spotify/Apple Music/Boomplay/Tidal/Qobuz/Audiomack links';
+const SUPPORTED_LINK_SOURCES = 'Spotify, Apple Music, Boomplay, Tidal, Qobuz, Bandcamp, Deezer, Audiomack';
 
 function applySearchSourceState() {
     if (searchInput) {
@@ -887,6 +959,9 @@ function classifyExternalSource(parsedUrl) {
     }
     if (hostname === 'deezer.com' || hostname === 'www.deezer.com' || hostname.endsWith('.deezer.com') || hostname === 'deezer.page.link') {
         return 'deezer';
+    }
+    if (hostname === 'audiomack.com' || hostname === 'www.audiomack.com' || hostname.endsWith('.audiomack.com')) {
+        return 'audiomack';
     }
 
     return '';
@@ -1085,6 +1160,17 @@ async function handleUnifiedSearchUrlInput(input, parsedUrl) {
         const route = await response.json();
         if (!response.ok || !route.id || !route.type) throw new Error(route.error || 'Invalid YouTube Music link.');
         globalThis.location.href = `/Tracklist?id=${encodeURIComponent(route.id)}&type=${encodeURIComponent(route.type)}&source=ytmusic`;
+        return true;
+    }
+
+    if (source === 'audiomack') {
+        const response = await fetch(`/api/audiomack/parse-link?url=${encodeURIComponent(input)}`);
+        const parsed = await response.json().catch(() => null);
+        if (!response.ok || !parsed?.success || !parsed?.type || !parsed?.externalUrl) {
+            throw new Error(parsed?.error || 'Invalid Audiomack link. Supported links are Audiomack song, album, and playlist URLs.');
+        }
+        const qs = new URLSearchParams({ id: parsed.id || '', type: parsed.type === 'song' ? 'track' : parsed.type, source: 'audiomack', externalUrl: parsed.externalUrl });
+        globalThis.location.href = `/Tracklist?${qs.toString()}`;
         return true;
     }
 
@@ -1380,10 +1466,16 @@ async function loadHomeData() {
                 homeSpotifyStatus = 'loading';
                 homeAppleCategories = [];
                 homeYouTubeCategories = [];
-                homeCategoryStatus.apple = homeCategoryStatus.ytmusic = homeCategoryStatus.spotify = 'loading';
+                homeAudiomackCategories = [];
+                homeAudiomackSections = [];
+                homeAudiomackPlaylistsSections = [];
+                homeAudiomackStatus = 'loading';
+                homeAudiomackPlaylistsStatus = 'loading';
+                homeCategoryStatus.apple = homeCategoryStatus.ytmusic = homeCategoryStatus.spotify = homeCategoryStatus.audiomack = 'loading';
             }
             void loadHomeCategories('apple', requestId);
             void loadHomeCategories('ytmusic', requestId);
+            void loadAudiomackHome(requestId);
             // Use the catalog cache on opening; explicit and scheduled refreshes revalidate it.
             void loadAppleHomeSections(requestId, refreshEnabled);
             void loadYouTubeHomeTrending(requestId);
@@ -1468,6 +1560,68 @@ function refreshHomeCategories() {
     const row = document.querySelector('#home-categories [data-deezer-items]');
     if (!row) return;
     row.innerHTML = renderHomeCategoryRows(JSON.parse(decodeURIComponent(row.dataset.deezerItems)));
+}
+
+async function loadAudiomackHome(requestId) {
+    const timeZone = getBrowserTimeZone();
+    const fetchAudiomack = async (path) => {
+        const response = await fetch(`/api/audiomack/browse/${path}?timeZone=${encodeURIComponent(timeZone)}`, { cache: 'no-store' });
+        const data = await response.json().catch(() => null);
+        if (!response.ok || !data?.success) throw new Error(data?.error || 'Audiomack browse unavailable');
+        return data;
+    };
+    try {
+        const data = await fetchAudiomack('trending');
+        if (requestId !== homeLoadRequestSeq) return;
+        homeAudiomackSections = Array.isArray(data.sections) ? data.sections : [];
+        homeAudiomackStatus = homeAudiomackSections.length ? 'ready' : 'error';
+    } catch {
+        if (requestId === homeLoadRequestSeq) homeAudiomackStatus = homeAudiomackSections.length ? 'ready' : 'error';
+    }
+    try {
+        const data = await fetchAudiomack('playlists');
+        if (requestId !== homeLoadRequestSeq) return;
+        homeAudiomackPlaylistsSections = Array.isArray(data.sections) ? data.sections : [];
+        homeAudiomackPlaylistsStatus = homeAudiomackPlaylistsSections.length ? 'ready' : 'error';
+    } catch {
+        if (requestId === homeLoadRequestSeq) homeAudiomackPlaylistsStatus = homeAudiomackPlaylistsSections.length ? 'ready' : 'error';
+    }
+    try {
+        const data = await fetchAudiomack('categories');
+        if (requestId === homeLoadRequestSeq) {
+            homeAudiomackCategories = Array.isArray(data.categories) ? data.categories : [];
+            homeCategoryStatus.audiomack = 'ready';
+        }
+    } catch {
+        if (requestId === homeLoadRequestSeq) homeCategoryStatus.audiomack = homeAudiomackCategories.length ? 'ready' : 'error';
+    }
+    if (requestId !== homeLoadRequestSeq) return;
+    refreshHomeCategories();
+    if (homeLatestSections.length) refreshHomeProviderSections('audiomack');
+    if (homeTrendingProvider === 'audiomack') refreshHomeTrendingSection();
+}
+
+function renderAudiomackHomeTrending() {
+    if (homeAudiomackStatus !== 'ready') return `<div class="empty-section">${homeAudiomackStatus === 'loading' ? 'Loading Audiomack Trending Songs...' : 'Audiomack Trending Songs unavailable'}</div>`;
+    const section = homeAudiomackSections.find(s => s.role === 'trending');
+    return ((section?.items || []).map(item => renderHomeTrendingSongItem(item)).join('') || '<div class="empty-section">No Audiomack Trending Songs available</div>');
+}
+
+function renderAudiomackTopPlaylists() {
+    let content;
+    if (homeAudiomackPlaylistsStatus !== 'ready') {
+        content = `<div class="empty-section">${homeAudiomackPlaylistsStatus === 'loading' ? 'Loading Audiomack Top Playlists...' : 'Audiomack Top Playlists unavailable'}</div>`;
+    } else {
+        const section = homeAudiomackPlaylistsSections.find(s => s.role === 'top-playlists');
+        const items = section?.items || [];
+        content = items.length ? renderDeferredHomeRow('home-row', items, renderHomeItem)
+            : '<div class="empty-section">No Audiomack Top Playlists available</div>';
+    }
+    return `<section class="home-section home-audiomack-section" id="home-audiomack-playlists"><div class="home-section-title">Top Playlists · Audiomack</div>${content.startsWith('<div class="home-row') ? content : `<div class="home-row">${content}</div>`}</section>`;
+}
+
+function openAudiomackCategory(id) {
+    globalThis.location.href = `/Categories?provider=audiomack&id=${encodeURIComponent(id || '')}`;
 }
 
 function openAppleCategory(path) {
@@ -1622,7 +1776,7 @@ function mountAppleHomeSectionsWithoutBase() {
     const container = document.getElementById('home-sections');
     if (!container || new URLSearchParams(globalThis.location.search).get('channel')) return;
     if (!container.querySelector('#home-trending')) {
-        container.insertAdjacentHTML('afterbegin', `<div class="home-section" id="home-trending"><div class="home-section-title">Trending Songs</div>${renderHomeTrendingProviders()}<div class="home-trending-grid">${renderHomeTrendingSectionContent()}</div></div>`);
+        container.insertAdjacentHTML('afterbegin', `<div class="home-section" id="home-trending">${renderHomeTrendingHeading('<div class="home-section-title">Trending Songs</div>')}<div class="home-trending-grid">${renderHomeTrendingSectionContent()}</div></div>`);
     }
     removeHomeProviderSections(container, '.home-apple-section');
     const appleRows = renderAppleHomeRows();
@@ -1651,6 +1805,10 @@ function renderEmptyHomeSections(container) {
         const appleRows = renderAppleHomeRows();
         if (appleRows) container.insertAdjacentHTML('beforeend', appleRows);
     }
+    if (!container.querySelector('.home-audiomack-section')) {
+        const audiomackPlaylists = renderAudiomackTopPlaylists();
+        if (audiomackPlaylists) container.insertAdjacentHTML('beforeend', audiomackPlaylists);
+    }
     if (!container.querySelector('.home-youtube-section')) {
         const featured = renderYouTubeFeaturedPlaylists();
         const rows = renderYouTubeHomeRows();
@@ -1664,6 +1822,7 @@ function renderEmptyHomeSections(container) {
 
 function renderHomeTrendingSectionContent() {
     if (homeTrendingProvider === 'ytmusic') return renderYouTubeHomeTrending();
+    if (homeTrendingProvider === 'audiomack') return renderAudiomackHomeTrending();
     if (homeTrendingProvider === 'apple') return renderAppleHomeTrending();
     const placeholder = `<div class="empty-section">${homeSpotifyStatus === 'loading' ? 'Loading Spotify Trending Songs...' : homeSpotifyStatus === 'error' ? 'Spotify Trending Songs unavailable' : 'No Spotify Trending Songs available'}</div>`;
     if (typeof spotifyHomeSections === 'undefined' || !Array.isArray(spotifyHomeSections) || spotifyHomeSections.length === 0) return placeholder;
@@ -1678,17 +1837,21 @@ function renderHomeTrendingSectionContent() {
 function renderHomeTrendingProviders() {
     const appleIconSrc = globalThis.DeezSpoTag?.resolvePlatformIcon?.('applemusic', '/images/icons/applemusic-dark.png') || '/images/icons/applemusic-dark.png';
     return `<div class="home-trending-providers" role="group" aria-label="Trending Songs provider">
-        ${['spotify', 'apple', 'ytmusic'].map(provider => {
-            const name = provider === 'apple' ? 'Apple Music' : provider === 'ytmusic' ? 'YouTube Music' : 'Spotify';
-            const iconSrc = provider === 'apple' ? appleIconSrc : `/images/icons/${provider === 'ytmusic' ? 'youtube-music.png' : 'spotify.png'}`;
+        ${['spotify', 'apple', 'ytmusic', 'audiomack'].map(provider => {
+            const name = provider === 'apple' ? 'Apple Music' : provider === 'ytmusic' ? 'YouTube Music' : provider === 'audiomack' ? 'Audiomack' : 'Spotify';
+            const iconSrc = provider === 'audiomack' ? '/images/availability/audiomack.svg' : provider === 'apple' ? appleIconSrc : `/images/icons/${provider === 'ytmusic' ? 'youtube-music.png' : 'spotify.png'}`;
             const platformIconAttr = provider === 'apple' ? ' data-platform-icon="applemusic"' : '';
             return `<button type="button" class="home-filter-btn" aria-label="${name}" aria-pressed="${homeTrendingProvider === provider}" onclick="selectHomeTrendingProvider('${provider}')"><img src="${iconSrc}"${platformIconAttr} alt="" aria-hidden="true"> <span>${name}</span></button>`;
         }).join('')}
     </div>`;
 }
 
+function renderHomeTrendingHeading(titleHtml) {
+    return `<div class="home-trending-heading">${titleHtml}${renderHomeTrendingProviders()}</div>`;
+}
+
 function selectHomeTrendingProvider(provider) {
-    if (provider !== 'spotify' && provider !== 'apple' && provider !== 'ytmusic') return;
+    if (provider !== 'spotify' && provider !== 'apple' && provider !== 'ytmusic' && provider !== 'audiomack') return;
     homeTrendingProvider = provider;
     if (provider === 'apple') void refreshAppleHomeSectionsIfDue();
     refreshHomeTrendingSection();
@@ -1762,7 +1925,10 @@ function removeHomeProviderSections(container, selector) {
 function refreshHomeProviderSections(provider) {
     const container = document.getElementById('home-sections');
     if (!container) return;
-    if (provider === 'ytmusic') {
+    if (provider === 'audiomack') {
+        removeHomeProviderSections(container, '.home-audiomack-section');
+        container.querySelector('#home-categories')?.insertAdjacentHTML('afterend', renderAudiomackTopPlaylists());
+    } else if (provider === 'ytmusic') {
         removeHomeProviderSections(container, '.home-youtube-section');
         container.querySelector('#home-categories')?.insertAdjacentHTML('afterend', renderYouTubeFeaturedPlaylists());
         const appleRows = container.querySelector('.home-apple-section:not([data-apple-role="updated-playlists"])');
@@ -1787,17 +1953,18 @@ function refreshHomeTrendingSection() {
     if (homeTrendingRenderEntry) {
         section.outerHTML = renderHomeSectionEntry(homeTrendingRenderEntry.entry, homeTrendingRenderEntry.index, false);
     } else {
-        const items = homeTrendingProvider === 'ytmusic' ? renderYouTubeHomeTrending() : homeTrendingProvider === 'apple' ? renderAppleHomeTrending()
+        const items = homeTrendingProvider === 'ytmusic' ? renderYouTubeHomeTrending() : homeTrendingProvider === 'audiomack' ? renderAudiomackHomeTrending() : homeTrendingProvider === 'apple' ? renderAppleHomeTrending()
             : (typeof spotifyHomeSections !== 'undefined' && Array.isArray(spotifyHomeSections) && spotifyHomeSections.length
                 ? ((spotifyHomeSections.find(section => (section?.title || '').toString().trim().toLowerCase() === 'trending songs') || spotifyHomeSections[0]).items || [])
                     .map(item => renderHomeTrendingSongItem(item)).join('')
                 : `<div class="empty-section">${homeSpotifyStatus === 'loading' ? 'Loading Spotify Trending Songs...' : 'Spotify Trending Songs unavailable'}</div>`);
-        section.innerHTML = `<div class="home-section-title">Trending Songs</div>${renderHomeTrendingProviders()}<div class="home-trending-grid">${items}</div>`;
+        section.innerHTML = `${renderHomeTrendingHeading('<div class="home-section-title">Trending Songs</div>')}<div class="home-trending-grid">${items}</div>`;
     }
     const updated = document.getElementById('home-trending');
     observeLazyImages(updated);
     syncHomeTrendingPlaybackFromSession();
     if (homeTrendingProvider === 'spotify') scheduleHomeTrendingTrackMappingWarmup();
+    if (homeTrendingProvider === 'audiomack') primeAudiomackTrendingTrackMappings();
 }
 
 async function fetchSpotifyHomeJson(path) {
@@ -2172,11 +2339,24 @@ function selectHomeCategoryRows(deezerItems) {
     const spatial = appleCandidates.find(item => homeCategoryKey(item) === 'spatialaudio');
     const apple = take(spatial ? [spatial, ...appleCandidates.filter(item => item !== spatial)] : appleCandidates, 5);
     const youtube = take(homeYouTubeCategories.filter(item => item.type === 'browse-category'), 4);
-    return [{ source: 'deezer', items: deezer }, { source: 'spotify', items: spotify }, { source: 'apple', items: apple }, { source: 'ytmusic', items: youtube }];
+    // Audiomack gets its own row (YouTube Music stays last): dedupe within the
+    // Audiomack catalog only, so shared genre names on earlier rows cannot
+    // starve this row of cards.
+    const audiomackSeen = new Set();
+    const audiomack = homeAudiomackCategories
+        .filter(item => item.type === 'browse-hub')
+        .filter(item => {
+            const key = homeCategoryKey(item);
+            if (!key || audiomackSeen.has(key)) return false;
+            audiomackSeen.add(key);
+            return true;
+        })
+        .slice(0, 5);
+    return [{ source: 'deezer', items: deezer }, { source: 'spotify', items: spotify }, { source: 'apple', items: apple }, { source: 'audiomack', items: audiomack }, { source: 'ytmusic', items: youtube }];
 }
 
 function renderHomeCategoryRows(deezerItems) {
-    const labels = { deezer: 'Deezer', spotify: 'Spotify', apple: 'Apple Music', ytmusic: 'YouTube Music' };
+    const labels = { deezer: 'Deezer', spotify: 'Spotify', apple: 'Apple Music', ytmusic: 'YouTube Music', audiomack: 'Audiomack' };
     return selectHomeCategoryRows(deezerItems).map(({ source, items }) => {
         const count = source === 'ytmusic' ? 4 : 5;
         const status = source === 'spotify' ? (homeCategoryStatus.spotify || homeSpotifyStatus) : homeCategoryStatus[source];
@@ -2234,7 +2414,7 @@ function renderHomeSectionEntry(entry, index, isChannelPage) {
         sectionItemsHtml = topGenres.cards;
     } else if (meta.isTrendingSongs) {
         sectionItemsHtml = !isChannelPage && homeTrendingProvider !== 'spotify'
-            ? (homeTrendingProvider === 'ytmusic' ? renderYouTubeHomeTrending() : renderAppleHomeTrending())
+            ? (homeTrendingProvider === 'ytmusic' ? renderYouTubeHomeTrending() : homeTrendingProvider === 'audiomack' ? renderAudiomackHomeTrending() : renderAppleHomeTrending())
             : meta.filteredItems.map(item => renderHomeTrendingSongItem(item)).join('');
     }
     const isSpaceAware = meta.isSpaceAware && (isChannelPage || !meta.isTrendingSongs || homeTrendingProvider === 'spotify');
@@ -2246,8 +2426,7 @@ function renderHomeSectionEntry(entry, index, isChannelPage) {
 
     return `
         <div class="home-section"${sectionIdAttr}>
-            ${titleHtml}
-            ${meta.isTrendingSongs && !isChannelPage ? renderHomeTrendingProviders() : ''}
+            ${meta.isTrendingSongs && !isChannelPage ? renderHomeTrendingHeading(titleHtml) : titleHtml}
             ${filtersHtml}
             <div class="${rowClass}" ${rowStyle} ${deezerItemsAttr}>
                 ${sectionItemsHtml}
@@ -2773,9 +2952,10 @@ function renderHomeSections(sections) {
         .join('');
     if (!isChannelPage) {
         if (!sectionsToRender.some(entry => entry.meta.isTrendingSongs)) {
-            container.insertAdjacentHTML('afterbegin', `<div class="home-section" id="home-trending"><div class="home-section-title">Trending Songs</div>${renderHomeTrendingProviders()}<div class="home-trending-grid">${renderHomeTrendingSectionContent()}</div></div>`);
+            container.insertAdjacentHTML('afterbegin', `<div class="home-section" id="home-trending">${renderHomeTrendingHeading('<div class="home-section-title">Trending Songs</div>')}<div class="home-trending-grid">${renderHomeTrendingSectionContent()}</div></div>`);
         }
         container.querySelector('#home-categories')?.insertAdjacentHTML('afterend', renderYouTubeFeaturedPlaylists());
+        container.querySelector('#home-categories')?.insertAdjacentHTML('afterend', renderAudiomackTopPlaylists());
         container.insertAdjacentHTML('beforeend', renderYouTubeHomeRows());
         container.insertAdjacentHTML('beforeend', renderAppleHomeRows());
         const updated = container.querySelector('[data-apple-role="updated-playlists"]');
@@ -2784,6 +2964,7 @@ function renderHomeSections(sections) {
 
     setupHomeFilters(sectionsToRender.map(entry => entry.section));
     scheduleHomeTrendingTrackMappingWarmup();
+    if (homeTrendingProvider === 'audiomack') primeAudiomackTrendingTrackMappings();
 }
 
 function renderPopularRadioSeeMoreCard() {
@@ -3202,8 +3383,11 @@ function buildHomePlaylistBadges(item, subtitleRaw) {
         return playlistFlags;
     }
 
+    // Audiomack cards stay consistent with every other platform's home rows:
+    // title + owner only, no track-count badge (other providers do not show one).
+    const isAudiomackItem = (item?.source || '').toString().toLowerCase() === 'audiomack';
     const statBadges = [
-        parsedPlaylistTracks === null ? null : { label: `${formatHomeStatNumber(parsedPlaylistTracks)} tracks` },
+        isAudiomackItem || parsedPlaylistTracks === null ? null : { label: `${formatHomeStatNumber(parsedPlaylistTracks)} tracks` },
         parsedPlaylistFans === null ? null : { label: `${formatHomeStatNumber(parsedPlaylistFans)} fans` }
     ].filter(Boolean);
     return [...statBadges, ...playlistFlags];
@@ -3404,6 +3588,12 @@ function buildHomeTrendingPlayAttributes(item, deezerTrackId, spotifyTrackUrl, p
     if (String(item.source || '').toLowerCase() === 'ytmusic' && /^[A-Za-z0-9_-]{11}$/.test(String(item.id || item.videoId || ''))) {
         playAttrs.push(`data-youtube-id="${escapeHtml(item.id || item.videoId)}"`, `data-cover="${escapeHtml(item.coverUrl || item.image || '')}"`);
     }
+    if (String(item.source || '').toLowerCase() === 'audiomack') {
+        const audiomackUrl = String(item.url || item.externalUrl || '').trim();
+        if (audiomackUrl) {
+            playAttrs.push(`data-audiomack-url="${escapeHtml(audiomackUrl)}"`, 'data-audiomack-source="true"');
+        }
+    }
 
     if (deezerTrackId) {
         playAttrs.push(`data-deezer-id="${escapeHtml(deezerTrackId)}"`);
@@ -3516,7 +3706,7 @@ function renderHomeTrendingSongItem(item) {
     const deezerTrackId = resolveHomeTrendingDeezerTrackId(item, itemSource, itemType);
     const previewUrl = (item.preview_url || item.previewUrl || item.preview || '').toString().trim();
     const spotifyTrackUrl = resolveHomeTrendingSpotifyTrackUrl(item, itemSource, itemType);
-    const canPlay = Boolean(deezerTrackId || spotifyTrackUrl || previewUrl || (itemSource === 'ytmusic' && /^[A-Za-z0-9_-]{11}$/.test(String(item.id || item.videoId || ''))));
+    const canPlay = Boolean(deezerTrackId || spotifyTrackUrl || previewUrl || (itemSource === 'ytmusic' && /^[A-Za-z0-9_-]{11}$/.test(String(item.id || item.videoId || ''))) || (itemSource === 'audiomack' && String(item.url || '').includes('audiomack.com/')));
     const coverMarkup = cover
         ? `<img src="${escapeHtml(cover)}" alt="${altText}" loading="lazy" decoding="async" />`
         : '<div class="home-top-song-item__placeholder"></div>';

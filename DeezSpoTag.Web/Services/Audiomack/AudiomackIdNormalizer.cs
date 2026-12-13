@@ -3,6 +3,9 @@ using System.Linq;
 
 namespace DeezSpoTag.Web.Services.Audiomack;
 
+/// <summary>A validated Audiomack content link (song, album, or playlist) with its canonical URL.</summary>
+public sealed record AudiomackLinkInfo(string Type, string ArtistSlug, string Slug, string CanonicalUrl);
+
 /// <summary>
 /// Normalizes user-supplied Audiomack artist identifiers. Accepts a bare slug
 /// ("alikiba") or an audiomack.com profile URL ("https://audiomack.com/alikiba")
@@ -119,6 +122,88 @@ public static class AudiomackIdNormalizer
         }
 
         canonicalPath = $"{artistSlug}/{songSlug}";
+        return true;
+    }
+
+    /// <summary>
+    /// First path segments that are Audiomack site sections, never artist
+    /// slugs. Used to keep two-segment site paths ("/playlists/...",
+    /// "/genre/rap") from being mistaken for legacy "/artist/slug" song URLs.
+    /// </summary>
+    private static readonly HashSet<string> ReservedFirstSegments = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "playlists", "playlist", "genre", "genres", "charts", "chart", "trending",
+        "trending-now", "search", "discover", "top", "artists", "artist", "song",
+        "songs", "album", "albums", "videos", "podcasts", "audiobooks", "login",
+        "signup", "register", "about", "support", "terms", "privacy", "oauth"
+    };
+
+    /// <summary>
+    /// Parses a pasted Audiomack content URL into its canonical identity.
+    /// Accepts the current shapes "/&lt;artist&gt;/song|album|playlist/&lt;slug&gt;"
+    /// and the legacy two-segment song shape "/&lt;artist&gt;/&lt;slug&gt;" (never when
+    /// the first segment is a site section). Artist profiles and browse pages
+    /// are not content links and are rejected.
+    /// </summary>
+    public static bool TryParseAudiomackUrl(string? url, out AudiomackLinkInfo link)
+    {
+        link = null!;
+        if (string.IsNullOrWhiteSpace(url)
+            || !Uri.TryCreate(url.Trim(), UriKind.Absolute, out var uri)
+            || !IsValidSongUri(uri))
+        {
+            return false;
+        }
+
+        var segments = uri.AbsolutePath.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        string type;
+        string rawArtist;
+        string rawSlug;
+        if (segments.Length == 3
+            && (segments[1].Equals("song", StringComparison.OrdinalIgnoreCase)
+                || segments[1].Equals("album", StringComparison.OrdinalIgnoreCase)
+                || segments[1].Equals("playlist", StringComparison.OrdinalIgnoreCase)))
+        {
+            type = segments[1].ToLowerInvariant();
+            rawArtist = segments[0];
+            rawSlug = segments[2];
+        }
+        else if (segments.Length == 2
+            && !ReservedFirstSegments.Contains(segments[0])
+            && !segments[1].Equals("song", StringComparison.OrdinalIgnoreCase)
+            && !segments[1].Equals("album", StringComparison.OrdinalIgnoreCase)
+            && !segments[1].Equals("playlist", StringComparison.OrdinalIgnoreCase))
+        {
+            type = "song";
+            rawArtist = segments[0];
+            rawSlug = segments[1];
+        }
+        else
+        {
+            return false;
+        }
+
+        var decodedArtist = Uri.UnescapeDataString(rawArtist);
+        var decodedSlug = Uri.UnescapeDataString(rawSlug);
+        if (decodedArtist.Contains('/') || decodedArtist.Contains('\\')
+            || decodedSlug.Contains('/') || decodedSlug.Contains('\\')
+            || ReservedFirstSegments.Contains(decodedArtist))
+        {
+            return false;
+        }
+
+        var artistSlug = Normalize(decodedArtist);
+        var slug = Normalize(decodedSlug);
+        if (artistSlug is null || slug is null)
+        {
+            return false;
+        }
+
+        link = new AudiomackLinkInfo(
+            type,
+            artistSlug,
+            slug,
+            $"https://audiomack.com/{artistSlug}/{type}/{slug}");
         return true;
     }
 

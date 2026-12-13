@@ -61,6 +61,13 @@ public static class ExternalLinkClassifier
         @"^https?:\/\/(?:www\.|m\.)?boomplay\.com\/.+",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
+    // Audiomack content links only: /<artist>/(song|album|playlist)/<slug>.
+    // Artist profiles and browse pages ("/playlists", "/genre/rap") stay
+    // Unknown so they are never mistaken for playable content links.
+    private static readonly Regex AudiomackRegex = CreateRegex(
+        @"^https?:\/\/(?:www\.)?audiomack\.com\/[\w\-]+\/(?:song|album|playlist)\/[\w\-]+(?:[\?#].*)?$",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
     public static ExternalLinkSource Classify(string? url)
     {
         if (string.IsNullOrWhiteSpace(url))
@@ -86,6 +93,7 @@ public static class ExternalLinkClassifier
         if (BandcampRegex.IsMatch(normalized)) return ExternalLinkSource.Bandcamp;
         if (PandoraRegex.IsMatch(normalized)) return ExternalLinkSource.Pandora;
         if (BoomplayRegex.IsMatch(normalized)) return ExternalLinkSource.Boomplay;
+        if (AudiomackRegex.IsMatch(normalized)) return ExternalLinkSource.Audiomack;
 
         return ExternalLinkSource.Unknown;
     }

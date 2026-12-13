@@ -1682,10 +1682,14 @@ public sealed class AudiomackPlatformTest
                     return new HttpResponseMessage(System.Net.HttpStatusCode.NotFound);
                 }
 
-                if (segments.Length >= 5 && segments[1].Equals("music", StringComparison.OrdinalIgnoreCase))
+                // Real Audiomack route: music/song/{artist}/{slug} (type segment
+                // before the artist). The previous music/{artist}/song/{slug}
+                // shape 404s at Audiomack's router.
+                if (segments.Length >= 5 && segments[1].Equals("music", StringComparison.OrdinalIgnoreCase)
+                    && segments[2].Equals("song", StringComparison.OrdinalIgnoreCase))
                 {
                     SongRequests++;
-                    var songKey = $"{segments[2]}/{segments[4]}";
+                    var songKey = $"{segments[3]}/{segments[4]}";
                     return _songs.TryGetValue(songKey, out var json)
                         ? Text(json, "application/json")
                         : new HttpResponseMessage(System.Net.HttpStatusCode.NotFound);

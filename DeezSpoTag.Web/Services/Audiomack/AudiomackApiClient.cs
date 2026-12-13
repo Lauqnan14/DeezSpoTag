@@ -73,6 +73,22 @@ public sealed record AudiomackSongCandidate(
     /// <summary>Alternate typed-tags container: (name, audiomack-declared type). Null unless the payload uses it.</summary>
     public IReadOnlyList<(string Name, string? Type)>? TypedTags { get; init; }
 
+    /// <summary>
+    /// Audiomack album slug from the structured <c>album_details</c> object, when
+    /// present. Many playlist/chart rows leave the flat <c>album</c> string blank
+    /// while still carrying the linked album here.
+    /// </summary>
+    public string? AlbumSlug { get; init; }
+
+    /// <summary>Album artist name from <c>album_details</c> (<c>artist</c>/<c>uploader_name</c>).</summary>
+    public string? AlbumArtist { get; init; }
+
+    /// <summary>Album artist slug from <c>album_details.uploader_url_slug</c>.</summary>
+    public string? AlbumArtistSlug { get; init; }
+
+    /// <summary>Album UPC from <c>album_details.upc</c>, when Audiomack carries one.</summary>
+    public string? AlbumUpc { get; init; }
+
     public bool HasIdentity => !string.IsNullOrWhiteSpace(Id) || !string.IsNullOrWhiteSpace(Url);
 
     /// <summary>
@@ -94,6 +110,35 @@ public sealed record AudiomackSongCandidate(
         }
 
         var artist = GetStringOrNull(element, "artist");
+
+        // Audiomack often leaves the flat `album` string blank on playlist/chart
+        // rows while still linking the song to its album via the structured
+        // `album_details` object (id/title/url_slug/uploader/upc). Read that
+        // object (or an object-valued `album`) so the album title and Audiomack
+        // album identity survive instead of rendering as Unknown downstream.
+        var albumObject = GetAlbumObjectOrNull(element);
+        var albumDetailsTitle = albumObject is { } albumElement
+            ? GetStringOrNull(albumElement, "title") ?? GetStringOrNull(albumElement, "name")
+            : null;
+        var albumDetailsId = albumObject is { } albumIdElement
+            ? GetNumberOrStringOrNull(albumIdElement, "id")
+            : null;
+        var albumDetailsSlug = albumObject is { } albumSlugElement
+            ? GetStringOrNull(albumSlugElement, "url_slug")
+            : null;
+        var albumDetailsArtist = albumObject is { } albumArtistElement
+            ? GetStringOrNull(albumArtistElement, "artist")
+                ?? GetStringOrNull(albumArtistElement, "uploader_name")
+                ?? GetNestedUploaderStringOrNull(albumArtistElement, "name")
+            : null;
+        var albumDetailsArtistSlug = albumObject is { } albumArtistSlugElement
+            ? GetStringOrNull(albumArtistSlugElement, "uploader_url_slug")
+                ?? GetNestedUploaderStringOrNull(albumArtistSlugElement, "url_slug")
+            : null;
+        var albumDetailsUpc = albumObject is { } albumUpcElement
+            ? GetStringOrNull(albumUpcElement, "upc")
+            : null;
+
         var uploaderName = null as string;
         var uploaderUrlSlug = null as string;
         var uploaderId = null as string;
@@ -114,9 +159,9 @@ public sealed record AudiomackSongCandidate(
             Id: id,
             Title: title,
             Artist: artist,
-            Album: GetStringOrNull(element, "album"),
+            Album: albumDetailsTitle ?? GetNameOrStringOrNull(element, "album"),
             Genre: GetNameOrStringOrNull(element, "genre") ?? uploaderGenre,
-            Mood: GetStringOrNull(element, "mood"),
+            Mood: GetStringOrNullAny(element, "mood", "Mood"),
             Isrc: GetStringOrNull(element, "isrc") ?? GetStringOrNull(element, "isrcCode"),
             Label: GetStringOrNull(element, "label") ?? uploaderLabel,
             DurationSeconds: GetIntOrNull(element, "duration") ?? GetIntOrNull(element, "duration_seconds"),
@@ -132,12 +177,19 @@ public sealed record AudiomackSongCandidate(
             UrlSlug: GetStringOrNull(element, "url_slug"),
             ArtistSlug: GetStringOrNull(element, "artist_slug") ?? uploaderUrlSlug,
             UploaderName: uploaderName,
-            AlbumId: GetStringOrNull(element, "album_id"))
+            AlbumId: GetNumberOrStringOrNull(element, "album_id") ?? albumDetailsId)
         {
-            Subgenres = GetStringArrayOrNull(element, "subgenres"),
-            Moods = GetStringArrayOrNull(element, "moods"),
-            UserTags = GetCommaSeparatedOrEmpty(element, "usertags"),
-            TagDisplay = GetCommaSeparatedOrEmpty(element, "tagdisplay"),
+            AlbumSlug = albumDetailsSlug,
+            AlbumArtist = albumDetailsArtist,
+            AlbumArtistSlug = albumDetailsArtistSlug,
+            AlbumUpc = albumDetailsUpc,
+            Subgenres = GetStringArrayOrNullAny(element, "subgenres", "subGenres"),
+            Moods = GetStringArrayOrNullAny(element, "moods", "Moods"),
+            // The signed API uses snake_case; the public page payload uses
+            // camelCase (displayTags/userTags). Accept both so page enrichment
+            // does not silently drop the only tag evidence a song carries.
+            UserTags = GetCommaSeparatedOrEmptyAny(element, "usertags", "userTags"),
+            TagDisplay = GetCommaSeparatedOrEmptyAny(element, "tagdisplay", "displayTags", "tagDisplay"),
             Artists = GetStringArrayOrNull(element, "artists"),
             Featuring = GetStringOrNull(element, "featuring"),
             ContentType = GetStringOrNull(element, "type"),
@@ -174,6 +226,31 @@ public sealed record AudiomackSongCandidate(
         }
 
         return output.Count > 0 ? output : null;
+    }
+
+    private static JsonElement? GetAlbumObjectOrNull(JsonElement element)
+    {
+        if (element.TryGetProperty("album_details", out var details) && details.ValueKind == JsonValueKind.Object)
+        {
+            return details;
+        }
+
+        if (element.TryGetProperty("album", out var album) && album.ValueKind == JsonValueKind.Object)
+        {
+            return album;
+        }
+
+        return null;
+    }
+
+    private static string? GetNestedUploaderStringOrNull(JsonElement element, string propertyName)
+    {
+        if (element.TryGetProperty("uploader", out var uploader) && uploader.ValueKind == JsonValueKind.Object)
+        {
+            return GetStringOrNull(uploader, propertyName);
+        }
+
+        return null;
     }
 
     private static IReadOnlyList<string> GetStringArrayOrNull(JsonElement element, string propertyName)
@@ -229,6 +306,48 @@ public sealed record AudiomackSongCandidate(
         }
 
         return GetHttpUrlOrNull(links, "self");
+    }
+
+    private static string? GetStringOrNullAny(JsonElement element, params string[] propertyNames)
+    {
+        foreach (var propertyName in propertyNames)
+        {
+            var value = GetStringOrNull(element, propertyName);
+            if (!string.IsNullOrWhiteSpace(value))
+            {
+                return value;
+            }
+        }
+
+        return null;
+    }
+
+    private static IReadOnlyList<string> GetStringArrayOrNullAny(JsonElement element, params string[] propertyNames)
+    {
+        foreach (var propertyName in propertyNames)
+        {
+            var values = GetStringArrayOrNull(element, propertyName);
+            if (values.Count > 0)
+            {
+                return values;
+            }
+        }
+
+        return Array.Empty<string>();
+    }
+
+    private static IReadOnlyList<string> GetCommaSeparatedOrEmptyAny(JsonElement element, params string[] propertyNames)
+    {
+        foreach (var propertyName in propertyNames)
+        {
+            var values = GetCommaSeparatedOrEmpty(element, propertyName);
+            if (values.Count > 0)
+            {
+                return values;
+            }
+        }
+
+        return Array.Empty<string>();
     }
 
     private static IReadOnlyList<string> GetCommaSeparatedOrEmpty(JsonElement element, string propertyName)
@@ -506,6 +625,505 @@ public sealed class AudiomackApiClient
         }
     }
 
+    /// <summary>
+    /// Top songs from Audiomack's weekly chart for one market, optionally
+    /// narrowed to a genre. The chart honors an uppercase ISO country code;
+    /// an unsupported code returns a global fallback payload whose total
+    /// count dwarfs any real chart (200), which <see cref="ParseChartSongsResponse"/>
+    /// rejects so callers never present global results as local ones.
+    /// </summary>
+    public async Task<IReadOnlyList<AudiomackSongCandidate>> GetChartSongsAsync(
+        string? genreSlug,
+        string countryCode,
+        int limit,
+        CancellationToken cancellationToken = default)
+    {
+        var path = string.IsNullOrWhiteSpace(genreSlug)
+            ? "chart/songs/weekly"
+            : $"{genreSlug.Trim().ToLowerInvariant()}/chart/songs/weekly";
+        var json = await GetSignedJsonAsync(path, new Dictionary<string, string>
+        {
+            ["country"] = countryCode,
+            ["limit"] = Math.Clamp(limit, 1, 50).ToString(System.Globalization.CultureInfo.InvariantCulture)
+        }, cancellationToken).ConfigureAwait(false);
+        return ParseChartSongsResponse(json, limit, out _);
+    }
+
+    /// <summary>Top playlists from Audiomack's weekly chart for one market, optionally narrowed to a genre.</summary>
+    public async Task<IReadOnlyList<AudiomackPlaylistCandidate>> GetChartPlaylistsAsync(
+        string? genreSlug,
+        string countryCode,
+        int limit,
+        CancellationToken cancellationToken = default)
+    {
+        var path = string.IsNullOrWhiteSpace(genreSlug)
+            ? "chart/playlists/weekly"
+            : $"{genreSlug.Trim().ToLowerInvariant()}/chart/playlists/weekly";
+        var json = await GetSignedJsonAsync(path, new Dictionary<string, string>
+        {
+            ["country"] = countryCode,
+            ["limit"] = Math.Clamp(limit, 1, 50).ToString(System.Globalization.CultureInfo.InvariantCulture)
+        }, cancellationToken).ConfigureAwait(false);
+        var playlists = ParsePlaylistSearchResponse(json, limit, out var totalCount);
+        // Same unsupported/invalid-country global fallback guard as songs.
+        return totalCount > UnsupportedChartCountThreshold
+            ? Array.Empty<AudiomackPlaylistCandidate>()
+            : playlists;
+    }
+
+    /// <summary>Reads the same market-specific browse hubs as audiomack.com/playlists.</summary>
+    public async Task<IReadOnlyList<AudiomackHubTile>> GetBrowseHubsAsync(
+        string countryCode, CancellationToken cancellationToken = default)
+    {
+        var json = await GetSignedJsonAsync("geo-hubs/list-hubs",
+            new Dictionary<string, string> { ["countryCode"] = countryCode }, cancellationToken).ConfigureAwait(false);
+        using var document = JsonDocument.Parse(json);
+        var data = document.RootElement.GetProperty("data");
+        if (!string.Equals(data.GetProperty("country").GetString(), countryCode, StringComparison.OrdinalIgnoreCase))
+        {
+            return Array.Empty<AudiomackHubTile>();
+        }
+        return data.GetProperty("hubs").EnumerateArray()
+            .Where(hub => !hub.TryGetProperty("enabled", out var enabled) || enabled.ValueKind != JsonValueKind.False)
+            .Select(hub => new AudiomackHubTile(
+                hub.GetProperty("id").ToString(),
+                GetCollectionString(hub, "display_title") ?? string.Empty,
+                GetCollectionString(hub, "tag") ?? string.Empty,
+                GetCollectionHttpUrl(hub, "image_url") ?? string.Empty))
+            .Where(hub => hub.Id.Length > 0 && hub.Title.Length > 0)
+            .ToArray();
+    }
+
+    /// <summary>Hub collections retain Audiomack's own ordering and item types.</summary>
+    public async Task<AudiomackHub?> GetBrowseHubAsync(string hubId, CancellationToken cancellationToken = default)
+    {
+        var json = await GetSignedJsonAsync("geo-hubs/get-hub",
+            new Dictionary<string, string> { ["hubId"] = hubId }, cancellationToken).ConfigureAwait(false);
+        using var document = JsonDocument.Parse(json);
+        if (!document.RootElement.TryGetProperty("data", out var data)
+            || !data.TryGetProperty("hub", out var hub) || hub.ValueKind != JsonValueKind.Object)
+        {
+            return null;
+        }
+        var collections = hub.GetProperty("collections").EnumerateArray()
+            .Select(collection => new AudiomackHubCollection(
+                GetCollectionString(collection, "display_title") ?? string.Empty,
+                GetCollectionString(collection, "type") ?? string.Empty,
+                collection.GetProperty("items").EnumerateArray()
+                    .Select(ParseHubItem).Where(item => item is not null).Cast<AudiomackHubItem>().ToArray()))
+            .Where(collection => collection.Items.Count > 0)
+            .ToArray();
+        return new AudiomackHub(GetCollectionString(hub, "display_title") ?? string.Empty, collections);
+    }
+
+    private static AudiomackHubItem? ParseHubItem(JsonElement item)
+    {
+        var type = GetCollectionString(item, "type") ?? string.Empty;
+        if (type is not ("song" or "album" or "playlist"))
+        {
+            return null;
+        }
+        var id = item.TryGetProperty("id", out var value) ? value.ToString() : string.Empty;
+        var title = GetCollectionString(item, "title") ?? string.Empty;
+        if (id.Length == 0 || title.Length == 0)
+        {
+            return null;
+        }
+        var owner = type == "playlist" ? "artist" : "uploader";
+        var artist = item.TryGetProperty(owner, out var artistElement) && artistElement.ValueKind == JsonValueKind.Object
+            ? GetCollectionString(artistElement, "name") ?? string.Empty
+            : GetCollectionString(item, "artist") ?? string.Empty;
+        var artistSlug = item.TryGetProperty(owner, out artistElement) && artistElement.ValueKind == JsonValueKind.Object
+            ? GetCollectionString(artistElement, "url_slug") : null;
+        var slug = GetCollectionString(item, "url_slug");
+        var url = artistSlug is not null && slug is not null
+            ? $"https://audiomack.com/{Uri.EscapeDataString(artistSlug)}/{type}/{Uri.EscapeDataString(slug)}"
+            : string.Empty;
+        string? albumTitle = null;
+        if (item.TryGetProperty("album_details", out var albumDetails) && albumDetails.ValueKind == JsonValueKind.Object)
+        {
+            albumTitle = GetCollectionString(albumDetails, "title") ?? GetCollectionString(albumDetails, "name");
+        }
+        albumTitle ??= item.TryGetProperty("album", out var albumValue) && albumValue.ValueKind == JsonValueKind.Object
+            ? GetCollectionString(albumValue, "title") ?? GetCollectionString(albumValue, "name")
+            : GetCollectionString(item, "album");
+        int? durationMs = null;
+        if (item.TryGetProperty("duration", out var durationValue))
+        {
+            var seconds = durationValue.ValueKind == JsonValueKind.Number && durationValue.TryGetInt32(out var n)
+                ? n
+                : int.TryParse(durationValue.GetString(), out var s) ? s : 0;
+            durationMs = seconds > 0 ? seconds * 1000 : null;
+        }
+        return new AudiomackHubItem(id, title, type == "song" ? "track" : type,
+            artist, GetCollectionHttpUrl(item, "image_base") ?? GetCollectionHttpUrl(item, "image") ?? string.Empty, url)
+        {
+            AlbumTitle = albumTitle,
+            Isrc = GetCollectionString(item, "isrc"),
+            DurationMs = durationMs
+        };
+    }
+
+    /// <summary>Fetches a playlist with its ordered tracks by artist/playlist slugs.</summary>
+    public async Task<AudiomackCollectionDetails?> GetPlaylistDetailsAsync(
+        string artistSlug,
+        string playlistSlug,
+        CancellationToken cancellationToken = default)
+    {
+        var json = await GetSignedJsonAsync(
+            $"playlist/{Uri.EscapeDataString(artistSlug)}/{Uri.EscapeDataString(playlistSlug)}",
+            new Dictionary<string, string>(),
+            cancellationToken).ConfigureAwait(false);
+        return ParseCollectionDetailsResponse(json, "playlist");
+    }
+
+    /// <summary>Fetches a playlist with its ordered tracks by numeric id.</summary>
+    public async Task<AudiomackCollectionDetails?> GetPlaylistByIdAsync(
+        string playlistId,
+        CancellationToken cancellationToken = default)
+    {
+        var json = await GetSignedJsonAsync(
+            $"playlist/{Uri.EscapeDataString(playlistId)}",
+            new Dictionary<string, string>(),
+            cancellationToken).ConfigureAwait(false);
+        return ParseCollectionDetailsResponse(json, "playlist");
+    }
+
+    /// <summary>Fetches an album with its ordered tracks by artist/album slugs.</summary>
+    public async Task<AudiomackCollectionDetails?> GetAlbumDetailsAsync(
+        string artistSlug,
+        string albumSlug,
+        CancellationToken cancellationToken = default)
+    {
+        var json = await GetSignedJsonAsync(
+            $"music/album/{Uri.EscapeDataString(artistSlug)}/{Uri.EscapeDataString(albumSlug)}",
+            new Dictionary<string, string>(),
+            cancellationToken).ConfigureAwait(false);
+        return ParseCollectionDetailsResponse(json, "album");
+    }
+
+    /// <summary>Fetches an album with its ordered tracks by numeric id.</summary>
+    public async Task<AudiomackCollectionDetails?> GetAlbumByIdAsync(
+        string albumId,
+        CancellationToken cancellationToken = default)
+    {
+        var json = await GetSignedJsonAsync(
+            $"music/{Uri.EscapeDataString(albumId)}",
+            new Dictionary<string, string>(),
+            cancellationToken).ConfigureAwait(false);
+        var details = ParseCollectionDetailsResponse(json, "album");
+        return details is not null && details.Type.Equals("album", StringComparison.OrdinalIgnoreCase)
+            ? details
+            : null;
+    }
+
+    /// <summary>Fetches a song by numeric id (the single-track form of the music endpoint).</summary>
+    public async Task<AudiomackSongCandidate?> GetSongByIdAsync(
+        string songId,
+        CancellationToken cancellationToken = default)
+    {
+        var json = await GetSignedJsonAsync(
+            $"music/{Uri.EscapeDataString(songId)}",
+            new Dictionary<string, string>(),
+            cancellationToken).ConfigureAwait(false);
+        var song = ParseSongResponse(json);
+        return song is not null
+            && (song.ContentType is null || song.ContentType.Equals("song", StringComparison.OrdinalIgnoreCase))
+            ? song
+            : null;
+    }
+
+    /// <summary>
+    /// Chart totals are a few hundred entries; Audiomack answers an
+    /// unsupported or malformed country with a global payload counting every
+    /// song on the platform. Anything above this bound is that fallback.
+    /// </summary>
+    private const int UnsupportedChartCountThreshold = 10000;
+
+    internal static IReadOnlyList<AudiomackSongCandidate> ParseChartSongsResponse(
+        string? json,
+        int limit,
+        out long? totalCount)
+    {
+        totalCount = TryReadChartCount(json);
+        if (totalCount > UnsupportedChartCountThreshold)
+        {
+            return Array.Empty<AudiomackSongCandidate>();
+        }
+
+        return ParseSongSearchResponse(json, limit)
+            .Where(song => song.ContentType is null
+                || song.ContentType.Equals("song", StringComparison.OrdinalIgnoreCase))
+            .ToArray();
+    }
+
+    internal static IReadOnlyList<AudiomackPlaylistCandidate> ParsePlaylistSearchResponse(
+        string? json,
+        int limit,
+        out long? totalCount)
+    {
+        totalCount = TryReadChartCount(json);
+        var playlists = new List<AudiomackPlaylistCandidate>();
+        if (string.IsNullOrWhiteSpace(json) || limit <= 0)
+        {
+            return playlists;
+        }
+
+        try
+        {
+            using var document = JsonDocument.Parse(json);
+            var root = document.RootElement;
+            if (root.ValueKind != JsonValueKind.Object
+                || !root.TryGetProperty("results", out var results)
+                || results.ValueKind != JsonValueKind.Array)
+            {
+                return playlists;
+            }
+
+            foreach (var item in results.EnumerateArray())
+            {
+                if (playlists.Count >= limit)
+                {
+                    break;
+                }
+
+                var candidate = AudiomackPlaylistCandidate.FromJson(item);
+                if (candidate != null)
+                {
+                    playlists.Add(candidate);
+                }
+            }
+        }
+        catch (JsonException)
+        {
+            return Array.Empty<AudiomackPlaylistCandidate>();
+        }
+
+        return playlists;
+    }
+
+    internal static AudiomackCollectionDetails? ParseCollectionDetailsResponse(string? json, string expectedType)
+    {
+        if (string.IsNullOrWhiteSpace(json))
+        {
+            return null;
+        }
+
+        try
+        {
+            using var document = JsonDocument.Parse(json);
+            var root = document.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
+            {
+                return null;
+            }
+
+            if (root.TryGetProperty("results", out var results) && results.ValueKind == JsonValueKind.Object)
+            {
+                root = results;
+            }
+            else if (root.TryGetProperty("data", out var data) && data.ValueKind == JsonValueKind.Object)
+            {
+                root = data;
+            }
+
+            var type = GetCollectionString(root, "type") ?? expectedType;
+            var slug = GetCollectionString(root, "url_slug");
+            string? artistName = null;
+            string? artistSlug = null;
+            foreach (var ownerProperty in new[] { "artist", "uploader" })
+            {
+                if (!root.TryGetProperty(ownerProperty, out var owner))
+                {
+                    continue;
+                }
+
+                if (owner.ValueKind == JsonValueKind.Object)
+                {
+                    artistName ??= GetCollectionString(owner, "name");
+                    artistSlug ??= GetCollectionString(owner, "url_slug");
+                }
+                else if (owner.ValueKind == JsonValueKind.String)
+                {
+                    artistName ??= GetCollectionString(root, ownerProperty);
+                }
+            }
+
+            var tracks = new List<AudiomackSongCandidate>();
+            if (root.TryGetProperty("tracks", out var tracksElement) && tracksElement.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var item in tracksElement.EnumerateArray())
+                {
+                    var track = AudiomackSongCandidate.FromJson(item);
+                    if (track != null)
+                    {
+                        tracks.Add(track);
+                    }
+                }
+            }
+
+            if (tracks.Count == 0 && type.Equals("song", StringComparison.OrdinalIgnoreCase))
+            {
+                var song = AudiomackSongCandidate.FromJson(root);
+                if (song != null)
+                {
+                    tracks.Add(song);
+                }
+            }
+
+            var url = GetCollectionHttpUrl(root, "url");
+            if (url is null
+                && root.TryGetProperty("links", out var links)
+                && links.ValueKind == JsonValueKind.Object)
+            {
+                url = GetCollectionHttpUrl(links, "self");
+            }
+
+            return new AudiomackCollectionDetails(
+                Type: type.ToLowerInvariant(),
+                Id: root.TryGetProperty("id", out var idElement)
+                    ? idElement.ValueKind == JsonValueKind.Number ? idElement.GetRawText() : GetCollectionString(root, "id")
+                    : null,
+                Title: GetCollectionString(root, "title") ?? GetCollectionString(root, "name"),
+                ArtistName: artistName,
+                ArtistSlug: artistSlug,
+                Slug: slug,
+                Genre: GetCollectionString(root, "genre"),
+                Image: GetCollectionHttpUrl(root, "image") ?? GetCollectionHttpUrl(root, "artwork"),
+                Url: url,
+                Tracks: tracks);
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>Canonical audiomack.com song URL for a candidate, from its own URL or artist/song slugs.</summary>
+    internal static string? BuildCanonicalSongUrl(AudiomackSongCandidate candidate)
+    {
+        if (candidate is null)
+        {
+            return null;
+        }
+
+        if (!string.IsNullOrWhiteSpace(candidate.Url)
+            && AudiomackIdNormalizer.TryParseAudiomackUrl(candidate.Url, out var link)
+            && link.Type.Equals("song", StringComparison.Ordinal))
+        {
+            return link.CanonicalUrl;
+        }
+
+        var artistSlug = AudiomackIdNormalizer.Normalize(candidate.ArtistSlug);
+        var songSlug = AudiomackIdNormalizer.Normalize(candidate.UrlSlug);
+        return artistSlug is { Length: > 0 } && songSlug is { Length: > 0 }
+            ? $"https://audiomack.com/{artistSlug}/song/{songSlug}"
+            : null;
+    }
+
+    private static long? TryReadChartCount(string? json)
+    {
+        if (string.IsNullOrWhiteSpace(json))
+        {
+            return null;
+        }
+
+        try
+        {
+            using var document = JsonDocument.Parse(json);
+            var root = document.RootElement;
+            if (root.ValueKind == JsonValueKind.Object
+                && root.TryGetProperty("count", out var count)
+                && count.ValueKind == JsonValueKind.Number
+                && count.TryGetInt64(out var total))
+            {
+                return total;
+            }
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+
+        return null;
+    }
+
+    private static string? GetCollectionString(JsonElement element, string propertyName)
+        => element.TryGetProperty(propertyName, out var value) && value.ValueKind == JsonValueKind.String
+            ? string.IsNullOrWhiteSpace(value.GetString()) ? null : value.GetString()!.Trim()
+            : null;
+
+    private static string? GetCollectionHttpUrl(JsonElement element, string propertyName)
+    {
+        var url = GetCollectionString(element, propertyName);
+        return url is not null && (url.StartsWith("http://", StringComparison.OrdinalIgnoreCase)
+            || url.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+            ? url
+            : null;
+    }
+
+    private async Task<string> GetSignedJsonAsync(
+        string endpointPath,
+        IReadOnlyDictionary<string, string> queryParameters,
+        CancellationToken cancellationToken)
+    {
+        for (var attempt = 0; attempt < 2; attempt++)
+        {
+            var credentials = await _credentialsProvider.GetAsync(cancellationToken).ConfigureAwait(false);
+            var (statusCode, body) = await GetSignedJsonOnceAsync(
+                credentials, endpointPath, queryParameters, cancellationToken).ConfigureAwait(false);
+            if (statusCode == System.Net.HttpStatusCode.Unauthorized)
+            {
+                if (attempt == 0)
+                {
+                    _credentialsProvider.Invalidate();
+                    continue;
+                }
+
+                throw new HttpRequestException(
+                    "Audiomack rejected the web-player credentials.",
+                    null,
+                    System.Net.HttpStatusCode.Unauthorized);
+            }
+
+            if ((int)statusCode < 200 || (int)statusCode >= 300)
+            {
+                throw new HttpRequestException(
+                    $"Audiomack request failed for {endpointPath}.",
+                    null,
+                    statusCode);
+            }
+
+            return body ?? string.Empty;
+        }
+
+        throw new HttpRequestException(
+            "Audiomack rejected the web-player credentials.",
+            null,
+            System.Net.HttpStatusCode.Unauthorized);
+    }
+
+    private async Task<(System.Net.HttpStatusCode StatusCode, string? Body)> GetSignedJsonOnceAsync(
+        AudiomackWebCredentials credentials,
+        string endpointPath,
+        IReadOnlyDictionary<string, string> queryParameters,
+        CancellationToken cancellationToken)
+    {
+        using var httpClient = _httpClientFactory.CreateClient();
+        httpClient.DefaultRequestHeaders.UserAgent.ParseAdd(UserAgent);
+        httpClient.DefaultRequestHeaders.Accept.ParseAdd("application/json");
+
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeoutCts.CancelAfter(RequestTimeout);
+
+        var url = BuildSignedUrl(credentials, endpointPath, queryParameters);
+        using var response = await httpClient.GetAsync(url, timeoutCts.Token).ConfigureAwait(false);
+        var body = response.IsSuccessStatusCode
+            ? await response.Content.ReadAsStringAsync(timeoutCts.Token).ConfigureAwait(false)
+            : null;
+        return (response.StatusCode, body);
+    }
+
     private async Task<AudiomackSongCandidate?> GetSongOnceAsync(
         AudiomackWebCredentials credentials,
         string artistSlug,
@@ -520,7 +1138,9 @@ public sealed class AudiomackApiClient
         using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeoutCts.CancelAfter(RequestTimeout);
 
-        var url = BuildSignedUrl(credentials, $"music/{Uri.EscapeDataString(artistSlug)}/song/{Uri.EscapeDataString(songSlug)}", new Dictionary<string, string>());
+        // Audiomack's route is music/song/{artist}/{slug} (type segment before
+        // the artist); music/{artist}/song/{slug} 404s at the Zend router.
+        var url = BuildSignedUrl(credentials, $"music/song/{Uri.EscapeDataString(artistSlug)}/{Uri.EscapeDataString(songSlug)}", new Dictionary<string, string>());
         using var response = await httpClient.GetAsync(url, timeoutCts.Token).ConfigureAwait(false);
         if (response.StatusCode == System.Net.HttpStatusCode.Unauthorized)
         {
@@ -780,7 +1400,11 @@ public sealed class AudiomackApiClient
 
         var query = string.Join("&", queryParameters.Select(p => $"{Encode(p.Key)}={Encode(p.Value)}"));
         var oauth = string.Join("&", oauthParameters.Select(p => $"{Encode(p.Key)}={Encode(p.Value)}"));
-        return $"{baseUrl}?{query}&{oauth}";
+        // Never emit "?&" for parameter-less endpoints (song/playlist/album
+        // lookups): Audiomack's verifier folds the empty parameter into the
+        // signature base and rejects otherwise-valid requests (error 1003).
+        var queryString = string.Join("&", new[] { query, oauth }.Where(part => part.Length > 0));
+        return $"{baseUrl}?{queryString}";
     }
 
     // RFC 3986 percent-encoding (Uri.EscapeDataString matches the unreserved set OAuth 1.0a requires).

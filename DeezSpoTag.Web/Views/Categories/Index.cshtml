@@ -150,6 +150,9 @@
         <button class="nav-link" id="categories-apple-tab" data-bs-toggle="tab" data-bs-target="#categories-apple" type="button" role="tab">Apple Music</button>
     </li>
 <li class="nav-item"><button class="nav-link" id="categories-youtube-tab" data-bs-toggle="tab" data-bs-target="#categories-youtube" type="button" role="tab">YouTube Music</button></li>
+    <li class="nav-item">
+        <button class="nav-link" id="categories-audiomack-tab" data-bs-toggle="tab" data-bs-target="#categories-audiomack" type="button" role="tab">Audiomack</button>
+    </li>
 </ul>
 
 <div class="tab-content categories-panels" id="categoriesTabsContent">
@@ -171,6 +174,11 @@
         <div id="apple-categories" class="categories-sections"></div>
     </div>
     <div class="tab-pane fade" id="categories-youtube" role="tabpanel"><button id="youtube-back" class="action-btn action-btn-sm mb-3" type="button" onclick="loadYouTubeCategories()" hidden>Back to categories</button><div id="youtube-status">Loading YouTube Music...</div><div id="youtube-categories" class="categories-sections"></div></div>
+    <div class="tab-pane fade" id="categories-audiomack" role="tabpanel">
+        <button id="audiomack-back" class="action-btn action-btn-sm mb-3" type="button" onclick="loadAudiomackCategories()" hidden>Back to categories</button>
+        <div id="audiomack-status" class="spotify-home-greeting">Loading Audiomack categories...</div>
+        <div id="audiomack-categories" class="categories-sections"></div>
+    </div>
 </div>
 
 @section Scripts {
@@ -211,7 +219,7 @@ function renderCategoryCard(item) {
     const linked = item.image_linked_item || item.imageLinkedItem || {};
     const imageType = linked?.type || linked?.TYPE || item.picture_type || item.pictureType || item.imageType || 'playlist';
     const imageHash = linked?.md5 || linked?.MD5 || item.md5_image || item.md5 || item.imageHash || item.cover?.md5 || item.cover?.MD5 || item.background_image?.md5;
-    const image = source === 'spotify' || source === 'apple' || source === 'ytmusic'
+    const image = source === 'spotify' || source === 'apple' || source === 'ytmusic' || source === 'audiomack'
         ? (item.coverUrl || item.imageUrl || item.image || item.picture || item.artwork || '')
         : (item.image?.thumbUrl
             || item.image?.thumb
@@ -225,13 +233,15 @@ function renderCategoryCard(item) {
             || buildDeezerImageUrlWithSize(imageHash, imageType, 250, 80)
             || buildDeezerImageUrl(imageHash, imageType)
             || '');
-    const click = source === 'ytmusic'
+    const click = source === 'audiomack'
+        ? buildAudiomackBrowseClick(item)
+        : source === 'ytmusic'
         ? HomeViewHelpers.buildYouTubeBrowseClick(item)
         : source === 'apple'
         ? HomeViewHelpers.buildAppleBrowseClick(item)
         : source === 'spotify' ? buildSpotifyBrowseClick(item) : buildHomeClick(item);
     const artStyle = image ? `style="background-image: url('${image}');"` : '';
-    const platformIcon = source === 'apple' ? 'apple' : source === 'spotify' ? 'spotify' : 'deezer';
+    const platformIcon = source === 'apple' ? 'apple' : source === 'spotify' ? 'spotify' : source === 'audiomack' ? 'audiomack' : 'deezer';
     const subtitleCandidate = (item.subtitle
         || item.artist
         || item.artists
@@ -240,7 +250,7 @@ function renderCategoryCard(item) {
         || '')
         .toString()
         .trim();
-    const subtitle = /^(spotify|deezer)$/i.test(subtitleCandidate)
+    const subtitle = /^(spotify|deezer|apple music|youtube music|audiomack)$/i.test(subtitleCandidate)
         ? ''
         : escapeHtml(subtitleCandidate);
     return `
@@ -253,6 +263,27 @@ function renderCategoryCard(item) {
             <div class="top-genres-art" ${artStyle}></div>
         </div>
     `;
+}
+
+function buildAudiomackBrowseClick(item) {
+    const type = (item.type || '').toString().toLowerCase();
+    const id = encodeURIComponent(item.id || '');
+    const externalUrl = encodeURIComponent(item.url || item.externalUrl || '');
+    const urlSuffix = externalUrl ? `&externalUrl=${externalUrl}` : '';
+    if (type === 'browse-hub') {
+        return `openAudiomackHub('${id}')`;
+    }
+    if (type === 'browse-category') {
+        const genre = String(item.target || item.genre || item.id || '').toLowerCase().replace(/[^a-z-]/g, '');
+        return `openAudiomackGenre('${genre}')`;
+    }
+    if (type === 'track' || type === 'song') {
+        return `window.location.href='/Tracklist?id=${id}&type=track&source=audiomack${urlSuffix}'`;
+    }
+    if (type === 'album') {
+        return `window.location.href='/Tracklist?id=${id}&type=album&source=audiomack${urlSuffix}'`;
+    }
+    return `window.location.href='/Tracklist?id=${id}&type=playlist&source=audiomack${urlSuffix}'`;
 }
 
 function buildSpotifyBrowseClick(item) {
@@ -496,6 +527,68 @@ async function loadYouTubeCategoryPage(url, root) {
     }
 }
 
+let audiomackCategoryRequest = 0;
+const audiomackCategoryPages = new Map();
+function getAudiomackTimeZone() {
+    return Intl.DateTimeFormat?.().resolvedOptions?.().timeZone || 'America/New_York';
+}
+async function loadAudiomackCategories() { await loadAudiomackCategoryPage('/api/audiomack/browse/categories', true); }
+async function openAudiomackHub(id) {
+    await loadAudiomackCategoryPage(`/api/audiomack/browse/hub?id=${encodeURIComponent(id || '')}`, false);
+}
+async function openAudiomackGenre(genre) {
+    await loadAudiomackCategoryPage(`/api/audiomack/browse/genre?genre=${encodeURIComponent(genre || '')}`, false);
+}
+async function loadAudiomackCategoryPage(url, root) {
+    const request = ++audiomackCategoryRequest;
+    const separator = url.includes('?') ? '&' : '?';
+    const requestUrl = `${url}${separator}timeZone=${encodeURIComponent(getAudiomackTimeZone())}`;
+    const status = document.getElementById('audiomack-status');
+    const container = document.getElementById('audiomack-categories');
+    status.textContent = 'Loading Audiomack...';
+    try {
+        const cached = audiomackCategoryPages.get(requestUrl);
+        let data;
+        if (cached && Date.now() - cached.loadedAt < 5 * 60 * 1000) data = cached.data;
+        else {
+            const response = await fetch(requestUrl);
+            data = await response.json();
+            if (!response.ok || !data.success) throw new Error(data.error || 'Audiomack categories unavailable');
+            audiomackCategoryPages.set(requestUrl, { data, loadedAt: Date.now() });
+        }
+        if (request !== audiomackCategoryRequest) return;
+        document.getElementById('audiomack-back').hidden = root;
+        const sections = root
+            ? [{ title: 'Browse', items: data.categories || [] }]
+            : data.sections || [];
+        const visible = sections.filter(section => Array.isArray(section.items) && section.items.length);
+        container.innerHTML = visible.map(section => {
+            // Playlist/album sections use the homepage row sizing (.home-row:
+            // fixed --art-card-size columns) instead of the stretched
+            // 5-column categories grid, so card sizes match Home exactly.
+            const isAudiomackCollectionSection = (section.items || []).some(item => {
+                const t = (item.type || '').toString().toLowerCase();
+                return t === 'playlist' || t === 'album';
+            });
+            return `<div class="home-section">
+            <div class="home-section-title">${escapeHtml(section.title || '')}</div>
+            <div class="${isAudiomackCollectionSection ? 'home-row' : 'top-genres-grid'}">${section.items.map(item => {
+                const audiomackType = (item.type || '').toString().toLowerCase();
+                if (audiomackType === 'track' || audiomackType === 'song') return HomeViewHelpers.renderAudiomackBrowseItem(item);
+                if (audiomackType === 'playlist' || audiomackType === 'album') return HomeViewHelpers.renderAudiomackCollectionCard(item);
+                return renderCategoryCard(item);
+            }).join('')}</div>
+        </div>`;
+        }).join('') || '<div class="empty-section">No Audiomack content available</div>';
+        const market = data.country ? `Audiomack · ${data.country}` : 'Audiomack';
+        status.textContent = visible.length ? market : 'No Audiomack content available';
+    } catch (error) {
+        if (request !== audiomackCategoryRequest) return;
+        status.textContent = error.message || 'Audiomack categories unavailable';
+        if (!container.innerHTML) container.innerHTML = '<div class="empty-section">Audiomack categories unavailable</div>';
+    }
+}
+
 document.addEventListener('DOMContentLoaded', () => {
     loadDeezerCategories();
     loadSpotifyCategories();
@@ -510,6 +603,12 @@ document.addEventListener('DOMContentLoaded', () => {
         if (youtubeParams.get('id')) openYouTubeCategory(encodeURIComponent(youtubeParams.get('id')), encodeURIComponent(youtubeParams.get('parameters') || ''));
         else loadYouTubeCategories();
     } else loadYouTubeCategories();
+    if (youtubeParams.get('provider') === 'audiomack') {
+        globalThis.bootstrap?.Tab.getOrCreateInstance(document.getElementById('categories-audiomack-tab')).show();
+        if (youtubeParams.get('id')) openAudiomackHub(youtubeParams.get('id'));
+        else if (youtubeParams.get('genre')) openAudiomackGenre(youtubeParams.get('genre'));
+        else loadAudiomackCategories();
+    } else loadAudiomackCategories();
 });
 </script>
 }

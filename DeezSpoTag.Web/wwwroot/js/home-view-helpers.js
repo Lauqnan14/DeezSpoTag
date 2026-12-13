@@ -129,9 +129,9 @@
             } catch { /* Invalid catalogue artwork is omitted. */ }
         }
         const artStyle = safeImage ? "style=\"background-image: url('" + escapeHtml(safeImage) + "');\"" : '';
-        const platformIcon = source === 'ytmusic' ? '/images/icons/youtube-music.png' : `/images/availability/${source === 'spotify' || source === 'apple' ? source : 'deezer'}.svg`;
+        const platformIcon = source === 'ytmusic' ? '/images/icons/youtube-music.png' : source === 'audiomack' ? '/images/availability/audiomack.svg' : `/images/availability/${source === 'spotify' || source === 'apple' ? source : 'deezer'}.svg`;
         const subtitleCandidate = (item.subtitle || item.artist || item.artists || item.owner || item.ownerName || '').toString().trim();
-        const subtitle = /^(spotify|deezer|apple music|youtube music)$/i.test(subtitleCandidate) ? '' : escapeHtml(subtitleCandidate);
+        const subtitle = /^(spotify|deezer|apple music|youtube music|audiomack)$/i.test(subtitleCandidate) ? '' : escapeHtml(subtitleCandidate);
         return "\n        <div class=\"top-genres-card top-genres-card--thumb\" onclick=\"" + escapeHtml(click) + "\" style=\"position: relative;\">\n            <div class=\"top-genres-platform\" style=\"--platform-icon: url('" + platformIcon + "');\"></div>\n            <div class=\"top-genres-content\">\n                <div class=\"top-genres-title\">" + title + "</div>\n                " + (subtitle ? "<div class=\"top-genres-subtitle\">" + subtitle + "</div>" : '') + "\n            </div>\n            <div class=\"top-genres-art\" " + artStyle + "></div>\n        </div>\n    ";
     }
 
@@ -225,6 +225,104 @@
         });
     }
 
+    // Audiomack tracks render with the track design (same .home-top-song-item
+    // markup as Apple browse tracks); Audiomack playlists/albums/hubs keep the
+    // collection-card design via renderCategoryCard/renderTopGenresItem.
+    function renderAudiomackBrowseItem(item) {
+        const title = escapeHtml(item.title || item.name || '');
+        const subtitle = escapeHtml(item.artist || item.subtitle || item.albumName || item.album || '');
+        const image = appleAttribute(item.coverUrl || item.image || '');
+        const click = appleAttribute(buildAudiomackHomeClick(item));
+        const audiomackUrl = String(item.url || item.externalUrl || '').trim();
+        const canPlay = !!(audiomackUrl || item.isrc || item.title);
+        const playData = `data-audiomack-url="${appleAttribute(audiomackUrl)}" data-track-title="${appleAttribute(item.title || item.name)}" data-track-artist="${appleAttribute(item.artist || item.subtitle)}" data-track-album="${appleAttribute(item.albumName || item.album)}" data-track-isrc="${appleAttribute(item.isrc)}" data-track-duration-ms="${appleAttribute(item.durationMs)}" data-cover="${image}"`;
+        return `<div class="home-top-song-item" onclick="${escapeHtml(click)}">
+            <div class="home-top-song-item__thumb"${canPlay ? ` onclick="event.preventDefault(); event.stopPropagation(); HomeViewHelpers.playAudiomackBrowsePreview(this.querySelector('.home-top-song-item__play'))"` : ''}><img src="${image}" alt="${appleAttribute(item.title)}" loading="lazy" />
+                ${canPlay ? `<button class="home-top-song-item__play" type="button" aria-label="Play preview" data-home-trending-track="true" ${playData} onclick="event.stopPropagation(); HomeViewHelpers.playAudiomackBrowsePreview(this)">
+                <span class="playback-glyph" aria-hidden="true"><svg class="playback-icon playback-icon--play" viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg><svg class="playback-icon playback-icon--pause" viewBox="0 0 24 24"><path d="M7 5h4v14H7zM13 5h4v14h-4z"/></svg></span></button>` : ''}
+            </div><div class="home-top-song-item__info"><div class="home-top-song-item__title">${title}</div>${subtitle ? `<div class="home-top-song-item__album">${subtitle}</div>` : ''}</div>
+        </div>`;
+    }
+
+    // Audiomack playlists/albums use the home-page playlist-card design
+    // (renderHomeDefaultCard markup), not the browse collection thumb card.
+    function renderAudiomackCollectionCard(item) {
+        const title = escapeHtml(item.title || item.name || '');
+        const subtitleRaw = (item.subtitle || item.artist || '').toString().trim();
+        const subtitle = /^(audiomack)$/i.test(subtitleRaw) ? '' : escapeHtml(subtitleRaw);
+        const image = appleAttribute(item.coverUrl || item.image || '');
+        const click = escapeHtml(buildAudiomackHomeClick(item));
+        const itemType = (item.type || '').toString().toLowerCase();
+        const cardClass = `playlist-card${itemType === 'playlist' ? ' playlist-card--playlist' : ''}`;
+        const imageStyle = image ? ` style="background-image: url('${image}'); background-size: cover; background-position: center;"` : '';
+        const fallbackIcon = image ? '' : (itemType === 'album' ? '💿' : '🎵');
+        return `<div class="${cardClass}" onclick="${click}">
+            <div class="playlist-image"${imageStyle}>${fallbackIcon}</div>
+            <div class="playlist-title"><span class="home-marquee">${title}</span></div>
+            ${subtitle ? `<div class="playlist-meta"><span class="home-marquee">${subtitle}</span></div>` : ''}
+        </div>`;
+    }
+
+    async function playAudiomackBrowsePreview(button) {
+        if (!button || button.disabled) return;
+        if (!global.DeezerUnifiedPlayback?.play) return;
+        const resolveDeezerId = async () => {
+            const existing = String(button.dataset.deezerId || '').trim();
+            if (/^\d+$/.test(existing)) return existing;
+            const qs = new URLSearchParams();
+            if (button.dataset.audiomackUrl) qs.set('url', button.dataset.audiomackUrl);
+            if (button.dataset.trackTitle) qs.set('title', button.dataset.trackTitle);
+            if (button.dataset.trackArtist) qs.set('artist', button.dataset.trackArtist);
+            if (button.dataset.trackAlbum) qs.set('album', button.dataset.trackAlbum);
+            if (button.dataset.trackIsrc) qs.set('isrc', button.dataset.trackIsrc);
+            const durationMs = Number.parseInt(String(button.dataset.trackDurationMs || '0'), 10);
+            if (Number.isFinite(durationMs) && durationMs > 0) qs.set('durationMs', String(durationMs));
+            if (![...qs.keys()].length) return '';
+            const response = await global.fetch(`/api/audiomack/resolve-deezer?${qs.toString()}`);
+            const data = await response.json().catch(() => null);
+            if (!response.ok || !data?.available) return '';
+            const deezerId = String(data.deezerId || '').trim();
+            if (!/^\d+$/.test(deezerId)) return '';
+            button.dataset.deezerId = deezerId;
+            const albumId = String(data.deezerAlbumId || '').trim();
+            if (/^\d+$/.test(albumId)) button.dataset.deezerAlbumId = albumId;
+            return deezerId;
+        };
+        const storedVolume = Number.parseInt(global.localStorage.getItem('previewVolume') || '', 10);
+        const sourceKey = button.dataset.audiomackUrl
+            ? `audiomack:${button.dataset.audiomackUrl}`
+            : `audiomack:${button.dataset.trackTitle || ''}:${button.dataset.trackArtist || ''}`;
+        await global.DeezerUnifiedPlayback.play({
+            page: 'home', source: 'audiomack', button,
+            key: sourceKey, sourceKey,
+            volume: Number.isFinite(storedVolume) ? Math.max(0, Math.min(1, storedVolume / 100)) : 0.8,
+            mediaMetadata: { title: button.dataset.trackTitle, artist: button.dataset.trackArtist, coverUrl: button.dataset.cover || '' },
+            startFailedMessage: 'Playback failed for this track.', unavailableMessage: 'No Deezer match available for this track.',
+            onStateChange: state => setHomeTrendingPlaybackState(button, state),
+            resolve: async () => {
+                try {
+                    const deezerId = await resolveDeezerId();
+                    if (!deezerId) {
+                        showToast('No Deezer match available for this track.', 'warning');
+                        return { url: '', silentUnavailable: true };
+                    }
+                    const facade = global.DeezerPlaybackFacade;
+                    const streamUrl = facade?.resolvePlayableStreamUrl
+                        ? await facade.resolvePlayableStreamUrl(deezerId, { type: 'track', element: button, fetchContext: true })
+                        : `/api/deezer/stream/${encodeURIComponent(deezerId)}`;
+                    if (!streamUrl) {
+                        showToast('Playback failed for this track.', 'error');
+                        return { url: '', silentUnavailable: true };
+                    }
+                    return { url: streamUrl, key: `deezer:${deezerId}` };
+                } catch (error) {
+                    showToast(error.message || 'Playback failed for this track.', 'error');
+                    return { url: '', silentUnavailable: true };
+                }
+            }
+        });
+    }
+
     function buildYouTubeBrowseClick(item) {
         const url = String(item.url || '');
         if (!url.startsWith('https://music.youtube.com/')) return 'void(0)';
@@ -294,6 +392,7 @@
     function buildHomeClick(item) {
         const encodedId = encodeURIComponent(item.id || '').replace(/'/g, '%27');
         const source = (item.source || '').toString().toLowerCase();
+        if (source === 'audiomack') return buildAudiomackHomeClick(item, encodedId);
         if (source === 'apple') return buildAppleBrowseClick(item);
         if (source === 'ytmusic') return buildYouTubeBrowseClick(item);
         if (source === 'spotify') {
@@ -308,6 +407,23 @@
         }
 
         return buildDefaultHomeClick(item, encodedId);
+    }
+
+    function buildAudiomackHomeClick(item, encodedId) {
+        const type = (item.type || '').toString().toLowerCase();
+        const id = encodeURIComponent(item.id || '').replace(/'/g, '%27');
+        const externalUrl = encodeURIComponent(item.url || item.externalUrl || '').replace(/'/g, '%27');
+        const urlSuffix = externalUrl ? `&externalUrl=${externalUrl}` : '';
+        if (type === 'browse-hub') {
+            return `openAudiomackCategory('${id}')`;
+        }
+        if (type === 'track' || type === 'song') {
+            return `globalThis.location.href='/Tracklist?id=${id}&type=track&source=audiomack${urlSuffix}'`;
+        }
+        if (type === 'album') {
+            return `globalThis.location.href='/Tracklist?id=${id}&type=album&source=audiomack${urlSuffix}'`;
+        }
+        return `globalThis.location.href='/Tracklist?id=${id}&type=playlist&source=audiomack${urlSuffix}'`;
     }
 
     function buildSpotifyHomeClick(item, encodedId) {
@@ -387,8 +503,12 @@
         renderTopGenresItem: renderTopGenresItem,
         buildSpotifyBrowseClick: buildSpotifyBrowseClick,
         buildHomeClick: buildHomeClick,
+        buildAudiomackHomeClick: buildAudiomackHomeClick,
         buildAppleBrowseClick: buildAppleBrowseClick,
         renderAppleBrowseItem: renderAppleBrowseItem,
+        renderAudiomackBrowseItem: renderAudiomackBrowseItem,
+        renderAudiomackCollectionCard: renderAudiomackCollectionCard,
+        playAudiomackBrowsePreview: playAudiomackBrowsePreview,
         renderYouTubeBrowseItem: renderYouTubeBrowseItem,
         buildYouTubeBrowseClick: buildYouTubeBrowseClick,
         playYouTubeBrowse: playYouTubeBrowse,

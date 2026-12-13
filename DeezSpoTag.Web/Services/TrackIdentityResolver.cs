@@ -428,8 +428,11 @@ public sealed class TrackIdentityResolver : ITrackIdentityResolver
         // A saved Deezer identity is the exact selected recording. Fill any required fact it can
         // supply even when an ISRC is already present; a missing duration here also weakens other
         // providers' candidate validation, so it must not be gated on a blank ISRC.
-        if (ShouldHydrateDeezerFacts(state.DeezerId, state.Isrc, state.Title, state.Artist, state.Album, state.DurationMs))
+        if (ShouldHydrateDeezerFacts(state.DeezerId, state.Isrc, state.Title, state.Artist, state.Album, state.DurationMs)
+            || (!string.IsNullOrWhiteSpace(state.DeezerId) && string.IsNullOrWhiteSpace(state.DeezerAlbumId)))
         {
+            // The second arm resolves the Deezer album identity for an exact seeded
+            // recording even when every scalar fact is already present.
             await HydrateDeezerIsrcAsync(state, cancellationToken);
         }
 
@@ -651,6 +654,15 @@ public sealed class TrackIdentityResolver : ITrackIdentityResolver
             state.Artist ??= track.Artist?.Name;
             state.Album ??= track.Album?.Title;
             if (track.Duration > 0) state.DurationMs ??= track.Duration * 1000;
+            // This is the exact seeded Deezer recording, so its parent album is
+            // authoritative Deezer album identity, not a search guess.
+            if (track.Album is { Id: > 0 })
+            {
+                state.DeezerAlbumId = track.Album.Id.ToString(CultureInfo.InvariantCulture);
+                state.DeezerAlbumTitle = FirstNonEmpty(track.Album.Title, state.DeezerAlbumTitle);
+                state.DeezerAlbumCoverUrl = FirstNonEmpty(
+                    track.Album.CoverXl, track.Album.CoverBig, track.Album.CoverMedium, state.DeezerAlbumCoverUrl);
+            }
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -753,6 +765,9 @@ public sealed class TrackIdentityResolver : ITrackIdentityResolver
                 _authenticatedDeezerService is not null);
             var evidence = new List<LookupRouteEvidence>();
             string? id = null;
+            string? deezerAlbumId = null;
+            string? deezerAlbumTitle = null;
+            string? deezerAlbumCoverUrl = null;
             if (!string.IsNullOrWhiteSpace(state.Isrc))
             {
                 // Cancellation-aware PUBLIC API read; the gateway overload requires an ARL.
@@ -776,6 +791,12 @@ public sealed class TrackIdentityResolver : ITrackIdentityResolver
                 if (validation?.Accepted == true)
                 {
                     id = track!.Id;
+                    if (track.Album is { Id: > 0 })
+                    {
+                        deezerAlbumId = track.Album.Id.ToString(CultureInfo.InvariantCulture);
+                        deezerAlbumTitle = FirstNonEmpty(track.Album.Title);
+                        deezerAlbumCoverUrl = FirstNonEmpty(track.Album.CoverXl, track.Album.CoverBig, track.Album.CoverMedium);
+                    }
                 }
             }
 
@@ -783,7 +804,14 @@ public sealed class TrackIdentityResolver : ITrackIdentityResolver
                 && !string.IsNullOrWhiteSpace(state.Title)
                 && !string.IsNullOrWhiteSpace(state.Artist))
             {
-                id = await ResolveDeezerByMetadataAsync(state, providerToken, evidence);
+                var bestCandidate = await ResolveDeezerByMetadataAsync(state, providerToken, evidence);
+                if (bestCandidate is not null)
+                {
+                    id = bestCandidate.Id;
+                    deezerAlbumId = NormalizeDeezerAlbumId(bestCandidate.AlbumId);
+                    deezerAlbumTitle = FirstNonEmpty(bestCandidate.Album);
+                    deezerAlbumCoverUrl = FirstNonEmpty(bestCandidate.AlbumCoverUrl);
+                }
             }
 
             if (string.IsNullOrWhiteSpace(id))
@@ -796,17 +824,29 @@ public sealed class TrackIdentityResolver : ITrackIdentityResolver
             string? coverUrl = null;
             state.DeezerId = id;
             state.DeezerUrl = BuildDeezerUrl(id);
+            if (!string.IsNullOrWhiteSpace(deezerAlbumId))
+            {
+                state.DeezerAlbumId = deezerAlbumId;
+                state.DeezerAlbumTitle = FirstNonEmpty(deezerAlbumTitle, state.DeezerAlbumTitle);
+                state.DeezerAlbumCoverUrl = FirstNonEmpty(deezerAlbumCoverUrl, state.DeezerAlbumCoverUrl);
+            }
             if (state.IsYouTubeSource && !string.IsNullOrWhiteSpace(state.DeezerId))
             {
                 var recording = await _deezerClient.GetTrack(state.DeezerId, providerToken).WaitAsync(providerToken);
                 if (recording is null || recording.Id != state.DeezerId)
                     throw new InvalidOperationException("Deezer returned a different recording ID.");
                 coverUrl = FirstNonEmpty(recording.Album?.CoverXl, recording.Album?.CoverBig, recording.Album?.CoverMedium);
+                if (recording.Album is { Id: > 0 })
+                {
+                    state.DeezerAlbumId = recording.Album.Id.ToString(CultureInfo.InvariantCulture);
+                    state.DeezerAlbumTitle = FirstNonEmpty(recording.Album.Title, state.DeezerAlbumTitle);
+                    state.DeezerAlbumCoverUrl = FirstNonEmpty(coverUrl, state.DeezerAlbumCoverUrl);
+                }
                 state.Isrc ??= recording.Isrc;
                 state.SetMatchedMetadata(recording.Title, recording.Artist?.Name, recording.Album?.Title, recording.Isrc, recording.Duration * 1000);
             }
             candidates.Add(Accepted(Deezer, state.DeezerId, state.DeezerUrl, "deezer-native",
-                coverUrl: coverUrl,
+                coverUrl: FirstNonEmpty(coverUrl, state.DeezerAlbumCoverUrl),
                 lookupStatus: FallbackFailureClassifier.ResolveLookupStatus(true, evidence),
                 lookupEvidence: evidence));
         }
@@ -834,7 +874,7 @@ public sealed class TrackIdentityResolver : ITrackIdentityResolver
         }
     }
 
-    private async Task<string?> ResolveDeezerByMetadataAsync(
+    private async Task<DeezerIdentityCandidate?> ResolveDeezerByMetadataAsync(
         IdentityState state, CancellationToken cancellationToken, List<LookupRouteEvidence>? evidence = null)
     {
         // Caller cancellation is never a completed empty catalogue, even when a public client
@@ -864,14 +904,14 @@ public sealed class TrackIdentityResolver : ITrackIdentityResolver
                     verdicts.Add(new LookupCandidateEvidence(
                         routeKey, null, LookupCandidateDisposition.Unresolved, "missing_candidate_id"));
                 }
-                var bestId = await ResolveBestDeezerMetadataCandidateAsync(
+                var bestCandidate = await ResolveBestDeezerMetadataCandidateAsync(
                     state, tracks, cancellationToken, routeKey, verdicts);
                 // A full window may hide further rows, so it is completed but not exhausted.
                 evidence?.Add(new LookupRouteEvidence(routeKey, true, true,
                     tracks.Count < candidateLimit, Candidates: verdicts));
-                if (!string.IsNullOrWhiteSpace(bestId))
+                if (bestCandidate is not null && !string.IsNullOrWhiteSpace(bestCandidate.Id))
                 {
-                    return bestId;
+                    return bestCandidate;
                 }
             }
             catch (Exception ex) when (ex is not OperationCanceledException && !state.IsYouTubeSource && countryIndex + 1 < countries.Count)
@@ -888,14 +928,14 @@ public sealed class TrackIdentityResolver : ITrackIdentityResolver
         return null;
     }
 
-    private async Task<string?> ResolveBestDeezerMetadataCandidateAsync(
+    private async Task<DeezerIdentityCandidate?> ResolveBestDeezerMetadataCandidateAsync(
         IdentityState state,
         IReadOnlyCollection<DeezSpoTag.Integrations.Deezer.Track> tracks,
         CancellationToken cancellationToken,
         string? routeKey = null,
         List<LookupCandidateEvidence>? candidateEvidence = null)
     {
-        string? bestId = null;
+        DeezerIdentityCandidate? bestCandidate = null;
         var bestScore = double.MinValue;
         var referenceCandidate = state.IsYouTubeSource ? DeezSpoTag.Integrations.YouTube.YouTubeMusicSearchClient.ConvertCandidate(tracks,
             state.ConversionQuery!, track => track.Title ?? "", track => track.MainArtist?.Name ?? track.Artist?.Name, track => track.Id ?? "") : null;
@@ -925,11 +965,11 @@ public sealed class TrackIdentityResolver : ITrackIdentityResolver
             if (validation.Accepted && validation.Score > bestScore)
             {
                 bestScore = validation.Score;
-                bestId = candidate.Id;
+                bestCandidate = candidate;
             }
         }
 
-        return bestId;
+        return bestCandidate;
     }
 
     private static DeezerIdentityCandidate BuildDeezerSearchCandidate(
@@ -940,7 +980,16 @@ public sealed class TrackIdentityResolver : ITrackIdentityResolver
             track.Title,
             track.MainArtist?.Name ?? track.Artist?.Name,
             track.Album?.Title,
-            track.Duration);
+            track.Duration,
+            NormalizeDeezerAlbumId(track.Album?.Id),
+            FirstNonEmpty(track.Album?.CoverMedium, track.Album?.Pic?.GetURL(250)));
+
+    private static string? NormalizeDeezerAlbumId(string? albumId)
+        => !string.IsNullOrWhiteSpace(albumId)
+            && long.TryParse(albumId.Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out var parsed)
+            && parsed > 0
+                ? parsed.ToString(CultureInfo.InvariantCulture)
+                : null;
 
     private async Task<DeezerIdentityCandidate> HydrateDeezerCandidateAsync(
         Track track,
@@ -950,6 +999,8 @@ public sealed class TrackIdentityResolver : ITrackIdentityResolver
         var title = track.Title;
         var artist = track.Artist?.Name ?? track.MainArtist?.Name;
         var album = track.Album?.Title;
+        var albumId = NormalizeDeezerAlbumId(track.Album?.Id);
+        var albumCoverUrl = FirstNonEmpty(track.Album?.CoverMedium, track.Album?.Pic?.GetURL(250));
         var isrc = FirstNonEmpty(track.Isrc, track.ISRC);
         var durationSeconds = track.Duration;
 
@@ -963,6 +1014,11 @@ public sealed class TrackIdentityResolver : ITrackIdentityResolver
                 title = FirstNonEmpty(full.TitleShort, full.Title, title);
                 artist = FirstNonEmpty(full.Artist?.Name, artist);
                 album = FirstNonEmpty(full.Album?.Title, album);
+                if (full.Album is { Id: > 0 })
+                {
+                    albumId = full.Album.Id.ToString(CultureInfo.InvariantCulture);
+                    albumCoverUrl = FirstNonEmpty(full.Album.CoverXl, full.Album.CoverBig, full.Album.CoverMedium, albumCoverUrl);
+                }
                 isrc = FirstNonEmpty(full.Isrc, isrc);
                 durationSeconds = full.Duration > 0 ? full.Duration : durationSeconds;
             }
@@ -973,7 +1029,7 @@ public sealed class TrackIdentityResolver : ITrackIdentityResolver
             }
         }
 
-        return new DeezerIdentityCandidate(id, isrc, title, artist, album, durationSeconds);
+        return new DeezerIdentityCandidate(id, isrc, title, artist, album, durationSeconds, albumId, albumCoverUrl);
     }
 
     private static TrackCandidateValidationResult ValidateDeezerCandidate(
@@ -1041,7 +1097,9 @@ public sealed class TrackIdentityResolver : ITrackIdentityResolver
         string? Title,
         string? Artist,
         string? Album,
-        int DurationSeconds);
+        int DurationSeconds,
+        string? AlbumId = null,
+        string? AlbumCoverUrl = null);
 
     private async Task ResolveAppleAsync(
         IdentityState state,
@@ -1997,6 +2055,9 @@ public sealed class TrackIdentityResolver : ITrackIdentityResolver
         public string? SpotifyUrl { get; set; }
         public string? DeezerId { get; set; }
         public string? DeezerUrl { get; set; }
+        public string? DeezerAlbumId { get; set; }
+        public string? DeezerAlbumTitle { get; set; }
+        public string? DeezerAlbumCoverUrl { get; set; }
         public string? AppleId { get; set; }
         public string? AppleUrl { get; set; }
         public string? AppleAlbumId { get; set; }
@@ -2084,6 +2145,9 @@ public sealed class TrackIdentityResolver : ITrackIdentityResolver
                 SpotifyUrl = SpotifyUrl,
                 DeezerId = DeezerId,
                 DeezerUrl = DeezerUrl,
+                DeezerAlbumId = DeezerAlbumId,
+                DeezerAlbumTitle = DeezerAlbumTitle,
+                DeezerAlbumCoverUrl = DeezerAlbumCoverUrl,
                 AppleId = AppleId,
                 AppleUrl = AppleUrl,
                 AppleAlbumId = AppleAlbumId,
@@ -2118,6 +2182,9 @@ public sealed class TrackIdentityResolver : ITrackIdentityResolver
             SpotifyUrl ??= candidate.SpotifyUrl;
             DeezerId ??= candidate.DeezerId;
             DeezerUrl ??= candidate.DeezerUrl;
+            DeezerAlbumId ??= candidate.DeezerAlbumId;
+            DeezerAlbumTitle ??= candidate.DeezerAlbumTitle;
+            DeezerAlbumCoverUrl ??= candidate.DeezerAlbumCoverUrl;
             AppleId ??= candidate.AppleId;
             AppleUrl ??= candidate.AppleUrl;
             AppleAlbumId ??= candidate.AppleAlbumId;
@@ -2173,7 +2240,10 @@ public sealed class TrackIdentityResolver : ITrackIdentityResolver
                 ResolvedYouTubeSongUrl,
                 ResolvedYouTubeSongDurationMs,
                 OriginalYouTubeMusicId,
-                OriginalYouTubeMusicUrl);
+                OriginalYouTubeMusicUrl,
+                DeezerAlbumId,
+                DeezerAlbumTitle,
+                DeezerAlbumCoverUrl);
 
         private static string? EmptyToNull(string? value)
             => string.IsNullOrWhiteSpace(value) ? null : value.Trim();

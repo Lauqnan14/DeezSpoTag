@@ -3254,7 +3254,7 @@ public sealed class DownloadIntentService
         intent.Isrc = FirstNonEmpty(intent.Isrc, resolution.Isrc) ?? string.Empty;
         intent.Title = FirstNonEmpty(intent.Title, resolution.Title) ?? string.Empty;
         intent.Artist = FirstNonEmpty(intent.Artist, resolution.Artist) ?? string.Empty;
-        intent.Album = FirstNonEmpty(intent.Album, resolution.Album) ?? string.Empty;
+        intent.Album = FirstNonEmpty(intent.Album, resolution.DeezerAlbumTitle, resolution.Album) ?? string.Empty;
         if (intent.DurationMs <= 0
             && resolution.DurationMs is > 0
             && !IsPreviewLikeAppleDurationMs(resolution.DurationMs.Value, resolution.AppleDurationMs))
@@ -3264,6 +3264,7 @@ public sealed class DownloadIntentService
 
         intent.SpotifyId = FirstNonEmpty(intent.SpotifyId, resolution.SpotifyId) ?? string.Empty;
         intent.DeezerId = FirstNonEmpty(NormalizeDeezerTrackId(intent.DeezerId), NormalizeDeezerTrackId(resolution.DeezerId)) ?? string.Empty;
+        intent.DeezerAlbumId = FirstNonEmpty(intent.DeezerAlbumId, resolution.DeezerAlbumId) ?? string.Empty;
         intent.AppleId = FirstNonEmpty(intent.AppleId, resolution.AppleId) ?? string.Empty;
         intent.AppleAlbumId = FirstNonEmpty(intent.AppleAlbumId, resolution.AppleAlbumId) ?? string.Empty;
         intent.AppleAlbumName = FirstNonEmpty(intent.AppleAlbumName, resolution.AppleAlbumName) ?? string.Empty;

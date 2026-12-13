@@ -12,7 +12,8 @@ public enum ExternalLinkSource
     Qobuz,
     Bandcamp,
     Pandora,
-    Boomplay
+    Boomplay,
+    Audiomack
 }
 
 public static class ExternalLinkSourceExtensions
@@ -31,6 +32,7 @@ public static class ExternalLinkSourceExtensions
             ExternalLinkSource.Bandcamp => "bandcamp",
             ExternalLinkSource.Pandora => "pandora",
             ExternalLinkSource.Boomplay => "boomplay",
+            ExternalLinkSource.Audiomack => "audiomack",
             _ => "unknown"
         };
     }

@@ -12,6 +12,7 @@ using DeezSpoTag.Services.Download;
 using DeezSpoTag.Services.Download.Identity;
 using DeezSpoTag.Services.Download.SoundCloud;
 using DeezSpoTag.Web.Services;
+using DeezSpoTag.Web.Services.Audiomack;
 using DeezSpoTag.Web.Services.LinkMapping;
 using Microsoft.Extensions.Logging.Abstractions;
 using Xunit;
@@ -296,7 +297,14 @@ public sealed class SoundCloudDeezerMappingTest
             "soundcloud", SoundCloudUrl, null, null, null, null, null)));
 
     private static DeezerLinkMappingService BuildLinkMappingService(RecordingHandler handler, ITrackIdentityResolver resolver)
-        => new(resolver, new StubHttpClientFactory(handler), NullLogger<DeezerLinkMappingService>.Instance);
+    {
+        var factory = new StubHttpClientFactory(handler);
+        var audiomackClient = new AudiomackApiClient(
+            factory,
+            new AudiomackWebCredentialsProvider(factory, NullLogger<AudiomackWebCredentialsProvider>.Instance),
+            NullLogger<AudiomackApiClient>.Instance);
+        return new(resolver, factory, audiomackClient, NullLogger<DeezerLinkMappingService>.Instance);
+    }
 
     private sealed class Harness
     {
