@@ -2434,7 +2434,10 @@
     }
 
     function createPlatformIcon(platform) {
-        const primaryIcon = platform.icon || platform.fallbackIcon || "";
+        const isAppleMusic = normalizePlatformId(platform.id) === "applemusic";
+        const primaryIcon = isAppleMusic
+            ? globalThis.DeezSpoTag?.resolvePlatformIcon?.("applemusic", platform.fallbackIcon) || platform.fallbackIcon
+            : platform.icon || platform.fallbackIcon || "";
         const fallbackIcon = platform.fallbackIcon || "";
         preloadPlatformIcon(primaryIcon);
         if (fallbackIcon && fallbackIcon !== primaryIcon) {
@@ -2443,6 +2446,9 @@
 
         const iconEl = document.createElement("img");
         iconEl.src = primaryIcon;
+        if (isAppleMusic) {
+            iconEl.dataset.platformIcon = "applemusic";
+        }
         iconEl.alt = platform.name || platform.id;
         iconEl.className = "platform-icon";
         iconEl.loading = "eager";
@@ -2956,7 +2962,13 @@
             const iconEl = document.createElement("img");
             iconEl.className = "autotag-platform-option-icon";
             iconEl.alt = `${platform.name} icon`;
-            const primaryIcon = platform.icon || platform.fallbackIcon || "";
+            const isAppleMusic = platform.normalizedId === "applemusic";
+            const primaryIcon = isAppleMusic
+                ? globalThis.DeezSpoTag?.resolvePlatformIcon?.("applemusic", platform.fallbackIcon) || platform.fallbackIcon
+                : platform.icon || platform.fallbackIcon || "";
+            if (isAppleMusic) {
+                iconEl.dataset.platformIcon = "applemusic";
+            }
             const fallbackIcon = platform.fallbackIcon || "";
             if (primaryIcon) {
                 iconEl.src = primaryIcon;
@@ -3873,9 +3885,11 @@
                 }
 
                 const iconNameMap = {
-                    lastfm: "last-fm",
-                    applemusic: "apple-music"
+                    lastfm: "last-fm"
                 };
+                if (normalized === "applemusic") {
+                    return "/images/icons/applemusic-dark.png";
+                }
                 const iconName = iconNameMap[normalized] || normalized;
                 return `/images/icons/${iconName}.png`;
             };

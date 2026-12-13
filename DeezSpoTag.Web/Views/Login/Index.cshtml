@@ -136,7 +136,7 @@
         </li>
         <li class="nav-item">
             <button class="nav-link" id="apple-music-login-tab" data-login-target="apple-music-login" type="button" role="tab" aria-selected="false">
-                <img src="/images/icons/apple-music.png" alt="Apple Music" class="platform-icon" />Apple Music
+                <img src="/images/icons/applemusic-dark.png" alt="Apple Music" class="platform-icon" data-platform-icon="applemusic" />Apple Music
             </button>
         </li>
         <li class="nav-item">
@@ -3528,6 +3528,7 @@ function renderAppleMusicInfo(auth) {
         nameLabel.textContent = auth?.email || 'Apple Music account';
     }
     if (picture) {
+        picture.dataset.platformIcon = 'applemusic';
         picture.src = getPlatformIcon('apple-music');
     }
 }
@@ -5757,7 +5758,9 @@ function getPlatformIcon(platform) {
         case 'deezer':
             return '/images/icons/deezer.png';
         case 'apple-music':
-            return '/images/icons/apple-music.png';
+            return window.DeezSpoTag?.resolvePlatformIcon
+                ? window.DeezSpoTag.resolvePlatformIcon('applemusic')
+                : '/images/icons/applemusic-dark.png';
         case 'qobuz':
             return '/images/icons/qobuz.png';
         case 'tidal':

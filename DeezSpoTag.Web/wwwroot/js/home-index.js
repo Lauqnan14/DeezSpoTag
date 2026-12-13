@@ -1676,8 +1676,14 @@ function renderHomeTrendingSectionContent() {
 }
 
 function renderHomeTrendingProviders() {
+    const appleIconSrc = globalThis.DeezSpoTag?.resolvePlatformIcon?.('applemusic', '/images/icons/applemusic-dark.png') || '/images/icons/applemusic-dark.png';
     return `<div class="home-trending-providers" role="group" aria-label="Trending Songs provider">
-        ${['spotify', 'apple', 'ytmusic'].map(provider => `<button type="button" class="home-filter-btn" aria-pressed="${homeTrendingProvider === provider}" onclick="selectHomeTrendingProvider('${provider}')">${provider === 'apple' ? 'Apple Music' : provider === 'ytmusic' ? 'YouTube Music' : 'Spotify'}</button>`).join('')}
+        ${['spotify', 'apple', 'ytmusic'].map(provider => {
+            const name = provider === 'apple' ? 'Apple Music' : provider === 'ytmusic' ? 'YouTube Music' : 'Spotify';
+            const iconSrc = provider === 'apple' ? appleIconSrc : `/images/icons/${provider === 'ytmusic' ? 'youtube-music.png' : 'spotify.png'}`;
+            const platformIconAttr = provider === 'apple' ? ' data-platform-icon="applemusic"' : '';
+            return `<button type="button" class="home-filter-btn" aria-label="${name}" aria-pressed="${homeTrendingProvider === provider}" onclick="selectHomeTrendingProvider('${provider}')"><img src="${iconSrc}"${platformIconAttr} alt="" aria-hidden="true"> <span>${name}</span></button>`;
+        }).join('')}
     </div>`;
 }
 

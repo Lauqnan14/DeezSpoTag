@@ -709,11 +709,16 @@ public sealed class MonitoredPlaylistPresentationGuardrailTest
                 querySelector: () => ({ dataset: { watchlistSourceFilter: 'ytmusic' } })
             };
             document.getElementById = id => id === 'playlistWatchlistSourcePills' ? container : null;
-            refreshPlaylistWatchlistSourceFilter([{ source: 'ytmusic' }, { source: 'spotify' }]);
-            assert.match(container.innerHTML, /class="soundtrack-pill watchlist-filter-button is-active" data-watchlist-source-filter="ytmusic" aria-pressed="true">YouTube Music<\/button>/);
+            refreshPlaylistWatchlistSourceFilter([{ source: 'ytmusic' }, { source: 'spotify' }, { source: 'boomplay' }, { source: 'deezer' }, { source: 'apple' }, { source: 'tidal' }, { source: 'audiomack' }]);
+            assert.match(container.innerHTML, /class="soundtrack-pill watchlist-filter-button is-active" data-watchlist-source-filter="ytmusic" aria-pressed="true"><img class="watchlist-filter-source-icon" src="\/images\/icons\/youtube-music\.png" alt="" aria-hidden="true">YouTube Music<\/button>/);
             assert.ok(!container.innerHTML.includes('>ytmusic</button>'), container.innerHTML);
-            assert.match(container.innerHTML, /data-watchlist-source-filter="spotify" aria-pressed="false">Spotify<\/button>/);
-            assert.ok(!container.innerHTML.includes('Boomplay'), container.innerHTML);
+            assert.match(container.innerHTML, /data-watchlist-source-filter="spotify" aria-pressed="false"><img class="watchlist-filter-source-icon" src="\/images\/icons\/spotify\.png" alt="" aria-hidden="true">Spotify<\/button>/);
+            for (const icon of ['boomplay.png', 'deezer.png', 'applemusic-dark.png', 'tidal.png', 'audiomack.png']) {
+                assert.ok(container.innerHTML.includes(`/images/icons/${icon}`), `${icon} icon must render on its watchlist pill`);
+            }
+            assert.match(container.innerHTML, /data-watchlist-source-filter="apple"[^>]*><img[^>]*data-platform-icon="applemusic"/);
+            assert.match(container.innerHTML, /data-watchlist-source-filter="boomplay" aria-pressed="false">.*Boomplay<\/button>/);
+            assert.match(container.innerHTML, /data-watchlist-source-filter="audiomack" aria-pressed="false"><img class="watchlist-filter-source-icon" src="\/images\/icons\/audiomack\.png" alt="" aria-hidden="true">Audiomack<\/button>/);
             """);
     }
 

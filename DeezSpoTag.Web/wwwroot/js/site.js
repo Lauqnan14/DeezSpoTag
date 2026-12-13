@@ -1520,6 +1520,13 @@ globalThis.DeezSpoTag = {
                 : '/images/icons/tidal-light.png';
         }
 
+        if (normalized === 'applemusic' || normalized === 'apple' || normalized === 'apple-music') {
+            // applemusic-light is the black tile (light surfaces); applemusic-dark is the white tile (dark surfaces).
+            return this.isCurrentThemeLightSurface()
+                ? '/images/icons/applemusic-light.png'
+                : '/images/icons/applemusic-dark.png';
+        }
+
         const icon = this.platformIconMap[normalized] || fallbackIcon || '';
         return /^\/images\/icons\/[a-zA-Z0-9_+./-]+$/.test(icon) && !icon.includes('..') ? icon : '';
     },

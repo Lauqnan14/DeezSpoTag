@@ -222,7 +222,7 @@
         deezer: "/images/icons/deezer.png",
         qobuz: "/images/icons/qobuz.png",
         tidal: "/images/icons/tidal.png",
-        applemusic: "/images/icons/apple-music.png"
+        applemusic: "/images/icons/applemusic-dark.png"
     };
 
     // Servers present in the payload, i.e. configured and holding at least one playlist.
@@ -998,7 +998,13 @@
             identity.className = "library-playlist-server-identity";
             const icon = document.createElement("img");
             icon.className = "library-playlist-server-icon";
-            icon.src = serverIconPaths[section.server] || "/images/icons/plex.png";
+            const isAppleMusic = section.server === "applemusic";
+            icon.src = (isAppleMusic
+                ? globalThis.DeezSpoTag?.resolvePlatformIcon?.("applemusic", serverIconPaths.applemusic)
+                : "") || serverIconPaths[section.server] || "/images/icons/plex.png";
+            if (isAppleMusic) {
+                icon.dataset.platformIcon = "applemusic";
+            }
             icon.alt = "";
             const heading = document.createElement("h3");
             heading.className = "library-playlist-server-name";

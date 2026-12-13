@@ -32,7 +32,7 @@ public sealed class AppleMusicFavoritesService : IFavoritesProvider
 
     public string DisplayName => "Apple Music";
 
-    public string IconPath => "/images/icons/apple-music.png";
+    public string IconPath => "/images/icons/applemusic-dark.png";
 
     public async Task<FavoritesResult> GetFavoritesAsync(int limit, CancellationToken cancellationToken)
     {

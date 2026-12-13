@@ -9040,7 +9040,14 @@ function createFavoritesProviderSection(provider) {
     brand.className = 'favorites-brand';
     if (provider.iconPath) {
         const icon = document.createElement('img');
-        icon.src = toSafeHttpUrl(provider.iconPath);
+        const isAppleMusic = provider.key === 'appleMusic';
+        icon.src = toSafeHttpUrl(
+            isAppleMusic
+                ? globalThis.DeezSpoTag?.resolvePlatformIcon?.('applemusic', provider.iconPath) || provider.iconPath
+                : provider.iconPath);
+        if (isAppleMusic) {
+            icon.dataset.platformIcon = 'applemusic';
+        }
         icon.alt = provider.displayName || provider.key || '';
         icon.className = 'favorites-icon';
         brand.appendChild(icon);

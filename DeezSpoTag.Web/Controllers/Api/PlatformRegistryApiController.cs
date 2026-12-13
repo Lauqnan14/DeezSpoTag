@@ -262,7 +262,7 @@ public class PlatformRegistryApiController : ControllerBase
         }
         if (string.Equals(platformId, AppleMusicPlatform, StringComparison.OrdinalIgnoreCase))
         {
-            return "/images/icons/apple-music.png";
+            return "/images/icons/applemusic-dark.png";
         }
         if (string.Equals(platformId, AmazonMusicPlatform, StringComparison.OrdinalIgnoreCase))
         {

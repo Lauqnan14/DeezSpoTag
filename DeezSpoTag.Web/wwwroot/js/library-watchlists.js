@@ -2065,10 +2065,18 @@ function refreshPlaylistWatchlistSourceFilter(items) {
             .map(item => String(item.source || '').trim().toLowerCase())
             .filter(Boolean)
     )).sort();
-    const labels = { spotify: 'Spotify', boomplay: 'Boomplay', deezer: 'Deezer', apple: 'Apple Music', tidal: 'Tidal', ytmusic: 'YouTube Music' };
+    const labels = { spotify: 'Spotify', boomplay: 'Boomplay', deezer: 'Deezer', apple: 'Apple Music', tidal: 'Tidal', ytmusic: 'YouTube Music', audiomack: 'Audiomack' };
+    const icons = { spotify: 'spotify.png', boomplay: 'boomplay.png', deezer: 'deezer.png', apple: 'applemusic-dark.png', tidal: 'tidal.png', ytmusic: 'youtube-music.png', audiomack: 'audiomack.png' };
     const active = sources.includes(current) ? current : 'all';
     container.innerHTML = `<button type="button" class="soundtrack-pill watchlist-filter-button${active === 'all' ? ' is-active' : ''}" data-watchlist-source-filter="all" aria-pressed="${active === 'all'}">All sources</button>`
-        + sources.map(source => `<button type="button" class="soundtrack-pill watchlist-filter-button${source === active ? ' is-active' : ''}" data-watchlist-source-filter="${escapeHtml(source)}" aria-pressed="${source === active}">${escapeHtml(labels[source] || source)}</button>`).join('');
+        + sources.map(source => {
+            const isApple = source === 'apple';
+            const appleIconSrc = globalThis.DeezSpoTag?.resolvePlatformIcon?.('applemusic', '/images/icons/applemusic-dark.png') || '/images/icons/applemusic-dark.png';
+            const icon = icons[source]
+                ? `<img class="watchlist-filter-source-icon" src="${isApple ? appleIconSrc : `/images/icons/${icons[source]}`}"${isApple ? ' data-platform-icon="applemusic"' : ''} alt="" aria-hidden="true">`
+                : '';
+            return `<button type="button" class="soundtrack-pill watchlist-filter-button${source === active ? ' is-active' : ''}" data-watchlist-source-filter="${escapeHtml(source)}" aria-pressed="${source === active}">${icon}${escapeHtml(labels[source] || source)}</button>`;
+        }).join('');
 }
 
 function applyPlaylistWatchlistFilters() {
