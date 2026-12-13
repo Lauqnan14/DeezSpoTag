@@ -735,11 +735,13 @@ async function loadArtist(artistId) {
         // intent (the existing update action) asks the provider for a new revision.
         const wantsRefresh = new URLSearchParams(window.location.search).get('refresh') === '1';
         let response = await fetch(`/api/artist-page?id=${artistId}&source=${currentArtistSource}${wantsRefresh ? '&refresh=1' : ''}`);
-        if (currentArtistSource === 'spotify' && !wantsRefresh && response.status === 404) {
-            // A similar artist may have a valid Spotify identity but no saved page yet.
+        if (!wantsRefresh && response.status === 404) {
+            // No saved page exists yet for this artist (e.g. a similar Spotify artist, or a
+            // Deezer artist opened from search/home that no library scan ever warmed).
             // Initialize through the existing fetch/persist path once; cached visits and
-            // operational failures never trigger an automatic refresh.
-            response = await fetch(`/api/artist-page?id=${artistId}&source=spotify&refresh=1`);
+            // operational failures (5xx/429) never trigger an automatic refresh. A second
+            // 404 means the provider has no such artist and surfaces the error below.
+            response = await fetch(`/api/artist-page?id=${artistId}&source=${currentArtistSource}&refresh=1`);
         }
         if (!response.ok) {
             throw new Error(`Failed to load artist: ${response.status}`);

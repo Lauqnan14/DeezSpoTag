@@ -122,6 +122,46 @@ public class LibraryArtistCatalogueBrowserTest
     }
 
     [Fact]
+    public void Non_spotify_cache_miss_initializes_once_but_operational_errors_do_not_refresh()
+    {
+        // Regression: /Artist?id=5512457&source=deezer returned 404 ("Artist not found")
+        // on an ordinary visit because the server serves the persisted artist-page only
+        // and no library scan warms that cache for Deezer. The browse client must
+        // initialize through refresh=1 once on a 404, exactly as it does for Spotify,
+        // while operational failures and explicit refresh visits never retry.
+        RunBrowserScript("""
+            const source=fs.readFileSync(root+'/DeezSpoTag.Web/Views/Artist/Index.cshtml','utf8');
+            const start=source.indexOf('async function loadArtist(');
+            const end=source.indexOf('\nfunction hasArtistExtras(',start);
+            for(const [artistSource,firstStatus,secondStatus,search,expectedCalls] of [
+                ['deezer',404,200,'',2],['deezer',404,404,'',2],['deezer',503,200,'',1],
+                ['deezer',429,200,'',1],['deezer',200,200,'',1],['deezer',404,200,'?refresh=1',1],
+                ['tidal',404,200,'',2],['apple',404,200,'',2]]) {
+                const requests=[];let saved=null;let rendered=null;
+                const content={innerHTML:''};
+                const context={currentArtistSource:artistSource,performance:{now:()=>0},console,
+                    window:{location:{search}},URLSearchParams,
+                    document:{getElementById:()=>content},
+                    loadArtistPayloadFromCache:()=>null,formatArtistData:x=>x,displayArtist:x=>rendered=x,
+                    mergeArtistPayload:x=>x,saveArtistPayloadToCache:(_,__,x)=>saved=x,
+                    hasArtistExtras:()=>true,showArtistToast:()=>{},
+                    fetch:async url=>{requests.push(url);const status=requests.length===1?firstStatus:secondStatus;
+                        return {ok:status===200,status,json:async()=>({name:'Ben Pol',releases:{album:[{id:'release'}]}})};}};
+                vm.createContext(context);vm.runInContext(source.slice(start,end),context);
+                await context.loadArtist('5512457');
+                assert.equal(requests.length,expectedCalls,`${artistSource} HTTP ${firstStatus}, ${search}`);
+                assert.equal(requests[0],`/api/artist-page?id=5512457&source=${artistSource}${search?'&refresh=1':''}`,
+                    `${artistSource} first request must stay cache-first unless explicitly refreshing`);
+                if(expectedCalls===2)assert.equal(requests[1],`/api/artist-page?id=5512457&source=${artistSource}&refresh=1`);
+                if(firstStatus===404 && secondStatus===200 && !search){
+                    assert.equal(rendered.name,'Ben Pol');assert.equal(saved.name,'Ben Pol');
+                }
+                if(firstStatus===404 && secondStatus===404)assert.ok(content.innerHTML.includes('Failed to Load Artist'));
+            }
+            """);
+    }
+
+    [Fact]
     public void Spotify_saved_catalogue_survives_failed_fetch_and_never_expires_by_age()
     {
         RunBrowserScript("""
