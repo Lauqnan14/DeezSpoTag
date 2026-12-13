@@ -1258,6 +1258,12 @@ public static class ZarzSignedSessionContract
     public static readonly TimeSpan RefreshSkew = TimeSpan.FromHours(1);
     public static readonly TimeSpan MaxRetryAfter = TimeSpan.FromMinutes(5);
 
+    // One bounded probe interval for provider-wide transient/timeout failures. Without an
+    // advertised instant these branches recorded no cooldown at all, so every subsequent
+    // queued item immediately re-issued the same failing requests and burned the provider's
+    // rate limit instead of routing around it for one interval.
+    public static readonly TimeSpan TransientProviderCooldown = TimeSpan.FromSeconds(60);
+
     /// <summary>Recover a provider operation without consuming a new ticket unless instructed.</summary>
     public static Task<HttpResponseMessage> SendTicketedDownloadAsync(
         Func<CancellationToken, Task<string>> issueTicket,
@@ -1606,10 +1612,12 @@ public static class ZarzSignedSessionContract
         if (exception is TimeoutException or TaskCanceledException
             || message.Contains("timed out", StringComparison.OrdinalIgnoreCase))
         {
-            return new("timeout", "timeout", null, false);
+            return new("timeout", "timeout",
+                retryAt ?? utcNow.Add(TransientProviderCooldown), false);
         }
 
-        return new("transient", "transient", null, false);
+        return new("transient", "transient",
+            retryAt ?? utcNow.Add(TransientProviderCooldown), false);
     }
 
     private static bool IsTerminalRecordingEvidence(
@@ -1629,9 +1637,15 @@ public static class ZarzSignedSessionContract
         {
             return true;
         }
+        // A bare 404 is recording absence only when the provider explicitly attributed it
+        // (origin provider/catalog). A contract-less gateway body such as
+        // {"error":"Upstream request failed"} parses to an empty origin and is an upstream
+        // outage, not per-track evidence: treating it as terminal suppressed the provider
+        // failure record entirely, so no cooldown ever engaged and every item hammered the
+        // same failing upstream.
         return status == 404
             && contract?.RetryMode is "none" or ""
-            && (contract.Origin is "provider" or "catalog" or "");
+            && contract.Origin is "provider" or "catalog";
     }
 
     public static int? ReadRetryAfterSeconds(HttpResponseMessage? response, string? responseBody)

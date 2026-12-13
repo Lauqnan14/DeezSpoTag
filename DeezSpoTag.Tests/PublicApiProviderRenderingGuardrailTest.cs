@@ -235,6 +235,20 @@ public sealed class PublicApiProviderRenderingGuardrailTest
         Assert.DoesNotContain("authData.qobuz?.publicApiStatus", site, StringComparison.Ordinal);
         Assert.DoesNotContain("authData.tidal?.publicApiStatus", site, StringComparison.Ordinal);
         Assert.DoesNotContain("authData.amazonMusic?.publicApiStatus", site, StringComparison.Ordinal);
+
+        // The login page must refresh the sidebar boundary through the same
+        // sanctioned connected-platforms path (site.js intentionally has no
+        // refreshPublicApiSidebarStatus hook): toggling/checking a provider on
+        // the login page updates its ring immediately, including Deezer's.
+        var login = ReadSource("DeezSpoTag.Web/Views/Login/Index.cshtml");
+        var sidebarRefresh = ExtractBetween(login,
+            "function refreshPublicApiProviderSidebar()",
+            "async function setPublicApiProviderEnabled");
+        Assert.Contains("refreshConnectedPlatformsSidebar({", sidebarRefresh, StringComparison.Ordinal);
+        Assert.Contains("checkPublicApis: true", sidebarRefresh, StringComparison.Ordinal);
+        Assert.Contains("reason: 'public-provider-change'", sidebarRefresh, StringComparison.Ordinal);
+        Assert.DoesNotContain("refreshPublicApiSidebarStatus", sidebarRefresh, StringComparison.Ordinal);
+        Assert.Contains("connectedPlatformsRefreshOptions.checkPublicApis = true;", login, StringComparison.Ordinal);
     }
 
     private static string ExtractBetween(string source, string startMarker, string endMarker)

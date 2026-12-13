@@ -597,7 +597,9 @@ public sealed class EngineFallbackCoordinator
                 step,
                 SkippedStatus,
                 FallbackFailureClassifier.Classify(ex),
-                ex.Message);
+                ex.Message,
+                retryAfterUtc: FallbackFailureClassifier.GetRetryAfterUtc(ex),
+                deferredBeforeRequest: FallbackFailureClassifier.GetDeferredUntilUtc(ex).HasValue);
             _activityLog.Warn($"Fallback skip: {request.QueueUuid} -> {step.Source} (provider resolution failed: {ex.Message})");
             return false;
         }
@@ -949,7 +951,9 @@ public sealed class EngineFallbackCoordinator
         string status,
         string errorClass,
         string detail,
-        IReadOnlyList<DeezSpoTag.Services.Download.Identity.LookupRouteEvidence>? lookupEvidence = null)
+        IReadOnlyList<DeezSpoTag.Services.Download.Identity.LookupRouteEvidence>? lookupEvidence = null,
+        DateTimeOffset? retryAfterUtc = null,
+        bool deferredBeforeRequest = false)
     {
         if (payloadForSerialization is not EngineQueueItemBase payload)
         {
@@ -960,11 +964,17 @@ public sealed class EngineFallbackCoordinator
         var attemptDetail = string.IsNullOrWhiteSpace(step.Quality)
             ? $"{step.Source}: {detail}"
             : $"{step.Source} {step.Quality}: {detail}";
+        var effectiveRetryAfterUtc = retryAfterUtc
+            ?? FallbackFailureClassifier.GetLookupRetryAfterUtc(lookupEvidence);
+        var effectiveDeferredBeforeRequest = deferredBeforeRequest
+            || FallbackFailureClassifier.IsLookupDeferredBeforeRequest(lookupEvidence);
         if (payload.FallbackHistory.Any(attempt =>
                 string.Equals(attempt.StepId, stepId, StringComparison.OrdinalIgnoreCase)
                 && string.Equals(attempt.Status, status, StringComparison.OrdinalIgnoreCase)
                 && string.Equals(attempt.ErrorClass, errorClass, StringComparison.OrdinalIgnoreCase)
-                && string.Equals(attempt.Detail, attemptDetail, StringComparison.Ordinal)))
+                && string.Equals(attempt.Detail, attemptDetail, StringComparison.Ordinal)
+                && attempt.RetryAfterUtc == effectiveRetryAfterUtc
+                && attempt.DeferredBeforeRequest == effectiveDeferredBeforeRequest))
         {
             return;
         }
@@ -976,7 +986,9 @@ public sealed class EngineFallbackCoordinator
             attemptDetail,
             payload.RetryGeneration,
             lookupEvidence,
-            FailureStage: FallbackFailureClassifier.LookupStage));
+            FailureStage: FallbackFailureClassifier.LookupStage,
+            RetryAfterUtc: effectiveRetryAfterUtc,
+            DeferredBeforeRequest: effectiveDeferredBeforeRequest));
     }
 
     private static void SetResolutionError(object payloadForSerialization, string message)

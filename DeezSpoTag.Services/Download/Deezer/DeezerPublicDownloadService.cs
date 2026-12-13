@@ -24,6 +24,10 @@ public interface IDeezerPublicDownloadService
     Task<ZarzSessionStatus> GetPublicDownloadSessionStatusAsync(CancellationToken cancellationToken);
     Task<bool> HasPublicDownloadSessionAsync(CancellationToken cancellationToken);
     Task<bool> PeekPublicDownloadSessionAsync(CancellationToken cancellationToken);
+
+    /// <summary>Background keep-alive for a verified stored session (see ZarzSessionClient.RefreshSessionIfDueAsync). Default no-op for hosts without a Zarz client.</summary>
+    Task<bool> RefreshPublicDownloadSessionIfDueAsync(CancellationToken cancellationToken)
+        => Task.FromResult(false);
     Task<string?> BeginPublicDownloadVerificationAsync(CancellationToken cancellationToken, string? publicAppBaseUrl = null);
     Task CompletePublicDownloadVerificationAsync(string grant, CancellationToken cancellationToken);
     Task<bool> IsEligibleAsync(CancellationToken cancellationToken);
@@ -87,6 +91,9 @@ public sealed class DeezerPublicDownloadService : IDeezerPublicDownloadService
     public Task<bool> PeekPublicDownloadSessionAsync(CancellationToken cancellationToken)
         => _zarz.PeekUsableSessionAsync(cancellationToken);
 
+    public Task<bool> RefreshPublicDownloadSessionIfDueAsync(CancellationToken cancellationToken)
+        => _zarz.RefreshSessionIfDueAsync(cancellationToken);
+
     public Task<string?> BeginPublicDownloadVerificationAsync(
         CancellationToken cancellationToken,
         string? publicAppBaseUrl = null)
@@ -132,12 +139,25 @@ public sealed class DeezerPublicDownloadService : IDeezerPublicDownloadService
                 if (await _publicProviderRegistry.IsCoolingDownAsync(provider.Id, cancellationToken))
                 {
                     var cooldown = new InvalidOperationException("Deezer public download provider is cooling down until its advertised retry time.");
-                    var current = (await _publicProviderRegistry.GetProvidersAsync(cancellationToken))
-                        .FirstOrDefault(candidate => candidate.Id == provider.Id);
-                    if (current?.CooldownUntil is { } retryAt)
+                    // Same fallback as Amazon/Qobuz: a registry that reports cooling down
+                    // but carries no future deadline (snapshot/re-read race) still defers
+                    // to the bounded transient cooldown instead of losing the deferral
+                    // marker and consuming queue retry budget for a local-only stop.
+                    var now = DateTimeOffset.UtcNow;
+                    DateTimeOffset? retryAt = provider.CooldownUntil is { } candidateUntil && candidateUntil > now
+                        ? candidateUntil
+                        : null;
+                    if (retryAt is null)
                     {
-                        cooldown.Data[FallbackFailureClassifier.ProviderRetryAfterUtc] = retryAt;
+                        var current = (await _publicProviderRegistry.GetProvidersAsync(cancellationToken))
+                            .FirstOrDefault(candidate => candidate.Id == provider.Id);
+                        retryAt = current?.CooldownUntil is { } currentUntil && currentUntil > now
+                            ? currentUntil
+                            : null;
                     }
+                    FallbackFailureClassifier.AttachProviderDeferral(
+                        cooldown,
+                        retryAt ?? now.Add(ZarzSignedSessionContract.TransientProviderCooldown));
                     lastFailure ??= cooldown;
                     continue;
                 }
@@ -362,6 +382,7 @@ public sealed class DeezerPublicDownloadService : IDeezerPublicDownloadService
         string providerId, Exception exception, long responseTimeMs, CancellationToken cancellationToken)
     {
         var decision = ZarzSignedSessionContract.ClassifyProviderFailure(exception, DateTimeOffset.UtcNow);
+        FallbackFailureClassifier.AttachProviderRetryAfterUtc(exception, decision.RetryAtUtc);
         if (decision.HealthCategory is null) return;
         await _publicProviderRegistry.RecordFailureAsync(
             providerId, decision.FailureClass, responseTimeMs, decision.RetryAtUtc, cancellationToken);

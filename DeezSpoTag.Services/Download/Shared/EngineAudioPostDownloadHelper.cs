@@ -3459,9 +3459,10 @@ public static partial class EngineAudioPostDownloadHelper
                 resolvedQueueUuid,
                 payload,
                 cancellationToken);
-            await libraryRepository.ResolvePlaylistWatchMissingTracksByQueueAsync(
-                resolvedQueueUuid,
-                cancellationToken);
+            // The missing row is deliberately not resolved here: queue completion is
+            // not library presence. It clears when the file is verified in the library
+            // (ingestion/finalization identity link), so a track that never actually
+            // lands stays missing and admissible.
             return;
         }
 
@@ -3808,7 +3809,9 @@ public static partial class EngineAudioPostDownloadHelper
                 FailureStage = FallbackFailureClassifier.AcquisitionStage,
                 ValidatedIdentity = ResolveValidatedAudioIdentity(payload, stepEngine),
                 HttpStatusCode = FallbackFailureClassifier.GetHttpStatusCode(exception),
-                ProviderContract = FallbackFailureClassifier.GetProviderContract(exception)
+                ProviderContract = FallbackFailureClassifier.GetProviderContract(exception),
+                RetryAfterUtc = FallbackFailureClassifier.GetRetryAfterUtc(exception),
+                DeferredBeforeRequest = FallbackFailureClassifier.GetDeferredUntilUtc(exception).HasValue
             });
         }
         context.ActivityLog.Warn($"Download failed (engine={context.EngineName} quality={quality}): {queueUuid} {exception.Message}");
@@ -3873,8 +3876,29 @@ public static partial class EngineAudioPostDownloadHelper
         if (!string.Equals(terminalStatus, UnavailableStatus, StringComparison.OrdinalIgnoreCase)
             && !finalDestinationDedupeBlock)
         {
-            await context.RetryScheduler.ScheduleRetryAsync(queueUuid, context.EngineName, failureMessage,
-                FallbackFailureClassifier.MinimumRetryDelay(exception), CancellationToken.None);
+            // A generation in which every usable step stopped at a local provider cooldown made
+            // no provider requests that could fail. Defer it to the latest cooldown instant
+            // without consuming the attempt budget; any real provider failure in the generation
+            // keeps the normal bounded retry, spaced to the latest advertised retry instant.
+            if (payload != null
+                && FallbackFailureClassifier.TryGetDeferredRetryUntil(
+                    payload.FallbackPlan,
+                    payload.FallbackHistory,
+                    payload.SourceSettingsSnapshot,
+                    payload.RetryGeneration,
+                    DateTimeOffset.UtcNow,
+                    out var deferredUntilUtc))
+            {
+                await context.RetryScheduler.DeferRetryAsync(
+                    queueUuid, failureMessage, deferredUntilUtc, CancellationToken.None);
+            }
+            else
+            {
+                await context.RetryScheduler.ScheduleRetryAsync(queueUuid, context.EngineName, failureMessage,
+                    FallbackFailureClassifier.GetPlanMinimumRetryDelay(
+                        exception, payload?.FallbackHistory, payload?.RetryGeneration),
+                    CancellationToken.None);
+            }
         }
     }
 
@@ -3917,7 +3941,8 @@ public static partial class EngineAudioPostDownloadHelper
             payload.WatchlistTrackId,
             CompletedStatus,
             cancellationToken);
-        await libraryRepository.ResolvePlaylistWatchMissingTracksByQueueAsync(queueUuid, cancellationToken);
+        // Not resolving the missing row here: the deduped file still has to be verified
+        // in the library (ingestion/finalization link) before it can leave the missing set.
 
         await context.QueueRepository.UpdateStatusAsync(
             queueUuid,
@@ -3934,14 +3959,8 @@ public static partial class EngineAudioPostDownloadHelper
             cancellationToken,
             queueUuid);
 
-        var notifier = scope.ServiceProvider.GetService<IWatchlistPostDownloadSyncNotifier>();
-        if (notifier is not null)
-        {
-            await notifier.RequestPlaylistSyncAsync(
-                payload.WatchlistSource,
-                payload.WatchlistPlaylistId,
-                cancellationToken);
-        }
+        // No post-download reconciliation/sync request: target sync is recorded by the
+        // verified library link and stored server ids, never by a download finishing.
 
         context.Listener.Send(UpdateQueueEvent, new
         {

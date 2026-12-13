@@ -517,6 +517,9 @@ public sealed class AmazonDownloadService : IAmazonDownloadService
     public Task<bool> PeekPublicDownloadSessionAsync(CancellationToken cancellationToken)
         => _zarz.PeekUsableSessionAsync(cancellationToken);
 
+    public Task<bool> RefreshPublicDownloadSessionIfDueAsync(CancellationToken cancellationToken)
+        => _zarz.RefreshSessionIfDueAsync(cancellationToken);
+
     public Task<string?> BeginPublicDownloadVerificationAsync(
         CancellationToken cancellationToken,
         string? publicAppBaseUrl = null)

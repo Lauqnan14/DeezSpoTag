@@ -252,41 +252,280 @@ public static class FallbackFailureClassifier
     /// </summary>
     public const string ProviderDeferredBeforeRequest = "ProviderDeferredBeforeRequest";
 
-    /// <summary>The cooldown instant when the exception was raised before any request.</summary>
-    public static DateTimeOffset? GetDeferredUntilUtc(Exception? exception)
-        => exception is not null && exception.Data[ProviderDeferredBeforeRequest] is true
-            ? GetRetryAfterUtc(exception)
-            : null;
+    /// <summary>Attaches a provider retry instant without overwriting an existing one.</summary>
+    public static void AttachProviderRetryAfterUtc(Exception? exception, DateTimeOffset? retryAfterUtc)
+    {
+        if (exception is null || !retryAfterUtc.HasValue)
+        {
+            return;
+        }
+
+        if (!exception.Data.Contains(ProviderRetryAfterUtc))
+        {
+            exception.Data[ProviderRetryAfterUtc] = retryAfterUtc.Value;
+        }
+    }
 
     /// <summary>
-    /// Traverses aggregates and inner exceptions for the controlled retry-after metadata key.
-    /// Provider prose is never parsed here; only the explicit typed value is returned.
+    /// Marks an exception as raised before any HTTP request was dispatched and attaches the
+    /// cooldown instant the durable queue should wait for. A deferral without an instant is not
+    /// marked: the scheduler cannot wait for an unknown time and must keep the normal bounded
+    /// retry path.
     /// </summary>
-    public static DateTimeOffset? GetRetryAfterUtc(Exception? exception)
+    public static void AttachProviderDeferral(Exception? exception, DateTimeOffset? deferredUntilUtc)
+    {
+        if (exception is null || !deferredUntilUtc.HasValue)
+        {
+            return;
+        }
+
+        AttachProviderRetryAfterUtc(exception, deferredUntilUtc);
+        exception.Data[ProviderDeferredBeforeRequest] = true;
+    }
+
+    /// <summary>
+    /// True only when every leaf failure in the exception tree was raised before a request was
+    /// dispatched. A mixed aggregate (one deferred provider beside one real failure) is a real
+    /// failed attempt and must not be treated as a no-cost deferral.
+    /// </summary>
+    public static bool IsDeferredBeforeRequest(Exception? exception)
     {
         if (exception is null)
         {
-            return null;
+            return false;
         }
 
-        if (exception.Data[ProviderRetryAfterUtc] is DateTimeOffset direct)
+        if (exception.Data[ProviderDeferredBeforeRequest] is true)
         {
-            return direct;
+            return true;
         }
 
         if (exception is AggregateException aggregate)
         {
-            foreach (var inner in aggregate.Flatten().InnerExceptions)
+            var leaves = aggregate.Flatten().InnerExceptions;
+            return leaves.Count > 0 && leaves.All(IsDeferredBeforeRequest);
+        }
+
+        return IsDeferredBeforeRequest(exception.InnerException);
+    }
+
+    /// <summary>The latest cooldown instant when every leaf failure was raised before any request.</summary>
+    public static DateTimeOffset? GetDeferredUntilUtc(Exception? exception)
+        => IsDeferredBeforeRequest(exception) ? GetRetryAfterUtc(exception) : null;
+
+    /// <summary>
+    /// Traverses aggregates and inner exceptions for the controlled retry-after metadata key and
+    /// returns the latest instant. Provider prose is never parsed here; only the explicit typed
+    /// value is returned. The latest instant is the safe durable-retry floor when several
+    /// providers refused the same attempt.
+    /// </summary>
+    public static DateTimeOffset? GetRetryAfterUtc(Exception? exception)
+    {
+        DateTimeOffset? latest = null;
+
+        void Visit(Exception? current)
+        {
+            if (current is null)
             {
-                var found = GetRetryAfterUtc(inner);
-                if (found.HasValue)
+                return;
+            }
+
+            if (current.Data[ProviderRetryAfterUtc] is DateTimeOffset direct
+                && (latest is null || direct > latest.Value))
+            {
+                latest = direct;
+            }
+
+            if (current is AggregateException aggregate)
+            {
+                foreach (var inner in aggregate.Flatten().InnerExceptions)
                 {
-                    return found;
+                    Visit(inner);
                 }
+
+                return;
+            }
+
+            Visit(current.InnerException);
+        }
+
+        Visit(exception);
+        return latest;
+    }
+
+    /// <summary>The latest provider retry instant carried by lookup route evidence, if any.</summary>
+    public static DateTimeOffset? GetLookupRetryAfterUtc(
+        IReadOnlyList<DeezSpoTag.Services.Download.Identity.LookupRouteEvidence>? evidence)
+    {
+        DateTimeOffset? latest = null;
+        if (evidence is null)
+        {
+            return null;
+        }
+
+        foreach (var route in evidence)
+        {
+            if (route.RetryAfterUtc is { } retryAfterUtc
+                && (latest is null || retryAfterUtc > latest.Value))
+            {
+                latest = retryAfterUtc;
             }
         }
 
-        return GetRetryAfterUtc(exception.InnerException);
+        return latest;
+    }
+
+    /// <summary>True when any lookup route stopped at a local cooldown before dispatch.</summary>
+    public static bool IsLookupDeferredBeforeRequest(
+        IReadOnlyList<DeezSpoTag.Services.Download.Identity.LookupRouteEvidence>? evidence)
+        => evidence?.Any(static route => route.DeferredBeforeRequest) == true;
+
+    /// <summary>The latest retry instant recorded on one fallback attempt or its lookup evidence.</summary>
+    public static DateTimeOffset? GetAttemptRetryAfterUtc(FallbackAttempt? attempt)
+    {
+        if (attempt is null)
+        {
+            return null;
+        }
+
+        var latest = attempt.RetryAfterUtc;
+        var evidenceRetryAfterUtc = GetLookupRetryAfterUtc(attempt.LookupEvidence);
+        if (evidenceRetryAfterUtc is { } evidenceRetry && (latest is null || evidenceRetry > latest.Value))
+        {
+            latest = evidenceRetry;
+        }
+
+        return latest;
+    }
+
+    /// <summary>True when one fallback attempt was stopped locally before any request.</summary>
+    public static bool IsAttemptDeferredBeforeRequest(FallbackAttempt? attempt)
+        => attempt is not null
+            && (attempt.DeferredBeforeRequest || IsLookupDeferredBeforeRequest(attempt.LookupEvidence));
+
+    /// <summary>
+    /// The latest retry instant across a set of attempts of one generation. This is the durable
+    /// scheduling floor for a generation that touched several providers: retrying at the first
+    /// provider's instant would simply spend the next attempt against the others still cooling.
+    /// </summary>
+    public static DateTimeOffset? GetLatestRetryAfterUtc(
+        IReadOnlyList<FallbackAttempt>? attempts,
+        int? currentGeneration)
+    {
+        DateTimeOffset? latest = null;
+        foreach (var attempt in CurrentGenerationAttempts(attempts ?? [], currentGeneration))
+        {
+            var retryAfterUtc = GetAttemptRetryAfterUtc(attempt);
+            if (retryAfterUtc is { } retry && (latest is null || retry > latest.Value))
+            {
+                latest = retry;
+            }
+        }
+
+        return latest;
+    }
+
+    /// <summary>
+    /// Retry delay for a terminal failure: the exception's own advertised/classified delay,
+    /// extended to the latest provider retry instant recorded by any attempt of the generation.
+    /// </summary>
+    public static TimeSpan? GetPlanMinimumRetryDelay(
+        Exception exception,
+        IReadOnlyList<FallbackAttempt>? history,
+        int? currentGeneration,
+        DateTimeOffset? nowUtc = null)
+    {
+        var delay = MinimumRetryDelay(exception);
+        var now = nowUtc ?? DateTimeOffset.UtcNow;
+        var latestRetryAfterUtc = GetLatestRetryAfterUtc(history, currentGeneration);
+        if (latestRetryAfterUtc is { } retryAfterUtc && retryAfterUtc > now)
+        {
+            var remaining = retryAfterUtc - now;
+            delay = delay is { } existing && existing >= remaining ? existing : remaining;
+        }
+
+        return delay;
+    }
+
+    /// <summary>
+    /// Decides whether a finished generation may be deferred without consuming a retry attempt:
+    /// every enabled step that did not conclusively answer absence/quality must have a
+    /// current-generation attempt that stopped at a local provider cooldown before dispatch,
+    /// with a future retry instant. Conclusive quality/absence answers are not usable sources
+    /// for this generation, and disabled steps are ignored; any missing or real failed attempt
+    /// keeps the normal bounded retry (which consumes one attempt).
+    /// </summary>
+    public static bool TryGetDeferredRetryUntil(
+        IReadOnlyList<FallbackPlanStep>? plan,
+        IReadOnlyList<FallbackAttempt>? history,
+        QueueSourceSettingsSnapshot? snapshot,
+        int? currentGeneration,
+        DateTimeOffset nowUtc,
+        out DateTimeOffset deferredUntilUtc)
+    {
+        deferredUntilUtc = default;
+        if (plan is null || plan.Count == 0 || history is null || history.Count == 0
+            || !HasUsablePlanEvidence(plan, history))
+        {
+            return false;
+        }
+
+        var effectiveSnapshot = snapshot?.HasValues == true ? snapshot : null;
+        var enabledSteps = EnabledSavedPlanSteps(plan, effectiveSnapshot);
+        if (enabledSteps.Count == 0)
+        {
+            return false;
+        }
+
+        var currentAttempts = CurrentGenerationAttempts(history, currentGeneration).ToList();
+        var usableAttempts = new List<FallbackAttempt>();
+        foreach (var step in enabledSteps)
+        {
+            var outcome = currentAttempts.LastOrDefault(attempt =>
+                string.Equals(attempt.StepId, step.StepId, StringComparison.OrdinalIgnoreCase));
+            if (outcome is null
+                || outcome.Status is not ("failed" or "skipped" or "rejected"))
+            {
+                return false;
+            }
+
+            if (IsConclusiveAbsenceClass(outcome.ErrorClass))
+            {
+                continue;
+            }
+
+            if (outcome.ErrorClass is "source_disabled" or SameEngineBlocked or Unsupported or NotConfigured)
+            {
+                continue;
+            }
+
+            usableAttempts.Add(outcome);
+        }
+
+        if (usableAttempts.Count == 0)
+        {
+            return false;
+        }
+
+        DateTimeOffset? latest = null;
+        foreach (var attempt in usableAttempts)
+        {
+            var retryAfterUtc = GetAttemptRetryAfterUtc(attempt);
+            if (!IsAttemptDeferredBeforeRequest(attempt)
+                || retryAfterUtc is not { } retry
+                || retry <= nowUtc)
+            {
+                return false;
+            }
+
+            if (latest is null || retry > latest.Value)
+            {
+                latest = retry;
+            }
+        }
+
+        deferredUntilUtc = latest!.Value;
+        return true;
     }
 
     /// <summary>Upstream HTTP status carried by an exception, traversed through aggregates.</summary>
@@ -584,7 +823,16 @@ public static class FallbackFailureClassifier
             return TimeSpan.FromSeconds(seconds);
         }
 
-        return Classify(exception) == ProviderRateLimited ? TimeSpan.FromMinutes(15) : null;
+        // Transient/timeout provider failures carry no advertised instant, but spacing the
+        // durable retry by the configured 3-second floor replays the whole fallback plan
+        // against a provider that just failed. Hold the retry for one bounded probe
+        // interval (aligned with the provider-registry transient cooldown) instead.
+        return Classify(exception) switch
+        {
+            ProviderRateLimited => TimeSpan.FromMinutes(15),
+            ProviderTransient or ProviderTimeout => TimeSpan.FromMinutes(1),
+            _ => null
+        };
     }
 
     public static bool IsRecoverableProviderFailure(Exception exception)

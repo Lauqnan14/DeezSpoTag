@@ -305,7 +305,7 @@ public sealed class PublicDownloadSessionFreshnessTest
     }
 
     [Fact]
-    public void DeezerProviderToggle_CannotTurnOn_ButCanTurnOff()
+    public void DeezerProviderToggle_CanTurnOnAndOff_WhilePendingMutationIsLocked()
     {
         var root = new DirectoryInfo(AppContext.BaseDirectory);
         while (root is not null && !File.Exists(Path.Join(root.FullName, "DeezSpoTag.Web", "Views", "Login", "Index.cshtml")))
@@ -321,6 +321,7 @@ public sealed class PublicDownloadSessionFreshnessTest
         const element=(tag)=>({tag,children:[],dataset:{},className:'',textContent:'',
           append(...items){this.children.push(...items)},setAttribute(){}});
         const ctx=vm.createContext({document:{createElement:element},
+          PUBLIC_API_PROVIDER_CONFIG:{qobuz:{label:'Qobuz'},tidal:{label:'Tidal'},amazonmusic:{label:'Amazon Music'},deezer:{label:'Deezer'}},
           formatPublicApiProviderDetail:()=>'',isPublicApiProviderCoolingDown:()=>false,
           resolvePublicApiCooldownHealth:()=>'',formatPublicApiProviderHealth:()=> 'Unknown'});
         vm.runInContext(source.slice(start,end),ctx);
@@ -331,13 +332,14 @@ public sealed class PublicDownloadSessionFreshnessTest
             true,false,pending);
           return row.children[1].children[1].children[0];
         };
-        assert.equal(toggle('deezer',false).disabled,true,'Deezer cannot be enabled');
+        assert.equal(toggle('deezer',false).disabled,false,'a disabled Deezer provider can be enabled');
         assert.equal(toggle('deezer',false).checked,false);
         assert.equal(toggle('deezer',true).disabled,false,'an existing Deezer provider can still be disabled');
         assert.equal(toggle('deezer',true).checked,true);
         assert.equal(toggle('qobuz',false).disabled,false,'other providers are unchanged');
         assert.equal(toggle('tidal',false).disabled,false);
         assert.equal(toggle('amazonmusic',false).disabled,false);
+        assert.equal(toggle('deezer',false,true).disabled,true,'an enable request locks the switch while pending');
         assert.equal(toggle('deezer',true,true).disabled,true,'pending mutations stay locked');
         """;
         var startInfo = new ProcessStartInfo("node") { RedirectStandardError = true };

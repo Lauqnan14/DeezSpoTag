@@ -9,6 +9,10 @@ public interface IAmazonDownloadService
 
     Task<bool> HasPublicDownloadSessionAsync(CancellationToken cancellationToken);
     Task<bool> PeekPublicDownloadSessionAsync(CancellationToken cancellationToken);
+
+    /// <summary>Background keep-alive for a verified stored session (see ZarzSessionClient.RefreshSessionIfDueAsync). Default no-op for hosts without a Zarz client.</summary>
+    Task<bool> RefreshPublicDownloadSessionIfDueAsync(CancellationToken cancellationToken)
+        => Task.FromResult(false);
     Task<string?> BeginPublicDownloadVerificationAsync(
         CancellationToken cancellationToken,
         string? publicAppBaseUrl = null);

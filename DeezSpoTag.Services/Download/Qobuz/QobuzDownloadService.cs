@@ -28,6 +28,10 @@ public interface IQobuzDownloadService
 
     Task<bool> HasPublicDownloadSessionAsync(CancellationToken cancellationToken);
     Task<bool> PeekPublicDownloadSessionAsync(CancellationToken cancellationToken);
+
+    /// <summary>Background keep-alive for a verified stored session (see ZarzSessionClient.RefreshSessionIfDueAsync). Default no-op for hosts without a Zarz client.</summary>
+    Task<bool> RefreshPublicDownloadSessionIfDueAsync(CancellationToken cancellationToken)
+        => Task.FromResult(false);
     Task<string?> BeginPublicDownloadVerificationAsync(
         CancellationToken cancellationToken,
         string? publicAppBaseUrl = null);
@@ -591,6 +595,9 @@ public sealed class QobuzDownloadService : IQobuzDownloadService
 
     public Task<bool> PeekPublicDownloadSessionAsync(CancellationToken cancellationToken)
         => _zarz.PeekUsableSessionAsync(cancellationToken);
+
+    public Task<bool> RefreshPublicDownloadSessionIfDueAsync(CancellationToken cancellationToken)
+        => _zarz.RefreshSessionIfDueAsync(cancellationToken);
 
     public Task<string?> BeginPublicDownloadVerificationAsync(
         CancellationToken cancellationToken,

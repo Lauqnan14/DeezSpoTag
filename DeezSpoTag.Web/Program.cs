@@ -1861,6 +1861,7 @@ app.MapHub<DeezSpoTag.Web.Hubs.SoulseekHub>("/hubs/soulseek");
         services.AddSingleton<DeezSpoTag.Services.Apple.AppleMusicCatalogService>();
         services.AddHostedService<DeezSpoTag.Web.Services.AppleBrowseRefreshHostedService>();
         services.AddHostedService<DeezSpoTag.Web.Services.YouTubeBrowseRefreshHostedService>();
+        services.AddHostedService<DeezSpoTag.Web.Services.PublicSessionRefreshHostedService>();
         services.AddSingleton<DeezSpoTag.Web.Services.SpotifyBlobService>();
         services.AddSingleton<
             DeezSpoTag.Services.Download.Utils.ISpotifyLyricsAuthProvider,

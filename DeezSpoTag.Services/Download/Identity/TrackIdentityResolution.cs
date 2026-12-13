@@ -88,6 +88,8 @@ public sealed record LookupRouteEvidence(
     string? Detail = null,
     /// <summary>Provider-supplied retry-after instant, when the response carried one.</summary>
     DateTimeOffset? RetryAfterUtc = null,
+    /// <summary>True when this route stopped at a local cooldown before dispatching a request.</summary>
+    bool DeferredBeforeRequest = false,
     /// <summary>Per-candidate verdicts from the unchanged validator; never acceptance rules.</summary>
     IReadOnlyList<LookupCandidateEvidence>? Candidates = null);
 

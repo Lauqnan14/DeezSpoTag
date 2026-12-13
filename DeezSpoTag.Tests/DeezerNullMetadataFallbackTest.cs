@@ -11,6 +11,7 @@ using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using DeezSpoTag.Integrations.Deezer;
+using DeezSpoTag.Services.Authentication;
 using DeezSpoTag.Services.Download;
 using DeezSpoTag.Services.Download.Deezer;
 using DeezSpoTag.Services.Download.Fallback;
@@ -92,6 +93,58 @@ public sealed class DeezerNullMetadataFallbackTest
         Assert.Equal("step-0", attempt.StepId);
         Assert.Equal(503, attempt.HttpStatusCode);
         Assert.Contains("PROVIDER_UNAVAILABLE", attempt.ProviderContract);
+        Assert.Equal(retryAt, attempt.RetryAfterUtc);
+        Assert.False(attempt.DeferredBeforeRequest);
+        // A real provider failure after dispatched requests consumes one bounded attempt.
+        Assert.Equal(1, item.RetryAttemptCount);
+    }
+
+    [Fact]
+    public async Task PurePublicCooldown_WithoutSavedArl_DefersWithoutConsumingRetryAttempt()
+    {
+        using var harness = await Harness.CreateAsync(MetadataMode.EmptyTrack, authenticated: false);
+        var retryAt = DateTimeOffset.UtcNow.AddMinutes(2);
+        var failure = new InvalidOperationException(
+            "Deezer public download provider is cooling down until its advertised retry time.");
+        FallbackFailureClassifier.AttachProviderDeferral(failure, retryAt);
+        harness.Public.ResolveError = failure;
+        await harness.ProcessAsync();
+
+        Assert.Equal(1, harness.Public.ResolveCalls);
+        Assert.Equal(0, harness.Public.AcquireCalls);
+        var (item, payload) = await harness.ReadItemAsync();
+        Assert.Equal("retry_waiting", item.Status);
+        Assert.True(item.RetryNextAtUtc >= retryAt.AddMilliseconds(-1));
+        // No authenticated request was dispatched (no saved ARL to attempt), so the
+        // local cooldown stop is a no-cost deferral: budget untouched.
+        Assert.Equal(0, item.RetryAttemptCount);
+        var attempt = Assert.Single(payload.FallbackHistory);
+        Assert.True(attempt.DeferredBeforeRequest);
+        Assert.Equal(retryAt, attempt.RetryAfterUtc);
+    }
+
+    [Fact]
+    public async Task PublicTrackNotFoundContract_TerminalUnavailableWithoutRetry()
+    {
+        using var harness = await Harness.CreateAsync(MetadataMode.EmptyTrack);
+        const string contract = """{"code":"TRACK_NOT_FOUND","origin":"provider","retryable":false,"retry_mode":"none"}""";
+        var failure = new HttpRequestException(
+            $"Deezer download API failed with HTTP 404: {contract}",
+            null,
+            HttpStatusCode.NotFound);
+        FallbackFailureClassifier.AttachProviderErrorContract(failure, contract);
+        harness.Public.ResolveError = failure;
+        await harness.ProcessAsync();
+
+        Assert.Equal(1, harness.Public.ResolveCalls);
+        var (item, payload) = await harness.ReadItemAsync();
+        // The only enabled saved step conclusively answered absence: terminal
+        // unavailable, never a generic failed download with a fresh retry budget.
+        Assert.Equal("unavailable", item.Status);
+        Assert.Null(item.RetryNextAtUtc);
+        Assert.Equal(0, item.RetryAttemptCount);
+        var attempt = Assert.Single(payload.FallbackHistory);
+        Assert.Equal(FallbackFailureClassifier.Unavailable, attempt.ErrorClass);
     }
 
     [Fact]
@@ -182,7 +235,7 @@ public sealed class DeezerNullMetadataFallbackTest
         }
 
         public static async Task<Harness> CreateAsync(
-            MetadataMode mode, bool acquiredAudio = false, bool nextEngine = false)
+            MetadataMode mode, bool acquiredAudio = false, bool nextEngine = false, bool authenticated = true)
         {
             var root = Path.Join(Path.GetTempPath(), "deezer-null-meta-" + Path.GetRandomFileName());
             Directory.CreateDirectory(root);
@@ -224,11 +277,14 @@ public sealed class DeezerNullMetadataFallbackTest
                 NullLogger<DeezerSessionManager>.Instance,
                 () => settingsService.LoadSettings(),
                 () => new MetadataHandler(handlerState));
-            sessionManager.GetType().GetField("<LoggedIn>k__BackingField", BindingFlags.Instance | BindingFlags.NonPublic)!
-                .SetValue(sessionManager, true);
+            if (authenticated)
+            {
+                sessionManager.GetType().GetField("<LoggedIn>k__BackingField", BindingFlags.Instance | BindingFlags.NonPublic)!
+                    .SetValue(sessionManager, true);
+            }
             var deezerClient = new DeezerClient(NullLogger<DeezerClient>.Instance, sessionManager);
-            var authenticated = new AuthenticatedDeezerService(
-                NullLogger<AuthenticatedDeezerService>.Instance, deezerClient, null!);
+            var authenticatedService = new AuthenticatedDeezerService(
+                NullLogger<AuthenticatedDeezerService>.Instance, deezerClient, new StubLoginStorage());
 
             var listener = new DeezSpoTagListener();
             var activityLog = new NullActivityLogWriter();
@@ -258,7 +314,7 @@ public sealed class DeezerNullMetadataFallbackTest
             SetField(processor, "_activityLog", activityLog);
             SetField(processor, "_postDownloadTaskScheduler", new StubScheduler());
             SetField(processor, "_deezerClient", deezerClient);
-            SetField(processor, "_authenticatedDeezerService", authenticated);
+            SetField(processor, "_authenticatedDeezerService", authenticatedService);
             SetField(processor, "_tagSettingsResolver", new StubTagSettingsResolver());
             SetField(processor, "_folderConversionSettingsOverlay", new StubFolderConversionOverlay());
 
@@ -394,6 +450,16 @@ public sealed class DeezerNullMetadataFallbackTest
         public bool IsUserPaused(string uuid) => false;
         public Task UpdateWatchlistTrackStatusAsync(string payloadJson, string status, CancellationToken cancellationToken)
             => Task.CompletedTask;
+    }
+
+    private sealed class StubLoginStorage : ILoginStorageService
+    {
+        // No saved ARL: EnsureAuthenticatedAsync answers false without dispatching
+        // a login request, which is exactly the pure-public-route condition.
+        public Task<LoginData?> LoadLoginCredentialsAsync() => Task.FromResult<LoginData?>(new LoginData());
+        public Task SaveLoginCredentialsAsync(LoginData loginData) => Task.CompletedTask;
+        public Task ResetLoginCredentialsAsync() => Task.CompletedTask;
+        public Task ForceFixCorruptedFileAsync() => Task.CompletedTask;
     }
 
     private sealed class StubScheduler : IPostDownloadTaskScheduler

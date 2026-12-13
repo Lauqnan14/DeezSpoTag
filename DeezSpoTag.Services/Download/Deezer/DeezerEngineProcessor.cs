@@ -43,6 +43,11 @@ public sealed partial class DeezerEngineProcessor : IQueueEngineProcessor
     private const string UpdateQueueEvent = "updateQueue";
     private const string InvalidPayloadMessage = "Invalid payload";
     private const string DeezerLoginRequiredMessage = "Deezer login required";
+    // Exception-data marker set only when the public route was the step's sole
+    // route (no authenticated request was dispatched first). It is what lets a
+    // Deezer attempt claim the shared no-cost before-request deferral; a mixed
+    // ARL+public step never carries it.
+    private const string PurePublicDeferralDataKey = "DeezerPurePublicDeferredBeforeRequest";
     private const string TrackType = "track";
     private const string EpisodeCollectionType = "episode";
     private static readonly string[] BlockedGenres = ["other", "others"];
@@ -323,7 +328,10 @@ public sealed partial class DeezerEngineProcessor : IQueueEngineProcessor
         });
         if (string.Equals(terminalStatus, FailedStatus, StringComparison.OrdinalIgnoreCase))
         {
-            await _retryScheduler.ScheduleRetryAsync(queueUuid, EngineName, message, cancellationToken);
+            await _retryScheduler.ScheduleRetryAsync(queueUuid, EngineName, message,
+                FallbackFailureClassifier.GetPlanMinimumRetryDelay(
+                    new InvalidOperationException(message), payload.FallbackHistory, payload.RetryGeneration),
+                cancellationToken);
         }
         else
         {
@@ -375,7 +383,15 @@ public sealed partial class DeezerEngineProcessor : IQueueEngineProcessor
                 FailureStage = FallbackFailureClassifier.AcquisitionStage,
                 ValidatedIdentity = EngineAudioPostDownloadHelper.ResolveValidatedAudioIdentity(payload, EngineName),
                 HttpStatusCode = FallbackFailureClassifier.GetHttpStatusCode(ex),
-                ProviderContract = FallbackFailureClassifier.GetProviderContract(ex)
+                ProviderContract = FallbackFailureClassifier.GetProviderContract(ex),
+                // The authenticated route or its metadata lookup may already have dispatched a
+                // request before the public route was locally deferred. Preserve the deadline
+                // either way, but claim the no-cost pre-request deferral only for the pure
+                // public route (marked at the not-authenticated branch, where no ARL request
+                // was dispatched first).
+                RetryAfterUtc = FallbackFailureClassifier.GetRetryAfterUtc(ex),
+                DeferredBeforeRequest = IsPurePublicDeferredBeforeRequest(ex)
+                    && FallbackFailureClassifier.GetDeferredUntilUtc(ex).HasValue
             });
             await QueueHelperUtils.UpdatePayloadAsync(_queueRepository, queueUuid, payload, cancellationToken);
         }
@@ -391,16 +407,99 @@ public sealed partial class DeezerEngineProcessor : IQueueEngineProcessor
                 await FinalizeConclusiveStepAnswerAsync(
                     queueUuid, payload, ex.Message, conclusiveAnswerRecorded, cancellationToken);
             }
+            else if (!isEpisodePayload && payload is not null
+                && string.Equals(
+                    EngineAudioPostDownloadHelper.ResolveTerminalDownloadStatus(payload, queueUuid, ex.Message, _logger),
+                    "unavailable", StringComparison.OrdinalIgnoreCase))
+            {
+                // Every enabled saved step conclusively answered (for example a
+                // public-route TRACK_NOT_FOUND/QUALITY_UNAVAILABLE contract, or a
+                // rejected delivered quality): terminal unavailable with no retry,
+                // exactly as the shared failure helper derives it for the other
+                // engines. Without this a conclusive Deezer answer was misreported
+                // as a generic failed download with a fresh retry budget.
+                await FinalizeConclusiveStepAnswerAsync(
+                    queueUuid, payload, ex.Message, answerRecorded: false, cancellationToken);
+            }
             else
             {
                 await FailQueueAsync(queueUuid, ex.Message, notify: true, cancellationToken);
                 if (!isEpisodePayload)
                 {
-                    await _retryScheduler.ScheduleRetryAsync(queueUuid, EngineName, ex.Message,
-                        FallbackFailureClassifier.MinimumRetryDelay(ex), cancellationToken);
+                    await ScheduleTerminalRetryAsync(queueUuid, payload, ex, cancellationToken);
                 }
             }
         }
+    }
+
+    /// <summary>
+    /// Terminal retry scheduling aligned with the shared failure helper and the Qobuz
+    /// processor: a generation whose usable steps all stopped at local provider
+    /// cooldowns before any request defers without consuming budget; every other
+    /// failure consumes one bounded attempt, spaced to the latest provider retry
+    /// instant recorded by any step of the generation.
+    /// </summary>
+    private async Task ScheduleTerminalRetryAsync(
+        string queueUuid,
+        DeezerQueueItem? payload,
+        Exception ex,
+        CancellationToken cancellationToken)
+    {
+        if (payload != null
+            && FallbackFailureClassifier.TryGetDeferredRetryUntil(
+                payload.FallbackPlan,
+                payload.FallbackHistory,
+                payload.SourceSettingsSnapshot,
+                payload.RetryGeneration,
+                DateTimeOffset.UtcNow,
+                out var deferredUntilUtc))
+        {
+            await _retryScheduler.DeferRetryAsync(queueUuid, ex.Message, deferredUntilUtc, cancellationToken);
+            return;
+        }
+
+        if (payload != null && IsPurePublicDeferredBeforeRequest(ex)
+            && FallbackFailureClassifier.GetDeferredUntilUtc(ex) is { } until
+            && until > DateTimeOffset.UtcNow)
+        {
+            await _retryScheduler.DeferRetryAsync(queueUuid, ex.Message, until, cancellationToken);
+            return;
+        }
+
+        await _retryScheduler.ScheduleRetryAsync(queueUuid, EngineName, ex.Message,
+            payload == null
+                ? FallbackFailureClassifier.MinimumRetryDelay(ex)
+                : FallbackFailureClassifier.GetPlanMinimumRetryDelay(
+                    ex, payload.FallbackHistory, payload.RetryGeneration),
+            cancellationToken);
+    }
+
+    private static bool IsPurePublicDeferredBeforeRequest(Exception? exception)
+    {
+        if (exception is null)
+        {
+            return false;
+        }
+
+        if (exception.Data[PurePublicDeferralDataKey] is true)
+        {
+            return true;
+        }
+
+        if (exception is AggregateException aggregate)
+        {
+            foreach (var inner in aggregate.Flatten().InnerExceptions)
+            {
+                if (IsPurePublicDeferredBeforeRequest(inner))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        return IsPurePublicDeferredBeforeRequest(exception.InnerException);
     }
 
     private async Task<bool> HandleAtmosOnlyGuardAsync(
@@ -483,7 +582,26 @@ public sealed partial class DeezerEngineProcessor : IQueueEngineProcessor
 
         if (!await _authenticatedDeezerService.EnsureAuthenticatedAsync())
         {
-            if (await TryExecuteZarzPublicDownloadAsync(request, cancellationToken) is { } completed)
+            // Pure public route only when no valid saved ARL exists: then
+            // EnsureAuthenticatedAsync dispatched no authenticated request, so a
+            // public-route local cooldown stopped this step before any request
+            // and may claim the shared no-cost deferral. With a saved ARL whose
+            // login attempt just failed, this step already dispatched a request
+            // and must not claim it (the deadline is still preserved).
+            var purePublicRoute = !await _authenticatedDeezerService.HasValidSavedArlLoginAsync();
+            bool? completedPublic;
+            try
+            {
+                completedPublic = await TryExecuteZarzPublicDownloadAsync(request, cancellationToken);
+            }
+            catch (Exception ex) when (purePublicRoute
+                && FallbackFailureClassifier.GetDeferredUntilUtc(ex).HasValue)
+            {
+                ex.Data[PurePublicDeferralDataKey] = true;
+                throw;
+            }
+
+            if (completedPublic is { } completed)
             {
                 return completed;
             }
@@ -498,7 +616,10 @@ public sealed partial class DeezerEngineProcessor : IQueueEngineProcessor
                 DeezerLoginRequiredMessage,
                 "not logged in",
                 notify: false,
-                cancellationToken);
+                cancellationToken,
+                FallbackFailureClassifier.GetPlanMinimumRetryDelay(
+                    new InvalidOperationException(DeezerLoginRequiredMessage),
+                    request.Payload.FallbackHistory, request.Payload.RetryGeneration));
             return false;
         }
 
@@ -538,7 +659,10 @@ public sealed partial class DeezerEngineProcessor : IQueueEngineProcessor
                 "Track metadata unavailable",
                 "metadata missing",
                 notify: false,
-                cancellationToken);
+                cancellationToken,
+                FallbackFailureClassifier.GetPlanMinimumRetryDelay(
+                    new InvalidOperationException("Track metadata unavailable"),
+                    request.Payload.FallbackHistory, request.Payload.RetryGeneration));
             return false;
         }
 
@@ -954,7 +1078,10 @@ public sealed partial class DeezerEngineProcessor : IQueueEngineProcessor
             return;
         }
 
-        await FailQueueWithRetryAsync(request.QueueUuid, message, message, notify: false, cancellationToken);
+        await FailQueueWithRetryAsync(request.QueueUuid, message, message, notify: false, cancellationToken,
+            FallbackFailureClassifier.GetPlanMinimumRetryDelay(
+                new InvalidOperationException(message),
+                request.Payload.FallbackHistory, request.Payload.RetryGeneration));
     }
 
     private async Task UpdateCompletedTrackQueueStateAsync(
@@ -1024,10 +1151,11 @@ public sealed partial class DeezerEngineProcessor : IQueueEngineProcessor
         string message,
         string retryReason,
         bool notify,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        TimeSpan? minimumDelay = null)
     {
         await FailQueueAsync(queueUuid, message, notify, cancellationToken);
-        await _retryScheduler.ScheduleRetryAsync(queueUuid, EngineName, retryReason, cancellationToken);
+        await _retryScheduler.ScheduleRetryAsync(queueUuid, EngineName, retryReason, minimumDelay, cancellationToken);
     }
 
     private async Task<bool> TryFallbackAsync(string queueUuid, string engine, DeezerQueueItem payload, CancellationToken cancellationToken)

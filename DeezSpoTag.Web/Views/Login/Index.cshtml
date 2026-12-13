@@ -3827,7 +3827,7 @@ function createPublicApiProviderRow(config, provider, sessionValid, checking, mu
     const toggle = document.createElement('input');
     toggle.type = 'checkbox';
     toggle.checked = enabled;
-    toggle.disabled = mutationPending || (config.platformId === 'deezer' && !enabled);
+    toggle.disabled = mutationPending;
     toggle.dataset.publicApiProviderId = provider?.id || '';
     toggle.setAttribute('aria-label', `${enabled ? 'Disable' : 'Enable'} ${provider?.name || `${config.label} provider`}`);
     const slider = document.createElement('span');
@@ -3919,9 +3919,17 @@ function formatPublicApiProviderDetail(provider) {
 
 function refreshPublicApiProviderSidebar() {
     try {
-        if (typeof window.DeezSpoTag?.refreshPublicApiSidebarStatus === 'function') {
-            void window.DeezSpoTag.refreshPublicApiSidebarStatus();
-        }
+        // The sidebar boundary is rendered by site.js from the dedicated
+        // public-providers/status endpoint. Route through the same debounced
+        // connected-platforms refresh the auth-change paths use, so toggling or
+        // checking a provider here updates its ring immediately instead of on
+        // the next poll. (The former sidebar-status hook no longer exists in
+        // site.js; calling it was a silent no-op.)
+        refreshConnectedPlatformsSidebar({
+            force: true,
+            checkPublicApis: true,
+            reason: 'public-provider-change'
+        });
     } catch (error) {
         console.warn('Failed to refresh public API sidebar status', error);
     }
@@ -5005,6 +5013,9 @@ function queueConnectedPlatformsRefresh(options = {}) {
             connectedPlatformsRefreshOptions.deep = true;
         } else if (incoming.deep === false && connectedPlatformsRefreshOptions.deep !== true) {
             connectedPlatformsRefreshOptions.deep = false;
+        }
+        if (incoming.checkPublicApis === true) {
+            connectedPlatformsRefreshOptions.checkPublicApis = true;
         }
         if (incoming.reason) {
             connectedPlatformsRefreshOptions.reason = incoming.reason;

@@ -7,8 +7,10 @@ using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
 using DeezSpoTag.Integrations.Amazon;
+using DeezSpoTag.Integrations.Deezer;
 using DeezSpoTag.Integrations.Qobuz;
 using DeezSpoTag.Services.Download.Amazon;
+using DeezSpoTag.Services.Download.Deezer;
 using DeezSpoTag.Services.Download.Qobuz;
 using DeezSpoTag.Services.Download.Shared;
 using DeezSpoTag.Services.Download.Tidal;
@@ -69,7 +71,7 @@ public sealed class ZarzSessionClientSharedTest
     }
 
     [Fact]
-    public void AllThreeProviders_UseTheSharedSignedClientWithRetainedIdentities()
+    public void AllFourProviders_UseTheSharedSignedClientWithRetainedIdentities()
     {
         var amazon = CreateClient(typeof(AmazonDownloadService), CreateAmazonService());
         var qobuz = CreateClient(typeof(QobuzDownloadService), CreateQobuzService());
@@ -78,14 +80,37 @@ public sealed class ZarzSessionClientSharedTest
         var tidal = Assert.IsType<ZarzSessionClient>(tidalField!.GetValue(
             new TidalDownloadService(NullLogger<TidalDownloadService>.Instance, null!, null!,
                 new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance)))).Options;
+        var deezer = CreateClient(typeof(DeezerPublicDownloadService), CreateDeezerService());
 
-        Assert.Equal(new[] { "amazon", "qobuz", "tidal" }, new[] { amazon.Source, qobuz.Source, tidal.Source });
-        Assert.Equal(new[] { "amazeamazeamaze", "qbz", "tid" },
-            new[] { amazon.ResourcePrefix, qobuz.ResourcePrefix, tidal.ResourcePrefix });
-        Assert.Equal(new[] { "amzn@2.3.12", "qobuz-web@1.2.21", "tidal-web@1.2.5" },
-            new[] { amazon.AppVersion, qobuz.AppVersion, tidal.AppVersion });
-        Assert.All(new[] { amazon, qobuz, tidal }, options =>
+        Assert.Equal(new[] { "amazon", "qobuz", "tidal", "deezer" }, new[] { amazon.Source, qobuz.Source, tidal.Source, deezer.Source });
+        Assert.Equal(new[] { "amazeamazeamaze", "qbz", "tid", "dzr" },
+            new[] { amazon.ResourcePrefix, qobuz.ResourcePrefix, tidal.ResourcePrefix, deezer.ResourcePrefix });
+        Assert.Equal(new[] { "amzn@2.3.12", "qobuz-web@1.2.21", "tidal-web@1.2.5", "deezer@1.3.5" },
+            new[] { amazon.AppVersion, qobuz.AppVersion, tidal.AppVersion, deezer.AppVersion });
+        Assert.Equal("Deezer", deezer.ProviderName);
+        Assert.Equal("/dl/dzr", deezer.DownloadPath);
+        Assert.All(new[] { amazon, qobuz, tidal, deezer }, options =>
             Assert.Equal("https://api.zarz.moe/v2", options.BaseUrl));
+    }
+
+    private static DeezerPublicDownloadService CreateDeezerService()
+        => new(NullLogger<DeezerPublicDownloadService>.Instance,
+            new StubDeezerProviderRegistry(),
+            new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance),
+            null!);
+
+    private sealed class StubDeezerProviderRegistry : IDeezerPublicProviderRegistry
+    {
+        public Task<IReadOnlyList<DeezerPublicProvider>> GetProvidersAsync(CancellationToken cancellationToken)
+            => Task.FromResult<IReadOnlyList<DeezerPublicProvider>>(Array.Empty<DeezerPublicProvider>());
+        public Task<IReadOnlyList<DeezerPublicProvider>> CheckEnabledProvidersAsync(CancellationToken cancellationToken)
+            => GetProvidersAsync(cancellationToken);
+        public Task<DeezerPublicProvider?> SetEnabledAsync(string providerId, bool enabled, CancellationToken cancellationToken)
+            => Task.FromResult<DeezerPublicProvider?>(null);
+        public Task RecordSuccessAsync(string providerId, long responseTimeMs, CancellationToken cancellationToken)
+            => Task.CompletedTask;
+        public Task RecordFailureAsync(string providerId, string category, long responseTimeMs, CancellationToken cancellationToken)
+            => Task.CompletedTask;
     }
 
     private static ZarzSessionClient Client(string providerName, string source, string appVersion, string downloadPath, string prefix)

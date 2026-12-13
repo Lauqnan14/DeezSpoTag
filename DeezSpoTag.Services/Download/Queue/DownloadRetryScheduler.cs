@@ -115,7 +115,7 @@ public sealed class DownloadRetryScheduler
         _lastKnownPending = deferred || await _queueRepository.HasScheduledRetriesAsync(cancellationToken);
         if (deferred)
         {
-            _activityLog.Warn($"Durable retry deferred to provider cooldown (engine=qobuz): {queueUuid} {reason}");
+            _activityLog.Warn($"Durable retry deferred to provider cooldown: {queueUuid} {reason}");
             _onRetryQueued?.Invoke();
         }
         return deferred;
@@ -230,12 +230,13 @@ public sealed class DownloadRetryScheduler
             return Task.FromResult(new RetryPlanPreparation(null, null));
         }
 
-        DownloadExecutionPlan.NormalizePersistedRetryPlan(payload, out var plan);
+        var plan = DownloadExecutionPlan.RefreshPersistedRetryPlan(
+            payload, _settingsService.LoadSettings(), preserveAcquiredAudio: false, out var refreshed);
         if (plan.Count == 0) return Task.FromResult(new RetryPlanPreparation(null, null));
 
         // A temporary provider failure must not pin every later retry to the last
-        // exhausted step. Restart the saved plan, preserving its enabled engines
-        // and quality order rather than rebuilding it from current settings.
+        // exhausted step. Restart the plan refreshed from current settings, so engines
+        // and qualities the user has since enabled (or disabled) are honoured.
         void Set(string canonical, string legacy, JsonNode? value)
         {
             payload[canonical] = value;
@@ -255,12 +256,16 @@ public sealed class DownloadRetryScheduler
         // Prior attempt diagnostics survive the retry as history: the new walk records and
         // decides from its own generation, so an old generation's terminal answer can
         // neither block a retried step nor mark the item unavailable from stale evidence.
-        var currentGeneration = payload["RetryGeneration"] ?? payload["retryGeneration"];
-        var nextGeneration = currentGeneration is JsonValue generationValue
-            && generationValue.TryGetValue<int>(out var persistedGeneration)
-                ? persistedGeneration + 1
-                : 1;
-        Set("RetryGeneration", "retryGeneration", JsonValue.Create(nextGeneration));
+        // A refreshed plan has already advanced the generation above.
+        if (!refreshed)
+        {
+            var currentGeneration = payload["RetryGeneration"] ?? payload["retryGeneration"];
+            var nextGeneration = currentGeneration is JsonValue generationValue
+                && generationValue.TryGetValue<int>(out var persistedGeneration)
+                    ? persistedGeneration + 1
+                    : 1;
+            Set("RetryGeneration", "retryGeneration", JsonValue.Create(nextGeneration));
+        }
 
         return Task.FromResult(new RetryPlanPreparation(payload.ToJsonString(), plan[0].Engine));
     }

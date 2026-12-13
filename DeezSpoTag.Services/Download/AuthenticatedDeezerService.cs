@@ -82,6 +82,35 @@ public class AuthenticatedDeezerService
     }
 
     /// <summary>
+    /// Whether a valid-length ARL is saved locally. Local read only: no login
+    /// request is dispatched, so callers can tell "the ARL route was never
+    /// attempted" apart from "an ARL login attempt already failed" without
+    /// probing the gateway. Unknown/error states answer true (conservative:
+    /// assume a saved login may have been attempted) so a caller using this to
+    /// classify a public-route deferral never claims a no-cost stop it cannot
+    /// prove.
+    /// </summary>
+    public async Task<bool> HasValidSavedArlLoginAsync()
+    {
+        if (_loginStorage is null)
+        {
+            return true;
+        }
+
+        try
+        {
+            var loginData = await _loginStorage.LoadLoginCredentialsAsync();
+            return DeezerAuthUtils.IsValidArlLength(
+                DeezerAuthUtils.NormalizeArl(loginData?.Arl));
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogDebug(ex, "Saved Deezer ARL check failed; assuming a saved login may exist.");
+            return true;
+        }
+    }
+
+    /// <summary>
     /// Get the authenticated Deezer client - EXACT PORT: Returns singleton instance
     /// </summary>
     public async Task<DeezerClient?> GetAuthenticatedClientAsync()

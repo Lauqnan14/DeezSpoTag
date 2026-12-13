@@ -101,6 +101,51 @@ public sealed class EngineFallbackCoordinatorProviderFailureTest : IDisposable
         Assert.True(FallbackFailureClassifier.IsTemporaryProviderFailure(failure));
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task TerminalFailure_AllUsableStepsDeferred_DoesNotConsumeRetryBudget(bool allStepsDeferred)
+    {
+        var settings = _settings.LoadSettings(); settings.MaxRetries = 1; _settings.SaveSettings(settings);
+        var retryAt = DateTimeOffset.UtcNow.AddMinutes(3);
+        var payload = BuildPayload();
+        payload.Engine = "tidal";
+        payload.SourceService = "tidal";
+        payload.Quality = "LOSSLESS";
+        payload.AutoIndex = 1;
+        payload.FallbackPlan =
+        [
+            new("step-0", "amazon", "HD_FLAC", [], "mapped_url"),
+            new("step-1", "tidal", "LOSSLESS", [], "mapped_url")
+        ];
+        payload.FallbackHistory =
+        [
+            new("step-0", "skipped", FallbackFailureClassifier.ProviderTransient,
+                "amazon HD_FLAC: Amazon provider is cooling down until its advertised retry time.",
+                RetryAfterUtc: retryAt, DeferredBeforeRequest: allStepsDeferred)
+        ];
+        await EnqueueAsync(payload);
+        using var services = new ServiceCollection().BuildServiceProvider();
+        var listener = new DeezSpoTagListener();
+        var retry = new DownloadRetryScheduler(_repository, _settings, new NullActivityLogWriter(), listener,
+            NullLogger<DownloadRetryScheduler>.Instance, new DownloadCancellationRegistry());
+        var context = new EngineAudioPostDownloadHelper.FailureHandlingContext<QobuzQueueItem>(
+            _repository, new NullActivityLogWriter(), listener, retry, services,
+            (_, _, _, _) => Task.FromResult(false), p => p.ToQueuePayload(), "tidal", NullLogger.Instance);
+        var failure = new InvalidOperationException(
+            "No Tidal download provider is currently available: zarz cooling down until 04:03:00 UTC (Provider check timed out.)");
+        FallbackFailureClassifier.AttachProviderDeferral(failure, retryAt);
+
+        await EngineAudioPostDownloadHelper.HandleFailureAsync(failure, payload.Id, payload, context, CancellationToken.None);
+
+        var row = (await _repository.GetByUuidAsync(payload.Id))!;
+        Assert.Equal("retry_waiting", row.Status);
+        Assert.Equal(allStepsDeferred ? 0 : 1, row.RetryAttemptCount);
+        Assert.NotNull(row.RetryNextAtUtc);
+        Assert.True(row.RetryNextAtUtc!.Value > DateTimeOffset.UtcNow.AddMinutes(2));
+        Assert.True(row.RetryNextAtUtc.Value < DateTimeOffset.UtcNow.AddMinutes(4));
+    }
+
     [Fact]
     public async Task NasSixOutcomeFailureStaysRecoverableAndHonorsAttemptCap()
     {
@@ -1032,7 +1077,7 @@ public sealed class EngineFallbackCoordinatorProviderFailureTest : IDisposable
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task AutomaticRetryRestartsSavedPlanUnlessAudioWasAlreadyAcquired(bool acquired)
+    public async Task AutomaticRetryRestartsRefreshedPlanUnlessAudioWasAlreadyAcquired(bool acquired)
     {
         var payload = BuildPayload();
         payload.Engine = "amazon"; payload.Quality = "ULTRA_HD_FLAC"; payload.AutoIndex = 1;
@@ -1063,10 +1108,26 @@ public sealed class EngineFallbackCoordinatorProviderFailureTest : IDisposable
         Assert.Equal(acquired ? 1 : 0, saved.AutoIndex);
         Assert.Equal(acquired ? "resolved" : "pending", saved.ResolutionStatus);
         // Prior attempt diagnostics survive the retried walk: the history is preserved and
-        // the new walk decides from its own generation. Acquired audio is never renormalized.
+        // the new walk decides from its own generation. Acquired audio is never renormalized:
+        // it keeps its saved plan. Without acquired audio the plan is refreshed from live
+        // settings, anchored on the saved first step (qobuz 27) and including every enabled
+        // step from there down.
         Assert.Single(saved.FallbackHistory);
         Assert.Equal(acquired ? 0 : 1, saved.RetryGeneration);
-        Assert.Equal(3, saved.FallbackPlan.Count);
+        if (acquired)
+        {
+            Assert.Equal(3, saved.FallbackPlan.Count);
+        }
+        else
+        {
+            Assert.Equal("qobuz", saved.FallbackPlan[0].Engine);
+            Assert.Equal("27", saved.FallbackPlan[0].Quality);
+            Assert.Contains(saved.FallbackPlan, step =>
+                step.Engine == "amazon" && step.Quality == "ULTRA_HD_FLAC");
+            Assert.Contains(saved.FallbackPlan, step =>
+                step.Engine == "deezer" && step.Quality == "9");
+            Assert.True(saved.FallbackPlan.Count > 3);
+        }
         Assert.Equal("stereo", saved.ContentType);
         if (acquired) Assert.Equal(payload.AcquiredAudioPath, saved.AcquiredAudioPath);
     }

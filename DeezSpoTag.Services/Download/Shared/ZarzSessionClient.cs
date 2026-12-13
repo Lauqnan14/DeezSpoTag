@@ -464,7 +464,16 @@ public sealed class ZarzSessionClient
             options.ChallengePath,
             installId,
             publicAppBaseUrl);
-        if (!record.IsUsable && string.IsNullOrWhiteSpace(verificationUrl))
+        // Upstream Mornye bootstrap only treats the response as a session when it
+        // carries credentials AND an expiry string (Bootstrap::Session). A credential
+        // pair without expiry would be stored as never-refresh-due (NeedsRefreshAt
+        // requires an expiry) and then die server-side at its real TTL as
+        // SESSION_INVALID in the middle of a download batch. Require the expiry
+        // string exactly like the exchange path; otherwise fall through to the
+        // challenge path without persisting those credentials.
+        var hasBootstrapSession = record.IsUsable
+            && !string.IsNullOrWhiteSpace(payload?.ExpiresAt);
+        if (!hasBootstrapSession && string.IsNullOrWhiteSpace(verificationUrl))
         {
             // Sanitized shape flags only: no token, secret, challenge URL or raw body is exposed.
             throw new InvalidOperationException(
@@ -474,11 +483,52 @@ public sealed class ZarzSessionClient
                 $"secret={body.Contains("session_secret", StringComparison.OrdinalIgnoreCase)}, " +
                 $"challenge={body.Contains("challenge_id", StringComparison.OrdinalIgnoreCase) || body.Contains("auth_url", StringComparison.OrdinalIgnoreCase)}).");
         }
+        if (!hasBootstrapSession)
+        {
+            record = new ZarzSignedSession { InstallId = installId };
+        }
         return new(record, string.IsNullOrWhiteSpace(verificationUrl) ? null : verificationUrl);
     }
 
     public Task<ZarzSignedSession> RefreshSessionAsync(ZarzSignedSession current, CancellationToken cancellationToken)
         => RefreshSessionAsync(current, cancellationToken, CurrentOptions);
+
+    /// <summary>
+    /// Background keep-alive for an already-verified stored session: refreshes it when
+    /// the server expiry enters the refresh skew, and silently re-bootstraps an expired
+    /// verified install through the shared single-flight. A provider with no stored
+    /// credentials is left alone (no challenge is minted for never-verified installs),
+    /// so this is safe to run on a timer with no user interaction. Returns whether a
+    /// usable session exists afterwards. Verification-required answers (the gateway
+    /// demands a fresh interactive verification) return false instead of throwing;
+    /// transport failures propagate to the caller.
+    /// </summary>
+    public async Task<bool> RefreshSessionIfDueAsync(CancellationToken cancellationToken)
+    {
+        var options = CurrentOptions;
+        await EnsureScopeAsync(options, cancellationToken);
+        var record = await _sessions.ReadSessionAsync(options.Source, cancellationToken);
+        if (record is null || !record.HasCredentials)
+        {
+            return false;
+        }
+
+        try
+        {
+            var session = await _sessions.EnsureSessionAsync(
+                options.Source,
+                (current, token) => BootstrapSessionAsync(current, publicAppBaseUrl: null, token, options),
+                (current, token) => RefreshSessionAsync(current, token, options),
+                cancellationToken);
+            return session.IsUsableAt(DateTimeOffset.UtcNow);
+        }
+        catch (InvalidOperationException)
+        {
+            // VerificationRequired and gateway bootstrap/refresh rejections: the stored
+            // session could not be kept alive automatically this tick.
+            return false;
+        }
+    }
 
     private async Task<ZarzSignedSession> RefreshSessionAsync(
         ZarzSignedSession current,

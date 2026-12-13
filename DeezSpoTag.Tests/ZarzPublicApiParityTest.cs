@@ -11,9 +11,11 @@ using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using DeezSpoTag.Services.Download.Amazon;
+using DeezSpoTag.Services.Download.Deezer;
 using DeezSpoTag.Services.Download.Qobuz;
 using DeezSpoTag.Services.Download.Shared;
 using DeezSpoTag.Services.Download.Tidal;
+using DeezSpoTag.Integrations.Deezer;
 using DeezSpoTag.Integrations.Qobuz;
 using Microsoft.Extensions.Logging.Abstractions;
 using Xunit;
@@ -172,11 +174,12 @@ public sealed class ZarzPublicApiParityTest : IDisposable
     }
 
     [Fact]
-    public void AllThreeProviders_UseTheSharedSignedClientWithTheirOwnIdentity()
+    public void AllFourProviders_UseTheSharedSignedClientWithTheirOwnIdentity()
     {
         var amazon = Options(typeof(AmazonDownloadService), CreateAmazonService());
         var qobuz = Options(typeof(QobuzDownloadService), CreateQobuzService());
         var tidal = Options(typeof(TidalDownloadService), CreateTidalService());
+        var deezer = Options(typeof(DeezerPublicDownloadService), CreateDeezerService());
 
         Assert.Equal("amazon", amazon.Source);
         Assert.Equal("amazeamazeamaze", amazon.ResourcePrefix);
@@ -189,7 +192,12 @@ public sealed class ZarzPublicApiParityTest : IDisposable
         Assert.Equal("tidal-web@1.2.5", tidal.AppVersion);
         Assert.Equal("/dl/tid", tidal.DownloadPath);
         Assert.Equal("https://api.zarz.moe/v2", tidal.BaseUrl);
-        Assert.All(new[] { amazon, qobuz, tidal }, options =>
+        Assert.Equal("deezer", deezer.Source);
+        Assert.Equal("dzr", deezer.ResourcePrefix);
+        Assert.Equal("deezer@1.3.5", deezer.AppVersion);
+        Assert.Equal("/dl/dzr", deezer.DownloadPath);
+        Assert.Equal("Deezer", deezer.ProviderName);
+        Assert.All(new[] { amazon, qobuz, tidal, deezer }, options =>
             Assert.Equal("https://api.zarz.moe/v2", options.BaseUrl));
     }
 
@@ -492,6 +500,111 @@ public sealed class ZarzPublicApiParityTest : IDisposable
         Assert.Equal("verified", status.Status);
         Assert.True(status.Authenticated);
         Assert.Null(status.ExpiresAtUtc);
+    }
+
+    private static HttpResponseMessage SessionJson(string body)
+        => new(HttpStatusCode.OK) { Content = new StringContent(body, Encoding.UTF8, "application/json") };
+
+    private static string ExpiryIn(TimeSpan fromNow)
+        => DateTimeOffset.UtcNow.Add(fromNow).ToString("yyyy-MM-ddTHH:mm:ss.fffZ", CultureInfo.InvariantCulture);
+
+    [Fact]
+    public async Task RefreshSessionIfDue_NoStoredSession_ReturnsFalseWithoutRequests()
+    {
+        var handler = new RecordingHandler(_ =>
+            SessionJson("""{"session_id":"unexpected","session_secret":"unexpected","expires_at":"2099-01-01T00:00:00Z"}"""));
+        var client = ClientFor("deezer", handler);
+
+        var usable = await client.RefreshSessionIfDueAsync(CancellationToken.None);
+
+        Assert.False(usable);
+        Assert.Empty(handler.Requests);
+    }
+
+    [Fact]
+    public async Task RefreshSessionIfDue_UsableNotDue_ReturnsTrueWithoutRequests()
+    {
+        Seed("deezer", new ZarzSignedSession
+        {
+            InstallId = "install-fixture", SessionId = SessionId, SessionSecret = Secret,
+            ExpiresAt = DateTimeOffset.UtcNow.AddHours(2)
+        });
+        var handler = new RecordingHandler(_ =>
+            SessionJson("""{"session_id":"unexpected","session_secret":"unexpected","expires_at":"2099-01-01T00:00:00Z"}"""));
+        var client = ClientFor("deezer", handler);
+
+        var usable = await client.RefreshSessionIfDueAsync(CancellationToken.None);
+
+        Assert.True(usable);
+        Assert.Empty(handler.Requests);
+    }
+
+    [Fact]
+    public async Task RefreshSessionIfDue_UsableDue_RefreshesAndExtendsSession()
+    {
+        Seed("deezer", new ZarzSignedSession
+        {
+            InstallId = "install-fixture", SessionId = SessionId, SessionSecret = Secret,
+            ExpiresAt = DateTimeOffset.UtcNow.AddMinutes(30)
+        });
+        var newExpiry = ExpiryIn(TimeSpan.FromHours(5));
+        var handler = new RecordingHandler(request =>
+            request.RequestUri!.AbsolutePath.Contains("/session/refresh", StringComparison.Ordinal)
+                ? SessionJson($$"""{"session_id":"{{SessionId}}","session_secret":"{{Secret}}","expires_at":"{{newExpiry}}"}""")
+                : SessionJson("""{"error":"unexpected request"}"""));
+        var client = ClientFor("deezer", handler);
+
+        var usable = await client.RefreshSessionIfDueAsync(CancellationToken.None);
+
+        Assert.True(usable);
+        var request = Assert.Single(handler.Requests);
+        Assert.Contains("/session/refresh", request.Path, StringComparison.Ordinal);
+        var stored = ReadSession("deezer");
+        Assert.NotNull(stored);
+        Assert.Equal(DateTimeOffset.Parse(newExpiry, CultureInfo.InvariantCulture), stored!.ExpiresAt);
+    }
+
+    [Fact]
+    public async Task RefreshSessionIfDue_ExpiredVerifiedInstall_BootstrapReissuesSession()
+    {
+        Seed("deezer", new ZarzSignedSession
+        {
+            InstallId = "install-fixture", SessionId = SessionId, SessionSecret = Secret,
+            ExpiresAt = DateTimeOffset.UtcNow.AddHours(-1)
+        });
+        var handler = new RecordingHandler(request =>
+            request.RequestUri!.AbsolutePath.Contains("/bootstrap", StringComparison.Ordinal)
+                ? SessionJson($$"""{"session_id":"session-reissued","session_secret":"secret-reissued","expires_at":"{{ExpiryIn(TimeSpan.FromHours(5))}}"}""")
+                : SessionJson("""{"error":"unexpected request"}"""));
+        var client = ClientFor("deezer", handler);
+
+        var usable = await client.RefreshSessionIfDueAsync(CancellationToken.None);
+
+        Assert.True(usable);
+        Assert.Single(handler.Requests);
+        Assert.Equal("session-reissued", ReadSession("deezer")!.SessionId);
+    }
+
+    [Fact]
+    public async Task RefreshSessionIfDue_ExpiredBootstrapChallenge_ReturnsFalseWithoutThrowing()
+    {
+        Seed("deezer", new ZarzSignedSession
+        {
+            InstallId = "install-fixture", SessionId = SessionId, SessionSecret = Secret,
+            ExpiresAt = DateTimeOffset.UtcNow.AddHours(-1)
+        });
+        var handler = new RecordingHandler(request =>
+            request.RequestUri!.AbsolutePath.Contains("/bootstrap", StringComparison.Ordinal)
+                ? SessionJson("""{"challenge_id":"chl_fixture"}""")
+                : SessionJson("""{"error":"unexpected request"}"""));
+        var client = ClientFor("deezer", handler);
+
+        var usable = await client.RefreshSessionIfDueAsync(CancellationToken.None);
+
+        Assert.False(usable);
+        // The expired verified record is retained for a later silent reissue; it is
+        // simply not usable until the user re-verifies or the gateway reissues it.
+        Assert.False(ReadSession("deezer")!.IsUsableAt(DateTimeOffset.UtcNow));
     }
 
     [Fact]
@@ -906,6 +1019,30 @@ public sealed class ZarzPublicApiParityTest : IDisposable
     private static TidalDownloadService CreateTidalService()
         => new(NullLogger<TidalDownloadService>.Instance, null!, null!,
             new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance));
+
+    private static DeezerPublicDownloadService CreateDeezerService()
+        => new(NullLogger<DeezerPublicDownloadService>.Instance,
+            new StubDeezerProviderRegistry(),
+            new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance),
+            null!);
+
+    private sealed class StubDeezerProviderRegistry : IDeezerPublicProviderRegistry
+    {
+        public Task<IReadOnlyList<DeezerPublicProvider>> GetProvidersAsync(CancellationToken cancellationToken)
+            => Task.FromResult<IReadOnlyList<DeezerPublicProvider>>(Array.Empty<DeezerPublicProvider>());
+
+        public Task<IReadOnlyList<DeezerPublicProvider>> CheckEnabledProvidersAsync(CancellationToken cancellationToken)
+            => GetProvidersAsync(cancellationToken);
+
+        public Task<DeezerPublicProvider?> SetEnabledAsync(string providerId, bool enabled, CancellationToken cancellationToken)
+            => Task.FromResult<DeezerPublicProvider?>(null);
+
+        public Task RecordSuccessAsync(string providerId, long responseTimeMs, CancellationToken cancellationToken)
+            => Task.CompletedTask;
+
+        public Task RecordFailureAsync(string providerId, string category, long responseTimeMs, CancellationToken cancellationToken)
+            => Task.CompletedTask;
+    }
 
     private sealed class StubQobuzProviderRegistry : IQobuzPublicProviderRegistry
     {

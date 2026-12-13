@@ -144,7 +144,65 @@ public sealed class DeezerPublicDownloadServiceTest
                 () => service.ResolveDownloadAsync("12345", CancellationToken.None));
             Assert.Contains("cooling down", failure.Message);
             Assert.Equal(retryAt, FallbackFailureClassifier.GetRetryAfterUtc(failure));
+            Assert.Equal(retryAt, FallbackFailureClassifier.GetDeferredUntilUtc(failure));
             Assert.Empty(handler.Requests);
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task ResolveDownloadAsync_CoolingDownWithoutDeadline_StillDefersWithTransientCooldown()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "dst-dzr-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        try
+        {
+            using var scope = new TestConfigRootScope(root);
+            using var provider = new ServiceCollection().BuildServiceProvider();
+            var handler = new RoutingHandler();
+            // Registry reports a cooldown but carries no deadline (snapshot/re-read race):
+            // aligned with Amazon/Qobuz, the deferral falls back to the bounded transient
+            // cooldown instead of being dropped and consuming queue retry budget.
+            var service = await CreateServiceAsync(handler, provider, registry: new FakeRegistry(forceCoolingDown: true));
+
+            var before = DateTimeOffset.UtcNow;
+            var failure = await Assert.ThrowsAsync<InvalidOperationException>(
+                () => service.ResolveDownloadAsync("12345", CancellationToken.None));
+            Assert.Contains("cooling down", failure.Message);
+            var deferredUntil = FallbackFailureClassifier.GetDeferredUntilUtc(failure);
+            Assert.NotNull(deferredUntil);
+            Assert.InRange(deferredUntil!.Value, before.AddSeconds(50), DateTimeOffset.UtcNow.AddSeconds(70));
+            Assert.Empty(handler.Requests);
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task ResolveDownloadAsync_RealProviderFailureCarriesRetryDeadlineAndConsumesAttempt()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "dst-dzr-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        try
+        {
+            using var scope = new TestConfigRootScope(root);
+            using var provider = new ServiceCollection().BuildServiceProvider();
+            var handler = new RoutingHandler { FailDescriptor = true };
+            var service = await CreateServiceAsync(handler, provider);
+
+            var before = DateTimeOffset.UtcNow;
+            var failure = await Assert.ThrowsAsync<HttpRequestException>(
+                () => service.ResolveDownloadAsync("12345", CancellationToken.None));
+
+            Assert.InRange(FallbackFailureClassifier.GetRetryAfterUtc(failure)!.Value,
+                before.AddSeconds(9), DateTimeOffset.UtcNow.AddSeconds(11));
+            Assert.Null(FallbackFailureClassifier.GetDeferredUntilUtc(failure));
+            Assert.Contains(handler.Requests, request => request.Path.EndsWith("/v2/dl/dzr", StringComparison.Ordinal));
         }
         finally
         {
@@ -257,7 +315,7 @@ public sealed class DeezerPublicDownloadServiceTest
         }
     }
 
-    private sealed class FakeRegistry(DateTimeOffset? cooldownUntil = null) : IDeezerPublicProviderRegistry
+    private sealed class FakeRegistry(DateTimeOffset? cooldownUntil = null, bool forceCoolingDown = false) : IDeezerPublicProviderRegistry
     {
         private static readonly DeezerPublicProvider Provider = new(
             "zarz-api", "zarz", "zarz-v2", "https://api.zarz.moe/v2/dl/dzr",
@@ -275,7 +333,7 @@ public sealed class DeezerPublicDownloadServiceTest
         public Task RecordFailureAsync(string providerId, string category, long responseTimeMs, CancellationToken cancellationToken) => Task.CompletedTask;
         public Task RecordFailureAsync(string providerId, string category, long responseTimeMs, DateTimeOffset? cooldownUntil, CancellationToken cancellationToken) => Task.CompletedTask;
         public Task<bool> IsCoolingDownAsync(string providerId, CancellationToken cancellationToken)
-            => Task.FromResult(cooldownUntil > DateTimeOffset.UtcNow);
+            => Task.FromResult(forceCoolingDown || cooldownUntil > DateTimeOffset.UtcNow);
     }
 
     private sealed record CapturedRequest(string Path, Dictionary<string, string> Headers, string Body);
@@ -284,6 +342,7 @@ public sealed class DeezerPublicDownloadServiceTest
     {
         public List<CapturedRequest> Requests { get; } = [];
         public string DescriptorTrackId { get; set; } = "4567";
+        public bool FailDescriptor { get; set; }
         public byte[]? MediaBytes { get; set; }
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
@@ -298,6 +357,14 @@ public sealed class DeezerPublicDownloadServiceTest
             }
             if (request.RequestUri.AbsolutePath.EndsWith("/v2/dl/dzr", StringComparison.Ordinal))
             {
+                if (FailDescriptor)
+                {
+                    return new HttpResponseMessage(HttpStatusCode.ServiceUnavailable)
+                    {
+                        Content = new StringContent(
+                            """{"error":"Provider temporarily unavailable","code":"PROVIDER_UNAVAILABLE","origin":"provider","retryable":true,"retry_mode":"same_operation","retry_after_seconds":10}""")
+                    };
+                }
                 return Json($$"""{"success":true,"direct_downloadable":false,"deezer_track_id":"{{DescriptorTrackId}}","download_url":"https://cdn.example/media/1/2/3/4567/abcdef0123456789.flac"}""");
             }
             if (MediaBytes is not null)

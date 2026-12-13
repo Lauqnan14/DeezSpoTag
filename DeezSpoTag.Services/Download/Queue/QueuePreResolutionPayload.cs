@@ -3,6 +3,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using DeezSpoTag.Services.Download.Fallback;
 using DeezSpoTag.Services.Download.Shared.Utils;
+using DeezSpoTag.Services.Utils;
 
 namespace DeezSpoTag.Services.Download.Queue;
 
@@ -108,7 +109,19 @@ public static class QueuePreResolutionPayload
     public static bool HasUsableResolvedIdentity(JsonObject payload, string engine)
     {
         var normalizedEngine = engine.ToLowerInvariant();
-        if (normalizedEngine is not ("qobuz" or "tidal" or "amazon")) return true;
+        if (normalizedEngine is not ("qobuz" or "tidal" or "amazon" or "deezer")) return true;
+
+        var url = ReadResolvedSourceUrl(payload) ?? ReadString(payload, "SourceUrl") ?? ReadString(payload, "sourceUrl");
+
+        // Deezer episodes/podcasts are not fallback-plan track steps: the episode
+        // processor works from the episode payload itself, so a resolved episode
+        // keeps the historical short-circuit instead of forcing a track-identity
+        // re-resolution it can never satisfy with a track id.
+        if (normalizedEngine == "deezer" && IsDeezerEpisodePayload(payload, url))
+        {
+            return true;
+        }
+
         var resolvedEngine = ReadResolvedEngine(payload);
         if (!string.IsNullOrWhiteSpace(resolvedEngine)
             && !string.Equals(resolvedEngine, engine, StringComparison.OrdinalIgnoreCase))
@@ -116,7 +129,6 @@ public static class QueuePreResolutionPayload
             return false;
         }
 
-        var url = ReadResolvedSourceUrl(payload) ?? ReadString(payload, "SourceUrl") ?? ReadString(payload, "sourceUrl");
         return normalizedEngine switch
         {
             "qobuz" => int.TryParse(ReadString(payload, "QobuzId") ?? ReadString(payload, "qobuzId")
@@ -126,8 +138,28 @@ public static class QueuePreResolutionPayload
             "amazon" => !string.IsNullOrWhiteSpace(EngineLinkParser.NormalizeAmazonTrackId(
                 ReadString(payload, "AmazonId") ?? ReadString(payload, "amazonId"))
                 ?? EngineLinkParser.TryExtractAmazonTrackId(url, EngineLinkParser.RegexTimeout)),
+            "deezer" => TrackIdNormalization.NormalizeDeezerTrackIdOrNull(
+                    ReadString(payload, "DeezerId") ?? ReadString(payload, "deezerId")) is not null
+                || EngineLinkParser.TryExtractDeezerTrackId(url) is not null,
             _ => true
         };
+    }
+
+    private static bool IsDeezerEpisodePayload(JsonObject payload, string? url)
+    {
+        var contentType = ReadString(payload, "ContentType") ?? ReadString(payload, "contentType");
+        if (string.Equals(contentType, "podcast", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        var collectionType = ReadString(payload, "CollectionType") ?? ReadString(payload, "collectionType");
+        if (string.Equals(collectionType, "episode", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        return url is not null && url.Contains("/episode/", StringComparison.OrdinalIgnoreCase);
     }
 
     public static DateTimeOffset? ReadResolvedAt(JsonObject payload)

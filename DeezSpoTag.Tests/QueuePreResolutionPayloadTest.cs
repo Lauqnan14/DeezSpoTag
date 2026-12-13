@@ -14,6 +14,11 @@ public sealed class QueuePreResolutionPayloadTest
     [InlineData("qobuz", "{\"ResolutionStatus\":\"resolved\",\"QobuzId\":\"196087\"}", true)]
     [InlineData("qobuz", "{\"ResolutionStatus\":\"resolved\",\"SourceUrl\":\"https://play.qobuz.com/track/196087\"}", true)]
     [InlineData("qobuz", "{\"ResolutionStatus\":\"resolved\",\"SourceUrl\":\"https://www.deezer.com/track/196087\"}", false)]
+    [InlineData("deezer", "{\"ResolutionStatus\":\"resolved\",\"DeezerId\":\"12345\"}", true)]
+    [InlineData("deezer", "{\"ResolutionStatus\":\"resolved\",\"SourceUrl\":\"https://www.deezer.com/track/12345\"}", true)]
+    [InlineData("deezer", "{\"ResolutionStatus\":\"resolved\",\"Title\":\"Song\"}", false)]
+    [InlineData("deezer", "{\"ResolutionStatus\":\"resolved\",\"ResolvedEngine\":\"qobuz\",\"QobuzId\":\"196087\"}", false)]
+    [InlineData("deezer", "{\"ResolutionStatus\":\"resolved\",\"SourceUrl\":\"https://www.deezer.com/episode/770488\"}", true)]
     public void ResolvedQueueItem_RequiresIdentityForItsCurrentEngine(string engine, string json, bool expected)
     {
         var method = typeof(QueuePreResolutionPayload).GetMethod("HasUsableResolvedIdentity");

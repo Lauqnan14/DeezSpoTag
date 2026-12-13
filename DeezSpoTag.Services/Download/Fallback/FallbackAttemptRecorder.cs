@@ -15,6 +15,8 @@ internal static class FallbackAttemptRecorder
         public string? ValidatedIdentity { get; init; }
         public int? HttpStatusCode { get; init; }
         public string? ProviderContract { get; init; }
+        public DateTimeOffset? RetryAfterUtc { get; init; }
+        public bool DeferredBeforeRequest { get; init; }
     }
 
     public static void RecordCurrent(FallbackAttemptContext context)
@@ -40,13 +42,16 @@ internal static class FallbackAttemptRecorder
                 && string.Equals(attempt.Detail, detail, StringComparison.Ordinal)
                 && attempt.Generation == payload.RetryGeneration
                 && string.Equals(attempt.FailureStage, failureStage, StringComparison.OrdinalIgnoreCase)
-                && string.Equals(attempt.ValidatedIdentity, validatedIdentity, StringComparison.OrdinalIgnoreCase)))
+                && string.Equals(attempt.ValidatedIdentity, validatedIdentity, StringComparison.OrdinalIgnoreCase)
+                && attempt.RetryAfterUtc == context.RetryAfterUtc
+                && attempt.DeferredBeforeRequest == context.DeferredBeforeRequest))
         {
             return;
         }
 
         payload.FallbackHistory.Add(new FallbackAttempt(
             stepId, status, errorClass, detail, payload.RetryGeneration, context.LookupEvidence,
-            failureStage, validatedIdentity, context.HttpStatusCode, context.ProviderContract));
+            failureStage, validatedIdentity, context.HttpStatusCode, context.ProviderContract,
+            context.RetryAfterUtc, context.DeferredBeforeRequest));
     }
 }

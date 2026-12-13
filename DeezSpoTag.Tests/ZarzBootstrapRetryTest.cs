@@ -49,6 +49,54 @@ public sealed class ZarzBootstrapRetryTest
         Assert.Contains("Temporarily busy", ex.Message, StringComparison.Ordinal);
     }
 
+    [Fact]
+    public async Task Bootstrap_CredentialsWithoutExpiryAndNoChallenge_ThrowsInsteadOfAcceptingNeverRefreshDueSession()
+    {
+        // Upstream Mornye bootstrap requires id+secret+expiry for a session. Accepting
+        // a no-expiry credential pair stores a session that never becomes refresh-due
+        // and dies server-side at its real TTL during a later download batch.
+        var handler = new QueueHandler(
+            Json("""{"session_id":"session-noexpiry","session_secret":"secret-noexpiry"}"""));
+        var client = CreateClient(handler);
+
+        var ex = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            client.BootstrapSessionAsync(null, "https://app.example", CancellationToken.None));
+
+        Assert.Contains("did not return a verification challenge", ex.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Bootstrap_CredentialsWithoutExpiryWithChallenge_ReturnsChallengeWithoutCredentials()
+    {
+        var handler = new QueueHandler(
+            Json("""{"session_id":"session-noexpiry","session_secret":"secret-noexpiry","challenge_id":"chl_fixture"}"""));
+        var client = CreateClient(handler);
+
+        var result = await client.BootstrapSessionAsync(
+            null, "https://app.example", CancellationToken.None);
+
+        Assert.NotNull(result.VerificationUrl);
+        Assert.Contains("/challenge?id=chl_fixture", result.VerificationUrl, StringComparison.Ordinal);
+        Assert.Equal(string.Empty, result.Session.SessionId);
+        Assert.Equal(string.Empty, result.Session.SessionSecret);
+        Assert.False(string.IsNullOrWhiteSpace(result.Session.InstallId));
+    }
+
+    [Fact]
+    public async Task Bootstrap_CredentialsWithExpiry_ReturnsUsableSession()
+    {
+        var handler = new QueueHandler(
+            Json("""{"session_id":"session-ok","session_secret":"secret-ok","expires_at":"2099-01-01T00:00:00Z"}"""));
+        var client = CreateClient(handler);
+
+        var result = await client.BootstrapSessionAsync(
+            null, "https://app.example", CancellationToken.None);
+
+        Assert.Equal("session-ok", result.Session.SessionId);
+        Assert.Null(result.VerificationUrl);
+        Assert.Equal(DateTimeOffset.Parse("2099-01-01T00:00:00Z"), result.Session.ExpiresAt);
+    }
+
     private static ZarzSessionClient CreateClient(HttpMessageHandler handler)
     {
         var options = new PublicApiDefinitionCatalog().Get("deezer").ToZarzOptions();
