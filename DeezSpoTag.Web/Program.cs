@@ -1991,7 +1991,16 @@ app.MapHub<DeezSpoTag.Web.Hubs.SoulseekHub>("/hubs/soulseek");
             services,
             StartupWorkerCategory.Deferred,
             "Durable media-server library refresh processing after HTTP readiness.");
-        services.AddSingleton<DeezSpoTag.Web.Services.PlaylistVisualService>();
+        // Explicit construction: PlaylistVisualService has several public constructors
+        // (the shorter ones are for tests), so resolve collaborators here. The settings
+        // service is optional so playlist visuals still work in hosts without one.
+        services.AddSingleton<DeezSpoTag.Web.Services.PlaylistVisualService>(sp =>
+            new DeezSpoTag.Web.Services.PlaylistVisualService(
+                sp.GetRequiredService<IHttpClientFactory>(),
+                sp.GetRequiredService<IWebHostEnvironment>(),
+                sp.GetService<DeezSpoTag.Services.Apple.AppleMusicCatalogService>(),
+                sp.GetRequiredService<ILogger<DeezSpoTag.Web.Services.PlaylistVisualService>>(),
+                sp.GetService<DeezSpoTag.Services.Settings.DeezSpoTagSettingsService>()));
         services.AddSingleton<DeezSpoTag.Web.Services.SharedIdentityResolver>();
         // Resolving a local track to a streaming platform's catalog id. Every collaborator is
         // resolved optionally because each one gates one platform: a deployment with no Apple

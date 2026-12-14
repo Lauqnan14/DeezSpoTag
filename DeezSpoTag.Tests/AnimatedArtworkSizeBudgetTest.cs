@@ -54,7 +54,7 @@ public sealed class AnimatedArtworkSizeBudgetTest
         Assert.DoesNotContain("new AnimatedArtworkEncodeRung(0, 90, 15)", source, StringComparison.Ordinal);
         Assert.Contains("AnimatedArtworkEncodeDurationSeconds", source, StringComparison.Ordinal);
         Assert.Contains("new AnimatedArtworkEncodeRung(1200, 92, 12)", source, StringComparison.Ordinal);
-        Assert.Contains("new AnimatedArtworkEncodeRung(640, 0, 8", source, StringComparison.Ordinal);
+        Assert.Contains("new AnimatedArtworkEncodeRung(640, 0, 12", source, StringComparison.Ordinal);
         Assert.Contains("AnimatedArtworkMaxFps", source, StringComparison.Ordinal);
         Assert.Contains("startInfo.ArgumentList.Add(\"-map\");", source, StringComparison.Ordinal);
         Assert.Contains("startInfo.ArgumentList.Add(\"-frames:v\");", source, StringComparison.Ordinal);
@@ -67,8 +67,8 @@ public sealed class AnimatedArtworkSizeBudgetTest
 
         var highQualityWebp = source.IndexOf("new AnimatedArtworkEncodeRung(1200, 92, 12)", StringComparison.Ordinal);
         var lowQualityWebp = source.IndexOf("new AnimatedArtworkEncodeRung(240, 55, 5)", StringComparison.Ordinal);
-        var highQualityGif = source.IndexOf("new AnimatedArtworkEncodeRung(640, 0, 8, \"bayer:bayer_scale=4\")", StringComparison.Ordinal);
-        var lowQualityGif = source.IndexOf("new AnimatedArtworkEncodeRung(200, 0, 4, \"none\")", StringComparison.Ordinal);
+        var highQualityGif = source.IndexOf("new AnimatedArtworkEncodeRung(640, 0, 12, \"bayer:bayer_scale=4\")", StringComparison.Ordinal);
+        var lowQualityGif = source.IndexOf("new AnimatedArtworkEncodeRung(200, 0, 5, \"none\")", StringComparison.Ordinal);
 
         Assert.True(highQualityWebp >= 0, "Square WebP must start with a high-quality rung.");
         Assert.True(lowQualityWebp > highQualityWebp, "Square WebP must only step down after trying higher quality.");
@@ -77,7 +77,7 @@ public sealed class AnimatedArtworkSizeBudgetTest
     }
 
     [Fact]
-    public void EncoderKnobIsBisectedTowardTheBudget()
+    public void EncoderKnobIsPredictedTowardTheBudget()
     {
         var source = ReadHelpers();
 
@@ -86,6 +86,11 @@ public sealed class AnimatedArtworkSizeBudgetTest
         Assert.Contains("AnimatedArtworkGifFpsFloor", source, StringComparison.Ordinal);
         Assert.Contains("AnimatedArtworkMp4CrfSpan", source, StringComparison.Ordinal);
         Assert.Contains("AnimatedArtworkMaxEncodeProbes", source, StringComparison.Ordinal);
+        // The knob is predicted from the first oversize probe and refined by interpolation
+        // toward a target just under the hard budget cap, instead of blind bisection.
+        Assert.Contains("PredictAnimatedArtworkKnob", source, StringComparison.Ordinal);
+        Assert.Contains("InterpolateAnimatedArtworkKnob", source, StringComparison.Ordinal);
+        Assert.Contains("AnimatedArtworkTargetBudgetFraction", source, StringComparison.Ordinal);
         // The best candidate is the largest one that fits, not the smallest overall.
         Assert.Contains("probe.FittingLength > bestFittingLength", source, StringComparison.Ordinal);
     }
@@ -102,16 +107,20 @@ public sealed class AnimatedArtworkSizeBudgetTest
         Assert.Contains("AnimatedArtworkMaxIntermediateEntries", source, StringComparison.Ordinal);
         // The intermediate is built once per source and shared across probe formats.
         Assert.Contains("TryGetAnimatedArtworkIntermediate(_inputUrl)", source, StringComparison.Ordinal);
+        // Preferred intermediate is a stream copy (no encode CPU); the CRF12 re-encode
+        // remains only as a fallback for sources that cannot be remuxed by copying.
+        Assert.Contains("CreateAnimatedArtworkIntermediateCopyStartInfo", source, StringComparison.Ordinal);
     }
 
     [Fact]
-    public void OversizeArtworkIsRetainedAsBestEffortWithABudgetMarker()
+    public void OversizeArtworkIsNeverRetainedAsBestEffort()
     {
         var source = ReadHelpers();
 
-        Assert.Contains("AnimatedArtworkBudgetMarkerSuffix", source, StringComparison.Ordinal);
-        Assert.Contains("WriteAnimatedArtworkBudgetMarker(outputPath, maxSizeBytes);", source, StringComparison.Ordinal);
-        Assert.Contains("TryReadAnimatedArtworkBudgetMarker(path, maxSizeBytes)", source, StringComparison.Ordinal);
+        // The configured budget is a hard cap: finalisation only ever moves a fitting
+        // candidate to the output path, and no code path writes a legitimising marker.
+        Assert.DoesNotContain("WriteAnimatedArtworkBudgetMarker(outputPath, maxSizeBytes);", source, StringComparison.Ordinal);
+        Assert.Contains("var chosenPath = candidates.BestFittingPath;", source, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -126,7 +135,7 @@ public sealed class AnimatedArtworkSizeBudgetTest
     }
 
     [Fact]
-    public async Task AnOversizeOutputIsOnlyValidWithAMatchingBudgetMarker()
+    public async Task AnOversizeOutputIsNeverValidEvenWithALegacyBudgetMarker()
     {
         var root = CreateTempDirectory();
         var oversize = Path.Join(root, "cover.webp");
@@ -147,9 +156,9 @@ public sealed class AnimatedArtworkSizeBudgetTest
         await File.WriteAllTextAsync(
             Path.Join(root, "cover.webp.size-budget"),
             (1L * 1024 * 1024).ToString(System.Globalization.CultureInfo.InvariantCulture));
-        Assert.True(
+        Assert.False(
             AppleQueueHelpers.AreAllCanonicalAnimatedArtworkOutputsValid(request()),
-            "A best-effort oversize file with a matching budget marker must be treated as valid.");
+            "A legacy budget marker must not legitimise an oversize file; the budget is a hard cap.");
 
         await File.WriteAllTextAsync(
             Path.Join(root, "cover.webp.size-budget"),
@@ -180,7 +189,13 @@ public sealed class AnimatedArtworkSizeBudgetTest
         Assert.Contains("startInfo.ArgumentList.Add(\"-nostdin\");", source, StringComparison.Ordinal);
         Assert.Contains("startInfo.ArgumentList.Add(\"-threads\");", source, StringComparison.Ordinal);
         Assert.Contains("startInfo.ArgumentList.Add(\"1\");", source, StringComparison.Ordinal);
-        Assert.DoesNotContain("Task.WhenAll(conversions)", source, StringComparison.Ordinal);
+        // Filter-graph threading is bounded too, not just the encoder process count.
+        Assert.Contains("startInfo.ArgumentList.Add(\"-filter_threads\");", source, StringComparison.Ordinal);
+        Assert.Contains("startInfo.ArgumentList.Add(\"-filter_complex_threads\");", source, StringComparison.Ordinal);
+        // Variant and format conversions may overlap, but only within the gate above:
+        // simultaneous ffmpeg processes (and thus peak CPU) stay bounded at the gate size.
+        Assert.Contains("await Task.WhenAll(variantTasks)", source, StringComparison.Ordinal);
+        Assert.Contains("await Task.WhenAll(formatTasks)", source, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -209,7 +224,7 @@ public sealed class AnimatedArtworkSizeBudgetTest
             length <= 2L * 1024 * 1024,
             $"webp was {length} bytes, which exceeds the 2 MB budget.");
         Assert.True(
-            length >= 1_000_000,
+            length >= 1_600_000,
             $"webp was only {length} bytes; the budget search must land near the 2 MB budget instead of over-compressing.");
     }
 
@@ -238,6 +253,157 @@ public sealed class AnimatedArtworkSizeBudgetTest
         Assert.True(
             length <= 2L * 1024 * 1024,
             $"gif was {length} bytes, which exceeds the 2 MB budget.");
+        Assert.True(
+            length >= 1_200_000,
+            $"gif was only {length} bytes; the budget search must land near the 2 MB budget instead of over-compressing.");
+    }
+
+    [Fact]
+    public async Task Mp4IsReEncodedToNearTheBudgetWithoutExceedingIt()
+    {
+        var root = CreateTempDirectory();
+        await BuildOversizedSourceAsync(Path.Join(root, "cover.mp4"));
+
+        var savedPaths = await AppleQueueHelpers.SaveExistingAnimatedArtworkVariantsAsync(
+            new AppleQueueHelpers.AnimatedArtworkSaveRequest
+            {
+                OutputDir = root,
+                BaseFileName = "cover",
+                OutputFormats = new[] { "mp4" },
+                MaxSizeMb = 1,
+                Logger = NullLogger.Instance
+            },
+            NullLogger.Instance,
+            CancellationToken.None);
+
+        var mp4 = Path.Join(root, "cover.mp4");
+        Assert.Contains(mp4, savedPaths);
+        var length = new FileInfo(mp4).Length;
+        Assert.True(
+            length <= 1024L * 1024,
+            $"mp4 was {length} bytes, which exceeds the 1 MB hard budget.");
+        Assert.True(
+            length >= 500_000,
+            $"mp4 was only {length} bytes; the CRF search must land near the budget instead of a coarse first-fit rung.");
+    }
+
+    [Fact]
+    public async Task WebpAtATinyBudgetStillFitsTheHardCap()
+    {
+        var root = CreateTempDirectory();
+        await BuildOversizedSourceAsync(Path.Join(root, "cover.mp4"));
+
+        var savedPaths = await AppleQueueHelpers.SaveExistingAnimatedArtworkVariantsAsync(
+            new AppleQueueHelpers.AnimatedArtworkSaveRequest
+            {
+                OutputDir = root,
+                BaseFileName = "cover",
+                OutputFormats = new[] { "webp" },
+                MaxSizeMb = 1,
+                Logger = NullLogger.Instance
+            },
+            NullLogger.Instance,
+            CancellationToken.None);
+
+        var webp = Path.Join(root, "cover.webp");
+        Assert.Contains(webp, savedPaths);
+        var length = new FileInfo(webp).Length;
+        Assert.True(
+            length <= 1024L * 1024,
+            $"webp was {length} bytes, which exceeds the 1 MB hard budget.");
+        Assert.True(
+            length >= 400_000,
+            $"webp was only {length} bytes; even at a tiny budget the search must use most of it.");
+    }
+
+    [Fact]
+    public async Task ExistingOversizeMp4IsConvertedInPlaceWithoutLosingOtherFormats()
+    {
+        var root = CreateTempDirectory();
+        await BuildOversizedSourceAsync(Path.Join(root, "cover.mp4"));
+
+        var request = new AppleQueueHelpers.AnimatedArtworkSaveRequest
+        {
+            OutputDir = root,
+            BaseFileName = "cover",
+            OutputFormats = new[] { "mp4", "webp" },
+            MaxSizeMb = 1,
+            Logger = NullLogger.Instance
+        };
+        var savedPaths = await AppleQueueHelpers.SaveExistingAnimatedArtworkVariantsAsync(
+            request,
+            NullLogger.Instance,
+            CancellationToken.None);
+
+        // The oversize source MP4 doubles as the mp4 output path; converting it must not
+        // destroy the source before the other formats have been encoded from it.
+        Assert.Contains(Path.Join(root, "cover.mp4"), savedPaths);
+        Assert.Contains(Path.Join(root, "cover.webp"), savedPaths);
+        Assert.True(
+            new FileInfo(Path.Join(root, "cover.mp4")).Length <= 1024L * 1024,
+            "The re-encoded mp4 exceeds the 1 MB hard budget.");
+        Assert.True(
+            new FileInfo(Path.Join(root, "cover.webp")).Length <= 1024L * 1024,
+            "The webp converted from the oversize source exceeds the 1 MB hard budget.");
+        Assert.True(
+            AppleQueueHelpers.AreAllCanonicalAnimatedArtworkOutputsValid(request),
+            "Both in-place conversions must leave canonical outputs that satisfy the budget.");
+    }
+
+    [Fact]
+    public void EmergencyRungProbesAreReservedFromTheGlobalCap()
+    {
+        var source = ReadHelpers();
+
+        // Earlier rungs must not drain the global probe cap before the search reaches
+        // the final emergency rung; otherwise a pathological source would end with no
+        // fitting output even though the emergency geometry could fit the budget.
+        Assert.Contains("AnimatedArtworkEmergencyProbeReserve", source, StringComparison.Ordinal);
+        Assert.Contains("probeAllowance", source, StringComparison.Ordinal);
+        Assert.Contains("isLastRung", source, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void AliasedFormatAndRemoteSourcesCannotCorruptParallelConversions()
+    {
+        var source = ReadHelpers();
+
+        // A format whose output is the source file itself must run after the other
+        // formats have finished reading that source.
+        Assert.Contains("IsSameLocalFilePath(inputPath", source, StringComparison.Ordinal);
+        Assert.Contains("aliasedFormats", source, StringComparison.Ordinal);
+        // Same-path detection must never run Path.GetFullPath on a remote HLS URL.
+        Assert.Contains("left.Contains(\"://\", StringComparison.Ordinal)", source, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void PlaylistVisualsHonourTheConfiguredAnimatedArtworkSize()
+    {
+        var source = File.ReadAllText(Path.Join(
+            FindRepoRoot(), "DeezSpoTag.Web", "Services", "PlaylistVisualService.cs"));
+
+        Assert.Contains(
+            "ResolveAnimatedArtworkMaxSizeMb(_settingsService.LoadSettings())",
+            source,
+            StringComparison.Ordinal);
+        Assert.DoesNotContain(
+            "MaxSizeMb = AppleQueueHelpers.DefaultAnimatedArtworkMaxSizeMb",
+            source,
+            StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void TechnicalTabAnimatedArtworkSizeSurvivesTheAutoTagStageSchema()
+    {
+        var source = File.ReadAllText(Path.Join(
+            FindRepoRoot(), "DeezSpoTag.Web", "Services", "AutoTagService.StagePipeline.cs"));
+
+        // The enrichment stage schema strips any config key it does not allow; the
+        // Technical-tab animated artwork size (and file names) must be allowed through,
+        // otherwise the user's configured budget is silently replaced by the default.
+        Assert.Contains("\"animatedArtworkMaxSizeMb\"", source, StringComparison.Ordinal);
+        Assert.Contains("\"animatedArtworkSquareFileName\"", source, StringComparison.Ordinal);
+        Assert.Contains("\"animatedArtworkTallFileName\"", source, StringComparison.Ordinal);
     }
 
     [Fact]

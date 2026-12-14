@@ -2,6 +2,7 @@ using DeezSpoTag.Core.Security;
 using DeezSpoTag.Services.Library;
 using DeezSpoTag.Services.Apple;
 using DeezSpoTag.Services.Download.Apple;
+using DeezSpoTag.Services.Settings;
 using System.Buffers;
 using System.Security.Cryptography;
 
@@ -15,12 +16,13 @@ public sealed class PlaylistVisualService
     private readonly IWebHostEnvironment _environment;
     private readonly ILogger<PlaylistVisualService> _logger;
     private readonly AppleMusicCatalogService? _appleMusicCatalogService;
+    private readonly DeezSpoTagSettingsService? _settingsService;
 
     public PlaylistVisualService(
         IHttpClientFactory httpClientFactory,
         IWebHostEnvironment environment,
         ILogger<PlaylistVisualService> logger)
-        : this(httpClientFactory, environment, null, logger)
+        : this(httpClientFactory, environment, null, logger, null)
     {
     }
 
@@ -29,11 +31,22 @@ public sealed class PlaylistVisualService
         IWebHostEnvironment environment,
         AppleMusicCatalogService? appleMusicCatalogService,
         ILogger<PlaylistVisualService> logger)
+        : this(httpClientFactory, environment, appleMusicCatalogService, logger, null)
+    {
+    }
+
+    public PlaylistVisualService(
+        IHttpClientFactory httpClientFactory,
+        IWebHostEnvironment environment,
+        AppleMusicCatalogService? appleMusicCatalogService,
+        ILogger<PlaylistVisualService> logger,
+        DeezSpoTagSettingsService? settingsService)
     {
         _httpClientFactory = httpClientFactory;
         _environment = environment;
         _appleMusicCatalogService = appleMusicCatalogService;
         _logger = logger;
+        _settingsService = settingsService;
     }
 
     public async Task<string?> ResolveManagedVisualUrlAsync(
@@ -166,8 +179,14 @@ public sealed class PlaylistVisualService
             cancellationToken,
             forceRefresh: activateChangedArtwork);
         var animatedHash = ComputeContentHash(animated?.FilePath);
-        var changed = !string.Equals(previousHash, currentHash, StringComparison.OrdinalIgnoreCase)
-            || !string.Equals(previousAnimatedHash, animatedHash, StringComparison.OrdinalIgnoreCase);
+        // A first-ever materialization is not a change: without a previously stored
+        // visual there is nothing the artwork changed *from*. Counting it as changed
+        // flags every just-added playlist's initial cover as "new artwork".
+        var hadPreviousVisual = !string.IsNullOrWhiteSpace(previousHash)
+            || !string.IsNullOrWhiteSpace(previousAnimatedHash);
+        var changed = hadPreviousVisual
+            && (!string.Equals(previousHash, currentHash, StringComparison.OrdinalIgnoreCase)
+                || !string.Equals(previousAnimatedHash, animatedHash, StringComparison.OrdinalIgnoreCase));
         return new PlaylistArtworkInspectionResult(
             changed ? PlaylistArtworkInspectionStatus.Available : PlaylistArtworkInspectionStatus.Unchanged,
             remoteUrl.Trim(),
@@ -406,7 +425,7 @@ public sealed class PlaylistVisualService
                     OutputDir = visualDir,
                     OutputFormats = new[] { "webp" },
                     RenameExistingArtwork = true,
-                    MaxSizeMb = AppleQueueHelpers.DefaultAnimatedArtworkMaxSizeMb,
+                    MaxSizeMb = ResolveAnimatedArtworkMaxSizeMb(),
                     Logger = _logger
                 },
                 cancellationToken);
@@ -440,6 +459,29 @@ public sealed class PlaylistVisualService
                 LogSanitizer.OneLine(source),
                 LogSanitizer.OneLine(sourceId));
             return GetStoredAnimatedVisual(source, sourceId);
+        }
+    }
+
+    /// <summary>
+    /// The animated-artwork size budget from the user's own settings (Technical tab),
+    /// so playlist visuals honour the same preference as downloads. Falls back to the
+    /// default when no settings service is available (tests) or settings cannot be read.
+    /// </summary>
+    private int ResolveAnimatedArtworkMaxSizeMb()
+    {
+        if (_settingsService == null)
+        {
+            return AppleQueueHelpers.DefaultAnimatedArtworkMaxSizeMb;
+        }
+
+        try
+        {
+            return AppleQueueHelpers.ResolveAnimatedArtworkMaxSizeMb(_settingsService.LoadSettings());
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogDebug(ex, "Playlist animated artwork size budget could not be read from settings; using the default.");
+            return AppleQueueHelpers.DefaultAnimatedArtworkMaxSizeMb;
         }
     }
 

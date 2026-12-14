@@ -131,19 +131,33 @@ public static class AppleQueueHelpers
     private const string AnimatedArtworkTallVariant = "tall";
     private const int AnimatedArtworkEncodeDurationSeconds = 6;
     private const int AnimatedArtworkMaxFps = 12;
-    // The configured size budget is a target, not just a ceiling: conversions probe the
-    // encoder quality (WebP) / CRF (MP4) / frame rate (GIF) toward the largest output that
-    // still fits the budget instead of stepping through coarse fixed ladders.
+    // The configured size budget is a hard cap and a quality target: an output must never
+    // exceed it, and the encoder knob (WebP quality / MP4 CRF / GIF fps) is searched toward
+    // the largest output that still fits — predicted from the first oversize probe's size
+    // and refined by interpolation — so typical conversions land just under the budget
+    // with a few encodes instead of a coarse fixed ladder or a long bisection.
     private const int AnimatedArtworkWebpQualityFloor = 45;
     private const int AnimatedArtworkWebpQualityGranularity = 6;
     private const int AnimatedArtworkGifFpsFloor = 2;
     private const int AnimatedArtworkGifFpsGranularity = 1;
-    private const int AnimatedArtworkMp4CrfSpan = 8;
+    private const int AnimatedArtworkMp4CrfSpan = 18;
     private const int AnimatedArtworkMp4CrfGranularity = 2;
-    private const int AnimatedArtworkMaxEncodeProbes = 14;
+    private const int AnimatedArtworkMaxEncodeProbes = 20;
+    private const int AnimatedArtworkMaxProbesPerRung = 4;
+
+    // Probes held in reserve so the search always reaches the final (emergency) ladder
+    // rung with probes to spare, instead of the global cap being drained by earlier
+    // rungs and leaving no fitting output at all.
+    private const int AnimatedArtworkEmergencyProbeReserve = 2;
+    private const double AnimatedArtworkTargetBudgetFraction = 0.98;
+    private const double AnimatedArtworkAcceptableBudgetFraction = 0.95;
+    // Retained only so stale markers written by older builds are cleaned up; a marker no
+    // longer legitimises an oversize output.
     private const string AnimatedArtworkBudgetMarkerSuffix = "size-budget";
-    // Budget searches reuse a one-time fast-decode intermediate of the source instead of
-    // re-fetching/re-decoding it on every probe (the dominant cost on low-power NAS hosts).
+    // Budget searches reuse a one-time intermediate of the source instead of re-fetching it
+    // on every probe. A stream copy is preferred (network/disk bound, negligible CPU on
+    // low-power NAS hosts); the CRF12 re-encode below is only a fallback for sources that
+    // cannot be remuxed by copying.
     private const int AnimatedArtworkIntermediateCrf = 12;
     private const int AnimatedArtworkMaxIntermediateEntries = 4;
     // Two concurrent ffmpeg processes keep a multi-core NAS busy without starving the
@@ -1685,11 +1699,14 @@ public static class AppleQueueHelpers
         long maxSizeBytes,
         CancellationToken cancellationToken)
     {
-        var savedPaths = new List<string>();
         var outputDir = request.OutputDir;
+        // Square and tall conversions are independent; run them concurrently. Peak ffmpeg
+        // load stays bounded by AnimatedArtworkFfmpegGate, so this only overlaps the
+        // network/CPU-idle time of one conversion with the encode of the other.
+        var variantTasks = new List<Task<IReadOnlyList<string>>>();
         if (request.SaveSquareVariant && !string.IsNullOrWhiteSpace(motion.SquareUrl))
         {
-            savedPaths.AddRange(await SaveAnimatedArtworkVariantAsync(
+            variantTasks.Add(SaveAnimatedArtworkVariantAsync(
                 motion.SquareUrl,
                 Path.Join(outputDir, stems.Square),
                 outputFormats,
@@ -1701,7 +1718,7 @@ public static class AppleQueueHelpers
 
         if (request.SaveTallVariant && !string.IsNullOrWhiteSpace(motion.TallUrl))
         {
-            savedPaths.AddRange(await SaveAnimatedArtworkVariantAsync(
+            variantTasks.Add(SaveAnimatedArtworkVariantAsync(
                 motion.TallUrl,
                 Path.Join(outputDir, stems.Tall),
                 outputFormats,
@@ -1709,6 +1726,12 @@ public static class AppleQueueHelpers
                 request.Logger,
                 cancellationToken,
                 request.OverwriteExisting));
+        }
+
+        var savedPaths = new List<string>();
+        foreach (var variantPaths in await Task.WhenAll(variantTasks))
+        {
+            savedPaths.AddRange(variantPaths);
         }
 
         return savedPaths;
@@ -2081,13 +2104,48 @@ public static class AppleQueueHelpers
         CancellationToken cancellationToken,
         bool overwrite = false)
     {
-        var savedPaths = new List<string>();
+        // Formats are independent conversions of the same source and run concurrently;
+        // simultaneous ffmpeg processes remain bounded by AnimatedArtworkFfmpegGate.
+        // The one exception is a format whose output path is the source file itself
+        // (re-encoding an existing MP4 in place): that conversion replaces the source,
+        // so it must run last, after every other format has finished reading it.
+        var independentFormats = new List<string>();
+        var aliasedFormats = new List<string>();
         foreach (var format in outputFormats)
         {
-            var outputPath = $"{outputPathWithoutExtension}.{format}";
+            var target = IsSameLocalFilePath(inputPath, $"{outputPathWithoutExtension}.{format}")
+                ? aliasedFormats
+                : independentFormats;
+            target.Add(format);
+        }
+
+        var savedPaths = new List<string>();
+        if (independentFormats.Count > 0)
+        {
+            var formatTasks = independentFormats
+                .Select(format => SaveAnimatedArtworkVariantFormatAsync(
+                    inputPath,
+                    $"{outputPathWithoutExtension}.{format}",
+                    format,
+                    maxSizeBytes,
+                    logger,
+                    overwrite,
+                    cancellationToken))
+                .ToList();
+            foreach (var savedPath in await Task.WhenAll(formatTasks))
+            {
+                if (!string.IsNullOrWhiteSpace(savedPath))
+                {
+                    savedPaths.Add(savedPath);
+                }
+            }
+        }
+
+        foreach (var format in aliasedFormats)
+        {
             var savedPath = await SaveAnimatedArtworkVariantFormatAsync(
                 inputPath,
-                outputPath,
+                $"{outputPathWithoutExtension}.{format}",
                 format,
                 maxSizeBytes,
                 logger,
@@ -2102,6 +2160,34 @@ public static class AppleQueueHelpers
         return savedPaths;
     }
 
+    /// <summary>
+    /// True when both paths are local files denoting the same file. URL inputs (remote
+    /// HLS) are never the same path as a local output, and must not be passed through
+    /// <see cref="Path.GetFullPath(string)"/>.
+    /// </summary>
+    private static bool IsSameLocalFilePath(string? left, string? right)
+    {
+        if (string.IsNullOrWhiteSpace(left)
+            || string.IsNullOrWhiteSpace(right)
+            || left.Contains("://", StringComparison.Ordinal)
+            || right.Contains("://", StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        try
+        {
+            return string.Equals(
+                Path.GetFullPath(left),
+                Path.GetFullPath(right),
+                StringComparison.OrdinalIgnoreCase);
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return false;
+        }
+    }
+
     private static async Task<string?> SaveAnimatedArtworkVariantFormatAsync(
         string inputPath,
         string outputPath,
@@ -2111,6 +2197,10 @@ public static class AppleQueueHelpers
         bool overwrite,
         CancellationToken cancellationToken)
     {
+        // The input can be the output file itself (re-encoding an existing oversize MP4 in
+        // place). Never delete it before converting: the conversion encodes into a
+        // temporary candidate first and only replaces the output with a fitting result.
+        var inputIsOutput = IsSameLocalFilePath(inputPath, outputPath);
         if (File.Exists(outputPath) && !overwrite)
         {
             if (IsValidAnimatedArtworkOutput(outputPath, format, maxSizeBytes))
@@ -2119,16 +2209,20 @@ public static class AppleQueueHelpers
                 return outputPath;
             }
 
-            DeleteAnimatedArtworkOutput(outputPath);
+            if (!inputIsOutput)
+            {
+                DeleteAnimatedArtworkOutput(outputPath);
+            }
         }
 
-        if (format.Equals(AnimatedArtworkMp4, StringComparison.OrdinalIgnoreCase)
+        if (!inputIsOutput
+            && format.Equals(AnimatedArtworkMp4, StringComparison.OrdinalIgnoreCase)
             && TryCopyAnimatedArtworkMp4(inputPath, outputPath, maxSizeBytes, logger, overwrite))
         {
             return outputPath;
         }
 
-        if (overwrite && File.Exists(outputPath))
+        if (!inputIsOutput && overwrite && File.Exists(outputPath))
         {
             try
             {
@@ -2930,13 +3024,25 @@ public static class AppleQueueHelpers
         {
             for (var index = 0; index < ladder.Count && probesRemaining > 0; index++)
             {
+                // Reserve probes so earlier rungs can never drain the global cap before
+                // the search reaches the final (emergency) rung: one probe per later
+                // rung to walk down to it, plus the emergency reserve. The final rung
+                // itself is granted its full per-rung budget so an encodable source
+                // always ends with a fitting candidate when one exists at that geometry.
+                var isLastRung = index == ladder.Count - 1;
+                var probeAllowance = isLastRung
+                    ? AnimatedArtworkMaxProbesPerRung
+                    : Math.Clamp(
+                        probesRemaining - ((ladder.Count - index - 2) + AnimatedArtworkEmergencyProbeReserve),
+                        1,
+                        AnimatedArtworkMaxProbesPerRung);
                 var probe = await EncodeAnimatedArtworkRungAsync(
                     probeContext,
                     outputPath,
                     format,
                     ladder[index],
                     maxSizeBytes,
-                    probesRemaining,
+                    probeAllowance,
                     cancellationToken);
                 probesRemaining -= probe.ProbeCount;
                 ConsiderAnimatedArtworkProbe(candidates, probe);
@@ -3018,9 +3124,24 @@ public static class AppleQueueHelpers
         AnimatedArtworkProbeCandidates candidates,
         ILogger logger)
     {
-        var chosenPath = candidates.BestFittingPath ?? candidates.BestEffortPath;
+        // The configured budget is a hard cap: only a fitting candidate may become the
+        // output. A best-effort oversize file must never be retained; when no rung fits,
+        // the caller simply saves no artwork for this format (and any pre-existing invalid
+        // output is removed by the caller's validity checks on the next pass).
+        var chosenPath = candidates.BestFittingPath;
         if (chosenPath == null)
         {
+            if (logger.IsEnabled(LogLevel.Information))
+            {
+                logger.LogInformation(
+                    "Animated artwork {Output} could not be encoded within the {BudgetBytes} byte budget; no file saved (smallest attempt: {SmallestAttempt}).",
+                    LogSanitizer.OneLine(Path.GetFileName(outputPath)),
+                    maxSizeBytes,
+                    candidates.BestEffortLength == long.MaxValue
+                        ? "no candidate could be encoded"
+                        : $"{candidates.BestEffortLength} bytes");
+            }
+
             return null;
         }
 
@@ -3031,32 +3152,14 @@ public static class AppleQueueHelpers
                 return outputPath;
             }
 
+            // Replace the invalid existing output (which may be the conversion source
+            // itself, already fully decoded into the fitting candidate) with the result.
             DeleteAnimatedArtworkOutput(outputPath);
-            return null;
         }
 
-        if (candidates.BestFittingPath != null)
-        {
-            candidates.BestFittingPath = null;
-            DeleteAnimatedArtworkBudgetMarker(outputPath);
-            File.Move(chosenPath, outputPath);
-        }
-        else
-        {
-            // Best-effort: no encode step could satisfy the budget, so keep the closest
-            // attempt and record the budget it was produced against.
-            candidates.BestEffortPath = null;
-            if (logger.IsEnabled(LogLevel.Information))
-            {
-                logger.LogInformation(
-                    "Animated artwork {Output} could not be encoded within the {BudgetBytes} byte budget; keeping the closest attempt at {ActualBytes} bytes.",
-                    LogSanitizer.OneLine(Path.GetFileName(outputPath)),
-                    candidates.BestEffortLength,
-                    maxSizeBytes);
-            }
-            File.Move(chosenPath, outputPath);
-            WriteAnimatedArtworkBudgetMarker(outputPath, maxSizeBytes);
-        }
+        candidates.BestFittingPath = null;
+        DeleteAnimatedArtworkBudgetMarker(outputPath);
+        File.Move(chosenPath, outputPath);
 
         if (IsValidAnimatedArtworkOutput(outputPath, format, maxSizeBytes))
         {
@@ -3077,39 +3180,6 @@ public static class AppleQueueHelpers
 
     private static string AnimatedArtworkBudgetMarkerPath(string outputPath)
         => $"{outputPath}.{AnimatedArtworkBudgetMarkerSuffix}";
-
-    private static void WriteAnimatedArtworkBudgetMarker(string outputPath, long maxSizeBytes)
-    {
-        try
-        {
-            File.WriteAllText(
-                AnimatedArtworkBudgetMarkerPath(outputPath),
-                maxSizeBytes.ToString(CultureInfo.InvariantCulture));
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            // The marker only prevents redundant re-encodes of a best-effort oversize file.
-        }
-    }
-
-    private static bool TryReadAnimatedArtworkBudgetMarker(string outputPath, long maxSizeBytes)
-    {
-        try
-        {
-            var markerPath = AnimatedArtworkBudgetMarkerPath(outputPath);
-            if (!File.Exists(markerPath))
-            {
-                return false;
-            }
-
-            return long.TryParse(File.ReadAllText(markerPath).Trim(), out var markerBudget)
-                && markerBudget == maxSizeBytes;
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
-        {
-            return false;
-        }
-    }
 
     private static void DeleteAnimatedArtworkBudgetMarker(string outputPath)
     {
@@ -3148,10 +3218,9 @@ public static class AppleQueueHelpers
 
         if (maxSizeBytes > 0 && info.Length > maxSizeBytes)
         {
-            // An oversize file is only valid when it was deliberately kept as a best-effort
-            // result against exactly this budget (recorded in the size-budget marker), so a
-            // changed budget still triggers a re-encode.
-            return TryReadAnimatedArtworkBudgetMarker(path, maxSizeBytes);
+            // The configured budget is a hard cap: an oversize file is never a valid
+            // output, regardless of any legacy budget marker beside it.
+            return false;
         }
 
         var normalizedFormat = NormalizeAnimatedArtworkFormat(format);
@@ -3256,6 +3325,12 @@ public static class AppleQueueHelpers
         startInfo.ArgumentList.Add("-nostdin");
         startInfo.ArgumentList.Add("-threads");
         startInfo.ArgumentList.Add("1");
+        // Bound filter-graph threading too: scale/palette filters otherwise run on
+        // multiple cores despite the process gate, which matters on NAS/Pi hosts.
+        startInfo.ArgumentList.Add("-filter_threads");
+        startInfo.ArgumentList.Add("1");
+        startInfo.ArgumentList.Add("-filter_complex_threads");
+        startInfo.ArgumentList.Add("1");
         startInfo.ArgumentList.Add("-y");
         startInfo.ArgumentList.Add("-i");
         startInfo.ArgumentList.Add(inputUrl);
@@ -3316,51 +3391,106 @@ public static class AppleQueueHelpers
         int probeBudget,
         CancellationToken cancellationToken)
     {
-        // Larger CRF values produce smaller files, so search upward from the best CRF.
+        // Larger CRF values produce smaller files. Probe the best CRF first; when it is
+        // oversize, predict the CRF that should land on the budget (x264 bitrate roughly
+        // halves per +6 CRF) and refine by log-interpolation between the fitting and
+        // oversize points. This reaches a near-budget fitting candidate in typically
+        // 2-3 encodes instead of bisecting the whole CRF span, and always keeps the
+        // largest fitting candidate seen.
+        var crfTop = rung.Quality;
+        var crfFloor = rung.Quality + AnimatedArtworkMp4CrfSpan;
+        var probeLimit = Math.Min(probeBudget, AnimatedArtworkMaxProbesPerRung);
+        var targetBytes = AnimatedArtworkTargetBytes(maxSizeBytes);
+        var candidates = new AnimatedArtworkRungCandidates();
+        var probedCrfs = new HashSet<int>();
+        int? fitCrf = null;
+        int? overCrf = null;
+        var floorProbed = false;
         var probes = 0;
-        var crfBest = rung.Quality;
-        var crfSmallest = rung.Quality + AnimatedArtworkMp4CrfSpan;
-        var (bestPath, bestLength) = await EncodeAnimatedArtworkProbeAsync(
-            probeContext, outputPath, AnimatedArtworkMp4, rung, cancellationToken);
-        probes++;
-        if (bestPath != null && (maxSizeBytes <= 0 || bestLength <= maxSizeBytes))
+        int? nextCrf = crfTop;
+        while (nextCrf.HasValue && probes < probeLimit)
         {
-            return new AnimatedArtworkRungEncodeResult(bestPath, bestLength, null, 0, probes);
-        }
-
-        var (floorPath, floorLength) = await EncodeAnimatedArtworkProbeAsync(
-            probeContext, outputPath, AnimatedArtworkMp4, rung with { Quality = crfSmallest }, cancellationToken);
-        probes++;
-        if (floorPath == null || floorLength > maxSizeBytes)
-        {
-            return OversizeAnimatedArtworkProbes(
-                PickSmallerProbe(bestPath, bestLength, floorPath, floorLength),
-                bestPath, floorPath, probes);
-        }
-
-        var lo = crfBest;
-        var hi = crfSmallest;
-        while (hi - lo > AnimatedArtworkMp4CrfGranularity && probes < probeBudget)
-        {
-            var mid = lo + (hi - lo) / 2;
-            var (midPath, midLength) = await EncodeAnimatedArtworkProbeAsync(
-                probeContext, outputPath, AnimatedArtworkMp4, rung with { Quality = mid }, cancellationToken);
-            probes++;
-            if (midPath != null && midLength <= maxSizeBytes)
+            var crf = nextCrf.Value;
+            if (!probedCrfs.Add(crf))
             {
-                DeleteFileIfExists(floorPath);
-                floorPath = midPath;
-                floorLength = midLength;
-                hi = mid;
+                break;
+            }
+
+            var (path, length) = await EncodeAnimatedArtworkProbeAsync(
+                probeContext, outputPath, AnimatedArtworkMp4, rung with { Quality = crf }, cancellationToken);
+            probes++;
+            if (crf == crfFloor)
+            {
+                floorProbed = true;
+            }
+
+            var fits = path != null && (maxSizeBytes <= 0 || length <= maxSizeBytes);
+            if (fits && length > candidates.FittingLength)
+            {
+                fitCrf = crf;
+            }
+            else if (path != null && !fits && length < candidates.OversizeLength)
+            {
+                overCrf = crf;
+            }
+
+            candidates.Consider(path, length, maxSizeBytes);
+
+            if (candidates.FittingPath != null
+                && AnimatedArtworkFitsAcceptably(candidates.FittingLength, maxSizeBytes))
+            {
+                break;
+            }
+
+            if (fitCrf.HasValue && overCrf.HasValue
+                && Math.Abs(overCrf.Value - fitCrf.Value) <= AnimatedArtworkMp4CrfGranularity)
+            {
+                break;
+            }
+
+            if (candidates.FittingPath == null && !floorProbed && probes >= probeLimit - 1)
+            {
+                // Last probe allowed in this rung: spend it on the floor CRF so a fitting
+                // candidate exists whenever this geometry can fit at all.
+                nextCrf = crfFloor;
+            }
+            else if (fitCrf.HasValue && overCrf.HasValue)
+            {
+                var predicted = InterpolateAnimatedArtworkKnob(
+                    fitCrf.Value, candidates.FittingLength, overCrf.Value, candidates.OversizeLength, targetBytes);
+                var lo = Math.Min(fitCrf.Value, overCrf.Value);
+                var hi = Math.Max(fitCrf.Value, overCrf.Value);
+                nextCrf = hi - lo <= 1 ? null : Math.Clamp(predicted, lo + 1, hi - 1);
+            }
+            else if (overCrf.HasValue)
+            {
+                var predicted = PredictAnimatedArtworkKnob(
+                    isMp4: true, overCrf.Value, candidates.OversizeLength, targetBytes, crfTop, crfFloor);
+                if (predicted <= overCrf.Value)
+                {
+                    predicted = overCrf.Value + AnimatedArtworkMp4CrfGranularity;
+                }
+
+                nextCrf = Math.Clamp(predicted, crfTop, crfFloor);
+            }
+            else if (fitCrf.HasValue)
+            {
+                var predicted = PredictAnimatedArtworkKnob(
+                    isMp4: true, fitCrf.Value, candidates.FittingLength, targetBytes, crfTop, crfFloor);
+                if (predicted >= fitCrf.Value)
+                {
+                    predicted = fitCrf.Value - AnimatedArtworkMp4CrfGranularity;
+                }
+
+                nextCrf = Math.Clamp(predicted, crfTop, crfFloor);
             }
             else
             {
-                DeleteFileIfExists(midPath);
-                lo = mid;
+                nextCrf = floorProbed ? null : crfFloor;
             }
         }
 
-        return new AnimatedArtworkRungEncodeResult(floorPath, floorLength, null, 0, probes);
+        return candidates.ToResult(probes);
     }
 
     private static async Task<AnimatedArtworkRungEncodeResult> EncodeQualityAnimatedArtworkRungAsync(
@@ -3372,57 +3502,107 @@ public static class AppleQueueHelpers
         int probeBudget,
         CancellationToken cancellationToken)
     {
-        var probes = 0;
+        // Higher knob values (WebP quality / GIF fps) produce larger files. Probe the top
+        // knob first; when it is oversize, predict the knob that should land on the budget
+        // (size is roughly proportional to quality/fps) and refine by log-interpolation
+        // between the fitting and oversize points. This reaches a near-budget fitting
+        // candidate in typically 2-3 encodes instead of bisecting the whole knob range,
+        // and always keeps the largest fitting candidate seen.
         var isWebp = format.Equals(AnimatedArtworkWebp, StringComparison.OrdinalIgnoreCase);
         var (knobTop, knobFloor, granularity) = ResolveAnimatedArtworkQualityKnob(isWebp, rung);
-
-        var (topPath, topLength) = await EncodeAnimatedArtworkProbeAsync(
-            probeContext, outputPath, format, rung, cancellationToken);
-        probes++;
-        if (topPath != null && (maxSizeBytes <= 0 || topLength <= maxSizeBytes))
+        var probeLimit = Math.Min(probeBudget, AnimatedArtworkMaxProbesPerRung);
+        var targetBytes = AnimatedArtworkTargetBytes(maxSizeBytes);
+        var candidates = new AnimatedArtworkRungCandidates();
+        var probedKnobs = new HashSet<int>();
+        int? fitKnob = null;
+        int? overKnob = null;
+        var floorProbed = false;
+        var probes = 0;
+        int? nextKnob = knobTop;
+        while (nextKnob.HasValue && probes < probeLimit)
         {
-            return new AnimatedArtworkRungEncodeResult(topPath, topLength, null, 0, probes);
-        }
-
-        var floorRung = CreateAnimatedArtworkQualityRung(isWebp, rung, knobFloor);
-        var (bottomPath, bottomLength) = await EncodeAnimatedArtworkProbeAsync(
-            probeContext, outputPath, format, floorRung, cancellationToken);
-        probes++;
-        if (bottomPath == null || bottomLength > maxSizeBytes)
-        {
-            return OversizeAnimatedArtworkProbes(
-                PickSmallerProbe(topPath, topLength, bottomPath, bottomLength),
-                topPath, bottomPath, probes);
-        }
-
-        // knobFloor is known to fit, knobTop is known to exceed the budget (or failed):
-        // bisect toward the largest knob value that still fits.
-        var low = knobFloor;
-        var high = knobTop;
-        var fittingPath = bottomPath;
-        var fittingLength = bottomLength;
-        while (high - low > granularity && probes < probeBudget)
-        {
-            var mid = low + (high - low) / 2;
-            var midRung = CreateAnimatedArtworkQualityRung(isWebp, rung, mid);
-            var (midPath, midLength) = await EncodeAnimatedArtworkProbeAsync(
-                probeContext, outputPath, format, midRung, cancellationToken);
-            probes++;
-            if (midPath != null && midLength <= maxSizeBytes)
+            var knob = nextKnob.Value;
+            if (!probedKnobs.Add(knob))
             {
-                DeleteFileIfExists(fittingPath);
-                fittingPath = midPath;
-                fittingLength = midLength;
-                low = mid;
+                break;
+            }
+
+            var probeRung = CreateAnimatedArtworkQualityRung(isWebp, rung, knob);
+            var (path, length) = await EncodeAnimatedArtworkProbeAsync(
+                probeContext, outputPath, format, probeRung, cancellationToken);
+            probes++;
+            if (knob == knobFloor)
+            {
+                floorProbed = true;
+            }
+
+            var fits = path != null && (maxSizeBytes <= 0 || length <= maxSizeBytes);
+            if (fits && length > candidates.FittingLength)
+            {
+                fitKnob = knob;
+            }
+            else if (path != null && !fits && length < candidates.OversizeLength)
+            {
+                overKnob = knob;
+            }
+
+            candidates.Consider(path, length, maxSizeBytes);
+
+            if (candidates.FittingPath != null
+                && AnimatedArtworkFitsAcceptably(candidates.FittingLength, maxSizeBytes))
+            {
+                break;
+            }
+
+            if (fitKnob.HasValue && overKnob.HasValue
+                && Math.Abs(overKnob.Value - fitKnob.Value) <= granularity)
+            {
+                break;
+            }
+
+            if (candidates.FittingPath == null && !floorProbed && probes >= probeLimit - 1)
+            {
+                // Last probe allowed in this rung: spend it on the floor knob so a fitting
+                // candidate exists whenever this geometry can fit at all.
+                nextKnob = knobFloor;
+            }
+            else if (fitKnob.HasValue && overKnob.HasValue)
+            {
+                var predicted = InterpolateAnimatedArtworkKnob(
+                    fitKnob.Value, candidates.FittingLength, overKnob.Value, candidates.OversizeLength, targetBytes);
+                var lo = Math.Min(fitKnob.Value, overKnob.Value);
+                var hi = Math.Max(fitKnob.Value, overKnob.Value);
+                nextKnob = hi - lo <= 1 ? null : Math.Clamp(predicted, lo + 1, hi - 1);
+            }
+            else if (overKnob.HasValue)
+            {
+                var predicted = PredictAnimatedArtworkKnob(
+                    isMp4: false, overKnob.Value, candidates.OversizeLength, targetBytes, knobFloor, knobTop);
+                if (predicted >= overKnob.Value)
+                {
+                    predicted = overKnob.Value - 1;
+                }
+
+                nextKnob = Math.Clamp(predicted, knobFloor, knobTop);
+            }
+            else if (fitKnob.HasValue)
+            {
+                var predicted = PredictAnimatedArtworkKnob(
+                    isMp4: false, fitKnob.Value, candidates.FittingLength, targetBytes, knobFloor, knobTop);
+                if (predicted <= fitKnob.Value)
+                {
+                    predicted = fitKnob.Value + 1;
+                }
+
+                nextKnob = Math.Clamp(predicted, knobFloor, knobTop);
             }
             else
             {
-                DeleteFileIfExists(midPath);
-                high = mid;
+                nextKnob = floorProbed ? null : knobFloor;
             }
         }
 
-        return new AnimatedArtworkRungEncodeResult(fittingPath, fittingLength, null, 0, probes);
+        return candidates.ToResult(probes);
     }
 
     private static (int Top, int Floor, int Granularity) ResolveAnimatedArtworkQualityKnob(
@@ -3438,23 +3618,106 @@ public static class AppleQueueHelpers
         int value)
         => isWebp ? rung with { Quality = value } : rung with { Fps = value };
 
-    private static AnimatedArtworkRungEncodeResult OversizeAnimatedArtworkProbes(
-        (string? Path, long Length) chosen,
-        string? firstPath,
-        string? secondPath,
-        int probes)
+    /// <summary>
+    /// Tracks the largest fitting and smallest oversize probe of one rung, deleting
+    /// losing candidates immediately so discarded encodes never accumulate on disk.
+    /// </summary>
+    private sealed class AnimatedArtworkRungCandidates
     {
-        if (chosen.Path != firstPath)
+        public string? FittingPath { get; private set; }
+
+        public long FittingLength { get; private set; }
+
+        public string? OversizePath { get; private set; }
+
+        public long OversizeLength { get; private set; } = long.MaxValue;
+
+        public void Consider(string? path, long length, long maxSizeBytes)
         {
-            DeleteFileIfExists(firstPath);
+            if (string.IsNullOrWhiteSpace(path))
+            {
+                return;
+            }
+
+            if (maxSizeBytes <= 0 || length <= maxSizeBytes)
+            {
+                if (length > FittingLength)
+                {
+                    DeleteFileIfExists(FittingPath);
+                    FittingPath = path;
+                    FittingLength = length;
+                }
+                else
+                {
+                    DeleteFileIfExists(path);
+                }
+            }
+            else if (length < OversizeLength)
+            {
+                DeleteFileIfExists(OversizePath);
+                OversizePath = path;
+                OversizeLength = length;
+            }
+            else
+            {
+                DeleteFileIfExists(path);
+            }
         }
 
-        if (chosen.Path != secondPath)
+        public AnimatedArtworkRungEncodeResult ToResult(int probes)
+            => new(FittingPath, FittingLength, OversizePath, OversizeLength == long.MaxValue ? 0 : OversizeLength, probes);
+    }
+
+    private static long AnimatedArtworkTargetBytes(long maxSizeBytes)
+        => maxSizeBytes <= 0
+            ? long.MaxValue
+            : (long)(maxSizeBytes * AnimatedArtworkTargetBudgetFraction);
+
+    private static bool AnimatedArtworkFitsAcceptably(long length, long maxSizeBytes)
+        => maxSizeBytes <= 0 || length >= maxSizeBytes * AnimatedArtworkAcceptableBudgetFraction;
+
+    /// <summary>
+    /// Predicts the next encoder knob from one probed point. MP4 bitrate roughly halves
+    /// per +6 CRF; WebP/GIF size is roughly proportional to the quality/fps knob.
+    /// </summary>
+    private static int PredictAnimatedArtworkKnob(
+        bool isMp4,
+        int fromKnob,
+        long fromSize,
+        long targetBytes,
+        int knobMin,
+        int knobMax)
+    {
+        if (fromSize <= 0 || targetBytes <= 0 || targetBytes == long.MaxValue)
         {
-            DeleteFileIfExists(secondPath);
+            return Math.Clamp(fromKnob, knobMin, knobMax);
         }
 
-        return new AnimatedArtworkRungEncodeResult(null, 0, chosen.Path, chosen.Length, probes);
+        var predicted = isMp4
+            ? fromKnob + 6.0 * Math.Log2(fromSize / (double)targetBytes)
+            : fromKnob * (targetBytes / (double)fromSize);
+        return Math.Clamp((int)Math.Round(predicted), knobMin, knobMax);
+    }
+
+    /// <summary>
+    /// Interpolates the knob predicted to land on the target size, assuming log(size) is
+    /// linear in the knob between a fitting point and an oversize point.
+    /// </summary>
+    private static int InterpolateAnimatedArtworkKnob(
+        int fitKnob,
+        long fitSize,
+        int overKnob,
+        long overSize,
+        long targetBytes)
+    {
+        if (fitSize <= 0 || overSize <= fitSize || targetBytes <= 0 || targetBytes == long.MaxValue)
+        {
+            return fitKnob;
+        }
+
+        var t = Math.Log(targetBytes / (double)fitSize) / Math.Log(overSize / (double)fitSize);
+        t = Math.Clamp(t, 0.0, 1.0);
+        return fitKnob + (int)Math.Round(t * (overKnob - fitKnob));
     }
 
     private static async Task<(string? Path, long Length)> EncodeAnimatedArtworkProbeAsync(
@@ -3468,13 +3731,24 @@ public static class AppleQueueHelpers
             Path.GetDirectoryName(outputPath) ?? Path.GetTempPath(),
             $".{Path.GetFileNameWithoutExtension(outputPath)}.{Guid.NewGuid():N}.tmp{Path.GetExtension(outputPath)}");
         var probeSource = await probeContext.ResolveSourceAsync();
-        var length = await RunSingleAnimatedArtworkEncodeAsync(
-            probeSource,
-            candidatePath,
-            format,
-            rung,
-            probeContext.Logger,
-            cancellationToken);
+        long length;
+        try
+        {
+            length = await RunSingleAnimatedArtworkEncodeAsync(
+                probeSource,
+                candidatePath,
+                format,
+                rung,
+                probeContext.Logger,
+                cancellationToken);
+        }
+        catch
+        {
+            // A cancelled/failed probe must not leave its (potentially oversize) temp
+            // candidate behind in the artwork directory.
+            DeleteFileIfExists(candidatePath);
+            throw;
+        }
         if (length <= 0)
         {
             DeleteFileIfExists(candidatePath);
@@ -3501,25 +3775,6 @@ public static class AppleQueueHelpers
         }
 
         return new AnimatedArtworkRungEncodeResult(null, 0, path, length, probes);
-    }
-
-    private static (string? Path, long Length) PickSmallerProbe(
-        string? firstPath,
-        long firstLength,
-        string? secondPath,
-        long secondLength)
-    {
-        if (firstPath == null)
-        {
-            return (secondPath, secondLength);
-        }
-
-        if (secondPath == null)
-        {
-            return (firstPath, firstLength);
-        }
-
-        return secondLength < firstLength ? (secondPath, secondLength) : (firstPath, firstLength);
     }
 
     private sealed record AnimatedArtworkIntermediateEntry(string Path, DateTimeOffset CreatedUtc);
@@ -3592,6 +3847,57 @@ public static class AppleQueueHelpers
             return await lazy.Value;
         }
 
+        private static ProcessStartInfo CreateAnimatedArtworkIntermediateCopyStartInfo(string inputUrl, string intermediatePath)
+        {
+            var startInfo = CreateAnimatedArtworkFfmpegStartInfo(inputUrl);
+            startInfo.ArgumentList.Add("-an");
+            startInfo.ArgumentList.Add("-c");
+            startInfo.ArgumentList.Add("copy");
+            startInfo.ArgumentList.Add(intermediatePath);
+            return startInfo;
+        }
+
+        private static ProcessStartInfo CreateAnimatedArtworkIntermediateReencodeStartInfo(string inputUrl, string intermediatePath)
+        {
+            var startInfo = CreateAnimatedArtworkFfmpegStartInfo(inputUrl);
+            startInfo.ArgumentList.Add("-an");
+            startInfo.ArgumentList.Add("-c:v");
+            startInfo.ArgumentList.Add("libx264");
+            startInfo.ArgumentList.Add("-preset");
+            startInfo.ArgumentList.Add("veryfast");
+            startInfo.ArgumentList.Add("-crf");
+            startInfo.ArgumentList.Add(AnimatedArtworkIntermediateCrf.ToString(CultureInfo.InvariantCulture));
+            startInfo.ArgumentList.Add("-pix_fmt");
+            startInfo.ArgumentList.Add("yuv420p");
+            startInfo.ArgumentList.Add(intermediatePath);
+            return startInfo;
+        }
+
+        private async Task<bool> TryRunAnimatedArtworkIntermediateEncodeAsync(
+            ProcessStartInfo startInfo,
+            string intermediatePath,
+            string description)
+        {
+            await AnimatedArtworkFfmpegGate.WaitAsync();
+            try
+            {
+                var result = await RunAnimatedArtworkFfmpegProcessAsync(
+                    startInfo,
+                    _logger,
+                    description,
+                    CancellationToken.None);
+                return result.Started
+                    && !result.TimedOut
+                    && result.ExitCode == 0
+                    && File.Exists(intermediatePath)
+                    && new FileInfo(intermediatePath).Length > 0;
+            }
+            finally
+            {
+                AnimatedArtworkFfmpegGate.Release();
+            }
+        }
+
         private async Task<AnimatedArtworkIntermediateEntry?> CreateAnimatedArtworkIntermediateAsync()
         {
             try
@@ -3603,44 +3909,30 @@ public static class AppleQueueHelpers
                     $".deezspotag-motion-{hash[..24]}.mp4");
                 DeleteFileIfExists(intermediatePath);
 
-                var startInfo = CreateAnimatedArtworkFfmpegStartInfo(_inputUrl);
-                startInfo.ArgumentList.Add("-an");
-                startInfo.ArgumentList.Add("-c:v");
-                startInfo.ArgumentList.Add("libx264");
-                startInfo.ArgumentList.Add("-preset");
-                startInfo.ArgumentList.Add("veryfast");
-                startInfo.ArgumentList.Add("-crf");
-                startInfo.ArgumentList.Add(AnimatedArtworkIntermediateCrf.ToString(CultureInfo.InvariantCulture));
-                startInfo.ArgumentList.Add("-pix_fmt");
-                startInfo.ArgumentList.Add("yuv420p");
-                startInfo.ArgumentList.Add(intermediatePath);
+                // Preferred: a stream-copy remux. It costs one source fetch and no encode
+                // CPU (important on NAS/Raspberry Pi hosts), and probes decode it exactly
+                // as they would the re-encode fallback below.
+                var copyStartInfo = CreateAnimatedArtworkIntermediateCopyStartInfo(_inputUrl, intermediatePath);
+                if (await TryRunAnimatedArtworkIntermediateEncodeAsync(
+                        copyStartInfo, intermediatePath, "animated artwork probe-source intermediate (stream copy)"))
+                {
+                    var copyEntry = new AnimatedArtworkIntermediateEntry(intermediatePath, DateTimeOffset.UtcNow);
+                    EvictAnimatedArtworkIntermediates();
+                    return copyEntry;
+                }
 
-                await AnimatedArtworkFfmpegGate.WaitAsync();
+                DeleteFileIfExists(intermediatePath);
+                var reencodeStartInfo = CreateAnimatedArtworkIntermediateReencodeStartInfo(_inputUrl, intermediatePath);
                 AnimatedArtworkIntermediateEntry? entry;
-                try
+                if (!await TryRunAnimatedArtworkIntermediateEncodeAsync(
+                        reencodeStartInfo, intermediatePath, "animated artwork probe-source intermediate"))
                 {
-                    var result = await RunAnimatedArtworkFfmpegProcessAsync(
-                        startInfo,
-                        _logger,
-                        "animated artwork probe-source intermediate",
-                        CancellationToken.None);
-                    if (!result.Started
-                        || result.TimedOut
-                        || result.ExitCode != 0
-                        || !File.Exists(intermediatePath)
-                        || new FileInfo(intermediatePath).Length <= 0)
-                    {
-                        DeleteFileIfExists(intermediatePath);
-                        _logger.LogDebug("Animated artwork probe-source intermediate was not created.");
-                        return null;
-                    }
+                    DeleteFileIfExists(intermediatePath);
+                    _logger.LogDebug("Animated artwork probe-source intermediate was not created.");
+                    return null;
+                }
 
-                    entry = new AnimatedArtworkIntermediateEntry(intermediatePath, DateTimeOffset.UtcNow);
-                }
-                finally
-                {
-                    AnimatedArtworkFfmpegGate.Release();
-                }
+                entry = new AnimatedArtworkIntermediateEntry(intermediatePath, DateTimeOffset.UtcNow);
 
                 EvictAnimatedArtworkIntermediates();
                 return entry;
@@ -3734,6 +4026,11 @@ public static class AppleQueueHelpers
                 (Math.Min(rung.Fps, AnimatedArtworkMaxFps) * AnimatedArtworkEncodeDurationSeconds)
                 .ToString(CultureInfo.InvariantCulture));
         }
+        // Output-side thread bound complementing the input-side one in
+        // CreateAnimatedArtworkFfmpegStartInfo, so peak CPU per process stays at one
+        // core on low-power hosts regardless of filter/encoder threading defaults.
+        startInfo.ArgumentList.Add("-threads");
+        startInfo.ArgumentList.Add("1");
         startInfo.ArgumentList.Add(temporaryPath);
 
         var result = await RunAnimatedArtworkFfmpegProcessAsync(
@@ -3872,8 +4169,11 @@ public static class AppleQueueHelpers
                 startInfo.ArgumentList.Add("libwebp");
                 startInfo.ArgumentList.Add("-quality");
                 startInfo.ArgumentList.Add(rung.Quality.ToString(CultureInfo.InvariantCulture));
+                // Effort 1 encodes roughly a third faster than the default effort 4 for a
+                // few percent larger files, which the budget search absorbs by landing a
+                // couple of quality points lower. Matters on NAS/Raspberry Pi hosts.
                 startInfo.ArgumentList.Add("-compression_level");
-                startInfo.ArgumentList.Add("4");
+                startInfo.ArgumentList.Add("1");
                 break;
 
             case AnimatedArtworkGif:
@@ -3902,7 +4202,13 @@ public static class AppleQueueHelpers
     private static IReadOnlyList<AnimatedArtworkEncodeRung> GetAnimatedArtworkEncodeLadder(string format, long maxSizeBytes)
     {
         // Geometry rungs step down only while no encode at that geometry fits the budget;
-        // the quality knob (WebP quality / MP4 CRF / GIF fps) is bisected within each rung.
+        // within a rung the quality knob (WebP quality / MP4 CRF / GIF fps) is predicted
+        // and interpolated toward the budget. Top rungs start at the best quality the
+        // format offers so a fitting top probe is already maximum quality, and the final
+        // emergency rungs are sized so their floor encodes fit any supported budget
+        // (minimum 1 MB) for an encodable source; probes are reserved in
+        // RunFfmpegAnimatedArtworkAsync so the search always reaches them. The configured
+        // budget is a hard cap: oversize candidates are never written to the output path.
         // Widths never upscale (scale='min(iw,…)'), so a wide top rung is safe for any source.
         var budgetedOutput = maxSizeBytes > 0;
         return format switch
@@ -3911,16 +4217,18 @@ public static class AppleQueueHelpers
                 ?
                 [
                     new AnimatedArtworkEncodeRung(0, 0, 0),
-                    new AnimatedArtworkEncodeRung(960, 25, 8),
-                    new AnimatedArtworkEncodeRung(640, 27, 8),
-                    new AnimatedArtworkEncodeRung(512, 29, 8),
-                    new AnimatedArtworkEncodeRung(400, 31, 6),
-                    new AnimatedArtworkEncodeRung(320, 33, 5)
+                    new AnimatedArtworkEncodeRung(960, 18, 12),
+                    new AnimatedArtworkEncodeRung(800, 20, 12),
+                    new AnimatedArtworkEncodeRung(640, 22, 10),
+                    new AnimatedArtworkEncodeRung(512, 24, 10),
+                    new AnimatedArtworkEncodeRung(400, 27, 8),
+                    new AnimatedArtworkEncodeRung(320, 30, 6),
+                    new AnimatedArtworkEncodeRung(240, 33, 5)
                 ]
                 :
                 [
                     new AnimatedArtworkEncodeRung(0, 0, 0),
-                    new AnimatedArtworkEncodeRung(960, 25, 8)
+                    new AnimatedArtworkEncodeRung(960, 18, 12)
                 ],
             AnimatedArtworkWebp => budgetedOutput
                 ?
@@ -3932,22 +4240,24 @@ public static class AppleQueueHelpers
                     new AnimatedArtworkEncodeRung(512, 80, 8),
                     new AnimatedArtworkEncodeRung(400, 72, 6),
                     new AnimatedArtworkEncodeRung(320, 62, 6),
-                    new AnimatedArtworkEncodeRung(240, 55, 5)
+                    new AnimatedArtworkEncodeRung(240, 55, 5),
+                    new AnimatedArtworkEncodeRung(160, 50, 4)
                 ]
                 :
                 [new AnimatedArtworkEncodeRung(1200, 92, 12)],
             AnimatedArtworkGif => budgetedOutput
                 ?
                 [
-                    new AnimatedArtworkEncodeRung(640, 0, 8, "bayer:bayer_scale=4"),
-                    new AnimatedArtworkEncodeRung(512, 0, 8, "bayer:bayer_scale=4"),
-                    new AnimatedArtworkEncodeRung(400, 0, 6, "bayer:bayer_scale=5"),
-                    new AnimatedArtworkEncodeRung(320, 0, 5, "bayer:bayer_scale=5"),
-                    new AnimatedArtworkEncodeRung(240, 0, 5, "none"),
-                    new AnimatedArtworkEncodeRung(200, 0, 4, "none")
+                    new AnimatedArtworkEncodeRung(640, 0, 12, "bayer:bayer_scale=4"),
+                    new AnimatedArtworkEncodeRung(512, 0, 10, "bayer:bayer_scale=4"),
+                    new AnimatedArtworkEncodeRung(400, 0, 8, "bayer:bayer_scale=5"),
+                    new AnimatedArtworkEncodeRung(320, 0, 8, "bayer:bayer_scale=5"),
+                    new AnimatedArtworkEncodeRung(240, 0, 6, "none"),
+                    new AnimatedArtworkEncodeRung(200, 0, 5, "none"),
+                    new AnimatedArtworkEncodeRung(160, 0, 4, "none")
                 ]
                 :
-                [new AnimatedArtworkEncodeRung(640, 0, 8, "bayer:bayer_scale=4")],
+                [new AnimatedArtworkEncodeRung(640, 0, 12, "bayer:bayer_scale=4")],
             _ => [new AnimatedArtworkEncodeRung(0, 0, 0)]
         };
     }
@@ -3991,6 +4301,28 @@ public static class AppleQueueHelpers
             }
 
             var stem = Path.GetFileNameWithoutExtension(path);
+            if (stem.Contains(".tmp.", StringComparison.Ordinal)
+                && File.GetLastWriteTimeUtc(path) < DateTime.UtcNow.AddHours(-1))
+            {
+                // Stale probe candidate leaked by an interrupted conversion (app exit
+                // mid-encode). The age guard leaves candidates of any conversion still
+                // running elsewhere untouched.
+                try
+                {
+                    File.Delete(path);
+                    removed = true;
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    if (request.Logger.IsEnabled(LogLevel.Debug))
+                    {
+                        request.Logger.LogDebug(ex, "Animated artwork stale probe temp delete failed for {Path}.", LogSanitizer.OneLine(path));
+                    }
+                }
+
+                continue;
+            }
+
             if (!AnimatedArtworkNaming.IsRecognizedAnimatedStem(stem, stems.Square, stems.Tall)
                 || AnimatedArtworkNaming.IsCurrentStem(stem, stems.Square, stems.Tall))
             {

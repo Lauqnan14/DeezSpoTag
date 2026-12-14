@@ -341,6 +341,8 @@ if [[ "$MODE" == "changed" ]]; then
         add_tests_matching '^(PlaylistSyncEngine|PlaylistSyncLinkService|PlaylistSyncSchedule|PlaylistSyncReadiness|ArtistMetadataUpdaterReliability)Test$' ;;
       DeezSpoTag.Web/Services/PlaylistCandidateContract.cs)
         add_tests_matching '^(WatchlistDurabilityRepository|WatchlistIdentityResolverGuardrail|WatchlistRunCoordinatorHardening|WatchlistSettingsBehavior|MonitoredPlaylistPresentationGuardrail)Test$' ;;
+      DeezSpoTag.Web/Services/PlaylistVisualService.cs)
+        add_tests_matching '^AnimatedArtworkSizeBudgetTest$' ;;
       DeezSpoTag.Services/Download/DownloadSourceOrder.cs)
         add_tests_matching '^(DownloadSourceOrderFallbackParity|DownloadIntentFallbackParity|DownloadQualityOrderMonotonicity|EngineFallbackCoordinator|AtmosPipelineGuardrail|SoundCloudIntentAndFallback)Test$' ;;
       scripts/setup-youtube-playback-runtime.sh|DeezSpoTag.Web/DeezSpoTag.Web.csproj)
