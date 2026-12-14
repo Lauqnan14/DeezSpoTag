@@ -1247,14 +1247,18 @@
 }
 
 .watchlist-filter-row .watchlist-filter-button.is-active {
-    --filter-edge: color-mix(in srgb, var(--primary-color) 72%, white);
+    --filter-edge: var(--primary-color);
     --filter-surface: var(--watchlist-filter-selected);
     color: #fff;
     font-weight: 600;
 }
 
 .watchlist-filter-row .watchlist-filter-button.is-active::before {
-    background: linear-gradient(180deg, color-mix(in srgb, var(--primary-color) 86%, white), color-mix(in srgb, var(--primary-color) 66%, #08314c));
+    background: var(--primary-color);
+    /* Clamp lightness/chroma so extreme primaries (e.g. amoled-neon's
+       #39ff14) stay a readable saturated pill instead of a blown-out
+       neon block under the white label. */
+    background: linear-gradient(180deg, oklch(from var(--primary-color) min(l, 0.64) min(c, 0.24) h), oklch(from var(--primary-color) min(l, 0.52) min(c, 0.22) h));
     box-shadow: 0 3px 10px color-mix(in srgb, var(--primary-color) 22%, transparent);
 }
 
@@ -1270,7 +1274,7 @@
 }
 
 .watchlist-filter-row .watchlist-filter-button.is-active:hover::before {
-    background: linear-gradient(180deg, color-mix(in srgb, var(--primary-color) 94%, white), color-mix(in srgb, var(--primary-color) 74%, #08314c));
+    background: linear-gradient(180deg, oklch(from var(--primary-color) min(l, 0.68) min(c, 0.24) h), oklch(from var(--primary-color) min(l, 0.56) min(c, 0.22) h));
 }
 
 .watchlist-filter-row .watchlist-filter-button:active {
@@ -1283,9 +1287,16 @@
 }
 
 @media (max-width: 720px) {
+    .watchlist-search-group {
+        flex: 1 1 100%;
+        min-width: 0;
+    }
+
     .watchlist-filter-track {
         flex: 1 1 100%;
         border-radius: 22px;
+        /* Clearer separation between the status and source filter sections. */
+        gap: 14px 14px;
     }
 
     .watchlist-filter-chips,
@@ -5440,9 +5451,12 @@
     justify-content: space-between;
     align-items: flex-start;
     gap: 20px;
-    padding: 32px 0 24px;
-    margin-bottom: 8px;
-    border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+    /* Plain shared page header (site.css): no surface, fill or padding.
+       The stats row and actions menu stay Library-specific content inside
+       the header. Scoped to .index-hero so artist/album detail heroes
+       are unaffected. */
+    padding: 0;
+    margin-bottom: 24px;
     z-index: 2;
 }
 
@@ -5452,14 +5466,7 @@
     gap: 8px;
 }
 
-.index-hero__title {
-    font-size: clamp(28px, 4vw, 42px);
-    font-weight: 800;
-    letter-spacing: -0.02em;
-    color: var(--text-primary);
-    margin: 0 0 4px;
-}
-
+/* Title typography comes from the shared .page-header__title contract. */
 .index-hero__stats {
     display: flex;
     align-items: baseline;
@@ -5766,12 +5773,9 @@
 }
 
 .album-hero__title {
-    font-size: clamp(24px, 4vw, 48px);
-    font-weight: 800;
-    color: var(--text-primary);
-    letter-spacing: -0.03em;
-    line-height: 1.1;
-    margin: 0;
+    /* Exception: detail-page size step only. All other typography comes
+       from the shared .page-header__title contract in site.css. */
+    font-size: clamp(28px, 4vw, 48px);
 }
 
 .album-hero__meta {
@@ -6339,16 +6343,8 @@
     margin: 10px 0 16px;
 }
 
-.track-analysis-header h1 {
-    margin: 0;
-    font-size: 30px;
-    letter-spacing: -0.02em;
-}
-
-.track-analysis-header p {
-    margin: 6px 0 0;
-    color: var(--text-secondary);
-}
+/* Title/subtitle typography comes from the shared .page-header__title /
+   __subtitle contract in site.css. */
 
 .track-analysis-card {
     border: 1px solid rgba(255, 255, 255, 0.1);

@@ -8,12 +8,12 @@
 
 <div class="container-fluid">
     <!-- Header Section -->
-    <div class="d-flex justify-content-between align-items-center mb-4">
-        <div>
-            <h1 class="welcome-title mb-2">Media Management</h1>
-            <p class="text-muted">Manage your playlists, watchlists, soundtracks, and media integrations</p>
+    <header class="page-header">
+        <div class="page-header__copy">
+            <h1 class="page-header__title">Media Management</h1>
+            <p class="page-header__subtitle">Manage your playlists, watchlists, soundtracks, and media integrations</p>
         </div>
-    </div>
+    </header>
 
     <!-- Main Navigation Tabs -->
     <ul class="nav nav-tabs nav-fill mb-4 ds-mobile-tabs" id="mediaManagementTabs">
@@ -294,13 +294,6 @@ document.addEventListener('DOMContentLoaded', function() {
 
 <style>
 /* Media Management specific styles */
-.welcome-title {
-    font-size: 36px;
-    font-weight: 700;
-    margin-bottom: 20px;
-    color: var(--primary-color);
-}
-
 #mediaManagementTabs,
 #watchlistSubTabs,
 #soundtrackSubTabs {
@@ -894,10 +887,6 @@ document.addEventListener('DOMContentLoaded', function() {
     #watchlistSubTabs .nav-link i,
     #soundtrackSubTabs .nav-link i {
         font-size: 1rem;
-    }
-
-    .welcome-title {
-        font-size: 28px;
     }
 
     .soundtrack-grid {

@@ -40,9 +40,15 @@ crossorigin="anonymous">
             availableThemes.forEach(function (name) { root.classList.remove('theme-' + name); });
             root.classList.add('theme-' + theme);
             root.setAttribute('data-theme', theme);
+            if (prefs.futuristicGlassEnabled !== false) {
+                root.classList.add('glass-futuristic');
+                root.setAttribute('data-glass', 'futuristic');
+            }
         } catch (e) {
         }
     })();
 </script>
 <link href="@AssetUrl.Versioned(ViewContext, Url, "~/css/themes.css")" rel="stylesheet">
 <link href="@AssetUrl.Versioned(ViewContext, Url, "~/css/site.css")" rel="stylesheet">
+<link href="@AssetUrl.Versioned(ViewContext, Url, "~/css/atmosphere.css")" rel="stylesheet">
+<link href="@AssetUrl.Versioned(ViewContext, Url, "~/css/futuristic-glass.css")" rel="stylesheet">

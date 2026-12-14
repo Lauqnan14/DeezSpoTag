@@ -29,6 +29,20 @@
     overflow: hidden;
 }
 
+.qt-page-title {
+    /* Editor-scale exception within the shared title hierarchy: same
+       family/weight/leading as .page-header__title (site.css); the flex:1
+       shell below absorbs this row without growing the page. */
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Oxygen, Ubuntu, Cantarell, sans-serif;
+    margin: 0;
+    padding: 2px 4px 0;
+    font-size: clamp(20px, 2.5vw, 24px);
+    font-weight: 700;
+    line-height: 1.15;
+    letter-spacing: -0.02em;
+    color: var(--qt-text);
+}
+
 .qt-shell {
     display: grid;
     grid-template-columns: var(--qt-left-col) 0 minmax(0, 1fr) 0 var(--qt-right-col);

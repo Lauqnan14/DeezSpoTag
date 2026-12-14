@@ -3,21 +3,12 @@
 }
 
 .shz-header {
-    margin-bottom: 18px;
+    /* Plain shared page header (site.css): no surface. */
+    margin-bottom: 24px;
 }
 
-.shz-title {
-    margin: 0;
-    font-size: 30px;
-    font-weight: 700;
-    color: var(--text-primary);
-}
-
-.shz-subtitle {
-    margin-top: 8px;
-    color: var(--text-secondary);
-}
-
+/* Title/subtitle typography comes from the shared .page-header__title /
+   __subtitle contract in site.css. */
 .shz-status {
     margin-bottom: 18px;
     padding: 12px 14px;
@@ -253,10 +244,6 @@
 @media (max-width: 900px) {
     .shz-shell {
         padding: 14px;
-    }
-
-    .shz-title {
-        font-size: 24px;
     }
 
     .shz-toolbar {

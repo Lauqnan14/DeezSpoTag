@@ -26,8 +26,10 @@ public sealed class StatisticsSectionBackgroundLayoutGuardTest
     [Fact]
     public void StatisticsModulesUseTheAutoTagBackgroundHierarchy()
     {
-        var moduleRule = CssRuleFor(".statistics-container .statistics-module {");
-        Assert.Contains("background: var(--bg-secondary);", moduleRule, StringComparison.Ordinal);
+        // Modules themselves carry no surface: an unpadded --bg-secondary
+        // slab behind the module heading rendered as a stray dark rectangle.
+        // The bordered subsection panels below remain the card surfaces.
+        Assert.DoesNotContain(".statistics-container .statistics-module {", View, StringComparison.Ordinal);
 
         var subsectionRule = CssRuleFor(".statistics-subsection {");
         Assert.Contains(
@@ -62,14 +64,52 @@ public sealed class StatisticsSectionBackgroundLayoutGuardTest
     }
 
     [Fact]
+    public void StatisticsHeadersAndLabelsUseOneLocalHierarchy()
+    {
+        // No blanket descendant color rule flattening muted labels to primary.
+        Assert.DoesNotContain(
+            ".statistics-container .playlist-settings-section *",
+            View,
+            StringComparison.Ordinal);
+
+        // library.css is not loaded here, so the borrowed playlist-settings
+        // header pieces must be defined locally with their intended styles.
+        var titleRow = CssRuleFor(".statistics-container .playlist-settings-title-row {");
+        Assert.Contains("display: flex;", titleRow, StringComparison.Ordinal);
+        Assert.Contains("justify-content: space-between;", titleRow, StringComparison.Ordinal);
+
+        var ruleCount = CssRuleFor(".statistics-container .playlist-settings-rule-count {");
+        Assert.Contains("font-size: 11px;", ruleCount, StringComparison.Ordinal);
+        Assert.Contains("color: var(--text-muted);", ruleCount, StringComparison.Ordinal);
+        Assert.Contains("border-radius: 999px;", ruleCount, StringComparison.Ordinal);
+        Assert.Contains("padding: 2px 9px;", ruleCount, StringComparison.Ordinal);
+
+        var sectionTitle = CssRuleFor(".statistics-container .playlist-settings-section-title {");
+        Assert.Contains("font-size: 11px;", sectionTitle, StringComparison.Ordinal);
+        Assert.Contains("text-transform: uppercase;", sectionTitle, StringComparison.Ordinal);
+        Assert.Contains("letter-spacing: 0.08em;", sectionTitle, StringComparison.Ordinal);
+        Assert.Contains("color: var(--text-muted);", sectionTitle, StringComparison.Ordinal);
+        Assert.Contains("font-weight: 600;", sectionTitle, StringComparison.Ordinal);
+
+        // All three module headers share the tooltip structure.
+        var tooltipCount = View.Split("statistics-title-with-tooltip").Length - 1;
+        Assert.Equal(4, tooltipCount); // 1 CSS rule + 3 module headers
+
+        // Card padding does not grow on smaller screens.
+        Assert.DoesNotContain("padding: 14px;", View, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void LibraryAndScanBreakdownsExposeClearInternalBoundaries()
     {
         foreach (var selector in new[] { ".library-card", ".detail-panel" })
         {
+            var rule = CssRuleFor($"{selector} {{");
             Assert.Contains(
-                "border: 1px solid color-mix(in srgb, var(--primary-color) 32%, transparent);",
-                CssRuleFor($"{selector} {{"),
+                "border: 1px solid color-mix(in srgb, var(--primary-color) 18%, transparent);",
+                rule,
                 StringComparison.Ordinal);
+            Assert.Contains("border-radius: 12px;", rule, StringComparison.Ordinal);
         }
 
         foreach (var selector in new[] { ".library-card-header", ".detail-panel h4" })

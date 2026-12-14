@@ -1,5 +1,5 @@
 @{
-    ViewData["Title"] = "AutoTag Flow";
+    ViewData["Title"] = "AutoTag";
     Layout = "~/Views/Shared/_Layout.cshtml";
     var lyricsProviders = DeezSpoTag.Services.Download.Utils.LyricsProviderRegistry.All;
     var lyricsProviderJson = System.Text.Json.JsonSerializer.Serialize(
@@ -167,8 +167,8 @@
     <div class="autotag-sticky-shell" id="autotagStickyShell">
         <div class="autotag-hero">
             <div class="autotag-hero-copy">
-                <h1 class="welcome-title mb-2">AutoTag Flow</h1>
-                <p class="text-muted mb-0">Configure music tagging flow and folder structure</p>
+                <h1 class="page-header__title">AutoTag</h1>
+                <p class="page-header__subtitle">Configure music tagging flow and folder structure</p>
             </div>
             <div class="autotag-actions autotag-hero-actions">
                 <button type="button" class="action-btn action-btn-sm" id="autotag-save">Save Preferences</button>

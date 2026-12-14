@@ -9,26 +9,30 @@
         new { Project = "apmyx", Creators = "rwnk-12 and contributors", Url = "https://github.com/rwnk-12/apmyx-gui" },
         new { Project = "MusicMover", Creators = "MusicMoveArr and contributors", Url = "https://github.com/MusicMoveArr/MusicMover" },
         new { Project = "Quality Scanner (whatsmybitrate-main)", Creators = "oren-cohen and contributors", Url = "https://github.com/oren-cohen/whatsmybitrate" },
-        new { Project = "ShazamIO", Creators = "dotX12 and contributors", Url = "https://github.com/dotX12/ShazamIO" },
+        new { Project = "ShazamIO", Creators = "dotX12 and contributors", Url = "https://github.com/shazamio/ShazamIO" },
         new { Project = "SeinopSys PersonalSite", Creators = "SeinopSys and contributors", Url = "https://github.com/SeinopSys/PersonalSite" },
         new { Project = "SoulSync", Creators = "Nezreka and contributors", Url = "https://github.com/Nezreka/SoulSync" },
-        new { Project = "SpotiFLAC Desktop", Creators = "afkarxyz and contributors", Url = "https://github.com/afkarxyz/SpotiFLAC" },
-        new { Project = "SPotiFLAC Mobile", Creators = "zarzet and contributors", Url = "https://github.com/zarzet/SpotiFLAC-Mobile" },
+        new { Project = "Mornye", Creators = "zarzet and contributors", Url = "https://github.com/mornyeapp/Mornye" },
         new { Project = "Wolframe Spotify Canvas", Creators = "squeeeezy and contributors", Url = "https://github.com/squeeeezy/Wolframe-spotify-canvas" },
         new { Project = "Boomplay Music Downloader", Creators = "OkoyaUsman and contributors", Url = "https://github.com/OkoyaUsman/boomplay" },
         new { Project = "deemix", Creators = "bambanah and contributors", Url = "https://github.com/bambanah/deemix" },
-        new { Project = "lidify", Creators = "Chevron7Locked and contributors", Url = "https://github.com/Chevron7Locked/lidify" },
+        new { Project = "Kima Hub", Creators = "Chevron7Locked and contributors", Url = "https://github.com/Chevron7Locked/kima-hub" },
         new { Project = "OneTagger", Creators = "Marekkon5 and contributors", Url = "https://github.com/Marekkon5/onetagger" },
         new { Project = "MusicBrainz Picard", Creators = "MetaBrainz and contributors", Url = "https://github.com/metabrainz/picard" },
         new { Project = "puddletag", Creators = "puddletag contributors", Url = "https://github.com/puddletag/puddletag" },
         new { Project = "Qobuz Artist Discography", Creators = "pawllo01 and contributors", Url = "https://github.com/pawllo01/qobuz-artist-discography" },
         new { Project = "ReFreezer", Creators = "DJDoubleD and contributors", Url = "https://github.com/DJDoubleD/ReFreezer" },
         new { Project = "spotizerr-phoenix", Creators = "spotizerrphoenix contributors", Url = "https://lavaforge.org/spotizerrphoenix/spotizerr-phoenix" },
-        new { Project = "syrics-web", Creators = "akashrchandran and contributors", Url = "https://github.com/akashrchandran/syrics-web-react" },
-        new { Project = "wrapper", Creators = "WorldObservationLog and contributors", Url = "https://github.com/WorldObservationLog/wrapper" },
+        new { Project = "syrics-web", Creators = "akashrchandran and contributors", Url = "https://github.com/akashrchandran/syrics-web" },
+        new { Project = "wrapper", Creators = "WorldObservationLog and contributors", Url = "https://github.com/SyngUp/wrapper" },
         new { Project = "ATL .NET", Creators = "Zeugma440 and contributors", Url = "https://github.com/Zeugma440/atldotnet" },
         new { Project = "tone", Creators = "sandreas and contributors", Url = "https://github.com/sandreas/tone" },
         new { Project = "amcore-hiro-go (AGPL-3.0)", Creators = "SyngUp and contributors", Url = "https://github.com/SyngUp/amcore-hiro-go" },
+        new { Project = "Amazon Music API", Creators = "notdeltaxd and contributors", Url = "https://github.com/notdeltaxd/Amazon-Music-API" },
+        new { Project = "Crate", Creators = "TheOutdoorProgrammer and contributors", Url = "https://github.com/TheOutdoorProgrammer/crate" },
+        new { Project = "scdl", Creators = "imthaghost and contributors", Url = "https://github.com/imthaghost/scdl" },
+        new { Project = "SongMirror", Creators = "ahnafnafee and contributors", Url = "https://github.com/ahnafnafee/songmirror" },
+        new { Project = "soundcli", Creators = "baairon and contributors", Url = "https://github.com/baairon/soundcli" }
     };
 
     var sortedReferences = references
@@ -45,10 +49,7 @@
 }
 
 .about-hero {
-    background: linear-gradient(145deg, color-mix(in srgb, var(--bg-tertiary) 88%, var(--primary-color)), var(--bg-secondary));
-    border: 1px solid color-mix(in srgb, var(--primary-color) 25%, var(--border-secondary));
-    border-radius: 14px;
-    padding: 22px;
+    /* Plain shared page header (site.css): no surface. */
     display: flex;
     align-items: flex-start;
     justify-content: space-between;
@@ -56,20 +57,8 @@
     flex-wrap: wrap;
 }
 
-.about-title {
-    margin: 0 0 8px 0;
-    font-size: 2rem;
-    font-weight: 700;
-    color: var(--text-primary);
-}
-
-.about-subtitle {
-    margin: 0;
-    color: var(--text-muted);
-    max-width: 760px;
-    line-height: 1.55;
-}
-
+/* Title/subtitle typography comes from the shared .page-header__title /
+   __subtitle contract in site.css. */
 .about-section {
     background: var(--bg-secondary);
     border: 1px solid var(--border-secondary);
@@ -176,11 +165,8 @@
 <div class="container-fluid d-flex flex-column gap-4 about-page">
     <section class="about-hero">
         <div>
-            <h1 class="about-title">About DeezSpoTag</h1>
-            <p class="about-subtitle">
-                DeezSpoTag exists because of open-source maintainers, contributors, and users who share ideas and tools.
-                This page credits the projects and creators referenced in the build and workflow design.
-            </p>
+            <h1 class="page-header__title">About DeezSpoTag</h1>
+            <p class="page-header__subtitle">Inspirations for the DeezSpoTag project</p>
         </div>
     </section>
 

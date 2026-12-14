@@ -17,43 +17,26 @@
     gap: 14px;
 }
 
-.statistics-container .playlist-settings-section,
-.statistics-container .playlist-settings-section * {
-    color: var(--text-primary);
-}
+/* No blanket descendant color rule: it used to override every muted label
+   (card headings, stat labels, subtitles) to primary text, flattening the
+   hierarchy. Labels declare their own muted colors below. */
 
 .statistics-hero {
-    border-radius: 14px;
-    border: 1px solid color-mix(in srgb, var(--primary-color) 20%, transparent);
-    background:
-        radial-gradient(circle at top right, color-mix(in srgb, var(--primary-color) 14%, transparent), transparent 58%),
-        linear-gradient(180deg, var(--bg-tertiary), var(--bg-secondary));
-    padding: 18px 20px;
+    /* Plain shared page header (site.css): no surface. The container's
+       14px flex gap plus this 10px margin gives the shared 24px spacing. */
+    margin-bottom: 10px;
     display: flex;
     align-items: flex-end;
     justify-content: space-between;
     gap: 14px;
 }
 
-.statistics-hero-title {
-    margin: 0;
-    font-size: clamp(1.45rem, 1.2rem + 1vw, 2rem);
-    font-weight: 700;
-    color: var(--text-primary);
-}
-
-.statistics-hero-copy {
-    margin: 8px 0 0;
-    max-width: 720px;
-    color: var(--text-muted);
-    font-size: 0.92rem;
-    line-height: 1.45;
-}
-
+/* Title/subtitle typography comes from the shared .page-header__title /
+   __subtitle contract in site.css; only the badge styling stays local. */
 .statistics-hero-pulse {
     font-size: 11px;
     text-transform: uppercase;
-    letter-spacing: 0.07em;
+    letter-spacing: 0.08em;
     color: var(--text-muted);
     border: 1px solid color-mix(in srgb, var(--primary-color) 28%, transparent);
     border-radius: 999px;
@@ -67,19 +50,49 @@
     gap: 14px;
 }
 
-.statistics-container .statistics-module {
-    background: var(--bg-secondary);
-}
+/* Modules sit directly on the page surface: their headings must not sit on
+   a stray unpadded slab. The bordered .statistics-subsection panels and
+   cards below carry their own surfaces. */
 
 .statistics-module .playlist-settings-title-row {
-    margin-bottom: 2px;
+    margin: 0;
 }
 
 .statistics-module-title {
     margin: 0;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Oxygen, Ubuntu, Cantarell, sans-serif;
     font-size: 18px;
     font-weight: 700;
     color: var(--text-primary);
+}
+
+/* Local copies of the playlist-settings header pieces used in the markup
+   below. library.css is not loaded on this page; without these definitions
+   the title rows collapse to blocks (refresh labels sit inline or drop
+   under the heading) and subsection titles render as unstyled 16px text. */
+.statistics-container .playlist-settings-title-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+}
+
+.statistics-container .playlist-settings-rule-count {
+    font-size: 11px;
+    color: var(--text-muted);
+    border: 1px solid color-mix(in srgb, var(--primary-color) 24%, transparent);
+    border-radius: 999px;
+    padding: 2px 9px;
+    white-space: nowrap;
+}
+
+.statistics-container .playlist-settings-section-title {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Oxygen, Ubuntu, Cantarell, sans-serif;
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: var(--text-muted);
+    font-weight: 600;
 }
 
 .statistics-title-with-tooltip {
@@ -125,7 +138,6 @@
 .stat-card {
     background: var(--bg-tertiary);
     border: 1px solid color-mix(in srgb, var(--primary-color) 18%, transparent);
-    box-shadow: inset 0 1px 0 color-mix(in srgb, var(--primary-color) 12%, transparent);
     border-radius: 12px;
     padding: 12px;
     display: flex;
@@ -166,8 +178,8 @@
 
 .library-card {
     background: var(--bg-tertiary);
-    border: 1px solid color-mix(in srgb, var(--primary-color) 32%, transparent);
-    border-radius: 14px;
+    border: 1px solid color-mix(in srgb, var(--primary-color) 18%, transparent);
+    border-radius: 12px;
     padding: 12px;
     display: flex;
     flex-direction: column;
@@ -175,8 +187,8 @@
 }
 
 .library-breakdown-grid > .text-muted {
-    padding: 14px;
-    border-radius: 10px;
+    padding: 12px;
+    border-radius: 12px;
     border: 1px dashed color-mix(in srgb, var(--primary-color) 24%, transparent);
     background: var(--bg-tertiary);
     color: var(--text-muted);
@@ -211,10 +223,10 @@
 .library-type-badge {
     font-size: 11px;
     text-transform: uppercase;
-    letter-spacing: 0.06em;
+    letter-spacing: 0.08em;
     border-radius: 999px;
     padding: 3px 8px;
-    border: 1px solid color-mix(in srgb, var(--primary-color) 26%, transparent);
+    border: 1px solid color-mix(in srgb, var(--primary-color) 24%, transparent);
     background: color-mix(in srgb, var(--bg-tertiary) 80%, var(--bg-secondary));
     color: var(--text-primary);
 }
@@ -264,7 +276,7 @@
 .library-card-stats .library-stat .label {
     font-size: 11px;
     text-transform: uppercase;
-    letter-spacing: 0.06em;
+    letter-spacing: 0.08em;
     color: var(--text-muted);
 }
 
@@ -282,8 +294,8 @@
 
 .detail-panel {
     background: var(--bg-tertiary);
-    border: 1px solid color-mix(in srgb, var(--primary-color) 32%, transparent);
-    border-radius: 14px;
+    border: 1px solid color-mix(in srgb, var(--primary-color) 18%, transparent);
+    border-radius: 12px;
     padding: 12px;
 }
 
@@ -325,8 +337,8 @@
 }
 
 .breakdown-list .text-muted {
-    padding: 10px 12px;
-    border-radius: 10px;
+    padding: 8px 10px;
+    border-radius: 8px;
     border: 1px dashed color-mix(in srgb, var(--primary-color) 24%, transparent);
     background: var(--bg-tertiary);
     font-size: 12px;
@@ -347,10 +359,7 @@
         grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
     }
 
-    .library-card,
-    .stat-card {
-        padding: 14px;
-    }
+    /* Card padding stays 12px at every width. */
 }
 
 @@media (max-width: 640px) {
@@ -382,8 +391,8 @@
 <div class="container-fluid statistics-container watchlist-playlist-settings">
     <header class="statistics-hero">
         <div>
-            <h1 class="statistics-hero-title">Statistics</h1>
-            <p class="statistics-hero-copy">System health, library inventory, and enhancement maintenance live metrics.</p>
+            <h1 class="page-header__title">Statistics</h1>
+            <p class="page-header__subtitle">System health, library inventory, and enhancement maintenance live metrics.</p>
         </div>
         <span class="statistics-hero-pulse">Live Dashboard</span>
     </header>
@@ -521,7 +530,14 @@
 
     <section class="playlist-settings-section statistics-module">
         <div class="playlist-settings-title-row">
-            <h3 class="statistics-module-title">Enhancement Maintenance Statistics</h3>
+            <div class="statistics-title-with-tooltip">
+                <h3 class="statistics-module-title">Enhancement Maintenance Statistics</h3>
+                <span class="statistics-info-tooltip"
+                      title="Quality scanner and duplicate cleaner status for enhancement maintenance runs."
+                      aria-label="Quality scanner and duplicate cleaner status for enhancement maintenance runs.">
+                    <i class="fas fa-question-circle" aria-hidden="true"></i>
+                </span>
+            </div>
             <span class="playlist-settings-rule-count">Live</span>
         </div>
         <div class="statistics-subsection">

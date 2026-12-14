@@ -1,26 +1,31 @@
+/* The page is a viewport-height column: the sticky shell sits above the
+   tab content, and only the tab content scrolls (see #autotagTabsContent
+   below). autotag.js measures the shell's document top into
+   --autotag-page-top so the column ends at the viewport bottom on every
+   breakpoint; the defaults cover the shared layout's offsets pre-measure. */
 .autotag-page {
+    --autotag-page-top-default: 82px;
+    height: calc(100dvh - var(--autotag-page-top, var(--autotag-page-top-default)) - 20px);
+    display: flex;
+    flex-direction: column;
     padding: 20px 22px 32px;
     color: var(--text-primary);
-    --autotag-sticky-top: 68px;
     width: 100%;
     max-width: 100%;
     min-width: 0;
 }
 
-.main-content.autotag-sticky-enabled {
-    overflow-y: visible;
-}
-
-.main-content.autotag-sticky-enabled > .topbar {
-    background: var(--bg-primary);
-    border-bottom: none;
+@media (max-width: 900px) {
+    .autotag-page {
+        --autotag-page-top-default: 122px;
+    }
 }
 
 .autotag-sticky-shell {
     position: sticky;
-    top: var(--autotag-sticky-top);
+    top: 0;
     z-index: 880;
-    background: var(--bg-primary);
+    flex: none;
     border-bottom: 1px solid color-mix(in srgb, var(--primary-color) 22%, var(--border-secondary));
     margin-bottom: 16px;
     padding: 0;
@@ -28,7 +33,19 @@
 
 .autotag-sticky-shell #autotagTabs {
     margin-bottom: 0 !important;
-    background: var(--bg-primary);
+    background: transparent;
+}
+
+/* The tab content is the page's only scroll region. Its top edge sits
+   directly below the tabs' divider, so the browser's own overflow clipping
+   hides content exactly at that boundary on every painted frame — no
+   header background, clip-path timing, or per-scroll JS can leak content
+   above the divider or hide content below it. Fixed-position dialogs
+   inside the panels are not clipped by overflow and still escape it. */
+#autotagTabsContent {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
 }
 
 .autotag-hero {
@@ -45,11 +62,13 @@
     max-width: 760px;
 }
 
-.autotag-hero-copy .welcome-title {
-    line-height: 1.1;
+/* Title/subtitle use the shared .page-header__title/__subtitle contract
+   (site.css) inside this window-sticky shell. */
+.autotag-hero-copy .page-header__title {
+    line-height: 1.15;
 }
 
-.autotag-hero-copy .text-muted {
+.autotag-hero-copy .page-header__subtitle {
     max-width: 64ch;
 }
 
@@ -1129,6 +1148,10 @@ body.autotag-col-resizing * {
     margin-top: 0;
 }
 
+#autotag-genre-intelligence-panel .genre-intelligence-profile-grid {
+    grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+}
+
 #autotag-genre-intelligence-panel .genre-intelligence-checkbox-grid > .checkbox-group {
     align-items: center;
     min-height: 38px;
@@ -1685,7 +1708,14 @@ body.autotag-col-resizing * {
 
 /* Pending combined values are part of the vocabulary list, not a second panel.
    The amber border follows the first and last visible cells in each mode. */
+#autotag-genre-intelligence-panel .gi-review-block tr.gi-review-heading {
+    height: 65px;
+}
+
 #autotag-genre-intelligence-panel .gi-review-block .gi-review-heading td {
+    height: 65px;
+    box-sizing: border-box;
+    padding: 14px 12px;
     border-top: 2px solid var(--warning-color);
     border-right: 2px solid var(--warning-color);
     border-left: 2px solid var(--warning-color);
@@ -1704,6 +1734,37 @@ body.autotag-col-resizing * {
     font-weight: 600;
     letter-spacing: 0;
     text-transform: none;
+}
+
+#autotag-genre-intelligence-panel .gi-review-block .gi-normalized-collapsed {
+    display: none;
+}
+
+/* Normalized Tags collapses as a standard vocabulary section: the same
+   download-section details pattern as Add or update vocabulary, but with no
+   inner box of its own — the heading cell's single amber frame and padding
+   (shared with Flagged Tags above) size the row. */
+#autotag-genre-intelligence-panel .gi-normalized-tags-details {
+    margin: 0;
+    padding: 0;
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+}
+
+#autotag-genre-intelligence-panel .gi-normalized-tags-details > summary {
+    cursor: pointer;
+    color: var(--warning-color);
+    font-size: 11px;
+    font-weight: 800;
+    letter-spacing: 0.06em;
+}
+
+#autotag-genre-intelligence-panel .gi-normalized-tags-details .download-section-title {
+    color: var(--warning-color);
+    font-size: 11px;
+    font-weight: 800;
+    letter-spacing: 0.06em;
 }
 
 #autotag-genre-intelligence-panel .gi-review-block .gi-review-row td {
@@ -1893,6 +1954,19 @@ body.autotag-col-resizing * {
 #autotag-genre-intelligence-panel .pg-split-chip--genre { color: var(--primary-color); }
 #autotag-genre-intelligence-panel .pg-split-chip--style { color: var(--info-color); }
 #autotag-genre-intelligence-panel .pg-split-chip--blocked { color: var(--error-color); }
+
+#autotag-genre-intelligence-panel .pg-autosplit-analyzing td {
+    animation: pg-autosplit-pulse 0.9s ease-in-out infinite;
+}
+
+@keyframes pg-autosplit-pulse {
+    0%, 100% { box-shadow: inset 0 0 0 2px transparent; }
+    50% { box-shadow: inset 0 0 0 2px var(--warning-color); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    #autotag-genre-intelligence-panel .pg-autosplit-analyzing td { animation: none; }
+}
 
 #autotag-genre-intelligence-panel .pg-split-approve {
     display: flex;
@@ -2457,7 +2531,6 @@ body.autotag-col-resizing * {
 
     .autotag-page {
         padding: 16px 18px 24px;
-        --autotag-sticky-top: 60px;
     }
 
     .autotag-hero {
@@ -2633,7 +2706,6 @@ body.autotag-col-resizing * {
 @media (max-width: 576px) {
     .autotag-page {
         padding: 12px 14px 18px;
-        --autotag-sticky-top: 56px;
     }
 
     .autotag-actions {
@@ -3774,11 +3846,11 @@ body.autotag-col-resizing * {
         min-width: 0;
     }
 
-    .autotag-hero-copy .welcome-title {
+    .autotag-hero-copy .page-header__title {
         font-size: clamp(24px, 7vw, 30px);
     }
 
-    .autotag-hero-copy .text-muted {
+    .autotag-hero-copy .page-header__subtitle {
         font-size: 13px;
     }
 

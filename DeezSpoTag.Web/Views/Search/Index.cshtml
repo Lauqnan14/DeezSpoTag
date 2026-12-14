@@ -28,7 +28,7 @@
    while a search with thousands of rows is scrolled. The height is bound per pane, so every other source
    keeps scrolling the page as it always has. */
 .soulseek-workspace {
-    height: calc(100vh - var(--search-sticky-top, 68px) - var(--search-shell-height, 120px) - 24px);
+    height: calc(100vh - var(--search-shell-height, 120px) - 24px);
     min-height: 0;
 }
 
@@ -519,7 +519,7 @@
 .soulseek-count { padding: 10px 18px; color: var(--text-dim); font-size: 12px; border-top: 1px solid var(--border-primary); }
 
 /* ---- best candidate ---- */
-.soulseek-side { position: sticky; top: calc(var(--search-sticky-top, 68px) + var(--search-shell-height, 120px) + 8px); }
+.soulseek-side { position: sticky; top: calc(var(--search-shell-height, 120px) + 8px); }
 .soulseek-best-head { display: flex; align-items: center; flex-wrap: wrap; padding: 14px 18px 12px; }
 .soulseek-best-head h3 { margin: 0; font-size: 15px; font-weight: 650; }
 .soulseek-rank-chip {
@@ -666,22 +666,19 @@
 }
 
 .search-header {
-    margin-bottom: 30px;
-    padding-bottom: 20px;
+    margin-bottom: 24px;
+    padding-bottom: 16px;
     border-bottom: 1px solid var(--border-secondary);
 }
 
-.search-title {
-    font-size: 28px;
-    font-weight: 700;
-    margin-bottom: 10px;
-    color: var(--text-primary);
-}
-
-.search-meta {
-    color: var(--text-muted);
-    font-size: 14px;
-}
+/* Title/meta typography comes from the shared .page-header__title /
+   __subtitle contract in site.css. This header lives inside the sticky
+   shell below: the shell height is measured at runtime
+   (--search-shell-height + ResizeObserver), so the fluid size is picked
+   up by the Soulseek side panel offset. The smaller sizes at
+   <=900px/<=768px further down are deliberate narrow-screen exceptions
+   (.search-title selectors in those media queries) so the pinned shell
+   stays compact on phones. */
 
 .search-options {
     margin-top: 10px;
@@ -1161,29 +1158,13 @@
     font-size: 12px;
 }
 
-/* ---- the page's own sticky shell, following the AutoTag page's ----
-   A search is a long page: one source can return thousands of rows, and scrolling back up to change tab is
-   the most annoying thing about it. The header and the source tabs are therefore pinned below the app
-   topbar, exactly as the AutoTag page pins its own tabs, so every tab stays one click away and the results
-   scroll underneath. The top offset is measured from the topbar at runtime, because CSS cannot know the
-   topbar's height.
-
-   The shell only works once the app's own scroll container stops being one. .main-content is
-   overflow-y: auto, and a sticky element inside a scroll container sticks to that container rather than to
-   the window - which is why pinning the tabs changed nothing until the page opted out of the inner scroller,
-   the same way the AutoTag page does. */
-.main-content.search-sticky-enabled {
-    overflow-y: visible;
-}
-
-.main-content.search-sticky-enabled > .topbar {
-    background: var(--bg-primary);
-    border-bottom: none;
-}
-
+/* Search results can be long: keep the title and source tabs reachable while
+   the window scrolls. The main layout explicitly uses window scrolling, so
+   this shell needs no per-page overflow hand-off or imaginary topbar offset.
+   Its measured height still positions the Soulseek side panel. */
 .search-sticky-shell {
     position: sticky;
-    top: var(--search-sticky-top, 68px);
+    top: 0;
     z-index: 880;
     background: var(--bg-primary);
     border-bottom: 1px solid var(--border-secondary);
@@ -1191,11 +1172,7 @@
     margin-bottom: 12px;
 }
 .search-sticky-shell #searchSourceTabs { margin-bottom: 10px !important; background: var(--bg-primary); }
-.search-sticky-shell .search-header { margin-bottom: 10px; }
-
-@@media (max-width: 768px) {
-    .search-sticky-shell { top: var(--search-sticky-top, 60px); }
-}
+.search-sticky-shell .search-header { margin-bottom: 10px; padding-bottom: 12px; }
 
 @@media (max-width: 640px) {
     .soundtrack-url-row {
@@ -1211,8 +1188,8 @@
      the reader must be able to change source without scrolling back up to find the tabs. -->
 <div class="search-sticky-shell" id="searchStickyShell">
     <div class="search-header">
-        <h1 class="search-title">@(soundtrackMode ? "Soundtrack Match Search" : "Search Results")</h1>
-    <div class="search-meta">
+        <h1 class="page-header__title">@(soundtrackMode ? "Soundtrack Match Search" : "Search Results")</h1>
+    <div class="search-meta page-header__subtitle">
         <span id="search-query">Searching for "@ViewData["SearchTerm"]"</span>
         <span id="search-count"></span>
     </div>
@@ -2249,37 +2226,23 @@ function initializeSoundtrackManualTab() {
 }
 
 /**
- * Pins the page header and the source tabs below the app topbar.
- *
- * <p>
- *     The topbar's height is not knowable from CSS - it changes with the theme, the viewport and whether the
- *     sidebar is collapsed - so it is measured and written into a custom property, exactly as the AutoTag page
- *     does it. Sticking to a guessed number is what puts a tab strip underneath the topbar on one screen size
- *     and leaves a gap on the next.
- * </p>
+ * Pins the page header and source tabs at the top of the window; the shell's
+ * height is measured so the Soulseek side panel stays beneath it.
  */
 function initializeSearchStickyShell() {
     const page = document.querySelector('.search-sticky-shell');
-    if (!page) {
+    const mainContent = document.getElementById('mainContent');
+    if (!page || !mainContent) {
         return;
     }
 
-    // The app's main region is its own scroller, and a sticky element inside a scroller sticks to that
-    // scroller rather than to the window - the tabs simply scroll away with it. Handing the scroll back to
-    // the window is what makes the shell stick, and the topbar is restyled to match, as on the AutoTag page.
-    const mainContent = document.getElementById('mainContent');
-    if (mainContent instanceof HTMLElement) {
-        mainContent.classList.add('search-sticky-enabled');
-    }
-
     const update = () => {
-        const topbar = document.querySelector('.main-content > .topbar');
-        const offset = topbar instanceof HTMLElement ? Math.max(0, Math.ceil(topbar.offsetHeight)) : 0;
-        page.style.setProperty('--search-sticky-top', `${offset}px`);
         // The Soulseek side panel is sticky too, and it has to start below this shell or it slides under the
         // tabs while the reader scrolls the results.
-        const shellHeight = page instanceof HTMLElement ? Math.ceil(page.offsetHeight) : 0;
-        page.style.setProperty('--search-shell-height', `${shellHeight}px`);
+        // The workspace is a sibling of the shell, so publish the measured
+        // height on their shared ancestor rather than the shell itself.
+        const shellHeight = Math.ceil(page.offsetHeight);
+        mainContent.style.setProperty('--search-shell-height', `${shellHeight}px`);
     };
 
     update();
@@ -2289,10 +2252,8 @@ function initializeSearchStickyShell() {
     window.addEventListener('resize', update, { passive: true });
     window.addEventListener('orientationchange', update, { passive: true });
 
-    const topbar = document.querySelector('.main-content > .topbar');
-    if (topbar instanceof HTMLElement && typeof ResizeObserver !== 'undefined') {
+    if (typeof ResizeObserver !== 'undefined') {
         const observer = new ResizeObserver(() => window.requestAnimationFrame(update));
-        observer.observe(topbar);
         observer.observe(page);
     }
 }

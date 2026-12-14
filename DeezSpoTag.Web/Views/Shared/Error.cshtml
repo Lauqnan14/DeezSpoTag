@@ -30,9 +30,14 @@
             max-width: 600px;
         }
         .error-title {
-            font-size: 48px;
+            /* Standalone document (no site.css): same family as the shared
+               title contract, display-size step for the error hero. */
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Oxygen, Ubuntu, Cantarell, sans-serif;
+            font-size: clamp(32px, 6vw, 48px);
             font-weight: 700;
-            margin-bottom: 20px;
+            line-height: 1.15;
+            letter-spacing: -0.02em;
+            margin: 0 0 20px;
             color: var(--primary-color);
         }
         .error-message {

@@ -121,7 +121,7 @@
 }
 
 <div class="fixed-footer platform-login-shell">
-    <h1 class="platform-login-title mb-8 text-5xl">Login</h1>
+    <h1 class="page-header__title">Login</h1>
 
     <ul class="nav nav-tabs nav-fill mb-4 ds-mobile-tabs" id="platformLoginTabs" data-no-global-tab-fallback="true" hidden>
         <li class="nav-item">
@@ -824,21 +824,11 @@
 </div>
 
 <style>
-html {
-    scrollbar-gutter: stable;
-}
-
-html,
-body {
-    overflow-y: scroll;
-}
-
 .fixed-footer {
     width: 100%;
     max-width: none;
     margin: 0;
     padding: clamp(14px, 3vw, 24px);
-    background: var(--bg-primary);
     color: var(--text-primary);
     --dropdown-trigger-bg: var(--bg-tertiary);
     --dropdown-menu-bg: var(--bg-secondary);
@@ -847,16 +837,12 @@ body {
     --dropdown-trigger-font-size: 14px;
 }
 
-.platform-login-title {
-    color: var(--text-primary);
-    font-size: clamp(1.75rem, 5vw, 3rem);
-    line-height: 1.15;
-}
+/* Title typography comes from the shared .page-header__title contract;
+   the <=640px size step further down remains a local exception. */
 
 .platform-login-shell {
-    background:
-        radial-gradient(960px 360px at 5% -10%, color-mix(in srgb, var(--primary-color) 12%, transparent), transparent 74%),
-        var(--bg-primary);
+    /* The app shell owns the page background and glass atmosphere. */
+    background: transparent;
 }
 
 .fixed-footer .nav-tabs .nav-link {
@@ -1122,8 +1108,8 @@ body {
         text-align: center;
     }
 
-    .platform-login-title {
-        font-size: clamp(1.5rem, 7vw, 2rem);
+    .fixed-footer > h1 {
+        font-size: clamp(24px, 7vw, 32px);
     }
 
     .nav-tabs {

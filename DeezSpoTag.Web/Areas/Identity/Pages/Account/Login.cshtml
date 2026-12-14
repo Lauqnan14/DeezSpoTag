@@ -13,7 +13,7 @@
             <a class="d-inline-flex align-items-center justify-content-center" href="@Url.Action("Index", "Home", new { area = "" })">
                 @await Html.PartialAsync("_DeezSpoTagLogo", "auth-logo theme-logo auth-theme-logo")
             </a>
-            <h2 class="auth-title mt-3">Sign In</h2>
+            <h2 class="auth-title page-header__title mt-3">Sign In</h2>
         </div>
         @if (ViewData.ModelState.TryGetValue(string.Empty, out var modelErrorEntry) &&
              modelErrorEntry?.Errors.Count > 0)

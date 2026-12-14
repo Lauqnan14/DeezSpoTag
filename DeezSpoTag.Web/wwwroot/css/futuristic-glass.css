@@ -1,0 +1,197 @@
+/* Futuristic Dark Glassmorphism layer.
+   Enabled by default; turned off via the "Futuristic Dark Glassmorphism"
+   toggle in the Themes panel (preference: futuristicGlassEnabled, where
+   only an explicit false disables it). Every rule is scoped under
+   html.glass-futuristic so the retained color themes render unchanged while
+   the toggle is off. Glass tints derive from the active theme's tokens, so
+   each theme glassifies in its own hue; AMOLED Inverse stays light. */
+
+/* --- Glass tokens derived from the retained theme --- */
+html.glass-futuristic {
+    --glass-tint: color-mix(in srgb, var(--bg-secondary) 68%, transparent);
+    --glass-tint-strong: color-mix(in srgb, var(--bg-secondary) 84%, transparent);
+    --glass-card: color-mix(in srgb, var(--bg-tertiary) 74%, transparent);
+    --glass-border: color-mix(in srgb, var(--primary-color) 28%, var(--border-secondary));
+    --glass-highlight: inset 0 1px 0 rgb(255 255 255 / .07), 0 12px 32px rgb(0 0 0 / .35);
+}
+
+/* --- AMOLED Inverse: retain its light tokens and soften the glass --- */
+html.glass-futuristic[data-theme="amoled-inverse"] {
+    --glass-tint: rgb(250 250 250 / .78);
+    --glass-tint-strong: rgb(250 250 250 / .9);
+    --glass-card: rgb(255 255 255 / .82);
+    --glass-border: rgb(105 123 148 / .3);
+    --glass-highlight: inset 0 1px 0 rgb(255 255 255 / .9), 0 12px 32px rgb(59 74 95 / .09);
+}
+html.glass-futuristic[data-theme="amoled-inverse"] .modal-content {
+    box-shadow: 0 24px 64px rgb(59 74 95 / .16), inset 0 1px 0 rgb(255 255 255 / .9);
+}
+
+/* --- Large stable surfaces: translucent tint + real backdrop blur --- */
+html.glass-futuristic .sidebar {
+    background: var(--glass-tint) !important;
+    backdrop-filter: blur(18px) saturate(140%);
+    -webkit-backdrop-filter: blur(18px) saturate(140%);
+    border-right-color: var(--glass-border) !important;
+    box-shadow: inset -1px 0 0 rgb(255 255 255 / .04);
+}
+html.glass-futuristic .theme-picker-panel {
+    background: color-mix(in srgb, var(--bg-tertiary) 70%, transparent) !important;
+    backdrop-filter: blur(14px);
+    -webkit-backdrop-filter: blur(14px);
+    border-color: var(--glass-border) !important;
+}
+html.glass-futuristic .modal-content {
+    background: var(--glass-tint-strong) !important;
+    backdrop-filter: blur(22px) saturate(150%);
+    -webkit-backdrop-filter: blur(22px) saturate(150%);
+    border-color: var(--glass-border) !important;
+    box-shadow: 0 24px 64px rgb(0 0 0 / .5), inset 0 1px 0 rgb(255 255 255 / .09);
+}
+html.glass-futuristic .dropdown-menu {
+    background: var(--glass-tint-strong) !important;
+    backdrop-filter: blur(18px) saturate(140%);
+    -webkit-backdrop-filter: blur(18px) saturate(140%);
+    border-color: var(--glass-border) !important;
+}
+html.glass-futuristic .toast-notification,
+html.glass-futuristic .toast {
+    background: var(--glass-tint-strong) !important;
+    backdrop-filter: blur(18px) saturate(140%);
+    -webkit-backdrop-filter: blur(18px) saturate(140%);
+    border-color: var(--glass-border) !important;
+}
+html.glass-futuristic .notifications-panel {
+    background: var(--glass-tint) !important;
+    backdrop-filter: blur(18px) saturate(140%);
+    -webkit-backdrop-filter: blur(18px) saturate(140%);
+    border-color: var(--glass-border) !important;
+}
+html.glass-futuristic .hamburger {
+    background: var(--glass-tint);
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+}
+
+/* --- Repeated surfaces: translucent tint only (no backdrop blur cost) --- */
+html.glass-futuristic .card {
+    background-color: var(--glass-card) !important;
+    border-color: var(--glass-border) !important;
+    box-shadow: var(--glass-highlight);
+}
+/* Bootstrap buttons: the previous 16% primary mix dragged the background
+   toward the (primary-coloured) text colour and lowered contrast in every
+   theme. Ghost glass fill instead — same text colours as non-glass. */
+html.glass-futuristic .btn-primary,
+html.glass-futuristic .btn-secondary {
+    background-color: var(--glass-tint-strong) !important;
+    border-color: var(--glass-border) !important;
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+}
+
+/* Search retains its scroll-masking backing. AutoTag's sticky title and tabs
+   remain unpainted, like the other page headers, even in glass mode. */
+html.glass-futuristic .search-sticky-shell {
+    background: var(--glass-card) !important;
+    backdrop-filter: blur(18px) saturate(140%);
+    -webkit-backdrop-filter: blur(18px) saturate(140%);
+    border-bottom-color: var(--glass-border) !important;
+}
+
+html.glass-futuristic .search-sticky-shell #searchSourceTabs {
+    background: transparent !important;
+}
+
+/* --- Action buttons -----------------------------------------------------
+   themes.css renders .action-btn as an inverted chip (text-secondary
+   fill, bg-tertiary text). In most themes text-secondary IS the saturated
+   primary colour, so the chip has the aurora's hue and blends into the
+   glass around it, and its contrast is as low as 2.0:1 (indigo) / 2.2:1
+   (purple). Lighten the fill toward white in glass mode only — computed
+   contrast improves in every dark theme (purple ~3.7:1, indigo ~3.8:1,
+   blue ~9.9:1) — and give the chip a visible edge and lift via border
+   and shadow. AMOLED Inverse keeps its stark black chip: lightening
+   would only weaken it (16.6:1 -> ~7:1) for no benefit. */
+html.glass-futuristic .action-btn {
+    background-color: color-mix(in srgb, var(--text-secondary) 72%, white 28%) !important;
+    border-color: color-mix(in srgb, var(--text-secondary) 55%, var(--glass-border)) !important;
+    color: var(--bg-tertiary) !important;
+    font-weight: 600;
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / .28), 0 6px 16px rgb(0 0 0 / .35);
+}
+
+/* Activities' Pause action is intentionally amber. The generic glass chip
+   must not turn its fill cyan while its pause glyph stays amber. */
+html.glass-futuristic .downloads-tab .action-btn.action-btn-amber {
+    background-color: color-mix(in srgb, var(--warning-color) 25%, var(--bg-tertiary)) !important;
+    border-color: var(--warning-color) !important;
+    color: var(--text-secondary) !important;
+}
+
+html.glass-futuristic .btn-danger.action-btn {
+    background-color: color-mix(in srgb, var(--error-color) 85%, white 15%) !important;
+    border-color: color-mix(in srgb, var(--error-color) 85%, white 15%) !important;
+}
+
+html.glass-futuristic[data-theme="amoled-inverse"] .action-btn {
+    background-color: var(--text-secondary) !important;
+    border-color: var(--border-secondary) !important;
+    box-shadow: none;
+}
+
+html.glass-futuristic[data-theme="amoled-inverse"] .btn-danger.action-btn {
+    background-color: var(--error-color) !important;
+    border-color: var(--error-color) !important;
+}
+html.glass-futuristic .menu-item:hover {
+    background: color-mix(in srgb, var(--primary-color) 12%, transparent) !important;
+}
+html.glass-futuristic .form-control,
+html.glass-futuristic .form-select {
+    background-color: color-mix(in srgb, var(--bg-tertiary) 88%, transparent) !important;
+}
+html.glass-futuristic input,
+html.glass-futuristic textarea,
+html.glass-futuristic select {
+    background-color: color-mix(in srgb, var(--bg-tertiary) 88%, transparent);
+}
+
+/* --- Accessibility fallbacks: opaque surfaces, no blur, no atmosphere --- */
+@media (prefers-reduced-transparency: reduce) {
+    html.glass-futuristic .deezspotag-atmosphere { display: none; }
+    html.glass-futuristic .sidebar,
+    html.glass-futuristic .notifications-panel {
+        background: var(--bg-secondary) !important;
+        backdrop-filter: none;
+        -webkit-backdrop-filter: none;
+    }
+    html.glass-futuristic .theme-picker-panel,
+    html.glass-futuristic .modal-content,
+    html.glass-futuristic .dropdown-menu,
+    html.glass-futuristic .toast-notification,
+    html.glass-futuristic .toast {
+        background: var(--bg-tertiary) !important;
+        backdrop-filter: none;
+        -webkit-backdrop-filter: none;
+    }
+    html.glass-futuristic .hamburger { backdrop-filter: none; -webkit-backdrop-filter: none; }
+    html.glass-futuristic .card { background-color: var(--bg-tertiary) !important; }
+    html.glass-futuristic .btn-primary,
+    html.glass-futuristic .btn-secondary { background-color: var(--bg-tertiary) !important; backdrop-filter: none; -webkit-backdrop-filter: none; }
+    html.glass-futuristic .form-control,
+    html.glass-futuristic .form-select { background-color: var(--bg-tertiary) !important; }
+}
+@media (forced-colors: active) {
+    html.glass-futuristic .sidebar,
+    html.glass-futuristic .theme-picker-panel,
+    html.glass-futuristic .modal-content,
+    html.glass-futuristic .dropdown-menu,
+    html.glass-futuristic .toast-notification,
+    html.glass-futuristic .toast,
+    html.glass-futuristic .notifications-panel,
+    html.glass-futuristic .hamburger {
+        backdrop-filter: none;
+        -webkit-backdrop-filter: none;
+    }
+}

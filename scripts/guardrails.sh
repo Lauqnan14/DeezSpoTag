@@ -260,6 +260,13 @@ if [[ "$MODE" == "changed" ]]; then
       DeezSpoTag.Web/wwwroot/js/auto-playlists.js|DeezSpoTag.Web/wwwroot/js/home-index.js|DeezSpoTag.Web/wwwroot/js/home-view-helpers.js|DeezSpoTag.Web/wwwroot/js/library-artist-hero.js|DeezSpoTag.Web/wwwroot/js/library-watchlists.js|DeezSpoTag.Web/wwwroot/js/library.js|DeezSpoTag.Web/wwwroot/js/lrc-editor.js|DeezSpoTag.Web/wwwroot/js/personal-genre.js|DeezSpoTag.Web/wwwroot/js/site.js)
         add_tests_matching '^(SecurityHardeningGuardrail|LibraryArtistCatalogueBrowser|NotificationPreferenceWiring)Test$' ;;
     esac
+    # Page-header consistency contract: supplemental to the main mapping below
+    # (which keeps owning each file's broader affected tests). Home is excluded
+    # on purpose -- it keeps .header/.welcome-title and home-index.css.
+    case "$file" in
+      DeezSpoTag.Web/wwwroot/css/site.css|DeezSpoTag.Web/wwwroot/css/library.css|DeezSpoTag.Web/wwwroot/css/shazam.css|DeezSpoTag.Web/wwwroot/css/autotag.css|DeezSpoTag.Web/wwwroot/css/futuristic-glass.css|DeezSpoTag.Web/wwwroot/css/lrc-editor.css|DeezSpoTag.Web/wwwroot/css/quicktag.css|DeezSpoTag.Web/wwwroot/css/library-artist-hero.css|DeezSpoTag.Web/wwwroot/js/autotag.js|DeezSpoTag.Web/Views/Settings/Index.cshtml|DeezSpoTag.Web/Views/Activities/Index.cshtml|DeezSpoTag.Web/Views/MediaManagement/Index.cshtml|DeezSpoTag.Web/Views/SpotifyBrowse/Index.cshtml|DeezSpoTag.Web/Views/SpotifyBrowse/PopularRadio.cshtml|DeezSpoTag.Web/Views/Categories/Index.cshtml|DeezSpoTag.Web/Views/Shazam/Results.cshtml|DeezSpoTag.Web/Views/Library/Index.cshtml|DeezSpoTag.Web/Views/Library/Artist.cshtml|DeezSpoTag.Web/Views/Library/Album.cshtml|DeezSpoTag.Web/Views/Library/TrackAnalysis.cshtml|DeezSpoTag.Web/Views/Statistics/Index.cshtml|DeezSpoTag.Web/Views/About/Index.cshtml|DeezSpoTag.Web/Views/AutoTag/Index.cshtml|DeezSpoTag.Web/Views/AutoTag/QuickTag.cshtml|DeezSpoTag.Web/Views/Search/Index.cshtml|DeezSpoTag.Web/Views/Login/Index.cshtml|DeezSpoTag.Web/Views/Login/InfoArl.cshtml|DeezSpoTag.Web/Views/Lrc/Index.cshtml|DeezSpoTag.Web/Views/Artist/Index.cshtml|DeezSpoTag.Web/Views/Tracklist/Index.cshtml|DeezSpoTag.Web/Views/Home/Connect.cshtml|DeezSpoTag.Web/Views/Shared/Error.cshtml|DeezSpoTag.Web/Areas/Identity/Pages/Account/Login.cshtml|DeezSpoTag.Web/Areas/Identity/Pages/Account/Logout.cshtml)
+        add_tests_matching '^(PageHeaderConsistency|AutoTagStickyContentBrowser)Test$' ;;
+    esac
     # Audiomack browse surface: market-aware charts, categories, tracklists, link routing.
     case "$file" in
       DeezSpoTag.Web/Services/Audiomack/AudiomackBrowseModels.cs|DeezSpoTag.Web/Services/Audiomack/AudiomackMarketResolver.cs|DeezSpoTag.Web/Services/Audiomack/AudiomackIdNormalizer.cs|DeezSpoTag.Web/Controllers/Api/AudiomackBrowseApiController.cs|DeezSpoTag.Web/Services/LinkMapping/ExternalLinkClassifier.cs|DeezSpoTag.Web/Services/LinkMapping/ExternalLinkSource.cs|DeezSpoTag.Web/Services/LinkMapping/DeezerLinkMappingService.cs|DeezSpoTag.Web/wwwroot/images/availability/audiomack.svg|DeezSpoTag.Web/Views/Categories/Index.cshtml)
@@ -268,6 +275,11 @@ if [[ "$MODE" == "changed" ]]; then
     case "$file" in
       DeezSpoTag.Web/wwwroot/js/home-index.js|DeezSpoTag.Web/wwwroot/js/home-view-helpers.js|DeezSpoTag.Web/Views/Home/Index.cshtml|DeezSpoTag.Web/Views/Search/Index.cshtml|DeezSpoTag.Web/Views/Tracklist/Index.cshtml)
         add_tests_matching '^AudiomackHomeCategoriesGuardrailTest$' ;;
+    esac
+    # Discovery Spotlight: server generators, hero UI, prefs and artwork proxy.
+    case "$file" in
+      DeezSpoTag.Web/Services/DiscoverySpotlight/*.cs|DeezSpoTag.Web/Controllers/Api/DiscoverySpotlightApiController.cs|DeezSpoTag.Web/Controllers/Api/ExternalImagesApiController.cs|DeezSpoTag.Web/wwwroot/css/discovery-spotlight.css|DeezSpoTag.Web/wwwroot/js/discovery-spotlight.js|DeezSpoTag.Web/Views/Home/Index.cshtml|DeezSpoTag.Web/Controllers/HomeController.cs|DeezSpoTag.Web/Views/Settings/Index.cshtml|DeezSpoTag.Core/Models/Settings/DeezSpoTagSettings.cs|DeezSpoTag.Services/Genre/PersonalGenreStore.cs|DeezSpoTag.Services/Genre/PersonalGenreModels.cs)
+        add_tests_matching '^(DiscoverySpotlightService|DiscoverySpotlightGuardrail|PublishingWorkflowGuardrail)Test$' ;;
     esac
     case "$file" in
       DeezSpoTag.Tests/*Test.cs)
@@ -320,7 +332,9 @@ if [[ "$MODE" == "changed" ]]; then
       DeezSpoTag.Web/Views/Library/Artist.cshtml|DeezSpoTag.Web/wwwroot/css/library-artist-hero.css|DeezSpoTag.Web/wwwroot/css/library.css)
         add_tests_matching '^(ArtistMetadataAliasLookup|ArtistVisualPickerNoDeletionGuardrail|ArtistMetadataAutomationResilience|LibraryArtistCatalogueBrowser|LibraryAlbumMerge|PlaylistRemovalSafety)Test$' ;;
       DeezSpoTag.Web/wwwroot/css/themes.css)
-        add_tests_matching '^(NotificationPreferenceWiring|NotificationSinkDispatch)Test$' ;;
+        add_tests_matching '^(NotificationPreferenceWiring|NotificationSinkDispatch|FuturisticGlassTheme)Test$' ;;
+      DeezSpoTag.Web/wwwroot/css/atmosphere.css|DeezSpoTag.Web/wwwroot/css/futuristic-glass.css|DeezSpoTag.Web/wwwroot/js/themes.js|DeezSpoTag.Web/Views/Shared/_Atmosphere.cshtml|DeezSpoTag.Web/Views/Shared/_CommonHeadAssets.cshtml|DeezSpoTag.Web/Views/Shared/_Layout.cshtml|DeezSpoTag.Web/Views/Shared/_AuthLayout.cshtml|DeezSpoTag.Web/Services/UserPreferencesStore.cs)
+        add_tests_matching '^FuturisticGlassThemeTest$' ;;
       DeezSpoTag.Web/wwwroot/js/user-preferences.js)
         add_tests_matching '^(ArtistMetadataAutomationResilience|TabPreferenceConsolidationGuardrail|DailyRecommendationSettings)Test$' ;;
       DeezSpoTag.Web/wwwroot/js/tab-preferences.js)

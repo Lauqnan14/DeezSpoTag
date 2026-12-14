@@ -7976,47 +7976,6 @@
         setTimeout(() => toast.remove(), 3000);
     }
 
-    function updateAutoTagStickyOffset() {
-        const page = document.querySelector(".autotag-page");
-        const stickyShell = el("autotagStickyShell");
-        if (!(page instanceof HTMLElement) || !(stickyShell instanceof HTMLElement)) {
-            return;
-        }
-
-        const topbar = document.querySelector(".main-content > .topbar");
-        const topbarHeight = topbar instanceof HTMLElement ? topbar.offsetHeight : 0;
-        const stickyOffset = Math.max(0, Math.ceil(topbarHeight));
-        page.style.setProperty("--autotag-sticky-top", `${stickyOffset}px`);
-    }
-
-    function initializeAutoTagStickyShell() {
-        const stickyShell = el("autotagStickyShell");
-        if (!(stickyShell instanceof HTMLElement)) {
-            return;
-        }
-        const mainContent = el("mainContent");
-        if (mainContent instanceof HTMLElement) {
-            mainContent.classList.add("autotag-sticky-enabled");
-        }
-
-        const refresh = () => {
-            globalThis.requestAnimationFrame(updateAutoTagStickyOffset);
-        };
-
-        refresh();
-        setTimeout(refresh, 0);
-        globalThis.addEventListener("load", refresh);
-        globalThis.addEventListener("resize", refresh, { passive: true });
-        globalThis.addEventListener("orientationchange", refresh, { passive: true });
-
-        const topbar = document.querySelector(".main-content > .topbar");
-        if (topbar instanceof HTMLElement && typeof ResizeObserver !== "undefined") {
-            const observer = new ResizeObserver(refresh);
-            observer.observe(topbar);
-            observer.observe(stickyShell);
-        }
-    }
-
     function getTagActionToastMessage(action) {
         if (action === "enable") {
             return "All tags enabled.";
@@ -8062,6 +8021,49 @@
             showToast(toastMessage, "info");
         }
     }
+
+    function setupAutoTagScrollRegion() {
+        const shell = document.getElementById("autotagStickyShell");
+        if (!shell) {
+            return;
+        }
+
+        // autotag.css makes the tab content the only scroll region, directly
+        // below the sticky shell, so overflow clipping enforces the divider
+        // boundary on every painted frame. JS only has to keep the page
+        // column sized to the viewport: record the shell's document top
+        // (shared layout offsets above the page) for the height calculation.
+        let scheduled = false;
+        let lastTop = -1;
+        const update = () => {
+            scheduled = false;
+            const top = Math.max(0, shell.getBoundingClientRect().top + window.scrollY);
+            if (Math.abs(top - lastTop) > 0.01) {
+                document.documentElement.style.setProperty("--autotag-page-top", `${top}px`);
+                lastTop = top;
+            }
+        };
+        const schedule = () => {
+            if (!scheduled) {
+                scheduled = true;
+                requestAnimationFrame(update);
+            }
+        };
+
+        update();
+        window.addEventListener("resize", schedule, { passive: true });
+        window.addEventListener("orientationchange", schedule, { passive: true });
+        // The shared layout row above the page (profile menu) and wrapping
+        // header actions can move the shell without a window resize.
+        const observer = new ResizeObserver(schedule);
+        observer.observe(shell);
+        const layoutActions = document.querySelector(".layout-actions");
+        if (layoutActions) {
+            observer.observe(layoutActions);
+        }
+    }
+
+    setupAutoTagScrollRegion();
 
     document.addEventListener("change", (event) => {
         const target = event.target;
@@ -8320,7 +8322,6 @@
     setupFallbackSourceSelectors();
     setupDownloadTagsUi();
     setupTemplateVariableHelpers();
-    initializeAutoTagStickyShell();
     globalThis.addEventListener("resize", refreshPlatformOptionsLayout, { passive: true });
     globalThis.addEventListener("orientationchange", refreshPlatformOptionsLayout, { passive: true });
     bindProfileTabNavigationGuards();

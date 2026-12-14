@@ -197,10 +197,10 @@
 }
 
 .tracklist-info h1 {
-    font-size: 48px;
-    font-weight: 700;
-    margin: 0 0 10px 0;
-    color: var(--text-primary);
+    /* Exception: detail-page size step + artwork-legibility shadow only.
+       All other typography comes from the shared .page-header__title
+       contract in site.css. */
+    font-size: clamp(32px, 4vw, 48px);
     text-shadow: 2px 2px 4px rgba(0, 0, 0, 0.5);
 }
 
@@ -3842,7 +3842,7 @@ function renderTracklist(data, options = {}) {
                         ${coverImage ? `<img src="${proxySpotifyCoverUrl(coverImage)}" alt="">` : typeIcon}
                     </div>
                     <div class="tracklist-info">
-                        <h1>${escapeHtml(title)}</h1>
+                        <h1 class="page-header__title">${escapeHtml(title)}</h1>
                         ${description ? `<div class="metadata">${formatTracklistDescription(description)}</div>` : ''}
                         <div class="metadata tracklist-meta-row">
                             <span class="tracklist-owner">

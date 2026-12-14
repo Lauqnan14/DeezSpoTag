@@ -1017,14 +1017,19 @@ body {
     flex: 1;
     margin-left: 250px;
     padding: 20px;
-    overflow-y: auto;
+    /* The window is the app scroller. A non-scrolling overflow:auto ancestor
+       traps position:sticky even when it grows to full content height. */
+    overflow-y: visible;
     min-height: 100vh;
 }
 
 /* Mobile-friendly layout tweaks */
 @media (max-width: 900px) {
     body {
-        overflow-x: hidden;
+        /* clip prevents sideways paint without creating a scroll container;
+           overflow-x:hidden would compute overflow-y:auto and trap sticky
+           shells on small screens. */
+        overflow-x: clip;
     }
 
     .sidebar {
@@ -1062,6 +1067,89 @@ body {
     font-weight: 700;
     margin-bottom: 20px;
     color: var(--primary-color);
+}
+
+/* Shared workspace page header (opt-in): plain title/subtitle/actions on
+   the page surface — no card, fill, border or padding — in both glass and
+   non-glass modes. Home retains its own greeting and does not use this
+   contract. AutoTag's sticky shell stays plain too; Search alone retains
+   a backing while content scrolls beneath its pinned tabs. */
+/* Page shells used to add another 6–24px above and beside the header on
+   top of main-content's inset. Keep their right/bottom spacing, but let
+   their first header start at the same origin as the shared app shell.
+   This is scoped to top-level workspaces; detail/editor layouts and Home
+   retain their own composition. The ID also wins over page-local mobile
+   padding rules without requiring a second set of breakpoint overrides. */
+#mainContent > :is(
+    .settings-page,
+    .about-page,
+    .library-index,
+    .autotag-page,
+    .statistics-container,
+    .activities-container,
+    .shz-shell,
+    .platform-login-shell
+) {
+    padding-top: 0;
+    padding-left: 0;
+}
+
+#mainContent > .container-fluid:has(> .page-header) {
+    padding-left: 0;
+}
+
+#mainContent > .search-sticky-shell {
+    padding-top: 0;
+}
+
+.page-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-end;
+    gap: 16px;
+    flex-wrap: wrap;
+    margin-bottom: 24px;
+}
+
+.page-header__copy {
+    min-width: 0;
+}
+
+.page-header__title {
+    margin: 0 0 8px;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Oxygen, Ubuntu, Cantarell, sans-serif;
+    font-size: clamp(28px, 4vw, 36px);
+    font-weight: 700;
+    line-height: 1.15;
+    letter-spacing: -0.02em;
+    color: var(--text-primary);
+}
+
+.page-header__subtitle {
+    margin: 0;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Oxygen, Ubuntu, Cantarell, sans-serif;
+    font-size: 14px;
+    line-height: 1.5;
+    color: var(--text-muted);
+    max-width: 760px;
+}
+
+.page-header__actions {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+}
+
+@media (max-width: 768px) {
+    .page-header {
+        align-items: flex-start;
+    }
+
+    .page-header__actions {
+        justify-content: flex-start;
+    }
 }
 
 /* Status Panel */
@@ -1423,12 +1511,7 @@ body.app-modal-open {
     height: auto;
 }
 
-.auth-title {
-    margin: 0;
-    color: var(--text-primary);
-    font-size: clamp(1.5rem, 4vw, 1.9rem);
-    letter-spacing: 0.02em;
-}
+/* Auth headings use the shared .page-header__title contract above. */
 
 .theme-logo .logo-primary-stop {
     stop-color: var(--primary-color);

@@ -1,0 +1,79 @@
+@* Futuristic Dark Glassmorphism edge-lit atmosphere (decorative).
+   Included once as the first child of <body> in the main and auth layouts.
+   Displayed only under html.glass-futuristic; see atmosphere.css. *@
+<div class="deezspotag-atmosphere" aria-hidden="true">
+<svg class="aurora-corner aurora-corner--upper" viewBox="0 0 1000 600" xmlns="http://www.w3.org/2000/svg" focusable="false" aria-hidden="true">
+    <defs>
+      <radialGradient id="dst-atmos-upper-ambient" gradientUnits="userSpaceOnUse" cx="0" cy="0" r="1" gradientTransform="translate(220 45) rotate(-25) scale(650 350)">
+        <stop class="aurora-tone" stop-opacity=".24"/><stop class="aurora-tone" offset=".39" stop-opacity=".10"/><stop class="aurora-tone" offset=".78" stop-opacity=".025"/><stop class="aurora-tone" offset="1" stop-opacity="0"/>
+      </radialGradient>
+      <linearGradient id="dst-atmos-upper-glass" gradientUnits="userSpaceOnUse" x1="105" y1="-55" x2="450" y2="370">
+        <stop class="aurora-tone" stop-opacity=".015"/><stop class="aurora-tone" offset=".34" stop-opacity=".045"/><stop class="aurora-tone" offset=".67" stop-opacity=".13"/><stop class="aurora-tone" offset=".86" stop-opacity=".26"/><stop class="aurora-tone" offset="1" stop-opacity=".025"/>
+      </linearGradient>
+      <linearGradient id="dst-atmos-upper-second" gradientUnits="userSpaceOnUse" x1="120" y1="25" x2="400" y2="420">
+        <stop class="aurora-tone-alt" stop-opacity="0"/><stop class="aurora-tone-alt" offset=".48" stop-opacity=".035"/><stop class="aurora-tone-alt" offset=".76" stop-opacity=".105"/><stop class="aurora-tone-alt" offset="1" stop-opacity=".015"/>
+      </linearGradient>
+      <linearGradient id="dst-atmos-upper-rim" gradientUnits="userSpaceOnUse" x1="-25" y1="400" x2="690" y2="-75">
+        <stop class="aurora-tone" stop-opacity="0"/><stop class="aurora-tone" offset=".18" stop-opacity=".08"/><stop class="aurora-tone" offset=".43" stop-opacity=".56"/><stop class="aurora-tone-alt" offset=".61" stop-opacity=".7"/><stop class="aurora-tone" offset=".83" stop-opacity=".18"/><stop class="aurora-tone" offset="1" stop-opacity="0"/>
+      </linearGradient>
+      <linearGradient id="dst-atmos-upper-fine" gradientUnits="userSpaceOnUse" x1="-25" y1="400" x2="690" y2="-75">
+        <stop class="aurora-tone" stop-opacity="0"/><stop class="aurora-tone" offset=".29" stop-opacity=".08"/><stop class="aurora-tone-alt" offset=".55" stop-opacity=".34"/><stop class="aurora-tone" offset=".76" stop-opacity=".12"/><stop class="aurora-tone" offset="1" stop-opacity="0"/>
+      </linearGradient>
+      <radialGradient id="dst-atmos-upper-fade" gradientUnits="userSpaceOnUse" cx="0" cy="0" r="1" gradientTransform="translate(160 30) scale(750 530)">
+        <stop stop-color="white"/><stop offset=".56" stop-color="white"/><stop offset=".83" stop-color="white" stop-opacity=".35"/><stop offset="1" stop-color="white" stop-opacity="0"/>
+      </radialGradient>
+      <mask id="dst-atmos-upper-mask" maskUnits="userSpaceOnUse" x="0" y="0" width="1000" height="600" style="mask-type:alpha"><rect width="1000" height="600" fill="url(#dst-atmos-upper-fade)"/></mask>
+      <filter id="dst-atmos-upper-blurwide" x="-35%" y="-70%" width="170%" height="240%"><feGaussianBlur stdDeviation="35"/></filter>
+      <filter id="dst-atmos-upper-blurmid" x="-30%" y="-60%" width="160%" height="220%"><feGaussianBlur stdDeviation="11"/></filter>
+      <filter id="dst-atmos-upper-blurfine" x="-25%" y="-40%" width="150%" height="180%"><feGaussianBlur stdDeviation="2.5"/></filter>
+    </defs>
+    <g mask="url(#dst-atmos-upper-mask)">
+      <rect width="1000" height="600" fill="url(#dst-atmos-upper-ambient)"/>
+      <path d="M-120 510 C154 467 331 339 511 170 C640 48 724 -70 797 -161 L-120 -155 Z" fill="url(#dst-atmos-upper-second)"/>
+      <path d="M-120 510 C154 467 331 339 511 170 C640 48 724 -70 797 -161" fill="none" stroke="url(#dst-atmos-upper-fine)" stroke-width="24" filter="url(#dst-atmos-upper-blurmid)" opacity=".5"/>
+      <path d="M-120 420 C115 390 315 262 476 113 C572 24 661 -75 722 -155 L-120 -155 Z" fill="url(#dst-atmos-upper-glass)"/>
+      <path d="M-120 420 C115 390 315 262 476 113 C572 24 661 -75 722 -155" fill="none" stroke="url(#dst-atmos-upper-rim)" stroke-width="100" filter="url(#dst-atmos-upper-blurwide)" opacity=".78"/>
+      <path d="M-120 420 C115 390 315 262 476 113 C572 24 661 -75 722 -155" fill="none" stroke="url(#dst-atmos-upper-rim)" stroke-width="23" filter="url(#dst-atmos-upper-blurmid)" opacity=".75"/>
+      <path d="M-120 420 C115 390 315 262 476 113 C572 24 661 -75 722 -155" fill="none" stroke="url(#dst-atmos-upper-rim)" stroke-width="4.6" filter="url(#dst-atmos-upper-blurfine)" opacity=".7"/>
+      <path d="M-120 420 C115 390 315 262 476 113 C572 24 661 -75 722 -155" fill="none" stroke="url(#dst-atmos-upper-rim)" stroke-width="1.15" opacity=".72"/>
+      <path d="M-120 312 C97 290 242 211 400 65 C490 -18 550 -80 601 -155" fill="none" stroke="url(#dst-atmos-upper-fine)" stroke-width="2" filter="url(#dst-atmos-upper-blurfine)" opacity=".55"/>
+    </g>
+  </svg>
+<svg class="aurora-corner aurora-corner--lower" viewBox="0 0 1000 600" xmlns="http://www.w3.org/2000/svg" focusable="false" aria-hidden="true">
+    <defs>
+      <radialGradient id="dst-atmos-lower-ambient" gradientUnits="userSpaceOnUse" cx="0" cy="0" r="1" gradientTransform="translate(220 45) rotate(-25) scale(650 350)">
+        <stop class="aurora-tone" stop-opacity=".24"/><stop class="aurora-tone" offset=".39" stop-opacity=".10"/><stop class="aurora-tone" offset=".78" stop-opacity=".025"/><stop class="aurora-tone" offset="1" stop-opacity="0"/>
+      </radialGradient>
+      <linearGradient id="dst-atmos-lower-glass" gradientUnits="userSpaceOnUse" x1="105" y1="-55" x2="450" y2="370">
+        <stop class="aurora-tone" stop-opacity=".015"/><stop class="aurora-tone" offset=".34" stop-opacity=".045"/><stop class="aurora-tone" offset=".67" stop-opacity=".13"/><stop class="aurora-tone" offset=".86" stop-opacity=".26"/><stop class="aurora-tone" offset="1" stop-opacity=".025"/>
+      </linearGradient>
+      <linearGradient id="dst-atmos-lower-second" gradientUnits="userSpaceOnUse" x1="120" y1="25" x2="400" y2="420">
+        <stop class="aurora-tone-alt" stop-opacity="0"/><stop class="aurora-tone-alt" offset=".48" stop-opacity=".035"/><stop class="aurora-tone-alt" offset=".76" stop-opacity=".105"/><stop class="aurora-tone-alt" offset="1" stop-opacity=".015"/>
+      </linearGradient>
+      <linearGradient id="dst-atmos-lower-rim" gradientUnits="userSpaceOnUse" x1="-25" y1="400" x2="690" y2="-75">
+        <stop class="aurora-tone" stop-opacity="0"/><stop class="aurora-tone" offset=".18" stop-opacity=".08"/><stop class="aurora-tone" offset=".43" stop-opacity=".56"/><stop class="aurora-tone-alt" offset=".61" stop-opacity=".7"/><stop class="aurora-tone" offset=".83" stop-opacity=".18"/><stop class="aurora-tone" offset="1" stop-opacity="0"/>
+      </linearGradient>
+      <linearGradient id="dst-atmos-lower-fine" gradientUnits="userSpaceOnUse" x1="-25" y1="400" x2="690" y2="-75">
+        <stop class="aurora-tone" stop-opacity="0"/><stop class="aurora-tone" offset=".29" stop-opacity=".08"/><stop class="aurora-tone-alt" offset=".55" stop-opacity=".34"/><stop class="aurora-tone" offset=".76" stop-opacity=".12"/><stop class="aurora-tone" offset="1" stop-opacity="0"/>
+      </linearGradient>
+      <radialGradient id="dst-atmos-lower-fade" gradientUnits="userSpaceOnUse" cx="0" cy="0" r="1" gradientTransform="translate(160 30) scale(750 530)">
+        <stop stop-color="white"/><stop offset=".56" stop-color="white"/><stop offset=".83" stop-color="white" stop-opacity=".35"/><stop offset="1" stop-color="white" stop-opacity="0"/>
+      </radialGradient>
+      <mask id="dst-atmos-lower-mask" maskUnits="userSpaceOnUse" x="0" y="0" width="1000" height="600" style="mask-type:alpha"><rect width="1000" height="600" fill="url(#dst-atmos-lower-fade)"/></mask>
+      <filter id="dst-atmos-lower-blurwide" x="-35%" y="-70%" width="170%" height="240%"><feGaussianBlur stdDeviation="35"/></filter>
+      <filter id="dst-atmos-lower-blurmid" x="-30%" y="-60%" width="160%" height="220%"><feGaussianBlur stdDeviation="11"/></filter>
+      <filter id="dst-atmos-lower-blurfine" x="-25%" y="-40%" width="150%" height="180%"><feGaussianBlur stdDeviation="2.5"/></filter>
+    </defs>
+    <g mask="url(#dst-atmos-lower-mask)">
+      <rect width="1000" height="600" fill="url(#dst-atmos-lower-ambient)"/>
+      <path d="M-120 480 C178 451 361 345 553 175 C678 65 765 -42 857 -157 L-120 -155 Z" fill="url(#dst-atmos-lower-second)"/>
+      <path d="M-120 480 C178 451 361 345 553 175 C678 65 765 -42 857 -157" fill="none" stroke="url(#dst-atmos-lower-fine)" stroke-width="24" filter="url(#dst-atmos-lower-blurmid)" opacity=".5"/>
+      <path d="M-120 394 C143 368 320 284 514 124 C602 51 705 -52 793 -156 L-120 -155 Z" fill="url(#dst-atmos-lower-glass)"/>
+      <path d="M-120 394 C143 368 320 284 514 124 C602 51 705 -52 793 -156" fill="none" stroke="url(#dst-atmos-lower-rim)" stroke-width="100" filter="url(#dst-atmos-lower-blurwide)" opacity=".78"/>
+      <path d="M-120 394 C143 368 320 284 514 124 C602 51 705 -52 793 -156" fill="none" stroke="url(#dst-atmos-lower-rim)" stroke-width="23" filter="url(#dst-atmos-lower-blurmid)" opacity=".75"/>
+      <path d="M-120 394 C143 368 320 284 514 124 C602 51 705 -52 793 -156" fill="none" stroke="url(#dst-atmos-lower-rim)" stroke-width="4.6" filter="url(#dst-atmos-lower-blurfine)" opacity=".7"/>
+      <path d="M-120 394 C143 368 320 284 514 124 C602 51 705 -52 793 -156" fill="none" stroke="url(#dst-atmos-lower-rim)" stroke-width="1.15" opacity=".72"/>
+      <path d="M-120 291 C120 272 264 196 421 65 C517 -16 587 -91 651 -155" fill="none" stroke="url(#dst-atmos-lower-fine)" stroke-width="2" filter="url(#dst-atmos-lower-blurfine)" opacity=".55"/>
+    </g>
+  </svg>
+</div>

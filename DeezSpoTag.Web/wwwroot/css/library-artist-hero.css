@@ -81,12 +81,9 @@
 }
 
 .artist-page .hero-modern__name {
-    font-size: clamp(36px, 5vw, 64px);
-    font-weight: 800;
-    line-height: 1.1;
-    letter-spacing: -0.03em;
-    color: var(--text-primary);
-    margin: 0;
+    /* Exception: detail-page size step only. All other typography comes
+       from the shared .page-header__title contract in site.css. */
+    font-size: clamp(32px, 4vw, 48px);
 }
 
 .artist-page .hero-modern__actions {

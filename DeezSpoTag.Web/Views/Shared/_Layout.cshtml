@@ -696,7 +696,9 @@
             min-width: 0;
             margin-left: 250px;
             padding: 20px;
-            overflow-y: auto;
+            /* Window scrolling: do not trap sticky page headers inside
+               a full-height, non-scrolling overflow:auto ancestor. */
+            overflow-y: visible;
             min-height: 100vh;
             transition: margin-left 0.3s ease;
         }
@@ -831,6 +833,7 @@
     var layoutAttr = string.IsNullOrWhiteSpace(layoutParam) ? string.Empty : layoutParam;
 }
 <body data-home-layout="@layoutAttr">
+    @await Html.PartialAsync("_Atmosphere")
     <button class="hamburger" id="sidebarToggle" type="button" aria-label="Toggle sidebar" aria-controls="sidebar" aria-expanded="false">☰</button>
     
     <nav class="sidebar" id="sidebar">
@@ -1014,6 +1017,12 @@
                 <button type="button" class="theme-swatch" data-theme="amoled-green" title="AMOLED Green" aria-label="AMOLED Green theme" aria-pressed="false"></button>
                 <button type="button" class="theme-swatch" data-theme="amoled-purple" title="AMOLED Purple" aria-label="AMOLED Purple theme" aria-pressed="false"></button>
                 <button type="button" class="theme-swatch" data-theme="amoled-inverse" title="AMOLED Inverse" aria-label="AMOLED Inverse theme" aria-pressed="false"></button>
+                <div class="glass-row">
+                    <label for="futuristicGlassToggle">
+                        <span>Futuristic Dark Glassmorphism<small>Glass surfaces + atmosphere over your current theme</small></span>
+                        <span class="switch"><input type="checkbox" id="futuristicGlassToggle"><i aria-hidden="true"></i></span>
+                    </label>
+                </div>
             </div>
         </div>
         <div class="app-version" id="appVersionBlock" data-menu-action="true">

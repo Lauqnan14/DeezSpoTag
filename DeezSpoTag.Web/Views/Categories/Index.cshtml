@@ -6,14 +6,6 @@
 @section Styles {
 <link rel="stylesheet" href="@AssetUrl.Versioned(ViewContext, Url, "~/css/home-index.css")" />
 <style>
-.categories-header {
-    margin-bottom: 20px;
-}
-.categories-title {
-    font-size: 30px;
-    font-weight: 700;
-    color: var(--primary-color);
-}
 .categories-panels {
     margin-top: 16px;
 }
@@ -135,8 +127,10 @@
 </style>
 }
 
-<header class="categories-header">
-    <h1 class="categories-title">Categories</h1>
+<header class="page-header">
+    <div class="page-header__copy">
+        <h1 class="page-header__title">Categories</h1>
+    </div>
 </header>
 
 <ul class="nav nav-tabs nav-fill mb-3 ds-mobile-tabs" id="categoriesTabs">

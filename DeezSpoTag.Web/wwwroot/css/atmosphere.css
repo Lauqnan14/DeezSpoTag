@@ -1,0 +1,43 @@
+/* Adaptive edge-lit atmosphere. Existing DeezSpoTag tokens remain authoritative.
+   Rendered only while the Futuristic Dark Glassmorphism toggle is on
+   (html.glass-futuristic, set pre-paint from the user preference). */
+body:has(> .deezspotag-atmosphere) { isolation: isolate; }
+.deezspotag-atmosphere {
+  position: fixed; inset: 0; z-index: -1; pointer-events: none;
+  overflow: hidden; background-color: var(--bg-primary);
+  --atmosphere-strength: 1;
+  --atmosphere-main: var(--primary-color);
+  --atmosphere-alt: var(--secondary-color);
+}
+.deezspotag-atmosphere .aurora-corner {
+  display: block; position: absolute; width: min(67vw, 128vh); height: auto;
+  max-width: none; opacity: var(--atmosphere-strength); overflow: hidden;
+}
+.deezspotag-atmosphere .aurora-corner--upper { top: 0; left: 0; }
+.deezspotag-atmosphere .aurora-corner--lower {
+  bottom: 0; right: 0; transform: rotate(180deg);
+  width: min(61vw, 113vh);
+  --atmosphere-main: var(--secondary-color);
+  --atmosphere-alt: var(--primary-color);
+}
+.deezspotag-atmosphere .aurora-tone { stop-color: var(--atmosphere-main); }
+.deezspotag-atmosphere .aurora-tone-alt { stop-color: var(--atmosphere-alt); }
+/* Hidden unless glass is on. The :not() form keeps this rule inapplicable
+   while glass is on, so the forced-colors/print hide below still wins. */
+html:not(.glass-futuristic) .deezspotag-atmosphere { display: none; }
+/* Dark AMOLED themes keep their black base with less edge illumination. */
+html[data-theme^="amoled-"] .deezspotag-atmosphere { --atmosphere-strength: .63; }
+/* Inverse stays light. Replace black SVG arcs (which look like smudges on
+   white) with a soft neutral wash at the edges, never across the centre. */
+html.glass-futuristic[data-theme="amoled-inverse"] .deezspotag-atmosphere .aurora-corner { display: none; }
+html.glass-futuristic[data-theme="amoled-inverse"] .deezspotag-atmosphere::before {
+  content: ""; position: absolute; inset: 0;
+  background:
+    radial-gradient(ellipse 55% 42% at 0 0, rgb(170 187 209 / .22), transparent 76%),
+    radial-gradient(ellipse 52% 40% at 100% 100%, rgb(170 187 209 / .18), transparent 76%);
+}
+@media (max-aspect-ratio: 4/5) {
+  .deezspotag-atmosphere .aurora-corner--upper { width: 105vw; }
+  .deezspotag-atmosphere .aurora-corner--lower { width: 100vw; }
+}
+@media (forced-colors: active), print { .deezspotag-atmosphere { display: none; } }

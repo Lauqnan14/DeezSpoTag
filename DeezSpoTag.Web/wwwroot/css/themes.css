@@ -984,6 +984,94 @@ textarea::placeholder {
     box-shadow: 0 0 0 2px color-mix(in srgb, var(--primary-color) 45%, transparent);
 }
 
+/* Futuristic Dark Glassmorphism toggle (switch row in the theme picker).
+   Unscoped: the control must render correctly while glass is off. Scoped
+   under .theme-picker-panel so it cannot clash with the Watchlist .switch
+   in site.css, whose input/slider markup this does not use. */
+.theme-picker-panel .glass-row {
+    width: 100%;
+    border-top: 1px solid var(--border-primary);
+    padding-top: 10px;
+    margin-top: 2px;
+}
+
+.theme-picker-panel .glass-row label {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    cursor: pointer;
+    font-size: 12.5px;
+    line-height: 1.35;
+    color: var(--text-primary);
+}
+
+.theme-picker-panel .glass-row small {
+    display: block;
+    color: var(--text-muted);
+    font-size: 10.5px;
+    margin-top: 3px;
+    line-height: 1.4;
+}
+
+.theme-picker-panel .switch {
+    position: relative;
+    display: inline-flex;
+    flex: 0 0 auto;
+    width: 34px;
+    height: 19px;
+}
+
+.theme-picker-panel .switch input {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    opacity: 0;
+    margin: 0;
+    cursor: pointer;
+}
+
+.theme-picker-panel .switch i {
+    width: 34px;
+    height: 19px;
+    border-radius: 999px;
+    background: var(--bg-quaternary);
+    border: 1px solid var(--border-secondary);
+    display: block;
+    transition: background 0.2s ease;
+    pointer-events: none;
+}
+
+.theme-picker-panel .switch i::after {
+    content: "";
+    position: absolute;
+    top: 3px;
+    left: 3px;
+    width: 13px;
+    height: 13px;
+    border-radius: 50%;
+    background: var(--text-muted);
+    transition: transform 0.2s ease, background 0.2s ease;
+}
+
+.theme-picker-panel .switch input:checked + i {
+    background: color-mix(in srgb, var(--primary-color) 45%, var(--bg-quaternary));
+    border-color: var(--primary-color);
+}
+
+/* Dark knob on the lit track: keeps the checked state visible when the
+   primary colour itself is near-white (AMOLED Inverse + glass). */
+.theme-picker-panel .switch input:checked + i::after {
+    transform: translateX(15px);
+    background: var(--bg-primary);
+}
+
+.theme-picker-panel .switch input:focus-visible + i {
+    outline: 2px solid color-mix(in srgb, var(--primary-color) 65%, transparent);
+    outline-offset: 2px;
+}
+
 .sidebar.collapsed .theme-picker-caret {
     display: none;
 }

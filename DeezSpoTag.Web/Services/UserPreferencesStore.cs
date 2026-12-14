@@ -163,6 +163,16 @@ public sealed class UserPreferencesDto
 {
     // UI / Layout
     public string Theme { get; set; } = "blue";
+
+    /// <summary>
+    /// Futuristic Dark Glassmorphism layer (edge-lit atmosphere plus
+    /// translucent glass surfaces) over the retained colour theme. Enabled
+    /// by default: stored payloads without the field deserialize as true,
+    /// so existing users get it on the next publication unless they turn
+    /// it off in the Themes panel. Applied pre-paint as the
+    /// glass-futuristic class in _CommonHeadAssets.
+    /// </summary>
+    public bool FuturisticGlassEnabled { get; set; } = true;
     public bool SidebarCollapsed { get; set; } = false;
     public bool TabsPreferenceEnabled { get; set; } = true;
     public List<string> DisabledLoginPlatforms { get; set; } = new();

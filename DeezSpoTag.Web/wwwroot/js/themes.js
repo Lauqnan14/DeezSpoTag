@@ -28,6 +28,9 @@ document.addEventListener('DOMContentLoaded', () => {
     // Initialize theme variables
     initializeTheme(savedTheme);
 
+    // Re-apply the pre-paint glass state (idempotent) and sync the toggle.
+    applyFuturisticGlass(getStoredFuturisticGlass());
+
     console.log(`DeezSpoTag theme initialized: ${savedTheme}`);
 });
 
@@ -83,6 +86,48 @@ function persistThemePreference(theme) {
     if (globalThis.UserPrefs) {
         globalThis.UserPrefs.set('theme', theme);
     }
+}
+
+function getStoredFuturisticGlass() {
+    // Enabled by default (matching the DTO default): only an explicit
+    // opt-out persisted by the toggle turns it off.
+    const prefs = globalThis.__userPrefsData;
+    return !(prefs && prefs.futuristicGlassEnabled === false);
+}
+
+function persistFuturisticGlassPreference(enabled) {
+    const value = enabled === true;
+    const prefs = (globalThis.__userPrefsData && typeof globalThis.__userPrefsData === 'object')
+        ? globalThis.__userPrefsData
+        : {};
+
+    prefs.futuristicGlassEnabled = value;
+    globalThis.__userPrefsData = prefs;
+
+    if (globalThis.UserPrefs) {
+        globalThis.UserPrefs.set('futuristicGlassEnabled', value);
+    }
+}
+
+function applyFuturisticGlass(enabled) {
+    const root = document.documentElement;
+    const on = enabled === true;
+    root.classList.toggle('glass-futuristic', on);
+    if (on) {
+        root.dataset.glass = 'futuristic';
+    } else {
+        delete root.dataset.glass;
+    }
+    syncFuturisticGlassToggle();
+}
+
+function setFuturisticGlassEnabled(enabled) {
+    const on = enabled === true;
+    persistFuturisticGlassPreference(on);
+    applyFuturisticGlass(on);
+    globalThis.dispatchEvent(new CustomEvent('futuristicGlassChanged', {
+        detail: { enabled: on }
+    }));
 }
 
 function applyTheme(theme) {
@@ -165,7 +210,15 @@ function wireThemePicker() {
         });
     });
 
+    const glassToggle = document.getElementById('futuristicGlassToggle');
+    if (glassToggle) {
+        glassToggle.addEventListener('change', () => {
+            setFuturisticGlassEnabled(glassToggle.checked === true);
+        });
+    }
+
     syncThemePicker(getStoredTheme());
+    syncFuturisticGlassToggle();
 }
 
 function syncThemePicker(theme) {
@@ -174,6 +227,13 @@ function syncThemePicker(theme) {
         swatch.classList.toggle('active', isActive);
         swatch.setAttribute('aria-pressed', isActive ? 'true' : 'false');
     });
+}
+
+function syncFuturisticGlassToggle() {
+    const glassToggle = document.getElementById('futuristicGlassToggle');
+    if (glassToggle) {
+        glassToggle.checked = getStoredFuturisticGlass();
+    }
 }
 
 // Export for compatibility with existing code
@@ -190,7 +250,9 @@ if (typeof module !== 'undefined' && module.exports) {
             }
             persistThemePreference(theme);
             applyTheme(theme);
-        }
+        },
+        getFuturisticGlassEnabled: () => getStoredFuturisticGlass(),
+        setFuturisticGlassEnabled: (enabled) => setFuturisticGlassEnabled(enabled)
     };
 }
 
@@ -206,5 +268,7 @@ globalThis.ThemeManager = {
         }
         persistThemePreference(theme);
         applyTheme(theme);
-    }
+    },
+    getFuturisticGlassEnabled: () => getStoredFuturisticGlass(),
+    setFuturisticGlassEnabled: (enabled) => setFuturisticGlassEnabled(enabled)
 };

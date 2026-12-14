@@ -6,18 +6,6 @@
 @section Styles {
 <link rel="stylesheet" href="@AssetUrl.Versioned(ViewContext, Url, "~/css/home-index.css")" />
 <style>
-.popular-radio-header {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-    margin-bottom: 16px;
-}
-.popular-radio-title {
-    font-size: 30px;
-    font-weight: 700;
-    color: var(--text-primary);
-}
 .popular-radio-status {
     color: var(--text-secondary);
     margin-bottom: 14px;
@@ -26,10 +14,14 @@
 }
 
 <section>
-    <div class="popular-radio-header">
-        <h1 class="popular-radio-title">Popular Radio</h1>
-        <button type="button" class="action-btn action-btn-sm" onclick="loadPopularRadio()">Refresh</button>
-    </div>
+    <header class="page-header">
+        <div class="page-header__copy">
+            <h1 class="page-header__title">Popular Radio</h1>
+        </div>
+        <div class="page-header__actions">
+            <button type="button" class="action-btn action-btn-sm" onclick="loadPopularRadio()">Refresh</button>
+        </div>
+    </header>
     <div id="popular-radio-status" class="popular-radio-status">Loading popular radio...</div>
     <div id="popular-radio-items" class="home-grid">
         <div class="empty-section">Loading popular radio...</div>

@@ -17,7 +17,13 @@
 }
 
 .lrc-title {
-    font-weight: 600;
+    /* Editor-scale exception within the shared title hierarchy: same
+       family/weight/leading as .page-header__title (site.css), 28px step. */
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Oxygen, Ubuntu, Cantarell, sans-serif;
+    font-size: 28px;
+    font-weight: 700;
+    line-height: 1.15;
+    letter-spacing: -0.02em;
     display: flex;
     align-items: center;
     gap: 12px;

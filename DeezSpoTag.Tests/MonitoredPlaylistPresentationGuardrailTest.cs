@@ -803,6 +803,80 @@ public sealed class MonitoredPlaylistPresentationGuardrailTest
             Assert.Contains("--filter-surface:", block, StringComparison.Ordinal);
             Assert.Contains("--filter-edge:", block, StringComparison.Ordinal);
         }
+
+        Assert.Contains(".watchlist-filter-source-icon", css, StringComparison.Ordinal);
+        Assert.Contains("transform: skewX(-20deg);", css, StringComparison.Ordinal);
+        Assert.Contains("min(l, 0.64)", css, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task WatchlistMobileSearchSpansFullWidthAndFilterSectionsHaveClearGap()
+    {
+        var css = File.ReadAllText(FindSourceFile("DeezSpoTag.Web", "wwwroot", "css", "library.css"));
+        var mobileStart = css.IndexOf("@media (max-width: 720px)", StringComparison.Ordinal);
+        Assert.True(mobileStart >= 0);
+        var mobileBlock = css[mobileStart..(mobileStart + 900)];
+        Assert.Contains(".watchlist-search-group", mobileBlock, StringComparison.Ordinal);
+        Assert.Contains("flex: 1 1 100%;", mobileBlock, StringComparison.Ordinal);
+        Assert.Contains("gap: 14px 14px;", mobileBlock, StringComparison.Ordinal);
+
+        using var playwright = await Playwright.CreateAsync();
+        await using var browser = await playwright.Chromium.LaunchAsync(new BrowserTypeLaunchOptions
+        {
+            ExecutablePath = "/usr/bin/google-chrome",
+            Headless = true,
+            Args = new[] { "--no-sandbox", "--disable-dev-shm-usage" }
+        });
+        await using var page = await browser.NewPageAsync(new BrowserNewPageOptions
+        {
+            ViewportSize = new ViewportSize { Width = 390, Height = 844 }
+        });
+        await page.SetContentAsync("""
+            <style>:root { --primary-color:#00a8ff; --bg-secondary:#0a1222; --border-secondary:#26334d; --text-primary:#fff; --text-muted:#8fa0b8; }</style>
+            <div class="watchlist-filter-row">
+              <div class="watchlist-search-group">
+                <label class="soundtrack-search-wrapper" for="playlistWatchlistSearchInput">
+                  <input id="playlistWatchlistSearchInput" type="search" placeholder="Search playlists...">
+                </label>
+              </div>
+              <div class="watchlist-filter-track">
+                <div class="soundtrack-pill-row watchlist-filter-chips" role="group" aria-label="Filter playlists">
+                  <button type="button" class="soundtrack-pill watchlist-filter-button is-active">All</button>
+                  <button type="button" class="soundtrack-pill watchlist-filter-button">Needs attention</button>
+                  <button type="button" class="soundtrack-pill watchlist-filter-button">Fully synced</button>
+                </div>
+                <div class="soundtrack-pill-row watchlist-filter-sources" role="group" aria-label="Source">
+                  <button type="button" class="soundtrack-pill watchlist-filter-button is-active">All sources</button>
+                  <button type="button" class="soundtrack-pill watchlist-filter-button">Spotify</button>
+                </div>
+              </div>
+            </div>
+            """);
+        await page.AddStyleTagAsync(new PageAddStyleTagOptions { Content = css });
+
+        var mobile = await page.EvaluateAsync<double[]>("""
+            () => {
+                const row = document.querySelector('.watchlist-filter-row').getBoundingClientRect();
+                const input = document.getElementById('playlistWatchlistSearchInput').getBoundingClientRect();
+                const chips = document.querySelector('.watchlist-filter-chips').getBoundingClientRect();
+                const sources = document.querySelector('.watchlist-filter-sources').getBoundingClientRect();
+                return [row.width, input.width, sources.top - chips.bottom];
+            }
+            """);
+        Assert.InRange(Math.Abs(mobile[1] - mobile[0]), 0, 2);
+        Assert.True(mobile[2] >= 12, $"space between filter sections must be clear on mobile, got {mobile[2]}px");
+
+        // Desktop layout is unchanged: the search stays in its 300px slot.
+        await page.SetViewportSizeAsync(1280, 900);
+        var desktop = await page.EvaluateAsync<double[]>("""
+            () => {
+                const row = document.querySelector('.watchlist-filter-row').getBoundingClientRect();
+                const input = document.getElementById('playlistWatchlistSearchInput').getBoundingClientRect();
+                return [row.width, input.width];
+            }
+            """);
+        Assert.True(desktop[1] <= 302 && desktop[1] < desktop[0],
+            $"desktop search must keep its fixed slot, got {desktop[1]}px of {desktop[0]}px");
     }
 
     [Fact]

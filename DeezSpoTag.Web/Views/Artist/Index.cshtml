@@ -80,9 +80,9 @@
 }
 
 .artist-hero__title {
-    font-size: 44px;
-    font-weight: 700;
-    margin: 0;
+    /* Exception: detail-page size step only. All other typography comes
+       from the shared .page-header__title contract in site.css. */
+    font-size: clamp(32px, 4vw, 48px);
 }
 
 .artist-hero__stats {
@@ -977,7 +977,7 @@ function displayArtist(data) {
                 </div>
                 <div class="artist-hero__meta">
                     <div class="artist-hero__kicker">Artist</div>
-                    <h1 class="artist-hero__title">${escapeHtml(data.artistName)}</h1>
+                    <h1 class="artist-hero__title page-header__title">${escapeHtml(data.artistName)}</h1>
                     <div class="artist-hero__stats">
                         <span>${fansText}</span>
                     </div>
