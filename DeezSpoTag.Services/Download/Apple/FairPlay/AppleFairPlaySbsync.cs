@@ -149,7 +149,7 @@ public static class AppleFairPlaySbsync
             macKey[i] = (byte)(h20[i] ^ MacKeyMask20B[i]);
         }
 
-        var rawK16 = AppleFairPlayCrypto.AesEcbEncrypt(Wb3MasterKey, h20[..16]);
+        var rawK16 = AppleFairPlayCrypto.AesSingleBlockEncrypt(Wb3MasterKey, h20[..16]);
         return (h20, macKey, rawK16);
     }
 

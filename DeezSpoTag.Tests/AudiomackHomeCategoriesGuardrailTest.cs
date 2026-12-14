@@ -123,6 +123,75 @@ public sealed class AudiomackHomeCategoriesGuardrailTest
     }
 
     [Fact]
+    public void TrendingAudiomackPlayability_RequiresRealAudiomackHost()
+    {
+        var root = TestSourcePaths.RepositoryRoot;
+        var script = """
+        const fs=require('node:fs'),vm=require('node:vm'),assert=require('node:assert/strict');
+        const source=fs.readFileSync(process.argv[1]+'/DeezSpoTag.Web/wwwroot/js/home-index.js','utf8');
+        function extract(name){
+          const m=source.match(new RegExp('function '+name+'\\('));
+          assert(m,name+' must exist');
+          const start=m.index, rest=source.slice(start+m[0].length);
+          const end=rest.search(/\nfunction /);
+          return source.slice(start,end<0?undefined:start+m[0].length+end);
+        }
+        const ctx=vm.createContext({console,URL});
+        vm.runInContext(`
+        function escapeHtml(v){return String(v??'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');}
+        function buildHomeTrendingCardInteractivity(){return {spotifyAttr:'',clickAttr:'',clickableAttr:''};}
+        function resolveHomeTrendingCover(){return null;}
+        function resolveHomeTrendingDeezerTrackId(){return '';}
+        function resolveHomeTrendingSpotifyTrackUrl(){return '';}
+        function normalizeHomeDeezerPlaybackContext(){return null;}
+        function appendHomeTrendingDeezerContextAttributes(){}
+        function appendHomeTrendingUrlAttributes(){}
+        function appendHomeTrendingTrackMetadataAttributes(){}
+        function buildHomeTrendingPlayButton(canPlay){return canPlay?'<button class="home-top-song-item__play">play</button>':'';}
+        function buildHomeTrendingSubtitle(){return '';}
+        `,ctx);
+        vm.runInContext(extract('isAudiomackTrendingUrl'),ctx);
+        vm.runInContext(extract('buildHomeTrendingPlayAttributes'),ctx);
+        vm.runInContext(extract('renderHomeTrendingSongItem'),ctx);
+        const cases=[
+          ['https://audiomack.com/alikiba/song/fallen-angel',true],
+          ['https://www.audiomack.com/alikiba/song/fallen-angel',true],
+          ['https://m.audiomack.com/alikiba/song/fallen-angel',true],
+          ['https://evil.example/alikiba/song/x?audiomack.com/',false],
+          ['https://audiomack.com.evil.example/alikiba/song/x',false],
+          ['https://evilaudiomack.com/alikiba/song/x',false],
+          ['https://audiomack.com@evil.example/alikiba/song/x',false],
+          ['https://evil.example/?next=https://audiomack.com/',false],
+          ['audiomack.com/alikiba/song/x',false],
+          ['javascript://audiomack.com/%0aalert(1)',false],
+          ['',false],
+          [null,false],
+        ];
+        for(const [url,want] of cases) assert.equal(ctx.isAudiomackTrendingUrl(url),want,String(url));
+        function render(url){return ctx.renderHomeTrendingSongItem({source:'audiomack',url,name:'Song',artists:'Artist'});}
+        const legit=render('https://audiomack.com/alikiba/song/fallen-angel');
+        assert(legit.includes('home-top-song-item__play'),'legit Audiomack URL stays playable');
+        assert(legit.includes('data-home-play-thumb'),'legit Audiomack URL keeps thumbnail play');
+        const evil=render('https://evil.example/?next=audiomack.com/');
+        assert(!evil.includes('home-top-song-item__play'),'substring lookalike must not become playable');
+        assert(!evil.includes('data-home-play-thumb'),'substring lookalike must not get thumbnail play');
+        for(const [url,want] of cases){
+          const attrs=ctx.buildHomeTrendingPlayAttributes({source:'audiomack',url},'','','');
+          assert.equal(attrs.some(attr=>attr.startsWith('data-audiomack-url=')),want,'attribute safety: '+String(url));
+        }
+        assert(!source.includes(".includes('audiomack.com/')"),'substring URL check must not return');
+        """;
+        var start = new System.Diagnostics.ProcessStartInfo("node") { RedirectStandardError = true };
+        start.ArgumentList.Add("-e");
+        start.ArgumentList.Add(script);
+        start.ArgumentList.Add(root);
+        using var process = System.Diagnostics.Process.Start(start)!;
+        var error = process.StandardError.ReadToEnd();
+        process.WaitForExit();
+        Assert.True(process.ExitCode == 0, error);
+    }
+
+    [Fact]
     public void CategoriesPage_HasAudiomackTabInExistingDesign()
     {
         var view = Read("DeezSpoTag.Web", "Views", "Categories", "Index.cshtml");

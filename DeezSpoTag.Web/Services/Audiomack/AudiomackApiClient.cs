@@ -592,7 +592,7 @@ public sealed class AudiomackApiClient
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            _logger.LogDebug(ex, "Audiomack song lookup failed ({ArtistSlug}/{SongSlug})", artistSlug, songSlug);
+            _logger.LogDebug(ex, "Audiomack song lookup failed ({ArtistSlug}/{SongSlug})", LogSanitizer.OneLine(artistSlug), LogSanitizer.OneLine(songSlug));
             return null;
         }
     }

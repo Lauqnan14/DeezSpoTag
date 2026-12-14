@@ -62,8 +62,8 @@ public static class AppleFairPlaySessionKey
             st[j] ^= last;
         }
 
-        // Stage 5: AES-128-ECB(K3, H16) ^ S3
-        var y = AppleFairPlayCrypto.AesEcbEncrypt(AppleFairPlayDFuncTables.K3, h16);
+        // Stage 5: single-block AES-128(K3, H16) ^ S3
+        var y = AppleFairPlayCrypto.AesSingleBlockEncrypt(AppleFairPlayDFuncTables.K3, h16);
         var dask = new byte[16];
         for (var i = 0; i < 16; i++)
         {

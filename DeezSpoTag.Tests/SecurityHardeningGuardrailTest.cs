@@ -52,6 +52,8 @@ public sealed class SecurityHardeningGuardrailTest
     [InlineData("DeezSpoTag.Web/Controllers/Api/AppleBrowseApiController.cs", "Apple browse preview unavailable for {Id}", "id")]
     [InlineData("DeezSpoTag.Web/Controllers/Api/AppleBrowseApiController.cs", "Apple Music browse request failed for {Path}", "path")]
     [InlineData("DeezSpoTag.Web/Controllers/Api/YouTubeBrowseApiController.cs", "YouTube non-music segments unavailable for {VideoId}", "id")]
+    [InlineData("DeezSpoTag.Web/Services/Audiomack/AudiomackApiClient.cs", "Audiomack song lookup failed ({ArtistSlug}/{SongSlug})", "artistSlug", "songSlug")]
+    [InlineData("DeezSpoTag.Web/Controllers/Api/AudiomackBrowseApiController.cs", "Audiomack hub {HubId} unavailable", "id")]
     public void SecurityFlaggedLogCall_SanitizesEachUntrustedArgument(string path, string message, params string[] arguments)
     {
         var source = File.ReadAllText(Path.Combine(ResolveSrcRoot(), path));

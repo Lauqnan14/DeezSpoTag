@@ -7,6 +7,10 @@ using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
 using DeezSpoTag.Core.Models.Qobuz;
+using DeezSpoTag.Web.Controllers.Api;
+using DeezSpoTag.Web.Services.Audiomack;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.Extensions.Caching.Memory;
 using DeezSpoTag.Services.Download.Identity;
 using DeezSpoTag.Services.Download.Shared.Models;
 using DeezSpoTag.Services.Metadata.Qobuz;
@@ -240,6 +244,71 @@ public sealed class LogForgingSanitizationTest
 
         var rendered = RenderedMessages(logger);
         Assert.Contains("Merge operation not found", rendered, StringComparison.Ordinal);
+    }
+
+    // ---- AudiomackApiClient.GetSongAsync (alerts #494-#495) ----
+
+    [Fact]
+    public async Task AudiomackSongLookupFailure_LogsSanitizedSlugs()
+    {
+        var logger = new RecordingLogger<AudiomackApiClient>();
+        var client = (AudiomackApiClient)RuntimeHelpers.GetUninitializedObject(typeof(AudiomackApiClient));
+        SetField(client, "_logger", logger);
+        // _credentialsProvider stays null: GetAsync faults immediately (NRE),
+        // which routes control into the logged catch arm without network I/O.
+
+        var song = await client.GetSongAsync(
+            "Legit Artist\r\n[ERR] forged artist line",
+            "Legit Song\n[ERR] forged song line",
+            CancellationToken.None);
+
+        Assert.Null(song);
+        AssertLogEntriesCannotForgeLines(logger.Messages, "Legit Artist");
+        Assert.Contains("Legit Song", RenderedMessages(logger), StringComparison.Ordinal);
+        Assert.Contains("Audiomack song lookup failed", RenderedMessages(logger), StringComparison.Ordinal);
+    }
+
+    // ---- AudiomackBrowseApiController.Hub (alert #493) ----
+    // The hub id is already restricted to digits by NumericIdRegex before
+    // the try block; the sanitizer at the log sink is defense in depth so
+    // the sink stays safe even if that validation ever changes.
+
+    [Fact]
+    public async Task AudiomackHubFailure_LogsSanitizedNumericHubId()
+    {
+        var logger = new RecordingLogger<AudiomackBrowseApiController>();
+        var failingClient = (AudiomackApiClient)RuntimeHelpers.GetUninitializedObject(typeof(AudiomackApiClient));
+        var controller = new AudiomackBrowseApiController(
+            failingClient,
+            CreateIsolatedSettingsService(),
+            new MemoryCache(new MemoryCacheOptions()),
+            null!,
+            logger);
+
+        var result = await controller.Hub("12345", null, CancellationToken.None);
+
+        var status = Assert.IsType<ObjectResult>(result);
+        Assert.Equal(502, status.StatusCode);
+        AssertLogEntriesCannotForgeLines(logger.Messages, "12345");
+        Assert.Contains("Audiomack hub 12345 unavailable", RenderedMessages(logger), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task AudiomackHubRejectsForgedHubIdBeforeLogging()
+    {
+        var logger = new RecordingLogger<AudiomackBrowseApiController>();
+        var failingClient = (AudiomackApiClient)RuntimeHelpers.GetUninitializedObject(typeof(AudiomackApiClient));
+        var controller = new AudiomackBrowseApiController(
+            failingClient,
+            CreateIsolatedSettingsService(),
+            new MemoryCache(new MemoryCacheOptions()),
+            null!,
+            logger);
+
+        var result = await controller.Hub("12345\r\n[ERR] forged hub line", null, CancellationToken.None);
+
+        Assert.IsType<BadRequestObjectResult>(result);
+        Assert.DoesNotContain(logger.Messages, message => message.Contains("forged", StringComparison.Ordinal));
     }
 
     private static DeezSpoTag.Services.Settings.DeezSpoTagSettingsService CreateIsolatedSettingsService()

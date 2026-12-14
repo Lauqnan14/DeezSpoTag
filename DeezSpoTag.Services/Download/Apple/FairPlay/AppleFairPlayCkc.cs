@@ -95,7 +95,7 @@ public static class AppleFairPlayCkc
         return slabs;
     }
 
-    /// <summary>Computes AES-128-ECB(SHA1(R1)[:16], antiReplaySeed).</summary>
+    /// <summary>Computes the single-block AES-128 encryption of <paramref name="antiReplaySeed"/> under SHA1(R1)[:16] required by the CKC format.</summary>
     public static byte[] CkcWrapKey(byte[] r1, byte[] antiReplaySeed)
     {
         if (antiReplaySeed is null || antiReplaySeed.Length != 16)
@@ -111,7 +111,7 @@ public static class AppleFairPlayCkc
         }
 
         var sum = SHA1.HashData(r1);
-        return AppleFairPlayCrypto.AesEcbEncrypt(sum[..16], antiReplaySeed);
+        return AppleFairPlayCrypto.AesSingleBlockEncrypt(sum[..16], antiReplaySeed);
     }
 
     /// <summary>
@@ -151,7 +151,7 @@ public static class AppleFairPlayCkc
         }
 
         var contentIv = encSlab.Value[0..16];
-        var contentKey = AppleFairPlayCrypto.AesEcbDecrypt(sk, encSlab.Value[16..32]);
+        var contentKey = AppleFairPlayCrypto.AesSingleBlockDecrypt(sk, encSlab.Value[16..32]);
         return new AppleFairPlayCkcKey(contentKey, contentIv, (byte[])r1.Clone(), slabs);
     }
 }

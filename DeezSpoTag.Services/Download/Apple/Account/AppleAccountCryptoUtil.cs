@@ -160,10 +160,10 @@ internal static class AppleAccountCryptoUtil
     }
 
     internal static byte[] AesBlockEncrypt(byte[] key, byte[] block)
-        => AppleFairPlayCrypto.AesEcbEncrypt(key, block);
+        => AppleFairPlayCrypto.AesSingleBlockEncrypt(key, block);
 
     internal static byte[] AesBlockDecrypt(byte[] key, byte[] block)
-        => AppleFairPlayCrypto.AesEcbDecrypt(key, block);
+        => AppleFairPlayCrypto.AesSingleBlockDecrypt(key, block);
 
     internal static byte ApplyLinear(ReadOnlySpan<byte> basis, byte value)
     {

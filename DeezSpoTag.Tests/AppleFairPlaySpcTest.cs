@@ -1,6 +1,7 @@
 using System;
 using System.Buffers.Binary;
 using System.Linq;
+using System.Reflection;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
@@ -104,11 +105,42 @@ public sealed class AppleFairPlaySpcTest
         Assert.Equal(wantIv, unwrapped.Iv);
     }
 
+    // The FairPlay helpers expose exactly one AES block: byte-identical to
+    // the protocol's raw block operation (FIPS-197 vector) and multi-block
+    // input is rejected instead of silently becoming ECB encryption.
+    [Fact]
+    public void SingleBlockAes_MatchesFips197VectorAndRejectsMultiBlockInput()
+    {
+        var cryptoType = typeof(AppleFairPlayCkc).Assembly.GetType(
+            "DeezSpoTag.Services.Download.Apple.FairPlay.AppleFairPlayCrypto")!;
+        var encrypt = cryptoType.GetMethod("AesSingleBlockEncrypt", BindingFlags.NonPublic | BindingFlags.Static)!;
+        var decrypt = cryptoType.GetMethod("AesSingleBlockDecrypt", BindingFlags.NonPublic | BindingFlags.Static)!;
+        var key = Convert.FromHexString("000102030405060708090a0b0c0d0e0f");
+        var plain = Convert.FromHexString("00112233445566778899aabbccddeeff");
+
+        var cipher = (byte[])encrypt.Invoke(null, new object[] { key, plain })!;
+        Assert.Equal("69c4e0d86a7b0430d8cdb78070b4c55a", Convert.ToHexString(cipher).ToLowerInvariant());
+        Assert.Equal(plain, (byte[])decrypt.Invoke(null, new object[] { key, cipher })!);
+
+        foreach (var method in new[] { encrypt, decrypt })
+        {
+            var multiBlock = Assert.Throws<TargetInvocationException>(
+                () => method.Invoke(null, new object[] { key, new byte[32] }));
+            Assert.IsType<ArgumentException>(multiBlock.InnerException);
+            var shortBlock = Assert.Throws<TargetInvocationException>(
+                () => method.Invoke(null, new object[] { key, new byte[15] }));
+            Assert.IsType<ArgumentException>(shortBlock.InnerException);
+        }
+    }
+
     // Mirrors upstream fairplay/ckc_test.go buildCKCForTest using .NET AES.
     private static byte[] BuildCkcForTest(
         byte[] r1, byte[] antiReplaySeed, byte[] sk, byte[] contentKey, byte[] contentIv, byte[] ivSeed)
     {
-        var encParcel = AesCrypt(sk, null, contentKey, CipherMode.ECB, encrypt: true);
+        // Upstream encrypts the single 16-byte content-key block with a raw
+        // AES block operation; CBC with a zero IV is byte-identical for one
+        // block (mirrors the production single-block helper's restriction).
+        var encParcel = AesCrypt(sk, new byte[16], contentKey, CipherMode.CBC, encrypt: true);
         var encCk = contentIv.Concat(encParcel).ToArray();
         var payload = CkcSlabBytes(AppleFairPlayCkc.TagR1Value, r1)
             .Concat(CkcSlabBytes(AppleFairPlayCkc.TagEncryptedCk, encCk))

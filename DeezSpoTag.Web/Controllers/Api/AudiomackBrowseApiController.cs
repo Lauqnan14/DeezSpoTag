@@ -197,7 +197,7 @@ public sealed class AudiomackBrowseApiController(
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            logger.LogWarning(ex, "Audiomack hub {HubId} unavailable", id);
+            logger.LogWarning(ex, "Audiomack hub {HubId} unavailable", LogSanitizer.OneLine(id));
             return StatusCode(502, new { success = false, error = "Audiomack hub is unavailable." });
         }
     }

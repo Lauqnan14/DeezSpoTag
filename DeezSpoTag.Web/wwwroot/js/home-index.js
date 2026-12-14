@@ -3641,6 +3641,25 @@ function resolveHomeTrendingSpotifyTrackUrl(item, itemSource, itemType) {
     return '';
 }
 
+function isAudiomackTrendingUrl(value) {
+    const text = String(value || '').trim();
+    if (!text) {
+        return false;
+    }
+    let parsed;
+    try {
+        parsed = new URL(text);
+    } catch {
+        return false;
+    }
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+        return false;
+    }
+    const hostname = (parsed.hostname || '').toLowerCase();
+    return (hostname === 'audiomack.com' || hostname.endsWith('.audiomack.com'))
+        && parsed.pathname.length > 1;
+}
+
 function buildHomeTrendingPlayAttributes(item, deezerTrackId, spotifyTrackUrl, previewUrl) {
     const deezerPlaybackContext = normalizeHomeDeezerPlaybackContext({
         streamTrackId: item.stream_track_id || item.streamTrackId || '',
@@ -3655,7 +3674,7 @@ function buildHomeTrendingPlayAttributes(item, deezerTrackId, spotifyTrackUrl, p
     }
     if (String(item.source || '').toLowerCase() === 'audiomack') {
         const audiomackUrl = String(item.url || item.externalUrl || '').trim();
-        if (audiomackUrl) {
+        if (audiomackUrl && isAudiomackTrendingUrl(audiomackUrl)) {
             playAttrs.push(`data-audiomack-url="${escapeHtml(audiomackUrl)}"`, 'data-audiomack-source="true"');
         }
     }
@@ -3771,7 +3790,7 @@ function renderHomeTrendingSongItem(item) {
     const deezerTrackId = resolveHomeTrendingDeezerTrackId(item, itemSource, itemType);
     const previewUrl = (item.preview_url || item.previewUrl || item.preview || '').toString().trim();
     const spotifyTrackUrl = resolveHomeTrendingSpotifyTrackUrl(item, itemSource, itemType);
-    const canPlay = Boolean(deezerTrackId || spotifyTrackUrl || previewUrl || (itemSource === 'ytmusic' && /^[A-Za-z0-9_-]{11}$/.test(String(item.id || item.videoId || ''))) || (itemSource === 'audiomack' && String(item.url || '').includes('audiomack.com/')));
+    const canPlay = Boolean(deezerTrackId || spotifyTrackUrl || previewUrl || (itemSource === 'ytmusic' && /^[A-Za-z0-9_-]{11}$/.test(String(item.id || item.videoId || ''))) || (itemSource === 'audiomack' && isAudiomackTrendingUrl(item.url)));
     const coverMarkup = cover
         ? `<img src="${escapeHtml(cover)}" alt="${altText}" loading="lazy" decoding="async" />`
         : '<div class="home-top-song-item__placeholder"></div>';
