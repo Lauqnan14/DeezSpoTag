@@ -584,6 +584,18 @@ public sealed class PublishingWorkflowGuardrailTest
     [InlineData("nested/cookies.txt", true)]
     [InlineData("nested/private.key", true)]
     [InlineData("nested/id_ed25519", true)]
+    [InlineData("mockups/genre-intelligence-normalization-review.html", true)]
+    [InlineData("DeezSpoTag.Web/genre-intelligence-mockup.html", true)]
+    [InlineData("DeezSpoTag.Web/wwwroot/css/autotag.css", false)]
+    [InlineData("README.md", false)]
+    [InlineData("nested/README.md", false)]
+    [InlineData("docs/notifications/openwa-user-guide.md", false)]
+    [InlineData("docs/notifications/2026-12-11-notification-repair-plan.md", true)]
+    [InlineData("docs/screenshots/desktop.png", true)]
+    [InlineData("Screenshots/desktop.png", true)]
+    [InlineData("nested/screenshots/capture.jpg", true)]
+    [InlineData("pages/capture.html", true)]
+    [InlineData("pages/capture.htm", true)]
     public async Task RequiredSourceIsTrackableAndTemporaryOrPrivateFilesStayIgnored(string path, bool ignored)
     {
         var result = await RunGitAsync("check-ignore", "--no-index", "--", path);

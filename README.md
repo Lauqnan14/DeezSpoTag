@@ -320,7 +320,8 @@ DeezSpoTag was informed by ideas, architecture patterns, and implementation appr
 - **boomplay-main** (MIT) by Okoya Usman.
 - **idonthavespotify** (MIT) by Juan Rodriguez Donado.
 - **apmyx** and contributors.
-- **lidify** (GPL-3.0) and contributors.
+- **Kima Hub** (GPL-3.0) and contributors.
+- **Mornye** and contributors.
 - **lrclib** (MIT) by tranxuanthang and contributors.
 - **OneTagger** (GPL-3.0) and contributors.
 - **MusicBrainz Picard** (GPL-2.0-or-later) by the MetaBrainz community.
@@ -336,6 +337,11 @@ DeezSpoTag was informed by ideas, architecture patterns, and implementation appr
 - **wrapper** by WorldObservationLog.
 - **Apple Music API / tooling references** including work by Myp3a and Sendy McSenderson.
 - **amcore-hiro-go** (AGPL-3.0) by SyngUp and contributors — FairPlay device identity/GUID derivation and content-key handling ported to C# under `DeezSpoTag.Services/Download/Apple/FairPlay/`; see `LICENSE.amcore-hiro-go.txt` in that directory for the upstream license text.
+- **Amazon Music API** (MIT) by NOT DELTA.
+- **scdl** (MIT) by imthaghost and contributors.
+- **SongMirror** (MIT) by Ahnaf An Nafee.
+- **soundcli** (MIT) by bairon.
+- **Crate** by TheOutdoorProgrammer and contributors.
 
 If any project listed above needs correction or more specific attribution, open an issue and it will be updated.
 
