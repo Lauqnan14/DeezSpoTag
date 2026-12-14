@@ -1,6 +1,5 @@
 using System;
 using System.IO;
-using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
 using DeezSpoTag.Web.Services;
@@ -12,58 +11,72 @@ using Xunit;
 
 namespace DeezSpoTag.Tests;
 
+/// <summary>
+/// Native in-process Apple sign-in service behavior (replaces the former
+/// shared-file wrapper control contract): no external wrapper is required,
+/// status derives from the persisted native session, and logout clears it.
+/// </summary>
 public sealed class AppleMusicWrapperSharedControlTest : IDisposable
 {
-    private readonly string _tempRoot = Path.Combine(Path.GetTempPath(), $"deezspotag-wrapper-test-{Guid.NewGuid():N}");
-    private readonly string? _previousMode = Environment.GetEnvironmentVariable("DEEZSPOTAG_APPLE_WRAPPER_CONTROL_MODE");
-    private readonly string? _previousDataDir = Environment.GetEnvironmentVariable("DEEZSPOTAG_APPLE_WRAPPER_SHARED_DATA_DIR");
-    private readonly string? _previousSessionDir = Environment.GetEnvironmentVariable("DEEZSPOTAG_APPLE_WRAPPER_SHARED_SESSION_DIR");
-    private readonly string? _previousHelper = Environment.GetEnvironmentVariable("DEEZSPOTAG_APPLE_WRAPPER_HELPER");
+    private readonly string _tempRoot = Path.Combine(Path.GetTempPath(), $"deezspotag-apple-native-test-{Guid.NewGuid():N}");
+    private readonly string? _previousDataDir = Environment.GetEnvironmentVariable("DEEZSPOTAG_DATA_DIR");
+    private readonly string? _previousConfigDir = Environment.GetEnvironmentVariable("DEEZSPOTAG_CONFIG_DIR");
+
+    public AppleMusicWrapperSharedControlTest()
+    {
+        Directory.CreateDirectory(_tempRoot);
+        Environment.SetEnvironmentVariable("DEEZSPOTAG_DATA_DIR", _tempRoot);
+        Environment.SetEnvironmentVariable("DEEZSPOTAG_CONFIG_DIR", _tempRoot);
+    }
+
+    private AppleMusicWrapperService CreateService() => new(
+        new TestWebHostEnvironment(),
+        platformAuthService: null!,
+        settingsService: null!,
+        httpClientFactory: null!,
+        NullLogger<AppleMusicWrapperService>.Instance);
 
     [Fact]
-    public async Task StartExternalWrapperLoginAsync_SharedModeQueuesLoginWithoutDockerHelper()
+    public void Native_service_reports_missing_without_session_and_no_external_mode()
     {
-        var dataDir = Path.Combine(_tempRoot, "data");
-        var sessionDir = Path.Combine(_tempRoot, "session");
-        Directory.CreateDirectory(dataDir);
-        Directory.CreateDirectory(sessionDir);
+        var service = CreateService();
+        var status = service.GetStatus();
+        Assert.False(status.WrapperReady);
+        Assert.Equal("missing", status.Status);
+        Assert.False(AppleMusicWrapperService.IsExternalModeEnabled());
+    }
 
-        Environment.SetEnvironmentVariable("DEEZSPOTAG_APPLE_WRAPPER_CONTROL_MODE", "shared");
-        Environment.SetEnvironmentVariable("DEEZSPOTAG_APPLE_WRAPPER_SHARED_DATA_DIR", dataDir);
-        Environment.SetEnvironmentVariable("DEEZSPOTAG_APPLE_WRAPPER_SHARED_SESSION_DIR", sessionDir);
-        Environment.SetEnvironmentVariable("DEEZSPOTAG_APPLE_WRAPPER_HELPER", "/does/not/exist/apple-wrapperctl.sh");
+    [Fact]
+    public async Task Logout_clears_persisted_native_session()
+    {
+        var accountDir = Path.Combine(_tempRoot, "apple-music", "account");
+        Directory.CreateDirectory(accountDir);
+        File.WriteAllText(Path.Combine(accountDir, "device.json"), "{}");
+        var sessionPath = Path.Combine(accountDir, "session.json");
+        await File.WriteAllTextAsync(sessionPath, "{}");
 
-        var service = new AppleMusicWrapperService(
-            new TestWebHostEnvironment(),
-            platformAuthService: null!,
-            NullLogger<AppleMusicWrapperService>.Instance);
+        var service = CreateService();
+        Assert.True(service.GetStatus().WrapperReady);
 
-        var method = typeof(AppleMusicWrapperService).GetMethod(
-            "StartExternalWrapperLoginAsync",
-            BindingFlags.Instance | BindingFlags.NonPublic);
-        Assert.NotNull(method);
+        var result = await service.LogoutExternalWrapperSessionAsync(CancellationToken.None);
+        Assert.True(result.Success);
+        Assert.False(File.Exists(sessionPath));
+        Assert.False(service.GetStatus().WrapperReady);
+    }
 
-        var task = (Task)method!.Invoke(service, new object[] { "user@example.com", "password", CancellationToken.None })!;
-        await task;
-
-        var result = task.GetType().GetProperty("Result")!.GetValue(task)!;
-        Assert.True((bool)result.GetType().GetField("Item1")!.GetValue(result)!);
-        Assert.Null((string?)result.GetType().GetField("Item2")!.GetValue(result));
-
-        var loginFile = Path.Combine(dataDir, "wrapper-login.txt");
-        Assert.True(File.Exists(loginFile));
-        var payload = await File.ReadAllTextAsync(loginFile);
-        Assert.Contains("email_b64=", payload, StringComparison.Ordinal);
-        Assert.Contains("password_b64=", payload, StringComparison.Ordinal);
+    [Fact]
+    public async Task Submit_two_factor_without_pending_login_reports_unavailable()
+    {
+        var service = CreateService();
+        var status = await service.SubmitTwoFactorAsync("123456", CancellationToken.None);
+        Assert.Equal("failed", status.Status);
+        Assert.False(status.WrapperReady);
     }
 
     public void Dispose()
     {
-        Environment.SetEnvironmentVariable("DEEZSPOTAG_APPLE_WRAPPER_CONTROL_MODE", _previousMode);
-        Environment.SetEnvironmentVariable("DEEZSPOTAG_APPLE_WRAPPER_SHARED_DATA_DIR", _previousDataDir);
-        Environment.SetEnvironmentVariable("DEEZSPOTAG_APPLE_WRAPPER_SHARED_SESSION_DIR", _previousSessionDir);
-        Environment.SetEnvironmentVariable("DEEZSPOTAG_APPLE_WRAPPER_HELPER", _previousHelper);
-
+        Environment.SetEnvironmentVariable("DEEZSPOTAG_DATA_DIR", _previousDataDir);
+        Environment.SetEnvironmentVariable("DEEZSPOTAG_CONFIG_DIR", _previousConfigDir);
         if (Directory.Exists(_tempRoot))
         {
             Directory.Delete(_tempRoot, recursive: true);

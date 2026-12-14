@@ -22,16 +22,6 @@ on:
         options:
           - yes
           - no
-      publish_apple_wrapper:
-        description: "Publish the Apple Wrapper image"
-        required: true
-        default: auto
-        type: choice
-        options:
-          - auto
-          - yes
-          - no
-
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
 
@@ -100,7 +90,6 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       app_changed: ${{ steps.scope.outputs.app_changed }}
-      apple_wrapper_changed: ${{ steps.scope.outputs.apple_wrapper_changed }}
       selected_images: ${{ steps.scope.outputs.selected_images }}
     steps:
       - name: Checkout
@@ -114,14 +103,10 @@ jobs:
         run: |
           set -euo pipefail
           app_changed="true"
-          apple_wrapper_changed="false"
 
           if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
             if [[ "${{ github.event.inputs.publish_main_app }}" == "no" ]]; then
               app_changed="false"
-            fi
-            if [[ "${{ github.event.inputs.publish_apple_wrapper }}" == "yes" ]]; then
-              apple_wrapper_changed="true"
             fi
           elif [[ "${GITHUB_EVENT_NAME}" == "push" ]]; then
             base="${{ github.event.before }}"
@@ -133,10 +118,6 @@ jobs:
             app_changed="false"
             while IFS= read -r changed_file; do
               [[ -z "$changed_file" ]] && continue
-              if [[ "$changed_file" == Tools/AppleMusicWrapper/* ]]; then
-                apple_wrapper_changed="true"
-                continue
-              fi
               if [[ "$changed_file" == .github/* ]]; then
                 continue
               fi
@@ -145,29 +126,13 @@ jobs:
           fi
 
           echo "app_changed=${app_changed}" >> "$GITHUB_OUTPUT"
-          echo "apple_wrapper_changed=${apple_wrapper_changed}" >> "$GITHUB_OUTPUT"
           echo "app_changed=${app_changed}"
-          echo "apple_wrapper_changed=${apple_wrapper_changed}"
 
           # Mirror the publish job's image_scope decision so the release notes can
           # require exactly the digest artifacts of the images selected to publish.
           selected=()
           if [[ "$app_changed" == "true" ]]; then
             selected+=("deezspotag")
-          fi
-          wrapper_publish="false"
-          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
-            wrapper_requested="${{ github.event.inputs.publish_apple_wrapper }}"
-            if [[ "$wrapper_requested" == "yes" ]]; then
-              wrapper_publish="true"
-            elif [[ "$wrapper_requested" == "auto" && "$apple_wrapper_changed" == "true" ]]; then
-              wrapper_publish="true"
-            fi
-          elif [[ "$apple_wrapper_changed" == "true" ]]; then
-            wrapper_publish="true"
-          fi
-          if [[ "$wrapper_publish" == "true" ]]; then
-            selected+=("deezspotag-apple-wrapper")
           fi
 
           selected_csv=""
@@ -233,9 +198,6 @@ jobs:
           - image_name: deezspotag
             dockerfile: Dockerfile
             platforms: linux/amd64
-          - image_name: deezspotag-apple-wrapper
-            dockerfile: Tools/AppleMusicWrapper/Dockerfile
-            platforms: linux/amd64
 
     steps:
       - name: Checkout
@@ -267,28 +229,6 @@ jobs:
           set -euo pipefail
           publish="${{ needs.change-scope.outputs.app_changed }}"
           reason="main app image"
-          if [[ "${{ matrix.image_name }}" == "deezspotag-apple-wrapper" ]]; then
-            requested="auto"
-            if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
-              requested="${{ github.event.inputs.publish_apple_wrapper }}"
-            fi
-
-            if [[ "$requested" == "yes" ]]; then
-              publish="true"
-              reason="manual wrapper publish requested"
-            elif [[ "$requested" == "no" ]]; then
-              publish="false"
-              reason="manual wrapper publish disabled"
-            else
-              if [[ "${{ needs.change-scope.outputs.apple_wrapper_changed }}" == "true" ]]; then
-                publish="true"
-                reason="Apple Wrapper files changed"
-              else
-                publish="false"
-                reason="Apple Wrapper files unchanged"
-              fi
-            fi
-          fi
           echo "publish=${publish}" >> "$GITHUB_OUTPUT"
           echo "reason=${reason}" >> "$GITHUB_OUTPUT"
           echo "${{ matrix.image_name }} publish=${publish}: ${reason}"
@@ -324,13 +264,6 @@ jobs:
         run: |
           set -euo pipefail
           image_version="${{ steps.version.outputs.app_version }}"
-          if [[ "${{ matrix.image_name }}" == "deezspotag-apple-wrapper" ]]; then
-            image_version="$(tr -d '[:space:]' < Tools/AppleMusicWrapper/VERSION)"
-            if [[ ! "$image_version" =~ ^[0-9]+[.][0-9]+[.][0-9]+$ ]]; then
-              echo "Invalid Apple Wrapper version: ${image_version}" >&2
-              exit 1
-            fi
-          fi
 
           if [[ "${{ needs.release-context.outputs.channel }}" == "stable" ]]; then
             image_release_tag="v${image_version}"
@@ -449,37 +382,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          owner="$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')"
-          wrapper_tag="prerelease"
-          if [[ "${{ needs.release-context.outputs.channel }}" == "stable" ]]; then
-            wrapper_tag="latest"
-          fi
           chmod +x scripts/docker-parity-smoke.sh
           PARITY_TEST_PLATFORM=linux/amd64 \
           PARITY_EXPECTED_BUILD_VERSION=${{ steps.version.outputs.app_release_tag }} \
-          PARITY_APPLE_WRAPPER_IMAGE=ghcr.io/${owner}/deezspotag-apple-wrapper:${wrapper_tag} \
             ./scripts/docker-parity-smoke.sh deezspotag-audit:${{ steps.commit.outputs.full_sha }}
-
-      - name: Build wrapper audit image
-        if: matrix.image_name == 'deezspotag-apple-wrapper' && steps.image_scope.outputs.publish == 'true'
-        shell: bash
-        run: |
-          set -euo pipefail
-          docker buildx build \
-            --platform linux/amd64 \
-            --load \
-            -f Tools/AppleMusicWrapper/Dockerfile \
-            -t deezspotag-apple-wrapper-audit:${{ steps.commit.outputs.full_sha }} \
-            .
-
-      - name: Run wrapper runtime contract audit
-        if: matrix.image_name == 'deezspotag-apple-wrapper' && steps.image_scope.outputs.publish == 'true'
-        shell: bash
-        run: |
-          set -euo pipefail
-          chmod +x scripts/apple-wrapper-runtime-smoke.sh
-          PARITY_TEST_PLATFORM=linux/amd64 \
-            ./scripts/apple-wrapper-runtime-smoke.sh deezspotag-apple-wrapper-audit:${{ steps.commit.outputs.full_sha }}
 
       - name: Compute image reference
         if: steps.image_scope.outputs.publish == 'true'
@@ -511,25 +417,6 @@ jobs:
             org.opencontainers.image.vendor=${{ github.repository_owner }}
             org.opencontainers.image.version=${{ steps.image_version.outputs.image_release_tag }}
             org.opencontainers.image.channel=${{ needs.release-context.outputs.channel }}
-
-      - name: Build and push
-        if: matrix.image_name == 'deezspotag-apple-wrapper' && steps.image_scope.outputs.publish == 'true'
-        id: push_wrapper
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          file: ${{ matrix.dockerfile }}
-          push: true
-          pull: true
-          network: host
-          platforms: ${{ matrix.platforms }}
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          build-args: |
-            DEEZSPOTAG_BUILD_VERSION=${{ steps.version.outputs.app_release_tag }}
-            DEEZSPOTAG_FETCH_MODELS_DURING_BUILD=0
-          cache-from: type=gha,scope=${{ matrix.image_name }}
-          cache-to: type=gha,mode=max,scope=${{ matrix.image_name }}
 
       - name: Push parity-tested app image
         if: matrix.image_name == 'deezspotag' && steps.image_scope.outputs.publish == 'true'
@@ -570,14 +457,8 @@ jobs:
           fi
           docker image rm "$ref" >/dev/null 2>&1 || true
           docker pull --platform linux/amd64 "$ref"
-          owner="$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')"
-          wrapper_tag="prerelease"
-          if [[ "${{ needs.release-context.outputs.channel }}" == "stable" ]]; then
-            wrapper_tag="latest"
-          fi
           PARITY_TEST_PLATFORM=linux/amd64 \
           PARITY_EXPECTED_BUILD_VERSION=${{ steps.version.outputs.app_release_tag }} \
-          PARITY_APPLE_WRAPPER_IMAGE=ghcr.io/${owner}/deezspotag-apple-wrapper:${wrapper_tag} \
             ./scripts/docker-parity-smoke.sh "$ref"
 
       - name: Verify published manifest platforms
@@ -597,30 +478,13 @@ jobs:
             echo "Verified published platform $actual_platform: $ref"
           done
 
-      - name: Run wrapper runtime contract audit (published)
-        if: matrix.image_name == 'deezspotag-apple-wrapper' && steps.image_scope.outputs.publish == 'true'
-        shell: bash
-        run: |
-          set -euo pipefail
-          ref="${{ steps.vars.outputs.image }}:${{ steps.commit.outputs.full_sha }}"
-          IFS=',' read -ra expected_platforms <<< "${{ matrix.platforms }}"
-          for platform in "${expected_platforms[@]}"; do
-            docker pull --platform "$platform" "$ref"
-            PARITY_TEST_PLATFORM="$platform" \
-              ./scripts/apple-wrapper-runtime-smoke.sh "$ref"
-          done
-
       - name: Write container digest reference
         if: steps.image_scope.outputs.publish == 'true'
         shell: bash
         run: |
           set -euo pipefail
           owner="$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')"
-          if [[ "${{ matrix.image_name }}" == 'deezspotag' ]]; then
-            digest="${{ steps.push_tested_app.outputs.tested_digest }}"
-          else
-            digest="${{ steps.push_wrapper.outputs.digest }}"
-          fi
+          digest="${{ steps.push_tested_app.outputs.tested_digest }}"
           if [[ -z "$digest" || ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
             echo "Missing or malformed published digest for ${{ matrix.image_name }}: $digest" >&2
             exit 1

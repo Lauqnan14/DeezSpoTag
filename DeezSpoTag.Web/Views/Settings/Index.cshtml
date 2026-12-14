@@ -1696,21 +1696,9 @@ html {
                 </div>
                 <div class="checkbox-group">
                     <div class="checkbox-item"><input type="checkbox" id="getM3u8FromDevice" checked>
-                    <label for="getM3u8FromDevice">Get M3U8 from device</label></div>
+                    <label for="getM3u8FromDevice">Use signed-in Apple account for enhanced manifests</label></div>
                 </div>
-                <div class="warning-text">Enable if your wrapper/device must fetch manifests; disable only if direct manifests work for your setup.</div>
-                <div class="form-row">
-                    <div class="form-group">
-                        <label for="appleDecryptM3u8Port">Decrypt M3U8 port</label>
-                        <input type="text" id="appleDecryptM3u8Port" placeholder="127.0.0.1:10020">
-                        <div class="warning-text">Local port used to decrypt HLS streams when wrapper mode is enabled.</div>
-                    </div>
-                    <div class="form-group">
-                        <label for="appleGetM3u8Port">Get M3U8 port</label>
-                        <input type="text" id="appleGetM3u8Port" placeholder="127.0.0.1:20020">
-                        <div class="warning-text">Local port used to fetch manifests via wrapper mode.</div>
-                    </div>
-                </div>
+                <div class="warning-text">When enabled, manifest resolution and FairPlay decryption use your signed-in Apple Music account in-process; no external wrapper is required.</div>
             </div>
         </div>
         <div class="settings-section" id="recommendations-settings">
@@ -5263,8 +5251,6 @@ function loadSettings(settings) {
     setFieldValue('appleAlacMax', apple.alacMax ?? 192000);
     setFieldValue('appleAtmosMax', apple.atmosMax ?? 2768);
     setFieldValue('authorizationToken', apple.authorizationToken || settings.authorizationToken || '');
-    setFieldValue('appleDecryptM3u8Port', apple.decryptM3u8Port || '127.0.0.1:10020');
-    setFieldValue('appleGetM3u8Port', apple.getM3u8Port || '127.0.0.1:20020');
     setCheckboxValue('artworkFallbackEnabled', settings.artworkFallbackEnabled !== false);
     setFieldValue('artworkFallbackOrder', settings.artworkFallbackOrder || 'apple,deezer,spotify');
     setCheckboxValue('artistArtworkFallbackEnabled', settings.artistArtworkFallbackEnabled !== false);
@@ -5662,8 +5648,8 @@ function collectFormData() {
             alacMax: getNumber('appleAlacMax', baseApple.alacMax ?? 192000),
             atmosMax: getNumber('appleAtmosMax', baseApple.atmosMax ?? 2768),
             authorizationToken: getValue('authorizationToken', baseApple.authorizationToken || ''),
-            decryptM3u8Port: getValue('appleDecryptM3u8Port', baseApple.decryptM3u8Port || '127.0.0.1:10020'),
-            getM3u8Port: getValue('appleGetM3u8Port', baseApple.getM3u8Port || '127.0.0.1:20020'),
+            decryptM3u8Port: baseApple.decryptM3u8Port || '',
+            getM3u8Port: baseApple.getM3u8Port || '',
             getM3u8FromDevice: getChecked('getM3u8FromDevice', baseApple.getM3u8FromDevice ?? true),
         },
         authorizationToken: getValue('authorizationToken'),

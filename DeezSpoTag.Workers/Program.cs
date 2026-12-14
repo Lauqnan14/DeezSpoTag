@@ -103,7 +103,6 @@ builder.Services.AddSingleton<DeezSpoTag.Services.Download.Apple.AppleHlsDownloa
 builder.Services.AddSingleton<DeezSpoTag.Services.Download.Apple.AppleExternalToolRunner>();
 builder.Services.AddSingleton<DeezSpoTag.Services.Download.Apple.AppleWidevineCdm>();
 builder.Services.AddSingleton<DeezSpoTag.Services.Download.Apple.AppleWidevineLicenseClient>();
-builder.Services.AddSingleton<DeezSpoTag.Services.Download.Apple.AppleWrapperDecryptor>();
 builder.Services.AddSingleton<DeezSpoTag.Services.Download.Apple.AppleEngineProcessor>();
 
 var host = builder.Build();

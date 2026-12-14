@@ -57,15 +57,8 @@ start_app_container() {
     -e DEEZSPOTAG_BOOTSTRAP_USER="${PARITY_USER}" \
     -e DEEZSPOTAG_BOOTSTRAP_PASS="${PARITY_PASSWORD}" \
     -e LoginConfiguration__RequirePasswordChange=false \
-    -e DEEZSPOTAG_APPLE_WRAPPER_MODE=external \
-    -e DEEZSPOTAG_APPLE_WRAPPER_CONTROL_MODE=shared \
-    -e DEEZSPOTAG_APPLE_WRAPPER_HOST=127.0.0.1 \
-    -e DEEZSPOTAG_APPLE_WRAPPER_SHARED_DATA_DIR=/apple-wrapper/data \
-    -e DEEZSPOTAG_APPLE_WRAPPER_SHARED_SESSION_DIR=/apple-wrapper/session \
     -v "${HOST_DATA_DIR}:/data" \
     -v "${HOST_DOWNLOADS_DIR}:/downloads" \
-    -v "${HOST_WRAPPER_DATA_DIR}:/apple-wrapper/data" \
-    -v "${HOST_WRAPPER_SESSION_DIR}:/apple-wrapper/session" \
     "${IMAGE}" >/dev/null
 }
 
@@ -210,14 +203,10 @@ print("persistent vibe worker responses=", len(responses))
 PY
 test -f /app/Tools/vibe_analyzer.py
 test -d /app/Tools/models
-test -x /app/Tools/AppleMusicWrapper/runv2/apple-wrapper-runv2
 '
 
+if [ -n "${APPLE_WRAPPER_IMAGE}" ]; then
 echo "[2/6] Checking wrapper image runtime contract..."
-if [ -z "${APPLE_WRAPPER_IMAGE}" ]; then
-  echo "PARITY_APPLE_WRAPPER_IMAGE is required for parity smoke tests." >&2
-  exit 1
-fi
 docker_run --rm --entrypoint /bin/sh "${APPLE_WRAPPER_IMAGE}" -c '
 set -e
 test -x /opt/apple-wrapper/wrapper
@@ -240,6 +229,9 @@ if ! docker ps --format '{{.Names}}' | grep -Fxq "${WRAPPER_CONTAINER_NAME}"; th
   echo "Wrapper parity smoke failed. Last wrapper logs:" >&2
   docker logs "${WRAPPER_CONTAINER_NAME}" || true
   exit 1
+fi
+else
+  echo "Skipping wrapper parity checks (no wrapper image supplied)."
 fi
 
 echo "[4/7] Initializing the application database..."

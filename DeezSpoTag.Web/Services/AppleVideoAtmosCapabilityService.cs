@@ -1,4 +1,5 @@
 using DeezSpoTag.Services.Download.Apple;
+using DeezSpoTag.Services.Download.Apple.Account;
 using DeezSpoTag.Services.Apple;
 using DeezSpoTag.Services.Settings;
 using DeezSpoTag.Services.Download.Fallback;
@@ -218,7 +219,7 @@ public sealed class AppleVideoAtmosCapabilityService : IAppleAtmosCapabilityReso
 
             if (string.IsNullOrWhiteSpace(playlistUrl))
             {
-                playlistUrl = await TryGetDeviceEnhancedHlsAsync(getM3u8Port, appleId, cancellationToken);
+                playlistUrl = await TryGetDeviceEnhancedHlsAsync(appleId, cancellationToken);
             }
 
             if (string.IsNullOrWhiteSpace(playlistUrl))
@@ -442,62 +443,61 @@ public sealed class AppleVideoAtmosCapabilityService : IAppleAtmosCapabilityReso
             return (authorizationToken, mediaUserToken, getM3u8Port);
         }
 
-        var wrapperTokens = await TryReadWrapperTokensAsync(getM3u8Port, cancellationToken);
-        if (!string.IsNullOrWhiteSpace(wrapperTokens.AuthorizationToken))
+        var nativeTokens = await TryReadNativeTokensAsync(cancellationToken);
+        if (!string.IsNullOrWhiteSpace(nativeTokens.AuthorizationToken))
         {
-            authorizationToken = wrapperTokens.AuthorizationToken;
+            authorizationToken = nativeTokens.AuthorizationToken;
         }
 
-        if (!string.IsNullOrWhiteSpace(wrapperTokens.MediaUserToken))
+        if (!string.IsNullOrWhiteSpace(nativeTokens.MediaUserToken))
         {
-            mediaUserToken = wrapperTokens.MediaUserToken;
+            mediaUserToken = nativeTokens.MediaUserToken;
         }
 
         return (authorizationToken, mediaUserToken, getM3u8Port);
     }
 
-    private async Task<(string AuthorizationToken, string MediaUserToken)> TryReadWrapperTokensAsync(
-        string getM3u8Port,
+    private async Task<(string AuthorizationToken, string MediaUserToken)> TryReadNativeTokensAsync(
         CancellationToken cancellationToken)
     {
-        if (string.IsNullOrWhiteSpace(getM3u8Port))
+        var client = AppleNativeAccountSessionLoader.GetOrCreateClient(
+            _httpClientFactory.CreateClient("AppleNativeAccount"));
+        if (client is null)
         {
             return (string.Empty, string.Empty);
         }
-
-        var parsedEndpoint = TryParseHostAndPort(getM3u8Port, 20020);
-        var host = parsedEndpoint?.Host ?? "127.0.0.1";
 
         try
         {
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             timeoutCts.CancelAfter(TimeSpan.FromSeconds(2));
 
-            var client = _httpClientFactory.CreateClient();
-            var wrapperUri = new UriBuilder(Uri.UriSchemeHttp, host, 30020).Uri;
-            using var response = await client.GetAsync(wrapperUri, timeoutCts.Token);
-            if (!response.IsSuccessStatusCode)
+            var mediaUserToken = string.Empty;
+            try
             {
-                return (string.Empty, string.Empty);
+                var mediaToken = await client.MediaUserTokenAsync(forceRefresh: false, timeoutCts.Token);
+                mediaUserToken = mediaToken.Token?.Trim() ?? string.Empty;
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                _logger.LogDebug(ex, "Apple Atmos probe native media token lookup failed.");
             }
 
-            await using var stream = await response.Content.ReadAsStreamAsync(timeoutCts.Token);
-            using var doc = await JsonDocument.ParseAsync(stream, cancellationToken: timeoutCts.Token);
-            var root = doc.RootElement;
-
-            var authorizationToken = ReadWrapperToken(root, "dev_token");
-            var mediaUserToken = ReadWrapperToken(root, "music_token");
-            if (string.IsNullOrWhiteSpace(mediaUserToken))
+            var authorizationToken = string.Empty;
+            try
             {
-                mediaUserToken = ReadWrapperToken(root, "music_user_token");
+                authorizationToken = (await client.DeveloperTokenAsync(timeoutCts.Token))?.Trim() ?? string.Empty;
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                _logger.LogDebug(ex, "Apple Atmos probe native dev token lookup failed.");
             }
 
             if ((!string.IsNullOrWhiteSpace(authorizationToken) || !string.IsNullOrWhiteSpace(mediaUserToken))
                 && _logger.IsEnabled(LogLevel.Debug))
             {
                 _logger.LogDebug(
-                    "Apple Atmos probe using wrapper tokens from {Host}:30020 (auth={HasAuth}, music={HasMusic}).",
-                    host,
+                    "Apple Atmos probe using native account tokens (auth={HasAuth}, music={HasMusic}).",
                     !string.IsNullOrWhiteSpace(authorizationToken),
                     !string.IsNullOrWhiteSpace(mediaUserToken));
             }
@@ -512,59 +512,35 @@ public sealed class AppleVideoAtmosCapabilityService : IAppleAtmosCapabilityReso
         {
             if (_logger.IsEnabled(LogLevel.Debug))
             {
-                _logger.LogDebug(ex, "Apple Atmos probe wrapper token read failed for host {Host}.", host);
+                _logger.LogDebug(ex, "Apple Atmos probe native token read failed.");
             }
+
             return (string.Empty, string.Empty);
         }
     }
 
-    private static string ReadWrapperToken(JsonElement root, string propertyName)
-    {
-        if (!root.TryGetProperty(propertyName, out var value) || value.ValueKind != JsonValueKind.String)
-        {
-            return string.Empty;
-        }
-
-        return value.GetString()?.Trim() ?? string.Empty;
-    }
-
-    private static async Task<string?> TryGetDeviceEnhancedHlsAsync(
-        string hostAndPort,
+    private async Task<string?> TryGetDeviceEnhancedHlsAsync(
         string appleId,
         CancellationToken cancellationToken)
     {
-        if (string.IsNullOrWhiteSpace(hostAndPort) || string.IsNullOrWhiteSpace(appleId))
+        if (string.IsNullOrWhiteSpace(appleId))
         {
             return null;
         }
 
-        var parsedEndpoint = TryParseHostAndPort(hostAndPort, 20020);
-        if (parsedEndpoint == null)
+        var client = AppleNativeAccountSessionLoader.GetOrCreateClient(
+            _httpClientFactory.CreateClient("AppleNativeAccount"));
+        if (client is null)
         {
             return null;
         }
 
         try
         {
-            using var client = new System.Net.Sockets.TcpClient();
-            using var connectCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            connectCts.CancelAfter(TimeSpan.FromSeconds(3));
-            await client.ConnectAsync(parsedEndpoint.Value.Host, parsedEndpoint.Value.Port, connectCts.Token);
-
-            await using var stream = client.GetStream();
-            var idBytes = Encoding.UTF8.GetBytes(appleId);
-            if (idBytes.Length > byte.MaxValue)
-            {
-                return null;
-            }
-
-            ReadOnlyMemory<byte> idLengthPrefix = new byte[] { (byte)idBytes.Length };
-            await stream.WriteAsync(idLengthPrefix, cancellationToken);
-            await stream.WriteAsync((ReadOnlyMemory<byte>)idBytes, cancellationToken);
-
-            using var reader = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true, bufferSize: 1024, leaveOpen: true);
-            var line = await reader.ReadLineAsync(CancellationToken.None);
-            return string.IsNullOrWhiteSpace(line) ? null : line.Trim();
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeoutCts.CancelAfter(TimeSpan.FromSeconds(3));
+            var dispatch = await client.DispatchAsync(appleId, timeoutCts.Token);
+            return string.IsNullOrWhiteSpace(dispatch.MasterUrl) ? null : dispatch.MasterUrl.Trim();
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
@@ -572,48 +548,13 @@ public sealed class AppleVideoAtmosCapabilityService : IAppleAtmosCapabilityReso
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            return null;
-        }
-    }
-
-    private static (string Host, int Port)? TryParseHostAndPort(string input, int defaultPort)
-    {
-        if (string.IsNullOrWhiteSpace(input))
-        {
-            return null;
-        }
-
-        var value = input.Trim();
-
-        if (value.Contains("://", StringComparison.Ordinal))
-        {
-            if (Uri.TryCreate(value, UriKind.Absolute, out var uri) && !string.IsNullOrWhiteSpace(uri.Host))
+            if (_logger.IsEnabled(LogLevel.Debug))
             {
-                var uriPort = uri.Port > 0 ? uri.Port : defaultPort;
-                return (uri.Host, uriPort);
+                _logger.LogDebug(ex, "Apple Atmos probe native dispatch failed for {AppleId}", DeezSpoTag.Core.Security.LogSanitizer.OneLine(appleId));
             }
 
             return null;
         }
-
-        if (Uri.TryCreate($"tcp://{value}", UriKind.Absolute, out var tcpUri) && !string.IsNullOrWhiteSpace(tcpUri.Host))
-        {
-            var tcpPort = tcpUri.Port > 0 ? tcpUri.Port : defaultPort;
-            return (tcpUri.Host, tcpPort);
-        }
-
-        var split = value.Split(':', 2, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-        if (split.Length == 2 && int.TryParse(split[1], out var explicitPort) && !string.IsNullOrWhiteSpace(split[0]))
-        {
-            return (split[0], explicitPort);
-        }
-
-        if (!string.IsNullOrWhiteSpace(value))
-        {
-            return (value, defaultPort);
-        }
-
-        return null;
     }
 
     private static string BuildCapabilityCacheKey(string appleId)

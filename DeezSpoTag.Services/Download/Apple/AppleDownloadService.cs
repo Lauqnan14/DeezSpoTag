@@ -3,6 +3,7 @@ using System.Text.Json;
 using System.Threading;
 using DeezSpoTag.Core.Models.Settings;
 using DeezSpoTag.Services.Apple;
+using DeezSpoTag.Services.Download.Apple.Account;
 using DeezSpoTag.Services.Download.Shared.Utils;
 using DeezSpoTag.Services.Download.Utils;
 using DeezSpoTag.Services.Settings;
@@ -16,11 +17,8 @@ public sealed class AppleDownloadService : IAppleDownloadService
 {
     private static readonly TimeSpan RegexTimeout = TimeSpan.FromMilliseconds(250);
     private static readonly TimeSpan DeviceM3u8Timeout = TimeSpan.FromSeconds(12);
-    private static readonly HttpClient WrapperAccountClient = new()
-    {
-        Timeout = TimeSpan.FromSeconds(2)
-    };
     private int _widevineParityLogged;
+    private AppleNativeAccountClient? _nativeClient;
     private readonly AppleMusicCatalogService _catalogService;
     private readonly DeezSpoTagSettingsService _settingsService;
     private readonly IHttpClientFactory _httpClientFactory;
@@ -28,7 +26,6 @@ public sealed class AppleDownloadService : IAppleDownloadService
     private readonly AppleHlsDownloader _hlsDownloader;
     private readonly AppleExternalToolRunner _toolRunner;
     private readonly AppleWidevineLicenseClient _licenseClient;
-    private readonly AppleWrapperDecryptor _wrapperDecryptor;
     private readonly ILogger<AppleDownloadService> _logger;
     private readonly IMemoryCache _cache;
     private const string DefaultLanguage = "en-US";
@@ -91,7 +88,6 @@ public sealed class AppleDownloadService : IAppleDownloadService
         _hlsDownloader = serviceProvider.GetRequiredService<AppleHlsDownloader>();
         _toolRunner = serviceProvider.GetRequiredService<AppleExternalToolRunner>();
         _licenseClient = serviceProvider.GetRequiredService<AppleWidevineLicenseClient>();
-        _wrapperDecryptor = serviceProvider.GetRequiredService<AppleWrapperDecryptor>();
         _logger = logger;
         _cache = serviceProvider.GetRequiredService<IMemoryCache>();
     }
@@ -104,7 +100,7 @@ public sealed class AppleDownloadService : IAppleDownloadService
             return AppleDownloadResult.Fail("Apple download missing source URL.");
         }
 
-        await TryHydrateTokensFromWrapperAsync(request, cancellationToken);
+        await TryHydrateTokensFromNativeAccountAsync(request, cancellationToken);
 
         var isVideo = AppleVideoClassifier.IsVideo(sourceUrl, explicitFlag: request.IsVideo);
         if (isVideo)
@@ -167,10 +163,10 @@ public sealed class AppleDownloadService : IAppleDownloadService
         var streamGroup = variantSelection.Value.StreamGroup;
         await ReportSelectedVariantAsync(request, variant.Uri, streamGroup);
 
-        var wrapperResult = await TryRunWrapperDecryptAsync(request, appleId, variant, cancellationToken);
-        if (wrapperResult != null)
+        var nativeResult = await TryRunNativeFairPlayDecryptAsync(request, appleId, variant, cancellationToken);
+        if (nativeResult != null)
         {
-            return wrapperResult;
+            return nativeResult;
         }
 
         var drmInfo = await ResolveDrmInfoForVariantAsync(variant.Uri, appleId, request, cancellationToken);
@@ -381,15 +377,31 @@ public sealed class AppleDownloadService : IAppleDownloadService
         return new VariantSelection(variant, variant.AudioGroup);
     }
 
-    private async Task<AppleDownloadResult?> TryRunWrapperDecryptAsync(
+    private AppleNativeAccountClient? GetNativeClient()
+    {
+        if (_nativeClient is not null)
+        {
+            return _nativeClient;
+        }
+
+        var httpClient = _httpClientFactory.CreateClient("AppleNativeAccount");
+        _nativeClient = AppleNativeAccountSessionLoader.GetOrCreateClient(httpClient);
+        return _nativeClient;
+    }
+
+    private async Task<AppleDownloadResult?> TryRunNativeFairPlayDecryptAsync(
         AppleDownloadRequest request,
         string appleId,
         AppleHlsVariantEntry variant,
         CancellationToken cancellationToken)
     {
-        var useWrapperDecrypt = request.GetM3u8FromDevice
-            && !string.IsNullOrWhiteSpace(request.DecryptM3u8Port);
-        if (!useWrapperDecrypt)
+        if (!request.GetM3u8FromDevice)
+        {
+            return null;
+        }
+
+        var client = GetNativeClient();
+        if (client is null)
         {
             return null;
         }
@@ -397,24 +409,70 @@ public sealed class AppleDownloadService : IAppleDownloadService
         if (_logger.IsEnabled(LogLevel.Information))
         {
             _logger.LogInformation(
-                "Attempting Apple wrapper decrypt for {AppleId} using playlist {PlaylistUrl}.",
+                "Attempting native Apple FairPlay decrypt for {AppleId} using playlist {PlaylistUrl}.",
                 DeezSpoTag.Core.Security.LogSanitizer.OneLine(appleId),
-                DeezSpoTag.Core.Security.LogSanitizer.OneLine(variant.Uri));        }
+                DeezSpoTag.Core.Security.LogSanitizer.OneLine(variant.Uri));
+        }
+
         var outputPath = BuildOutputPath(request, appleId);
-        await ReportProgressAsync(request.ProgressCallback, 8);
-        var success = await _wrapperDecryptor.TryDecryptAsync(
-            variant.Uri,
-            outputPath,
-            appleId,
-            request.DecryptM3u8Port,
-            cancellationToken);
-        if (success)
+        var tempEncryptedPath = Path.Join(
+            Path.GetTempPath(), $"apple-native-enc-{Guid.NewGuid():N}.mp4");
+        try
         {
+            await ReportProgressAsync(request.ProgressCallback, 8);
+
+            var selectedVariant = variant;
+            var streamGroup = variant.AudioGroup;
+            try
+            {
+                var dispatch = await client.DispatchAsync(appleId, cancellationToken);
+                var nativeSelection = await SelectManifestVariantAsync(dispatch.MasterUrl, request, cancellationToken);
+                if (nativeSelection is not null)
+                {
+                    selectedVariant = nativeSelection.Value.Variant;
+                    streamGroup = nativeSelection.Value.StreamGroup;
+                }
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                _logger.LogWarning(
+                    ex,
+                    "Apple native dispatch failed for {AppleId}; using catalog-selected variant.",
+                    DeezSpoTag.Core.Security.LogSanitizer.OneLine(appleId));
+            }
+
+            var hlsProgress = CreateScaledProgress(request.ProgressCallback, 8, 82);
+            var download = await _hlsDownloader.DownloadAsync(
+                selectedVariant.Uri, tempEncryptedPath, hlsProgress, cancellationToken);
+            if (!download.Success)
+            {
+                _logger.LogWarning(
+                    "Apple native FairPlay HLS download failed for {AppleId}: {Message}",
+                    DeezSpoTag.Core.Security.LogSanitizer.OneLine(appleId),
+                    DeezSpoTag.Core.Security.LogSanitizer.OneLine(download.Message));
+                return null;
+            }
+
+            if (string.IsNullOrWhiteSpace(download.KeyUri))
+            {
+                _logger.LogWarning(
+                    "Apple native FairPlay download for {AppleId} carried no key URI; continuing with internal decrypt pipeline.",
+                    DeezSpoTag.Core.Security.LogSanitizer.OneLine(appleId));
+                return null;
+            }
+
+            var material = await client.FetchKeyAsync(appleId, download.KeyUri, cancellationToken);
+            Directory.CreateDirectory(Path.GetDirectoryName(outputPath) ?? string.Empty);
+            await Task.Run(
+                () => AppleMp4SampleDecryptor.DecryptFile(
+                    tempEncryptedPath, outputPath, material.Key, cancellationToken),
+                cancellationToken);
+
             var validation = await _toolRunner.ValidateDecodableAudioAsync(outputPath, cancellationToken);
             if (!validation.Success)
             {
                 _logger.LogWarning(
-                    "Apple wrapper decrypt produced invalid audio for {AppleId}; continuing with internal decrypt pipeline. {Reason}",
+                    "Apple native FairPlay decrypt produced invalid audio for {AppleId}; continuing with internal decrypt pipeline. {Reason}",
                     DeezSpoTag.Core.Security.LogSanitizer.OneLine(appleId),
                     DeezSpoTag.Core.Security.LogSanitizer.OneLine(validation.Message));
                 TryDelete(outputPath);
@@ -424,24 +482,30 @@ public sealed class AppleDownloadService : IAppleDownloadService
             await ReportProgressAsync(request.ProgressCallback, 98);
             if (_logger.IsEnabled(LogLevel.Information))
             {
-                _logger.LogInformation("Apple wrapper decrypt succeeded for {AppleId}.", DeezSpoTag.Core.Security.LogSanitizer.OneLine(appleId));            }
-            return AppleDownloadResult.Ok(outputPath, variant.AudioGroup);
-        }
+                _logger.LogInformation(
+                    "Apple native FairPlay decrypt succeeded for {AppleId}.",
+                    DeezSpoTag.Core.Security.LogSanitizer.OneLine(appleId));
+            }
 
-        if (IsAtmosProfile(request.PreferredProfile))
+            return AppleDownloadResult.Ok(outputPath, streamGroup);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
         {
             _logger.LogWarning(
-                "Apple wrapper decrypt failed for Atmos stream {AppleId}; falling back to internal decrypt pipeline.",
+                ex,
+                "Apple native FairPlay decrypt failed for {AppleId}; falling back to internal decrypt pipeline.",
                 DeezSpoTag.Core.Security.LogSanitizer.OneLine(appleId));
+            TryDelete(outputPath);
+            return null;
         }
-        else
+        finally
         {
-            _logger.LogWarning(
-                "Apple wrapper decrypt failed for {AppleId}; continuing with internal decrypt pipeline.",
-                DeezSpoTag.Core.Security.LogSanitizer.OneLine(appleId));
+            TryDelete(tempEncryptedPath);
         }
-
-        return null;
     }
 
     private async Task<ExtractedDrmInfo?> ResolveDrmInfoForVariantAsync(
@@ -1112,7 +1176,7 @@ public sealed class AppleDownloadService : IAppleDownloadService
 
         if (shouldProbeDevice)
         {
-            var device = await TryGetDeviceEnhancedHlsAsync(request.GetM3u8Port, resolvedAppleId, cancellationToken);
+            var device = await TryGetDeviceEnhancedHlsAsync(resolvedAppleId, cancellationToken);
             if (!string.IsNullOrWhiteSpace(device))
             {
                 return (device, resolvedAppleId);
@@ -1138,7 +1202,7 @@ public sealed class AppleDownloadService : IAppleDownloadService
 
         if (request.GetM3u8FromDevice && (isAtmosRequest || !shouldProbeDevice))
         {
-            var device = await TryGetDeviceEnhancedHlsAsync(request.GetM3u8Port, resolvedAppleId, cancellationToken);
+            var device = await TryGetDeviceEnhancedHlsAsync(resolvedAppleId, cancellationToken);
             if (!string.IsNullOrWhiteSpace(device))
             {
                 return (device, resolvedAppleId);
@@ -1258,15 +1322,15 @@ public sealed class AppleDownloadService : IAppleDownloadService
         }
     }
 
-    private async Task<string?> TryGetDeviceEnhancedHlsAsync(string hostAndPort, string appleId, CancellationToken cancellationToken)
+    private async Task<string?> TryGetDeviceEnhancedHlsAsync(string appleId, CancellationToken cancellationToken)
     {
-        if (string.IsNullOrWhiteSpace(hostAndPort) || string.IsNullOrWhiteSpace(appleId))
+        if (string.IsNullOrWhiteSpace(appleId))
         {
             return null;
         }
 
-        var parts = hostAndPort.Split(':', 2, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-        if (parts.Length != 2 || !int.TryParse(parts[1], out var port))
+        var client = GetNativeClient();
+        if (client is null)
         {
             return null;
         }
@@ -1275,39 +1339,27 @@ public sealed class AppleDownloadService : IAppleDownloadService
         {
             using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             timeoutCts.CancelAfter(DeviceM3u8Timeout);
-            using var client = new System.Net.Sockets.TcpClient();
-            await client.ConnectAsync(parts[0], port, timeoutCts.Token);
-
-            await using var stream = client.GetStream();
-            var idBytes = Encoding.UTF8.GetBytes(appleId);
-            if (idBytes.Length > byte.MaxValue)
-            {
-                return null;
-            }
-
-            var idLengthPrefix = new[] { (byte)idBytes.Length };
-            await stream.WriteAsync(idLengthPrefix.AsMemory(), timeoutCts.Token);
-            await stream.WriteAsync(idBytes.AsMemory(0, idBytes.Length), timeoutCts.Token);
-
-            using var reader = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true, bufferSize: 1024, leaveOpen: true);
-            var line = await reader.ReadLineAsync(timeoutCts.Token);
-            return string.IsNullOrWhiteSpace(line) ? null : line.Trim();
+            var dispatch = await client.DispatchAsync(appleId, timeoutCts.Token);
+            return string.IsNullOrWhiteSpace(dispatch.MasterUrl) ? null : dispatch.MasterUrl.Trim();
         }
         catch (OperationCanceledException ex) when (!cancellationToken.IsCancellationRequested)
         {
             _logger.LogWarning(
                 ex,
-                "Apple device M3U8 probe timed out for {AppleId} via {Endpoint}.",
-                DeezSpoTag.Core.Security.LogSanitizer.OneLine(appleId),
-                DeezSpoTag.Core.Security.LogSanitizer.OneLine(hostAndPort));
+                "Apple native dispatch probe timed out for {AppleId}.",
+                DeezSpoTag.Core.Security.LogSanitizer.OneLine(appleId));
             return null;
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             if (_logger.IsEnabled(LogLevel.Debug))
             {
-                _logger.LogDebug(ex, "Apple device M3U8 probe failed for {AppleId} via {Endpoint}.", DeezSpoTag.Core.Security.LogSanitizer.OneLine(appleId), DeezSpoTag.Core.Security.LogSanitizer.OneLine(hostAndPort));
+                _logger.LogDebug(
+                    ex,
+                    "Apple native dispatch probe failed for {AppleId}.",
+                    DeezSpoTag.Core.Security.LogSanitizer.OneLine(appleId));
             }
+
             return null;
         }
     }
@@ -2106,7 +2158,7 @@ public sealed class AppleDownloadService : IAppleDownloadService
         }
     }
 
-    private async Task TryHydrateTokensFromWrapperAsync(AppleDownloadRequest request, CancellationToken cancellationToken)
+    private async Task TryHydrateTokensFromNativeAccountAsync(AppleDownloadRequest request, CancellationToken cancellationToken)
     {
         var authMissing = string.IsNullOrWhiteSpace(request.AuthorizationToken);
         var mediaMissing = string.IsNullOrWhiteSpace(request.MediaUserToken) || request.MediaUserToken.Length < 50;
@@ -2116,119 +2168,56 @@ public sealed class AppleDownloadService : IAppleDownloadService
             return;
         }
 
-        var wrapperHost = Environment.GetEnvironmentVariable("DEEZSPOTAG_APPLE_WRAPPER_HOST");
-        if (string.IsNullOrWhiteSpace(wrapperHost))
-            wrapperHost = "127.0.0.1";
+        var client = GetNativeClient();
+        if (client is null)
+        {
+            return;
+        }
 
         try
         {
-            var accountUri = BuildWrapperAccountUri(wrapperHost);
-            using var httpRequest = new HttpRequestMessage(HttpMethod.Get, accountUri);
-            using var response = await WrapperAccountClient.SendAsync(httpRequest, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
-            if (!response.IsSuccessStatusCode)
+            if (mediaMissing)
             {
-                return;
+                var mediaToken = await client.MediaUserTokenAsync(forceRefresh: false, cancellationToken);
+                var token = mediaToken.Token?.Trim() ?? string.Empty;
+                if (token.Length >= 50
+                    && !string.Equals(token, request.MediaUserToken, StringComparison.Ordinal))
+                {
+                    request.MediaUserToken = token;
+                    _logger.LogInformation("Apple download request synchronized media user token from native account session.");
+                }
             }
 
-            var payload = await response.Content.ReadAsStringAsync(cancellationToken);
-            using var doc = JsonDocument.Parse(payload);
-            var root = doc.RootElement;
-            var hasDevToken = root.TryGetProperty("has_dev_token", out var hasDevTokenEl)
-                && hasDevTokenEl.ValueKind == JsonValueKind.True;
-            var hasMusicToken = root.TryGetProperty("has_music_token", out var hasMusicTokenEl)
-                && hasMusicTokenEl.ValueKind == JsonValueKind.True;
+            if (authMissing)
+            {
+                try
+                {
+                    var devToken = NormalizeBearerToken(await client.DeveloperTokenAsync(cancellationToken));
+                    if (!string.IsNullOrWhiteSpace(devToken)
+                        && !string.Equals(devToken, request.AuthorizationToken, StringComparison.Ordinal))
+                    {
+                        request.AuthorizationToken = devToken;
+                        _logger.LogInformation("Apple download request synchronized dev token from native account session.");
+                    }
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    _logger.LogDebug(ex, "Failed to obtain Apple developer token from native account session.");
+                }
+            }
 
-            ApplyWrapperDevToken(root, request);
-            ApplyWrapperMusicToken(root, request);
             if (storefrontMissing)
             {
-                ApplyWrapperStorefront(root, request);
+                var region = client.Region();
+                if (!string.IsNullOrWhiteSpace(region))
+                {
+                    request.Storefront = region;
+                }
             }
-
-            LogMissingWrapperTokens(authMissing, mediaMissing, hasDevToken, hasMusicToken);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            _logger.LogDebug(ex, "Failed to hydrate Apple tokens from wrapper account endpoint.");
-        }
-    }
-
-    private static Uri BuildWrapperAccountUri(string wrapperHost)
-    {
-        return new UriBuilder(Uri.UriSchemeHttp, wrapperHost, 30020, "account")
-        {
-            Query = "include_tokens=1"
-        }.Uri;
-    }
-
-    private void ApplyWrapperDevToken(JsonElement root, AppleDownloadRequest request)
-    {
-        if (!root.TryGetProperty("dev_token", out var devTokenEl) || devTokenEl.ValueKind != JsonValueKind.String)
-        {
-            return;
-        }
-
-        var devToken = NormalizeBearerToken(devTokenEl.GetString());
-        if (string.IsNullOrWhiteSpace(devToken)
-            || string.Equals(devToken, request.AuthorizationToken, StringComparison.Ordinal))
-        {
-            return;
-        }
-
-        request.AuthorizationToken = devToken;
-        _logger.LogInformation("Apple download request synchronized dev token from wrapper account endpoint.");
-    }
-
-    private void ApplyWrapperMusicToken(JsonElement root, AppleDownloadRequest request)
-    {
-        var normalizedMusicToken = ReadWrapperMusicToken(root);
-        if (string.IsNullOrWhiteSpace(normalizedMusicToken)
-            || normalizedMusicToken.Length < 50
-            || string.Equals(normalizedMusicToken, request.MediaUserToken, StringComparison.Ordinal))
-        {
-            return;
-        }
-
-        request.MediaUserToken = normalizedMusicToken;
-        _logger.LogInformation("Apple download request synchronized media user token from wrapper account endpoint.");
-    }
-
-    private static string? ReadWrapperMusicToken(JsonElement root)
-    {
-        if (root.TryGetProperty("music_user_token", out var mutEl) && mutEl.ValueKind == JsonValueKind.String)
-        {
-            return mutEl.GetString()?.Trim();
-        }
-
-        return root.TryGetProperty("music_token", out var musicTokenEl) && musicTokenEl.ValueKind == JsonValueKind.String
-            ? musicTokenEl.GetString()?.Trim()
-            : null;
-    }
-
-    private static void ApplyWrapperStorefront(JsonElement root, AppleDownloadRequest request)
-    {
-        if (!root.TryGetProperty("storefront_id", out var storefrontEl) || storefrontEl.ValueKind != JsonValueKind.String)
-        {
-            return;
-        }
-
-        var storefront = storefrontEl.GetString()?.Trim();
-        if (!string.IsNullOrWhiteSpace(storefront))
-        {
-            request.Storefront = storefront;
-        }
-    }
-
-    private void LogMissingWrapperTokens(bool authMissing, bool mediaMissing, bool hasDevToken, bool hasMusicToken)
-    {
-        if (authMissing && !hasDevToken)
-        {
-            _logger.LogDebug("Wrapper account endpoint reachable but dev token is unavailable.");
-        }
-
-        if (mediaMissing && !hasMusicToken)
-        {
-            _logger.LogDebug("Wrapper account endpoint reachable but media user token is unavailable.");
+            _logger.LogDebug(ex, "Failed to hydrate Apple tokens from native account session.");
         }
     }
 
@@ -2795,7 +2784,7 @@ public sealed class AppleDownloadService : IAppleDownloadService
             return null;
         }
 
-        return await TryGetDeviceEnhancedHlsAsync(request.GetM3u8Port, appleId, cancellationToken);
+        return await TryGetDeviceEnhancedHlsAsync(appleId, cancellationToken);
     }
 
     private async Task<JsonDocument?> TryGetCatalogSongAsync(

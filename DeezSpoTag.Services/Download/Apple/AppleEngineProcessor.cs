@@ -4,6 +4,7 @@ using DeezSpoTag.Services.Apple;
 using DeezSpoTag.Services.Download.Fallback;
 using DeezSpoTag.Services.Download.Queue;
 using DeezSpoTag.Services.Download.Shared;
+using DeezSpoTag.Services.Download.Apple.Account;
 using DeezSpoTag.Services.Download.Shared.Utils;
 using DeezSpoTag.Services.Download.Shared.Models;
 using DeezSpoTag.Services.Download.Utils;
@@ -11,7 +12,6 @@ using DeezSpoTag.Services.Library;
 using DeezSpoTag.Services.Settings;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
-using System.Net.Sockets;
 
 namespace DeezSpoTag.Services.Download.Apple;
 
@@ -165,7 +165,7 @@ public sealed class AppleEngineProcessor : IQueueEngineProcessor
             return queueContext;
         }
 
-        if (!await EnsureWrapperAvailabilityAsync(next, queueContext, requestContext.Request, stoppingToken, itemToken))
+        if (!await EnsureNativeAccountAvailabilityAsync(next, queueContext, requestContext.Request, stoppingToken, itemToken))
         {
             return queueContext;
         }
@@ -516,94 +516,31 @@ public sealed class AppleEngineProcessor : IQueueEngineProcessor
         }
     }
 
-    private async Task<bool> EnsureWrapperAvailabilityAsync(
+    private async Task<bool> EnsureNativeAccountAvailabilityAsync(
         DownloadQueueItem next,
         QueueInitializationContext queueContext,
         AppleDownloadRequest request,
         CancellationToken stoppingToken,
         CancellationToken itemToken)
     {
-        if (!IsWrapperRequired(request))
+        if (!IsNativeAccountRequired(request))
         {
             return true;
         }
 
-        if (!AreWrapperStreamPortsReachable(request, out var wrapperPortReason))
-        {
-            await HandleDownloadFailureAsync(next, queueContext.Payload, wrapperPortReason, stoppingToken, itemToken, quality: null);
-            return false;
-        }
-
-        var wrapperStatus = _wrapperStatusProvider.GetStatus();
-        if (wrapperStatus.WrapperReady)
+        var status = _wrapperStatusProvider.GetStatus();
+        if (status.WrapperReady || AppleNativeAccountSessionLoader.HasNativeSession())
         {
             return true;
         }
 
-        var reason = wrapperStatus.NeedsTwoFactor
-            ? "Apple wrapper requires 2FA verification."
-            : wrapperStatus.Message;
+        var reason = status.NeedsTwoFactor
+            ? "Apple Music sign-in requires 2FA verification."
+            : (string.IsNullOrWhiteSpace(status.Message)
+                ? "Apple Music is not signed in. Sign in with your Apple ID to download this quality."
+                : status.Message);
         await HandleDownloadFailureAsync(next, queueContext.Payload, reason, stoppingToken, itemToken, quality: null);
         return false;
-    }
-
-    private static bool AreWrapperStreamPortsReachable(AppleDownloadRequest request, out string reason)
-    {
-        var decryptEndpoint = request.DecryptM3u8Port?.Trim() ?? string.Empty;
-        var m3u8Endpoint = request.GetM3u8Port?.Trim() ?? string.Empty;
-        var decryptReady = IsEndpointReachable(decryptEndpoint, TimeSpan.FromSeconds(2));
-        var m3u8Ready = IsEndpointReachable(m3u8Endpoint, TimeSpan.FromSeconds(2));
-        if (decryptReady && m3u8Ready)
-        {
-            reason = string.Empty;
-            return true;
-        }
-
-        reason = $"Apple wrapper stream ports unavailable (decrypt={decryptEndpoint}, m3u8={m3u8Endpoint}).";
-        return false;
-    }
-
-    private static bool IsEndpointReachable(string endpoint, TimeSpan timeout)
-    {
-        if (!TryParseEndpoint(endpoint, out var host, out var port))
-        {
-            return false;
-        }
-
-        try
-        {
-            using var client = new TcpClient();
-            var task = client.ConnectAsync(host, port);
-            if (!task.Wait(timeout))
-            {
-                return false;
-            }
-
-            return client.Connected;
-        }
-        catch (Exception ex) when (ex is not OperationCanceledException)
-        {
-            return false;
-        }
-    }
-
-    private static bool TryParseEndpoint(string endpoint, out string host, out int port)
-    {
-        host = string.Empty;
-        port = 0;
-        if (string.IsNullOrWhiteSpace(endpoint))
-        {
-            return false;
-        }
-
-        var parts = endpoint.Split(':', 2, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-        if (parts.Length != 2 || string.IsNullOrWhiteSpace(parts[0]) || !int.TryParse(parts[1], out port))
-        {
-            return false;
-        }
-
-        host = parts[0];
-        return port is > 0 and <= 65535;
     }
 
     private async Task QueuePrefetchIfNeededAsync(
@@ -966,7 +903,7 @@ public sealed class AppleEngineProcessor : IQueueEngineProcessor
         return explicitFolder?.RootPath;
     }
 
-    private static bool IsWrapperRequired(AppleDownloadRequest request)
+    private static bool IsNativeAccountRequired(AppleDownloadRequest request)
     {
         if (request.IsVideo || AppleVideoClassifier.IsVideoUrl(request.ServiceUrl))
         {

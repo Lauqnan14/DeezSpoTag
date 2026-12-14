@@ -110,7 +110,8 @@ public sealed class PublishingWorkflowGuardrailTest
         Assert.DoesNotContain("apt-get upgrade", dockerfile, StringComparison.Ordinal);
         Assert.Matches("FROM mcr\\.microsoft\\.com/dotnet/sdk:[^\\s]+@sha256:[0-9a-f]{64} AS build", dockerfile);
         Assert.Matches("FROM docker:cli@sha256:[0-9a-f]{64} AS docker-cli", dockerfile);
-        Assert.Matches("FROM golang:1\\.27\\.5-bookworm@sha256:[0-9a-f]{64} AS apple-wrapper-build", dockerfile);
+        Assert.DoesNotContain("apple-wrapper-build", dockerfile, StringComparison.Ordinal);
+        Assert.DoesNotContain("Tools/AppleMusicWrapper", dockerfile, StringComparison.Ordinal);
         Assert.Matches("FROM mcr\\.microsoft\\.com/dotnet/aspnet:[^\\s]+@sha256:[0-9a-f]{64} AS runtime", dockerfile);
     }
 
@@ -143,7 +144,7 @@ public sealed class PublishingWorkflowGuardrailTest
         Assert.Contains("id: push_tested_app", workflow, StringComparison.Ordinal);
         Assert.Contains("tested_digest", workflow, StringComparison.Ordinal);
         Assert.Contains("Published digest matches parity-tested digest", workflow, StringComparison.Ordinal);
-        Assert.Contains("matrix.image_name == 'deezspotag-apple-wrapper'", workflow, StringComparison.Ordinal);
+        Assert.DoesNotContain("deezspotag-apple-wrapper", workflow, StringComparison.Ordinal);
         Assert.Contains("name: Run published app parity smoke audit", workflow, StringComparison.Ordinal);
         Assert.Contains("docker pull --platform \"$platform\" \"$ref\"", workflow, StringComparison.Ordinal);
         Assert.Contains("docker image inspect \"$ref\" --format '{{.Os}}/{{.Architecture}}'", workflow, StringComparison.Ordinal);
@@ -646,7 +647,6 @@ public sealed class PublishingWorkflowGuardrailTest
             ("DeezSpoTag.Web/Views/Library/Artist.cshtml", "ArtistVisualPickerNoDeletionGuardrailTest"),
             ("DeezSpoTag.Web/wwwroot/css/themes.css", "NotificationPreferenceWiringTest"),
             ("DeezSpoTag.Web/wwwroot/js/user-preferences.js", "DailyRecommendationSettingsTest"),
-            ("Tools/AppleMusicWrapper/runv2/go.mod", "PublishingWorkflowGuardrailTest"),
             ("navidrome plugin/deezspotag-metadata/plugin.wasm", "MetadataAgentArtistResolutionTest") };
         foreach (var (path, _) in areas) await fixture.CommitFileAsync(path, "fixture change");
         var result = await fixture.RunAsync();

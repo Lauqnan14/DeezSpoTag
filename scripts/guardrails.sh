@@ -293,8 +293,12 @@ if [[ "$MODE" == "changed" ]]; then
         add_tests_matching '^(NotificationPreferenceWiring|NotificationSinkDispatch)Test$' ;;
       DeezSpoTag.Web/wwwroot/js/user-preferences.js)
         add_tests_matching '^(ArtistMetadataAutomationResilience|TabPreferenceConsolidationGuardrail|DailyRecommendationSettings)Test$' ;;
-      Tools/AppleMusicWrapper/runv2/go.mod|Tools/AppleMusicWrapper/runv2/go.sum)
-        add_tests_matching '^PublishingWorkflowGuardrailTest$' ;;
+      'DeezSpoTag.Services/Download/Apple/FairPlay/'*)
+        add_tests_matching '^(AppleFairPlayIdentity|AppleFairPlaySpc|AppleFairPlaySbsync)' ;;
+      'DeezSpoTag.Services/Download/Apple/Account/'*)
+        add_tests_matching '^(AppleAccountAdi|AppleAccountSap|AppleAccountLogin)' ;;
+      DeezSpoTag.Services/Download/Apple/AppleMp4SampleDecryptor.cs|DeezSpoTag.Services/Download/Apple/AppleDownloadService.cs|DeezSpoTag.Services/Download/Apple/AppleEngineProcessor.cs|DeezSpoTag.Web/Services/AppleMusicWrapperService.cs)
+        add_tests_matching '^(AppleMp4SampleDecryptor|AppleAccountLogin|AppleFairPlaySpc|AppleAacVariantSelection|AppleAtmosVariantSelection|DownloadEngineCancellationScenarios)' ;;
       'navidrome plugin/deezspotag-metadata/'*)
         add_tests_matching '^(MetadataAgentArtistResolution|NavidromeApiClientArtistLookup)Test$' ;;
       DeezSpoTag.Integrations/Qobuz/QobuzApiClient.cs|DeezSpoTag.Services/Metadata/Qobuz/IQobuzMetadataService.cs|DeezSpoTag.Services/Metadata/Qobuz/QobuzArtistService.cs)

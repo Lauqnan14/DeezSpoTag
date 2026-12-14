@@ -7,6 +7,7 @@ using System.Threading.Tasks;
 using DeezSpoTag.Core.Models;
 using DeezSpoTag.Core.Models.Settings;
 using DeezSpoTag.Services.Apple;
+using DeezSpoTag.Services.Download.Apple.Account;
 using DeezSpoTag.Services.Settings;
 using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -232,11 +233,45 @@ public sealed class AppleLyricsLookupBudgetTest
     }
 
     [Fact]
-    public async Task WrapperDerivedTokenStillUsesTheCombinedAccountBudget()
+    public async Task NativeDerivedTokenStillUsesTheCombinedAccountBudget()
     {
         var directory = System.IO.Directory.CreateTempSubdirectory("apple-wrapper-budget-").FullName;
+        var previousDataDir = Environment.GetEnvironmentVariable("DEEZSPOTAG_DATA_DIR");
+        var previousConfigDir = Environment.GetEnvironmentVariable("DEEZSPOTAG_CONFIG_DIR");
         try
         {
+            // Seed a native in-process account session (device.json + session.json)
+            // whose media token is resolved without any wrapper account endpoint.
+            var accountDir = System.IO.Path.Join(directory, "apple-music", "account");
+            System.IO.Directory.CreateDirectory(accountDir);
+            Environment.SetEnvironmentVariable("DEEZSPOTAG_DATA_DIR", directory);
+            Environment.SetEnvironmentVariable("DEEZSPOTAG_CONFIG_DIR", directory);
+            var profile = new AppleAccountDeviceProfile
+            {
+                AndroidId = "0123456789abcdef",
+                DeviceId = "00000000-0000-4000-8000-000000000001",
+                StoreGuid = "0123456789AB",
+                Guid = "00112233445566778899aabbccddeeff0011.22334455.66778899.aabbccdd.eeff0011.22334455",
+                Storefront = "143441-1,29",
+                State = new AppleAccountStateBody
+                {
+                    Profile = AppleAccountStateBody.ProfileStore,
+                    ProfileData = new byte[60],
+                    Secondary = new byte[272],
+                    EncryptedSeed = new byte[32],
+                    ExtraData = new byte[8],
+                },
+            };
+            profile.SaveProfile(System.IO.Path.Join(accountDir, "device.json"));
+            new AppleAccountStoreSession
+            {
+                Guid = profile.Guid,
+                Storefront = "143441-1,29",
+                Dsid = "12345",
+                PasswordToken = "tok",
+                MediaUserToken = MediaUserToken,
+            }.SaveRunSession(System.IO.Path.Join(accountDir, "session.json"));
+
             var (service, handler) = CreateService(directory);
             handler.AccountDelay = TimeSpan.FromSeconds(30);
             var result = await ResolveAsync(service, TimeSpan.FromSeconds(2), TimeSpan.FromMilliseconds(150), useWrapper: true);
@@ -244,7 +279,13 @@ public sealed class AppleLyricsLookupBudgetTest
             Assert.Equal(1, handler.AccountRequests);
             Assert.True(handler.LyricsRequests > 0);
         }
-        finally { System.IO.Directory.Delete(directory, true); }
+        finally
+        {
+            Environment.SetEnvironmentVariable("DEEZSPOTAG_DATA_DIR", previousDataDir);
+            Environment.SetEnvironmentVariable("DEEZSPOTAG_CONFIG_DIR", previousConfigDir);
+            AppleNativeAccountSessionLoader.InvalidateCachedClient();
+            System.IO.Directory.Delete(directory, true);
+        }
     }
 
     [Fact]

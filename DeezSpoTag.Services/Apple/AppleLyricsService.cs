@@ -8,6 +8,7 @@ using System.Xml.Schema;
 using System.Text.RegularExpressions;
 using DeezSpoTag.Core.Models;
 using DeezSpoTag.Core.Models.Settings;
+using DeezSpoTag.Services.Download.Apple.Account;
 using DeezSpoTag.Services.Download.Utils;
 using Microsoft.Extensions.Logging;
 
@@ -43,8 +44,6 @@ public sealed class AppleLyricsService
     private const string TtmlLyricsType = "ttml-lyrics";
     private const string UnsyncedLyricsType = "unsynced-lyrics";
     private const int MinMediaUserTokenLength = 50;
-    private const string DefaultWrapperHost = "127.0.0.1";
-    private const string WrapperHostEnvironmentVariable = "DEEZSPOTAG_APPLE_WRAPPER_HOST";
     private const string AppleMusicScheme = "https";
     private const string AppleMusicHost = "music.apple.com";
     private const string AppleMusicCatalogApiHost = "amp-api.music.apple.com";
@@ -127,7 +126,7 @@ public sealed class AppleLyricsService
                 cancellationToken);
             if (!HasUsableCandidate(candidates) && string.IsNullOrWhiteSpace(mediaUserToken))
             {
-                mediaUserToken = NormalizeMediaUserToken(await TryResolveWrapperMusicTokenAsync(cancellationToken));
+                mediaUserToken = NormalizeMediaUserToken(await TryResolveNativeMusicTokenAsync(cancellationToken));
                 if (!string.IsNullOrWhiteSpace(mediaUserToken))
                 {
                     try
@@ -178,64 +177,34 @@ public sealed class AppleLyricsService
                || !string.IsNullOrWhiteSpace(candidates.LineTtml)
                || !string.IsNullOrWhiteSpace(candidates.UntimedTtml));
 
-    private async Task<string?> TryResolveWrapperMusicTokenAsync(CancellationToken cancellationToken)
+    private async Task<string?> TryResolveNativeMusicTokenAsync(CancellationToken cancellationToken)
     {
-        var wrapperHost = Environment.GetEnvironmentVariable(WrapperHostEnvironmentVariable);
-        if (string.IsNullOrWhiteSpace(wrapperHost))
-        {
-            wrapperHost = DefaultWrapperHost;
-        }
-
-        var accountUri = new UriBuilder(Uri.UriSchemeHttp, wrapperHost, 30020, "account")
-        {
-            Query = "include_tokens=1"
-        }.Uri;
-
         try
         {
-            using var request = new HttpRequestMessage(HttpMethod.Get, accountUri);
-            using var client = _httpClientFactory.CreateClient("AppleWrapperAccount");
-            using var wrapperDeadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            wrapperDeadline.CancelAfter(TimeSpan.FromSeconds(8));
-            cancellationToken = wrapperDeadline.Token;
-            using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
-            if (!response.IsSuccessStatusCode)
+            var client = AppleNativeAccountSessionLoader.GetOrCreateClient(
+                _httpClientFactory.CreateClient("AppleNativeAccount"));
+            if (client is null)
             {
                 return null;
             }
 
-            await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken);
-            using var doc = await JsonDocument.ParseAsync(stream, cancellationToken: cancellationToken);
-
-            if (TryReadWrapperMusicToken(doc.RootElement, out var musicToken))
+            using var nativeDeadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            nativeDeadline.CancelAfter(TimeSpan.FromSeconds(8));
+            var mediaToken = await client.MediaUserTokenAsync(
+                forceRefresh: false, nativeDeadline.Token);
+            var token = mediaToken.Token?.Trim();
+            if (!string.IsNullOrWhiteSpace(token) && token.Length >= MinMediaUserTokenLength)
             {
-                _logger.LogDebug("Apple lyrics using media user token from wrapper account endpoint.");
-                return musicToken;
+                _logger.LogDebug("Apple lyrics using media user token from native account session.");
+                return token;
             }
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            _logger.LogDebug(ex, "Apple lyrics wrapper token lookup failed.");
+            _logger.LogDebug(ex, "Apple lyrics native token lookup failed.");
         }
 
         return null;
-    }
-
-    private static bool TryReadWrapperMusicToken(JsonElement root, out string? musicToken)
-    {
-        musicToken = null;
-        if (root.TryGetProperty("music_user_token", out var musicUserTokenElement)
-            && musicUserTokenElement.ValueKind == JsonValueKind.String)
-        {
-            musicToken = musicUserTokenElement.GetString()?.Trim();
-        }
-        else if (root.TryGetProperty("music_token", out var musicTokenElement)
-                 && musicTokenElement.ValueKind == JsonValueKind.String)
-        {
-            musicToken = musicTokenElement.GetString()?.Trim();
-        }
-
-        return !string.IsNullOrWhiteSpace(musicToken) && musicToken.Length >= MinMediaUserTokenLength;
     }
 
     private async Task<AppleLyricsCandidates?> FetchLyricsTtmlAsync(

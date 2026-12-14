@@ -2248,7 +2248,6 @@ app.MapHub<DeezSpoTag.Web.Hubs.SoulseekHub>("/hubs/soulseek");
         services.AddSingleton<DeezSpoTag.Services.Download.Apple.AppleHlsDownloader>();
         services.AddSingleton<DeezSpoTag.Services.Download.Apple.AppleExternalToolRunner>();
         services.AddSingleton<DeezSpoTag.Services.Download.Apple.AppleWidevineLicenseClient>();
-        services.AddSingleton<DeezSpoTag.Services.Download.Apple.AppleWrapperDecryptor>();
         services.AddSingleton<DeezSpoTag.Services.Download.Apple.AppleEngineProcessor>();
         services.AddScoped<DeezSpoTag.Services.Download.Queue.IQueuedDownloadPayloadResolver, DeezSpoTag.Web.Services.DownloadIntentQueuedPayloadResolver>();
         services.AddSingleton<DeezSpoTag.Web.Services.ManualUnavailableRetryService>();

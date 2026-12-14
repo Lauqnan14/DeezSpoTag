@@ -22,9 +22,7 @@ COPY --from=shazam-related /helper/runtime.mjs /src/DeezSpoTag.Web/Tools/shazam_
 RUN dotnet restore DeezSpoTag.Web/DeezSpoTag.Web.csproj
 RUN --mount=type=secret,id=sixlabors_license,required=true \
     SixLaborsLicenseFile=/run/secrets/sixlabors_license \
-    dotnet publish DeezSpoTag.Web/DeezSpoTag.Web.csproj -p:ShazamHelperPrebuilt=true -c Release -o /app/publish --no-restore \
-    && mkdir -p /app/publish/Tools \
-    && cp -a Tools/AppleMusicWrapper /app/publish/Tools/AppleMusicWrapper
+    dotnet publish DeezSpoTag.Web/DeezSpoTag.Web.csproj -p:ShazamHelperPrebuilt=true -c Release -o /app/publish --no-restore
 
 FROM docker:cli@sha256:f65e9c50deb9606383e317aabf6ea5336a5e81721ff038de7ec988b998a6336c AS docker-cli
 
@@ -50,17 +48,6 @@ RUN apt-get update -o Acquire::Retries=5 \
     && /opt/youtube-venv/bin/python3 -c "import yt_dlp, yt_dlp_ejs" \
     && /opt/youtube-venv/bin/python3 -m pip uninstall --yes pip \
     && rm -rf /var/lib/apt/lists/*
-
-FROM golang:1.27.5-bookworm@sha256:d4287285014a0f2664e06158c254c19ac707abbdc2120e66cf6a5b6b6d29ed8f AS apple-wrapper-build
-WORKDIR /work
-ARG TARGETARCH
-
-COPY Tools/AppleMusicWrapper/runv2/go.mod Tools/AppleMusicWrapper/runv2/go.sum ./
-RUN go mod download
-COPY Tools/AppleMusicWrapper/runv2/*.go ./
-RUN set -eux; \
-    target_arch="${TARGETARCH:-amd64}"; \
-    CGO_ENABLED=0 GOOS=linux GOARCH="${target_arch}" go build -trimpath -ldflags "-s -w" -o /out/apple-wrapper-runv2 .
 
 FROM mcr.microsoft.com/dotnet/aspnet:${DOTNET_VERSION}@sha256:e4f02c02f087efd118ac2d279306df7ef2c686945dd9e42e53a5666564830cd7 AS runtime
 WORKDIR /app
@@ -235,7 +222,6 @@ ENV OPENSSL_CONF=/etc/ssl/openssl-legacy.cnf \
     DEEZSPOTAG_BUILD_VERSION=${DEEZSPOTAG_BUILD_VERSION} \
     DEEZSPOTAG_APPLE_MP4DECRYPT_PATH=/usr/local/bin/mp4decrypt \
     DEEZSPOTAG_APPLE_MP4BOX_PATH=/usr/local/bin/mp4box \
-    APPLE_WRAPPER_RUNV2=/app/Tools/AppleMusicWrapper/runv2/apple-wrapper-runv2 \
     DEEZSPOTAG_SPOTIFY_USE_CONFIG_CREDS=1 \
     DOTNET_SYSTEM_NET_HTTP_USESOCKETSHTTPHANDLER=1 \
     DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=0 \
@@ -252,7 +238,6 @@ RUN mkdir -p /data /data/home /data/.cache/pip \
 COPY --from=build /app/publish .
 COPY --from=build /src/DeezSpoTag.Services/Library/Schema /app/Schema
 COPY --from=build /src/DeezSpoTag.Web/Tools /app/Tools
-COPY --from=apple-wrapper-build /out/apple-wrapper-runv2 /app/Tools/AppleMusicWrapper/runv2/apple-wrapper-runv2
 COPY scripts/fetch-vibe-models.sh /tmp/fetch-vibe-models.sh
 
 RUN set -eux; \

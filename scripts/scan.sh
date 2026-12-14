@@ -155,7 +155,7 @@ declare -a default_sonar_exclusions=(
   "**/Data/analysis/**"
   "**/Data/apple-music/**"
   "**/Data/apple-music-test/**"
-  "**/Data/apple-wrapper/**"
+
   "**/Data/autotag/**"
   "**/Data/deezspotag/**"
   "**/Data/downloads/**"
