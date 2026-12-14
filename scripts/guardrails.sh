@@ -302,7 +302,7 @@ if [[ "$MODE" == "changed" ]]; then
       DeezSpoTag.Web/Services/QuickTagService.cs|DeezSpoTag.Web/Services/AutoTag/GenreSemanticTagIo.cs)
         add_tests_matching '^(GenrePreferredSpellingWriter|GenreSemanticTagIo|GenreDisplaySpelling|GenreVocabularyEdit|BoomplayTaggingDisabled)Test$' ;;
       DeezSpoTag.Web/Services/QuickTagTagSourceService.cs|DeezSpoTag.Web/wwwroot/js/quicktag.js|DeezSpoTag.Web/Views/AutoTag/QuickTag.cshtml)
-        add_tests_matching '^BoomplayTaggingDisabledTest$' ;;
+        add_tests_matching '^(BoomplayTaggingDisabled|QuickTagInitialization)Test$' ;;
       DeezSpoTag.Integrations/Deezer/DeezerClient.cs|DeezSpoTag.Integrations/Deezer/DeezerSessionManager.cs)
         add_tests_matching '^(DeezerAuthenticationPathGuardrail|DeezerLoginStatusBehavior|ApiControllerDeezerRecovery)Test$' ;;
       DeezSpoTag.Web/Controllers/Api/AutoPlaylistsApiController.cs)
@@ -323,6 +323,8 @@ if [[ "$MODE" == "changed" ]]; then
         add_tests_matching '^(NotificationPreferenceWiring|NotificationSinkDispatch)Test$' ;;
       DeezSpoTag.Web/wwwroot/js/user-preferences.js)
         add_tests_matching '^(ArtistMetadataAutomationResilience|TabPreferenceConsolidationGuardrail|DailyRecommendationSettings)Test$' ;;
+      DeezSpoTag.Web/wwwroot/js/tab-preferences.js)
+        add_tests_matching '^(TabPreferenceGuardrail|TabPreferenceConsolidationGuardrail)Test$' ;;
       'DeezSpoTag.Services/Download/Apple/FairPlay/'*)
         add_tests_matching '^(AppleFairPlayIdentity|AppleFairPlaySpc|AppleFairPlaySbsync)' ;;
       'DeezSpoTag.Services/Download/Apple/Account/'*)

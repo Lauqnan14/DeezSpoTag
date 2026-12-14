@@ -130,9 +130,39 @@
         }
     }
 
+    function showTrigger(trigger) {
+        if (globalThis.bootstrap?.Tab) {
+            globalThis.bootstrap.Tab.getOrCreateInstance(trigger).show();
+            return;
+        }
+
+        trigger.click();
+    }
+
     function restoreTabList(tabList) {
         const storageKey = getStorageKey(tabList);
-        if (!storageKey || isOptedOut(tabList) || hasExplicitRequestedTab(tabList) || !isRememberEnabled()) {
+        if (!storageKey || isOptedOut(tabList)) {
+            return;
+        }
+
+        // An explicit ?tab= / #pane request in the URL is a navigation intent,
+        // not a remembered preference: activate that tab directly (and never
+        // let the remembered tab override it), regardless of the remember
+        // setting. This is what makes deep links such as
+        // /MediaManagement?tab=soundtracks-content land on the Soundtracks tab.
+        const requestedTrigger = getRestorableTrigger(tabList, getRequestedTargetSelector());
+        if (requestedTrigger) {
+            if (!requestedTrigger.classList.contains("active")) {
+                try {
+                    showTrigger(requestedTrigger);
+                } catch (error) {
+                    logDebug("activate requested tab", error);
+                }
+            }
+            return;
+        }
+
+        if (hasExplicitRequestedTab(tabList) || !isRememberEnabled()) {
             return;
         }
 
@@ -143,12 +173,7 @@
                 return;
             }
 
-            if (globalThis.bootstrap?.Tab) {
-                globalThis.bootstrap.Tab.getOrCreateInstance(trigger).show();
-                return;
-            }
-
-            trigger.click();
+            showTrigger(trigger);
         } catch (error) {
             logDebug("restore tab preference", error);
         }

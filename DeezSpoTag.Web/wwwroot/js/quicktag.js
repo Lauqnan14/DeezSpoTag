@@ -660,7 +660,7 @@
             state.tagSourceProvider = provider;
         }
 
-        const acoustidStored = localStorage.getItem(QUICKTAG_TAG_SOURCE_ACOUSTID_ENABLED);
+        const acoustidStored = localStorage.getItem(QUICKTAG_TAG_SOURCE_ACOUSTID_ENABLED_KEY);
         state.tagSourceAcoustidEnabled = acoustidStored === null
             ? true
             : acoustidStored === "true";
