@@ -269,7 +269,7 @@ public sealed partial class AppleAccountStoreClient
         {
             bag = await LoadBagAsync(cancellationToken);
         }
-        catch (Exception)
+        catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
         {
             // Fall through with defaults, mirroring upstream's ignored bag error.
         }
@@ -372,7 +372,7 @@ public sealed partial class AppleAccountStoreClient
         {
             bag = await LoadBagAsync(cancellationToken);
         }
-        catch (Exception)
+        catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
         {
             // Fall through with defaults.
         }
@@ -460,7 +460,7 @@ public sealed partial class AppleAccountStoreClient
         {
             await EnsureSapAsync(cancellationToken);
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
         {
             throw new InvalidOperationException($"auth: open SAP for AMP tokens: {ex.Message}", ex);
         }
@@ -690,7 +690,7 @@ public sealed partial class AppleAccountStoreClient
         {
             doc = DecodeJsonOrPlistDict(body);
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
             decodeError = ex;
         }
@@ -810,7 +810,7 @@ public sealed partial class AppleAccountStoreClient
         {
             bag = await LoadBagAsync(cancellationToken);
         }
-        catch (Exception)
+        catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
         {
             // Bag failures fall back to default endpoints.
         }
@@ -819,7 +819,7 @@ public sealed partial class AppleAccountStoreClient
         {
             await EnsureSapAsync(cancellationToken);
         }
-        catch (Exception)
+        catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
         {
             // SAP ensure failures are best-effort here, mirroring upstream.
         }
@@ -868,7 +868,7 @@ public sealed partial class AppleAccountStoreClient
         {
             bag = await LoadBagAsync(cancellationToken);
         }
-        catch (Exception)
+        catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
         {
             // Bag failures fall back to default endpoints.
         }
@@ -877,7 +877,7 @@ public sealed partial class AppleAccountStoreClient
         {
             await EnsureSapAsync(cancellationToken);
         }
-        catch (Exception)
+        catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
         {
             // SAP ensure failures are best-effort here, mirroring upstream.
         }
@@ -895,7 +895,7 @@ public sealed partial class AppleAccountStoreClient
         {
             doc = DecodeJsonOrPlistDict(body);
         }
-        catch (Exception)
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
             doc = null;
         }

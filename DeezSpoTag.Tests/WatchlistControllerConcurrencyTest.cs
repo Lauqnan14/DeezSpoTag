@@ -18,6 +18,7 @@ using Xunit;
 
 namespace DeezSpoTag.Tests;
 
+[Collection("DataRoot Environment")]
 public sealed class WatchlistControllerConcurrencyTest : IAsyncLifetime
 {
     private string _tempRoot = string.Empty;

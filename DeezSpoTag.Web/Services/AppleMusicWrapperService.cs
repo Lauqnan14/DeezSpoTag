@@ -381,7 +381,7 @@ public sealed class AppleMusicWrapperService : IHostedService, IDisposable, IApp
         {
             SetFailedStatus(email, "Apple sign-in was cancelled.");
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
             _logger.LogWarning(ex, "Apple Music native sign-in failed.");
             SetFailedStatus(email, SanitizeOneLine(ex.Message));

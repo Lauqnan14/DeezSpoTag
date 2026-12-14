@@ -855,7 +855,7 @@ public sealed partial class DeezerEngineProcessor : IQueueEngineProcessor
         {
             throw;
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
             _logger.LogDebug(ex, "Authenticated Deezer track build unavailable for Zarz fallback {QueueUuid}.", request.QueueUuid);
         }
@@ -879,7 +879,7 @@ public sealed partial class DeezerEngineProcessor : IQueueEngineProcessor
         {
             throw;
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
             _logger.LogDebug(ex, "Public Deezer track lookup unavailable for Zarz fallback {QueueUuid}.", request.QueueUuid);
         }

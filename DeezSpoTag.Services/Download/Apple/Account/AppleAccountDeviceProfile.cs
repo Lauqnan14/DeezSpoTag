@@ -217,7 +217,7 @@ public sealed class AppleAccountDeviceProfile
             {
                 File.SetUnixFileMode(path, mode);
             }
-            catch (Exception)
+            catch (Exception ex) when (ex is not OperationCanceledException)
             {
                 // Best effort: ACLs on some filesystems/VFS do not support modes.
             }

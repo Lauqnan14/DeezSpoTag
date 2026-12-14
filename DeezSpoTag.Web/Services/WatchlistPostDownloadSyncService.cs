@@ -785,7 +785,7 @@ public sealed class WatchlistPostDownloadSyncService : IWatchlistPostDownloadSyn
             {
                 return;
             }
-            catch (Exception ex)
+            catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
             {
                 // Never die silently: a faulted renewal task leaves the job
                 // processing until lease expiry with no visible reason.

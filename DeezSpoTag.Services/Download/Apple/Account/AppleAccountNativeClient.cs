@@ -121,7 +121,7 @@ public sealed class AppleNativeAccountClient
         {
             profile = AppleAccountDeviceProfile.LoadProfile(Path.Combine(stateDir, "device.json"));
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
             throw new InvalidOperationException($"amcore: load device.json: {ex.Message}", ex);
         }
@@ -137,7 +137,7 @@ public sealed class AppleNativeAccountClient
         {
             session = AppleAccountStoreSession.LoadStoreSession(sessionPath);
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
             throw new InvalidOperationException($"amcore: load session: {ex.Message}", ex);
         }
@@ -313,7 +313,7 @@ public sealed class AppleNativeAccountClient
             {
                 AppleAccountDeviceProfile.WriteFileAtomic(cachePath, rawBytes, 384);
             }
-            catch (Exception)
+            catch (Exception ex) when (ex is not OperationCanceledException)
             {
                 // Cache write is best-effort.
             }
@@ -329,7 +329,7 @@ public sealed class AppleNativeAccountClient
             var leaf = AppleFairPlaySpcContainer.SelectLeafCert(raw);
             leaf.Certificate.Dispose();
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
             throw new InvalidOperationException($"amcore: validate cert {label}: {ex.Message}", ex);
         }
@@ -343,7 +343,7 @@ public sealed class AppleNativeAccountClient
             leaf.Certificate.Dispose();
             return true;
         }
-        catch (Exception)
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
             return false;
         }
@@ -528,7 +528,7 @@ public sealed class AppleNativeAccountClient
         {
             inlineCkc = AppleFairPlayDispatch.DispatchCkc(doc);
         }
-        catch (Exception)
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
             inlineCkc = null;
         }
@@ -645,7 +645,7 @@ public sealed class AppleNativeAccountClient
         {
             rawDoc = AppleAccountDeviceProfile.JsonToDictionary(doc.RootElement);
         }
-        catch (Exception)
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
             rawDoc = null;
         }
@@ -722,7 +722,7 @@ public sealed class AppleNativeAccountClient
         {
             await _store.EnsureSapAsync(cancellationToken);
         }
-        catch (Exception)
+        catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
         {
             // Fall through to exchange attempt below.
         }
@@ -807,7 +807,7 @@ public sealed class AppleNativeAccountClient
                 {
                     AppleAccountStoreSession.UpdateSessionAmpTokens(_sessionPath, tokens);
                 }
-                catch (Exception)
+                catch (Exception ex) when (ex is not OperationCanceledException)
                 {
                     // Persistence is best-effort.
                 }

@@ -40,6 +40,7 @@ namespace DeezSpoTag.Tests;
 /// and location.
 /// </para>
 /// </remarks>
+[Collection("DataRoot Environment")]
 public sealed class GenreIntelligenceResolutionParityTest : IDisposable
 {
     private readonly Fixture _fixture = Fixture.Create();

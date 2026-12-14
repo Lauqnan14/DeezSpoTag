@@ -76,6 +76,12 @@ public sealed class AmazonMusicMetadataApiGuardrailTest
             using var client = new HttpClient(handler);
             var sessions = new DeezSpoTag.Services.Download.Shared.ZarzSignedSessionCoordinator(
                 NullLogger<DeezSpoTag.Services.Download.Shared.ZarzSignedSessionCoordinator>.Instance);
+            await sessions.RegisterScopeAsync(new DeezSpoTag.Services.Download.Shared.ZarzSessionClientOptions(
+                "amazon", "Amazon", "amzn@2.3.12", "https://api.zarz.moe/v2", "/dl/amazeamazeamaze", "amazeamazeamaze",
+                DeezSpoTag.Services.Download.Shared.ZarzSignedSessionContract.BuildBootstrapQuery,
+                DeezSpoTag.Services.Download.Shared.ZarzSignedSessionContract.ResolveVerificationUrl,
+                DeezSpoTag.Services.Download.Shared.ZarzSignedSessionContract.ExchangeGrantAsync,
+                DeezSpoTag.Services.Download.Shared.ZarzSignedSessionContract.RefreshPath), CancellationToken.None);
             await sessions.EnsureSessionAsync("amazon", (_, _) => Task.FromResult(
                 new DeezSpoTag.Services.Download.Shared.ZarzSessionBootstrapResult(
                     new DeezSpoTag.Services.Download.Shared.ZarzSignedSession { InstallId = "fixture", SessionId = "fixture",

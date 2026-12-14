@@ -1970,7 +1970,7 @@ public sealed class WatchlistRunCoordinator : BackgroundService
         {
             throw;
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
             _logger.LogWarning(
                 ex,

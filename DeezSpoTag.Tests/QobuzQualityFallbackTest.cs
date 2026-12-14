@@ -151,6 +151,12 @@ public sealed class QobuzQualityFallbackTest
     private static async Task<QobuzDownloadService> CreateSignedQualityServiceAsync(IQobuzCredentialProvider credentials)
     {
         var coordinator = new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance);
+        await coordinator.RegisterScopeAsync(new ZarzSessionClientOptions(
+            "qobuz", "Qobuz", "qobuz-web@1.2.21", "https://api.zarz.moe/v2", "/dl/qbz", "qbz",
+            ZarzSignedSessionContract.BuildBootstrapQuery,
+            ZarzSignedSessionContract.ResolveVerificationUrl,
+            ZarzSignedSessionContract.ExchangeGrantAsync,
+            ZarzSignedSessionContract.RefreshPath), CancellationToken.None);
         await coordinator.EnsureSessionAsync("qobuz", (_, _) => Task.FromResult(new ZarzSessionBootstrapResult(
             new ZarzSignedSession { InstallId = "fixture", SessionId = "fixture", SessionSecret = "fixture-secret", ExpiresAt = DateTimeOffset.UtcNow.AddHours(3) }, null)), CancellationToken.None);
         var registry = new EmptyQualityProviders { Providers = [new QobuzPublicProvider(

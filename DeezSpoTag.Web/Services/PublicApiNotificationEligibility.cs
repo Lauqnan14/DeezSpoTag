@@ -76,7 +76,7 @@ public sealed class PublicApiNotificationEligibility
         {
             throw;
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
             _logger.LogDebug(ex, "Public API notification eligibility check failed for {Platform}; suppressing the health alert.", slug);
             return false;

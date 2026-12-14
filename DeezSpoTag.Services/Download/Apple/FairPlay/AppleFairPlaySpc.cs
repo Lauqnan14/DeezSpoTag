@@ -150,7 +150,7 @@ public static class AppleFairPlaySpc
         {
             AppleFairPlayFields.VerifyExtDeviceAuthBody(ext80, request.CertDer);
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
             throw new InvalidOperationException($"kotone: ExtDeviceAuthBlock self-check failed: {ex.Message}", ex);
         }

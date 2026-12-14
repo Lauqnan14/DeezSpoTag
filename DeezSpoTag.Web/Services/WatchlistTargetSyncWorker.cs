@@ -47,7 +47,7 @@ public sealed class WatchlistTargetSyncWorker(
             {
                 break;
             }
-            catch (Exception ex)
+            catch (Exception ex) when (ex is not OperationCanceledException || !stoppingToken.IsCancellationRequested)
             {
                 logger.LogWarning(ex, "Watchlist target sync worker pass failed; retrying shortly.");
                 await signal.WaitAsync(PollInterval, stoppingToken);

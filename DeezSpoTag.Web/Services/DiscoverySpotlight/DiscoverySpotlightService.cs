@@ -209,7 +209,11 @@ public sealed class DiscoverySpotlightService
                 var service = scope.ServiceProvider.GetRequiredService<DiscoverySpotlightService>();
                 await service.BuildAndPublishAsync(scopeKey, bootstrap, CancellationToken.None);
             }
-            catch (Exception ex)
+            catch (OperationCanceledException ex)
+            {
+                _logger.LogWarning(ex, "Discovery Spotlight background rebuild failed; serving held generation.");
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
             {
                 _logger.LogWarning(ex, "Discovery Spotlight background rebuild failed; serving held generation.");
             }
@@ -1450,7 +1454,7 @@ public sealed class DiscoverySpotlightService
                 _logger.LogDebug("Discovery Spotlight artist fetch timed out for {Artist}.", artist.Name);
                 return new List<DiscoveryCandidate>();
             }
-            catch (Exception ex)
+            catch (Exception ex) when (ex is not OperationCanceledException)
             {
                 _logger.LogDebug(ex, "Discovery Spotlight artist generator failed for {Artist}.", artist.Name);
                 return new List<DiscoveryCandidate>();

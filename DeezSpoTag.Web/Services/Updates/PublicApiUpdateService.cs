@@ -166,7 +166,7 @@ public sealed class PublicApiUpdateService
                 {
                     throw;
                 }
-                catch (Exception ex)
+                catch (Exception ex) when (ex is not OperationCanceledException)
                 {
                     // One provider's broken package must not hide the others' answers.
                     errors[slug] = "Update check failed for this API.";
@@ -178,7 +178,7 @@ public sealed class PublicApiUpdateService
         {
             throw;
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
             _logger.LogWarning(ex, "Public API update registry check failed.");
             if (_cached is not null)

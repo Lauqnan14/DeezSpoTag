@@ -673,6 +673,12 @@ public sealed class TidalStereoQualitySeparationTest
     private static async Task<TidalDownloadService> CreateSignedDownloadServiceAsync(HttpClient http, ITidalAccessTokenProvider authentication)
     {
         var coordinator = new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance);
+        await coordinator.RegisterScopeAsync(new ZarzSessionClientOptions(
+            "tidal", "Tidal", "tidal-web@1.2.5", "https://api.zarz.moe/v2", "/dl/tid", "tid",
+            ZarzSignedSessionContract.BuildBootstrapQuery,
+            ZarzSignedSessionContract.ResolveVerificationUrl,
+            ZarzSignedSessionContract.ExchangeGrantAsync,
+            ZarzSignedSessionContract.RefreshPath), CancellationToken.None);
         await coordinator.EnsureSessionAsync("tidal", (_, _) => Task.FromResult(new ZarzSessionBootstrapResult(
             new ZarzSignedSession { InstallId = "fixture", SessionId = "fixture", SessionSecret = "fixture-secret", ExpiresAt = DateTimeOffset.UtcNow.AddHours(3) }, null)), CancellationToken.None);
         var registry = new EmptyTidalPublicProviderRegistry { Providers = [new TidalPublicProvider(

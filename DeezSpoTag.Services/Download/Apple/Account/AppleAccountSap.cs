@@ -102,7 +102,7 @@ public static class AppleAccountSap
         {
             cert = new X509Certificate2(leafDer!);
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
             throw new ArgumentException($"auth: parse SAP leaf cert: {ex.Message}", nameof(data), ex);
         }

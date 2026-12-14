@@ -511,7 +511,7 @@ public class TrackDownloader
         {
             throw new DownloadException(ex.Message, "downloadUrlError", track);
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
             _logger.LogWarning(ex, "Deezer public API fallback could not resolve track {TrackId}.", track.Id);
             return null;

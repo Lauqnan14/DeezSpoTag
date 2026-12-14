@@ -105,7 +105,7 @@ internal static class AppleFairPlaySpcContainer
             {
                 cert = new X509Certificate2(raws[i]);
             }
-            catch (Exception ex)
+            catch (Exception ex) when (ex is not OperationCanceledException)
             {
                 throw new ArgumentException($"kotone: parse X.509 cert[{i}]: {ex.Message}", nameof(bundle), ex);
             }

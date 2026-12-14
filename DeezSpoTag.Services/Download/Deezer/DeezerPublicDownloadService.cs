@@ -177,7 +177,7 @@ public sealed class DeezerPublicDownloadService : IDeezerPublicDownloadService
             {
                 throw;
             }
-            catch (Exception ex)
+            catch (Exception ex) when (ex is not OperationCanceledException)
             {
                 stopwatch.Stop();
                 lastFailure = ex;

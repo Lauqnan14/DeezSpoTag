@@ -1000,7 +1000,7 @@ public sealed partial class AppleAccountStoreClient
                 await AppleAccountDeviceProfile.DoHttpAsync(
                     httpClient, "GET", "https://xp.apple.com/register", probeHeaders, null, probeTimeout.Token);
             }
-            catch (Exception)
+            catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
             {
                 // Best-effort registration probe.
             }
@@ -1518,7 +1518,7 @@ public sealed partial class AppleAccountStoreClient
         {
             bag = await LoadBagAsync(cancellationToken);
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
         {
             if (staleLocal is not null)
             {
@@ -1545,7 +1545,7 @@ public sealed partial class AppleAccountStoreClient
                     new Dictionary<string, string> { ["Accept"] = "application/json, text/xml, */*" },
                     null, cancellationToken);
             }
-            catch (Exception)
+            catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
             {
                 continue;
             }
@@ -1565,7 +1565,7 @@ public sealed partial class AppleAccountStoreClient
             {
                 doc = DecodeJsonOrPlistDict(body);
             }
-            catch (Exception)
+            catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
             {
                 continue;
             }

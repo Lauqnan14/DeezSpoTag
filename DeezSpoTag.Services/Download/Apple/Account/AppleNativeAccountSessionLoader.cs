@@ -26,7 +26,7 @@ public static class AppleNativeAccountSessionLoader
                 AppDataPathResolver.GetDefaultWorkersDataDir());
             return Path.Combine(root, "apple-music", "account");
         }
-        catch (Exception)
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
             var configured = Environment.GetEnvironmentVariable(AppDataPathResolver.DataDirEnvVar);
             if (!string.IsNullOrWhiteSpace(configured))
@@ -63,7 +63,7 @@ public static class AppleNativeAccountSessionLoader
                 ? AppleAccountStoreSession.LoadStoreSession(sessionPath)
                 : null;
         }
-        catch (Exception)
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
             return null;
         }
@@ -80,7 +80,7 @@ public static class AppleNativeAccountSessionLoader
                 ? AppleAccountDeviceProfile.LoadProfile(profilePath)
                 : null;
         }
-        catch (Exception)
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
             return null;
         }
@@ -96,7 +96,7 @@ public static class AppleNativeAccountSessionLoader
                 ? AppleNativeAccountClient.OpenStateDir(stateDir, httpClient, noRedirectClient)
                 : null;
         }
-        catch (Exception)
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
             return null;
         }

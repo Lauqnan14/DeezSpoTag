@@ -19,6 +19,7 @@ using Xunit;
 
 namespace DeezSpoTag.Tests;
 
+[Collection("DataRoot Environment")]
 public sealed class StyleConstructionPreviewTest
 {
     [Fact]
