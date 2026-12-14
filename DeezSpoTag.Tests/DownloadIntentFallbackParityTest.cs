@@ -90,6 +90,52 @@ public sealed class DownloadIntentFallbackParityTest
     }
 
     /// <summary>
+    /// A persisted queue item whose non-Qobuz identity matrix is already complete must not pay a
+    /// fresh cross-platform matrix (and its optional Qobuz catalogue search) before a direct
+    /// mapped step can be built for acquisition.
+    /// </summary>
+    [Fact]
+    public async Task DirectMappedStepWithCompletePersistedMatrixSkipsCrossPlatformMatrix()
+    {
+        var root = Path.Join(Path.GetTempPath(), "direct-complete-matrix-" + Path.GetRandomFileName());
+        Directory.CreateDirectory(root);
+        try
+        {
+            using var scope = new TestConfigRootScope(root);
+            var resolver = new CountingFailingIdentityResolver();
+            var service = CreateService(resolver);
+            var intent = CreateUnresolvedIntent();
+            intent.SourceService = "deezer";
+            intent.SourceUrl = "https://www.deezer.com/track/456";
+            intent.SpotifyId = "spotify-1";
+            intent.DeezerId = "456";
+            intent.AppleId = "1853028391";
+            intent.TidalId = "557456519";
+            intent.AmazonId = "B0HHFY6VL1";
+            intent.QobuzId = string.Empty;
+            intent.DisplayCoverUrl = "https://example.invalid/cover.jpg";
+            var plan = new List<FallbackPlanStep>
+            {
+                new("step-0", "qobuz", "7", [], "isrc"),
+                new("step-1", "deezer", "9", [], "direct_url")
+            };
+            // Start at the direct Deezer step (the Qobuz step already exhausted in this walk):
+            // completing the matrix here would only re-search the missing optional Qobuz id.
+            var result = await (Task<QueuePreResolutionPayload.ResolutionResult>)GetSavedPlanMethod().Invoke(service,
+                [CreateQueueItem(), intent, new JsonObject { ["AutoIndex"] = 1 }, plan, CancellationToken.None])!;
+
+            Assert.Null(result.Error);
+            Assert.Equal("deezer", result.Engine);
+            Assert.Equal("456", result.DeezerId);
+            Assert.Equal(0, resolver.CallCount);
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    /// <summary>
     /// A failed optional identity target cannot reject a known download identity: the direct
     /// engine still delivers, and the optional failure stays as recorded evidence only.
     /// </summary>
@@ -155,6 +201,27 @@ public sealed class DownloadIntentFallbackParityTest
         {
             Directory.Delete(root, recursive: true);
         }
+    }
+
+    [Fact]
+    public void ApplyStoredIdentityResolution_CopiesPlatformIdsOntoIntent()
+    {
+        var intent = new DownloadIntent { Title = "Song", Artist = "Artist" };
+        var request = new TrackIdentityResolutionRequest(
+            SourcePlatform: "spotify", SourceUrl: null, Title: "Song", Artist: "Artist",
+            Album: null, Isrc: "ISRC000000001", DurationMs: 180000);
+        var resolution = TrackIdentityResolution.Empty(request) with
+        {
+            SpotifyId = "sp-stored-1",
+            DeezerId = "12345",
+            TidalId = "tidal-stored-1"
+        };
+
+        DownloadIntentService.ApplyStoredIdentityResolution(intent, resolution);
+
+        Assert.Equal("sp-stored-1", intent.SpotifyId);
+        Assert.Equal("12345", intent.DeezerId);
+        Assert.Equal("tidal-stored-1", intent.TidalId);
     }
 
     private sealed class ResolvingSpotifyMatrixResolver : ITrackIdentityResolver

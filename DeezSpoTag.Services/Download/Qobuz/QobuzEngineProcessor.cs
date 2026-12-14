@@ -982,7 +982,12 @@ public sealed class QobuzEngineProcessor : IQueueEngineProcessor
                     payload,
                     "failed",
                     FallbackFailureClassifier.Classify(ex),
-                    ex.Message));
+                    ex.Message)
+                {
+                    FailureStage = FallbackFailureClassifier.AcquisitionStage,
+                    RetryAfterUtc = FallbackFailureClassifier.GetRetryAfterUtc(ex),
+                    DeferredBeforeRequest = FallbackFailureClassifier.GetDeferredUntilUtc(ex).HasValue
+                });
             }
             _activityLog.Warn($"Download {failureKind} (engine={EngineName} quality={quality}): {queueUuid} {ex.Message}");
         }
@@ -1003,6 +1008,19 @@ public sealed class QobuzEngineProcessor : IQueueEngineProcessor
         return true;
     }
 
+    private static bool TryGetPlanDeferredUntil(QobuzQueueItem? payload, out DateTimeOffset deferredUntilUtc)
+    {
+        deferredUntilUtc = default;
+        return payload != null
+            && FallbackFailureClassifier.TryGetDeferredRetryUntil(
+                payload.FallbackPlan,
+                payload.FallbackHistory,
+                payload.SourceSettingsSnapshot,
+                payload.RetryGeneration,
+                DateTimeOffset.UtcNow,
+                out deferredUntilUtc);
+    }
+
     private async Task MarkRateLimitFailureAsync(string queueUuid, QobuzQueueItem? payload, Exception ex)
     {
         await EngineAudioPostDownloadHelper.CancelPrefetchAndWaitAsync(
@@ -1015,6 +1033,12 @@ public sealed class QobuzEngineProcessor : IQueueEngineProcessor
         // A cooldown deferral means NO HTTP request was dispatched. Waiting out that cooldown
         // cannot be a failed attempt, so preserve the user's hard retry budget and only move the
         // due time. A real 429 response still goes through the normal bounded retry path.
+        if (TryGetPlanDeferredUntil(payload, out var planDeferredUntil))
+        {
+            await _retryScheduler.DeferRetryAsync(queueUuid, ex.Message, planDeferredUntil, CancellationToken.None);
+            return;
+        }
+
         var deferredUntil = FallbackFailureClassifier.GetDeferredUntilUtc(ex);
         if (deferredUntil is { } until && until > DateTimeOffset.UtcNow)
         {
@@ -1024,7 +1048,8 @@ public sealed class QobuzEngineProcessor : IQueueEngineProcessor
         // Rate limiting is a temporary provider condition. A provider Retry-After may only
         // extend the bounded retry delay; it never bypasses the attempt cap.
         await _retryScheduler.ScheduleRetryAsync(queueUuid, EngineName, ex.Message,
-            FallbackFailureClassifier.MinimumRetryDelay(ex), CancellationToken.None);
+            FallbackFailureClassifier.GetPlanMinimumRetryDelay(ex, payload?.FallbackHistory, payload?.RetryGeneration),
+            CancellationToken.None);
     }
 
     private async Task MarkFinalFailureAsync(string queueUuid, QobuzQueueItem? payload, Exception ex)
@@ -1041,10 +1066,19 @@ public sealed class QobuzEngineProcessor : IQueueEngineProcessor
         if (terminalStatus != UnavailableStatus
             && !EngineAudioPostDownloadHelper.IsFinalDestinationDedupeBlock(error))
         {
-            // Temporary outages stay within the bounded attempt budget; the configured delay
-            // (extended by any provider Retry-After) spaces the retries.
-            await _retryScheduler.ScheduleRetryAsync(queueUuid, EngineName, error,
-                FallbackFailureClassifier.MinimumRetryDelay(ex), CancellationToken.None);
+            // A generation whose usable steps all stopped at local provider cooldowns dispatched
+            // no failing requests: defer without consuming budget. Otherwise temporary outages
+            // stay within the bounded attempt budget, spaced by the latest provider retry time.
+            if (TryGetPlanDeferredUntil(payload, out var deferredUntilUtc))
+            {
+                await _retryScheduler.DeferRetryAsync(queueUuid, error, deferredUntilUtc, CancellationToken.None);
+            }
+            else
+            {
+                await _retryScheduler.ScheduleRetryAsync(queueUuid, EngineName, error,
+                    FallbackFailureClassifier.GetPlanMinimumRetryDelay(ex, payload?.FallbackHistory, payload?.RetryGeneration),
+                    CancellationToken.None);
+            }
         }
     }
 

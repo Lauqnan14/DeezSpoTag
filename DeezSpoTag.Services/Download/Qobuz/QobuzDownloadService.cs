@@ -16,6 +16,7 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using DeezSpoTag.Integrations.Qobuz;
 using DeezSpoTag.Services.Download.Utils;
+using DeezSpoTag.Services.Download.Fallback;
 using DeezSpoTag.Services.Download.Shared;
 using DeezSpoTag.Services.Utils;
 
@@ -336,7 +337,7 @@ public sealed class QobuzDownloadService : IQobuzDownloadService
         {
             if (await _publicProviderRegistry.IsCoolingDownAsync(provider.Id, cancellationToken))
             {
-                failures.Add(new InvalidOperationException($"Qobuz provider {provider.Name} is cooling down after a recent provider failure."));
+                failures.Add(await CreateCooldownFailureAsync(provider, cancellationToken));
                 continue;
             }
 
@@ -390,7 +391,7 @@ public sealed class QobuzDownloadService : IQobuzDownloadService
         {
             return new ProviderDownloadAttempt(
                 false,
-                new InvalidOperationException($"Qobuz provider {provider.Name} is cooling down after a recent provider failure."));
+                await CreateCooldownFailureAsync(provider, cancellationToken));
         }
 
         var resolution = await TryResolveProviderAsync(provider, trackId, qualityCode, cancellationToken);
@@ -529,6 +530,7 @@ public sealed class QobuzDownloadService : IQobuzDownloadService
                 "zarz-v2" => new ProviderCandidate(
                     provider.Id,
                     provider.DisplayName,
+                    provider.CooldownUntil,
                     ct => TryGetSignedZarzStreamUrlAsync(trackId, qualityCode, ct)),
                 _ => throw new InvalidOperationException($"Unsupported Qobuz provider kind '{provider.Kind}'.")
             });
@@ -539,7 +541,39 @@ public sealed class QobuzDownloadService : IQobuzDownloadService
     private sealed record ProviderCandidate(
         string Id,
         string Name,
+        DateTimeOffset? CooldownUntil,
         Func<CancellationToken, Task<QobuzQualityResolution?>> ResolveAsync);
+
+    /// <summary>
+    /// Builds the local-cooldown failure for a provider that was filtered out before any request.
+    /// The candidate snapshot carries the persisted deadline; if it is missing or stale, the
+    /// authoritative registry record is re-read so the exception always carries the structured
+    /// deferral instant the queue scheduler waits for.
+    /// </summary>
+    private async Task<InvalidOperationException> CreateCooldownFailureAsync(
+        ProviderCandidate provider,
+        CancellationToken cancellationToken)
+    {
+        var failure = new InvalidOperationException(
+            $"Qobuz provider {provider.Name} is cooling down after a recent provider failure.");
+        DateTimeOffset? cooldownUntil = provider.CooldownUntil is { } candidateUntil && candidateUntil > DateTimeOffset.UtcNow
+            ? candidateUntil
+            : null;
+        if (cooldownUntil is null)
+        {
+            var current = (await _publicProviderRegistry.GetProvidersAsync(cancellationToken))
+                .FirstOrDefault(candidate => string.Equals(candidate.Id, provider.Id, StringComparison.OrdinalIgnoreCase));
+            if (current?.CooldownUntil is { } currentUntil && currentUntil > DateTimeOffset.UtcNow)
+            {
+                cooldownUntil = currentUntil;
+            }
+        }
+
+        FallbackFailureClassifier.AttachProviderDeferral(
+            failure,
+            cooldownUntil ?? DateTimeOffset.UtcNow.Add(ZarzSignedSessionContract.TransientProviderCooldown));
+        return failure;
+    }
 
     private static bool ExceptionMessageContainsAny(Exception exception, params string[] fragments)
     {

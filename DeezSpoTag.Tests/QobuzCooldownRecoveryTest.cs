@@ -9,8 +9,10 @@ using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
 using DeezSpoTag.Core.Models.Qobuz;
+using DeezSpoTag.Core.Models.Settings;
 using DeezSpoTag.Integrations.Qobuz;
 using DeezSpoTag.Services.Download;
+using DeezSpoTag.Services.Download.Fallback;
 using DeezSpoTag.Services.Download.Qobuz;
 using DeezSpoTag.Services.Download.Queue;
 using DeezSpoTag.Services.Download.Shared;
@@ -366,6 +368,84 @@ public sealed class QobuzCooldownRecoveryTest : IDisposable
         Assert.Equal(1L, await ReadCountAsync("retry_attempt_count", "extend-admission"));
         Assert.Null(row.RetryNextAtUtc);
         Assert.Empty(await _repository.GetDueRetryQueueUuidsAsync(CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task DueRetrySweep_RefreshesPlanFromLiveSettings()
+    {
+        var settings = _settings.LoadSettings();
+        settings.MaxRetries = 3;
+        _settings.SaveSettings(settings);
+
+        var payload = Item("sweep-refresh");
+        payload.Quality = "7";
+        payload.FallbackPlan =
+        [
+            new("step-0", "qobuz", "7", [], "direct_url"),
+            new("step-1", "amazon", "HD_FLAC", [], "direct_url")
+        ];
+        var oldOrder = DownloadEngineOrderSettings.CreateDefault();
+        oldOrder.Enabled = true;
+        foreach (var engine in oldOrder.Engines)
+        {
+            if (engine.Engine == "deezer") engine.Enabled = false;
+        }
+
+        payload.SourceSettingsSnapshot = QueueSourceSettingsSnapshot.Capture(
+            new DeezSpoTagSettings
+            {
+                Service = "custom",
+                FallbackBitrate = true,
+                DownloadEngineOrder = oldOrder
+            });
+        await _repository.EnqueueAsync(new DownloadQueueItem(
+            Id: 0, QueueUuid: "sweep-refresh", Engine: "qobuz", ArtistName: "Artist", TrackTitle: "Track",
+            Isrc: null, DeezerTrackId: null, DeezerAlbumId: null, DeezerArtistId: null,
+            SpotifyTrackId: null, SpotifyAlbumId: null, SpotifyArtistId: null,
+            AppleTrackId: null, AppleAlbumId: null, AppleArtistId: null,
+            DurationMs: null, DestinationFolderId: null, QualityRank: null, QueueOrder: null,
+            ContentType: "stereo", Status: "retry_waiting",
+            PayloadJson: System.Text.Json.JsonSerializer.Serialize(payload),
+            Progress: 0, Downloaded: 0, Failed: 0, Error: null,
+            CreatedAt: DateTimeOffset.UtcNow, UpdatedAt: DateTimeOffset.UtcNow));
+        await using (var db = new SqliteConnection($"Data Source={_queueDb}"))
+        {
+            await db.OpenAsync();
+            await using var command = db.CreateCommand();
+            command.CommandText = "UPDATE download_task SET retry_attempt_count = 1, retry_next_at = '2000-01-01T00:00:00Z' WHERE queue_uuid = $uuid";
+            command.Parameters.AddWithValue("$uuid", "sweep-refresh");
+            await command.ExecuteNonQueryAsync();
+        }
+
+        var live = _settings.LoadSettings();
+        var liveOrder = DownloadEngineOrderSettings.CreateDefault();
+        liveOrder.Enabled = true;
+        foreach (var engine in liveOrder.Engines)
+        {
+            if (engine.Engine != "deezer") continue;
+            engine.Enabled = true;
+            foreach (var quality in engine.Qualities)
+            {
+                quality.Enabled = quality.Quality == "9";
+            }
+        }
+
+        live.Service = "custom";
+        live.FallbackBitrate = true;
+        live.DownloadEngineOrder = liveOrder;
+        _settings.SaveSettings(live);
+
+        Assert.True(await _scheduler.RunRetrySweepAsync());
+
+        var row = (await _repository.GetByUuidAsync("sweep-refresh", CancellationToken.None))!;
+        Assert.Equal("queued", row.Status);
+        Assert.Equal("qobuz", row.Engine);
+        var retriedPayload = System.Text.Json.JsonSerializer.Deserialize<QobuzQueueItem>(row.PayloadJson!);
+        Assert.NotNull(retriedPayload);
+        Assert.Contains(retriedPayload!.FallbackPlan, step =>
+            step.Engine == "deezer" && step.Quality == "9");
+        Assert.Equal(1, retriedPayload.RetryGeneration);
+        Assert.Equal(0, retriedPayload.AutoIndex);
     }
 
     private async Task<double> ReadRetrySecondsAsync(string uuid)

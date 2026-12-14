@@ -129,7 +129,7 @@ public sealed class QobuzMetadataServiceTest
         using var client = new HttpClient(new StubHttpMessageHandler(
             $"<div data-track=\"123\" data-track-v2=\"{metadata}\"><span class=\"track__item track__item--duration\">00:03:00</span></div>"));
         var api = new QobuzApiClient(client, new MemoryCache(new MemoryCacheOptions()),
-            Options.Create(new QobuzApiConfig { BaseUrl = "https://www.qobuz.com", AppId = "test" }));
+            Options.Create(new QobuzApiConfig { BaseUrl = $"https://origin-{Guid.NewGuid():N}.qobuz.com", AppId = "test" }));
         Assert.Empty(await api.GetAlbumPageTracksAsync(url, CancellationToken.None));
     }
 
@@ -142,7 +142,7 @@ public sealed class QobuzMetadataServiceTest
     {
         using var client = new HttpClient(new StatusHttpMessageHandler((HttpStatusCode)status));
         var api = new QobuzApiClient(client, new MemoryCache(new MemoryCacheOptions()),
-            Options.Create(new QobuzApiConfig { BaseUrl = "https://www.qobuz.com", AppId = "test" }));
+            Options.Create(new QobuzApiConfig { BaseUrl = $"https://origin-{Guid.NewGuid():N}.qobuz.com", AppId = "test" }));
         var error = await Assert.ThrowsAsync<HttpRequestException>(() => api.GetTrackAsync(123, CancellationToken.None));
         Assert.Equal((HttpStatusCode)status, error.StatusCode);
     }
@@ -157,13 +157,19 @@ public sealed class QobuzMetadataServiceTest
         // successful empty source -- a 403/429/5xx then masqueraded as "no such recording".
         using var client = new HttpClient(new StatusHttpMessageHandler((HttpStatusCode)status));
         var api = new QobuzApiClient(client, new MemoryCache(new MemoryCacheOptions()),
-            Options.Create(new QobuzApiConfig { BaseUrl = "https://www.qobuz.com", AppId = "test" }));
+            Options.Create(new QobuzApiConfig { BaseUrl = $"https://origin-{Guid.NewGuid():N}.qobuz.com", AppId = "test" }));
 
         var error = await Assert.ThrowsAsync<HttpRequestException>(
             () => api.SearchTracksAsync("Pop Bottles", 20, 0, CancellationToken.None));
         Assert.Equal((HttpStatusCode)status, error.StatusCode);
+        // A fresh origin for the second call: a 403/429 above arms the production origin
+        // cooldown, which would (correctly) defer this call locally with a synthetic 429
+        // instead of dispatching it — this test asserts the dispatched status is preserved.
+        using var catalogClient = new HttpClient(new StatusHttpMessageHandler((HttpStatusCode)status));
+        var catalogApi = new QobuzApiClient(catalogClient, new MemoryCache(new MemoryCacheOptions()),
+            Options.Create(new QobuzApiConfig { BaseUrl = $"https://origin-{Guid.NewGuid():N}.qobuz.com", AppId = "test" }));
         var catalogError = await Assert.ThrowsAsync<HttpRequestException>(
-            () => api.SearchCatalogAsync("Pop Bottles", 20, 0, CancellationToken.None));
+            () => catalogApi.SearchCatalogAsync("Pop Bottles", 20, 0, CancellationToken.None));
         Assert.Equal((HttpStatusCode)status, catalogError.StatusCode);
     }
 
@@ -175,7 +181,7 @@ public sealed class QobuzMetadataServiceTest
     {
         using var http = new HttpClient(new StatusHttpMessageHandler((HttpStatusCode)status));
         var api = new QobuzApiClient(http, new MemoryCache(new MemoryCacheOptions()),
-            Options.Create(new QobuzApiConfig { BaseUrl = "https://www.qobuz.com" }));
+            Options.Create(new QobuzApiConfig { BaseUrl = $"https://origin-{Guid.NewGuid():N}.qobuz.com" }));
         var error = await Assert.ThrowsAsync<HttpRequestException>(() =>
             api.SearchAutosuggestAsync("us-en", "Song", CancellationToken.None));
         Assert.Equal((HttpStatusCode)status, error.StatusCode);
@@ -636,7 +642,10 @@ public sealed class QobuzMetadataServiceTest
     public async Task Native429RetryAfterSurvivesToEvidenceAndRetryDelay()
     {
         var handler = new RetryAfterHandler(TimeSpan.FromSeconds(45));
-        using var http = new HttpClient(handler);
+        using var http = new HttpClient(handler)
+        {
+            BaseAddress = new Uri($"https://retryafter-{Guid.NewGuid():N}.qobuz.com")
+        };
         var options = Options.Create(new QobuzApiConfig { AppId = "test", DefaultStore = "us-en" });
         var api = new DeezSpoTag.Integrations.Qobuz.QobuzApiClient(http,
             new MemoryCache(new MemoryCacheOptions()), options);
@@ -684,6 +693,47 @@ public sealed class QobuzMetadataServiceTest
         await Assert.ThrowsAsync<HttpRequestException>(() => api.SearchCatalogAsync("q", 20, 0, CancellationToken.None));
 
         Assert.Equal(1, handler.Calls);
+    }
+
+    [Fact]
+    public async Task QobuzOrigin403CooldownBlocksRedundantRequestsUntilDue()
+    {
+        // A header-less 403 edge denial (Akamai "Access Denied") is an origin-wide refusal:
+        // it must arm the same cooldown as a 429 so later items defer locally instead of
+        // re-issuing doomed catalog searches until the retry budget burns out.
+        var handler = new ForbiddenHandler();
+        using var http = new HttpClient(handler)
+        {
+            BaseAddress = new Uri($"https://cooldown403-{Guid.NewGuid():N}.qobuz.com")
+        };
+        var options = Options.Create(new QobuzApiConfig { AppId = "test" });
+        var api = new DeezSpoTag.Integrations.Qobuz.QobuzApiClient(http,
+            new MemoryCache(new MemoryCacheOptions()), options);
+
+        var first = await Assert.ThrowsAsync<HttpRequestException>(
+            () => api.SearchCatalogAsync("q", 20, 0, CancellationToken.None));
+        Assert.Equal(1, handler.Calls);
+        Assert.NotNull(DeezSpoTag.Services.Download.Fallback.FallbackFailureClassifier.GetRetryAfterUtc(first));
+        Assert.Null(DeezSpoTag.Services.Download.Fallback.FallbackFailureClassifier.GetDeferredUntilUtc(first));
+
+        var second = await Assert.ThrowsAsync<HttpRequestException>(
+            () => api.SearchCatalogAsync("q", 20, 0, CancellationToken.None));
+        Assert.Equal(1, handler.Calls);
+        Assert.True(DeezSpoTag.Services.Download.Fallback.FallbackFailureClassifier.GetDeferredUntilUtc(second) > DateTimeOffset.UtcNow);
+    }
+
+    private sealed class ForbiddenHandler : HttpMessageHandler
+    {
+        public int Calls { get; private set; }
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            Calls++;
+            return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.Forbidden)
+            {
+                Content = new StringContent("<HTML><HEAD><TITLE>Access Denied</TITLE></HEAD></HTML>")
+            });
+        }
     }
 
     [Fact]
@@ -918,7 +968,7 @@ public sealed class QobuzMetadataServiceTest
         var apiClient = new QobuzApiClient(
             client,
             new MemoryCache(new MemoryCacheOptions()),
-            Options.Create(new QobuzApiConfig { BaseUrl = "https://www.qobuz.com", AppId = "test" }));
+            Options.Create(new QobuzApiConfig { BaseUrl = $"https://origin-{Guid.NewGuid():N}.qobuz.com", AppId = "test" }));
 
         var tracks = await apiClient.GetAlbumPageTracksAsync(
             "https://www.qobuz.com/us-en/album/seven-lony-bway/wn2l81itwnrgk",

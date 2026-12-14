@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using System.Text.Json;
 using DeezSpoTag.Services.Download.Deezer;
 using System.Threading;
@@ -374,6 +375,133 @@ public sealed class DownloadQueueEnqueueHelperTest
         Assert.NotNull(persisted);
         Assert.Equal("queued", persisted!.Status, ignoreCase: true);
         Assert.False(registry.WasUserCanceled(payload.Id));
+    }
+
+    [Fact]
+    public async Task RetryDownloadAsync_FailedItem_RefreshesPlanFromLiveSettings()
+    {
+        await using var context = await CreateContextAsync();
+        var (app, _) = CreateApp(context);
+        var payload = CreatePayload("failed-refresh");
+        payload.Quality = "7";
+        payload.AutoIndex = 1;
+        payload.RetryGeneration = 2;
+        payload.FallbackPlan =
+        [
+            new("step-0", "qobuz", "7", [], "direct_url"),
+            new("step-1", "amazon", "HD_FLAC", [], "direct_url")
+        ];
+        payload.SourceSettingsSnapshot = QueueSourceSettingsSnapshot.Capture(
+            CreateCustomDeezerSettings(deezerEnabled: false));
+        await context.QueueRepository.EnqueueAsync(CreateQueueItem(payload, "failed"), CancellationToken.None);
+
+        SaveCustomDeezerFlacSettings(context);
+
+        var accepted = await app.RetryDownloadAsync(payload.Id, origin: QueueRequeueOrigin.Monitoring);
+
+        Assert.True(accepted);
+        var persisted = await context.QueueRepository.GetByUuidAsync(payload.Id, CancellationToken.None);
+        Assert.NotNull(persisted);
+        var retriedPayload = JsonSerializer.Deserialize<QobuzQueueItem>(persisted!.PayloadJson!);
+        Assert.NotNull(retriedPayload);
+        Assert.Equal(0, retriedPayload!.AutoIndex);
+        Assert.Equal(3, retriedPayload.RetryGeneration);
+        Assert.Contains(retriedPayload.FallbackPlan, step =>
+            step.Engine == "deezer" && step.Quality == "9");
+        Assert.DoesNotContain(retriedPayload.FallbackPlan, step =>
+            step.Engine == "deezer" && step.Quality is "3" or "1");
+        var deezerSnapshot = retriedPayload.SourceSettingsSnapshot.DownloadEngineOrder!.Engines
+            .Single(engine => engine.Engine == "deezer");
+        Assert.True(deezerSnapshot.Enabled);
+    }
+
+    [Fact]
+    public async Task RetryDownloadAsync_CancelledItemManualRetry_RefreshesPlanFromLiveSettings()
+    {
+        await using var context = await CreateContextAsync();
+        var (app, registry) = CreateApp(context);
+        var payload = CreatePayload("cancelled-refresh");
+        payload.Quality = "7";
+        payload.FallbackPlan =
+        [
+            new("step-0", "qobuz", "7", [], "direct_url"),
+            new("step-1", "amazon", "HD_FLAC", [], "direct_url")
+        ];
+        payload.SourceSettingsSnapshot = QueueSourceSettingsSnapshot.Capture(
+            CreateCustomDeezerSettings(deezerEnabled: false));
+        await context.QueueRepository.EnqueueAsync(CreateQueueItem(payload, "queued"), CancellationToken.None);
+        await app.CancelDownloadAsync(payload.Id);
+        Assert.True(registry.WasUserCanceled(payload.Id));
+
+        SaveCustomDeezerFlacSettings(context);
+
+        var accepted = await app.RetryDownloadAsync(payload.Id);
+
+        Assert.True(accepted);
+        var persisted = await context.QueueRepository.GetByUuidAsync(payload.Id, CancellationToken.None);
+        Assert.NotNull(persisted);
+        Assert.Equal("queued", persisted!.Status, ignoreCase: true);
+        var retriedPayload = JsonSerializer.Deserialize<QobuzQueueItem>(persisted.PayloadJson!);
+        Assert.NotNull(retriedPayload);
+        Assert.Contains(retriedPayload!.FallbackPlan, step =>
+            step.Engine == "deezer" && step.Quality == "9");
+    }
+
+    [Fact]
+    public async Task RetryDownloadAsync_FinalizationFailure_PreservesSavedPlan()
+    {
+        await using var context = await CreateContextAsync();
+        var (app, _) = CreateApp(context);
+        var payload = CreatePayload("finalization-preserve");
+        payload.Quality = "6";
+        payload.FallbackPlan = [new("step-0", "qobuz", "6", [], "direct_url")];
+        payload.AudioAcquired = true;
+        payload.AcquiredAudioPath = Path.Join(context.TempRoot, "acquired.flac");
+        await File.WriteAllBytesAsync(payload.AcquiredAudioPath, [1, 2, 3], CancellationToken.None);
+        payload.FinalizationStage = "Tagging";
+        await context.QueueRepository.EnqueueAsync(CreateQueueItem(payload, "failed"), CancellationToken.None);
+
+        SaveCustomDeezerFlacSettings(context);
+
+        var accepted = await app.RetryDownloadAsync(payload.Id);
+
+        Assert.True(accepted);
+        var persisted = await context.QueueRepository.GetByUuidAsync(payload.Id, CancellationToken.None);
+        Assert.NotNull(persisted);
+        var retriedPayload = JsonSerializer.Deserialize<QobuzQueueItem>(persisted!.PayloadJson!);
+        Assert.NotNull(retriedPayload);
+        Assert.Equal(["qobuz|6"], retriedPayload!.FallbackPlan
+            .Select(step => $"{step.Engine}|{step.Quality}"));
+        Assert.Equal(0, retriedPayload.RetryGeneration);
+    }
+
+    private static DeezSpoTagSettings CreateCustomDeezerSettings(bool deezerEnabled)
+    {
+        var order = DownloadEngineOrderSettings.CreateDefault();
+        order.Enabled = true;
+        var deezer = order.Engines.Single(engine => engine.Engine == "deezer");
+        deezer.Enabled = deezerEnabled;
+        foreach (var quality in deezer.Qualities)
+        {
+            quality.Enabled = quality.Quality == "9";
+        }
+
+        return new DeezSpoTagSettings
+        {
+            Service = "custom",
+            FallbackBitrate = true,
+            DownloadEngineOrder = order
+        };
+    }
+
+    private static void SaveCustomDeezerFlacSettings(TestContext context)
+    {
+        var settings = context.SettingsService.LoadSettings();
+        var live = CreateCustomDeezerSettings(deezerEnabled: true);
+        settings.Service = live.Service;
+        settings.FallbackBitrate = live.FallbackBitrate;
+        settings.DownloadEngineOrder = live.DownloadEngineOrder;
+        context.SettingsService.SaveSettings(settings);
     }
 
     // ---- Task 5: combined verification-recovery path through the real app ----

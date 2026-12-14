@@ -2243,6 +2243,33 @@ public sealed class TidalStereoQualitySeparationTest
         Assert.Equal(0, credentials.AuthenticationRequests);
     }
 
+    [Fact]
+    public async Task CoolingTidalProvider_IsDeferredBeforeAnyManifestRequest()
+    {
+        var retryAt = DateTimeOffset.UtcNow.AddMinutes(4);
+        var registry = new EmptyTidalPublicProviderRegistry
+        {
+            Providers =
+            [
+                new TidalPublicProvider(
+                    "zarz", "zarz", "zarz", "https://api.zarz.moe/v2/dl/tid", null, null,
+                    true, "degraded", null, null, "timeout", "Provider check timed out.", null, retryAt)
+            ]
+        };
+        var service = new TidalDownloadService(NullLogger<TidalDownloadService>.Instance,
+            new TidalApiProviderSource(registry),
+            new UnauthenticatedTidalAccessTokenProvider(),
+            new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance));
+        var method = typeof(TidalDownloadService).GetMethod("GetDownloadUrlCandidatesAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
+
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => (Task)method.Invoke(service,
+            [812345679992L, new TidalDownloadRequest { Quality = "LOSSLESS" }, CancellationToken.None])!);
+
+        Assert.Contains("cooling down until", error.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(retryAt, FallbackFailureClassifier.GetRetryAfterUtc(error));
+        Assert.Equal(retryAt, FallbackFailureClassifier.GetDeferredUntilUtc(error));
+    }
+
     private sealed class StubHttpMessageHandler(Func<HttpRequestMessage, HttpResponseMessage> responder)
         : HttpMessageHandler
     {

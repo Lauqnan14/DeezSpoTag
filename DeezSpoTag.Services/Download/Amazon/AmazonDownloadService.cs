@@ -205,13 +205,13 @@ public sealed class AmazonDownloadService : IAmazonDownloadService
         }
 
         Exception? lastError = null;
-        foreach (var providerId in providers.Select(provider => provider.Id))
+        foreach (var provider in providers)
         {
             var stopwatch = Stopwatch.StartNew();
             using var resolutionDeadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             resolutionDeadline.CancelAfter(TimeSpan.FromSeconds(60));
             var attempt = await TryDownloadFromProviderAsync(
-                    state, providerId, stopwatch, resolutionDeadline)
+                    state, provider, stopwatch, resolutionDeadline)
                 .ConfigureAwait(false);
             if (attempt.Succeeded)
             {
@@ -226,16 +226,30 @@ public sealed class AmazonDownloadService : IAmazonDownloadService
 
     private async Task<AmazonProviderDownloadResult> TryDownloadFromProviderAsync(
         AmazonAcquisitionState state,
-        string providerId,
+        AmazonPublicProvider provider,
         Stopwatch stopwatch,
         CancellationTokenSource resolutionDeadline)
     {
-        if (await _publicProviderRegistry.IsCoolingDownAsync(providerId, state.CancellationToken).ConfigureAwait(false))
+        var providerId = provider.Id;
+        var cooldownUntil = provider.CooldownUntil is { } candidateUntil && candidateUntil > DateTimeOffset.UtcNow
+            ? candidateUntil
+            : (DateTimeOffset?)null;
+        if (cooldownUntil is null
+            && await _publicProviderRegistry.IsCoolingDownAsync(providerId, state.CancellationToken).ConfigureAwait(false))
         {
-            return new AmazonProviderDownloadResult(
-                false, string.Empty,
-                new InvalidOperationException("Amazon provider is cooling down until its advertised retry time."),
-                state.Asin);
+            var current = (await _publicProviderRegistry.GetProvidersAsync(state.CancellationToken).ConfigureAwait(false))
+                .FirstOrDefault(candidate => string.Equals(candidate.Id, providerId, StringComparison.OrdinalIgnoreCase));
+            cooldownUntil = current?.CooldownUntil is { } currentUntil && currentUntil > DateTimeOffset.UtcNow
+                ? currentUntil
+                : DateTimeOffset.UtcNow.Add(ZarzSignedSessionContract.TransientProviderCooldown);
+        }
+
+        if (cooldownUntil is { } until)
+        {
+            var failure = new InvalidOperationException(
+                "Amazon provider is cooling down until its advertised retry time.");
+            FallbackFailureClassifier.AttachProviderDeferral(failure, until);
+            return new AmazonProviderDownloadResult(false, string.Empty, failure, state.Asin);
         }
 
         try
@@ -247,11 +261,12 @@ public sealed class AmazonDownloadService : IAmazonDownloadService
             && !state.CancellationToken.IsCancellationRequested)
         {
             stopwatch.Stop();
+            var timeoutFailure = new TimeoutException("Amazon stream resolution timed out.", ex);
             await RecordProviderFailureAsync(
-                    providerId, TimeoutFailureCategory, stopwatch.ElapsedMilliseconds, state.CancellationToken)
+                    providerId, TimeoutFailureCategory, stopwatch.ElapsedMilliseconds, state.CancellationToken, timeoutFailure)
                 .ConfigureAwait(false);
             return new AmazonProviderDownloadResult(
-                false, string.Empty, new TimeoutException("Amazon stream resolution timed out.", ex), state.Asin);
+                false, string.Empty, timeoutFailure, state.Asin);
         }
         catch (OperationCanceledException) when (state.CancellationToken.IsCancellationRequested)
         {
@@ -262,7 +277,7 @@ public sealed class AmazonDownloadService : IAmazonDownloadService
             stopwatch.Stop();
             LogProviderFailure(ex, providerId);
             await RecordProviderFailureAsync(
-                    providerId, TransientFailureCategory, stopwatch.ElapsedMilliseconds, state.CancellationToken)
+                    providerId, TransientFailureCategory, stopwatch.ElapsedMilliseconds, state.CancellationToken, ex)
                 .ConfigureAwait(false);
             return new AmazonProviderDownloadResult(false, string.Empty, ex, state.Asin);
         }
@@ -271,7 +286,7 @@ public sealed class AmazonDownloadService : IAmazonDownloadService
             stopwatch.Stop();
             LogProviderFailure(ex, providerId);
             await RecordProviderFailureAsync(
-                    providerId, EmptyResponseFailureCategory, stopwatch.ElapsedMilliseconds, state.CancellationToken)
+                    providerId, EmptyResponseFailureCategory, stopwatch.ElapsedMilliseconds, state.CancellationToken, ex)
                 .ConfigureAwait(false);
             return new AmazonProviderDownloadResult(
                 false, string.Empty, new InvalidOperationException("Amazon download API returned invalid media metadata.", ex), state.Asin);
@@ -281,7 +296,7 @@ public sealed class AmazonDownloadService : IAmazonDownloadService
             stopwatch.Stop();
             LogProviderFailure(ex, providerId);
             await RecordProviderFailureAsync(
-                    providerId, TransientFailureCategory, stopwatch.ElapsedMilliseconds, state.CancellationToken)
+                    providerId, TransientFailureCategory, stopwatch.ElapsedMilliseconds, state.CancellationToken, ex)
                 .ConfigureAwait(false);
             return new AmazonProviderDownloadResult(false, string.Empty, ex, state.Asin);
         }
@@ -290,7 +305,7 @@ public sealed class AmazonDownloadService : IAmazonDownloadService
             stopwatch.Stop();
             LogProviderFailure(ex, providerId);
             await RecordProviderFailureAsync(
-                    providerId, TransientFailureCategory, stopwatch.ElapsedMilliseconds, state.CancellationToken)
+                    providerId, TransientFailureCategory, stopwatch.ElapsedMilliseconds, state.CancellationToken, ex)
                 .ConfigureAwait(false);
             return new AmazonProviderDownloadResult(false, string.Empty, ex, state.Asin);
         }
@@ -350,6 +365,7 @@ public sealed class AmazonDownloadService : IAmazonDownloadService
         stopwatch.Stop();
         if (!response.IsSuccessStatusCode)
         {
+            DateTimeOffset? retryAtUtc = null;
             if (!IsTerminalTrackNotFound(response.StatusCode, body))
             {
                 // A recording/tier answer is not a gateway outage: leave provider health alone.
@@ -358,6 +374,7 @@ public sealed class AmazonDownloadService : IAmazonDownloadService
                         ZarzSessionClient.BuildFailure("Amazon download API", response, body),
                         null, response.StatusCode),
                     DateTimeOffset.UtcNow);
+                retryAtUtc = decision.RetryAtUtc;
                 if (decision.HealthCategory is not null)
                 {
                     await _publicProviderRegistry.RecordFailureAsync(
@@ -369,17 +386,21 @@ public sealed class AmazonDownloadService : IAmazonDownloadService
             var failure = new HttpRequestException(
                 ZarzSessionClient.BuildFailure("Amazon download API", response, body), null, response.StatusCode);
             FallbackFailureClassifier.AttachProviderErrorContract(failure, body);
+            FallbackFailureClassifier.AttachProviderRetryAfterUtc(failure, retryAtUtc);
             return new AmazonProviderDownloadResult(false, string.Empty, failure, state.Asin);
         }
 
         var media = DeserializeZarzMedia(body);
         if (string.IsNullOrWhiteSpace(media?.Audio?.Url))
         {
+            var failure = new InvalidOperationException("Amazon download URL not available.");
+            FallbackFailureClassifier.AttachProviderRetryAfterUtc(
+                failure, DateTimeOffset.UtcNow.Add(ZarzSignedSessionContract.TransientProviderCooldown));
             await _publicProviderRegistry.RecordFailureAsync(
-                    providerId, EmptyResponseFailureCategory, stopwatch.ElapsedMilliseconds, state.CancellationToken)
+                    providerId, EmptyResponseFailureCategory, stopwatch.ElapsedMilliseconds,
+                    DateTimeOffset.UtcNow.Add(ZarzSignedSessionContract.TransientProviderCooldown), state.CancellationToken)
                 .ConfigureAwait(false);
-            return new AmazonProviderDownloadResult(
-                false, string.Empty, new InvalidOperationException("Amazon download URL not available."), state.Asin);
+            return new AmazonProviderDownloadResult(false, string.Empty, failure, state.Asin);
         }
 
         await _publicProviderRegistry.RecordSuccessAsync(providerId, stopwatch.ElapsedMilliseconds, state.CancellationToken)
@@ -423,12 +444,25 @@ public sealed class AmazonDownloadService : IAmazonDownloadService
         }
     }
 
-    private Task RecordProviderFailureAsync(
+    private async Task RecordProviderFailureAsync(
         string providerId,
         string category,
         long elapsedMilliseconds,
-        CancellationToken cancellationToken)
-        => _publicProviderRegistry.RecordFailureAsync(providerId, category, elapsedMilliseconds, cancellationToken);
+        CancellationToken cancellationToken,
+        Exception? failure = null)
+    {
+        DateTimeOffset? retryAtUtc = null;
+        if (failure is not null)
+        {
+            var decision = ZarzSignedSessionContract.ClassifyProviderFailure(failure, DateTimeOffset.UtcNow);
+            retryAtUtc = decision.RetryAtUtc;
+            FallbackFailureClassifier.AttachProviderRetryAfterUtc(failure, retryAtUtc);
+        }
+
+        await _publicProviderRegistry.RecordFailureAsync(
+                providerId, category, elapsedMilliseconds, retryAtUtc, cancellationToken)
+            .ConfigureAwait(false);
+    }
 
 
     /// <summary>

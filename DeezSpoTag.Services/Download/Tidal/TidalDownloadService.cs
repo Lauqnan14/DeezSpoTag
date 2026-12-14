@@ -4,6 +4,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Xml;
 using System.Text.RegularExpressions;
+using DeezSpoTag.Services.Download.Fallback;
 using DeezSpoTag.Services.Download.Shared;
 using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
@@ -3162,7 +3163,21 @@ public sealed class TidalDownloadService
         var availableProviders = await GetReadyProvidersAsync(providers, cancellationToken);
         if (availableProviders.Count == 0)
         {
-            throw new InvalidOperationException(DescribeUnavailableProviders(providers));
+            var failure = new InvalidOperationException(DescribeUnavailableProviders(providers));
+            var soonestCooldownUntil = providers
+                .Where(IsProviderCoolingDown)
+                .Select(provider => provider.CooldownUntil!.Value)
+                .OrderBy(static until => until)
+                .FirstOrDefault();
+            if (soonestCooldownUntil != default)
+            {
+                // Every provider was filtered out by a persisted local cooldown before any
+                // manifest request was dispatched: carry the earliest instant as a structured
+                // deferral so the queue can wait without consuming a retry attempt.
+                FallbackFailureClassifier.AttachProviderDeferral(failure, soonestCooldownUntil);
+            }
+
+            throw failure;
         }
 
         Exception? lastFailure = null;
@@ -3194,6 +3209,7 @@ public sealed class TidalDownloadService
                 stopwatch.Stop();
                 lastFailure = ex;
                 var decision = ZarzSignedSessionContract.ClassifyProviderFailure(ex, DateTimeOffset.UtcNow);
+                FallbackFailureClassifier.AttachProviderRetryAfterUtc(ex, decision.RetryAtUtc);
                 if (decision.HealthCategory is not null)
                 {
                     await _providerSource.RememberFailureAsync(

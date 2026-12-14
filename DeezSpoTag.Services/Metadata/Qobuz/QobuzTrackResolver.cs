@@ -356,7 +356,7 @@ public sealed class QobuzTrackResolver
                     FallbackFailureClassifier.Classify(ex),
                     ex is System.Net.Http.HttpRequestException { StatusCode: { } status } ? (int)status : null,
                     Core.Security.LogSanitizer.OneLine(ex.Message),
-                    FallbackFailureClassifier.GetRetryAfterUtc(ex)));
+                    FallbackFailureClassifier.GetRetryAfterUtc(ex), FallbackFailureClassifier.IsDeferredBeforeRequest(ex)));
             }
 
             return new CatalogLookupResult<QobuzTrackResolution>(null, evidence, ex);

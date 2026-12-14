@@ -91,6 +91,7 @@ public sealed class AmazonAcquisitionRootCauseTest
             Assert.Equal("flac", codecMethod.Invoke(null, ["ULTRA_HD_FLAC"]));
             Assert.Equal("flac", codecMethod.Invoke(null, ["HD_FLAC"]));
             Assert.Equal(FallbackFailureClassifier.ProviderTransient, FallbackFailureClassifier.Classify(failure));
+            Assert.NotNull(FallbackFailureClassifier.GetRetryAfterUtc(failure));
             Assert.False(FallbackFailureClassifier.IsConclusiveAbsenceClass(failure.StatusCode == HttpStatusCode.NotFound
                 ? FallbackFailureClassifier.ProviderTransient : null));
         }
@@ -157,6 +158,30 @@ public sealed class AmazonAcquisitionRootCauseTest
     }
 
     [Fact]
+    public async Task CoolingProvider_IsDeferredBeforeAnyRequest()
+    {
+        var root = Path.Join(Path.GetTempPath(), "amazon-cooldown-" + Path.GetRandomFileName());
+        Directory.CreateDirectory(root);
+        try
+        {
+            var retryAt = DateTimeOffset.UtcNow.AddMinutes(4);
+            var (service, handler) = BuildService(root, new Registry { CooldownUntil = retryAt });
+
+            var failure = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                service.DownloadAsync(Request("HD_FLAC", root), false, null, null, CancellationToken.None));
+
+            Assert.Contains("cooling down", failure.Message, StringComparison.OrdinalIgnoreCase);
+            Assert.Equal(retryAt, FallbackFailureClassifier.GetRetryAfterUtc(failure));
+            Assert.Equal(retryAt, FallbackFailureClassifier.GetDeferredUntilUtc(failure));
+            Assert.Empty(handler.Requests);
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [Fact]
     public void ExplicitQualityRejectionIsStepScopedAndConclusiveOnlyForThatStep()
     {
         var failure = new HttpRequestException(
@@ -184,7 +209,7 @@ public sealed class AmazonAcquisitionRootCauseTest
         OutputDir = Path.Join(root, "downloads"), FilenameFormat = "{artist} - {title}"
     };
 
-    private static (AmazonDownloadService Service, RecordingHandler Handler) BuildService(string root)
+    private static (AmazonDownloadService Service, RecordingHandler Handler) BuildService(string root, Registry? registry = null)
     {
         var sessions = new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance);
         sessions.RegisterScopeAsync(
@@ -199,7 +224,7 @@ public sealed class AmazonAcquisitionRootCauseTest
         var handler = new RecordingHandler(root);
         var client = new HttpClient(handler);
         var service = new AmazonDownloadService(
-            NullLogger<AmazonDownloadService>.Instance, new Registry(), sessions);
+            NullLogger<AmazonDownloadService>.Instance, registry ?? new Registry(), sessions);
         typeof(AmazonDownloadService).GetField("_client", BindingFlags.Instance | BindingFlags.NonPublic)!
             .SetValue(service, client);
         return (service, handler);
@@ -323,9 +348,14 @@ public sealed class AmazonAcquisitionRootCauseTest
 
     private sealed class Registry : DeezSpoTag.Integrations.Amazon.IAmazonPublicProviderRegistry
     {
+        public DateTimeOffset? CooldownUntil { get; init; }
+
         public Task<IReadOnlyList<DeezSpoTag.Integrations.Amazon.AmazonPublicProvider>> GetProvidersAsync(CancellationToken ct)
             => Task.FromResult<IReadOnlyList<DeezSpoTag.Integrations.Amazon.AmazonPublicProvider>>(
-                [new("fixture", "fixture", "download", "", null, null, true, "ready", null, null, null, null, null, null)]);
+                [new("fixture", "fixture", "download", "", null, null, true, "ready", null, null, null, null, null, CooldownUntil)]);
+
+        public Task<bool> IsCoolingDownAsync(string id, CancellationToken ct)
+            => Task.FromResult(CooldownUntil > DateTimeOffset.UtcNow);
         public Task<IReadOnlyList<DeezSpoTag.Integrations.Amazon.AmazonPublicProvider>> CheckEnabledProvidersAsync(CancellationToken ct) => GetProvidersAsync(ct);
         public Task<DeezSpoTag.Integrations.Amazon.AmazonPublicProvider?> SetEnabledAsync(string id, bool enabled, CancellationToken ct) => throw new NotSupportedException();
         public Task RecordSuccessAsync(string id, long ms, CancellationToken ct) => Task.CompletedTask;

@@ -125,6 +125,13 @@ public sealed class FallbackFailureClassificationGuardrailTest
         (contextType.GetProperty("ProviderContract")
             ?? throw new InvalidOperationException("Provider contract context field was not found."))
             .SetValue(context, "contract");
+        var retryAfterUtc = DateTimeOffset.Parse("2026-12-03T04:05:00Z");
+        (contextType.GetProperty("RetryAfterUtc")
+            ?? throw new InvalidOperationException("Retry-after context field was not found."))
+            .SetValue(context, retryAfterUtc);
+        (contextType.GetProperty("DeferredBeforeRequest")
+            ?? throw new InvalidOperationException("Deferred-before-request context field was not found."))
+            .SetValue(context, true);
         record.Invoke(null, [context]);
 
         var attempt = Assert.Single(payload.FallbackHistory);
@@ -133,6 +140,67 @@ public sealed class FallbackFailureClassificationGuardrailTest
         Assert.Equal("qobuz-identity", attempt.ValidatedIdentity);
         Assert.Equal(404, attempt.HttpStatusCode);
         Assert.Equal("contract", attempt.ProviderContract);
+        Assert.Equal(retryAfterUtc, attempt.RetryAfterUtc);
+        Assert.True(attempt.DeferredBeforeRequest);
+    }
+
+    /// <summary>
+    /// A generation may defer without consuming budget only when every usable step stopped at a
+    /// local provider cooldown. A conclusive quality answer on one step does not make that step
+    /// usable, and one real failed attempt keeps the bounded retry.
+    /// </summary>
+    [Fact]
+    public void DeferredRetryUntil_RequiresEveryUsableStepToBeLocallyDeferred()
+    {
+        var now = DateTimeOffset.Parse("2026-12-03T04:00:00Z");
+        var plan = new List<FallbackPlanStep>
+        {
+            new("step-0", "tidal", "HI_RES", [], "mapped_url"),
+            new("step-1", "tidal", "LOSSLESS", [], "mapped_url"),
+            new("step-2", "amazon", "HD_FLAC", [], "mapped_url")
+        };
+        var history = new List<FallbackAttempt>
+        {
+            new("step-0", "failed", FallbackFailureClassifier.QualityBelowRequested, "tidal HI_RES: below requested"),
+            new("step-1", "failed", FallbackFailureClassifier.ProviderTransient, "tidal LOSSLESS: cooling",
+                RetryAfterUtc: now.AddMinutes(2), DeferredBeforeRequest: true),
+            new("step-2", "skipped", FallbackFailureClassifier.ProviderTransient, "amazon HD_FLAC: cooling",
+                RetryAfterUtc: now.AddMinutes(5), DeferredBeforeRequest: true)
+        };
+
+        Assert.True(FallbackFailureClassifier.TryGetDeferredRetryUntil(
+            plan, history, null, null, now, out var deferredUntilUtc));
+        Assert.Equal(now.AddMinutes(5), deferredUntilUtc);
+
+        var mixedHistory = history.ToList();
+        mixedHistory[2] = mixedHistory[2] with { DeferredBeforeRequest = false };
+        Assert.False(FallbackFailureClassifier.TryGetDeferredRetryUntil(
+            plan, mixedHistory, null, null, now, out _));
+    }
+
+    /// <summary>
+    /// Retry instants aggregate to the latest provider deadline, while a deferral verdict requires
+    /// every leaf failure to have been raised before dispatch.
+    /// </summary>
+    [Fact]
+    public void RetryAfterAggregate_UsesLatestInstantAndDeferredRequiresAllLeaves()
+    {
+        var now = DateTimeOffset.Parse("2026-12-03T04:00:00Z");
+        var soon = now.AddMinutes(1);
+        var later = now.AddMinutes(5);
+        var deferredSoon = new InvalidOperationException("provider cooling down");
+        FallbackFailureClassifier.AttachProviderDeferral(deferredSoon, soon);
+        var realFailure = new TimeoutException("provider timed out");
+        FallbackFailureClassifier.AttachProviderRetryAfterUtc(realFailure, later);
+
+        var mixed = new AggregateException("mixed", deferredSoon, realFailure);
+        Assert.Equal(later, FallbackFailureClassifier.GetRetryAfterUtc(mixed));
+        Assert.Null(FallbackFailureClassifier.GetDeferredUntilUtc(mixed));
+
+        var deferredLater = new InvalidOperationException("provider cooling down");
+        FallbackFailureClassifier.AttachProviderDeferral(deferredLater, later);
+        var allDeferred = new AggregateException("all deferred", deferredSoon, deferredLater);
+        Assert.Equal(later, FallbackFailureClassifier.GetDeferredUntilUtc(allDeferred));
     }
 
     [Fact]

@@ -7,6 +7,7 @@ using DeezSpoTag.Core.Models.Settings;
 using DeezSpoTag.Services.Download;
 using DeezSpoTag.Services.Download.Fallback;
 using DeezSpoTag.Services.Download.Queue;
+using DeezSpoTag.Services.Download.Shared;
 using DeezSpoTag.Web.Services;
 using Xunit;
 
@@ -225,6 +226,132 @@ public sealed class DownloadExecutionPlanTest
         Assert.Equal(string.Empty, payload["ResolvedEngine"]!.GetValue<string>());
         Assert.Equal(string.Empty, payload["ResolvedQuality"]!.GetValue<string>());
         Assert.Equal(string.Empty, payload["ResolvedSourceUrl"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public void RefreshPersistedRetryPlan_IncludesNewlyEnabledDeezerFlacAndRecapturesSnapshot()
+    {
+        var liveSettings = CreateLiveSettingsWithDeezerFlac();
+        var oldSettings = CreateLiveSettingsWithDeezerFlac();
+        oldSettings.DownloadEngineOrder!.Engines.Single(engine => engine.Engine == "deezer").Enabled = false;
+
+        var payload = new JsonObject
+        {
+            ["Engine"] = "qobuz",
+            ["SourceService"] = "qobuz",
+            ["Quality"] = "7",
+            ["ContentType"] = "stereo",
+            ["AutoIndex"] = 1,
+            ["Bitrate"] = 1,
+            ["RetryGeneration"] = 3,
+            ["SourceSettingsSnapshot"] = JsonSerializer.SerializeToNode(
+                QueueSourceSettingsSnapshot.Capture(oldSettings)),
+            ["FallbackPlan"] = JsonSerializer.SerializeToNode(new List<FallbackPlanStep>
+            {
+                new("step-0", "qobuz", "7", [], "isrc"),
+                new("step-1", "amazon", "HD_FLAC", [], "isrc")
+            })
+        };
+
+        var refreshedPlan = DownloadExecutionPlan.RefreshPersistedRetryPlan(
+            payload, liveSettings, preserveAcquiredAudio: false, out var refreshed);
+
+        Assert.True(refreshed);
+        // The saved first step anchors the request; the enabled set comes from live settings,
+        // so Deezer FLAC (newly enabled) joins the plan and disabled Deezer tiers stay out.
+        Assert.Equal("qobuz", refreshedPlan[0].Engine);
+        Assert.Equal("7", refreshedPlan[0].Quality);
+        Assert.Contains(refreshedPlan, step =>
+            step.Engine == "deezer" && step.Quality == "9");
+        Assert.DoesNotContain(refreshedPlan, step =>
+            step.Engine == "deezer" && step.Quality is "3" or "1");
+        Assert.Equal("qobuz", payload["Engine"]!.GetValue<string>());
+        Assert.Equal("7", payload["Quality"]!.GetValue<string>());
+        Assert.Equal(0, payload["AutoIndex"]!.GetValue<int>());
+        Assert.Equal(0, payload["Bitrate"]!.GetValue<int>());
+        Assert.Equal(4, payload["RetryGeneration"]!.GetValue<int>());
+
+        var snapshot = QueueSourceSettingsSnapshot.ReadFromPayload(payload);
+        Assert.NotNull(snapshot);
+        var deezer = snapshot!.DownloadEngineOrder!.Engines.Single(engine => engine.Engine == "deezer");
+        Assert.True(deezer.Enabled);
+        Assert.True(deezer.Qualities.Single(quality => quality.Quality == "9").Enabled);
+        Assert.False(deezer.Qualities.Single(quality => quality.Quality == "1").Enabled);
+    }
+
+    [Fact]
+    public void RefreshPersistedRetryPlan_PreservesAcquiredAudioPlan()
+    {
+        var payload = CreateRefreshPayload(
+            [new("step-0", "qobuz", "6", [], "isrc")], "qobuz", "6");
+
+        var plan = DownloadExecutionPlan.RefreshPersistedRetryPlan(
+            payload, CreateLiveSettingsWithDeezerFlac(), preserveAcquiredAudio: true, out var refreshed);
+
+        Assert.False(refreshed);
+        Assert.Equal(["qobuz|6"], plan.Select(step => $"{step.Engine}|{step.Quality}"));
+    }
+
+    [Fact]
+    public void RefreshPersistedRetryPlan_PreservesPinnedSoulseekPlan()
+    {
+        var payload = CreateRefreshPayload(
+            [new("step-0", "soulseek", "FLAC", [], "direct_url")], "soulseek", "FLAC");
+        payload["SoulseekQualityCode"] = "FLAC";
+        payload["SoulseekUsername"] = "peer";
+        payload["SoulseekRemotePath"] = "/music/file.flac";
+
+        var plan = DownloadExecutionPlan.RefreshPersistedRetryPlan(
+            payload, CreateLiveSettingsWithDeezerFlac(), preserveAcquiredAudio: false, out var refreshed);
+
+        Assert.False(refreshed);
+        Assert.Equal(["soulseek|FLAC"], plan.Select(step => $"{step.Engine}|{step.Quality}"));
+    }
+
+    [Fact]
+    public void RefreshPersistedRetryPlan_PreservesNonMusicPlan()
+    {
+        var payload = CreateRefreshPayload(
+            [new("step-0", "deezer", "podcast", [], "direct_url")], "deezer", "podcast");
+        payload["ContentType"] = "podcast";
+
+        var plan = DownloadExecutionPlan.RefreshPersistedRetryPlan(
+            payload, CreateLiveSettingsWithDeezerFlac(), preserveAcquiredAudio: false, out var refreshed);
+
+        Assert.False(refreshed);
+        Assert.Equal(["deezer|podcast"], plan.Select(step => $"{step.Engine}|{step.Quality}"));
+    }
+
+    private static DeezSpoTagSettings CreateLiveSettingsWithDeezerFlac()
+    {
+        var order = DownloadEngineOrderSettings.CreateDefault();
+        order.Enabled = true;
+        var deezer = order.Engines.Single(engine => engine.Engine == "deezer");
+        deezer.Enabled = true;
+        foreach (var quality in deezer.Qualities)
+        {
+            quality.Enabled = quality.Quality == "9";
+        }
+
+        return new DeezSpoTagSettings
+        {
+            Service = "custom",
+            FallbackBitrate = true,
+            DownloadEngineOrder = order
+        };
+    }
+
+    private static JsonObject CreateRefreshPayload(
+        List<FallbackPlanStep> plan, string engine, string quality)
+    {
+        return new JsonObject
+        {
+            ["Engine"] = engine,
+            ["SourceService"] = engine,
+            ["Quality"] = quality,
+            ["ContentType"] = "stereo",
+            ["FallbackPlan"] = JsonSerializer.SerializeToNode(plan)
+        };
     }
 
     [Fact]

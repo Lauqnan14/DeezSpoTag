@@ -37,6 +37,12 @@ public sealed class QobuzApiClient : IQobuzApiClient
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, DateTimeOffset> OriginCooldownUntil =
         new(StringComparer.OrdinalIgnoreCase);
 
+    // A 403 (edge/WAF denial such as Akamai "Access Denied") or a header-less 429 carries no
+    // provider-advertised instant, but it is still an origin-wide refusal: cool the origin down
+    // for one bounded probe interval instead of letting every queued item and sibling search
+    // route re-issue the same doomed requests until the retry budget burns out.
+    private static readonly TimeSpan DefaultOriginCooldown = TimeSpan.FromMinutes(5);
+
     private readonly HttpClient _httpClient;
     private readonly IMemoryCache _cache;
     private readonly QobuzApiConfig _config;
@@ -392,7 +398,7 @@ public sealed class QobuzApiClient : IQobuzApiClient
         if (OriginCooldownUntil.TryGetValue(OriginKey, out var until) && until > DateTimeOffset.UtcNow)
         {
             var ex = new HttpRequestException(
-                "Qobuz catalogue origin throttled (429); deferring without another HTTP request.",
+                "Qobuz catalogue origin cooling down; deferring without another HTTP request.",
                 null, System.Net.HttpStatusCode.TooManyRequests);
             ex.Data["ProviderRetryAfterUtc"] = until;
             // No HTTP request was dispatched. The key must match
@@ -423,6 +429,13 @@ public sealed class QobuzApiClient : IQobuzApiClient
                 { Date: { } date } => date,
                 _ => null
             };
+            // An origin-wide refusal without an advertised instant (403 edge denial, or a
+            // header-less 429) still cools the origin down for one probe interval; the
+            // advertised instant below also spaces the durable queue retry instead of the
+            // configured 3-second floor.
+            var originRefused = response.StatusCode is System.Net.HttpStatusCode.Forbidden
+                or System.Net.HttpStatusCode.TooManyRequests;
+            until ??= originRefused ? DateTimeOffset.UtcNow + DefaultOriginCooldown : null;
             if (until.HasValue)
             {
                 if (!ex.Data.Contains("ProviderRetryAfterUtc"))
@@ -430,9 +443,14 @@ public sealed class QobuzApiClient : IQobuzApiClient
                     ex.Data["ProviderRetryAfterUtc"] = until.Value;
                 }
 
-                if (response.StatusCode == System.Net.HttpStatusCode.TooManyRequests)
+                if (originRefused)
                 {
-                    OriginCooldownUntil[OriginKey] = until.Value;
+                    // Never let a shorter advertised instant pull an active cooldown forward.
+                    var candidate = until.Value;
+                    if (!OriginCooldownUntil.TryGetValue(OriginKey, out var active) || candidate > active)
+                    {
+                        OriginCooldownUntil[OriginKey] = candidate;
+                    }
                 }
             }
             throw;

@@ -712,6 +712,42 @@ public sealed class DownloadIntentService
                    null);
     }
 
+    /// <summary>
+    /// True when a saved-plan candidate came from a persisted direct id and the reconstructed
+    /// intent already carries the full non-Qobuz identity matrix. In that state the only lookup
+    /// the cross-platform matrix could still run is the optional Qobuz search; when the selected
+    /// step is not Qobuz (or Qobuz is already mapped) that search must not gate acquisition.
+    /// </summary>
+    private static bool ShouldSkipCrossPlatformMatrixForDirectCandidate(
+        DownloadIntent intent,
+        FallbackPlanStep step,
+        (string Engine, string? SourceUrl, string Message, string MappingSource) candidate)
+    {
+        if (!IsDirectMappedCandidate(candidate))
+        {
+            return false;
+        }
+
+        var hasCompleteNonQobuzMatrix =
+            !string.IsNullOrWhiteSpace(intent.SpotifyId)
+            && !string.IsNullOrWhiteSpace(NormalizeDeezerTrackId(intent.DeezerId))
+            && !string.IsNullOrWhiteSpace(intent.AppleId)
+            && !string.IsNullOrWhiteSpace(EngineLinkParser.NormalizeNumericTrackId(intent.TidalId))
+            && !string.IsNullOrWhiteSpace(EngineLinkParser.NormalizeAmazonTrackId(intent.AmazonId));
+        if (!hasCompleteNonQobuzMatrix)
+        {
+            return false;
+        }
+
+        return !string.Equals(step.Engine, QobuzPlatform, StringComparison.OrdinalIgnoreCase)
+            || !string.IsNullOrWhiteSpace(EngineLinkParser.NormalizeNumericTrackId(intent.QobuzId));
+    }
+
+    private static bool IsDirectMappedCandidate(
+        (string Engine, string? SourceUrl, string Message, string MappingSource) candidate)
+        => string.Equals(candidate.MappingSource, "direct", StringComparison.OrdinalIgnoreCase)
+            || candidate.MappingSource.EndsWith("-id", StringComparison.OrdinalIgnoreCase);
+
     private async Task<QueuePreResolutionPayload.ResolutionResult> ResolveQueuedPayloadFromSavedPlanAsync(
         DownloadQueueItem item,
         DownloadIntent intent,
@@ -737,7 +773,7 @@ public sealed class DownloadIntentService
         // A new attempt belongs to the CURRENT retry generation. Stamping 0 here made fresh
         // conclusive evidence invisible to the existing current-generation availability reducer.
         var currentGeneration = QueueSourceSettingsSnapshot.ReadRetryGeneration(payload);
-        void RecordResolutionFailure(FallbackPlanStep step, string reason, string errorClass)
+        void RecordResolutionFailure(FallbackPlanStep step, string reason, string errorClass, Exception? failure = null)
         {
             var completedIdentity = identityLookup?.IsCompletedSuccessfully == true
                 ? identityLookup.Result
@@ -778,9 +814,20 @@ public sealed class DownloadIntentService
             var detail = selected is null
                 ? $"{step.Engine} quality={step.Quality}: {reason}"
                 : FallbackFailureClassifier.BuildLookupFailureDetail(step.Engine, step.Quality, evidence);
+            var retryAfterUtc = FallbackFailureClassifier.GetLookupRetryAfterUtc(evidence);
+            var deferredBeforeRequest = FallbackFailureClassifier.IsLookupDeferredBeforeRequest(evidence);
+            if (failure is not null)
+            {
+                retryAfterUtc ??= FallbackFailureClassifier.GetRetryAfterUtc(failure);
+                deferredBeforeRequest = deferredBeforeRequest
+                    || FallbackFailureClassifier.GetDeferredUntilUtc(failure).HasValue;
+            }
+
             resolutionHistory.Add(new FallbackAttempt(step.StepId, "skipped", errorClass,
                 detail, Generation: currentGeneration, LookupEvidence: evidence,
-                FailureStage: FallbackFailureClassifier.LookupStage));
+                FailureStage: FallbackFailureClassifier.LookupStage,
+                RetryAfterUtc: retryAfterUtc,
+                DeferredBeforeRequest: deferredBeforeRequest));
         }
 
         Task<TrackIdentityResolution?> ResolveIdentityOnceAsync()
@@ -820,7 +867,7 @@ public sealed class DownloadIntentService
             {
                 _logger.LogWarning(ex, "Saved-plan download source {Engine} failed during candidate resolution; trying the next source.", step.Engine);
                 lastSkipReason = $"{step.Engine} candidate resolution failed: {ex.Message}";
-                RecordResolutionFailure(step, lastSkipReason, FallbackFailureClassifier.Classify(ex));
+                RecordResolutionFailure(step, lastSkipReason, FallbackFailureClassifier.Classify(ex), ex);
                 continue;
             }
             if (!TryAcceptResolvedCandidate(step.Engine, candidate, out var skipReason))
@@ -832,17 +879,24 @@ public sealed class DownloadIntentService
                 continue;
             }
 
-            // A direct first-engine identity must not skip the cross-platform matrix: the
-            // accepted candidate completes this attempt's memoized recording lookup exactly
-            // once, and its accepted identities reach the intent before the payload is
-            // built. An optional target's failure is evidence only and never rejects a
-            // known download identity.
+            // A direct first-engine identity normally still completes this attempt's memoized
+            // recording lookup exactly once, and its accepted identities reach the intent before
+            // the payload is built. The exception is a persisted queue item whose identity
+            // matrix is already complete apart from an optional Qobuz id: re-running the matrix
+            // would only re-search Qobuz (the origin whose outage this queue is waiting out)
+            // before a step that already has a mapped source can download. An optional target's
+            // failure remains evidence only and never rejects a known download identity.
+            var skipCrossPlatformMatrix = identityLookup is null
+                && ShouldSkipCrossPlatformMatrixForDirectCandidate(intent, step, candidate);
             try
             {
-                var attemptResolution = await ResolveIdentityOnceAsync();
-                if (attemptResolution is not null)
+                if (!skipCrossPlatformMatrix)
                 {
-                    ApplyResolvedIdentity(intent, attemptResolution);
+                    var attemptResolution = await ResolveIdentityOnceAsync();
+                    if (attemptResolution is not null)
+                    {
+                        ApplyResolvedIdentity(intent, attemptResolution);
+                    }
                 }
                 await RecoverSavedIdentityDisplayArtworkAsync(intent, settings, cancellationToken);
             }
@@ -867,7 +921,7 @@ public sealed class DownloadIntentService
             {
                 _logger.LogWarning(ex, "Saved-plan download source {Engine} failed during metadata resolution; trying the next source.", step.Engine);
                 lastSkipReason = $"{step.Engine} metadata resolution failed: {ex.Message}";
-                RecordResolutionFailure(step, lastSkipReason, FallbackFailureClassifier.Classify(ex));
+                RecordResolutionFailure(step, lastSkipReason, FallbackFailureClassifier.Classify(ex), ex);
                 continue;
             }
             var qobuzId = FirstNonEmpty(

@@ -82,7 +82,7 @@ public sealed class QobuzMetadataService : IQobuzMetadataService
                     failures.Add(ex);
                     evidence?.Add(new LookupRouteEvidence(entry.Key, entry.Required, false, false,
                         FallbackFailureClassifier.Classify(ex), FindHttpStatus(ex), Core.Security.LogSanitizer.OneLine(ex.Message),
-                        FallbackFailureClassifier.GetRetryAfterUtc(ex)));
+                        FallbackFailureClassifier.GetRetryAfterUtc(ex), FallbackFailureClassifier.IsDeferredBeforeRequest(ex)));
                 }
             }
             if (!succeeded) throw new AggregateException("Qobuz catalog lookup failed for every search source.", failures);
@@ -216,7 +216,7 @@ public sealed class QobuzMetadataService : IQobuzMetadataService
                 ? new LookupRouteEvidence(routeKey, required, false, false,
                     FallbackFailureClassifier.Classify(page.Failure), FindHttpStatus(page.Failure),
                     Core.Security.LogSanitizer.OneLine(page.Failure.Message),
-                    FallbackFailureClassifier.GetRetryAfterUtc(page.Failure))
+                    FallbackFailureClassifier.GetRetryAfterUtc(page.Failure), FallbackFailureClassifier.IsDeferredBeforeRequest(page.Failure))
                 : new LookupRouteEvidence(routeKey, required, true, page.Exhaustive));
             return (page, required ? page.Failure : null);
         }
@@ -226,7 +226,7 @@ public sealed class QobuzMetadataService : IQobuzMetadataService
         {
             evidence.Add(new LookupRouteEvidence(routeKey, required, false, false,
                 FallbackFailureClassifier.Classify(ex), FindHttpStatus(ex), Core.Security.LogSanitizer.OneLine(ex.Message),
-                FallbackFailureClassifier.GetRetryAfterUtc(ex)));
+                FallbackFailureClassifier.GetRetryAfterUtc(ex), FallbackFailureClassifier.IsDeferredBeforeRequest(ex)));
             return (new NativePages<QobuzTrack>(new List<QobuzTrack>(), false, ex), required ? ex : null);
         }
     }
@@ -474,7 +474,7 @@ public sealed class QobuzMetadataService : IQobuzMetadataService
             return new CatalogLookupResult<List<QobuzTrack>>(null,
                 [new LookupRouteEvidence("qobuz:album-search", true, false, false,
                     FallbackFailureClassifier.Classify(ex), FindHttpStatus(ex), Core.Security.LogSanitizer.OneLine(ex.Message),
-                        FallbackFailureClassifier.GetRetryAfterUtc(ex))], ex);
+                        FallbackFailureClassifier.GetRetryAfterUtc(ex), FallbackFailureClassifier.IsDeferredBeforeRequest(ex))], ex);
         }
         if (albumPages.Failure is not null)
         {
@@ -482,7 +482,7 @@ public sealed class QobuzMetadataService : IQobuzMetadataService
             return new CatalogLookupResult<List<QobuzTrack>>(null,
                 [new LookupRouteEvidence("qobuz:album-search", true, false, false,
                     FallbackFailureClassifier.Classify(ex), FindHttpStatus(ex), Core.Security.LogSanitizer.OneLine(ex.Message),
-                        FallbackFailureClassifier.GetRetryAfterUtc(ex))], ex);
+                        FallbackFailureClassifier.GetRetryAfterUtc(ex), FallbackFailureClassifier.IsDeferredBeforeRequest(ex))], ex);
         }
         var albums = albumPages.Items;
         var albumExhaustive = albumPages.Exhaustive;
@@ -526,7 +526,7 @@ public sealed class QobuzMetadataService : IQobuzMetadataService
                 // route as unanswered evidence for the terminal availability decision.
                 evidence.Add(new LookupRouteEvidence($"qobuz:album-page:{album.Id}", false, false, false,
                     FallbackFailureClassifier.Classify(ex), FindHttpStatus(ex), Core.Security.LogSanitizer.OneLine(ex.Message),
-                        FallbackFailureClassifier.GetRetryAfterUtc(ex)));
+                        FallbackFailureClassifier.GetRetryAfterUtc(ex), FallbackFailureClassifier.IsDeferredBeforeRequest(ex)));
             }
         }
 

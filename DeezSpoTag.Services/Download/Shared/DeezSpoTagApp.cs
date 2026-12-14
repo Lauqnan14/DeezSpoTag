@@ -386,24 +386,77 @@ public class DeezSpoTagApp : DeezSpoTag.Services.Download.Deezer.IDeezerQueueCon
     {
         var payload = QueuePreResolutionPayload.ParseOrEmpty(item.PayloadJson ?? string.Empty);
         var generation = QueueSourceSettingsSnapshot.ReadRetryGeneration(payload);
-        var outcomes = FallbackFailureClassifier.CurrentGenerationAttempts(ReadRecoveryHistory(payload), generation);
+        var outcomes = FallbackFailureClassifier.CurrentGenerationAttempts(ReadRecoveryHistory(payload), generation).ToList();
         var failure = new AggregateException(item.Error ?? string.Empty,
             outcomes.Where(attempt => attempt is not null)
-                .Select(attempt => FallbackFailureClassifier.IsTemporaryProviderClass(attempt.ErrorClass)
-                    ? (Exception)new HttpRequestException($"{attempt.ErrorClass}: {attempt.Detail}")
-                    : new InvalidOperationException($"{attempt.ErrorClass}: {attempt.Detail}"))
+                .Select(attempt =>
+                {
+                    Exception child = FallbackFailureClassifier.IsTemporaryProviderClass(attempt.ErrorClass)
+                        ? new HttpRequestException($"{attempt.ErrorClass}: {attempt.Detail}")
+                        : new InvalidOperationException($"{attempt.ErrorClass}: {attempt.Detail}");
+                    var retryAfterUtc = FallbackFailureClassifier.GetAttemptRetryAfterUtc(attempt);
+                    if (FallbackFailureClassifier.IsAttemptDeferredBeforeRequest(attempt))
+                    {
+                        FallbackFailureClassifier.AttachProviderDeferral(child, retryAfterUtc);
+                    }
+                    else
+                    {
+                        FallbackFailureClassifier.AttachProviderRetryAfterUtc(child, retryAfterUtc);
+                    }
+
+                    return child;
+                })
                 .Prepend(new InvalidOperationException(item.Error ?? string.Empty)));
-        var retryAfter = outcomes
-            .SelectMany(attempt => attempt.LookupEvidence ?? [])
-            .Where(route => route.RetryAfterUtc.HasValue)
-            .Select(route => route.RetryAfterUtc!.Value)
-            .OrderDescending()
-            .FirstOrDefault();
-        if (retryAfter != default)
+        var retryAfter = FallbackFailureClassifier.GetLatestRetryAfterUtc(outcomes, null);
+        if (retryAfter.HasValue)
         {
-            failure.Data[FallbackFailureClassifier.ProviderRetryAfterUtc] = retryAfter;
+            failure.Data[FallbackFailureClassifier.ProviderRetryAfterUtc] = retryAfter.Value;
         }
         return failure;
+    }
+
+    /// <summary>
+    /// Schedules a failed queue item retry without spending its attempt budget when the whole
+    /// generation stopped at local provider cooldowns. A single deferred exception (for example
+    /// a processor that never reached fallback recording) defers the same way; every other
+    /// failure consumes one bounded attempt, spaced to the latest recorded provider retry time.
+    /// </summary>
+    private async Task ScheduleOrDeferRetryAsync(
+        DownloadQueueItem item,
+        string reason,
+        Exception exception,
+        CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(item.QueueUuid))
+        {
+            return;
+        }
+
+        var payload = QueuePreResolutionPayload.ParseOrEmpty(item.PayloadJson ?? string.Empty);
+        var plan = DownloadExecutionPlan.Read(payload);
+        var history = ReadRecoveryHistory(payload);
+        var generation = QueueSourceSettingsSnapshot.ReadRetryGeneration(payload);
+        var snapshot = QueueSourceSettingsSnapshot.ReadFromPayload(payload);
+        if (FallbackFailureClassifier.TryGetDeferredRetryUntil(
+                plan, history, snapshot, generation, DateTimeOffset.UtcNow, out var deferredUntilUtc))
+        {
+            await _retryScheduler.DeferRetryAsync(item.QueueUuid, reason, deferredUntilUtc, cancellationToken);
+            return;
+        }
+
+        var exceptionDeferredUntilUtc = FallbackFailureClassifier.GetDeferredUntilUtc(exception);
+        if (exceptionDeferredUntilUtc is { } until && until > DateTimeOffset.UtcNow)
+        {
+            await _retryScheduler.DeferRetryAsync(item.QueueUuid, reason, until, cancellationToken);
+            return;
+        }
+
+        await _retryScheduler.ScheduleRetryAsync(
+            item.QueueUuid,
+            item.Engine ?? UnknownEngine,
+            reason,
+            FallbackFailureClassifier.GetPlanMinimumRetryDelay(exception, history, generation),
+            cancellationToken);
     }
 
     private async Task MarkQueueItemAsFailedAndRetryAsync(DownloadQueueItem item, Exception exception)
@@ -419,8 +472,7 @@ public class DeezSpoTagApp : DeezSpoTag.Services.Download.Deezer.IDeezerQueueCon
             FailedStatus,
             string.IsNullOrWhiteSpace(error) ? "Unhandled processor failure." : error,
             cancellationToken: CancellationToken.None);
-        await _retryScheduler.ScheduleRetryAsync(item.QueueUuid, item.Engine ?? UnknownEngine, error,
-            FallbackFailureClassifier.MinimumRetryDelay(exception), CancellationToken.None);
+        await ScheduleOrDeferRetryAsync(item, error, exception, CancellationToken.None);
     }
 
     public async Task ProcessQueueItemAsync(DownloadQueueItem nextItem, CancellationToken cancellationToken = default)
@@ -433,11 +485,11 @@ public class DeezSpoTagApp : DeezSpoTag.Services.Download.Deezer.IDeezerQueueCon
             if (string.Equals(effectiveItem.Status, FailedStatus, StringComparison.OrdinalIgnoreCase))
             {
                 var retryFailure = ResolveRetryFailure(effectiveItem);
-                await _retryScheduler.ScheduleRetryAsync(
-                    effectiveItem.QueueUuid,
-                    effectiveItem.Engine ?? UnknownEngine,
+                await ScheduleOrDeferRetryAsync(
+                    effectiveItem,
                     effectiveItem.Error ?? "Track unavailable in enabled download sources.",
-                    FallbackFailureClassifier.MinimumRetryDelay(retryFailure), cancellationToken);
+                    retryFailure,
+                    cancellationToken);
                 return;
             }
             if (string.Equals(effectiveItem.Status, UnavailableStatus, StringComparison.OrdinalIgnoreCase))
@@ -471,8 +523,7 @@ public class DeezSpoTagApp : DeezSpoTag.Services.Download.Deezer.IDeezerQueueCon
             {
                 _logger.LogError(ex, "Engine processing failed for {QueueUuid}", effectiveItem.QueueUuid);
                 await _queueRepository.UpdateStatusAsync(effectiveItem.QueueUuid, FailedStatus, ex.Message, cancellationToken: cancellationToken);
-                await _retryScheduler.ScheduleRetryAsync(effectiveItem.QueueUuid, effectiveItem.Engine ?? UnknownEngine, ex.Message,
-                    FallbackFailureClassifier.MinimumRetryDelay(ex), cancellationToken);
+                await ScheduleOrDeferRetryAsync(effectiveItem, ex.Message, ex, cancellationToken);
             }
         }
         finally
@@ -751,9 +802,10 @@ public class DeezSpoTagApp : DeezSpoTag.Services.Download.Deezer.IDeezerQueueCon
                 return false;
             }
 
-            DownloadExecutionPlan.NormalizePersistedRetryPlan(payloadObj, out var plan);
-            if (plan.Count == 0) return false;
             var preserveAcquiredAudio = HasRecoverableAcquiredAudio(payloadObj);
+            var plan = DownloadExecutionPlan.RefreshPersistedRetryPlan(
+                payloadObj, _settingsService.LoadSettings(), preserveAcquiredAudio, out _);
+            if (plan.Count == 0) return false;
             if (!preserveAcquiredAudio)
             {
                 payloadObj["AutoIndex"] = 0;
@@ -863,14 +915,15 @@ public class DeezSpoTagApp : DeezSpoTag.Services.Download.Deezer.IDeezerQueueCon
                 return false;
             }
 
-            DownloadExecutionPlan.NormalizePersistedRetryPlan(payloadObj, out var plan);
+            var preserveAcquiredAudio = HasRecoverableAcquiredAudio(payloadObj);
+            var plan = DownloadExecutionPlan.RefreshPersistedRetryPlan(
+                payloadObj, _settingsService.LoadSettings(), preserveAcquiredAudio, out _);
             if (plan.Count == 0)
             {
                 _logger.LogWarning("Manual retry blocked for {QueueUuid}: execution plan is missing.", safeUuid);
                 return false;
             }
 
-            var preserveAcquiredAudio = HasRecoverableAcquiredAudio(payloadObj);
             if (!preserveAcquiredAudio)
             {
                 payloadObj["AutoIndex"] = 0;

@@ -241,7 +241,7 @@ public sealed class SecurityHardeningGuardrailTest
     ///         through the race, and a lost race falls back to the terminal-state guard on the
     ///         delayed housekeeping update. It is raced and observed, not detached.
     ///         LocalAutoTagRunner.TagWrites.cs does the same for Genre Intelligence checkpoint
-    ///         operations (RetryOnGenreCheckpointDatabaseBusyAsync): Microsoft.Data.Sqlite ignores
+    ///         operations (RetryOnGenreIntelligenceDatabaseBusyAsync): Microsoft.Data.Sqlite ignores
     ///         token cancellation while busy-waiting on the caller thread, so each attempt is
     ///         invoked via Task.Run and raced against its budget timer, with abandoned attempts
     ///         observed and harmless because checkpoint operations are idempotent reads or

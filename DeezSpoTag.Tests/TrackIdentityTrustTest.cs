@@ -1158,6 +1158,38 @@ public sealed class TrackIdentityTrustTest
         Assert.Equal(1, harness.AmazonSearchCalls);
     }
 
+    /// <summary>
+    /// An operational Qobuz failure (403/timeout) is origin-wide: the next file checked by the
+    /// same resolver must replay the cached rejection instead of re-issuing the catalog
+    /// searches, while the other platforms still resolve normally.
+    /// </summary>
+    [Fact]
+    public async Task QobuzOperationalFailureIsNotResearchedForTheNextFile()
+    {
+        var harness = new NonYouTubeIsrcHarness(qobuz: new FakeQobuzMetadataService(
+            null,
+            failure: new HttpRequestException("403 Forbidden", null, System.Net.HttpStatusCode.Forbidden)));
+        var resolver = harness.CreateResolver();
+
+        var first = await resolver.ResolveAsync(
+            NonYouTubeRequest(isrc: AmazonIsrc, targets: ["tidal", "amazon", "qobuz"]), CancellationToken.None);
+        var callsAfterFirst = harness.QobuzResolveCalls;
+
+        var second = await resolver.ResolveAsync(
+            NonYouTubeRequest(isrc: AmazonIsrc, targets: ["tidal", "amazon", "qobuz"]), CancellationToken.None);
+
+        Assert.Null(first.QobuzId);
+        Assert.Null(second.QobuzId);
+        var secondQobuzCandidate = Assert.Single(second.Candidates, c => c.Platform == "qobuz");
+        Assert.False(secondQobuzCandidate.Accepted);
+        // The replay dispatched no Qobuz request: its evidence is a local deferral with a
+        // future retry instant, so saved-plan attempts do not spend a fresh catalogue failure.
+        Assert.Contains(secondQobuzCandidate.LookupEvidence!,
+            route => route.DeferredBeforeRequest && route.RetryAfterUtc > DateTimeOffset.UtcNow);
+        Assert.True(callsAfterFirst >= 1);
+        Assert.Equal(callsAfterFirst, harness.QobuzResolveCalls);
+    }
+
     private sealed class NonYouTubeIsrcHarness
     {
         private readonly TidalRecoveryHandler _tidalHandler;
@@ -1276,7 +1308,8 @@ public sealed class TrackIdentityTrustTest
 
     private sealed class FakeQobuzMetadataService(
         DeezSpoTag.Core.Models.Qobuz.QobuzTrack? track,
-        IReadOnlyList<LookupRouteEvidence>? typedEvidence = null) : IQobuzMetadataService
+        IReadOnlyList<LookupRouteEvidence>? typedEvidence = null,
+        Exception? failure = null) : IQobuzMetadataService
     {
         public int ResolveCalls { get; private set; }
 
@@ -1290,8 +1323,10 @@ public sealed class TrackIdentityTrustTest
             string isrc, CancellationToken ct)
         {
             ResolveCalls++;
-            return Task.FromResult(new CatalogLookupResult<DeezSpoTag.Core.Models.Qobuz.QobuzTrack>(
-                track, typedEvidence ?? Array.Empty<LookupRouteEvidence>()));
+            return failure is not null
+                ? Task.FromException<CatalogLookupResult<DeezSpoTag.Core.Models.Qobuz.QobuzTrack>>(failure)
+                : Task.FromResult(new CatalogLookupResult<DeezSpoTag.Core.Models.Qobuz.QobuzTrack>(
+                    track, typedEvidence ?? Array.Empty<LookupRouteEvidence>()));
         }
 
         public Task<DeezSpoTag.Core.Models.Qobuz.QobuzAlbum?> FindAlbumByUPC(string upc, CancellationToken ct)

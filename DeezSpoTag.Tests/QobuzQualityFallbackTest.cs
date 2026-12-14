@@ -95,6 +95,47 @@ public sealed class QobuzQualityFallbackTest
         Assert.Equal(now.AddSeconds(37), decision.RetryAtUtc);
     }
 
+    [Fact]
+    public void ContractLessUpstream404_IsTransientWithCooldown_NotTerminalAbsence()
+    {
+        var now = DateTimeOffset.Parse("2026-12-03T04:00:00Z");
+        var failure = new HttpRequestException(
+            "Amazon download API failed with HTTP 404: {\"error\":\"Upstream request failed\"}",
+            null, HttpStatusCode.NotFound);
+        DeezSpoTag.Services.Download.Fallback.FallbackFailureClassifier.AttachProviderErrorContract(
+            failure, """{"error":"Upstream request failed"}""");
+
+        var decision = ZarzSignedSessionContract.ClassifyProviderFailure(failure, now);
+
+        Assert.Equal("transient", decision.FailureClass);
+        Assert.Equal("transient", decision.HealthCategory);
+        Assert.Equal(now.Add(ZarzSignedSessionContract.TransientProviderCooldown), decision.RetryAtUtc);
+    }
+
+    [Fact]
+    public void TimeoutFailure_CarriesProviderCooldown()
+    {
+        var now = DateTimeOffset.Parse("2026-12-03T04:00:00Z");
+        var decision = ZarzSignedSessionContract.ClassifyProviderFailure(
+            new TimeoutException("provider timed out"), now);
+
+        Assert.Equal("timeout", decision.FailureClass);
+        Assert.Equal("timeout", decision.HealthCategory);
+        Assert.Equal(now.Add(ZarzSignedSessionContract.TransientProviderCooldown), decision.RetryAtUtc);
+    }
+
+    [Fact]
+    public void TransientFailure_MinimumRetryDelayIsOneMinuteNotTheThreeSecondFloor()
+    {
+        var failure = new HttpRequestException(
+            "Amazon download API failed with HTTP 404: {\"error\":\"Upstream request failed\"}",
+            null, HttpStatusCode.NotFound);
+
+        Assert.Equal(
+            TimeSpan.FromMinutes(1),
+            DeezSpoTag.Services.Download.Fallback.FallbackFailureClassifier.MinimumRetryDelay(failure));
+    }
+
     [Theory]
     [InlineData(false, false)]
     [InlineData(true, false)]
@@ -260,6 +301,26 @@ public sealed class QobuzQualityFallbackTest
     }
 
     [Fact]
+    public async Task ResolveQuality_CoolingProviderIsDeferredBeforeRequest()
+    {
+        var retryAt = DateTimeOffset.UtcNow.AddMinutes(4);
+        var registry = new EmptyQualityProviders
+        {
+            Providers = [new QobuzPublicProvider(
+                "zarz", "zarz", "zarz-v2", "https://api.zarz.moe/v2/dl/qbz", null, null, null,
+                true, "degraded", null, null, "timeout", "Provider check timed out.", null, retryAt)]
+        };
+        var service = new QobuzDownloadService(NullLogger<QobuzDownloadService>.Instance, Options.Create(new QobuzApiConfig()),
+            new ValidCredentials(), new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance), registry);
+
+        var failure = await Assert.ThrowsAsync<AggregateException>(
+            () => service.ResolveQualityAsync(74444082, "7", CancellationToken.None));
+
+        Assert.Equal(retryAt, FallbackFailureClassifier.GetRetryAfterUtc(failure));
+        Assert.Equal(retryAt, FallbackFailureClassifier.GetDeferredUntilUtc(failure));
+    }
+
+    [Fact]
     public async Task ResolveQuality_PreservesPublicRegistryFailure()
     {
         var failure = new HttpRequestException("public registry unavailable", null, HttpStatusCode.ServiceUnavailable);
@@ -303,6 +364,10 @@ public sealed class QobuzQualityFallbackTest
         public Task<QobuzPublicProvider?> SetEnabledAsync(string id, bool enabled, CancellationToken ct) => Task.FromResult<QobuzPublicProvider?>(null);
         public Task RecordSuccessAsync(string id, long ms, CancellationToken ct) => Task.CompletedTask;
         public Task RecordFailureAsync(string id, string category, long ms, DateTimeOffset? cooldown, CancellationToken ct) => Task.CompletedTask;
+        public Task<bool> IsCoolingDownAsync(string id, CancellationToken ct)
+            => Task.FromResult(Providers.Any(provider =>
+                string.Equals(provider.Id, id, StringComparison.OrdinalIgnoreCase)
+                && provider.CooldownUntil > DateTimeOffset.UtcNow));
     }
 
     [Fact]

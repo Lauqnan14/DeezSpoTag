@@ -50,6 +50,19 @@ public sealed class TrackIdentityResolver : ITrackIdentityResolver
     private static readonly TimeSpan SoundCloudResolveTimeout = TimeSpan.FromSeconds(15);
     private static readonly MemoryCache AppleIdentityCache = new(new MemoryCacheOptions { SizeLimit = 512 });
 
+    // One bounded operational-failure memory for the Qobuz catalogue. Downloads are
+    // processed one file at a time and every attempt re-runs this matrix, so an origin-wide
+    // Qobuz outage (403 edge denial, throttling, or a lookup that hangs to the timeout)
+    // otherwise costs every queued file the same multi-route catalog searches plus the
+    // resolve timeout before the step with a known identity can run. A conclusive negative
+    // is recording-specific and is never cached here; only thrown/timeout failures are, and
+    // the cached evidence is replayed so later attempts classify the skip identically.
+    private static readonly TimeSpan QobuzOperationalFailureCooldown = TimeSpan.FromMinutes(5);
+    private readonly object _qobuzOperationalFailureGate = new();
+    private DateTimeOffset _qobuzOperationalFailureUntilUtc;
+    private string? _qobuzOperationalFailureReason;
+    private IReadOnlyList<LookupRouteEvidence>? _qobuzOperationalFailureEvidence;
+
     private readonly ISpotifyIdResolver _spotifyIdResolver;
     private readonly SpotifyMetadataService _spotifyMetadataService;
     private readonly TidalDownloadService _tidalDownloadService;
@@ -1611,6 +1624,18 @@ public sealed class TrackIdentityResolver : ITrackIdentityResolver
         double Score,
         string? CoverUrl = null);
 
+    private void RecordQobuzOperationalFailure(
+        string reason,
+        IReadOnlyList<LookupRouteEvidence>? evidence)
+    {
+        lock (_qobuzOperationalFailureGate)
+        {
+            _qobuzOperationalFailureUntilUtc = DateTimeOffset.UtcNow.Add(QobuzOperationalFailureCooldown);
+            _qobuzOperationalFailureReason = reason;
+            _qobuzOperationalFailureEvidence = evidence is { Count: > 0 } ? evidence.ToList() : null;
+        }
+    }
+
     private async Task ResolveQobuzAsync(
         IdentityState state,
         List<PlatformIdentityCandidate> candidates,
@@ -1619,6 +1644,41 @@ public sealed class TrackIdentityResolver : ITrackIdentityResolver
     {
         if (!HasSearchSignal(state))
         {
+            return;
+        }
+
+        string? cachedFailureReason;
+        IReadOnlyList<LookupRouteEvidence>? cachedFailureEvidence;
+        var cachedFailureUntilUtc = default(DateTimeOffset);
+        lock (_qobuzOperationalFailureGate)
+        {
+            var coolingDown = DateTimeOffset.UtcNow < _qobuzOperationalFailureUntilUtc;
+            cachedFailureReason = coolingDown ? _qobuzOperationalFailureReason : null;
+            cachedFailureEvidence = coolingDown ? _qobuzOperationalFailureEvidence : null;
+            cachedFailureUntilUtc = _qobuzOperationalFailureUntilUtc;
+        }
+        if (cachedFailureReason is not null)
+        {
+            // The replay dispatched no Qobuz request: mark incomplete routes as locally deferred
+            // until the cached operational-cooldown instant so saved-plan attempts classify this
+            // file's Qobuz step as provider-deferred rather than a fresh catalogue failure.
+            var replayEvidence = cachedFailureEvidence is { Count: > 0 } cached
+                ? cached.Select(route => route with
+                {
+                    RetryAfterUtc = route.RetryAfterUtc is { } existing && existing > cachedFailureUntilUtc
+                        ? existing
+                        : cachedFailureUntilUtc,
+                    DeferredBeforeRequest = !route.Completed || route.DeferredBeforeRequest
+                }).ToList()
+                : new List<LookupRouteEvidence>
+                {
+                    new("qobuz:operational-cooldown", true, false, false,
+                        cachedFailureReason.Contains("timeout", StringComparison.OrdinalIgnoreCase)
+                            ? FallbackFailureClassifier.ProviderTimeout
+                            : FallbackFailureClassifier.ProviderTransient,
+                        null, cachedFailureReason, cachedFailureUntilUtc, DeferredBeforeRequest: true)
+                };
+            candidates.Add(RejectedWithEvidence(Qobuz, cachedFailureReason, replayEvidence));
             return;
         }
 
@@ -1649,9 +1709,10 @@ public sealed class TrackIdentityResolver : ITrackIdentityResolver
             qobuzLookupEvidence = IncludeFailure(lookup.Evidence, lookup.Failure);
             if (lookup.Failure is not null)
             {
-                candidates.Add(RejectedWithEvidence(Qobuz,
-                    $"qobuz catalog lookup failed: {DeezSpoTag.Core.Security.LogSanitizer.OneLine(lookup.Failure.Message)}",
-                    qobuzLookupEvidence));
+                var failureReason =
+                    $"qobuz catalog lookup failed: {DeezSpoTag.Core.Security.LogSanitizer.OneLine(lookup.Failure.Message)}";
+                RecordQobuzOperationalFailure(failureReason, qobuzLookupEvidence);
+                candidates.Add(RejectedWithEvidence(Qobuz, failureReason, qobuzLookupEvidence));
                 return;
             }
             qobuzLookupStatus = DeezSpoTag.Services.Download.Fallback.FallbackFailureClassifier
@@ -1667,6 +1728,7 @@ public sealed class TrackIdentityResolver : ITrackIdentityResolver
                 "Qobuz identity diagnostic: elapsed={ElapsedMs}ms inheritedCancel={Inherited} routes={Routes} requiredBudget={Budget}s",
                 qobuzWatch.ElapsedMilliseconds, cancellationToken.IsCancellationRequested,
                 accumulatedQobuzEvidence.Count, RequiredCatalogResolveTimeout.TotalSeconds);
+            RecordQobuzOperationalFailure("qobuz-timeout", accumulatedQobuzEvidence);
             candidates.Add(RejectedWithEvidence(Qobuz, "qobuz-timeout", accumulatedQobuzEvidence));
             return;
         }
@@ -1675,8 +1737,10 @@ public sealed class TrackIdentityResolver : ITrackIdentityResolver
             _logger.LogDebug(ex, "Central identity resolver failed resolving Qobuz identity.");
             // Keep the typed, sanitized catalogue cause. Reducing every failure to
             // "qobuz-error" erased a 401/403 outage and made it look like an absence.
-            candidates.Add(Rejected(Qobuz,
-                $"qobuz catalog lookup failed: {DeezSpoTag.Core.Security.LogSanitizer.OneLine(ex.Message)}"));
+            var genericFailureReason =
+                $"qobuz catalog lookup failed: {DeezSpoTag.Core.Security.LogSanitizer.OneLine(ex.Message)}";
+            RecordQobuzOperationalFailure(genericFailureReason, accumulatedQobuzEvidence);
+            candidates.Add(Rejected(Qobuz, genericFailureReason));
             return;
         }
 
