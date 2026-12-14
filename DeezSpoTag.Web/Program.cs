@@ -1555,7 +1555,8 @@ app.MapHub<DeezSpoTag.Web.Hubs.SoulseekHub>("/hubs/soulseek");
                 UserPreferencesStore = sp.GetRequiredService<DeezSpoTag.Web.Services.UserPreferencesStore>(),
                 ActivitiesRealtime = sp.GetRequiredService<DeezSpoTag.Web.Services.ActivitiesRealtimeService>(),
                 DownloadEvents = sp.GetRequiredService<DeezSpoTag.Services.Download.Shared.Models.IDeezSpoTagListener>(),
-                Notifications = sp.GetRequiredService<DeezSpoTag.Services.Download.Shared.Models.INotificationSink>()
+                Notifications = sp.GetRequiredService<DeezSpoTag.Services.Download.Shared.Models.INotificationSink>(),
+                ReviewStore = sp.GetRequiredService<DeezSpoTag.Web.Services.Review.ReviewStore>()
             });
         services.AddSingleton<DeezSpoTag.Web.Services.AutoTag.LocalAutoTagRunner.LocalAutoTagRunnerCollaborators>(sp =>
             new DeezSpoTag.Web.Services.AutoTag.LocalAutoTagRunner.LocalAutoTagRunnerCollaborators
@@ -1592,6 +1593,7 @@ app.MapHub<DeezSpoTag.Web.Hubs.SoulseekHub>("/hubs/soulseek");
                     "autotag",
                     "album-identities.json")
             });
+        services.AddSingleton<DeezSpoTag.Web.Services.Review.ReviewStore>();
         services.AddSingleton<DeezSpoTag.Web.Services.AutoTagService>();
         services.AddSingleton<DeezSpoTag.Web.Services.AutoTagRunIndexWarmupHostedService>();
         AddDeferredHostedService<DeezSpoTag.Web.Services.AutoTagRunIndexWarmupHostedService>(

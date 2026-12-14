@@ -19,6 +19,7 @@ using DeezSpoTag.Services.Security;
 using DeezSpoTag.Services.Utils;
 using DeezSpoTag.Web.Services.CoverPort;
 using DeezSpoTag.Web.Services.AutoTag;
+using DeezSpoTag.Web.Services.Review;
 
 namespace DeezSpoTag.Web.Services;
 
@@ -471,17 +472,85 @@ public partial class AutoTagService
 
         var destinationPath = ResolveReviewDestinationPath(sourcePath, reviewRoot, settings.DownloadLocation);
         Directory.CreateDirectory(Path.GetDirectoryName(destinationPath)!);
+
+        // Persist the review record before moving the audio. The row starts in the
+        // routing state and is reconciled by the Review tab if the process stops
+        // between the write and the move, so a crash cannot strand the flag. New
+        // flags are database-backed only; .review.txt is import-only legacy now.
+        ReviewStore.ReviewItem? persistedItem = null;
+        if (_reviewStore != null)
+        {
+            var item = BuildReviewItem(job, statusValue, sourcePath, destinationPath);
+            try
+            {
+                persistedItem = _reviewStore.UpsertFlagged(item);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                PauseForMissingReviewFolder(
+                    job,
+                    $"A file was marked for review, but its review record could not be persisted: {ex.Message}");
+            }
+        }
+
         File.Move(sourcePath, destinationPath);
 
-        var reportPath = Path.ChangeExtension(destinationPath, ".review.txt");
-        File.WriteAllText(reportPath, BuildReviewReport(job, statusValue, sourcePath, destinationPath), new UTF8Encoding(false));
+        if (_reviewStore != null && persistedItem != null)
+        {
+            try
+            {
+                _reviewStore.MarkPending(persistedItem.Id);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                // The audio is already in the review folder and the row exists in the
+                // routing state, so review-tab reconciliation will complete the flag.
+                _logger.LogWarning(ex, "Review record {ReviewItemId} could not be marked pending after routing.", persistedItem.Id);
+            }
+        }
+
         statusValue.ReviewDestinationPath = destinationPath;
-        statusValue.ReviewReportPath = reportPath;
+        statusValue.ReviewItemId = persistedItem?.Id;
+        statusValue.ReviewReportPath = null;
         var destinationName = Path.GetFileName(destinationPath);
         statusValue.Message = string.IsNullOrWhiteSpace(statusValue.Message)
             ? $"Moved to review folder: {destinationName}"
             : $"{statusValue.Message}; moved to review folder";
         AppendLog(job, $"review folder: moved file marked for review to {destinationPath}");
+    }
+
+    private static ReviewStore.ReviewItem BuildReviewItem(
+        AutoTagJob job,
+        TaggingStatus status,
+        string sourcePath,
+        string destinationPath)
+    {
+        return new ReviewStore.ReviewItem
+        {
+            Id = Guid.NewGuid().ToString("N"),
+            Status = ReviewStore.StatusRouting,
+            CreatedAt = DateTimeOffset.UtcNow,
+            UpdatedAt = DateTimeOffset.UtcNow,
+            JobId = job.Id,
+            RunIntent = job.RunIntent,
+            Reason = FirstNonEmpty(status.ReviewReason, status.Message, "Flagged for review."),
+            OriginalPath = sourcePath,
+            ReviewPath = destinationPath,
+            DestinationFolderId = status.DestinationFolderId ?? job.DestinationFolderId,
+            ProfileId = job.ProfileId,
+            ProfileName = job.ProfileName,
+            ManualReleasePreference = job.ManualReleasePreference,
+            SourceTitle = status.SourceTitle,
+            SourceArtist = status.SourceArtist,
+            SourceAlbum = status.SourceAlbum,
+            SourceIsrc = status.SourceIsrc,
+            SourceDurationSeconds = status.SourceDurationSeconds,
+            CandidateTitle = status.CandidateTitle,
+            CandidateArtist = status.CandidateArtist,
+            CandidateAlbum = status.CandidateAlbum,
+            CandidateIsrc = status.CandidateIsrc,
+            CandidateDurationSeconds = status.CandidateDurationSeconds
+        };
     }
 
     private void PauseForMissingReviewFolder(AutoTagJob job, string message)
@@ -490,10 +559,10 @@ public partial class AutoTagService
         throw new AutoTagRunPausedException(message);
     }
 
-    private static string ResolveReviewFolderIoPath(string reviewFolder)
+    internal static string ResolveReviewFolderIoPath(string reviewFolder)
         => DownloadPathResolver.ResolveIoPath(reviewFolder.Trim());
 
-    private static bool IsReviewFolderWritable(string reviewRoot, out string error)
+    internal static bool IsReviewFolderWritable(string reviewRoot, out string error)
     {
         error = string.Empty;
         try
@@ -517,7 +586,7 @@ public partial class AutoTagService
         }
     }
 
-    private static string ResolveReviewDestinationPath(string sourcePath, string reviewRoot, string downloadLocation)
+    internal static string ResolveReviewDestinationPath(string sourcePath, string reviewRoot, string downloadLocation)
     {
         var relativePath = Path.GetFileName(sourcePath);
         try

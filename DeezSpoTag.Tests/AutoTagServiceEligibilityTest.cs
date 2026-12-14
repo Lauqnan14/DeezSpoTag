@@ -469,6 +469,7 @@ public sealed class AutoTagReviewRoutingTest : IDisposable
     private readonly TestConfigRootScope _scope;
     private readonly DeezSpoTag.Services.Settings.DeezSpoTagSettingsService _settings;
     private readonly AutoTagService _service;
+    private readonly DeezSpoTag.Web.Services.Review.ReviewStore _reviewStore;
 
     public AutoTagReviewRoutingTest()
     {
@@ -478,11 +479,15 @@ public sealed class AutoTagReviewRoutingTest : IDisposable
         settings.DownloadLocation = Path.Join(_root, "staging");
         settings.ReviewFolderPath = Path.Join(_root, "review");
         _settings.SaveSettings(settings);
+        _reviewStore = new DeezSpoTag.Web.Services.Review.ReviewStore(
+            Path.Join(_root, "review-store", "review.db"),
+            Microsoft.Extensions.Logging.Abstractions.NullLogger<DeezSpoTag.Web.Services.Review.ReviewStore>.Instance);
         _service = (AutoTagService)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(AutoTagService));
         SetField("_settingsService", _settings);
         SetField("_logger", Microsoft.Extensions.Logging.Abstractions.NullLogger<AutoTagService>.Instance);
         SetField("_lastJobFullSaveUtc", new System.Collections.Concurrent.ConcurrentDictionary<string, DateTimeOffset>());
         SetField("_jobsDir", _root);
+        SetField("_reviewStore", _reviewStore);
     }
 
     private void SetField(string name, object value) => typeof(AutoTagService)
@@ -502,14 +507,34 @@ public sealed class AutoTagReviewRoutingTest : IDisposable
         var status = new TaggingStatusWrap { Platform = platform, Status = new TaggingStatus
         {
             Status = "review", Path = source, Message = "Release selection could not be verified because a provider failed.",
+            DestinationFolderId = 42,
+            SourceTitle = "Queued song", SourceArtist = "Queued Artist", SourceIsrc = "QUEUED123",
             CandidateTitle = candidate ? "Candidate song" : null
         }};
-        Route(new AutoTagJob { RunIntent = intent }, status);
+        Route(new AutoTagJob { RunIntent = intent, ProfileId = "profile-1", ProfileName = "Profile One" }, status);
         var destination = Path.Join(_root, "review", "Artist", "Album", "song.flac");
         Assert.False(File.Exists(source));
         Assert.Equal("unchanged audio bytes", File.ReadAllText(destination));
         Assert.Equal(destination, status.Status.ReviewDestinationPath);
-        Assert.Contains("Release selection could not be verified", File.ReadAllText(status.Status.ReviewReportPath!));
+        Assert.False(File.Exists(Path.ChangeExtension(destination, ".review.txt")),
+            "new review flags are database-backed and must not write .review.txt files");
+
+        Assert.False(string.IsNullOrWhiteSpace(status.Status.ReviewItemId));
+        var persisted = _reviewStore.GetById(status.Status.ReviewItemId!);
+        Assert.NotNull(persisted);
+        Assert.Equal(DeezSpoTag.Web.Services.Review.ReviewStore.StatusPending, persisted!.Status);
+        Assert.Equal(destination, persisted.ReviewPath);
+        Assert.Equal(42, persisted.DestinationFolderId);
+        Assert.Equal("profile-1", persisted.ProfileId);
+        Assert.Equal("Profile One", persisted.ProfileName);
+        Assert.Equal("Queued song", persisted.SourceTitle);
+        Assert.Equal("QUEUED123", persisted.SourceIsrc);
+        Assert.Contains("Release selection could not be verified", persisted.Reason);
+        if (candidate)
+        {
+            Assert.Equal("Candidate song", persisted.CandidateTitle);
+            Assert.Contains("title", persisted.FlaggedFields);
+        }
     }
 
     [Fact]

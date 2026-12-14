@@ -13192,6 +13192,89 @@ ORDER BY CASE WHEN source_position IS NULL THEN 1 ELSE 0 END,
         return statuses;
     }
 
+    /// <summary>
+    /// Watch tracks whose finalized identity is in review state, with the
+    /// monitored candidate snapshot, the finalized local identity, and the
+    /// local audio file path. Feeds the Review tab backfill that routes these
+    /// tracks into the single review system.
+    /// </summary>
+    public async Task<IReadOnlyList<WatchlistReviewImportDto>> GetWatchlistReviewImportRowsAsync(
+        CancellationToken cancellationToken = default)
+    {
+        if (!IsConfigured)
+        {
+            return Array.Empty<WatchlistReviewImportDto>();
+        }
+
+        await using var connection = await OpenConnectionAsync(cancellationToken);
+        const string sql = @"
+SELECT pwt.source,
+       pwt.source_id,
+       pwt.track_source_id,
+       pwt.identity_reason,
+       COALESCE(pwt.title, mwt.title),
+       COALESCE(pwt.artist, mwt.artist),
+       COALESCE(pwt.album, mwt.album),
+       COALESCE(pwt.isrc, mwt.isrc),
+       COALESCE(NULLIF(pwt.duration_ms, 0), NULLIF(mwt.duration_ms, 0)),
+       track.tag_title,
+       track.tag_artist,
+       track.tag_album,
+       track.tag_isrc,
+       track.tag_duration_ms,
+       track.deezer_id,
+       (SELECT af.path
+          FROM track_local tl
+          JOIN audio_file af ON af.id = tl.audio_file_id
+         WHERE tl.track_id = pwt.local_track_id
+         ORDER BY af.id
+         LIMIT 1) AS file_path
+FROM playlist_watch_track pwt
+LEFT JOIN playlist_watch_missing_track mwt
+  ON mwt.source = pwt.source
+ AND mwt.source_id = pwt.source_id
+ AND mwt.track_source_id = pwt.track_source_id
+JOIN track ON track.id = pwt.local_track_id
+WHERE lower(COALESCE(pwt.identity_status, '')) = 'review'
+ORDER BY pwt.updated_at, pwt.source, pwt.source_id, pwt.track_source_id;";
+        await using var command = new SqliteCommand(sql, connection);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        var rows = new List<WatchlistReviewImportDto>();
+        string? GetNullableString(int ordinal)
+            => reader.IsDBNull(ordinal) ? null : reader.GetString(ordinal);
+        int? GetNullableInt32(int ordinal)
+            => reader.IsDBNull(ordinal) ? null : reader.GetInt32(ordinal);
+
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            var filePath = GetNullableString(15);
+            if (string.IsNullOrWhiteSpace(filePath))
+            {
+                continue;
+            }
+
+            rows.Add(new WatchlistReviewImportDto(
+                reader.GetString(0),
+                reader.GetString(1),
+                reader.GetString(2),
+                GetNullableString(3),
+                GetNullableString(4),
+                GetNullableString(5),
+                GetNullableString(6),
+                GetNullableString(7),
+                GetNullableInt32(8),
+                GetNullableString(9),
+                GetNullableString(10),
+                GetNullableString(11),
+                GetNullableString(12),
+                GetNullableInt32(13),
+                GetNullableString(14),
+                filePath));
+        }
+
+        return rows;
+    }
+
     public async Task<(bool Pending, bool Failed)> GetPlaylistWatchTargetIdentityWorkStateAsync(
         string source,
         string sourceId,

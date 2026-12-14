@@ -1042,6 +1042,29 @@ public sealed record PlaylistWatchTrackStatusDto(
     string? SyncedTargetServices = null,
     string? MissingTargetServices = null);
 
+/// <summary>
+/// One watch track finalized into identity-review state, joined with its
+/// monitored candidate snapshot (source) and finalized local identity, so the
+/// Review tab backfill can route it like any other flagged file.
+/// </summary>
+public sealed record WatchlistReviewImportDto(
+    string Source,
+    string SourceId,
+    string TrackSourceId,
+    string? IdentityReason,
+    string? CandidateTitle,
+    string? CandidateArtist,
+    string? CandidateAlbum,
+    string? CandidateIsrc,
+    int? CandidateDurationMs,
+    string? LocalTitle,
+    string? LocalArtist,
+    string? LocalAlbum,
+    string? LocalIsrc,
+    int? LocalDurationMs,
+    string? LocalDeezerId,
+    string FilePath);
+
 public sealed record PlaylistWatchTrackVerification(
     string TrackSourceId,
     long? LocalTrackId,

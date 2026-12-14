@@ -6,6 +6,7 @@ using DeezSpoTag.Services.Download.Shared;
 using DeezSpoTag.Services.Download.Utils;
 using DeezSpoTag.Services.Library;
 using DeezSpoTag.Services.Settings;
+using DeezSpoTag.Web.Services.Review;
 
 namespace DeezSpoTag.Web.Services;
 
@@ -53,27 +54,27 @@ public sealed class WatchlistFinalizationService
     private readonly DownloadQueueRepository _queueRepository;
     private readonly LibraryRepository _libraryRepository;
     private readonly PlaylistWatchReconciler _playlistWatchReconciler;
-    private readonly WatchlistRunSignal _runSignal;
     private readonly WatchlistLocalIdentityResolver _localIdentityResolver;
-    private readonly DeezSpoTagSettingsService _settingsService;
     private readonly ILogger<WatchlistFinalizationService> _logger;
+    private readonly ReviewStore? _reviewStore;
+    private readonly DeezSpoTagSettingsService? _settingsService;
 
     public WatchlistFinalizationService(
         DownloadQueueRepository queueRepository,
         LibraryRepository libraryRepository,
         PlaylistWatchReconciler playlistWatchReconciler,
-        WatchlistRunSignal runSignal,
         WatchlistLocalIdentityResolver localIdentityResolver,
-        DeezSpoTagSettingsService settingsService,
-        ILogger<WatchlistFinalizationService> logger)
+        ILogger<WatchlistFinalizationService> logger,
+        ReviewStore? reviewStore = null,
+        DeezSpoTagSettingsService? settingsService = null)
     {
         _queueRepository = queueRepository;
         _libraryRepository = libraryRepository;
         _playlistWatchReconciler = playlistWatchReconciler;
-        _runSignal = runSignal;
         _localIdentityResolver = localIdentityResolver;
-        _settingsService = settingsService;
         _logger = logger;
+        _reviewStore = reviewStore;
+        _settingsService = settingsService;
     }
 
     public async Task<WatchlistFinalizationOutcome> NotifyQueueItemFinalizedAsync(
@@ -156,19 +157,18 @@ public sealed class WatchlistFinalizationService
             watchedNotifications,
             identity,
             localTrackId > 0 ? localTrackId : null,
+            selected.Paths,
+            localTrackIds,
             cancellationToken);
 
         var sent = 0;
         foreach (var notification in verified)
         {
-            if (_settingsService.LoadSettings().WatchEnabled)
-            {
-                await _libraryRepository.EnqueueWatchlistReconciliationRequestAsync(
-                    "playlist",
-                    notification.Source,
-                    notification.PlaylistId,
-                    cancellationToken);
-            }
+            // Claim completion only. Finalization verifies the file against the library
+            // (which resolves the missing row through the verification path) and must
+            // never request a reconciliation cycle: a finished download is not a reason
+            // to re-fetch every monitored playlist. Target sync is recorded by the
+            // verified library link / stored server ids, not here.
             await _libraryRepository.UpdatePlaylistWatchDownloadClaimStatusAsync(
                 item.QueueUuid,
                 notification.Source,
@@ -177,13 +177,6 @@ public sealed class WatchlistFinalizationService
                 "completed",
                 cancellationToken);
             sent++;
-        }
-
-        if (sent > 0 && _settingsService.LoadSettings().WatchEnabled)
-        {
-            // Download finalization reconciles library state; it never requests target sync.
-            // Sync is requested by the Watchlist run or by stored target ids only.
-            _runSignal.Request(WatchlistWakeReason.Reconciliation);
         }
 
         // The payload identity already verified against the downloaded file, so a
@@ -200,6 +193,8 @@ public sealed class WatchlistFinalizationService
         IReadOnlyCollection<WatchlistFinalizedNotification> notifications,
         FinalizedTrackIdentity identity,
         long? localTrackId,
+        IReadOnlyList<string> verifiedPaths,
+        IReadOnlyDictionary<string, long> localTrackIdsByPath,
         CancellationToken cancellationToken)
     {
         var verified = new List<WatchlistFinalizedNotification>(notifications.Count);
@@ -269,6 +264,16 @@ public sealed class WatchlistFinalizationService
                         "review",
                         "Finalized audio identity does not match the monitored playlist track."),
                     cancellationToken);
+                // One review system: the same mismatch also routes the file into
+                // the Review tab (source = monitored candidate, candidate =
+                // finalized identity), exactly like an AutoTag flag.
+                TryRouteWatchlistReview(
+                    notification,
+                    candidate,
+                    effectiveIdentity,
+                    effectiveLocalTrackId,
+                    verifiedPaths,
+                    localTrackIdsByPath);
                 continue;
             }
 
@@ -290,6 +295,102 @@ public sealed class WatchlistFinalizationService
         }
 
         return verified;
+    }
+
+    private static string? ResolveRoutableFinalPath(
+        long? localTrackId,
+        IReadOnlyList<string> verifiedPaths,
+        IReadOnlyDictionary<string, long> localTrackIdsByPath)
+    {
+        if (localTrackId.HasValue)
+        {
+            var matched = verifiedPaths.FirstOrDefault(path =>
+                localTrackIdsByPath.TryGetValue(path, out var trackId) && trackId == localTrackId.Value);
+            if (!string.IsNullOrWhiteSpace(matched))
+            {
+                return matched;
+            }
+        }
+
+        // Ambiguous multi-file selections never guess which file to move.
+        return verifiedPaths.Count == 1 ? verifiedPaths[0] : null;
+    }
+
+    private void TryRouteWatchlistReview(
+        WatchlistFinalizedNotification notification,
+        PlaylistTrackCandidate? candidate,
+        FinalizedTrackIdentity effectiveIdentity,
+        long? effectiveLocalTrackId,
+        IReadOnlyList<string> verifiedPaths,
+        IReadOnlyDictionary<string, long> localTrackIdsByPath)
+    {
+        if (_reviewStore == null || _settingsService == null)
+        {
+            return;
+        }
+
+        var sourcePath = ResolveRoutableFinalPath(effectiveLocalTrackId, verifiedPaths, localTrackIdsByPath);
+        if (string.IsNullOrWhiteSpace(sourcePath) || !File.Exists(sourcePath))
+        {
+            _logger.LogWarning(
+                "Watchlist review routing skipped for {Source}/{PlaylistId}/{TrackId}: no existing finalized file could be resolved.",
+                notification.Source,
+                notification.PlaylistId,
+                notification.TrackId);
+            return;
+        }
+
+        var settings = _settingsService.LoadSettings();
+        var reviewFolder = settings.ReviewFolderPath?.Trim();
+        if (string.IsNullOrWhiteSpace(reviewFolder))
+        {
+            _logger.LogWarning(
+                "Watchlist review routing skipped for {Source}/{PlaylistId}/{TrackId}: review folder is not configured.",
+                notification.Source,
+                notification.PlaylistId,
+                notification.TrackId);
+            return;
+        }
+
+        var reviewRoot = AutoTagService.ResolveReviewFolderIoPath(reviewFolder);
+        if (!AutoTagService.IsReviewFolderWritable(reviewRoot, out var validationError))
+        {
+            _logger.LogWarning(
+                "Watchlist review routing skipped for {Source}/{PlaylistId}/{TrackId}: review folder is not writable: {Error}",
+                notification.Source,
+                notification.PlaylistId,
+                notification.TrackId,
+                validationError);
+            return;
+        }
+
+        var isDeezerSource = string.Equals(
+            NormalizeSource(notification.Source),
+            "deezer",
+            StringComparison.OrdinalIgnoreCase);
+        var item = new ReviewStore.ReviewItem
+        {
+            Id = Guid.NewGuid().ToString("N"),
+            Status = ReviewStore.StatusRouting,
+            RunIntent = "watchlist_finalization",
+            Reason = "Finalized audio identity does not match the monitored playlist track.",
+            OriginalPath = sourcePath,
+            DestinationFolderId = notification.DestinationFolderId,
+            SourceTitle = candidate?.Title,
+            SourceArtist = candidate?.Artist,
+            SourceAlbum = candidate?.Album,
+            SourceIsrc = candidate?.Isrc,
+            SourceDurationSeconds = candidate?.DurationMs is int sourceMs ? sourceMs / 1000.0 : null,
+            CandidateTitle = effectiveIdentity.Title,
+            CandidateArtist = effectiveIdentity.Artist,
+            CandidateIsrc = effectiveIdentity.Isrc,
+            CandidateDurationSeconds = effectiveIdentity.DurationMs is int candidateMs ? candidateMs / 1000.0 : null,
+            QueuedDeezerTrackId = isDeezerSource
+                ? notification.TrackId
+                : candidate?.DeezerId ?? effectiveIdentity.DeezerTrackId
+        };
+
+        ReviewRouting.RouteFlaggedFile(_reviewStore, item, reviewRoot, settings.DownloadLocation, _logger);
     }
 
     private static FinalizedTrackIdentity BuildFinalizedTrackIdentity(LocalTrackIdentityDto identity)

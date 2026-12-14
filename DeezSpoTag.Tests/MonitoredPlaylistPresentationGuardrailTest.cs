@@ -171,6 +171,27 @@ public sealed class MonitoredPlaylistPresentationGuardrailTest
         Assert.DoesNotContain("window.setInterval", viewSource, StringComparison.Ordinal);
     }
 
+    [Fact]
+    public void Review_state_pill_links_to_the_matching_review_block()
+    {
+        var viewSource = File.ReadAllText(FindSourceFile(
+            "DeezSpoTag.Web",
+            "Views",
+            "Tracklist",
+            "Index.cshtml"));
+
+        // The review pill renders as a link carrying the track's match keys...
+        Assert.Contains("normalizedStatus === 'review'", viewSource, StringComparison.Ordinal);
+        Assert.Contains("buildReviewTabUrl(match)", viewSource, StringComparison.Ordinal);
+        Assert.Contains("reviewMatch: collectReviewMatchParams(track)", viewSource, StringComparison.Ordinal);
+        Assert.Contains("renderTrackLocationStatusCell(resolveMonitoredTrackLocationStatus(track, playbackSource), track)", viewSource, StringComparison.Ordinal);
+        // ...and the link targets the Activities Review tab with those keys.
+        Assert.Contains("tab: 'review-content'", viewSource, StringComparison.Ordinal);
+        Assert.Contains("params.set('reviewDeezer', match.deezerId)", viewSource, StringComparison.Ordinal);
+        Assert.Contains("params.set('reviewIsrc', match.isrc)", viewSource, StringComparison.Ordinal);
+        Assert.Contains("Open in the Review tab.", viewSource, StringComparison.Ordinal);
+    }
+
     /// <summary>
     /// The runtime health summary is the only worker-status surface the watchlist page shows.
     /// It must run in the real script: a failed or retrying worker is named as such with its

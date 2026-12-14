@@ -690,9 +690,11 @@ public sealed class WatchlistSettingsBehaviorTest : IDisposable
         Assert.Contains("WHEN @localTrackId IS NOT NULL AND @identityStatus <> 'review' THEN 'completed'", repositorySource, StringComparison.Ordinal);
         Assert.Contains("WHEN @identityStatus = 'missing' AND lower(status) IN ('completed', 'complete', 'downloaded') THEN 'missing'", repositorySource, StringComparison.Ordinal);
         Assert.Contains("UpdatePlaylistWatchDownloadClaimStatusAsync(\n                item.QueueUuid,\n                notification.Source,", finalizationSource, StringComparison.Ordinal);
-        Assert.Contains("DeezSpoTagSettingsService settingsService", finalizationSource, StringComparison.Ordinal);
-        Assert.Contains("if (_settingsService.LoadSettings().WatchEnabled)", finalizationSource, StringComparison.Ordinal);
-        Assert.Contains("if (sent > 0 && _settingsService.LoadSettings().WatchEnabled)", finalizationSource, StringComparison.Ordinal);
+        // Finalization no longer depends on settings or the run signal: it verifies and
+        // completes claims only, and never requests a reconciliation cycle.
+        Assert.DoesNotContain("DeezSpoTagSettingsService settingsService", finalizationSource, StringComparison.Ordinal);
+        Assert.DoesNotContain("_settingsService.LoadSettings().WatchEnabled", finalizationSource, StringComparison.Ordinal);
+        Assert.DoesNotContain("_runSignal.Request", finalizationSource, StringComparison.Ordinal);
         Assert.Contains("DownloadQueueRecoveryPolicy.IsWatchlistClaimOwnedByQueue", watchSource, StringComparison.Ordinal);
         Assert.DoesNotContain("DownloadQueueRecoveryPolicy.IsWatchlistClaimOwnedByQueue", hostedSource, StringComparison.Ordinal);
         Assert.Contains("PostDownloadPendingLease", recoveryPolicySource, StringComparison.Ordinal);
@@ -863,7 +865,9 @@ public sealed class WatchlistSettingsBehaviorTest : IDisposable
             "spotify", "changed-art", "Playlist", "https://example.com/art.png",
             activateChangedArtwork: true, authoritativeRemoval: false, CancellationToken.None);
 
-        Assert.True(initial.Changed);
+        // First-ever materialization is not a change (nothing to change from);
+        // only a later differing visual counts.
+        Assert.False(initial.Changed);
         Assert.False(unchanged.Changed);
         Assert.True(changed.Changed);
         Assert.NotEqual(unchanged.Revision, changed.Revision);

@@ -271,14 +271,14 @@ public sealed class QuickTagService
         };
     }
 
-    public QuickTagFileDto Save(QuickTagSaveRequest request)
+    public QuickTagFileDto Save(QuickTagSaveRequest request, IReadOnlyList<string>? additionalAllowedRoots = null)
     {
         if (string.IsNullOrWhiteSpace(request.Path))
         {
             throw new InvalidOperationException(PathRequiredMessage);
         }
 
-        var allowedRoots = ResolveAllowedLibraryRoots();
+        var allowedRoots = ResolveAllowedRoots(additionalAllowedRoots);
         var fullPath = Path.GetFullPath(request.Path);
         EnsurePathAllowed(fullPath, allowedRoots);
 
@@ -891,9 +891,9 @@ public sealed class QuickTagService
         return false;
     }
 
-    public QuickTagDumpResult Dump(string path, bool includeArtworkData = false, bool enforceLibraryPathCheck = true)
+    public QuickTagDumpResult Dump(string path, bool includeArtworkData = false, bool enforceLibraryPathCheck = true, IReadOnlyList<string>? additionalAllowedRoots = null)
     {
-        var fullPath = ResolveValidatedAudioPath(path, enforceLibraryPathCheck);
+        var fullPath = ResolveValidatedAudioPath(path, enforceLibraryPathCheck, additionalAllowedRoots);
         var extension = Path.GetExtension(fullPath);
         EnsureAudioFileTypeSupported(fullPath, extension);
 
@@ -930,7 +930,7 @@ public sealed class QuickTagService
         };
     }
 
-    private string ResolveValidatedAudioPath(string path, bool enforceLibraryPathCheck)
+    private string ResolveValidatedAudioPath(string path, bool enforceLibraryPathCheck, IReadOnlyList<string>? additionalAllowedRoots = null)
     {
         if (string.IsNullOrWhiteSpace(path))
         {
@@ -940,7 +940,7 @@ public sealed class QuickTagService
         var fullPath = Path.GetFullPath(path);
         if (enforceLibraryPathCheck)
         {
-            var allowedRoots = ResolveAllowedLibraryRoots();
+            var allowedRoots = ResolveAllowedRoots(additionalAllowedRoots);
             EnsurePathAllowed(fullPath, allowedRoots);
         }
 
@@ -1015,7 +1015,7 @@ public sealed class QuickTagService
         };
     }
 
-    public byte[] LoadThumbnail(string path, int size = 50, bool crop = true)
+    public byte[] LoadThumbnail(string path, int size = 50, bool crop = true, IReadOnlyList<string>? additionalAllowedRoots = null)
     {
         if (string.IsNullOrWhiteSpace(path))
         {
@@ -1024,7 +1024,7 @@ public sealed class QuickTagService
 
         size = Math.Clamp(size, 24, 1200);
 
-        var allowedRoots = ResolveAllowedLibraryRoots();
+        var allowedRoots = ResolveAllowedRoots(additionalAllowedRoots);
         var fullPath = Path.GetFullPath(path);
         EnsurePathAllowed(fullPath, allowedRoots);
 
@@ -1034,8 +1034,35 @@ public sealed class QuickTagService
         }
 
         using var file = TagLib.File.Create(fullPath);
-        var picture = file.Tag.Pictures?.FirstOrDefault();
-        if (picture == null || picture.Data == null || picture.Data.Count == 0)
+        var picture = file.Tag.Pictures?.FirstOrDefault(candidate => candidate.Data?.Count > 0);
+
+        // Some files store their only picture in a non-primary tag (for example a
+        // FLAC whose primary FlacMetadata tag is empty while the Xiph/Vorbis-comment
+        // METADATA_BLOCK_PICTURE holds the cover). Fall back to every other tag type
+        // before declaring the file artless.
+        if (picture == null)
+        {
+            foreach (var tagType in Enum.GetValues<TagLib.TagTypes>())
+            {
+                TagLib.IPicture? candidate = null;
+                try
+                {
+                    candidate = file.GetTag(tagType, create: false)?.Pictures?.FirstOrDefault(p => p.Data?.Count > 0);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    _logger.LogDebug(ex, "Could not read {TagType} pictures for thumbnail.", tagType);
+                }
+
+                if (candidate != null)
+                {
+                    picture = candidate;
+                    break;
+                }
+            }
+        }
+
+        if (picture?.Data == null || picture.Data.Count == 0)
         {
             throw new InvalidOperationException("Album art not found.");
         }
@@ -1068,14 +1095,14 @@ public sealed class QuickTagService
         };
     }
 
-    public QuickTagAudioFile OpenAudio(string path)
+    public QuickTagAudioFile OpenAudio(string path, IReadOnlyList<string>? additionalAllowedRoots = null)
     {
         if (string.IsNullOrWhiteSpace(path))
         {
             throw new InvalidOperationException(PathRequiredMessage);
         }
 
-        var allowedRoots = ResolveAllowedLibraryRoots();
+        var allowedRoots = ResolveAllowedRoots(additionalAllowedRoots);
         var fullPath = Path.GetFullPath(path);
         EnsurePathAllowed(fullPath, allowedRoots);
 
@@ -1128,6 +1155,50 @@ public sealed class QuickTagService
         }
 
         return LibraryFolderRootResolver.ResolveAccessibleRoots(folders, throwWhenNone: true).ToList();
+    }
+
+    /// <summary>
+    /// Library roots plus any caller-supplied roots. Review-scoped endpoints pass the
+    /// configured review folder here so exactly that tree becomes addressable by id —
+    /// the general Tag Editor never passes additional roots and stays library-only.
+    /// When additional roots are supplied, a missing/unavailable library configuration
+    /// degrades to the additional roots instead of failing the request.
+    /// </summary>
+    private List<string> ResolveAllowedRoots(IReadOnlyList<string>? additionalAllowedRoots)
+    {
+        var roots = new List<string>();
+        try
+        {
+            roots.AddRange(ResolveAllowedLibraryRoots());
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            if (additionalAllowedRoots is null || additionalAllowedRoots.Count == 0)
+            {
+                throw;
+            }
+
+            _logger.LogDebug(ex, "QuickTag library roots unavailable; using caller-supplied roots only.");
+        }
+
+        if (additionalAllowedRoots != null)
+        {
+            foreach (var root in additionalAllowedRoots)
+            {
+                if (string.IsNullOrWhiteSpace(root))
+                {
+                    continue;
+                }
+
+                var normalized = Path.GetFullPath(root);
+                if (!roots.Contains(normalized, StringComparer.OrdinalIgnoreCase))
+                {
+                    roots.Add(normalized);
+                }
+            }
+        }
+
+        return roots;
     }
 
     private static void EnsurePathAllowed(string path, IReadOnlyList<string> allowedRoots)

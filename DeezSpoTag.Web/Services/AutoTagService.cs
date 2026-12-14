@@ -19,6 +19,7 @@ using DeezSpoTag.Services.Security;
 using DeezSpoTag.Services.Utils;
 using DeezSpoTag.Web.Services.CoverPort;
 using DeezSpoTag.Web.Services.AutoTag;
+using DeezSpoTag.Web.Services.Review;
 
 namespace DeezSpoTag.Web.Services;
 
@@ -430,6 +431,7 @@ public partial class AutoTagService
     private readonly ActivitiesRealtimeService _activitiesRealtime;
     private readonly IDeezSpoTagListener _downloadEvents;
     private readonly INotificationSink _notifications;
+    private readonly ReviewStore? _reviewStore;
     private readonly string _jobsDir;
     private readonly string _historyDir;
     private readonly string _workersHistoryDir;
@@ -674,6 +676,7 @@ public partial class AutoTagService
         _activitiesRealtime = collaborators.ActivitiesRealtime;
         _downloadEvents = collaborators.DownloadEvents;
         _notifications = collaborators.Notifications ?? NullNotificationSink.Instance;
+        _reviewStore = collaborators.ReviewStore;
         var configuration = collaborators.Configuration;
         var appDataRoot = AppDataPaths.GetDataRoot(env);
         var autoTagRoot = Path.Join(appDataRoot, AutoTagFolderName);

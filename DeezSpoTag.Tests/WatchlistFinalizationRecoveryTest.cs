@@ -10,6 +10,7 @@ using DeezSpoTag.Services.Download.Queue;
 using DeezSpoTag.Services.Library;
 using DeezSpoTag.Services.Settings;
 using DeezSpoTag.Web.Services;
+using DeezSpoTag.Web.Services.Review;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Configuration;
@@ -82,6 +83,7 @@ public sealed class WatchlistFinalizationRecoveryTest : IAsyncLifetime
     private DownloadQueueRepository _queueRepository = default!;
     private DeezSpoTagSettingsService _settingsService = default!;
     private WatchlistFinalizationService _finalizationService = default!;
+    private ReviewStore _reviewStore = default!;
     private WatchlistPostDownloadSyncService _syncService = default!;
     private ServiceProvider _provider = default!;
     private long _destinationFolderId;
@@ -108,7 +110,12 @@ public sealed class WatchlistFinalizationRecoveryTest : IAsyncLifetime
         _settingsService = new DeezSpoTagSettingsService(NullLogger<DeezSpoTagSettingsService>.Instance);
         var settings = _settingsService.LoadSettings();
         settings.WatchEnabled = true;
+        settings.ReviewFolderPath = Path.Join(_tempRoot, "review-folder");
+        settings.DownloadLocation = _tempRoot;
         _settingsService.SaveSettings(settings);
+        _reviewStore = new ReviewStore(
+            Path.Join(_tempRoot, "review-store", "review.db"),
+            NullLogger<ReviewStore>.Instance);
 
         var engine = new WatchlistEngine(
             _repository,
@@ -162,10 +169,10 @@ public sealed class WatchlistFinalizationRecoveryTest : IAsyncLifetime
             _queueRepository,
             _repository,
             reconciler,
-            new WatchlistRunSignal(),
             localIdentityResolver,
-            _settingsService,
-            _finalizationLogger);
+            _finalizationLogger,
+            reviewStore: _reviewStore,
+            settingsService: _settingsService);
 
         var services = new ServiceCollection();
         services.AddSingleton(_settingsService);
@@ -718,6 +725,17 @@ public sealed class WatchlistFinalizationRecoveryTest : IAsyncLifetime
         Assert.DoesNotContain("Gave up after 0 attempts", row.LastError, StringComparison.Ordinal);
         // Terminal finalization no longer holds admission for every other playlist.
         Assert.Equal(0, (await _repository.GetWatchlistFinalizationBacklogCountsAsync()).Unresolved);
+
+        // One review system: the mismatch also routes the file into the Review
+        // tab (source = monitored candidate, candidate = finalized identity).
+        var reviewItem = Assert.Single(_reviewStore.ListPending());
+        Assert.Equal("watchlist_finalization", reviewItem.RunIntent);
+        Assert.Equal("Mismatch Song", reviewItem.SourceTitle);
+        Assert.Equal(190, reviewItem.SourceDurationSeconds);
+        Assert.Equal(new[] { "duration" }, reviewItem.FlaggedFields);
+        Assert.Equal("dz-other-1", reviewItem.QueuedDeezerTrackId);
+        Assert.False(File.Exists(seeded.TrackPathsByTitle["Mismatch Song"]));
+        Assert.True(File.Exists(reviewItem.ReviewPath));
     }
 
     [Fact]

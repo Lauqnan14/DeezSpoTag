@@ -3857,16 +3857,383 @@ span.badge.badge-artwork-animated {
         transform: translateX(24px);
     }
 }
+
+/* Review tab: one isolated block per flagged file (queued row + editable row + player + actions). */
+.review-pane { --cyan: #38bdf8; }
+/* Match the approved mockup: overflow stays visible so per-field dropdown menus
+   (absolutely positioned inside cells) are never clipped by a scroll box. */
+.review-pane .track-scroll { overflow: visible; }
+.review-pane .qt-column-head,
+.review-pane .qt-track {
+    display: grid;
+    /* Cells extend 8px into each gap on both sides; leave 12px between highlights. */
+    column-gap: 28px;
+    row-gap: 12px;
+    align-items: center;
+    width: 100%;
+    min-width: 0;
+    grid-template-columns: 36px 44px minmax(0, 2fr) minmax(0, 1.2fr) minmax(0, 1.4fr) minmax(0, 1.3fr) 74px;
+}
+.review-pane .qt-column-head { padding: 6px 10px; border-bottom: 1px solid var(--border-primary); }
+.review-pane .qt-column-head > div {
+    color: var(--primary-color);
+    font-size: 12px;
+    text-transform: uppercase;
+    letter-spacing: .06em;
+    font-weight: 700;
+    white-space: nowrap;
+}
+.review-pane .qt-column-head .head-duration { display: flex; justify-content: flex-end; }
+.review-pane .qt-track { min-height: 60px; padding: 8px 10px; border-bottom: 1px solid var(--border-primary); }
+.review-pane .file-block {
+    margin-top: 22px;
+    padding: 14px 14px 4px;
+    border: 1px solid var(--border-secondary);
+    border-radius: 12px;
+    background: var(--bg-secondary);
+}
+.review-pane .file-block:first-child { margin-top: 0; }
+.review-pane .cell { min-width: 0; font-size: 13.5px; color: var(--cyan); border-radius: 6px; padding: 6px 8px; margin: -6px -8px; position: relative; }
+.review-pane .cell .v { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.review-pane .cell-num { color: var(--cyan); font-size: 13.5px; padding-left: 2px; }
+.review-pane .cell-duration { text-align: right; }
+.review-pane .cell-duration .v { text-align: right; }
+.review-pane .cell-title { display: flex; align-items: center; }
+.review-pane .cell-art { display: flex; align-items: center; }
+.review-pane .qt-track-art {
+    flex: none;
+    width: 44px;
+    height: 44px;
+    border-radius: 4px;
+    overflow: hidden;
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    background: var(--bg-accent);
+    font-size: 10px;
+    font-weight: 800;
+    color: rgba(255,255,255,.85);
+}
+.review-pane .qt-track-art img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+.review-pane .qt-track-title {
+    font-size: 15px;
+    font-weight: 700;
+    color: var(--primary-color);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    min-width: 0;
+    flex: 1;
+}
+.review-pane .qt-inline-edit {
+    display: block;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    cursor: text;
+    min-height: 1.25rem;
+    padding: 2px 4px;
+    border-radius: 6px;
+    border-bottom: 1px dashed transparent;
+    color: var(--cyan);
+}
+.review-pane .qt-track-title .qt-inline-edit { color: var(--primary-color); font-size: 15px; font-weight: 700; }
+.review-pane .qt-inline-edit:hover { border-bottom-color: rgba(0,191,255,.55); }
+.review-pane .qt-inline-edit:focus { outline: none; background: rgba(0,191,255,.12); border-bottom-color: var(--primary-color); }
+/* Flagged highlight boxes all share one uniform width, even when that is
+   narrower than their column. The dropdown menu below matches this width.
+   max-width keeps a box inside its column on narrower layouts. */
+.review-pane .cell.is-flagged {
+    justify-self: start;
+    width: 220px;
+    max-width: 100%;
+    background: rgba(255,202,40,.13);
+    box-shadow: inset 0 0 0 1px var(--warning-color);
+}
+.review-pane .cell.is-flagged .qt-track-title,
+.review-pane .cell.is-flagged .qt-inline-edit { color: #ffe9a8; }
+.review-pane .cell-main { display: flex; align-items: center; gap: 4px; min-width: 0; }
+.review-pane .cell-main .qt-inline-edit { flex: 1; min-width: 0; }
+.review-pane .dd-btn {
+    flex: none;
+    width: 22px;
+    height: 22px;
+    border-radius: 6px;
+    border: 1px solid rgba(255,202,40,.55);
+    background: rgba(255,202,40,.10);
+    color: #ffe9a8;
+    cursor: pointer;
+    font-size: 11px;
+    line-height: 1;
+}
+.review-pane .dd-btn:hover { background: rgba(255,202,40,.22); }
+.review-pane .dd-menu {
+    position: absolute;
+    top: calc(100% + 2px);
+    left: 0;
+    z-index: 30;
+    /* Same width as the flagged field box the menu belongs to. */
+    width: 100%;
+    white-space: normal;
+    text-align: left;
+    /* Global dropdown tokens (themes.css .dropdown-menu, dropdown-select.css). */
+    background: var(--bg-tertiary);
+    color: var(--text-primary);
+    border: 1px solid var(--border-secondary);
+    border-radius: 8px;
+    padding: 4px 0;
+    overflow: hidden;
+    box-shadow: 0 12px 30px rgba(0, 0, 0, 0.25);
+}
+.review-pane .dd-menu.dd-right { left: auto; right: 0; }
+.review-pane .dd-menu[hidden] { display: none; }
+/* App separator lines between menu rows (themes.css modal-header pattern). */
+.review-pane .dd-menu > :not(:last-child) { border-bottom: 1px solid var(--border-primary); }
+.review-pane .dd-src {
+    flex: 0 0 52px;
+    font-size: 10px;
+    font-weight: 800;
+    letter-spacing: .05em;
+    text-transform: uppercase;
+    color: var(--text-muted);
+}
+.review-pane .dd-head {
+    display: block;
+    font-size: 10px;
+    font-weight: 800;
+    letter-spacing: .06em;
+    text-transform: uppercase;
+    color: var(--text-muted);
+    padding: 9px 12px;
+}
+/* Label/value rows: the value wraps inside its own column, aligned under the
+   value start instead of spilling back under the source label. */
+.review-pane .dd-item {
+    display: flex;
+    align-items: baseline;
+    gap: 10px;
+    width: 100%;
+    text-align: left;
+    background: transparent;
+    border: 0;
+    cursor: pointer;
+    color: var(--text-primary);
+    font: inherit;
+    font-size: 13px;
+    padding: 9px 12px;
+}
+.review-pane .dd-item:hover { background: var(--bg-quaternary); color: var(--text-primary); }
+.review-pane .dd-static {
+    display: flex;
+    align-items: baseline;
+    gap: 10px;
+    color: var(--text-primary);
+    font-size: 13px;
+    padding: 9px 12px;
+}
+.review-pane .dd-note { color: var(--text-muted); font-size: 11px; }
+/* Tracklist playback anatomy (Views/Tracklist/Index.cshtml .track-number /
+   .preview-controls), scoped to review rows: the number cell hides its number
+   on row hover and shows the Material play_arrow icon; while a row plays, the
+   pause icon stays visible in the primary colour with the row highlighted. */
+.review-pane .track-number { position: relative; text-align: center; }
+.review-pane .preview-controls {
+    display: none;
+    font-size: 22px;
+    color: var(--text-muted);
+    cursor: pointer;
+    transition: color 0.2s ease;
+}
+.review-pane .preview-controls:hover { color: var(--primary-color); }
+.review-pane .preview-controls.is-disabled { opacity: 0.35; cursor: not-allowed; }
+.review-pane .preview-controls.is-starting {
+    opacity: 1;
+    color: var(--primary-color);
+    animation: playback-request-pulse 0.9s ease-in-out infinite;
+}
+.review-pane .qt-track:hover .track-number .track-num { display: none; }
+.review-pane .qt-track:hover .track-number .preview-controls { display: block; }
+.review-pane .qt-track.is-playing .track-number .track-num { display: none; }
+.review-pane .qt-track.is-playing .track-number .preview-controls {
+    display: block;
+    color: var(--primary-color);
+}
+/* Tracklist playback animation: the playing row's artwork turns circular and
+   spins like a record (Tracklist .track-album-art + track-art-spin). */
+.review-pane .qt-track.is-playing .qt-track-art {
+    border-radius: 50%;
+    animation: track-art-spin 4.0s linear infinite;
+}
+@@keyframes track-art-spin {
+    from { transform: rotate(0deg); }
+    to { transform: rotate(360deg); }
+}
+.review-pane .row-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: center;
+    margin: 12px 2px 2px;
+    padding-top: 12px;
+    border-top: 1px solid var(--border-primary);
+}
+.review-pane .row-actions .spacer { flex: 1; }
+.review-pane .review-error { color: var(--error-color); font-size: 12.5px; margin: 8px 2px 0; }
+.review-pane .review-destination { display: flex; align-items: center; gap: 10px; margin: 12px 2px 0; }
+.review-pane .review-destination label { color: var(--text-muted); font-size: 12.5px; font-weight: 600; white-space: nowrap; }
+.review-pane .review-destination-select {
+    width: auto;
+    max-width: 340px;
+    background-color: var(--bg-tertiary);
+    color: var(--text-primary);
+    border: 1px solid var(--border-secondary);
+}
+.review-pane .file-block.is-queued {
+    border-color: var(--primary-color);
+    box-shadow: 0 0 0 1px var(--primary-color);
+}
+/* Deep-link landing highlight (monitored playlist Review pill). */
+.review-pane .file-block.is-review-target {
+    animation: review-target-pulse 1s ease-in-out 3;
+}
+@@keyframes review-target-pulse {
+    0%, 100% { box-shadow: 0 0 0 0 transparent; }
+    50% { box-shadow: 0 0 0 3px var(--warning-color); }
+}
+@@media (prefers-reduced-motion: reduce) {
+    .review-pane .file-block.is-review-target { animation: none; box-shadow: 0 0 0 2px var(--warning-color); }
+}
+.review-return-bar {
+    position: fixed;
+    left: 50%;
+    transform: translateX(-50%);
+    bottom: 18px;
+    z-index: 60;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    background: var(--bg-tertiary);
+    border: 1px solid var(--border-secondary);
+    border-radius: 999px;
+    padding: 10px 14px 10px 18px;
+    box-shadow: 0 12px 28px rgba(0,0,0,.5);
+    color: var(--text-primary);
+    font-size: 13px;
+    font-weight: 600;
+}
+.review-return-bar[hidden] { display: none; }
+.review-pane .review-missing-note { color: var(--warning-color); font-size: 12.5px; margin: 10px 2px 0; }
+/* Why this file was flagged, at the top of its block above the column head. */
+.review-pane .review-reason {
+    display: flex;
+    align-items: baseline;
+    gap: 10px;
+    padding: 0 2px 10px;
+    margin-bottom: 12px;
+    border-bottom: 1px solid var(--border-primary);
+    font-size: 12.5px;
+}
+.review-pane .review-reason-label {
+    flex: 0 0 auto;
+    color: var(--warning-color);
+    font-size: 10px;
+    font-weight: 800;
+    letter-spacing: .06em;
+    text-transform: uppercase;
+}
+.review-pane .review-reason-text { color: var(--text-primary); }
+.review-pane .review-load-error { color: var(--error-color); font-size: 12.5px; }
+/* Narrow cards stack the fields; never reserve a fixed duration column at the
+   expense of the title. The card width, rather than the viewport, controls this. */
+.review-pane { container-type: inline-size; }
+@@container (max-width: 800px) {
+    .review-pane .qt-column-head { display: none; }
+    .review-pane .qt-track {
+        min-width: 0;
+        grid-template-columns: 30px 44px minmax(0, 1fr);
+        column-gap: 12px;
+        /* Highlight cells extend 6px into each row gap. */
+        row-gap: 18px;
+    }
+    .review-pane .qt-track .cell-num { grid-column: 1; grid-row: 1; }
+    .review-pane .qt-track .cell-art { grid-column: 2; grid-row: 1; }
+    .review-pane .qt-track .cell-title { grid-column: 3; grid-row: 1; }
+    .review-pane .qt-track .cell-duration {
+        grid-column: 3;
+        grid-row: 2;
+        justify-self: start;
+        text-align: left;
+    }
+    .review-pane .qt-track .cell-field {
+        grid-column: 1 / -1;
+        display: flex;
+        align-items: center;
+        gap: 10px;
+    }
+    .review-pane .qt-track .cell-field::before {
+        content: attr(data-label);
+        flex: 0 0 64px;
+        font-size: 11px;
+        font-weight: 700;
+        letter-spacing: .05em;
+        text-transform: uppercase;
+        color: var(--text-muted);
+    }
+    .review-pane .qt-track .cell-field .cell-main { flex: 1; min-width: 0; }
+    .review-pane .dd-menu { width: 100%; }
+    .review-pane .cell-title .dd-menu { left: auto; right: 0; }
+}
+/* Mid-width cards use two rows per track instead of the tall full stack:
+   Title/Artist/Album/Duration on row 1, labelled ISRC spanning row 2.
+   Cell order in each track row: num, art, title, artist, album, isrc, duration. */
+@@container (min-width: 561px) and (max-width: 800px) {
+    .review-pane .qt-track {
+        grid-template-columns: 30px 44px minmax(0, 1.5fr) minmax(0, 1.1fr) minmax(0, 1.3fr) 60px;
+        column-gap: 20px;
+        row-gap: 16px;
+    }
+    .review-pane .qt-track .cell-field:nth-child(4),
+    .review-pane .qt-track .cell-field:nth-child(5) {
+        display: block;
+    }
+    .review-pane .qt-track .cell-field:nth-child(4) { grid-column: 4; grid-row: 1; }
+    .review-pane .qt-track .cell-field:nth-child(5) { grid-column: 5; grid-row: 1; }
+    .review-pane .qt-track .cell-field:nth-child(4)::before,
+    .review-pane .qt-track .cell-field:nth-child(5)::before { content: none; }
+    .review-pane .qt-track .cell-field:nth-child(6) {
+        grid-column: 3 / 6;
+        grid-row: 2;
+    }
+    .review-pane .qt-track .cell-duration {
+        grid-column: 6;
+        grid-row: 1;
+        justify-self: stretch;
+        text-align: right;
+    }
+}
+@@media (max-width: 820px) {
+    .review-pane .file-block { padding: 10px 10px 2px; }
+    .review-pane .row-actions { flex-direction: column; align-items: stretch; }
+    .review-pane .row-actions .spacer { display: none; }
+    .review-pane .row-actions button { width: 100%; justify-content: center; text-align: center; }
+    .review-return-bar {
+        width: calc(100vw - 24px);
+        border-radius: 16px;
+        flex-wrap: wrap;
+        justify-content: center;
+    }
+}
 </style>
 }
 
 <div class="container-fluid activities-container">
-    <div class="d-flex justify-content-between align-items-center mb-4">
-        <div>
-            <h1 class="welcome-title mb-2">Activities</h1>
-            <p class="text-muted">Track downloads, AutoTag progress, and upcoming activity reports.</p>
+    <header class="page-header">
+        <div class="page-header__copy">
+            <h1 class="page-header__title">Activities</h1>
+            <p class="page-header__subtitle">Track downloads, AutoTag progress, and upcoming activity reports.</p>
         </div>
-    </div>
+    </header>
 
     <ul class="nav nav-tabs nav-fill mb-4 ds-mobile-tabs" id="activitiesTabs">
         <li class="nav-item">
@@ -3887,6 +4254,11 @@ span.badge.badge-artwork-animated {
         <li class="nav-item">
             <button class="nav-link" id="activities-media-operations-tab" data-bs-toggle="tab" data-bs-target="#media-operations-content" type="button" role="tab">
                 <i class="fas fa-toolbox me-2"></i>Media Operations
+            </button>
+        </li>
+        <li class="nav-item">
+            <button class="nav-link" id="activities-review-tab" data-bs-toggle="tab" data-bs-target="#review-content" type="button" role="tab">
+                <i class="fas fa-eye me-2"></i>Review
             </button>
         </li>
         <li class="nav-item">
@@ -4660,6 +5032,21 @@ span.badge.badge-artwork-animated {
             </div>
         </div>
 
+        <div class="tab-pane fade" id="review-content" role="tabpanel">
+            <div class="card bg-darker border-secondary review-pane">
+                <div class="card-body">
+                    <div class="review-return-bar" id="review-return-bar" hidden>
+                        <span data-return-count></span>
+                        <button type="button" class="action-btn action-btn-sm" data-return-run>Return queued files to enrichment</button>
+                        <button type="button" class="btn-danger action-btn action-btn-sm" data-return-clear>Clear</button>
+                    </div>
+                    <div id="review-items">
+                        <p class="text-muted">No files are waiting for review.</p>
+                    </div>
+                </div>
+            </div>
+        </div>
+
         <div class="tab-pane fade" id="logs-content" role="tabpanel">
             <div class="logs-panel">
                 <div class="logs-header">
@@ -4717,6 +5104,7 @@ const activityLazyScriptUrls = {
     autoTagStatus: '@AssetUrl.Versioned(ViewContext, Url, "~/js/autotag-status.js")',
     watchlistHistory: '@Url.Content("~/js/watchlist-history.js")',
     meloday: '@AssetUrl.Versioned(ViewContext, Url, "~/js/meloday.js")',
+    review: '@AssetUrl.Versioned(ViewContext, Url, "~/js/review.js")',
 };
 const activityCsrfUnsafeMethods = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 const activityNativeFetch = globalThis.fetch.bind(globalThis);
@@ -4773,6 +5161,10 @@ function loadWatchlistHistoryScript() {
 
 function loadMelodayScript() {
     return loadActivityScript('meloday', activityLazyScriptUrls.meloday);
+}
+
+function loadReviewScript() {
+    return loadActivityScript('review', activityLazyScriptUrls.review);
 }
 
 function readActivityCsrfRequestToken() {
@@ -10012,6 +10404,10 @@ function bindActivitiesTabSwitchRefresh() {
                         globalThis.DeezSpoTagWatchlistHistory?.syncAutoRefresh?.();
                     });
                 break;
+            case '#review-content':
+                void loadReviewScript()
+                    .then(() => globalThis.DeezSpoTagReview?.refresh?.());
+                break;
             case '#logs-content':
                 void loadLibraryLogs();
                 globalThis.DeezSpoTagWatchlistHistory?.syncAutoRefresh?.();
@@ -10036,7 +10432,18 @@ function bindActivitiesTabSwitchRefresh() {
         }
 
         if (globalThis.bootstrap?.Tab) {
+            // Bootstrap fires shown.bs.tab only after the fade transition; when
+            // that never completes promptly (background tab, already-active
+            // target) the requested tab would never load its content. Fall back
+            // to refreshing directly if shown does not arrive quickly.
+            let shownHandled = false;
+            trigger.addEventListener('shown.bs.tab', () => { shownHandled = true; }, { once: true });
             globalThis.bootstrap.Tab.getOrCreateInstance(trigger).show();
+            window.setTimeout(() => {
+                if (!shownHandled) {
+                    refreshByTarget(targetSelector);
+                }
+            }, 350);
         } else {
             activitiesTabs.querySelectorAll('[data-bs-toggle="tab"]').forEach(tab => tab.classList.remove('active'));
             document.querySelectorAll('#activitiesTabsContent .tab-pane').forEach(pane => pane.classList.remove('show', 'active'));

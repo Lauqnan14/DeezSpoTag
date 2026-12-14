@@ -84,34 +84,6 @@ public partial class AutoTagService
         }
     }
 
-    private static string BuildReviewReport(
-        AutoTagJob job,
-        TaggingStatus status,
-        string sourcePath,
-        string destinationPath)
-    {
-        var builder = new StringBuilder();
-        builder.AppendLine("DeezSpoTag AutoTag Review");
-        builder.AppendLine($"Timestamp: {DateTimeOffset.UtcNow:O}");
-        builder.AppendLine($"Job Id: {job.Id}");
-        builder.AppendLine($"Reason: {FirstNonEmpty(status.ReviewReason, status.Message, "Shazam flagged this file for review.")}");
-        builder.AppendLine($"Original path: {sourcePath}");
-        builder.AppendLine($"Review path: {destinationPath}");
-        builder.AppendLine();
-        builder.AppendLine("Source");
-        builder.AppendLine($"Title: {status.SourceTitle ?? ""}");
-        builder.AppendLine($"Artist: {status.SourceArtist ?? ""}");
-        builder.AppendLine($"ISRC: {status.SourceIsrc ?? ""}");
-        builder.AppendLine($"Duration seconds: {FormatNullableDouble(status.SourceDurationSeconds)}");
-        builder.AppendLine();
-        builder.AppendLine("Shazam candidate");
-        builder.AppendLine($"Title: {status.CandidateTitle ?? ""}");
-        builder.AppendLine($"Artist: {status.CandidateArtist ?? ""}");
-        builder.AppendLine($"ISRC: {status.CandidateIsrc ?? ""}");
-        builder.AppendLine($"Duration seconds: {FormatNullableDouble(status.CandidateDurationSeconds)}");
-        return builder.ToString();
-    }
-
     private static void ApplyIdentityReviewGuard(AutoTagJob job, TaggingStatusWrap status)
     {
         if (status.Status == null
@@ -136,6 +108,45 @@ public partial class AutoTagService
 
         status.Status.Status = AutoTagLiterals.ReviewStatus;
         status.Status.Message = reviewReason;
+        ApplyIdentityReviewSnapshot(status.Status, diff);
+    }
+
+    /// <summary>
+    /// Identity-guard reviews are raised by the service after the runner has already
+    /// emitted a success status, so the status carries no Source/Candidate snapshot.
+    /// Fill it from the captured before/after diff: queued = what the file claimed
+    /// before this run wrote, candidate = what the run actually wrote.
+    /// </summary>
+    private static void ApplyIdentityReviewSnapshot(TaggingStatus status, AutoTagTagDiff? diff)
+    {
+        if (diff?.Before?.Meta == null || diff.After?.Meta == null)
+        {
+            return;
+        }
+
+        var before = diff.Before.Meta;
+        var after = diff.After.Meta;
+        status.SourceTitle = string.IsNullOrWhiteSpace(status.SourceTitle) ? before.Title : status.SourceTitle;
+        status.SourceArtist = string.IsNullOrWhiteSpace(status.SourceArtist)
+            ? JoinCredits(before.Artists, before.AlbumArtists)
+            : status.SourceArtist;
+        status.SourceAlbum = string.IsNullOrWhiteSpace(status.SourceAlbum) ? before.Album : status.SourceAlbum;
+        status.SourceIsrc = string.IsNullOrWhiteSpace(status.SourceIsrc) ? before.Isrc : status.SourceIsrc;
+        status.CandidateTitle = string.IsNullOrWhiteSpace(status.CandidateTitle) ? after.Title : status.CandidateTitle;
+        status.CandidateArtist = string.IsNullOrWhiteSpace(status.CandidateArtist)
+            ? JoinCredits(after.Artists, after.AlbumArtists)
+            : status.CandidateArtist;
+        status.CandidateAlbum = string.IsNullOrWhiteSpace(status.CandidateAlbum) ? after.Album : status.CandidateAlbum;
+        status.CandidateIsrc = string.IsNullOrWhiteSpace(status.CandidateIsrc) ? after.Isrc : status.CandidateIsrc;
+    }
+
+    private static string? JoinCredits(IReadOnlyList<string>? primary, IReadOnlyList<string>? fallback)
+    {
+        var values = (primary?.Count > 0 ? primary : fallback)?
+            .Select(value => value?.Trim())
+            .Where(value => !string.IsNullOrWhiteSpace(value))
+            .ToList();
+        return values is { Count: > 0 } ? string.Join(", ", values) : null;
     }
 
     private static string? EvaluateIdentityReviewGuard(AutoTagTagDiff? diff)

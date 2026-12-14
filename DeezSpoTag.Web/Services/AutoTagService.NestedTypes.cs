@@ -68,6 +68,9 @@ public partial class AutoTagService
         public required ActivitiesRealtimeService ActivitiesRealtime { get; init; }
         public required IDeezSpoTagListener DownloadEvents { get; init; }
         public INotificationSink? Notifications { get; init; }
+
+        /// <summary>Persists flagged-for-review files. Optional so lightweight test harnesses keep working without a database.</summary>
+        public DeezSpoTag.Web.Services.Review.ReviewStore? ReviewStore { get; init; }
     }
 
     public sealed record StartJobOptions(

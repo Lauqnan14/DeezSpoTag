@@ -3349,7 +3349,7 @@ VALUES ('spotify', 'paused-list', 'plex', 'snap-paused', 'applied', NULL, 'parti
             services.AddSingleton(signal);
             services.AddSingleton(provider => new WatchlistFinalizationService(
                 _queueRepository, _repository, provider.GetRequiredService<PlaylistWatchReconciler>(),
-                signal, null!, _settingsService, NullLogger<WatchlistFinalizationService>.Instance));
+                null!, NullLogger<WatchlistFinalizationService>.Instance));
             services.AddSingleton(provider => new WatchlistPostDownloadSyncService(
                 provider, _settingsService, signal, NullLogger<WatchlistPostDownloadSyncService>.Instance));
         });

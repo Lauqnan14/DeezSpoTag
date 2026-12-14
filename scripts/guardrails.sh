@@ -471,7 +471,11 @@ if [[ "$MODE" == "changed" ]]; then
       DeezSpoTag.Web/Services/ManualUnavailableRetryService.cs)
         add_tests_matching '^ManualUnavailableRetryLifecycleTest$' ;;
       DeezSpoTag.Web/Views/Activities/Index.cshtml)
-        add_tests_matching '^(ActivitiesControllerContract|SonicAnalysisSettingsAndPanel|ArtistMetadataAutomationResilience)Test$' ;;
+        add_tests_matching '^(ActivitiesControllerContract|SonicAnalysisSettingsAndPanel|ArtistMetadataAutomationResilience|ReviewTabJs)Test$' ;;
+      DeezSpoTag.Web/Services/Review/*|DeezSpoTag.Web/Controllers/Api/ReviewApiController.cs|DeezSpoTag.Web/wwwroot/js/review.js)
+        add_tests_matching '^(ReviewStore|ReviewTabJs|AutoTagServiceEligibility)Test$' ;;
+      DeezSpoTag.Web/Services/AutoTagService.PathHelpers.cs|DeezSpoTag.Web/Services/AutoTagService.RunReports.cs)
+        add_tests_matching '^(AutoTagServiceEligibility|ReviewStore|AutoTagConsistencyLifecycle)Test$' ;;
       *ArtistAlias*) add_tests_matching '(ArtistAlias|AliasGroup|ArtistMetadataAlias)' ;;
       DeezSpoTag.Services/Library/*|DeezSpoTag.Web/Services/Library*|DeezSpoTag.Web/Controllers/Api/Library*)
         add_tests_matching '^Library' ;;

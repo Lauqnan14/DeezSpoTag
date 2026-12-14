@@ -753,6 +753,21 @@
     color: #d887ff;
 }
 
+/* The Review pill links to the file's block in the Activities Review tab. */
+a.track-location-status-pill {
+    text-decoration: none;
+    cursor: pointer;
+}
+
+a.track-location-status-pill:hover {
+    filter: brightness(1.18);
+}
+
+a.track-location-status-pill:focus-visible {
+    outline: 2px solid var(--primary-color);
+    outline-offset: 2px;
+}
+
 .track-location-status-pill--unavailable {
     border-color: color-mix(in srgb, #8b96a8 46%, transparent);
     color: #aab4c4;
@@ -2665,7 +2680,9 @@ async function fetchMonitoredPlaylistTrackStatuses(source, sourceId) {
         const status = {
             status: normalizeTrackLocationStatus(payload.status),
             label: String(payload.label || '').trim() || resolveTrackLocationStatusLabel(payload.status),
-            detail: String(payload.detail || '').trim()
+            detail: String(payload.detail || '').trim(),
+            album: String(track?.album || '').trim(),
+            reviewMatch: collectReviewMatchParams(track)
         };
         collectTrackStatusLookupKeys(track).forEach(id => {
             statuses.set(id, status);
@@ -5676,13 +5693,59 @@ function hasDirectSourceDownloadIdentity(track, platformIds, source, spotifyId =
     return !!platformId || isPlatformSourceUrl(link, normalizedSource);
 }
 
-function renderTrackLocationStatusCell(status) {
+function collectReviewMatchParams(track) {
+    if (!track || typeof track !== 'object') {
+        return { deezerId: '', isrc: '', title: '', artist: '' };
+    }
+
+    const artistValue = Array.isArray(track.artists)
+        ? track.artists.map(entry => String(entry?.name || entry || '').trim()).filter(Boolean).join(', ')
+        : String(track.artist || track.artistName || '').trim();
+
+    return {
+        deezerId: String(track.deezerId || track.deezer_id || track.deezerTrackId || '').trim(),
+        isrc: String(track.isrc || track.ISRC || '').trim(),
+        title: String(track.title || track.name || '').trim(),
+        artist: artistValue
+    };
+}
+
+function buildReviewTabUrl(match) {
+    const params = new URLSearchParams({ tab: 'review-content' });
+    if (match?.deezerId) {
+        params.set('reviewDeezer', match.deezerId);
+    }
+    if (match?.isrc) {
+        params.set('reviewIsrc', match.isrc);
+    }
+    if (match?.title) {
+        params.set('reviewTitle', match.title);
+    }
+    if (match?.artist) {
+        params.set('reviewArtist', match.artist);
+    }
+    return `/Activities?${params.toString()}`;
+}
+
+function renderTrackLocationStatusCell(status, track) {
     const normalizedStatus = normalizeTrackLocationStatus(status?.status);
     if (normalizedStatus === 'missing') {
         return '';
     }
     const label = String(status?.label || '').trim() || resolveTrackLocationStatusLabel(normalizedStatus);
     const detail = String(status?.detail || '').trim();
+    if (normalizedStatus === 'review') {
+        const trackMatch = collectReviewMatchParams(track);
+        const statusMatch = status?.reviewMatch || {};
+        const match = {
+            deezerId: trackMatch.deezerId || String(statusMatch.deezerId || '').trim(),
+            isrc: trackMatch.isrc || String(statusMatch.isrc || '').trim(),
+            title: trackMatch.title || String(statusMatch.title || '').trim(),
+            artist: trackMatch.artist || String(statusMatch.artist || '').trim()
+        };
+        const linkTitle = detail ? `${detail} Open in the Review tab.` : 'Open in the Review tab.';
+        return `<a class="track-location-status-pill track-location-status-pill--${escapeHtml(normalizedStatus)}" href="${escapeHtml(buildReviewTabUrl(match))}" title="${escapeHtml(linkTitle)}">${escapeHtml(label)}</a>`;
+    }
     return `<span class="track-location-status-pill track-location-status-pill--${escapeHtml(normalizedStatus)}" title="${escapeHtml(detail)}">${escapeHtml(label)}</span>`;
 }
 
@@ -5839,7 +5902,7 @@ function resolveMonitoredTrackLocationStatus(track, source) {
 
 function normalizeTrackLocationStatus(status) {
     const normalized = String(status || '').trim().toLowerCase();
-    return ['target', 'library', 'synced', 'redirected', 'mapping_retry', 'downloaded', 'review', 'queued', 'downloading', 'paused', 'retrying', 'failed', 'cancelled', 'blocked', 'unavailable', 'missing'].includes(normalized)
+    return ['target', 'library', 'synced', 'redirected', 'mapping_retry', 'unmapped', 'downloaded', 'review', 'queued', 'downloading', 'paused', 'retrying', 'failed', 'cancelled', 'blocked', 'unavailable', 'missing'].includes(normalized)
         ? normalized
         : 'missing';
 }
@@ -6869,7 +6932,7 @@ function renderTrackRows(tracks, isPlaylistLike, isLocalSource, fallbackAlbumTit
             ${collectionCell}
             ${shouldShowQualityColumn() ? `<td class="track-quality">${renderQualityCell(track)}</td>` : ''}
             <td class="track-duration">${formatTrackDurationSeconds(durationSeconds)}</td>
-            ${shouldShowMonitoredStateColumn(isLocalSource) ? `<td class="track-location-status">${isManualUnavailableTracklist() ? renderManualUnavailableRetryCell(track) : renderTrackLocationStatusCell(resolveMonitoredTrackLocationStatus(track, playbackSource))}</td>` : ''}
+            ${shouldShowMonitoredStateColumn(isLocalSource) ? `<td class="track-location-status">${isManualUnavailableTracklist() ? renderManualUnavailableRetryCell(track) : renderTrackLocationStatusCell(resolveMonitoredTrackLocationStatus(track, playbackSource), track)}</td>` : ''}
             ${shouldShowAvailabilityColumn(isLocalSource) ? `<td class="track-availability">${renderAvailabilityCell()}</td>` : ''}
             <td class="track-actions">
                 <div class="track-actions-row">
