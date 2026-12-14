@@ -204,6 +204,36 @@ if [[ "$MODE" == "changed" ]]; then
         add_tests_matching '^(DuplicationConsolidation|AppleBrowse|AssetUrlGuardrail|MediaSessionGuardrail)Test$' ;;
       DeezSpoTag.Web/wwwroot/sw.js)
         add_tests_matching '^(PwaInstallSupportGuardrail|AssetUrlGuardrail|SecurityHardeningGuardrail)Test$' ;;
+      DeezSpoTag.Services/Download/AuthenticatedDeezerService.cs)
+        add_tests_matching '^(DeezerAuthenticationPathGuardrail|TrackIdentityTrust|SoundCloudDeezerMapping|DeezerNullMetadataFallback)Test$' ;;
+      DeezSpoTag.Services/Extensions/ServiceCollectionExtensions.cs)
+        add_tests_matching '^DiscoverySpotlightServiceTest$' ;;
+      DeezSpoTag.Web/appsettings.json)
+        add_tests_matching '^(AppSettingsSecretGuardrail|PublicApiUpdateService)Test$' ;;
+      DeezSpoTag.Web/Controllers/Api/DiscoverySpotlightApiController.cs|DeezSpoTag.Web/Controllers/HomeController.cs)
+        add_tests_matching '^(DiscoverySpotlightService|DiscoverySpotlightGuardrail)Test$' ;;
+      DeezSpoTag.Web/Controllers/Api/PlatformRegistryApiController.cs)
+        add_tests_matching '^(AppleMusicIconTheme|BoomplayLoginUiGuardrail|LyricsProviderRegistry|BeatportAuthentication|PlaylistRemovalSafety|BoomplayTaggingDisabled)Test$' ;;
+      DeezSpoTag.Web/Services/Favorites/AppleMusicFavoritesService.cs)
+        add_tests_matching '^(FavoritesProviderGuardrail|AppleMusicIconTheme)Test$' ;;
+      DeezSpoTag.Web/Services/LinkMapping/DeezerLinkDescriptor.cs)
+        add_tests_matching '^(AudiomackBrowse|SoundCloudDeezerMapping)Test$' ;;
+      DeezSpoTag.Web/Services/MediaServerSoundtrackModels.cs)
+        add_tests_matching '^(MediaServerSoundtrackCacheRepository|MediaServerSoundtrackTvUnit|MediaServerSoundtrackProviderOrder|MediaServerSoundtrackEpisodeIdentity)Test$' ;;
+      DeezSpoTag.Web/Services/DiscoverySpotlight/*)
+        add_tests_matching '^(DiscoverySpotlightService|DiscoverySpotlightGuardrail)Test$' ;;
+      DeezSpoTag.Web/Views/About/Index.cshtml)
+        add_tests_matching '^PublishingWorkflowGuardrailTest$' ;;
+      DeezSpoTag.Web/Views/MediaManagement/Index.cshtml)
+        add_tests_matching '^(MediaManagementSettingsTabRemovalGuardrail|TabPreferenceConsolidationGuardrail)Test$' ;;
+      DeezSpoTag.Web/wwwroot/css/discovery-spotlight.css|DeezSpoTag.Web/wwwroot/js/discovery-spotlight.js|DeezSpoTag.Web/wwwroot/js/vendor/*)
+        add_tests_matching '^DiscoverySpotlightGuardrailTest$' ;;
+      scripts/scan.sh)
+        add_tests_matching '^SonarGuardrailParityTest$' ;;
+      scripts/gen_amcore_*.py|scripts/transpile_amcore_*.py)
+        add_tests_matching '^(AppleFairPlayIdentity|AppleFairPlaySpc|AppleFairPlaySbsync|AppleAccountAdi|AppleAccountSap|AppleAccountLogin)Test$' ;;
+      Tools/AppleMusicWrapper/*)
+        add_tests_matching '^(AppleMusicWrapperSharedControl|PublishingWorkflowGuardrail)Test$' ;;
     esac
     # Mornye/Zarz public API parity: precise mappings before the broad provider globs.
     case "$file" in
@@ -255,7 +285,7 @@ if [[ "$MODE" == "changed" ]]; then
         add_tests_matching '^PublishingWorkflowGuardrailTest$' ;;
       *.png|*.jpg|*.jpeg|*.webp|*.gif|*.svg|*.ico)
         add_tests_matching '^AssetUrlGuardrailTest$' ;;
-      scripts/guardrails.sh|.githooks/pre-push|.github/workflows/*|.gitea/workflows/*|Dockerfile*)
+      scripts/guardrails.sh|.githooks/pre-push|.github/workflows/*|.gitea/workflows/*|.github/codeql/codeql-config.yml|Dockerfile*|docker-compose.yml|.dockerignore|scripts/docker-dev.sh|scripts/docker-parity-smoke.sh|scripts/apple-wrapper-runtime-smoke.sh)
         add_tests_matching '^PublishingWorkflowGuardrailTest$' ;;
       DeezSpoTag.Core/Models/Album.cs|DeezSpoTag.Core/Utils/AlbumTitleNormalizer.cs)
         add_tests_matching '^AlbumAwarenessTest$' ;;
