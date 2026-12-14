@@ -139,6 +139,7 @@ public sealed class ShazamRecognitionReliabilityTest
         var planType = runnerType.GetNestedType("AutoTagRunPlan", BindingFlags.NonPublic)!;
         var plan = Activator.CreateInstance(planType, nonPublic: true)!;
         planType.GetProperty("Settings")!.SetValue(plan, new DeezSpoTag.Core.Models.Settings.DeezSpoTagSettings());
+        planType.GetProperty("Config")!.SetValue(plan, Activator.CreateInstance(runnerType.GetNestedType("AutoTagRunnerConfig", BindingFlags.NonPublic)!, nonPublic: true)!);
         planType.GetProperty("EffectivePlatforms")!.SetValue(plan, new List<string> { "shazam" });
         planType.GetProperty("Files")!.SetValue(plan, new List<string> { "song.flac" });
         var contextType = runnerType.GetNestedType("AutoTagFileRunContext", BindingFlags.NonPublic)!;

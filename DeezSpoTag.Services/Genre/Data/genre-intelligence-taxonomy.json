@@ -6985,9 +6985,9 @@
     "status": "Verified",
     "era": null,
     "regionTokens": [
-     "african",
-     "west-african",
-     "east-african"
+     "africa",
+     "west-africa",
+     "east-africa"
     ],
     "researchedKind": "Style",
     "finding": "Dancehall localized within African scenes; a regional Style rather than a separate foundational Genre.",
@@ -7591,8 +7591,8 @@
     "status": "Verified",
     "era": null,
     "regionTokens": [
-     "african",
-     "west-african"
+     "africa",
+     "west-africa"
     ],
     "researchedKind": "Style",
     "finding": "A narrower fusion of Jamaican dancehall with African musical idioms and languages, distinct from the broader African Dancehall Style.",

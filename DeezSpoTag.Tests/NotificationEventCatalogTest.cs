@@ -31,13 +31,18 @@ public sealed class NotificationEventCatalogTest
     }
 
     [Fact]
-    public void OnlyAppUpdateAnnouncementsHaveA48HourCooldown()
+    public void OnlyUpdateAnnouncementsHaveA48HourCooldown()
     {
         var update = NotificationEventCatalog.Find(NotificationKinds.AppUpdateAvailable);
         Assert.NotNull(update);
         Assert.Equal(System.TimeSpan.FromHours(48), update!.AnnouncementInterval);
+        var publicApiUpdate = NotificationEventCatalog.Find(NotificationKinds.PublicApiUpdateAvailable);
+        Assert.NotNull(publicApiUpdate);
+        Assert.Equal(System.TimeSpan.FromHours(48), publicApiUpdate!.AnnouncementInterval);
         Assert.DoesNotContain(NotificationEventCatalog.All, descriptor =>
-            descriptor.AnnouncementInterval.HasValue && descriptor.Kind != NotificationKinds.AppUpdateAvailable);
+            descriptor.AnnouncementInterval.HasValue
+            && descriptor.Kind != NotificationKinds.AppUpdateAvailable
+            && descriptor.Kind != NotificationKinds.PublicApiUpdateAvailable);
     }
 
     [Fact]

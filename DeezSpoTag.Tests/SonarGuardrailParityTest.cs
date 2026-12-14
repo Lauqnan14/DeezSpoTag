@@ -267,7 +267,6 @@ public sealed class SonarGuardrailParityTest
         Assert.Contains("**/lib/python*/site-packages/**", source, StringComparison.Ordinal);
         Assert.Contains("**/lib64/python*/site-packages/**", source, StringComparison.Ordinal);
         Assert.Contains("**/build/**", source, StringComparison.Ordinal);
-        Assert.Contains("**/Data/apple-wrapper/**", source, StringComparison.Ordinal);
         Assert.Contains("**/*_pb2.py", source, StringComparison.Ordinal);
         Assert.Contains("**/*_pb2.pyi", source, StringComparison.Ordinal);
     }

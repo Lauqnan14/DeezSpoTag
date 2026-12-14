@@ -82,11 +82,16 @@ public static class GenreNormalizationPreprocessor
         // here: catalog lookup keys strip punctuation, so "Country, Folk"
         // would falsely match the "country folk" Style term and a blocked
         // piece inside a comma list would survive as part of a preserved value.
+        // The one exception is a value that is exactly a stored catalog name
+        // or alias (matched label compared verbatim), such as the canonical
+        // "Folk, World, & Country" term: its punctuation is part of the name,
+        // not a list separator between values.
         Func<string, bool> isAtomic = value =>
             GenreTagAliasNormalizer.HasCompositePreference(value, aliasMap)
-            || (!value.Contains(',')
-                && !value.Contains(';')
-                && GenreTermRecognizer.IsWholeValueRecognized(value, catalog, normalization));
+            || (value.Contains(',') || value.Contains(';')
+                ? catalog.TryMatch(value, out _, out var match)
+                    && string.Equals(match.MatchedValue.Trim(), value.Trim(), StringComparison.OrdinalIgnoreCase)
+                : GenreTermRecognizer.IsWholeValueRecognized(value, catalog, normalization));
 
         if (snapshot is null || snapshot.Observations.Count == 0)
         {

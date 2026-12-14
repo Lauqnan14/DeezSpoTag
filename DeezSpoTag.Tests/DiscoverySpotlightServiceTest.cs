@@ -506,7 +506,7 @@ public sealed class DiscoverySpotlightServiceTest
 
         // Without an explicit daily date, a station generated today (local) still qualifies.
         var undated = new[] { DailyStation("daily-rotation:l7:f9", trackCount: 12, null, DateTimeOffset.Now) };
-        Assert.Equal("daily-rotation:l7:f9", DiscoverySpotlightService.SelectDailyPlaylistStation(undated, today)?.Id);
+        Assert.Equal("daily-rotation:l7:f9", DiscoverySpotlightService.SelectDailyPlaylistStation(undated, DateOnly.FromDateTime(DateTime.Now))?.Id);
         Assert.Null(DiscoverySpotlightService.SelectDailyPlaylistStation(Array.Empty<RecommendationStationDto>(), today));
     }
 

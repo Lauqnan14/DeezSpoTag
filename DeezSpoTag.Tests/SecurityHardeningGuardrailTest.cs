@@ -183,6 +183,9 @@ public sealed class SecurityHardeningGuardrailTest
     ///         <item>PublicApiVerificationStartTest.cs - SynchronouslyBlockingResolveSink deliberately blocks its calling thread inside ResolveAsync to simulate a notification sink that stalls synchronously; the test proves verification-retry scheduling on the bounded post-download scheduler is not blocked by such a sink. Making the fake async would remove the behavior under test.</item>
     ///         <item>ZarzPublicApiParityTest.cs - same synchronous environment gate in an xUnit constructor.</item>
     ///         <item>ZarzSignedSessionCoordinatorTest.cs - same synchronous environment gate in an xUnit constructor.</item>
+    ///         <item>PublicApiDefinitionCatalog.cs - singleton construction loads the small overrides file once at startup (sync-over-async); any failure is caught and falls back to the shipped defaults.</item>
+    ///         <item>PublicSessionRefreshHostedServiceTest.cs - xUnit constructor gate serializing the DEEZSPOTAG_DATA_DIR override; constructors cannot await.</item>
+    ///         <item>WatchlistFinalizationRecoveryTest.cs - deliberate synchronous gates: one test blocks an attempt forever to prove the deadline race still wins, another uses a bounded entered.Wait(timeout) to coordinate racing threads.</item>
     ///     </list>
     ///     A new entry should come with its reason here rather than being added silently, and anything
     ///     not listed must be made async.
@@ -193,13 +196,16 @@ public sealed class SecurityHardeningGuardrailTest
         "AmazonAcquisitionRootCauseTest.cs",
         "LibraryAlbumMergeTest.cs",
         "LibraryConfigStore.cs",
+        "PublicApiDefinitionCatalog.cs",
         "PublicApiSessionStatusControllerTest.cs",
         "PublicApiVerificationStartTest.cs",
+        "PublicSessionRefreshHostedServiceTest.cs",
         "QueueArtworkRetentionTest.cs",
         "ShazamRecognitionService.cs",
         "SoulseekConnectionService.cs",
         "SoulseekConnectionServiceTest.cs",
         "SpotifyHomeFeedMvcActivationTest.cs",
+        "WatchlistFinalizationRecoveryTest.cs",
         "ZarzPublicApiParityTest.cs",
         "ZarzSignedSessionCoordinatorTest.cs"
     };
@@ -240,13 +246,34 @@ public sealed class SecurityHardeningGuardrailTest
     ///         single-row compare-and-swap writes. Verified against a real SQLite write lock.
     ///     </para>
     ///     <para>
+    ///         AppleDownloadService.cs awaits its Task.Run inline: the FairPlay sample decryptor is
+    ///         synchronous CPU work, offloaded so the download flow does not block a thread, with the
+    ///         caller's cancellation token supplied. AppleMusicWrapperService.cs starts native sign-in
+    ///         detached because the login (including any 2FA wait) must outlive the HTTP request; the
+    ///         task is stored in a field, the caller waits only a short budget via Task.WhenAny, status
+    ///         is polled from the snapshot, and StopAsync/Dispose cancel it. Its hosted-service bootstrap
+    ///         load is likewise detached with failures logged at debug level, since StartAsync has no
+    ///         caller left to await it. DiscoverySpotlightService.cs schedules its background generation
+    ///         rebuild detached and single-flight (Interlocked flag reset in finally, failures logged as
+    ///         warnings) because the cache-first serve path must never wait on provider calls.
+    ///         WatchlistPostDownloadSyncService.cs runs each sync attempt via Task.Run raced against a
+    ///         hard deadline (RunBoundedAttemptAsync): an attempt abandoned at the deadline has its fault
+    ///         observed through a faulted-only continuation, and its writes are membership-idempotent, so
+    ///         a retry converges. WatchlistRunCoordinator.cs stores its quota-ready admission task in a
+    ///         field (single-flight) and awaits it on the shutdown path; failures are logged and the next
+    ///         admission pass retries from durable state.
+    ///     </para>
+    ///     <para>
     ///         A new entry must carry its reason here rather than being added silently. Anything not
     ///         listed has to await its work or hand it to a service that does.
     ///     </para>
     /// </remarks>
     private static readonly string[] DetachedWorkAllowlist =
     {
+        "AppleDownloadService.cs",
+        "AppleMusicWrapperService.cs",
         "DeezSpoTagApp.cs",
+        "DiscoverySpotlightService.cs",
         "LocalAutoTagRunner.TagWrites.cs",
         "NotificationWebhookOutboxTest.cs",
         "PlaylistPlatformSnapshotTest.cs",
@@ -254,7 +281,9 @@ public sealed class SecurityHardeningGuardrailTest
         "SoulseekApiController.cs",
         "SoulseekConnectionServiceTest.cs",
         "SoulseekRepositoryTest.cs",
-        "SoundCloudAutoTagProviderTest.cs"
+        "SoundCloudAutoTagProviderTest.cs",
+        "WatchlistPostDownloadSyncService.cs",
+        "WatchlistRunCoordinator.cs"
     };
 
     [Fact]

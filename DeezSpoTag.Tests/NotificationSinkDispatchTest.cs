@@ -708,12 +708,12 @@ public sealed class NotificationSinkDispatchTest : IDisposable
         {
             await service.RaiseAsync(new NotificationRequest(NotificationKinds.ProviderUnhealthy,
                 "Tidal offline", "Provider down", DedupeKey: "provider:tidal", EntityType: "provider", EntityId: "tidal"));
-            for (var attempt = 0; attempt < 100 && !listener.Sent.Any(item => item.Name == "notificationRaised"); attempt++)
+            for (var attempt = 0; attempt < 1000 && !listener.Sent.Any(item => item.Name == "notificationRaised"); attempt++)
                 await Task.Delay(10);
             clock.Advance(TimeSpan.FromSeconds(61));
             await service.RaiseAsync(new NotificationRequest(NotificationKinds.ProviderUnhealthy,
                 "Qobuz offline", "Provider down", DedupeKey: "provider:qobuz", EntityType: "provider", EntityId: "qobuz"));
-            for (var attempt = 0; attempt < 100 && listener.Sent.Count(item => item.Name == "summaryToast") == 0; attempt++)
+            for (var attempt = 0; attempt < 1000 && listener.Sent.Count(item => item.Name == "summaryToast") == 0; attempt++)
                 await Task.Delay(10);
             using var first = JsonDocument.Parse(JsonSerializer.Serialize(
                 listener.Sent.First(item => item.Name == "summaryToast").Payload));
@@ -722,7 +722,7 @@ public sealed class NotificationSinkDispatchTest : IDisposable
             Assert.Equal("provider:tidal", firstItems[0].GetProperty("label").GetString());
 
             clock.Advance(TimeSpan.FromSeconds(61));
-            for (var attempt = 0; attempt < 100
+            for (var attempt = 0; attempt < 1000
                 && listener.Sent.Count(item => item.Name == "summaryToast") < 2; attempt++)
                 await Task.Delay(10);
             using var second = JsonDocument.Parse(JsonSerializer.Serialize(

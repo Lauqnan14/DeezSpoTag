@@ -30,13 +30,13 @@ public sealed class AppleBrowseTest
         const calls=[],pending=[];let search='';
         const ctx=vm.createContext({console:{warn:()=>{},log:()=>{},error:console.error},URLSearchParams,Date,
           location:{get search(){return search}},document:{hidden:false},setTimeout:()=>1,clearTimeout:()=>{},
-          fetchSpotifyHomeEnhancements:()=>null,loadHomeCategories:()=>{},loadYouTubeHomeTrending:()=>{},loadYouTubeHomeSections:()=>{},
+          fetchSpotifyHomeEnhancements:()=>null,loadHomeCategories:()=>{},loadYouTubeHomeTrending:()=>{},loadYouTubeHomeSections:()=>{},loadAudiomackHome:()=>{},
           fetchHomeSections:async()=>[{}],renderHomeSectionsWithLazyImages:()=>{},refreshHomeProviderSections:()=>{},mountAppleHomeSectionsWithoutBase:()=>{},
           fetch:async url=>{calls.push(url);return url.includes('refresh=1')
             ? {ok:false,status:502}
             : {ok:true,json:async()=>({success:true,sections:[{role:'trending',items:[{title:'Available cached song'}]}]})};}});
         vm.runInContext(source.slice(source.indexOf('const homeAppleRefresh ='),source.indexOf('let homeSpotifyStatus')),ctx);
-        vm.runInContext("let homeLoadRequestSeq=0,homeLatestSections=[],homeAppleSections=[],homeAppleStatus='loading',homeSpotifyStatus,homeAppleCategories,homeYouTubeCategories,spotifyHomeCategories;const homeCategoryStatus={};",ctx);
+        vm.runInContext("let homeLoadRequestSeq=0,homeLatestSections=[],homeAppleSections=[],homeAppleStatus='loading',homeSpotifyStatus,homeAppleCategories,homeYouTubeCategories,spotifyHomeCategories,homeAudiomackCategories=[],homeAudiomackSections=[],homeAudiomackPlaylistsSections=[];const homeCategoryStatus={};",ctx);
         for(const name of ['loadHomeData','loadAppleHomeSections','scheduleAppleHomeRefresh','refreshAppleHomeSectionsIfDue','nextAppleHomeRefreshAt']){
           const m=source.match(new RegExp('(?:async )?function '+name+'\\('));assert(m,name);
           const start=m.index,end=source.slice(start+m[0].length).search(/\n(?:async )?function /);
@@ -157,7 +157,7 @@ public sealed class AppleBrowseTest
         const fs=require('node:fs'),vm=require('node:vm'),assert=require('node:assert/strict');
         const source=fs.readFileSync(process.argv[1]+'/DeezSpoTag.Web/wwwroot/js/home-index.js','utf8');
         const ctx=vm.createContext({console,URLSearchParams,escapeHtml:String,renderTopGenresItem:i=>`<article>${i.title}</article>`});
-        vm.runInContext("let spotifyHomeCategories=[],homeAppleCategories=[],homeYouTubeCategories=[],homeSpotifyStatus='ready';const homeCategoryStatus={apple:'ready',ytmusic:'ready'};",ctx);
+        vm.runInContext("let spotifyHomeCategories=[],homeAppleCategories=[],homeYouTubeCategories=[],homeAudiomackCategories=[],homeSpotifyStatus='ready';const homeCategoryStatus={apple:'ready',ytmusic:'ready'};",ctx);
         for(const name of ['homeCategoryKey','selectHomeCategoryRows','renderHomeCategoryRows','loadHomeCategories','refreshHomeCategories']){
           const match=source.match(new RegExp('(?:async )?function '+name+'\\('));assert(match, name+' must exist');
           const start=match.index,end=source.slice(start+match[0].length).search(/\n(?:async )?function /);
@@ -171,13 +171,13 @@ public sealed class AppleBrowseTest
           homeYouTubeCategories=['Hip-hop','Pop','Jazz','Chill','Commute','Focus','Workout','Gaming'].map(t=>item(t,'ytmusic'));
           globalThis.rows=selectHomeCategoryRows(deezer);globalThis.markup=renderHomeCategoryRows(deezer);
         `,ctx);
-        assert.deepEqual(Array.from(ctx.rows,r=>r.items.length),[5,5,5,4]);
-        assert.deepEqual(Array.from(ctx.rows,r=>r.source),['deezer','spotify','apple','ytmusic']);
+        assert.deepEqual(Array.from(ctx.rows,r=>r.items.length),[5,5,5,0,4]);
+        assert.deepEqual(Array.from(ctx.rows,r=>r.source),['deezer','spotify','apple','audiomack','ytmusic']);
         const items=Array.from(ctx.rows).flatMap(r=>Array.from(r.items));
         assert.equal(new Set(items.map(ctx.homeCategoryKey)).size,19);
         assert(ctx.rows[2].items.some(i=>i.title==='Spatial Audio'));
         assert(!items.some(i=>/video/i.test(i.title)));
-        assert.equal((ctx.markup.match(/data-category-provider=/g)||[]).length,4);
+        assert.equal((ctx.markup.match(/data-category-provider=/g)||[]).length,5);
         assert.equal((ctx.markup.match(/href="\/Categories"/g)||[]).length,1);
         assert(ctx.markup.lastIndexOf('Show more')>ctx.markup.lastIndexOf('<article>'));
         vm.runInContext("homeAppleCategories=[];homeCategoryStatus.apple='loading';",ctx);
@@ -1213,7 +1213,7 @@ public sealed class AppleBrowseTest
             renderYouTubeHomeTrending:()=>'yt-trending',
             renderHomeSectionsWithLazyImages:()=>{},
             fetchSpotifyHomeEnhancements:()=>null,loadHomeCategories:async()=>{},
-            loadYouTubeHomeTrending:async()=>{},loadYouTubeHomeSections:async()=>{},
+            loadYouTubeHomeTrending:async()=>{},loadYouTubeHomeSections:async()=>{},loadAudiomackHome:async()=>{},
             syncHomeTrendingPlaybackFromSession:()=>{},observeLazyImages:()=>{},
             fetch:fetchImpl});
           return {ctx,container};
@@ -1221,7 +1221,7 @@ public sealed class AppleBrowseTest
         const load=(ctx,name)=>{const match=source.match(new RegExp('(?:async )?function '+name+'\\('));assert(match,name+' must exist');
           const start=match.index,end=source.slice(start+match[0].length).search(/\n(?:async )?function /);
           vm.runInContext(source.slice(start,end<0?undefined:start+match[0].length+end),ctx);};
-        const seed=ctx=>vm.runInContext("let homeLoadRequestSeq=1,homeLatestSections=[],homeAppleSections=[],homeAppleStatus='loading',homeTrendingProvider='spotify',homeSpotifyStatus='loading';const homeAppleRefresh={intervalMs:14400000,loadedAt:0,retryAt:0,inFlight:null,timer:null};const homeDeferredRowRenders=new Map();let homeDeferredRowSeq=0;let homeDeferredRowObserver;const homeCategoryStatus={};",ctx);
+        const seed=ctx=>vm.runInContext("let homeLoadRequestSeq=1,homeLatestSections=[],homeAppleSections=[],homeAppleStatus='loading',homeTrendingProvider='spotify',homeSpotifyStatus='loading',homeAudiomackCategories=[],homeAudiomackSections=[],homeAudiomackPlaylistsSections=[];const homeAppleRefresh={intervalMs:14400000,loadedAt:0,retryAt:0,inFlight:null,timer:null};const homeDeferredRowRenders=new Map();let homeDeferredRowSeq=0;let homeDeferredRowObserver;const homeCategoryStatus={};",ctx);
         const names=['loadHomeData','buildHomeRequestUrl','fetchHomeSections','loadAppleHomeSections','scheduleAppleHomeRefresh',
           'refreshAppleHomeSectionsIfDue','nextAppleHomeRefreshAt','mountAppleHomeSectionsWithoutBase','renderHomeTrendingSectionContent','refreshHomeProviderSections',
           'renderAppleHomeRows','renderAppleHomeTrending','renderHomeTrendingProviders','renderHomeTrendingHeading','renderDeferredHomeRow','removeHomeProviderSections','observeHomeDeferredRows'];
