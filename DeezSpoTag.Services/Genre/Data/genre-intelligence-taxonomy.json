@@ -1,9 +1,9 @@
 {
- "version": "researched-master-2026-11-28-v17",
+ "version": "researched-master-2026-12-11-v19",
  "source": {
   "file": "DeezSpoTag_MusicBrainz_AllMusic_Discogs_RYM_LastFM_3746_Genre_Style_Regions.xlsx",
   "sha256": "d31c9698fa8e74cd04bff43b6d74716c450056acf7eb9cb51d8ad82c5a25cd1b",
-  "note": "Audited 2026-11-27 Alternative/Indie research batch. Parent, status, alias and finding revisions apply to the named existing terms; new musical terms are added. Context rows are held, and Construction Research is not imported. Multiple parents are not an AND construction rule. Findings were cleaned into short, source-free Associations statements.",
+  "note": "Audited 2026-11-27 Alternative/Indie research batch. Parent, status, alias and finding revisions apply to the named existing terms; new musical terms are added. Context rows are held, and Construction Research is not imported. Multiple parents are not an AND construction rule. Findings were cleaned into short, source-free Associations statements. 2026-12-11 flagged-tag research batch: African renamed African Music and reclassified Style to Genre (ID, regions and member countries preserved); Latin renamed Latin Music; Christian alias for Christian Music; Dancehall Trap/Trap-Dancehall aliases; Urbano parented to Latin with Musica Urbana aliases; Slow Jam and African Dancehall added as Styles. Latino is not an enabled alias pending contextual validation. Construction Research is not imported. Updated-02 additions: Afro-Dancehall added as a distinct Style under Dancehall and African Music; African Dancehall gained the African Music parent and the African Dancehall Music alias; Inspirational renamed Inspirational Music under Contemporary Christian with no unconditional bare alias (mood meaning resolved contextually).",
   "inputs": [
    {
     "role": "vocabulary",
@@ -54,38 +54,43 @@
     "role": "research-vocabulary",
     "file": "DeezSpoTag_Alternative_Indie_Research_v170.xlsx",
     "sha256": "ffadafcf2841adf088db48d4953a5008d10334ec496d224b41544d30011d1e24"
+   },
+   {
+    "role": "research-vocabulary",
+    "file": "DeezSpoTag_Flagged_Tag_Research_v170_2026-12-11_Updated_02.xlsx",
+    "sha256": "31411d650c19749f1f67819bc391ada651cbada18c845704ab7382c5d717ab08"
    }
   ]
  },
  "counts": {
-  "genres": 1462,
-  "styles": 2711,
-  "terms": 4173,
-  "aliases": 1337,
+  "genres": 1463,
+  "styles": 2713,
+  "terms": 4176,
+  "aliases": 1345,
   "regions": 10,
   "exclusions": 62,
   "ambiguous": 3,
-  "parentEdges": 2664,
-  "multiParentTerms": 665
+  "parentEdges": 2671,
+  "multiParentTerms": 668
  },
  "importDiff": {
-  "previousVersion": "researched-master-2026-11-27-v9",
+  "previousVersion": "researched-master-2026-11-28-v17",
   "termsAdded": 3,
   "termsRemoved": 0,
-  "termsChanged": 32,
-  "genresAdded": 0,
-  "stylesAdded": 3,
-  "parentEdgesAdded": 9,
+  "termsChanged": 6,
+  "genresAdded": 1,
+  "stylesAdded": 2,
+  "parentEdgesAdded": 7,
   "parentEdgesRemoved": 0,
   "multiParentTermsAdded": 3,
-  "aliasesAdded": 3,
+  "aliasesAdded": 8,
   "aliasesRemoved": 0,
-  "kindChanges": 0,
+  "kindChanges": 1,
   "idChanges": 0,
   "regionChanges": 0,
   "geoMigrations": 0,
-  "excludedRows": 1,
-  "unchangedBecauseAbsent": 4137
+  "excludedRows": 0,
+  "unchangedBecauseAbsent": 4167
  },
  "regions": [
   "africa",
@@ -144,13 +149,13 @@
    "value": "African country music",
    "target": "african-country"
   },
+  "africandancehallmusic": {
+   "value": "African Dancehall Music",
+   "target": "african-dancehall"
+  },
   "africanfolkmusic": {
    "value": "African Folk Music",
    "target": "african-folk"
-  },
-  "africanmusic": {
-   "value": "African Music",
-   "target": "african"
   },
   "afrikaanschildrenssongs": {
    "value": "Afrikaans children's songs",
@@ -1164,6 +1169,10 @@
    "value": "Chotis",
    "target": "chotis-madrileño"
   },
+  "christian": {
+   "value": "Christian",
+   "target": "christian-music"
+  },
   "christianpsychedelia": {
    "value": "Christian psychedelia",
    "target": "xian-psych"
@@ -1435,6 +1444,10 @@
   "dambadancedrumming": {
    "value": "Damba dance drumming",
    "target": "damba"
+  },
+  "dancehalltrap": {
+   "value": "Dancehall Trap",
+   "target": "trap-dancehall"
   },
   "dancehouse": {
    "value": "Dance house",
@@ -2888,6 +2901,10 @@
    "value": "Latin rock (Spanish-language)",
    "target": "rock-en-español"
   },
+  "latinurban": {
+   "value": "Latin Urban",
+   "target": "urbano"
+  },
   "latviandainas": {
    "value": "Latvian dainas",
    "target": "latvian-folk-music"
@@ -3312,6 +3329,10 @@
    "value": "Musica Sarda",
    "target": "sardinian-folk-music"
   },
+  "musicaurbana": {
+   "value": "Musica Urbana",
+   "target": "urbano"
+  },
   "musicofcrete": {
    "value": "Music of Crete",
    "target": "cretan-folk-music"
@@ -3327,6 +3348,10 @@
   "musiqueacadienne": {
    "value": "Musique acadienne",
    "target": "acadian"
+  },
+  "musiqueafricaine": {
+   "value": "Musique Africaine",
+   "target": "african"
   },
   "musiquechaouie": {
    "value": "Musique chaouie",
@@ -3511,6 +3536,10 @@
   "músicatípicapanameña": {
    "value": "Música típica panameña",
    "target": "tipico-panameno"
+  },
+  "músicaurbana": {
+   "value": "Música Urbana",
+   "target": "urbano"
   },
   "mũgithi": {
    "value": "Mũgithi",
@@ -4560,6 +4589,10 @@
    "value": "Slovenská ľudová hudba",
    "target": "slovak-folk-music"
   },
+  "slowjams": {
+   "value": "Slow Jams",
+   "target": "slow-jam"
+  },
   "socamusic": {
    "value": "Soca music",
    "target": "soca"
@@ -5127,6 +5160,10 @@
   "urbancontemporary": {
    "value": "urban contemporary",
    "target": "urban"
+  },
+  "urbanolatino": {
+   "value": "Urbano Latino",
+   "target": "urbano"
   },
   "urbansalsa": {
    "value": "Urban salsa",
@@ -6767,15 +6804,16 @@
   },
   {
    "id": "african",
-   "name": "African",
-   "kind": "Style",
+   "name": "African Music",
+   "kind": "Genre",
    "regions": [
     "africa"
    ],
    "aliases": [
-    "African Music",
     "Afrique",
-    "Africa"
+    "Africa",
+    "African",
+    "Musique Africaine"
    ],
    "parentIds": [],
    "research": {
@@ -6925,6 +6963,34 @@
      "ghana"
     ],
     "finding": "S love affair with country music; Kenyan country shows with line-dancing) and Music In Africa (7 Sep 2020: country music; 4 Apr 2024: \"From Nashville to Nairobi\" – country music heard in Kenya from the 1920s–30s on 78s; Nairobi clubs today; 23 Jul 2022: Africa's love affair with country music; Kenyan country shows with line-dancing.",
+    "labels": [],
+    "places": []
+   }
+  },
+  {
+   "id": "african-dancehall",
+   "name": "African Dancehall",
+   "kind": "Style",
+   "regions": [
+    "africa"
+   ],
+   "aliases": [
+    "African Dancehall Music"
+   ],
+   "parentIds": [
+    "dancehall",
+    "african"
+   ],
+   "research": {
+    "status": "Verified",
+    "era": null,
+    "regionTokens": [
+     "african",
+     "west-african",
+     "east-african"
+    ],
+    "researchedKind": "Style",
+    "finding": "Dancehall localized within African scenes; a regional Style rather than a separate foundational Genre.",
     "labels": [],
     "places": []
    }
@@ -7505,6 +7571,33 @@
     ],
     "finding": "\"United States · 1940s\"; \"Caribbean and Latin connections in jazz\"; Afro-Cuban jazz.",
     "labels": []
+   }
+  },
+  {
+   "id": "afro-dancehall",
+   "name": "Afro-Dancehall",
+   "kind": "Style",
+   "regions": [
+    "africa"
+   ],
+   "aliases": [
+    "Afro Dancehall"
+   ],
+   "parentIds": [
+    "dancehall",
+    "african"
+   ],
+   "research": {
+    "status": "Verified",
+    "era": null,
+    "regionTokens": [
+     "african",
+     "west-african"
+    ],
+    "researchedKind": "Style",
+    "finding": "A narrower fusion of Jamaican dancehall with African musical idioms and languages, distinct from the broader African Dancehall Style.",
+    "labels": [],
+    "places": []
    }
   },
   {
@@ -25335,16 +25428,18 @@
    "name": "Christian Music",
    "kind": "Style",
    "regions": [],
-   "aliases": [],
+   "aliases": [
+    "Christian"
+   ],
    "parentIds": [
     "religious"
    ],
    "research": {
-    "status": "Unverified",
+    "status": "Verified",
     "era": null,
     "regionTokens": [],
     "researchedKind": "Style",
-    "finding": "DDEX Gospel has a narrower historical definition. A faith-based Style under existing Religious is defensible in this taxonomy, not synonymous with Gospel or CCM.",
+    "finding": "Christian Music is a faith-based Style distinct from Gospel and from Christian Pop, Rap and Rock; the broad tag is not synonymous with Gospel or CCM.",
     "labels": [],
     "places": []
    }
@@ -49222,7 +49317,7 @@
   },
   {
    "id": "inspirational",
-   "name": "inspirational",
+   "name": "Inspirational Music",
    "kind": "Style",
    "regions": [],
    "aliases": [],
@@ -49234,7 +49329,7 @@
     "era": null,
     "regionTokens": [],
     "researchedKind": "Style",
-    "finding": "Also called 'inspirational music'.",
+    "finding": "Christian-repertoire Style under Contemporary Christian. The bare label is also a mood meaning elsewhere and is resolved by evidence context, never by an unconditional alias.",
     "labels": [],
     "places": []
    }
@@ -55893,12 +55988,14 @@
   },
   {
    "id": "latin",
-   "name": "latin",
+   "name": "Latin Music",
    "kind": "Genre",
    "regions": [
     "latin-america-caribbean"
    ],
-   "aliases": [],
+   "aliases": [
+    "Latin"
+   ],
    "parentIds": [],
    "research": {
     "status": "Verified",
@@ -84206,6 +84303,28 @@
    }
   },
   {
+   "id": "slow-jam",
+   "name": "Slow Jam",
+   "kind": "Style",
+   "regions": [],
+   "aliases": [
+    "Slow Jams"
+   ],
+   "parentIds": [
+    "rnb",
+    "soul"
+   ],
+   "research": {
+    "status": "Verified",
+    "era": null,
+    "regionTokens": [],
+    "researchedKind": "Style",
+    "finding": "A relaxed, intimate R&B/soul song form, distinct from the Quiet Storm radio format.",
+    "labels": [],
+    "places": []
+   }
+  },
+  {
    "id": "slow-waltz",
    "name": "slow waltz",
    "kind": "Style",
@@ -92371,10 +92490,12 @@
   },
   {
    "id": "trap-dancehall",
-   "name": "trap dancehall",
+   "name": "Trap Dancehall",
    "kind": "Style",
    "regions": [],
-   "aliases": [],
+   "aliases": [
+    "Dancehall Trap"
+   ],
    "parentIds": [
     "dancehall",
     "hip-hop"
@@ -92384,7 +92505,7 @@
     "era": null,
     "regionTokens": [],
     "researchedKind": "Style",
-    "finding": "T sleep on trap music; attestations only.",
+    "finding": "Jamaican fusion of dancehall vocal and riddim traditions with hip-hop trap production.",
     "labels": [],
     "places": []
    }
@@ -95060,8 +95181,18 @@
    "regions": [
     "latin-america-caribbean"
    ],
-   "aliases": [],
-   "parentIds": []
+   "aliases": [
+    "Música Urbana",
+    "Musica Urbana",
+    "Urbano Latino",
+    "Latin Urban"
+   ],
+   "parentIds": [
+    "latin"
+   ],
+   "research": {
+    "finding": "Latin American música urbana encompassing reggaeton, Latin rap/trap, dembow and related scenes, distinct from Anglophone urban music."
+   }
   },
   {
    "id": "urtiin-duu",

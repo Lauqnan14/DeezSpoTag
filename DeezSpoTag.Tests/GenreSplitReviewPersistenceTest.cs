@@ -85,7 +85,7 @@ public sealed class GenreSplitReviewPersistenceTest : IDisposable
         var settings = await reopened.GetSettingsAsync();
         var rule = Assert.Single(settings.SplitRules!.Where(item =>
             string.Equals(item.SourceValue, raw, StringComparison.Ordinal)));
-        Assert.Equal(new[] {"World Music", "African"}, rule.Parts);
+        Assert.Equal(new[] {"World Music", "African Music"}, rule.Parts);
         Assert.Contains("Bongo-Flava", settings.EffectiveBlockList);
         Assert.DoesNotContain("World Music", settings.EffectiveBlockList);
 

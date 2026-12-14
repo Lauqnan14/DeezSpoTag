@@ -311,7 +311,7 @@ public sealed class GenreVocabularyPagingSurfaceTest
             }];
             renderCompositeReview();
             const view = byId('pgCompositeReviewBody').innerHTML;
-            assert.ok(view.includes('Needs your decision'));
+            assert.ok(view.includes('Flagged Tags'));
             assert.ok(view.includes('colspan="6"'));
             assert.ok(view.includes('Hip-Hop'));
             assert.ok(view.includes('Rap/Hip-Hop'));
@@ -353,7 +353,7 @@ public sealed class GenreVocabularyPagingSurfaceTest
             assert.ok(html.includes('Old Soul Name'));
             assert.ok(html.includes('My Soul'));
             assert.ok(html.includes('Custom'));
-            assert.ok(html.includes('&rarr;'));
+            assert.ok(!html.includes('&rarr;'), 'saved rows render targets and source in their own columns, not one arrow cell');
             byId('pgTaxonomyKindFilter').value = 'genre';
             renderTaxonomy();
             assert.ok(byId('pgCompositeReviewBody').innerHTML.includes('Old Soul Name'));
@@ -397,7 +397,7 @@ public sealed class GenreVocabularyPagingSurfaceTest
                 customGenreTagAliasRules:[{alias:'Hip-Hop',canonical:'HipHop',enabled:true}]};
             byId('pgTaxonomySearch').value = '';
             renderTaxonomy();
-            assert.ok(!byId('pgCompositeReviewBody').innerHTML.includes('Saved normalization preferences'));
+            assert.ok(!byId('pgCompositeReviewBody').innerHTML.includes('Normalized Tags'));
             assert.ok(byId('pgTaxonomyBody').innerHTML.includes('value="HipHop"'));
             """);
     }

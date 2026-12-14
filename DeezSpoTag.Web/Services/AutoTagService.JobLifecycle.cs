@@ -148,6 +148,12 @@ public partial class AutoTagService
             RunIntent = normalizedRunIntent,
             ProfileId = string.IsNullOrWhiteSpace(options.ProfileId) ? null : options.ProfileId.Trim(),
             ProfileName = string.IsNullOrWhiteSpace(options.ProfileName) ? null : options.ProfileName.Trim(),
+            DestinationFolderId = options.DestinationFolderId is > 0
+                ? options.DestinationFolderId
+                : ParseDestinationFolderId(configJson),
+            ManualReleasePreference = !string.IsNullOrWhiteSpace(options.ManualReleasePreference)
+                ? options.ManualReleasePreference.Trim()
+                : ParseManualReleasePreference(configJson),
             EnhancementFeature = NormalizeEnhancementFeature(options.EnhancementFeature),
             SelectedEnhancementFeatures = selectedEnhancementFeatures,
             FolderUniformityRunMode = folderUniformityRunMode,
@@ -184,6 +190,107 @@ public partial class AutoTagService
         _ = PrepareRuntimeConfigAndRunJobAsync(job, normalizedPath, configJson, options);
 
         return job;
+    }
+
+    /// <summary>
+    /// Reads the destination folder id out of the caller-supplied config before stage
+    /// filtering strips the destination keys. Manual enrichment carries it as
+    /// <c>manualDestinationFolderId</c>, download enrichment as <c>destinationFolderId</c>
+    /// plus scopes; any of the three shapes is accepted.
+    /// </summary>
+    internal static long? ParseDestinationFolderId(string? configJson)
+    {
+        if (string.IsNullOrWhiteSpace(configJson))
+        {
+            return null;
+        }
+
+        try
+        {
+            if (JsonNode.Parse(configJson) is not JsonObject root)
+            {
+                return null;
+            }
+
+            if (TryReadPositiveInt64(root, AutoTagLiterals.ManualDestinationFolderIdKey, out var manualId))
+            {
+                return manualId;
+            }
+
+            if (TryReadPositiveInt64(root, AutoTagLiterals.DestinationFolderIdKey, out var destinationId))
+            {
+                return destinationId;
+            }
+
+            if (root[AutoTagLiterals.DestinationFolderScopesKey] is JsonArray scopes)
+            {
+                foreach (var scope in scopes)
+                {
+                    if (scope is JsonObject scopeRoot
+                        && TryReadPositiveInt64(scopeRoot, "id", out var scopeId))
+                    {
+                        return scopeId;
+                    }
+                }
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            // The runner validates the config itself; a malformed node must not stop a run.
+            _ = ex;
+        }
+
+        return null;
+    }
+
+    private static string? ParseManualReleasePreference(string? configJson)
+    {
+        if (string.IsNullOrWhiteSpace(configJson))
+        {
+            return null;
+        }
+
+        try
+        {
+            if (JsonNode.Parse(configJson) is JsonObject root
+                && root[AutoTagLiterals.ManualReleasePreferenceKey]?.GetValue<string>() is { } preference
+                && !string.IsNullOrWhiteSpace(preference))
+            {
+                return preference.Trim();
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _ = ex;
+        }
+
+        return null;
+    }
+
+    private static bool TryReadPositiveInt64(JsonObject root, string key, out long value)
+    {
+        value = 0;
+        var node = root[key];
+        if (node == null)
+        {
+            return false;
+        }
+
+        try
+        {
+            var raw = node.GetValue<long>();
+            if (raw > 0)
+            {
+                value = raw;
+                return true;
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _ = ex;
+        }
+
+        return false;
     }
 
     private async Task RunJobAsync(

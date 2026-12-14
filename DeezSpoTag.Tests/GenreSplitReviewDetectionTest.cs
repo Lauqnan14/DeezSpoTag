@@ -34,7 +34,8 @@ public sealed class GenreSplitReviewDetectionTest
         Assert.False(components[0].Resolved);
         Assert.Null(components[0].TaxonId);
         Assert.Equal("african", components[1].TaxonId);
-        Assert.Equal("Style", components[1].Kind);
+        // African Music is a Genre in the researched taxonomy (2026-12-11 batch).
+        Assert.Equal("Genre", components[1].Kind);
         Assert.Equal("bongo-flava", components[2].TaxonId);
         Assert.Equal("canonical name", components[1].MatchedBy);
         Assert.Equal("canonical name", components[2].MatchedBy);

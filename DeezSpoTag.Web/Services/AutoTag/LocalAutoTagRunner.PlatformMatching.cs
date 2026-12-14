@@ -655,19 +655,11 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
 
         context.File = materializedPath;
         context.Plan.Files[context.FileIndex] = context.File;
-        if (context.Plan.Config.GenreIntelligence?.Enabled == true && originalFile != materializedPath)
-        {
-            using var evidenceScope = _serviceScopeFactory.CreateScope();
-            var evidenceStore = evidenceScope.ServiceProvider.GetRequiredService<DeezSpoTag.Services.Genre.PersonalGenreStore>();
-            // The file has already moved: carry the pre-AutoTag snapshot to the
-            // new path even if cancellation arrived during materialisation, then
-            // honour the token. Losing it would erase the user's original values.
-            await evidenceStore.CopyAutoTagCheckpointAsync(
-                context.Plan.JobId,
-                originalFile,
-                materializedPath,
-                CancellationToken.None).ConfigureAwait(false);
-        }
+        // The terminal Genre Intelligence stage's original-value observation
+        // is held in memory keyed by file index (so it travels with the file
+        // by construction within this run); move its durable sidecar entry to
+        // the new path too, so a later cleanup retry still finds it.
+        RenameOriginalSemanticObservation(context.Plan, originalFile, materializedPath);
 
         // The captured payload only becomes a confirmed identity once the match passed
         // validation: fallback, inherited, shape-only and rejected matches never do.

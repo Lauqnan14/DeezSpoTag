@@ -29,7 +29,14 @@ public enum PersonalGenreTaxonKind
     Substyle,
     Context,
     Scene,
-    Language
+    Language,
+    /// <summary>
+    /// Affective mood (the MOOD/TMOO tag). Appended after the legacy values so
+    /// stored integers keep their meaning. Mood is its own dimension beside
+    /// Genre and Style; a word that is both a Style and a Mood is resolved by
+    /// the saved overlap preference, never by lookup order.
+    /// </summary>
+    Mood
 }
 
 /// <summary>
@@ -421,13 +428,18 @@ public sealed record PersonalGenreCompositeProposal(
 /// True when the component itself contains a configured separator but is one known
 /// term (R&amp;B): the separator belongs to the name and is not a split point.
 /// </param>
+/// <param name="Blocked">
+/// True when the component's expanded blocklist identity matches, whether or not
+/// it also resolves to a taxonomy term. Blocked wins over identity at write time.
+/// </param>
 public sealed record PersonalGenreReviewComponent(
     string Raw,
     string? TaxonId,
     string? Name,
     string? Kind,
     string? MatchedBy,
-    bool Atomic)
+    bool Atomic,
+    bool Blocked = false)
 {
     public bool Resolved => !string.IsNullOrWhiteSpace(TaxonId);
 }
@@ -458,7 +470,17 @@ public sealed record PersonalGenreComponentDecision(
     public const string Map = "map";
     public const string Add = "add";
     public const string Block = "block";
+    /// <summary>Auto-split only: the piece is written exactly as found and
+    /// remains flagged as its own unknown proposal.</summary>
+    public const string Preserve = "preserve";
 }
+
+/// <summary>The outcome of applying Auto-Split to one pending proposal.</summary>
+public sealed record PersonalGenreAutoSplitOutcome(
+    bool Applied,
+    bool HasUnknownPieces,
+    IReadOnlyList<string> UnknownPieces,
+    IReadOnlyList<string> Parts);
 
 /// <summary>
 /// Shared Genre Intelligence configuration.
@@ -488,7 +510,15 @@ public sealed record PersonalGenreSettings(
     // NULL means "never configured": the shipped split characters stay in force.
     // An explicit list may add ":" to offer a review for values such as
     // "World Music: Afro Beat". Only single-character entries are accepted.
-    IReadOnlyList<string>? CompositeSeparators = null)
+    IReadOnlyList<string>? CompositeSeparators = null,
+    // Shared learning preference, like AdvancedCompositeNormalization. Off by
+    // default so an update changes nothing for existing users until they opt in.
+    bool AutoSplitKnownTags = false,
+    // What happens to an untyped value that is genuinely both a Style and a
+    // Mood: "review" flags it for a decision, "both" writes it to each enabled
+    // field. Review is the safe shipped default; a saved per-term decision
+    // always outranks this preference.
+    string MoodStyleOverlapBehavior = "review")
 {
     /// <summary>
     /// The effective alias rules, falling back to the shipped defaults when a user
@@ -508,6 +538,19 @@ public sealed record PersonalGenreSettings(
     /// <summary>The separators offered for split review, as single characters.</summary>
     public IReadOnlyList<string> EffectiveCompositeSeparators
         => CompositeSeparators ?? DefaultCompositeSeparators;
+
+    public const string MoodStyleOverlapReview = "review";
+    public const string MoodStyleOverlapBoth = "both";
+
+    /// <summary>
+    /// The normalized Mood/Style overlap preference. Anything unrecognized is
+    /// treated as Review, so a damaged stored value can never silently turn on
+    /// double-writing.
+    /// </summary>
+    public string EffectiveMoodStyleOverlapBehavior
+        => string.Equals((MoodStyleOverlapBehavior ?? string.Empty).Trim(), MoodStyleOverlapBoth, StringComparison.OrdinalIgnoreCase)
+            ? MoodStyleOverlapBoth
+            : MoodStyleOverlapReview;
 
     /// <summary>The shipped separators. Colon is opt-in, never a hidden default.</summary>
     public static IReadOnlyList<string> DefaultCompositeSeparators { get; } = ["/", "\\", "&"];
@@ -617,7 +660,15 @@ public sealed record PersonalGenreResolution(
     IReadOnlyList<PersonalGenreEvidenceDecision> Decisions,
     IReadOnlyList<string> AppliedRuleIds,
     IReadOnlyList<GenreTagObservation> Observations,
-    string ResolverVersion);
+    string ResolverVersion)
+{
+    /// <summary>
+    /// The resolved Mood dimension. An init property rather than a positional
+    /// parameter so resolutions persisted before Mood existed still deserialize
+    /// with an empty list instead of failing to construct.
+    /// </summary>
+    public IReadOnlyList<string> Moods { get; init; } = [];
+}
 
 public sealed record PersonalGenreTrackResult(
     long TrackId,

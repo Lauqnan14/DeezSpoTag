@@ -3136,6 +3136,7 @@
         setChecked("autotagGenreIntelligenceProviderFallback", genreIntelligence.preserveUnmappedTags !== false);
         setChecked("autotagGenreIntelligenceIncludeParents", genreIntelligence.includeParentGenres === true);
         setChecked("autotagGenreIntelligenceWriteContext", genreIntelligence.writeContext === true);
+        setChecked("autotagGenreIntelligenceWriteMood", genreIntelligence.writeMood !== false);
         setChecked("autotagGenreIntelligenceWriteScene", genreIntelligence.writeScene === true);
         setChecked("autotag-overwrite", state.config.overwrite);
         setChecked("autotag-id3v24", state.config.id3v24);
@@ -4174,6 +4175,7 @@
             includeParentGenres: el("autotagGenreIntelligenceIncludeParents")?.checked === true,
             writeSubstyle: false,
             writeContext: el("autotagGenreIntelligenceWriteContext")?.checked === true,
+            writeMood: el("autotagGenreIntelligenceWriteMood")?.checked === true,
             writeScene: el("autotagGenreIntelligenceWriteScene")?.checked === true
         };
         ensureCustomDefaults();

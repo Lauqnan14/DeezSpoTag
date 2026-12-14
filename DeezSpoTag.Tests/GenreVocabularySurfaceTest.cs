@@ -74,10 +74,11 @@ public sealed class GenreVocabularySurfaceTest : IDisposable
                     pickerOptionHtml:{}}};
             context.globalThis=context;vm.createContext(context);vm.runInContext(fn,context);
             context.renderCompositeReview();
-            assert(body.innerHTML.includes('Needs your decision'));
+            assert(body.innerHTML.includes('Flagged Tags'));
             assert(body.innerHTML.includes('&lt;img src=x onerror=alert(1)&gt;'),'observed text is escaped');
             assert(!body.innerHTML.includes('<img src=x'),'no executable markup');
-            assert(body.innerHTML.includes('Unknown')&&body.innerHTML.includes('Combined'));
+            assert(body.innerHTML.includes('genre-intelligence-badge-kind">Genre</span>')&&body.innerHTML.includes('genre-intelligence-badge-kind">Style</span>'),'field kinds render in the Kind column');
+            assert(!body.innerHTML.includes('>Unknown</span>')&&!body.innerHTML.includes('>Combined</span>'),'browse rows carry no Unknown/Combined status badge');
             for(const action of ['add-genre','add-style','map','ignore','block','accept','keep'])
                 assert(body.innerHTML.includes('data-pg-proposal-action="'+action+'"'),'missing action '+action);
             assert(body.innerHTML.includes('data-pg-proposal-target'),'map target selector missing');

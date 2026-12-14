@@ -21,7 +21,8 @@ public sealed class GenreTaxonomyResearchV170ImportTest
         {
             // The later Alternative/Indie audit upgraded this to Verified.
             ("alternative", "Alternative", "Genre", "", "", "Verified"),
-            ("christian-music", "Christian Music", "Style", "religious", "", "Unverified"),
+            // Upgraded to Verified by the 2026-12-11 flagged-tag research batch.
+            ("christian-music", "Christian Music", "Style", "religious", "", "Verified"),
             ("modern-dancehall", "Modern Dancehall", "Style", "dancehall", "", "Unverified"),
             ("reggae-fusion", "Reggae Fusion", "Style", "reggae", "", "Verified"),
             ("indie", "Indie", "Genre", "", "", "Verified"),
@@ -55,7 +56,9 @@ public sealed class GenreTaxonomyResearchV170ImportTest
             ("gangsta-rap", "gangsta rap", "Style", "hip-hop|rap", "", "Gangsta"),
             ("film-score", "film score", "Style", "stage-screen|orchestral", "", "Film Scores"),
             ("soundtracks", "soundtracks", "Style", "stage-screen", "", "Soundtrack"),
-            ("african", "African", "Style", "", "africa", "Afrique|Africa"),
+            // Renamed and reclassified Genre by the 2026-12-11 batch; the old
+            // name stays reachable as an alias of the same identity.
+            ("african", "African Music", "Genre", "", "africa", "African|Afrique|Africa|Musique Africaine"),
         };
 
         foreach (var (id, name, kind, parents, regions, newAliases) in expected)
@@ -109,7 +112,12 @@ public sealed class GenreTaxonomyResearchV170ImportTest
         // Afro RnB normalizes to the afro-rnb term id, so it is a per-term alias
         // only; promoting it to the map would shadow that canonical term.
         Assert.DoesNotContain(Catalog.Aliases, alias => alias.Value == "Afro RnB");
-        Assert.Equal(1337, Catalog.Aliases.Count);
+        // 1345 = 1337 at v17 +8 net across the 2026-12-11 batches (new
+        // alias-map entries for christian-music/trap-dancehall/urbano/
+        // slow-jam/african-dancehall, the african rename's gains and losses,
+        // minus entries that would shadow canonical name or ID keys, e.g.
+        // the African and Latin aliases).
+        Assert.Equal(1345, Catalog.Aliases.Count);
     }
 
     private static string[] Split(string value)

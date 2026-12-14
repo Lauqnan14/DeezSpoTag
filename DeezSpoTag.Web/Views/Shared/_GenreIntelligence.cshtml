@@ -46,7 +46,7 @@
                     <div class="form-group">
                         <label for="pgTaxonomyKindFilter">Kind</label>
                         <select id="pgTaxonomyKindFilter">
-                            <option value="">All kinds</option><option value="genre">Genre</option><option value="style">Style</option>
+                            <option value="">All kinds</option><option value="genre">Genre</option><option value="style">Style</option><option value="mood">Mood</option>
                             <option value="context">Context</option><option value="scene">Scene</option><option value="language">Language</option>
                         </select>
                     </div>
@@ -72,17 +72,19 @@
                 <summary class="download-section-title mb-0">Add or update vocabulary</summary>
                 <div class="download-section">
                     <div class="download-section-title">Profile runtime settings</div>
-                    <div class="download-grid download-grid-4 genre-intelligence-checkbox-grid">
+                    <div class="download-grid download-grid-4 genre-intelligence-checkbox-grid genre-intelligence-profile-grid">
                         <div class="checkbox-group"><input type="checkbox" id="autotagGenreIntelligenceEnabled" /><label for="autotagGenreIntelligenceEnabled">Enable Genre Intelligence</label></div>
                         <div class="checkbox-group"><input type="checkbox" id="autotagGenreIntelligenceProviderFallback" checked /><label for="autotagGenreIntelligenceProviderFallback">Preserve Unrecognizable Tags</label></div>
                         <div class="checkbox-group"><input type="checkbox" id="autotagGenreIntelligenceIncludeParents" /><label for="autotagGenreIntelligenceIncludeParents">Include Parent Genres</label></div>
                         <div class="checkbox-group"><input id="pgAdvancedCompositeNormalization" type="checkbox" aria-describedby="pgFlagNewTagsScope" /><label for="pgAdvancedCompositeNormalization" title="Shared across profiles">Flag New tags</label></div>
+                        <div class="checkbox-group"><input id="pgAutoSplitKnownTags" type="checkbox" aria-describedby="pgFlagNewTagsScope" /><label for="pgAutoSplitKnownTags" title="Shared across profiles">Auto-Split Known Tags</label></div>
+                        <div class="form-group"><label for="pgMoodStyleOverlap">Mood/Style overlap</label><select id="pgMoodStyleOverlap" title="Shared across profiles. Review flags a tag that is both a Style and a Mood; Write to both saves it to each enabled field. A saved decision for the term wins over this setting."><option value="review">Review</option><option value="both">Write to both</option></select></div>
                     </div>
                 </div>
                 <form id="pgTaxonForm" class="gi-term-grid mt-3">
                     <div class="form-group"><label for="pgTaxonId">ID</label><input id="pgTaxonId" placeholder="e.g. reggaeton" /></div>
                     <div class="form-group"><label for="pgTaxonName">Original name</label><input id="pgTaxonName" placeholder="e.g. Reggaeton" /></div>
-                    <div class="form-group"><label for="pgTaxonKind">Kind</label><select id="pgTaxonKind"><optgroup label="Taxonomy"><option value="genre">Genre</option><option value="style">Style</option><option value="context">Context</option><option value="scene">Scene</option><option value="language">Language</option></optgroup><optgroup label="Research"><option value="label">Label</option><option value="era">Era</option><option value="region">Region</option><option value="place">Place</option><option value="country">Country</option></optgroup></select></div>
+                    <div class="form-group"><label for="pgTaxonKind">Kind</label><select id="pgTaxonKind"><optgroup label="Taxonomy"><option value="genre">Genre</option><option value="style">Style</option><option value="mood">Mood</option><option value="context">Context</option><option value="scene">Scene</option><option value="language">Language</option></optgroup><optgroup label="Research"><option value="label">Label</option><option value="era">Era</option><option value="region">Region</option><option value="place">Place</option><option value="country">Country</option></optgroup></select></div>
                     <div class="form-group" id="pgTaxonParentsGroup" hidden="hidden">
                         <label for="pgTaxonParents">Parent IDs</label>
                         <div class="gi-token-autocomplete">
@@ -203,8 +205,9 @@
                 <div class="download-grid download-grid-3 genre-intelligence-checkbox-grid">
                     <div class="checkbox-group"><input type="checkbox" id="autotagGenreIntelligenceWriteContext" /><label for="autotagGenreIntelligenceWriteContext">Write CONTEXT</label></div>
                     <div class="checkbox-group"><input type="checkbox" id="autotagGenreIntelligenceWriteScene" /><label for="autotagGenreIntelligenceWriteScene">Write SCENE</label></div>
+                    <div class="checkbox-group"><input type="checkbox" id="autotagGenreIntelligenceWriteMood" /><label for="autotagGenreIntelligenceWriteMood">Write MOOD</label></div>
                 </div>
-                <p class="helper mt-3 mb-0">Genre, Style and Language follow the run's selected AutoTag tags. Style and Sub-genre are the same classification: SUBGENRE and similar tags are read as Style and written to the configured Style field. A tag the taxonomy does not recognise is written back to the field it was read from. An enabled field is cleared when the final result for that field is empty. These options are saved with the profile; enabling them does not run AutoTag immediately.</p>
+                <p class="helper mt-3 mb-0">Genre, Style, Language and Mood follow the run's selected AutoTag tags. Style and Sub-genre are the same classification: SUBGENRE and similar tags are read as Style and written to the configured Style field. A tag the taxonomy does not recognise is written back to the field it was read from. An enabled field is cleared when the final result for that field is empty. These options are saved with the profile; enabling them does not run AutoTag immediately.</p>
             </div>
         </div>
     </article>
@@ -270,7 +273,7 @@
                 <div class="download-section">
                     <div class="download-section-title">Saved with the profile</div>
                     <p class="helper mb-0">For the loaded profile. Enable Genre Intelligence, Preserve Unrecognizable Tags and Include Parent Genres are saved with Save Preferences above; changing them does not start AutoTag. Enable Genre Intelligence makes it the final AutoTag platform. Preserve Unrecognizable Tags returns values the taxonomy cannot classify to the field they came from, while blocked values and values you ignored are still removed. Include Parent Genres adds Genre ancestors of recognised Styles.</p>
-                    <p class="helper mb-0" id="pgFlagNewTagsScope">Flag New tags is shared across profiles and is saved with Save update. It surfaces combined values for optional splitting.</p>
+                    <p class="helper mb-0" id="pgFlagNewTagsScope">Flag New tags is shared across profiles and is saved with Save update. It surfaces combined values for optional splitting. Auto-Split Known Tags is shared across profiles and is saved with Save Preferences above — checking the box alone does not enable it. When it is saved on, flagged tags are analyzed one by one: known tags are applied and recorded in Normalized Tags, blocked tags are left out, and unknown tags are preserved as found while remaining flagged.</p>
                 </div>
             </details>
         </div>

@@ -211,5 +211,19 @@ tests-js/artifacts/
 /navidrome plugin/deezspotag-metadata/plugin.wasm
 /navidrome plugin/deezspotag-metadata/*.ndp
 
+# Local UI concept mockup — design reference only, never tracked.
+/watchlist-ui-concept.html
+
+# Local UI mockups — design references only, never tracked. All future
+# mockups belong under /mockups/; the *-mockup.html patterns also keep any
+# stray mockup file out of git wherever it is created.
+/mockups/
+**/*-mockup.html
+**/*-mockup.htm
+
+# Local pre-test backups (live DB copies + settings/flagged-tag exports) —
+# never tracked; used to restore/compare around live tests.
+/backups/
+
 # Notification repair plan required for implementation handoff.
 !docs/notifications/2026-12-11-notification-repair-plan.md

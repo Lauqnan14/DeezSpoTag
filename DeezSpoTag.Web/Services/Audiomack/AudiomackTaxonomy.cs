@@ -1,3 +1,5 @@
+using DeezSpoTag.Services.Genre;
+
 namespace DeezSpoTag.Web.Services.Audiomack;
 
 /// <summary>
@@ -35,19 +37,13 @@ internal static class AudiomackTaxonomy
     internal static bool IsLocationTag(string? value)
         => !string.IsNullOrWhiteSpace(value) && value.Contains("->", StringComparison.Ordinal);
 
-    /// <summary>
-    /// Bounded provider mapping for untyped display/user tags. These are the exact
-    /// mood labels Audiomack has been observed to write into a display list; other
-    /// untyped values keep their existing musical-tag handling. Equality is exact
-    /// after key normalization, so "Happy Hardcore" or "Love Songs" stay musical.
-    /// </summary>
-    private static readonly HashSet<string> UntypedObservedMoods = new(StringComparer.OrdinalIgnoreCase)
-    {
-        "happy",
-        "love",
-        "chill",
-        "sad"
-    };
+    // Untyped display/user tags carry no type in Audiomack's payloads, so they
+    // are classified against the shared mood vocabulary and the live
+    // Genre/Style taxonomy instead of a provider-local word list. A value the
+    // taxonomy knows as Genre/Style stays musical; a value only the mood
+    // vocabulary knows becomes Mood evidence; activity, theme and descriptor
+    // labels are neither. Truly unknown values keep their existing musical
+    // handling downstream (Genre Intelligence flags them where they land).
 
     /// <summary>
     /// True when the candidate is a non-music catalog row (audiobook/podcast)
@@ -137,7 +133,9 @@ internal static class AudiomackTaxonomy
             foreach (var value in displayTags)
             {
                 if (IsLocationTag(value) || explicitMoodKeys.Contains(NormalizeKey(value))
-                    || ShouldInferMood(value, explicitMoodKeys, typedMusicalKeys))
+                    || ShouldInferMood(value, explicitMoodKeys, typedMusicalKeys)
+                    || IsNonMusicalVocabularyTag(value, typedMusicalKeys)
+                    || IsUnresolvedContextualLabel(value, typedMusicalKeys))
                 {
                     continue;
                 }
@@ -152,7 +150,9 @@ internal static class AudiomackTaxonomy
         {
             if (IsLocationTag(value) || LooksLikeMashedLocation(value)
                 || explicitMoodKeys.Contains(NormalizeKey(value))
-                || ShouldInferMood(value, explicitMoodKeys, typedMusicalKeys))
+                || ShouldInferMood(value, explicitMoodKeys, typedMusicalKeys)
+                || IsNonMusicalVocabularyTag(value, typedMusicalKeys)
+                || IsUnresolvedContextualLabel(value, typedMusicalKeys))
             {
                 continue;
             }
@@ -165,7 +165,8 @@ internal static class AudiomackTaxonomy
 
     internal static IReadOnlyList<string> CollectMoods(
         AudiomackSongCandidate song,
-        bool titleCase = false)
+        bool titleCase = false,
+        bool includeContextMoods = false)
     {
         var moods = new List<string>();
         var explicitMoodKeys = CollectExplicitMoodKeys(song);
@@ -195,13 +196,81 @@ internal static class AudiomackTaxonomy
         var untypedTags = song.TagDisplay.Count > 0 ? song.TagDisplay : song.UserTags;
         foreach (var value in untypedTags)
         {
-            if (ShouldInferMood(value, explicitMoodKeys, typedMusicalKeys))
+            if (ShouldInferMood(value, explicitMoodKeys, typedMusicalKeys)
+                || (includeContextMoods
+                    && !typedMusicalKeys.Contains(NormalizeKey(value))
+                    && !IsCatalogMusical(value)
+                    && (HasCategory(value, MusicMoodCategory.Activity)
+                        || HasCategory(value, MusicMoodCategory.Atmosphere))
+                    && MusicMoodVocabulary.IsAudiomackContextLabel(value)))
             {
                 AddUnique(moods, value, titleCase, allowNonMusic: false);
             }
         }
 
         return moods;
+    }
+
+    /// <summary>
+    /// The untyped display/user tags exactly as Audiomack presented them
+    /// (display preferred, locations and mashed user slugs excluded). These
+    /// stay available as raw evidence for analysis surfaces without ever
+    /// being forced into Style or Mood.
+    /// </summary>
+    internal static IReadOnlyList<string> CollectUntypedTags(
+        AudiomackSongCandidate song,
+        bool titleCase = false)
+    {
+        var tags = new List<string>();
+        var useDisplay = song.TagDisplay.Count > 0;
+        foreach (var value in useDisplay ? song.TagDisplay : song.UserTags)
+        {
+            if (IsLocationTag(value) || (!useDisplay && LooksLikeMashedLocation(value)))
+            {
+                continue;
+            }
+
+            AddUnique(tags, value, titleCase, allowNonMusic: false);
+        }
+
+        return tags;
+    }
+
+    /// <summary>
+    /// Inspirational is both a Christian-repertoire Style and a mood meaning.
+    /// An untyped flattened label carries no source meaning, so it stays
+    /// unresolved here (raw evidence only) rather than being guessed into
+    /// either dimension. Typed musical evidence still wins via the typed
+    /// loops above; explicit mood evidence wins via the explicit mood keys.
+    /// </summary>
+    private static bool IsUnresolvedContextualLabel(string? value, HashSet<string> typedMusicalKeys)
+        => string.Equals(NormalizeKey(value), "inspirational", StringComparison.OrdinalIgnoreCase)
+            && !typedMusicalKeys.Contains(NormalizeKey(value));
+
+    private static bool HasCategory(string? value, MusicMoodCategory category)
+        => MusicMoodVocabulary.CategoriesFor(value).Contains(category);
+
+    /// <summary>Whether the live Genre/Style taxonomy knows this value as music.</summary>
+    private static bool IsCatalogMusical(string? value)
+        => PersonalGenreCatalog.Default.LookupLabel(value).Candidates
+            .Any(item => item.Kind is PersonalGenreTaxonKind.Genre or PersonalGenreTaxonKind.Style);
+
+    /// <summary>
+    /// Activity, theme and descriptor labels the mood vocabulary knows but
+    /// neither Audiomack typed as musical nor the taxonomy knows as music.
+    /// They are evidence of use/context, never Style or Mood by default.
+    /// </summary>
+    private static bool IsNonMusicalVocabularyTag(string? value, HashSet<string> typedMusicalKeys)
+    {
+        if (typedMusicalKeys.Contains(NormalizeKey(value)) || IsCatalogMusical(value))
+        {
+            return false;
+        }
+
+        var categories = MusicMoodVocabulary.CategoriesFor(value);
+        return categories.Contains(MusicMoodCategory.Activity)
+            || categories.Contains(MusicMoodCategory.Theme)
+            || categories.Contains(MusicMoodCategory.Descriptor);
     }
 
     internal static bool HasPageTaxonomy(AudiomackSongCandidate song)
@@ -418,14 +487,27 @@ internal static class AudiomackTaxonomy
         HashSet<string> typedMusicalKeys)
     {
         var key = NormalizeKey(value);
-        if (key.Length == 0 || !UntypedObservedMoods.Contains(key))
+        if (key.Length == 0)
         {
             return false;
         }
 
         // An explicit mood is authoritative even when the same label also appears
         // as a typed subgenre; otherwise the typed musical label wins.
-        return explicitMoodKeys.Contains(key) || !typedMusicalKeys.Contains(key);
+        if (explicitMoodKeys.Contains(key))
+        {
+            return true;
+        }
+
+        if (typedMusicalKeys.Contains(key) || IsCatalogMusical(value))
+        {
+            return false;
+        }
+
+        // Exact vocabulary membership only: "Happy Hardcore" is not "Happy",
+        // and a mood word the taxonomy also knows as music stays musical
+        // evidence here (Genre Intelligence applies the overlap preference).
+        return MusicMoodVocabulary.IsMoodEvidence(value);
     }
 
     private static bool LooksLikeMashedLocation(string value)

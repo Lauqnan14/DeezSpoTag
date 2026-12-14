@@ -163,11 +163,17 @@ public class Track : AudioFeaturesBase
     /// <summary>
     /// Apply settings to track (ported from applySettings method)
     /// </summary>
-    public void ApplySettings(DeezSpoTagSettings settings)
+    public void ApplySettings(DeezSpoTagSettings settings, bool applyGenreNormalization = true)
     {
         ApplyPlaylistCompilationSettings(settings);
         ApplyDateFormatting(settings);
-        ApplyGenreTagNormalization(settings);
+        // Genre Intelligence-owned normalization is opt-out for callers that
+        // must write ordinary provider values untouched and leave cleanup to
+        // the terminal Genre Intelligence stage (the AutoTag provider path).
+        if (applyGenreNormalization)
+        {
+            ApplyGenreTagNormalization(settings);
+        }
         ApplyVariousArtists(settings);
         ApplyAlbumMainArtistSaveFlag(settings);
         ApplyArtistDeduplication(settings);

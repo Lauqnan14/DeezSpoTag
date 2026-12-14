@@ -7,7 +7,7 @@ using Xunit;
 namespace DeezSpoTag.Tests;
 
 /// <summary>
-/// Saved normalization preferences are visible but were text-only. These tests run
+/// Normalized Tags entries are visible but were text-only. These tests run
 /// the real page functions in Node against a stub DOM to prove the rows now expose
 /// management actions and that those actions write the existing settings collections.
 /// </summary>
@@ -141,24 +141,88 @@ public sealed class GenreSavedRuleManagementTest
     }
 
     [Fact]
-    public void SavedRuleCustomBadgeOccupiesOriginAndActionsStayInTheirColumn()
+    public void SavedRuleTargetsOccupyOriginalNameAndSourceOccupiesAliases()
     {
         Run("""
+            state.taxonomy = [
+                { id: 'rap', name: 'Rap', kind: 'Genre', aliases: [] },
+                { id: 'hip-hop', name: 'Hip-Hop', kind: 'Genre', aliases: [] }
+            ];
             for (const editing of [false, true]) {
                 pageMode.editing = editing;
                 renderCompositeReview();
                 const row = byId('pgCompositeReviewBody').innerHTML.match(/<tr[^>]*data-pg-saved-row="split:0"[^>]*>(.*?)<\/tr>/s)[1];
                 const cells = [...row.matchAll(/<td([^>]*)>(.*?)<\/td>/gs)];
-                assert.equal(cells.length, 5);
+                assert.equal(cells.length, 9);
                 assert.match(cells[0][1], /genre-intelligence-edit-only/);
-                assert.match(cells[1][1], /colspan="5"/);
-                assert.match(cells[1][2], /Rap\/Hip-Hop/);
+                // Original name: only the written targets, never the source.
+                assert.match(cells[1][2], />Rap<\/span>/);
+                assert.match(cells[1][2], />Hip-Hop<\/span>/);
+                assert.doesNotMatch(cells[1][2], /Rap\/Hip-Hop/);
                 assert.doesNotMatch(cells[1][2], />Custom<|data-pg-saved-edit/);
-                assert.match(cells[2][2], />Custom<\/span>/);
-                assert.match(cells[3][1], /genre-intelligence-edit-only/);
-                assert.match(cells[4][1], /genre-intelligence-edit-only/);
-                assert.equal(cells[4][2].includes('data-pg-saved-edit'), editing);
+                // Kind: the targets' kinds. Aliases: only the found source.
+                assert.match(cells[2][2], />Genre<\/span>/);
+                assert.match(cells[4][2], /Rap\/Hip-Hop/);
+                assert.match(cells[6][2], />Custom<\/span>/);
+                assert.match(cells[7][1], /genre-intelligence-edit-only/);
+                assert.match(cells[8][1], /genre-intelligence-edit-only/);
+                assert.equal(cells[8][2].includes('data-pg-saved-edit'), editing);
             }
+            """);
+    }
+
+    [Fact]
+    public void NormalizedTagsCollapsedByDefault_SearchAndEditExpandIt()
+    {
+        Run("""
+            globalThis.displaySpelling = value => String(value);
+            globalThis.renderPicker = () => '';
+            state.taxonomy = [
+                { id: 'rap', name: 'Rap', kind: 'Genre', aliases: [] },
+                { id: 'hip-hop', name: 'Hip-Hop', kind: 'Genre', aliases: [] }
+            ];
+            state.compositeProposals = [{ signature: 'unknown:heartbreak', rawValue: 'Heartbreak',
+                kind: 'unknown', occurrences: 1, fields: ['Style'], parts: [] }];
+            const savedRow = () => byId('pgCompositeReviewBody').innerHTML
+                .match(/<tr[^>]*data-pg-saved-row="split:0"[^>]*>/)?.[0] || '';
+            pageMode.editing = false;
+            state.normalizedTagsExpanded = false;
+            byId('pgTaxonomySearch').value = '';
+            renderCompositeReview();
+            assert.ok(savedRow().includes('gi-normalized-collapsed'), 'collapsed by default in browse');
+            assert.ok(byId('pgCompositeReviewBody').innerHTML.includes('<details class="download-section gi-normalized-tags-details">'),
+                'collapsed as a details section bar');
+            state.normalizedTagsExpanded = true;
+            renderCompositeReview();
+            assert.ok(!savedRow().includes('gi-normalized-collapsed'), 'manual toggle expands');
+            state.normalizedTagsExpanded = false;
+            byId('pgTaxonomySearch').value = 'Rap';
+            renderCompositeReview();
+            assert.ok(!savedRow().includes('gi-normalized-collapsed'), 'matching search expands');
+            assert.ok(byId('pgCompositeReviewBody').innerHTML.includes('gi-normalized-tags-details" open>'),
+                'search expansion opens the details bar');
+            byId('pgTaxonomySearch').value = '';
+            pageMode.editing = true;
+            renderCompositeReview();
+            assert.ok(!savedRow().includes('gi-normalized-collapsed'), 'edit mode always expands');
+            """);
+    }
+
+    [Fact]
+    public void FlaggedTagsRenderAboveNormalizedTags()
+    {
+        Run("""
+            globalThis.displaySpelling = value => String(value);
+            globalThis.renderPicker = () => '';
+            state.compositeProposals = [{ signature: 'unknown:heartbreak', rawValue: 'Heartbreak',
+                kind: 'unknown', occurrences: 1, fields: ['Style'], parts: [] }];
+            pageMode.editing = false;
+            renderCompositeReview();
+            const html = byId('pgCompositeReviewBody').innerHTML;
+            assert.ok(html.includes('Flagged Tags'));
+            assert.ok(html.includes('Normalized Tags'));
+            assert.ok(html.indexOf('Flagged Tags') < html.indexOf('Normalized Tags'),
+                'Flagged Tags section renders above Normalized Tags');
             """);
     }
 

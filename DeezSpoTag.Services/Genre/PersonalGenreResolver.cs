@@ -133,7 +133,8 @@ public static class PersonalGenreResolver
             catalog,
             (removedByNormalization ?? Array.Empty<RemovedGenreTagValue>())
                 .Select(item => item.Value)
-                .ToArray());
+                .ToArray(),
+            settings);
         var offset = effective.Count;
         for (var index = 0; index < carried.Count; index++)
         {
@@ -147,7 +148,7 @@ public static class PersonalGenreResolver
         for (var index = 0; index < effective.Count; index++)
         {
             var observation = effective[index];
-            var attempt = ResolveObservation(observation, effectiveDecisions, catalog, blockedKeys);
+            var attempt = ResolveObservation(observation, effectiveDecisions, catalog, blockedKeys, settings);
             var reason = artistLocations is { Count: > 0 }
                 ? attempt.Reason + " " + DescribeLocationSupport(observation.RawValue, artistLocations)
                 : attempt.Reason;
@@ -179,8 +180,17 @@ public static class PersonalGenreResolver
             // dimension its classification implies, not the one it was found in.
             if (attempt.Taxon is null)
             {
-                if (attempt.Outcome == "kept_combined" || (settings.PreserveUnmappedTags
-                    && attempt.Outcome is "unmapped" or "ambiguous" or "excluded"))
+                // A joined mood value already sitting in the MOOD field
+                // ("Happy, Sad" as providers write it) is known mood evidence
+                // piece by piece, even though the joined string is not a term.
+                // It stays exactly where it is regardless of the preservation
+                // setting, which governs unmapped musical values; dropping it
+                // here would let the terminal writer clear a mood the file
+                // legitimately carries.
+                if (attempt.Outcome == "kept_combined"
+                    || IsJoinedMoodEvidence(observation, catalog)
+                    || (settings.PreserveUnmappedTags
+                        && attempt.Outcome is "unmapped" or "ambiguous" or "excluded"))
                 {
                     evidenceDecisions[index] = evidenceDecisions[index] with
                     {
@@ -217,6 +227,20 @@ public static class PersonalGenreResolver
 
             var taxon = UnifyKind(attempt.Taxon);
             candidates.Add(new Candidate(taxon, Unify(observation.InputField), observation.Order, index));
+            // A Mood/Style overlap resolved as Both produces two candidates for
+            // one observation. Each is filtered by the block list on its own,
+            // so blocking one identity never silently drops the other.
+            if (attempt.ExtraTaxa is { Count: > 0 })
+            {
+                foreach (var extra in attempt.ExtraTaxa)
+                {
+                    var extraTaxon = UnifyKind(extra);
+                    if (!IsBlocked(extraTaxon, blockedKeys))
+                    {
+                        candidates.Add(new Candidate(extraTaxon, Unify(observation.InputField), observation.Order, index));
+                    }
+                }
+            }
         }
 
         var classifications = Collect(candidates);
@@ -247,6 +271,7 @@ public static class PersonalGenreResolver
         var contexts = marked.Where(item => item.Kind == PersonalGenreTaxonKind.Context).Select(item => item.Name).ToList();
         var scenes = marked.Where(item => item.Kind == PersonalGenreTaxonKind.Scene).Select(item => item.Name).ToList();
         var languages = marked.Where(item => item.Kind == PersonalGenreTaxonKind.Language).Select(item => item.Name).ToList();
+        var moods = marked.Where(item => item.Kind == PersonalGenreTaxonKind.Mood).Select(item => item.Name).ToList();
 
         // Removal decisions follow the classification decisions so the trail reads
         // in the order the values were handled: every surviving value first, then
@@ -268,7 +293,10 @@ public static class PersonalGenreResolver
             allDecisions,
             appliedRuleIds.Distinct(StringComparer.Ordinal).ToArray(),
             effective,
-            Version);
+            Version)
+        {
+            Moods = moods
+        };
     }
 
     /// <summary>
@@ -340,7 +368,8 @@ public static class PersonalGenreResolver
         IReadOnlyList<GenreTagObservation> postPlatform,
         IReadOnlyList<PersonalGenreDecision> decisions,
         PersonalGenreCatalog catalog,
-        IReadOnlyCollection<string>? removedByNormalization = null)
+        IReadOnlyCollection<string>? removedByNormalization = null,
+        PersonalGenreSettings? settings = null)
     {
         if (originalObservations.Count == 0)
         {
@@ -379,7 +408,7 @@ public static class PersonalGenreResolver
                 OriginalValue = original.OriginalValue,
                 KeepCombined = original.KeepCombined
             };
-            if (ResolveObservation(probe, decisions, catalog).Taxon is not null)
+            if (ResolveObservation(probe, decisions, catalog, settings: settings).Taxon is not null)
             {
                 // The taxonomy understands this value. A platform replacing it is
                 // a deliberate correction, not a loss.
@@ -397,7 +426,8 @@ public static class PersonalGenreResolver
         GenreTagObservation observation,
         IReadOnlyList<PersonalGenreDecision> decisions,
         PersonalGenreCatalog catalog,
-        HashSet<string>? blockedKeys = null)
+        HashSet<string>? blockedKeys = null,
+        PersonalGenreSettings? settings = null)
     {
         blockedKeys ??= new HashSet<string>(StringComparer.Ordinal);
         var normalized = PersonalGenreTaxonomy.Normalize(observation.RawValue);
@@ -418,7 +448,60 @@ public static class PersonalGenreResolver
             .ToArray();
         var hasOriginalDecision = originalKey != normalized && scopedDecisions.Any(item => item.Key == originalKey);
         var label = catalog.LookupLabel(observation.RawValue);
-        if (!hasOriginalDecision && !observation.KeepCombined
+        // A saved Map/ContextOnly decision for this exact value outranks the
+        // field pick below; that is what lets a per-term Both decision (one
+        // Style target plus one Mood target) or a single Mood/Style choice
+        // take effect on an overloaded label.
+        var hasScopedMapDecision = scopedDecisions.Any(item =>
+            item.Decision.Action is PersonalGenreMappingAction.Map or PersonalGenreMappingAction.ContextOnly
+            && !string.IsNullOrWhiteSpace(item.Decision.TargetTaxonId));
+
+        // A label that is genuinely both a Style and a Mood is the user's
+        // overlap preference, not a field pick: old AutoTag runs wrote
+        // untyped provider tags into STYLE, so the field the value sits in
+        // cannot distinguish intent. Review keeps it ambiguous (and therefore
+        // flagged, preserved where it was found); Both writes it to each
+        // dimension. A saved decision above always wins over both.
+        // Inspirational is the researched exception to the overlap rule: it is
+        // a Christian-repertoire Style and a mood meaning, resolved by the
+        // evidence context instead. A MOOD field (explicit mood evidence) or a
+        // musical field both settle below via the field pick; an untyped
+        // provider label never reaches the resolver as a Mood/Style choice
+        // because Audiomack leaves it unresolved. It must never be rejected
+        // as a mood merely because the musical taxonomy also knows the label.
+        if (!hasScopedMapDecision && !observation.KeepCombined
+            && label.Status == PersonalGenreCatalog.LabelLookupStatus.Ambiguous
+            && TryMoodStyleOverlap(label.Candidates, out var overlapStyle, out var overlapMood)
+            && !string.Equals(overlapMood.Id, "mood-inspirational", StringComparison.OrdinalIgnoreCase)
+            && !IsBlocked(overlapStyle, blockedKeys)
+            && !IsBlocked(overlapMood, blockedKeys))
+        {
+            if (string.Equals(settings?.EffectiveMoodStyleOverlapBehavior, PersonalGenreSettings.MoodStyleOverlapBoth, StringComparison.Ordinal))
+            {
+                var primary = Unify(observation.InputField) == PersonalGenreTaxonKind.Mood
+                    ? overlapMood
+                    : overlapStyle;
+                var extra = string.Equals(primary.Id, overlapMood.Id, StringComparison.OrdinalIgnoreCase)
+                    ? overlapStyle
+                    : overlapMood;
+                return new ResolutionAttempt(
+                    primary,
+                    null,
+                    "canonical_match_both",
+                    $"'{observation.RawValue}' is both a Style and a Mood term. The saved overlap preference writes it to both.")
+                {
+                    ExtraTaxa = [extra]
+                };
+            }
+
+            return new ResolutionAttempt(
+                null,
+                null,
+                "ambiguous",
+                $"'{observation.RawValue}' is both a Style and a Mood term. Choose Style, Mood or Both in Flagged Tags.");
+        }
+
+        if (!hasOriginalDecision && !hasScopedMapDecision && !observation.KeepCombined
             && label.Status == PersonalGenreCatalog.LabelLookupStatus.Ambiguous
             && GenreTaxonomyReconciliations.TrySelect(observation.InputField, label.Candidates, out var selected, out var selectionReason))
         {
@@ -452,16 +535,57 @@ public static class PersonalGenreResolver
             .Select(item => item.Decision)
             .ToArray();
 
+        // A saved Both decision is stored as one Map decision to a Style term
+        // and one to a Mood term for the same value. Collecting only happens
+        // when live targets of both kinds are present; every other decision
+        // keeps the original first-match precedence exactly.
+        var collectStyleAndMood = false;
+        {
+            var hasStyleMap = false;
+            var hasMoodMap = false;
+            foreach (var candidate in candidates)
+            {
+                if (candidate.Action != PersonalGenreMappingAction.Map
+                    || string.IsNullOrWhiteSpace(candidate.TargetTaxonId)
+                    || !catalog.TryGetById(candidate.TargetTaxonId, out var liveTarget))
+                {
+                    continue;
+                }
+
+                var kind = UnifyKind(liveTarget).Kind;
+                hasStyleMap |= kind == PersonalGenreTaxonKind.Style;
+                hasMoodMap |= kind == PersonalGenreTaxonKind.Mood;
+            }
+
+            collectStyleAndMood = hasStyleMap && hasMoodMap;
+        }
+        PersonalGenreTaxon? firstMapTarget = null;
+        long? firstMapRuleId = null;
+        var firstMapOutcome = "mapping_applied";
+        var firstMapReason = string.Empty;
+        PersonalGenreTaxon? collectedStyle = null;
+        PersonalGenreTaxon? collectedMood = null;
+
         foreach (var decision in candidates)
         {
             var isRule = string.Equals(decision.Origin, RuleOrigin, StringComparison.Ordinal);
             if (decision.Action == PersonalGenreMappingAction.Ignore)
             {
+                if (collectStyleAndMood && firstMapTarget is not null)
+                {
+                    continue;
+                }
+
                 return new ResolutionAttempt(null, null, "ignored", $"Rule {decision.Id} deliberately ignores this value.");
             }
 
             if (decision.Action == PersonalGenreMappingAction.Ambiguous)
             {
+                if (collectStyleAndMood && firstMapTarget is not null)
+                {
+                    continue;
+                }
+
                 return new ResolutionAttempt(null, null, "ambiguous", $"Rule {decision.Id} marks this value as ambiguous.");
             }
 
@@ -483,17 +607,13 @@ public static class PersonalGenreResolver
                     $"User {(isRule ? "rule" : "mapping")} {decision.Id} targets '{target.Name}', which is blocked.");
             }
 
-            if (isRule && decision.Action == PersonalGenreMappingAction.Map)
-            {
-                return new ResolutionAttempt(
-                    UnifyKind(target),
-                    decision.Id,
-                    "rule_applied",
-                    DescribeIdentityChange(observation, catalog, target, $"Explicit user rule {decision.Id}"));
-            }
-
             if (decision.Action == PersonalGenreMappingAction.ContextOnly)
             {
+                if (collectStyleAndMood && firstMapTarget is not null)
+                {
+                    continue;
+                }
+
                 return new ResolutionAttempt(
                     target with { Kind = PersonalGenreTaxonKind.Context, ContextOnly = true },
                     null,
@@ -501,11 +621,65 @@ public static class PersonalGenreResolver
                     $"Rule {decision.Id} restricts this value to Context.");
             }
 
+            var unifiedTarget = UnifyKind(target);
+            if (collectStyleAndMood)
+            {
+                if (unifiedTarget.Kind == PersonalGenreTaxonKind.Style && collectedStyle is null)
+                {
+                    collectedStyle = unifiedTarget;
+                }
+                else if (unifiedTarget.Kind == PersonalGenreTaxonKind.Mood && collectedMood is null)
+                {
+                    collectedMood = unifiedTarget;
+                }
+                else
+                {
+                    continue;
+                }
+
+                if (firstMapTarget is null)
+                {
+                    firstMapTarget = unifiedTarget;
+                    firstMapRuleId = isRule ? decision.Id : null;
+                    firstMapOutcome = isRule ? "rule_applied" : "mapping_applied";
+                    firstMapReason = DescribeIdentityChange(
+                        observation, catalog, target,
+                        isRule ? $"Explicit user rule {decision.Id}" : $"Explicit user mapping {decision.Id}");
+                }
+
+                if (collectedStyle is not null && collectedMood is not null)
+                {
+                    var extra = string.Equals(firstMapTarget.Id, collectedStyle.Id, StringComparison.OrdinalIgnoreCase)
+                        ? collectedMood
+                        : collectedStyle;
+                    return new ResolutionAttempt(firstMapTarget, firstMapRuleId, firstMapOutcome, firstMapReason)
+                    {
+                        ExtraTaxa = [extra]
+                    };
+                }
+
+                continue;
+            }
+
+            if (isRule)
+            {
+                return new ResolutionAttempt(
+                    unifiedTarget,
+                    decision.Id,
+                    "rule_applied",
+                    DescribeIdentityChange(observation, catalog, target, $"Explicit user rule {decision.Id}"));
+            }
+
             return new ResolutionAttempt(
-                UnifyKind(target),
+                unifiedTarget,
                 null,
                 "mapping_applied",
                 DescribeIdentityChange(observation, catalog, target, $"Explicit user mapping {decision.Id}"));
+        }
+
+        if (collectStyleAndMood && firstMapTarget is not null)
+        {
+            return new ResolutionAttempt(firstMapTarget, firstMapRuleId, firstMapOutcome, firstMapReason);
         }
 
         if (observation.KeepCombined)
@@ -879,11 +1053,59 @@ public static class PersonalGenreResolver
         return $"{actor} changed canonical identity from {from} to {target.Name}/{Unify(target.Kind)}.{located}";
     }
 
+    /// <summary>
+    /// Whether a MOOD-field value is a list of pieces that are each known mood
+    /// evidence. Providers join multiple moods into one MOOD entry
+    /// ("Happy, Sad"); the joined string is not a taxonomy term, but every
+    /// piece is. Such a value is already in the right field and must survive
+    /// even when unmapped musical tags are not preserved.
+    /// </summary>
+    private static bool IsJoinedMoodEvidence(GenreTagObservation observation, PersonalGenreCatalog catalog)
+    {
+        if (observation.InputField != PersonalGenreTaxonKind.Mood)
+        {
+            return false;
+        }
+
+        var pieces = (observation.RawValue ?? string.Empty)
+            .Split([',', ';'], StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
+        return pieces.Length > 1 && pieces.All(piece =>
+            catalog.LookupLabel(piece).Candidates.Any(item => item.Kind == PersonalGenreTaxonKind.Mood)
+            || MusicMoodVocabulary.IsMoodEvidence(piece));
+    }
+
+    private static bool TryMoodStyleOverlap(
+        IReadOnlyList<PersonalGenreTaxon> candidates,
+        out PersonalGenreTaxon style,
+        out PersonalGenreTaxon mood)
+    {
+        style = null!;
+        mood = null!;
+        var distinct = candidates
+            .GroupBy(item => item.Id, StringComparer.OrdinalIgnoreCase)
+            .Select(group => group.First())
+            .ToList();
+        var styles = distinct.Where(item => item.Kind == PersonalGenreTaxonKind.Style).ToList();
+        var moods = distinct.Where(item => item.Kind == PersonalGenreTaxonKind.Mood).ToList();
+        if (styles.Count != 1 || moods.Count != 1)
+        {
+            return false;
+        }
+
+        style = styles[0];
+        mood = moods[0];
+        return true;
+    }
+
     private sealed record ResolutionAttempt(
         PersonalGenreTaxon? Taxon,
         long? AppliedRuleId,
         string Outcome,
-        string Reason);
+        string Reason)
+    {
+        /// <summary>A second identity for the same observation (Mood/Style Both).</summary>
+        public IReadOnlyList<PersonalGenreTaxon>? ExtraTaxa { get; init; }
+    }
 
     private sealed record Candidate(
         PersonalGenreTaxon Taxon,

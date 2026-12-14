@@ -95,9 +95,16 @@ public sealed class GenrePreferredSpellingWriterTest
         }
     }
 
+    /// <summary>
+    /// The AutoTag provider writer is an ordinary write: Genre Intelligence-owned
+    /// spelling rules (preferred spellings, atomicity, aliases) must not apply
+    /// on the way in. The terminal genre-intelligence stage owns cleanup; the
+    /// provider stage writes the provider's values untouched (subject only to
+    /// ordinary formatting such as capitalization).
+    /// </summary>
     [Theory]
     [MemberData(nameof(ProviderExtensions))]
-    public async Task AutoTagProviderWriterNormalizesGenreAndRawStyleWithNormalizationOff(string extension, bool customStyleTag)
+    public async Task AutoTagProviderWriterWritesProviderValuesUntouchedByGenreIntelligenceSpelling(string extension, bool customStyleTag)
     {
         var root = NewRoot();
         using var configScope = new TestConfigRootScope(root);
@@ -155,7 +162,16 @@ public sealed class GenrePreferredSpellingWriterTest
                 },
                 CancellationToken.None);
 
-            AssertWrittenValues(path, extension, customStyleTag ? "PERSONAL_STYLE" : "STYLE");
+            // Untouched by Genre Intelligence spelling rules: the provider's
+            // source alias is written as-is (plain capitalization aside), NOT
+            // rewritten to the preferred spelling, and never split.
+            using var written = TagLib.File.Create(path);
+            Assert.Equal(new[] { "Preferred Spelling Source" }, written.Tag.Genres);
+            var style = LocalAutoTagRunner.ReadRawTagValues(written, "." + extension, customStyleTag ? "PERSONAL_STYLE" : "STYLE")
+                .SelectMany(value => value.Split('\0', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                .Where(value => value.Length > 0)
+                .ToList();
+            Assert.Equal(new[] { "Preferred Spelling Source" }, style);
         }
         finally
         {

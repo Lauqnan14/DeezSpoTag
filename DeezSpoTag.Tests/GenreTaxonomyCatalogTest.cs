@@ -51,10 +51,13 @@ public sealed class GenreTaxonomyCatalogTest
     [Fact]
     public void TheCatalogCarriesItsSourceProvenance()
     {
-        Assert.Equal("researched-master-2026-11-28-v17", Catalog.Version);
+        Assert.Equal("researched-master-2026-12-11-v19", Catalog.Version);
         Assert.Equal(64, Catalog.SourceSha256.Length);
         Assert.All(Catalog.SourceSha256, character => Assert.Contains(character, "0123456789abcdef"));
-        Assert.Equal(10, Catalog.Sources.Count);
+        Assert.Equal(11, Catalog.Sources.Count);
+        Assert.Contains(Catalog.Sources, source => source.Role == "research-vocabulary"
+            && source.File == "DeezSpoTag_Flagged_Tag_Research_v170_2026-12-11_Updated_02.xlsx"
+            && source.Sha256 == "31411d650c19749f1f67819bc391ada651cbada18c845704ab7382c5d717ab08");
         Assert.Contains(Catalog.Sources, source => source.Role == "research-vocabulary"
             && source.File == "DeezSpoTag_Genre_Intelligence_Taxonomy_Research_v170.xlsx"
             && source.Sha256 == "97a6da2cf8b1d3222e1b2216c1437736bd84d3a95eedd48e1b456e8dce4059d3");
@@ -130,14 +133,21 @@ public sealed class GenreTaxonomyCatalogTest
     [Fact]
     public void TheCatalogHoldsTheResearchedGenreAndStyleCounts()
     {
-        Assert.Equal(1462, Catalog.Genres);
-        Assert.Equal(2711, Catalog.Styles);
-        Assert.Equal(4173, Catalog.Terms.Count);
-        Assert.Equal(2664, Catalog.ParentEdges);
-        Assert.Equal(665, Catalog.MultiParentTerms);
+        // v18 (2026-12-11 flagged-tag batch): African Style->Genre (+1 Genre,
+        // -1 Style), Slow Jam and African Dancehall added (+2 Styles),
+        // Urbano gains the Latin parent and Slow Jam is multi-parent.
+        // v19 (updated-02): Afro-Dancehall added (+1 Style, multi-parent) and
+        // African Dancehall gains the African Music parent (multi-parent).
+        Assert.Equal(1463, Catalog.Genres);
+        Assert.Equal(2713, Catalog.Styles);
+        Assert.Equal(4176, Catalog.Terms.Count);
+        Assert.Equal(2671, Catalog.ParentEdges);
+        Assert.Equal(668, Catalog.MultiParentTerms);
         var diff = Catalog.ImportDiff;
         Assert.NotNull(diff);
-        Assert.Equal("researched-master-2026-11-27-v9", diff!.PreviousVersion);
+        // The shipped v17 catalog is regenerated through both 2026-12-11
+        // batches in one step, so the diff is cumulative from v17.
+        Assert.Equal("researched-master-2026-11-28-v17", diff!.PreviousVersion);
         Assert.Equal(3, diff.TermsAdded);
         Assert.Equal(0, diff.TermsRemoved);
         Assert.Contains(Catalog.Terms, term => term.Regions.Contains("europe"));

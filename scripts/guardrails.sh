@@ -138,6 +138,8 @@ if [[ "$MODE" == "changed" ]]; then
         add_tests_matching '^(ArtistNameNormalizer|ArtistAliasService|AutoTagRunnerMultiArtistHandling|ShazamTrackIdentity|ShazamRecognitionReliability|PreTagAlbumOrganizationBoundary)Test$' ;;
       DeezSpoTag.Core/Utils/TrackTitleMatcher.cs)
         add_tests_matching '^(TrackTitleMatcher|AutoTagTitleIdentity|AutoTagVariantTitleGuard|ShazamTrackIdentity|ShazamRecognitionReliability|PreTagAlbumOrganizationBoundary)Test$' ;;
+      DeezSpoTag.Core/Models/Track.cs)
+        add_tests_matching '^(GenrePreferredSpellingWriter|GenreIntelligenceSharedAuthority|FeaturedTitleMoveMode|TrackFeaturedToTitleMode|RemoveFeaturedFromAlbumTitle|FeaturedToTitleLabelGuardrail)Test$' ;;
       DeezSpoTag.Web/Services/QobuzMetadataResolver.cs)
         add_tests_matching '^(QobuzMetadataService|DownloadTagSourceHelper|DownloadTagSourceIdentityGuard)Test$' ;;
       DeezSpoTag.Integrations/Qobuz/QobuzApiModels.cs)
@@ -374,11 +376,15 @@ if [[ "$MODE" == "changed" ]]; then
       DeezSpoTag.Services/Utils/SqliteSchemaUtils.cs)
         add_tests_matching '^(PersonalGenreClassificationHistorySchema|GenreNormalizationMigration)Test$' ;;
       DeezSpoTag.Web/Controllers/Api/PersonalGenreApiController.cs|DeezSpoTag.Web/Services/PersonalGenreService.cs)
-        add_tests_matching '^(GenreVocabularySurface|GenreVocabularyEdit|GenreTaxonomyRegion|GenreNormalizationMigration|StyleConstructionPreview)Test$' ;;
+        add_tests_matching '^(GenreVocabularySurface|GenreVocabularyEdit|GenreTaxonomyRegion|GenreNormalizationMigration|StyleConstructionPreview|GenreAutoSplitKnownTags)Test$' ;;
       DeezSpoTag.Web/Services/GenreIntelligenceResolutionContext.cs)
         add_tests_matching '^GenreIntelligenceResolutionParityTest$' ;;
       scripts/genre/build_genre_taxonomy.py)
         add_tests_matching '^GenreEraTest$' ;;
+      scripts/genre/apply_flagged_tag_research.py|DeezSpoTag_Flagged_Tag_Research_v170_2026-12-11_Updated_02.xlsx)
+        add_tests_matching '^(GenreTaxonomyFlaggedResearch|GenreTaxonomyFlaggedResearch02|GenreTaxonomyCatalog)Test$' ;;
+      DeezSpoTag.Web/Services/MelodayService.cs|DeezSpoTag.Web/Resources/meloday/assets/moodmap.json|DeezSpoTag.Services/Genre/Data/music-mood-vocabulary.json)
+        add_tests_matching '^(MelodayBothModeScheduling|MelodayDjIntegration|MelodayGuardrail|MelodayRatingFilter|MoodGenreIntelligence)Test$' ;;
       scripts/genre/merge_regional_taxonomy.py)
         add_tests_matching '^(GenreEra|GenreResearchGeo)Test$' ;;
       scripts/genre/world_geography.py|scripts/genre/un-m49-*.tsv)

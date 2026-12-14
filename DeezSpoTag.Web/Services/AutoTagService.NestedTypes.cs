@@ -80,7 +80,9 @@ public partial class AutoTagService
         string? EnhancementFeature = null,
         IReadOnlyList<string>? SelectedEnhancementFeatures = null,
         string? EnhancementGroupId = null,
-        string? ResumeFromJobId = null);
+        string? ResumeFromJobId = null,
+        long? DestinationFolderId = null,
+        string? ManualReleasePreference = null);
 
     /// <summary>
     /// Outcome of an explicit resume attempt for API surfacing.

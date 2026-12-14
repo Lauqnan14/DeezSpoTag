@@ -169,8 +169,11 @@ public sealed class AudiomackVibeMetadataService : IAudiomackVibeMetadataService
         var styles = AudiomackTaxonomy.CollectStyles(candidate);
         var moods = AudiomackTaxonomy.CollectMoods(candidate);
         var genres = AudiomackTaxonomy.CollectGenres(candidate, promoteStylesWhenEmpty: false);
+        // Untyped tags Audiomack did not classify stay visible as raw
+        // evidence instead of being forced into Subgenres.
         var rawTags = styles
             .Concat(moods)
+            .Concat(AudiomackTaxonomy.CollectUntypedTags(candidate))
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToList();
 

@@ -43,6 +43,10 @@ public static class GenreCompositeDetector
             return false;
         }
 
+        // TryDetect deliberately does not segment comma/semicolon lists: those
+        // are container encodings handled by the tokenizer, not composites for
+        // a user decision. SplitIntoPieces (review/auto-split) does segment
+        // them so blocked pieces inside a list are still caught there.
         var pieces = new List<string>();
         SplitAtomicAware(raw, catalog, normalization, SeparatorGroups, pieces, depth: 0);
         var resolved = new List<(string Part, PersonalGenreTaxon Taxon)>();
@@ -122,26 +126,28 @@ public static class GenreCompositeDetector
             return false;
         }
 
-        var pieces = new List<string>();
-        SplitAtomicAware(raw, catalog, normalization, groups, pieces, depth: 0);
+        var pieces = SplitIntoPieces(raw, catalog, normalization, groups);
         if (pieces.Count < 2)
         {
             return false;
         }
 
+        var blockedKeys = BlockedKeys(normalization);
         var result = new List<PersonalGenreReviewComponent>(pieces.Count);
         foreach (var piece in pieces)
         {
             var (taxon, matchedBy) = MatchComponent(piece, catalog, normalization);
             result.Add(taxon is null
-                ? new PersonalGenreReviewComponent(piece, null, null, null, null, false)
+                ? new PersonalGenreReviewComponent(piece, null, null, null, null, false,
+                    IsBlockedIdentity(piece, null, blockedKeys))
                 : new PersonalGenreReviewComponent(
                     piece,
                     taxon.Id,
                     taxon.Name,
                     taxon.Kind.ToString(),
                     matchedBy,
-                    GenreTagAliasNormalizer.ContainsCompositeSeparator(piece)));
+                    GenreTagAliasNormalizer.ContainsCompositeSeparator(piece),
+                    IsBlockedIdentity(piece, taxon, blockedKeys)));
         }
 
         if (!result.Any(component => component.Resolved))
@@ -151,6 +157,154 @@ public static class GenreCompositeDetector
 
         components = result;
         return true;
+    }
+
+    /// <summary>
+    /// Separates a composite value for Auto-Split. The splitter is the
+    /// separator: pieces are judged whole, never carved up word by word,
+    /// because a space-separated phrase may genuinely be one combined
+    /// Genre/Style name ("International Rap", "African Dancehall") whose
+    /// handling is the user's decision. A piece is only known when the whole
+    /// piece matches exactly one Genre/Style taxon (or an alias-map canonical
+    /// that does); ambiguous labels stay unknown. The whole value must not
+    /// already be one recognised term. Pieces carry the expanded blocklist
+    /// verdict so a blocked piece can be omitted instead of applied.
+    /// </summary>
+    public static bool TryAutoSplitKnownTags(
+        string? rawValue,
+        PersonalGenreCatalog catalog,
+        GenreNormalizationSnapshot? normalization,
+        IReadOnlyList<char> separators,
+        out IReadOnlyList<PersonalGenreReviewComponent> pieces)
+    {
+        pieces = [];
+        var raw = (rawValue ?? string.Empty).Trim();
+        if (raw.Length == 0
+            || GenreTermRecognizer.IsWholeValueRecognized(raw, catalog, normalization))
+        {
+            return false;
+        }
+
+        var groups = BuildReviewSeparatorGroups(separators);
+        if (groups.Count == 0)
+        {
+            return false;
+        }
+
+        var separatorPieces = SplitIntoPieces(raw, catalog, normalization, groups);
+        if (separatorPieces.Count == 0)
+        {
+            return false;
+        }
+
+        var blockedKeys = BlockedKeys(normalization);
+        var result = new List<PersonalGenreReviewComponent>();
+
+        PersonalGenreReviewComponent ComponentFor(string text, PersonalGenreTaxon? taxon, string? matchedBy)
+            => taxon is null
+                ? new PersonalGenreReviewComponent(text, null, null, null, null, false,
+                    IsBlockedIdentity(text, null, blockedKeys))
+                : new PersonalGenreReviewComponent(
+                    text,
+                    taxon.Id,
+                    taxon.Name,
+                    taxon.Kind.ToString(),
+                    matchedBy,
+                    GenreTagAliasNormalizer.ContainsCompositeSeparator(text),
+                    IsBlockedIdentity(text, taxon, blockedKeys));
+
+        foreach (var piece in separatorPieces)
+        {
+            // Judged whole: a recognised piece may still be unresolved when it
+            // is only recognised as blocked/atomic (e.g. "World"), which the
+            // Blocked flag on its component records.
+            var (wholeTaxon, wholeMatchedBy) = MatchComponent(piece, catalog, normalization);
+            result.Add(ComponentFor(piece, wholeTaxon, wholeMatchedBy));
+        }
+
+        if (result.Count < 2 || !result.Any(component => component.Resolved || component.Blocked))
+        {
+            return false;
+        }
+
+        pieces = result;
+        return true;
+    }
+
+    /// <summary>
+    /// Cuts a value first on container list separators (comma/semicolon, via
+    /// the shared tokenizer so atomic comma-containing names stay whole),
+    /// then on the configured composite separators inside each segment.
+    /// List separators are how multiple values arrive in one string, so they
+    /// must never survive into a written tag or hide a blocked piece (e.g.
+    /// "Country, Folk, World, &amp; Country, Folk") inside a larger phrase.
+    /// </summary>
+    private static List<string> SplitIntoPieces(
+        string raw,
+        PersonalGenreCatalog catalog,
+        GenreNormalizationSnapshot? normalization,
+        IReadOnlyList<char[]> groups)
+    {
+        var pieces = new List<string>();
+        var segments = GenreValueTokenizer.Tokenize(
+            raw,
+            extension: null,
+            normalizationEnabled: true,
+            // A value containing a list separator is never one atomic term at
+            // this stage: lookup keys strip punctuation, so without this guard
+            // "Country, Folk" falsely matches the "country folk" Style term
+            // and a blocked piece hides inside a comma list.
+            value => !value.Contains(',')
+                && !value.Contains(';')
+                && GenreTermRecognizer.IsWholeValueRecognized(value, catalog, normalization));
+        var separatorChars = groups.SelectMany(group => group).Distinct().ToArray();
+        foreach (var segment in segments)
+        {
+            var segmentPieces = new List<string>();
+            SplitAtomicAware(segment, catalog, normalization, groups, segmentPieces, depth: 0);
+            foreach (var piece in segmentPieces)
+            {
+                // A leading separator (the "&" starting a list tail such as
+                // "& Country") belongs to the previous piece's join, not to
+                // this tag name.
+                var trimmed = piece.Trim().TrimStart(separatorChars).Trim();
+                if (trimmed.Length > 0) pieces.Add(trimmed);
+            }
+        }
+
+        return pieces;
+    }
+
+    private static HashSet<string> BlockedKeys(GenreNormalizationSnapshot? normalization)
+        => (normalization?.BlockList ?? GenreTagAliasNormalizer.DefaultBlockedGenres)
+            .Select(GenreTagAliasNormalizer.ToLookupKey)
+            .Where(key => key.Length > 0)
+            .ToHashSet(StringComparer.Ordinal);
+
+    private static bool IsBlockedIdentity(
+        string raw,
+        PersonalGenreTaxon? taxon,
+        IReadOnlySet<string> blockedKeys)
+    {
+        if (blockedKeys.Count == 0)
+        {
+            return false;
+        }
+
+        if (blockedKeys.Contains(GenreTagAliasNormalizer.ToLookupKey(raw)))
+        {
+            return true;
+        }
+
+        if (taxon is null)
+        {
+            return false;
+        }
+
+        return blockedKeys.Contains(GenreTagAliasNormalizer.ToLookupKey(taxon.Id))
+               || blockedKeys.Contains(GenreTagAliasNormalizer.ToLookupKey(taxon.Name))
+               || (taxon.Aliases ?? []).Any(alias =>
+                   blockedKeys.Contains(GenreTagAliasNormalizer.ToLookupKey(alias)));
     }
 
     /// <summary>

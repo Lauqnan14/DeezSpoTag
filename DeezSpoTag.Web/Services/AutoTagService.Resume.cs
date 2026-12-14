@@ -61,6 +61,8 @@ public partial class AutoTagService
         target.SkippedCount = source.SkippedCount;
         target.Progress = source.Progress;
         target.EnhancementFeature ??= source.EnhancementFeature;
+        target.DestinationFolderId ??= source.DestinationFolderId;
+        target.ManualReleasePreference ??= source.ManualReleasePreference;
         if (target.SelectedEnhancementFeatures.Count == 0)
         {
             target.SelectedEnhancementFeatures = source.SelectedEnhancementFeatures.ToList();

@@ -649,12 +649,137 @@ public sealed class PersonalGenreCatalog
         EnsureParentGraphIsSafe(merged);
         GenreTaxonomyReconciliations.EnsureNoSuppressedMusicalIdentities(merged, researched);
 
+        // Mood is a separate dimension beside Genre and Style. Mood and
+        // multilingual mood labels become Mood terms so the resolver can
+        // recognize them instead of preserving them as unknown Styles.
+        // Atmosphere, activity, theme and descriptor labels are deliberately
+        // not seeded: they stay suggestion evidence (Genre Intelligence flags
+        // them for review) rather than identities that would silently move
+        // existing tags. A mood label that also names a Style stays beside it
+        // as its own identity; the lookup is then ambiguous and the overlap
+        // preference or a saved decision resolves it, never insertion order.
+        foreach (var moodTaxon in BuildMoodTaxa(merged))
+        {
+            merged.Add(moodTaxon);
+        }
+
         var byId = merged.ToDictionary(item => item.Id, StringComparer.OrdinalIgnoreCase);
         // Nothing in the shared base is user-defined, so no id here is custom. The
         // distinction matters because the decision trail reports it, and reporting a
         // researched term as personal would misattribute it.
         var lookup = BuildLookup(merged, new HashSet<string>(StringComparer.OrdinalIgnoreCase));
         return new CatalogBase(merged, lookup, byId);
+    }
+
+    /// <summary>
+    /// One Mood taxon per distinct lookup key across the mood and multilingual
+    /// label sets. Variant spellings of the same key ("Feel Good", "Feel-Good")
+    /// become aliases of the single identity, mirroring how the musical
+    /// vocabulary treats spelling variants.
+    /// </summary>
+    private static List<PersonalGenreTaxon> BuildMoodTaxa(IReadOnlyList<PersonalGenreTaxon> existing)
+    {
+        var groups = new Dictionary<string, List<(string Label, int Priority)>>(StringComparer.Ordinal);
+        void AddLabels(IReadOnlyList<string> labels, int priority)
+        {
+            foreach (var label in labels)
+            {
+                var key = Normalize(label);
+                if (key.Length == 0)
+                {
+                    continue;
+                }
+
+                if (!groups.TryGetValue(key, out var entries))
+                {
+                    entries = [];
+                    groups[key] = entries;
+                }
+
+                entries.Add((label.Trim(), priority));
+            }
+        }
+
+        AddLabels(MusicMoodVocabulary.MoodLabels, 0);
+        AddLabels(MusicMoodVocabulary.MultilingualLabels, 1);
+
+        var existingMoodKeys = existing
+            .Where(item => item.Kind == PersonalGenreTaxonKind.Mood)
+            .Select(item => Normalize(item.Name))
+            .Where(key => key.Length > 0)
+            .ToHashSet(StringComparer.Ordinal);
+        var usedIds = existing
+            .Select(item => item.Id)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        var taxa = new List<PersonalGenreTaxon>();
+        foreach (var (key, entries) in groups.OrderBy(pair => pair.Key, StringComparer.Ordinal))
+        {
+            if (existingMoodKeys.Contains(key))
+            {
+                continue;
+            }
+
+            var ordered = entries
+                .GroupBy(entry => entry.Label, StringComparer.OrdinalIgnoreCase)
+                .Select(group => group.OrderBy(entry => entry.Priority).First())
+                .OrderBy(entry => entry.Priority)
+                .ThenBy(entry => entry.Label.Length)
+                .ThenBy(entry => entry.Label, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+            var canonical = ordered[0].Label;
+            var slug = Slugify(canonical);
+            if (slug.Length == 0)
+            {
+                continue;
+            }
+
+            var id = "mood-" + slug;
+            var suffix = 2;
+            while (!usedIds.Add(id))
+            {
+                id = "mood-" + slug + "-" + suffix++;
+            }
+
+            var aliases = ordered
+                .Skip(1)
+                .Select(entry => entry.Label)
+                .Where(label => !string.Equals(label, canonical, StringComparison.OrdinalIgnoreCase))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToArray();
+            taxa.Add(NormalizeTaxon(new PersonalGenreTaxon(
+                id,
+                canonical,
+                PersonalGenreTaxonKind.Mood,
+                Aliases: aliases.Length > 0 ? aliases : null)));
+        }
+
+        return taxa;
+    }
+
+    private static string Slugify(string value)
+    {
+        var builder = new System.Text.StringBuilder();
+        var pendingSeparator = false;
+        foreach (var character in value.Trim())
+        {
+            if (char.IsLetterOrDigit(character))
+            {
+                if (pendingSeparator && builder.Length > 0)
+                {
+                    builder.Append('-');
+                }
+
+                builder.Append(char.ToLowerInvariant(character));
+                pendingSeparator = false;
+            }
+            else
+            {
+                pendingSeparator = true;
+            }
+        }
+
+        return builder.ToString();
     }
 
     private static void AssignResearchRuntimeId(

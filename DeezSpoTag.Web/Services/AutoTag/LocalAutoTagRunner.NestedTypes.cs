@@ -264,7 +264,11 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
         public required bool SplitCompositeGenres { get; init; }
         public required Func<string, bool> GenreIsAtomic { get; init; }
 
-        /// <summary>Shared-word spelling preferences applied by every provider-stage writer.</summary>
+        /// <summary>
+        /// Shared-word spelling preferences for the low-level writers. Ordinary
+        /// provider-stage contexts carry none: Genre Intelligence spelling rules
+        /// apply only in the terminal stage's own writer.
+        /// </summary>
         public required IReadOnlyList<GenreSpellingConventionOption> GenreSpellingConventions { get; init; }
         public required bool AllowsLyricsBySettings { get; init; }
         public required bool AllowsSyncedType { get; init; }
@@ -542,24 +546,22 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
         public required List<string> Files { get; init; }
         public required Dictionary<string, ShazamRecognitionInfo?> ShazamCache { get; init; }
         public bool IsResumedRun { get; set; }
-        /// <summary>
-        /// Resolved resume start (platform index, file index) for this run. A file
-        /// at or after this position was not reached by the interrupted run, which
-        /// is affirmative evidence its current tags are still its originals.
-        /// </summary>
-        public int ResumeStartPlatformIndex { get; set; }
-        public int ResumeStartFileIndex { get; set; }
         public required bool EnableShazamFallback { get; init; }
         public required bool ForceShazamMatch { get; init; }
         public required bool ShazamConflictResolution { get; init; }
         public HashSet<string> PreSkippedFiles { get; } = new(StringComparer.OrdinalIgnoreCase);
         /// <summary>
-        /// File-level Genre Intelligence snapshot-preparation failures recorded
-        /// once per file for this run. A preparation failure blocks every later
-        /// platform for that file (reported as not attempted, not as a provider
-        /// failure) and is excluded from post-loop tag writes.
+        /// Per-file semantic observations read from the physical file before any
+        /// provider write in this run. They are the terminal Genre Intelligence
+        /// stage's original-value input for a fresh run: captured in memory with
+        /// no database dependency, and never a condition for provider execution.
+        /// A present key with a null value means the capture was attempted and
+        /// the file could not be read; providers still run, and the terminal
+        /// stage then resolves without originals rather than inventing any.
+        /// Absent (resumed run, or no provider pass reached the file) likewise
+        /// means no in-memory originals exist.
         /// </summary>
-        public Dictionary<int, (string Outcome, string Message)> GenreIntelligencePreparationFailures { get; } = new();
+        public Dictionary<int, DeezSpoTag.Services.Genre.GenreSemanticSnapshot?> OriginalSemanticSnapshots { get; } = new();
         public HashSet<string> TaggedByAnyPlatform { get; } = new(StringComparer.OrdinalIgnoreCase);
         public HashSet<string> ReviewedFiles { get; } = new(StringComparer.OrdinalIgnoreCase);
         public HashSet<int> TaggedFileIndices { get; } = new();
@@ -698,38 +700,6 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
                 track.Art = Art;
             }
         }
-    }
-
-    private enum GenreIntelligenceCheckpointKind
-    {
-        DatabaseContention,
-        SourceUnreadable,
-        IncompleteSnapshot,
-        PostWriteUnsafe,
-        PersistenceFailure
-    }
-
-    /// <summary>
-    /// A classified failure to establish the pre-AutoTag snapshot. Carries the
-    /// truthful outcome to report once for the file, instead of letting every
-    /// provider in the chain re-report the same preparation failure.
-    /// </summary>
-    private sealed class GenreIntelligenceCheckpointException : InvalidOperationException
-    {
-        public GenreIntelligenceCheckpointException(
-            GenreIntelligenceCheckpointKind kind,
-            string outcome,
-            string message,
-            Exception? innerException = null)
-            : base(message, innerException)
-        {
-            Kind = kind;
-            Outcome = outcome;
-        }
-
-        public GenreIntelligenceCheckpointKind Kind { get; }
-
-        public string Outcome { get; }
     }
 
     private sealed class AutoTagFileRunContext
@@ -908,7 +878,9 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
         string? CandidateTitle,
         string? CandidateArtist,
         string? CandidateIsrc,
-        double? CandidateDurationSeconds)
+        double? CandidateDurationSeconds,
+        string? SourceAlbum = null,
+        string? CandidateAlbum = null)
     {
         public static AutoTagReviewMetadata FromSourceOnly(AutoTagAudioInfo source)
             => new(
@@ -920,6 +892,8 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
                 null,
                 null,
                 null,
+                null,
+                source.Album,
                 null);
 
         public static AutoTagReviewMetadata FromMatch(AutoTagAudioInfo source, AutoTagTrack? candidate)
@@ -932,7 +906,9 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
                 candidate?.Title,
                 candidate?.Artists.FirstOrDefault(),
                 candidate?.Isrc,
-                candidate?.Duration?.TotalSeconds);
+                candidate?.Duration?.TotalSeconds,
+                source.Album,
+                candidate?.Album);
     }
 
     internal sealed class AutoTagSeparators

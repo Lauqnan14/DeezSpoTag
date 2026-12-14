@@ -61,18 +61,6 @@ WHERE personal_genre_snapshot.read_at_utc <= excluded.read_at_utc;
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
-    public static bool HasSnapshot(GenreSemanticSnapshot? snapshot, out string? error)
-    {
-        error = null;
-        if (snapshot is not null)
-        {
-            return true;
-        }
-
-        error = "Genre Intelligence has no recorded file snapshot; existing metadata was preserved.";
-        return false;
-    }
-
     private static string StageName(GenreSnapshotStage stage)
         => stage.ToString().ToLowerInvariant();
 
@@ -181,175 +169,6 @@ ON CONFLICT(job_id, file_path) DO UPDATE SET
         return id is null or DBNull ? null : Convert.ToInt64(id);
     }
 
-    /// <summary>
-    /// Carries the pre-AutoTag snapshot across a file move.
-    ///
-    /// AutoTag may materialise a file to its template path mid-run. The snapshot
-    /// was taken against the original path, so it has to travel with the file or
-    /// a resumed run would lose the user's original personal tags.
-    /// </summary>
-    public async Task CopyAutoTagCheckpointAsync(string jobId, string originalPath, string movedPath, CancellationToken cancellationToken = default)
-    {
-        await EnsureSchemaAsync(cancellationToken);
-        await using var connection = await OpenAsync(cancellationToken);
-        await using var transaction = (SqliteTransaction)await connection.BeginTransactionAsync(cancellationToken);
-        try
-        {
-            await using (var command = new SqliteCommand("""
-INSERT INTO personal_genre_snapshot (job_id, file_path, stage, snapshot_json, track_id, read_at_utc)
-SELECT job_id, @moved, stage, snapshot_json, track_id, read_at_utc FROM personal_genre_snapshot
-WHERE job_id = @job AND file_path = @original
-ON CONFLICT(job_id, file_path, stage) DO UPDATE SET
-    snapshot_json = excluded.snapshot_json,
-    track_id = excluded.track_id,
-    read_at_utc = excluded.read_at_utc;
-""", connection, transaction))
-            {
-                command.Parameters.AddWithValue("job", jobId);
-                command.Parameters.AddWithValue("original", originalPath);
-                command.Parameters.AddWithValue("moved", movedPath);
-                if (await command.ExecuteNonQueryAsync(cancellationToken) < 1)
-                {
-                    throw new InvalidOperationException("Genre Intelligence pre-AutoTag snapshot is missing.");
-                }
-            }
-
-            await using (var command = new SqliteCommand("""
-UPDATE personal_genre_autotag SET file_path = @moved
-WHERE job_id = @job AND file_path = @original;
-""", connection, transaction))
-            {
-                command.Parameters.AddWithValue("job", jobId);
-                command.Parameters.AddWithValue("original", originalPath);
-                command.Parameters.AddWithValue("moved", movedPath);
-                await command.ExecuteNonQueryAsync(cancellationToken);
-            }
-
-            await transaction.CommitAsync(cancellationToken);
-        }
-        catch
-        {
-            await transaction.RollbackAsync(cancellationToken);
-            throw;
-        }
-    }
-
-    /// <summary>
-    /// Records that a file's snapshot could not be taken or used.
-    ///
-    /// Upserted, because the snapshot table and the run-lifecycle row are
-    /// written independently and the failure may be the first thing that touches
-    /// this file for the job.
-    /// </summary>
-    public Task MarkAutoTagSnapshotErrorAsync(string jobId, string filePath, CancellationToken cancellationToken = default)
-        => MarkAutoTagSnapshotFailureAsync(jobId, filePath, "snapshot_error", cancellationToken);
-
-    /// <summary>
-    /// Records why a file's snapshot could not be taken or used, keeping the
-    /// reason distinguishable after a restart. Transient database contention
-    /// must never be recorded here as a blocking verdict: a lock is not a
-    /// property of the file. The one exception is the explicitly retryable
-    /// contention record (<c>snapshot_retryable_contention</c>), which is not a
-    /// block: it durably proves the gated capture attempt made no writes, so a
-    /// resumed run may safely capture the file's original tags.
-    /// </summary>
-    public async Task MarkAutoTagSnapshotFailureAsync(
-        string jobId, string filePath, string writeStatus, CancellationToken cancellationToken = default)
-    {
-        await EnsureSchemaAsync(cancellationToken);
-        await using var connection = await OpenAsync(cancellationToken);
-        await using var command = new SqliteCommand("""
-INSERT INTO personal_genre_autotag (job_id, file_path, evidence_json, write_status)
-VALUES (@job, @path, '[]', @status)
-ON CONFLICT(job_id, file_path) DO UPDATE SET write_status = @status
-WHERE (@incomingBlocking = 1
-       AND (personal_genre_autotag.write_status = 'snapshot_retryable_contention'
-            OR personal_genre_autotag.write_status = @status))
-   OR (@incomingBlocking = 0
-       AND personal_genre_autotag.write_status = @status);
-""", connection);
-        command.Parameters.AddWithValue("job", jobId);
-        command.Parameters.AddWithValue("path", filePath);
-        command.Parameters.AddWithValue("status", writeStatus);
-        // Compare-and-set by marker class: a delayed retryable-contention write
-        // (e.g. an abandoned checkpoint attempt landing after a newer terminal
-        // record) must never overwrite newer evidence, and a blocking verdict
-        // may only replace the retryable record or itself — never a recorded
-        // resolution/write outcome.
-        command.Parameters.AddWithValue("incomingBlocking",
-            string.Equals(writeStatus, "snapshot_retryable_contention", StringComparison.Ordinal) ? 0 : 1);
-        await command.ExecuteNonQueryAsync(cancellationToken);
-    }
-
-    /// <summary>
-    /// Whether a file is safe to classify.
-    ///
-    /// Validity is the presence of the pre-AutoTag snapshot, because that is the
-    /// record of the file's own values. Checking the run-lifecycle row instead
-    /// would report every first-run file as unusable, since the row is only
-    /// written once a resolution exists.
-    /// </summary>
-    public async Task<bool> IsAutoTagSnapshotValidAsync(string jobId, string filePath, CancellationToken cancellationToken = default)
-    {
-        return await GetSnapshotAsync(jobId, filePath, GenreSnapshotStage.PreAutoTag, cancellationToken) is not null;
-    }
-
-    /// <summary>
-    /// Whether this file was already marked unusable for the job.
-    ///
-    /// The marker is what makes a failure sticky. Without it, a retry would
-    /// re-read a possibly half-written file and start trusting it again.
-    /// </summary>
-    public async Task<bool> HasSnapshotErrorMarkerAsync(string jobId, string filePath, CancellationToken cancellationToken = default)
-        => await GetAutoTagSnapshotMarkerAsync(jobId, filePath, cancellationToken) is not null;
-
-    /// <summary>
-    /// The recorded snapshot-failure marker for a file, or null when the file
-    /// has no such marker. The marker value keeps the failure kind
-    /// distinguishable (legacy generic, unreadable source, recorded post-write
-    /// state) instead of collapsing every cause into one verdict.
-    /// </summary>
-    public async Task<string?> GetAutoTagSnapshotMarkerAsync(string jobId, string filePath, CancellationToken cancellationToken = default)
-    {
-        await EnsureSchemaAsync(cancellationToken);
-        await using var connection = await OpenAsync(cancellationToken);
-        await using var command = new SqliteCommand(
-            "SELECT write_status FROM personal_genre_autotag WHERE job_id = @job AND file_path = @path;",
-            connection);
-        command.Parameters.AddWithValue("job", jobId);
-        command.Parameters.AddWithValue("path", filePath);
-        var status = await command.ExecuteScalarAsync(cancellationToken) as string;
-        return status is not null && IsSnapshotMarkerStatus(status) ? status : null;
-    }
-
-    private static bool IsSnapshotMarkerStatus(string status)
-        => status is "snapshot_error" or "snapshot_unreadable" or "snapshot_post_write_unsafe" or "snapshot_retryable_contention";
-
-    /// <summary>
-    /// Whether recorded lifecycle state proves provider/Genre Intelligence
-    /// writes already happened to this file in this job: a post-AutoTag
-    /// snapshot of the file as a provider left it, or a resolution row that
-    /// only exists once the terminal stage ran. This is per-file evidence;
-    /// a run-wide resume cursor says nothing about an individual file.
-    /// </summary>
-    public async Task<bool> HasAutoTagPostWriteEvidenceAsync(string jobId, string filePath, CancellationToken cancellationToken = default)
-    {
-        if (await GetSnapshotAsync(jobId, filePath, GenreSnapshotStage.PostAutoTag, cancellationToken) is not null)
-        {
-            return true;
-        }
-
-        await EnsureSchemaAsync(cancellationToken);
-        await using var connection = await OpenAsync(cancellationToken);
-        await using var command = new SqliteCommand(
-            "SELECT write_status FROM personal_genre_autotag WHERE job_id = @job AND file_path = @path;",
-            connection);
-        command.Parameters.AddWithValue("job", jobId);
-        command.Parameters.AddWithValue("path", filePath);
-        var status = await command.ExecuteScalarAsync(cancellationToken) as string;
-        return status is "resolved" or "write_failed"
-            || status?.StartsWith("written:", StringComparison.Ordinal) == true;
-    }
     private readonly string? _connectionString;
     private readonly SemaphoreSlim _schemaGate = new(1, 1);
 
@@ -543,6 +362,12 @@ WHERE id = 1;
                 AdvancedCompositeNormalization: editsReadable
                     ? edits?.AdvancedCompositeNormalization ?? false
                     : fallback.AdvancedCompositeNormalization,
+                AutoSplitKnownTags: editsReadable
+                    ? edits?.AutoSplitKnownTags ?? false
+                    : fallback.AutoSplitKnownTags,
+                MoodStyleOverlapBehavior: editsReadable
+                    ? edits?.MoodStyleOverlapBehavior ?? PersonalGenreSettings.MoodStyleOverlapReview
+                    : fallback.MoodStyleOverlapBehavior,
                 SplitRules: editsReadable ? edits?.SplitRules : fallback.SplitRules,
                 Consolidations: editsReadable ? edits?.Consolidations : fallback.Consolidations,
                 CompositeSeparators: separatorsReadable
@@ -572,6 +397,8 @@ WHERE id = 1;
             SpellingConventions: edits?.SpellingConventions,
             ControlledVocabulary: vocabularyReadable ? ParseControlledVocabulary(vocabularyJson) : null,
             AdvancedCompositeNormalization: edits?.AdvancedCompositeNormalization ?? false,
+            AutoSplitKnownTags: edits?.AutoSplitKnownTags ?? false,
+            MoodStyleOverlapBehavior: edits?.MoodStyleOverlapBehavior ?? PersonalGenreSettings.MoodStyleOverlapReview,
             SplitRules: edits?.SplitRules,
             Consolidations: edits?.Consolidations,
             CompositeSeparators: separatorsReadable && separatorsJson is not null
@@ -917,6 +744,8 @@ WHERE id = 1;
             SpellingConventions = spellingConventions.Count > 0 ? spellingConventions : null,
             ControlledVocabulary = settings.ControlledVocabulary ?? existing.ControlledVocabulary,
             AdvancedCompositeNormalization = settings.AdvancedCompositeNormalization,
+            AutoSplitKnownTags = settings.AutoSplitKnownTags,
+            MoodStyleOverlapBehavior = settings.EffectiveMoodStyleOverlapBehavior,
             SplitRules = settings.SplitRules ?? existing.SplitRules,
             Consolidations = settings.Consolidations ?? existing.Consolidations,
             // A partial save that does not mention separators must keep the stored
@@ -1596,11 +1425,11 @@ ORDER BY priority DESC, id;
             // so a later run can show what the file actually contained.
             const string currentSql = """
 INSERT INTO personal_genre_track
-    (track_id, primary_genre, genres_json, styles_json, substyles_json, contexts_json, scenes_json, languages_json,
+    (track_id, primary_genre, genres_json, styles_json, substyles_json, contexts_json, scenes_json, languages_json, moods_json,
      preserved_json, classifications_json, decisions_json, applied_rule_ids_json, observations_json,
      pre_autotag_json, post_autotag_json, resolver_version, resolved_at_utc)
 VALUES
-    (@trackId, @primaryGenre, @genresJson, @stylesJson, @substylesJson, @contextsJson, @scenesJson, @languagesJson,
+    (@trackId, @primaryGenre, @genresJson, @stylesJson, @substylesJson, @contextsJson, @scenesJson, @languagesJson, @moodsJson,
      @preservedJson, @classificationsJson, @decisionsJson, @appliedRuleIdsJson, @observationsJson,
      @preAutotagJson, @postAutotagJson, @resolverVersion, @resolvedAtUtc)
 ON CONFLICT(track_id) DO UPDATE SET
@@ -1611,6 +1440,7 @@ ON CONFLICT(track_id) DO UPDATE SET
     contexts_json = excluded.contexts_json,
     scenes_json = excluded.scenes_json,
     languages_json = excluded.languages_json,
+    moods_json = excluded.moods_json,
     preserved_json = excluded.preserved_json,
     classifications_json = excluded.classifications_json,
     decisions_json = excluded.decisions_json,
@@ -1629,10 +1459,10 @@ ON CONFLICT(track_id) DO UPDATE SET
 
             const string historySql = """
 INSERT INTO personal_genre_resolution_history
-    (track_id, primary_genre, genres_json, styles_json, substyles_json, contexts_json, scenes_json, languages_json,
+    (track_id, primary_genre, genres_json, styles_json, substyles_json, contexts_json, scenes_json, languages_json, moods_json,
      preserved_json, classifications_json, decisions_json, applied_rule_ids_json, resolver_version, resolved_at_utc)
 VALUES
-    (@trackId, @primaryGenre, @genresJson, @stylesJson, @substylesJson, @contextsJson, @scenesJson, @languagesJson,
+    (@trackId, @primaryGenre, @genresJson, @stylesJson, @substylesJson, @contextsJson, @scenesJson, @languagesJson, @moodsJson,
      @preservedJson, @classificationsJson, @decisionsJson, @appliedRuleIdsJson, @resolverVersion, @resolvedAtUtc);
 SELECT last_insert_rowid();
 """;
@@ -1676,7 +1506,7 @@ SELECT last_insert_rowid();
         const string sql = """
 SELECT primary_genre, genres_json, styles_json, substyles_json, contexts_json, scenes_json, languages_json,
        preserved_json, classifications_json, decisions_json, applied_rule_ids_json, observations_json,
-       pre_autotag_json, post_autotag_json, resolver_version, resolved_at_utc
+       pre_autotag_json, post_autotag_json, resolver_version, resolved_at_utc, moods_json
 FROM personal_genre_track
 WHERE track_id = @trackId;
 """;
@@ -1702,7 +1532,10 @@ WHERE track_id = @trackId;
             ParseDecisions(reader.GetString(9)),
             ParseStringList(reader.GetString(10)),
             ParseObservations(reader.GetString(11)),
-            reader.GetString(14));
+            reader.GetString(14))
+        {
+            Moods = ParseStringList(reader.GetString(16))
+        };
 
         return new PersonalGenreTrackResult(
             trackId,
@@ -2156,6 +1989,7 @@ LIMIT 10000;
         command.Parameters.AddWithValue("contextsJson", JsonSerializer.Serialize(result.Resolution.Contexts));
         command.Parameters.AddWithValue("scenesJson", JsonSerializer.Serialize(result.Resolution.Scenes));
         command.Parameters.AddWithValue("languagesJson", JsonSerializer.Serialize(result.Resolution.Languages));
+        command.Parameters.AddWithValue("moodsJson", JsonSerializer.Serialize(result.Resolution.Moods));
         command.Parameters.AddWithValue("preservedJson", JsonSerializer.Serialize(result.Resolution.Preserved));
         command.Parameters.AddWithValue("classificationsJson", JsonSerializer.Serialize(result.Resolution.Classifications));
         command.Parameters.AddWithValue("decisionsJson", JsonSerializer.Serialize(result.Resolution.Decisions));
@@ -2527,6 +2361,7 @@ CREATE TABLE IF NOT EXISTS personal_genre_track (
     contexts_json TEXT NOT NULL DEFAULT '[]',
     scenes_json TEXT NOT NULL DEFAULT '[]',
     languages_json TEXT NOT NULL DEFAULT '[]',
+    moods_json TEXT NOT NULL DEFAULT '[]',
     preserved_json TEXT NOT NULL DEFAULT '[]',
     classifications_json TEXT NOT NULL DEFAULT '[]',
     decisions_json TEXT NOT NULL DEFAULT '[]',
@@ -2549,6 +2384,7 @@ CREATE TABLE IF NOT EXISTS personal_genre_resolution_history (
     contexts_json TEXT NOT NULL DEFAULT '[]',
     scenes_json TEXT NOT NULL DEFAULT '[]',
     languages_json TEXT NOT NULL DEFAULT '[]',
+    moods_json TEXT NOT NULL DEFAULT '[]',
     preserved_json TEXT NOT NULL DEFAULT '[]',
     classifications_json TEXT NOT NULL DEFAULT '[]',
     decisions_json TEXT NOT NULL DEFAULT '[]',
@@ -2663,6 +2499,8 @@ CREATE TABLE IF NOT EXISTS personal_genre_classification_history (
         await AddColumnIfMissingAsync(connection, "personal_genre_autotag", "resolved_at_utc", "TEXT", cancellationToken);
         await AddColumnIfMissingAsync(connection, "personal_genre_track", "scenes_json", "TEXT NOT NULL DEFAULT '[]'", cancellationToken);
         await AddColumnIfMissingAsync(connection, "personal_genre_track", "languages_json", "TEXT NOT NULL DEFAULT '[]'", cancellationToken);
+        await AddColumnIfMissingAsync(connection, "personal_genre_track", "moods_json", "TEXT NOT NULL DEFAULT '[]'", cancellationToken);
+        await AddColumnIfMissingAsync(connection, "personal_genre_resolution_history", "moods_json", "TEXT NOT NULL DEFAULT '[]'", cancellationToken);
         await AddColumnIfMissingAsync(connection, "personal_genre_track", "classifications_json", "TEXT NOT NULL DEFAULT '[]'", cancellationToken);
         await AddColumnIfMissingAsync(connection, "personal_genre_track", "decisions_json", "TEXT NOT NULL DEFAULT '[]'", cancellationToken);
         await AddColumnIfMissingAsync(connection, "personal_genre_resolution_history", "decisions_json", "TEXT NOT NULL DEFAULT '[]'", cancellationToken);
@@ -3060,6 +2898,7 @@ LIMIT 1;
             "context" => PersonalGenreTaxonKind.Context,
             "scene" => PersonalGenreTaxonKind.Scene,
             "language" => PersonalGenreTaxonKind.Language,
+            "mood" => PersonalGenreTaxonKind.Mood,
             _ => throw new InvalidOperationException($"Unknown Personal Genre taxon kind '{value}'.")
         };
 
@@ -3473,7 +3312,9 @@ LIMIT 1;
         IReadOnlyList<PersonalGenreSpellingConvention>? SpellingConventions,
         bool AdvancedCompositeNormalization = false,
         IReadOnlyList<PersonalGenreSplitRule>? SplitRules = null,
-        IReadOnlyList<PersonalGenreConsolidation>? Consolidations = null);
+        IReadOnlyList<PersonalGenreConsolidation>? Consolidations = null,
+        bool AutoSplitKnownTags = false,
+        string MoodStyleOverlapBehavior = "review");
 
     private static string SerializeVocabularyEdits(PersonalGenreSettings settings)
         => JsonSerializer.Serialize(new VocabularyEditsDocument(
@@ -3481,7 +3322,9 @@ LIMIT 1;
             settings.SpellingConventions,
             settings.AdvancedCompositeNormalization,
             settings.SplitRules,
-            settings.Consolidations));
+            settings.Consolidations,
+            settings.AutoSplitKnownTags,
+            settings.EffectiveMoodStyleOverlapBehavior));
 
     private static IReadOnlyList<PersonalGenreTermEdit>? ParseTermEdits(string json)
         => JsonSerializer.Deserialize<VocabularyEditsDocument>(json, StoredJsonOptions)?.TermEdits;

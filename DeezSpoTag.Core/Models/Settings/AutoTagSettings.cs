@@ -28,6 +28,13 @@ public sealed class AutoTagGenreIntelligenceSettings
 
     public bool IncludeParentGenres { get; set; }
     public bool WriteSubstyle { get; set; }
+
+    /// <summary>
+    /// Defaults on: a mood classified out of STYLE/GENRE must land in MOOD
+    /// rather than vanish when the Style dimension is rewritten. Profiles can
+    /// turn it off; selecting the mood tag also enables it.
+    /// </summary>
+    public bool WriteMood { get; set; } = true;
     public bool WriteContext { get; set; }
     public bool WriteScene { get; set; }
 }

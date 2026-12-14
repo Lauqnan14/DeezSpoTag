@@ -613,6 +613,8 @@ public partial class AutoTagService
             "materializeToTemplatePath",
             "profileId",
             "profileName",
+            AutoTagLiterals.DestinationFolderIdKey,
+            AutoTagLiterals.DestinationFolderScopesKey,
             "threads"
             // Playlist intake is intentionally disabled for AutoTag stage configs.
             // "isPlaylist"

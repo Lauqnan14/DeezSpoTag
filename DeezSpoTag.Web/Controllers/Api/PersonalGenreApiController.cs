@@ -259,6 +259,8 @@ public sealed class PersonalGenreApiController : ControllerBase
             termEdits = settings.TermEdits ?? [],
             spellingConventions = settings.SpellingConventions ?? [],
             advancedCompositeNormalization = settings.AdvancedCompositeNormalization,
+            autoSplitKnownTags = settings.AutoSplitKnownTags,
+            moodStyleOverlapBehavior = settings.EffectiveMoodStyleOverlapBehavior,
             splitRules = settings.SplitRules ?? [],
             consolidations = settings.Consolidations ?? [],
             compositeSeparators = settings.EffectiveCompositeSeparators,
@@ -286,6 +288,13 @@ public sealed class PersonalGenreApiController : ControllerBase
         // the settings record would read their defaults as an instruction: the
         // toggle would be turned off and the rules would be reset.
         var current = await _service.GetSettingsAsync(cancellationToken);
+
+        if (request.MoodStyleOverlapBehavior is not null
+            && !string.Equals(request.MoodStyleOverlapBehavior.Trim(), PersonalGenreSettings.MoodStyleOverlapReview, StringComparison.OrdinalIgnoreCase)
+            && !string.Equals(request.MoodStyleOverlapBehavior.Trim(), PersonalGenreSettings.MoodStyleOverlapBoth, StringComparison.OrdinalIgnoreCase))
+        {
+            return BadRequest(new { error = "Mood/Style overlap behavior must be 'review' or 'both'." });
+        }
 
         // Separators are a closed set of single characters. ":" is opt-in so a
         // colon value is offered for review only when the user enabled it.
@@ -350,6 +359,16 @@ public sealed class PersonalGenreApiController : ControllerBase
             }
             foreach (var rule in request.SplitRules ?? [])
             {
+                // Rules already stored verbatim (save/toggle/delete management
+                // re-sends the whole collection) stay manageable exactly as
+                // stored, including one-part outcomes and preserved unknown
+                // parts created internally. New or changed rules below are
+                // still validated strictly.
+                var isExistingRule = (current.SplitRules ?? []).Any(existing =>
+                    string.Equals(existing.SourceValue, rule.SourceValue, StringComparison.OrdinalIgnoreCase)
+                    && existing.KeepCombined == rule.KeepCombined
+                    && existing.Parts.SequenceEqual(rule.Parts, StringComparer.OrdinalIgnoreCase));
+                if (isExistingRule) continue;
                 if (string.IsNullOrWhiteSpace(rule.SourceValue) || (!rule.KeepCombined && rule.Parts.Count < 2))
                 {
                     return BadRequest(new { error = "A split rule needs a source value and at least two parts." });
@@ -389,7 +408,9 @@ public sealed class PersonalGenreApiController : ControllerBase
             request.Consolidations?.ToArray() ?? current.Consolidations,
             request.CompositeSeparators is null
                 ? current.CompositeSeparators
-                : request.CompositeSeparators.Select(value => value.Trim()).Distinct().ToArray());
+                : request.CompositeSeparators.Select(value => value.Trim()).Distinct().ToArray(),
+            AutoSplitKnownTags: request.AutoSplitKnownTags ?? current.AutoSplitKnownTags,
+            MoodStyleOverlapBehavior: request.MoodStyleOverlapBehavior ?? current.MoodStyleOverlapBehavior);
 
         try
         {
@@ -482,6 +503,32 @@ public sealed class PersonalGenreApiController : ControllerBase
         }
     }
 
+    /// <summary>
+    /// Applies Auto-Split Known Tags to one pending proposal (the save-time
+    /// analysis the UI animates tag by tag). Unknown pieces remain flagged as
+    /// their own proposals; the whole composite is closed as accepted.
+    /// </summary>
+    [HttpPost("composite-proposals/auto-split")]
+    public async Task<IActionResult> AutoSplitProposal(
+        [FromBody] PersonalGenreAutoSplitRequest request,
+        CancellationToken cancellationToken)
+    {
+        if (request is null || string.IsNullOrWhiteSpace(request.Signature))
+        {
+            return BadRequest(new { error = "An auto-split needs a proposal signature." });
+        }
+
+        var outcome = await _service.ApplyAutoSplitProposalAsync(request.Signature, cancellationToken);
+        return Ok(new
+        {
+            signature = request.Signature,
+            applied = outcome.Applied,
+            hasUnknownPieces = outcome.HasUnknownPieces,
+            unknownPieces = outcome.UnknownPieces,
+            parts = outcome.Parts
+        });
+    }
+
     [HttpPost("composite-proposals/accept")]
     public async Task<IActionResult> AcceptCompositeProposal(
         [FromBody] PersonalGenreCompositeProposalDecision request,
@@ -544,6 +591,52 @@ public sealed class PersonalGenreApiController : ControllerBase
         {
             var added = await _service.AddUnknownAsTaxonAsync(
                 request.Signature ?? string.Empty, PersonalGenreTaxonKind.Style,
+                request.ExpectedRevision, cancellationToken);
+            return added ? Ok() : NotFound();
+        }
+        catch (ArgumentException ex)
+        {
+            return BadRequest(new { error = ex.Message });
+        }
+        catch (InvalidOperationException ex)
+        {
+            return Conflict(new { error = ex.Message });
+        }
+    }
+
+    /// <summary>Decisions for an observed unknown term in the same review table.</summary>
+    [HttpPost("composite-proposals/add-mood")]
+    public async Task<IActionResult> AddUnknownAsMood(
+        [FromBody] PersonalGenreCompositeProposalDecision request,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            var added = await _service.AddUnknownAsTaxonAsync(
+                request.Signature ?? string.Empty, PersonalGenreTaxonKind.Mood,
+                request.ExpectedRevision, cancellationToken);
+            return added ? Ok() : NotFound();
+        }
+        catch (ArgumentException ex)
+        {
+            return BadRequest(new { error = ex.Message });
+        }
+        catch (InvalidOperationException ex)
+        {
+            return Conflict(new { error = ex.Message });
+        }
+    }
+
+    /// <summary>Records a Both decision: the term is a Style and a Mood.</summary>
+    [HttpPost("composite-proposals/add-both")]
+    public async Task<IActionResult> AddUnknownAsBoth(
+        [FromBody] PersonalGenreCompositeProposalDecision request,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            var added = await _service.AddUnknownAsBothAsync(
+                request.Signature ?? string.Empty,
                 request.ExpectedRevision, cancellationToken);
             return added ? Ok() : NotFound();
         }
@@ -997,6 +1090,11 @@ public sealed class PersonalGenreSettingsRequest
 
     public bool? AdvancedCompositeNormalization { get; set; }
 
+    public bool? AutoSplitKnownTags { get; set; }
+
+    /// <summary>"review" (flag overlaps) or "both" (write Style and Mood). Null leaves the stored choice alone.</summary>
+    public string? MoodStyleOverlapBehavior { get; set; }
+
     public List<PersonalGenreSplitRule>? SplitRules { get; set; }
 
     public List<PersonalGenreConsolidation>? Consolidations { get; set; }
@@ -1034,6 +1132,12 @@ public sealed class PersonalGenreDecisionRequest
     public int Priority { get; set; } = 100;
 
     public bool? Enabled { get; set; }
+}
+
+/// <summary>Request to apply Auto-Split Known Tags to one pending proposal.</summary>
+public sealed class PersonalGenreAutoSplitRequest
+{
+    public string? Signature { get; set; }
 }
 
 /// <summary>A decision about one proposed combined-value split.</summary>

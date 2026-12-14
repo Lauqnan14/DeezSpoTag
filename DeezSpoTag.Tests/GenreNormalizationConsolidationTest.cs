@@ -688,7 +688,7 @@ public sealed class GenreNormalizationConsolidationTest : IDisposable
         foreach (var fragment in new[]
                  {
                      "function renderCompositeReview(", "function loadCompositeProposals(",
-                     "Needs your decision", "data-pg-original-name", "data-pg-make-original",
+                     "Flagged Tags", "data-pg-original-name", "data-pg-make-original",
                      "Make original",
                      "'Custom'", "'/composite-proposals/'", "advancedCompositeNormalization",
                      "genreTagBlockList: collectBlockList()"

@@ -96,10 +96,152 @@ public sealed class PersonalGenreService
         return PersonalGenreOptions.Build(catalog, settings.ControlledVocabulary, settings.TermEdits);
     }
 
-    public Task<IReadOnlyList<PersonalGenreCompositeProposal>> GetCompositeProposalsAsync(
+    public async Task<IReadOnlyList<PersonalGenreCompositeProposal>> GetCompositeProposalsAsync(
         string? status = null,
         CancellationToken cancellationToken = default)
-        => _store.GetCompositeProposalsAsync(status, cancellationToken);
+    {
+        // Flagged Tags are a live view of what the taxonomy does not yet know.
+        // Reconcile first so a term the vocabulary has since learned (added,
+        // mapped, blocked, or shipped by an update) never lingers as pending.
+        await ReconcilePendingProposalsAsync(cancellationToken);
+        return await _store.GetCompositeProposalsAsync(status, cancellationToken);
+    }
+
+    /// <summary>
+    /// Closes pending proposals the current taxonomy, preferences and saved
+    /// decisions already settle: a now-known Genre/Style/Mood term closes as
+    /// accepted, a now-blocked term as blocked. A genuine Mood/Style overlap
+    /// stays pending in Review mode and closes in Both mode. Unknown and
+    /// combined values the taxonomy still cannot settle stay pending.
+    /// Best-effort bookkeeping: a failure here never fails the caller.
+    /// </summary>
+    internal async Task ReconcilePendingProposalsAsync(CancellationToken cancellationToken = default)
+    {
+        try
+        {
+            var pending = await _store.GetCompositeProposalsAsync("pending", cancellationToken);
+            if (pending.Count == 0)
+            {
+                return;
+            }
+
+            var settings = await _store.GetSettingsAsync(cancellationToken);
+            var catalog = new PersonalGenreCatalog(
+                await _store.GetCustomTaxaAsync(cancellationToken), settings.TermEdits);
+            var normalization = GenreNormalizationSnapshot.Create(settings, catalog);
+            var blockedKeys = normalization.BlockList
+                .Select(GenreTagAliasNormalizer.ToLookupKey)
+                .Where(key => key.Length > 0)
+                .ToHashSet(StringComparer.Ordinal);
+            var decidedKeys = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var decision in await _store.GetDecisionsAsync(cancellationToken))
+            {
+                if (decision.Enabled)
+                {
+                    var key = GenreTagAliasNormalizer.ToLookupKey(decision.SourceValue);
+                    if (key.Length > 0) decidedKeys.Add(key);
+                }
+            }
+
+            foreach (var rule in settings.SplitRules ?? [])
+            {
+                var key = GenreTagAliasNormalizer.ToLookupKey(rule.SourceValue);
+                if (key.Length > 0) decidedKeys.Add(key);
+            }
+
+            foreach (var consolidation in settings.Consolidations ?? [])
+            {
+                if (!consolidation.Enabled) continue;
+                var key = GenreTagAliasNormalizer.ToLookupKey(consolidation.SourceValue);
+                if (key.Length > 0) decidedKeys.Add(key);
+            }
+
+            var writeBoth = string.Equals(
+                settings.EffectiveMoodStyleOverlapBehavior,
+                PersonalGenreSettings.MoodStyleOverlapBoth, StringComparison.Ordinal);
+
+            foreach (var proposal in pending)
+            {
+                var raw = proposal.RawValue?.Trim() ?? string.Empty;
+                var key = GenreTagAliasNormalizer.ToLookupKey(raw);
+                if (key.Length == 0)
+                {
+                    continue;
+                }
+
+                if (blockedKeys.Contains(key))
+                {
+                    await _store.SetCompositeProposalStatusAsync(
+                        proposal.Signature, PersonalGenreCompositeProposal.BlockedStatus, cancellationToken);
+                    continue;
+                }
+
+                if (decidedKeys.Contains(key))
+                {
+                    await _store.SetCompositeProposalStatusAsync(proposal.Signature, "accepted", cancellationToken);
+                    continue;
+                }
+
+                // A joined list value recorded before Mood pieces were judged
+                // individually ("Love, Mellow") settles when every piece is
+                // settled on its own. Blocked pieces count as settled: the
+                // preprocessor drops them either way.
+                var pieces = raw.Split([',', ';'], StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
+                if (pieces.Length > 1 && pieces.All(piece => IsSettledPiece(piece)))
+                {
+                    await _store.SetCompositeProposalStatusAsync(proposal.Signature, "accepted", cancellationToken);
+                    continue;
+                }
+
+                bool IsSettledPiece(string piece)
+                {
+                    var pieceKey = GenreTagAliasNormalizer.ToLookupKey(piece);
+                    if (pieceKey.Length == 0 || blockedKeys.Contains(pieceKey) || decidedKeys.Contains(pieceKey))
+                    {
+                        return pieceKey.Length > 0;
+                    }
+
+                    var pieceCandidates = catalog.LookupLabel(piece).Candidates;
+                    var pieceIsOverlap = pieceCandidates.Any(item => item.Kind == PersonalGenreTaxonKind.Style)
+                        && pieceCandidates.Any(item => item.Kind == PersonalGenreTaxonKind.Mood
+                            && !string.Equals(item.Id, "mood-inspirational", StringComparison.OrdinalIgnoreCase));
+                    if (pieceIsOverlap)
+                    {
+                        return writeBoth;
+                    }
+
+                    return pieceCandidates.Count > 0
+                        || GenreTermRecognizer.IsWholeValueRecognized(piece, catalog, normalization);
+                }
+
+                var candidates = catalog.LookupLabel(raw).Candidates;
+                var isOverlap = candidates.Any(item => item.Kind == PersonalGenreTaxonKind.Style)
+                    && candidates.Any(item => item.Kind == PersonalGenreTaxonKind.Mood
+                        && !string.Equals(item.Id, "mood-inspirational", StringComparison.OrdinalIgnoreCase));
+                if (isOverlap)
+                {
+                    if (writeBoth)
+                    {
+                        await _store.SetCompositeProposalStatusAsync(proposal.Signature, "accepted", cancellationToken);
+                    }
+
+                    continue;
+                }
+
+                if (candidates.Count > 0
+                    || GenreTermRecognizer.IsWholeValueRecognized(raw, catalog, normalization)
+                    || normalization.AliasMap.ContainsKey(key)
+                    || normalization.AtomicKeys.Contains(key))
+                {
+                    await _store.SetCompositeProposalStatusAsync(proposal.Signature, "accepted", cancellationToken);
+                }
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogWarning(ex, "Could not reconcile pending genre proposals with the current taxonomy.");
+        }
+    }
 
     /// <summary>
     /// Computes the review components for pending proposals. The analysis is always
@@ -403,8 +545,9 @@ public sealed class PersonalGenreService
     }
 
     /// <summary>
-    /// Adds an observed unknown term to the user's taxonomy as a Genre or Style.
-    /// The whole term becomes one taxon; no separator analysis is performed.
+    /// Adds an observed unknown term to the user's taxonomy as a Genre, Style
+    /// or Mood. The whole term becomes one taxon; no separator analysis is
+    /// performed.
     /// </summary>
     public async Task<bool> AddUnknownAsTaxonAsync(
         string signature,
@@ -412,7 +555,7 @@ public sealed class PersonalGenreService
         string? expectedRevision = null,
         CancellationToken cancellationToken = default)
     {
-        if (kind is not (PersonalGenreTaxonKind.Genre or PersonalGenreTaxonKind.Style))
+        if (kind is not (PersonalGenreTaxonKind.Genre or PersonalGenreTaxonKind.Style or PersonalGenreTaxonKind.Mood))
         {
             throw new ArgumentException("Unknown proposal kind.", nameof(kind));
         }
@@ -440,6 +583,17 @@ public sealed class PersonalGenreService
         if (existing.Any(item => string.Equals(item.Name, proposal.RawValue, StringComparison.OrdinalIgnoreCase)))
         {
             throw new ArgumentException("That label already exists in the vocabulary.");
+        }
+
+        // A shipped term of the same kind (including a seeded Mood term) is
+        // already the identity for this label; creating a second one would
+        // only make the lookup ambiguous.
+        var catalogForCheck = new PersonalGenreCatalog(existing);
+        if (catalogForCheck.LookupLabel(proposal.RawValue).Candidates
+                .Any(item => item.Kind == kind))
+        {
+            throw new ArgumentException(
+                $"That label already exists in the vocabulary as a {kind}. Use Map to existing or Both instead.");
         }
 
         var key = GenreTagAliasNormalizer.ToLookupKey(proposal.RawValue);
@@ -504,7 +658,7 @@ public sealed class PersonalGenreService
         var catalog = new PersonalGenreCatalog(
             await _store.GetCustomTaxaAsync(cancellationToken, scope), settings.TermEdits);
         if (!catalog.TryGetById(targetTaxonId, out var target)
-            || target.Kind is not (PersonalGenreTaxonKind.Genre or PersonalGenreTaxonKind.Style))
+            || target.Kind is not (PersonalGenreTaxonKind.Genre or PersonalGenreTaxonKind.Style or PersonalGenreTaxonKind.Mood))
         {
             return false;
         }
@@ -525,6 +679,106 @@ public sealed class PersonalGenreService
         await _store.SaveSettingsAsync(
             settings with { Consolidations = consolidations },
             cancellationToken, scope, expectedRevision, isInternalSave: true);
+        if (!await _store.SetCompositeProposalStatusAsync(signature, "accepted", cancellationToken, scope))
+        {
+            return false;
+        }
+
+        _beforeCommitFailure?.Invoke();
+        await scope.CommitAsync(cancellationToken);
+        await RefreshNormalizationAsync(cancellationToken);
+        return true;
+    }
+
+    /// <summary>
+    /// Records a Both decision for an observed term that is a Style and a
+    /// Mood: one explicit rule decision to the Style identity and one to the
+    /// Mood identity. When only one identity exists the missing one is added
+    /// as a custom term first, so Both always means exactly those two writes.
+    /// </summary>
+    public async Task<bool> AddUnknownAsBothAsync(
+        string signature,
+        string? expectedRevision = null,
+        CancellationToken cancellationToken = default)
+    {
+        await using var scope = await _store.BeginWriteScopeAsync(cancellationToken);
+        if (expectedRevision is not null)
+        {
+            var currentRevision = await _store.GetSettingsRevisionAsync(cancellationToken, scope);
+            if (!string.Equals(currentRevision, expectedRevision, StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException(
+                    "Personal Genre settings changed in another tab or host. Reload before saving.");
+            }
+        }
+
+        var proposal = (await _store.GetCompositeProposalsAsync("pending", cancellationToken, scope))
+            .SingleOrDefault(item => string.Equals(item.Signature, signature, StringComparison.Ordinal)
+                && string.Equals(item.Kind, PersonalGenreCompositeProposal.UnknownKind, StringComparison.Ordinal));
+        if (proposal is null)
+        {
+            return false;
+        }
+
+        var settings = await _store.GetSettingsAsync(cancellationToken, scope);
+        var custom = await _store.GetCustomTaxaAsync(cancellationToken, scope);
+        var catalog = new PersonalGenreCatalog(custom, settings.TermEdits);
+        var candidates = catalog.LookupLabel(proposal.RawValue).Candidates;
+        var styleTarget = candidates.FirstOrDefault(item => item.Kind == PersonalGenreTaxonKind.Style);
+        var moodTarget = candidates.FirstOrDefault(item => item.Kind == PersonalGenreTaxonKind.Mood);
+
+        PersonalGenreTaxon EnsureTarget(PersonalGenreTaxon? existing, PersonalGenreTaxonKind kind, string idSuffix)
+        {
+            if (existing is not null)
+            {
+                return existing;
+            }
+
+            var key = GenreTagAliasNormalizer.ToLookupKey(proposal.RawValue);
+            var id = "custom-" + (string.IsNullOrWhiteSpace(key) ? "term" : key) + idSuffix;
+            var suffix = 2;
+            while (catalog.TryGetById(id, out _)
+                || custom.Any(item => string.Equals(item.Id, id, StringComparison.OrdinalIgnoreCase)))
+            {
+                id = "custom-" + key + idSuffix + "-" + suffix++;
+            }
+
+            return new PersonalGenreTaxon(id, proposal.RawValue, kind,
+                Aliases: (proposal.SourceValues ?? []).ToArray());
+        }
+
+        styleTarget = EnsureTarget(styleTarget, PersonalGenreTaxonKind.Style, "-style");
+        moodTarget = EnsureTarget(moodTarget, PersonalGenreTaxonKind.Mood, "-mood");
+        if (catalog.TryGetById(styleTarget.Id, out _) is false
+            && custom.All(item => !string.Equals(item.Id, styleTarget.Id, StringComparison.OrdinalIgnoreCase)))
+        {
+            await _store.UpsertCustomTaxonAsync(styleTarget, cancellationToken, scope);
+        }
+
+        if (catalog.TryGetById(moodTarget.Id, out _) is false
+            && custom.All(item => !string.Equals(item.Id, moodTarget.Id, StringComparison.OrdinalIgnoreCase)))
+        {
+            await _store.UpsertCustomTaxonAsync(moodTarget, cancellationToken, scope);
+        }
+
+        var sources = (proposal.SourceValues ?? [proposal.RawValue])
+            .Concat([proposal.RawValue])
+            .Select(value => value?.Trim())
+            .Where(value => !string.IsNullOrWhiteSpace(value))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+        foreach (var source in sources)
+        {
+            foreach (var targetId in new[] { styleTarget.Id, moodTarget.Id })
+            {
+                await _store.UpsertDecisionAsync(
+                    new PersonalGenreDecision(
+                        0, source!, targetId, InputField: null, Priority: 1000,
+                        Enabled: true, Action: PersonalGenreMappingAction.Map, Origin: "rule"),
+                    cancellationToken, scope);
+            }
+        }
+
         if (!await _store.SetCompositeProposalStatusAsync(signature, "accepted", cancellationToken, scope))
         {
             return false;
@@ -637,6 +891,11 @@ public sealed class PersonalGenreService
         {
             await _normalizationProvider.RefreshAsync(cancellationToken);
         }
+
+        // Every taxonomy-affecting save funnels through here after commit, so
+        // flagged entries settle immediately instead of lingering until the
+        // next AutoTag run records proposals again.
+        await ReconcilePendingProposalsAsync(cancellationToken);
     }
 
     private async Task<PersonalGenreCompositeProposal?> FindPendingUnknownAsync(
@@ -676,10 +935,7 @@ public sealed class PersonalGenreService
         CancellationToken cancellationToken = default)
     {
         var saved = await _store.UpsertCustomTaxonAsync(taxon, cancellationToken);
-        if (_normalizationProvider is not null)
-        {
-            await _normalizationProvider.RefreshAsync(cancellationToken);
-        }
+        await RefreshNormalizationAsync(cancellationToken);
         return saved;
     }
 
@@ -688,10 +944,7 @@ public sealed class PersonalGenreService
         CancellationToken cancellationToken = default)
     {
         await _store.DeleteCustomTaxonAsync(taxonId, cancellationToken);
-        if (_normalizationProvider is not null)
-        {
-            await _normalizationProvider.RefreshAsync(cancellationToken);
-        }
+        await RefreshNormalizationAsync(cancellationToken);
     }
 
     public Task<PersonalGenreSettings> GetSettingsAsync(CancellationToken cancellationToken = default)
@@ -1301,10 +1554,37 @@ public sealed class PersonalGenreService
         var decisions = await _store.GetDecisionsAsync(cancellationToken);
         var decisionKeys = decisions.Where(item => item.Enabled)
             .Select(item => GenreTagAliasNormalizer.ToLookupKey(item.SourceValue)).ToHashSet(StringComparer.Ordinal);
-        var normalizedPost = GenreNormalizationPreprocessor.Apply(postSnapshot, normalization, catalog, decisionKeys);
+        // Auto-Split runs first inside this stage: separator pieces are judged
+        // whole against the taxonomy/blocklist before normalization and
+        // classification, so even the first file with a new composite is split
+        // in its own run. Learning afterwards only records the rule.
+        var autoSplitPost = settings.AutoSplitKnownTags
+            ? GenreAutoSplitExpander.Expand(postSnapshot, catalog, normalization, ConfiguredSeparators(settings))
+            : null;
+        var autoSplitPre = settings.AutoSplitKnownTags && preSnapshot is not null
+            ? GenreAutoSplitExpander.Expand(preSnapshot, catalog, normalization, ConfiguredSeparators(settings))
+            : null;
+        var normalizedPost = GenreNormalizationPreprocessor.Apply(
+            autoSplitPost?.Snapshot ?? postSnapshot, normalization, catalog, decisionKeys);
+        if (autoSplitPost is { Removed.Count: > 0 })
+        {
+            normalizedPost = normalizedPost with
+            {
+                Removed = autoSplitPost.Removed.Concat(normalizedPost.Removed).ToArray()
+            };
+        }
+
         var normalizedPre = preSnapshot is null
             ? null
-            : GenreNormalizationPreprocessor.Apply(preSnapshot, normalization, catalog, decisionKeys);
+            : GenreNormalizationPreprocessor.Apply(
+                autoSplitPre?.Snapshot ?? preSnapshot, normalization, catalog, decisionKeys);
+        if (normalizedPre is not null && autoSplitPre is { Removed.Count: > 0 })
+        {
+            normalizedPre = normalizedPre with
+            {
+                Removed = autoSplitPre.Removed.Concat(normalizedPre.Removed).ToArray()
+            };
+        }
 
         var location = await ResolveArtistLocationAsync(trackId, locationPolicy, cancellationToken, filePath);
 
@@ -1398,11 +1678,30 @@ public sealed class PersonalGenreService
             // "seen" set. Occurrences count distinct observed spellings per snapshot,
             // so a duplicate raw value cannot inflate the count.
             var groups = new Dictionary<string, ObservationGroup>(StringComparer.Ordinal);
+            // Auto-Split candidates are tracked by lookup key alongside the groups
+            // above. They are evaluated only when the shared opt-in is on; the
+            // group/proposal flow below is unchanged either way.
+            var autoCandidates = new Dictionary<string, (string Raw, HashSet<string> Sources, HashSet<PersonalGenreTaxonKind> Fields)>(StringComparer.Ordinal);
+            // A saved decision for a Mood/Style overlap (including Both) ends
+            // the review: the value is no longer flagged on every run.
+            var savedDecisionKeys = (await _store.GetDecisionsAsync(cancellationToken))
+                .Where(item => item.Enabled)
+                .Select(item => GenreTagAliasNormalizer.ToLookupKey(item.SourceValue))
+                .Where(key => key.Length > 0)
+                .ToHashSet(StringComparer.Ordinal);
             foreach (var observation in snapshot.Observations
                          .Where(item => item.InputField is PersonalGenreTaxonKind.Genre
-                             or PersonalGenreTaxonKind.Style))
+                             or PersonalGenreTaxonKind.Style
+                             or PersonalGenreTaxonKind.Mood))
             {
-                var raw = (observation.OriginalValue ?? observation.RawValue ?? string.Empty).Trim();
+                // Mood observations arrive already tokenized per piece (a MOOD
+                // value written as "Love, Mellow" reads as two observations
+                // sharing that OriginalValue). Judge each piece, not the joined
+                // original, or resolved moods get flagged as one unknown term.
+                var raw = ((observation.InputField == PersonalGenreTaxonKind.Mood
+                        ? observation.RawValue
+                        : observation.OriginalValue ?? observation.RawValue)
+                    ?? string.Empty).Trim();
                 if (raw.Length == 0)
                 {
                     continue;
@@ -1420,6 +1719,39 @@ public sealed class PersonalGenreService
                         string.Equals(GenreTagAliasNormalizer.ToLookupKey(blocked), key, StringComparison.Ordinal));
                 var isCombinedCandidate = GenreCompositeDetector.TryDetect(
                     raw, catalog, normalization, out var split);
+                // A genuine Style+Mood overlap is only "recognized" when the
+                // user opted into writing both. In Review mode it is flagged
+                // like an unknown so the user can choose Style, Mood or Both;
+                // a saved decision for the term suppresses the flag.
+                var lookupCandidates = catalog.LookupLabel(raw).Candidates;
+                // Inspirational is resolved contextually by field evidence
+                // (see the resolver), so it is never flagged as an overlap.
+                var isMoodStyleOverlap = lookupCandidates.Any(item => item.Kind == PersonalGenreTaxonKind.Style)
+                    && lookupCandidates.Any(item => item.Kind == PersonalGenreTaxonKind.Mood
+                        && !string.Equals(item.Id, "mood-inspirational", StringComparison.OrdinalIgnoreCase));
+                if (isMoodStyleOverlap
+                    && !string.Equals(settings.EffectiveMoodStyleOverlapBehavior, PersonalGenreSettings.MoodStyleOverlapBoth, StringComparison.Ordinal)
+                    && !savedDecisionKeys.Contains(key))
+                {
+                    recognized = false;
+                }
+                if (!recognized)
+                {
+                    var candidateKey = GenreTagAliasNormalizer.ToLookupKey(raw);
+                    if (!autoCandidates.TryGetValue(candidateKey, out var candidate))
+                    {
+                        candidate = (raw, new HashSet<string>(StringComparer.OrdinalIgnoreCase), []);
+                        autoCandidates[candidateKey] = candidate;
+                    }
+
+                    candidate.Sources.Add(raw);
+                    candidate.Fields.Add(observation.InputField);
+                    if (isCombinedCandidate)
+                    {
+                        foreach (var source in split.SourceValues) candidate.Sources.Add(source);
+                    }
+                }
+
                 if (!recognized && !isCombinedCandidate)
                 {
                     var signature = PersonalGenreCompositeProposal.UnknownKind + ":" + key;
@@ -1434,6 +1766,26 @@ public sealed class PersonalGenreService
                 }
             }
 
+            var autoResults = new Dictionary<string, AutoSplitOutcome>(StringComparer.Ordinal);
+            if (settings.AutoSplitKnownTags)
+            {
+                foreach (var (candidateKey, candidate) in autoCandidates)
+                {
+                    try
+                    {
+                        autoResults[candidateKey] = await ApplyAutoSplitCandidateAsync(
+                            candidate.Raw, candidate.Sources, catalog, normalization,
+                            ConfiguredSeparators(settings), settings.PreserveUnmappedTags, cancellationToken);
+                    }
+                    catch (Exception ex) when (ex is not OperationCanceledException)
+                    {
+                        // Auto-split is learning bookkeeping, never a tag-run failure.
+                        _logger.LogWarning(ex, "Auto-split could not be recorded for '{Raw}'.", candidate.Raw);
+                    }
+                }
+            }
+
+            var upsertedSignatures = new HashSet<string>(StringComparer.Ordinal);
             foreach (var (signature, group) in groups)
             {
                 if (await IsSuppressedForObservationAsync(
@@ -1441,6 +1793,8 @@ public sealed class PersonalGenreService
                 {
                     continue;
                 }
+
+                upsertedSignatures.Add(signature);
 
                 onFinding?.Invoke(signature);
                 // One insert/update per snapshot, with the number of distinct raw
@@ -1455,12 +1809,288 @@ public sealed class PersonalGenreService
                     Kind: group.Kind),
                     cancellationToken);
             }
+
+            // A qualified composite that auto-split could not apply (for
+            // example a one-part outcome, which cannot be saved as a split
+            // rule) must still be flagged for a manual decision, even when
+            // Flag New tags is off and no group was collected for it above.
+            foreach (var (candidateKey, outcome) in autoResults)
+            {
+                if (outcome.Applied || !outcome.Qualified) continue;
+                if (groups.Values.Any(group =>
+                        string.Equals(GenreTagAliasNormalizer.ToLookupKey(group.RawValue), candidateKey, StringComparison.Ordinal)))
+                {
+                    continue;
+                }
+
+                var candidate = autoCandidates[candidateKey];
+                var signature = PersonalGenreCompositeProposal.UnknownKind + ":" + candidateKey;
+                if (await IsSuppressedForObservationAsync(signature, candidate.Raw, normalization, cancellationToken))
+                {
+                    continue;
+                }
+
+                onFinding?.Invoke(signature);
+                await _store.UpsertCompositeProposalAsync(new PersonalGenreCompositeProposal(
+                    signature,
+                    candidate.Raw,
+                    [],
+                    candidate.Sources.Count,
+                    candidate.Fields.Select(field => field.ToString()).ToArray(),
+                    SourceValues: candidate.Sources.ToArray(),
+                    Kind: PersonalGenreCompositeProposal.UnknownKind),
+                    cancellationToken);
+            }
+
+            // An applied auto-split closes the whole-value proposal. Known and
+            // blocked pieces are settled by the rule; each unknown piece is
+            // re-flagged as its own unknown proposal (the only remainder left
+            // in Needs your decision), preserved exactly as found.
+            foreach (var (candidateKey, outcome) in autoResults)
+            {
+                if (!outcome.Applied) continue;
+                foreach (var (signature, group) in groups)
+                {
+                    if (!upsertedSignatures.Contains(signature)
+                        || !string.Equals(
+                            GenreTagAliasNormalizer.ToLookupKey(group.RawValue), candidateKey, StringComparison.Ordinal))
+                    {
+                        continue;
+                    }
+
+                    foreach (var piece in outcome.UnknownPieces)
+                    {
+                        await _store.UpsertCompositeProposalAsync(
+                            AutoSplitRemainderProposal(piece, group.Fields.ToArray()),
+                            cancellationToken);
+                    }
+
+                    await _store.SetCompositeProposalOutcomeAsync(
+                        signature, "accepted", outcome.Decisions, cancellationToken);
+                }
+            }
+
+            // Anything recorded by earlier runs that the taxonomy has since
+            // learned settles now, instead of lingering in Flagged Tags.
+            await ReconcilePendingProposalsAsync(cancellationToken);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             // Proposal bookkeeping is optional and must never fail the tag run.
             _logger.LogWarning(ex, "Could not record genre composite proposals.");
         }
+    }
+
+    private sealed record AutoSplitOutcome(
+        bool Applied,
+        bool Qualified,
+        bool HasUnknownPieces,
+        IReadOnlyList<PersonalGenreComponentDecision> Decisions,
+        IReadOnlyList<string> UnknownPieces);
+
+    /// <summary>
+    /// Builds the written parts and the component decisions for one auto-split:
+    /// blocked pieces are omitted, known pieces contribute their canonical
+    /// name, and unknown pieces contribute their exact spelling only while
+    /// Preserve Unrecognizable Tags is on (they always stay flagged).
+    /// </summary>
+    private static (List<string> Parts, List<PersonalGenreComponentDecision> Decisions, List<string> UnknownPieces)
+        BuildAutoSplitParts(IReadOnlyList<PersonalGenreReviewComponent> pieces, bool preserveUnmappedTags)
+    {
+        var parts = new List<string>();
+        var decisions = new List<PersonalGenreComponentDecision>();
+        var unknownPieces = new List<string>();
+        foreach (var piece in pieces)
+        {
+            if (piece.Blocked)
+            {
+                decisions.Add(new PersonalGenreComponentDecision(piece.Raw, PersonalGenreComponentDecision.Block));
+            }
+            else if (piece.Resolved)
+            {
+                if (!parts.Contains(piece.Name!, StringComparer.OrdinalIgnoreCase))
+                {
+                    parts.Add(piece.Name!);
+                }
+
+                decisions.Add(new PersonalGenreComponentDecision(piece.Raw, PersonalGenreComponentDecision.UseIdentity));
+            }
+            else
+            {
+                unknownPieces.Add(piece.Raw);
+                decisions.Add(new PersonalGenreComponentDecision(piece.Raw, PersonalGenreComponentDecision.Preserve));
+                if (preserveUnmappedTags
+                    && !parts.Contains(piece.Raw, StringComparer.OrdinalIgnoreCase))
+                {
+                    parts.Add(piece.Raw);
+                }
+            }
+        }
+
+        return (parts, decisions, unknownPieces);
+    }
+
+    private static PersonalGenreCompositeProposal AutoSplitRemainderProposal(
+        string pieceRaw,
+        IReadOnlyList<string>? fields)
+        => new(
+            PersonalGenreCompositeProposal.UnknownKind + ":" + GenreTagAliasNormalizer.ToLookupKey(pieceRaw),
+            pieceRaw,
+            [],
+            Occurrences: 1,
+            Fields: fields,
+            SourceValues: [pieceRaw],
+            Kind: PersonalGenreCompositeProposal.UnknownKind,
+            ComponentDecisions: [new PersonalGenreComponentDecision(pieceRaw, PersonalGenreComponentDecision.Preserve)]);
+
+    /// <summary>
+    /// Records one auto-split as an ordinary Genre Normalization split rule.
+    /// Existing user preferences always win: a source with any saved rule
+    /// (enabled or disabled), an enabled consolidation, or a keep-combined
+    /// preference is left exactly as it is. The blocklist is only read here;
+    /// blocked pieces are omitted from the parts and never written back.
+    /// </summary>
+    private async Task<AutoSplitOutcome> ApplyAutoSplitCandidateAsync(
+        string raw,
+        IReadOnlyCollection<string> sources,
+        PersonalGenreCatalog catalog,
+        GenreNormalizationSnapshot normalization,
+        IReadOnlyList<char> separators,
+        bool preserveUnmappedTags,
+        CancellationToken cancellationToken)
+    {
+        if (!GenreCompositeDetector.TryAutoSplitKnownTags(
+                raw, catalog, normalization, separators, out var pieces))
+        {
+            return new AutoSplitOutcome(false, false, false, [], []);
+        }
+
+        var (parts, decisions, unknownPieces) = BuildAutoSplitParts(pieces, preserveUnmappedTags);
+        var hasUnknownPieces = unknownPieces.Count > 0;
+        // Split rules require at least two parts (the settings API enforces it
+        // for every saved rule). A single-part outcome stays flagged for a
+        // manual decision instead of creating a rule that could not be saved.
+        if (parts.Count < 2)
+        {
+            return new AutoSplitOutcome(false, true, hasUnknownPieces, decisions, unknownPieces);
+        }
+
+        var sourceValues = sources
+            .Concat([raw])
+            .Where(value => !string.IsNullOrWhiteSpace(value))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+        var sourceKeys = sourceValues
+            .Select(GenreTagAliasNormalizer.ToLookupKey)
+            .ToHashSet(StringComparer.Ordinal);
+
+        // Skip-checks and the write itself use the settings as stored right now,
+        // so a rule another host saved in the meantime always wins.
+        await using var scope = await _store.BeginWriteScopeAsync(cancellationToken);
+        var settings = await _store.GetSettingsAsync(cancellationToken, scope);
+        if ((settings.SplitRules ?? []).Any(rule =>
+                sourceKeys.Contains(GenreTagAliasNormalizer.ToLookupKey(rule.SourceValue)))
+            || (settings.Consolidations ?? []).Any(rule =>
+                rule.Enabled && sourceKeys.Contains(GenreTagAliasNormalizer.ToLookupKey(rule.SourceValue)))
+            || GenreTagAliasNormalizer.IsKeptCombined(raw, normalization.AliasMap))
+        {
+            return new AutoSplitOutcome(false, true, hasUnknownPieces, decisions, unknownPieces);
+        }
+
+        var splitRules = (settings.SplitRules ?? []).ToList();
+        splitRules.AddRange(sourceValues.Select(source =>
+            new PersonalGenreSplitRule(source, parts.ToArray(), Enabled: true)));
+        var revision = await _store.GetSettingsRevisionAsync(cancellationToken, scope);
+        await _store.SaveSettingsAsync(
+            settings with { SplitRules = splitRules },
+            cancellationToken, scope, revision, isInternalSave: true);
+        await scope.CommitAsync(cancellationToken);
+        await RefreshNormalizationAsync(cancellationToken);
+        return new AutoSplitOutcome(true, true, hasUnknownPieces, decisions, unknownPieces);
+    }
+
+    /// <summary>
+    /// Applies Auto-Split to one pending proposal (the save-time analysis the
+    /// UI animates tag by tag). Known pieces are applied and blocked pieces
+    /// omitted via a new Genre Normalization split rule; unknown pieces are
+    /// preserved exactly as found (when that preference is on) and re-flagged
+    /// as their own unknown proposals, while the whole composite is closed.
+    /// Existing user preferences for the source always win.
+    /// </summary>
+    public async Task<PersonalGenreAutoSplitOutcome> ApplyAutoSplitProposalAsync(
+        string signature,
+        CancellationToken cancellationToken = default)
+    {
+        var noChange = new PersonalGenreAutoSplitOutcome(false, false, [], []);
+        var proposal = (await _store.GetCompositeProposalsAsync("pending", cancellationToken))
+            .SingleOrDefault(item => string.Equals(item.Signature, signature, StringComparison.Ordinal));
+        if (proposal is null)
+        {
+            return noChange;
+        }
+
+        await using var scope = await _store.BeginWriteScopeAsync(cancellationToken);
+        var settings = await _store.GetSettingsAsync(cancellationToken, scope);
+        if (!settings.AutoSplitKnownTags)
+        {
+            return noChange;
+        }
+
+        var catalog = new PersonalGenreCatalog(
+            await _store.GetCustomTaxaAsync(cancellationToken), settings.TermEdits);
+        var normalization = GenreNormalizationSnapshot.Create(settings, catalog);
+        if (!GenreCompositeDetector.TryAutoSplitKnownTags(
+                proposal.RawValue, catalog, normalization, ConfiguredSeparators(settings), out var pieces))
+        {
+            return noChange;
+        }
+
+        var (parts, decisions, unknownPieces) = BuildAutoSplitParts(pieces, settings.PreserveUnmappedTags);
+        if (parts.Count < 2)
+        {
+            return new PersonalGenreAutoSplitOutcome(false, unknownPieces.Count > 0, unknownPieces, []);
+        }
+
+        var sourceValues = (proposal.SourceValues ?? [proposal.RawValue])
+            .Concat([proposal.RawValue])
+            .Where(value => !string.IsNullOrWhiteSpace(value))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+        var sourceKeys = sourceValues
+            .Select(GenreTagAliasNormalizer.ToLookupKey)
+            .ToHashSet(StringComparer.Ordinal);
+        if ((settings.SplitRules ?? []).Any(rule =>
+                sourceKeys.Contains(GenreTagAliasNormalizer.ToLookupKey(rule.SourceValue)))
+            || (settings.Consolidations ?? []).Any(rule =>
+                rule.Enabled && sourceKeys.Contains(GenreTagAliasNormalizer.ToLookupKey(rule.SourceValue)))
+            || GenreTagAliasNormalizer.IsKeptCombined(proposal.RawValue, normalization.AliasMap))
+        {
+            return new PersonalGenreAutoSplitOutcome(false, unknownPieces.Count > 0, unknownPieces, []);
+        }
+
+        var splitRules = (settings.SplitRules ?? []).ToList();
+        splitRules.AddRange(sourceValues.Select(source =>
+            new PersonalGenreSplitRule(source, parts.ToArray(), Enabled: true)));
+        var revision = await _store.GetSettingsRevisionAsync(cancellationToken, scope);
+        await _store.SaveSettingsAsync(
+            settings with { SplitRules = splitRules },
+            cancellationToken, scope, revision, isInternalSave: true);
+        foreach (var piece in unknownPieces)
+        {
+            await _store.UpsertCompositeProposalAsync(
+                AutoSplitRemainderProposal(piece, proposal.Fields),
+                cancellationToken, scope);
+        }
+
+        if (!await _store.SetCompositeProposalOutcomeAsync(
+                signature, "accepted", decisions, cancellationToken, scope))
+        {
+            return noChange;
+        }
+
+        await scope.CommitAsync(cancellationToken);
+        await RefreshNormalizationAsync(cancellationToken);
+        return new PersonalGenreAutoSplitOutcome(true, unknownPieces.Count > 0, unknownPieces, parts);
     }
 
     private async Task<GenreIntelligenceFileResolution> ResolveAndStoreAsync(

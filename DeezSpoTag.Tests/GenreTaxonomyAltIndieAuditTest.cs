@@ -105,7 +105,7 @@ public sealed class GenreTaxonomyAltIndieAuditTest
             Assert.Equal(target, matched.Id);
         }
 
-        Assert.Equal(1337, Catalog.Aliases.Count);
+        Assert.Equal(1345, Catalog.Aliases.Count);
         Assert.Equal("R&B/Swing", Assert.Single(Catalog.Terms, t => t.Id == "rnb-swing").Name);
         // The user's HipHop preference is a per-user final-name edit, not a
         // shipped catalog name; the shipped spelling stays as captured.

@@ -271,6 +271,17 @@ public sealed class AutoTagConsistencyLifecycleTest
             Assert.Equal(before.Artwork, afterReopen.Artwork);
 
             var catalogCallsAtReopen = reopenHandler.Requests;
+            // Re-open eligibility for the repeat run: with every selected field
+            // populated and overwrite disabled, providers correctly skip with
+            // no_eligible_tags whether Genre Intelligence is enabled or not.
+            // Clearing GENRE makes the provider chain eligible again, which is
+            // what proves the reopened service really re-runs recognition
+            // instead of serving a cached in-memory result.
+            using (var clearGenre = TagLib.File.Create(path))
+            {
+                clearGenre.Tag.Genres = [];
+                clearGenre.Save();
+            }
             var repeatRecognitionsBefore = RecognitionCount(scope.Root);
             var repeated = await RunJobAsync(reopened.Service, scope.Root, config, shazamOptions);
             Assert.True(RecognitionCount(scope.Root) > repeatRecognitionsBefore,

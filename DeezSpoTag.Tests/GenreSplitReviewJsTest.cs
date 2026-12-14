@@ -80,6 +80,8 @@ public sealed class GenreSplitReviewJsTest
             const separatorHost = element('pgSplitSeparators');
             element('pgTaxonomyBody', '');
             element('pgTaxonDetails');
+            element('pgAutoSplitKnownTags');
+            element('autotag-save');
             element('pgReviewEditorCancel');
             element('pgTaxonForm');
             element('pgTaxonId'); element('pgTaxonName'); element('pgTaxonKind');
@@ -342,6 +344,101 @@ public sealed class GenreSplitReviewJsTest
             assert.equal(soul.hidden, false);
             assert.equal(fusion.hidden, true);
             assert.match(count.textContent, /Showing 1 of 2/);
+            """);
+    }
+
+    [Fact]
+    public void BrowseNeedsRowShowsFieldKindWithoutUnknownBadge_AndEditRowIsUnchanged()
+    {
+        Run("""
+            state.compositeProposals = [{ signature: 'unknown:heartbreak', rawValue: 'Heartbreak',
+                kind: 'unknown', occurrences: 1, fields: ['Style'], parts: [], sourceValues: ['Heartbreak'] }];
+            editing = false;
+            renderCompositeReview();
+            let html = byId('pgCompositeReviewBody').innerHTML;
+            assert.match(html, /genre-intelligence-badge-kind">Style<\/span>/);
+            assert.doesNotMatch(html, />Unknown<\/span>/);
+            assert.doesNotMatch(html, /seen 1 time · Style/);
+            assert.match(html, /seen 1 time<\/span>/);
+            editing = true;
+            renderCompositeReview();
+            html = byId('pgCompositeReviewBody').innerHTML;
+            assert.match(html, />Unknown<\/span>/);
+            assert.match(html, /seen 1 time · Style/);
+            """);
+    }
+
+    [Fact]
+    public void AutoSplitRemainderRowHasNoIgnoreButOrdinaryUnknownDoes()
+    {
+        Run("""
+            state.compositeProposals = [
+                { signature: 'unknown:african-dancehall', rawValue: 'African Dancehall', kind: 'unknown',
+                    occurrences: 1, fields: ['Genre'], parts: [], sourceValues: ['African Dancehall'],
+                    componentDecisions: [{ raw: 'African Dancehall', action: 'preserve' }] },
+                { signature: 'unknown:heartbreak', rawValue: 'Heartbreak', kind: 'unknown',
+                    occurrences: 1, fields: ['Style'], parts: [] }
+            ];
+            editing = true;
+            renderCompositeReview();
+            const html = byId('pgCompositeReviewBody').innerHTML;
+            assert.match(html, /Add as Genre/);
+            assert.match(html, /Map to existing/);
+            assert.equal((html.match(/data-pg-proposal-action="ignore"/g) || []).length, 1,
+                'only the ordinary unknown keeps Ignore');
+            """);
+    }
+
+    [Fact]
+    public void TopSavePersistsStagedAutoSplitThenAnalyzesEachFlaggedTagInOrder()
+    {
+        Run("""
+            (async () => {
+            state.compositeProposals = [{ signature: 'unknown:heartbreak', rawValue: 'Heartbreak',
+                kind: 'unknown', occurrences: 1, fields: ['Style'], parts: [] }];
+            renderCompositeReview();
+            const makeRow = (signature, label) => ({
+                classList: { add() {}, remove() {} },
+                scrollIntoView() {},
+                querySelector: selector => selector === '.gi-term-name'
+                    ? { textContent: label }
+                    : selector === '[data-pg-split-signature]' ? null
+                    : { dataset: { pgProposalSignature: signature } }
+            });
+            document.querySelectorAll = () => [makeRow('unknown:heartbreak', 'Heartbreak')];
+            globalThis.saveSettings = async payload => { calls.push({ url: '/settings', body: payload }); return { revision: 'r2', autoSplitKnownTags: true }; };
+            globalThis.renderSettings = () => {};
+            const box = byId('pgAutoSplitKnownTags');
+            box.checked = true;
+            await byId('autotag-save').listeners.click[0]();
+            assert.ok(calls.some(call => call.url === '/settings' && call.body.autoSplitKnownTags === true),
+                'top Save Preferences persists the staged checkbox');
+            assert.ok(calls.some(call => call.url.includes('/composite-proposals/auto-split')
+                && call.body.signature === 'unknown:heartbreak'), 'each flagged tag is analyzed');
+            assert.ok(calls.filter(call => call.url.endsWith('/settings')).length >= 2,
+                'settings are re-read after each tag so Genre Normalization updates immediately');
+            assert.equal(messages[messages.length - 1].message, 'Auto-Split analysis complete.');
+            })().catch(error => { console.error(error); process.exitCode = 1; });
+            """);
+    }
+
+    [Fact]
+    public void BlockedComponentCountsAsDecidedBlockedOutcome()
+    {
+        Run("""
+            state.compositeProposals = [{
+                signature: 'unknown:blocked-mix', rawValue: 'World/Soul', kind: 'unknown',
+                occurrences: 1, fields: ['Genre'], parts: [], splitSuggested: true,
+                components: [
+                    { raw: 'World', taxonId: null, name: null, kind: null, matchedBy: '', atomic: false, resolved: false, blocked: true },
+                    component('Soul', 'soul', 'Soul', 'Genre')
+                ]}];
+            renderCompositeReview();
+            const html = byId('pgCompositeReviewBody').innerHTML;
+            assert.match(html, /2 of 2 components decided/);
+            assert.match(html, /Blocked components/);
+            assert.match(html, />World<\/span>/);
+            assert.doesNotMatch(html, /disabled="disabled"/);
             """);
     }
 

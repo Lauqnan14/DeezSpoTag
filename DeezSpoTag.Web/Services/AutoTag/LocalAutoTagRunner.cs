@@ -232,6 +232,7 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
     private const string RatingTag = "rating";
     private const string RatingRawTag = "RATING";
     internal const string LanguageTag = "language";
+    internal const string MoodTag = "mood";
     internal const string LanguageRawTag = "LANGUAGE";
     internal const string ArtistCountryTag = "artistCountry";
     internal const string ArtistCityTag = "artistCity";

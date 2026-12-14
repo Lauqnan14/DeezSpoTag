@@ -76,6 +76,8 @@ internal static class GenreCleanupPreviewBuilder
             options.SpellingConventions);
         var afterGenres = PlanOrEmpty(plan, PersonalGenreTaxonKind.Genre);
         var afterStyles = PlanOrEmpty(plan, PersonalGenreTaxonKind.Style);
+        var beforeMoods = ValuesOf(beforeObservations, PersonalGenreTaxonKind.Mood);
+        var afterMoods = PlanOrEmpty(plan, PersonalGenreTaxonKind.Mood);
 
         return new GenreCleanupPreview(
             beforeGenres,
@@ -96,7 +98,11 @@ internal static class GenreCleanupPreviewBuilder
                 .Select(item => $"{item.OriginalValue} ({item.OriginalField})")
                 .ToList(),
             ResearchedGenreCatalog.Current.Version,
-            decisions.Any(item => item.Action != GenreCleanupAction.Keep));
+            decisions.Any(item => item.Action != GenreCleanupAction.Keep))
+        {
+            BeforeMoods = beforeMoods,
+            AfterMoods = afterMoods
+        };
     }
 
     private static List<string> PlanOrEmpty(

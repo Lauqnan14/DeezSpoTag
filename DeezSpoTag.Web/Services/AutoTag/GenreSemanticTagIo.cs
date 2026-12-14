@@ -80,6 +80,17 @@ internal static class GenreSemanticTagIo
                 extension, normalizationEnabled, atomic, keepDuplicateValues));
         }
 
+        // Mood lives in TMOO on ID3 and MOOD elsewhere. An MP3 may also carry
+        // a TXXX MOOD from older writers, so both spellings are read and the
+        // per-field de-duplication in ReadObservations collapses repeats.
+        var moodValues = extension.Equals(".mp3", StringComparison.OrdinalIgnoreCase)
+            ? LocalAutoTagRunner.ReadRawTagValues(file, extension, "TMOO")
+                .Concat(LocalAutoTagRunner.ReadRawTagValues(file, extension, "MOOD"))
+            : LocalAutoTagRunner.ReadRawTagValues(file, extension, "MOOD");
+        observations.AddRange(ReadObservations(
+            PersonalGenreTaxonKind.Mood, "MOOD", moodValues,
+            extension, normalizationEnabled, atomic, keepDuplicateValues));
+
         observations.AddRange(ReadObservations(
             PersonalGenreTaxonKind.Context, "CONTEXT", LocalAutoTagRunner.ReadRawTagValues(file, extension, "CONTEXT"),
             extension, normalizationEnabled, atomic, keepDuplicateValues));
@@ -240,6 +251,7 @@ internal static class GenreSemanticTagIo
         AddValues(context, PersonalGenreTaxonKind.Style, resolution.Styles);
         // Legacy Substyle lists are the same musical dimension as Style.
         AddValues(context, PersonalGenreTaxonKind.Style, resolution.Substyles);
+        AddValues(context, PersonalGenreTaxonKind.Mood, resolution.Moods);
         AddValues(context, PersonalGenreTaxonKind.Context, resolution.Contexts);
         AddValues(context, PersonalGenreTaxonKind.Scene, resolution.Scenes);
         AddValues(context, PersonalGenreTaxonKind.Language, resolution.Languages);
@@ -449,6 +461,7 @@ internal static class GenreSemanticTagIo
                  {
                      PersonalGenreTaxonKind.Genre,
                      PersonalGenreTaxonKind.Style,
+                     PersonalGenreTaxonKind.Mood,
                      PersonalGenreTaxonKind.Context,
                      PersonalGenreTaxonKind.Scene,
                      PersonalGenreTaxonKind.Language
@@ -574,6 +587,9 @@ internal static class GenreSemanticTagIo
             PersonalGenreTaxonKind.Genre => selectedTags is null || selectedTags.Contains(GenreTag),
             PersonalGenreTaxonKind.Style => selectedTags is null || selectedTags.Contains(StyleTag),
             PersonalGenreTaxonKind.Language => selectedTags is null || selectedTags.Contains(LanguageTag),
+            PersonalGenreTaxonKind.Mood => options.WriteMood
+                || selectedTags is null
+                || selectedTags.Contains("mood"),
             // Substyle is not a write dimension. Style / Sub-genre is Style.
             PersonalGenreTaxonKind.Substyle => false,
             PersonalGenreTaxonKind.Context => options.WriteContext,

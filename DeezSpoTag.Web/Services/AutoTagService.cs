@@ -117,6 +117,8 @@ internal static class AutoTagLiterals
     internal const string EnhancementFeatureManualEnrichment = "manual-enrichment";
     internal const string ManualReleasePreferenceKey = "manualReleasePreference";
     internal const string ManualDestinationFolderIdKey = "manualDestinationFolderId";
+    internal const string DestinationFolderIdKey = "destinationFolderId";
+    internal const string DestinationFolderScopesKey = "destinationFolderScopes";
     internal const string ManualForceFingerprintKey = "manualForceFingerprint";
     internal const string EnhancementForceFingerprintKey = "enhancementForceFingerprint";
     internal const string EnhancementUntrustedTargetsKey = "enhancementUntrustedTargets";
@@ -141,6 +143,14 @@ public abstract class AutoTagRunState
     public string RunIntent { get; set; } = AutoTagLiterals.RunIntentDefault;
     public string? ProfileId { get; set; }
     public string? ProfileName { get; set; }
+
+    /// <summary>
+    /// Library destination folder this run's files belong to, captured from the start
+    /// options/config before stage filtering. Review records persist it so a flagged
+    /// file can later be returned to enrichment for the correct destination and profile.
+    /// </summary>
+    public long? DestinationFolderId { get; set; }
+    public string? ManualReleasePreference { get; set; }
     public string? EnhancementFeature { get; set; }
     public List<string> SelectedEnhancementFeatures { get; set; } = new();
     public string? FolderUniformityRunMode { get; set; }
@@ -319,6 +329,10 @@ public class TaggingStatus
     public string? ReviewReason { get; set; }
     public string? ReviewDestinationPath { get; set; }
     public string? ReviewReportPath { get; set; }
+
+    /// <summary>Review-store row created when this status was routed to the review folder.</summary>
+    public string? ReviewItemId { get; set; }
+    public long? DestinationFolderId { get; set; }
     public string? SourceTitle { get; set; }
     public string? SourceArtist { get; set; }
     public long? LyricsTrackId { get; set; }
@@ -329,6 +343,7 @@ public class TaggingStatus
     public double? SourceDurationSeconds { get; set; }
     public string? CandidateTitle { get; set; }
     public string? CandidateArtist { get; set; }
+    public string? CandidateAlbum { get; set; }
     public string? CandidateIsrc { get; set; }
     public double? CandidateDurationSeconds { get; set; }
 }

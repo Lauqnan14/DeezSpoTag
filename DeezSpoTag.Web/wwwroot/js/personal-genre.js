@@ -32,6 +32,9 @@
         reviewEditor: null,
         // Which already-saved normalization rule is being edited inline.
         savedRuleEdit: null,
+        // Normalized Tags starts collapsed in browse mode; edit mode and
+        // active search/filters always expand it (see the renderer).
+        normalizedTagsExpanded: false,
         // Table state is owned by the table so loading, empty, filtered-empty and
         // error are all real states of the vocabulary surface rather than a single
         // message above it.
@@ -144,10 +147,10 @@
             const target = action === 'map'
                 ? (trigger.parentElement?.querySelector?.('[data-pg-proposal-target]')?.value || '')
                 : '';
-            const allowed = ['accept', 'keep', 'ignore', 'add-genre', 'add-style', 'map', 'block'];
+            const allowed = ['accept', 'keep', 'ignore', 'add-genre', 'add-style', 'add-mood', 'add-both', 'map', 'block'];
             if (!allowed.includes(action) || !signature) return;
             if (action === 'map' && !target) {
-                setStatus('Choose an existing Genre or Style to map this term to.', 'error');
+                setStatus('Choose an existing Genre, Style or Mood to map this term to.', 'error');
                 return;
             }
             try {
@@ -171,6 +174,8 @@
                     ignore: 'Review item ignored.',
                     'add-genre': 'Added as a Genre.',
                     'add-style': 'Added as a Style.',
+                    'add-mood': 'Added as a Mood.',
+                    'add-both': 'Saved as both a Style and a Mood.',
                     map: 'Mapped to an existing term.',
                     block: 'Term added to the blocklist.'
                 };
@@ -192,10 +197,13 @@
         const separators = [...(byId('pgSplitSeparators')?.querySelectorAll?.(
             '[data-pg-split-sep]:checked') || [])].map(input => input.dataset.pgSplitSep);
         const savedSeparators = state.settings?.compositeSeparators || ['/', '\\', '&'];
+        const overlap = byId('pgMoodStyleOverlap')?.value;
+        const savedOverlap = state.settings?.moodStyleOverlapBehavior === 'both' ? 'both' : 'review';
         return {
             ...(blocked !== undefined && blocked !== savedBlockList.join('\n')
                 ? { genreTagBlockList: collectBlockList() } : {}),
             ...(separators.join('') !== savedSeparators.join('') ? { compositeSeparators: separators } : {}),
+            ...(overlap && overlap !== savedOverlap ? { moodStyleOverlapBehavior: overlap } : {}),
             advancedCompositeNormalization: byId('pgAdvancedCompositeNormalization')?.checked === true,
         };
     }
@@ -273,6 +281,12 @@
         const settings = state.settings || {};
         if (byId('pgAdvancedCompositeNormalization')) {
             byId('pgAdvancedCompositeNormalization').checked = settings.advancedCompositeNormalization === true;
+        }
+        if (byId('pgAutoSplitKnownTags')) {
+            byId('pgAutoSplitKnownTags').checked = settings.autoSplitKnownTags === true;
+        }
+        if (byId('pgMoodStyleOverlap')) {
+            byId('pgMoodStyleOverlap').value = settings.moodStyleOverlapBehavior === 'both' ? 'both' : 'review';
         }
         if (!preserveDrafts) {
             state.termEdits = Array.isArray(settings.termEdits) ? settings.termEdits : [];
@@ -445,7 +459,7 @@
         state.savedRuleEdit = null;
         await reloadTaxonomy();
         await loadCompositeProposals();
-        setStatus('Saved normalization preference updated.', 'success');
+        setStatus('Normalized Tags preference updated.', 'success');
     }
 
     function renderSavedNormalizationPreferences() {
@@ -493,7 +507,17 @@
         if (!filtered.length) return '';
         const editing = byId('personalGenrePage')?.classList.contains('pg-editing') === true;
         const columns = editing ? 9 : 6;
-        return '<tr class="gi-review-heading"><td colspan="' + columns + '">Saved normalization preferences</td></tr>' +
+        // Collapsed by default in browse mode. Edit mode always expands it,
+        // and any active search/filter that matches (filtered is non-empty
+        // here) expands it too so results are never hidden.
+        const filtersActive = query.length > 0 || kind.length > 0 || origin.length > 0
+            || !!state.country || !['global', 'all'].includes(state.region || 'global');
+        const normalizedExpanded = editing || filtersActive || state.normalizedTagsExpanded === true;
+        const normalizedHeading = editing
+            ? '<div class="download-section gi-normalized-tags-details"><span class="download-section-title mb-0">Normalized Tags</span></div>'
+            : '<details class="download-section gi-normalized-tags-details"' + (normalizedExpanded ? ' open' : '') + '>' +
+                '<summary class="download-section-title mb-0">Normalized Tags</summary></details>';
+        return '<tr class="gi-review-heading gi-normalized-heading"><td colspan="' + columns + '">' + normalizedHeading + '</td></tr>' +
             filtered.map(item => {
                 const id = escapeAttribute(savedRuleId(item));
                 const actions = editing
@@ -508,12 +532,28 @@
                     && state.savedRuleEdit.kind === item.kind && state.savedRuleEdit.index === item.index
                     ? savedRuleEditRow(item, columns)
                     : '';
-                return '<tr class="gi-review-row" data-pg-saved-row="' + id + '">' +
-                    '<td class="genre-intelligence-edit-only"></td><td colspan="5">' +
-                    '<span class="pg-token-chip">' + escapeHtml(item.sourceValue) + '</span> &rarr; ' +
+                // Column discipline: Original name holds only the names written
+                // to files (the rule's targets); the found composite/source
+                // name belongs in Aliases, exactly as on a taxonomy row.
+                const kindBadges = item.targets.map(value => {
+                    const taxon = (state.taxonomy || []).find(candidate =>
+                        candidate.id === value
+                        || [candidate.id, candidate.name].concat(candidate.aliases || [])
+                            .some(candidateValue => spellingKey(candidateValue) === spellingKey(value)));
+                    return taxon
+                        ? '<span class="genre-intelligence-badge genre-intelligence-badge-kind">' + escapeHtml(taxon.kind) + '</span>'
+                        : '';
+                }).filter(Boolean).join(' ') || '<span class="gi-dash">—</span>';
+                return '<tr class="gi-review-row' + (normalizedExpanded ? '' : ' gi-normalized-collapsed') + '" data-pg-saved-row="' + id + '">' +
+                    '<td class="genre-intelligence-edit-only"></td>' +
+                    '<td>' +
                     item.targets.map(value => '<span class="pg-token-chip">' + escapeHtml(value) + '</span>').join(' ') +
                     '<span class="gi-term-id">' + escapeHtml(item.operation) + ' · ' + (item.enabled ? 'Enabled' : 'Disabled') + '</span>' +
-                    '</td><td><span class="genre-intelligence-badge genre-intelligence-badge-custom">Custom</span></td>' +
+                    '</td><td>' + kindBadges + '</td>' +
+                    '<td><span class="gi-dash">—</span></td>' +
+                    '<td><span class="pg-token-chip">' + escapeHtml(item.sourceValue) + '</span></td>' +
+                    '<td><span class="gi-dash">—</span></td>' +
+                    '<td><span class="genre-intelligence-badge genre-intelligence-badge-custom">Custom</span></td>' +
                     '<td class="genre-intelligence-edit-only"><span class="gi-dash">—</span></td>' +
                     '<td class="genre-intelligence-edit-only">' + actions + '</td></tr>' + editRow;
             }).join('');
@@ -536,7 +576,7 @@
         const editing = byId('personalGenrePage')?.classList.contains('pg-editing') === true;
         const columns = editing ? 9 : 6;
         const heading = '<tr class="gi-review-heading"><td colspan="' + columns + '">' +
-            'Needs your decision <small>' + items.length + ' value' +
+            'Flagged Tags <small>' + items.length + ' value' +
             (items.length === 1 ? '' : 's') + ' observed · nothing applied yet</small></td></tr>';
         const rows = items.map(item => {
             if (editing && item.splitSuggested && typeof renderSplitReview === 'function') {
@@ -554,26 +594,44 @@
                     '<span class="pg-token-chip">' + escapeHtml(value) + '</span>').join('') + '</div>'
                 : '<span class="gi-dash">—</span>';
             const fields = (item.fields || []).map(field => escapeHtml(String(field))).join(', ') || 'Genre/Style';
+            // Browse puts the actual kind (the field the value was seen in) in
+            // the dedicated Kind column and carries no Unknown/Combined badge.
+            // The edit row below is unchanged: it keeps its status badge and
+            // the seen-count/field subline exactly as before.
+            const kindCell = editing
+                ? '<span class="genre-intelligence-badge genre-intelligence-badge-pending">' +
+                    (isUnknown ? 'Unknown' : 'Combined') + '</span>'
+                : (item.fields || []).length
+                    ? (item.fields || []).map(field =>
+                        '<span class="genre-intelligence-badge genre-intelligence-badge-kind">' + escapeHtml(String(field)) + '</span>').join(' ')
+                    : '<span class="gi-dash">—</span>';
+            const seenLine = 'seen ' + escapeHtml(String(item.occurrences || 1)) + ' time' +
+                ((item.occurrences || 1) === 1 ? '' : 's') + (editing ? ' · ' + fields : '');
             const base = escapeAttribute(item.signature) + '" data-pg-proposal-kind="' +
                 (isUnknown ? 'unknown' : 'combined');
             const button = (action, label, primary) =>
                 '<button class="action-btn action-btn-sm' + (primary ? ' gi-btn--primary' : '') +
                 '" type="button" data-pg-proposal-action="' + action +
                 '" data-pg-proposal-signature="' + base + '">' + label + '</button>';
+            // An auto-split remainder (an unknown piece left after its known
+            // pieces moved to Genre Normalization) can only be added as a
+            // Genre/Style, mapped to an existing term, or blocked — no Ignore.
+            const isAutoSplitRemainder = isUnknown
+                && (item.componentDecisions || []).some(decision => decision.action === 'preserve');
             const actions = isUnknown
                 ? button('add-genre', 'Add as Genre', true) + button('add-style', 'Add as Style') +
+                    button('add-mood', 'Add as Mood') + button('add-both', 'Add as Both') +
                     renderPicker({ key: 'proposal-target', optionKey: 'proposal-target',
-                        proposal: true, label: 'Genres and Styles' }) +
-                    button('map', 'Map to existing') + button('ignore', 'Ignore', false) + button('block', 'Block')
+                        proposal: true, label: 'Genres, Styles and Moods' }) +
+                    button('map', 'Map to existing') +
+                    (isAutoSplitRemainder ? '' : button('ignore', 'Ignore', false)) + button('block', 'Block')
                 : button('accept', 'Approve split', true) + button('keep', 'Keep combined') +
                     button('ignore', 'Ignore') + button('block', 'Block');
             return '<tr class="gi-review-row">' +
                 '<td class="genre-intelligence-edit-only"></td>' +
                 '<td><span class="gi-term-name">' + escapeHtml(item.rawValue) + '</span>' +
-                    '<span class="gi-term-id">seen ' + escapeHtml(String(item.occurrences || 1)) + ' time' +
-                    ((item.occurrences || 1) === 1 ? '' : 's') + ' · ' + fields + '</span></td>' +
-                '<td><span class="genre-intelligence-badge genre-intelligence-badge-pending">' +
-                    (isUnknown ? 'Unknown' : 'Combined') + '</span></td>' +
+                    '<span class="gi-term-id">' + seenLine + '</span></td>' +
+                '<td>' + kindCell + '</td>' +
                 '<td><div class="pg-token-chips">' + parts + '</div></td>' +
                 '<td>' + aliases + '</td>' +
                 '<td><span class="gi-dash">—</span></td>' +
@@ -582,7 +640,7 @@
                 '<td class="genre-intelligence-edit-only"><div class="genre-intelligence-row-actions">' +
                     actions + '</div></td></tr>';
         }).join('');
-        body.innerHTML = saved + heading + rows;
+        body.innerHTML = heading + rows + saved;
         if (typeof applySplitMapFilters === 'function') applySplitMapFilters();
     }
 
@@ -594,8 +652,11 @@
 
     function decisionForComponent(item, component, index) {
         const key = splitKey(item.signature, index, component.raw);
+        // A blocklisted component is decided as blocked by default, even when it
+        // also resolves in the taxonomy: the blocklist filters it at write time.
         return state.splitDecisions[key]
-            || (component.resolved ? { action: 'identity' } : null);
+            || (component.blocked ? { action: 'block' }
+                : (component.resolved ? { action: 'identity' } : null));
     }
 
     function setComponentDecision(item, component, index, decision) {
@@ -893,6 +954,16 @@
             applySplitMapFilters();
         });
 
+        // The Mood/Style overlap choice is shared settings, saved through the
+        // settings endpoint like the separators. Flagged overlaps depend on
+        // it, so the pending list is re-read after a change.
+        byId('pgMoodStyleOverlap')?.addEventListener('change', event => {
+            const behavior = event.target.value === 'both' ? 'both' : 'review';
+            void saveSettings({ moodStyleOverlapBehavior: behavior })
+                .then(() => loadCompositeProposals())
+                .catch(error => setStatus(error.message, 'error'));
+        });
+
         // A separator change changes which values are offered for review, so the
         // pending list must be re-read from the server after the choice is saved.
         (byId('pgSplitSeparators')?.querySelectorAll?.('[data-pg-split-sep]') || [])
@@ -904,6 +975,86 @@
                     .then(() => loadCompositeProposals())
                     .catch(error => setStatus(error.message, 'error'));
             }));
+
+        // The Auto-Split checkbox sits in the profile runtime row, whose other
+        // toggles save with Save Preferences — but this shared learning
+        // preference is stored by the settings endpoint, not the profile.
+        // Save it on the toggle itself so no button choice can lose it; on
+        // failure the checkbox reverts and the error is shown.
+        function reviewRowSignature(row) {
+            const split = row.querySelector?.('[data-pg-split-signature]');
+            if (split?.dataset?.pgSplitSignature) return split.dataset.pgSplitSignature;
+            const button = row.querySelector?.('[data-pg-proposal-signature]');
+            return button?.dataset?.pgProposalSignature || null;
+        }
+
+        // Walks every flagged tag in order: each row is highlighted while the
+        // server auto-splits that one tag, then settings and both lists are
+        // re-read after EACH tag, so a moved tag appears under Genre
+        // Normalization immediately and only unknown remainders stay flagged.
+        async function runAutoSplitAnalysis() {
+            const reducedMotion = typeof window !== 'undefined'
+                && window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches === true;
+            const pending = [...(state.compositeProposals || [])];
+            for (const item of pending) {
+                const signature = item.signature;
+                const label = item.rawValue || signature;
+                const row = document.querySelectorAll
+                    ? [...document.querySelectorAll('#pgCompositeReviewBody tr.gi-review-row, #pgCompositeReviewBody tr.gi-split-review-row')]
+                        .find(candidate => reviewRowSignature(candidate) === signature) || null
+                    : null;
+                row?.scrollIntoView?.({ block: 'center', behavior: reducedMotion ? 'auto' : 'smooth' });
+                row?.classList.add('pg-autosplit-analyzing');
+                setStatus('Analyzing ' + label + '…');
+                try {
+                    await requestJson(apiBase + '/composite-proposals/auto-split', {
+                        method: 'POST',
+                        body: JSON.stringify({ signature })
+                    });
+                } catch (error) {
+                    setStatus(error.message || ('Analysis failed for ' + label + '.'), 'error');
+                }
+                row?.classList.remove('pg-autosplit-analyzing');
+                state.settings = await requestJson(apiBase + '/settings');
+                renderSettings({ preserveDrafts: true });
+                await reloadTaxonomy();
+                await loadCompositeProposals();
+                if (!reducedMotion) await new Promise(resolve => setTimeout(resolve, 700));
+            }
+            setStatus('Auto-Split analysis complete.', 'success');
+        }
+
+        // Checking the box only stages the choice. The top Save Preferences
+        // button persists it (like the other profile runtime toggles); only
+        // then is Auto-Split enabled and the flagged tags analyzed.
+        byId('autotag-save')?.addEventListener('click', async () => {
+            const box = byId('pgAutoSplitKnownTags');
+            if (!box) return;
+            const enabled = box.checked === true;
+            const wasEnabled = state.settings?.autoSplitKnownTags === true;
+            if (enabled === wasEnabled) return;
+            try {
+                await saveSettings({ autoSplitKnownTags: enabled });
+            } catch (error) {
+                box.checked = wasEnabled;
+                setStatus(error.message || 'Auto-Split Known Tags could not be saved.', 'error');
+                return;
+            }
+            if (enabled) {
+                try {
+                    await runAutoSplitAnalysis();
+                } catch (error) {
+                    setStatus(error.message || 'Auto-Split analysis could not be completed.', 'error');
+                }
+            }
+        });
+
+        host?.addEventListener('toggle', event => {
+            const details = event.target.closest?.('.gi-normalized-tags-details');
+            if (!details || state.normalizedTagsExpanded === details.open) return;
+            state.normalizedTagsExpanded = details.open === true;
+            renderCompositeReview();
+        }, true);
 
         byId('pgReviewEditorCancel')?.addEventListener('click', () => {
             if (!state.reviewEditor) {
@@ -1883,9 +2034,10 @@
     function pickerOptions(key) {
         if (key === 'proposal-target') {
             return (state.taxonomy || []).filter(taxon =>
-                ['genre', 'style'].includes(String(taxon.kind).toLowerCase()))
+                ['genre', 'style', 'mood'].includes(String(taxon.kind).toLowerCase()))
                 .map(taxon => ({ value: taxon.id, label: taxon.name || taxon.id,
-                    kind: String(taxon.kind).toLowerCase() === 'genre' ? 'Genre' : 'Style' }))
+                    kind: String(taxon.kind).toLowerCase() === 'genre' ? 'Genre'
+                        : String(taxon.kind).toLowerCase() === 'mood' ? 'Mood' : 'Style' }))
                 .sort((left, right) => left.label.localeCompare(right.label));
         }
         const options = state.options || {};
@@ -2158,7 +2310,7 @@
         const contextModifier = kind === 'context' ? ' genre-intelligence-badge-context' : '';
         const kindBadge = '<span class="view-only genre-intelligence-badge genre-intelligence-badge-kind' + contextModifier + '">' + escapeHtml(item.kind) + '</span>';
         const kindSelect = '<select class="pg-kind-select genre-intelligence-edit-only" data-pg-kind aria-label="Kind for ' + escapeAttribute(item.name) + '">' +
-            ['genre', 'style', 'context', 'scene', 'language'].map(option =>
+            ['genre', 'style', 'mood', 'context', 'scene', 'language'].map(option =>
                 '<option value="' + option + '"' + (option === kind ? ' selected="selected"' : '') + '>' +
                 option.charAt(0).toUpperCase() + option.slice(1) + '</option>').join('') +
             '</select>';

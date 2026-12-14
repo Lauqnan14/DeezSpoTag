@@ -342,15 +342,18 @@ public static class GenreTagAliasNormalizer
         // A saved alias for the whole value wins before any separator split.
         // The alias target is expanded with this switch off, so "Rap, HipHop"
         // still splits even when its letters match the source alias key.
-        if (!splitComposite
-            || isAtomic?.Invoke(trimmed) == true
+        if (isAtomic?.Invoke(trimmed) == true
             || HasCompositePreference(trimmed, aliasMap)
             || (honorWholeAlias && key.Length > 0 && CanUseWholeAlias(trimmed, aliasMap) && aliasMap?.ContainsKey(key) == true))
         {
             return [trimmed];
         }
 
-        return GenreValueTokenizer.Tokenize(trimmed, extension: null, normalizationEnabled: true,
+        // Even with composite splitting off, container list separators are
+        // segmented (semicolon always; comma only when normalization is on,
+        // per GenreValueTokenizer's Vorbis rules) so blocked pieces inside a
+        // list are filtered instead of surviving inside a preserved value.
+        return GenreValueTokenizer.Tokenize(trimmed, extension: null, normalizationEnabled: splitComposite,
             value => isAtomic?.Invoke(value) == true || HasCompositePreference(value, aliasMap));
     }
 

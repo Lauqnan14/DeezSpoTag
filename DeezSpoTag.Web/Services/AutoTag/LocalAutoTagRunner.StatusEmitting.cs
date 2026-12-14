@@ -204,10 +204,17 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
                     : review?.SourceArtist,
                 SourceIsrc = review?.SourceIsrc,
                 SourceDurationSeconds = review?.SourceDurationSeconds,
+                SourceAlbum = isLyricsPlatform
+                    ? (match?.Track.Album ?? review?.SourceAlbum)
+                    : review?.SourceAlbum,
                 CandidateTitle = review?.CandidateTitle,
                 CandidateArtist = review?.CandidateArtist,
+                CandidateAlbum = review?.CandidateAlbum,
                 CandidateIsrc = review?.CandidateIsrc,
-                CandidateDurationSeconds = review?.CandidateDurationSeconds
+                CandidateDurationSeconds = review?.CandidateDurationSeconds,
+                DestinationFolderId = context.Plan.Config.ManualDestinationFolderId
+                    ?? context.Plan.Config.DestinationFolderId
+                    ?? context.Plan.Config.DestinationFolderScopes?.FirstOrDefault()?.Id
             }
         });
     }

@@ -43,6 +43,7 @@
     <EmbeddedResource Include="Genre/Data/genre-intelligence-taxonomy.json" />
     <EmbeddedResource Include="Genre/Data/genre-research-geo.json" />
     <EmbeddedResource Include="Genre/Data/style-construction-rules.json" />
+    <EmbeddedResource Include="Genre/Data/music-mood-vocabulary.json" />
   </ItemGroup>
 
   <ItemGroup>

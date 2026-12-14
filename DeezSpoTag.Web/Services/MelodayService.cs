@@ -3,6 +3,7 @@ using DeezSpoTag.Integrations.Jellyfin;
 using DeezSpoTag.Integrations.Navidrome;
 using DeezSpoTag.Services.Library;
 using DeezSpoTag.Services.Library.Dj;
+using DeezSpoTag.Services.Genre;
 using DeezSpoTag.Services.Library.Sonic;
 using Microsoft.Extensions.Options;
 using System.Diagnostics.CodeAnalysis;
@@ -2625,23 +2626,38 @@ public sealed class MelodayService
 
     private Dictionary<string, List<string>> LoadDescriptorMap(MelodayOptions options)
     {
+        // One shared mood file: Genre Intelligence embeds the vocabulary (with
+        // Meloday's associations in it), and Meloday reads its descriptors
+        // from there. An explicitly configured MoodMapPath file still wins, so
+        // a user-supplied override keeps working.
         var path = Path.Join(AppContext.BaseDirectory, options.MoodMapPath);
-        if (!File.Exists(path))
+        if (File.Exists(path))
         {
-            _logger.LogWarning("Meloday mood map missing at {Path}", path);
-            return new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+            try
+            {
+                var json = File.ReadAllText(path);
+                var map = JsonSerializer.Deserialize<Dictionary<string, List<string>>>(json)
+                          ?? new Dictionary<string, List<string>>();
+                return new Dictionary<string, List<string>>(map, StringComparer.OrdinalIgnoreCase);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                _logger.LogWarning(ex, "Failed to parse Meloday mood map.");
+                return new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+            }
         }
 
         try
         {
-            var json = File.ReadAllText(path);
-            var map = JsonSerializer.Deserialize<Dictionary<string, List<string>>>(json)
-                      ?? new Dictionary<string, List<string>>();
-            return new Dictionary<string, List<string>>(map, StringComparer.OrdinalIgnoreCase);
+            return MusicMoodVocabulary.LoadMelodayAssociations()
+                .ToDictionary(
+                    pair => pair.Key,
+                    pair => pair.Value.ToList(),
+                    StringComparer.OrdinalIgnoreCase);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            _logger.LogWarning(ex, "Failed to parse Meloday mood map.");
+            _logger.LogWarning(ex, "Failed to load the shared mood vocabulary for Meloday.");
             return new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
         }
     }

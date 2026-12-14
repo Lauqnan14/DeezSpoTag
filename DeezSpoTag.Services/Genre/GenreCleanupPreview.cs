@@ -74,10 +74,17 @@ public sealed record GenreCleanupPreview(
     string CatalogVersion,
     bool WouldWrite)
 {
+    /// <summary>Mood values found in the file. Empty for previews built before Mood existed.</summary>
+    public IReadOnlyList<string> BeforeMoods { get; init; } = [];
+
+    /// <summary>Mood values the semantic plan would write.</summary>
+    public IReadOnlyList<string> AfterMoods { get; init; } = [];
+
     /// <summary>Whether the run would change anything at all.</summary>
     public bool HasChanges => Moved.Count > 0
                               || Canonicalized.Count > 0
                               || Removed.Count > 0
                               || BeforeGenres.Where(value => !AfterGenres.Contains(value, StringComparer.OrdinalIgnoreCase)).Any()
-                              || BeforeStyles.Where(value => !AfterStyles.Contains(value, StringComparer.OrdinalIgnoreCase)).Any();
+                              || BeforeStyles.Where(value => !AfterStyles.Contains(value, StringComparer.OrdinalIgnoreCase)).Any()
+                              || BeforeMoods.Where(value => !AfterMoods.Contains(value, StringComparer.OrdinalIgnoreCase)).Any();
 }

@@ -41,7 +41,8 @@ public static class GenreNormalizationPreprocessor
         PersonalGenreTaxonKind.Substyle,
         PersonalGenreTaxonKind.Context,
         PersonalGenreTaxonKind.Scene,
-        PersonalGenreTaxonKind.Language
+        PersonalGenreTaxonKind.Language,
+        PersonalGenreTaxonKind.Mood
     ];
 
     /// <summary>
@@ -76,9 +77,16 @@ public static class GenreNormalizationPreprocessor
             aliases[key] = spelling;
         }
         var aliasMap = GenreTagAliasNormalizer.WithAliasesFrom(normalization.AliasMap, aliases);
+        // Explicit composite preferences (approved splits / keep-combined) win
+        // first. Otherwise a value containing a list separator is never atomic
+        // here: catalog lookup keys strip punctuation, so "Country, Folk"
+        // would falsely match the "country folk" Style term and a blocked
+        // piece inside a comma list would survive as part of a preserved value.
         Func<string, bool> isAtomic = value =>
-            GenreTermRecognizer.IsWholeValueRecognized(value, catalog, normalization)
-            || GenreTagAliasNormalizer.HasCompositePreference(value, aliasMap);
+            GenreTagAliasNormalizer.HasCompositePreference(value, aliasMap)
+            || (!value.Contains(',')
+                && !value.Contains(';')
+                && GenreTermRecognizer.IsWholeValueRecognized(value, catalog, normalization));
 
         if (snapshot is null || snapshot.Observations.Count == 0)
         {
@@ -108,9 +116,13 @@ public static class GenreNormalizationPreprocessor
             // blocked wherever it was stored. Composite splitting still belongs to
             // the genre-normalization toggle, and a recognized whole term is not
             // split. Context, Scene and Language keep alias spelling only.
+            // Mood obeys the same block list and spelling aliases as the musical
+            // fields: a blocked mood word must not survive just because it was
+            // stored in MOOD. Composite splitting stays Genre-only.
             var musical = field is PersonalGenreTaxonKind.Genre
                 or PersonalGenreTaxonKind.Style
-                or PersonalGenreTaxonKind.Substyle;
+                or PersonalGenreTaxonKind.Substyle
+                or PersonalGenreTaxonKind.Mood;
             var splitComposite = field == PersonalGenreTaxonKind.Genre && normalization.Enabled;
 
             var normalized = GenreTagAliasNormalizer.NormalizeWithEvidence(
