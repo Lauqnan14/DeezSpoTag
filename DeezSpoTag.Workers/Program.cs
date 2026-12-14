@@ -22,6 +22,9 @@ builder.Configuration.AddJsonFile(workerEnvSettingsPath, optional: true, reloadO
 
 var dataDir = AppDataPathResolver.EnsureConfiguredDataAndConfigRoots(AppDataPathResolver.GetDefaultWorkersDataDir());
 Directory.CreateDirectory(dataDir);
+AppDataPathResolver.ConsolidateLegacySettingsCopies(
+    dataDir,
+    AppDataPathResolver.GetLegacySettingsDataRoots(contentRoot, AppContext.BaseDirectory));
 builder.Configuration["DataDirectory"] = dataDir;
 
 var libraryDbPath = AppDataPathResolver.ResolveDbPathStrict(

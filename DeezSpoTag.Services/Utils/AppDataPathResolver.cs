@@ -1,4 +1,6 @@
 using Microsoft.Data.Sqlite;
+using System.Security.Cryptography;
+using System.Text.Json;
 
 namespace DeezSpoTag.Services.Utils;
 
@@ -136,6 +138,106 @@ public static class AppDataPathResolver
         Directory.CreateDirectory(Path.GetDirectoryName(targetPath) ?? targetPath);
         CopyDirectoryRecursive(sourcePath, targetPath);
     }
+
+    /// <summary>
+    /// Removes old Web-local and build-output settings left behind by the unified data-root migration.
+    /// The live settings win; a differing legacy file is archived outside any settings
+    /// lookup path before removal. Only the named config.json files are touched.
+    /// </summary>
+    public static void ConsolidateLegacySettingsCopies(string canonicalDataRoot, params string[] legacyDataRoots)
+    {
+        var canonicalPath = Path.GetFullPath(Path.Join(canonicalDataRoot, "deezspotag", "config.json"));
+        var legacyPaths = legacyDataRoots
+            .Where(root => !string.IsNullOrWhiteSpace(root))
+            .Select(root => Path.GetFullPath(Path.Join(root, "deezspotag", "config.json")))
+            .Where(path => !string.Equals(path, canonicalPath, StringComparison.OrdinalIgnoreCase) && File.Exists(path))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        if (legacyPaths.Count == 0)
+        {
+            return;
+        }
+
+        if (!File.Exists(canonicalPath))
+        {
+            var source = legacyPaths.OrderByDescending(File.GetLastWriteTimeUtc).First();
+            ValidateSettingsJson(File.ReadAllBytes(source));
+            Directory.CreateDirectory(Path.GetDirectoryName(canonicalPath)!);
+            try
+            {
+                File.Copy(source, canonicalPath, overwrite: false);
+            }
+            catch (IOException) when (File.Exists(canonicalPath))
+            {
+                // Another host promoted the same settings first. Validate its copy below.
+            }
+        }
+
+        var canonicalBytes = File.ReadAllBytes(canonicalPath);
+        ValidateSettingsJson(canonicalBytes);
+        foreach (var legacyPath in legacyPaths)
+        {
+            byte[] legacyBytes;
+            try
+            {
+                legacyBytes = File.ReadAllBytes(legacyPath);
+            }
+            catch (FileNotFoundException)
+            {
+                // Another host already consolidated this copy.
+                continue;
+            }
+            if (!legacyBytes.AsSpan().SequenceEqual(canonicalBytes))
+            {
+                var hash = Convert.ToHexString(SHA256.HashData(legacyBytes)).ToLowerInvariant();
+                var archivePath = Path.Join(canonicalDataRoot, "migration-archive", $"legacy-config-{hash}.bak");
+                Directory.CreateDirectory(Path.GetDirectoryName(archivePath)!);
+                if (!File.Exists(archivePath))
+                {
+                    try
+                    {
+                        File.Copy(legacyPath, archivePath, overwrite: false);
+                    }
+                    catch (IOException) when (File.Exists(archivePath))
+                    {
+                        // Another host archived the same bytes first.
+                    }
+                }
+
+                if (!File.ReadAllBytes(archivePath).AsSpan().SequenceEqual(legacyBytes))
+                {
+                    throw new IOException($"Legacy settings archive could not be verified: {archivePath}");
+                }
+            }
+
+            File.Delete(legacyPath);
+        }
+    }
+
+    private static void ValidateSettingsJson(byte[] contents)
+    {
+        using var document = JsonDocument.Parse(contents);
+        if (document.RootElement.ValueKind != JsonValueKind.Object)
+        {
+            throw new JsonException("Settings config.json must contain a JSON object.");
+        }
+    }
+
+    public static string[] GetLegacySettingsDataRoots(string contentRoot, string baseDirectory)
+        =>
+        [
+            Path.Join(contentRoot, "Data"),
+            Path.Join(baseDirectory, "Data"),
+            Path.Join(WorkspaceRoot, WorkersProjectDirectoryName, "bin", "Debug", "net10.0", "Data"),
+            Path.Join(WorkspaceRoot, WorkersProjectDirectoryName, "bin", "Release", "net10.0", "Data"),
+            Path.Join(WorkspaceRoot, WorkersProjectDirectoryName, "bin", "Debug", "net8.0", "Data"),
+            Path.Join(WorkspaceRoot, WorkersProjectDirectoryName, "bin", "Release", "net8.0", "Data"),
+            Path.Join(WorkspaceRoot, WebProjectDirectoryName, "Data"),
+            Path.Join(WorkspaceRoot, WebProjectDirectoryName, "bin", "Debug", "net10.0", "Data"),
+            Path.Join(WorkspaceRoot, WebProjectDirectoryName, "bin", "Release", "net10.0", "Data"),
+            Path.Join(WorkspaceRoot, WebProjectDirectoryName, "bin", "Debug", "net8.0", "Data"),
+            Path.Join(WorkspaceRoot, WebProjectDirectoryName, "bin", "Release", "net8.0", "Data")
+        ];
 
     public static IReadOnlyList<string> GetLegacyAuthSectionCopies(string dataRoot, string? contentRoot, string fileName)
     {
@@ -297,8 +399,10 @@ public static class AppDataPathResolver
 
     private static string? ResolveConfiguredUnifiedDataRootOrThrow()
     {
-        var configuredConfigDir = NormalizeConfiguredDataRoot(Environment.GetEnvironmentVariable(ConfigDirEnvVar));
-        var configuredDataDir = NormalizeConfiguredDataRoot(Environment.GetEnvironmentVariable(DataDirEnvVar));
+        var configuredConfigDir = IgnoreLegacyRuntimeRoot(
+            NormalizeConfiguredDataRoot(Environment.GetEnvironmentVariable(ConfigDirEnvVar)));
+        var configuredDataDir = IgnoreLegacyRuntimeRoot(
+            NormalizeConfiguredDataRoot(Environment.GetEnvironmentVariable(DataDirEnvVar)));
 
         if (!string.IsNullOrWhiteSpace(configuredConfigDir)
             && !string.IsNullOrWhiteSpace(configuredDataDir)
@@ -316,6 +420,13 @@ public static class AppDataPathResolver
 
         return configuredConfigDir;
     }
+
+    private static string? IgnoreLegacyRuntimeRoot(string? root)
+        => !string.IsNullOrWhiteSpace(root)
+           && (root.Replace('\\', '/').Contains("/DeezSpoTag.Web/Data", StringComparison.OrdinalIgnoreCase)
+               || IsLegacyWorkersDataDir(root))
+            ? null
+            : root;
 
     public static string ResolveDbPathStrict(string dataRoot, string scope, string fileName)
     {

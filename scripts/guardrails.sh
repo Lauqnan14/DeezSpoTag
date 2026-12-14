@@ -409,6 +409,8 @@ if [[ "$MODE" == "changed" ]]; then
         add_tests_matching '^(GenreResearchGeo|GenreTaxonomyCatalog)Test$' ;;
       DeezSpoTag.Services/Utils/SqliteSchemaUtils.cs)
         add_tests_matching '^(PersonalGenreClassificationHistorySchema|GenreNormalizationMigration)Test$' ;;
+      DeezSpoTag.Services/Utils/AppDataPathResolver.cs)
+        add_tests_matching '^AppDataPathsTest$' ;;
       DeezSpoTag.Web/Controllers/Api/PersonalGenreApiController.cs|DeezSpoTag.Web/Services/PersonalGenreService.cs)
         add_tests_matching '^(GenreVocabularySurface|GenreVocabularyEdit|GenreTaxonomyRegion|GenreNormalizationMigration|StyleConstructionPreview|GenreAutoSplitKnownTags)Test$' ;;
       DeezSpoTag.Web/Services/GenreIntelligenceResolutionContext.cs)

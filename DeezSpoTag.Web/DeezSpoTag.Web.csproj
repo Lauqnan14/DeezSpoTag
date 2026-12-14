@@ -35,6 +35,9 @@
     <!-- Guard against accidental nested project folder artifacts (DeezSpoTag.Web/DeezSpoTag.Web/*). -->
     <None Remove="DeezSpoTag.Web\**" />
     <Content Remove="DeezSpoTag.Web\**" />
+    <!-- Runtime settings belong to the unified Workers data root, never Web build/publish output. -->
+    <Content Remove="Data\**" />
+    <None Remove="Data\**\*.json" />
   </ItemGroup>
 
   <ItemGroup>

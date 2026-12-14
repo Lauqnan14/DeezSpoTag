@@ -99,6 +99,10 @@ public partial class Program
             StartupWorkerCategory.Critical.ToString(),
             "Path resolution, data protection setup, DB path setup, schema creation, identity creation, and bootstrap account enforcement before HTTP bind."));
         var libraryDataDir = ConfigureDataDirectories();
+        AppDataPathResolver.ConsolidateLegacySettingsCopies(
+            libraryDataDir,
+            AppDataPathResolver.GetLegacySettingsDataRoots(
+                builder.Environment.ContentRootPath, AppContext.BaseDirectory));
         RecordStartupCheckpoint(startupState, null, "paths resolved");
         ConfigureDataProtection(builder.Services, libraryDataDir);
         RecordStartupCheckpoint(startupState, null, "data protection ready");

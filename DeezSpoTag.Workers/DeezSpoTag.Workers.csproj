@@ -18,4 +18,10 @@
     <ProjectReference Include="..\DeezSpoTag.Services\DeezSpoTag.Services.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <!-- The shared Workers/Data directory is runtime state, not build or publish content. -->
+    <Content Remove="Data\**" />
+    <None Remove="Data\**" />
+  </ItemGroup>
+
 </Project>
