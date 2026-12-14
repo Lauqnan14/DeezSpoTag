@@ -3819,7 +3819,7 @@ function createPublicApiProviderRow(config, provider, sessionValid, checking, mu
     badges.append(
         createPublicApiProviderBadge('configuration', enabled ? 'Enabled' : 'Disabled', enabled ? 'enabled' : 'disabled'),
         createPublicApiProviderBadge('health', formatPublicApiProviderHealth(healthStatus), healthStatus),
-        createPublicApiProviderBadge('session', sessionValid ? 'Verified' : 'Not verified', sessionValid ? 'verified' : 'unverified')
+        createPublicApiProviderBadge('session', enabled ? (sessionValid ? 'Verified' : 'Not verified') : 'Disabled', enabled ? (sessionValid ? 'verified' : 'unverified') : 'disabled')
     );
 
     const switchControl = document.createElement('label');
@@ -3836,7 +3836,7 @@ function createPublicApiProviderRow(config, provider, sessionValid, checking, mu
     switchControl.append(toggle, slider);
 
     controls.append(badges, switchControl);
-    if (!sessionValid && provider?.id === config.verificationProviderId) {
+    if (enabled && !sessionValid && provider?.id === config.verificationProviderId) {
         const verify = document.createElement('button');
         verify.type = 'button';
         verify.id = config.verifyButtonId;
@@ -3987,6 +3987,7 @@ async function setPublicApiProviderEnabled(platformId, providerId, enabled, togg
         refreshPublicApiProviderSidebar();
         if (updatedProvider?.enabled === true) {
             void checkPublicApiProviders(platformId, { background: true });
+            schedulePublicSessionRefresh(platformId);
         }
     } catch (error) {
         if (state.mutationSequences.get(providerId) !== mutationSequence) {
@@ -4090,9 +4091,14 @@ async function loadPublicDownloadSession(config) {
         } else if (sessionState === 'verification_required') {
             message = `Public ${config.label} downloads need verification before use.`;
         }
+        const providersDisabled = state.providers.length > 0
+            && !state.providers.some(provider => provider?.enabled === true);
+        if (providersDisabled) {
+            message = `Public ${config.label} downloads are disabled.`;
+        }
         status.textContent = message;
         if (config.platformId === 'deezer') {
-            const needsVerification = !authenticated;
+            const needsVerification = !authenticated && !providersDisabled;
             const editor = document.getElementById(config.editorId);
             const pane = editor?.closest('.tab-pane');
             if (needsVerification && state.sessionVerificationNeeded !== true
@@ -4161,6 +4167,11 @@ function schedulePublicSessionRefresh(platformId) {
         state.sessionTimer = null;
     }
     if (!state.sessionVisible) {
+        return;
+    }
+    // A disabled public API is inert: no session polling until a provider is enabled again.
+    // Definition update lookups are unaffected; they run in the update service, not here.
+    if (state.providers.length > 0 && !state.providers.some(provider => provider?.enabled === true)) {
         return;
     }
     state.sessionTimer = window.setTimeout(() => {

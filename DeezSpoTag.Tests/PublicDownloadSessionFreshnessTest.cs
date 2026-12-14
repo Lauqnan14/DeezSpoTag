@@ -341,6 +341,89 @@ public sealed class PublicDownloadSessionFreshnessTest
         assert.equal(toggle('amazonmusic',false).disabled,false);
         assert.equal(toggle('deezer',false,true).disabled,true,'an enable request locks the switch while pending');
         assert.equal(toggle('deezer',true,true).disabled,true,'pending mutations stay locked');
+        const providerRow=(platformId,enabled,sessionValid)=>{
+          return ctx.createPublicApiProviderRow(
+            {platformId,label:platformId,verificationProviderId:'zarz-api'},
+            {id:'zarz-api',name:'Zarz',enabled,status:enabled?'online':'disabled'},
+            sessionValid,false,false);
+        };
+        const sessionBadgeText=row=>row.children[1].children[0].children[2].children[1].textContent;
+        const controlCount=row=>row.children[1].children.length;
+        assert.equal(sessionBadgeText(providerRow('deezer',false,false)),'Disabled');
+        assert.equal(sessionBadgeText(providerRow('deezer',false,true)),'Disabled','a verified session is not surfaced while the provider is disabled');
+        assert.equal(controlCount(providerRow('deezer',false,false)),2,'disabled Deezer renders no Verify buttons');
+        assert.equal(sessionBadgeText(providerRow('deezer',true,false)),'Not verified');
+        assert.equal(controlCount(providerRow('deezer',true,false)),4,'enabled unverified Deezer renders Verify and Verify all');
+        assert.equal(sessionBadgeText(providerRow('qobuz',false,true)),'Disabled');
+        assert.equal(controlCount(providerRow('tidal',false,false)),2,'disabled providers render no verification controls');
+        """;
+        var startInfo = new ProcessStartInfo("node") { RedirectStandardError = true };
+        startInfo.ArgumentList.Add("-e");
+        startInfo.ArgumentList.Add(script);
+        startInfo.ArgumentList.Add(root!.FullName);
+        using var process = Process.Start(startInfo)!;
+        var error = process.StandardError.ReadToEnd();
+        process.WaitForExit();
+        Assert.True(process.ExitCode == 0, error);
+    }
+
+    [Fact]
+    public void DisabledDeezerPanel_DoesNotSurfaceVerificationOrPollSession()
+    {
+        var root = new DirectoryInfo(AppContext.BaseDirectory);
+        while (root is not null && !File.Exists(Path.Join(root.FullName, "DeezSpoTag.Web", "Views", "Login", "Index.cshtml")))
+            root = root.Parent;
+        Assert.NotNull(root);
+
+        const string script = """
+        const fs=require('node:fs'),vm=require('node:vm'),assert=require('node:assert/strict');
+        const source=fs.readFileSync(process.argv[1]+'/DeezSpoTag.Web/Views/Login/Index.cshtml','utf8');
+        const slice=(start,end)=>{
+          const a=source.indexOf(start),b=source.indexOf(end,a);
+          assert.ok(a>=0&&b>a,'missing JS marker '+start);
+          return source.slice(a,b);
+        };
+        const pane={hidden:false},editor={hidden:true,closest:()=>pane};
+        const toggle={textContent:'Edit providers',setAttribute(_key,value){this.expanded=value}};
+        const status={textContent:'',dataset:{}};
+        const elements={deezerProviderEditor:editor,deezerPublicDownloadSessionStatus:status,
+          deezerProviderToggle:toggle};
+        const timers=new Map();let id=0,now=1_800_000,requests=0;
+        const DateReal=Date,Clock=class extends DateReal{static now(){return now;}};
+        const ctx=vm.createContext({console,Date:Clock,
+          clearTimeout:key=>timers.delete(key),
+          document:{getElementById:key=>elements[key]||null},
+          window:{setTimeout:(fn,delay)=>{const key=++id;timers.set(key,{fn,delay});return key},
+                  clearTimeout:key=>timers.delete(key),addEventListener:()=>{}},
+          fetch:async()=>{requests++;return {ok:true,json:async()=>({
+            authenticated:false,status:'expired',
+            expiresAtUtc:new DateReal(now-5000).toISOString()})}},
+          getApiErrorMessage:async()=> 'status failed',
+          updatePublicDownloadSessionValidity:()=>{},
+          setProviderPanelExpanded:(button,section,expanded)=>{
+            section.hidden=!expanded;button.textContent=expanded?'Done':'Edit providers';
+            button.setAttribute('aria-expanded',expanded?'true':'false')},
+          ensurePublicApiProvidersLoaded:async()=>{}});
+        vm.runInContext(slice('const PUBLIC_API_PROVIDER_CONFIG =','const publicApiProviderStates')+
+          slice('const publicApiProviderStates','function isTabPreferenceEnabled')+
+          slice('function getPublicApiProviderState(','function normalizePublicApiProviderSummary')+
+          slice('async function loadPublicDownloadSession(','function updatePublicDownloadSessionValidity')+
+          slice('const PUBLIC_SESSION_REFRESH_MS','// The verification itself'),ctx);
+        (async()=>{
+          const state=vm.runInContext('getPublicApiProviderState("deezer")',ctx);
+          state.sessionVisible=true;
+          state.providers=[{id:'zarz-api',enabled:false}];
+          await ctx.refreshPublicDownloadSession('deezer','open');
+          assert.match(status.textContent,/disabled/i,'disabled Deezer reports disabled, not expired or verified');
+          assert.equal(editor.hidden,true,'verification must not auto-open a disabled provider section');
+          assert.equal(timers.size,0,'a disabled provider must not poll its session');
+          state.providers=[{id:'zarz-api',enabled:true}];
+          now+=1000;
+          await ctx.refreshPublicDownloadSession('deezer','manual');
+          assert.equal(editor.hidden,false,'enabling Deezer surfaces outstanding verification again');
+          assert.equal(timers.size,1,'an enabled provider resumes session polling');
+          assert.equal([...timers.values()][0].delay,30000);
+        })().catch(error=>{console.error(error);process.exitCode=1});
         """;
         var startInfo = new ProcessStartInfo("node") { RedirectStandardError = true };
         startInfo.ArgumentList.Add("-e");

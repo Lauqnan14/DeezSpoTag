@@ -2,16 +2,11 @@ using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
-using DeezSpoTag.Integrations.Amazon;
-using DeezSpoTag.Integrations.Deezer;
-using DeezSpoTag.Integrations.Qobuz;
-using DeezSpoTag.Integrations.Tidal;
 using DeezSpoTag.Services.Download.Queue;
 using DeezSpoTag.Services.Download.Shared.Models;
 using DeezSpoTag.Services.Download.Shared;
 using DeezSpoTag.Services.Settings;
 using DeezSpoTag.Web.Services.Notifications;
-using Microsoft.Extensions.DependencyInjection;
 
 namespace DeezSpoTag.Web.Services.Updates;
 
@@ -81,7 +76,6 @@ public sealed class PublicApiUpdateService
     private readonly PublicApiDefinitionCatalog _catalog;
     private readonly DeezSpoTagSettingsService _settingsService;
     private readonly DownloadQueueRepository _queueRepository;
-    private readonly IServiceProvider _serviceProvider;
     private readonly INotificationSink _notifications;
     private readonly ILogger<PublicApiUpdateService> _logger;
     private readonly SemaphoreSlim _gate = new(1, 1);
@@ -95,7 +89,6 @@ public sealed class PublicApiUpdateService
         PublicApiDefinitionCatalog catalog,
         DeezSpoTagSettingsService settingsService,
         DownloadQueueRepository queueRepository,
-        IServiceProvider serviceProvider,
         INotificationSink notifications,
         ILogger<PublicApiUpdateService> logger)
     {
@@ -103,7 +96,6 @@ public sealed class PublicApiUpdateService
         _catalog = catalog;
         _settingsService = settingsService;
         _queueRepository = queueRepository;
-        _serviceProvider = serviceProvider;
         _notifications = notifications;
         _logger = logger;
     }
@@ -506,7 +498,9 @@ public sealed class PublicApiUpdateService
         {
             var target = $"{provider.Slug}@{provider.LatestAppVersion}";
             if (_attemptedTargets.Contains(target)) continue;
-            if (!await IsProviderEnabledAsync(provider.Slug, cancellationToken)) continue;
+            // Update lookups (and applying them) continue even while a provider is
+            // disabled; only download routing, health checks, and session verification
+            // stop. Keeping definitions current avoids a stale API on re-enable.
             if (await _queueRepository.HasActiveAcquisitionWorkAsync(cancellationToken))
             {
                 // Defer to a later tick rather than interrupting acquisition work.
@@ -526,44 +520,6 @@ public sealed class PublicApiUpdateService
             }
         }
         return applied;
-    }
-
-    private async Task<bool> IsProviderEnabledAsync(string slug, CancellationToken cancellationToken)
-    {
-        var definition = _catalog.Get(slug);
-        switch (slug)
-        {
-            case "amazon":
-            {
-                var registry = _serviceProvider.GetService<IAmazonPublicProviderRegistry>();
-                if (registry is null) return false;
-                var providers = await registry.GetProvidersAsync(cancellationToken);
-                return providers.Any(p => p.Enabled && string.Equals(p.Id, definition.ProviderId, StringComparison.OrdinalIgnoreCase));
-            }
-            case "qobuz":
-            {
-                var registry = _serviceProvider.GetService<IQobuzPublicProviderRegistry>();
-                if (registry is null) return false;
-                var providers = await registry.GetProvidersAsync(cancellationToken);
-                return providers.Any(p => p.Enabled && string.Equals(p.Id, definition.ProviderId, StringComparison.OrdinalIgnoreCase));
-            }
-            case "tidal":
-            {
-                var registry = _serviceProvider.GetService<ITidalPublicProviderRegistry>();
-                if (registry is null) return false;
-                var providers = await registry.GetProvidersAsync(cancellationToken);
-                return providers.Any(p => p.Enabled && string.Equals(p.Id, definition.ProviderId, StringComparison.OrdinalIgnoreCase));
-            }
-            case "deezer":
-            {
-                var registry = _serviceProvider.GetService<IDeezerPublicProviderRegistry>();
-                if (registry is null) return false;
-                var providers = await registry.GetProvidersAsync(cancellationToken);
-                return providers.Any(p => p.Enabled && string.Equals(p.Id, definition.ProviderId, StringComparison.OrdinalIgnoreCase));
-            }
-            default:
-                return false;
-        }
     }
 
     public bool IsAutoUpdateEnabled() => _settingsService.LoadSettings().PublicApiAutoUpdateEnabled;

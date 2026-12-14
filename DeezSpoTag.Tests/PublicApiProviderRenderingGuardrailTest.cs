@@ -105,7 +105,7 @@ public sealed class PublicApiProviderRenderingGuardrailTest
         Assert.Contains("verificationProviderId: 'zarz-v2'", login, StringComparison.Ordinal);
         Assert.Contains("verificationProviderId: 'zarz'", login, StringComparison.Ordinal);
         Assert.Contains("verificationProviderId: 'zarz-api'", login, StringComparison.Ordinal);
-        Assert.Contains("if (!sessionValid && provider?.id === config.verificationProviderId)", rowFactory, StringComparison.Ordinal);
+        Assert.Contains("if (enabled && !sessionValid && provider?.id === config.verificationProviderId)", rowFactory, StringComparison.Ordinal);
         Assert.Contains("verify.textContent = 'Verify';", rowFactory, StringComparison.Ordinal);
         Assert.True(
             rowFactory.IndexOf("controls.append(badges, switchControl);", StringComparison.Ordinal)
@@ -133,7 +133,7 @@ public sealed class PublicApiProviderRenderingGuardrailTest
         // control can never be hoisted above the gate or rendered unconditionally after it.
         Assert.Equal(
             1,
-            BraceDepthAt(rowFactory, rowFactory.IndexOf("if (!sessionValid && provider?.id === config.verificationProviderId)", StringComparison.Ordinal)));
+            BraceDepthAt(rowFactory, rowFactory.IndexOf("if (enabled && !sessionValid && provider?.id === config.verificationProviderId)", StringComparison.Ordinal)));
         Assert.Equal(
             2,
             BraceDepthAt(rowFactory, rowFactory.IndexOf("verifyAll = document.createElement('button');", StringComparison.Ordinal)));

@@ -14,7 +14,6 @@ using DeezSpoTag.Services.Download.Shared.Models;
 using DeezSpoTag.Services.Settings;
 using DeezSpoTag.Web.Services.Updates;
 using Microsoft.Extensions.Configuration;
-using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using Xunit;
 
@@ -64,6 +63,24 @@ public sealed class PublicApiUpdateServiceTest
     }
 
     [Fact]
+    public async Task AutoUpdate_AppliesUpdate_WhenNoProviderIsEnabled()
+    {
+        using var fixture = new Fixture();
+        // The fixture registers no public providers at all, so every named provider is
+        // disabled. Update lookups are the one behaviour that continues while disabled.
+        var settings = fixture.SettingsService.LoadSettings();
+        settings.PublicApiAutoUpdateEnabled = true;
+        fixture.SettingsService.SaveSettings(settings);
+
+        var applied = await fixture.Service.AutoUpdateOnceAsync(CancellationToken.None);
+
+        Assert.Equal(1, applied);
+        Assert.Equal("deezer@1.3.6", fixture.Catalog.Get("deezer").AppVersion);
+        // Qobuz is protocol-blocked, so its update is not applied automatically.
+        Assert.Equal("qobuz-web@1.2.21", fixture.Catalog.Get("qobuz").AppVersion);
+    }
+
+    [Fact]
     public async Task Check_ShaMismatch_IsRejectedPerProvider()
     {
         using var fixture = new Fixture(corruptDeezerSha: true);
@@ -97,6 +114,7 @@ public sealed class PublicApiUpdateServiceTest
             Catalog = new PublicApiDefinitionCatalog();
             Handler = new RegistryHandler(corruptDeezerSha);
             var settings = new DeezSpoTagSettingsService(NullLogger<DeezSpoTagSettingsService>.Instance);
+            SettingsService = settings;
             var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
             {
                 ["ConnectionStrings:Queue"] = $"Data Source={Path.Join(_root, "queue.db")}",
@@ -108,10 +126,11 @@ public sealed class PublicApiUpdateServiceTest
                 Catalog,
                 settings,
                 repository,
-                new ServiceCollection().BuildServiceProvider(),
                 NullNotificationSink.Instance,
                 NullLogger<PublicApiUpdateService>.Instance);
         }
+
+        public DeezSpoTagSettingsService SettingsService { get; }
 
         public PublicApiDefinitionCatalog Catalog { get; }
         public RegistryHandler Handler { get; }
