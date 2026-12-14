@@ -15,9 +15,10 @@ public sealed class WatchlistRunSummaryBuilderTest
             new WatchlistPlatformProgress("spotify", "Spotify", 12, 12, 9, 2, 1, 0, 0),
             new WatchlistPlatformProgress("apple", "Apple Music", 8, 8, 7, 1, 0, 0, 0)
         };
-        var summary = WatchlistRunSummaryBuilder.Build("run-1", "completed", platforms, 5, 8, 7, 1)!;
+        var summary = WatchlistRunSummaryBuilder.Build("completed", platforms, 5, 8, 7, 1)!;
 
-        Assert.Equal("watchlist:run-1", summary.Id);
+        Assert.StartsWith("watchlist:", summary.Id);
+        Assert.Equal(26, summary.Id.Length);
         Assert.Equal("info", summary.Type);
         Assert.Contains("20 checked", summary.Message);
         Assert.Contains("3 changed", summary.Message);
@@ -39,7 +40,7 @@ public sealed class WatchlistRunSummaryBuilderTest
             new GroupedToastSummaryBuilder.Item("Artist C", "Artist success"),
             new GroupedToastSummaryBuilder.Item("Artist D", "Artist failure")
         };
-        var summary = WatchlistRunSummaryBuilder.Build("run-details", "completed", [], 3, 2, 1, 1, details)!;
+        var summary = WatchlistRunSummaryBuilder.Build("completed", [], 3, 2, 1, 1, details)!;
         Assert.Equal(details.Length + 1, summary.Items.Count); // details + queued-tracks line
         Assert.All(details, detail => Assert.Contains(summary.Items, item =>
             item.Label == detail.Label && item.Detail == detail.Detail));
@@ -50,11 +51,30 @@ public sealed class WatchlistRunSummaryBuilderTest
     [Fact]
     public void FailedAndCancelledRunsAreReportedTruthfully()
     {
-        var cancelled = WatchlistRunSummaryBuilder.Build("run-2", "cancelled", [], 0, 0, 0, 0);
-        var failed = WatchlistRunSummaryBuilder.Build("run-3", "failed", [], 0, 0, 0, 0);
+        var cancelled = WatchlistRunSummaryBuilder.Build("cancelled", [], 0, 0, 0, 0);
+        var failed = WatchlistRunSummaryBuilder.Build("failed", [], 0, 0, 0, 0);
         Assert.Contains("cancelled", cancelled!.Message);
         Assert.Equal("warning", cancelled.Type);
         Assert.Contains("failed", failed!.Message);
         Assert.Single(failed.Items);
+    }
+
+    [Fact]
+    public void IdenticalContentProducesTheSameIdentityAndDifferentContentDiffers()
+    {
+        var platforms = new[]
+        {
+            new WatchlistPlatformProgress("spotify", "Spotify", 12, 12, 9, 2, 1, 0, 0)
+        };
+
+        var first = WatchlistRunSummaryBuilder.Build("completed", platforms, 5, 8, 7, 1)!;
+        var second = WatchlistRunSummaryBuilder.Build("completed", platforms, 5, 8, 7, 1)!;
+        Assert.Equal(first.Id, second.Id);
+
+        var differentQueue = WatchlistRunSummaryBuilder.Build("completed", platforms, 6, 8, 7, 1)!;
+        Assert.NotEqual(first.Id, differentQueue.Id);
+
+        var differentOutcome = WatchlistRunSummaryBuilder.Build("failed", platforms, 5, 8, 7, 1)!;
+        Assert.NotEqual(first.Id, differentOutcome.Id);
     }
 }

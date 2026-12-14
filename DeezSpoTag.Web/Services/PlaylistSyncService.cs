@@ -162,7 +162,6 @@ public sealed class PlaylistSyncService
     private readonly MediaServerLibraryRefreshService _mediaServerRefreshService;
     private readonly SharedIdentityResolver _sharedIdentityResolver;
     private readonly CrossDeviceSyncService? _crossDeviceSyncService;
-    private readonly WatchlistRunSignal? _runSignal;
     private readonly ILogger<PlaylistSyncService> _logger;
 
     public PlaylistSyncService(PlaylistSyncDependencies dependencies)
@@ -180,7 +179,6 @@ public sealed class PlaylistSyncService
         _mediaServerRefreshService = dependencies.MediaServerRefreshService;
         _sharedIdentityResolver = dependencies.SharedIdentityResolver;
         _crossDeviceSyncService = dependencies.CrossDeviceSyncService;
-        _runSignal = dependencies.WatchlistRunSignal;
         _targetRegistry = dependencies.PlaylistSyncTargetRegistry;
         _logger = dependencies.Logger;
     }
@@ -214,7 +212,6 @@ public sealed class PlaylistSyncService
         public required MediaServerLibraryRefreshService MediaServerRefreshService { get; init; }
         public required SharedIdentityResolver SharedIdentityResolver { get; init; }
         public CrossDeviceSyncService? CrossDeviceSyncService { get; init; }
-        public WatchlistRunSignal? WatchlistRunSignal { get; init; }
 
         /// <summary>
         /// Used to report which streaming platforms are connected, so the destination list matches
@@ -389,10 +386,8 @@ public sealed class PlaylistSyncService
             tracks,
             cancellationToken);
 
-        if (request.Monitor)
-        {
-            _runSignal?.Request(WatchlistWakeReason.Reconciliation);
-        }
+        // A monitored sync records no reconciliation request and wakes no Watchlist
+        // cycle: monitoring takes effect from the next authorized run or manual check.
 
         return new SpotifyRecommendationPlaylistSyncResult(
             result.Success,

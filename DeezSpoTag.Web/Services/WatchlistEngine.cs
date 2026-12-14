@@ -13,6 +13,7 @@ using DeezSpoTag.Integrations.Plex;
 using DeezSpoTag.Services.Apple;
 using DeezSpoTag.Services.Download;
 using DeezSpoTag.Services.Download.Identity;
+using DeezSpoTag.Web.Services.Audiomack;
 using DeezSpoTag.Services.Library;
 using DeezSpoTag.Services.Settings;
 using DeezSpoTag.Services.Download.Queue;
@@ -76,7 +77,8 @@ public sealed record PlaylistTrackCandidate(
     string? MappingStatus = null,
     string? MappingError = null,
     string? SourceUrl = null,
-    int? SourcePosition = null);
+    int? SourcePosition = null,
+    string? ReleaseIdentity = null);
 
 // Diagnostic-only state: never used to decide reconciliation or scheduling.
 internal sealed class WatchlistPerformanceMeasurement : IDisposable
@@ -286,6 +288,7 @@ internal sealed class WatchlistEngine : IWatchlistTrackCandidateSource
     private const string LibraryServerNavidromeSource = MediaServerTargetServices.Navidrome;
     private const string AppleSource = "apple";
     private const string BoomplaySource = "boomplay";
+    private const string AudiomackSource = AudiomackApiClient.SourceName;
     private const string RecommendationsSource = "recommendations";
     private const string QobuzSource = "qobuz";
     private const string YouTubeMusicSource = "ytmusic";
@@ -321,6 +324,8 @@ internal sealed class WatchlistEngine : IWatchlistTrackCandidateSource
     private readonly BoomplayMetadataService _boomplayMetadataService;
     private readonly DeezSpoTag.Integrations.YouTube.YouTubeMusicSearchClient? _youtubeMusicClient;
     private readonly BoomplayWatchlistMappingService _boomplayWatchlistMappingService;
+    private readonly AudiomackApiClient? _audiomackClient;
+    private readonly ITrackIdentityResolver? _audiomackIdentityResolver;
     private readonly PlatformAuthService? _platformAuthService;
     private readonly LibraryRecommendationService _libraryRecommendationService;
     private readonly IHttpClientFactory _httpClientFactory;
@@ -349,7 +354,8 @@ internal sealed class WatchlistEngine : IWatchlistTrackCandidateSource
         public string? WatchlistOrigin { get; init; }
         public string? CandidateIdentityRevision { get; init; }
         public string? ProviderReadinessRevision { get; init; }
-        public string? AdmissionAlbumKey { get; init; }
+        public string? AdmissionReleaseKey { get; init; }
+        public string? AdmissionRecordingKey { get; init; }
     }
 
     public sealed class PlaylistWatchPlatformServices
@@ -362,6 +368,8 @@ internal sealed class WatchlistEngine : IWatchlistTrackCandidateSource
         public required AppleMusicCatalogService AppleCatalogService { get; init; }
         public required BoomplayMetadataService BoomplayMetadataService { get; init; }
         internal required BoomplayWatchlistMappingService BoomplayWatchlistMappingService { get; init; }
+        internal AudiomackApiClient? AudiomackClient { get; init; }
+        internal ITrackIdentityResolver? AudiomackIdentityResolver { get; init; }
         internal PlatformAuthService? PlatformAuthService { get; init; }
         public required LibraryRecommendationService LibraryRecommendationService { get; init; }
         public required IHttpClientFactory HttpClientFactory { get; init; }
@@ -399,6 +407,8 @@ internal sealed class WatchlistEngine : IWatchlistTrackCandidateSource
         _boomplayMetadataService = platformServices.BoomplayMetadataService;
         _youtubeMusicClient = platformServices.YouTubeMusicClient;
         _boomplayWatchlistMappingService = platformServices.BoomplayWatchlistMappingService;
+        _audiomackClient = platformServices.AudiomackClient;
+        _audiomackIdentityResolver = platformServices.AudiomackIdentityResolver;
         _platformAuthService = platformServices.PlatformAuthService;
         _libraryRecommendationService = platformServices.LibraryRecommendationService;
         _httpClientFactory = platformServices.HttpClientFactory;
@@ -1407,8 +1417,11 @@ internal sealed class WatchlistEngine : IWatchlistTrackCandidateSource
     /// <see cref="DownloadQueueRecoveryPolicy.IsWatchlistBatchQueueItemUnsettled"/>),
     /// so a batch is never topped up: the next batch starts only after the previous
     /// batch's files have moved to their destination folders (or settled terminally).
-    /// Below-quota admission additionally requires <paramref name="allowBelowQuota"/>
-    /// (all snapshots complete); at quota it proceeds while snapshots continue.
+    /// Below-quota admission is a final/release-pass exception only: callers pass
+    /// <paramref name="allowBelowQuota"/> solely on those passes, and the exception is
+    /// granted only when the shared missing table itself has fewer outstanding rows
+    /// than the remaining quota. Early quota-ready passes during a cycle pass false,
+    /// so a table that is still being populated cannot trigger a partial batch.
     /// </summary>
     public async Task<IReadOnlyList<PlaylistReconciliationResult>> AdmitDueMissingTracksFromLedgerAsync(
         IReadOnlyList<PlaylistWatchlistDto> playlists,
@@ -1450,14 +1463,22 @@ internal sealed class WatchlistEngine : IWatchlistTrackCandidateSource
             return [];
         }
 
-        if (SelectAdmissionBatch(eligibleRows, remainingQuota, allowBelowQuota).Count == 0)
+        var belowQuotaAllowed = false;
+        if (allowBelowQuota)
+        {
+            var outstandingMissingRows = await _libraryRepository.CountOutstandingPlaylistWatchMissingTrackRowsAsync(cancellationToken);
+            belowQuotaAllowed = ShouldAllowBelowQuotaFromMissingTable(outstandingMissingRows, remainingQuota);
+        }
+
+        if (SelectAdmissionBatch(eligibleRows, remainingQuota, belowQuotaAllowed).Count == 0)
         {
             return [];
         }
 
-        // Dispatch walks every eligible row in ledger order (not only the preselected
-        // batch) so rows that queue nothing release their slot to later rows; the
-        // admission service enforces the hard cap and the started-album exemption.
+        // Dispatch walks every eligible row in verified-release grouped order (not
+        // only the preselected batch) so rows that queue nothing release their slot
+        // to later rows; the admission service enforces the hard cap and the single
+        // confirmed boundary-release exemption.
         return await DispatchAdmissionRowsAsync(eligibleRows, remainingQuota, playlists, artistsById, cancellationToken);
     }
 
@@ -1647,6 +1668,10 @@ internal sealed class WatchlistEngine : IWatchlistTrackCandidateSource
                 else
                 {
                     var mappingStatus = HasAnyPlatformIdentity(resolution) ? "resolved" : "unresolved";
+                    var releaseIdentity = track.ReleaseIdentity
+                        ?? BuildReleaseIdentity("deezer", resolution.DeezerAlbumId)
+                        ?? BuildReleaseIdentity("apple", resolution.AppleAlbumId)
+                        ?? DeriveReleaseIdentityFromIntent(track.Intent);
                     await _libraryRepository.MarkPlaylistWatchMissingTrackIdentityAsync(
                         source,
                         sourceId,
@@ -1654,6 +1679,7 @@ internal sealed class WatchlistEngine : IWatchlistTrackCandidateSource
                         resolutionJson,
                         DateTimeOffset.UtcNow,
                         mappingStatus,
+                        releaseIdentity,
                         cancellationToken);
                 }
             }
@@ -1844,6 +1870,12 @@ internal sealed class WatchlistEngine : IWatchlistTrackCandidateSource
             return true;
         }
 
+        if (string.IsNullOrWhiteSpace(existing.ReleaseIdentity)
+            && !string.IsNullOrWhiteSpace(track.ReleaseIdentity))
+        {
+            return true;
+        }
+
         var intent = track.Intent;
         return !string.Equals(existing.Title, intent.Title, StringComparison.Ordinal)
             || !string.Equals(existing.Artist, intent.Artist, StringComparison.Ordinal)
@@ -2026,12 +2058,139 @@ internal sealed class WatchlistEngine : IWatchlistTrackCandidateSource
         return eligibleRows;
     }
 
+    internal static string? NormalizeReleaseIdentity(string? value)
+    {
+        var trimmed = value?.Trim();
+        if (string.IsNullOrWhiteSpace(trimmed))
+        {
+            return null;
+        }
+
+        var separator = trimmed.IndexOf(':');
+        if (separator <= 0 || separator == trimmed.Length - 1)
+        {
+            return null;
+        }
+
+        var provider = trimmed[..separator].Trim().ToLowerInvariant();
+        var id = trimmed[(separator + 1)..].Trim();
+        return provider.Length == 0 || id.Length == 0 || string.Equals(id, "0", StringComparison.Ordinal)
+            ? null
+            : $"{provider}:{id}";
+    }
+
+    internal static string? BuildReleaseIdentity(string provider, string? id)
+    {
+        var trimmedId = id?.Trim();
+        return string.IsNullOrWhiteSpace(provider) || string.IsNullOrWhiteSpace(trimmedId)
+            ? null
+            : NormalizeReleaseIdentity($"{provider.Trim()}:{trimmedId}");
+    }
+
+    internal static string? DeriveReleaseIdentityFromIntent(DownloadIntent? intent, string? fallback = null)
+        => BuildReleaseIdentity("deezer", intent?.DeezerAlbumId)
+           ?? BuildReleaseIdentity("apple", intent?.AppleAlbumId)
+           ?? NormalizeReleaseIdentity(fallback);
+
     /// <summary>
-    /// Builds the ordered admission batch. The missing table must reach <paramref name="remainingQuota"/>
-    /// before anything is queued, except:
-    /// 1. an album already being taken is finished even if that overflows the quota;
-    /// 2. when <paramref name="allowBelowQuota"/> is true (the full watchlist has been visited)
-    ///    and every monitored item still cannot fill the quota, the remaining tracks are queued.
+    /// The only release identities trusted for quota continuation. Album text is
+    /// deliberately not consulted: different releases can share a title and a
+    /// playlist title is not an album at all.
+    /// </summary>
+    internal static string? ResolveVerifiedReleaseIdentity(PlaylistWatchMissingTrackDto row)
+    {
+        var direct = NormalizeReleaseIdentity(row.ReleaseIdentity);
+        if (direct is not null)
+        {
+            return direct;
+        }
+
+        if (string.IsNullOrWhiteSpace(row.IdentityResolutionJson))
+        {
+            return null;
+        }
+
+        try
+        {
+            var resolution = JsonSerializer.Deserialize<TrackIdentityResolution>(row.IdentityResolutionJson);
+            return BuildReleaseIdentity("deezer", resolution?.DeezerAlbumId)
+                ?? BuildReleaseIdentity("apple", resolution?.AppleAlbumId);
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// The provider-scoped verified release identity used for quota continuation.
+    /// Playlist and ledger container are deliberately excluded, so the same genuine
+    /// release discovered through more than one playlist can finish once its file
+    /// crosses the quota. Rows without a verified release identity return null:
+    /// album text and artist-watch ledger positions are not release identities.
+    /// </summary>
+    internal static string? BuildAdmissionReleaseKey(PlaylistWatchMissingTrackDto row)
+        => ResolveVerifiedReleaseIdentity(row);
+
+    internal static string BuildAdmissionRecordingKey(string? source, string? sourceId, string? trackSourceId)
+        => $"{NormalizeWatchSource(source)}:{(sourceId ?? string.Empty).Trim()}:track:{(trackSourceId ?? string.Empty).Trim()}";
+
+    internal static string BuildAdmissionRecordingKey(PlaylistWatchMissingTrackDto row)
+        => BuildAdmissionRecordingKey(
+            row.Source,
+            row.SourceId,
+            string.IsNullOrWhiteSpace(row.TrackSourceId) ? row.Id.ToString(System.Globalization.CultureInfo.InvariantCulture) : row.TrackSourceId);
+
+    /// <summary>
+    /// Playlist-local grouping key used only to make a verified release contiguous
+    /// within its own playlist while preserving repository playlist priority.
+    /// Unverified rows are singleton recordings. This key is not the continuation
+    /// key: continuation uses <see cref="BuildAdmissionReleaseKey"/>, which is
+    /// provider-scoped across playlists.
+    /// </summary>
+    internal static string BuildAdmissionAlbumGroupKey(PlaylistWatchMissingTrackDto row)
+    {
+        var verifiedRelease = ResolveVerifiedReleaseIdentity(row);
+        return verifiedRelease is null
+            ? BuildAdmissionRecordingKey(row)
+            : $"{NormalizeWatchSource(row.Source)}:{(row.SourceId ?? string.Empty).Trim()}:release:{verifiedRelease}";
+    }
+
+    /// <summary>
+    /// Makes each verified release contiguous at its first appearance within its
+    /// own playlist, preserving the repository's playlist-priority order. Rows
+    /// without a verified release stay singleton recordings, so shared album text
+    /// can never group them.
+    /// </summary>
+    internal static IReadOnlyList<PlaylistWatchMissingTrackDto> OrderAdmissionRowsByVerifiedRelease(
+        IReadOnlyList<PlaylistWatchMissingTrackDto> orderedRows)
+    {
+        var groups = new List<List<PlaylistWatchMissingTrackDto>>();
+        var groupsByKey = new Dictionary<string, List<PlaylistWatchMissingTrackDto>>(StringComparer.OrdinalIgnoreCase);
+        foreach (var row in orderedRows)
+        {
+            var key = BuildAdmissionAlbumGroupKey(row);
+            if (!groupsByKey.TryGetValue(key, out var group))
+            {
+                group = [];
+                groupsByKey[key] = group;
+                groups.Add(group);
+            }
+
+            group.Add(row);
+        }
+
+        return groups.SelectMany(static group => group).ToList();
+    }
+
+    /// <summary>
+    /// Builds the ordered admission batch assuming one queued file per row. The
+    /// missing table must reach <paramref name="remainingQuota"/> before anything is
+    /// queued, except that the verified release containing the boundary row is
+    /// taken whole, and when <paramref name="allowBelowQuota"/> is true (the
+    /// missing table has fewer outstanding rows than the quota), the remaining
+    /// tracks are queued. Live dispatch re-checks this rule against successfully
+    /// queued files, so failed attempts can be replaced by later rows.
     /// </summary>
     internal static IReadOnlyList<PlaylistWatchMissingTrackDto> SelectAdmissionBatch(
         IReadOnlyList<PlaylistWatchMissingTrackDto> orderedRows,
@@ -2043,76 +2202,61 @@ internal sealed class WatchlistEngine : IWatchlistTrackCandidateSource
             return [];
         }
 
-        if (orderedRows.Count < remainingQuota)
+        var groupedRows = OrderAdmissionRowsByVerifiedRelease(orderedRows);
+        if (groupedRows.Count < remainingQuota)
         {
-            return allowBelowQuota ? orderedRows : [];
+            return allowBelowQuota ? groupedRows : [];
         }
 
-        // Decide whole album groups in first-appearance order (a group already
-        // started is taken whole, even past the quota), but return the rows in
-        // their original global UI order: grouping only decides membership,
-        // never dispatch order, so an interleaved album cannot jump the queue.
-        var includedAlbumKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var includedCount = 0;
-        foreach (var group in GroupAdmissionAlbumRows(orderedRows))
+        var selected = new List<PlaylistWatchMissingTrackDto>();
+        foreach (var group in GroupAdmissionAlbumRows(groupedRows))
         {
-            if (includedCount >= remainingQuota)
+            if (selected.Count >= remainingQuota)
             {
                 break;
             }
 
-            includedAlbumKeys.Add(BuildAdmissionAlbumGroupKey(group[0]));
-            includedCount += group.Count;
+            selected.AddRange(group);
         }
 
-        return orderedRows
-            .Where(row => includedAlbumKeys.Contains(BuildAdmissionAlbumGroupKey(row)))
-            .ToList();
+        return selected;
     }
 
-    internal static string BuildAdmissionAlbumGroupKey(PlaylistWatchMissingTrackDto row)
-    {
-        var source = NormalizeWatchSource(row.Source);
-        var sourceId = (row.SourceId ?? string.Empty).Trim();
-        if (IsArtistWatchContainerKey(sourceId) && row.SourcePosition is int position)
-        {
-            var releaseIndex = Math.Max(0, position) / ArtistReleasePositionStride;
-            return $"{source}:{sourceId}:release:{releaseIndex}";
-        }
-
-        var album = (row.Album ?? string.Empty).Trim();
-        if (album.Length > 0)
-        {
-            return $"{source}:{sourceId}:album:{album}";
-        }
-
-        return $"{source}:{sourceId}:track:{row.Id}";
-    }
+    internal static bool ShouldAllowBelowQuotaFromMissingTable(int outstandingMissingRows, int remainingQuota)
+        => outstandingMissingRows < remainingQuota;
 
     internal static bool ShouldDispatchNextAdmissionRow(
         int queuedFiles,
         int originalQuota,
-        IReadOnlySet<string> startedAlbumKeys,
-        string rowAlbumKey)
+        string? boundaryReleaseKey,
+        string? rowReleaseKey)
         => queuedFiles < originalQuota
-           || startedAlbumKeys.Contains(rowAlbumKey);
+           || (boundaryReleaseKey is not null
+               && rowReleaseKey is not null
+               && string.Equals(boundaryReleaseKey, rowReleaseKey, StringComparison.OrdinalIgnoreCase));
 
     /// <summary>
-    /// Records an album as started when a row is dispatched before the quota is
-    /// filled. Once the quota crosses, only albums started before the crossing
-    /// may finish — in their original UI positions — while a brand-new album
-    /// after the crossing waits for the next batch.
+    /// Establishes the single boundary release only after a row actually queues the
+    /// file that reaches the quota. Dispatch attempts that queue nothing, and
+    /// albums started earlier, never establish it.
     /// </summary>
-    internal static void RecordDispatchedAdmissionAlbum(
-        HashSet<string> startedAlbumKeys,
-        string rowAlbumKey,
+    internal static string? RecordSuccessfulAdmissionBoundary(
+        string? boundaryReleaseKey,
         int queuedFilesBeforeRow,
-        int originalQuota)
+        int queuedFilesAfterRow,
+        int originalQuota,
+        string? rowReleaseKey)
     {
-        if (queuedFilesBeforeRow < originalQuota)
+        if (boundaryReleaseKey is not null)
         {
-            startedAlbumKeys.Add(rowAlbumKey);
+            return boundaryReleaseKey;
         }
+
+        return rowReleaseKey is not null
+               && queuedFilesBeforeRow < originalQuota
+               && queuedFilesAfterRow >= originalQuota
+            ? rowReleaseKey
+            : null;
     }
 
     private static IEnumerable<IReadOnlyList<PlaylistWatchMissingTrackDto>> GroupAdmissionAlbumRows(
@@ -2163,7 +2307,8 @@ internal sealed class WatchlistEngine : IWatchlistTrackCandidateSource
                 inspection.Status.ToString().ToLowerInvariant(),
                 inspection.Error,
                 DateTimeOffset.UtcNow,
-                inspection.Revision),
+                inspection.Revision,
+                ArtworkChangedUtc: inspection.Changed ? DateTimeOffset.UtcNow : null),
             cancellationToken));
         return currentPlaylist;
     }
@@ -2175,12 +2320,12 @@ internal sealed class WatchlistEngine : IWatchlistTrackCandidateSource
         Dictionary<long, WatchlistArtistDto> artistsById,
         CancellationToken cancellationToken)
     {
-        // One batch = one pass over the globally ordered eligible rows (UI playlist
-        // order, then track position), in exactly that order. Attempts that queue
-        // nothing release their reservation, so dispatch keeps taking later eligible
-        // rows until the quota holds that many actual queued files (plus the albums
-        // already started when the quota crosses, finished by the admission
-        // service's album-continuation reservation).
+        // One batch = one pass over eligible rows in playlist-priority order with
+        // verified releases made contiguous. Attempts that queue nothing release
+        // their reservation, so dispatch keeps taking later eligible rows until the
+        // quota holds that many actual queued files; only the confirmed boundary
+        // file's verified release may then finish, via the admission service's
+        // boundary-continuation reservation.
         return await DispatchSelectedRowsGloballyAsync(
             eligibleRows,
             originalQuota,
@@ -2295,12 +2440,15 @@ internal sealed class WatchlistEngine : IWatchlistTrackCandidateSource
 
         var deferredResultsByKey = new Dictionary<string, PlaylistReconciliationResult>(StringComparer.OrdinalIgnoreCase);
         var queuedFiles = 0;
-        var startedAlbumKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var row in candidateRows)
+        string? boundaryReleaseKey = null;
+        foreach (var row in OrderAdmissionRowsByVerifiedRelease(candidateRows))
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var albumKey = BuildAdmissionAlbumGroupKey(row);
-            if (!ShouldDispatchNextAdmissionRow(queuedFiles, originalQuota, startedAlbumKeys, albumKey))
+            // Continuation is provider-scoped: the same verified release may finish
+            // through a later playlist, in repository priority order. Grouping for
+            // ordering stays playlist-local inside OrderAdmissionRowsByVerifiedRelease.
+            var releaseKey = BuildAdmissionReleaseKey(row);
+            if (!ShouldDispatchNextAdmissionRow(queuedFiles, originalQuota, boundaryReleaseKey, releaseKey))
             {
                 continue;
             }
@@ -2331,13 +2479,23 @@ internal sealed class WatchlistEngine : IWatchlistTrackCandidateSource
                 continue;
             }
 
-            RecordDispatchedAdmissionAlbum(startedAlbumKeys, albumKey, queuedFiles, originalQuota);
+            var queuedFilesBeforeRow = queuedFiles;
             var queueResult = await QueueWatchIntentTracksAsync(
                 [track],
                 destinationFolderId,
-                options with { AdmissionAlbumKey = albumKey },
+                options with
+                {
+                    AdmissionReleaseKey = releaseKey,
+                    AdmissionRecordingKey = BuildAdmissionRecordingKey(row)
+                },
                 cancellationToken);
             queuedFiles += queueResult.QueuedCount;
+            boundaryReleaseKey = RecordSuccessfulAdmissionBoundary(
+                boundaryReleaseKey,
+                queuedFilesBeforeRow,
+                queuedFiles,
+                originalQuota,
+                releaseKey);
             results.Add(new PlaylistReconciliationResult(
                 queueResult.FailedCount == 0,
                 ResolveReconciliationMessage(queueResult),
@@ -2542,6 +2700,35 @@ internal sealed class WatchlistEngine : IWatchlistTrackCandidateSource
         string sourceId,
         CancellationToken cancellationToken)
     {
+        if (string.Equals(source, AudiomackSource, StringComparison.OrdinalIgnoreCase) && _audiomackClient is not null)
+        {
+            // Metadata-only refresh mirrors Boomplay: the collection details already carry
+            // name/image/track count, so there is no need to re-run identity resolution.
+            AudiomackCollectionDetails? audiomackPlaylist;
+            try
+            {
+                audiomackPlaylist = await _audiomackClient.GetPlaylistByIdAsync(sourceId, cancellationToken);
+            }
+            catch (HttpRequestException)
+            {
+                return BuildLivePlaylistSnapshot(
+                    Array.Empty<PlaylistTrackCandidate>(),
+                    new LivePlaylistSnapshotMetadata(IsComplete: false, FailureCode: "audiomack_playlist_unavailable"));
+            }
+
+            return BuildLivePlaylistSnapshot(
+                Array.Empty<PlaylistTrackCandidate>(),
+                new LivePlaylistSnapshotMetadata(
+                    SnapshotId: audiomackPlaylist is null ? null : BuildAudiomackSnapshotId(audiomackPlaylist),
+                    Name: audiomackPlaylist?.Title,
+                    ImageUrl: audiomackPlaylist?.Image,
+                    TrackCount: audiomackPlaylist?.Tracks.Count,
+                    IsComplete: audiomackPlaylist is not null,
+                    CanClearImageUrl: true,
+                    OwnerName: audiomackPlaylist?.ArtistName,
+                    FailureCode: audiomackPlaylist is null ? "audiomack_playlist_unavailable" : null));
+        }
+
         if (!string.Equals(source, BoomplaySource, StringComparison.OrdinalIgnoreCase))
         {
             return await WatchlistPerformanceMeasurement.TimeAsync("snapshot_expand", () => FetchLivePlaylistSnapshotAsync(
@@ -2771,11 +2958,12 @@ internal sealed class WatchlistEngine : IWatchlistTrackCandidateSource
                 continue;
             }
 
-            if (string.Equals(source, BoomplaySource, StringComparison.OrdinalIgnoreCase)
+            if ((string.Equals(source, BoomplaySource, StringComparison.OrdinalIgnoreCase)
+                 || string.Equals(source, AudiomackSource, StringComparison.OrdinalIgnoreCase))
                 && string.IsNullOrWhiteSpace(candidate.DeezerId))
             {
-                // A Boomplay membership is not a downloadable identity. Leave it pending so the
-                // durable mapper can retry instead of recording a false source-unavailable result.
+                // Provider membership is not a downloadable Deezer identity. Leave it pending
+                // for the next mapping pass instead of recording a false source-unavailable result.
                 continue;
             }
 
@@ -4282,6 +4470,10 @@ internal sealed class WatchlistEngine : IWatchlistTrackCandidateSource
                 BoomplaySource,
                 GetBoomplaySnapshotAsync,
                 GetBoomplaySnapshotHeadAsync),
+            [AudiomackSource] = new PlaylistSourceAdapter(
+                AudiomackSource,
+                GetAudiomackSnapshotAsync,
+                GetAudiomackSnapshotHeadAsync),
             [RecommendationsSource] = new PlaylistSourceAdapter(
                 RecommendationsSource,
                 async (id, _, token) => BuildLivePlaylistSnapshot(await GetRecommendationTrackCandidatesAsync(id, token)),
@@ -4546,16 +4738,18 @@ internal sealed class WatchlistEngine : IWatchlistTrackCandidateSource
         return string.Equals(source, SpotifySource, StringComparison.OrdinalIgnoreCase)
                || string.Equals(source, DeezerSource, StringComparison.OrdinalIgnoreCase)
                || string.Equals(source, AppleSource, StringComparison.OrdinalIgnoreCase)
-               || string.Equals(source, BoomplaySource, StringComparison.OrdinalIgnoreCase);
+               || string.Equals(source, BoomplaySource, StringComparison.OrdinalIgnoreCase)
+               || string.Equals(source, AudiomackSource, StringComparison.OrdinalIgnoreCase);
     }
 
     private static bool IsStreamingPlaylistArtworkSource(string source)
     {
         return string.Equals(source, SpotifySource, StringComparison.OrdinalIgnoreCase)
                || string.Equals(source, DeezerSource, StringComparison.OrdinalIgnoreCase)
-               || string.Equals(source, AppleSource, StringComparison.OrdinalIgnoreCase)
-               || string.Equals(source, BoomplaySource, StringComparison.OrdinalIgnoreCase)
-               || string.Equals(source, TidalSource, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(source, AppleSource, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(source, BoomplaySource, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(source, AudiomackSource, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(source, TidalSource, StringComparison.OrdinalIgnoreCase)
                || string.Equals(source, QobuzSource, StringComparison.OrdinalIgnoreCase);
     }
 
@@ -4845,7 +5039,8 @@ internal sealed class WatchlistEngine : IWatchlistTrackCandidateSource
                     track.DurationMs,
                     track.Explicit,
                     track.Genres,
-                    track.ImageUrl));
+                    track.ImageUrl,
+                    track.AlbumId));
             if (candidates.Count >= maxCandidates)
             {
                 return !page.HasMore
@@ -4883,7 +5078,8 @@ internal sealed class WatchlistEngine : IWatchlistTrackCandidateSource
                     track.DurationMs,
                     track.Explicit,
                     track.Genres,
-                    track.ImageUrl));
+                    track.ImageUrl,
+                    track.AlbumId));
         }
     }
 
@@ -4920,7 +5116,8 @@ internal sealed class WatchlistEngine : IWatchlistTrackCandidateSource
                     track.ReleaseDate,
                     track.DurationMs,
                     ExplicitFlag: null,
-                    Genres: null));
+                    Genres: null,
+                    AlbumId: track.AlbumId));
         }
     }
 
@@ -4951,7 +5148,8 @@ internal sealed class WatchlistEngine : IWatchlistTrackCandidateSource
             seed.DurationMs,
             seed.ExplicitFlag,
             NormalizeGenres(seed.Genres),
-            EmptyToNull(seed.CoverUrl)));
+            EmptyToNull(seed.CoverUrl),
+            ReleaseIdentity: BuildReleaseIdentity("spotify", seed.AlbumId)));
     }
 
     private async Task<LivePlaylistSnapshot> GetDeezerSnapshotAsync(
@@ -4998,7 +5196,8 @@ internal sealed class WatchlistEngine : IWatchlistTrackCandidateSource
                 track.Duration > 0 ? track.Duration * 1000 : null,
                 track.ExplicitLyrics,
                 Array.Empty<string>(),
-                EmptyToNull(BuildDeezerCoverUrl(track.AlbPicture))));
+                EmptyToNull(BuildDeezerCoverUrl(track.AlbPicture)),
+                ReleaseIdentity: BuildReleaseIdentity("deezer", track.AlbId)));
         }
 
         return BuildPlaylistSnapshot(candidates, tracks.Count, SourceItemsObserved: tracks.Count);
@@ -5014,7 +5213,8 @@ internal sealed class WatchlistEngine : IWatchlistTrackCandidateSource
         int? DurationMs,
         bool? ExplicitFlag,
         IReadOnlyList<string>? Genres,
-        string? CoverUrl = null);
+        string? CoverUrl = null,
+        string? AlbumId = null);
 
     private async Task<LivePlaylistSnapshot> GetSmartTracklistSnapshotAsync(
         string sourceId,
@@ -5100,6 +5300,177 @@ internal sealed class WatchlistEngine : IWatchlistTrackCandidateSource
                     : "apple_playlist_incomplete"));
     }
 
+    private async Task<LivePlaylistSnapshotMetadata> GetAudiomackSnapshotHeadAsync(
+        string sourceId, CancellationToken cancellationToken)
+    {
+        AudiomackCollectionDetails? playlist;
+        try
+        {
+            playlist = _audiomackClient is null
+                ? null : await _audiomackClient.GetPlaylistByIdAsync(sourceId, cancellationToken);
+        }
+        catch (HttpRequestException)
+        {
+            return new LivePlaylistSnapshotMetadata(IsComplete: false, FailureCode: "audiomack_playlist_unavailable");
+        }
+        return new LivePlaylistSnapshotMetadata(
+            SnapshotId: playlist is null ? null : BuildAudiomackSnapshotId(playlist),
+            Name: EmptyToNull(playlist?.Title),
+            ImageUrl: EmptyToNull(playlist?.Image),
+            TrackCount: playlist?.Tracks.Count,
+            IsComplete: playlist is not null,
+            OwnerName: EmptyToNull(playlist?.ArtistName),
+            FailureCode: playlist is null ? "audiomack_playlist_unavailable" : null);
+    }
+
+    private async Task<LivePlaylistSnapshot> GetAudiomackSnapshotAsync(
+        string sourceId, int maxCandidates, CancellationToken cancellationToken)
+    {
+        AudiomackCollectionDetails? playlist;
+        try
+        {
+            playlist = _audiomackClient is null
+                ? null : await _audiomackClient.GetPlaylistByIdAsync(sourceId, cancellationToken);
+        }
+        catch (HttpRequestException)
+        {
+            return BuildLivePlaylistSnapshot(Array.Empty<PlaylistTrackCandidate>(),
+                new LivePlaylistSnapshotMetadata(IsComplete: false, FailureCode: "audiomack_playlist_unavailable"));
+        }
+        if (playlist is null || _audiomackIdentityResolver is null)
+        {
+            return BuildLivePlaylistSnapshot(Array.Empty<PlaylistTrackCandidate>(),
+                new LivePlaylistSnapshotMetadata(IsComplete: false, FailureCode: "audiomack_playlist_unavailable"));
+        }
+
+        var tracks = playlist.Tracks;
+        // A malformed or missing provider identity cannot authoritatively remove earlier members.
+        if (tracks.Any(static track => string.IsNullOrWhiteSpace(track.Id)))
+        {
+            return BuildLivePlaylistSnapshot(Array.Empty<PlaylistTrackCandidate>(),
+                new LivePlaylistSnapshotMetadata(IsComplete: false, FailureCode: "audiomack_playlist_incomplete"));
+        }
+
+        var selected = tracks.Take(maxCandidates).ToArray();
+        using var mappingLimit = new SemaphoreSlim(4);
+        var candidates = await Task.WhenAll(selected.Select(async (track, index) =>
+        {
+            await mappingLimit.WaitAsync(cancellationToken);
+            try
+            {
+                var url = AudiomackApiClient.BuildCanonicalSongUrl(track);
+                var artist = track.Artist ?? track.UploaderName ?? string.Empty;
+                var durationMs = track.DurationSeconds is > 0 ? track.DurationSeconds * 1000 : null;
+                var resolution = await _audiomackIdentityResolver.ResolveAsync(
+                    new TrackIdentityResolutionRequest(
+                        SourcePlatform: AudiomackSource, SourceUrl: url, Title: track.Title,
+                        Artist: artist, Album: track.Album, Isrc: track.Isrc,
+                        DurationMs: durationMs, TargetPlatforms: ["deezer"]),
+                    cancellationToken);
+                var deezerId = resolution.DeezerId?.Trim();
+                if (string.IsNullOrEmpty(deezerId) || !deezerId.All(char.IsAsciiDigit))
+                    deezerId = null;
+                var deezerAlbumTitle = resolution.DeezerAlbumTitle?.Trim();
+                return new PlaylistTrackCandidate(
+                    track.Id!.Trim(), track.Isrc, track.Title ?? string.Empty, artist,
+                    // Playlist titles are not album identities: using one here turns unrelated
+                    // songs into a single album-continuation group past the 50-file quota.
+                    // The resolved Deezer album (title + release identity) is a real album,
+                    // so it wins over the Audiomack carrier text when present.
+                    string.IsNullOrWhiteSpace(deezerAlbumTitle) ? track.Album ?? string.Empty : deezerAlbumTitle,
+                    ReleaseYear: null,
+                    durationMs, null,
+                    string.IsNullOrWhiteSpace(track.Genre) ? [] : [track.Genre],
+                    track.ArtworkUrl, deezerId, SourceUrl: url, SourcePosition: index + 1,
+                    ReleaseIdentity: BuildReleaseIdentity("deezer", resolution.DeezerAlbumId));
+            }
+            finally
+            {
+                mappingLimit.Release();
+            }
+        }));
+        // Audiomack payloads often omit the album (and occasionally the ISRC). The resolved
+        // Deezer recording is the identity that will actually be downloaded, so enrich each
+        // matched candidate from it: real Deezer album/ISRC instead of a blank or guessed one.
+        // Enrichment is best-effort — a Deezer read failure keeps the Audiomack metadata.
+        if (_deezerClient?.LoggedIn == true)
+        {
+            try
+            {
+                var deezerIds = candidates
+                    .Where(static candidate => !string.IsNullOrWhiteSpace(candidate.DeezerId))
+                    .Select(static candidate => candidate.DeezerId!)
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .ToList();
+                if (deezerIds.Count > 0)
+                {
+                    var deezerTracks = await _deezerClient.GetTracksAsync(deezerIds);
+                    var deezerById = deezerTracks
+                        .Where(static track => track.SngId > 0)
+                        .ToDictionary(static track => track.SngId.ToString(), StringComparer.OrdinalIgnoreCase);
+                    candidates = candidates
+                        .Select(candidate => candidate.DeezerId is not null
+                                             && deezerById.TryGetValue(candidate.DeezerId, out var deezerTrack)
+                            ? ApplyDeezerMetadata(candidate, deezerTrack)
+                            : candidate)
+                        .ToArray();
+                }
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                _logger.LogWarning(ex, "Audiomack Deezer metadata enrichment failed; keeping Audiomack metadata.");
+            }
+        }
+
+        return BuildPlaylistSnapshot(candidates, tracks.Count,
+            new LivePlaylistSnapshotMetadata(
+                SnapshotId: BuildAudiomackSnapshotId(playlist),
+                Name: playlist.Title, ImageUrl: playlist.Image, OwnerName: playlist.ArtistName,
+                CanClearImageUrl: true, IsComplete: tracks.Count <= maxCandidates),
+            SourceItemsObserved: tracks.Count);
+    }
+
+    /// <summary>
+    /// Audiomack exposes no change token, so derive one from the ordered track ids — the same
+    /// trust basis as Boomplay's head hash. This lets strict snapshot reuse skip re-expansion
+    /// (identity resolves + Deezer enrichment) when the playlist is unchanged.
+    /// </summary>
+    private static string BuildAudiomackSnapshotId(AudiomackCollectionDetails playlist)
+    {
+        var joinedTrackIds = string.Join('|', playlist.Tracks
+            .Where(static track => !string.IsNullOrWhiteSpace(track.Id))
+            .Select(static track => track.Id!.Trim()));
+        var payload = $"{playlist.Id}|{playlist.Tracks.Count}|{joinedTrackIds}";
+        return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(payload)));
+    }
+
+    /// <summary>
+    /// Maps a resolved Deezer recording onto an Audiomack candidate. Deezer album, ISRC,
+    /// duration, explicit flag, cover and release year win when present; Audiomack title and
+    /// artist are kept (they are the playlist membership identity) and only fill gaps.
+    /// A placeholder track (SngId 0) leaves the candidate untouched.
+    /// </summary>
+    internal static PlaylistTrackCandidate ApplyDeezerMetadata(PlaylistTrackCandidate candidate, GwTrack deezerTrack)
+    {
+        if (deezerTrack.SngId <= 0)
+        {
+            return candidate;
+        }
+
+        return candidate with
+        {
+            Isrc = EmptyToNull(deezerTrack.Isrc) ?? candidate.Isrc,
+            Title = string.IsNullOrWhiteSpace(candidate.Title) ? deezerTrack.SngTitle ?? candidate.Title : candidate.Title,
+            Artist = string.IsNullOrWhiteSpace(candidate.Artist) ? deezerTrack.ArtName ?? candidate.Artist : candidate.Artist,
+            Album = EmptyToNull(deezerTrack.AlbTitle) ?? candidate.Album,
+            ReleaseYear = ParseFirstYear(deezerTrack.PhysicalReleaseDate, deezerTrack.DigitalReleaseDate) ?? candidate.ReleaseYear,
+            DurationMs = deezerTrack.Duration > 0 ? deezerTrack.Duration * 1000 : candidate.DurationMs,
+            Explicit = deezerTrack.ExplicitLyrics,
+            CoverUrl = EmptyToNull(BuildDeezerCoverUrl(deezerTrack.AlbPicture)) ?? candidate.CoverUrl,
+            ReleaseIdentity = BuildReleaseIdentity("deezer", deezerTrack.AlbId) ?? candidate.ReleaseIdentity
+        };
+    }
+
     private async Task<LivePlaylistSnapshot> GetBoomplaySnapshotAsync(
         string sourceId,
         int maxCandidates,
@@ -5182,7 +5553,9 @@ internal sealed class WatchlistEngine : IWatchlistTrackCandidateSource
                 track.DeezerTrackId,
                 track.MappingStatus,
                 track.MappingError,
-                EmptyToNull(uniqueTracks[index].Intent.SourceUrl)))
+                EmptyToNull(uniqueTracks[index].Intent.SourceUrl),
+                ReleaseIdentity: uniqueTracks[index].ReleaseIdentity
+                    ?? DeriveReleaseIdentityFromIntent(uniqueTracks[index].Intent)))
             .ToList();
     }
 
@@ -5233,7 +5606,8 @@ internal sealed class WatchlistEngine : IWatchlistTrackCandidateSource
                 null,
                 track.Duration > 0 ? track.Duration * 1000 : null,
                 null,
-                Array.Empty<string>(), DeezerId: track.DeezerId, MappingStatus: track.MappingStatus, SourceUrl: track.SourceUrl));
+                Array.Empty<string>(), DeezerId: track.DeezerId, MappingStatus: track.MappingStatus, SourceUrl: track.SourceUrl,
+                ReleaseIdentity: BuildReleaseIdentity(track.Source ?? string.Empty, track.Album?.Id)));
         }
 
         return candidates;
@@ -5430,7 +5804,8 @@ internal sealed class WatchlistEngine : IWatchlistTrackCandidateSource
             null,
             duration > 0 ? duration * 1000 : null,
             null,
-            Array.Empty<string>()));
+            Array.Empty<string>(),
+            ReleaseIdentity: BuildReleaseIdentity("tidal", album.ValueKind == JsonValueKind.Object ? GetJsonString(album, "id") : null)));
     }
 
     private async Task<LivePlaylistSnapshot> GetYouTubeMusicSnapshotAsync(string sourceId, int maxCandidates, CancellationToken cancellationToken)
@@ -5449,7 +5824,8 @@ internal sealed class WatchlistEngine : IWatchlistTrackCandidateSource
             candidates.Add(new PlaylistTrackCandidate(videoId, null, track["title"]!.GetValue<string>(),
                 track["artist"]!["name"]!.GetValue<string>(), track["album"]!["title"]!.GetValue<string>(), null,
                 track["duration"]!.GetValue<int>() * 1000, null, Array.Empty<string>(), track["album"]!["cover_big"]?.GetValue<string>(),
-                SourceUrl: track["link"]!.GetValue<string>(), SourcePosition: candidates.Count));
+                SourceUrl: track["link"]!.GetValue<string>(), SourcePosition: candidates.Count,
+                ReleaseIdentity: BuildReleaseIdentity("ytmusic", track["album"]?["browseId"]?.ToString())));
         }
         return BuildLivePlaylistSnapshot(candidates, new LivePlaylistSnapshotMetadata(
             Name: collection["title"]!.GetValue<string>(), ImageUrl: collection["cover_big"]?.GetValue<string>(),
@@ -5601,7 +5977,8 @@ internal sealed class WatchlistEngine : IWatchlistTrackCandidateSource
                 NormalizeGenres(track.Intent.Genres),
                 EmptyToNull(track.Intent.Cover),
                 SourceUrl: EmptyToNull(track.Intent.SourceUrl),
-                SourcePosition: track.SourcePosition ?? position));
+                SourcePosition: track.SourcePosition ?? position,
+                ReleaseIdentity: track.ReleaseIdentity ?? DeriveReleaseIdentityFromIntent(track.Intent)));
         }
 
         return candidates;
@@ -5709,6 +6086,11 @@ internal sealed class WatchlistEngine : IWatchlistTrackCandidateSource
             var albumTitle = track.Value<string>("ALB_TITLE")
                 ?? track[AlbumField]?.Value<string>(JsonTitleProperty)
                 ?? string.Empty;
+            var albumId = track.Value<string>("ALB_ID")
+                ?? track.Value<string>("alb_id")
+                ?? track[AlbumField]?.Value<string>("id")
+                ?? track[AlbumField]?.Value<string>("ALB_ID")
+                ?? string.Empty;
             var albumCoverId = track.Value<string>("ALB_PICTURE")
                 ?? track[AlbumField]?.Value<string>("md5_image")
                 ?? track[AlbumField]?.Value<string>("cover");
@@ -5728,6 +6110,7 @@ internal sealed class WatchlistEngine : IWatchlistTrackCandidateSource
                 SourceService = DeezerSource,
                 SourceUrl = BuildDeezerTrackUrl(trackId),
                 DeezerId = trackId,
+                DeezerAlbumId = albumId,
                 Isrc = isrc,
                 Title = track.Value<string>("SNG_TITLE")
                     ?? track.Value<string>(JsonTitleProperty)
@@ -5741,7 +6124,11 @@ internal sealed class WatchlistEngine : IWatchlistTrackCandidateSource
                 TrackNumber = position
             };
 
-            tracks.Add(new WatchIntentTrack(trackId, isrc, intent));
+            tracks.Add(new WatchIntentTrack(
+                trackId,
+                isrc,
+                intent,
+                ReleaseIdentity: BuildReleaseIdentity("deezer", albumId)));
         }
 
         var trackCount = data.Value<int?>("NB_SONG")
@@ -5855,11 +6242,24 @@ private async Task<ApplePlaylistWatchData?> GetApplePlaylistWatchDataAsync(
             sourceUrl = $"https://music.apple.com/{storefront}/song/{trackId}?i={trackId}";
         }
 
+        string? appleAlbumId = null;
+        if (track.TryGetProperty("relationships", out var relationships)
+            && relationships.ValueKind == JsonValueKind.Object
+            && relationships.TryGetProperty("albums", out var albums)
+            && albums.ValueKind == JsonValueKind.Object
+            && albums.TryGetProperty("data", out var albumData)
+            && albumData.ValueKind == JsonValueKind.Array
+            && albumData.GetArrayLength() > 0)
+        {
+            appleAlbumId = GetJsonString(albumData[0], "id");
+        }
+
         var intent = new DownloadIntent
         {
             SourceService = AppleSource,
             SourceUrl = sourceUrl ?? string.Empty,
             AppleId = trackId,
+            AppleAlbumId = appleAlbumId ?? string.Empty,
             Isrc = GetJsonString(trackAttributes, "isrc") ?? string.Empty,
             Title = GetJsonString(trackAttributes, "name") ?? string.Empty,
             Artist = GetJsonString(trackAttributes, "artistName") ?? string.Empty,
@@ -5877,7 +6277,12 @@ private async Task<ApplePlaylistWatchData?> GetApplePlaylistWatchDataAsync(
             Genres = ReadJsonStringArray(trackAttributes, "genreNames")
         };
 
-        return new WatchIntentTrack(trackId, intent.Isrc, intent, sourcePosition);
+        return new WatchIntentTrack(
+            trackId,
+            intent.Isrc,
+            intent,
+            sourcePosition,
+            BuildReleaseIdentity("apple", appleAlbumId));
     }
 
     private async Task<string?> GetPersistedAppleStorefrontAsync(
@@ -5983,7 +6388,11 @@ private async Task<ApplePlaylistWatchData?> GetApplePlaylistWatchDataAsync(
                     .ToList() ?? new List<string>()
             };
 
-            watchTracks.Add(new WatchIntentTrack(trackId, intent.Isrc, intent));
+            watchTracks.Add(new WatchIntentTrack(
+                trackId,
+                intent.Isrc,
+                intent,
+                ReleaseIdentity: BuildReleaseIdentity("boomplay", track.AlbumId)));
         }
 
         return watchTracks;
@@ -6015,7 +6424,11 @@ private async Task<ApplePlaylistWatchData?> GetApplePlaylistWatchDataAsync(
                 Cover = hint?.CoverUrl ?? string.Empty
             };
 
-            watchTracks.Add(new WatchIntentTrack(trackId, null, intent));
+            watchTracks.Add(new WatchIntentTrack(
+                trackId,
+                null,
+                intent,
+                ReleaseIdentity: BuildReleaseIdentity("boomplay", hint?.AlbumId)));
         }
 
         return watchTracks;
@@ -6057,7 +6470,12 @@ private async Task<ApplePlaylistWatchData?> GetApplePlaylistWatchDataAsync(
                         .Select(static genre => genre.Trim())
                         .ToList() ?? new List<string>()
                 };
-                return new WatchIntentTrack(trackId, track.Isrc, intent, track.TrackNumber);
+                return new WatchIntentTrack(
+                    trackId,
+                    track.Isrc,
+                    intent,
+                    track.TrackNumber,
+                    BuildReleaseIdentity("spotify", track.AlbumId));
             })
             .ToList();
 
@@ -6089,6 +6507,7 @@ private async Task<ApplePlaylistWatchData?> GetApplePlaylistWatchDataAsync(
                     SourceService = DeezerSource,
                     SourceUrl = BuildDeezerTrackUrl(trackId),
                     DeezerId = trackId,
+                    DeezerAlbumId = track.AlbId ?? string.Empty,
                     Isrc = track.Isrc ?? string.Empty,
                     Title = track.SngTitle ?? string.Empty,
                     Artist = track.ArtName ?? string.Empty,
@@ -6098,7 +6517,12 @@ private async Task<ApplePlaylistWatchData?> GetApplePlaylistWatchDataAsync(
                     DurationMs = durationMs,
                     Position = track.Position > 0 ? track.Position : track.TrackNumber
                 };
-                return new WatchIntentTrack(trackId, track.Isrc, intent, track.Position > 0 ? track.Position : track.TrackNumber);
+                return new WatchIntentTrack(
+                    trackId,
+                    track.Isrc,
+                    intent,
+                    track.Position > 0 ? track.Position : track.TrackNumber,
+                    BuildReleaseIdentity("deezer", track.AlbId));
             })
             .ToList();
 
@@ -6142,7 +6566,12 @@ private async Task<ApplePlaylistWatchData?> GetApplePlaylistWatchDataAsync(
                     return null;
                 }
 
-                return new WatchIntentTrack(trackId, intent.Isrc, intent, intent.Position > 0 ? intent.Position : null);
+                return new WatchIntentTrack(
+                    trackId,
+                    intent.Isrc,
+                    intent,
+                    intent.Position > 0 ? intent.Position : null,
+                    DeriveReleaseIdentityFromIntent(intent));
             })
             .Where(static track => track is not null)
             .Select(static track => track!)
@@ -6165,8 +6594,6 @@ private async Task<ApplePlaylistWatchData?> GetApplePlaylistWatchDataAsync(
             intents.Count,
             cancellationToken);
     }
-
-    internal const int ArtistReleasePositionStride = ArtistWatchQueueOptions.ReleasePositionStride;
 
     internal static string BuildArtistWatchContainerId(long artistId)
         => $"artist:{artistId}";
@@ -6276,7 +6703,8 @@ private async Task<ApplePlaylistWatchData?> GetApplePlaylistWatchDataAsync(
                 MappingStatus: null,
                 SnapshotId: null,
                 CandidateRevision: null,
-                ProviderReadinessRevision: null));
+                ProviderReadinessRevision: null,
+                ReleaseIdentity: track.ReleaseIdentity ?? DeriveReleaseIdentityFromIntent(track.Intent)));
         }
 
         if (ledgerRows.Count > 0)
@@ -6319,7 +6747,12 @@ private async Task<ApplePlaylistWatchData?> GetApplePlaylistWatchDataAsync(
         var trackId = (candidate.TrackSourceId ?? string.Empty).Trim();
         return intent == null || string.IsNullOrWhiteSpace(trackId)
             ? null
-            : new WatchIntentTrack(trackId, candidate.Isrc, intent, candidate.SourcePosition);
+            : new WatchIntentTrack(
+                trackId,
+                candidate.Isrc,
+                intent,
+                candidate.SourcePosition,
+                candidate.ReleaseIdentity ?? DeriveReleaseIdentityFromIntent(intent));
     }
 
     private static WatchIntentTrack? BuildWatchIntentTrackFromMissingTrack(PlaylistWatchMissingTrackDto row)
@@ -6339,7 +6772,8 @@ private async Task<ApplePlaylistWatchData?> GetApplePlaylistWatchDataAsync(
             row.MappingStatus,
             MappingError: null,
             SourceUrl: null,
-            row.SourcePosition);
+            row.SourcePosition,
+            ResolveVerifiedReleaseIdentity(row));
         var intent = BuildWatchDownloadIntentFromCandidate(row.Source, candidate);
         var trackId = (row.TrackSourceId ?? string.Empty).Trim();
         if (intent == null || string.IsNullOrWhiteSpace(trackId))
@@ -6367,7 +6801,12 @@ private async Task<ApplePlaylistWatchData?> GetApplePlaylistWatchDataAsync(
             }
         }
 
-        return new WatchIntentTrack(trackId, row.Isrc, intent, row.SourcePosition);
+        return new WatchIntentTrack(
+            trackId,
+            row.Isrc,
+            intent,
+            row.SourcePosition,
+            ResolveVerifiedReleaseIdentity(row) ?? DeriveReleaseIdentityFromIntent(intent));
     }
 
     private static PlaylistWatchMissingTrackUpsert ToMissingTrackUpsert(
@@ -6388,7 +6827,8 @@ private async Task<ApplePlaylistWatchData?> GetApplePlaylistWatchDataAsync(
             MappingStatus: null,
             snapshotId,
             candidateIdentityRevision,
-            providerReadinessRevision);
+            providerReadinessRevision,
+            ReleaseIdentity: track.ReleaseIdentity ?? DeriveReleaseIdentityFromIntent(track.Intent));
 
     internal static IReadOnlyList<string> BuildWatchIdentityKeys(
         string? trackId,
@@ -6445,6 +6885,8 @@ private async Task<ApplePlaylistWatchData?> GetApplePlaylistWatchDataAsync(
         foreach (var candidate in candidates)
         {
             if (!PlaylistCandidateContract.IsResolvable(source, candidate)
+                || (string.Equals(source, AudiomackSource, StringComparison.OrdinalIgnoreCase)
+                    && string.IsNullOrWhiteSpace(candidate.DeezerId))
                 || string.Equals(
                     candidate.MappingStatus,
                     BoomplayWatchlistMappingService.MappingRetryStatus,
@@ -6502,7 +6944,7 @@ private async Task<ApplePlaylistWatchData?> GetApplePlaylistWatchDataAsync(
 
         var spotifyRecommendation = source == RecommendationsSource && trackId.StartsWith("spotify:track:", StringComparison.Ordinal);
         if (spotifyRecommendation) trackId = trackId[14..];
-        var canonicalTrackId = string.Equals(source, BoomplaySource, StringComparison.OrdinalIgnoreCase)
+        var canonicalTrackId = source is BoomplaySource or AudiomackSource
             ? (candidate.DeezerId ?? string.Empty).Trim()
             : trackId;
         if (string.IsNullOrWhiteSpace(canonicalTrackId))
@@ -6515,6 +6957,7 @@ private async Task<ApplePlaylistWatchData?> GetApplePlaylistWatchDataAsync(
             RecommendationsSource => spotifyRecommendation ? SpotifySource : DeezerSource,
             SmartTracklistSource => DeezerSource,
             BoomplaySource => DeezerSource,
+            AudiomackSource => DeezerSource,
             _ => source
         };
         var intent = new DownloadIntent
@@ -6543,9 +6986,9 @@ private async Task<ApplePlaylistWatchData?> GetApplePlaylistWatchDataAsync(
                 break;
             case DeezerSource:
             case SmartTracklistSource:
-                // canonicalTrackId, not trackId. A Boomplay playlist is downloaded through
-                // Deezer, so sourceService has already been rewritten to Deezer by the time
-                // it reaches this branch, and trackId is still the Boomplay id here. Deezer
+                // canonicalTrackId, not trackId. Boomplay and Audiomack playlists download through
+                // Deezer, so sourceService has already been rewritten while trackId is still the
+                // original provider id here. Deezer
                 // has never heard of that id: the track lookup would miss and the finished
                 // file would be tagged with it. canonicalTrackId is the matched Deezer id,
                 // and it equals trackId for every other source that lands on this branch.
@@ -6563,6 +7006,22 @@ private async Task<ApplePlaylistWatchData?> GetApplePlaylistWatchDataAsync(
             case TidalSource:
                 intent.PreferredEngine = TidalSource;
                 break;
+        }
+
+        var releaseIdentity = NormalizeReleaseIdentity(candidate.ReleaseIdentity);
+        if (releaseIdentity is not null)
+        {
+            var separator = releaseIdentity.IndexOf(':');
+            var provider = releaseIdentity[..separator];
+            var releaseId = releaseIdentity[(separator + 1)..];
+            if (string.Equals(provider, "deezer", StringComparison.Ordinal))
+            {
+                intent.DeezerAlbumId = releaseId;
+            }
+            else if (string.Equals(provider, "apple", StringComparison.Ordinal))
+            {
+                intent.AppleAlbumId = releaseId;
+            }
         }
 
         return intent;
@@ -6591,6 +7050,7 @@ private async Task<ApplePlaylistWatchData?> GetApplePlaylistWatchDataAsync(
             SmartTracklistSource => true,
             AppleSource => true,
             BoomplaySource => true,
+            AudiomackSource => true,
             YouTubeMusicSource => true,
             QobuzSource => true,
             TidalSource => true,
@@ -6615,7 +7075,8 @@ private async Task<ApplePlaylistWatchData?> GetApplePlaylistWatchDataAsync(
             input.WatchlistOrigin,
             input.CandidateIdentityRevision,
             input.ProviderReadinessRevision,
-            input.AdmissionAlbumKey);
+            input.AdmissionReleaseKey,
+            input.AdmissionRecordingKey);
     }
 
     private static DownloadEngineOrderSettings? ResolveDownloadEngineOrder(
@@ -6909,7 +7370,10 @@ private async Task<ApplePlaylistWatchData?> GetApplePlaylistWatchDataAsync(
                     continue;
                 }
 
-                var admission = _queueAdmission.TryAdmitTrack(1, options.AdmissionAlbumKey, out var albumContinuation);
+                var admissionRecordingKey = !string.IsNullOrWhiteSpace(options.AdmissionRecordingKey)
+                    ? options.AdmissionRecordingKey
+                    : BuildAdmissionRecordingKey(options.WatchlistSource, options.WatchlistPlaylistId, track.TrackId);
+                var admission = _queueAdmission.TryAdmitTrack(1, options.AdmissionReleaseKey, admissionRecordingKey, out var albumContinuation);
                 if (!admission.Allowed)
                 {
                     LogWatchRunQueueAdmissionDeferred(options, queuedCount);
@@ -6972,6 +7436,24 @@ private async Task<ApplePlaylistWatchData?> GetApplePlaylistWatchDataAsync(
                     continue;
                 }
 
+                // Quota counts queued files only, and only a confirmed queued file can
+                // establish the boundary release. Confirm a successful primary before
+                // handling it so its paired Atmos sidecar can use that boundary. When
+                // the primary queued nothing, release its reservation before handling
+                // so an Atmos sidecar queued after the skip can take the freed slot
+                // (or the existing boundary continuation) on its own reservation.
+                if (primaryQueuedCount > 0)
+                {
+                    _queueAdmission.ConfirmQueuedFile(
+                        options.AdmissionReleaseKey,
+                        admissionRecordingKey,
+                        albumContinuation);
+                }
+                else
+                {
+                    _queueAdmission.Release(1, albumContinuation);
+                }
+
                 var trackResult = await HandleQueuedWatchIntentResultAsync(
                     queueContext,
                     result,
@@ -6979,15 +7461,6 @@ private async Task<ApplePlaylistWatchData?> GetApplePlaylistWatchDataAsync(
                     intent,
                     primaryQueuedCount,
                     cancellationToken);
-                // Quota counts queued files only. The primary reservation is released
-                // whenever the primary enqueue queued no new file (failed, blocked,
-                // unavailable, already completed, or a shared existing queue row);
-                // an Atmos sidecar queued after a primary skip keeps its own
-                // reservation. This lets dispatch fill the batch from later rows.
-                if (primaryQueuedCount == 0)
-                {
-                    _queueAdmission.Release(1, albumContinuation);
-                }
                 queuedCount += trackResult.QueuedCount;
                 if (trackResult.Completed)
                 {
@@ -7467,7 +7940,10 @@ private async Task<ApplePlaylistWatchData?> GetApplePlaylistWatchDataAsync(
             return 0;
         }
 
-        if (!_queueAdmission.TryAdmitTrack(1, options.AdmissionAlbumKey, out var albumContinuation).Allowed)
+        var admissionRecordingKey = !string.IsNullOrWhiteSpace(options.AdmissionRecordingKey)
+            ? options.AdmissionRecordingKey
+            : BuildAdmissionRecordingKey(options.WatchlistSource, options.WatchlistPlaylistId, request.TrackId);
+        if (!_queueAdmission.TryAdmitTrack(1, options.AdmissionReleaseKey, admissionRecordingKey, out var albumContinuation).Allowed)
         {
             return 0;
         }
@@ -7483,6 +7959,10 @@ private async Task<ApplePlaylistWatchData?> GetApplePlaylistWatchDataAsync(
                 skipDownloadGate: true);
             if (atmosResult.Success)
             {
+                _queueAdmission.ConfirmQueuedFile(
+                    options.AdmissionReleaseKey,
+                    admissionRecordingKey,
+                    albumContinuation);
                 return 1;
             }
 
@@ -7821,6 +8301,7 @@ private async Task<ApplePlaylistWatchData?> GetApplePlaylistWatchDataAsync(
             DeezerSource => DeezerLabel,
             AppleSource => "Apple Music",
             BoomplaySource => "Boomplay",
+            AudiomackSource => "Audiomack",
             SmartTracklistSource => "Smart Tracklist",
             RecommendationsSource => "Recommendations",
             YouTubeMusicSource => "YouTube Music",
@@ -8179,13 +8660,15 @@ private async Task<ApplePlaylistWatchData?> GetApplePlaylistWatchDataAsync(
         string? WatchlistOrigin,
         string? CandidateIdentityRevision,
         string? ProviderReadinessRevision,
-        string? AdmissionAlbumKey = null);
+        string? AdmissionReleaseKey = null,
+        string? AdmissionRecordingKey = null);
 
     private sealed record WatchIntentTrack(
         string TrackId,
         string? Isrc,
         DownloadIntent Intent,
-        int? SourcePosition = null);
+        int? SourcePosition = null,
+        string? ReleaseIdentity = null);
 
     private interface IPlaylistSourceAdapter
     {

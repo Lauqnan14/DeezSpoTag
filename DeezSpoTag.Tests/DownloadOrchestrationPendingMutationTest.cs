@@ -754,7 +754,6 @@ public sealed class DownloadOrchestrationPendingMutationTest : IDisposable
             harness.Provider.GetRequiredService<LibraryConfigStore>(),
             harness.Provider.GetRequiredService<LocalLibraryScanner>(),
             new ServiceCollection().BuildServiceProvider(),
-            harness.Provider.GetRequiredService<DeezSpoTagSettingsService>(),
             NullLogger<KnownLibraryFileIngestionService>.Instance);
 
         var summary = await ingestion.IngestAndVerifyAsync(
@@ -962,7 +961,6 @@ public sealed class DownloadOrchestrationPendingMutationTest : IDisposable
                 harness.Provider.GetRequiredService<LibraryConfigStore>(),
                 harness.Provider.GetRequiredService<LocalLibraryScanner>(),
                 harness.Provider,
-                harness.Provider.GetRequiredService<DeezSpoTagSettingsService>(),
                 NullLogger<KnownLibraryFileIngestionService>.Instance));
         try
         {
@@ -1406,7 +1404,6 @@ public sealed class DownloadOrchestrationPendingMutationTest : IDisposable
             harness.Provider.GetRequiredService<LibraryConfigStore>(),
             harness.Provider.GetRequiredService<LocalLibraryScanner>(),
             providers,
-            harness.Provider.GetRequiredService<DeezSpoTagSettingsService>(),
             NullLogger<KnownLibraryFileIngestionService>.Instance);
 
         var summary = await ingestion.IngestAndVerifyAsync(

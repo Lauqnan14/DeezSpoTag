@@ -1,3 +1,4 @@
+using DeezSpoTag.Core.Models.Deezer;
 using DeezSpoTag.Services.Download.Queue;
 using DeezSpoTag.Services.Download.Shared.Models;
 using DeezSpoTag.Services.Library;
@@ -54,6 +55,29 @@ public sealed class WatchlistQueueAdmissionServiceTest
     }
 
     [Fact]
+    public void BelowQuotaException_UsesOutstandingMissingTableRows_NotFilteredCandidatesOrSnapshotCoverage()
+    {
+        var queueable = CreateMissingRows(
+            ("playlist-a", "one", 1, "One"),
+            ("playlist-a", "two", 2, "Two"));
+
+        // Fifty rows still outstanding in the shared table: two currently
+        // queueable candidates cannot authorize a partial batch.
+        Assert.Empty(WatchlistEngine.SelectAdmissionBatch(
+            queueable, 50, WatchlistEngine.ShouldAllowBelowQuotaFromMissingTable(50, 50)));
+        Assert.Empty(WatchlistEngine.SelectAdmissionBatch(
+            queueable, 50, WatchlistEngine.ShouldAllowBelowQuotaFromMissingTable(64, 50)));
+
+        // The exception applies as soon as the actual outstanding table falls
+        // below fifty; it does not depend on a completed snapshot cycle.
+        Assert.Equal(
+            ["one", "two"],
+            WatchlistEngine.SelectAdmissionBatch(
+                    queueable, 50, WatchlistEngine.ShouldAllowBelowQuotaFromMissingTable(49, 50))
+                .Select(static row => row.TrackSourceId));
+    }
+
+    [Fact]
     public void SelectAdmissionBatch_CompletesArtistAlbumPastQuota()
     {
         var rows = CreateMissingRows(
@@ -61,11 +85,150 @@ public sealed class WatchlistQueueAdmissionServiceTest
             ("artist:7", "r1-t2", ArtistWatchQueueOptions.ReleasePositionStride + 2, "Release One"),
             ("artist:7", "r1-t3", ArtistWatchQueueOptions.ReleasePositionStride + 3, "Release One"),
             ("artist:7", "r2-t1", (2 * ArtistWatchQueueOptions.ReleasePositionStride) + 1, "Release Two"));
+        // Artist continuation comes from the verified provider release identity,
+        // never from the stride-encoded ledger position.
+        rows[0] = rows[0] with { ReleaseIdentity = "deezer:album:artist-release-one" };
+        rows[1] = rows[1] with { ReleaseIdentity = "deezer:album:artist-release-one" };
+        rows[2] = rows[2] with { ReleaseIdentity = "deezer:album:artist-release-one" };
+        rows[3] = rows[3] with { ReleaseIdentity = "deezer:album:artist-release-two" };
 
         var selected = WatchlistEngine.SelectAdmissionBatch(rows, remainingQuota: 2, allowBelowQuota: false);
 
         Assert.Equal(["r1-t1", "r1-t2", "r1-t3"], selected.Select(static row => row.TrackSourceId));
         Assert.DoesNotContain(selected, static row => row.TrackSourceId == "r2-t1");
+    }
+
+    [Fact]
+    public void ArtistRowsWithoutVerifiedRelease_OnlyBoundaryRecordingSidecarContinues()
+    {
+        // Same stride positions and album text as the verified case, but no
+        // trustworthy release identity: the rows are individual recordings.
+        var rows = CreateMissingRows(
+            ("artist:7", "r1-t1", ArtistWatchQueueOptions.ReleasePositionStride + 1, "Release One"),
+            ("artist:7", "r1-t2", ArtistWatchQueueOptions.ReleasePositionStride + 2, "Release One"),
+            ("artist:7", "r1-t3", ArtistWatchQueueOptions.ReleasePositionStride + 3, "Release One"),
+            ("artist:7", "r2-t1", (2 * ArtistWatchQueueOptions.ReleasePositionStride) + 1, "Release Two"))
+            .Select(static row => row with { ReleaseIdentity = null })
+            .ToList();
+
+        Assert.All(rows, static row => Assert.Null(WatchlistEngine.BuildAdmissionReleaseKey(row)));
+        Assert.Equal(
+            ["r1-t1", "r1-t2"],
+            WatchlistEngine.SelectAdmissionBatch(rows, remainingQuota: 2, allowBelowQuota: false)
+                .Select(static row => row.TrackSourceId));
+
+        var service = new WatchlistQueueAdmissionService();
+        _ = service.BeginRun(2);
+        string? boundaryReleaseKey = null;
+        var queued = 0;
+        var dispatched = new List<string>();
+        foreach (var row in WatchlistEngine.OrderAdmissionRowsByVerifiedRelease(rows))
+        {
+            var releaseKey = WatchlistEngine.BuildAdmissionReleaseKey(row);
+            var recordingKey = WatchlistEngine.BuildAdmissionRecordingKey(row);
+            if (!WatchlistEngine.ShouldDispatchNextAdmissionRow(queued, 2, boundaryReleaseKey, releaseKey))
+            {
+                continue;
+            }
+
+            Assert.True(service.TryAdmitTrack(1, releaseKey, recordingKey, out var continuation).Allowed);
+            Assert.False(continuation);
+            service.ConfirmQueuedFile(releaseKey, recordingKey, continuation);
+            dispatched.Add(row.TrackSourceId);
+            var queuedBeforeRow = queued;
+            queued++;
+            boundaryReleaseKey = WatchlistEngine.RecordSuccessfulAdmissionBoundary(
+                boundaryReleaseKey, queuedBeforeRow, queued, 2, releaseKey);
+        }
+
+        Assert.Equal(["r1-t1", "r1-t2"], dispatched);
+        Assert.Equal(2, queued);
+        Assert.Null(boundaryReleaseKey);
+
+        // The boundary recording's paired sidecar still continues; its neighbours do not.
+        Assert.True(service.TryAdmitTrack(1, null, WatchlistEngine.BuildAdmissionRecordingKey(rows[1]), out var sidecarContinuation).Allowed);
+        Assert.True(sidecarContinuation);
+        Assert.False(service.TryAdmitTrack(1, null, WatchlistEngine.BuildAdmissionRecordingKey(rows[2]), out _).Allowed);
+    }
+
+    [Fact]
+    public void AudiomackCandidate_AppliesDeezerAlbumIsrcAndDuration()
+    {
+        // Audiomack left the album blank and one ISRC missing; the matched Deezer
+        // recording supplies both, so grouping uses the real album, never the playlist title.
+        var candidate = new PlaylistTrackCandidate(
+            "4204125432", null, "Top4", string.Empty, string.Empty, null, 147000, null,
+            Array.Empty<string>(), "https://i.audiomack.com/cover.webp", "4204125432");
+        var deezerTrack = new GwTrack
+        {
+            SngId = 4204125432,
+            SngTitle = "Top4",
+            ArtName = "Scar Mkadinali",
+            AlbId = "777001",
+            AlbTitle = "Top4",
+            Isrc = "QT6G32639473",
+            Duration = 147,
+            ExplicitLyrics = true,
+            PhysicalReleaseDate = "2026-01-15"
+        };
+
+        var mapped = WatchlistEngine.ApplyDeezerMetadata(candidate, deezerTrack);
+
+        Assert.Equal("QT6G32639473", mapped.Isrc);
+        Assert.Equal("Top4", mapped.Album);
+        Assert.Equal("Scar Mkadinali", mapped.Artist);
+        Assert.Equal(147000, mapped.DurationMs);
+        Assert.True(mapped.Explicit);
+        Assert.Equal(2026, mapped.ReleaseYear);
+        // Audiomack membership identity is preserved.
+        Assert.Equal("4204125432", mapped.TrackSourceId);
+        Assert.Equal("4204125432", mapped.DeezerId);
+        Assert.Equal("deezer:777001", mapped.ReleaseIdentity);
+    }
+
+    [Fact]
+    public void CandidateCacheContract_IdentityRevisionIncludesReleaseIdentity()
+    {
+        var withoutRelease = new PlaylistTrackCandidate(
+            "1", "USAAA2600001", "One", "Artist", "Album", null, 180000, null, Array.Empty<string>());
+        var withRelease = withoutRelease with { ReleaseIdentity = "deezer:777001" };
+
+        Assert.Equal(5, PlaylistCandidateContract.CurrentCacheSchemaVersion);
+        Assert.NotEqual(
+            PlaylistCandidateContract.BuildIdentityRevision("deezer", [withoutRelease]),
+            PlaylistCandidateContract.BuildIdentityRevision("deezer", [withRelease]));
+    }
+
+    [Fact]
+    public void CountRemainingQueueableTracks_AudiomackWithoutDeezerIdIsNotQueueable()
+    {
+        var candidates = new[]
+        {
+            new PlaylistTrackCandidate("1", "USAAA2600001", "One", "Artist", "Album", null, 180000, null, Array.Empty<string>(), DeezerId: "9001"),
+            new PlaylistTrackCandidate("2", "USAAA2600002", "Two", "Artist", "Album", null, 180000, null, Array.Empty<string>(), DeezerId: null)
+        };
+
+        Assert.Equal(1, WatchlistEngine.CountRemainingQueueableTracks(
+            "audiomack", candidates, Array.Empty<PlaylistWatchTrackStatusDto>(), Array.Empty<string>()));
+    }
+
+    [Fact]
+    public void AudiomackCandidate_PlaceholderDeezerTrackLeavesCandidateUntouched()
+    {
+        var candidate = new PlaylistTrackCandidate(
+            "101", "USAAA2600001", "One", "Artist", string.Empty, null, 180000, null,
+            Array.Empty<string>(), null, "900101");
+
+        var mapped = WatchlistEngine.ApplyDeezerMetadata(candidate, new GwTrack { SngId = 0 });
+
+        Assert.Same(candidate, mapped);
+    }
+
+    [Fact]
+    public void PlatformLabel_AudiomackIsCapitalized()
+    {
+        Assert.Equal("Audiomack", WatchlistRunCoordinator.PlatformLabel("audiomack"));
+        Assert.Equal("Audiomack", WatchlistRunCoordinator.PlatformLabel("Audiomack"));
     }
 
     [Fact]
@@ -81,6 +244,90 @@ public sealed class WatchlistQueueAdmissionServiceTest
 
         Assert.Equal(["t1", "t2", "t3"], selected.Select(static row => row.TrackSourceId));
         Assert.DoesNotContain(selected, static row => row.TrackSourceId == "other");
+    }
+
+    [Fact]
+    public void SelectAdmissionBatch_SameAlbumTitleWithDifferentReleaseIdsDoesNotGroup()
+    {
+        var rows = CreateMissingRows(
+            ("playlist-a", "release-one-1", 1, "Same Title"),
+            ("playlist-a", "release-two-1", 2, "Same Title"),
+            ("playlist-a", "release-one-2", 3, "Same Title"));
+        rows[0] = rows[0] with { ReleaseIdentity = "spotify:album:release-one" };
+        rows[1] = rows[1] with { ReleaseIdentity = "spotify:album:release-two" };
+        rows[2] = rows[2] with { ReleaseIdentity = "spotify:album:release-one" };
+
+        var selected = WatchlistEngine.SelectAdmissionBatch(rows, remainingQuota: 2, allowBelowQuota: false);
+
+        Assert.Equal(["release-one-1", "release-one-2"], selected.Select(static row => row.TrackSourceId));
+    }
+
+    [Fact]
+    public void SelectAdmissionBatch_PlaylistTitleWithoutReleaseIdentityDoesNotGroup()
+    {
+        var rows = CreateMissingRows(
+            ("playlist-a", "one", 1, "Rap 254"),
+            ("playlist-a", "two", 2, "Rap 254"),
+            ("playlist-a", "three", 3, "Rap 254"))
+            .Select(static row => row with { ReleaseIdentity = null })
+            .ToList();
+
+        var selected = WatchlistEngine.SelectAdmissionBatch(rows, remainingQuota: 2, allowBelowQuota: false);
+
+        Assert.Equal(["one", "two"], selected.Select(static row => row.TrackSourceId));
+    }
+
+    [Fact]
+    public void AudiomackTracksWithoutAlbums_DoNotInheritPlaylistTitleOrOverflowQuota()
+    {
+        // Reproduces 30 queued from Rap 254 followed by 35 from Gengetone Gold.
+        // The playlist names are not album identities; blank albums must remain
+        // distinct track groups when the batch reaches 50.
+        var rows = Enumerable.Range(1, 65).Select(index => new PlaylistWatchMissingTrackDto(
+            Id: index,
+            Source: "audiomack",
+            SourceId: index <= 30 ? "34188038" : "30682744",
+            TrackSourceId: $"track-{index}",
+            Isrc: null,
+            SourcePosition: index <= 30 ? index : index - 30,
+            Title: $"Track {index}",
+            Artist: "Artist",
+            Album: string.Empty,
+            DurationMs: 180000,
+            CoverUrl: null,
+            DeezerId: $"90{index}",
+            MappingStatus: null,
+            Status: "missing",
+            SnapshotId: null,
+            CandidateRevision: null,
+            ProviderReadinessRevision: null,
+            QueueUuid: null,
+            UpdatedAt: DateTimeOffset.UtcNow)).ToList();
+
+        var selected = WatchlistEngine.SelectAdmissionBatch(rows, 50, allowBelowQuota: false);
+        Assert.Equal(50, selected.Count);
+        Assert.Equal(20, selected.Count(row => row.SourceId == "30682744"));
+
+        var service = new WatchlistQueueAdmissionService();
+        _ = service.BeginRun(50);
+        string? boundaryReleaseKey = null;
+        var queued = 0;
+        foreach (var row in WatchlistEngine.OrderAdmissionRowsByVerifiedRelease(rows))
+        {
+            var releaseKey = WatchlistEngine.BuildAdmissionReleaseKey(row);
+            var recordingKey = WatchlistEngine.BuildAdmissionRecordingKey(row);
+            if (!WatchlistEngine.ShouldDispatchNextAdmissionRow(queued, 50, boundaryReleaseKey, releaseKey))
+                continue;
+            Assert.True(service.TryAdmitTrack(1, releaseKey, recordingKey, out var continuation).Allowed);
+            Assert.False(continuation);
+            service.ConfirmQueuedFile(releaseKey, recordingKey, continuation);
+            var queuedBeforeRow = queued;
+            queued++;
+            boundaryReleaseKey = WatchlistEngine.RecordSuccessfulAdmissionBoundary(
+                boundaryReleaseKey, queuedBeforeRow, queued, 50, releaseKey);
+        }
+        Assert.Equal(50, queued);
+        Assert.Null(boundaryReleaseKey);
     }
 
     [Fact]
@@ -133,20 +380,25 @@ public sealed class WatchlistQueueAdmissionServiceTest
             ["next-album-1"] = 1
         };
         var queuedFiles = 0;
-        var startedAlbumKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        string? boundaryReleaseKey = null;
         var dispatched = new List<string>();
 
-        foreach (var row in rows)
+        foreach (var row in WatchlistEngine.OrderAdmissionRowsByVerifiedRelease(rows))
         {
-            var albumKey = WatchlistEngine.BuildAdmissionAlbumGroupKey(row);
-            if (!WatchlistEngine.ShouldDispatchNextAdmissionRow(queuedFiles, 2, startedAlbumKeys, albumKey))
+            if (!WatchlistEngine.ShouldDispatchNextAdmissionRow(queuedFiles, 2, boundaryReleaseKey, WatchlistEngine.BuildAdmissionReleaseKey(row)))
             {
                 continue;
             }
 
             dispatched.Add(row.TrackSourceId);
-            WatchlistEngine.RecordDispatchedAdmissionAlbum(startedAlbumKeys, albumKey, queuedFiles, 2);
+            var queuedFilesBeforeRow = queuedFiles;
             queuedFiles += queuedByTrackId[row.TrackSourceId];
+            boundaryReleaseKey = WatchlistEngine.RecordSuccessfulAdmissionBoundary(
+                boundaryReleaseKey,
+                queuedFilesBeforeRow,
+                queuedFiles,
+                2,
+                WatchlistEngine.BuildAdmissionReleaseKey(row));
         }
 
         Assert.Equal(["failed-1", "failed-2", "album-1", "album-2", "album-3"], dispatched);
@@ -154,10 +406,11 @@ public sealed class WatchlistQueueAdmissionServiceTest
     }
 
     [Fact]
-    public void SelectAdmissionBatch_PreservesUiOrderAcrossInterleavedAlbums()
+    public void SelectAdmissionBatch_GroupsInterleavedVerifiedAlbumsAtFirstAppearance()
     {
-        // Both albums are taken whole, but the returned batch keeps the exact
-        // globally ordered (UI playlist) row order; grouping must not reorder.
+        // Verified releases are made contiguous at their first appearance. With a
+        // quota of three, Album A occupies the first two files and Album B is the
+        // boundary release, so both Album B files are taken whole.
         var rows = CreateMissingRows(
             ("playlist-a", "album-a-1", 1, "Album A"),
             ("playlist-a", "album-b-1", 2, "Album B"),
@@ -167,40 +420,170 @@ public sealed class WatchlistQueueAdmissionServiceTest
         var selected = WatchlistEngine.SelectAdmissionBatch(rows, remainingQuota: 3, allowBelowQuota: false);
 
         Assert.Equal(
-            ["album-a-1", "album-b-1", "album-a-2", "album-b-2"],
+            ["album-a-1", "album-a-2", "album-b-1", "album-b-2"],
             selected.Select(static row => row.TrackSourceId));
     }
 
     [Fact]
-    public void AdmissionDispatchPlanner_InterleavedStartedAlbumsFinishInUiOrder()
+    public void AdmissionDispatchPlanner_OnlyBoundaryAlbumFinishesAfterQuota()
     {
-        // Quota crosses on album-b-1. album-a-2 still dispatches because album A
-        // was already started, in its original UI position; album-c-1 must not
-        // start a new album after the quota is filled.
+        // Grouped dispatch order is A, B, C. Album A ends before the quota, Album B
+        // contains file three (the configurable quota boundary), and Album C must
+        // not start after it. The former "any started album" rule would also have
+        // finished A or C; only B may continue.
         var rows = CreateMissingRows(
             ("playlist-a", "album-a-1", 1, "Album A"),
             ("playlist-a", "album-b-1", 2, "Album B"),
-            ("playlist-a", "album-a-2", 3, "Album A"),
-            ("playlist-a", "album-c-1", 4, "Album C"));
+            ("playlist-a", "album-c-1", 3, "Album C"),
+            ("playlist-a", "album-b-2", 4, "Album B"),
+            ("playlist-a", "album-b-3", 5, "Album B"),
+            ("playlist-a", "album-a-2", 6, "Album A"));
         var queuedFiles = 0;
-        var startedAlbumKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        string? boundaryReleaseKey = null;
         var dispatched = new List<string>();
 
-        foreach (var row in rows)
+        foreach (var row in WatchlistEngine.OrderAdmissionRowsByVerifiedRelease(rows))
         {
-            var albumKey = WatchlistEngine.BuildAdmissionAlbumGroupKey(row);
-            if (!WatchlistEngine.ShouldDispatchNextAdmissionRow(queuedFiles, 2, startedAlbumKeys, albumKey))
+            if (!WatchlistEngine.ShouldDispatchNextAdmissionRow(queuedFiles, 3, boundaryReleaseKey, WatchlistEngine.BuildAdmissionReleaseKey(row)))
             {
                 continue;
             }
 
             dispatched.Add(row.TrackSourceId);
-            WatchlistEngine.RecordDispatchedAdmissionAlbum(startedAlbumKeys, albumKey, queuedFiles, 2);
+            var queuedFilesBeforeRow = queuedFiles;
             queuedFiles++;
+            boundaryReleaseKey = WatchlistEngine.RecordSuccessfulAdmissionBoundary(
+                boundaryReleaseKey,
+                queuedFilesBeforeRow,
+                queuedFiles,
+                3,
+                WatchlistEngine.BuildAdmissionReleaseKey(row));
         }
 
-        Assert.Equal(["album-a-1", "album-b-1", "album-a-2"], dispatched);
-        Assert.Equal(3, queuedFiles);
+        Assert.Equal(["album-a-1", "album-a-2", "album-b-1", "album-b-2", "album-b-3"], dispatched);
+        Assert.Equal(5, queuedFiles);
+    }
+
+    [Fact]
+    public void OrderAdmissionRowsByVerifiedRelease_GroupsWithinPlaylistAndPreservesPlaylistPriority()
+    {
+        // Repository order is playlist-a rows first, then playlist-b rows. Grouping
+        // makes each verified release contiguous only inside its own playlist; the
+        // shared provider release in playlist-b is not pulled ahead of playlist-a.
+        var rows = CreateMissingRows(
+            ("playlist-a", "a-x1", 1, "Album X"),
+            ("playlist-a", "a-y1", 2, "Album Y"),
+            ("playlist-a", "a-x2", 3, "Album X"),
+            ("playlist-b", "b-y1", 1, "Album Y"),
+            ("playlist-b", "b-x1", 2, "Album X"),
+            ("playlist-b", "b-z1", 3, "Album Z"));
+        rows[0] = rows[0] with { ReleaseIdentity = "deezer:album:x" };
+        rows[1] = rows[1] with { ReleaseIdentity = "deezer:album:y" };
+        rows[2] = rows[2] with { ReleaseIdentity = "deezer:album:x" };
+        rows[3] = rows[3] with { ReleaseIdentity = "deezer:album:y" };
+        rows[4] = rows[4] with { ReleaseIdentity = "deezer:album:x" };
+        rows[5] = rows[5] with { ReleaseIdentity = "deezer:album:z" };
+
+        Assert.Equal(
+            ["a-x1", "a-x2", "a-y1", "b-y1", "b-x1", "b-z1"],
+            WatchlistEngine.OrderAdmissionRowsByVerifiedRelease(rows).Select(static row => row.TrackSourceId));
+
+        // The continuation key itself is provider-scoped and playlist-free.
+        Assert.Equal("deezer:album:x", WatchlistEngine.BuildAdmissionReleaseKey(rows[0]));
+        Assert.Equal("deezer:album:x", WatchlistEngine.BuildAdmissionReleaseKey(rows[4]));
+        Assert.NotEqual(
+            WatchlistEngine.BuildAdmissionAlbumGroupKey(rows[0]),
+            WatchlistEngine.BuildAdmissionAlbumGroupKey(rows[4]));
+    }
+
+    [Fact]
+    public void AdmissionDispatchPlanner_VerifiedBoundaryReleaseContinuesAcrossPlaylists()
+    {
+        var rows = CreateMissingRows(
+            ("playlist-a", "a-x1", 1, "Album X"),
+            ("playlist-a", "a-x2", 2, "Album X"),
+            ("playlist-b", "b-x1", 1, "Album X"),
+            ("playlist-b", "b-y1", 2, "Album Y"),
+            ("playlist-b", "b-x2", 3, "Album X"),
+            ("playlist-b", "b-z1", 4, "Album Z"));
+        rows[0] = rows[0] with { ReleaseIdentity = "deezer:album:x" };
+        rows[1] = rows[1] with { ReleaseIdentity = "deezer:album:x" };
+        rows[2] = rows[2] with { ReleaseIdentity = "deezer:album:x" };
+        rows[3] = rows[3] with { ReleaseIdentity = "deezer:album:y" };
+        rows[4] = rows[4] with { ReleaseIdentity = "deezer:album:x" };
+        rows[5] = rows[5] with { ReleaseIdentity = "deezer:album:z" };
+
+        var service = new WatchlistQueueAdmissionService();
+        _ = service.BeginRun(3);
+        string? boundaryReleaseKey = null;
+        var queued = 0;
+        var dispatched = new List<string>();
+        var continuations = new List<bool>();
+        foreach (var row in WatchlistEngine.OrderAdmissionRowsByVerifiedRelease(rows))
+        {
+            var releaseKey = WatchlistEngine.BuildAdmissionReleaseKey(row);
+            var recordingKey = WatchlistEngine.BuildAdmissionRecordingKey(row);
+            if (!WatchlistEngine.ShouldDispatchNextAdmissionRow(queued, 3, boundaryReleaseKey, releaseKey))
+            {
+                continue;
+            }
+
+            Assert.True(service.TryAdmitTrack(1, releaseKey, recordingKey, out var continuation).Allowed);
+            service.ConfirmQueuedFile(releaseKey, recordingKey, continuation);
+            dispatched.Add(row.TrackSourceId);
+            continuations.Add(continuation);
+            var queuedBeforeRow = queued;
+            queued++;
+            boundaryReleaseKey = WatchlistEngine.RecordSuccessfulAdmissionBoundary(
+                boundaryReleaseKey, queuedBeforeRow, queued, 3, releaseKey);
+        }
+
+        // File three (b-x1) crosses the quota in playlist-b; only that verified
+        // release finishes, ahead of the interleaved Y/Z rows from the same playlist.
+        Assert.Equal(["a-x1", "a-x2", "b-x1", "b-x2"], dispatched);
+        Assert.Equal([false, false, false, true], continuations);
+        Assert.Equal(4, queued);
+        Assert.Equal("deezer:album:x", boundaryReleaseKey);
+    }
+
+    [Fact]
+    public void AdmissionDispatchPlanner_SameTitleDifferentReleaseAcrossPlaylistsDoesNotContinue()
+    {
+        var rows = CreateMissingRows(
+            ("playlist-a", "a-one-1", 1, "Same Title"),
+            ("playlist-a", "a-one-2", 2, "Same Title"),
+            ("playlist-b", "b-two-1", 1, "Same Title"));
+        rows[0] = rows[0] with { ReleaseIdentity = "spotify:album:release-one" };
+        rows[1] = rows[1] with { ReleaseIdentity = "spotify:album:release-one" };
+        rows[2] = rows[2] with { ReleaseIdentity = "spotify:album:release-two" };
+
+        var service = new WatchlistQueueAdmissionService();
+        _ = service.BeginRun(2);
+        string? boundaryReleaseKey = null;
+        var queued = 0;
+        var dispatched = new List<string>();
+        foreach (var row in WatchlistEngine.OrderAdmissionRowsByVerifiedRelease(rows))
+        {
+            var releaseKey = WatchlistEngine.BuildAdmissionReleaseKey(row);
+            var recordingKey = WatchlistEngine.BuildAdmissionRecordingKey(row);
+            if (!WatchlistEngine.ShouldDispatchNextAdmissionRow(queued, 2, boundaryReleaseKey, releaseKey))
+            {
+                continue;
+            }
+
+            Assert.True(service.TryAdmitTrack(1, releaseKey, recordingKey, out var continuation).Allowed);
+            service.ConfirmQueuedFile(releaseKey, recordingKey, continuation);
+            dispatched.Add(row.TrackSourceId);
+            var queuedBeforeRow = queued;
+            queued++;
+            boundaryReleaseKey = WatchlistEngine.RecordSuccessfulAdmissionBoundary(
+                boundaryReleaseKey, queuedBeforeRow, queued, 2, releaseKey);
+        }
+
+        Assert.Equal(["a-one-1", "a-one-2"], dispatched);
+        Assert.Equal(2, queued);
+        Assert.Equal("spotify:album:release-one", boundaryReleaseKey);
+        Assert.False(service.TryAdmitTrack(1, "spotify:album:release-two", "spotify:playlist-b:track:b-two-1", out _).Allowed);
     }
 
     [Fact]
@@ -217,34 +600,143 @@ public sealed class WatchlistQueueAdmissionServiceTest
     }
 
     [Fact]
-    public void AlbumContinuation_LetsStartedAlbumFinishBeyondTheOriginalBudget()
+    public void BoundaryAlbumContinuation_OnlyContinuesAlbumThatCrossedQuota()
     {
         var service = new WatchlistQueueAdmissionService();
         _ = service.BeginRun(2);
 
-        Assert.True(service.TryAdmitTrack(1, "album:a", out var firstContinuation).Allowed);
+        Assert.True(service.TryAdmitTrack(1, "release:a", "recording:a1", out var firstContinuation).Allowed);
         Assert.False(firstContinuation);
-        // The Atmos sidecar of the same track counts against the same album.
-        Assert.True(service.TryAdmitTrack(1, "album:a", out var sidecarContinuation).Allowed);
-        Assert.False(sidecarContinuation);
+        service.ConfirmQueuedFile("release:a", "recording:a1", firstContinuation);
+
+        Assert.True(service.TryAdmitTrack(1, "release:b", "recording:b1", out var boundaryContinuation).Allowed);
+        Assert.False(boundaryContinuation);
+        service.ConfirmQueuedFile("release:b", "recording:b1", boundaryContinuation);
         Assert.Equal(0, service.GetRemaining());
 
-        // The next track of the album started before the quota crossed is exempt.
-        Assert.True(service.TryAdmitTrack(1, "album:a", out var continuation).Allowed);
+        // Only the album containing the confirmed boundary file may continue.
+        Assert.True(service.TryAdmitTrack(1, "release:b", "recording:b2", out var continuation).Allowed);
         Assert.True(continuation);
         Assert.Equal(0, service.GetRemaining());
         Assert.Equal(3, service.GetBatchActiveCount());
 
-        // The exemption never becomes usable quota for another album.
-        Assert.False(service.TryAdmitTrack(1, "album:b", out var otherContinuation).Allowed);
+        Assert.False(service.TryAdmitTrack(1, "release:a", "recording:a2", out var earlierContinuation).Allowed);
+        Assert.False(earlierContinuation);
+        Assert.False(service.TryAdmitTrack(1, "release:c", "recording:c1", out var otherContinuation).Allowed);
         Assert.False(otherContinuation);
         Assert.False(service.TryAdmitTrack().Allowed);
 
-        // Releasing a failed continuation does not refund normal quota.
+        // Releasing a failed continuation does not refund normal quota or move the boundary.
         service.Release(1, continuation);
         Assert.Equal(0, service.GetRemaining());
         Assert.Equal(2, service.GetBatchActiveCount());
-        Assert.False(service.TryAdmitTrack(1, "album:b", out _).Allowed);
+        Assert.True(service.TryAdmitTrack(1, "release:b", "recording:b3", out var resumedContinuation).Allowed);
+        Assert.True(resumedContinuation);
+    }
+
+    [Fact]
+    public void FailedBoundaryAttempt_DoesNotEstablishBoundaryRelease()
+    {
+        var service = new WatchlistQueueAdmissionService();
+        _ = service.BeginRun(1);
+
+        Assert.True(service.TryAdmitTrack(1, "release:x", "recording:x1", out var failedContinuation).Allowed);
+        service.Release(1, failedContinuation);
+        Assert.Equal(1, service.GetRemaining());
+
+        Assert.True(service.TryAdmitTrack(1, "release:y", "recording:y1", out var boundaryContinuation).Allowed);
+        service.ConfirmQueuedFile("release:y", "recording:y1", boundaryContinuation);
+
+        Assert.False(service.TryAdmitTrack(1, "release:x", "recording:x2", out _).Allowed);
+        Assert.True(service.TryAdmitTrack(1, "release:y", "recording:y2", out var continuation).Allowed);
+        Assert.True(continuation);
+    }
+
+    [Fact]
+    public void BoundarySidecar_UsesRecordingIdentityWhenNoVerifiedReleaseExists()
+    {
+        var service = new WatchlistQueueAdmissionService();
+        _ = service.BeginRun(1);
+
+        Assert.True(service.TryAdmitTrack(1, null, "recording:1", out var primaryContinuation).Allowed);
+        service.ConfirmQueuedFile(null, "recording:1", primaryContinuation);
+
+        // The paired Atmos sidecar of the boundary recording is allowed...
+        Assert.True(service.TryAdmitTrack(1, null, "recording:1", out var sidecarContinuation).Allowed);
+        Assert.True(sidecarContinuation);
+        service.ConfirmQueuedFile(null, "recording:1", sidecarContinuation);
+
+        // ...but no other recording gains an exception from it.
+        Assert.False(service.TryAdmitTrack(1, null, "recording:2", out _).Allowed);
+        Assert.False(service.TryAdmitTrack(1, "release:other", "recording:2", out _).Allowed);
+    }
+
+    [Fact]
+    public void SidecarCrossingQuota_EstablishesItsRecordingAlbumAsBoundary()
+    {
+        var service = new WatchlistQueueAdmissionService();
+        _ = service.BeginRun(2);
+
+        Assert.True(service.TryAdmitTrack(1, "release:a", "recording:a1", out var primaryContinuation).Allowed);
+        service.ConfirmQueuedFile("release:a", "recording:a1", primaryContinuation);
+        Assert.True(service.TryAdmitTrack(1, "release:a", "recording:a1", out var sidecarContinuation).Allowed);
+        Assert.False(sidecarContinuation);
+        service.ConfirmQueuedFile("release:a", "recording:a1", sidecarContinuation);
+        Assert.Equal(0, service.GetRemaining());
+
+        Assert.True(service.TryAdmitTrack(1, "release:a", "recording:a2", out var continuation).Allowed);
+        Assert.True(continuation);
+        Assert.False(service.TryAdmitTrack(1, "release:b", "recording:b1", out _).Allowed);
+    }
+
+    [Fact]
+    public void AdmissionDispatchPlanner_DualSidecarCountsTowardQuotaAndBoundaryReleaseFinishes()
+    {
+        // Dual-quality rows queue two files each (primary + Atmos sidecar). Every
+        // file counts: A1's sidecar is file two and crosses the quota, making
+        // release X the boundary, so A2's pair finishes as continuations while
+        // the unrelated release never starts. This mirrors the dispatch loop's
+        // per-file confirmations against the real admission service.
+        var rows = CreateMissingRows(
+            ("playlist-a", "a1", 1, "Album X"),
+            ("playlist-a", "a2", 2, "Album X"),
+            ("playlist-a", "other", 3, "Album Y"));
+        rows[0] = rows[0] with { ReleaseIdentity = "deezer:album:dual-x" };
+        rows[1] = rows[1] with { ReleaseIdentity = "deezer:album:dual-x" };
+        rows[2] = rows[2] with { ReleaseIdentity = "deezer:album:dual-y" };
+
+        var service = new WatchlistQueueAdmissionService();
+        _ = service.BeginRun(2);
+        string? boundaryReleaseKey = null;
+        var queued = 0;
+        var files = new List<string>();
+        var continuations = new List<bool>();
+        foreach (var row in WatchlistEngine.OrderAdmissionRowsByVerifiedRelease(rows))
+        {
+            var releaseKey = WatchlistEngine.BuildAdmissionReleaseKey(row);
+            var recordingKey = WatchlistEngine.BuildAdmissionRecordingKey(row);
+            if (!WatchlistEngine.ShouldDispatchNextAdmissionRow(queued, 2, boundaryReleaseKey, releaseKey))
+            {
+                continue;
+            }
+
+            for (var fileIndex = 0; fileIndex < 2; fileIndex++)
+            {
+                Assert.True(service.TryAdmitTrack(1, releaseKey, recordingKey, out var continuation).Allowed);
+                service.ConfirmQueuedFile(releaseKey, recordingKey, continuation);
+                files.Add($"{row.TrackSourceId}:{(fileIndex == 0 ? "primary" : "sidecar")}");
+                continuations.Add(continuation);
+                var queuedBeforeFile = queued;
+                queued++;
+                boundaryReleaseKey = WatchlistEngine.RecordSuccessfulAdmissionBoundary(
+                    boundaryReleaseKey, queuedBeforeFile, queued, 2, releaseKey);
+            }
+        }
+
+        Assert.Equal(["a1:primary", "a1:sidecar", "a2:primary", "a2:sidecar"], files);
+        Assert.Equal([false, false, true, true], continuations);
+        Assert.Equal(4, queued);
+        Assert.Equal("deezer:album:dual-x", boundaryReleaseKey);
     }
 
     [Fact]
@@ -312,7 +804,8 @@ public sealed class WatchlistQueueAdmissionServiceTest
                 CandidateRevision: null,
                 ProviderReadinessRevision: null,
                 QueueUuid: null,
-                UpdatedAt: DateTimeOffset.UtcNow));
+                UpdatedAt: DateTimeOffset.UtcNow,
+                ReleaseIdentity: $"spotify:album:{row.Album.Trim().ToLowerInvariant()}"));
         }
 
         return result;

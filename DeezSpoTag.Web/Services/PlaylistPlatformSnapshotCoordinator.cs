@@ -110,7 +110,8 @@ public static class PlaylistPlatformSnapshotPolicy
             ["apple"] = 3,
             ["tidal"] = 3,
             ["qobuz"] = 3,
-            ["boomplay"] = 2
+            ["boomplay"] = 2,
+            ["audiomack"] = 2
         };
 
     public const int FallbackConcurrency = 2;
@@ -635,7 +636,8 @@ public sealed class PlaylistPlatformSnapshotCoordinator
         return string.Equals(source, "spotify", StringComparison.OrdinalIgnoreCase)
                || string.Equals(source, "deezer", StringComparison.OrdinalIgnoreCase)
                || string.Equals(source, "apple", StringComparison.OrdinalIgnoreCase)
-               || string.Equals(source, "boomplay", StringComparison.OrdinalIgnoreCase);
+               || string.Equals(source, "boomplay", StringComparison.OrdinalIgnoreCase)
+               || string.Equals(source, "audiomack", StringComparison.OrdinalIgnoreCase);
     }
 
     private static IReadOnlyList<PlaylistTrackCandidate>? SafeParseCandidates(string? candidatesJson)

@@ -1193,6 +1193,7 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
+    column-gap: 7px;
     flex: 0 0 auto;
     height: 34px;
     min-height: 34px;
@@ -1212,6 +1213,13 @@
 
 .watchlist-filter-row .soundtrack-pill.watchlist-filter-button {
     color: var(--filter-text, var(--watchlist-filter-text));
+}
+
+.watchlist-filter-row .watchlist-filter-button .watchlist-filter-source-icon {
+    width: 16px;
+    height: 16px;
+    flex: 0 0 auto;
+    object-fit: contain;
 }
 
 .watchlist-filter-row .watchlist-filter-button::before {

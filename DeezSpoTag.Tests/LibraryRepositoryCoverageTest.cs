@@ -1612,6 +1612,86 @@ ORDER BY service;";
     }
 
     [Fact]
+    public async Task OutsideFileIngest_ResolvesMissingRowAndRecordsSyncForPreExistingServerId()
+    {
+        // The file is already in the library (seeded); the plex server id for it was
+        // stored before any monitored playlist linked it. An outside/manual file
+        // arriving later must satisfy the missing row through library ingestion
+        // alone — no snapshot run — and record sync only for targets with an id.
+        var seeded = await SeedLibraryAsync(("Outside File", "dz-outside", "sp-outside", "ap-outside"));
+        var localTrackId = seeded.TrackIdsByTitle["Outside File"];
+        await _repository.UpsertMediaServerTrackMetadataAsync([
+            new MediaServerTrackMetadataUpsertDto(localTrackId, "plex", "rating-outside", "/music/outside.flac", DateTimeOffset.UtcNow, "stereo")
+        ]);
+
+        await _repository.AddPlaylistWatchlistAsync(
+            "spotify",
+            "outside-list",
+            new PlaylistWatchlistMetadataInput("Outside", null, null, 2));
+        await _repository.UpsertPlaylistWatchPreferenceAsync(
+            new LibraryRepository.PlaylistWatchPreferenceUpsertInput(
+                Source: "spotify", SourceId: "outside-list", DestinationFolderId: seeded.Folder.Id,
+                Service: "plex", SyncTargets: ["plex", "jellyfin"], PreferredEngine: null,
+                DownloadEngineOrder: null, DownloadVariantMode: null, SyncMode: "mirror",
+                UpdateArtwork: false, ReuseSavedArtwork: false));
+        await _repository.AddPlaylistWatchTracksAsync(
+            "spotify",
+            "outside-list",
+            [
+                new PlaylistWatchTrackInsert("sp-outside", "ISRC00000001", SourcePosition: 1, Title: "Outside File", Artist: "Artist One", Album: "Album One"),
+                new PlaylistWatchTrackInsert("sp-absent", "ISRCABSENT01", SourcePosition: 2, Title: "Absent File", Artist: "Artist One", Album: "Album One")
+            ]);
+        await _repository.UpsertPlaylistWatchMissingTracksAsync(
+            "spotify",
+            "outside-list",
+            [
+                new PlaylistWatchMissingTrackUpsert(
+                    "sp-outside", "ISRC00000001", SourcePosition: 1, Title: "Outside File", Artist: "Artist One",
+                    Album: "Album One", DurationMs: 180000, CoverUrl: null, DeezerId: "dz-outside",
+                    MappingStatus: "matched", SnapshotId: null, CandidateRevision: null, ProviderReadinessRevision: null),
+                new PlaylistWatchMissingTrackUpsert(
+                    "sp-absent", "ISRCABSENT01", SourcePosition: 2, Title: "Absent File", Artist: "Artist One",
+                    Album: "Album One", DurationMs: 180000, CoverUrl: null, DeezerId: "dz-absent",
+                    MappingStatus: "matched", SnapshotId: null, CandidateRevision: null, ProviderReadinessRevision: null)
+            ]);
+
+        // Re-ingesting the same library file drives the same post-ingest library
+        // reconciliation a known-file ingestion uses.
+        await _repository.IngestLocalScanAsync(
+            await _repository.GetFoldersAsync(),
+            [new LocalArtistScanDto("Artist One", "/covers/artist-one.jpg")],
+            [new LocalAlbumScanDto(
+                ArtistName: "Artist One", Title: "Album One",
+                PreferredCoverPath: "/covers/album-one.jpg",
+                LocalFolders: [seeded.Folder.DisplayName], HasAnimatedArtwork: false)],
+            [CreateTrackScan(
+                title: "Outside File",
+                filePath: seeded.TrackPathsByTitle["Outside File"],
+                deezerTrackId: "dz-outside",
+                spotifyTrackId: "sp-outside",
+                appleTrackId: "ap-outside")],
+            pruneMissingArtists: false);
+
+        var statuses = await _repository.GetPlaylistWatchTrackStatusesAsync("spotify", "outside-list");
+        var matched = Assert.Single(statuses, status => status.TrackSourceId == "sp-outside");
+        Assert.Equal(localTrackId, matched.LocalTrackId);
+        Assert.Equal("identity_verified", matched.IdentityStatus);
+
+        var missing = await _repository.GetPlaylistWatchMissingTracksAsync("spotify", "outside-list");
+        Assert.Equal("resolved", Assert.Single(missing, row => row.TrackSourceId == "sp-outside").Status);
+        Assert.Equal("missing", Assert.Single(missing, row => row.TrackSourceId == "sp-absent").Status);
+
+        // Exactly one coalesced job: plex (pre-existing id). Jellyfin has no stored
+        // id for this track, so ingesting/recording must not invent one.
+        var job = Assert.Single(await _repository.GetWatchlistSyncJobsAsync("spotify", "outside-list"));
+        Assert.Equal("plex", job.TargetService);
+        Assert.Equal("playlist", job.TrackId);
+
+        // Library reconciliation never creates a full-run request.
+        Assert.Equal(0, await _repository.GetWatchlistReconciliationRequestCountAsync());
+    }
+
+    [Fact]
     public async Task PlayHistory_Queries_ReturnExpectedTrackOrdering()
     {
         var seeded = await SeedLibraryAsync(

@@ -745,12 +745,14 @@ CREATE TABLE IF NOT EXISTS playlist_watch_missing_track (
     retry_after_utc TEXT,
     identity_resolution_json TEXT,
     identity_resolved_at_utc TEXT,
+    release_identity TEXT,
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     UNIQUE(source, source_id, track_source_id)
 );", cancellationToken);
         await EnsureColumnAsync(connection, PlaylistWatchMissingTrackTable, "identity_resolution_json", TextType, cancellationToken);
         await EnsureColumnAsync(connection, PlaylistWatchMissingTrackTable, "identity_resolved_at_utc", TextType, cancellationToken);
+        await EnsureColumnAsync(connection, PlaylistWatchMissingTrackTable, "release_identity", TextType, cancellationToken);
         await EnsureIndexAsync(connection, "idx_playlist_watch_missing_track_playlist", PlaylistWatchMissingTrackTable, "source, source_id, status, source_position", unique: false, cancellationToken);
         await EnsureIndexAsync(connection, "idx_playlist_watch_missing_track_due", PlaylistWatchMissingTrackTable, "status, retry_after_utc, source, source_id, source_position", unique: false, cancellationToken);
         await EnsureIndexAsync(connection, "idx_playlist_watch_missing_track_queue", PlaylistWatchMissingTrackTable, "queue_uuid, status", unique: false, cancellationToken);
@@ -845,9 +847,11 @@ CREATE TABLE IF NOT EXISTS playlist_watch_artwork_state (
     last_error TEXT,
     last_checked_utc TEXT,
     revision TEXT,
+    artwork_changed_utc TEXT,
     updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     PRIMARY KEY (source, source_id)
 );", cancellationToken);
+        await EnsureColumnAsync(connection, "playlist_watch_artwork_state", "artwork_changed_utc", TextType, cancellationToken);
         await EnsureTableAsync(connection, @"
 CREATE TABLE IF NOT EXISTS playlist_watch_artwork_target_state (
     source TEXT NOT NULL,

@@ -2036,7 +2036,6 @@ app.MapHub<DeezSpoTag.Web.Hubs.SoulseekHub>("/hubs/soulseek");
                 MediaServerRefreshService = sp.GetRequiredService<DeezSpoTag.Web.Services.MediaServerLibraryRefreshService>(),
                 SharedIdentityResolver = sp.GetRequiredService<DeezSpoTag.Web.Services.SharedIdentityResolver>(),
                 CrossDeviceSyncService = sp.GetRequiredService<DeezSpoTag.Web.Services.CrossDeviceSyncService>(),
-                WatchlistRunSignal = sp.GetService<DeezSpoTag.Web.Services.WatchlistRunSignal>(),
                 PlaylistSyncTargetRegistry = sp.GetRequiredService<PlaylistSyncTargetRegistry>(),
                 PlatformTrackIdentityResolver = sp.GetRequiredService<DeezSpoTag.Web.Services.PlatformTrackIdentityResolver>(),
                 Logger = sp.GetRequiredService<ILogger<DeezSpoTag.Web.Services.PlaylistSyncService>>()
@@ -2120,6 +2119,8 @@ app.MapHub<DeezSpoTag.Web.Hubs.SoulseekHub>("/hubs/soulseek");
                 AppleCatalogService = sp.GetRequiredService<DeezSpoTag.Services.Apple.AppleMusicCatalogService>(),
                 BoomplayMetadataService = sp.GetRequiredService<DeezSpoTag.Web.Services.BoomplayMetadataService>(),
                 BoomplayWatchlistMappingService = sp.GetRequiredService<DeezSpoTag.Web.Services.BoomplayWatchlistMappingService>(),
+                AudiomackClient = sp.GetRequiredService<DeezSpoTag.Web.Services.Audiomack.AudiomackApiClient>(),
+                AudiomackIdentityResolver = sp.GetRequiredService<DeezSpoTag.Services.Download.Identity.ITrackIdentityResolver>(),
                 PlatformAuthService = sp.GetRequiredService<DeezSpoTag.Web.Services.PlatformAuthService>(),
                 LibraryRecommendationService = sp.GetRequiredService<DeezSpoTag.Web.Services.LibraryRecommendationService>(),
                 HttpClientFactory = sp.GetRequiredService<IHttpClientFactory>(),
@@ -2157,8 +2158,6 @@ app.MapHub<DeezSpoTag.Web.Hubs.SoulseekHub>("/hubs/soulseek");
         services.AddSingleton<DeezSpoTag.Web.Services.WatchlistTargetSyncSignal>();
         services.AddHostedService<DeezSpoTag.Web.Services.WatchlistTargetSyncWorker>();
         services.AddSingleton<DeezSpoTag.Web.Services.PlaylistPlatformSnapshotCoordinator>();
-        services.AddSingleton<DeezSpoTag.Services.Download.Shared.IWatchlistPostDownloadSyncNotifier>(
-            sp => sp.GetRequiredService<DeezSpoTag.Web.Services.WatchlistPostDownloadSyncService>());
         services.AddSingleton<DeezSpoTag.Web.Services.WatchlistRunCoordinator>();
         services.AddScoped<DeezSpoTag.Web.Controllers.Api.LibraryPlaylistWatchlistDependencies>(sp =>
             new DeezSpoTag.Web.Controllers.Api.LibraryPlaylistWatchlistDependencies
@@ -2173,6 +2172,7 @@ app.MapHub<DeezSpoTag.Web.Hubs.SoulseekHub>("/hubs/soulseek");
                 QueueRepository = sp.GetRequiredService<DeezSpoTag.Services.Download.Queue.DownloadQueueRepository>(),
                 ProfileResolutionService = sp.GetRequiredService<DeezSpoTag.Web.Services.AutoTagProfileResolutionService>(),
                 BoomplayMetadataService = sp.GetRequiredService<DeezSpoTag.Web.Services.BoomplayMetadataService>(),
+                AudiomackClient = sp.GetRequiredService<DeezSpoTag.Web.Services.Audiomack.AudiomackApiClient>(),
                 WatchlistFinalizationService = sp.GetService<DeezSpoTag.Web.Services.WatchlistFinalizationService>(),
                 WatchlistRunCoordinator = sp.GetService<DeezSpoTag.Web.Services.WatchlistRunCoordinator>(),
                 SettingsService = sp.GetService<DeezSpoTag.Services.Settings.DeezSpoTagSettingsService>()

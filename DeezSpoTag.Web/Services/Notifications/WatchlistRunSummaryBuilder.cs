@@ -1,3 +1,5 @@
+using System.Security.Cryptography;
+using System.Text;
 using DeezSpoTag.Web.Services;
 
 namespace DeezSpoTag.Web.Services.Notifications;
@@ -5,7 +7,6 @@ namespace DeezSpoTag.Web.Services.Notifications;
 public static class WatchlistRunSummaryBuilder
 {
     public static GroupedToastSummaryBuilder.Summary? Build(
-        string runId,
         string outcome,
         IReadOnlyList<WatchlistPlatformProgress> platforms,
         long queuedTracks,
@@ -58,7 +59,33 @@ public static class WatchlistRunSummaryBuilder
         };
         var message = $"Watchlist run {status} — {string.Join(", ", parts)}";
         return GroupedToastSummaryBuilder.Build(
-            $"watchlist:{runId}", "watchlist-run", message,
+            ComputeIdentity(outcome, message, items), "watchlist-run", message,
             outcome == "completed" ? "info" : "warning", items);
+    }
+
+    /// <summary>
+    /// The summary identity is derived from the run's content, never from timestamps:
+    /// two runs with identical results produce the same identity, so the coordinator's
+    /// last-summary check and the notification dedupe key (both built on this id) can
+    /// suppress a repeated identical summary instead of announcing it again. A run
+    /// whose results differ in any way gets a different identity and is announced.
+    /// </summary>
+    private static string ComputeIdentity(
+        string outcome,
+        string message,
+        IReadOnlyList<GroupedToastSummaryBuilder.Item> items)
+    {
+        var content = new StringBuilder();
+        content.Append(outcome).Append('\n').Append(message);
+        foreach (var item in items)
+        {
+            content.Append('\n')
+                .Append(item.Label.Trim()).Append('|')
+                .Append(item.Detail?.Trim() ?? string.Empty).Append('|')
+                .Append(item.Link?.Trim() ?? string.Empty);
+        }
+
+        var hash = SHA256.HashData(Encoding.UTF8.GetBytes(content.ToString()));
+        return $"watchlist:{Convert.ToHexString(hash)[..16].ToLowerInvariant()}";
     }
 }

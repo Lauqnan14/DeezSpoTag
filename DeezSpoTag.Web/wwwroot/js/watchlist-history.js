@@ -254,6 +254,8 @@
                 return `/Tracklist?id=${encodedId}&type=playlist&source=deezer`;
             case "boomplay":
                 return `/Tracklist?id=${encodedId}&type=playlist&source=boomplay`;
+            case "audiomack":
+                return `/Tracklist?id=${encodedId}&type=playlist&source=audiomack`;
             case "tidal":
                 return `/Tracklist?id=${encodedId}&type=playlist&source=tidal`;
             case "apple": {

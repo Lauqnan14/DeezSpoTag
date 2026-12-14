@@ -6,7 +6,7 @@ using System.Text.Json;
 
 namespace DeezSpoTag.Web.Services;
 
-public sealed class WatchlistPostDownloadSyncService : IWatchlistPostDownloadSyncNotifier
+public sealed class WatchlistPostDownloadSyncService
 {
     // Slightly above the 2-minute attempt deadline: a live attempt renews well before expiry,
     // and a crashed worker's row stops reading as "processing" within minutes, not a quarter
@@ -61,34 +61,6 @@ public sealed class WatchlistPostDownloadSyncService : IWatchlistPostDownloadSyn
         _settingsService = settingsService;
         _coordinatorSignal = coordinatorSignal;
         _logger = logger;
-    }
-
-    public async ValueTask RequestPlaylistSyncAsync(
-        string source,
-        string playlistId,
-        CancellationToken cancellationToken = default)
-    {
-        if (!IsWatchlistEnabled())
-        {
-            return;
-        }
-
-        using var scope = _serviceProvider.CreateScope();
-        var repository = scope.ServiceProvider.GetRequiredService<LibraryRepository>();
-        if (!repository.IsConfigured)
-        {
-            return;
-        }
-
-        var accepted = await repository.EnqueueWatchlistReconciliationRequestAsync(
-            "playlist",
-            source,
-            playlistId,
-            cancellationToken);
-        if (accepted)
-        {
-            _coordinatorSignal.Request(WatchlistWakeReason.Reconciliation);
-        }
     }
 
     public async Task ProcessFinalizationWorkAsync(
@@ -655,6 +627,12 @@ public sealed class WatchlistPostDownloadSyncService : IWatchlistPostDownloadSyn
                 case SyncAttemptOutcomeKind.Blocked:
                     await repository.BlockWatchlistSyncJobAsync(job.Id, _leaseOwner, outcome.Message, cancellationToken);
                     return;
+                case SyncAttemptOutcomeKind.WaitingForSnapshot:
+                    // Parked, not retried: no usable candidate cache exists, and only
+                    // an authorized snapshot rebuilds it. The job reactivates when a
+                    // complete cache is written for this playlist.
+                    await repository.WaitWatchlistSyncJobForSnapshotAsync(job.Id, _leaseOwner, outcome.Message, cancellationToken);
+                    return;
             }
             if (!IsArtworkJob(job.TrackId)
                 && ShouldIncrementTargetCircuit(outcome.FailureClass))
@@ -998,13 +976,11 @@ public sealed class WatchlistPostDownloadSyncService : IWatchlistPostDownloadSyn
                 cancellationToken);
             if (candidates.Count == 0)
             {
-                await repository.EnqueueWatchlistReconciliationRequestAsync(
-                    "playlist",
-                    playlist.Source,
-                    playlist.SourceId,
-                    cancellationToken);
-                _coordinatorSignal.Request(WatchlistWakeReason.Reconciliation);
-                return SyncAttemptOutcome.Retry("Playlist candidate cache is unavailable; reconciliation was requested.");
+                // No reconciliation request: a missing candidate cache is rebuilt by the
+                // next authorized full run, not by launching one from a sync attempt.
+                // Park the job in 'waiting_snapshot' instead of retrying it on a timer:
+                // it reactivates when a complete candidate cache is written.
+                return SyncAttemptOutcome.WaitingForSnapshot("Playlist candidate cache is unavailable; waiting for the next authorized snapshot.");
             }
 
             var syncResult = await scope.ServiceProvider.GetRequiredService<PlaylistSyncService>()
@@ -1347,7 +1323,8 @@ public sealed class WatchlistPostDownloadSyncService : IWatchlistPostDownloadSyn
         Completed,
         Retry,
         Obsolete,
-        Blocked
+        Blocked,
+        WaitingForSnapshot
     }
 
     private sealed record SyncAttemptOutcome(
@@ -1384,6 +1361,9 @@ public sealed class WatchlistPostDownloadSyncService : IWatchlistPostDownloadSyn
 
         public static SyncAttemptOutcome Blocked(string message, SyncFailureClass failureClass = SyncFailureClass.Config)
             => new(SyncAttemptOutcomeKind.Blocked, message, FailureClass: failureClass);
+
+        public static SyncAttemptOutcome WaitingForSnapshot(string message)
+            => new(SyncAttemptOutcomeKind.WaitingForSnapshot, message);
     }
 }
 

@@ -6,8 +6,8 @@ namespace DeezSpoTag.Web.Services;
 
 internal static class PlaylistCandidateContract
 {
-    public const int CurrentCacheSchemaVersion = 4;
-    public const string ValidationRevision = "playlist-candidate-v4";
+    public const int CurrentCacheSchemaVersion = 5;
+    public const string ValidationRevision = "playlist-candidate-v5";
 
     public static bool IsResolvable(string source, PlaylistTrackCandidate? candidate)
     {
@@ -58,6 +58,7 @@ internal static class PlaylistCandidateContract
             title = Normalize(candidate.Title),
             artist = Normalize(candidate.Artist),
             album = Normalize(candidate.Album),
+            releaseIdentity = Normalize(candidate.ReleaseIdentity),
             durationMs = candidate.DurationMs,
             sourcePosition = candidate.SourcePosition,
             mappingStatus = Normalize(candidate.MappingStatus)

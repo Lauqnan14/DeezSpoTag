@@ -2,6 +2,7 @@ using System.Text.Json;
 using DeezSpoTag.Integrations;
 using DeezSpoTag.Services.Library;
 using DeezSpoTag.Web.Services;
+using DeezSpoTag.Web.Services.Audiomack;
 using System.Collections.Generic;
 using System.Linq;
 using Microsoft.AspNetCore.Mvc;
@@ -73,6 +74,8 @@ public sealed class LibraryPlaylistWatchlistDependencies
     public required DownloadQueueRepository QueueRepository { get; init; }
     public required AutoTagProfileResolutionService ProfileResolutionService { get; init; }
     public required BoomplayMetadataService BoomplayMetadataService { get; init; }
+    /// <summary>Optional so existing constructions without Audiomack browse still compile; production DI supplies it.</summary>
+    public AudiomackApiClient? AudiomackClient { get; init; }
     public WatchlistFinalizationService? WatchlistFinalizationService { get; init; }
     public WatchlistRunCoordinator? WatchlistRunCoordinator { get; init; }
     public DeezSpoTagSettingsService? SettingsService { get; init; }
@@ -98,6 +101,7 @@ public partial class WatchlistApiController : ControllerBase
     private readonly DownloadQueueRepository _queueRepository;
     private readonly AutoTagProfileResolutionService _profileResolutionService;
     private readonly BoomplayMetadataService _boomplayMetadataService;
+    private readonly AudiomackApiClient? _audiomackClient;
     private readonly WatchlistFinalizationService? _watchlistFinalizationService;
     private readonly WatchlistRunCoordinator? _watchlistCoordinator;
     private readonly DeezSpoTagSettingsService? _settingsService;
@@ -113,6 +117,7 @@ public partial class WatchlistApiController : ControllerBase
         _playlistVisualService = dependencies.PlaylistVisualService;
         _profileResolutionService = dependencies.ProfileResolutionService;
         _boomplayMetadataService = dependencies.BoomplayMetadataService;
+        _audiomackClient = dependencies.AudiomackClient;
         _queueRepository = dependencies.QueueRepository;
         _watchlistFinalizationService = dependencies.WatchlistFinalizationService;
         _watchlistCoordinator = dependencies.WatchlistRunCoordinator;
@@ -149,7 +154,11 @@ public partial class WatchlistApiController : ControllerBase
             items = ApplyQueuePresentationCounts(items, claims, queueByUuid, queueStatusAvailable);
         }
 
-        var hydrated = items.Select(HydratePlaylistVisual).ToList();
+        var hydrated = new List<PlaylistWatchlistDto>(items.Count);
+        foreach (var item in items)
+        {
+            hydrated.Add(await HydratePlaylistVisualAsync(item, cancellationToken));
+        }
         return Ok(hydrated);
     }
 
@@ -288,9 +297,12 @@ public partial class WatchlistApiController : ControllerBase
                 !queueByUuid.TryGetValue(claim.QueueUuid, out var queueState)
                 || !DownloadQueueRecoveryPolicy.IsWatchlistClaimOwnedByQueue(queueState, DateTimeOffset.UtcNow))
             : (int?)null;
-        playlists = ApplyQueuePresentationCounts(playlists, pendingClaims, queueByUuid, queueStatusAvailable)
-            .Select(HydratePlaylistVisual)
-            .ToList();
+        var hydratedPlaylists = new List<PlaylistWatchlistDto>(playlists.Count);
+        foreach (var playlist in ApplyQueuePresentationCounts(playlists, pendingClaims, queueByUuid, queueStatusAvailable))
+        {
+            hydratedPlaylists.Add(await HydratePlaylistVisualAsync(playlist, cancellationToken));
+        }
+        playlists = hydratedPlaylists;
         var syncJobs = await _repository.GetWatchlistSyncJobStatusCountsAsync(cancellationToken);
         var pendingReconciliationRequests = await _repository.GetWatchlistReconciliationRequestCountAsync(cancellationToken);
         var finalizationBacklog = await _repository.GetWatchlistFinalizationBacklogCountsAsync(cancellationToken);
@@ -464,7 +476,9 @@ public partial class WatchlistApiController : ControllerBase
         });
     }
 
-    private PlaylistWatchlistDto HydratePlaylistVisual(PlaylistWatchlistDto item)
+    private async Task<PlaylistWatchlistDto> HydratePlaylistVisualAsync(
+        PlaylistWatchlistDto item,
+        CancellationToken cancellationToken)
     {
         var visual = _playlistVisualService.GetStoredVisual(item.Source, item.SourceId);
         if (visual is null || string.IsNullOrWhiteSpace(visual.Url))
@@ -474,12 +488,17 @@ public partial class WatchlistApiController : ControllerBase
                 : item;
         }
 
+        // "Artwork changed" is a persisted inspection event (a new visual replaced a
+        // previously stored one), not the cover file's write time: a just-added
+        // playlist's first download is recent but is not a change.
+        var artworkState = await _repository.GetPlaylistWatchArtworkStateAsync(
+            item.Source,
+            item.SourceId,
+            cancellationToken);
         return item with
         {
             ImageUrl = visual.Url,
-            ArtworkChangedUtc = System.IO.File.Exists(visual.FilePath)
-                ? new DateTimeOffset(DateTime.SpecifyKind(System.IO.File.GetLastWriteTimeUtc(visual.FilePath), DateTimeKind.Utc))
-                : null
+            ArtworkChangedUtc = artworkState?.ArtworkChangedUtc
         };
     }
 
@@ -724,6 +743,38 @@ public partial class WatchlistApiController : ControllerBase
             }
             catch (ArgumentException ex) { return BadRequest(ex.Message); }
         }
+        else if (string.Equals(normalizedSource, AudiomackApiClient.SourceName, StringComparison.OrdinalIgnoreCase))
+        {
+            if (AudiomackIdNormalizer.TryParseAudiomackUrl(normalizedSourceId, out var audiomackLink)
+                && string.Equals(audiomackLink.Type, "playlist", StringComparison.Ordinal))
+            {
+                // Slug-based Audiomack URLs resolve to the numeric playlist id the watchlist
+                // adapter fetches by, mirroring Boomplay's content-id resolution.
+                sourceUrl = audiomackLink.CanonicalUrl;
+                var details = _audiomackClient is null
+                    ? null
+                    : await _audiomackClient.GetPlaylistDetailsAsync(audiomackLink.ArtistSlug, audiomackLink.Slug, cancellationToken);
+                if (string.IsNullOrWhiteSpace(details?.Id))
+                {
+                    return BadRequest("Audiomack playlist id could not be resolved.");
+                }
+
+                normalizedSourceId = details.Id.Trim();
+                sourceUrl = details.CanonicalUrl ?? sourceUrl;
+            }
+            else if (!string.IsNullOrWhiteSpace(sourceUrl)
+                     && AudiomackIdNormalizer.TryParseAudiomackUrl(sourceUrl, out var audiomackSourceLink)
+                     && string.Equals(audiomackSourceLink.Type, "playlist", StringComparison.Ordinal))
+            {
+                sourceUrl = audiomackSourceLink.CanonicalUrl;
+            }
+            else
+            {
+                sourceUrl = null;
+            }
+
+            sourceStorefront = null;
+        }
         else if (!string.Equals(normalizedSource, "boomplay", StringComparison.OrdinalIgnoreCase))
         {
             sourceUrl = null;
@@ -849,11 +900,8 @@ public partial class WatchlistApiController : ControllerBase
         await _repository.UpdatePlaylistWatchlistPrioritiesAsync(priorities, cancellationToken);
         var updated = await _repository.GetPlaylistWatchlistAsync(cancellationToken);
         _watchlistCoordinator?.ResetPlaylistRuntimeStateForAll(updated);
-        var first = priorities[0];
-        if (_watchlistCoordinator != null)
-        {
-            await _watchlistCoordinator.TriggerPlaylistOnceAsync(first.Source, first.SourceId, cancellationToken);
-        }
+        // No run request: priority changes apply from the next authorized cycle and must
+        // not launch a full snapshot run on their own.
         return Ok(new
         {
             updated = priorities.Count
@@ -1006,13 +1054,8 @@ public partial class WatchlistApiController : ControllerBase
                 }
             }
 
-            if (_watchlistCoordinator != null)
-            {
-                await _watchlistCoordinator.TriggerPlaylistOnceAsync(
-                    normalizedSource,
-                    request.SourceId,
-                    cancellationToken);
-            }
+            // No run request: saving preferences (including a first destination) takes
+            // effect from the next authorized cycle or a manual check.
         }
         return saved;
     }
@@ -1130,12 +1173,8 @@ public partial class WatchlistApiController : ControllerBase
         _watchlistCoordinator?.ResetPlaylistRuntimeState(item.Source, item.SourceId);
         var recoveredClaims = await _playlistWatchReconciler.RecoverInvalidPendingWatchClaimsAsync(cancellationToken);
 
-        WatchlistTriggerResult? trigger = null;
-        if (_watchlistCoordinator != null)
-        {
-            trigger = await _watchlistCoordinator.TriggerPlaylistOnceAsync(item.Source, item.SourceId, cancellationToken);
-        }
-
+        // No run request: a per-playlist reset applies from the next authorized cycle.
+        // (Resetting the whole Watchlist runtime remains an authorized trigger.)
         return Ok(new
         {
             reset = true,
@@ -1143,8 +1182,8 @@ public partial class WatchlistApiController : ControllerBase
             sourceId = item.SourceId,
             recoveredClaims,
             repairedFinalizations,
-            triggered = trigger?.Scheduled == true,
-            triggerStatus = trigger?.Status.ToString()
+            triggered = false,
+            triggerStatus = (string?)null
         });
     }
 
@@ -1199,28 +1238,16 @@ public partial class WatchlistApiController : ControllerBase
             }
         }
 
-        WatchlistTriggerResult? trigger = null;
-        if (_watchlistCoordinator != null)
-        {
-            if (next != null)
-            {
-                trigger = await _watchlistCoordinator.TriggerPlaylistOnceAsync(next.Source, next.SourceId, cancellationToken);
-            }
-            else
-            {
-                await _watchlistCoordinator.ResetSchedulerStateAsync(cancellationToken);
-                trigger = await _watchlistCoordinator.TriggerRunOnceAsync(cancellationToken);
-            }
-        }
-
+        // No run request: reset-and-skip advances the user's attention to the next
+        // playlist in the list, but must not launch a full snapshot cycle.
         return Ok(new
         {
             reset = true,
             skipped = next != null,
             nextSource = next?.Source,
             nextSourceId = next?.SourceId,
-            triggered = trigger?.Scheduled == true,
-            triggerStatus = trigger?.Status.ToString()
+            triggered = false,
+            triggerStatus = (string?)null
         });
     }
 

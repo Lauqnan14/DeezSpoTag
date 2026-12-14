@@ -205,7 +205,7 @@ public sealed class DownloadDedupeServiceGuardrailTest
         Assert.Contains("if (!finalDestinationDedupeBlock)", source, StringComparison.Ordinal);
         Assert.Contains("Skipped before download: final destination already contains", source, StringComparison.Ordinal);
         Assert.Contains("TryCompleteWatchlistFinalDestinationDedupeAsync", source, StringComparison.Ordinal);
-        Assert.Contains("ResolvePlaylistWatchMissingTracksByQueueAsync", source, StringComparison.Ordinal);
+        Assert.DoesNotContain("ResolvePlaylistWatchMissingTracksByQueueAsync", source, StringComparison.Ordinal);
         Assert.DoesNotContain("UpsertWatchlistFinalizationOutboxAsync", source, StringComparison.Ordinal);
 
         var qobuz = ReadSource("DeezSpoTag.Services", "Download", "Qobuz", "QobuzEngineProcessor.cs");

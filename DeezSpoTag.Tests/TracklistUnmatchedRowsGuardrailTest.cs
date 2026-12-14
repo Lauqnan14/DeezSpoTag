@@ -55,6 +55,28 @@ public sealed class TracklistUnmatchedRowsGuardrailTest
         Assert.DoesNotContain("tracks-table--with-ignore col.col-actions { width: 168px; }", view, StringComparison.Ordinal);
     }
 
+    [Fact]
+    public void Monitored_state_column_knows_the_unmapped_status()
+    {
+        var view = ReadSource("DeezSpoTag.Web", "Views", "Tracklist", "Index.cshtml");
+
+        Assert.Contains("'mapping_retry', 'unmapped', 'downloaded'", view, StringComparison.Ordinal);
+        Assert.Contains("return 'Unmapped';", view, StringComparison.Ordinal);
+        Assert.Contains(".track-location-status-pill--unmapped", view, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Monitored_state_lookup_keys_include_youtube_video_id()
+    {
+        var view = ReadSource("DeezSpoTag.Web", "Views", "Tracklist", "Index.cshtml");
+
+        // YouTube Music tracklist rows carry videoId, not trackSourceId/id; without it
+        // the monitored-status map can never match and every State cell renders blank.
+        Assert.Contains("track?.videoId", view, StringComparison.Ordinal);
+        Assert.Contains("track?.youtubeId", view, StringComparison.Ordinal);
+        Assert.Contains("track?.youTubeMusicId", view, StringComparison.Ordinal);
+    }
+
     private static string ReadSource(params string[] relativeParts)
     {
         var root = AppContext.BaseDirectory;

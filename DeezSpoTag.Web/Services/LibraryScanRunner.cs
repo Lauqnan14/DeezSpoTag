@@ -769,36 +769,9 @@ public sealed class LibraryScanRunner
             folderId,
             cancellationToken);
 
-        TriggerWatchlistAfterLibraryUpdate();
-    }
-
-    private void TriggerWatchlistAfterLibraryUpdate()
-    {
-        var settingsService = _serviceProvider.GetService<DeezSpoTagSettingsService>();
-        if (settingsService?.LoadSettings().WatchEnabled != true)
-        {
-            return;
-        }
-
-        var watchlist = _serviceProvider.GetService<WatchlistRunCoordinator>();
-        if (watchlist is null)
-        {
-            return;
-        }
-
-        _ = TriggerWatchlistAfterLibraryUpdateAsync(watchlist);
-    }
-
-    private async Task TriggerWatchlistAfterLibraryUpdateAsync(WatchlistRunCoordinator watchlist)
-    {
-        try
-        {
-            await watchlist.TriggerRunOnceAsync(CancellationToken.None);
-        }
-        catch (Exception ex) when (ex is not OperationCanceledException)
-        {
-            _logger.LogWarning(ex, "Watchlist trigger after library update failed.");
-        }
+        // No Watchlist run request: the ingest above already reconciled the missing
+        // table against the library inside the repository. A library update must not
+        // launch a full snapshot cycle.
     }
 
     private bool TryStartScan(

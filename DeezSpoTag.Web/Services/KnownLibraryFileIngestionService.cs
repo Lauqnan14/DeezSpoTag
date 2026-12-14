@@ -10,7 +10,6 @@ public sealed class KnownLibraryFileIngestionService
     private readonly LibraryConfigStore _configStore;
     private readonly LocalLibraryScanner _scanner;
     private readonly IServiceProvider _serviceProvider;
-    private readonly DeezSpoTagSettingsService _settingsService;
     private readonly ILogger<KnownLibraryFileIngestionService> _logger;
 
     public KnownLibraryFileIngestionService(
@@ -18,14 +17,12 @@ public sealed class KnownLibraryFileIngestionService
         LibraryConfigStore configStore,
         LocalLibraryScanner scanner,
         IServiceProvider serviceProvider,
-        DeezSpoTagSettingsService settingsService,
         ILogger<KnownLibraryFileIngestionService> logger)
     {
         _repository = repository;
         _configStore = configStore;
         _scanner = scanner;
         _serviceProvider = serviceProvider;
-        _settingsService = settingsService;
         _logger = logger;
     }
 
@@ -356,35 +353,9 @@ public sealed class KnownLibraryFileIngestionService
                 cancellationToken);
         }
 
-        TriggerWatchlistAfterLibraryUpdate();
-    }
-
-    private void TriggerWatchlistAfterLibraryUpdate()
-    {
-        if (!_settingsService.LoadSettings().WatchEnabled)
-        {
-            return;
-        }
-
-        var watchlist = _serviceProvider.GetService<WatchlistRunCoordinator>();
-        if (watchlist is null)
-        {
-            return;
-        }
-
-        _ = TriggerWatchlistAfterLibraryUpdateAsync(watchlist);
-    }
-
-    private async Task TriggerWatchlistAfterLibraryUpdateAsync(WatchlistRunCoordinator watchlist)
-    {
-        try
-        {
-            await watchlist.TriggerRunOnceAsync(CancellationToken.None);
-        }
-        catch (Exception ex) when (ex is not OperationCanceledException)
-        {
-            _logger.LogWarning(ex, "Watchlist trigger after known-file library ingestion failed.");
-        }
+        // No Watchlist run request: ingestion already reconciled the missing table
+        // against the library inside the repository, and identity refresh below records
+        // any target-sync work. Neither may launch a full snapshot cycle.
     }
 
     private void AddInfoLog(string message)

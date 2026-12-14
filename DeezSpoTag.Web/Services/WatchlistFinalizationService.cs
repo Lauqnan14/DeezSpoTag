@@ -208,6 +208,8 @@ public sealed class WatchlistFinalizationService
                 StringComparer.OrdinalIgnoreCase);
         var candidatesByPlaylist = new Dictionary<string, IReadOnlyList<PlaylistTrackCandidate>>(
             StringComparer.OrdinalIgnoreCase);
+        var missingByPlaylist = new Dictionary<string, IReadOnlyList<PlaylistWatchMissingTrackDto>>(
+            StringComparer.OrdinalIgnoreCase);
         foreach (var notification in notifications)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -222,6 +224,38 @@ public sealed class WatchlistFinalizationService
             }
             var candidate = candidates.FirstOrDefault(item =>
                 string.Equals(item.TrackSourceId, notification.TrackId, StringComparison.OrdinalIgnoreCase));
+            if (candidate == null)
+            {
+                // Artist-watch containers (and other cache misses) still have
+                // their monitored snapshot in the missing-track ledger; verify
+                // against it instead of flagging a review on a cache miss alone.
+                if (!missingByPlaylist.TryGetValue(playlistKey, out var missingTracks))
+                {
+                    missingTracks = await _libraryRepository.GetPlaylistWatchMissingTracksAsync(
+                        notification.Source,
+                        notification.PlaylistId,
+                        cancellationToken);
+                    missingByPlaylist[playlistKey] = missingTracks;
+                }
+
+                var missing = missingTracks.FirstOrDefault(item =>
+                    string.Equals(item.TrackSourceId, notification.TrackId, StringComparison.OrdinalIgnoreCase));
+                if (missing != null)
+                {
+                    candidate = new PlaylistTrackCandidate(
+                        missing.TrackSourceId,
+                        missing.Isrc,
+                        missing.Title ?? string.Empty,
+                        missing.Artist ?? string.Empty,
+                        missing.Album ?? string.Empty,
+                        null,
+                        missing.DurationMs is int missingMs && missingMs > 0 ? missingMs : null,
+                        null,
+                        Array.Empty<string>(),
+                        missing.CoverUrl,
+                        missing.DeezerId);
+                }
+            }
             var effectiveIdentity = identity;
             var effectiveLocalTrackId = localTrackId;
             if (candidate != null && !IsIdentityMatch(NormalizeSource(notification.Source), candidate, effectiveIdentity))

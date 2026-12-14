@@ -10424,7 +10424,7 @@ RETURNING source_id;", connection);
         await using var connection = await OpenConnectionAsync(cancellationToken);
         await using var command = new SqliteCommand(@"
 SELECT source,source_id,remote_identity,still_content_hash,still_local_path,
-       animated_content_hash,animated_local_path,status,last_error,last_checked_utc,revision
+       animated_content_hash,animated_local_path,status,last_error,last_checked_utc,revision,artwork_changed_utc
 FROM playlist_watch_artwork_state
 WHERE source=@source AND source_id=@sourceId;", connection);
         command.Parameters.AddWithValue(SourceField, normalizedSource);
@@ -10446,7 +10446,8 @@ WHERE source=@source AND source_id=@sourceId;", connection);
             reader.GetString(7),
             reader.IsDBNull(8) ? null : reader.GetString(8),
             reader.IsDBNull(9) ? null : ParseDateTimeOffsetInvariant(reader.GetString(9)),
-            reader.IsDBNull(10) ? null : reader.GetString(10));
+            reader.IsDBNull(10) ? null : reader.GetString(10),
+            reader.IsDBNull(11) ? null : ParseDateTimeOffsetInvariant(reader.GetString(11)));
     }
 
     public async Task UpsertPlaylistWatchArtworkStateAsync(
@@ -10462,10 +10463,10 @@ WHERE source=@source AND source_id=@sourceId;", connection);
         await using var command = new SqliteCommand(@"
 INSERT INTO playlist_watch_artwork_state (
  source,source_id,remote_identity,still_content_hash,still_local_path,
- animated_content_hash,animated_local_path,status,last_error,last_checked_utc,revision)
+ animated_content_hash,animated_local_path,status,last_error,last_checked_utc,revision,artwork_changed_utc)
 VALUES (
  @source,@sourceId,@remoteIdentity,@stillHash,@stillPath,
- @animatedHash,@animatedPath,@status,@lastError,@lastChecked,@revision)
+ @animatedHash,@animatedPath,@status,@lastError,@lastChecked,@revision,@artworkChangedUtc)
 ON CONFLICT(source,source_id) DO UPDATE SET
  remote_identity=excluded.remote_identity,
  still_content_hash=COALESCE(excluded.still_content_hash,playlist_watch_artwork_state.still_content_hash),
@@ -10473,7 +10474,8 @@ ON CONFLICT(source,source_id) DO UPDATE SET
  animated_content_hash=COALESCE(excluded.animated_content_hash,playlist_watch_artwork_state.animated_content_hash),
  animated_local_path=COALESCE(excluded.animated_local_path,playlist_watch_artwork_state.animated_local_path),
  status=excluded.status,last_error=excluded.last_error,last_checked_utc=excluded.last_checked_utc,
- revision=COALESCE(excluded.revision,playlist_watch_artwork_state.revision),updated_at=CURRENT_TIMESTAMP;", connection);
+ revision=COALESCE(excluded.revision,playlist_watch_artwork_state.revision),
+ artwork_changed_utc=COALESCE(excluded.artwork_changed_utc,playlist_watch_artwork_state.artwork_changed_utc),updated_at=CURRENT_TIMESTAMP;", connection);
         command.Parameters.AddWithValue(SourceField, source);
         command.Parameters.AddWithValue(SourceIdField, sourceId);
         command.Parameters.AddWithValue("remoteIdentity", (object?)state.RemoteIdentity ?? DBNull.Value);
@@ -10485,6 +10487,7 @@ ON CONFLICT(source,source_id) DO UPDATE SET
         command.Parameters.AddWithValue("lastError", (object?)state.LastError ?? DBNull.Value);
         command.Parameters.AddWithValue("lastChecked", (object?)state.LastCheckedUtc?.ToString("O") ?? DBNull.Value);
         command.Parameters.AddWithValue("revision", (object?)state.Revision ?? DBNull.Value);
+        command.Parameters.AddWithValue("artworkChangedUtc", (object?)state.ArtworkChangedUtc?.ToString("O") ?? DBNull.Value);
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
@@ -12169,6 +12172,29 @@ ON CONFLICT(source, source_id) DO UPDATE SET
         command.Parameters.AddWithValue("isComplete", isComplete ? 1 : 0);
         command.Parameters.AddWithValue("sourceItemsObserved", (object?)sourceItemsObserved ?? DBNull.Value);
         await command.ExecuteNonQueryAsync(cancellationToken);
+
+        if (isComplete)
+        {
+            // A usable candidate cache now exists for this playlist: sync jobs that
+            // parked in 'waiting_snapshot' for exactly this playlist become due
+            // again. Only this playlist's membership jobs reactivate, attempts are
+            // preserved (parking burned none), and no snapshot run is requested —
+            // the independent worker's poll picks the rows up.
+            await using var reactivateCommand = new SqliteCommand(@"
+UPDATE watchlist_sync_job
+SET status='pending',
+    lease_owner=NULL,
+    lease_until_utc=NULL,
+    next_attempt_utc=(datetime('now') || '+00:00'),
+    last_error=NULL,
+    updated_at=CURRENT_TIMESTAMP
+WHERE source=@source AND playlist_id=@sourceId
+  AND lower(track_id)='playlist'
+  AND lower(status)='waiting_snapshot';", connection);
+            reactivateCommand.Parameters.AddWithValue(SourceField, normalizedSource);
+            reactivateCommand.Parameters.AddWithValue(SourceIdField, normalizedSourceId);
+            await reactivateCommand.ExecuteNonQueryAsync(cancellationToken);
+        }
     }
 
     public async Task<bool> DeletePlaylistTrackCandidateCacheAsync(
@@ -13393,11 +13419,34 @@ WHERE playlist_watch_track.local_track_id IS NOT excluded.local_track_id
                 command.Parameters["identityReason"].Value = (object?)verification.IdentityReason ?? DBNull.Value;
                 command.Parameters["redirectTrackSourceId"].Value = (object?)verification.RedirectTrackSourceId ?? DBNull.Value;
                 command.Parameters["redirectReason"].Value = (object?)verification.RedirectReason ?? DBNull.Value;
-                await command.ExecuteNonQueryAsync(cancellationToken);
+                var changed = await command.ExecuteNonQueryAsync(cancellationToken);
                 if (available)
                 {
-                    await ResolvePlaylistWatchMissingTrackAsync(connection, transaction, normalizedSource, normalizedSourceId,
+                    // Resolve even when the verification itself is unchanged: an open
+                    // missing row (e.g. queued when the track was first verified) must
+                    // still clear on a later identical verification. The resolve update
+                    // is conditional on the row not already being resolved-clean, so
+                    // repeating evidence still writes nothing. A sync job is recorded
+                    // only when this call changed the verification or actually resolved
+                    // a missing row, so steady-state re-verification cannot churn jobs.
+                    var resolvedMissing = await ResolvePlaylistWatchMissingTrackAsync(connection, transaction, normalizedSource, normalizedSourceId,
                         verification.TrackSourceId.Trim(), cancellationToken, skipUnchanged: true);
+                    if (changed == 0 && resolvedMissing == 0)
+                    {
+                        continue;
+                    }
+                    // The track is now verified in the library. If it already has a
+                    // matching server id on any configured target, record the sync job
+                    // here in the same transaction: a manual or outside download must
+                    // reach the target playlists without waiting for a full run, and
+                    // without re-storing an id that was matched earlier.
+                    await EnqueueMembershipJobsForConfiguredTargetsAsync(
+                        connection,
+                        (SqliteTransaction)transaction,
+                        normalizedSource,
+                        normalizedSourceId,
+                        verification.LocalTrackId!.Value,
+                        cancellationToken);
                 }
             }
             await transaction.CommitAsync(cancellationToken);
@@ -14141,11 +14190,11 @@ INSERT INTO playlist_watch_missing_track (
     source, source_id, track_source_id, isrc, source_position, title, artist, album,
     duration_ms, cover_url, deezer_id, mapping_status, status, snapshot_id,
     candidate_revision, provider_readiness_revision, queue_uuid, last_error,
-    retry_after_utc, updated_at)
+    retry_after_utc, release_identity, updated_at)
 VALUES (
     @source, @sourceId, @trackSourceId, @isrc, @sourcePosition, @title, @artist, @album,
     @durationMs, @coverUrl, @deezerId, @mappingStatus, 'missing', @snapshotId,
-    @candidateRevision, @providerReadinessRevision, NULL, NULL, NULL, CURRENT_TIMESTAMP)
+    @candidateRevision, @providerReadinessRevision, NULL, NULL, NULL, @releaseIdentity, CURRENT_TIMESTAMP)
 ON CONFLICT(source, source_id, track_source_id) DO UPDATE SET
     isrc=COALESCE(excluded.isrc, playlist_watch_missing_track.isrc),
     source_position=COALESCE(excluded.source_position, playlist_watch_missing_track.source_position),
@@ -14159,6 +14208,7 @@ ON CONFLICT(source, source_id, track_source_id) DO UPDATE SET
     snapshot_id=COALESCE(excluded.snapshot_id, playlist_watch_missing_track.snapshot_id),
     candidate_revision=COALESCE(excluded.candidate_revision, playlist_watch_missing_track.candidate_revision),
     provider_readiness_revision=COALESCE(excluded.provider_readiness_revision, playlist_watch_missing_track.provider_readiness_revision),
+    release_identity=COALESCE(excluded.release_identity, playlist_watch_missing_track.release_identity),
     status=CASE
         WHEN lower(playlist_watch_missing_track.status) IN ('queued', 'blocked', 'unmapped') THEN playlist_watch_missing_track.status
         WHEN lower(playlist_watch_missing_track.status) = 'unavailable' AND EXISTS (
@@ -14200,6 +14250,7 @@ ON CONFLICT(source, source_id, track_source_id) DO UPDATE SET
             command.Parameters.AddWithValue("snapshotId", (object?)track.SnapshotId ?? DBNull.Value);
             command.Parameters.AddWithValue("candidateRevision", (object?)track.CandidateRevision ?? DBNull.Value);
             command.Parameters.AddWithValue("providerReadinessRevision", (object?)track.ProviderReadinessRevision ?? DBNull.Value);
+            command.Parameters.AddWithValue("releaseIdentity", string.IsNullOrWhiteSpace(track.ReleaseIdentity) ? DBNull.Value : track.ReleaseIdentity.Trim());
             await command.ExecuteNonQueryAsync(cancellationToken);
         }
 
@@ -14282,12 +14333,12 @@ SELECT missing.id, missing.source, missing.source_id, missing.track_source_id, m
        missing.source_position, missing.title, missing.artist, missing.album, missing.duration_ms,
        missing.cover_url, missing.deezer_id, missing.mapping_status, missing.status,
        missing.snapshot_id, missing.candidate_revision, missing.provider_readiness_revision,
-       missing.queue_uuid, missing.updated_at, missing.identity_resolution_json, missing.identity_resolved_at_utc, missing.retry_after_utc, missing.last_error
+       missing.queue_uuid, missing.updated_at, missing.identity_resolution_json, missing.identity_resolved_at_utc, missing.retry_after_utc, missing.last_error, missing.release_identity
 FROM playlist_watch_missing_track missing
 LEFT JOIN playlist_watchlist playlist
   ON playlist.source=missing.source AND playlist.source_id=missing.source_id
 WHERE lower(missing.status) IN ('missing', 'failed')
-  AND (missing.retry_after_utc IS NULL OR datetime(missing.retry_after_utc) <= datetime('now'))
+  AND (missing.retry_after_utc IS NULL OR datetime(missing.retry_after_utc) <= datetime('now'))" + DisabledMissingTrackExclusionSql + @"
 ORDER BY CASE WHEN playlist.sync_priority IS NULL OR playlist.sync_priority <= 0 THEN 1 ELSE 0 END,
          playlist.sync_priority,
          playlist.created_at DESC,
@@ -14321,16 +14372,16 @@ SELECT missing.id, missing.source, missing.source_id, missing.track_source_id, m
        missing.source_position, missing.title, missing.artist, missing.album, missing.duration_ms,
        missing.cover_url, missing.deezer_id, missing.mapping_status, missing.status,
        missing.snapshot_id, missing.candidate_revision, missing.provider_readiness_revision,
-       missing.queue_uuid, missing.updated_at, missing.identity_resolution_json, missing.identity_resolved_at_utc, missing.retry_after_utc, missing.last_error
+       missing.queue_uuid, missing.updated_at, missing.identity_resolution_json, missing.identity_resolved_at_utc, missing.retry_after_utc, missing.last_error, missing.release_identity
 FROM playlist_watch_missing_track missing
 LEFT JOIN playlist_watchlist playlist
   ON playlist.source=missing.source AND playlist.source_id=missing.source_id
-WHERE (lower(missing.status) IN ('missing', 'failed')
+WHERE ((lower(missing.status) IN ('missing', 'failed')
        AND (missing.identity_resolved_at_utc IS NULL
             OR missing.identity_resolution_json IS NULL
             OR TRIM(missing.identity_resolution_json) = ''))
    OR (lower(missing.status) = 'unmapped'
-       AND (missing.retry_after_utc IS NULL OR datetime(missing.retry_after_utc) <= datetime('now')))
+       AND (missing.retry_after_utc IS NULL OR datetime(missing.retry_after_utc) <= datetime('now'))))" + DisabledMissingTrackExclusionSql + @"
 ORDER BY CASE WHEN playlist.sync_priority IS NULL OR playlist.sync_priority <= 0 THEN 1 ELSE 0 END,
          playlist.sync_priority,
          playlist.created_at DESC,
@@ -14346,31 +14397,6 @@ ORDER BY CASE WHEN playlist.sync_priority IS NULL OR playlist.sync_priority <= 0
         }
 
         return rows;
-    }
-
-    /// <summary>
-    /// Removes every missing-table row of one playlist. Used when a playlist becomes
-    /// disabled (no destination folder): only enabled monitored playlists populate
-    /// the missing table. Scoped to this playlist's key only, so the same track on
-    /// an enabled playlist keeps its own row and wins.
-    /// </summary>
-    public async Task<int> ClearPlaylistWatchMissingTracksAsync(
-        string source,
-        string sourceId,
-        CancellationToken cancellationToken = default)
-    {
-        if (!TryNormalizePlaylistWatchKey(source, sourceId, out var normalizedSource, out var normalizedSourceId))
-        {
-            return 0;
-        }
-
-        await using var connection = await OpenConnectionAsync(cancellationToken);
-        await using var command = new SqliteCommand(@"
-DELETE FROM playlist_watch_missing_track
-WHERE source=@source AND source_id=@sourceId;", connection);
-        command.Parameters.AddWithValue(SourceField, normalizedSource);
-        command.Parameters.AddWithValue(SourceIdField, normalizedSourceId);
-        return await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
     public async Task<IReadOnlyList<PlaylistWatchMissingTrackDto>> GetPlaylistWatchMissingTracksAsync(
@@ -14389,7 +14415,7 @@ SELECT missing.id, missing.source, missing.source_id, missing.track_source_id, m
        missing.source_position, missing.title, missing.artist, missing.album, missing.duration_ms,
        missing.cover_url, missing.deezer_id, missing.mapping_status, missing.status,
        missing.snapshot_id, missing.candidate_revision, missing.provider_readiness_revision,
-       missing.queue_uuid, missing.updated_at, missing.identity_resolution_json, missing.identity_resolved_at_utc, missing.retry_after_utc, missing.last_error
+       missing.queue_uuid, missing.updated_at, missing.identity_resolution_json, missing.identity_resolved_at_utc, missing.retry_after_utc, missing.last_error, missing.release_identity
 FROM playlist_watch_missing_track missing
 WHERE missing.source=@source AND missing.source_id=@sourceId
 ORDER BY CASE WHEN missing.source_position IS NULL THEN 1 ELSE 0 END,
@@ -14420,6 +14446,7 @@ ORDER BY CASE WHEN missing.source_position IS NULL THEN 1 ELSE 0 END,
         string identityResolutionJson,
         DateTimeOffset resolvedAtUtc,
         string? mappingStatus,
+        string? releaseIdentity = null,
         CancellationToken cancellationToken = default)
     {
         if (string.IsNullOrWhiteSpace(trackSourceId)
@@ -14434,6 +14461,7 @@ ORDER BY CASE WHEN missing.source_position IS NULL THEN 1 ELSE 0 END,
 UPDATE playlist_watch_missing_track
 SET identity_resolution_json=@identityResolutionJson,
     identity_resolved_at_utc=@identityResolvedAtUtc,
+    release_identity=COALESCE(@releaseIdentity, release_identity),
     mapping_status=@mappingStatus,
     status=CASE
         WHEN lower(COALESCE(status, '')) = 'unmapped' AND @mappingStatus = 'resolved' THEN 'missing'
@@ -14454,6 +14482,7 @@ WHERE source=@source AND source_id=@sourceId AND track_source_id=@trackSourceId;
         command.Parameters.AddWithValue("trackSourceId", trackSourceId.Trim());
         command.Parameters.AddWithValue("identityResolutionJson", identityResolutionJson);
         command.Parameters.AddWithValue("identityResolvedAtUtc", resolvedAtUtc.ToString("O", CultureInfo.InvariantCulture));
+        command.Parameters.AddWithValue("releaseIdentity", string.IsNullOrWhiteSpace(releaseIdentity) ? DBNull.Value : releaseIdentity.Trim());
         command.Parameters.AddWithValue("mappingStatus", (object?)mappingStatus ?? DBNull.Value);
         return await command.ExecuteNonQueryAsync(cancellationToken);
     }
@@ -14506,14 +14535,51 @@ WHERE source=@source AND source_id=@sourceId AND track_source_id=@trackSourceId
         return await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
+    // Missing rows of a playlist whose preference exists but selects no destination
+    // (and artist-container rows whose artist watch selects no destination) are
+    // disabled: preserved for display/history, but never due work — they must not
+    // wake admission, identity resolution, or the scheduler's batch release. Rows
+    // with no preference/artist row at all are legacy ledger entries and stay
+    // eligible. Library reconciliation deliberately does not use this predicate:
+    // a verified library file may still resolve a disabled playlist's row.
+    private const string DisabledMissingTrackExclusionSql = @"
+  AND NOT (
+      lower(missing.source_id) NOT LIKE 'artist:%'
+      AND EXISTS (
+          SELECT 1 FROM playlist_watch_preferences pref
+          WHERE pref.source = missing.source AND pref.source_id = missing.source_id
+            AND COALESCE(pref.destination_folder_id, 0) <= 0)
+      OR (
+          lower(missing.source_id) LIKE 'artist:%'
+          AND EXISTS (
+              SELECT 1 FROM artist_watchlist aw
+              WHERE aw.artist_id = CAST(substr(missing.source_id, 8) AS INTEGER)
+                AND COALESCE(aw.destination_folder_id, 0) <= 0)))";
+
     public async Task<int> CountDuePlaylistWatchMissingTracksAsync(CancellationToken cancellationToken = default)
     {
         await using var connection = await OpenConnectionAsync(cancellationToken);
         const string sql = @"
 SELECT COUNT(*)
-FROM playlist_watch_missing_track
-WHERE lower(status) IN ('missing', 'failed')
-  AND (retry_after_utc IS NULL OR datetime(retry_after_utc) <= datetime('now'));";
+FROM playlist_watch_missing_track missing
+WHERE lower(missing.status) IN ('missing', 'failed')
+  AND (missing.retry_after_utc IS NULL OR datetime(missing.retry_after_utc) <= datetime('now'))" + DisabledMissingTrackExclusionSql + ";";
+        await using var command = new SqliteCommand(sql, connection);
+        return Convert.ToInt32(await command.ExecuteScalarAsync(cancellationToken) ?? 0);
+    }
+
+    /// <summary>
+    /// Count outstanding rows before admission filters. Unmapped rows are still
+    /// missing files; resolved and disabled rows do not belong to the active backlog.
+    /// </summary>
+    public async Task<int> CountOutstandingPlaylistWatchMissingTrackRowsAsync(CancellationToken cancellationToken = default)
+    {
+        await using var connection = await OpenConnectionAsync(cancellationToken);
+        const string sql = @"
+SELECT COUNT(*)
+FROM playlist_watch_missing_track missing
+WHERE lower(missing.status) IN ('missing', 'failed', 'unmapped')"
+            + DisabledMissingTrackExclusionSql + ";";
         await using var command = new SqliteCommand(sql, connection);
         return Convert.ToInt32(await command.ExecuteScalarAsync(cancellationToken) ?? 0);
     }
@@ -14710,7 +14776,7 @@ SELECT missing.id, missing.source, missing.source_id, missing.track_source_id, m
        missing.source_position, missing.title, missing.artist, missing.album, missing.duration_ms,
        missing.cover_url, missing.deezer_id, missing.mapping_status, missing.status,
        missing.snapshot_id, missing.candidate_revision, missing.provider_readiness_revision,
-       missing.queue_uuid, missing.updated_at, missing.identity_resolution_json, missing.identity_resolved_at_utc, missing.retry_after_utc, missing.last_error
+       missing.queue_uuid, missing.updated_at, missing.identity_resolution_json, missing.identity_resolved_at_utc, missing.retry_after_utc, missing.last_error, missing.release_identity
 FROM playlist_watch_missing_track missing
 LEFT JOIN playlist_watchlist playlist
   ON playlist.source=missing.source AND playlist.source_id=missing.source_id
@@ -14854,29 +14920,6 @@ WHERE source=@source AND source_id=@sourceId AND track_source_id=@trackSourceId;
         command.Parameters.AddWithValue("status", status.Trim().ToLowerInvariant());
         command.Parameters.AddWithValue("lastError", (object?)lastError ?? DBNull.Value);
         command.Parameters.AddWithValue("retryAfterUtc", retryAfterUtc.HasValue ? retryAfterUtc.Value.ToString("O") : DBNull.Value);
-        return await command.ExecuteNonQueryAsync(cancellationToken);
-    }
-
-    public async Task<int> ResolvePlaylistWatchMissingTracksByQueueAsync(
-        string queueUuid,
-        CancellationToken cancellationToken = default)
-    {
-        if (string.IsNullOrWhiteSpace(queueUuid))
-        {
-            return 0;
-        }
-
-        await using var connection = await OpenConnectionAsync(cancellationToken);
-        const string sql = @"
-UPDATE playlist_watch_missing_track
-SET status='resolved',
-    queue_uuid=NULL,
-    last_error=NULL,
-    retry_after_utc=NULL,
-    updated_at=CURRENT_TIMESTAMP
-WHERE queue_uuid=@queueUuid;";
-        await using var command = new SqliteCommand(sql, connection);
-        command.Parameters.AddWithValue("queueUuid", queueUuid.Trim());
         return await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
@@ -15084,6 +15127,9 @@ WHERE lower(trim(COALESCE(queue_uuid, ''))) IN (SELECT lower(value) FROM json_ea
         string? lastError = reader.FieldCount > 22 && !await reader.IsDBNullAsync(22, cancellationToken)
             ? reader.GetString(22)
             : null;
+        string? releaseIdentity = reader.FieldCount > 23 && !await reader.IsDBNullAsync(23, cancellationToken)
+            ? reader.GetString(23)
+            : null;
         return new PlaylistWatchMissingTrackDto(
             reader.GetInt64(0),
             reader.GetString(1),
@@ -15107,7 +15153,8 @@ WHERE lower(trim(COALESCE(queue_uuid, ''))) IN (SELECT lower(value) FROM json_ea
             await reader.IsDBNullAsync(19, cancellationToken) ? null : reader.GetString(19),
             await reader.IsDBNullAsync(20, cancellationToken) ? null : ParseUtcDateTimeOffsetInvariant(reader.GetString(20)),
             await reader.IsDBNullAsync(21, cancellationToken) ? null : ParseUtcDateTimeOffsetInvariant(reader.GetString(21)),
-            LastError: lastError);
+            LastError: lastError,
+            ReleaseIdentity: releaseIdentity);
     }
 
     public async Task<int> RemovePlaylistWatchTracksNotInAsync(
@@ -16174,6 +16221,102 @@ WHERE kind=@kind AND source=@source AND identifier=@identifier AND lease_owner=@
         await using var connection = await OpenConnectionAsync(cancellationToken);
         await using var command = new SqliteCommand("SELECT COUNT(*) FROM watchlist_reconciliation_request;", connection);
         return Convert.ToInt32(await command.ExecuteScalarAsync(cancellationToken), CultureInfo.InvariantCulture);
+    }
+
+    /// <summary>
+    /// Counts reconciliation requests the claim query could actually claim right now:
+    /// pending/retry rows whose attempt time has arrived, plus processing rows whose
+    /// lease has expired. A row under an active lease is in-flight work, not pending
+    /// work — counting it would let the scheduler start cycles that claim nothing,
+    /// bypassing the scheduled interval. This mirrors the eligibility predicate in
+    /// <see cref="ClaimDueWatchlistReconciliationRequestsAsync"/> (minus its stage
+    /// parameter: a due request of any stage warrants a cycle, because the cycle's
+    /// per-item pipeline claims prepared requests by their own stage).
+    /// </summary>
+    public async Task<int> CountDueWatchlistReconciliationRequestsAsync(CancellationToken cancellationToken = default)
+    {
+        await using var connection = await OpenConnectionAsync(cancellationToken);
+        await using var command = new SqliteCommand(@"
+SELECT COUNT(*)
+FROM watchlist_reconciliation_request
+WHERE (lower(status) IN ('pending','retry')
+       AND (next_attempt_utc='' OR datetime(next_attempt_utc) <= datetime('now')))
+   OR (lower(status)='processing' AND datetime(lease_until_utc) <= datetime('now'));", connection);
+        return Convert.ToInt32(await command.ExecuteScalarAsync(cancellationToken), CultureInfo.InvariantCulture);
+    }
+
+    /// <summary>
+    /// Counts only newly requested (status='pending') reconciliation work whose attempt
+    /// time has arrived. This is the scheduler's full-run authorization set: explicit
+    /// user actions (manual check, add, enable, reset) enqueue pending requests, while
+    /// retry rows and expired-lease rows are recovery state for work an authorized run
+    /// already attempted. Retries and lease expiries must never start a full snapshot
+    /// cycle on their own — the next authorized cycle claims them through the normal
+    /// claim query.
+    /// </summary>
+    public async Task<int> CountPendingDueWatchlistReconciliationRequestsAsync(CancellationToken cancellationToken = default)
+    {
+        await using var connection = await OpenConnectionAsync(cancellationToken);
+        await using var command = new SqliteCommand(@"
+SELECT COUNT(*)
+FROM watchlist_reconciliation_request
+WHERE lower(status) = 'pending'
+  AND (next_attempt_utc='' OR datetime(next_attempt_utc) <= datetime('now'));", connection);
+        return Convert.ToInt32(await command.ExecuteScalarAsync(cancellationToken), CultureInfo.InvariantCulture);
+    }
+
+    /// <summary>
+    /// The earliest future time at which a reconciliation request becomes claimable:
+    /// a retry's next attempt, or a processing row's lease expiry. Lets the scheduler
+    /// wake exactly when leased work becomes recoverable instead of sleeping until the
+    /// next scheduled cycle (or re-checking on a tight loop). Returns null when no
+    /// request is scheduled in the future.
+    /// </summary>
+    public async Task<DateTimeOffset?> GetNextWatchlistReconciliationDueUtcAsync(CancellationToken cancellationToken = default)
+    {
+        await using var connection = await OpenConnectionAsync(cancellationToken);
+        await using var command = new SqliteCommand(@"
+SELECT CASE lower(status) WHEN 'processing' THEN lease_until_utc ELSE next_attempt_utc END
+FROM watchlist_reconciliation_request
+WHERE lower(status) IN ('pending','retry','processing');", connection);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        var now = DateTimeOffset.UtcNow;
+        DateTimeOffset? next = null;
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            if (reader.IsDBNull(0))
+            {
+                continue;
+            }
+
+            var value = reader.GetString(0);
+            if (string.IsNullOrWhiteSpace(value))
+            {
+                continue;
+            }
+
+            DateTimeOffset due;
+            try
+            {
+                // Lease/retry times are stored both as round-trip ISO (with offset)
+                // and as SQLite CURRENT_TIMESTAMP ("yyyy-MM-dd HH:mm:ss", UTC but no
+                // offset). The UTC-assuming parser reads both correctly; the plain
+                // invariant parser would read the offset-less form as local time and
+                // silently drop it as already-past.
+                due = ParseUtcDateTimeOffsetInvariant(value);
+            }
+            catch (FormatException)
+            {
+                continue;
+            }
+
+            if (due > now && (next is null || due < next.Value))
+            {
+                next = due;
+            }
+        }
+
+        return next;
     }
 
     /// <summary>
@@ -17438,6 +17581,58 @@ RETURNING id,source,playlist_id,track_id,target_service,destination_folder_id,fi
     }
 
 
+    /// <summary>
+    /// Records one membership sync job per configured target for a track that has just
+    /// been verified into a monitored playlist inside the caller's transaction. The core
+    /// enqueue joins on stored server ids, so a target with no matching id for the track
+    /// records nothing; a target whose id was stored earlier (the manual/outside download
+    /// case) records exactly as if the id had just been ingested.
+    /// </summary>
+    private async Task EnqueueMembershipJobsForConfiguredTargetsAsync(
+        SqliteConnection connection,
+        SqliteTransaction transaction,
+        string source,
+        string sourceId,
+        long localTrackId,
+        CancellationToken cancellationToken)
+    {
+        var targets = new List<string>();
+        await using (var command = new SqliteCommand(@"
+SELECT DISTINCT target
+FROM playlist_watch_configured_sync_targets configured
+WHERE configured.source=@source AND configured.source_id=@sourceId
+  AND EXISTS (
+      SELECT 1
+      FROM media_server_track_metadata meta
+      WHERE meta.track_id=@localTrackId
+        AND lower(meta.service)=lower(configured.target)
+        AND trim(COALESCE(meta.target_item_id, '')) <> '');", connection, transaction))
+        {
+            command.Parameters.AddWithValue(SourceField, source);
+            command.Parameters.AddWithValue(SourceIdField, sourceId);
+            command.Parameters.AddWithValue("localTrackId", localTrackId);
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+            while (await reader.ReadAsync(cancellationToken))
+            {
+                if (!reader.IsDBNull(0))
+                {
+                    targets.Add(reader.GetString(0));
+                }
+            }
+        }
+
+        foreach (var target in targets)
+        {
+            await EnqueueMembershipJobsForNewlyResolvedIdentityCoreAsync(
+                localTrackId,
+                target,
+                currentRevision: null,
+                connection,
+                transaction,
+                cancellationToken);
+        }
+    }
+
     public sealed record WatchlistRuntimeCleanupResult(
         int ReconciliationRequestsDeleted,
         int SyncJobsDeleted,
@@ -18049,7 +18244,8 @@ SELECT
     SUM(CASE WHEN lower(status) = 'blocked' THEN 1 ELSE 0 END),
     MIN(CASE WHEN lower(status) IN ('pending','retry','processing','repair_required') THEN created_at END),
     (SELECT last_error FROM watchlist_sync_job WHERE last_error IS NOT NULL AND trim(last_error) <> '' ORDER BY updated_at DESC, id DESC LIMIT 1),
-    (SELECT MAX(updated_at) FROM playlist_watch_target_sync_state WHERE lower(status) = 'applied')
+    (SELECT MAX(updated_at) FROM playlist_watch_target_sync_state WHERE lower(status) = 'applied'),
+    SUM(CASE WHEN lower(status) = 'waiting_snapshot' THEN 1 ELSE 0 END)
 FROM watchlist_sync_job;";
         await using var command = new SqliteCommand(sql, connection);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
@@ -18066,7 +18262,8 @@ FROM watchlist_sync_job;";
             await reader.IsDBNullAsync(5, cancellationToken) ? 0 : reader.GetInt32(5),
             await reader.IsDBNullAsync(6, cancellationToken) ? null : ParseUtcDateTimeOffsetInvariant(reader.GetString(6)),
             await reader.IsDBNullAsync(7, cancellationToken) ? null : reader.GetString(7),
-            await reader.IsDBNullAsync(8, cancellationToken) ? null : ParseUtcDateTimeOffsetInvariant(reader.GetString(8)));
+            await reader.IsDBNullAsync(8, cancellationToken) ? null : ParseUtcDateTimeOffsetInvariant(reader.GetString(8)),
+            await reader.IsDBNullAsync(9, cancellationToken) ? 0 : reader.GetInt32(9));
     }
 
     public async Task<IReadOnlyList<WatchlistSyncJobDto>> GetWatchlistSyncJobsAsync(
@@ -18144,6 +18341,31 @@ WHERE id=@id AND lease_owner=@leaseOwner;", connection);
         command.Parameters.AddWithValue("id", id);
         command.Parameters.AddWithValue("leaseOwner", leaseOwner);
         command.Parameters.AddWithValue("reason", reason);
+        return await command.ExecuteNonQueryAsync(cancellationToken) > 0;
+    }
+
+    /// <summary>
+    /// Parks a claimed sync job in 'waiting_snapshot': its playlist has no usable
+    /// candidate cache, which only an authorized Watchlist snapshot rebuilds. The
+    /// job keeps its attempt count, is never claimed while parked, and becomes due
+    /// again when a complete candidate cache is written for the playlist
+    /// (<see cref="UpsertPlaylistTrackCandidateCacheAsync"/>). A dirty row received
+    /// a newer request during the attempt and goes back to pending instead.
+    /// </summary>
+    public async Task<bool> WaitWatchlistSyncJobForSnapshotAsync(long id, string leaseOwner, string? reason, CancellationToken cancellationToken = default)
+    {
+        await using var connection = await OpenConnectionAsync(cancellationToken);
+        await using var command = new SqliteCommand(@"
+UPDATE watchlist_sync_job
+SET status=CASE WHEN dirty=1 THEN 'pending' ELSE 'waiting_snapshot' END,
+    attempt_count=CASE WHEN dirty=1 THEN 0 ELSE attempt_count END,
+    dirty=0, lease_owner=NULL, lease_until_utc=NULL,
+    next_attempt_utc=CASE WHEN dirty=1 THEN (datetime('now') || '+00:00') ELSE next_attempt_utc END,
+    last_error=@reason, updated_at=CURRENT_TIMESTAMP
+WHERE id=@id AND lease_owner=@leaseOwner;", connection);
+        command.Parameters.AddWithValue("id", id);
+        command.Parameters.AddWithValue("leaseOwner", leaseOwner);
+        command.Parameters.AddWithValue("reason", (object?)reason ?? DBNull.Value);
         return await command.ExecuteNonQueryAsync(cancellationToken) > 0;
     }
 

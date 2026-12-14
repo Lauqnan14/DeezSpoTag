@@ -179,7 +179,6 @@ public sealed class WatchlistRunCoordinator : BackgroundService
     private readonly SemaphoreSlim _cycleGate = new(1, 1);
     private readonly SemaphoreSlim _missingTableAdmissionGate = new(1, 1);
     private Task? _quotaReadyAdmissionTask;
-    private int _snapshotCoverageComplete;
     private CancellationTokenSource? _activeCycleCancellation;
     private int _runtimeResetRequested;
     private WatchlistRuntimeHealth _runtimeHealth = new(false, false, null, null, null, 0);
@@ -525,22 +524,19 @@ public sealed class WatchlistRunCoordinator : BackgroundService
                 cancellationToken: cancellationToken,
                 touchLastChecked: false);
             ResetPlaylistRuntimeState(playlist.Source, playlist.SourceId);
-            await repository.EnqueueWatchlistReconciliationRequestAsync(
-                PlaylistKind,
-                playlist.Source,
-                playlist.SourceId,
-                cancellationToken);
+            // No reconciliation request: auth recovery clears the stale failure state,
+            // and the next authorized cycle rechecks these playlists. Recovery must not
+            // launch a full snapshot run on its own.
             recovered++;
         }
 
         if (recovered > 0)
         {
             _logger.LogInformation(
-                "Spotify authentication recovered; cleared {PlaylistCount} stale playlist auth states and requested reconciliation. Previous code={FailureCode}, incident={IncidentId}.",
+                "Spotify authentication recovered; cleared {PlaylistCount} stale playlist auth states. Previous code={FailureCode}, incident={IncidentId}.",
                 recovered,
                 recovery.RecoveredFailureCode ?? "unknown",
                 recovery.RecoveredIncidentId ?? "unknown");
-            _runSignal.Request(WatchlistWakeReason.Reconciliation);
         }
     }
 
@@ -624,8 +620,10 @@ public sealed class WatchlistRunCoordinator : BackgroundService
 
     /// <summary>
     /// The one admission dispatch used by every trigger. Serialized so concurrent
-    /// wakeups (quota reached during snapshots, snapshot coverage complete, a
-    /// destination move releasing the gate) can never dispatch two batches at once.
+    /// wakeups (quota reached during snapshots, final traversal, or a destination
+    /// move releasing the gate) can never dispatch two batches at once.
+    /// <paramref name="allowBelowQuota"/> is true only on final/release passes; the
+    /// engine still grants the exception solely from the missing-table row count.
     /// </summary>
     private async Task AdmitMissingTracksOnceAsync(
         IServiceProvider serviceProvider,
@@ -676,6 +674,10 @@ public sealed class WatchlistRunCoordinator : BackgroundService
             return WatchlistWaitAction.Wait;
         }
 
+        // hasPendingReconciliation means a newly requested (pending, due) reconciliation
+        // exists — see CountPendingDueWatchlistReconciliationRequestsAsync. Only explicit
+        // user actions create those. Retry rows and expired leases are recovery state and
+        // deliberately do not set it: they must never start a full snapshot cycle.
         var snapshotDue = !nextSnapshotUtc.HasValue || nextSnapshotUtc.Value <= nowUtc;
         if (snapshotDue || hasPendingReconciliation)
         {
@@ -717,12 +719,15 @@ public sealed class WatchlistRunCoordinator : BackgroundService
             // Snapshots are never deferred by batch state (DecideWaitAction checks due first).
             var batchGateClosed = gate.HasUnsettledDownloads;
             var missingTracksRemain = await repository.CountDuePlaylistWatchMissingTracksAsync(cancellationToken) > 0;
-            // A triggered reconciliation (new/enabled playlist, manual check) starts
-            // its snapshot run immediately: library lookup and missing-table
-            // population never wait for the next scheduled cycle. Snapshots are
-            // read-only, so this is not deferred by an active download batch.
+            // Only a newly requested (pending, due) reconciliation starts a snapshot run
+            // early: manual checks, playlist adds, enabling, and whole-runtime resets.
+            // Retry rows and expired leases are recovery state for work an authorized run
+            // already attempted; they stay durable and are claimed by the next authorized
+            // cycle instead of launching full snapshot scans (and run summaries) on their
+            // own backoff timers. Snapshots are read-only, so an authorized run is not
+            // deferred by an active download batch.
             var hasPendingReconciliation =
-                await repository.GetWatchlistReconciliationRequestCountAsync(cancellationToken) > 0;
+                await repository.CountPendingDueWatchlistReconciliationRequestsAsync(cancellationToken) > 0;
             var action = DecideWaitAction(
                 DateTimeOffset.UtcNow,
                 scheduler?.NextCycleUtc,
@@ -788,6 +793,9 @@ public sealed class WatchlistRunCoordinator : BackgroundService
             {
                 return;
             }
+            // Retry/lease due times deliberately do not shorten this wait: recovery rows
+            // never start a snapshot cycle. They are claimed by the next authorized cycle
+            // (scheduled deadline above, or a pending user request).
             // Target sync no longer wakes or runs on this loop at all: the independent
             // sync worker owns due-time waking for recorded requests.
             await ProcessWaitSignalAsync(
@@ -859,7 +867,7 @@ public sealed class WatchlistRunCoordinator : BackgroundService
         {
             await AdmitMissingTracksOnceAsync(
                 _serviceProvider,
-                allowBelowQuota: Volatile.Read(ref _snapshotCoverageComplete) != 0,
+                allowBelowQuota: true,
                 cancellationToken);
         }
         finally
@@ -1197,24 +1205,6 @@ public sealed class WatchlistRunCoordinator : BackgroundService
         }
     }
 
-    public async Task ResetSchedulerStateAsync(CancellationToken cancellationToken)
-    {
-        using var scope = _serviceProvider.CreateScope();
-        var repository = scope.ServiceProvider.GetRequiredService<LibraryRepository>();
-        if (!repository.IsConfigured)
-        {
-            return;
-        }
-
-        await SaveSchedulerStateAsync(
-            repository,
-            activeSource: null,
-            activeSourceId: null,
-            activeStartedUtc: null,
-            lastProgressUtc: DateTimeOffset.UtcNow,
-            cancellationToken);
-    }
-
     public async Task ResetSourceCircuitAsync(string source, CancellationToken cancellationToken)
     {
         using var scope = _serviceProvider.CreateScope();
@@ -1466,7 +1456,6 @@ public sealed class WatchlistRunCoordinator : BackgroundService
             }
             long Value(string key) => measurement.Values.TryGetValue(key, out var value) ? value : 0;
             var summary = WatchlistRunSummaryBuilder.Build(
-                $"{startedUtc:O}-{completedUtc:O}",
                 outcome,
                 platforms,
                 Value("queued_tracks"),
@@ -1491,9 +1480,9 @@ public sealed class WatchlistRunCoordinator : BackgroundService
                 summary.Message,
                 string.Join("\n", lines),
                 NotificationSeverity.Info,
-                $"run_completed:watchlist:{startedUtc:O}",
+                $"run_completed:{summary.Id}",
                 "watchlist-run",
-                $"{startedUtc:O}",
+                summary.Id,
                 "/Activities?tab=watchlists"),
                 incidentKeys, CancellationToken.None).ConfigureAwait(false);
         }
@@ -1671,7 +1660,8 @@ public sealed class WatchlistRunCoordinator : BackgroundService
         if (smoothSyncRecoveryApplied)
         {
             ResetPlaylistRuntimeStateForAll(await repository.GetPlaylistWatchlistAsync(cancellationToken));
-            await repository.EnqueueWatchlistReconciliationRequestAsync("all", null, null, cancellationToken);
+            // No reconciliation request: the repair takes effect from the next authorized
+            // cycle instead of launching a full snapshot run during recovery.
             _logger.LogWarning("Applied Watchlist smooth-sync recovery to clear stale backoff, identity jobs, and identity circuits.");
         }
 
@@ -1723,10 +1713,6 @@ public sealed class WatchlistRunCoordinator : BackgroundService
                 expiredTargetCircuitsClosed);
         }
 
-        if (smoothSyncRecoveryApplied || staleWorkRecovered > 0 || recoveredClaims > 0)
-        {
-            _runSignal.Request(WatchlistWakeReason.Reconciliation);
-        }
     }
 
     private async Task RepairLegacyApplePlaylistStorefrontsAsync(
@@ -1763,11 +1749,9 @@ public sealed class WatchlistRunCoordinator : BackgroundService
         {
             var key = $"playlist:apple:{sourceId}";
             _consecutiveFailures.TryRemove(key, out _);
-            await repository.EnqueueWatchlistReconciliationRequestAsync(
-                PlaylistKind,
-                "apple",
-                sourceId,
-                cancellationToken);
+            // No reconciliation request: the backfilled storefront applies from the next
+            // authorized cycle; this repair runs inside a cycle and must not queue
+            // another one.
         }
 
         _logger.LogInformation(
@@ -1841,10 +1825,8 @@ public sealed class WatchlistRunCoordinator : BackgroundService
             stoppingToken,
             serviceProvider.GetService<PlaylistWatchReconciler>());
         var allItems = BuildCombinedWatchItems(playlistItems, artistItems);
-        Volatile.Write(ref _snapshotCoverageComplete, 0);
         if (allItems.Count == 0)
         {
-            Volatile.Write(ref _snapshotCoverageComplete, 1);
             CleanupStaleState(Array.Empty<WatchItem>());
             await repository.CompleteClaimedWatchlistReconciliationRequestsAsync(
                 reconciliationRequests,
@@ -1869,14 +1851,12 @@ public sealed class WatchlistRunCoordinator : BackgroundService
         }
 
         ThrowIfWatchlistStopped(stoppingToken);
-        var (processedArtistIds, artistSnapshotComplete) = await ProcessArtistWatchItemsAsync(
+        var (processedArtistIds, _) = await ProcessArtistWatchItemsAsync(
             artistItems,
             playlistItems,
             settings,
             serviceProvider,
             stoppingToken);
-        var snapshotCoverageComplete = playlistRunResult.SnapshotCoverageComplete && artistSnapshotComplete;
-        Volatile.Write(ref _snapshotCoverageComplete, snapshotCoverageComplete ? 1 : 0);
         // Library linking and target sync are independent of download admission. A song already
         // in the library must be linked even when no public download session is verified; only
         // admission of genuinely missing downloads waits for that gate.
@@ -1892,15 +1872,13 @@ public sealed class WatchlistRunCoordinator : BackgroundService
 
         if (queueAdmissionAllowed)
         {
-            // Final pass of this run: at quota this dispatches once snapshots are done;
-            // below quota it proceeds only when every playlist and artist item was
-            // visited to a terminal outcome this cycle (snapshotCoverageComplete), so
-            // no further missing rows will appear until the next cycle. Playlist and
-            // artist rows share the missing table, so a below-quota remainder is judged
-            // against the full ledger, not dumped after playlists and before artists.
+            // Final pass after traversal: the below-quota exception is decided by
+            // the shared missing table's outstanding row count in the engine, never
+            // by snapshot coverage or the number of filtered candidates. Early
+            // quota-ready passes during the cycle pass allowBelowQuota: false.
             await AdmitMissingTracksOnceAsync(
                 serviceProvider,
-                allowBelowQuota: snapshotCoverageComplete,
+                allowBelowQuota: true,
                 stoppingToken);
             await AwaitQuotaReadyAdmissionAsync();
         }
@@ -1964,6 +1942,11 @@ public sealed class WatchlistRunCoordinator : BackgroundService
                 {
                     signal?.Request();
                 }
+
+                if (await EnqueueMissingArtworkJobsAsync(repository, playlist, stoppingToken))
+                {
+                    signal?.Request();
+                }
             }
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
@@ -1976,6 +1959,83 @@ public sealed class WatchlistRunCoordinator : BackgroundService
                 ex,
                 "Watchlist target sync requests could not be recorded for this run; the next run will request them again.");
         }
+    }
+
+    /// <summary>
+    /// Restores the artwork-job producer removed with the old inline engine path:
+    /// membership sync never applies playlist artwork for library targets, so after
+    /// library reconciliation each configured target whose applied artwork revision
+    /// differs from the current stored visual gets one durable artwork job. The
+    /// enqueue itself rechecks the applied state and the preference's artwork flag,
+    /// targets without a stored server id are skipped (the artwork attempt would
+    /// only defer as an identity miss), and already-applied playlists record
+    /// nothing. The independent worker executes the jobs unchanged.
+    /// </summary>
+    private async Task<bool> EnqueueMissingArtworkJobsAsync(
+        LibraryRepository repository,
+        PlaylistWatchlistDto playlist,
+        CancellationToken cancellationToken)
+    {
+        var visualService = _serviceProvider.GetService<PlaylistVisualService>();
+        if (visualService is null)
+        {
+            return false;
+        }
+
+        var preference = await repository.GetPlaylistWatchPreferenceAsync(
+            playlist.Source,
+            playlist.SourceId,
+            cancellationToken);
+        if (preference is null || !preference.UpdateArtwork)
+        {
+            return false;
+        }
+
+        var targets = (preference.SyncTargets is { Count: > 0 }
+                ? preference.SyncTargets
+                : preference.Service is null ? [] : [preference.Service])
+            .Select(static target => target?.Trim().ToLowerInvariant() ?? string.Empty)
+            .Where(static target => target is "plex" or "jellyfin" or "navidrome")
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        var enqueued = false;
+        foreach (var target in targets)
+        {
+            if (!await repository.PlaylistHasStoredTargetIdentityAsync(
+                    playlist.Source,
+                    playlist.SourceId,
+                    target,
+                    cancellationToken))
+            {
+                continue;
+            }
+
+            var revision = visualService.GetTargetArtworkRevision(playlist.Source, playlist.SourceId, target);
+            if (string.IsNullOrWhiteSpace(revision))
+            {
+                continue;
+            }
+
+            if (await repository.IsPlaylistWatchArtworkRevisionAppliedAsync(
+                    playlist.Source,
+                    playlist.SourceId,
+                    target,
+                    revision,
+                    cancellationToken))
+            {
+                continue;
+            }
+
+            enqueued |= await repository.EnqueueWatchlistPlaylistArtworkSyncJobAsync(
+                playlist.Source,
+                playlist.SourceId,
+                target,
+                revision,
+                cancellationToken) is not null;
+        }
+
+        return enqueued;
     }
 
     private void ThrowIfWatchlistStopped(CancellationToken cancellationToken)
@@ -2126,6 +2186,7 @@ public sealed class WatchlistRunCoordinator : BackgroundService
             "tidal" => "Tidal",
             "qobuz" => "Qobuz",
             "boomplay" => "Boomplay",
+            "audiomack" => "Audiomack",
             "ytmusic" => "YouTube Music",
             "smarttracklist" => "Smart Tracklists",
             "recommendations" => "Recommendations",
@@ -3038,15 +3099,12 @@ public sealed class WatchlistRunCoordinator : BackgroundService
             }
             else if (item.Playlist is not null)
             {
-                // No destination folder selected: the playlist is disabled. Only
-                // enabled monitored playlists populate the missing table, so a
-                // disabled playlist's missing rows auto-clear (scoped to this
-                // playlist only; the same track on an enabled playlist keeps its
-                // own row and wins).
-                await repository.ClearPlaylistWatchMissingTracksAsync(
-                    NormalizeSource(item.Playlist.Source),
-                    item.Playlist.SourceId,
-                    cancellationToken);
+                // No destination folder selected: the playlist is disabled. Its
+                // missing rows are preserved (a row leaves the missing set only
+                // when a complete snapshot shows the track is gone or the file is
+                // verified in the library) and stay frozen out of due counts,
+                // identity work, and admission until a destination is selected
+                // and an authorized run snapshots the playlist again.
 
                 if (reconciler is not null
                     && !string.Equals(NormalizeStatus(item.Playlist.LastRunStatus), "watchlist_disabled", StringComparison.Ordinal))

@@ -412,12 +412,17 @@ public sealed class WatchlistAuthoritativeSyncGuardrailTest
         Assert.DoesNotContain("EnqueueMembershipJobsForResolvedUnsyncedIdentitiesAsync", File.ReadAllText(Path.Combine(Root, "DeezSpoTag.Web", "Services", "WatchlistPostDownloadSyncService.cs")), StringComparison.Ordinal);
         Assert.DoesNotContain("EnqueueWatchlistPlaylistSyncJobAsync", engine, StringComparison.Ordinal);
         Assert.DoesNotContain("EnqueueWatchlistPlaylistArtworkSyncJobAsync", engine, StringComparison.Ordinal);
-        // Artwork is applied inside the playlist sync pass itself; there is no separate
-        // artwork scheduler or artwork job producer in the sync service.
+        // Artwork is NOT applied by the membership sync pass for library targets
+        // (it only writes tracks + name/description). The coordinator therefore
+        // enqueues one artwork job per target whose applied revision differs from
+        // the current stored visual; the worker executes them unchanged.
         Assert.DoesNotContain("ScheduleArtworkForTargetAsync", sync, StringComparison.Ordinal);
         Assert.Contains("SyncPlaylistArtworkToTargetAsync", sync, StringComparison.Ordinal);
         Assert.DoesNotContain("PlaylistArtworkTargetSyncScheduler", sync, StringComparison.Ordinal);
         Assert.Contains("EnqueueWatchlistPlaylistArtworkSyncJobAsync", repository, StringComparison.Ordinal);
+        Assert.Contains("EnqueueMissingArtworkJobsAsync", coordinator, StringComparison.Ordinal);
+        Assert.Contains("EnqueueWatchlistPlaylistArtworkSyncJobAsync", coordinator, StringComparison.Ordinal);
+        Assert.Contains("IsPlaylistWatchArtworkRevisionAppliedAsync", coordinator, StringComparison.Ordinal);
         Assert.DoesNotContain("WHEN lower(job.track_id) LIKE 'artwork:%' THEN 0", repository, StringComparison.Ordinal);
         Assert.Contains("ranked.playlist_priority ASC", repository, StringComparison.Ordinal);
     }

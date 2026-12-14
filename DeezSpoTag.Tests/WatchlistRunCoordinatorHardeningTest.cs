@@ -9,12 +9,14 @@ using System.Net.Http;
 using System.Threading;
 using System.Threading.Tasks;
 using DeezSpoTag.Services.Download;
+using DeezSpoTag.Services.Download.Identity;
 using DeezSpoTag.Services.Download.Queue;
 using DeezSpoTag.Services.Library;
 using DeezSpoTag.Services.Runtime;
 using DeezSpoTag.Services.Settings;
 using DeezSpoTag.Web.Controllers.Api;
 using DeezSpoTag.Web.Services;
+using DeezSpoTag.Web.Services.Audiomack;
 using DeezSpoTag.Integrations;
 using DeezSpoTag.Integrations.Plex;
 using DeezSpoTag.Integrations.Tidal;
@@ -44,9 +46,122 @@ public sealed class WatchlistRunCoordinatorHardeningTest : IAsyncLifetime
     private long _destinationFolderId;
     private readonly ListLogger<WatchlistEngine> _engineLogger = new();
     private readonly StubHttpClientFactory _snapshotHttp = new();
+    private readonly StubAudiomackIdentityResolver _audiomackIdentity = new();
     internal ServiceProvider MeasurementTestServices => _provider;
     internal void SetHeadResponse(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> response)
         => _snapshotHttp.AsyncResponse = response;
+
+    [Fact]
+    public async Task AudiomackPlaylist_ReconcilesMembersAndDeezerQueueIdentities()
+    {
+        const string id = "30682744";
+        var playlist = await _repository.AddPlaylistWatchlistAsync("audiomack", id,
+            new PlaylistWatchlistMetadataInput("Gengetone Gold", null, null, 3));
+        await ConfigurePlaylistDestinationAsync("audiomack", id);
+        // A prior run persisted the playlist title as a fake album. A fresh
+        // snapshot must clear it rather than preserving an oversized group.
+        await _repository.UpsertPlaylistWatchMissingTracksAsync("audiomack", id,
+            [new PlaylistWatchMissingTrackUpsert("101", "USAAA2600001", 1, "One", "Artist",
+                "Gengetone Gold", 180000, null, "900101", null, "old", "old", "old")]);
+        var playlistFetches = 0;
+        _snapshotHttp.Response = request =>
+        {
+            if (request.RequestUri is not null
+                && request.RequestUri.AbsolutePath.Contains("playlist/30682744", StringComparison.Ordinal))
+            {
+                Interlocked.Increment(ref playlistFetches);
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("""
+                    {"results":{"id":30682744,"type":"playlist","title":"Gengetone Gold","image":"https://i.audiomack.com/gold.webp",
+                    "tracks":[
+                      {"id":101,"title":"One","artist":"Artist","album":"Debut","isrc":"USAAA2600001","duration":180,"url_slug":"one","uploader":{"url_slug":"artist"}},
+                      {"id":102,"title":"Two","artist":"Artist","isrc":"USAAA2600002","duration":190,"url_slug":"two","uploader":{"url_slug":"artist"}},
+                      {"id":103,"title":"Three","artist":"Artist","isrc":"USAAA2600003","duration":200,"url_slug":"three","uploader":{"url_slug":"artist"}}
+                    ]}}
+                    """)
+            };
+        };
+
+        var engine = _provider.GetRequiredService<WatchlistEngine>();
+        var head = await engine.FetchPlaylistHeadAsync("audiomack", id, CancellationToken.None);
+        Assert.Equal(3, head.TrackCount);
+        var prepared = await engine.PreparePlaylistSnapshotAsync(playlist!, head, CancellationToken.None);
+        Assert.True(prepared.IsComplete);
+        Assert.Equal(new[] { "101", "102", "103" }, prepared.Candidates.Select(track => track.TrackSourceId));
+        Assert.Equal(new[] { "900101", "900102", null }, prepared.Candidates.Select(track => track.DeezerId));
+        // Audiomack's own album is kept; tracks without one stay blank — never the playlist title.
+        Assert.Equal(new[] { "Debut", string.Empty, string.Empty }, prepared.Candidates.Select(track => track.Album));
+        Assert.Equal("https://audiomack.com/artist/song/one", prepared.Candidates[0].SourceUrl);
+        var intent = WatchlistEngine.BuildWatchDownloadIntentFromCandidate("audiomack", prepared.Candidates[0]);
+        Assert.Equal("900101", intent?.DeezerId);
+        Assert.Equal("deezer", intent?.SourceService);
+        Assert.Null(WatchlistEngine.BuildWatchDownloadIntentFromCandidate("audiomack", prepared.Candidates[2]));
+
+        var result = await engine.ReconcilePlaylistAsync(playlist!, CancellationToken.None, preparedSnapshot: prepared);
+        Assert.NotEqual("source_failure", (await _repository.GetPlaylistWatchStateAsync("audiomack", id))?.LastRunStatus);
+        Assert.Equal(2, (await _repository.GetPlaylistWatchMissingTracksAsync("audiomack", id)).Count);
+        var missingRows = await _repository.GetPlaylistWatchMissingTracksAsync("audiomack", id);
+        Assert.Equal(new[] { "Debut", string.Empty }, missingRows.Select(row => row.Album));
+        Assert.DoesNotContain(missingRows, row => row.Album == "Gengetone Gold");
+
+        // Unchanged Audiomack snapshot reuses cached candidates like the strict-reuse
+        // sources: the head fetch happens, but no second expansion fetch is made.
+        var head2 = await engine.FetchPlaylistHeadAsync("audiomack", id, CancellationToken.None);
+        var fetchesAfterHead = playlistFetches;
+        var prepared2 = await engine.PreparePlaylistSnapshotAsync(playlist!, head2, CancellationToken.None);
+        Assert.False(prepared2.WasExpanded);
+        Assert.Equal(fetchesAfterHead, playlistFetches);
+        Assert.Equal(new[] { "101", "102", "103" }, prepared2.Candidates.Select(track => track.TrackSourceId));
+    }
+
+    [Fact]
+    public async Task AudiomackAdd_ByUrl_ResolvesNumericIdAndPreservesSourceUrl()
+    {
+        _snapshotHttp.Response = _ => new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent("""
+                {"results":{"id":30682744,"type":"playlist","title":"Gengetone Gold","url_slug":"gengetone-gold","image":"https://i.audiomack.com/gold.webp","artist":{"name":"michael","url_slug":"michael"},"tracks":[]}}
+                """)
+        };
+        var controller = CreatePlaylistWatchlistController(_provider.GetRequiredService<WatchlistEngine>());
+
+        var result = await controller.Add(
+            new WatchlistApiController.PlaylistWatchlistRequest(
+                Source: "audiomack",
+                SourceId: "https://audiomack.com/michael/playlist/gengetone-gold",
+                Name: "Gengetone Gold",
+                ImageUrl: null,
+                Description: null,
+                TrackCount: 0),
+            CancellationToken.None);
+
+        Assert.IsType<OkObjectResult>(result);
+        var added = (await _repository.GetPlaylistWatchlistAsync())
+            .Single(playlist => playlist.Source == "audiomack");
+        Assert.Equal("30682744", added.SourceId);
+        Assert.Equal("https://audiomack.com/michael/playlist/gengetone-gold", added.SourceUrl);
+    }
+
+    [Fact]
+    public async Task AudiomackPlaylist_UnavailableSourcePreservesPreviousMembership()
+    {
+        const string id = "30682744";
+        var playlist = await _repository.AddPlaylistWatchlistAsync("audiomack", id,
+            new PlaylistWatchlistMetadataInput("Gengetone Gold", null, null, 1));
+        await _repository.UpsertPlaylistWatchMissingTracksAsync("audiomack", id,
+            [new PlaylistWatchMissingTrackUpsert("101", "USAAA2600001", 1, "One", "Artist",
+                "Album", 180000, null, null, null, "old", "old", "old")]);
+        _snapshotHttp.Response = _ => new HttpResponseMessage(HttpStatusCode.NotFound);
+
+        var result = await _provider.GetRequiredService<WatchlistEngine>()
+            .ReconcilePlaylistAsync(playlist!, CancellationToken.None);
+        Assert.False(result.Success);
+        Assert.Equal("source_failure", (await _repository.GetPlaylistWatchStateAsync("audiomack", id))?.LastRunStatus);
+        Assert.Single(await _repository.GetPlaylistWatchMissingTracksAsync("audiomack", id));
+    }
 
     [Fact]
     public async Task HundredPlaylistsWithThreeThousandCandidatesUseBoundedDurableHandoff()
@@ -150,7 +265,10 @@ public sealed class WatchlistRunCoordinatorHardeningTest : IAsyncLifetime
         const string secondId = "12345678-1234-1234-1234-123456789ab2";
         const string thirdId = "12345678-1234-1234-1234-123456789ab3";
         var settings = _settingsService.LoadSettings();
-        settings.WatchMaxItemsPerRun = belowQuota ? 3 : 2;
+        // Shared-identity case: two missing-table rows for one recording. Quota 3
+        // puts the table (2 rows) below quota, so the final table-count exception
+        // applies while identity dedupe still yields exactly one attempt.
+        settings.WatchMaxItemsPerRun = belowQuota || shared ? 3 : 2;
         settings.WatchDelayBetweenPlaylistsSeconds = 0;
         settings.Service = "deezer";
         _settingsService.SaveSettings(settings);
@@ -1259,6 +1377,10 @@ public sealed class WatchlistRunCoordinatorHardeningTest : IAsyncLifetime
                 AppleCatalogService = null!,
                 BoomplayMetadataService = null!,
                 BoomplayWatchlistMappingService = null!,
+                AudiomackClient = new AudiomackApiClient(_snapshotHttp,
+                    new AudiomackWebCredentialsProvider(_snapshotHttp, NullLogger<AudiomackWebCredentialsProvider>.Instance),
+                    NullLogger<AudiomackApiClient>.Instance),
+                AudiomackIdentityResolver = _audiomackIdentity,
                 LibraryRecommendationService = null!,
                 HttpClientFactory = _snapshotHttp,
                 TidalAccessTokenProvider = new StubTidalAccessTokenProvider()
@@ -1295,6 +1417,7 @@ public sealed class WatchlistRunCoordinatorHardeningTest : IAsyncLifetime
             new DeezSpoTag.Services.Download.Shared.Models.DeezSpoTagListener());
         services.AddSingleton(_settingsService);
         services.AddSingleton(_repository);
+        services.AddSingleton(_playlistVisualService);
         services.AddSingleton(_queueRepository);
         services.AddSingleton(queueAdmission);
         services.AddSingleton(new DownloadDedupeService(
@@ -1614,7 +1737,7 @@ public sealed class WatchlistRunCoordinatorHardeningTest : IAsyncLifetime
     }
 
     [Fact]
-    public async Task SpotifyAuthRecovery_ClearsOnlyAuthFailures_AndQueuesImmediateReconciliation()
+    public async Task SpotifyAuthRecovery_ClearsOnlyAuthFailures_AndQueuesNoReconciliation()
     {
         await _repository.AddPlaylistWatchlistAsync(
             "spotify",
@@ -1680,7 +1803,10 @@ public sealed class WatchlistRunCoordinatorHardeningTest : IAsyncLifetime
         Assert.NotNull(circuit);
         Assert.False(circuit!.IsOpen);
         Assert.Equal(0, circuit.FailureCount);
-        Assert.True(await _repository.GetWatchlistReconciliationRequestCountAsync() > 0);
+        // Recovery must not queue a reconciliation request: auth recovery launches no
+        // full snapshot cycle. The cleared playlists are picked up by the next
+        // authorized cycle instead.
+        Assert.Equal(0, await _repository.GetWatchlistReconciliationRequestCountAsync());
     }
 
     [Fact]
@@ -1847,6 +1973,132 @@ public sealed class WatchlistRunCoordinatorHardeningTest : IAsyncLifetime
         Assert.Equal("watchlist_disabled", state!.LastRunStatus);
         Assert.Null(state.NextAttemptUtc);
         Assert.Equal(0, state.ConsecutiveFailures);
+    }
+
+    [Fact]
+    public async Task RunOnce_FolderlessPlaylist_PreservesMissingRowsButNeverAdmitsThem()
+    {
+        await _repository.AddPlaylistWatchlistAsync(
+            "spotify", "disabled-preserved", new PlaylistWatchlistMetadataInput("Disabled Preserved", null, null, 10));
+        await _repository.UpsertPlaylistWatchPreferenceAsync(
+            new LibraryRepository.PlaylistWatchPreferenceUpsertInput(
+                Source: "spotify",
+                SourceId: "disabled-preserved",
+                DestinationFolderId: null,
+                Service: "plex",
+                SyncTargets: ["plex"],
+                PreferredEngine: null,
+                DownloadEngineOrder: null,
+                DownloadVariantMode: null,
+                SyncMode: "mirror",
+                UpdateArtwork: false,
+                ReuseSavedArtwork: false));
+        await _repository.UpsertPlaylistWatchMissingTracksAsync(
+            "spotify",
+            "disabled-preserved",
+            [
+                new PlaylistWatchMissingTrackUpsert(
+                    "preserved-1", null, SourcePosition: 1, Title: "Preserved One", Artist: "Artist",
+                    Album: "Album", DurationMs: 180000, CoverUrl: null, DeezerId: null,
+                    MappingStatus: "matched", SnapshotId: "snapshot",
+                    CandidateRevision: "candidate", ProviderReadinessRevision: "provider"),
+                new PlaylistWatchMissingTrackUpsert(
+                    "preserved-2", null, SourcePosition: 2, Title: "Preserved Two", Artist: "Artist",
+                    Album: "Album", DurationMs: 180000, CoverUrl: null, DeezerId: null,
+                    MappingStatus: "matched", SnapshotId: "snapshot",
+                    CandidateRevision: "candidate", ProviderReadinessRevision: "provider")
+            ]);
+
+        var hosted = new WatchlistRunCoordinator(_provider, NullLogger<WatchlistRunCoordinator>.Instance);
+        await InvokeRunOnceAsync(hosted);
+
+        var state = await _repository.GetPlaylistWatchStateAsync("spotify", "disabled-preserved", CancellationToken.None);
+        Assert.NotNull(state);
+        Assert.Equal("watchlist_disabled", state!.LastRunStatus);
+
+        // The rows survive the run untouched (they leave the missing set only via a
+        // complete snapshot or a verified library file)...
+        Assert.Equal(2, (await _repository.GetPlaylistWatchMissingTracksAsync("spotify", "disabled-preserved")).Count);
+
+        // ...but they are not due work: no admission wake and nothing queued.
+        Assert.Equal(0, await _repository.CountDuePlaylistWatchMissingTracksAsync());
+        Assert.Empty(await _repository.GetDuePlaylistWatchMissingTracksInPriorityOrderAsync());
+        Assert.Empty(await _queueRepository.GetTasksAsync());
+    }
+
+    [Fact]
+    public async Task EnqueueMissingArtworkJobs_OnlyForTargetsMissingCurrentRevision()
+    {
+        // Mirror of the reported Deezer gap: cover stored locally, server id stored,
+        // membership synced — but no artwork attempt recorded. The restored producer
+        // must enqueue exactly one artwork job for the target missing the current
+        // revision, and nothing when that revision is already applied there.
+        const string playlistId = "artwork-deezer";
+        await _repository.AddPlaylistWatchlistAsync(
+            "deezer", playlistId, new PlaylistWatchlistMetadataInput("Artwork Deezer", null, null, 1));
+        await _repository.UpsertPlaylistWatchPreferenceAsync(new LibraryRepository.PlaylistWatchPreferenceUpsertInput(
+            Source: "deezer",
+            SourceId: playlistId,
+            DestinationFolderId: _destinationFolderId,
+            Service: "plex",
+            SyncTargets: ["plex"],
+            PreferredEngine: null,
+            DownloadEngineOrder: null,
+            DownloadVariantMode: null,
+            SyncMode: "mirror",
+            UpdateArtwork: true,
+            ReuseSavedArtwork: false));
+        await _repository.UpsertMediaServerTrackMetadataAsync([
+            new MediaServerTrackMetadataUpsertDto(501, "plex", "rating-501", "/music/501.flac", DateTimeOffset.UtcNow, "stereo")
+        ]);
+        await _repository.UpdatePlaylistWatchTrackVerificationAsync(
+            "deezer", playlistId, new PlaylistWatchTrackVerification("track-501", 501, "verified"));
+
+        var dataRoot = AppDataPaths.GetDataRoot(new StubWebHostEnvironment(_tempRoot));
+        var visualDir = Path.Join(dataRoot, "playlist-visuals", "deezer", playlistId);
+        Directory.CreateDirectory(visualDir);
+        await File.WriteAllBytesAsync(
+            Path.Join(visualDir, "cover-testartwork.jpg"),
+            [0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 3, 4]);
+        Assert.True(_playlistVisualService.SetActiveVisual("deezer", playlistId, "cover-testartwork.jpg"));
+        var revision = _playlistVisualService.GetTargetArtworkRevision("deezer", playlistId, "plex");
+        Assert.False(string.IsNullOrWhiteSpace(revision));
+
+        var playlist = Assert.Single(await _repository.GetPlaylistWatchlistAsync());
+        var coordinator = new WatchlistRunCoordinator(_provider, NullLogger<WatchlistRunCoordinator>.Instance);
+        var method = typeof(WatchlistRunCoordinator).GetMethod(
+            "EnqueueMissingArtworkJobsAsync", BindingFlags.NonPublic | BindingFlags.Instance);
+        Assert.NotNull(method);
+        async Task<bool> EnqueueMissingArtworkJobsAsync()
+            => await (Task<bool>)method!.Invoke(coordinator, new object[] { _repository, playlist, CancellationToken.None })!;
+
+        // Already applied on the target: nothing enqueued.
+        await _repository.SetPlaylistWatchArtworkTargetStateAsync(
+            "deezer", playlistId, "plex", revision!, success: true, null);
+        Assert.False(await EnqueueMissingArtworkJobsAsync());
+        Assert.Empty((await _repository.GetWatchlistSyncJobsAsync("deezer", playlistId))
+            .Where(job => job.TrackId.StartsWith("artwork:", StringComparison.OrdinalIgnoreCase)));
+
+        // No applied record (the reported gap): exactly one artwork job, coalesced on repeat.
+        await using (var connection = new Microsoft.Data.Sqlite.SqliteConnection(
+                         "Data Source=" + Path.Join(_tempRoot, "library.db")))
+        {
+            await connection.OpenAsync();
+            await using var command = connection.CreateCommand();
+            command.CommandText = "DELETE FROM playlist_watch_artwork_target_state WHERE source='deezer' AND source_id=@id;";
+            command.Parameters.AddWithValue("id", playlistId);
+            Assert.Equal(1, await command.ExecuteNonQueryAsync());
+        }
+        Assert.True(await EnqueueMissingArtworkJobsAsync());
+        var artworkJob = Assert.Single((await _repository.GetWatchlistSyncJobsAsync("deezer", playlistId))
+            .Where(job => job.TrackId.StartsWith("artwork:", StringComparison.OrdinalIgnoreCase)));
+        Assert.Equal($"artwork:{revision}", artworkJob.TrackId);
+        Assert.Equal("plex", artworkJob.TargetService);
+        Assert.Equal("pending", artworkJob.Status);
+
+        _ = await EnqueueMissingArtworkJobsAsync();
+        Assert.Single((await _repository.GetWatchlistSyncJobsAsync("deezer", playlistId))
+            .Where(job => job.TrackId.StartsWith("artwork:", StringComparison.OrdinalIgnoreCase)));
     }
 
     [Fact]
@@ -3341,6 +3593,222 @@ VALUES ('spotify', 'paused-list', 'plex', 'snap-paused', 'applied', NULL, 'parti
     }
 
     [Fact]
+    public async Task AdmissionDispatch_BoundaryReleaseFinishesWithConfiguredQuota()
+    {
+        EnableRealQueueAdmissionFixture();
+        var settings = _settingsService.LoadSettings();
+        settings.WatchEnabled = true;
+        settings.WatchMaxItemsPerRun = 3;
+        settings.WatchDelayBetweenPlaylistsSeconds = 0;
+        settings.Service = "deezer";
+        _settingsService.SaveSettings(settings);
+
+        const string source = "spotify";
+        const string playlistId = "boundary-release";
+        await _repository.AddPlaylistWatchlistAsync(source, playlistId,
+            new PlaylistWatchlistMetadataInput("Boundary Release", null, null, 6));
+        await ConfigurePlaylistDestinationAsync(source, playlistId);
+
+        PlaylistWatchMissingTrackUpsert Row(int n, string title, int position, string releaseIdentity)
+            => new(
+                n.ToString("D22"),
+                $"USAAA260010{n}",
+                position,
+                title,
+                "Fixture Artist",
+                title,
+                180000,
+                null,
+                null,
+                null,
+                "boundary-test",
+                "boundary-test",
+                "boundary-test",
+                ReleaseIdentity: releaseIdentity);
+
+        // Repository order interleaves X around Y/Z. Verified-release grouping makes
+        // X contiguous; with quota 3 the boundary file is X2, so only X3 may follow.
+        await _repository.UpsertPlaylistWatchMissingTracksAsync(source, playlistId,
+        [
+            Row(1, "Boundary Y", 1, "spotify:album:y"),
+            Row(2, "Boundary X1", 2, "spotify:album:x"),
+            Row(3, "Boundary Z", 3, "spotify:album:z"),
+            Row(4, "Boundary X2", 4, "spotify:album:x"),
+            Row(5, "Boundary X3", 5, "spotify:album:x"),
+            Row(6, "Boundary W", 6, "spotify:album:w")
+        ]);
+
+        var admission = _provider.GetRequiredService<WatchlistQueueAdmissionService>();
+        var token = admission.BeginRun(3);
+        try
+        {
+            var playlists = await _repository.GetPlaylistWatchlistAsync();
+            await _provider.GetRequiredService<PlaylistWatchReconciler>()
+                .AdmitDueMissingTracksFromLedgerAsync(playlists, CancellationToken.None, allowBelowQuota: false);
+        }
+        finally
+        {
+            admission.EndRun(token);
+        }
+
+        var queue = (await _queueRepository.GetTasksAsync()).OrderBy(item => item.Id).ToList();
+        Assert.Equal(
+            ["Boundary Y", "Boundary X1", "Boundary X2", "Boundary X3"],
+            queue.Select(item => item.TrackTitle));
+        Assert.All(queue, item => Assert.Equal("queued", item.Status));
+    }
+
+    [Fact]
+    public async Task AdmissionDispatch_ThirtyPlusThirtyFiveRowsStopAtConfiguredQuota()
+    {
+        EnableRealQueueAdmissionFixture();
+        var settings = _settingsService.LoadSettings();
+        settings.WatchEnabled = true;
+        settings.WatchMaxItemsPerRun = 50;
+        settings.WatchDelayBetweenPlaylistsSeconds = 0;
+        settings.Service = "deezer";
+        _settingsService.SaveSettings(settings);
+
+        const string source = "spotify";
+        const string firstId = "quota-rap-254";
+        const string secondId = "quota-gengetone-gold";
+        await _repository.AddPlaylistWatchlistAsync(source, firstId,
+            new PlaylistWatchlistMetadataInput("Rap 254", null, null, 30));
+        await _repository.AddPlaylistWatchlistAsync(source, secondId,
+            new PlaylistWatchlistMetadataInput("Gengetone Gold", null, null, 35));
+        await ConfigurePlaylistDestinationAsync(source, firstId);
+        await ConfigurePlaylistDestinationAsync(source, secondId);
+        await _repository.UpdatePlaylistWatchlistPrioritiesAsync([(source, firstId, 1), (source, secondId, 2)]);
+
+        PlaylistWatchMissingTrackUpsert Row(int n, string title, int position, string album)
+            => new(
+                n.ToString("D22"),
+                $"USAAA2600{n:D3}",
+                position,
+                title,
+                "Fixture Artist",
+                album,
+                180000,
+                null,
+                null,
+                null,
+                "quota-size-test",
+                "quota-size-test",
+                "quota-size-test");
+
+        // The reported shape: 30 rows from the first playlist and 35 from the
+        // second, with the playlist titles stored as (meaningless) album text and
+        // no verified release identity on any row.
+        await _repository.UpsertPlaylistWatchMissingTracksAsync(source, firstId,
+            Enumerable.Range(1, 30).Select(n => Row(n, $"Rap 254 Track {n:D2}", n, "Rap 254")).ToList());
+        await _repository.UpsertPlaylistWatchMissingTracksAsync(source, secondId,
+            Enumerable.Range(31, 35).Select(n => Row(n, $"Gengetone Gold Track {n - 30:D2}", n - 30, "Gengetone Gold")).ToList());
+
+        var admission = _provider.GetRequiredService<WatchlistQueueAdmissionService>();
+        var token = admission.BeginRun(50);
+        try
+        {
+            var playlists = await _repository.GetPlaylistWatchlistAsync();
+            await _provider.GetRequiredService<PlaylistWatchReconciler>()
+                .AdmitDueMissingTracksFromLedgerAsync(playlists, CancellationToken.None, allowBelowQuota: false);
+        }
+        finally
+        {
+            admission.EndRun(token);
+        }
+
+        var queue = (await _queueRepository.GetTasksAsync()).OrderBy(item => item.Id).ToList();
+        Assert.Equal(50, queue.Count);
+        Assert.Equal(30, queue.Count(item => item.TrackTitle.StartsWith("Rap 254 Track", StringComparison.Ordinal)));
+        Assert.Equal(20, queue.Count(item => item.TrackTitle.StartsWith("Gengetone Gold Track", StringComparison.Ordinal)));
+        Assert.All(queue, item => Assert.Equal("queued", item.Status));
+
+        var claims = await _repository.GetAllPlaylistWatchDownloadClaimsAsync();
+        Assert.Equal(50, claims.Count);
+        Assert.Equal(30, claims.Count(item => item.SourceId == firstId));
+        Assert.Equal(20, claims.Count(item => item.SourceId == secondId));
+    }
+
+    [Fact]
+    public async Task AdmissionDispatch_BoundaryReleaseFinishesAcrossPlaylists()
+    {
+        EnableRealQueueAdmissionFixture();
+        var settings = _settingsService.LoadSettings();
+        settings.WatchEnabled = true;
+        settings.WatchMaxItemsPerRun = 2;
+        settings.WatchDelayBetweenPlaylistsSeconds = 0;
+        settings.Service = "deezer";
+        _settingsService.SaveSettings(settings);
+
+        const string source = "spotify";
+        const string firstId = "quota-cross-a";
+        const string secondId = "quota-cross-b";
+        await _repository.AddPlaylistWatchlistAsync(source, firstId,
+            new PlaylistWatchlistMetadataInput("Cross A", null, null, 2));
+        await _repository.AddPlaylistWatchlistAsync(source, secondId,
+            new PlaylistWatchlistMetadataInput("Cross B", null, null, 4));
+        await ConfigurePlaylistDestinationAsync(source, firstId);
+        await ConfigurePlaylistDestinationAsync(source, secondId);
+        await _repository.UpdatePlaylistWatchlistPrioritiesAsync([(source, firstId, 1), (source, secondId, 2)]);
+
+        PlaylistWatchMissingTrackUpsert Row(int n, string title, int position, string releaseIdentity)
+            => new(
+                n.ToString("D22"),
+                $"USAAA2600{n:D3}",
+                position,
+                title,
+                "Fixture Artist",
+                title,
+                180000,
+                null,
+                null,
+                null,
+                "quota-cross-test",
+                "quota-cross-test",
+                "quota-cross-test",
+                ReleaseIdentity: releaseIdentity);
+
+        // Quota two makes playlist-a's second X file the boundary file. The same
+        // verified release continues in playlist-b (grouped ahead of its
+        // interleaved Y row); Y and Z never start.
+        await _repository.UpsertPlaylistWatchMissingTracksAsync(source, firstId,
+        [
+            Row(1, "Cross A X1", 1, "deezer:album:cross-x"),
+            Row(2, "Cross A X2", 2, "deezer:album:cross-x")
+        ]);
+        await _repository.UpsertPlaylistWatchMissingTracksAsync(source, secondId,
+        [
+            Row(3, "Cross B X3", 1, "deezer:album:cross-x"),
+            Row(4, "Cross B Y1", 2, "deezer:album:cross-y"),
+            Row(5, "Cross B X4", 3, "deezer:album:cross-x"),
+            Row(6, "Cross B Z1", 4, "deezer:album:cross-z")
+        ]);
+
+        var admission = _provider.GetRequiredService<WatchlistQueueAdmissionService>();
+        var token = admission.BeginRun(2);
+        try
+        {
+            var playlists = await _repository.GetPlaylistWatchlistAsync();
+            await _provider.GetRequiredService<PlaylistWatchReconciler>()
+                .AdmitDueMissingTracksFromLedgerAsync(playlists, CancellationToken.None, allowBelowQuota: false);
+        }
+        finally
+        {
+            admission.EndRun(token);
+        }
+
+        var queue = (await _queueRepository.GetTasksAsync()).OrderBy(item => item.Id).ToList();
+        Assert.Equal(
+            ["Cross A X1", "Cross A X2", "Cross B X3", "Cross B X4"],
+            queue.Select(item => item.TrackTitle));
+        Assert.All(queue, item => Assert.Equal("queued", item.Status));
+
+        var claims = await _repository.GetAllPlaylistWatchDownloadClaimsAsync();
+        Assert.Equal(2, claims.Count(item => item.SourceId == firstId));
+        Assert.Equal(2, claims.Count(item => item.SourceId == secondId));
+    }
+
+    [Fact]
     public async Task CentralBatchDoesNotTopUpAsFilesMoveAndFinalizationDoesNotHoldNextBatch()
     {
         var signal = new WatchlistRunSignal();
@@ -3725,7 +4193,10 @@ VALUES ('spotify', 'paused-list', 'plex', 'snap-paused', 'applied', NULL, 'parti
             PlaylistVisualService = _playlistVisualService,
             QueueRepository = null!,
             ProfileResolutionService = CreateProfileResolutionService(),
-            BoomplayMetadataService = null!
+            BoomplayMetadataService = null!,
+            AudiomackClient = new AudiomackApiClient(_snapshotHttp,
+                new AudiomackWebCredentialsProvider(_snapshotHttp, NullLogger<AudiomackWebCredentialsProvider>.Instance),
+                NullLogger<AudiomackApiClient>.Instance)
         });
 
     private sealed class StubHostEnvironment : IHostEnvironment
@@ -3778,6 +4249,17 @@ VALUES ('spotify', 'paused-list', 'plex', 'snap-paused', 'applied', NULL, 'parti
                 cancellationToken.ThrowIfCancellationRequested();
                 return Task.FromResult(response(request));
             }
+        }
+    }
+
+    private sealed class StubAudiomackIdentityResolver : ITrackIdentityResolver
+    {
+        public Task<TrackIdentityResolution> ResolveAsync(TrackIdentityResolutionRequest request, CancellationToken cancellationToken)
+        {
+            var result = TrackIdentityResolution.Empty(request);
+            var id = request.SourceUrl?.EndsWith("/three", StringComparison.Ordinal) == true
+                ? null : request.SourceUrl?.EndsWith("/one", StringComparison.Ordinal) == true ? "900101" : "900102";
+            return Task.FromResult(result with { DeezerId = id });
         }
     }
 

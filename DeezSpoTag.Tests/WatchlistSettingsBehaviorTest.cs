@@ -727,7 +727,7 @@ public sealed class WatchlistSettingsBehaviorTest : IDisposable
         Assert.DoesNotContain("IsTerminalPlaylistSyncFailure", watchSource, StringComparison.Ordinal);
         Assert.Contains("SyncAvailablePlaylistTracksAsync", postDownloadSource, StringComparison.Ordinal);
         Assert.DoesNotContain("ResumePlaylistReconciliationAfterInitialSyncAsync", postDownloadSource, StringComparison.Ordinal);
-        Assert.Contains("EnqueueWatchlistReconciliationRequestAsync", postDownloadSource, StringComparison.Ordinal);
+        Assert.DoesNotContain("EnqueueWatchlistReconciliationRequestAsync", postDownloadSource, StringComparison.Ordinal);
         Assert.DoesNotContain("TransitionPlaylistStateAsync(", postDownloadSource, StringComparison.Ordinal);
         Assert.Contains("ResolvePersistedAvailableTrackRowsAsync", syncSource, StringComparison.Ordinal);
         Assert.DoesNotContain("ResolveAvailableTrackRowsAndPersistVerificationAsync", syncSource, StringComparison.Ordinal);
@@ -834,8 +834,8 @@ public sealed class WatchlistSettingsBehaviorTest : IDisposable
         Assert.DoesNotContain("PlaylistArtworkTargetSyncScheduler", syncSource, StringComparison.Ordinal);
         Assert.DoesNotContain("HasPlaylistImageAsync", syncSource, StringComparison.Ordinal);
         Assert.DoesNotContain("ApplyArtworkInlineForTargetAsync", watchSource, StringComparison.Ordinal);
-        // Artwork refresh in the engine never schedules target sync; artwork reaches
-        // targets inside the requested playlist sync pass (asserted above).
+        // Artwork refresh in the engine never schedules target sync; the coordinator
+        // enqueues missing artwork jobs after library reconciliation (asserted above).
         Assert.DoesNotContain("ScheduleArtworkForTargetAsync", watchSource, StringComparison.Ordinal);
         Assert.Contains("IsStreamingPlaylistArtworkSource(source)", watchSource, StringComparison.Ordinal);
         Assert.Contains("fullSnapshotForArtwork = await WatchlistPerformanceMeasurement.TimeAsync(\"snapshot_expand\", () => FetchLivePlaylistSnapshotAsync(", watchSource, StringComparison.Ordinal);
@@ -1251,10 +1251,11 @@ public sealed class WatchlistSettingsBehaviorTest : IDisposable
         var workerSource = File.ReadAllText(Path.Join(repoRoot, "DeezSpoTag.Web", "Services", "WatchlistTargetSyncWorker.cs"));
         var engineSource = File.ReadAllText(Path.Join(repoRoot, "DeezSpoTag.Web", "Services", "WatchlistEngine.cs"));
         var programSource = File.ReadAllText(Path.Join(repoRoot, "DeezSpoTag.Web", "Program.cs"));
-        var notifyBody = ExtractMethodBody(syncSource, "public async ValueTask RequestPlaylistSyncAsync(");
-        Assert.Contains("if (!IsWatchlistEnabled())", notifyBody, StringComparison.Ordinal);
-        Assert.Contains("EnqueueWatchlistReconciliationRequestAsync", notifyBody, StringComparison.Ordinal);
-        Assert.DoesNotContain("EnqueueWatchlistAllPlaylistSyncJobsAsync", notifyBody, StringComparison.Ordinal);
+        // The post-download sync notifier is deleted: nothing in the sync/finalization
+        // services may enqueue a reconciliation request (launch a full run) any more.
+        Assert.DoesNotContain("RequestPlaylistSyncAsync", syncSource, StringComparison.Ordinal);
+        Assert.DoesNotContain("EnqueueWatchlistReconciliationRequestAsync", syncSource, StringComparison.Ordinal);
+        Assert.DoesNotContain("IWatchlistPostDownloadSyncNotifier", programSource, StringComparison.Ordinal);
         Assert.Contains("ClaimDueWatchlistSyncJobsAsync", syncSource, StringComparison.Ordinal);
         Assert.Contains("public async Task ProcessFinalizationWorkAsync(", syncSource, StringComparison.Ordinal);
         Assert.Contains("public async Task<int> ProcessTargetSyncWorkAsync(", syncSource, StringComparison.Ordinal);
@@ -1282,6 +1283,32 @@ public sealed class WatchlistSettingsBehaviorTest : IDisposable
         Assert.DoesNotContain("EnqueueWatchlistPlaylistSyncJobAsync", engineSource, StringComparison.Ordinal);
         Assert.DoesNotContain("EnqueueWatchlistPlaylistSyncJobsAsync", engineSource, StringComparison.Ordinal);
         Assert.DoesNotContain("target_service', 'all'", File.ReadAllText(Path.Join(repoRoot, "DeezSpoTag.Services", "Library", "LibraryRepository.cs")), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void SchedulerWait_UsesDueReconciliationRequestsAndContentSummaryIdentity()
+    {
+        var repoRoot = ResolveRepoRoot();
+        var coordinatorSource = File.ReadAllText(Path.Join(repoRoot, "DeezSpoTag.Web", "Services", "WatchlistRunCoordinator.cs"));
+
+        // The wait decision must key on newly requested (pending, due) work only, never
+        // on the raw row count or on recovery state: retry rows and expired leases are
+        // claimed by the next authorized cycle and must not start full snapshot runs.
+        var waitBody = ExtractMethodBody(coordinatorSource, "private async Task WaitForFullRunDeadlineAsync(CancellationToken cancellationToken)");
+        Assert.Contains("CountPendingDueWatchlistReconciliationRequestsAsync", waitBody, StringComparison.Ordinal);
+        Assert.DoesNotContain("CountDueWatchlistReconciliationRequestsAsync", waitBody, StringComparison.Ordinal);
+        Assert.DoesNotContain("GetNextWatchlistReconciliationDueUtcAsync", waitBody, StringComparison.Ordinal);
+        Assert.DoesNotContain("GetWatchlistReconciliationRequestCountAsync", waitBody, StringComparison.Ordinal);
+
+        // The grouped notification reuses the summary's content-derived identity as its
+        // dedupe key; no timestamp-based identity may mint a fresh one per run.
+        var publishBody = ExtractMethodBody(coordinatorSource, "private async Task PublishRunSummaryAsync(");
+        Assert.Contains("run_completed:{summary.Id}", publishBody, StringComparison.Ordinal);
+        Assert.DoesNotContain("startedUtc:O", publishBody, StringComparison.Ordinal);
+
+        var builderSource = File.ReadAllText(Path.Join(repoRoot, "DeezSpoTag.Web", "Services", "Notifications", "WatchlistRunSummaryBuilder.cs"));
+        Assert.DoesNotContain("string runId", builderSource, StringComparison.Ordinal);
+        Assert.Contains("ComputeIdentity", builderSource, StringComparison.Ordinal);
     }
 
     [Fact]

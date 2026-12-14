@@ -2082,9 +2082,8 @@ public sealed class DownloadOrchestrationService : BackgroundService, IDownloadQ
                 item.PayloadJson,
                 itemFinalPaths,
                 cancellationToken);
-            await _libraryRepository.ResolvePlaylistWatchMissingTracksByQueueAsync(
-                item.QueueUuid,
-                cancellationToken);
+            // Destination arrival does not resolve the missing row: it clears only when
+            // the file is verified in the library (ingestion/finalization identity link).
             queued |= itemFinalPaths.Count > 0;
         }
         if (queued)

@@ -716,7 +716,8 @@
 }
 
 .track-location-status-pill--downloaded,
-.track-location-status-pill--mapping_retry {
+.track-location-status-pill--mapping_retry,
+.track-location-status-pill--unmapped {
     border-color: color-mix(in srgb, #00c2ff 42%, transparent);
     color: #00c2ff;
 }
@@ -2751,6 +2752,17 @@ function updateRenderedMonitoredPlaylistTrackStatuses() {
         if (cell.innerHTML !== html) {
             cell.innerHTML = html;
         }
+
+        // Browse payloads (notably Audiomack) often carry no album; the monitored
+        // candidate's album is the Deezer-enriched one, so fill Unknown cells from it.
+        const album = String(status?.album || '').trim();
+        if (album) {
+            const albumText = row.querySelector('td.track-album .track-cell-text');
+            const currentAlbum = String(albumText?.textContent || '').trim();
+            if (albumText && (!currentAlbum || currentAlbum === 'Unknown')) {
+                albumText.textContent = album;
+            }
+        }
     });
 }
 
@@ -3882,6 +3894,7 @@ function renderTracklist(data, options = {}) {
     startManualUnavailableRetryCountdowns();
     scheduleAvailabilityChecks(tracks, isLocalSource);
     startMonitoredPlaylistTrackStatusRefresh();
+    updateRenderedMonitoredPlaylistTrackStatuses();
 
     if (!isRecommendationTracklistContext() && !isManualUnavailableTracklist()) {
         scheduleExternalTracklistMatches(tracks, tracklistSource);
@@ -5869,6 +5882,10 @@ function collectTrackStatusLookupKeys(track) {
     return [...new Set([
         track?.trackSourceId,
         track?.sourceTrackId,
+        track?.videoId,
+        track?.youtubeId,
+        track?.youTubeMusicId,
+        track?.youtubeMusicId,
         track?.id,
         track?.spotifyId,
         track?.spotify_id,
@@ -5919,6 +5936,8 @@ function resolveTrackLocationStatusLabel(status) {
             return 'Redirected';
         case 'mapping_retry':
             return 'Mapping retry';
+        case 'unmapped':
+            return 'Unmapped';
         case 'downloaded':
             return 'Downloaded';
         case 'review':

@@ -34,7 +34,8 @@ public sealed class WatchlistQueueCoordinationGuardrailTest
     {
         var source = ReadSource("DeezSpoTag.Web/Services/WatchlistEngine.cs");
 
-        Assert.Contains("_queueAdmission.TryAdmitTrack(1, options.AdmissionAlbumKey, out var albumContinuation)", source, StringComparison.Ordinal);
+        Assert.Contains("_queueAdmission.TryAdmitTrack(1, options.AdmissionReleaseKey, admissionRecordingKey, out var albumContinuation)", source, StringComparison.Ordinal);
+        Assert.Contains("_queueAdmission.ConfirmQueuedFile(", source, StringComparison.Ordinal);
         Assert.Contains("_queueAdmission.Release(1, albumContinuation)", source, StringComparison.Ordinal);
         Assert.Contains("result.Queued.Count", source, StringComparison.Ordinal);
         Assert.Contains("allowAutomaticSecondaryQuality: false", source, StringComparison.Ordinal);
@@ -48,10 +49,16 @@ public sealed class WatchlistQueueCoordinationGuardrailTest
         var source = ReadSource("DeezSpoTag.Web/Services/WatchlistEngine.cs");
 
         Assert.Contains("DispatchAdmissionRowsAsync(eligibleRows", source, StringComparison.Ordinal);
+        Assert.Contains("OrderAdmissionRowsByVerifiedRelease(candidateRows)", source, StringComparison.Ordinal);
         Assert.Contains("ShouldDispatchNextAdmissionRow", source, StringComparison.Ordinal);
-        Assert.Contains("RecordDispatchedAdmissionAlbum", source, StringComparison.Ordinal);
-        Assert.Contains("startedAlbumKeys", source, StringComparison.Ordinal);
-        Assert.Contains("if (primaryQueuedCount == 0)", source, StringComparison.Ordinal);
+        Assert.Contains("ShouldDispatchNextAdmissionRow(queuedFiles, originalQuota, boundaryReleaseKey, releaseKey)", source, StringComparison.Ordinal);
+        Assert.Contains("RecordSuccessfulAdmissionBoundary", source, StringComparison.Ordinal);
+        Assert.Contains("boundaryReleaseKey", source, StringComparison.Ordinal);
+        Assert.DoesNotContain("ArtistReleasePositionStride", source, StringComparison.Ordinal);
+        Assert.DoesNotContain("RecordDispatchedAdmissionAlbum", source, StringComparison.Ordinal);
+        Assert.DoesNotContain("startedAlbumKeys", source, StringComparison.Ordinal);
+        Assert.Contains("if (primaryQueuedCount > 0)", source, StringComparison.Ordinal);
+        Assert.Contains("_queueAdmission.ConfirmQueuedFile(", source, StringComparison.Ordinal);
         Assert.DoesNotContain("var queuedByTrack = primaryQueuedCount + trackResult.QueuedCount;", source, StringComparison.Ordinal);
     }
 
@@ -80,10 +87,10 @@ public sealed class WatchlistQueueCoordinationGuardrailTest
 
         Assert.DoesNotContain("GetUnfinishedWatchlistDownloadCountAsync", watchSource, StringComparison.Ordinal);
         Assert.DoesNotContain("GetActiveWatchlistDownloadCountAsync", watchSource, StringComparison.Ordinal);
-        Assert.Contains("_queueAdmission.TryAdmitTrack(1, options.AdmissionAlbumKey, out var albumContinuation)", watchSource, StringComparison.Ordinal);
+        Assert.Contains("_queueAdmission.TryAdmitTrack(1, options.AdmissionReleaseKey, admissionRecordingKey, out var albumContinuation)", watchSource, StringComparison.Ordinal);
         Assert.Contains("_queueAdmission.HasAnyAttemptedIdentity(identityKeys)", watchSource, StringComparison.Ordinal);
         Assert.Contains("_queueAdmission.RememberAttemptedIdentities(identityKeys)", watchSource, StringComparison.Ordinal);
-        var reserveIndex = watchSource.IndexOf("var admission = _queueAdmission.TryAdmitTrack(1, options.AdmissionAlbumKey, out var albumContinuation)", StringComparison.Ordinal);
+        var reserveIndex = watchSource.IndexOf("var admission = _queueAdmission.TryAdmitTrack(1, options.AdmissionReleaseKey, admissionRecordingKey, out var albumContinuation)", StringComparison.Ordinal);
         var rememberIndex = watchSource.IndexOf("_queueAdmission.RememberAttemptedIdentities(identityKeys)", reserveIndex, StringComparison.Ordinal);
         var enqueueIndex = watchSource.IndexOf("await TryQueuePrimaryIntentAsync(", reserveIndex, StringComparison.Ordinal);
         Assert.True(reserveIndex >= 0 && rememberIndex > reserveIndex && enqueueIndex > rememberIndex);
@@ -158,7 +165,7 @@ public sealed class WatchlistQueueCoordinationGuardrailTest
     }
 
     [Fact]
-    public void HostedCycle_AdmitsWhenQuotaIsReachedAndDefersUnderQuotaUntilAllItemsAreVisited()
+    public void HostedCycle_AdmitsOnlyFromMissingTable_AndUsesTableCountForBelowQuotaException()
     {
         var hostedSource = ReadSource("DeezSpoTag.Web/Services/WatchlistRunCoordinator.cs");
         var admissionSource = ReadSource("DeezSpoTag.Web/Services/WatchlistQueueAdmissionService.cs");
@@ -191,11 +198,15 @@ public sealed class WatchlistQueueCoordinationGuardrailTest
         Assert.True(loopIndex >= 0);
         Assert.Contains("QueueQuotaReadyAdmission(stoppingToken)", loopBody, StringComparison.Ordinal);
         Assert.Contains("AdmitMissingTracksOnceAsync(", cycleCoreBody, StringComparison.Ordinal);
-        Assert.Contains("allowBelowQuota: snapshotCoverageComplete", cycleCoreBody, StringComparison.Ordinal);
+        Assert.DoesNotContain("allowBelowQuota: snapshotCoverageComplete", cycleCoreBody, StringComparison.Ordinal);
+        Assert.Contains("allowBelowQuota: false", hostedSource, StringComparison.Ordinal);
+        Assert.Contains("allowBelowQuota: true", hostedSource, StringComparison.Ordinal);
         Assert.DoesNotContain("AdmitDueMissingTracksFromLedgerAsync", loopBody, StringComparison.Ordinal);
         Assert.DoesNotContain("AdmitDueMissingTracksWhenQuotaReadyAsync", loopBody, StringComparison.Ordinal);
         Assert.Contains("SelectAdmissionBatch(", engineSource, StringComparison.Ordinal);
-        Assert.Contains("bool allowBelowQuota = false", engineSource, StringComparison.Ordinal);
+        Assert.Contains("CountOutstandingPlaylistWatchMissingTrackRowsAsync(cancellationToken)", engineSource, StringComparison.Ordinal);
+        Assert.Contains("ShouldAllowBelowQuotaFromMissingTable(outstandingMissingRows, remainingQuota)", engineSource, StringComparison.Ordinal);
+        Assert.Contains("lower(missing.status) IN ('missing', 'failed', 'unmapped')", repositorySource, StringComparison.Ordinal);
         Assert.Contains("HasUnsettledWatchlistBatchAsync(cancellationToken)", engineSource, StringComparison.Ordinal);
         Assert.DoesNotContain("AdmitCached" + "MissingTracksAsync", loopBody, StringComparison.Ordinal);
         Assert.DoesNotContain("GetDuePlaylistWatchMissingTracksInPriorityOrderAsync", loopBody, StringComparison.Ordinal);

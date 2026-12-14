@@ -667,6 +667,36 @@ public sealed class LibraryScanTriggerGuardrailTest
     }
 
     [Fact]
+    public void WatchlistFinalization_DoesNotRequestRunOrResolveMissingByQueue()
+    {
+        // The post-download notifier is deleted: a finished download must never request
+        // a reconciliation cycle. Finalization verifies and completes claims only, and
+        // destination arrival must not resolve missing rows by queue — a row clears
+        // only when the file is verified in the library.
+        Assert.False(File.Exists(Path.Combine(
+            GetRepositoryRoot(), "DeezSpoTag.Services", "Download", "Shared", "IWatchlistPostDownloadSyncNotifier.cs")),
+            "The post-download Watchlist notifier must stay removed.");
+
+        var moveSource = ReadSource("DeezSpoTag.Web", "Services", "AutoTagDownloadMoveService.cs");
+        var finalizationSource = ReadSource("DeezSpoTag.Web", "Services", "WatchlistFinalizationService.cs");
+        var orchestrationSource = ReadSource("DeezSpoTag.Web", "Services", "DownloadOrchestrationService.cs");
+        var postDownloadSource = ReadSource("DeezSpoTag.Web", "Services", "WatchlistPostDownloadSyncService.cs");
+        var engineHelperSource = ReadSource("DeezSpoTag.Services", "Download", "Shared", "EngineAudioPostDownloadHelper.cs");
+
+        Assert.DoesNotContain("NotifyQueueItemFinalizedAsync", moveSource, StringComparison.Ordinal);
+        Assert.Contains("UpdateFinalDestinationsAsync", moveSource, StringComparison.Ordinal);
+        Assert.Contains("PersistWatchlistFinalizationOutboxAsync", orchestrationSource, StringComparison.Ordinal);
+        Assert.DoesNotContain("ResolvePlaylistWatchMissingTracksByQueueAsync", orchestrationSource, StringComparison.Ordinal);
+        Assert.Contains("UpsertWatchlistFinalizationOutboxAsync", orchestrationSource, StringComparison.Ordinal);
+        Assert.DoesNotContain("RequestAllPlaylistSyncAsync", finalizationSource, StringComparison.Ordinal);
+        Assert.DoesNotContain("EnqueueWatchlistReconciliationRequestAsync", finalizationSource, StringComparison.Ordinal);
+        Assert.Contains("RepairPlaylistAsync", finalizationSource, StringComparison.Ordinal);
+        Assert.DoesNotContain("EnqueueWatchlistReconciliationRequestAsync", postDownloadSource, StringComparison.Ordinal);
+        Assert.DoesNotContain("IWatchlistPostDownloadSyncNotifier", engineHelperSource, StringComparison.Ordinal);
+        Assert.DoesNotContain("ResolvePlaylistWatchMissingTracksByQueueAsync", engineHelperSource, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void RealtimeLibraryScanService_IsRemoved()
     {
         var source = ReadSource("DeezSpoTag.Web", "Program.cs");

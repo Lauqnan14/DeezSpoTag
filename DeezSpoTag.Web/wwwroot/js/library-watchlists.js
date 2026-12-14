@@ -96,7 +96,8 @@ function buildWatchlistRuntimeHealthSummary(runtime) {
         + Number(syncJobHealth.processing || 0)
         + Number(syncJobHealth.retryWaiting || 0)
         + Number(syncJobHealth.repairRequired || 0)
-        + Number(syncJobHealth.blocked || 0);
+        + Number(syncJobHealth.blocked || 0)
+        + Number(syncJobHealth.waitingForSnapshot || 0);
     if (targetSyncWork > 0) {
         parts.push(`${targetSyncWork} target sync request(s)`);
     }
@@ -108,6 +109,9 @@ function buildWatchlistRuntimeHealthSummary(runtime) {
     }
     if (Number(syncJobHealth.blocked || 0) > 0) {
         parts.push(`${syncJobHealth.blocked} blocked target sync request(s)`);
+    }
+    if (Number(syncJobHealth.waitingForSnapshot || 0) > 0) {
+        parts.push(`${syncJobHealth.waitingForSnapshot} target sync request(s) waiting for the next snapshot`);
     }
     if (syncJobHealth.oldestPendingUtc) {
         parts.push(`oldest target sync request ${formatRelativeTime(syncJobHealth.oldestPendingUtc)}`);
@@ -1914,6 +1918,7 @@ function buildWatchlistRuntimeHealthCards(runtime) {
     if (Number(syncJobHealth.processing || 0) > 0) syncJobParts.push(`${Number(syncJobHealth.processing)} processing`);
     if (Number(syncJobHealth.retryWaiting || 0) > 0) syncJobParts.push(`${Number(syncJobHealth.retryWaiting)} retry-waiting`);
     if (Number(syncJobHealth.blocked || 0) > 0) syncJobParts.push(`${Number(syncJobHealth.blocked)} blocked`);
+    if (Number(syncJobHealth.waitingForSnapshot || 0) > 0) syncJobParts.push(`${Number(syncJobHealth.waitingForSnapshot)} waiting for snapshot`);
     const syncJobLastError = String(syncJobHealth.lastError || '').trim();
     const syncJobsValue = syncJobParts.length || syncJobLastError
         ? `${syncJobParts.join(' · ')}${syncJobHealth.oldestPendingUtc ? ` · oldest ${esc(formatRelativeTime(syncJobHealth.oldestPendingUtc))}` : ''}${syncJobLastError ? ` · ${esc(syncJobLastError.slice(0, 48))}` : ''}`
@@ -1982,7 +1987,7 @@ function buildWatchlistRuntimeHealthCards(runtime) {
                 return row('Sources checked', '—');
             }
 
-            const sourceLabels = { spotify: 'Spotify', boomplay: 'Boomplay', deezer: 'Deezer', apple: 'Apple Music', tidal: 'Tidal', ytmusic: 'YouTube Music' };
+            const sourceLabels = { spotify: 'Spotify', boomplay: 'Boomplay', deezer: 'Deezer', apple: 'Apple Music', tidal: 'Tidal', qobuz: 'Qobuz', audiomack: 'Audiomack', ytmusic: 'YouTube Music' };
             return Array.from(bySource.entries())
                 .sort((left, right) => left[0].localeCompare(right[0]))
                 .map(([sourceKey, bucket]) => row(

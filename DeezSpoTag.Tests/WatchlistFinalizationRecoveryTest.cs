@@ -739,6 +739,56 @@ public sealed class WatchlistFinalizationRecoveryTest : IAsyncLifetime
     }
 
     [Fact]
+    public async Task ArtistWatchCacheMiss_VerifiesAgainstMissingLedgerCandidateWithoutReview()
+    {
+        var seeded = await SeedLibraryAsync(("Ledger Song", "dz-ledger-1", "sp-ledger-1", "am-ledger-1"));
+        await AddWatchlistAsync("spotify", "artist:999");
+        await ConfigureDestinationAsync("spotify", "artist:999");
+        // No candidate cache for the artist container (the cache-miss shape that
+        // used to flag every artist-watch track for review); the monitored
+        // snapshot lives in the missing-track ledger instead.
+        await _repository.UpsertPlaylistWatchMissingTracksAsync(
+            "spotify",
+            "artist:999",
+            [
+                new PlaylistWatchMissingTrackUpsert(
+                    TrackSourceId: "sp-ledger-1",
+                    Isrc: seeded.IsrcByTitle["Ledger Song"],
+                    SourcePosition: 1,
+                    Title: "Ledger Song",
+                    Artist: "Artist One",
+                    Album: "Album One",
+                    DurationMs: 180000,
+                    CoverUrl: null,
+                    DeezerId: "dz-ledger-1",
+                    MappingStatus: null,
+                    SnapshotId: null,
+                    CandidateRevision: null,
+                    ProviderReadinessRevision: null)
+            ]);
+        await _repository.UpsertPlaylistWatchDownloadClaimsAsync(
+            "spotify", "artist:999", "sp-ledger-1", ["q-ledger"], _destinationFolderId);
+        var payload = FinalizationPayload(
+            title: "Ledger Song", artist: "Artist One", isrc: seeded.IsrcByTitle["Ledger Song"],
+            durationMs: 180000, deezerTrackId: "dz-ledger-1",
+            watchlistSource: "spotify", watchlistPlaylistId: "artist:999", watchlistTrackId: "sp-ledger-1");
+        await _queueRepository.EnqueueAsync(CompletedQueueItem(
+            "q-ledger", payload, deezerTrackId: "dz-ledger-1", isrc: seeded.IsrcByTitle["Ledger Song"]));
+        await _repository.UpsertWatchlistFinalizationOutboxAsync(
+            "q-ledger", payload, [seeded.TrackPathsByTitle["Ledger Song"]]);
+
+        await RunFinalizationPassAsync();
+
+        var row = await ReadFinalizationRowAsync("q-ledger");
+        Assert.NotNull(row);
+        Assert.Equal("completed", row!.Status);
+        Assert.Empty(_reviewStore.ListPending());
+        Assert.True(File.Exists(seeded.TrackPathsByTitle["Ledger Song"]));
+        var watchStatuses = await _repository.GetPlaylistWatchTrackStatusesAsync("spotify", "artist:999");
+        Assert.Contains(watchStatuses, status => status.IdentityStatus == "identity_verified");
+    }
+
+    [Fact]
     public async Task MissingAudioIsAWarmTemporaryFailureNotObsolescence()
     {
         await AddWatchlistAsync("deezer", "mount-list");

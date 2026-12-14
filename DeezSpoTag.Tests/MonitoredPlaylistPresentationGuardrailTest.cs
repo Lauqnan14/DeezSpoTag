@@ -1,6 +1,8 @@
 using System;
 using System.IO;
 using System.Linq;
+using System.Threading.Tasks;
+using Microsoft.Playwright;
 using Xunit;
 
 namespace DeezSpoTag.Tests;
@@ -151,6 +153,39 @@ public sealed class MonitoredPlaylistPresentationGuardrailTest
         {
             Assert.Contains($"track-location-status-pill--{status}", viewSource, StringComparison.Ordinal);
         }
+    }
+
+    [Fact]
+    public void Audiomack_monitored_tracklist_is_eligible_for_the_state_column()
+    {
+        var viewSource = File.ReadAllText(FindSourceFile(
+            "DeezSpoTag.Web",
+            "Views",
+            "Tracklist",
+            "Index.cshtml"));
+
+        // Audiomack has a watchlist source adapter and persisted track statuses like every
+        // other monitored source; the tracklist must not exclude it from the State column.
+        Assert.DoesNotContain("the watchlist pipeline has no Audiomack source", viewSource, StringComparison.Ordinal);
+        Assert.DoesNotContain("String(source || '').trim().toLowerCase() === 'audiomack'", viewSource, StringComparison.Ordinal);
+        Assert.Contains("isMonitoredPlaylistTracklistEligible", viewSource, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Audiomack_uses_strict_snapshot_reuse_in_engine_and_coordinator()
+    {
+        var engineSource = File.ReadAllText(FindSourceFile(
+            "DeezSpoTag.Web",
+            "Services",
+            "WatchlistEngine.cs"));
+        var coordinatorSource = File.ReadAllText(FindSourceFile(
+            "DeezSpoTag.Web",
+            "Services",
+            "PlaylistPlatformSnapshotCoordinator.cs"));
+
+        Assert.Contains("AudiomackSource, StringComparison.OrdinalIgnoreCase", engineSource, StringComparison.Ordinal);
+        Assert.Contains("\"audiomack\", StringComparison.OrdinalIgnoreCase", coordinatorSource, StringComparison.Ordinal);
+        Assert.Contains("[\"audiomack\"] = 2", coordinatorSource, StringComparison.Ordinal);
     }
 
     [Fact]

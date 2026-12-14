@@ -115,7 +115,7 @@ public sealed class GroupedNotificationDeliveryTest : IDisposable
         Assert.Contains("download_failed:workload:", download, StringComparison.Ordinal);
         var watchlist = File.ReadAllText(Path.Combine(root, "DeezSpoTag.Web", "Services", "WatchlistRunCoordinator.cs"));
         Assert.Contains("RaiseGroupedAsync", watchlist, StringComparison.Ordinal);
-        Assert.Contains("run_completed:watchlist:", watchlist, StringComparison.Ordinal);
+        Assert.Contains("run_completed:{summary.Id}", watchlist, StringComparison.Ordinal);
         Assert.Contains("GetRaisedKeysAsync", watchlist, StringComparison.Ordinal);
     }
 

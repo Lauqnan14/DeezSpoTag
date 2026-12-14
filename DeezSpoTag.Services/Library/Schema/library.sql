@@ -723,6 +723,7 @@ CREATE TABLE IF NOT EXISTS playlist_watch_missing_track (
     queue_uuid TEXT,
     last_error TEXT,
     retry_after_utc TEXT,
+    release_identity TEXT,
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     UNIQUE(source, source_id, track_source_id)
@@ -808,6 +809,7 @@ CREATE TABLE IF NOT EXISTS playlist_watch_artwork_state (
     last_error TEXT,
     last_checked_utc TEXT,
     revision TEXT,
+    artwork_changed_utc TEXT,
     updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     PRIMARY KEY (source, source_id)
 );

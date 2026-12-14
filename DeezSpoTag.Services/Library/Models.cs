@@ -919,7 +919,8 @@ public sealed record PlaylistWatchArtworkStateDto(
     string Status,
     string? LastError,
     DateTimeOffset? LastCheckedUtc,
-    string? Revision);
+    string? Revision,
+    DateTimeOffset? ArtworkChangedUtc = null);
 
 public sealed record PlaylistWatchStateDto(
     string Source,
@@ -1133,7 +1134,8 @@ public sealed record PlaylistWatchMissingTrackUpsert(
     string? MappingStatus,
     string? SnapshotId,
     string? CandidateRevision,
-    string? ProviderReadinessRevision);
+    string? ProviderReadinessRevision,
+    string? ReleaseIdentity = null);
 
 public sealed record PlaylistWatchMissingTrackDto(
     long Id,
@@ -1158,7 +1160,8 @@ public sealed record PlaylistWatchMissingTrackDto(
     string? IdentityResolutionJson = null,
     DateTimeOffset? IdentityResolvedAtUtc = null,
     DateTimeOffset? RetryAfterUtc = null,
-    string? LastError = null);
+    string? LastError = null,
+    string? ReleaseIdentity = null);
 
 public sealed record PlaylistWatchDownloadClaimDto(
     string Source,
@@ -1194,7 +1197,8 @@ public sealed record WatchlistSyncJobStatusCounts(
     int Blocked = 0,
     DateTimeOffset? OldestPendingUtc = null,
     string? LastError = null,
-    DateTimeOffset? LastSuccessUtc = null);
+    DateTimeOffset? LastSuccessUtc = null,
+    int WaitingForSnapshot = 0);
 
 public sealed record WatchlistFinalizationOutboxDto(
     long Id,

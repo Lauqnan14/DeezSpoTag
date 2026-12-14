@@ -225,7 +225,8 @@ public sealed class WatchlistQueueAdmissionService
     private int _remaining;
     private int _reservedCount;
     private int _albumContinuationCount;
-    private readonly HashSet<string> _startedAlbumKeys = new(StringComparer.OrdinalIgnoreCase);
+    private string? _boundaryReleaseKey;
+    private string? _boundaryRecordingKey;
 
     public WatchlistQueueAdmissionService()
     {
@@ -293,20 +294,33 @@ public sealed class WatchlistQueueAdmissionService
     }
 
     public WatchlistQueueAdmissionDecision TryAdmitTrack(int queueItemCount = 1)
-        => TryAdmitTrack(queueItemCount, albumKey: null, out _);
+        => TryAdmitTrack(queueItemCount, releaseKey: null, recordingKey: null, out _);
 
     /// <summary>
-    /// Reserves one batch slot. When the quota is already filled, a file belonging to
-    /// an album that was started before the quota crossed is admitted as an album
-    /// continuation instead: the exemption is tied to that specific album (including
-    /// its Atmos sidecar for the same track) and never becomes usable quota for any
-    /// other file. Callers pass the returned <paramref name="albumContinuation"/>
-    /// flag back to <see cref="Release"/> so a failed continuation does not refund
-    /// normal quota.
+    /// Compatibility overload interpreting <paramref name="albumKey"/> as a verified
+    /// release key. New admission code should use the overload that also carries the
+    /// recording key, so the paired sidecar of a boundary track remains admissible
+    /// even when the track has no verified release identity.
     /// </summary>
     public WatchlistQueueAdmissionDecision TryAdmitTrack(
         int queueItemCount,
         string? albumKey,
+        out bool albumContinuation)
+        => TryAdmitTrack(queueItemCount, albumKey, recordingKey: null, out albumContinuation);
+
+    /// <summary>
+    /// Reserves one batch slot. A reservation alone never earns an exception: only a
+    /// successfully queued file confirmed through <see cref="ConfirmQueuedFile"/> can
+    /// become the boundary file. Once it does, later files are admitted only when
+    /// they belong to that same verified release, or when they are the paired sidecar
+    /// of that same recording. Callers pass the returned
+    /// <paramref name="albumContinuation"/> flag back to <see cref="Release"/> so a
+    /// failed continuation does not refund normal quota.
+    /// </summary>
+    public WatchlistQueueAdmissionDecision TryAdmitTrack(
+        int queueItemCount,
+        string? releaseKey,
+        string? recordingKey,
         out bool albumContinuation)
     {
         albumContinuation = false;
@@ -326,17 +340,16 @@ public sealed class WatchlistQueueAdmissionService
             {
                 _remaining -= queueItemCount;
                 _reservedCount += queueItemCount;
-                if (!string.IsNullOrWhiteSpace(albumKey))
-                {
-                    _startedAlbumKeys.Add(albumKey.Trim());
-                }
-
                 return WatchlistQueueAdmissionDecision.Allow();
             }
 
             if (queueItemCount == 1
-                && !string.IsNullOrWhiteSpace(albumKey)
-                && _startedAlbumKeys.Contains(albumKey.Trim()))
+                && ((_boundaryReleaseKey is not null
+                     && !string.IsNullOrWhiteSpace(releaseKey)
+                     && string.Equals(_boundaryReleaseKey, releaseKey.Trim(), StringComparison.OrdinalIgnoreCase))
+                    || (_boundaryRecordingKey is not null
+                        && !string.IsNullOrWhiteSpace(recordingKey)
+                        && string.Equals(_boundaryRecordingKey, recordingKey.Trim(), StringComparison.OrdinalIgnoreCase))))
             {
                 _albumContinuationCount++;
                 albumContinuation = true;
@@ -344,6 +357,29 @@ public sealed class WatchlistQueueAdmissionService
             }
 
             return BudgetDenied();
+        }
+    }
+
+    /// <summary>
+    /// Records that a reserved file was actually queued. When an ordinary file is
+    /// confirmed after the remaining quota has reached zero, that file becomes the
+    /// single boundary file for the rest of the run. Continuation confirmations do
+    /// not move the boundary.
+    /// </summary>
+    public void ConfirmQueuedFile(
+        string? releaseKey,
+        string? recordingKey,
+        bool albumContinuation = false)
+    {
+        lock (_gate)
+        {
+            if (!IsActiveRunLocked() || albumContinuation || _remaining != 0 || _boundaryRecordingKey is not null)
+            {
+                return;
+            }
+
+            _boundaryReleaseKey = string.IsNullOrWhiteSpace(releaseKey) ? null : releaseKey.Trim();
+            _boundaryRecordingKey = string.IsNullOrWhiteSpace(recordingKey) ? null : recordingKey.Trim();
         }
     }
 
@@ -358,8 +394,9 @@ public sealed class WatchlistQueueAdmissionService
     /// <summary>
     /// Starts the single centralized watchlist batch with a hard cap: at most
     /// <paramref name="queueBudget"/> queue files may be admitted until the run ends,
-    /// plus the files needed to finish an album that crosses the cap (see
-    /// <see cref="TryAdmitTrack(int, string?, out bool)"/>). The missing-table
+    /// plus the files needed to finish the verified album containing the confirmed
+    /// boundary file (see <see cref="TryAdmitTrack(int, string?, string?, out bool)"/>).
+    /// The missing-table
     /// admission path refuses to dispatch while the previous batch is unsettled, so
     /// there is no top-up of a partly settled batch.
     /// </summary>
@@ -374,7 +411,8 @@ public sealed class WatchlistQueueAdmissionService
             _remaining = _limit;
             _reservedCount = 0;
             _albumContinuationCount = 0;
-            _startedAlbumKeys.Clear();
+            _boundaryReleaseKey = null;
+            _boundaryRecordingKey = null;
             _attemptedIdentities.Clear();
             return _activeGeneration;
         }
@@ -395,7 +433,8 @@ public sealed class WatchlistQueueAdmissionService
             _remaining = 0;
             _reservedCount = 0;
             _albumContinuationCount = 0;
-            _startedAlbumKeys.Clear();
+            _boundaryReleaseKey = null;
+            _boundaryRecordingKey = null;
             _attemptedIdentities.Clear();
         }
     }
@@ -533,6 +572,13 @@ public sealed class WatchlistQueueAdmissionService
             var releasedCount = Math.Min(queueItemCount, _reservedCount);
             _reservedCount -= releasedCount;
             _remaining = Math.Min(_limit, _remaining + releasedCount);
+            if (_remaining > 0)
+            {
+                // A refunded ordinary reservation means no confirmed file currently
+                // holds the boundary; a later successful file must establish it.
+                _boundaryReleaseKey = null;
+                _boundaryRecordingKey = null;
+            }
         }
     }
 }
