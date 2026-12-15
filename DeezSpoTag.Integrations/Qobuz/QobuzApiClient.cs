@@ -1,5 +1,8 @@
+using System.Globalization;
 using System.Net;
 using System.Net.Http.Headers;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using DeezSpoTag.Core.Models.Qobuz;
@@ -21,6 +24,94 @@ public interface IQobuzApiClient
     Task<QobuzAlbumSearchResponse?> SearchAlbumsAsync(string query, int limit, int offset, CancellationToken cancellationToken);
     Task<QobuzArtistSearchResponse?> SearchArtistsAsync(string query, int limit, int offset, CancellationToken cancellationToken);
     Task<QobuzTrack?> GetTrackAsync(int trackId, CancellationToken cancellationToken);
+}
+
+/// <summary>
+/// Qobuz's public search API validates a per-request signature derived from the app secret
+/// published in the official web bundle: md5(route label + sorted "keyvalue" params +
+/// request_ts + app_secret). A bare x-app-id request is what the edge now scores as
+/// bot-like, which is why unsigned searches degrade into intermittent 403s. Static and
+/// dependency-free so transport tests can pin it against precomputed literals.
+/// </summary>
+public static class QobuzRequestSigner
+{
+    /// <summary>"catalog/search" → "catalogsearch": the route label used by the canonical form.</summary>
+    public static string NormalizeRoute(string routePath)
+        => (routePath ?? string.Empty).Trim().Trim('/').Replace("/", string.Empty);
+
+    public static string BuildSignature(
+        string routePath,
+        IEnumerable<KeyValuePair<string, string>> args,
+        string requestTs,
+        string appSecret)
+    {
+        var method = NormalizeRoute(routePath);
+        var concat = string.Concat((args ?? [])
+            .Where(static kv => kv.Key is not ("app_id" or "request_ts" or "request_sig"))
+            .OrderBy(static kv => kv.Key, StringComparer.Ordinal)
+            .Select(static kv => $"{kv.Key}{kv.Value}"));
+        return Convert.ToHexString(MD5.HashData(Encoding.UTF8.GetBytes($"{method}{concat}{requestTs}{appSecret}")))
+            .ToLowerInvariant();
+    }
+
+    /// <summary>The complete query string for a signed search request: sorted args plus app_id, request_ts and request_sig.</summary>
+    public static string BuildSignedQuery(
+        string routePath,
+        IEnumerable<KeyValuePair<string, string>> args,
+        string appId,
+        string appSecret,
+        string requestTs)
+    {
+        var values = (args ?? [])
+            .Select(static kv => new KeyValuePair<string, string>(kv.Key, kv.Value ?? string.Empty))
+            .ToList();
+        var signature = BuildSignature(routePath, values, requestTs, appSecret);
+        var pairs = values
+            .GroupBy(static kv => kv.Key, StringComparer.Ordinal)
+            .Select(static group => group.First())
+            .OrderBy(static kv => kv.Key, StringComparer.Ordinal)
+            .Select(static kv => $"{Uri.EscapeDataString(kv.Key)}={Uri.EscapeDataString(kv.Value)}")
+            .ToList();
+        pairs.Add($"app_id={Uri.EscapeDataString(appId)}");
+        pairs.Add($"request_ts={Uri.EscapeDataString(requestTs)}");
+        pairs.Add($"request_sig={Uri.EscapeDataString(signature)}");
+        return string.Join("&", pairs);
+    }
+
+    /// <summary>
+    /// The app_id/app_secret pair from the official web bundle script. The bundle rotates
+    /// periodically, so this is refreshed from <c>open.qobuz.com</c>'s main.js at runtime
+    /// (see <see cref="QobuzApiClient"/>) instead of being pinned in configuration.
+    /// </summary>
+    public static (string AppId, string AppSecret)? ParseSearchCredentialsFromMainJs(string? javaScript)
+    {
+        var match = SearchCredentialRegex.Match(javaScript ?? string.Empty);
+        return match.Success
+            ? (match.Groups["appId"].Value, match.Groups["appSecret"].Value)
+            : null;
+    }
+
+    /// <summary>The bundle script URL referenced by the bootstrap page, resolved against the open.qobuz.com origin.</summary>
+    public static string? ExtractMainJsScriptUrl(string? pageHtml)
+    {
+        var match = MainJsScriptRegex.Match(pageHtml ?? string.Empty);
+        if (!match.Success)
+        {
+            return null;
+        }
+
+        var source = match.Groups[1].Value;
+        return source.StartsWith("http", StringComparison.OrdinalIgnoreCase)
+            ? source
+            : new Uri(new Uri(SearchCredentialOrigin), source).ToString();
+    }
+
+    private const string SearchCredentialOrigin = "https://open.qobuz.com";
+
+    private static readonly Regex MainJsScriptRegex = new(
+        "<script[^>]+src=\"([^\"]*/js/main\\.js)\"", RegexOptions.Compiled, TimeSpan.FromSeconds(2));
+    private static readonly Regex SearchCredentialRegex = new(
+        "app_id:\"(?<appId>\\d{9})\",app_secret:\"(?<appSecret>[a-f0-9]{32})\"", RegexOptions.Compiled, TimeSpan.FromSeconds(2));
 }
 
 public sealed class QobuzApiClient : IQobuzApiClient
@@ -50,6 +141,16 @@ public sealed class QobuzApiClient : IQobuzApiClient
     {
         PropertyNameCaseInsensitive = true
     };
+
+    // The signed search pair, bootstrapped from the official web bundle (see QobuzRequestSigner).
+    // Cached with a bounded lifetime and invalidated on a 403 so a rotated pair re-bootstraps
+    // instead of leaving every subsequent search pinned to a retired secret.
+    private (string AppId, string AppSecret)? _searchCredentials;
+    private DateTimeOffset _searchCredentialsLoadedAt = DateTimeOffset.MinValue;
+    private DateTimeOffset _searchCredentialsUnavailableUntil = DateTimeOffset.MinValue;
+    private readonly SemaphoreSlim _searchCredentialsGate = new(1, 1);
+    private static readonly TimeSpan SearchCredentialLifetime = TimeSpan.FromHours(6);
+    private static readonly TimeSpan SearchCredentialBootstrapRetryDelay = TimeSpan.FromMinutes(10);
 
     public QobuzApiClient(HttpClient httpClient, IMemoryCache cache, IOptions<QobuzApiConfig> options)
     {
@@ -91,7 +192,8 @@ public sealed class QobuzApiClient : IQobuzApiClient
         CancellationToken cancellationToken)
     {
         ThrowIfOriginCoolingDown();
-        var url = $"/api.json/0.2/catalog/search?query={Uri.EscapeDataString(query)}&limit={limit}&offset={offset}";
+        var url = await BuildSignedSearchUrlAsync(
+            "catalog/search", SearchArgs(query, limit, offset), cancellationToken);
         using var request = new HttpRequestMessage(HttpMethod.Get, url);
         request.Headers.TryAddWithoutValidation("x-app-id", _config.AppId);
 
@@ -332,19 +434,19 @@ public sealed class QobuzApiClient : IQobuzApiClient
 
     public async Task<QobuzTrackSearchResponse?> SearchTracksAsync(string query, int limit, int offset, CancellationToken cancellationToken)
     {
-        var url = $"/api.json/0.2/track/search?query={Uri.EscapeDataString(query)}&limit={limit}&offset={offset}";
+        var url = await BuildSignedSearchUrlAsync("track/search", SearchArgs(query, limit, offset), cancellationToken);
         return await GetAsync<QobuzTrackSearchResponse>(url, cancellationToken);
     }
 
     public async Task<QobuzAlbumSearchResponse?> SearchAlbumsAsync(string query, int limit, int offset, CancellationToken cancellationToken)
     {
-        var url = $"/api.json/0.2/album/search?query={Uri.EscapeDataString(query)}&limit={limit}&offset={offset}";
+        var url = await BuildSignedSearchUrlAsync("album/search", SearchArgs(query, limit, offset), cancellationToken);
         return await GetAsync<QobuzAlbumSearchResponse>(url, cancellationToken);
     }
 
     public async Task<QobuzArtistSearchResponse?> SearchArtistsAsync(string query, int limit, int offset, CancellationToken cancellationToken)
     {
-        var url = $"/api.json/0.2/artist/search?query={Uri.EscapeDataString(query)}&limit={limit}&offset={offset}";
+        var url = await BuildSignedSearchUrlAsync("artist/search", SearchArgs(query, limit, offset), cancellationToken);
         return await GetAsync<QobuzArtistSearchResponse>(url, cancellationToken);
     }
 
@@ -393,6 +495,93 @@ public sealed class QobuzApiClient : IQobuzApiClient
         }
     }
 
+    private static Dictionary<string, string> SearchArgs(string query, int limit, int offset)
+        => new(StringComparer.Ordinal)
+        {
+            ["query"] = query,
+            ["limit"] = limit.ToString(CultureInfo.InvariantCulture),
+            ["offset"] = offset.ToString(CultureInfo.InvariantCulture)
+        };
+
+    /// <summary>
+    /// Builds a signed search URL. Credentials resolve in order: an explicitly configured app
+    /// secret, the pair bootstrapped from the official web bundle, then the shipped pair baked
+    /// into the client. Signing is therefore unconditional — the shipped pair matches today's
+    /// bundle, and the bootstrap exists so a server-side rotation self-heals instead of
+    /// degrading every search into the unsigned shape the edge scores as bot-like.
+    /// </summary>
+    private async Task<string> BuildSignedSearchUrlAsync(
+        string routePath,
+        IReadOnlyDictionary<string, string> args,
+        CancellationToken cancellationToken)
+    {
+        var (appId, appSecret) = await ResolveSearchCredentialsAsync(cancellationToken);
+        var requestTs = DateTimeOffset.UtcNow.ToUnixTimeSeconds()
+            .ToString(CultureInfo.InvariantCulture);
+        var query = QobuzRequestSigner.BuildSignedQuery(routePath, args, appId, appSecret, requestTs);
+        return $"/api.json/0.2/{routePath.Trim('/')}?{query}";
+    }
+
+    private async Task<(string AppId, string AppSecret)> ResolveSearchCredentialsAsync(CancellationToken cancellationToken)
+    {
+        // A configured secret is authoritative: deployments can pin the pair without reaching
+        // the web. A 403 still invalidates the cached pair; the configured pair is simply
+        // re-cached (it stays authoritative until someone changes configuration).
+        if (!string.IsNullOrWhiteSpace(_config.SearchAppSecret)
+            && !string.IsNullOrWhiteSpace(_config.AppId))
+        {
+            return (_config.AppId, _config.SearchAppSecret);
+        }
+
+        if (_searchCredentials is { } cached
+            && DateTimeOffset.UtcNow - _searchCredentialsLoadedAt < SearchCredentialLifetime)
+        {
+            return cached;
+        }
+
+        if (DateTimeOffset.UtcNow < _searchCredentialsUnavailableUntil)
+        {
+            return ShippedSearchCredentials;
+        }
+
+        await _searchCredentialsGate.WaitAsync(cancellationToken);
+        try
+        {
+            if (_searchCredentials is { } rechecked
+                && DateTimeOffset.UtcNow - _searchCredentialsLoadedAt < SearchCredentialLifetime)
+            {
+                return rechecked;
+            }
+
+            try
+            {
+                var page = await _httpClient.GetStringAsync(SearchCredentialBootstrapPageUrl, cancellationToken);
+                var scriptUrl = QobuzRequestSigner.ExtractMainJsScriptUrl(page)
+                    ?? throw new InvalidOperationException(
+                        "Qobuz search credentials bootstrap page did not reference the app bundle script.");
+                var script = await _httpClient.GetStringAsync(scriptUrl, cancellationToken);
+                var credentials = QobuzRequestSigner.ParseSearchCredentialsFromMainJs(script)
+                    ?? throw new InvalidOperationException(
+                        "Qobuz search credentials were not found in the app bundle script.");
+                _searchCredentials = credentials;
+                _searchCredentialsLoadedAt = DateTimeOffset.UtcNow;
+                return credentials;
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                // Bootstrap is a rotation-recovery aid, not a hard dependency: when the bundle
+                // page is unreachable or reshaped, keep signing with the shipped pair and retry
+                // the bootstrap after a bounded delay instead of per search call.
+                _searchCredentialsUnavailableUntil = DateTimeOffset.UtcNow.Add(SearchCredentialBootstrapRetryDelay);
+                return ShippedSearchCredentials;
+            }
+        }
+        finally
+        {
+            _searchCredentialsGate.Release();
+        }
+    }
+
     private void ThrowIfOriginCoolingDown()
     {
         if (OriginCooldownUntil.TryGetValue(OriginKey, out var until) && until > DateTimeOffset.UtcNow)
@@ -408,6 +597,13 @@ public sealed class QobuzApiClient : IQobuzApiClient
             throw ex;
         }
     }
+
+    private const string SearchCredentialBootstrapPageUrl = "https://open.qobuz.com/track/1";
+
+    /// <summary>The pair currently published by the official web bundle (verified 2026-12-14). Signing
+    /// with it is the app's floor; the bootstrap refreshes it when Qobuz rotates.</summary>
+    private static readonly (string AppId, string AppSecret) ShippedSearchCredentials =
+        ("712109809", "589be88e4538daea11f509d29e4a23b1");
 
     private void EnsureSuccessWithRetryAfter(HttpResponseMessage response)
     {
@@ -435,6 +631,14 @@ public sealed class QobuzApiClient : IQobuzApiClient
             // configured 3-second floor.
             var originRefused = response.StatusCode is System.Net.HttpStatusCode.Forbidden
                 or System.Net.HttpStatusCode.TooManyRequests;
+            // A forbidden search answer is also the one signal that the cached signed pair may
+            // have been rotated out on the server side: drop it so the next search re-bootstraps
+            // the current pair from the official web bundle instead of repeating the refusal.
+            if (response.StatusCode == System.Net.HttpStatusCode.Forbidden)
+            {
+                _searchCredentials = null;
+                _searchCredentialsLoadedAt = DateTimeOffset.MinValue;
+            }
             until ??= originRefused ? DateTimeOffset.UtcNow + DefaultOriginCooldown : null;
             if (until.HasValue)
             {

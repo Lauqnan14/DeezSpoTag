@@ -179,6 +179,7 @@ public sealed class ActivitiesControllerContractTest
               resolveQueueBadges:()=>[],applyPrefetchArtworkStatus:noop
             });
             vm.runInContext(extract('isQueueDisplayOutcome'),context);
+            vm.runInContext(extract('syncQueueTaskActionFlags'),context);
             vm.runInContext(extract('applyQueueRealtimeUpdate'),context);
 
             context.applyQueueRealtimeUpdate({uuid:'u1',status:'failed',retryAttemptCount:3,
@@ -243,6 +244,169 @@ public sealed class ActivitiesControllerContractTest
     }
 
     /// <summary>
+    /// Regression: realtime and local pause updates carry only a status, never the server's
+    /// can* flags. The row's action flags must follow the new status immediately, or the
+    /// Resume button stays hidden (and Pause stays shown) until a page reload publishes
+    /// fresh flags — even when the reconciliation queue load fails or is coalesced.
+    /// </summary>
+    [Fact]
+    public async System.Threading.Tasks.Task PauseResumeActions_FollowStatusWithoutReload()
+    {
+        var html = File.ReadAllText(Path.Combine(AppContext.BaseDirectory,
+            "../../../../DeezSpoTag.Web/Views/Activities/Index.cshtml"));
+        var script = """
+            const assert = require('node:assert/strict');
+            const vm = require('node:vm');
+            (async () => {
+            const src = %VIEW%;
+            function extract(name) {
+              const needle = 'function ' + name + '(';
+              let i = src.indexOf(needle);
+              assert(i >= 0, 'missing function ' + name);
+              if (i >= 6 && src.slice(i - 6, i) === 'async ') i -= 6;
+              let depth = 0, started = false, state = 'code', quote = '';
+              for (let p = i; p < src.length; p++) {
+                const c = src[p], n = src[p + 1];
+                if (state === 'code') {
+                  if (c === '/' && n === '/') { state = 'line'; p++; continue; }
+                  if (c === '/' && n === '*') { state = 'block'; p++; continue; }
+                  if (c === "'" || c === '"' || c === '`') { state = 'str'; quote = c; continue; }
+                  if (c === '{') { depth++; started = true; }
+                  else if (c === '}') { depth--; if (started && depth === 0) return src.slice(i, p + 1); }
+                } else if (state === 'line') {
+                  if (c === '\n') state = 'code';
+                } else if (state === 'block') {
+                  if (c === '*' && n === '/') { state = 'code'; p++; }
+                } else if (state === 'str') {
+                  if (c === '\\') { p++; continue; }
+                  if (c === quote) state = 'code';
+                }
+              }
+              throw new Error('unbalanced function ' + name);
+            }
+            const names = ['mapStatus', 'syncQueueTaskActionFlags', 'resolveMergedQueueStatus',
+              'getTaskById', 'beginTaskAction', 'endTaskAction', 'isQueueDisplayOutcome',
+              'applyQueueRealtimeUpdate', 'pauseTask', 'resumeTask', 'pauseQueue', 'resumeQueue'];
+            const code = names.map(extract).join('\n');
+            const noop = () => {};
+            const falseFn = () => false;
+            const zeroFn = () => 0;
+            const actionErrors = [];
+            const context = {
+              console, tasks: [], queueState: 'running', queueActionInFlight: false,
+              window: { DeezSpoTag: { showNotification: noop } },
+              setTimeout: () => 0, clearTimeout: noop,
+              scheduleRenderTasks: noop, updateQueueButtons: noop,
+              normalizeQueueEventUuid: (p) => p && (p.uuid || p.id || ''),
+              updateTaskPrefetchStatus: falseFn, scheduleQueueHydrationRefresh: noop,
+              parseQueueRealtimeProgressValue: (v) => Number.isFinite(Number(v)) ? Number(v) : null,
+              resolveMergedQueueProgress: (a, b) => b || 0,
+              resetQueueProgressCache: noop, clearTaskPrefetchStatus: noop,
+              normalizeQueueProgressPercent: (v) => Number(v) || 0,
+              normalizeQueueCounter: (v) => v || 0,
+              resolveQueueItemTitle: () => '', resolveQueueItemArtist: () => '',
+              resolveQueueDisplayEngine: () => '', normalizeEngine: (v) => v,
+              readQueueItemText: () => '', resolveQueueRawQuality: () => '',
+              mapBitrate: () => '', resolveVideoBadges: () => [],
+              areSameBadgeSet: () => false, getLyricsArtifactRevision: zeroFn,
+              getLyricsBadgesFromRealtimeUpdate: () => null,
+              resolveArtworkBadgesForQueueItem: () => [],
+              setTaskActivity: noop, hasActivePrefetchStatus: falseFn, clearTaskActivity: noop,
+              taskNeedsMetadataHydration: falseFn, refreshQueueViewState: noop,
+              getCoverFromPayload: () => null,
+              showDownloadActionError: (m, f) => actionErrors.push(m || f),
+              ensureJsonActionSuccess: async () => ({ success: true }),
+              ensureActionSuccess: async () => ({ success: true }),
+              loadQueueFromServer: async () => false
+            };
+            vm.createContext(context);
+            vm.runInContext(code, context);
+
+            // 1. A realtime pause event (status only, no server can* flags) must swap the
+            //    row's actions to Resume immediately — this is the reload-to-resume bug.
+            const row = { taskId: 'u1', status: 'running', progress: 40, failed: 0,
+              canPause: true, canResume: false, canCancel: true, canRetry: false, canDelete: false };
+            context.tasks = [row];
+            context.applyQueueRealtimeUpdate({ uuid: 'u1', status: 'paused' });
+            assert.equal(row.status, 'paused');
+            assert.equal(row.canResume, true, 'realtime pause exposes Resume without a reload');
+            assert.equal(row.canPause, false, 'realtime pause no longer offers Pause');
+            assert.equal(row.canCancel, true, 'a paused row can still be canceled');
+            context.applyQueueRealtimeUpdate({ uuid: 'u1', status: 'running' });
+            assert.equal(row.canPause, true, 'realtime running restores Pause');
+            assert.equal(row.canResume, false, 'realtime running hides Resume');
+
+            // 2. Per-task pause: even when the reconciliation load fails, the accepted
+            //    pause is reflected locally and the click guard is released.
+            const pauseRow = { taskId: 'u2', status: 'running', progress: 10, failed: 0,
+              canPause: true, canResume: false, canCancel: true };
+            context.tasks = [pauseRow];
+            await vm.runInContext('pauseTask("u2")', context);
+            assert.equal(pauseRow.status, 'paused');
+            assert.equal(pauseRow.canResume, true, 'pauseTask exposes Resume even if the reload fails');
+            assert.equal(pauseRow.canPause, false);
+            assert.equal(pauseRow._actionInFlight, false, 'pauseTask releases the click guard');
+
+            // 3. Per-task resume mirrors pause.
+            const resumeRow = { taskId: 'u3', status: 'paused', progress: 10, failed: 0,
+              canPause: false, canResume: true, canCancel: true };
+            context.tasks = [resumeRow];
+            await vm.runInContext('resumeTask("u3")', context);
+            assert.equal(resumeRow.status, 'queued');
+            assert.equal(resumeRow.canPause, true, 'resumeTask restores Pause even if the reload fails');
+            assert.equal(resumeRow.canResume, false);
+            assert.equal(resumeRow._actionInFlight, false, 'resumeTask releases the click guard');
+
+            // 4. A rejected pause POST must not flip the row locally.
+            context.ensureJsonActionSuccess = async () => { throw new Error('pause rejected'); };
+            const rejectRow = { taskId: 'u4', status: 'running', progress: 5, failed: 0,
+              canPause: true, canResume: false };
+            context.tasks = [rejectRow];
+            await vm.runInContext('pauseTask("u4")', context);
+            assert.equal(rejectRow.status, 'running', 'rejected pause leaves the row running');
+            assert.equal(rejectRow.canResume, false);
+            assert.equal(rejectRow._actionInFlight, false, 'rejected pause releases the click guard');
+            context.ensureJsonActionSuccess = async () => ({ success: true });
+            actionErrors.length = 0;
+
+            // 5. Global pause/resume reconcile every pausable row locally.
+            const running = { taskId: 'g1', status: 'running', progress: 1, failed: 0, canPause: true, canResume: false };
+            const queued = { taskId: 'g2', status: 'queued', progress: 0, failed: 0, canPause: true, canResume: false };
+            const retrying = { taskId: 'g3', status: 'retrying', progress: 0, failed: 1, canPause: true, canResume: false };
+            const done = { taskId: 'g4', status: 'complete', progress: 100, failed: 0, canPause: false, canResume: false };
+            context.tasks = [running, queued, retrying, done];
+            context.queueState = 'running';
+            await vm.runInContext('pauseQueue()', context);
+            for (const t of [running, queued, retrying]) {
+              assert.equal(t.status, 'paused', 'global pause pauses active rows locally');
+              assert.equal(t.canResume, true, 'global pause exposes per-row Resume');
+            }
+            assert.equal(done.status, 'complete', 'global pause leaves terminal rows alone');
+            assert.equal(context.queueState, 'paused', 'global Resume button enables after pause');
+            await vm.runInContext('resumeQueue()', context);
+            for (const t of [running, queued, retrying]) {
+              assert.equal(t.status, 'queued', 'global resume requeues paused rows locally');
+              assert.equal(t.canResume, false);
+              assert.equal(t.canPause, true);
+            }
+            assert.equal(done.status, 'complete', 'global resume leaves terminal rows alone');
+            assert.equal(context.queueState, 'running');
+            })();
+            """.Replace("%VIEW%", System.Text.Json.JsonSerializer.Serialize(html));
+        var info = new System.Diagnostics.ProcessStartInfo("node")
+        {
+            RedirectStandardInput = true, RedirectStandardOutput = true,
+            RedirectStandardError = true, UseShellExecute = false
+        };
+        using var process = System.Diagnostics.Process.Start(info)!;
+        await process.StandardInput.WriteAsync(script);
+        process.StandardInput.Close();
+        var error = await process.StandardError.ReadToEndAsync();
+        await process.WaitForExitAsync();
+        Assert.True(process.ExitCode == 0, error);
+    }
+
+    /// <summary>
     /// Executes the REAL Activities view renderer against a minimal fake DOM. This is the
     /// screenshot regression: many Qobuz 429 route details and missing/zero retry metadata must
     /// produce one outcome badge and no diagnostic panels, retry lines or raw provider text.
@@ -292,7 +456,7 @@ public sealed class ActivitiesControllerContractTest
               'formatQueueProgressPercent', 'clampQueueProgressPercent', 'renderTasks',
               'smoothQueueProgressBars', 'mapQueueItem', 'getQueueBoolFlag',
               'normalizeQueueCounter', 'isQueueResetStatus', 'resolveQueueTaskText',
-              'mergeQueueTask', 'applyQueueRealtimeUpdate'];
+              'mergeQueueTask', 'applyQueueRealtimeUpdate', 'syncQueueTaskActionFlags'];
             const code = names.map(extract).join('\n');
 
             const cardList = { innerHTML: '', querySelector: () => null };
@@ -1839,7 +2003,7 @@ public sealed class ActivitiesControllerContractTest
             AppContext.BaseDirectory,
             "../../../../DeezSpoTag.Services/Download/Queue/DownloadQueueRepository.cs"));
 
-        Assert.Contains("lower(status) IN ('queued', 'inqueue', 'resolving', 'retrying')", source, StringComparison.Ordinal);
+        Assert.Contains("lower(status) IN ('queued', 'inqueue', 'resolving', 'retrying', 'retry_waiting')", source, StringComparison.Ordinal);
     }
 
     [Fact]

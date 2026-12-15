@@ -345,6 +345,7 @@ public sealed class QueueArtworkRetentionTest : IDisposable
             // applyQueueRealtimeUpdate classifies outcomes with the real view helper; load it
             // instead of stubbing so a changed outcome contract breaks this regression.
             vm.runInContext(extract('function isQueueDisplayOutcome(value)'),context);
+            vm.runInContext(extract('function syncQueueTaskActionFlags(task)'),context);
             const tasks=[{taskId:'uuid-1',cover:'https://old.test/cover.jpg',status:'queued',progress:0,downloaded:0,failed:0}];
             const noop=()=>{};const falseFn=()=>false;const zeroFn=()=>0;const emptyFn=()=>({});
             Object.assign(context,{

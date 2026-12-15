@@ -36,7 +36,7 @@ public sealed class QobuzMetadataServiceTest
         var api = new StubQobuzApiClient {
             OfficialResponse = new QobuzTrackSearchResponse {
                 Tracks = new QobuzSearchList<QobuzTrack> { Items = [native] } } };
-        var options = Options.Create(new QobuzApiConfig());
+        var options = Options.Create(new QobuzApiConfig { SearchAppSecret = "test-secret" });
         var metadata = new QobuzMetadataService(api,
             new QobuzArtistService(api, new MemoryCache(new MemoryCacheOptions()), options), options);
         var resolver = new DeezSpoTag.Web.Services.QobuzMetadataResolver(metadata,
@@ -67,7 +67,7 @@ public sealed class QobuzMetadataServiceTest
                 Album = new QobuzAlbum { Id = "album", Title = "Album", Genre = new QobuzGenre { Id = 98, Name = "Brésil" } } };
             var api = new StubQobuzApiClient { OfficialResponse = new QobuzTrackSearchResponse {
                 Tracks = new QobuzSearchList<QobuzTrack> { Items = [native] } } };
-            var options = Options.Create(new QobuzApiConfig());
+            var options = Options.Create(new QobuzApiConfig { SearchAppSecret = "test-secret" });
             var resolver = new DeezSpoTag.Web.Services.QobuzMetadataResolver(new QobuzMetadataService(api,
                 new QobuzArtistService(api, new MemoryCache(new MemoryCacheOptions()), options), options),
                 Microsoft.Extensions.Logging.Abstractions.NullLogger<DeezSpoTag.Web.Services.QobuzMetadataResolver>.Instance);
@@ -112,7 +112,7 @@ public sealed class QobuzMetadataServiceTest
                 Tracks = new QobuzSearchList<QobuzTrack> { Items = [new QobuzTrack { Id = 123,
                     Title = "Song", Duration = 180, Album = new QobuzAlbum { Id = "abc" } }] },
                 Albums = new QobuzSearchList<QobuzAlbum> { Items = [album] } } };
-        var options = Options.Create(new QobuzApiConfig());
+        var options = Options.Create(new QobuzApiConfig { SearchAppSecret = "test-secret" });
         var service = new QobuzMetadataService(client,
             new QobuzArtistService(client, new MemoryCache(new MemoryCacheOptions()), options), options);
         Assert.Equal(album.Url, Assert.Single(await service.SearchTracks("Song Artist", CancellationToken.None)).Album?.Url);
@@ -129,7 +129,7 @@ public sealed class QobuzMetadataServiceTest
         using var client = new HttpClient(new StubHttpMessageHandler(
             $"<div data-track=\"123\" data-track-v2=\"{metadata}\"><span class=\"track__item track__item--duration\">00:03:00</span></div>"));
         var api = new QobuzApiClient(client, new MemoryCache(new MemoryCacheOptions()),
-            Options.Create(new QobuzApiConfig { BaseUrl = $"https://origin-{Guid.NewGuid():N}.qobuz.com", AppId = "test" }));
+            Options.Create(new QobuzApiConfig { SearchAppSecret = "test-secret", BaseUrl = $"https://origin-{Guid.NewGuid():N}.qobuz.com", AppId = "test" }));
         Assert.Empty(await api.GetAlbumPageTracksAsync(url, CancellationToken.None));
     }
 
@@ -142,7 +142,7 @@ public sealed class QobuzMetadataServiceTest
     {
         using var client = new HttpClient(new StatusHttpMessageHandler((HttpStatusCode)status));
         var api = new QobuzApiClient(client, new MemoryCache(new MemoryCacheOptions()),
-            Options.Create(new QobuzApiConfig { BaseUrl = $"https://origin-{Guid.NewGuid():N}.qobuz.com", AppId = "test" }));
+            Options.Create(new QobuzApiConfig { SearchAppSecret = "test-secret", BaseUrl = $"https://origin-{Guid.NewGuid():N}.qobuz.com", AppId = "test" }));
         var error = await Assert.ThrowsAsync<HttpRequestException>(() => api.GetTrackAsync(123, CancellationToken.None));
         Assert.Equal((HttpStatusCode)status, error.StatusCode);
     }
@@ -157,7 +157,7 @@ public sealed class QobuzMetadataServiceTest
         // successful empty source -- a 403/429/5xx then masqueraded as "no such recording".
         using var client = new HttpClient(new StatusHttpMessageHandler((HttpStatusCode)status));
         var api = new QobuzApiClient(client, new MemoryCache(new MemoryCacheOptions()),
-            Options.Create(new QobuzApiConfig { BaseUrl = $"https://origin-{Guid.NewGuid():N}.qobuz.com", AppId = "test" }));
+            Options.Create(new QobuzApiConfig { SearchAppSecret = "test-secret", BaseUrl = $"https://origin-{Guid.NewGuid():N}.qobuz.com", AppId = "test" }));
 
         var error = await Assert.ThrowsAsync<HttpRequestException>(
             () => api.SearchTracksAsync("Pop Bottles", 20, 0, CancellationToken.None));
@@ -167,7 +167,7 @@ public sealed class QobuzMetadataServiceTest
         // instead of dispatching it — this test asserts the dispatched status is preserved.
         using var catalogClient = new HttpClient(new StatusHttpMessageHandler((HttpStatusCode)status));
         var catalogApi = new QobuzApiClient(catalogClient, new MemoryCache(new MemoryCacheOptions()),
-            Options.Create(new QobuzApiConfig { BaseUrl = $"https://origin-{Guid.NewGuid():N}.qobuz.com", AppId = "test" }));
+            Options.Create(new QobuzApiConfig { SearchAppSecret = "test-secret", BaseUrl = $"https://origin-{Guid.NewGuid():N}.qobuz.com", AppId = "test" }));
         var catalogError = await Assert.ThrowsAsync<HttpRequestException>(
             () => catalogApi.SearchCatalogAsync("Pop Bottles", 20, 0, CancellationToken.None));
         Assert.Equal((HttpStatusCode)status, catalogError.StatusCode);
@@ -181,7 +181,7 @@ public sealed class QobuzMetadataServiceTest
     {
         using var http = new HttpClient(new StatusHttpMessageHandler((HttpStatusCode)status));
         var api = new QobuzApiClient(http, new MemoryCache(new MemoryCacheOptions()),
-            Options.Create(new QobuzApiConfig { BaseUrl = $"https://origin-{Guid.NewGuid():N}.qobuz.com" }));
+            Options.Create(new QobuzApiConfig { SearchAppSecret = "test-secret", BaseUrl = $"https://origin-{Guid.NewGuid():N}.qobuz.com" }));
         var error = await Assert.ThrowsAsync<HttpRequestException>(() =>
             api.SearchAutosuggestAsync("us-en", "Song", CancellationToken.None));
         Assert.Equal((HttpStatusCode)status, error.StatusCode);
@@ -204,7 +204,7 @@ public sealed class QobuzMetadataServiceTest
             OfficialFailure = new HttpRequestException("official source unavailable"),
             CatalogResponse = new QobuzCatalogSearchResponse { Tracks = new QobuzSearchList<QobuzTrack> { Items = [expected] } }
         };
-        var options = Options.Create(new QobuzApiConfig { DefaultStore = "us-en" });
+        var options = Options.Create(new QobuzApiConfig { SearchAppSecret = "test-secret", DefaultStore = "us-en" });
         var service = new QobuzMetadataService(client,
             new QobuzArtistService(client, new MemoryCache(new MemoryCacheOptions()), options), options);
         if (isrcLookup)
@@ -222,7 +222,7 @@ public sealed class QobuzMetadataServiceTest
             PendingOfficial = pending.Task,
             CatalogResponse = new QobuzCatalogSearchResponse { Tracks = new QobuzSearchList<QobuzTrack> { Items = [new QobuzTrack { Id = 196087, ISRC = "USAR19901463" }] } }
         };
-        var options = Options.Create(new QobuzApiConfig { DefaultStore = "us-en" });
+        var options = Options.Create(new QobuzApiConfig { SearchAppSecret = "test-secret", DefaultStore = "us-en" });
         var service = new QobuzMetadataService(client, new QobuzArtistService(client, new MemoryCache(new MemoryCacheOptions()), options), options);
         try
         {
@@ -241,7 +241,7 @@ public sealed class QobuzMetadataServiceTest
             CatalogFailure = new HttpRequestException("catalog failed"),
             AutosuggestFailure = new HttpRequestException("autosuggest failed")
         };
-        var options = Options.Create(new QobuzApiConfig { DefaultStore = "us-en" });
+        var options = Options.Create(new QobuzApiConfig { SearchAppSecret = "test-secret", DefaultStore = "us-en" });
         var service = new QobuzMetadataService(client,
             new QobuzArtistService(client, new MemoryCache(new MemoryCacheOptions()), options), options);
         var searchFailure = await Assert.ThrowsAsync<AggregateException>(() => service.SearchTracks("Big Boy", CancellationToken.None));
@@ -255,7 +255,7 @@ public sealed class QobuzMetadataServiceTest
     public async Task SearchTracks_CallerCancellationPropagates()
     {
         var client = new StubQobuzApiClient();
-        var options = Options.Create(new QobuzApiConfig { DefaultStore = "us-en" });
+        var options = Options.Create(new QobuzApiConfig { SearchAppSecret = "test-secret", DefaultStore = "us-en" });
         var service = new QobuzMetadataService(client,
             new QobuzArtistService(client, new MemoryCache(new MemoryCacheOptions()), options), options);
         using var cancellation = new CancellationTokenSource();
@@ -301,7 +301,7 @@ public sealed class QobuzMetadataServiceTest
                 }
             }
         };
-        var options = Options.Create(new QobuzApiConfig { AppId = "test", DefaultStore = "us-en" });
+        var options = Options.Create(new QobuzApiConfig { SearchAppSecret = "test-secret", AppId = "test", DefaultStore = "us-en" });
         var service = new QobuzMetadataService(apiClient,
             new QobuzArtistService(apiClient, new MemoryCache(new MemoryCacheOptions()), options), options);
 
@@ -327,7 +327,7 @@ public sealed class QobuzMetadataServiceTest
                 }
             }
         };
-        var options = Options.Create(new QobuzApiConfig { AppId = "test", DefaultStore = "us-en" });
+        var options = Options.Create(new QobuzApiConfig { SearchAppSecret = "test-secret", AppId = "test", DefaultStore = "us-en" });
         var service = new QobuzMetadataService(apiClient,
             new QobuzArtistService(apiClient, new MemoryCache(new MemoryCacheOptions()), options), options);
 
@@ -351,7 +351,7 @@ public sealed class QobuzMetadataServiceTest
                 }
             }
         };
-        var options = Options.Create(new QobuzApiConfig { AppId = "test", DefaultStore = "us-en" });
+        var options = Options.Create(new QobuzApiConfig { SearchAppSecret = "test-secret", AppId = "test", DefaultStore = "us-en" });
         var service = new QobuzMetadataService(apiClient,
             new QobuzArtistService(apiClient, new MemoryCache(new MemoryCacheOptions()), options), options);
 
@@ -377,7 +377,7 @@ public sealed class QobuzMetadataServiceTest
                 }
             }
         };
-        var options = Options.Create(new QobuzApiConfig { AppId = "test", DefaultStore = "us-en" });
+        var options = Options.Create(new QobuzApiConfig { SearchAppSecret = "test-secret", AppId = "test", DefaultStore = "us-en" });
         var service = new QobuzMetadataService(apiClient,
             new QobuzArtistService(apiClient, new MemoryCache(new MemoryCacheOptions()), options), options);
 
@@ -408,7 +408,7 @@ public sealed class QobuzMetadataServiceTest
                 }
                 : throw new HttpRequestException("page 2 failed")
         };
-        var options = Options.Create(new QobuzApiConfig { AppId = "test", DefaultStore = "us-en" });
+        var options = Options.Create(new QobuzApiConfig { SearchAppSecret = "test-secret", AppId = "test", DefaultStore = "us-en" });
         var service = new QobuzMetadataService(apiClient,
             new QobuzArtistService(apiClient, new MemoryCache(new MemoryCacheOptions()), options), options);
 
@@ -438,7 +438,7 @@ public sealed class QobuzMetadataServiceTest
                 return new QobuzTrackSearchResponse { Tracks = list };
             }
         };
-        var options = Options.Create(new QobuzApiConfig { AppId = "test", DefaultStore = "us-en" });
+        var options = Options.Create(new QobuzApiConfig { SearchAppSecret = "test-secret", AppId = "test", DefaultStore = "us-en" });
         var service = new QobuzMetadataService(apiClient,
             new QobuzArtistService(apiClient, new MemoryCache(new MemoryCacheOptions()), options), options);
 
@@ -463,7 +463,7 @@ public sealed class QobuzMetadataServiceTest
                 }
             }
         };
-        var options = Options.Create(new QobuzApiConfig { AppId = "test", DefaultStore = "us-en" });
+        var options = Options.Create(new QobuzApiConfig { SearchAppSecret = "test-secret", AppId = "test", DefaultStore = "us-en" });
         var service = new QobuzMetadataService(apiClient,
             new QobuzArtistService(apiClient, new MemoryCache(new MemoryCacheOptions()), options), options);
 
@@ -494,7 +494,7 @@ public sealed class QobuzMetadataServiceTest
                 }
             }
         };
-        var options = Options.Create(new QobuzApiConfig { AppId = "test", DefaultStore = "us-en" });
+        var options = Options.Create(new QobuzApiConfig { SearchAppSecret = "test-secret", AppId = "test", DefaultStore = "us-en" });
         var service = new QobuzMetadataService(apiClient,
             new QobuzArtistService(apiClient, new MemoryCache(new MemoryCacheOptions()), options), options);
 
@@ -521,7 +521,7 @@ public sealed class QobuzMetadataServiceTest
                 }
             }
         };
-        var options = Options.Create(new QobuzApiConfig { AppId = "test", DefaultStore = "us-en" });
+        var options = Options.Create(new QobuzApiConfig { SearchAppSecret = "test-secret", AppId = "test", DefaultStore = "us-en" });
         var service = new QobuzMetadataService(apiClient,
             new QobuzArtistService(apiClient, new MemoryCache(new MemoryCacheOptions()), options), options);
 
@@ -542,7 +542,7 @@ public sealed class QobuzMetadataServiceTest
         {
             OfficialFailure = new HttpRequestException("HTTP 429 too many requests", null, HttpStatusCode.TooManyRequests)
         };
-        var options = Options.Create(new QobuzApiConfig { AppId = "test", DefaultStore = "us-en" });
+        var options = Options.Create(new QobuzApiConfig { SearchAppSecret = "test-secret", AppId = "test", DefaultStore = "us-en" });
         var service = new QobuzMetadataService(apiClient,
             new QobuzArtistService(apiClient, new MemoryCache(new MemoryCacheOptions()), options), options);
 
@@ -573,7 +573,7 @@ public sealed class QobuzMetadataServiceTest
                 }
                 : throw new HttpRequestException("HTTP 429 too many requests", null, HttpStatusCode.TooManyRequests)
         };
-        var options = Options.Create(new QobuzApiConfig { AppId = "test", DefaultStore = "us-en" });
+        var options = Options.Create(new QobuzApiConfig { SearchAppSecret = "test-secret", AppId = "test", DefaultStore = "us-en" });
         var service = new QobuzMetadataService(apiClient,
             new QobuzArtistService(apiClient, new MemoryCache(new MemoryCacheOptions()), options), options);
 
@@ -596,7 +596,7 @@ public sealed class QobuzMetadataServiceTest
     {
         var gate = new TaskCompletionSource<QobuzTrackSearchResponse?>(TaskCreationOptions.RunContinuationsAsynchronously);
         var apiClient = new StubQobuzApiClient { PendingOfficial = gate.Task };
-        var options = Options.Create(new QobuzApiConfig { AppId = "test", DefaultStore = "us-en" });
+        var options = Options.Create(new QobuzApiConfig { SearchAppSecret = "test-secret", AppId = "test", DefaultStore = "us-en" });
         var service = new QobuzMetadataService(apiClient,
             new QobuzArtistService(apiClient, new MemoryCache(new MemoryCacheOptions()), options), options);
         using var cancellation = new CancellationTokenSource();
@@ -625,7 +625,7 @@ public sealed class QobuzMetadataServiceTest
                 }
                 : throw new OperationCanceledException("native deadline")
         };
-        var options = Options.Create(new QobuzApiConfig { AppId = "test", DefaultStore = "us-en" });
+        var options = Options.Create(new QobuzApiConfig { SearchAppSecret = "test-secret", AppId = "test", DefaultStore = "us-en" });
         var service = new QobuzMetadataService(apiClient,
             new QobuzArtistService(apiClient, new MemoryCache(new MemoryCacheOptions()), options), options);
 
@@ -646,7 +646,7 @@ public sealed class QobuzMetadataServiceTest
         {
             BaseAddress = new Uri($"https://retryafter-{Guid.NewGuid():N}.qobuz.com")
         };
-        var options = Options.Create(new QobuzApiConfig { AppId = "test", DefaultStore = "us-en" });
+        var options = Options.Create(new QobuzApiConfig { SearchAppSecret = "test-secret", AppId = "test", DefaultStore = "us-en" });
         var api = new DeezSpoTag.Integrations.Qobuz.QobuzApiClient(http,
             new MemoryCache(new MemoryCacheOptions()), options);
         var service = new QobuzMetadataService(api,
@@ -685,7 +685,7 @@ public sealed class QobuzMetadataServiceTest
         {
             BaseAddress = new Uri($"https://cooldown-{Guid.NewGuid():N}.qobuz.com")
         };
-        var options = Options.Create(new QobuzApiConfig { AppId = "test" });
+        var options = Options.Create(new QobuzApiConfig { SearchAppSecret = "test-secret", AppId = "test" });
         var api = new DeezSpoTag.Integrations.Qobuz.QobuzApiClient(http,
             new MemoryCache(new MemoryCacheOptions()), options);
 
@@ -706,7 +706,7 @@ public sealed class QobuzMetadataServiceTest
         {
             BaseAddress = new Uri($"https://cooldown403-{Guid.NewGuid():N}.qobuz.com")
         };
-        var options = Options.Create(new QobuzApiConfig { AppId = "test" });
+        var options = Options.Create(new QobuzApiConfig { SearchAppSecret = "test-secret", AppId = "test" });
         var api = new DeezSpoTag.Integrations.Qobuz.QobuzApiClient(http,
             new MemoryCache(new MemoryCacheOptions()), options);
 
@@ -767,7 +767,7 @@ public sealed class QobuzMetadataServiceTest
                 Tracks = new QobuzSearchList<QobuzTrack> { Items = [expected] }
             }
         };
-        var options = Options.Create(new QobuzApiConfig { DefaultStore = "us-en" });
+        var options = Options.Create(new QobuzApiConfig { SearchAppSecret = "test-secret", DefaultStore = "us-en" });
         var service = new QobuzMetadataService(
             apiClient,
             new QobuzArtistService(apiClient, new MemoryCache(new MemoryCacheOptions()), options),
@@ -783,7 +783,7 @@ public sealed class QobuzMetadataServiceTest
     {
         var expected = new QobuzTrack { Id = 41904271, ISRC = "USCGH1697037", Title = "Caroline" };
         var apiClient = new StubQobuzApiClient();
-        var options = Options.Create(new QobuzApiConfig { DefaultStore = "us-en" });
+        var options = Options.Create(new QobuzApiConfig { SearchAppSecret = "test-secret", DefaultStore = "us-en" });
         var service = new QobuzMetadataService(apiClient,
             new QobuzArtistService(apiClient, new MemoryCache(new MemoryCacheOptions()), options), options);
 
@@ -798,7 +798,7 @@ public sealed class QobuzMetadataServiceTest
     {
         static QobuzMetadataService Build(StubQobuzApiClient client)
         {
-            var options = Options.Create(new QobuzApiConfig { DefaultStore = "us-en" });
+            var options = Options.Create(new QobuzApiConfig { SearchAppSecret = "test-secret", DefaultStore = "us-en" });
             return new QobuzMetadataService(client,
                 new QobuzArtistService(client, new MemoryCache(new MemoryCacheOptions()), options), options);
         }
@@ -872,7 +872,7 @@ public sealed class QobuzMetadataServiceTest
         {
             CatalogFailure = new HttpRequestException("throttled", null, HttpStatusCode.TooManyRequests)
         };
-        var options = Options.Create(new QobuzApiConfig { DefaultStore = "us-en" });
+        var options = Options.Create(new QobuzApiConfig { SearchAppSecret = "test-secret", DefaultStore = "us-en" });
         var service = new QobuzMetadataService(apiClient,
             new QobuzArtistService(apiClient, new MemoryCache(new MemoryCacheOptions()), options), options);
 
@@ -890,7 +890,7 @@ public sealed class QobuzMetadataServiceTest
     {
         static QobuzMetadataService Build(StubQobuzApiClient client)
         {
-            var options = Options.Create(new QobuzApiConfig { DefaultStore = "us-en" });
+            var options = Options.Create(new QobuzApiConfig { SearchAppSecret = "test-secret", DefaultStore = "us-en" });
             return new QobuzMetadataService(client,
                 new QobuzArtistService(client, new MemoryCache(new MemoryCacheOptions()), options), options);
         }
@@ -944,7 +944,7 @@ public sealed class QobuzMetadataServiceTest
                 ? Task.FromException<List<QobuzTrack>>(new HttpRequestException("Access Denied", null, HttpStatusCode.Forbidden))
                 : Task.FromResult(new List<QobuzTrack> { valid })
         };
-        var options = Options.Create(new QobuzApiConfig { DefaultStore = "us-en" });
+        var options = Options.Create(new QobuzApiConfig { SearchAppSecret = "test-secret", DefaultStore = "us-en" });
         var service = new QobuzMetadataService(apiClient,
             new QobuzArtistService(apiClient, new MemoryCache(new MemoryCacheOptions()), options), options);
 
@@ -968,7 +968,7 @@ public sealed class QobuzMetadataServiceTest
         var apiClient = new QobuzApiClient(
             client,
             new MemoryCache(new MemoryCacheOptions()),
-            Options.Create(new QobuzApiConfig { BaseUrl = $"https://origin-{Guid.NewGuid():N}.qobuz.com", AppId = "test" }));
+            Options.Create(new QobuzApiConfig { SearchAppSecret = "test-secret", BaseUrl = $"https://origin-{Guid.NewGuid():N}.qobuz.com", AppId = "test" }));
 
         var tracks = await apiClient.GetAlbumPageTracksAsync(
             "https://www.qobuz.com/us-en/album/seven-lony-bway/wn2l81itwnrgk",
@@ -991,7 +991,7 @@ public sealed class QobuzMetadataServiceTest
         {
             AutosuggestResponse = BuildAutosuggestResponse()
         };
-        var options = Options.Create(new QobuzApiConfig { DefaultStore = "us-en" });
+        var options = Options.Create(new QobuzApiConfig { SearchAppSecret = "test-secret", DefaultStore = "us-en" });
         var service = new QobuzMetadataService(
             apiClient,
             new QobuzArtistService(apiClient, new MemoryCache(new MemoryCacheOptions()), options),
@@ -1019,7 +1019,7 @@ public sealed class QobuzMetadataServiceTest
         {
             AutosuggestResponse = BuildArrayAutosuggestResponse()
         };
-        var options = Options.Create(new QobuzApiConfig { DefaultStore = "us-en" });
+        var options = Options.Create(new QobuzApiConfig { SearchAppSecret = "test-secret", DefaultStore = "us-en" });
         var service = new QobuzMetadataService(
             apiClient,
             new QobuzArtistService(apiClient, new MemoryCache(new MemoryCacheOptions()), options),
@@ -1060,7 +1060,7 @@ public sealed class QobuzMetadataServiceTest
             },
             AlbumPageTrackIds = [388061043]
         };
-        var options = Options.Create(new QobuzApiConfig { DefaultStore = "us-en" });
+        var options = Options.Create(new QobuzApiConfig { SearchAppSecret = "test-secret", DefaultStore = "us-en" });
         var service = new QobuzMetadataService(
             apiClient,
             new QobuzArtistService(apiClient, new MemoryCache(new MemoryCacheOptions()), options),
@@ -1109,7 +1109,7 @@ public sealed class QobuzMetadataServiceTest
                 }
             ]
         };
-        var options = Options.Create(new QobuzApiConfig { DefaultStore = "us-en" });
+        var options = Options.Create(new QobuzApiConfig { SearchAppSecret = "test-secret", DefaultStore = "us-en" });
         var service = new QobuzMetadataService(
             apiClient,
             new QobuzArtistService(apiClient, new MemoryCache(new MemoryCacheOptions()), options),
@@ -1305,6 +1305,7 @@ public sealed class QobuzMetadataServiceTest
         var options = Options.Create(new QobuzApiConfig
         {
             AppId = "test",
+            SearchAppSecret = "test-secret",
             BaseUrl = $"https://qobuz-concurrency-{Guid.NewGuid():N}.test"
         });
         var api = new DeezSpoTag.Integrations.Qobuz.QobuzApiClient(

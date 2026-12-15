@@ -114,7 +114,7 @@ public sealed class SixProviderMatrixTest
     {
         var client = new HttpClient(new HoldoutQobuzNativeHandler(status, truncated));
         var options = Microsoft.Extensions.Options.Options.Create(
-            new QobuzApiConfig { AppId = "test", DefaultStore = "us-en",
+            new QobuzApiConfig { SearchAppSecret = "test-secret", AppId = "test", DefaultStore = "us-en",
                 BaseUrl = $"https://qobuz-holdout-{Guid.NewGuid():N}.test" });
         var api = new QobuzApiClient(client, new MemoryCache(new MemoryCacheOptions()), options);
         var metadata = new QobuzMetadataService(api,
@@ -130,7 +130,7 @@ public sealed class SixProviderMatrixTest
         // A unique origin keeps the production per-origin 429 cooldown from leaking between
         // tests: it is intentionally shared in memory and other fixtures exercise 429.
         var options = Microsoft.Extensions.Options.Options.Create(
-            new QobuzApiConfig { AppId = "test", DefaultStore = "us-en",
+            new QobuzApiConfig { SearchAppSecret = "test-secret", AppId = "test", DefaultStore = "us-en",
                 BaseUrl = $"https://qobuz-native-{Guid.NewGuid():N}.test" });
         var api = new QobuzApiClient(client, new MemoryCache(new MemoryCacheOptions()), options);
         var metadata = new QobuzMetadataService(api,

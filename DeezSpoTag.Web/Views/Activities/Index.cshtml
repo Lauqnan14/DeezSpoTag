@@ -6709,7 +6709,18 @@ async function pauseQueue() {
     updateQueueButtons();
     try {
         await ensureActionSuccess('/Activities/PauseAll');
+        // Mirror the server's PauseAll locally so Resume enables immediately; the load
+        // below reconciles, but it can be coalesced behind a stale in-flight poll.
+        tasks.forEach(task => {
+            const status = mapStatus(task.status);
+            if (status === 'queued' || status === 'running' || status === 'retrying') {
+                task.status = 'paused';
+                task.error = null;
+                syncQueueTaskActionFlags(task);
+            }
+        });
         queueState = 'paused';
+        scheduleRenderTasks();
         updateQueueButtons();
         if (window.DeezSpoTag?.showNotification) {
             window.DeezSpoTag.showNotification('Downloads Paused', 'info');
@@ -6735,7 +6746,15 @@ async function resumeQueue() {
     updateQueueButtons();
     try {
         await ensureActionSuccess('/Activities/ResumeAll');
+        tasks.forEach(task => {
+            if (mapStatus(task.status) === 'paused') {
+                task.status = 'queued';
+                task.error = null;
+                syncQueueTaskActionFlags(task);
+            }
+        });
         queueState = 'running';
+        scheduleRenderTasks();
         updateQueueButtons();
         if (window.DeezSpoTag?.showNotification) {
             window.DeezSpoTag.showNotification('Downloads Resumed', 'success');
@@ -7355,6 +7374,12 @@ async function pauseTask(taskId) {
 
     try {
         await ensureJsonActionSuccess('/Activities/PauseTask', { uuid: taskId });
+        // Reflect the accepted pause locally (as cancel/retry already do) so the Resume
+        // button appears now, not only if the reconciliation load below wins its races.
+        target.status = 'paused';
+        target.error = null;
+        syncQueueTaskActionFlags(target);
+        scheduleRenderTasks();
         await loadQueueFromServer({ force: true });
     } catch (error) {
         console.error(`Failed to pause task ${taskId}:`, error);
@@ -7372,6 +7397,10 @@ async function resumeTask(taskId) {
 
     try {
         await ensureJsonActionSuccess('/Activities/ResumeTask', { uuid: taskId });
+        target.status = 'queued';
+        target.error = null;
+        syncQueueTaskActionFlags(target);
+        scheduleRenderTasks();
         await loadQueueFromServer({ force: true });
     } catch (error) {
         console.error(`Failed to resume task ${taskId}:`, error);
@@ -7401,6 +7430,7 @@ async function cancelTask(taskId) {
         target._actionInFlight = false;
         delete target._retryPreviousError;
         delete target._retryPreviousStatus;
+        syncQueueTaskActionFlags(target);
         scheduleRenderTasks();
         await loadQueueFromServer({ force: true });
     } catch (error) {
@@ -7673,6 +7703,36 @@ function resolveMergedQueueStatus(currentStatus, incomingStatus, mergedProgress)
     }
 
     return incoming;
+}
+
+function syncQueueTaskActionFlags(task) {
+    if (!task) {
+        return false;
+    }
+
+    // Realtime and local action updates carry only a status, never the server's can* flags.
+    // Derive the same flags the server publishes from the status the row now holds, or the
+    // buttons keep the previous state's actions (e.g. no Resume after a realtime pause)
+    // until a full queue reload happens to publish fresh flags.
+    const status = mapStatus(task.status);
+    const failed = Number(task.failed) || 0;
+    const canPause = status === 'queued' || status === 'waiting' || status === 'running' || status === 'retrying';
+    const canResume = status === 'paused';
+    const canCancel = canPause || status === 'paused';
+    const canRetry = status === 'failed' || status === 'unavailable' || status === 'canceled'
+        || (status === 'complete' && failed > 0);
+    const canDelete = status === 'failed' || status === 'unavailable' || status === 'canceled';
+    const changed = task.canPause !== canPause
+        || task.canResume !== canResume
+        || task.canCancel !== canCancel
+        || task.canRetry !== canRetry
+        || task.canDelete !== canDelete;
+    task.canPause = canPause;
+    task.canResume = canResume;
+    task.canCancel = canCancel;
+    task.canRetry = canRetry;
+    task.canDelete = canDelete;
+    return changed;
 }
 
 function mergeQueueTask(existing, incoming) {
@@ -8545,6 +8605,9 @@ function applyQueueRealtimeUpdate(payload) {
     if (taskNeedsMetadataHydration(task)) {
         scheduleQueueHydrationRefresh();
     }
+    if (syncQueueTaskActionFlags(task)) {
+        taskChanged = true;
+    }
     if (taskChanged) {
         // Realtime status changes are the main way the queue advances, so the derived queue state
         // and the toolbar enabled flags have to be refreshed here. Without this the Pause/Resume
@@ -8656,6 +8719,7 @@ function initQueueRealtimeEvents() {
         const task = tasks.find(entry => entry.taskId === taskId);
         if (task && task.status !== 'running') {
             task.status = 'running';
+            syncQueueTaskActionFlags(task);
             refreshQueueViewState();
         } else {
             scheduleQueueHydrationRefresh();
@@ -8671,6 +8735,7 @@ function initQueueRealtimeEvents() {
         if (task) {
             task.status = 'complete';
             task.progress = 100;
+            syncQueueTaskActionFlags(task);
             refreshQueueViewState();
         }
         scheduleQueueHydrationRefresh();

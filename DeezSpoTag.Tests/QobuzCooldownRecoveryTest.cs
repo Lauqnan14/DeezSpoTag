@@ -68,6 +68,7 @@ public sealed class QobuzCooldownRecoveryTest : IDisposable
         var config = Options.Create(new QobuzApiConfig
         {
             AppId = "test",
+            SearchAppSecret = "test-secret",
             DefaultStore = "us-en",
             BaseUrl = $"https://qobuz-cooldown-{Guid.NewGuid():N}.test"
         });

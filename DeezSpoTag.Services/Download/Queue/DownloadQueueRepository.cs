@@ -1631,7 +1631,7 @@ WHERE queue_uuid = @queueUuid;";
 UPDATE download_task
 SET status = 'paused',
     updated_at = CURRENT_TIMESTAMP
-WHERE lower(status) IN ('queued', 'inqueue', 'resolving', 'retrying');";
+WHERE lower(status) IN ('queued', 'inqueue', 'resolving', 'retrying', 'retry_waiting');";
         await ExecuteNonQueryAsync(connection, sql, cancellationToken);
         PublishQueueStateChanged(string.Empty, "paused");
     }
