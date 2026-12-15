@@ -115,8 +115,9 @@ public sealed class AmazonAcquisitionRootCauseTest
             typeof(AmazonDownloadService).GetField("_catalogResolver", BindingFlags.Instance | BindingFlags.NonPublic)!
                 .SetValue(service, resolver);
 
+            // URL-only provenance (no saved ID on the request): canonical recovery remains.
             var path = await service.DownloadAsync(
-                Request("HD_FLAC", Path.Join(root, "recovered")), false, null, null, CancellationToken.None);
+                Request("HD_FLAC", Path.Join(root, "recovered"), includeSavedId: false), false, null, null, CancellationToken.None);
 
             Assert.True(File.Exists(path));
             var downloads = handler.Requests
@@ -125,6 +126,65 @@ public sealed class AmazonAcquisitionRootCauseTest
             Assert.Contains(Asin, downloads[0].Body);
             Assert.Contains("B0DF9F8WJ6", downloads[1].Body);
             Assert.Equal(1, resolver.Calls);
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task SavedAsin404IsNotReplacedByCanonicalRecovery()
+    {
+        var root = Path.Join(Path.GetTempPath(), "amazon-saved-asin-" + Path.GetRandomFileName());
+        Directory.CreateDirectory(root);
+        try
+        {
+            await CreateFlacFixtureAsync(root);
+            var (service, handler) = BuildService(root);
+            handler.RecoverAfterFirst404 = true;
+            var resolver = new CanonicalResolver();
+            typeof(AmazonDownloadService).GetField("_catalogResolver", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .SetValue(service, resolver);
+
+            // The ASIN on this request is the saved matrix identity: its 404 is reported
+            // for that ID and must never trigger a replacement-ASIN catalog lookup.
+            var failure = await Assert.ThrowsAsync<HttpRequestException>(() =>
+                service.DownloadAsync(Request("HD_FLAC", Path.Join(root, "saved")), false, null, null, CancellationToken.None));
+
+            Assert.Equal(HttpStatusCode.NotFound, failure.StatusCode);
+            Assert.Equal(0, resolver.Calls);
+            var downloads = handler.Requests
+                .Where(request => request.Path.EndsWith("/amazeamazeamaze", StringComparison.Ordinal)).ToList();
+            Assert.Single(downloads);
+            Assert.Contains(Asin, downloads[0].Body);
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task SavedAmazonIdWinsOverDifferingServiceUrl()
+    {
+        var root = Path.Join(Path.GetTempPath(), "amazon-saved-wins-" + Path.GetRandomFileName());
+        Directory.CreateDirectory(root);
+        try
+        {
+            await CreateFlacFixtureAsync(root);
+            var (service, handler) = BuildService(root);
+            var request = Request("HD_FLAC", Path.Join(root, "saved-wins"));
+            request.ServiceUrl = "https://music.amazon.com/tracks/B0ZZZZZZZZ";
+
+            var path = await service.DownloadAsync(request, false, null, null, CancellationToken.None);
+
+            Assert.True(File.Exists(path));
+            var downloads = handler.Requests
+                .Where(request => request.Path.EndsWith("/amazeamazeamaze", StringComparison.Ordinal)).ToList();
+            Assert.Single(downloads);
+            Assert.Contains(Asin, downloads[0].Body);
+            Assert.DoesNotContain("B0ZZZZZZZZ", downloads[0].Body, StringComparison.Ordinal);
         }
         finally
         {
@@ -202,9 +262,11 @@ public sealed class AmazonAcquisitionRootCauseTest
             null, 0));
     }
 
-    private static AmazonDownloadRequest Request(string quality, string root) => new()
+    private static AmazonDownloadRequest Request(string quality, string root, bool includeSavedId = true) => new()
     {
-        AmazonId = Asin, TrackName = "Fatuma", ArtistName = "Ethic Entertainment",
+        AmazonId = includeSavedId ? Asin : string.Empty,
+        ServiceUrl = includeSavedId ? string.Empty : $"https://music.amazon.com/tracks/{Asin}",
+        TrackName = "Fatuma", ArtistName = "Ethic Entertainment",
         AlbumName = "Album", DurationSeconds = 1, Quality = quality,
         OutputDir = Path.Join(root, "downloads"), FilenameFormat = "{artist} - {title}"
     };

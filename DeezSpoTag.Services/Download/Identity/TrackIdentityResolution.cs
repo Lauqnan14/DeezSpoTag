@@ -39,7 +39,15 @@ public sealed record TrackIdentityResolutionRequest(
     bool TrustPersistedSongIdentity = false,
     /// <summary>The exact item the reader selected; preserved as provenance, never as the matrix identity.</summary>
     string? OriginalYouTubeMusicId = null,
-    string? OriginalYouTubeMusicUrl = null);
+    string? OriginalYouTubeMusicUrl = null,
+    /// <summary>
+    /// Quality facts already saved with a persisted Tidal identity, when known. Seeded
+    /// into the matrix state so a platform whose lookup is skipped (ID already
+    /// present) does not lose the tier established when the identity was solved.
+    /// </summary>
+    string? TidalAudioQuality = null,
+    IReadOnlyList<string>? TidalMediaTags = null,
+    IReadOnlyList<string>? TidalAudioModes = null);
 
 public sealed record PlatformIdentityCandidate(
     string Platform,
@@ -136,7 +144,15 @@ public sealed record TrackIdentityResolution(
     /// <summary>Title of <see cref="DeezerAlbumId"/> as returned by the accepted Deezer recording.</summary>
     string? DeezerAlbumTitle = null,
     /// <summary>Cover artwork for <see cref="DeezerAlbumId"/>, when the accepted Deezer recording carried one.</summary>
-    string? DeezerAlbumCoverUrl = null)
+    string? DeezerAlbumCoverUrl = null,
+    /// <summary>
+    /// Tidal quality tier of the accepted/saved Tidal recording, when the matrix
+    /// established it. Lets later audio steps answer impossible quality requests
+    /// for the saved identity without dispatching or searching again.
+    /// </summary>
+    string? TidalAudioQuality = null,
+    IReadOnlyList<string>? TidalMediaTags = null,
+    IReadOnlyList<string>? TidalAudioModes = null)
 {
     public static TrackIdentityResolution Empty(TrackIdentityResolutionRequest request)
         => new(
@@ -169,7 +185,13 @@ public sealed record TrackIdentityResolution(
             request.ResolvedYouTubeSongUrl,
             request.ResolvedYouTubeSongDurationMs,
             request.OriginalYouTubeMusicId,
-            request.OriginalYouTubeMusicUrl);
+            request.OriginalYouTubeMusicUrl,
+            null,
+            null,
+            null,
+            request.TidalAudioQuality,
+            request.TidalMediaTags,
+            request.TidalAudioModes);
 }
 
 public interface ITrackIdentityResolver

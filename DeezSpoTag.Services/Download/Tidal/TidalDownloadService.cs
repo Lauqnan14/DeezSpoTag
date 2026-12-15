@@ -414,6 +414,12 @@ public sealed class TidalDownloadService
                 {
                     return persistedUrl;
                 }
+
+                // A supplied track ID is the identity authority for this audio step.
+                // Checking that ID (including its stereo-counterpart variant above) is
+                // allowed, but discovering a different track by metadata search is not:
+                // the caller records the step as unresolved and advances its saved plan.
+                return null;
             }
 
             var trackInfo = await SearchTrackByMetadataWithIsrcForQualityAsync(
@@ -1227,11 +1233,31 @@ public sealed class TidalDownloadService
         => HasTidalAtmosMode(track) && !HasTidalStereoMode(track);
 
     private static bool TidalTrackCanSatisfyQuality(TidalTrack track, string? requestedQuality)
+        => QualityFactsCanSatisfy(ToQualityFacts(track), requestedQuality);
+
+    private static TidalTrackQualityFacts ToQualityFacts(TidalTrack track)
+        => new(
+            track.AudioQuality ?? string.Empty,
+            track.MediaMetadata?.Tags ?? [],
+            track.AudioModes ?? []);
+
+    /// <summary>
+    /// Whether quality facts established for a saved Tidal identity can satisfy the
+    /// requested quality. This is the single tier decision shared by download-time
+    /// validation and by dispatch-time answers from matrix-captured facts, so the two
+    /// can never disagree about the same saved track.
+    /// </summary>
+    public static bool QualityFactsCanSatisfy(TidalTrackQualityFacts facts, string? requestedQuality)
     {
+        ArgumentNullException.ThrowIfNull(facts);
         var requested = TidalStereoQuality.Normalize(requestedQuality);
+        var audioQuality = facts.AudioQuality ?? string.Empty;
+        var tags = facts.MediaTags ?? [];
+        var modes = facts.AudioModes ?? [];
+        var hasAtmosMode = modes.Any(mode => string.Equals(mode, DolbyAtmosQuality, StringComparison.OrdinalIgnoreCase));
         if (requested == TidalStereoQualityTier.DolbyAtmos)
         {
-            return HasTidalAtmosMode(track);
+            return hasAtmosMode;
         }
 
         // Tidal represents an Atmos master as a distinct track ID from its stereo
@@ -1244,27 +1270,57 @@ public sealed class TidalDownloadService
         // EnsureTidalManifestMatchesRequestedQuality.
         // Atmos-only IDs are rejected here; the stereo sibling on the same album is
         // resolved separately. Tidal does not ship Atmos without a stereo master.
-        if (IsTidalAtmosOnlyTrack(track))
+        var hasStereoMode = modes.Count == 0
+            || modes.Any(mode => string.Equals(mode, "STEREO", StringComparison.OrdinalIgnoreCase));
+        if (hasAtmosMode && !hasStereoMode)
         {
             return false;
         }
 
-        var tags = track.MediaMetadata?.Tags ?? [];
         var hasHiRes = tags.Any(IsTidalHiResTag);
         var hasLossless = hasHiRes || tags.Any(IsTidalLosslessTag)
-            || string.Equals(track.AudioQuality, TidalStereoQuality.CdLossless, StringComparison.OrdinalIgnoreCase)
-            || string.Equals(track.AudioQuality, TidalStereoQuality.HiRes, StringComparison.OrdinalIgnoreCase)
-            || string.Equals(track.AudioQuality, TidalStereoQuality.MaxHiRes, StringComparison.OrdinalIgnoreCase);
+            || string.Equals(audioQuality, TidalStereoQuality.CdLossless, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(audioQuality, TidalStereoQuality.HiRes, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(audioQuality, TidalStereoQuality.MaxHiRes, StringComparison.OrdinalIgnoreCase);
 
         return requested switch
         {
             TidalStereoQualityTier.HiRes or TidalStereoQualityTier.MaxHiRes => hasHiRes,
             TidalStereoQualityTier.CdLossless => hasLossless,
-            TidalStereoQualityTier.High => string.Equals(track.AudioQuality, TidalStereoQuality.High, StringComparison.OrdinalIgnoreCase)
+            TidalStereoQualityTier.High => string.Equals(audioQuality, TidalStereoQuality.High, StringComparison.OrdinalIgnoreCase)
                                            || hasLossless,
-            TidalStereoQualityTier.Low => !string.IsNullOrWhiteSpace(track.AudioQuality),
+            TidalStereoQualityTier.Low => !string.IsNullOrWhiteSpace(audioQuality),
             _ => true
         };
+    }
+
+    /// <summary>Whether captured facts actually establish a tier. Unknown facts must never answer a quality step.</summary>
+    public static bool HasKnownQualityFacts(TidalTrackQualityFacts? facts)
+        => facts is not null
+           && (!string.IsNullOrWhiteSpace(facts.AudioQuality)
+               || facts.MediaTags?.Count > 0
+               || facts.AudioModes?.Count > 0);
+
+    /// <summary>
+    /// Reads the native quality facts for one track ID through the same cached
+    /// by-ID details call download-time validation uses. Used by the identity
+    /// matrix so an accepted Tidal identity carries its tier with it.
+    /// </summary>
+    public async Task<TidalTrackQualityFacts?> GetQualityFactsByIdAsync(long trackId, CancellationToken cancellationToken)
+    {
+        if (trackId <= 0)
+        {
+            return null;
+        }
+
+        var track = await TryGetTrackInfoByIdViaPublicApiAsync(trackId, cancellationToken);
+        if (track is null)
+        {
+            return null;
+        }
+
+        var facts = ToQualityFacts(track);
+        return HasKnownQualityFacts(facts) ? facts : null;
     }
 
     private static bool IsTidalHiResTag(string? tag)

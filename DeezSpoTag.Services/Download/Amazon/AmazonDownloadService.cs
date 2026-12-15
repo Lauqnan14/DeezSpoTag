@@ -88,15 +88,22 @@ public sealed class AmazonDownloadService : IAmazonDownloadService
     {
         Directory.CreateDirectory(request.OutputDir);
 
-        var amazonUrl = EngineLinkParser.TryNormalizeAmazonUrl(request.ServiceUrl);
-        if (string.IsNullOrWhiteSpace(amazonUrl))
+        // A saved (matrix) Amazon ID on the request is authoritative for this audio
+        // step and outranks a differing service URL. The URL is used only when the
+        // request carries no saved ID.
+        var savedAmazonId = EngineLinkParser.NormalizeAmazonTrackId(request.AmazonId);
+        string? amazonUrl;
+        if (!string.IsNullOrWhiteSpace(savedAmazonId))
         {
-            if (string.IsNullOrWhiteSpace(request.AmazonId))
+            amazonUrl = $"https://music.amazon.com/tracks/{Uri.EscapeDataString(savedAmazonId)}";
+        }
+        else
+        {
+            amazonUrl = EngineLinkParser.TryNormalizeAmazonUrl(request.ServiceUrl);
+            if (string.IsNullOrWhiteSpace(amazonUrl))
             {
                 throw new InvalidOperationException("Amazon download requires a valid Amazon ID or service URL.");
             }
-
-            amazonUrl = $"https://music.amazon.com/tracks/{Uri.EscapeDataString(request.AmazonId.Trim())}";
         }
 
         if (string.IsNullOrWhiteSpace(amazonUrl))
@@ -188,6 +195,13 @@ public sealed class AmazonDownloadService : IAmazonDownloadService
             throw new InvalidOperationException("Amazon download requires a valid Amazon ASIN.");
         }
 
+        // An ASIN carried on the request is the saved (matrix) identity for this audio
+        // step: a 404 for it must not be repaired by substituting a different ASIN.
+        // Recovery below stays available only when the ASIN came from the service URL
+        // alone, with no saved ID on the request.
+        var savedAsin = EngineLinkParser.NormalizeAmazonTrackId(recording?.AmazonId);
+        var preserveRequestedAsin = !string.IsNullOrWhiteSpace(savedAsin)
+            && string.Equals(savedAsin, asin, StringComparison.OrdinalIgnoreCase);
         var state = new AmazonAcquisitionState(
             asin,
             ResolveAmazonCodec(quality),
@@ -195,7 +209,8 @@ public sealed class AmazonDownloadService : IAmazonDownloadService
             outputDir,
             progressCallback,
             recording,
-            cancellationToken);
+            cancellationToken,
+            preserveRequestedAsin);
         var providers = (await _publicProviderRegistry.GetProvidersAsync(cancellationToken))
             .Where(static provider => provider.Enabled)
             .ToArray();
@@ -324,7 +339,8 @@ public sealed class AmazonDownloadService : IAmazonDownloadService
         var body = await response.Content.ReadAsStringAsync(resolutionDeadline.Token).ConfigureAwait(false);
         LogAcquisitionTrace(state, response, body);
 
-        if (!state.CatalogChecked && state.Recording is not null && _catalogResolver is not null
+        if (!state.PreserveRequestedAsin
+            && !state.CatalogChecked && state.Recording is not null && _catalogResolver is not null
             && ShouldRecoverCatalogAsinFrom404(response.StatusCode, body))
         {
             state.CatalogChecked = true;
@@ -889,7 +905,8 @@ public sealed class AmazonDownloadService : IAmazonDownloadService
         string outputDir,
         Func<double, double, Task>? progressCallback,
         AmazonDownloadRequest? recording,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool preserveRequestedAsin = false)
     {
         public string Asin { get; set; } = asin;
         public string Codec { get; } = codec;
@@ -898,6 +915,7 @@ public sealed class AmazonDownloadService : IAmazonDownloadService
         public Func<double, double, Task>? ProgressCallback { get; } = progressCallback;
         public AmazonDownloadRequest? Recording { get; } = recording;
         public CancellationToken CancellationToken { get; } = cancellationToken;
+        public bool PreserveRequestedAsin { get; } = preserveRequestedAsin;
         public bool CatalogChecked { get; set; }
     }
 

@@ -1317,6 +1317,47 @@ public sealed class EngineFallbackCoordinatorProviderFailureTest : IDisposable
             route => Assert.False(route.Exhausted));
     }
 
+    [Fact]
+    public async Task MatrixTidalResolution_CapturesQualityFactsForAcceptedTrack()
+    {
+        var service = TidalWithRows("""
+            {"data":[{"type":"tracks","id":"157768540","attributes":{
+              "title":"Song","isrc":"USGZ20930467","duration":178},
+              "relationships":{
+                "artists":{"data":[{"type":"artists","id":"artist-1"}]},
+                "albums":{"data":[{"type":"albums","id":"album-1"}]}}}],
+             "included":[
+               {"type":"artists","id":"artist-1","attributes":{"name":"Artist"}},
+               {"type":"albums","id":"album-1","attributes":{"title":"Album"}}],
+             "meta":{"total":1}}
+            """);
+        typeof(TidalDownloadService).GetField("_client", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .SetValue(service, new HttpClient(new NativeTidalTrackHandler("""
+                {"id":157768540,"title":"Song","isrc":"USGZ20930467","duration":178,
+                 "artist":{"name":"Artist"},"album":{"id":123,"title":"Album"},
+                 "audioQuality":"LOSSLESS","audioModes":["STEREO"],
+                 "mediaMetadata":{"tags":["LOSSLESS"]}}
+                """)));
+        var resolver = new DeezSpoTag.Web.Services.TrackIdentityResolver(null!, null!, service, null!, null!, null!, null!, null!, null,
+            NullLogger<DeezSpoTag.Web.Services.TrackIdentityResolver>.Instance);
+        var request = new DeezSpoTag.Services.Download.Identity.TrackIdentityResolutionRequest(
+            "apple", "", "Song", "Artist", "Album", "USGZ20930467", 178000,
+            TargetPlatforms: ["tidal"]);
+
+        var result = await resolver.ResolveAsync(request, CancellationToken.None);
+
+        Assert.Equal("157768540", result.TidalId);
+        Assert.Equal("LOSSLESS", result.TidalAudioQuality);
+        Assert.Contains("LOSSLESS", result.TidalMediaTags!);
+        Assert.Contains("STEREO", result.TidalAudioModes!);
+    }
+
+    private sealed class NativeTidalTrackHandler(string body) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+            => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(body) });
+    }
+
     private static TidalDownloadService TidalWithRows(string body)
     {
         var transport = new DeezSpoTag.Integrations.TargetApiTransport(
@@ -1866,6 +1907,115 @@ public sealed class EngineFallbackCoordinatorProviderFailureTest : IDisposable
         Assert.Equal(1, amazon.CallCount);
     }
 
+    /// <summary>
+    /// Matrix-only audio identity: a saved ID is authoritative for its engine even when
+    /// the saved Fallback Search preference is ON. The direct-ID branch must win before
+    /// any title/artist/ISRC catalog search for Deezer, Qobuz, Amazon, and Apple alike.
+    /// </summary>
+    [Fact]
+    public async Task SavedMatrixIdWinsOverCatalogSearch_EvenWithFallbackSearchEnabled()
+    {
+        var amazon = new ThrowingAmazonResolver(false);
+        var catalog = new AppleMusicCatalogService(new NotFoundHttpClientFactory(), _settings,
+            NullLogger<AppleMusicCatalogService>.Instance, new MemoryCache(new MemoryCacheOptions()));
+        var search = new EngineFallbackSearchService(catalog, NullLogger<EngineFallbackSearchService>.Instance,
+            amazonFallbackTrackResolver: amazon);
+        var request = new EngineFallbackSearchRequest(
+            "deezer", "", string.Empty, string.Empty, string.Empty, string.Empty, string.Empty, "USAAA1234567",
+            "Track", "Artist", "Album", 200000, string.Empty, "stereo", string.Empty, "US",
+            "en-US", null, string.Empty, true);
+
+        var deezer = await search.ResolveAsync(request with { DeezerId = "12345" }, CancellationToken.None);
+        Assert.Equal("https://www.deezer.com/track/12345", deezer.ResolvedUrl);
+
+        var qobuz = await search.ResolveAsync(request with { Engine = "qobuz", QobuzId = "74444082" }, CancellationToken.None);
+        Assert.Equal("https://play.qobuz.com/track/74444082", qobuz.ResolvedUrl);
+
+        var amazonDirect = await search.ResolveAsync(
+            request with { Engine = "amazon", AmazonId = "B0DIRECTID" }, CancellationToken.None);
+        Assert.Equal("https://music.amazon.com/tracks/B0DIRECTID", amazonDirect.ResolvedUrl);
+        Assert.Equal(0, amazon.CallCount);
+
+        var apple = await search.ResolveAsync(
+            request with { Engine = "apple", AppleId = "1853028391" }, CancellationToken.None);
+        Assert.Contains("music.apple.com", apple.ResolvedUrl, StringComparison.Ordinal);
+        Assert.Contains("1853028391", apple.ResolvedUrl, StringComparison.Ordinal);
+    }
+
+
+    /// <summary>
+    /// A saved matrix ID outranks a differing same-engine source URL: the walk builds
+    /// its URL from the saved ID instead of taking the same-engine shortcut.
+    /// </summary>
+    [Fact]
+    public async Task SavedMatrixIdWinsOverSameEngineSourceUrl()
+    {
+        var amazon = new ThrowingAmazonResolver(false);
+        var catalog = new AppleMusicCatalogService(new NotFoundHttpClientFactory(), _settings,
+            NullLogger<AppleMusicCatalogService>.Instance, new MemoryCache(new MemoryCacheOptions()));
+        var search = new EngineFallbackSearchService(catalog, NullLogger<EngineFallbackSearchService>.Instance,
+            amazonFallbackTrackResolver: amazon);
+        var request = new EngineFallbackSearchRequest(
+            "deezer", "https://www.deezer.com/track/99999", string.Empty, string.Empty, string.Empty, string.Empty, string.Empty, "USAAA1234567",
+            "Track", "Artist", "Album", 200000, string.Empty, "stereo", string.Empty, "US",
+            "en-US", null, string.Empty, true);
+
+        var deezer = await search.ResolveAsync(request with { DeezerId = "12345" }, CancellationToken.None);
+        Assert.Equal("https://www.deezer.com/track/12345", deezer.ResolvedUrl);
+
+        var qobuz = await search.ResolveAsync(request with
+        {
+            Engine = "qobuz",
+            SourceUrl = "https://play.qobuz.com/track/111",
+            QobuzId = "74444082"
+        }, CancellationToken.None);
+        Assert.Equal("https://play.qobuz.com/track/74444082", qobuz.ResolvedUrl);
+
+        var amazonDirect = await search.ResolveAsync(request with
+        {
+            Engine = "amazon",
+            SourceUrl = "https://music.amazon.com/tracks/B0SOURCE1",
+            AmazonId = "B0DIRECTID"
+        }, CancellationToken.None);
+        Assert.Equal("https://music.amazon.com/tracks/B0DIRECTID", amazonDirect.ResolvedUrl);
+        Assert.Equal(0, amazon.CallCount);
+
+        var apple = await search.ResolveAsync(request with
+        {
+            Engine = "apple",
+            SourceUrl = "https://music.apple.com/us/song/other/999999999",
+            AppleId = "1853028391"
+        }, CancellationToken.None);
+        Assert.Contains("1853028391", apple.ResolvedUrl, StringComparison.Ordinal);
+        Assert.DoesNotContain("999999999", apple.ResolvedUrl, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// Quality facts saved with the matrix Tidal identity answer an impossible stereo
+    /// quality step immediately, without a Tidal service or any catalog dispatch.
+    /// Facts that can satisfy the requested quality fall through to normal resolution.
+    /// </summary>
+    [Fact]
+    public async Task SavedTidalQualityFacts_AnswerImpossibleStereoQualityWithoutService()
+    {
+        var catalog = new AppleMusicCatalogService(new NotFoundHttpClientFactory(), _settings,
+            NullLogger<AppleMusicCatalogService>.Instance, new MemoryCache(new MemoryCacheOptions()));
+        var search = new EngineFallbackSearchService(catalog, NullLogger<EngineFallbackSearchService>.Instance);
+        var request = new EngineFallbackSearchRequest(
+            "tidal", "", string.Empty, string.Empty, string.Empty, "157768540", string.Empty, "USGZ20930467",
+            "Song", "Artist", "Album", 178000, string.Empty, "HI_RES", "stereo", string.Empty, string.Empty,
+            null, string.Empty, true,
+            TidalAudioQuality: "LOSSLESS",
+            TidalMediaTags: ["LOSSLESS"],
+            TidalAudioModes: ["STEREO"]);
+
+        var impossible = await search.ResolveAsync(request, CancellationToken.None);
+        Assert.Null(impossible.ResolvedUrl);
+        Assert.Equal(EngineLookupStatus.CompletedQualityUnavailable, impossible.Status);
+
+        var satisfiable = await search.ResolveAsync(request with { Quality = "LOSSLESS" }, CancellationToken.None);
+        Assert.Equal(EngineLookupStatus.Failed, satisfiable.Status);
+    }
 
     /// <summary>
     /// Plan filtering never renumbers persisted step IDs: an atmos/stereo normalization that

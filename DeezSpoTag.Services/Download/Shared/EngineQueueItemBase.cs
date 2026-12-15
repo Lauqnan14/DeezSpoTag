@@ -38,6 +38,12 @@ public abstract class EngineQueueItemBase : MusicKeyAudioFeaturesBase
     public int? AppleDurationMs { get; set; }
     public string QobuzId { get; set; } = "";
     public string TidalId { get; set; } = "";
+    /// <summary>Quality tier saved with the matrix Tidal identity, when established.</summary>
+    public string TidalAudioQuality { get; set; } = "";
+    /// <summary>Media tags saved with the matrix Tidal identity, when established.</summary>
+    public List<string> TidalMediaTags { get; set; } = new();
+    /// <summary>Audio modes saved with the matrix Tidal identity, when established.</summary>
+    public List<string> TidalAudioModes { get; set; } = new();
     public string AmazonId { get; set; } = "";
     public string SoundCloudId { get; set; } = "";
     public string LyricsIdentityTitle { get; set; } = "";
@@ -205,6 +211,9 @@ public abstract class EngineQueueItemBase : MusicKeyAudioFeaturesBase
             ["appleDurationMs"] = AppleDurationMs,
             ["qobuzId"] = QobuzId,
             ["tidalId"] = TidalId,
+            ["tidalAudioQuality"] = TidalAudioQuality,
+            ["tidalMediaTags"] = TidalMediaTags,
+            ["tidalAudioModes"] = TidalAudioModes,
             ["amazonId"] = AmazonId,
             ["lyricsIdentityTitle"] = LyricsIdentityTitle,
             ["lyricsIdentityArtist"] = LyricsIdentityArtist,

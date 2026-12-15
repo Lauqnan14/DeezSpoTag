@@ -93,7 +93,10 @@ public sealed class EngineFallbackCoordinator
         string ResolvedYouTubeSongUrl = "",
         int? ResolvedYouTubeSongDurationMs = null,
         string OriginalYouTubeMusicId = "",
-        string OriginalYouTubeMusicUrl = "");
+        string OriginalYouTubeMusicUrl = "",
+        string TidalAudioQuality = "",
+        List<string>? TidalMediaTags = null,
+        List<string>? TidalAudioModes = null);
 
     private sealed record FallbackPayloadMutators(
         Action<(string Source, string? Quality, int Index)> ApplyStep,
@@ -138,7 +141,10 @@ public sealed class EngineFallbackCoordinator
         string? ResolvedYouTubeSongUrl = null,
         int? ResolvedYouTubeSongDurationMs = null,
         string? OriginalYouTubeMusicId = null,
-        string? OriginalYouTubeMusicUrl = null);
+        string? OriginalYouTubeMusicUrl = null,
+        string? TidalAudioQuality = null,
+        IReadOnlyList<string>? TidalMediaTags = null,
+        IReadOnlyList<string>? TidalAudioModes = null);
 
     public EngineFallbackCoordinator(
         DownloadQueueRepository queueRepository,
@@ -276,7 +282,10 @@ public sealed class EngineFallbackCoordinator
             ResolvedYouTubeSongUrl: payload.ResolvedYouTubeSongUrl,
             ResolvedYouTubeSongDurationMs: payload.ResolvedYouTubeSongDurationMs,
             OriginalYouTubeMusicId: payload.OriginalYouTubeMusicId,
-            OriginalYouTubeMusicUrl: payload.OriginalYouTubeMusicUrl);
+            OriginalYouTubeMusicUrl: payload.OriginalYouTubeMusicUrl,
+            TidalAudioQuality: payload.TidalAudioQuality,
+            TidalMediaTags: payload.TidalMediaTags,
+            TidalAudioModes: payload.TidalAudioModes);
 
         var mutators = new FallbackPayloadMutators(
             ApplyStep: step =>
@@ -498,7 +507,10 @@ public sealed class EngineFallbackCoordinator
             ResolvedYouTubeSongUrl: request.ResolvedYouTubeSongUrl,
             ResolvedYouTubeSongDurationMs: request.ResolvedYouTubeSongDurationMs,
             OriginalYouTubeMusicId: request.OriginalYouTubeMusicId,
-            OriginalYouTubeMusicUrl: request.OriginalYouTubeMusicUrl);
+            OriginalYouTubeMusicUrl: request.OriginalYouTubeMusicUrl,
+            TidalAudioQuality: request.TidalAudioQuality,
+            TidalMediaTags: request.TidalMediaTags,
+            TidalAudioModes: request.TidalAudioModes);
     }
 
     private static bool ShouldSkipStep(
@@ -1162,7 +1174,10 @@ public sealed class EngineFallbackCoordinator
                 request.MediaUserToken,
                 request.UserCountry,
                 request.FallbackSearchEnabled,
-                request.SoundCloudUrl),
+                request.SoundCloudUrl,
+                request.TidalAudioQuality,
+                request.TidalMediaTags,
+                request.TidalAudioModes),
             stepCts.Token,
             qobuzDiscovery);
         return result;

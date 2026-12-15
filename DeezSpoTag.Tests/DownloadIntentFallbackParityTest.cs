@@ -54,12 +54,12 @@ public sealed class DownloadIntentFallbackParityTest
 
 
     /// <summary>
-    /// A direct first-engine identity must not skip the cross-platform matrix: the accepted
-    /// candidate still completes the attempt-scoped recording lookup once, and the payload
-    /// carries the missing platform identities the lookup established.
+    /// A step whose saved (matrix) ID resolved its direct candidate must not wait for
+    /// cross-platform matrix completion: the completion lookup does not run at all for
+    /// this attempt, and the payload is built from the saved identity.
     /// </summary>
     [Fact]
-    public async Task DirectFirstEngineIdentityStillCompletesCrossPlatformMatrix()
+    public async Task DirectFirstEngineSavedIdSkipsCrossPlatformMatrixCompletion()
     {
         var root = Path.Join(Path.GetTempPath(), "direct-first-matrix-" + Path.GetRandomFileName());
         Directory.CreateDirectory(root);
@@ -78,10 +78,10 @@ public sealed class DownloadIntentFallbackParityTest
 
             Assert.Null(result.Error);
             Assert.Equal("deezer", result.Engine);
-            // The matrix ran exactly once in this attempt and its accepted Spotify identity
-            // reached the intent, even though the direct Deezer id won the engine.
-            Assert.Equal(1, resolver.CallCount);
-            Assert.Equal("spotify-direct-1", intent.SpotifyId);
+            Assert.Equal("3466216111", result.DeezerId);
+            // The saved Deezer ID alone dispatched this attempt: no completion lookup ran.
+            Assert.Equal(0, resolver.CallCount);
+            Assert.Equal(string.Empty, intent.SpotifyId);
         }
         finally
         {
@@ -132,6 +132,126 @@ public sealed class DownloadIntentFallbackParityTest
         finally
         {
             Directory.Delete(root, recursive: true);
+        }
+    }
+
+    /// <summary>
+    /// Cross-platform matrix completion is never a prerequisite for a step whose saved
+    /// ID already resolved its candidate: even when the completion lookup throws, the
+    /// known identity still builds its payload with the saved ID intact.
+    /// </summary>
+    [Fact]
+    public async Task SavedPlanDirectIdSurvivesThrowingMatrixCompletion()
+    {
+        var root = Path.Join(Path.GetTempPath(), "direct-survives-matrix-" + Path.GetRandomFileName());
+        Directory.CreateDirectory(root);
+        try
+        {
+            using var scope = new TestConfigRootScope(root);
+            var resolver = new CountingFailingIdentityResolver();
+            var service = CreateService(resolver);
+            var intent = CreateUnresolvedIntent();
+            intent.SourceService = "deezer";
+            intent.DeezerId = "3466216111";
+            var plan = new List<FallbackPlanStep> { new("step-0", "deezer", "9", [], "direct_url") };
+
+            var result = await (Task<QueuePreResolutionPayload.ResolutionResult>)GetSavedPlanMethod().Invoke(service,
+                [CreateQueueItem(), intent, new JsonObject { ["AutoIndex"] = 0 }, plan, CancellationToken.None])!;
+
+            Assert.Null(result.Error);
+            Assert.Equal("deezer", result.Engine);
+            Assert.Equal("3466216111", result.DeezerId);
+            Assert.Contains("3466216111", result.SourceUrl!, StringComparison.Ordinal);
+        }
+        finally
+        {
+            Directory.Delete(root, true);
+        }
+    }
+
+    /// <summary>
+    /// A saved (matrix) ID outranks a differing same-engine source URL when the intent
+    /// identity is turned into a download URL; when both agree the verbatim source URL
+    /// is kept.
+    /// </summary>
+    [Fact]
+    public void SavedIntentIdWinsOverDifferingSameEngineSourceUrl()
+    {
+        var method = typeof(DownloadIntentService).GetMethod(
+            "ResolveSourceUrlFromIntentIdentity", BindingFlags.NonPublic | BindingFlags.Static)!;
+        string? Resolve(DownloadIntent intent, string engine)
+            => method.Invoke(null, [intent, engine]) as string;
+
+        var deezer = CreateUnresolvedIntent();
+        deezer.SourceUrl = "https://www.deezer.com/track/99999";
+        deezer.DeezerId = "12345";
+        Assert.Equal("https://www.deezer.com/track/12345", Resolve(deezer, "deezer"));
+
+        deezer.DeezerId = "99999";
+        Assert.Equal("https://www.deezer.com/track/99999", Resolve(deezer, "deezer"));
+
+        var tidal = CreateUnresolvedIntent();
+        tidal.SourceUrl = "https://listen.tidal.com/track/999999999";
+        tidal.TidalId = "157768510";
+        var tidalUrl = Resolve(tidal, "tidal");
+        Assert.Contains("157768510", tidalUrl!, StringComparison.Ordinal);
+        Assert.DoesNotContain("999999999", tidalUrl!, StringComparison.Ordinal);
+
+        var apple = CreateUnresolvedIntent();
+        apple.SourceUrl = "https://music.apple.com/us/song/other/999999999";
+        apple.AppleId = "1853028391";
+        var appleUrl = Resolve(apple, "apple");
+        Assert.Contains("1853028391", appleUrl!, StringComparison.Ordinal);
+        Assert.DoesNotContain("999999999", appleUrl!, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// Watchlist transfer applies the stored matrix result onto the candidate intent;
+    /// the accepted stored ID must reach the saved-plan payload even when the candidate
+    /// carried a conflicting ID, without any live matrix call at dispatch.
+    /// </summary>
+    [Fact]
+    public async Task StoredWatchlistMatrixId_EntersSavedPlanPayloadWithoutLiveMatrix()
+    {
+        var root = Path.Join(Path.GetTempPath(), "stored-watchlist-matrix-" + Path.GetRandomFileName());
+        Directory.CreateDirectory(root);
+        try
+        {
+            using var scope = new TestConfigRootScope(root);
+            var resolver = new CountingFailingIdentityResolver();
+            var service = CreateService(resolver);
+            var intent = CreateUnresolvedIntent();
+            intent.SourceService = "deezer";
+            intent.DeezerId = "111";
+            var storedRequest = new TrackIdentityResolutionRequest(
+                "deezer", intent.SourceUrl, intent.Title, intent.Artist, intent.Album, intent.Isrc, intent.DurationMs);
+            var stored = TrackIdentityResolution.Empty(storedRequest) with
+            {
+                DeezerId = "999",
+                Candidates =
+                [
+                    new PlatformIdentityCandidate(
+                        "deezer", "999", "https://www.deezer.com/track/999", "watchlist-stored-matrix", true)
+                ]
+            };
+            typeof(DownloadIntentService).GetMethod(
+                "ApplyStoredIdentityResolution", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static)!
+                .Invoke(null, [intent, stored]);
+            Assert.Equal("999", intent.DeezerId);
+
+            var plan = new List<FallbackPlanStep> { new("step-0", "deezer", "9", [], "direct_url") };
+            var result = await (Task<QueuePreResolutionPayload.ResolutionResult>)GetSavedPlanMethod().Invoke(service,
+                [CreateQueueItem(), intent, new JsonObject { ["AutoIndex"] = 0 }, plan, CancellationToken.None])!;
+
+            Assert.Null(result.Error);
+            Assert.Equal("deezer", result.Engine);
+            Assert.Equal("999", result.DeezerId);
+            Assert.Contains("999", result.SourceUrl!, StringComparison.Ordinal);
+            Assert.Equal(0, resolver.CallCount);
+        }
+        finally
+        {
+            Directory.Delete(root, true);
         }
     }
 

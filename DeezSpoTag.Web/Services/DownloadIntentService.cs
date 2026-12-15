@@ -717,6 +717,8 @@ public sealed class DownloadIntentService
     /// intent already carries the full non-Qobuz identity matrix. In that state the only lookup
     /// the cross-platform matrix could still run is the optional Qobuz search; when the selected
     /// step is not Qobuz (or Qobuz is already mapped) that search must not gate acquisition.
+    /// A step whose own saved (matrix) ID resolved the candidate likewise never waits for
+    /// completion of unrelated missing platforms before audio dispatch.
     /// </summary>
     private static bool ShouldSkipCrossPlatformMatrixForDirectCandidate(
         DownloadIntent intent,
@@ -726,6 +728,14 @@ public sealed class DownloadIntentService
         if (!IsDirectMappedCandidate(candidate))
         {
             return false;
+        }
+
+        // YouTube-origin preparation establishes the recording identity itself, so its
+        // one shared matrix attempt is admission work, not later dispatch completion.
+        if (HasSavedIntentId(intent, step.Engine)
+            && DeezSpoTag.Integrations.YouTube.YouTubeMusicSearchClient.GetVideoId(intent.SourceUrl) is null)
+        {
+            return true;
         }
 
         var hasCompleteNonQobuzMatrix =
@@ -1241,6 +1251,9 @@ public sealed class DownloadIntentService
                 FirstNonEmpty(item.QobuzTrackId, ReadPayloadStringAny(payload, "QobuzId", "qobuzId", "QobuzTrackId", "qobuzTrackId"))) ?? string.Empty,
             TidalId = EngineLinkParser.NormalizeNumericTrackId(
                 FirstNonEmpty(item.TidalTrackId, ReadPayloadStringAny(payload, "TidalId", "tidalId", "TidalTrackId", "tidalTrackId"))) ?? string.Empty,
+            TidalAudioQuality = ReadPayloadString(payload, "TidalAudioQuality", "tidalAudioQuality") ?? string.Empty,
+            TidalMediaTags = ReadPayloadStringList(payload, "TidalMediaTags", "tidalMediaTags"),
+            TidalAudioModes = ReadPayloadStringList(payload, "TidalAudioModes", "tidalAudioModes"),
             AmazonId = EngineLinkParser.NormalizeAmazonTrackId(
                 FirstNonEmpty(item.AmazonTrackId, ReadPayloadStringAny(payload, "AmazonId", "amazonId", "AmazonTrackId", "amazonTrackId"))) ?? string.Empty,
             Isrc = FirstNonEmpty(
@@ -3087,7 +3100,10 @@ public sealed class DownloadIntentService
             ResolvedYouTubeSongDurationMs: intent.TrustPersistedYouTubeSongIdentity ? intent.ResolvedYouTubeSongDurationMs : null,
             TrustPersistedSongIdentity: intent.TrustPersistedYouTubeSongIdentity,
             OriginalYouTubeMusicId: intent.OriginalYouTubeMusicId,
-            OriginalYouTubeMusicUrl: intent.OriginalYouTubeMusicUrl);
+            OriginalYouTubeMusicUrl: intent.OriginalYouTubeMusicUrl,
+            TidalAudioQuality: string.IsNullOrWhiteSpace(intent.TidalAudioQuality) ? null : intent.TidalAudioQuality,
+            TidalMediaTags: intent.TidalMediaTags,
+            TidalAudioModes: intent.TidalAudioModes);
 
     private static string? ResolveSourceUrlFromIdentityResolution(
         TrackIdentityResolution resolution,
@@ -3316,20 +3332,60 @@ public sealed class DownloadIntentService
             intent.DurationMs = resolution.DurationMs.Value;
         }
 
-        intent.SpotifyId = FirstNonEmpty(intent.SpotifyId, resolution.SpotifyId) ?? string.Empty;
-        intent.DeezerId = FirstNonEmpty(NormalizeDeezerTrackId(intent.DeezerId), NormalizeDeezerTrackId(resolution.DeezerId)) ?? string.Empty;
+        // An accepted matrix candidate is authoritative for audio dispatch: it outranks
+        // any conflicting ID already populated on the intent (for example a watchlist
+        // candidate ID when a stored matrix result is applied at transfer). Without an
+        // accepted candidate for the platform, the existing intent/source identity
+        // stands exactly as before.
+        string? AcceptedResolutionId(string platform, string? resolutionId, Func<string?, string?> normalize)
+        {
+            var normalizedResolutionId = normalize(resolutionId);
+            if (string.IsNullOrWhiteSpace(normalizedResolutionId))
+            {
+                return null;
+            }
+
+            return resolution.Candidates.Any(candidate => candidate.Accepted
+                && string.Equals(candidate.Platform, platform, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(normalize(candidate.Id), normalizedResolutionId, StringComparison.OrdinalIgnoreCase))
+                ? normalizedResolutionId
+                : null;
+        }
+
+        string PickPlatformId(string platform, string? existing, string? resolutionId, Func<string?, string?> normalize)
+            => AcceptedResolutionId(platform, resolutionId, normalize)
+               ?? FirstNonEmpty(normalize(existing), normalize(resolutionId))
+               ?? string.Empty;
+
+        static string? TrimmedId(string? value) => string.IsNullOrWhiteSpace(value) ? null : value.Trim();
+
+        intent.SpotifyId = PickPlatformId(SpotifyPlatform, intent.SpotifyId, resolution.SpotifyId, TrimmedId);
+        intent.DeezerId = PickPlatformId(DeezerPlatform, intent.DeezerId, resolution.DeezerId, NormalizeDeezerTrackId);
         intent.DeezerAlbumId = FirstNonEmpty(intent.DeezerAlbumId, resolution.DeezerAlbumId) ?? string.Empty;
-        intent.AppleId = FirstNonEmpty(intent.AppleId, resolution.AppleId) ?? string.Empty;
+        intent.AppleId = PickPlatformId(ApplePlatform, intent.AppleId, resolution.AppleId, TrimmedId);
         intent.AppleAlbumId = FirstNonEmpty(intent.AppleAlbumId, resolution.AppleAlbumId) ?? string.Empty;
         intent.AppleAlbumName = FirstNonEmpty(intent.AppleAlbumName, resolution.AppleAlbumName) ?? string.Empty;
         intent.AppleArtistName = FirstNonEmpty(intent.AppleArtistName, resolution.AppleArtistName) ?? string.Empty;
         intent.AppleIsrc = FirstNonEmpty(intent.AppleIsrc, resolution.AppleIsrc) ?? string.Empty;
         intent.AppleDurationMs ??= resolution.AppleDurationMs;
-        intent.QobuzId = FirstNonEmpty(intent.QobuzId, resolution.QobuzId) ?? string.Empty;
-        intent.TidalId = FirstNonEmpty(intent.TidalId, resolution.TidalId) ?? string.Empty;
-        intent.AmazonId = EngineLinkParser.NormalizeAmazonTrackId(intent.AmazonId)
-            ?? EngineLinkParser.NormalizeAmazonTrackId(resolution.AmazonId)
+        intent.QobuzId = PickPlatformId(QobuzPlatform, intent.QobuzId, resolution.QobuzId, TrimmedId);
+        var acceptedTidalId = AcceptedResolutionId(TidalPlatform, resolution.TidalId, TrimmedId);
+        intent.TidalId = acceptedTidalId
+            ?? FirstNonEmpty(TrimmedId(intent.TidalId), TrimmedId(resolution.TidalId))
             ?? string.Empty;
+        if (acceptedTidalId is not null)
+        {
+            // The accepted Tidal identity carries its established quality facts with
+            // it; a conflicting pre-existing ID's facts must not survive the switch.
+            intent.TidalAudioQuality = resolution.TidalAudioQuality ?? string.Empty;
+            intent.TidalMediaTags = resolution.TidalMediaTags is { } tidalTags
+                ? new List<string>(tidalTags)
+                : new List<string>();
+            intent.TidalAudioModes = resolution.TidalAudioModes is { } tidalModes
+                ? new List<string>(tidalModes)
+                : new List<string>();
+        }
+        intent.AmazonId = PickPlatformId(AmazonPlatform, intent.AmazonId, resolution.AmazonId, EngineLinkParser.NormalizeAmazonTrackId);
 
         // The matrix YouTube identity is the validated SONG; the exact video the reader selected
         // is retained separately as provenance and never changes because of a search result.
@@ -3669,13 +3725,14 @@ public sealed class DownloadIntentService
     private static string? ResolveSourceUrlFromIntentIdentity(DownloadIntent intent, string engine)
     {
         var normalizedEngine = NormalizeEngineName(engine);
-        if (!string.IsNullOrWhiteSpace(intent.SourceUrl)
-            && IsServiceUrlMatch(intent.SourceUrl, normalizedEngine))
-        {
-            return intent.SourceUrl;
-        }
+        var sourceUrl = intent.SourceUrl;
+        var sourceMatches = !string.IsNullOrWhiteSpace(sourceUrl)
+            && IsServiceUrlMatch(sourceUrl, normalizedEngine);
 
-        return normalizedEngine switch
+        // A saved (matrix) identity outranks the source URL for audio dispatch. The
+        // verbatim source URL is kept only when the two identities agree, so episode
+        // URLs and locale-specific links are not rebuilt unnecessarily.
+        var savedUrl = normalizedEngine switch
         {
             DeezerPlatform => string.IsNullOrWhiteSpace(NormalizeDeezerTrackId(intent.DeezerId))
                 ? null
@@ -3692,19 +3749,111 @@ public sealed class DownloadIntentService
             AmazonPlatform => string.IsNullOrWhiteSpace(EngineLinkParser.NormalizeAmazonTrackId(intent.AmazonId))
                 ? null
                 : $"https://music.amazon.com/tracks/{EngineLinkParser.NormalizeAmazonTrackId(intent.AmazonId)}",
-            ApplePlatform => !string.IsNullOrWhiteSpace(intent.SourceUrl) && IsServiceUrlMatch(intent.SourceUrl, ApplePlatform)
-                ? intent.SourceUrl
-                : null,
+            ApplePlatform => string.IsNullOrWhiteSpace(intent.AppleId)
+                ? null
+                : $"https://music.apple.com/us/song/{Uri.EscapeDataString(intent.AppleId.Trim())}?i={Uri.EscapeDataString(intent.AppleId.Trim())}",
 
             // SoundCloud's permalink is used verbatim rather than rebuilt from the id, because the path
             // carries the uploader and track slugs and cannot be reconstructed from the numeric id.
             SoundCloudPlatform => SoundCloudHydrationParser.IsSoundCloudTrackUrl(intent.SoundCloudUrl)
                 ? intent.SoundCloudUrl
-                : SoundCloudHydrationParser.IsSoundCloudTrackUrl(intent.SourceUrl)
-                    ? intent.SourceUrl
-                    : null,
+                : null,
             _ => null
         };
+
+        if (savedUrl is null)
+        {
+            return sourceMatches ? sourceUrl : null;
+        }
+
+        if (!sourceMatches)
+        {
+            return savedUrl;
+        }
+
+        return IntentSavedAndSourceIdsAgree(intent, normalizedEngine, sourceUrl!)
+            ? sourceUrl
+            : savedUrl;
+    }
+
+    /// <summary>
+    /// Whether the saved identity on the intent and the identity embedded in a
+    /// same-engine source URL describe the same catalog track. Used only to decide
+    /// whether the verbatim source URL may be kept over the rebuilt saved-ID URL.
+    /// </summary>
+    private static bool IntentSavedAndSourceIdsAgree(DownloadIntent intent, string normalizedEngine, string sourceUrl)
+    {
+        return normalizedEngine switch
+        {
+            DeezerPlatform => string.Equals(
+                NormalizeDeezerTrackId(intent.DeezerId),
+                EngineLinkParser.TryExtractDeezerTrackId(sourceUrl),
+                StringComparison.OrdinalIgnoreCase),
+            SpotifyPlatform => string.Equals(
+                intent.SpotifyId,
+                TryExtractSpotifyId(sourceUrl),
+                StringComparison.OrdinalIgnoreCase),
+            QobuzPlatform => string.Equals(
+                EngineLinkParser.NormalizeNumericTrackId(intent.QobuzId),
+                TryExtractQobuzTrackId(sourceUrl)?.ToString(CultureInfo.InvariantCulture),
+                StringComparison.OrdinalIgnoreCase),
+            TidalPlatform => string.Equals(
+                EngineLinkParser.NormalizeNumericTrackId(intent.TidalId),
+                TryExtractTidalTrackId(sourceUrl),
+                StringComparison.OrdinalIgnoreCase),
+            AmazonPlatform => string.Equals(
+                EngineLinkParser.NormalizeAmazonTrackId(intent.AmazonId),
+                EngineLinkParser.TryExtractAmazonTrackId(sourceUrl, RegexTimeout),
+                StringComparison.OrdinalIgnoreCase),
+            ApplePlatform => string.Equals(
+                intent.AppleId,
+                AppleIdParser.TryExtractFromUrl(sourceUrl),
+                StringComparison.OrdinalIgnoreCase),
+            SoundCloudPlatform => string.Equals(
+                intent.SoundCloudUrl?.Trim(),
+                sourceUrl.Trim(),
+                StringComparison.OrdinalIgnoreCase),
+            _ => false
+        };
+    }
+
+    /// <summary>
+    /// Whether the intent already carries a saved (matrix) ID for this engine. Such a
+    /// step must not wait for cross-platform matrix completion before audio dispatch.
+    /// </summary>
+    private static bool HasSavedIntentId(DownloadIntent intent, string engine)
+    {
+        if (string.Equals(engine, SpotifyPlatform, StringComparison.OrdinalIgnoreCase))
+        {
+            return !string.IsNullOrWhiteSpace(intent.SpotifyId);
+        }
+
+        if (string.Equals(engine, DeezerPlatform, StringComparison.OrdinalIgnoreCase))
+        {
+            return !string.IsNullOrWhiteSpace(NormalizeDeezerTrackId(intent.DeezerId));
+        }
+
+        if (string.Equals(engine, ApplePlatform, StringComparison.OrdinalIgnoreCase))
+        {
+            return !string.IsNullOrWhiteSpace(intent.AppleId);
+        }
+
+        if (string.Equals(engine, QobuzPlatform, StringComparison.OrdinalIgnoreCase))
+        {
+            return !string.IsNullOrWhiteSpace(EngineLinkParser.NormalizeNumericTrackId(intent.QobuzId));
+        }
+
+        if (string.Equals(engine, TidalPlatform, StringComparison.OrdinalIgnoreCase))
+        {
+            return !string.IsNullOrWhiteSpace(EngineLinkParser.NormalizeNumericTrackId(intent.TidalId));
+        }
+
+        if (string.Equals(engine, AmazonPlatform, StringComparison.OrdinalIgnoreCase))
+        {
+            return !string.IsNullOrWhiteSpace(EngineLinkParser.NormalizeAmazonTrackId(intent.AmazonId));
+        }
+
+        return false;
     }
 
     private async Task<PlatformLinkResult?> ResolveInitialAvailabilityAsync(
@@ -8143,6 +8292,13 @@ public sealed class DownloadIntentService
         payload.AppleDurationMs = intent.AppleDurationMs;
         payload.QobuzId = FirstNonEmpty(intent.QobuzId, TryExtractQobuzTrackId(context.SourceUrl)?.ToString(CultureInfo.InvariantCulture)) ?? string.Empty;
         payload.TidalId = FirstNonEmpty(intent.TidalId, TryExtractTidalTrackId(context.SourceUrl)) ?? string.Empty;
+        payload.TidalAudioQuality = intent.TidalAudioQuality ?? string.Empty;
+        payload.TidalMediaTags = intent.TidalMediaTags is { Count: > 0 }
+            ? new List<string>(intent.TidalMediaTags)
+            : new List<string>();
+        payload.TidalAudioModes = intent.TidalAudioModes is { Count: > 0 }
+            ? new List<string>(intent.TidalAudioModes)
+            : new List<string>();
         payload.AmazonId = EngineLinkParser.NormalizeAmazonTrackId(intent.AmazonId)
             ?? EngineLinkParser.TryExtractAmazonTrackId(context.SourceUrl, RegexTimeout)
             ?? string.Empty;

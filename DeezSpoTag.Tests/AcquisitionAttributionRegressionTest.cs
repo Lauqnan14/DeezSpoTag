@@ -169,6 +169,14 @@ public sealed class AcquisitionAttributionRegressionTest
             // The exception comes from the production Amazon acquisition path under a
             // controlled HTTP response: generic 404, no provider absence contract.
             var sessions = new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance);
+            // Production entry points register the scope first; the seeded session must
+            // carry the same fingerprint the downloader's client will present.
+            await sessions.RegisterScopeAsync(new ZarzSessionClientOptions(
+                "amazon", "Amazon", "amzn@2.3.12", "https://api.zarz.moe/v2", "/dl/amazeamazeamaze", "amazeamazeamaze",
+                ZarzSignedSessionContract.BuildBootstrapQuery,
+                ZarzSignedSessionContract.ResolveVerificationUrl,
+                ZarzSignedSessionContract.ExchangeGrantAsync,
+                ZarzSignedSessionContract.RefreshPath), CancellationToken.None);
             await sessions.EnsureSessionAsync("amazon", (_, _) => Task.FromResult(
                 new ZarzSessionBootstrapResult(
                     new ZarzSignedSession
@@ -268,6 +276,14 @@ public sealed class AcquisitionAttributionRegressionTest
             }
             var audio = await System.IO.File.ReadAllBytesAsync(fixture);
             var sessions = new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance);
+            // Production entry points register the scope first; the seeded session must
+            // carry the same fingerprint the downloader's client will present.
+            await sessions.RegisterScopeAsync(new ZarzSessionClientOptions(
+                "amazon", "Amazon", "amzn@2.3.12", "https://api.zarz.moe/v2", "/dl/amazeamazeamaze", "amazeamazeamaze",
+                ZarzSignedSessionContract.BuildBootstrapQuery,
+                ZarzSignedSessionContract.ResolveVerificationUrl,
+                ZarzSignedSessionContract.ExchangeGrantAsync,
+                ZarzSignedSessionContract.RefreshPath), CancellationToken.None);
             await sessions.EnsureSessionAsync("amazon", (_, _) => Task.FromResult(
                 new ZarzSessionBootstrapResult(
                     new ZarzSignedSession
@@ -281,9 +297,12 @@ public sealed class AcquisitionAttributionRegressionTest
                 NullLogger<AmazonDownloadService>.Instance, new Registry(), sessions, new CanonicalResolver());
             typeof(AmazonDownloadService).GetField("_client", BindingFlags.Instance | BindingFlags.NonPublic)!
                 .SetValue(downloader, client);
+            // URL-only provenance: no saved ID on the request, so validated canonical
+            // recovery remains available. Saved-ID requests never take this path.
             var request = new AmazonDownloadRequest
             {
-                AmazonId = "B000000001", TrackName = "Song", ArtistName = "Artist", AlbumName = "Album",
+                AmazonId = string.Empty, ServiceUrl = "https://music.amazon.com/tracks/B000000001",
+                TrackName = "Song", ArtistName = "Artist", AlbumName = "Album",
                 DurationSeconds = 1, Quality = "HD_FLAC",
                 OutputDir = System.IO.Path.Join(root, "downloads"), FilenameFormat = "{artist} - {title}"
             };

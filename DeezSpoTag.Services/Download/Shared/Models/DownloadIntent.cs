@@ -16,6 +16,22 @@ public sealed class DownloadIntent : MusicKeyAudioFeaturesBase
     public string DeezerId { get; set; } = "";
     public string QobuzId { get; set; } = "";
     public string TidalId { get; set; } = "";
+
+    /// <summary>
+    /// Tidal quality facts saved with the matrix Tidal identity, when established.
+    /// Set only server-side from an accepted matrix result or a trusted queue
+    /// reconstruction; never binder-populated from a browser request.
+    /// </summary>
+    [JsonIgnore]
+    public string TidalAudioQuality { get; set; } = "";
+
+    /// <summary>Media tags saved with the matrix Tidal identity, when established. Server-side only.</summary>
+    [JsonIgnore]
+    public List<string> TidalMediaTags { get; set; } = new();
+
+    /// <summary>Audio modes saved with the matrix Tidal identity, when established. Server-side only.</summary>
+    [JsonIgnore]
+    public List<string> TidalAudioModes { get; set; } = new();
     public string AmazonId { get; set; } = "";
 
     /// <summary>

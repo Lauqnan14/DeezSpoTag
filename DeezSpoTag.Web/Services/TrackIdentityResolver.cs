@@ -57,11 +57,18 @@ public sealed class TrackIdentityResolver : ITrackIdentityResolver
     // resolve timeout before the step with a known identity can run. A conclusive negative
     // is recording-specific and is never cached here; only thrown/timeout failures are, and
     // the cached evidence is replayed so later attempts classify the skip identically.
-    private static readonly TimeSpan QobuzOperationalFailureCooldown = TimeSpan.FromMinutes(5);
+    //
+    // The cooldown escalates with consecutive failures (15 → 60 → 240 minutes): a fixed short
+    // window re-fired the same doomed search every five minutes for days, which is how the
+    // egress IP's reputation burned down to a hard block. A success resets the streak.
+    // The escalation ladder below defines the delay; the field is kept only for the
+    // reset-on-success semantics and no longer read as a fixed window.
+    private static readonly TimeSpan QobuzOperationalFailureCooldown = TimeSpan.FromMinutes(15);
     private readonly object _qobuzOperationalFailureGate = new();
     private DateTimeOffset _qobuzOperationalFailureUntilUtc;
     private string? _qobuzOperationalFailureReason;
     private IReadOnlyList<LookupRouteEvidence>? _qobuzOperationalFailureEvidence;
+    private int _qobuzOperationalFailureStreak;
 
     private readonly ISpotifyIdResolver _spotifyIdResolver;
     private readonly SpotifyMetadataService _spotifyMetadataService;
@@ -1624,13 +1631,31 @@ public sealed class TrackIdentityResolver : ITrackIdentityResolver
         double Score,
         string? CoverUrl = null);
 
+    /// <summary>
+    /// Escalating backoff for consecutive operational Qobuz failures: 15, 60, then 240 minutes.
+    /// Extracted as a pure policy so regression tests can pin the ladder without a resolver.
+    /// </summary>
+    internal static TimeSpan QobuzOperationalBackoffDelay(int consecutiveFailureCount)
+    {
+        var streak = Math.Max(1, consecutiveFailureCount);
+        var minutes = streak switch
+        {
+            1 => 15,
+            2 => 60,
+            _ => 240
+        };
+        return TimeSpan.FromMinutes(minutes);
+    }
+
     private void RecordQobuzOperationalFailure(
         string reason,
         IReadOnlyList<LookupRouteEvidence>? evidence)
     {
         lock (_qobuzOperationalFailureGate)
         {
-            _qobuzOperationalFailureUntilUtc = DateTimeOffset.UtcNow.Add(QobuzOperationalFailureCooldown);
+            _qobuzOperationalFailureStreak++;
+            _qobuzOperationalFailureUntilUtc = DateTimeOffset.UtcNow.Add(
+                QobuzOperationalBackoffDelay(_qobuzOperationalFailureStreak));
             _qobuzOperationalFailureReason = reason;
             _qobuzOperationalFailureEvidence = evidence is { Count: > 0 } ? evidence.ToList() : null;
         }
@@ -1754,6 +1779,18 @@ public sealed class TrackIdentityResolver : ITrackIdentityResolver
 
         state.QobuzId = resolved.Track.Id.ToString(CultureInfo.InvariantCulture);
         state.QobuzUrl = BuildQobuzUrl(state.QobuzId);
+        // A real answer means the route recovered: clear the operational backoff so the next
+        // outage starts a fresh escalation instead of inheriting the old streak.
+        lock (_qobuzOperationalFailureGate)
+        {
+            if (_qobuzOperationalFailureUntilUtc != default)
+            {
+                _qobuzOperationalFailureUntilUtc = default;
+                _qobuzOperationalFailureReason = null;
+                _qobuzOperationalFailureEvidence = null;
+                _qobuzOperationalFailureStreak = 0;
+            }
+        }
         state.Isrc ??= resolved.Track.ISRC;
         state.Title ??= resolved.Track.Title;
         state.Album ??= resolved.Track.Album?.Title;
@@ -1835,6 +1872,27 @@ public sealed class TrackIdentityResolver : ITrackIdentityResolver
         }
         state.TidalUrl = tidalUrl;
         state.TidalId = EngineLinkParser.TryExtractTidalTrackId(tidalUrl);
+
+        // Capture the accepted track's quality tier with its identity, through the
+        // same cached native details call download-time validation uses. Best effort:
+        // a facts failure never rejects the accepted identity.
+        if (long.TryParse(state.TidalId, out var acceptedTidalId) && acceptedTidalId > 0)
+        {
+            try
+            {
+                var facts = await _tidalDownloadService.GetQualityFactsByIdAsync(acceptedTidalId, cancellationToken);
+                if (facts is not null)
+                {
+                    state.TidalAudioQuality = facts.AudioQuality;
+                    state.TidalMediaTags = facts.MediaTags.ToList();
+                    state.TidalAudioModes = facts.AudioModes.ToList();
+                }
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                _logger.LogDebug(ex, "Central identity resolver could not capture Tidal quality facts for {TrackId}.", acceptedTidalId);
+            }
+        }
         candidates.Add(Accepted(Tidal, state.TidalId, state.TidalUrl, "tidal-native", coverUrl: coverUrl,
             lookupStatus: tidalLookupStatus, lookupEvidence: tidalLookupEvidence));
     }
@@ -2133,6 +2191,9 @@ public sealed class TrackIdentityResolver : ITrackIdentityResolver
         public string? QobuzUrl { get; set; }
         public string? TidalId { get; set; }
         public string? TidalUrl { get; set; }
+        public string? TidalAudioQuality { get; set; }
+        public List<string>? TidalMediaTags { get; set; }
+        public List<string>? TidalAudioModes { get; set; }
         public string? AmazonId { get; set; }
         public string? AmazonUrl { get; set; }
         public string? PreferredReleaseType { get; set; }
@@ -2169,6 +2230,9 @@ public sealed class TrackIdentityResolver : ITrackIdentityResolver
                 QobuzUrl = BuildQobuzUrl(request.QobuzId),
                 TidalId = EmptyToNull(request.TidalId),
                 TidalUrl = string.IsNullOrWhiteSpace(request.TidalId) ? null : $"https://tidal.com/browse/track/{request.TidalId.Trim()}",
+                TidalAudioQuality = EmptyToNull(request.TidalAudioQuality),
+                TidalMediaTags = request.TidalMediaTags is { Count: > 0 } ? new List<string>(request.TidalMediaTags) : null,
+                TidalAudioModes = request.TidalAudioModes is { Count: > 0 } ? new List<string>(request.TidalAudioModes) : null,
                 AmazonId = EngineLinkParser.NormalizeAmazonTrackId(request.AmazonId),
                 AmazonUrl = string.IsNullOrWhiteSpace(request.AmazonId) ? null : $"https://music.amazon.com/tracks/{request.AmazonId.Trim()}",
                 PreferredReleaseType = request.PreferredReleaseType?.Trim().ToLowerInvariant(),
@@ -2223,6 +2287,9 @@ public sealed class TrackIdentityResolver : ITrackIdentityResolver
                 QobuzUrl = QobuzUrl,
                 TidalId = TidalId,
                 TidalUrl = TidalUrl,
+                TidalAudioQuality = TidalAudioQuality,
+                TidalMediaTags = TidalMediaTags is null ? null : new List<string>(TidalMediaTags),
+                TidalAudioModes = TidalAudioModes is null ? null : new List<string>(TidalAudioModes),
                 AmazonId = AmazonId,
                 AmazonUrl = AmazonUrl,
                 PreferredReleaseType = PreferredReleaseType,
@@ -2260,6 +2327,15 @@ public sealed class TrackIdentityResolver : ITrackIdentityResolver
             QobuzUrl ??= candidate.QobuzUrl;
             TidalId ??= candidate.TidalId;
             TidalUrl ??= candidate.TidalUrl;
+            TidalAudioQuality ??= candidate.TidalAudioQuality;
+            if (TidalMediaTags is null && candidate.TidalMediaTags is not null)
+            {
+                TidalMediaTags = new List<string>(candidate.TidalMediaTags);
+            }
+            if (TidalAudioModes is null && candidate.TidalAudioModes is not null)
+            {
+                TidalAudioModes = new List<string>(candidate.TidalAudioModes);
+            }
             AmazonId ??= candidate.AmazonId;
             AmazonUrl ??= candidate.AmazonUrl;
             // A YouTube origin never adopts a clone's video identity: the exact source video
@@ -2307,7 +2383,10 @@ public sealed class TrackIdentityResolver : ITrackIdentityResolver
                 OriginalYouTubeMusicUrl,
                 DeezerAlbumId,
                 DeezerAlbumTitle,
-                DeezerAlbumCoverUrl);
+                DeezerAlbumCoverUrl,
+                TidalAudioQuality,
+                TidalMediaTags,
+                TidalAudioModes);
 
         private static string? EmptyToNull(string? value)
             => string.IsNullOrWhiteSpace(value) ? null : value.Trim();

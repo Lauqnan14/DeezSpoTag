@@ -38,7 +38,15 @@ public sealed record EngineFallbackSearchRequest(
     ///     Optional and trailing so every existing caller keeps compiling. A step that arrives with an exact
     ///     SoundCloud URL reuses it rather than searching for a different track.
     /// </remarks>
-    string? SoundCloudUrl = null);
+    string? SoundCloudUrl = null,
+    /// <summary>
+    ///     Quality facts saved with the matrix Tidal identity, when established. A stereo
+    ///     Tidal step whose requested quality these facts cannot satisfy is answered
+    ///     quality-unavailable without dispatching or searching again.
+    /// </summary>
+    string? TidalAudioQuality = null,
+    IReadOnlyList<string>? TidalMediaTags = null,
+    IReadOnlyList<string>? TidalAudioModes = null);
 
 /// <summary>
 /// What a fallback-step lookup actually established. A resolved URL is an identity that
@@ -256,11 +264,15 @@ public sealed class EngineFallbackSearchService
     {
         if (!IsAtmosRequest(request)
             && !string.IsNullOrWhiteSpace(request.SourceUrl)
-            && IsServiceUrlMatch(request.SourceUrl, request.Engine))
+            && IsServiceUrlMatch(request.SourceUrl, request.Engine)
+            && !HasSavedIdentityForEngine(request))
         {
             // Tidal still quality-checks and, if this ID is Atmos-only, looks up the
             // stereo counterpart when the Tidal engine actually downloads. Fallback
             // must not drop a known Tidal URL as "unresolved" during the 8s resolve window.
+            // A saved matrix identity for this engine outranks the source URL: when one
+            // is present the walk falls through to the engine step below, which builds
+            // its URL from the saved ID (Tidal quality-checks that saved ID there).
             return new EngineFallbackSearchResult(request.SourceUrl, "same-engine-url");
         }
 
@@ -307,6 +319,47 @@ public sealed class EngineFallbackSearchService
 
         var tidalResolution = await ResolveTidalStepAsync(request, cancellationToken);
         return tidalResolution ?? new EngineFallbackSearchResult(null, "unresolved");
+    }
+
+    /// <summary>
+    /// Whether this request already carries a saved (matrix) identity for its engine.
+    /// Such an identity is authoritative for audio dispatch: the same-engine source URL
+    /// shortcut in <see cref="ResolveAsync"/> and every catalog-search branch must yield
+    /// to the engine step that builds its URL from the saved ID.
+    /// </summary>
+    private static bool HasSavedIdentityForEngine(EngineFallbackSearchRequest request)
+    {
+        if (string.Equals(request.Engine, DeezerEngine, StringComparison.OrdinalIgnoreCase))
+        {
+            return !string.IsNullOrWhiteSpace(NormalizeDeezerTrackId(request.DeezerId));
+        }
+
+        if (string.Equals(request.Engine, QobuzEngine, StringComparison.OrdinalIgnoreCase))
+        {
+            return !string.IsNullOrWhiteSpace(EngineLinkParser.NormalizeNumericTrackId(request.QobuzId));
+        }
+
+        if (string.Equals(request.Engine, AmazonEngine, StringComparison.OrdinalIgnoreCase))
+        {
+            return !string.IsNullOrWhiteSpace(EngineLinkParser.NormalizeAmazonTrackId(request.AmazonId));
+        }
+
+        if (string.Equals(request.Engine, TidalEngine, StringComparison.OrdinalIgnoreCase))
+        {
+            return !string.IsNullOrWhiteSpace(EngineLinkParser.NormalizeNumericTrackId(request.TidalId));
+        }
+
+        if (string.Equals(request.Engine, AppleEngine, StringComparison.OrdinalIgnoreCase))
+        {
+            return !string.IsNullOrWhiteSpace(request.AppleId);
+        }
+
+        if (string.Equals(request.Engine, SoundCloudEngine, StringComparison.OrdinalIgnoreCase))
+        {
+            return SoundCloudHydrationParser.IsSoundCloudTrackUrl(request.SoundCloudUrl);
+        }
+
+        return false;
     }
 
     private async Task<EngineFallbackSearchResult?> ResolveDeezerStepAsync(
@@ -479,6 +532,24 @@ public sealed class EngineFallbackSearchService
             || (string.IsNullOrWhiteSpace(request.TidalId) && !request.FallbackSearchEnabled))
         {
             return null;
+        }
+
+        // Matrix-captured quality facts answer an impossible stereo quality request
+        // for the saved identity immediately: no dispatch, no catalog search, and no
+        // other track is substituted. Atmos steps keep their variant resolution.
+        if (!IsAtmosRequest(request) && !string.IsNullOrWhiteSpace(request.TidalId))
+        {
+            var facts = new TidalTrackQualityFacts(
+                request.TidalAudioQuality ?? string.Empty,
+                request.TidalMediaTags ?? [],
+                request.TidalAudioModes ?? []);
+            if (TidalDownloadService.HasKnownQualityFacts(facts)
+                && !TidalDownloadService.QualityFactsCanSatisfy(facts, request.Quality))
+            {
+                return EngineFallbackSearchResult.CompletedLookupWithoutRequestedQuality(
+                    "tidal-metadata-search",
+                    "The saved Tidal identity's established quality cannot satisfy the requested quality.");
+            }
         }
 
         return await ResolveTidalUrlAsync(request, cancellationToken);
@@ -807,6 +878,15 @@ public sealed class EngineFallbackSearchService
 
         if (string.IsNullOrWhiteSpace(appleId))
         {
+            // Matrix-only identity lookup: with the switch off, an Apple step without a saved
+            // Apple ID stays unanswered without touching Apple's catalog — the same contract
+            // the Qobuz/Deezer/Amazon/Tidal steps already honor for their catalog searches.
+            // A saved Apple ID above is a zero-lookup identity reuse and stays available.
+            if (!request.FallbackSearchEnabled)
+            {
+                return AppleFallbackResolution.NotAttempted;
+            }
+
             var isrcOutcome = await ResolveAppleIdAcrossCandidatesAsync(
                 storefront,
                 request.Language,

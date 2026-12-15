@@ -1186,7 +1186,7 @@ public sealed class TidalStereoQualitySeparationTest
     [Theory]
     [InlineData(404, true)]
     [InlineData(403, false)]
-    public async Task PersistedTrackLookup_ContinuesMatchingOnlyForMissingTrack(int status, bool succeeds)
+    public async Task PersistedTrackLookup_NeverSearchesForAnotherTrackWhenSavedIdFails(int status, bool isNotFound)
     {
         using var handler = new StaleTrackHandler((HttpStatusCode)status);
         using var client = new HttpClient(handler);
@@ -1197,10 +1197,13 @@ public sealed class TidalStereoQualitySeparationTest
         var task = service.ResolveTrackUrlForQualityAsync(
             new TidalTrackUrlResolutionRequest("157768510", "Song", "Artist", "Album",
                 "USGZ20930467", 178, "LOSSLESS"), CancellationToken.None);
-        if (succeeds)
+        // The supplied ID is the identity authority: a missing saved track answers
+        // "unresolved" for that ID and must never fall through to a metadata search
+        // that returns a different track.
+        if (isNotFound)
         {
-            Assert.Equal("https://listen.tidal.com/track/39565351", await task);
-            Assert.True(handler.Searches > 0);
+            Assert.Null(await task);
+            Assert.Equal(0, handler.Searches);
         }
         else
         {
@@ -1210,17 +1213,134 @@ public sealed class TidalStereoQualitySeparationTest
         }
     }
 
+    [Fact]
+    public async Task PersistedTrackLookup_QualityMismatchDoesNotSearchForAnotherTrack()
+    {
+        using var handler = new QualityMismatchTrackHandler();
+        using var client = new HttpClient(handler);
+        var service = new TidalDownloadService(NullLogger<TidalDownloadService>.Instance,
+            new TidalApiProviderSource(new EmptyTidalPublicProviderRegistry()),
+            new UnauthenticatedTidalAccessTokenProvider(), new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance));
+        typeof(TidalDownloadService).GetField("_client", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(service, client);
+
+        // The saved track validates as this recording but cannot satisfy Hi-Res: the
+        // step stays unresolved for the saved ID instead of searching for another one.
+        // Unique track ID: the by-ID metadata cache is process-wide.
+        var result = await service.ResolveTrackUrlForQualityAsync(
+            new TidalTrackUrlResolutionRequest("157768521", "Song", "Artist", "Album",
+                "USGZ20930467", 178, "HI_RES"), CancellationToken.None);
+
+        Assert.Null(result);
+        Assert.Equal(0, handler.Searches);
+    }
+
+    [Fact]
+    public async Task QualityFacts_CapturedFromSavedTrack_AnswerStereoTiers()
+    {
+        using var handler = new QualityMismatchTrackHandler();
+        using var client = new HttpClient(handler);
+        var service = new TidalDownloadService(NullLogger<TidalDownloadService>.Instance,
+            new TidalApiProviderSource(new EmptyTidalPublicProviderRegistry()),
+            new UnauthenticatedTidalAccessTokenProvider(), new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance));
+        typeof(TidalDownloadService).GetField("_client", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(service, client);
+
+        // Unique track ID: the by-ID metadata cache is process-wide.
+        var facts = await service.GetQualityFactsByIdAsync(157768522, CancellationToken.None);
+
+        Assert.NotNull(facts);
+        Assert.Equal("LOSSLESS", facts!.AudioQuality);
+        Assert.Contains("STEREO", facts.AudioModes);
+        Assert.False(TidalDownloadService.QualityFactsCanSatisfy(facts, "HI_RES"));
+        Assert.True(TidalDownloadService.QualityFactsCanSatisfy(facts, "LOSSLESS"));
+    }
+
+    [Fact]
+    public async Task SavedTidalIdStep_DoesNotSearchCatalogEvenWithFallbackSearchOn()
+    {
+        using var handler = new StaleTrackHandler(HttpStatusCode.NotFound);
+        using var client = new HttpClient(handler);
+        var tidalService = new TidalDownloadService(NullLogger<TidalDownloadService>.Instance,
+            new TidalApiProviderSource(new EmptyTidalPublicProviderRegistry()),
+            new UnauthenticatedTidalAccessTokenProvider(), new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance));
+        typeof(TidalDownloadService).GetField("_client", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(tidalService, client);
+        var search = new EngineFallbackSearchService(null!,
+            NullLogger<EngineFallbackSearchService>.Instance, tidalDownloadService: tidalService);
+        var request = new EngineFallbackSearchRequest(
+            "tidal", "", string.Empty, string.Empty, string.Empty, "157768510", string.Empty,
+            "USGZ20930467", "Song", "Artist", "Album", 178000, string.Empty, "LOSSLESS",
+            "stereo", string.Empty, string.Empty, null, string.Empty, true);
+
+        var result = await search.ResolveAsync(request, CancellationToken.None);
+
+        Assert.Null(result.ResolvedUrl);
+        Assert.Equal(0, handler.Searches);
+    }
+
+    [Fact]
+    public async Task SavedTidalIdWinsOverDifferingSameEngineSourceUrl()
+    {
+        using var handler = new StaleTrackHandler(HttpStatusCode.NotFound);
+        using var client = new HttpClient(handler);
+        var tidalService = new TidalDownloadService(NullLogger<TidalDownloadService>.Instance,
+            new TidalApiProviderSource(new EmptyTidalPublicProviderRegistry()),
+            new UnauthenticatedTidalAccessTokenProvider(), new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance));
+        typeof(TidalDownloadService).GetField("_client", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(tidalService, client);
+        var search = new EngineFallbackSearchService(null!,
+            NullLogger<EngineFallbackSearchService>.Instance, tidalDownloadService: tidalService);
+        var request = new EngineFallbackSearchRequest(
+            "tidal", "https://listen.tidal.com/track/999999999", string.Empty, string.Empty, string.Empty, "157768510", string.Empty,
+            "USGZ20930467", "Song", "Artist", "Album", 178000, string.Empty, "LOSSLESS",
+            "stereo", string.Empty, string.Empty, null, string.Empty, true);
+
+        var result = await search.ResolveAsync(request, CancellationToken.None);
+
+        // The saved ID was quality-checked (and rejected by the controlled 404);
+        // the differing source URL identity was never taken as the step result.
+        Assert.Null(result.ResolvedUrl);
+        Assert.Equal(0, handler.Searches);
+    }
+
     private sealed class StaleTrackHandler(HttpStatusCode status) : HttpMessageHandler
     {
         public int Searches { get; private set; }
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
         {
             token.ThrowIfCancellationRequested();
-            if (request.RequestUri!.AbsolutePath.EndsWith("/tracks/157768510", StringComparison.Ordinal))
+            // Any by-ID track path (trailing numeric segment) gets the configured
+            // status; search paths are counted separately.
+            var path = request.RequestUri!.AbsolutePath;
+            var lastSegment = path.TrimEnd('/').Split('/').Last();
+            if (path.Contains("/tracks/", StringComparison.OrdinalIgnoreCase)
+                && long.TryParse(lastSegment, out _))
                 return Task.FromResult(new HttpResponseMessage(status) { Content = new StringContent("{}") });
             Searches++;
             return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(
                 "{\"items\":[{\"id\":39565351,\"title\":\"Song\",\"isrc\":\"USGZ20930467\",\"duration\":178,\"artist\":{\"name\":\"Artist\"},\"album\":{\"title\":\"Album\"},\"audioQuality\":\"LOSSLESS\",\"audioModes\":[\"STEREO\"]}]}") });
+        }
+    }
+
+    private sealed class QualityMismatchTrackHandler : HttpMessageHandler
+    {
+        public int Searches { get; private set; }
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            var path = request.RequestUri!.AbsolutePath;
+            var lastSegment = path.TrimEnd('/').Split('/').Last();
+            if (path.Contains("/tracks/", StringComparison.OrdinalIgnoreCase)
+                && long.TryParse(lastSegment, out var requestedTrackId))
+            {
+                // The saved recording itself, at CD quality only: valid identity,
+                // insufficient for a Hi-Res request. Any other request is a search
+                // (or album listing) that must never happen for this saved ID. The
+                // requested ID is echoed so tests can use unique IDs and never share
+                // the process-wide track-metadata cache across scenarios.
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(
+                    "{\"id\":" + requestedTrackId + ",\"title\":\"Song\",\"isrc\":\"USGZ20930467\",\"duration\":178,\"artist\":{\"name\":\"Artist\"},\"album\":{\"id\":123,\"title\":\"Album\"},\"audioQuality\":\"LOSSLESS\",\"audioModes\":[\"STEREO\"]}") });
+            }
+            Searches++;
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(
+                "{\"items\":[{\"id\":39565351,\"title\":\"Song\",\"isrc\":\"USGZ20930467\",\"duration\":178,\"artist\":{\"name\":\"Artist\"},\"album\":{\"title\":\"Album\"},\"audioQuality\":\"HIRES_LOSSLESS\",\"audioModes\":[\"STEREO\"]}]}") });
         }
     }
 

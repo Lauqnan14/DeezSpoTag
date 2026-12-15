@@ -93,8 +93,12 @@ public sealed class AmazonMusicMetadataApiGuardrailTest
             var downloader = new DeezSpoTag.Services.Download.Amazon.AmazonDownloadService(
                 NullLogger<DeezSpoTag.Services.Download.Amazon.AmazonDownloadService>.Instance, new AmazonRegistry(), sessions, resolver);
             typeof(DeezSpoTag.Services.Download.Amazon.AmazonDownloadService).GetField("_client", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(downloader, client);
+            // URL-only provenance: no saved ID on the request, so the validated
+            // canonical-ASIN recovery below remains the behavior under test. The
+            // saved-ID case is covered separately (saved ASINs are never replaced).
             var request = new DeezSpoTag.Services.Download.Amazon.AmazonDownloadRequest {
-                AmazonId = "B000000001", TrackName = "Song", ArtistName = "Artist", AlbumName = "Album", DurationSeconds = 1,
+                AmazonId = string.Empty, ServiceUrl = "https://music.amazon.com/tracks/B000000001",
+                TrackName = "Song", ArtistName = "Artist", AlbumName = "Album", DurationSeconds = 1,
                 Quality = "HD_FLAC", OutputDir = Path.Join(root, "downloads"), FilenameFormat = "{artist} - {title}"
             };
             if (interruptFirstRun)

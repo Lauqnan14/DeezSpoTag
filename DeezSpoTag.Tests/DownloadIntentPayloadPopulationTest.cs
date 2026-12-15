@@ -602,6 +602,121 @@ public sealed class DownloadIntentPayloadPopulationTest
     }
 
     [Fact]
+    public void AcceptedMatrixIds_OutrankConflictingIntentIds_AndSurviveQueuePayload()
+    {
+        var request = new DeezSpoTag.Services.Download.Identity.TrackIdentityResolutionRequest(
+            "deezer", "https://www.deezer.com/track/111", "Song", "Artist", "Album", "USAAA1234567", 180000);
+        var resolution = DeezSpoTag.Services.Download.Identity.TrackIdentityResolution.Empty(request) with
+        {
+            DeezerId = "999",
+            TidalId = "888",
+            AmazonId = "B012345678",
+            Candidates =
+            [
+                new DeezSpoTag.Services.Download.Identity.PlatformIdentityCandidate(
+                    "deezer", "999", "https://www.deezer.com/track/999", "stored-matrix", true),
+                new DeezSpoTag.Services.Download.Identity.PlatformIdentityCandidate(
+                    "tidal", "888", "https://tidal.com/browse/track/888", "stored-matrix", true),
+                new DeezSpoTag.Services.Download.Identity.PlatformIdentityCandidate(
+                    "amazon", "B012345678", "https://music.amazon.com/tracks/B012345678", "stored-matrix", true)
+            ]
+        };
+        var intent = new DownloadIntent
+        {
+            SourceService = "deezer", SourceUrl = request.SourceUrl!,
+            DeezerId = "111", TidalId = "222", AmazonId = "B087654321",
+            Title = "Song", Artist = "Artist", DurationMs = 180000
+        };
+
+        typeof(DownloadIntentService).GetMethod("ApplyResolvedIdentity", BindingFlags.Static | BindingFlags.NonPublic)!
+            .Invoke(null, [intent, resolution]);
+
+        Assert.Equal("999", intent.DeezerId);
+        Assert.Equal("888", intent.TidalId);
+        Assert.Equal("B012345678", intent.AmazonId);
+
+        var payload = new DeezerQueueItem();
+        InvokePopulateStandardQueuePayload(payload, intent, 180);
+        Assert.Equal("999", payload.DeezerId);
+        Assert.Equal("888", payload.TidalId);
+        Assert.Equal("B012345678", payload.AmazonId);
+        var json = System.Text.Json.JsonSerializer.Serialize(payload);
+        var reloaded = System.Text.Json.JsonSerializer.Deserialize<DeezerQueueItem>(json)!;
+        Assert.Equal("999", reloaded.DeezerId);
+        Assert.Equal("888", reloaded.TidalId);
+        Assert.Equal("B012345678", reloaded.AmazonId);
+    }
+
+    [Fact]
+    public void AcceptedTidalQualityFacts_SurviveIntentAndQueuePayload()
+    {
+        var request = new DeezSpoTag.Services.Download.Identity.TrackIdentityResolutionRequest(
+            "deezer", "https://www.deezer.com/track/111", "Song", "Artist", "Album", "USAAA1234567", 180000);
+        var resolution = DeezSpoTag.Services.Download.Identity.TrackIdentityResolution.Empty(request) with
+        {
+            TidalId = "888",
+            TidalAudioQuality = "LOSSLESS",
+            TidalMediaTags = ["LOSSLESS"],
+            TidalAudioModes = ["STEREO"],
+            Candidates =
+            [
+                new DeezSpoTag.Services.Download.Identity.PlatformIdentityCandidate(
+                    "tidal", "888", "https://tidal.com/browse/track/888", "stored-matrix", true)
+            ]
+        };
+        var intent = new DownloadIntent
+        {
+            SourceService = "deezer", SourceUrl = request.SourceUrl!,
+            DeezerId = "111", TidalId = "222", Title = "Song", Artist = "Artist", DurationMs = 180000
+        };
+
+        typeof(DownloadIntentService).GetMethod("ApplyResolvedIdentity", BindingFlags.Static | BindingFlags.NonPublic)!
+            .Invoke(null, [intent, resolution]);
+
+        Assert.Equal("888", intent.TidalId);
+        Assert.Equal("LOSSLESS", intent.TidalAudioQuality);
+        Assert.Equal(["LOSSLESS"], intent.TidalMediaTags);
+        Assert.Equal(["STEREO"], intent.TidalAudioModes);
+
+        var payload = new DeezerQueueItem();
+        InvokePopulateStandardQueuePayload(payload, intent, 180);
+        Assert.Equal("LOSSLESS", payload.TidalAudioQuality);
+        Assert.Equal(["LOSSLESS"], payload.TidalMediaTags);
+        Assert.Equal(["STEREO"], payload.TidalAudioModes);
+        var json = System.Text.Json.JsonSerializer.Serialize(payload);
+        var reloaded = System.Text.Json.JsonSerializer.Deserialize<DeezerQueueItem>(json)!;
+        Assert.Equal("LOSSLESS", reloaded.TidalAudioQuality);
+        Assert.Equal(["LOSSLESS"], reloaded.TidalMediaTags);
+        Assert.Equal(["STEREO"], reloaded.TidalAudioModes);
+    }
+
+    [Fact]
+    public void UnacceptedMatrixIds_DoNotOutrankExistingIntentIds()
+    {
+        var request = new DeezSpoTag.Services.Download.Identity.TrackIdentityResolutionRequest(
+            "deezer", "https://www.deezer.com/track/111", "Song", "Artist", "Album", "USAAA1234567", 180000);
+        var resolution = DeezSpoTag.Services.Download.Identity.TrackIdentityResolution.Empty(request) with
+        {
+            DeezerId = "999",
+            Candidates =
+            [
+                new DeezSpoTag.Services.Download.Identity.PlatformIdentityCandidate(
+                    "deezer", "999", "https://www.deezer.com/track/999", "stored-matrix", false, "deezer-unresolved")
+            ]
+        };
+        var intent = new DownloadIntent
+        {
+            SourceService = "deezer", SourceUrl = request.SourceUrl!,
+            DeezerId = "111", Title = "Song", Artist = "Artist", DurationMs = 180000
+        };
+
+        typeof(DownloadIntentService).GetMethod("ApplyResolvedIdentity", BindingFlags.Static | BindingFlags.NonPublic)!
+            .Invoke(null, [intent, resolution]);
+
+        Assert.Equal("111", intent.DeezerId);
+    }
+
+    [Fact]
     public void CreateManualParityQueueIntent_PreservesResolvedMetadata()
     {
         var intent = new DownloadIntent
