@@ -148,6 +148,8 @@ if [[ "$MODE" == "changed" ]]; then
         add_tests_matching '^(QobuzMetadataService|DownloadTagSourceHelper|DownloadTagSourceIdentityGuard)Test$' ;;
       DeezSpoTag.Integrations/Qobuz/QobuzApiModels.cs)
         add_tests_matching '^(QobuzMetadataService|QobuzTrackResolver)Test$' ;;
+      DeezSpoTag.Integrations/Qobuz/QobuzApiConfig.cs)
+        add_tests_matching '^(QobuzMetadataService|QobuzTrackResolver|QobuzRequestSigner)Test$' ;;
       DeezSpoTag.Integrations/Tidal/TidalAuthentication.cs)
         add_tests_matching '^(TidalAccessTokenProvider|TidalSpotifyResolutionGuardrail)Test$' ;;
       DeezSpoTag.Services/Download/DownloadServiceExtensions.cs)
