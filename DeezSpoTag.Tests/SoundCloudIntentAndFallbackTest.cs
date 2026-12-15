@@ -201,7 +201,10 @@ public sealed class SoundCloudIntentAndFallbackTest
         var soundCloud = parameters.Single(parameter => parameter.Name == "SoundCloudUrl");
 
         Assert.True(soundCloud.IsOptional);
-        Assert.Equal(parameters.Length - 1, soundCloud.Position);
+        // Parameters appended after SoundCloudUrl (e.g. the Tidal quality
+        // facts) must also be optional and trailing, so existing positional
+        // constructions keep binding to the same positions.
+        Assert.All(parameters[soundCloud.Position..], parameter => Assert.True(parameter.IsOptional));
     }
 
     [Fact]

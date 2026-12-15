@@ -346,6 +346,10 @@ public sealed class QueueArtworkRetentionTest : IDisposable
             // instead of stubbing so a changed outcome contract breaks this regression.
             vm.runInContext(extract('function isQueueDisplayOutcome(value)'),context);
             vm.runInContext(extract('function syncQueueTaskActionFlags(task)'),context);
+            // Load the real generation parser too: applyQueueRealtimeUpdate
+            // calls it directly, and a sandbox stub assigned after context
+            // creation is not a reliable global for the extracted function.
+            vm.runInContext(extract('function parseQueueProgressGeneration(value)'),context);
             const tasks=[{taskId:'uuid-1',cover:'https://old.test/cover.jpg',status:'queued',progress:0,downloaded:0,failed:0}];
             const noop=()=>{};const falseFn=()=>false;const zeroFn=()=>0;const emptyFn=()=>({});
             Object.assign(context,{
