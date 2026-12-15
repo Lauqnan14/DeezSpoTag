@@ -25,7 +25,15 @@ public sealed class TracklistCoverProxyGuardrailTest
         var source = ReadTracklistView();
 
         Assert.Contains(
-            "src=\"${proxySpotifyCoverUrl(coverImage)}\"",
+            "src=\"${proxySpotifyCoverUrl(effectiveCoverImage)}\"",
+            source,
+            StringComparison.Ordinal);
+        Assert.Contains(
+            "monitoredPlaylistActiveImageUrl = String(status?.imageUrl || '').trim() || null;",
+            source,
+            StringComparison.Ordinal);
+        Assert.Contains(
+            "applyTracklistArtworkSelection(nextImageUrl)",
             source,
             StringComparison.Ordinal);
         Assert.Contains(

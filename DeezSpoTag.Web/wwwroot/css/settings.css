@@ -535,6 +535,19 @@
     color: var(--text-primary);
 }
 
+/* Cards whose text is a linked <label>: stretch the label across the rest
+   of the card (the negative margin reclaims the flex gap, the padding puts
+   the text back where it was) so taps anywhere on the card toggle, instead
+   of only on the small checkbox and the text itself. */
+.checkbox-item > label {
+    flex: 1 1 auto;
+    align-self: stretch;
+    display: flex;
+    align-items: center;
+    margin-left: -10px;
+    padding-left: 10px;
+}
+
 .checkbox-item:hover {
     background: var(--bg-quaternary);
     border-color: var(--border-accent);

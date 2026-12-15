@@ -131,6 +131,19 @@ public sealed class SpotifyPlaylistPagingGuardrailTest
     }
 
     [Fact]
+    public void WatchlistVerification_BypassesCachedSpotifyPages()
+    {
+        var root = ResolveRepoRoot();
+        var metadata = File.ReadAllText(Path.Join(root, "DeezSpoTag.Web", "Services", "SpotifyMetadataService.cs"));
+        var engine = File.ReadAllText(Path.Join(root, "DeezSpoTag.Web", "Services", "WatchlistEngine.cs"));
+
+        Assert.Contains("forceRefresh: true", engine, StringComparison.Ordinal);
+        Assert.Contains("bool forceRefresh = false", metadata, StringComparison.Ordinal);
+        Assert.Contains("!forceRefresh", metadata, StringComparison.Ordinal);
+        Assert.Contains("await FetchPathfinderPlaylistPageCoreAsync(playlistId, offset, limit, cancellationToken)", metadata, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void PlaylistPages_ArePersistedAndInvalidatedBySnapshot()
     {
         var root = ResolveRepoRoot();

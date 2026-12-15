@@ -55,25 +55,21 @@ public sealed class WatchlistQueueAdmissionServiceTest
     }
 
     [Fact]
-    public void BelowQuotaException_UsesOutstandingMissingTableRows_NotFilteredCandidatesOrSnapshotCoverage()
+    public void BelowQuotaException_UsesEligibleRows_NotUnmappedOutstandingRows()
     {
         var queueable = CreateMissingRows(
             ("playlist-a", "one", 1, "One"),
             ("playlist-a", "two", 2, "Two"));
 
-        // Fifty rows still outstanding in the shared table: two currently
-        // queueable candidates cannot authorize a partial batch.
-        Assert.Empty(WatchlistEngine.SelectAdmissionBatch(
-            queueable, 50, WatchlistEngine.ShouldAllowBelowQuotaFromMissingTable(50, 50)));
-        Assert.Empty(WatchlistEngine.SelectAdmissionBatch(
-            queueable, 50, WatchlistEngine.ShouldAllowBelowQuotaFromMissingTable(64, 50)));
+        Assert.False(WatchlistEngine.ShouldAllowBelowQuotaFromEligibleRows(50, 50));
+        Assert.False(WatchlistEngine.ShouldAllowBelowQuotaFromEligibleRows(64, 50));
+        Assert.True(WatchlistEngine.ShouldAllowBelowQuotaFromEligibleRows(41, 50));
+        Assert.True(WatchlistEngine.ShouldAllowBelowQuotaFromEligibleRows(2, 50));
 
-        // The exception applies as soon as the actual outstanding table falls
-        // below fifty; it does not depend on a completed snapshot cycle.
         Assert.Equal(
             ["one", "two"],
             WatchlistEngine.SelectAdmissionBatch(
-                    queueable, 50, WatchlistEngine.ShouldAllowBelowQuotaFromMissingTable(49, 50))
+                    queueable, 50, WatchlistEngine.ShouldAllowBelowQuotaFromEligibleRows(2, 50))
                 .Select(static row => row.TrackSourceId));
     }
 

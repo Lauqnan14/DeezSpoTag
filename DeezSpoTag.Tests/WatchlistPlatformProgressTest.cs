@@ -82,18 +82,99 @@ public sealed class WatchlistPlatformProgressTest
             Platforms: new[] { new WatchlistPlatformProgress("spotify", "Spotify", 2, 2, 2, 0, 0, 0, 0,
                 StartedUtc: DateTimeOffset.UtcNow.AddSeconds(-1), Prepared: 2) }));
         var record = typeof(WatchlistRunCoordinator).GetMethod("RecordPlatformOutcome", flags)!;
-        record.Invoke(coordinator, new object[] { "spotify", true, false, 100000L });
+        record.Invoke(coordinator, new object[] { "spotify", null, true, false, 100000L, false });
         var first = Assert.Single(coordinator.GetRuntimeHealth().Platforms!);
         Assert.Equal(1, first.Completed);
         Assert.Null(first.CompletedUtc);
         Assert.True(first.TotalMs < 10000);
-        record.Invoke(coordinator, new object[] { "spotify", true, true, 100000L });
+        record.Invoke(coordinator, new object[] { "spotify", null, true, true, 100000L, false });
         var final = Assert.Single(coordinator.GetRuntimeHealth().Platforms!);
         Assert.Equal(2, final.Settled);
         Assert.Equal(1, final.Incomplete);
         Assert.NotNull(final.CompletedUtc);
         Assert.Equal(200000, final.ReconciliationMs);
         Assert.True(final.TotalMs < final.ReconciliationMs);
+    }
+
+    [Fact]
+    public void ReconciledExpansionChange_IsCountedAsChangedOnce()
+    {
+        // Regression: heads that can only be classified RequiresExpansion (no usable
+        // change token) reported zero changes even when reconciliation queued tracks
+        // for them, so the cycle summary read "1 changed" while several playlist cards
+        // showed detected changes. The reconciliation outcome must fold those playlists
+        // into Changed exactly once, without double-counting a head already counted.
+        var coordinator = new WatchlistRunCoordinator(
+            new ServiceCollection().AddSingleton<DeezSpoTag.Services.Download.Shared.Models.IDeezSpoTagListener>(
+                new DeezSpoTag.Services.Download.Shared.Models.DeezSpoTagListener()).BuildServiceProvider(),
+            Microsoft.Extensions.Logging.Abstractions.NullLogger<WatchlistRunCoordinator>.Instance);
+        var flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+        typeof(WatchlistRunCoordinator).GetField("_runtimeHealth", flags)!.SetValue(coordinator,
+            new WatchlistRuntimeHealth(true, false, null, null, null, 0,
+                Platforms: new[] { new WatchlistPlatformProgress("spotify", "Spotify", 2, 0, 0, 0, 0, 0, 0) }));
+
+        var recordHeads = typeof(WatchlistRunCoordinator).GetMethod("RecordDiscoveredHeads", flags)!;
+        recordHeads.Invoke(coordinator, new object[]
+        {
+            new[]
+            {
+                new PlaylistHeadDiscovery("spotify", "one", PlaylistHeadChangeState.RequiresExpansion, true, null, null, 10),
+                new PlaylistHeadDiscovery("spotify", "two", PlaylistHeadChangeState.Changed, true, null, null, 10)
+            }
+        });
+        var afterHeads = Assert.Single(coordinator.GetRuntimeHealth().Platforms!);
+        Assert.Equal(1, afterHeads.Changed);
+        Assert.Equal(1, afterHeads.RequiresExpansion);
+
+        var recordOutcome = typeof(WatchlistRunCoordinator).GetMethod("RecordPlatformOutcome", flags)!;
+        // "one" needed expansion; reconciliation found missing tracks: count it as
+        // changed and move it out of RequiresExpansion.
+        recordOutcome.Invoke(coordinator, new object[] { "spotify", "spotify:one", true, false, 100L, true });
+        // "two" was already counted as changed at head time; its outcome must not
+        // count it a second time.
+        recordOutcome.Invoke(coordinator, new object[] { "spotify", "spotify:two", true, false, 100L, false });
+
+        var final = Assert.Single(coordinator.GetRuntimeHealth().Platforms!);
+        Assert.Equal(2, final.Changed);
+        Assert.Equal(0, final.RequiresExpansion);
+        Assert.Equal(2, final.Completed);
+        Assert.Equal(2, final.Settled);
+
+        // The persisted last-cycle change total reads the heads_changed measurement,
+        // so the consumer must feed reconciled discoveries into the same counter.
+        Assert.Contains("Increment(\"heads_changed\")", CoordinatorSource(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void ReconciledChangeDiscovery_RequiresMissingTracksAndAnUncountedHead()
+    {
+        PlaylistReconciliationResult Result(bool success, int missing, bool deferred = false, int selectedForAdmission = 0)
+            => new(success, "ok", 10, MissingTracks: missing, IgnoredTracks: 0, LocalTracks: 10 - missing,
+                QueuedTracks: 0, CompletedTracks: 10 - missing, FailedTracks: 0, SyncResult: null, Deferred: deferred,
+                SelectedForAdmissionTracks: selectedForAdmission);
+
+        Assert.True(WatchlistRunCoordinator.IsReconciledChangeDiscovered(
+            Result(true, 3), PlaylistHeadChangeState.RequiresExpansion));
+        // Later passes reuse the stored selection, so the delta is zero while the
+        // tracks remain selected for admission in the ledger.
+        Assert.True(WatchlistRunCoordinator.IsReconciledChangeDiscovered(
+            Result(true, 0, selectedForAdmission: 3), PlaylistHeadChangeState.RequiresExpansion));
+        Assert.True(WatchlistRunCoordinator.IsReconciledChangeDiscovered(
+            Result(true, 3), null));
+        Assert.True(WatchlistRunCoordinator.IsReconciledChangeDiscovered(
+            Result(true, 3), PlaylistHeadChangeState.Unchanged));
+        Assert.False(WatchlistRunCoordinator.IsReconciledChangeDiscovered(
+            Result(true, 3), PlaylistHeadChangeState.Changed));
+        Assert.False(WatchlistRunCoordinator.IsReconciledChangeDiscovered(
+            Result(true, 3), PlaylistHeadChangeState.New));
+        Assert.False(WatchlistRunCoordinator.IsReconciledChangeDiscovered(
+            Result(true, 0), PlaylistHeadChangeState.RequiresExpansion));
+        Assert.False(WatchlistRunCoordinator.IsReconciledChangeDiscovered(
+            Result(false, 3), PlaylistHeadChangeState.RequiresExpansion));
+        Assert.False(WatchlistRunCoordinator.IsReconciledChangeDiscovered(
+            Result(true, 3, deferred: true), PlaylistHeadChangeState.RequiresExpansion));
+        Assert.False(WatchlistRunCoordinator.IsReconciledChangeDiscovered(
+            null, PlaylistHeadChangeState.RequiresExpansion));
     }
 
     [Fact]

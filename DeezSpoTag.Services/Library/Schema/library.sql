@@ -724,10 +724,31 @@ CREATE TABLE IF NOT EXISTS playlist_watch_missing_track (
     last_error TEXT,
     retry_after_utc TEXT,
     release_identity TEXT,
+    canonical_key TEXT,
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     UNIQUE(source, source_id, track_source_id)
 );
+
+CREATE TABLE IF NOT EXISTS playlist_watch_missing_membership (
+    missing_id INTEGER NOT NULL REFERENCES playlist_watch_missing_track(id) ON DELETE CASCADE,
+    source TEXT NOT NULL,
+    source_id TEXT NOT NULL,
+    track_source_id TEXT NOT NULL,
+    source_position INTEGER,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (missing_id, source, source_id, track_source_id)
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS ux_playlist_watch_missing_membership_member
+    ON playlist_watch_missing_membership (source, source_id, track_source_id);
+
+CREATE INDEX IF NOT EXISTS idx_playlist_watch_missing_membership_missing
+    ON playlist_watch_missing_membership (missing_id);
+
+CREATE INDEX IF NOT EXISTS idx_playlist_watch_missing_track_canonical
+    ON playlist_watch_missing_track (canonical_key);
 
 CREATE INDEX IF NOT EXISTS idx_playlist_watch_missing_track_playlist
     ON playlist_watch_missing_track (source, source_id, status, source_position);

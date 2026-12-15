@@ -922,6 +922,16 @@ public sealed record PlaylistWatchArtworkStateDto(
     string? Revision,
     DateTimeOffset? ArtworkChangedUtc = null);
 
+public sealed record PlaylistWatchArtworkTargetStateDto(
+    string Source,
+    string SourceId,
+    string TargetService,
+    string? AppliedRevision,
+    string Status,
+    string? LastError,
+    DateTimeOffset? LastAttemptUtc,
+    DateTimeOffset UpdatedAt);
+
 public sealed record PlaylistWatchStateDto(
     string Source,
     string SourceId,
@@ -1162,6 +1172,18 @@ public sealed record PlaylistWatchMissingTrackDto(
     DateTimeOffset? RetryAfterUtc = null,
     string? LastError = null,
     string? ReleaseIdentity = null);
+
+/// <summary>
+/// One playlist-side membership of a shared (canonical) missing-track record: the same
+/// recording appearing in a watched playlist (or artist container). The missing row itself
+/// is stored once per recording; memberships carry the per-playlist track id and position.
+/// </summary>
+public sealed record PlaylistWatchMissingMembershipDto(
+    long MissingId,
+    string Source,
+    string SourceId,
+    string TrackSourceId,
+    int? SourcePosition);
 
 public sealed record PlaylistWatchDownloadClaimDto(
     string Source,

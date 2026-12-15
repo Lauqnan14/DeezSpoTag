@@ -1540,6 +1540,66 @@ VALUES ('spotify', 'playlist', 'legacy', 'Legacy', 'playlist', 1, 'queued', '202
         Assert.Equal(56, entry.CreatedAt.Second);
     }
 
+    [Fact]
+    public async Task EnsureSchema_CollapsesLegacyDuplicateMissingRowsIntoSharedRecords()
+    {
+        var schema = new LibraryDbService(_configuration, NullLogger<LibraryDbService>.Instance);
+        await schema.EnsureSchemaAsync();
+        var repository = new LibraryRepository(_configuration, NullLogger<LibraryRepository>.Instance);
+        await repository.AddPlaylistWatchlistAsync(
+            "spotify", "shared-pl-a", new PlaylistWatchlistMetadataInput("Shared A", null, null, 1));
+        await repository.AddPlaylistWatchlistAsync(
+            "deezer", "shared-pl-b", new PlaylistWatchlistMetadataInput("Shared B", null, null, 1));
+
+        // Legacy per-playlist rows (no canonical key, no memberships) for the same
+        // recording: A is missing, B is already queued with its queue uuid.
+        await using (var connection = new SqliteConnection($"Data Source={_dbPath}"))
+        {
+            await connection.OpenAsync();
+            await using var command = connection.CreateCommand();
+            command.CommandText = """
+                UPDATE playlist_watchlist SET sync_priority = 1 WHERE source_id = 'shared-pl-a';
+                UPDATE playlist_watchlist SET sync_priority = 5 WHERE source_id = 'shared-pl-b';
+                INSERT INTO playlist_watch_missing_track
+                    (source, source_id, track_source_id, title, artist, status, queue_uuid,
+                     identity_resolution_json, identity_resolved_at_utc, canonical_key)
+                VALUES
+                    ('spotify', 'shared-pl-a', 'track-x', 'Song', 'Artist', 'missing', NULL,
+                     '{"Isrc":"ISRC-SHARED-1","DeezerId":"111"}', '2026-12-14T10:00:00+00:00', NULL),
+                    ('deezer', 'shared-pl-b', 'track-y', 'Song', 'Artist', 'queued', 'q-shared',
+                     '{"Isrc":"ISRC-SHARED-1","DeezerId":"111"}', '2026-12-14T10:00:00+00:00', NULL),
+                    ('ytmusic', 'shared-pl-c', 'track-x', 'Other', 'Someone', 'missing', NULL, NULL, NULL, NULL);
+                """;
+            await command.ExecuteNonQueryAsync();
+        }
+
+        await schema.EnsureSchemaAsync();
+        await schema.EnsureSchemaAsync();
+
+        await using (var connection = new SqliteConnection($"Data Source={_dbPath}"))
+        {
+            await connection.OpenAsync();
+            async Task<long> ScalarLongAsync(string sql)
+            {
+                await using var command = connection.CreateCommand();
+                command.CommandText = sql;
+                return Convert.ToInt64(await command.ExecuteScalarAsync());
+            }
+
+            Assert.Equal(2, await ScalarLongAsync("SELECT COUNT(*) FROM playlist_watch_missing_track;"));
+            Assert.Equal(3, await ScalarLongAsync("SELECT COUNT(*) FROM playlist_watch_missing_membership;"));
+            Assert.Equal(1, await ScalarLongAsync(
+                "SELECT COUNT(*) FROM playlist_watch_missing_track WHERE canonical_key = 'isrc:ISRCSHARED1' AND status = 'queued' AND queue_uuid = 'q-shared';"));
+        }
+
+        var deezerRows = await repository.GetPlaylistWatchMissingTracksAsync("deezer", "shared-pl-b");
+        var shared = Assert.Single(deezerRows);
+        Assert.Equal("track-y", shared.TrackSourceId);
+        Assert.Equal("queued", shared.Status);
+        Assert.Equal("q-shared", shared.QueueUuid);
+        Assert.Equal(1, await repository.CountDuePlaylistWatchMissingTracksAsync());
+    }
+
     private static async Task<bool> IndexExistsAsync(SqliteConnection connection, string name)
     {
         await using var command = connection.CreateCommand();

@@ -47,17 +47,15 @@ public sealed class MonitoredPlaylistPresentationGuardrailTest
     }
 
     [Fact]
-    public void Incomplete_candidate_cache_is_refreshed_even_when_snapshot_is_unchanged()
+    public void Current_snapshot_is_fetched_even_when_the_marker_matches()
     {
         var source = File.ReadAllText(FindSourceFile(
             "DeezSpoTag.Web",
             "Services",
             "WatchlistEngine.cs"));
 
-        Assert.Contains("PlaylistCandidateContract.IsReusableCache", source, StringComparison.Ordinal);
-        Assert.Contains("existingCandidateCache?.IsComplete == true", source, StringComparison.Ordinal);
-        Assert.Contains("if (cachedCandidatesComplete)", source, StringComparison.Ordinal);
-        Assert.Contains("cached candidates are incomplete. Refreshing candidates.", source, StringComparison.Ordinal);
+        Assert.DoesNotContain("cachedCandidatesComplete", source, StringComparison.Ordinal);
+        Assert.Contains("return Prepared(snapshot, wasExpanded: true);", source, StringComparison.Ordinal);
         Assert.Contains("FetchPlaylistTrackPageAsync(", source, StringComparison.Ordinal);
     }
 
@@ -172,7 +170,7 @@ public sealed class MonitoredPlaylistPresentationGuardrailTest
     }
 
     [Fact]
-    public void Audiomack_uses_strict_snapshot_reuse_in_engine_and_coordinator()
+    public void Audiomack_uses_current_snapshot_fetch_in_engine_and_coordinator()
     {
         var engineSource = File.ReadAllText(FindSourceFile(
             "DeezSpoTag.Web",
@@ -184,7 +182,7 @@ public sealed class MonitoredPlaylistPresentationGuardrailTest
             "PlaylistPlatformSnapshotCoordinator.cs"));
 
         Assert.Contains("AudiomackSource, StringComparison.OrdinalIgnoreCase", engineSource, StringComparison.Ordinal);
-        Assert.Contains("\"audiomack\", StringComparison.OrdinalIgnoreCase", coordinatorSource, StringComparison.Ordinal);
+        Assert.DoesNotContain("SupportsStrictSnapshotReuse", coordinatorSource, StringComparison.Ordinal);
         Assert.Contains("[\"audiomack\"] = 2", coordinatorSource, StringComparison.Ordinal);
     }
 
@@ -366,7 +364,7 @@ public sealed class MonitoredPlaylistPresentationGuardrailTest
                 platforms:[{label:'Spotify',completed:28,totalPlaylists:28,changed:0,new:0,completedUtc:'2026-11-13T20:10:00Z'}],
                 presentation:{missing:13,mappingRetry:88,blocked:4,failed:5}});
             assert.ok(healthCards.includes('Watchlist cycle') && healthCards.includes('Downloads &amp; sync jobs') && healthCards.includes('Sources &amp; targets'), healthCards);
-            assert.ok(healthCards.includes('28/28') && healthCards.includes('no changes') && !healthCards.includes('(6h interval)'), healthCards);
+            assert.ok(healthCards.includes('28/28 · 5 changed') && !healthCards.includes('no changes') && !healthCards.includes('(6h interval)'), healthCards);
             assert.ok(healthCards.includes('Blocked — 1 watchlist downloading') && healthCards.includes('5 due') && healthCards.includes('oldest 2026-11-01T00:00:00Z'), healthCards);
             assert.ok(healthCards.includes('OK · appended 99') && healthCards.includes('13 missing · 88 unmapped · 4 blocked · 5 failed'), healthCards);
             assert.ok(healthCards.includes('13m 00s'), healthCards);
@@ -389,6 +387,72 @@ public sealed class MonitoredPlaylistPresentationGuardrailTest
                     {source:'apple',sourceId:'c',destinationFolderId:null,lastCheckedUtc:'2026-09-22T16:14:24Z'}]});
             assert.ok(fallbackCards.includes('1/2 checked'), fallbackCards);
             assert.ok(fallbackCards.includes('Spotify checked') && !fallbackCards.includes('Apple Music checked'), fallbackCards);
+            """);
+    }
+
+    [Fact]
+    public async System.Threading.Tasks.Task Watchlist_summary_change_counts_match_the_playlist_cards()
+    {
+        // Regression: the Checked/Changes summary reported "no changes" while the
+        // playlist cards on the same page showed detected changes. The summary must
+        // derive its change counts from the same playlist rows (queued within 24h,
+        // artwork changed within 24h) that drive the card messages.
+        await RunMessageHarnessAsync("""
+            const recentChange = new Date(Date.now() - 3600e3).toISOString();
+            const oldChange = new Date(Date.now() - 25*3600e3).toISOString();
+            const syncCards = buildWatchlistRuntimeHealthCards({
+                runtime:{workerState:'waiting',isRunning:false,lastCycleStartedUtc:'2026-11-13T20:00:00Z',lastCycleCompletedUtc:'2026-11-13T20:13:00Z'},
+                scheduler:{cycleStartedUtc:'2026-11-13T20:00:00Z',lastCycleTrackChanges:0,lastCycleArtworkChanges:0},
+                claims:{},targetSyncJobs:{},
+                platforms:[{label:'Spotify',completed:3,totalPlaylists:3,changed:0,new:0,completedUtc:'2026-11-13T20:10:00Z'}],
+                playlists:[
+                    {source:'spotify',sourceId:'a',destinationFolderId:7,queuedTrackCount:5,queuedSinceUtc:recentChange},
+                    {source:'spotify',sourceId:'b',destinationFolderId:7,queuedTrackCount:2,queuedSinceUtc:oldChange},
+                    {source:'boomplay',sourceId:'c',destinationFolderId:7,queuedTrackCount:1,queuedSinceUtc:recentChange,artworkChangedUtc:recentChange},
+                    {source:'spotify',sourceId:'d',destinationFolderId:7,artworkChangedUtc:oldChange}],
+                presentation:{}});
+            assert.ok(syncCards.includes('3/3 · 2 changed'), syncCards);
+            assert.ok(syncCards.includes('2 tracklist') && syncCards.includes('1 artwork'), syncCards);
+            assert.ok(!syncCards.includes('no changes') && !syncCards.includes('None detected'), syncCards);
+            """);
+    }
+
+    [Fact]
+    public async System.Threading.Tasks.Task Watchlist_summary_artwork_only_change_agrees_with_cards_changes_and_fallback()
+    {
+        // Regression: with only an artwork change (nothing queued), Checked read
+        // "no changes" while the playlist card said "Artwork changed" and Changes
+        // said "1 artwork". A playlist counts as changed for Checked when either of
+        // its card messages would show (queued or artwork), and the no-playlist-rows
+        // fallback must agree with the Changes row built from the same counters.
+        await RunMessageHarnessAsync("""
+            const recentChange = new Date(Date.now() - 3600e3).toISOString();
+            const oldChange = new Date(Date.now() - 25*3600e3).toISOString();
+            const artworkOnly = {source:'spotify',sourceId:'a',destinationFolderId:7,artworkChangedUtc:recentChange};
+            assert.ok(renderPlaylistWatchlistStatusMessages(artworkOnly).includes('Artwork changed'));
+            const artworkCards = buildWatchlistRuntimeHealthCards({
+                runtime:{workerState:'waiting',isRunning:false,lastCycleStartedUtc:'2026-11-13T20:00:00Z',lastCycleCompletedUtc:'2026-11-13T20:13:00Z'},
+                scheduler:{cycleStartedUtc:'2026-11-13T20:00:00Z',lastCycleTrackChanges:0,lastCycleArtworkChanges:0},
+                claims:{},targetSyncJobs:{},
+                platforms:[{label:'Spotify',completed:3,totalPlaylists:3,changed:0,new:0,completedUtc:'2026-11-13T20:10:00Z'}],
+                playlists:[
+                    artworkOnly,
+                    {source:'spotify',sourceId:'b',destinationFolderId:7,artworkChangedUtc:oldChange},
+                    {source:'spotify',sourceId:'c',destinationFolderId:7,queuedTrackCount:3,queuedSinceUtc:oldChange}],
+                presentation:{}});
+            assert.ok(artworkCards.includes('3/3 · 1 changed'), artworkCards);
+            assert.ok(artworkCards.includes('1 artwork') && !artworkCards.includes('tracklist'), artworkCards);
+            assert.ok(!artworkCards.includes('no changes') && !artworkCards.includes('None detected'), artworkCards);
+
+            const fallbackArtworkCards = buildWatchlistRuntimeHealthCards({
+                runtime:{workerState:'waiting',isRunning:false,lastCycleStartedUtc:'2026-11-13T20:00:00Z',lastCycleCompletedUtc:'2026-11-13T20:13:00Z'},
+                scheduler:{cycleStartedUtc:'2026-11-13T20:00:00Z',lastCycleTrackChanges:0,lastCycleArtworkChanges:2},
+                claims:{},targetSyncJobs:{},
+                platforms:[{label:'Spotify',completed:2,totalPlaylists:2,changed:0,new:0,completedUtc:'2026-11-13T20:10:00Z'}],
+                presentation:{}});
+            assert.ok(fallbackArtworkCards.includes('2/2 · 2 changed'), fallbackArtworkCards);
+            assert.ok(fallbackArtworkCards.includes('2 artwork'), fallbackArtworkCards);
+            assert.ok(!fallbackArtworkCards.includes('no changes') && !fallbackArtworkCards.includes('None detected'), fallbackArtworkCards);
             """);
     }
 

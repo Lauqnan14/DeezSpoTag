@@ -6,6 +6,7 @@ using System.IO;
 using System.Collections.Generic;
 using DeezSpoTag.Services.Download.Shared;
 using DeezSpoTag.Services.Utils;
+using System.Text.Json;
 
 namespace DeezSpoTag.Services.Library;
 
@@ -22,6 +23,7 @@ public sealed class LibraryDbService
     private const string PlaylistWatchPreferencesTable = "playlist_watch_preferences";
     private const string PlaylistWatchTrackTable = "playlist_watch_track";
     private const string PlaylistWatchMissingTrackTable = "playlist_watch_missing_track";
+    private const string PlaylistWatchMissingMembershipTable = "playlist_watch_missing_membership";
     private const string PlaylistWatchTargetMembershipTable = "playlist_watch_target_membership";
     private const string PlaylistWatchDownloadClaimTable = "playlist_watch_download_claim";
     private const string MediaServerTrackMetadataTable = "media_server_track_metadata";
@@ -147,6 +149,12 @@ public sealed class LibraryDbService
             ["idx_playlist_watch_missing_track_due"] = (PlaylistWatchMissingTrackTable, "status, retry_after_utc, source, source_id, source_position", false)
             ,
             ["idx_playlist_watch_missing_track_queue"] = (PlaylistWatchMissingTrackTable, "queue_uuid, status", false)
+            ,
+            ["idx_playlist_watch_missing_track_canonical"] = (PlaylistWatchMissingTrackTable, "canonical_key", false)
+            ,
+            ["ux_playlist_watch_missing_membership_member"] = (PlaylistWatchMissingMembershipTable, "source, source_id, track_source_id", true)
+            ,
+            ["idx_playlist_watch_missing_membership_missing"] = (PlaylistWatchMissingMembershipTable, "missing_id", false)
             ,
             ["idx_playlist_sync_link_source"] = (PlaylistSyncLinkTable, "source, source_id", false)
             ,
@@ -753,6 +761,21 @@ CREATE TABLE IF NOT EXISTS playlist_watch_missing_track (
         await EnsureColumnAsync(connection, PlaylistWatchMissingTrackTable, "identity_resolution_json", TextType, cancellationToken);
         await EnsureColumnAsync(connection, PlaylistWatchMissingTrackTable, "identity_resolved_at_utc", TextType, cancellationToken);
         await EnsureColumnAsync(connection, PlaylistWatchMissingTrackTable, "release_identity", TextType, cancellationToken);
+        await EnsureColumnAsync(connection, PlaylistWatchMissingTrackTable, "canonical_key", TextType, cancellationToken);
+        await EnsureTableAsync(connection, @"
+CREATE TABLE IF NOT EXISTS playlist_watch_missing_membership (
+    missing_id INTEGER NOT NULL REFERENCES playlist_watch_missing_track(id) ON DELETE CASCADE,
+    source TEXT NOT NULL,
+    source_id TEXT NOT NULL,
+    track_source_id TEXT NOT NULL,
+    source_position INTEGER,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (missing_id, source, source_id, track_source_id)
+);", cancellationToken);
+        await EnsureIndexAsync(connection, "ux_playlist_watch_missing_membership_member", "playlist_watch_missing_membership", "source, source_id, track_source_id", unique: true, cancellationToken);
+        await EnsureIndexAsync(connection, "idx_playlist_watch_missing_membership_missing", "playlist_watch_missing_membership", "missing_id", unique: false, cancellationToken);
+        await EnsureIndexAsync(connection, "idx_playlist_watch_missing_track_canonical", PlaylistWatchMissingTrackTable, "canonical_key", unique: false, cancellationToken);
         await EnsureIndexAsync(connection, "idx_playlist_watch_missing_track_playlist", PlaylistWatchMissingTrackTable, "source, source_id, status, source_position", unique: false, cancellationToken);
         await EnsureIndexAsync(connection, "idx_playlist_watch_missing_track_due", PlaylistWatchMissingTrackTable, "status, retry_after_utc, source, source_id, source_position", unique: false, cancellationToken);
         await EnsureIndexAsync(connection, "idx_playlist_watch_missing_track_queue", PlaylistWatchMissingTrackTable, "queue_uuid, status", unique: false, cancellationToken);
@@ -910,6 +933,7 @@ CREATE TABLE IF NOT EXISTS media_server_refresh_outbox (
         await MigrateWeeklyRecommendationFolderScopeAsync(connection, cancellationToken);
         await RepairWeeklyRecommendationFolderProvenanceAsync(connection, cancellationToken);
         await MigrateAndDropWatchlistSharedIdentityAsync(connection, cancellationToken);
+        await MigratePlaylistWatchMissingTracksToSharedRecordsAsync(connection, cancellationToken);
         await MigrateWatchlistSyncJobsToTargetsAsync(connection, cancellationToken);
         await EnsureColumnAsync(connection, "watchlist_sync_job", "queue_uuid", TextType, cancellationToken);
         await EnsureColumnAsync(connection, "watchlist_sync_job", "lease_owner", TextType, cancellationToken);
@@ -2318,10 +2342,16 @@ LEFT JOIN playlist_watch_track_sync_progress progress
   ON progress.source = playlist_watch_track.source
  AND progress.source_id = playlist_watch_track.source_id
  AND progress.track_source_id = playlist_watch_track.track_source_id
+LEFT JOIN playlist_watch_missing_membership missing_membership
+  ON missing_membership.source = playlist_watch_track.source
+ AND missing_membership.source_id = playlist_watch_track.source_id
+ AND missing_membership.track_source_id = playlist_watch_track.track_source_id
 LEFT JOIN playlist_watch_missing_track missing
-  ON missing.source = playlist_watch_track.source
- AND missing.source_id = playlist_watch_track.source_id
- AND missing.track_source_id = playlist_watch_track.track_source_id;", cancellationToken);
+  ON missing.id = missing_membership.missing_id
+  OR (missing_membership.missing_id IS NULL
+      AND missing.source = playlist_watch_track.source
+      AND missing.source_id = playlist_watch_track.source_id
+      AND missing.track_source_id = playlist_watch_track.track_source_id);", cancellationToken);
     }
 
     private static Task EnsureTrackValueTableAsync(
@@ -3371,6 +3401,494 @@ VALUES (@migrationId, @completedAtUtc);", connection, transaction))
         var result = await command.ExecuteScalarAsync(cancellationToken);
         return result != null && result != DBNull.Value;
     }
+
+    /// <summary>
+    /// Builds the canonical recording key for a shared playlist-watch missing record.
+    /// Strong platform identities win in a fixed priority order; unresolved rows fall back
+    /// to the source-scoped track id, which still merges the same source track appearing
+    /// in several playlists until identity resolution supplies a strong id.
+    /// </summary>
+    internal static string BuildPlaylistWatchMissingCanonicalKey(
+        string? source,
+        string? trackSourceId,
+        string? isrc,
+        string? deezerId,
+        string? spotifyId,
+        string? appleId,
+        string? tidalId,
+        string? qobuzId,
+        string? amazonId)
+    {
+        var normalizedIsrc = NormalizeCanonicalIsrc(isrc);
+        if (!string.IsNullOrWhiteSpace(normalizedIsrc))
+        {
+            return $"isrc:{normalizedIsrc}";
+        }
+
+        foreach (var (prefix, value) in new[]
+        {
+            ("deezer", deezerId), ("spotify", spotifyId), ("apple", appleId),
+            ("tidal", tidalId), ("qobuz", qobuzId), ("amazon", amazonId)
+        })
+        {
+            var trimmed = value?.Trim();
+            if (!string.IsNullOrWhiteSpace(trimmed))
+            {
+                return $"{prefix}:{trimmed}";
+            }
+        }
+
+        return $"src:{(source ?? string.Empty).Trim().ToLowerInvariant()}:{(trackSourceId ?? string.Empty).Trim()}";
+    }
+
+    internal static string BuildPlaylistWatchMissingCanonicalKeyFromRow(
+        string source,
+        string trackSourceId,
+        string? isrcColumn,
+        string? deezerColumn,
+        string? identityResolutionJson)
+    {
+        var identity = ParsePlaylistWatchMissingIdentityIds(identityResolutionJson);
+        return BuildPlaylistWatchMissingCanonicalKey(
+            source,
+            trackSourceId,
+            string.IsNullOrWhiteSpace(isrcColumn) ? identity.Isrc : isrcColumn,
+            string.IsNullOrWhiteSpace(deezerColumn) ? identity.DeezerId : deezerColumn,
+            identity.SpotifyId,
+            identity.AppleId,
+            identity.TidalId,
+            identity.QobuzId,
+            identity.AmazonId);
+    }
+
+    internal static string BuildPlaylistWatchMissingCanonicalKeyFromIdentityJson(
+        string source,
+        string trackSourceId,
+        string? identityResolutionJson)
+        => BuildPlaylistWatchMissingCanonicalKeyFromRow(source, trackSourceId, null, null, identityResolutionJson);
+
+    /// <summary>
+    /// Builds the canonical key from the strongest IDs known across both the incoming
+    /// values and the row already stored (its ISRC/Deezer columns, its previous identity
+    /// resolution, and the ID encoded in its existing canonical key). Both IDs are kept:
+    /// a later resolution carrying only a Deezer ID can never replace an existing ISRC
+    /// key, and a later ISRC still upgrades a Deezer-only key. The result simply follows
+    /// the fixed priority order in <see cref="BuildPlaylistWatchMissingCanonicalKey"/>.
+    /// </summary>
+    internal static string BuildPlaylistWatchMissingCanonicalKeyMerged(
+        string source,
+        string trackSourceId,
+        string? isrc,
+        string? deezerId,
+        string? identityResolutionJson,
+        string? fallbackIsrc,
+        string? fallbackDeezerId,
+        string? fallbackIdentityResolutionJson,
+        string? fallbackCanonicalKey = null)
+    {
+        var primary = ParsePlaylistWatchMissingIdentityIds(identityResolutionJson);
+        var fallback = ParsePlaylistWatchMissingIdentityIds(fallbackIdentityResolutionJson);
+        var keyIds = ParsePlaylistWatchMissingCanonicalKeyIds(fallbackCanonicalKey);
+        return BuildPlaylistWatchMissingCanonicalKey(
+            source,
+            trackSourceId,
+            FirstNonBlank(isrc, primary.Isrc, fallbackIsrc, fallback.Isrc, keyIds.Isrc),
+            FirstNonBlank(deezerId, primary.DeezerId, fallbackDeezerId, fallback.DeezerId, keyIds.DeezerId),
+            FirstNonBlank(primary.SpotifyId, fallback.SpotifyId, keyIds.SpotifyId),
+            FirstNonBlank(primary.AppleId, fallback.AppleId, keyIds.AppleId),
+            FirstNonBlank(primary.TidalId, fallback.TidalId, keyIds.TidalId),
+            FirstNonBlank(primary.QobuzId, fallback.QobuzId, keyIds.QobuzId),
+            FirstNonBlank(primary.AmazonId, fallback.AmazonId, keyIds.AmazonId));
+    }
+
+    /// <summary>
+    /// Priority of a canonical key's ID kind (lower is stronger), matching the order in
+    /// <see cref="BuildPlaylistWatchMissingCanonicalKey"/>: ISRC strongest, then Deezer,
+    /// Spotify, Apple, Tidal, Qobuz, Amazon, and finally the source-scoped fallback.
+    /// </summary>
+    internal static int PlaylistWatchMissingCanonicalKeyRank(string? canonicalKey)
+    {
+        if (string.IsNullOrWhiteSpace(canonicalKey))
+        {
+            return int.MaxValue;
+        }
+
+        var separator = canonicalKey.IndexOf(':');
+        var prefix = separator > 0 ? canonicalKey[..separator] : canonicalKey;
+        return prefix.Trim().ToLowerInvariant() switch
+        {
+            "isrc" => 0,
+            "deezer" => 1,
+            "spotify" => 2,
+            "apple" => 3,
+            "tidal" => 4,
+            "qobuz" => 5,
+            "amazon" => 6,
+            "src" => 7,
+            _ => 8
+        };
+    }
+
+    /// <summary>
+    /// Picks the stronger of an existing canonical key and a freshly merged candidate.
+    /// A weaker candidate never downgrades a stronger existing key; between equal-strength
+    /// strong keys the freshly merged candidate wins (a corrected ID), while an existing
+    /// weak <c>src:</c> placeholder is kept stable against an equally weak candidate.
+    /// </summary>
+    internal static string ChooseStrongerPlaylistWatchMissingCanonicalKey(string? existingKey, string candidateKey)
+    {
+        if (string.IsNullOrWhiteSpace(existingKey))
+        {
+            return candidateKey;
+        }
+
+        if (string.IsNullOrWhiteSpace(candidateKey))
+        {
+            return existingKey;
+        }
+
+        var existingRank = PlaylistWatchMissingCanonicalKeyRank(existingKey);
+        var candidateRank = PlaylistWatchMissingCanonicalKeyRank(candidateKey);
+        if (existingRank < candidateRank)
+        {
+            return existingKey;
+        }
+
+        if (candidateRank < existingRank)
+        {
+            return candidateKey;
+        }
+
+        return existingKey.StartsWith("src:", StringComparison.OrdinalIgnoreCase)
+            ? existingKey
+            : candidateKey;
+    }
+
+    private static string? FirstNonBlank(params string?[] values)
+        => values.FirstOrDefault(static value => !string.IsNullOrWhiteSpace(value));
+
+    private static PlaylistWatchMissingIdentityIds ParsePlaylistWatchMissingCanonicalKeyIds(string? canonicalKey)
+    {
+        var empty = new PlaylistWatchMissingIdentityIds(null, null, null, null, null, null, null);
+        if (string.IsNullOrWhiteSpace(canonicalKey))
+        {
+            return empty;
+        }
+
+        var separator = canonicalKey.IndexOf(':');
+        if (separator <= 0 || separator == canonicalKey.Length - 1)
+        {
+            return empty;
+        }
+
+        var prefix = canonicalKey[..separator].Trim().ToLowerInvariant();
+        var value = canonicalKey[(separator + 1)..].Trim();
+        if (value.Length == 0)
+        {
+            return empty;
+        }
+
+        return prefix switch
+        {
+            "isrc" => empty with { Isrc = value },
+            "deezer" => empty with { DeezerId = value },
+            "spotify" => empty with { SpotifyId = value },
+            "apple" => empty with { AppleId = value },
+            "tidal" => empty with { TidalId = value },
+            "qobuz" => empty with { QobuzId = value },
+            "amazon" => empty with { AmazonId = value },
+            _ => empty
+        };
+    }
+
+    internal static bool PlaylistWatchMissingIdentityJsonHasCatalogId(string? identityResolutionJson)
+    {
+        var identity = ParsePlaylistWatchMissingIdentityIds(identityResolutionJson);
+        return !string.IsNullOrWhiteSpace(identity.DeezerId)
+            || !string.IsNullOrWhiteSpace(identity.SpotifyId)
+            || !string.IsNullOrWhiteSpace(identity.AppleId)
+            || !string.IsNullOrWhiteSpace(identity.TidalId)
+            || !string.IsNullOrWhiteSpace(identity.QobuzId)
+            || !string.IsNullOrWhiteSpace(identity.AmazonId);
+    }
+
+    private static string? NormalizeCanonicalIsrc(string? isrc)
+    {
+        if (string.IsNullOrWhiteSpace(isrc))
+        {
+            return null;
+        }
+
+        var normalized = isrc.Trim().Replace("-", string.Empty, StringComparison.Ordinal)
+            .Replace(" ", string.Empty, StringComparison.Ordinal).ToUpperInvariant();
+        return normalized.Length == 0 ? null : normalized;
+    }
+
+    internal sealed record PlaylistWatchMissingIdentityIds(
+        string? Isrc,
+        string? DeezerId,
+        string? SpotifyId,
+        string? AppleId,
+        string? TidalId,
+        string? QobuzId,
+        string? AmazonId);
+
+    internal static PlaylistWatchMissingIdentityIds ParsePlaylistWatchMissingIdentityIds(string? identityResolutionJson)
+    {
+        var empty = new PlaylistWatchMissingIdentityIds(null, null, null, null, null, null, null);
+        if (string.IsNullOrWhiteSpace(identityResolutionJson))
+        {
+            return empty;
+        }
+
+        try
+        {
+            using var document = JsonDocument.Parse(identityResolutionJson);
+            string? Get(string name)
+            {
+                foreach (var property in document.RootElement.EnumerateObject())
+                {
+                    if (string.Equals(property.Name, name, StringComparison.OrdinalIgnoreCase)
+                        && property.Value.ValueKind == JsonValueKind.String)
+                    {
+                        var value = property.Value.GetString()?.Trim();
+                        return string.IsNullOrWhiteSpace(value) ? null : value;
+                    }
+                }
+
+                return null;
+            }
+
+            return new PlaylistWatchMissingIdentityIds(
+                Get("Isrc"), Get("DeezerId"), Get("SpotifyId"), Get("AppleId"),
+                Get("TidalId"), Get("QobuzId"), Get("AmazonId"));
+        }
+        catch (JsonException)
+        {
+            return empty;
+        }
+    }
+
+    internal static int PlaylistWatchMissingStatusPrecedence(string? status)
+        => (status ?? string.Empty).Trim().ToLowerInvariant() switch
+        {
+            "queued" => 0,
+            "resolved" => 1,
+            "missing" => 2,
+            "failed" => 3,
+            "unavailable" => 4,
+            "blocked" => 5,
+            "unmapped" => 6,
+            "review" => 7,
+            _ => 8
+        };
+
+    /// <summary>
+    /// Collapses the per-playlist missing ledger into one shared record per recording.
+    /// Rows sharing a canonical key keep the highest-priority playlist's row as owner
+    /// (sync_priority, then newest playlist, then track position); every collapsed row
+    /// becomes a membership of the owner. Status merges by precedence so in-flight or
+    /// already-resolved work is never lost. Idempotent: a run with no duplicate keys
+    /// only backfills canonical keys and self-memberships.
+    /// </summary>
+    private static async Task MigratePlaylistWatchMissingTracksToSharedRecordsAsync(
+        SqliteConnection connection,
+        CancellationToken cancellationToken)
+    {
+        const string membershipTable = "playlist_watch_missing_membership";
+        if (!await TableExistsAsync(connection, PlaylistWatchMissingTrackTable, cancellationToken)
+            || !await TableExistsAsync(connection, membershipTable, cancellationToken))
+        {
+            return;
+        }
+
+        var rows = new List<LegacyMissingRow>();
+        await using (var read = new SqliteCommand(@"
+SELECT m.id, m.source, m.source_id, m.track_source_id, m.isrc, m.deezer_id, m.status,
+       m.queue_uuid, m.last_error, m.retry_after_utc, m.mapping_status,
+       m.identity_resolution_json, m.identity_resolved_at_utc, m.release_identity,
+       m.source_position, COALESCE(p.sync_priority, 0) AS sync_priority, p.created_at AS playlist_created_at
+FROM playlist_watch_missing_track m
+LEFT JOIN playlist_watchlist p
+  ON p.source = m.source AND p.source_id = m.source_id;", connection))
+        await using (var reader = await read.ExecuteReaderAsync(cancellationToken))
+        {
+            while (await reader.ReadAsync(cancellationToken))
+            {
+                string? GetText(int ordinal) => reader.IsDBNull(ordinal) ? null : reader.GetString(ordinal);
+                rows.Add(new LegacyMissingRow(
+                    reader.GetInt64(0),
+                    GetText(1) ?? string.Empty,
+                    GetText(2) ?? string.Empty,
+                    GetText(3) ?? string.Empty,
+                    GetText(4),
+                    GetText(5),
+                    (GetText(6) ?? "missing").Trim().ToLowerInvariant(),
+                    GetText(7),
+                    GetText(8),
+                    GetText(9),
+                    GetText(10),
+                    GetText(11),
+                    GetText(12),
+                    GetText(13),
+                    reader.IsDBNull(14) ? null : reader.GetInt32(14),
+                    reader.IsDBNull(15) ? 0 : reader.GetInt32(15),
+                    GetText(16)));
+            }
+        }
+
+        if (rows.Count == 0)
+        {
+            return;
+        }
+
+        await using var transaction = (SqliteTransaction)await connection.BeginTransactionAsync(cancellationToken);
+        foreach (var group in rows.GroupBy(
+                     row => BuildPlaylistWatchMissingCanonicalKeyFromRow(
+                         row.Source, row.TrackSourceId, row.Isrc, row.DeezerId, row.IdentityResolutionJson),
+                     StringComparer.OrdinalIgnoreCase))
+        {
+            var ordered = group
+                .OrderBy(static row => row.SyncPriority <= 0 ? int.MaxValue : row.SyncPriority)
+                .ThenByDescending(static row => row.PlaylistCreatedAt, StringComparer.OrdinalIgnoreCase)
+                .ThenBy(static row => row.SourcePosition ?? int.MaxValue)
+                .ThenBy(static row => row.Id)
+                .ToList();
+            var owner = ordered[0];
+            var winner = group
+                .OrderBy(static row => PlaylistWatchMissingStatusPrecedence(row.Status))
+                .ThenBy(row => row.Id == owner.Id ? 0 : 1)
+                .ThenBy(row => ordered.IndexOf(row))
+                .First();
+            var mergedStatus = winner.Status;
+            var identitySource = ordered.Concat(group)
+                .FirstOrDefault(static row => PlaylistWatchMissingIdentityJsonHasCatalogId(row.IdentityResolutionJson))
+                ?? owner;
+            var identity = ParsePlaylistWatchMissingIdentityIds(identitySource.IdentityResolutionJson);
+            string? mergedQueueUuid = null;
+            if (mergedStatus is "queued" or "failed")
+            {
+                mergedQueueUuid = ordered.Concat(group)
+                    .Select(static row => row.QueueUuid)
+                    .FirstOrDefault(static value => !string.IsNullOrWhiteSpace(value));
+            }
+
+            await using (var update = new SqliteCommand(@"
+UPDATE playlist_watch_missing_track
+SET canonical_key=@canonicalKey,
+    status=@status,
+    queue_uuid=@queueUuid,
+    last_error=@lastError,
+    retry_after_utc=@retryAfterUtc,
+    mapping_status=@mappingStatus,
+    identity_resolution_json=@identityResolutionJson,
+    identity_resolved_at_utc=@identityResolvedAtUtc,
+    release_identity=@releaseIdentity,
+    isrc=@isrc,
+    deezer_id=@deezerId,
+    updated_at=CURRENT_TIMESTAMP
+WHERE id=@id;", connection, transaction))
+            {
+                update.Parameters.AddWithValue("canonicalKey", group.Key);
+                update.Parameters.AddWithValue("status", mergedStatus);
+                update.Parameters.AddWithValue("queueUuid", (object?)mergedQueueUuid ?? DBNull.Value);
+                update.Parameters.AddWithValue("lastError", (object?)winner.LastError ?? DBNull.Value);
+                update.Parameters.AddWithValue("retryAfterUtc", (object?)winner.RetryAfterUtc ?? DBNull.Value);
+                update.Parameters.AddWithValue("mappingStatus", (object?)(mergedStatus == "unmapped" ? "unmapped" : winner.MappingStatus ?? owner.MappingStatus) ?? DBNull.Value);
+                update.Parameters.AddWithValue("identityResolutionJson", (object?)identitySource.IdentityResolutionJson ?? DBNull.Value);
+                update.Parameters.AddWithValue("identityResolvedAtUtc", (object?)identitySource.IdentityResolvedAtUtc ?? DBNull.Value);
+                update.Parameters.AddWithValue("releaseIdentity", (object?)(owner.ReleaseIdentity ?? winner.ReleaseIdentity ?? group.Select(static row => row.ReleaseIdentity).FirstOrDefault(static value => !string.IsNullOrWhiteSpace(value))) ?? DBNull.Value);
+                update.Parameters.AddWithValue("isrc", (object?)(owner.Isrc ?? winner.Isrc ?? identity.Isrc) ?? DBNull.Value);
+                update.Parameters.AddWithValue("deezerId", (object?)(owner.DeezerId ?? winner.DeezerId ?? identity.DeezerId) ?? DBNull.Value);
+                update.Parameters.AddWithValue("id", owner.Id);
+                await update.ExecuteNonQueryAsync(cancellationToken);
+            }
+
+            // Free member tuples still linked to loser rows from a partial earlier run;
+            // the unique member index would otherwise make the INSERT OR IGNORE below
+            // silently skip them and lose the membership when the loser is deleted.
+            foreach (var loser in group.Where(row => row.Id != owner.Id))
+            {
+                await using var freeMemberships = new SqliteCommand(
+                    "DELETE FROM playlist_watch_missing_membership WHERE missing_id=@loserId;", connection, transaction);
+                freeMemberships.Parameters.AddWithValue("loserId", loser.Id);
+                await freeMemberships.ExecuteNonQueryAsync(cancellationToken);
+            }
+
+            foreach (var row in group)
+            {
+                await using var membership = new SqliteCommand(@"
+INSERT OR IGNORE INTO playlist_watch_missing_membership (missing_id, source, source_id, track_source_id, source_position)
+VALUES (@missingId, @source, @sourceId, @trackSourceId, @sourcePosition);", connection, transaction);
+                membership.Parameters.AddWithValue("missingId", owner.Id);
+                membership.Parameters.AddWithValue("source", row.Source);
+                membership.Parameters.AddWithValue("sourceId", row.SourceId);
+                membership.Parameters.AddWithValue("trackSourceId", row.TrackSourceId);
+                membership.Parameters.AddWithValue("sourcePosition", (object?)row.SourcePosition ?? DBNull.Value);
+                await membership.ExecuteNonQueryAsync(cancellationToken);
+            }
+
+            foreach (var loser in group.Where(row => row.Id != owner.Id))
+            {
+                await using var deleteLoser = new SqliteCommand(
+                    "DELETE FROM playlist_watch_missing_track WHERE id=@id;", connection, transaction);
+                deleteLoser.Parameters.AddWithValue("id", loser.Id);
+                await deleteLoser.ExecuteNonQueryAsync(cancellationToken);
+            }
+        }
+
+        await using (var backfill = new SqliteCommand(@"
+INSERT OR IGNORE INTO playlist_watch_missing_membership (missing_id, source, source_id, track_source_id, source_position)
+SELECT m.id, m.source, m.source_id, m.track_source_id, m.source_position
+FROM playlist_watch_missing_track m
+WHERE NOT EXISTS (SELECT 1 FROM playlist_watch_missing_membership mm WHERE mm.missing_id = m.id);", connection, transaction))
+        {
+            await backfill.ExecuteNonQueryAsync(cancellationToken);
+        }
+
+        await using (var orphans = new SqliteCommand(@"
+DELETE FROM playlist_watch_missing_membership
+WHERE missing_id NOT IN (SELECT id FROM playlist_watch_missing_track);", connection, transaction))
+        {
+            await orphans.ExecuteNonQueryAsync(cancellationToken);
+        }
+
+        await transaction.CommitAsync(cancellationToken);
+
+        try
+        {
+            await using var index = new SqliteCommand(@"
+CREATE UNIQUE INDEX IF NOT EXISTS ux_playlist_watch_missing_track_canonical
+ON playlist_watch_missing_track(canonical_key)
+WHERE canonical_key IS NOT NULL AND trim(canonical_key) <> '';", connection);
+            await index.ExecuteNonQueryAsync(cancellationToken);
+        }
+        catch (SqliteException)
+        {
+            // Duplicate canonical keys remain (should not happen after the collapse above);
+            // the read/write paths still dedupe by canonical lookup, so startup continues
+            // without the unique index rather than failing to boot.
+        }
+    }
+
+    private sealed record LegacyMissingRow(
+        long Id,
+        string Source,
+        string SourceId,
+        string TrackSourceId,
+        string? Isrc,
+        string? DeezerId,
+        string Status,
+        string? QueueUuid,
+        string? LastError,
+        string? RetryAfterUtc,
+        string? MappingStatus,
+        string? IdentityResolutionJson,
+        string? IdentityResolvedAtUtc,
+        string? ReleaseIdentity,
+        int? SourcePosition,
+        int SyncPriority,
+        string? PlaylistCreatedAt);
 
     private static async Task MigrateAndDropWatchlistSharedIdentityAsync(
         SqliteConnection connection,

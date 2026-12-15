@@ -527,11 +527,15 @@ public partial class WatchlistApiController : ControllerBase
             normalizedSource,
             normalizedSourceId,
             cancellationToken);
+        var activeVisual = playlist is null
+            ? null
+            : _playlistVisualService.GetStoredVisual(normalizedSource, normalizedSourceId);
         return Ok(new
         {
             watching = playlist != null,
             sourceUrl = playlist?.SourceUrl,
-            sourceStorefront = playlist?.SourceStorefront
+            sourceStorefront = playlist?.SourceStorefront,
+            imageUrl = string.IsNullOrWhiteSpace(activeVisual?.Url) ? null : activeVisual.Url
         });
     }
 
@@ -560,6 +564,13 @@ public partial class WatchlistApiController : ControllerBase
             normalizedSource,
             sourceId,
             cancellationToken);
+        var artworkStates = (await _repository.GetPlaylistWatchArtworkTargetStatesAsync(
+                normalizedSource,
+                sourceId,
+                cancellationToken))
+            .ToDictionary(
+                static state => state.TargetService,
+                StringComparer.OrdinalIgnoreCase);
         var trackStatuses = await _repository.GetPlaylistWatchTrackStatusesAsync(
             normalizedSource,
             sourceId,
@@ -607,6 +618,12 @@ public partial class WatchlistApiController : ControllerBase
             };
             var targetJobs = jobsByTarget.GetValueOrDefault(target, []);
             var targetIdentityWork = identityWork[target];
+            var artworkState = artworkStates.GetValueOrDefault(target);
+            var artworkJob = targetJobs.FirstOrDefault(job =>
+                job.TrackId.StartsWith("artwork:", StringComparison.OrdinalIgnoreCase));
+            var desiredArtworkRevision = preference?.UpdateArtwork == true
+                ? _playlistVisualService.GetTargetArtworkRevision(normalizedSource, sourceId, target)
+                : null;
             return new
             {
                 Target = target,
@@ -617,9 +634,65 @@ public partial class WatchlistApiController : ControllerBase
                     !string.IsNullOrWhiteSpace(playlistId),
                     targetIdentityWork.Pending,
                     targetIdentityWork.Failed),
-                Jobs = targetJobs
+                Jobs = targetJobs,
+                ArtworkStatus = ResolveArtworkTargetState(
+                    preference?.UpdateArtwork == true,
+                    desiredArtworkRevision,
+                    artworkState,
+                    artworkJob?.Status),
+                ArtworkRevision = desiredArtworkRevision,
+                ArtworkAppliedRevision = artworkState?.AppliedRevision,
+                ArtworkLastError = artworkState?.LastError ?? artworkJob?.LastError,
+                ArtworkLastAttemptUtc = artworkState?.LastAttemptUtc
             };
         }).ToList());
+    }
+
+    private static string ResolveArtworkTargetState(
+        bool updateArtwork,
+        string? desiredRevision,
+        PlaylistWatchArtworkTargetStateDto? state,
+        string? jobStatus)
+    {
+        if (!updateArtwork)
+        {
+            return "disabled";
+        }
+
+        if (string.IsNullOrWhiteSpace(desiredRevision))
+        {
+            return "unavailable";
+        }
+
+        if (state is not null
+            && string.Equals(state.Status, "applied", StringComparison.OrdinalIgnoreCase)
+            && string.Equals(state.AppliedRevision, desiredRevision, StringComparison.Ordinal))
+        {
+            return "applied";
+        }
+
+        if (string.Equals(jobStatus, "processing", StringComparison.OrdinalIgnoreCase))
+        {
+            return "processing";
+        }
+
+        if (string.Equals(jobStatus, "pending", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(jobStatus, "retry", StringComparison.OrdinalIgnoreCase))
+        {
+            return "pending";
+        }
+
+        if (string.Equals(jobStatus, "blocked", StringComparison.OrdinalIgnoreCase))
+        {
+            return "blocked";
+        }
+
+        if (string.Equals(state?.Status, "failed", StringComparison.OrdinalIgnoreCase))
+        {
+            return "failed";
+        }
+
+        return "pending";
     }
 
     private static string ResolveTargetSyncState(

@@ -787,6 +787,13 @@ html {
     font-weight: 500;
 }
 
+/* The label takes the row's spare width so its tap target reaches the
+   pill instead of ending at the text, with no dead gap between them. */
+.settings-page .switch-row .switch-label {
+    flex: 1 1 auto;
+    min-width: 0;
+}
+
 .settings-section--toggle-style .switch-row {
     padding: 12px 14px;
     border-radius: 16px;
@@ -799,6 +806,9 @@ html {
     color: var(--text-primary);
     font-weight: 600;
     font-size: 14px;
+    display: flex;
+    align-items: center;
+    min-height: 44px;
 }
 
 .read-only-field {
@@ -1570,18 +1580,18 @@ html {
                     <div class="form-group">
                         <label>Discovery categories</label>
                         <div class="checkbox-group">
-                            <div class="checkbox-item"><input type="checkbox" class="discovery-spotlight-category" data-category="soundtrack"><label>Soundtracks from enabled libraries</label></div>
-                            <div class="checkbox-item"><input type="checkbox" class="discovery-spotlight-category" data-category="release"><label>New music by library artists</label></div>
-                            <div class="checkbox-item"><input type="checkbox" class="discovery-spotlight-category" data-category="watchlist"><label>Watchlist</label></div>
-                            <div class="checkbox-item"><input type="checkbox" class="discovery-spotlight-category" data-category="catalogue"><label>Discography discoveries</label></div>
-                            <div class="checkbox-item"><input type="checkbox" class="discovery-spotlight-category" data-category="rediscovery"><label>Library rediscovery</label></div>
-                            <div class="checkbox-item"><input type="checkbox" class="discovery-spotlight-category" data-category="genre"><label>Genre spotlight</label></div>
-                            <div class="checkbox-item"><input type="checkbox" class="discovery-spotlight-category" data-category="style"><label>Style spotlight</label></div>
-                            <div class="checkbox-item"><input type="checkbox" class="discovery-spotlight-category" data-category="mood"><label>Mood discovery</label></div>
-                            <div class="checkbox-item"><input type="checkbox" class="discovery-spotlight-category" data-category="trending"><label>Trending music</label></div>
-                            <div class="checkbox-item"><input type="checkbox" class="discovery-spotlight-category" data-category="personalized"><label>Personalized playlists</label></div>
-                            <div class="checkbox-item"><input type="checkbox" class="discovery-spotlight-category" data-category="regional"><label>Regional discovery</label></div>
-                            <div class="checkbox-item"><input type="checkbox" class="discovery-spotlight-category" data-category="recommendation"><label>Recommendations</label></div>
+                            <label class="checkbox-item"><input type="checkbox" class="discovery-spotlight-category" data-category="soundtrack"><span class="checkbox-label">Soundtracks from enabled libraries</span></label>
+                            <label class="checkbox-item"><input type="checkbox" class="discovery-spotlight-category" data-category="release"><span class="checkbox-label">New music by library artists</span></label>
+                            <label class="checkbox-item"><input type="checkbox" class="discovery-spotlight-category" data-category="watchlist"><span class="checkbox-label">Watchlist</span></label>
+                            <label class="checkbox-item"><input type="checkbox" class="discovery-spotlight-category" data-category="catalogue"><span class="checkbox-label">Discography discoveries</span></label>
+                            <label class="checkbox-item"><input type="checkbox" class="discovery-spotlight-category" data-category="rediscovery"><span class="checkbox-label">Library rediscovery</span></label>
+                            <label class="checkbox-item"><input type="checkbox" class="discovery-spotlight-category" data-category="genre"><span class="checkbox-label">Genre spotlight</span></label>
+                            <label class="checkbox-item"><input type="checkbox" class="discovery-spotlight-category" data-category="style"><span class="checkbox-label">Style spotlight</span></label>
+                            <label class="checkbox-item"><input type="checkbox" class="discovery-spotlight-category" data-category="mood"><span class="checkbox-label">Mood discovery</span></label>
+                            <label class="checkbox-item"><input type="checkbox" class="discovery-spotlight-category" data-category="trending"><span class="checkbox-label">Trending music</span></label>
+                            <label class="checkbox-item"><input type="checkbox" class="discovery-spotlight-category" data-category="personalized"><span class="checkbox-label">Personalized playlists</span></label>
+                            <label class="checkbox-item"><input type="checkbox" class="discovery-spotlight-category" data-category="regional"><span class="checkbox-label">Regional discovery</span></label>
+                            <label class="checkbox-item"><input type="checkbox" class="discovery-spotlight-category" data-category="recommendation"><span class="checkbox-label">Recommendations</span></label>
                         </div>
                         <div class="warning-text">Soundtrack libraries themselves are configured in Media Management.</div>
                     </div>
@@ -1819,12 +1829,12 @@ html {
                 Watchlist Settings
             </div>
             <div class="settings-content">
-	                <div class="switch-row">
-	                    <div class="checkbox-group">
+	                <div class="checkbox-group">
                             <div class="checkbox-item"><input type="checkbox" id="plexAutomaticLibraryScanEnabled">
                             <label for="plexAutomaticLibraryScanEnabled">Enable automatic destination-scoped Plex library scans</label></div>
                         </div>
                         <div class="warning-text" data-tooltip-target="plexAutomaticLibraryScanEnabled">When off, moved files are still ingested locally and Plex track IDs already imported remain available; automatic Plex scan requests stop, including pending/replayed jobs.</div>
+	                <div class="switch-row">
 	                    <label class="switch-label" for="watchEnabled">Enable Watchlist</label>
 	                    <span class="switch">
 	                        <input type="checkbox" id="watchEnabled">
@@ -3397,15 +3407,15 @@ function renderDownloadEngineOrder(config) {
         row.dataset.engine = engine.engine;
         row.innerHTML = `
             <div class="engine-order-header">
-                <input type="checkbox" class="engine-order-enabled" ${engine.enabled ? 'checked' : ''} aria-label="Enable ${escapeHtml(engine.label)}">
-                <span class="engine-order-title">${escapeHtml(engine.label)}</span>
+                <input type="checkbox" class="engine-order-enabled" id="engine-order-enabled-${escapeHtml(engine.engine)}" ${engine.enabled ? 'checked' : ''} aria-label="Enable ${escapeHtml(engine.label)}">
+                <label class="engine-order-title" for="engine-order-enabled-${escapeHtml(engine.engine)}">${escapeHtml(engine.label)}</label>
                 <span class="engine-order-status">${engine.enabled ? 'enabled' : 'disabled'}</span>
             </div>
             <div class="engine-quality-list">
                 ${engine.qualities.map(quality => `
                     <div class="checkbox-group" data-quality="${escapeHtml(quality.quality)}">
-                        <div class="checkbox-item"><input type="checkbox" class="engine-quality-enabled" ${quality.enabled ? 'checked' : ''} aria-label="Enable ${escapeHtml(engine.label)} ${escapeHtml(quality.label)}">
-                        <label>${escapeHtml(quality.label)}</label></div>
+                        <label class="checkbox-item"><input type="checkbox" class="engine-quality-enabled" ${quality.enabled ? 'checked' : ''} aria-label="Enable ${escapeHtml(engine.label)} ${escapeHtml(quality.label)}">
+                        <span class="checkbox-label">${escapeHtml(quality.label)}</span></label>
                     </div>
                 `).join('')}
             </div>

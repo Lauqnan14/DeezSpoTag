@@ -421,6 +421,14 @@ public sealed class WatchlistAuthoritativeSyncGuardrailTest
         Assert.DoesNotContain("PlaylistArtworkTargetSyncScheduler", sync, StringComparison.Ordinal);
         Assert.Contains("EnqueueWatchlistPlaylistArtworkSyncJobAsync", repository, StringComparison.Ordinal);
         Assert.Contains("EnqueueMissingArtworkJobsAsync", coordinator, StringComparison.Ordinal);
+        var consumeStart = coordinator.IndexOf("async Task<PlaylistRunResult> ConsumeAsync()", StringComparison.Ordinal);
+        var consumeEnd = coordinator.IndexOf("private async Task ProducePreparedPlaylistsAsync(", consumeStart, StringComparison.Ordinal);
+        Assert.True(consumeStart >= 0 && consumeEnd > consumeStart);
+        var consumeBody = coordinator[consumeStart..consumeEnd];
+        var processIndex = consumeBody.IndexOf("var execution = await TryProcessItemAsync(", StringComparison.Ordinal);
+        var artworkIndex = consumeBody.IndexOf("EnqueueMissingArtworkJobsAsync(repository, checkedPlaylist", StringComparison.Ordinal);
+        var queueIndex = consumeBody.IndexOf("QueueQuotaReadyAdmission(stoppingToken);", StringComparison.Ordinal);
+        Assert.True(processIndex >= 0 && artworkIndex > processIndex && queueIndex > artworkIndex);
         Assert.Contains("EnqueueWatchlistPlaylistArtworkSyncJobAsync", coordinator, StringComparison.Ordinal);
         Assert.Contains("IsPlaylistWatchArtworkRevisionAppliedAsync", coordinator, StringComparison.Ordinal);
         Assert.DoesNotContain("WHEN lower(job.track_id) LIKE 'artwork:%' THEN 0", repository, StringComparison.Ordinal);

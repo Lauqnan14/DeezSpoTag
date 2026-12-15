@@ -1864,20 +1864,48 @@ function buildWatchlistRuntimeHealthCards(runtime) {
         return Number.isFinite(checkedMs) && checkedMs >= lastCycleStartMs;
     };
     const fallbackCheckedDone = eligiblePlaylists.filter(isCheckedInLastCycle).length;
-    const checked = checkedTotal > 0
-        ? `${checkedDone}/${checkedTotal} · ${checkedChanged > 0 ? `${checkedChanged} changed` : 'no changes'}`
-        : eligiblePlaylists.length
-            ? `${fallbackCheckedDone}/${eligiblePlaylists.length} checked`
-            : '—';
+    // The change counts must describe the same state the playlist cards below show:
+    // playlists with files queued (same 24h window as the card message) and artwork
+    // changed within 24h. Deriving both from these playlist rows keeps the summary
+    // and the cards in sync by construction; the cycle counters remain the fallback
+    // for payloads that carry no playlist rows.
+    const hasQueuedChange = item =>
+        toNonNegativeCount(item.queuedTrackCount) > 0
+        && (!item.queuedSinceUtc || isWithinLast24Hours(item.queuedSinceUtc));
+    const hasArtworkChange = item => isWithinLast24Hours(item.artworkChangedUtc);
+    const queuedChangePlaylists = eligiblePlaylists.filter(hasQueuedChange).length;
+    const artworkChangePlaylists = eligiblePlaylists.filter(hasArtworkChange).length;
+    // A playlist is "changed" when either card message below it would show a change:
+    // files queued or artwork changed (same predicates and 24h window as the cards).
+    // Counting the union here keeps Checked, Changes, and the cards in agreement —
+    // Checked can never read "no changes" while a card shows a change or Changes
+    // lists an artwork change.
+    const changedPlaylists = eligiblePlaylists.filter(item =>
+        hasQueuedChange(item) || hasArtworkChange(item)).length;
+    const hasPlaylistChangeCounts = eligiblePlaylists.length > 0;
 
     const lastCycleTrackChanges = toNonNegativeCount(scheduler.lastCycleTrackChanges);
     const lastCycleArtworkChanges = toNonNegativeCount(scheduler.lastCycleArtworkChanges);
-    const trackChanges = runtimeHealth.isRunning && platforms.length ? checkedChanged : lastCycleTrackChanges;
-    const changesText = !completedValue && !platforms.length
+    const trackChanges = hasPlaylistChangeCounts
+        ? queuedChangePlaylists
+        : (runtimeHealth.isRunning && platforms.length ? checkedChanged : lastCycleTrackChanges);
+    const artworkChanges = hasPlaylistChangeCounts ? artworkChangePlaylists : lastCycleArtworkChanges;
+    // Without playlist rows, Checked falls back to the same counters the Changes row
+    // displays, so the two summary rows cannot contradict each other either.
+    const checkedChangedCount = hasPlaylistChangeCounts
+        ? changedPlaylists
+        : trackChanges + artworkChanges;
+    const checkedChangedText = checkedChangedCount > 0 ? `${checkedChangedCount} changed` : 'no changes';
+    const checked = checkedTotal > 0
+        ? `${checkedDone}/${checkedTotal} · ${checkedChangedText}`
+        : eligiblePlaylists.length
+            ? `${fallbackCheckedDone}/${eligiblePlaylists.length} checked · ${checkedChangedText}`
+            : '—';
+    const changesText = !completedValue && !platforms.length && !hasPlaylistChangeCounts
         ? '—'
         : [
             trackChanges > 0 ? `${trackChanges} tracklist` : null,
-            lastCycleArtworkChanges > 0 ? `${lastCycleArtworkChanges} artwork` : null
+            artworkChanges > 0 ? `${artworkChanges} artwork` : null
         ].filter(Boolean).join(' · ') || 'None detected';
 
     const cycleRows = [

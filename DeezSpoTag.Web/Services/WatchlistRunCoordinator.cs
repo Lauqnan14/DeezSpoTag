@@ -175,6 +175,10 @@ public sealed class WatchlistRunCoordinator : BackgroundService
     private DateTimeOffset _lastDestinationRepairUtc = DateTimeOffset.MinValue;
     private DateTimeOffset _lastIdentityIndexRefreshUtc = DateTimeOffset.MinValue;
     private readonly object _runtimeHealthGate = new();
+    // Advisory head classifications by watch key, recorded as heads stream in and
+    // consulted when a playlist settles so a change found by reconciliation is
+    // counted exactly once. Guarded by _runtimeHealthGate; cleared per cycle.
+    private readonly Dictionary<string, PlaylistHeadChangeState> _headChangeStates = new(StringComparer.OrdinalIgnoreCase);
     private readonly object _activeCycleGate = new();
     private readonly SemaphoreSlim _cycleGate = new(1, 1);
     private readonly SemaphoreSlim _missingTableAdmissionGate = new(1, 1);
@@ -1873,9 +1877,8 @@ public sealed class WatchlistRunCoordinator : BackgroundService
         if (queueAdmissionAllowed)
         {
             // Final pass after traversal: the below-quota exception is decided by
-            // the shared missing table's outstanding row count in the engine, never
-            // by snapshot coverage or the number of filtered candidates. Early
-            // quota-ready passes during the cycle pass allowBelowQuota: false.
+            // the eligible due rows in the engine. Parked unmapped rows do not
+            // count. Early quota-ready passes pass allowBelowQuota: false.
             await AdmitMissingTracksOnceAsync(
                 serviceProvider,
                 allowBelowQuota: true,
@@ -1964,8 +1967,9 @@ public sealed class WatchlistRunCoordinator : BackgroundService
     /// <summary>
     /// Restores the artwork-job producer removed with the old inline engine path:
     /// membership sync never applies playlist artwork for library targets, so after
-    /// library reconciliation each configured target whose applied artwork revision
-    /// differs from the current stored visual gets one durable artwork job. The
+    /// this playlist's library check selects its active app artwork (and again as a
+    /// recovery pass after all playlists) each configured target whose applied
+    /// artwork revision differs gets one durable artwork job. The
     /// enqueue itself rechecks the applied state and the preference's artwork flag,
     /// targets without a stored server id are skipped (the artwork attempt would
     /// only defer as an identity miss), and already-applied playlists record
@@ -2195,6 +2199,11 @@ public sealed class WatchlistRunCoordinator : BackgroundService
 
     private void PublishPlatformProgress(IReadOnlyList<WatchlistPlatformProgress> platforms)
     {
+        lock (_runtimeHealthGate)
+        {
+            _headChangeStates.Clear();
+        }
+
         UpdateRuntimeHealth(health => health with { Platforms = platforms });
 
         // One realtime event per platform, never one per playlist. Clients that only need the
@@ -2213,12 +2222,23 @@ public sealed class WatchlistRunCoordinator : BackgroundService
 
     /// <summary>
     /// Advances one platform's completed/incomplete counters as its playlists finish reconciling,
-    /// keeping the reported progress in step with the serial loop.
+    /// keeping the reported progress in step with the serial loop. A playlist whose head
+    /// classification needed expansion but whose reconciliation found missing tracks is folded
+    /// into Changed here (see <see cref="IsReconciledChangeDiscovered"/>), so the reported
+    /// change count reflects what reconciliation actually discovered, not only what the
+    /// advisory head classification could prove.
     /// </summary>
-    private void RecordPlatformOutcome(string source, bool succeeded, bool incomplete, long reconciliationElapsedMs)
+    private void RecordPlatformOutcome(string source, string? watchKey, bool succeeded, bool incomplete, long reconciliationElapsedMs, bool changedDiscovered)
     {
         lock (_runtimeHealthGate)
         {
+            var wasRequiresExpansion = watchKey is not null
+                && _headChangeStates.TryGetValue(watchKey, out var headState)
+                && headState == PlaylistHeadChangeState.RequiresExpansion;
+            if (watchKey is not null)
+            {
+                _headChangeStates.Remove(watchKey);
+            }
             var current = _runtimeHealth.Platforms;
             if (current is null || current.Count == 0)
             {
@@ -2238,6 +2258,8 @@ public sealed class WatchlistRunCoordinator : BackgroundService
                 matched = true;
                 updated.Add(platform with
                 {
+                    Changed = platform.Changed + (changedDiscovered ? 1 : 0),
+                    RequiresExpansion = Math.Max(0, platform.RequiresExpansion - (changedDiscovered && wasRequiresExpansion ? 1 : 0)),
                     Completed = platform.Completed + (succeeded ? 1 : 0),
                     Failed = Math.Max(platform.Failed, platform.Settled + 1 - platform.Completed - (succeeded ? 1 : 0)),
                     Incomplete = platform.Incomplete + (incomplete ? 1 : 0),
@@ -2255,6 +2277,33 @@ public sealed class WatchlistRunCoordinator : BackgroundService
             }
         }
     }
+
+    private PlaylistHeadChangeState? GetHeadChangeState(WatchItem item)
+    {
+        lock (_runtimeHealthGate)
+        {
+            return _headChangeStates.TryGetValue(
+                BuildWatchKey(item.Source, item.Playlist?.SourceId), out var state)
+                ? state
+                : null;
+        }
+    }
+
+    /// <summary>
+    /// Whether reconciliation itself discovered a change the head classification had not
+    /// already counted. Head classification is advisory (see PlaylistPlatformSnapshotCoordinator):
+    /// most heads can only be classified RequiresExpansion, so a playlist whose expanded
+    /// snapshot turns out to contain missing tracks is a detected change even though its head
+    /// was never counted as Changed/New. Playlists already counted at head time are excluded
+    /// so each changed playlist is reported exactly once. Later passes report the tracks still
+    /// selected for admission in the ledger, because the delta-only MissingTracks count falls
+    /// back to zero once the unchanged selection is reused.
+    /// </summary>
+    internal static bool IsReconciledChangeDiscovered(PlaylistReconciliationResult? result, PlaylistHeadChangeState? headState)
+        => result is { Success: true, Deferred: false }
+            && (result.MissingTracks > 0 || result.SelectedForAdmissionTracks > 0)
+            && headState != PlaylistHeadChangeState.Changed
+            && headState != PlaylistHeadChangeState.New;
 
     private static string BuildWatchKey(string source, string? sourceId)
         => $"{(source ?? string.Empty).Trim()}:{(sourceId ?? string.Empty).Trim()}";
@@ -2376,7 +2425,7 @@ public sealed class WatchlistRunCoordinator : BackgroundService
                         failed++;
                         if (request is not null) await repository.RetryClaimedWatchlistReconciliationRequestsAsync([request], _reconciliationLeaseOwner,
                             "Source circuit breaker open.", pipelineToken);
-                        RecordPlatformOutcome(activeItem.Source, false, false, 0);
+                        RecordPlatformOutcome(activeItem.Source, BuildWatchKey(activeItem.Source, activeItem.Playlist?.SourceId), false, false, 0, false);
                         continue;
                     }
 
@@ -2399,6 +2448,28 @@ public sealed class WatchlistRunCoordinator : BackgroundService
                         else if (!await repository.ReturnPreparedWatchlistRequestToFetchAsync(request, _reconciliationLeaseOwner,
                                 execution.PlaylistResult?.Message ?? execution.FailureMessage ?? "Reconciliation failed.", pipelineToken))
                             await repository.CompleteClaimedWatchlistReconciliationRequestsAsync([request], _reconciliationLeaseOwner, pipelineToken);
+                    }
+                    if (execution.Outcome == WatchItemRunOutcome.Success && activeItem.Playlist is { } checkedPlaylist)
+                    {
+                        try
+                        {
+                            if (await EnqueueMissingArtworkJobsAsync(repository, checkedPlaylist, pipelineToken))
+                            {
+                                _serviceProvider.GetService<WatchlistTargetSyncSignal>()?.Request();
+                            }
+                        }
+                        catch (OperationCanceledException) when (pipelineToken.IsCancellationRequested)
+                        {
+                            throw;
+                        }
+                        catch (Exception ex) when (ex is not OperationCanceledException)
+                        {
+                            _logger.LogWarning(
+                                ex,
+                                "Watchlist artwork target sync could not be requested immediately for {Source}:{SourceId}; the post-reconciliation recovery pass will retry.",
+                                checkedPlaylist.Source,
+                                checkedPlaylist.SourceId);
+                        }
                     }
                     await TouchPlaylistHeartbeatAsync(repository, activeItem, pipelineToken);
                     await PersistPlaylistProgressAsync(repository, activeItem, pipelineToken);
@@ -2453,12 +2524,23 @@ public sealed class WatchlistRunCoordinator : BackgroundService
 
                     // Fold this playlist's outcome into its platform's progress line. Truncation and
                     // failure stay visible here; everything else stays in per-playlist state and history.
+                    // A change reconciliation discovered behind a RequiresExpansion head (the common
+                    // case: the head alone cannot prove change) is counted here, once, in both the
+                    // platform progress and the cycle measurement the persisted change total reads.
+                    var changedDiscovered = IsReconciledChangeDiscovered(execution.PlaylistResult, GetHeadChangeState(activeItem));
+                    if (changedDiscovered)
+                    {
+                        WatchlistPerformanceMeasurement.Current?.Increment("heads_changed");
+                    }
+
                     RecordPlatformOutcome(
                         activeItem.Source,
+                        BuildWatchKey(activeItem.Source, activeItem.Playlist?.SourceId),
                         execution.Outcome == WatchItemRunOutcome.Success && execution.PlaylistResult?.Success != false,
                         execution.PlaylistResult?.QueueStopReason is { } stopReason
                         && stopReason.Equals(WatchQueueStopReason.Incomplete.ToString(), StringComparison.OrdinalIgnoreCase),
-                        execution.ReconciliationElapsedMs);
+                        execution.ReconciliationElapsedMs,
+                        changedDiscovered);
 
                     var playlistResult = execution.PlaylistResult;
                     if (playlistResult is { } systemicFailureResult && ShouldRecordSystemicFailure(systemicFailureResult))
@@ -2656,6 +2738,10 @@ public sealed class WatchlistRunCoordinator : BackgroundService
         var discovered = BuildPlatformProgress(discoveries);
         lock (_runtimeHealthGate)
         {
+            foreach (var discovery in discoveries)
+            {
+                _headChangeStates[BuildWatchKey(discovery.Source, discovery.SourceId)] = discovery.ChangeState;
+            }
             var current = _runtimeHealth.Platforms ?? [];
             _runtimeHealth = _runtimeHealth with { Platforms = current.Select(platform =>
             {

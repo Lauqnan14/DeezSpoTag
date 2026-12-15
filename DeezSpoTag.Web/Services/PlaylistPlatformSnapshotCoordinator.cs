@@ -603,18 +603,14 @@ public sealed class PlaylistPlatformSnapshotCoordinator
             return PlaylistHeadChangeState.RequiresExpansion;
         }
 
-        var settings = _settingsService.LoadSettings();
-        if (settings.WatchUseSnapshotIdChecking && SupportsStrictSnapshotReuse(source))
+        if (!string.IsNullOrWhiteSpace(head.SnapshotId)
+            && !string.Equals(cache.SnapshotId, head.SnapshotId, StringComparison.Ordinal))
         {
-            if (string.IsNullOrWhiteSpace(head.SnapshotId))
-            {
-                return PlaylistHeadChangeState.RequiresExpansion;
-            }
-
-            return string.Equals(cache.SnapshotId, head.SnapshotId, StringComparison.Ordinal)
-                ? PlaylistHeadChangeState.Unchanged
-                : PlaylistHeadChangeState.Changed;
+            return PlaylistHeadChangeState.Changed;
         }
+
+        // A matching marker is not treated as a verified unchanged snapshot:
+        // preparation always fetches the current tracks and reconciliation compares them.
 
         IReadOnlyList<PlaylistTrackCandidate>? ParseForClassification(string json)
         {
@@ -625,19 +621,6 @@ public sealed class PlaylistPlatformSnapshotCoordinator
 
         // Without a trustworthy change token, the playlist has to be re-examined.
         return PlaylistHeadChangeState.RequiresExpansion;
-    }
-
-    /// <summary>
-    /// Mirrors the engine's strict-reuse source set. Only these providers expose a change token
-    /// trustworthy enough to skip expansion on an unchanged snapshot.
-    /// </summary>
-    private static bool SupportsStrictSnapshotReuse(string source)
-    {
-        return string.Equals(source, "spotify", StringComparison.OrdinalIgnoreCase)
-               || string.Equals(source, "deezer", StringComparison.OrdinalIgnoreCase)
-               || string.Equals(source, "apple", StringComparison.OrdinalIgnoreCase)
-               || string.Equals(source, "boomplay", StringComparison.OrdinalIgnoreCase)
-               || string.Equals(source, "audiomack", StringComparison.OrdinalIgnoreCase);
     }
 
     private static IReadOnlyList<PlaylistTrackCandidate>? SafeParseCandidates(string? candidatesJson)

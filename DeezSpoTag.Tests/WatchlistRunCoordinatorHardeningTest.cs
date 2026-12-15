@@ -107,13 +107,13 @@ public sealed class WatchlistRunCoordinatorHardeningTest : IAsyncLifetime
         Assert.Equal(new[] { "Debut", string.Empty }, missingRows.Select(row => row.Album));
         Assert.DoesNotContain(missingRows, row => row.Album == "Gengetone Gold");
 
-        // Unchanged Audiomack snapshot reuses cached candidates like the strict-reuse
-        // sources: the head fetch happens, but no second expansion fetch is made.
+        // A Watchlist run fetches the current tracks again even when the head marker matches;
+        // the marker alone never substitutes for verifying the stored candidates.
         var head2 = await engine.FetchPlaylistHeadAsync("audiomack", id, CancellationToken.None);
         var fetchesAfterHead = playlistFetches;
         var prepared2 = await engine.PreparePlaylistSnapshotAsync(playlist!, head2, CancellationToken.None);
-        Assert.False(prepared2.WasExpanded);
-        Assert.Equal(fetchesAfterHead, playlistFetches);
+        Assert.True(prepared2.WasExpanded);
+        Assert.Equal(fetchesAfterHead + 1, playlistFetches);
         Assert.Equal(new[] { "101", "102", "103" }, prepared2.Candidates.Select(track => track.TrackSourceId));
     }
 
@@ -247,7 +247,7 @@ public sealed class WatchlistRunCoordinatorHardeningTest : IAsyncLifetime
         => RunAdmissionScenarioAsync(holdExpansion);
 
     [Fact]
-    public Task UnchangedSnapshotRevisitsKnownMissingWithoutFullExpansion()
+    public Task CurrentSnapshotRevisitsKnownMissingAfterRefetch()
         => RunAdmissionScenarioAsync(false, cached: true);
 
     [Fact]
@@ -305,7 +305,6 @@ public sealed class WatchlistRunCoordinatorHardeningTest : IAsyncLifetime
             if (path.Contains(thirdId) && isItems == holdExpansion)
             { heldEntered.TrySetResult(); await releaseHeld.Task.WaitAsync(token); }
             var number = path.Contains(firstId) ? 1 : path.Contains(secondId) ? 2 : 3;
-            if (cached && number == 1 && isItems) throw new InvalidOperationException("Unchanged known-missing snapshot must reuse its applied cache.");
             var id = number == 2 ? "2002" : number == 1 ? "0000000000000000000001" : "0000000000000000000003";
             var isrc = "USAAA260000" + (shared && number == 2 ? 1 : number);
             return new HttpResponseMessage(System.Net.HttpStatusCode.OK)

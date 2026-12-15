@@ -859,15 +859,17 @@ public sealed class PlaylistPlatformSnapshotTest
     }
 
     [Fact]
-    public void ClassificationHonoursSnapshotIdChecking()
+    public void ClassificationDoesNotTreatMatchingMarkerAsUnchanged()
     {
         var source = PlatformSource();
+        var start = source.IndexOf("private async Task<PlaylistHeadChangeState> ClassifyAsync", StringComparison.Ordinal);
+        var end = source.IndexOf("private static IReadOnlyList<PlaylistTrackCandidate>? SafeParseCandidates", start, StringComparison.Ordinal);
+        Assert.True(start > 0 && end > start);
+        var body = source[start..end];
 
-        // The existing fast path must not be weakened: snapshot-id checking still decides whether an
-        // unchanged playlist can skip expansion.
-        Assert.Contains("settings.WatchUseSnapshotIdChecking", source, StringComparison.Ordinal);
-        Assert.Contains("SupportsStrictSnapshotReuse(source)", source, StringComparison.Ordinal);
-        Assert.Contains("cache.SnapshotId, head.SnapshotId", source, StringComparison.Ordinal);
+        Assert.DoesNotContain("PlaylistHeadChangeState.Unchanged", body, StringComparison.Ordinal);
+        Assert.Contains("PlaylistHeadChangeState.RequiresExpansion", body, StringComparison.Ordinal);
+        Assert.Contains("PlaylistHeadChangeState.Changed", body, StringComparison.Ordinal);
     }
 
     [Fact]

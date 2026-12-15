@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Reflection;
 using System.Net.Http;
 using System.Text.Json;
@@ -208,6 +209,26 @@ public sealed class BoomplayClassificationMetadataTest
         {
             Directory.Delete(root, recursive: true);
         }
+    }
+
+    [Fact]
+    public void WatchlistPlaylistFetch_BypassesBoomplayPlaylistCache()
+    {
+        var root = new DirectoryInfo(AppContext.BaseDirectory);
+        while (root is not null
+            && !File.Exists(Path.Join(root.FullName, "DeezSpoTag.Web", "Services", "BoomplayMetadataService.cs")))
+        {
+            root = root.Parent;
+        }
+
+        Assert.NotNull(root);
+        var service = File.ReadAllText(Path.Join(root!.FullName, "DeezSpoTag.Web", "Services", "BoomplayMetadataService.cs"));
+        var engine = File.ReadAllText(Path.Join(root.FullName, "DeezSpoTag.Web", "Services", "WatchlistEngine.cs"));
+
+        Assert.Contains("GetPlaylistAsync(playlistId, cancellationToken, bypassCache: true)", engine, StringComparison.Ordinal);
+        Assert.Contains("GetTrendingSongsAsync(includeTracks: false, cancellationToken, bypassCache: true)", engine, StringComparison.Ordinal);
+        Assert.Contains("bool bypassCache = false", service, StringComparison.Ordinal);
+        Assert.Contains("!bypassCache", service, StringComparison.Ordinal);
     }
 
     [Fact]

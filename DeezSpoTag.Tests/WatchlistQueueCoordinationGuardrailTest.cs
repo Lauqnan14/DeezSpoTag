@@ -165,7 +165,7 @@ public sealed class WatchlistQueueCoordinationGuardrailTest
     }
 
     [Fact]
-    public void HostedCycle_AdmitsOnlyFromMissingTable_AndUsesTableCountForBelowQuotaException()
+    public void HostedCycle_AdmitsOnlyFromMissingTable_AndUsesEligibleRowsForBelowQuotaException()
     {
         var hostedSource = ReadSource("DeezSpoTag.Web/Services/WatchlistRunCoordinator.cs");
         var admissionSource = ReadSource("DeezSpoTag.Web/Services/WatchlistQueueAdmissionService.cs");
@@ -204,8 +204,8 @@ public sealed class WatchlistQueueCoordinationGuardrailTest
         Assert.DoesNotContain("AdmitDueMissingTracksFromLedgerAsync", loopBody, StringComparison.Ordinal);
         Assert.DoesNotContain("AdmitDueMissingTracksWhenQuotaReadyAsync", loopBody, StringComparison.Ordinal);
         Assert.Contains("SelectAdmissionBatch(", engineSource, StringComparison.Ordinal);
-        Assert.Contains("CountOutstandingPlaylistWatchMissingTrackRowsAsync(cancellationToken)", engineSource, StringComparison.Ordinal);
-        Assert.Contains("ShouldAllowBelowQuotaFromMissingTable(outstandingMissingRows, remainingQuota)", engineSource, StringComparison.Ordinal);
+        Assert.DoesNotContain("CountOutstandingPlaylistWatchMissingTrackRowsAsync(cancellationToken)", engineSource, StringComparison.Ordinal);
+        Assert.Contains("ShouldAllowBelowQuotaFromEligibleRows(eligibleRows.Count, remainingQuota)", engineSource, StringComparison.Ordinal);
         Assert.Contains("lower(missing.status) IN ('missing', 'failed', 'unmapped')", repositorySource, StringComparison.Ordinal);
         Assert.Contains("HasUnsettledWatchlistBatchAsync(cancellationToken)", engineSource, StringComparison.Ordinal);
         Assert.DoesNotContain("AdmitCached" + "MissingTracksAsync", loopBody, StringComparison.Ordinal);

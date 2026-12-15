@@ -404,18 +404,15 @@ public sealed class PlaylistSnapshotLimitTest
     }
 
     [Fact]
-    public void TheFastHeadCheckPathIsUnchanged()
+    public void CurrentRunFetchesSnapshotTracks()
     {
         var source = EngineSource();
 
-        // Truncation handling must not have weakened the change-detection fast path: an unchanged
-        // playlist still reuses its cached candidates and is never expanded.
-        Assert.Contains("WatchUseSnapshotIdChecking", source, StringComparison.Ordinal);
-        Assert.Contains("SupportsStrictSnapshotReuse", source, StringComparison.Ordinal);
-        Assert.Contains("existingCandidateCache", source, StringComparison.Ordinal);
-        Assert.Contains("PlaylistCandidateContract.IsReusableCache", source, StringComparison.Ordinal);
-        Assert.Contains("Snapshot unchanged. Reusing cached candidates.", source, StringComparison.Ordinal);
+        Assert.DoesNotContain("cachedCandidatesComplete", source, StringComparison.Ordinal);
+        Assert.DoesNotContain("SupportsStrictSnapshotReuse", source, StringComparison.Ordinal);
+        Assert.Contains("return Prepared(snapshot, wasExpanded: true);", source, StringComparison.Ordinal);
         Assert.Contains("FetchLivePlaylistHeadAsync", source, StringComparison.Ordinal);
+        Assert.Contains("FetchLivePlaylistSnapshotAsync(source, sourceId, maxCandidates, cancellationToken)", source, StringComparison.Ordinal);
     }
 
     [Fact]

@@ -235,7 +235,11 @@ public sealed record PlaylistReconciliationResult(
     int RemainingQueueableTracks = 0,
     bool SnapshotExpanded = false,
     bool FailureIsIncidentOrigin = true,
-    bool SnapshotComplete = false);
+    bool SnapshotComplete = false,
+    // Missing tracks currently selected for admission in the ledger when this check
+    // settled. Unlike MissingTracks (only this pass's delta), this stays positive while
+    // the tracks await download, matching the queued counts shown on playlist cards.
+    int SelectedForAdmissionTracks = 0);
 
 [SuppressMessage("Major Code Smell", "S1192", Justification = "Watch state/status literals are shared with persisted runtime values and external diagnostics.")]
 internal sealed class WatchlistEngine : IWatchlistTrackCandidateSource
@@ -495,8 +499,6 @@ internal sealed class WatchlistEngine : IWatchlistTrackCandidateSource
         var sourceId = playlist.SourceId.Trim();
         var maxCandidates = ResolveSnapshotTrackLimit();
         var providerRevision = await BuildProviderReadinessRevisionAsync(source);
-        var existingCandidateCache = await _libraryRepository.GetPlaylistTrackCandidateCacheAsync(source, sourceId, cancellationToken);
-        var settings = _settingsService.LoadSettings();
         var head = prefetchedHead is not null
             && string.Equals(prefetchedHead.Source, source, StringComparison.OrdinalIgnoreCase)
             && string.Equals(prefetchedHead.SourceId, sourceId, StringComparison.Ordinal)
@@ -517,30 +519,12 @@ internal sealed class WatchlistEngine : IWatchlistTrackCandidateSource
                 OwnerName = string.IsNullOrWhiteSpace(head.OwnerName) ? fullSnapshotForArtwork.OwnerName : head.OwnerName
             };
         }
-        var cachedCandidates = existingCandidateCache is null ? null : TryDeserializePlaylistTrackCandidates(existingCandidateCache.CandidatesJson);
-        var cachedCandidatesComplete = !forceMediaServerSync && settings.WatchUseSnapshotIdChecking
-            && SupportsStrictSnapshotReuse(source) && !string.IsNullOrWhiteSpace(head.SnapshotId)
-            && !string.IsNullOrWhiteSpace(NormalizeSnapshotId(existingCandidateCache?.SnapshotId))
-            && string.Equals(NormalizeSnapshotId(existingCandidateCache?.SnapshotId), NormalizeSnapshotId(head.SnapshotId), StringComparison.Ordinal)
-            && PlaylistCandidateContract.IsReusableCache(source, existingCandidateCache?.SchemaVersion ?? 0, cachedCandidates,
-                head.TrackCount, existingCandidateCache?.IsComplete == true, existingCandidateCache?.SourceItemsObserved)
-            && string.Equals(existingCandidateCache?.ProviderReadinessRevision, providerRevision, StringComparison.Ordinal);
-        LivePlaylistSnapshot snapshot;
-        if (cachedCandidatesComplete)
-        {
-            snapshot = head with { Candidates = cachedCandidates!, IsComplete = true,
-                SourceItemsObserved = existingCandidateCache!.SourceItemsObserved ?? cachedCandidates!.Count };
-        }
-        else
-        {
-            if (settings.WatchUseSnapshotIdChecking && !forceMediaServerSync
-                && !string.IsNullOrWhiteSpace(head.SnapshotId)
-                && string.Equals(NormalizeSnapshotId(existingCandidateCache?.SnapshotId), NormalizeSnapshotId(head.SnapshotId), StringComparison.Ordinal))
-                _logger.LogInformation("Snapshot unchanged but cached candidates are incomplete. Refreshing candidates.");
-            snapshot = fullSnapshotForArtwork?.IsComplete == true
-                ? fullSnapshotForArtwork
-                : await WatchlistPerformanceMeasurement.TimeAsync("snapshot_expand", () => FetchLivePlaylistSnapshotAsync(source, sourceId, maxCandidates, cancellationToken));
-        }
+        // A Watchlist run verifies the playlist itself. A matching head marker is
+        // useful metadata, but it is not evidence that the stored candidates still
+        // match the source, so it never substitutes for fetching current tracks.
+        LivePlaylistSnapshot snapshot = fullSnapshotForArtwork?.IsComplete == true
+            ? fullSnapshotForArtwork
+            : await WatchlistPerformanceMeasurement.TimeAsync("snapshot_expand", () => FetchLivePlaylistSnapshotAsync(source, sourceId, maxCandidates, cancellationToken));
         // Some track-page APIs omit playlist metadata. Carry the independently fetched head
         // through the handoff without changing completeness or authoritative-empty evidence.
         snapshot = snapshot with
@@ -552,8 +536,8 @@ internal sealed class WatchlistEngine : IWatchlistTrackCandidateSource
             OwnerName = snapshot.OwnerName ?? head.OwnerName,
             CanClearImageUrl = snapshot.CanClearImageUrl || head.CanClearImageUrl
         };
-        WatchlistPerformanceMeasurement.Current?.Increment(cachedCandidatesComplete ? "candidate_cache_hits" : "candidate_cache_misses");
-        return Prepared(snapshot, !cachedCandidatesComplete);
+        WatchlistPerformanceMeasurement.Current?.Increment("candidate_cache_misses");
+        return Prepared(snapshot, wasExpanded: true);
 
         PreparedPlaylistSnapshot Prepared(LivePlaylistSnapshot snapshot, bool wasExpanded) => new(source, sourceId, snapshot.Candidates, snapshot.SnapshotId,
             snapshot.Name, snapshot.Description, snapshot.ImageUrl, snapshot.TrackCount, snapshot.IsComplete,
@@ -592,7 +576,8 @@ internal sealed class WatchlistEngine : IWatchlistTrackCandidateSource
             var result = await ReconcilePlaylistCoreAsync(playlist!, cancellationToken, forceMediaServerSync, prefetchedHead, preparedSnapshot);
             if (checkRun is not null)
             {
-                await CompletePlaylistWatchCheckRunAsync(checkRun, result, cancellationToken);
+                var selectedForAdmission = await CompletePlaylistWatchCheckRunAsync(checkRun, result, cancellationToken);
+                result = result with { SelectedForAdmissionTracks = selectedForAdmission };
             }
 
             measurement.Increment("source_track_count", result.SourceTracks);
@@ -644,7 +629,7 @@ internal sealed class WatchlistEngine : IWatchlistTrackCandidateSource
         }
     }
 
-    private async Task CompletePlaylistWatchCheckRunAsync(
+    private async Task<int> CompletePlaylistWatchCheckRunAsync(
         PlaylistWatchCheckRunDto checkRun,
         PlaylistReconciliationResult result,
         CancellationToken cancellationToken)
@@ -818,6 +803,7 @@ internal sealed class WatchlistEngine : IWatchlistTrackCandidateSource
                 snapshotId,
                 candidateRevision),
             cancellationToken);
+        return selectedForAdmissionCount;
     }
 
     private static string? TruncateHistoryText(string? value, int maximumLength)
@@ -1419,8 +1405,9 @@ internal sealed class WatchlistEngine : IWatchlistTrackCandidateSource
     /// batch's files have moved to their destination folders (or settled terminally).
     /// Below-quota admission is a final/release-pass exception only: callers pass
     /// <paramref name="allowBelowQuota"/> solely on those passes, and the exception is
-    /// granted only when the shared missing table itself has fewer outstanding rows
-    /// than the remaining quota. Early quota-ready passes during a cycle pass false,
+    /// granted only when fewer eligible due files remain than the remaining quota.
+    /// Parked unmapped rows do not count toward that decision. Early quota-ready
+    /// passes during a cycle pass false,
     /// so a table that is still being populated cannot trigger a partial batch.
     /// </summary>
     public async Task<IReadOnlyList<PlaylistReconciliationResult>> AdmitDueMissingTracksFromLedgerAsync(
@@ -1463,12 +1450,8 @@ internal sealed class WatchlistEngine : IWatchlistTrackCandidateSource
             return [];
         }
 
-        var belowQuotaAllowed = false;
-        if (allowBelowQuota)
-        {
-            var outstandingMissingRows = await _libraryRepository.CountOutstandingPlaylistWatchMissingTrackRowsAsync(cancellationToken);
-            belowQuotaAllowed = ShouldAllowBelowQuotaFromMissingTable(outstandingMissingRows, remainingQuota);
-        }
+        var belowQuotaAllowed = allowBelowQuota
+            && ShouldAllowBelowQuotaFromEligibleRows(eligibleRows.Count, remainingQuota);
 
         if (SelectAdmissionBatch(eligibleRows, remainingQuota, belowQuotaAllowed).Count == 0)
         {
@@ -2187,9 +2170,9 @@ internal sealed class WatchlistEngine : IWatchlistTrackCandidateSource
     /// Builds the ordered admission batch assuming one queued file per row. The
     /// missing table must reach <paramref name="remainingQuota"/> before anything is
     /// queued, except that the verified release containing the boundary row is
-    /// taken whole, and when <paramref name="allowBelowQuota"/> is true (the
-    /// missing table has fewer outstanding rows than the quota), the remaining
-    /// tracks are queued. Live dispatch re-checks this rule against successfully
+    /// taken whole, and when <paramref name="allowBelowQuota"/> is true (fewer
+    /// eligible due rows remain than the quota), the remaining tracks are queued.
+    /// Live dispatch re-checks this rule against successfully
     /// queued files, so failed attempts can be replaced by later rows.
     /// </summary>
     internal static IReadOnlyList<PlaylistWatchMissingTrackDto> SelectAdmissionBatch(
@@ -2222,8 +2205,8 @@ internal sealed class WatchlistEngine : IWatchlistTrackCandidateSource
         return selected;
     }
 
-    internal static bool ShouldAllowBelowQuotaFromMissingTable(int outstandingMissingRows, int remainingQuota)
-        => outstandingMissingRows < remainingQuota;
+    internal static bool ShouldAllowBelowQuotaFromEligibleRows(int eligibleRows, int remainingQuota)
+        => eligibleRows < remainingQuota;
 
     internal static bool ShouldDispatchNextAdmissionRow(
         int queuedFiles,
@@ -4733,15 +4716,6 @@ internal sealed class WatchlistEngine : IWatchlistTrackCandidateSource
         }
     }
 
-    private static bool SupportsStrictSnapshotReuse(string source)
-    {
-        return string.Equals(source, SpotifySource, StringComparison.OrdinalIgnoreCase)
-               || string.Equals(source, DeezerSource, StringComparison.OrdinalIgnoreCase)
-               || string.Equals(source, AppleSource, StringComparison.OrdinalIgnoreCase)
-               || string.Equals(source, BoomplaySource, StringComparison.OrdinalIgnoreCase)
-               || string.Equals(source, AudiomackSource, StringComparison.OrdinalIgnoreCase);
-    }
-
     private static bool IsStreamingPlaylistArtworkSource(string source)
     {
         return string.Equals(source, SpotifySource, StringComparison.OrdinalIgnoreCase)
@@ -4811,7 +4785,8 @@ internal sealed class WatchlistEngine : IWatchlistTrackCandidateSource
                     pageSize,
                     spotifyTrackSource,
                     hydrate: false,
-                    cancellationToken);
+                    cancellationToken,
+                    forceRefresh: true);
                 if (page is { IsComplete: true }) WatchlistPerformanceMeasurement.Current?.Increment("snapshot_pages_succeeded");
             }
             catch (OperationCanceledException ex) when (!cancellationToken.IsCancellationRequested)
@@ -6325,8 +6300,8 @@ private async Task<ApplePlaylistWatchData?> GetApplePlaylistWatchDataAsync(
         }
 
         BoomplayPlaylistMetadata? playlist = string.Equals(playlistId, "trending-songs", StringComparison.OrdinalIgnoreCase)
-            ? await _boomplayMetadataService.GetTrendingSongsAsync(includeTracks: false, cancellationToken)
-            : await _boomplayMetadataService.GetPlaylistAsync(playlistId, cancellationToken);
+            ? await _boomplayMetadataService.GetTrendingSongsAsync(includeTracks: false, cancellationToken, bypassCache: true)
+            : await _boomplayMetadataService.GetPlaylistAsync(playlistId, cancellationToken, bypassCache: true);
 
         if (playlist == null)
         {
@@ -8223,6 +8198,35 @@ private async Task<ApplePlaylistWatchData?> GetApplePlaylistWatchDataAsync(
             || message.Contains("could not be resolved for this download", StringComparison.Ordinal);
     }
 
+    private async Task<IReadOnlyList<PlaylistWatchMissingMembershipDto>> ResolveMissingMembershipsForQueueClaimsAsync(
+        string source,
+        string sourceId,
+        string trackId,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            var rows = await _libraryRepository.GetPlaylistWatchMissingTracksAsync(source, sourceId, cancellationToken);
+            var row = rows.FirstOrDefault(candidate =>
+                string.Equals(candidate.TrackSourceId, trackId, StringComparison.OrdinalIgnoreCase));
+            if (row is null)
+            {
+                return [];
+            }
+
+            var memberships = await _libraryRepository.GetPlaylistWatchMissingMembershipsAsync(row.Id, cancellationToken);
+            return memberships.Count > 1 ? memberships : [];
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogDebug(
+                ex,
+                "Missing-record memberships unavailable for queue claims {Source}:{SourceId}:{TrackId}; recording the owner claim only.",
+                source, sourceId, trackId);
+            return [];
+        }
+    }
+
     private async Task TryRecordWatchDownloadClaimsAsync(
         QueueWatchOptions options,
         string trackId,
@@ -8236,13 +8240,35 @@ private async Task<ApplePlaylistWatchData?> GetApplePlaylistWatchDataAsync(
             return;
         }
 
-        await WatchlistPerformanceMeasurement.TimeAsync("ledger_mutation", () => _libraryRepository.UpsertPlaylistWatchDownloadClaimsAsync(
-            options.WatchlistSource!,
-            options.WatchlistPlaylistId!,
-            trackId,
-            queueUuids,
-            destinationFolderId,
-            cancellationToken));
+        // A shared missing record queues once for every playlist containing the song:
+        // record the claim against each member playlist so finalization and per-playlist
+        // status stay correct everywhere. Rows without memberships keep the single claim.
+        var memberships = await ResolveMissingMembershipsForQueueClaimsAsync(
+            options.WatchlistSource!, options.WatchlistPlaylistId!, trackId, cancellationToken);
+        if (memberships.Count > 0)
+        {
+            foreach (var membership in memberships)
+            {
+                var member = membership;
+                await WatchlistPerformanceMeasurement.TimeAsync("ledger_mutation", () => _libraryRepository.UpsertPlaylistWatchDownloadClaimsAsync(
+                    member.Source,
+                    member.SourceId,
+                    member.TrackSourceId,
+                    queueUuids,
+                    destinationFolderId,
+                    cancellationToken));
+            }
+        }
+        else
+        {
+            await WatchlistPerformanceMeasurement.TimeAsync("ledger_mutation", () => _libraryRepository.UpsertPlaylistWatchDownloadClaimsAsync(
+                options.WatchlistSource!,
+                options.WatchlistPlaylistId!,
+                trackId,
+                queueUuids,
+                destinationFolderId,
+                cancellationToken));
+        }
         var queueUuid = queueUuids.FirstOrDefault(static value => !string.IsNullOrWhiteSpace(value));
         if (!string.IsNullOrWhiteSpace(queueUuid))
         {

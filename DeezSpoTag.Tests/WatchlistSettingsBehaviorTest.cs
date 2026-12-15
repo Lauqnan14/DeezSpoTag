@@ -355,7 +355,7 @@ public sealed class WatchlistSettingsBehaviorTest : IDisposable
         Assert.DoesNotContain("MaxPlaylistCandidateFetchCount = 1000", source, StringComparison.Ordinal);
         Assert.DoesNotContain("LimitLivePlaylistSnapshot", source, StringComparison.Ordinal);
         Assert.Contains("GetBoomplayPlaylistWatchDataAsync", source, StringComparison.Ordinal);
-        Assert.Contains("GetPlaylistAsync(playlistId, cancellationToken)", source, StringComparison.Ordinal);
+        Assert.Contains("GetPlaylistAsync(playlistId, cancellationToken, bypassCache: true)", source, StringComparison.Ordinal);
         Assert.DoesNotContain("GetPlaylistAsync(playlistId, includeTracks:", source, StringComparison.Ordinal);
         Assert.Contains("IsComplete: playlistData != null", source, StringComparison.Ordinal);
         Assert.DoesNotContain("IsBoomplayCandidateMappingComplete", source, StringComparison.Ordinal);
@@ -476,15 +476,14 @@ public sealed class WatchlistSettingsBehaviorTest : IDisposable
     }
 
     [Fact]
-    public void PlaylistWatch_DoesNotTreatPartialCachedSnapshotsAsComplete()
+    public void PlaylistWatch_DoesNotReuseCachedSnapshotsAsCurrentEvidence()
     {
         var repoRoot = ResolveRepoRoot();
         var source = File.ReadAllText(Path.Join(repoRoot, "DeezSpoTag.Web", "Services", "WatchlistEngine.cs"));
 
-        Assert.Contains("PlaylistCandidateContract.IsReusableCache", source, StringComparison.Ordinal);
-        Assert.Contains("existingCandidateCache?.IsComplete == true", source, StringComparison.Ordinal);
-        Assert.Contains("if (cachedCandidatesComplete)", source, StringComparison.Ordinal);
-        Assert.Contains("cached candidates are incomplete. Refreshing candidates.", source, StringComparison.Ordinal);
+        Assert.DoesNotContain("cachedCandidatesComplete", source, StringComparison.Ordinal);
+        Assert.Contains("return Prepared(snapshot, wasExpanded: true);", source, StringComparison.Ordinal);
+        Assert.Contains("FetchLivePlaylistSnapshotAsync(source, sourceId, maxCandidates, cancellationToken)", source, StringComparison.Ordinal);
     }
 
     [Fact]

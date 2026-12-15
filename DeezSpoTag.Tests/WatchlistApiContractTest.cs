@@ -652,6 +652,92 @@ public sealed class WatchlistApiContractTest : IAsyncLifetime
             GetStringProperty(plexJobs[0], "lastError"));
         Assert.Equal("waiting", GetStringProperty(jellyfin, "state"));
         Assert.Equal("waiting", GetStringProperty(navidrome, "state"));
+        Assert.All(document.RootElement.EnumerateArray(), item =>
+            Assert.Equal("disabled", GetStringProperty(item, "artworkStatus")));
+    }
+
+    [Fact]
+    public async Task GetStatus_ReturnsActiveStoredVisualForMonitoredPlaylist()
+    {
+        const string playlistId = "active-artwork-status";
+        await _repository.AddPlaylistWatchlistAsync(
+            "spotify",
+            playlistId,
+            new PlaylistWatchlistMetadataInput("Active artwork", "https://images.example/remote.jpg", null, null));
+        var visualDir = Path.Join(
+            AppDataPaths.GetDataRoot(new StubWebHostEnvironment(_tempRoot)),
+            "playlist-visuals",
+            "spotify",
+            playlistId);
+        Directory.CreateDirectory(visualDir);
+        await File.WriteAllBytesAsync(Path.Join(visualDir, "cover-active.jpg"), [0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 3]);
+        Assert.True(_playlistVisualService.SetActiveVisual("spotify", playlistId, "cover-active.jpg"));
+
+        var result = await CreatePlaylistWatchlistController().GetStatus("spotify", playlistId, CancellationToken.None);
+        var ok = Assert.IsType<OkObjectResult>(result);
+        using var document = JsonDocument.Parse(JsonSerializer.Serialize(ok.Value));
+        Assert.True(GetBooleanProperty(document.RootElement, "watching"));
+        Assert.Contains(
+            "/api/library/playlists/spotify/active-artwork-status/visual",
+            GetStringProperty(document.RootElement, "imageUrl"),
+            StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task TargetSyncDiagnostics_ReportsArtworkOutcomePerTarget()
+    {
+        const string playlistId = "artwork-outcomes";
+        await _repository.AddPlaylistWatchlistAsync(
+            "spotify",
+            playlistId,
+            new PlaylistWatchlistMetadataInput("Artwork outcomes", null, null, 1));
+        await _repository.UpsertPlaylistWatchPreferenceAsync(
+            new LibraryRepository.PlaylistWatchPreferenceUpsertInput(
+                Source: "spotify",
+                SourceId: playlistId,
+                DestinationFolderId: 1,
+                Service: "plex",
+                SyncTargets: ["plex", "jellyfin", "navidrome"],
+                PreferredEngine: null,
+                DownloadEngineOrder: null,
+                DownloadVariantMode: null,
+                SyncMode: "mirror",
+                UpdateArtwork: true,
+                ReuseSavedArtwork: false));
+        var visualDir = Path.Join(
+            AppDataPaths.GetDataRoot(new StubWebHostEnvironment(_tempRoot)),
+            "playlist-visuals",
+            "spotify",
+            playlistId);
+        Directory.CreateDirectory(visualDir);
+        await File.WriteAllBytesAsync(Path.Join(visualDir, "cover-outcome.jpg"), [0xFF, 0xD8, 0xFF, 0xE0, 4, 3, 2]);
+        Assert.True(_playlistVisualService.SetActiveVisual("spotify", playlistId, "cover-outcome.jpg"));
+        var revision = _playlistVisualService.GetTargetArtworkRevision("spotify", playlistId, "plex");
+        Assert.False(string.IsNullOrWhiteSpace(revision));
+        await _repository.SetPlaylistWatchArtworkTargetStateAsync(
+            "spotify", playlistId, "plex", revision, success: true, error: null);
+        Assert.NotNull(await _repository.EnqueueWatchlistPlaylistArtworkSyncJobAsync(
+            "spotify", playlistId, "jellyfin", revision!));
+        await _repository.SetPlaylistWatchArtworkTargetStateAsync(
+            "spotify", playlistId, "navidrome", revision, success: false, error: "Navidrome rejected artwork.");
+
+        var result = await CreatePlaylistWatchlistController().GetTargetSyncJobs(
+            "spotify",
+            playlistId,
+            CancellationToken.None);
+        var ok = Assert.IsType<OkObjectResult>(result);
+        using var document = JsonDocument.Parse(JsonSerializer.Serialize(ok.Value));
+        var plex = document.RootElement.EnumerateArray()
+            .Single(item => GetStringProperty(item, "target") == "plex");
+        var jellyfin = document.RootElement.EnumerateArray()
+            .Single(item => GetStringProperty(item, "target") == "jellyfin");
+        var navidrome = document.RootElement.EnumerateArray()
+            .Single(item => GetStringProperty(item, "target") == "navidrome");
+        Assert.Equal("applied", GetStringProperty(plex, "artworkStatus"));
+        Assert.Equal(revision, GetStringProperty(plex, "artworkAppliedRevision"));
+        Assert.Equal("pending", GetStringProperty(jellyfin, "artworkStatus"));
+        Assert.Equal("failed", GetStringProperty(navidrome, "artworkStatus"));
+        Assert.Equal("Navidrome rejected artwork.", GetStringProperty(navidrome, "artworkLastError"));
     }
 
     [Fact]

@@ -542,8 +542,11 @@ public sealed class WatchlistDurabilityRepositoryTest : IAsyncLifetime
     }
 
     [Fact]
-    public async Task ClearRemovedQueueOwnership_ReopensCanceledTrackAndPreservesOtherPlaylistClaim()
+    public async Task ClearRemovedQueueOwnership_ReopensSharedTrackAcrossPlaylistsAndPreservesOtherClaim()
     {
+        // Shared missing record: the same song in two playlists is ONE missing entry with
+        // ONE queue ownership. Clearing that ownership reopens the song for every member
+        // playlist; an unrelated track's claim in the second playlist is preserved.
         await _repository.AddPlaylistWatchlistAsync(
             "spotify",
             "clear-first",
@@ -559,23 +562,32 @@ public sealed class WatchlistDurabilityRepositoryTest : IAsyncLifetime
         await _repository.AddPlaylistWatchTracksAsync(
             "spotify",
             "clear-second",
-            [new PlaylistWatchTrackInsert("shared-track", "ISRC-CLEAR-1")]);
+            [
+                new PlaylistWatchTrackInsert("shared-track", "ISRC-CLEAR-1"),
+                new PlaylistWatchTrackInsert("other-track", "ISRC-CLEAR-2")
+            ]);
         await _repository.UpsertPlaylistWatchMissingTracksAsync(
             "spotify", "clear-first", [MissingTrack("shared-track", 1)]);
         await _repository.UpsertPlaylistWatchMissingTracksAsync(
-            "spotify", "clear-second", [MissingTrack("shared-track", 1)]);
+            "spotify", "clear-second", [MissingTrack("shared-track", 1), MissingTrack("other-track", 2)]);
+
+        var firstRows = await _repository.GetPlaylistWatchMissingTracksAsync("spotify", "clear-first");
+        var secondRowsBefore = await _repository.GetPlaylistWatchMissingTracksAsync("spotify", "clear-second");
+        Assert.Equal(Assert.Single(firstRows).Id, Assert.Single(secondRowsBefore, row => row.TrackSourceId == "shared-track").Id);
+        Assert.Equal(2, await _repository.CountDuePlaylistWatchMissingTracksAsync());
+
         await _repository.MarkPlaylistWatchMissingTrackQueuedAsync(
             "spotify", "clear-first", "shared-track", "queue-cleared");
         await _repository.MarkPlaylistWatchMissingTrackQueuedAsync(
-            "spotify", "clear-second", "shared-track", "queue-retained");
+            "spotify", "clear-second", "other-track", "queue-retained");
         await _repository.MarkPlaylistWatchMissingTracksByQueueStatusAsync(
             "queue-cleared", "failed", "canceled", retryAfterUtc: null);
-        await _repository.UpdatePlaylistWatchTrackStatusAsync(
-            "spotify", "clear-first", "shared-track", "failed");
         await _repository.UpsertPlaylistWatchDownloadClaimsAsync(
             "spotify", "clear-first", "shared-track", ["queue-cleared"], 42);
         await _repository.UpsertPlaylistWatchDownloadClaimsAsync(
-            "spotify", "clear-second", "shared-track", ["queue-retained"], 42);
+            "spotify", "clear-second", "shared-track", ["queue-cleared"], 42);
+        await _repository.UpsertPlaylistWatchDownloadClaimsAsync(
+            "spotify", "clear-second", "other-track", ["queue-retained"], 42);
 
         var before = await _repository.GetPlaylistWatchlistAsync();
         Assert.Equal(1, Assert.Single(before, row => row.SourceId == "clear-first").FailedTrackCount);
@@ -589,11 +601,214 @@ public sealed class WatchlistDurabilityRepositoryTest : IAsyncLifetime
         var first = Assert.Single(after, row => row.SourceId == "clear-first");
         Assert.Equal(0, first.FailedTrackCount);
         Assert.Equal(1, first.MissingTrackCount);
+        var second = Assert.Single(after, row => row.SourceId == "clear-second");
+        Assert.Equal(0, second.FailedTrackCount);
+        Assert.Equal(1, second.MissingTrackCount);
         Assert.Empty(await _repository.GetPlaylistWatchDownloadClaimsAsync("queue-cleared"));
         Assert.Single(await _repository.GetPlaylistWatchDownloadClaimsAsync("queue-retained"));
 
         var secondRows = await _repository.GetPlaylistWatchMissingTracksAsync("spotify", "clear-second");
-        Assert.Equal("queued", Assert.Single(secondRows).Status);
+        Assert.Equal("missing", Assert.Single(secondRows, row => row.TrackSourceId == "shared-track").Status);
+        Assert.Equal("queued", Assert.Single(secondRows, row => row.TrackSourceId == "other-track").Status);
+    }
+
+    [Fact]
+    public async Task SharedMissingRecord_IdentityResolutionMergesCrossSourceDuplicates()
+    {
+        await _repository.AddPlaylistWatchlistAsync(
+            "spotify", "merge-a", new PlaylistWatchlistMetadataInput("Merge A", null, null, 1));
+        await _repository.AddPlaylistWatchlistAsync(
+            "deezer", "merge-b", new PlaylistWatchlistMetadataInput("Merge B", null, null, 1));
+        await _repository.UpsertPlaylistWatchMissingTracksAsync(
+            "spotify", "merge-a", [MissingTrack("song-a", 1)]);
+        await _repository.UpsertPlaylistWatchMissingTracksAsync(
+            "deezer", "merge-b", [MissingTrack("song-b", 1)]);
+
+        // Different source track ids stay separate until identity resolution proves they
+        // are the same recording; then they must collapse into one shared record.
+        Assert.Equal(2, await _repository.CountDuePlaylistWatchMissingTracksAsync());
+
+        const string identityJson = """{"Title":"Song","Artist":"Artist","Isrc":"ISRC-MERGE-1","DeezerId":"424242"}""";
+        Assert.Equal(1, await _repository.MarkPlaylistWatchMissingTrackIdentityAsync(
+            "spotify", "merge-a", "song-a", identityJson, DateTimeOffset.UtcNow, "resolved"));
+        Assert.Equal(1, await _repository.MarkPlaylistWatchMissingTrackIdentityAsync(
+            "deezer", "merge-b", "song-b", identityJson, DateTimeOffset.UtcNow, "resolved"));
+
+        Assert.Equal(1, await _repository.CountDuePlaylistWatchMissingTracksAsync());
+        var aRows = await _repository.GetPlaylistWatchMissingTracksAsync("spotify", "merge-a");
+        var bRows = await _repository.GetPlaylistWatchMissingTracksAsync("deezer", "merge-b");
+        var aRow = Assert.Single(aRows);
+        var bRow = Assert.Single(bRows);
+        Assert.Equal(aRow.Id, bRow.Id);
+        Assert.Equal("song-a", aRow.TrackSourceId);
+        Assert.Equal("song-b", bRow.TrackSourceId);
+
+        var memberships = await _repository.GetPlaylistWatchMissingMembershipsAsync(aRow.Id);
+        Assert.Equal(2, memberships.Count);
+        Assert.Contains(memberships, item => item.SourceId == "merge-a" && item.TrackSourceId == "song-a");
+        Assert.Contains(memberships, item => item.SourceId == "merge-b" && item.TrackSourceId == "song-b");
+    }
+
+    [Fact]
+    public async Task SharedMissingRecord_IdentityResolutionKeepsExistingIsrcWhenNewResolutionHasOnlyDeezerId()
+    {
+        // Regression: re-keying from the new identity JSON alone downgraded an
+        // ISRC-keyed shared record to a Deezer-only key, so the same recording could
+        // be inserted again under its ISRC from another playlist. Both IDs are kept:
+        // the ISRC stays the canonical key and the Deezer ID is stored alongside it.
+        await _repository.AddPlaylistWatchlistAsync(
+            "spotify", "isrc-keep-list", new PlaylistWatchlistMetadataInput("Isrc keep", null, null, 1));
+        await _repository.UpsertPlaylistWatchMissingTracksAsync(
+            "spotify", "isrc-keep-list", [MissingTrack("track-1", 1, isrc: "ISRC-KEEP-1")]);
+        Assert.Equal("isrc:ISRCKEEP1", await QueryScalarAsync(
+            "SELECT canonical_key FROM playlist_watch_missing_track WHERE source_id='isrc-keep-list';"));
+
+        Assert.Equal(1, await _repository.MarkPlaylistWatchMissingTrackIdentityAsync(
+            "spotify", "isrc-keep-list", "track-1",
+            """{"DeezerId":"777"}""", DateTimeOffset.UtcNow, "resolved"));
+        Assert.Equal("isrc:ISRCKEEP1", await QueryScalarAsync(
+            "SELECT canonical_key FROM playlist_watch_missing_track WHERE source_id='isrc-keep-list';"));
+
+        // Re-selection carrying only the Deezer ID must not downgrade the key either.
+        await _repository.UpsertPlaylistWatchMissingTracksAsync(
+            "spotify", "isrc-keep-list", [MissingTrack("track-1", 1, deezerId: "777")]);
+        Assert.Equal("isrc:ISRCKEEP1", await QueryScalarAsync(
+            "SELECT canonical_key FROM playlist_watch_missing_track WHERE source_id='isrc-keep-list';"));
+        Assert.Equal(1, await _repository.CountDuePlaylistWatchMissingTracksAsync());
+
+        var row = Assert.Single(await _repository.GetPlaylistWatchMissingTracksAsync("spotify", "isrc-keep-list"));
+        Assert.Equal("ISRC-KEEP-1", row.Isrc);
+        Assert.Equal("777", row.DeezerId);
+    }
+
+    [Fact]
+    public async Task SharedMissingRecord_NewIsrcUpgradesExistingDeezerKey()
+    {
+        // Keeping both IDs must not freeze the key: a later ISRC still upgrades a
+        // Deezer-only key, and the Deezer ID remains stored next to it.
+        await _repository.AddPlaylistWatchlistAsync(
+            "spotify", "isrc-upgrade-list", new PlaylistWatchlistMetadataInput("Isrc upgrade", null, null, 1));
+        await _repository.UpsertPlaylistWatchMissingTracksAsync(
+            "spotify", "isrc-upgrade-list", [MissingTrack("track-1", 1, deezerId: "555")]);
+        Assert.Equal("deezer:555", await QueryScalarAsync(
+            "SELECT canonical_key FROM playlist_watch_missing_track WHERE source_id='isrc-upgrade-list';"));
+
+        await _repository.UpsertPlaylistWatchMissingTracksAsync(
+            "spotify", "isrc-upgrade-list", [MissingTrack("track-1", 1, isrc: "ISRC-UP-1", deezerId: "555")]);
+        Assert.Equal("isrc:ISRCUP1", await QueryScalarAsync(
+            "SELECT canonical_key FROM playlist_watch_missing_track WHERE source_id='isrc-upgrade-list';"));
+        Assert.Equal(1, await _repository.CountDuePlaylistWatchMissingTracksAsync());
+
+        var row = Assert.Single(await _repository.GetPlaylistWatchMissingTracksAsync("spotify", "isrc-upgrade-list"));
+        Assert.Equal("ISRC-UP-1", row.Isrc);
+        Assert.Equal("555", row.DeezerId);
+    }
+
+    [Fact]
+    public async Task SharedMissingRecord_IdentityJsonIsrcSurvivesLaterDeezerOnlyResolution()
+    {
+        // The ISRC may live only in the stored identity JSON (no ISRC column). A later
+        // resolution carrying only a Deezer ID replaces that JSON but must keep the
+        // ISRC canonical key derived from the previous resolution.
+        await _repository.AddPlaylistWatchlistAsync(
+            "spotify", "isrc-json-keep-list", new PlaylistWatchlistMetadataInput("Isrc json keep", null, null, 1));
+        await _repository.UpsertPlaylistWatchMissingTracksAsync(
+            "spotify", "isrc-json-keep-list", [MissingTrack("track-1", 1)]);
+        Assert.Equal(1, await _repository.MarkPlaylistWatchMissingTrackIdentityAsync(
+            "spotify", "isrc-json-keep-list", "track-1",
+            """{"Isrc":"ISRC-JSON-1","DeezerId":"111"}""", DateTimeOffset.UtcNow, "resolved"));
+        Assert.Equal("isrc:ISRCJSON1", await QueryScalarAsync(
+            "SELECT canonical_key FROM playlist_watch_missing_track WHERE source_id='isrc-json-keep-list';"));
+
+        Assert.Equal(1, await _repository.MarkPlaylistWatchMissingTrackIdentityAsync(
+            "spotify", "isrc-json-keep-list", "track-1",
+            """{"DeezerId":"222"}""", DateTimeOffset.UtcNow, "resolved"));
+        Assert.Equal("isrc:ISRCJSON1", await QueryScalarAsync(
+            "SELECT canonical_key FROM playlist_watch_missing_track WHERE source_id='isrc-json-keep-list';"));
+        Assert.Equal(1, await _repository.CountDuePlaylistWatchMissingTracksAsync());
+    }
+
+    [Fact]
+    public async Task SharedMissingRecord_VerificationInOnePlaylistResolvesAllMembers()
+    {
+        await _repository.AddPlaylistWatchlistAsync(
+            "spotify", "local-first", new PlaylistWatchlistMetadataInput("Local first", null, null, 1));
+        await _repository.AddPlaylistWatchlistAsync(
+            "spotify", "local-second", new PlaylistWatchlistMetadataInput("Local second", null, null, 1));
+        await _repository.AddPlaylistWatchTracksAsync(
+            "spotify", "local-first", [new PlaylistWatchTrackInsert("local-song", "ISRC-LOCAL-1")]);
+        await _repository.AddPlaylistWatchTracksAsync(
+            "spotify", "local-second", [new PlaylistWatchTrackInsert("local-song", "ISRC-LOCAL-1")]);
+        await _repository.UpsertPlaylistWatchMissingTracksAsync(
+            "spotify", "local-first", [MissingTrack("local-song", 1)]);
+        await _repository.UpsertPlaylistWatchMissingTracksAsync(
+            "spotify", "local-second", [MissingTrack("local-song", 1)]);
+        Assert.Equal(1, await _repository.CountDuePlaylistWatchMissingTracksAsync());
+
+        await _repository.UpdatePlaylistWatchTrackVerificationAsync(
+            "spotify",
+            "local-first",
+            new PlaylistWatchTrackVerification("local-song", 777, "identity_verified", "already in library"));
+
+        Assert.Equal(0, await _repository.CountDuePlaylistWatchMissingTracksAsync());
+        var playlists = await _repository.GetPlaylistWatchlistAsync();
+        Assert.Equal(0, Assert.Single(playlists, row => row.SourceId == "local-first").MissingTrackCount);
+        Assert.Equal(0, Assert.Single(playlists, row => row.SourceId == "local-second").MissingTrackCount);
+        Assert.Equal("resolved", Assert.Single(await _repository.GetPlaylistWatchMissingTracksAsync("spotify", "local-first")).Status);
+        Assert.Equal("resolved", Assert.Single(await _repository.GetPlaylistWatchMissingTracksAsync("spotify", "local-second")).Status);
+    }
+
+    [Fact]
+    public async Task SharedMissingRecord_RemovalFromOnePlaylistKeepsRecordUntilLastMemberRemoved()
+    {
+        await _repository.AddPlaylistWatchlistAsync(
+            "spotify", "remove-first", new PlaylistWatchlistMetadataInput("Remove first", null, null, 1));
+        await _repository.AddPlaylistWatchlistAsync(
+            "spotify", "remove-second", new PlaylistWatchlistMetadataInput("Remove second", null, null, 1));
+        await _repository.UpsertPlaylistWatchMissingTracksAsync(
+            "spotify", "remove-first", [MissingTrack("departing-song", 1)]);
+        await _repository.UpsertPlaylistWatchMissingTracksAsync(
+            "spotify", "remove-second", [MissingTrack("departing-song", 1)]);
+        Assert.Equal(1, await _repository.CountDuePlaylistWatchMissingTracksAsync());
+
+        await _repository.RemovePlaylistWatchTracksNotInAsync("spotify", "remove-first", []);
+
+        Assert.Equal(1, await _repository.CountDuePlaylistWatchMissingTracksAsync());
+        Assert.Empty(await _repository.GetPlaylistWatchMissingTracksAsync("spotify", "remove-first"));
+        Assert.Single(await _repository.GetPlaylistWatchMissingTracksAsync("spotify", "remove-second"));
+
+        await _repository.RemovePlaylistWatchTracksNotInAsync("spotify", "remove-second", []);
+
+        Assert.Equal(0, await _repository.CountDuePlaylistWatchMissingTracksAsync());
+        Assert.Empty(await _repository.GetPlaylistWatchMissingTracksAsync("spotify", "remove-second"));
+    }
+
+    [Fact]
+    public async Task SharedMissingRecord_UnmappedIsSharedAndResolvesFromEitherPlaylist()
+    {
+        await _repository.AddPlaylistWatchlistAsync(
+            "spotify", "unmapped-first", new PlaylistWatchlistMetadataInput("Unmapped first", null, null, 1));
+        await _repository.AddPlaylistWatchlistAsync(
+            "spotify", "unmapped-second", new PlaylistWatchlistMetadataInput("Unmapped second", null, null, 1));
+        await _repository.UpsertPlaylistWatchMissingTracksAsync(
+            "spotify", "unmapped-first", [MissingTrack("stranded-song", 1)]);
+        await _repository.UpsertPlaylistWatchMissingTracksAsync(
+            "spotify", "unmapped-second", [MissingTrack("stranded-song", 1)]);
+
+        Assert.Equal(1, await _repository.MarkPlaylistWatchMissingTrackUnmappedAsync(
+            "spotify", "unmapped-first", "stranded-song", null, null,
+            "no downloadable identity", DateTimeOffset.UtcNow.AddDays(1)));
+
+        Assert.Equal(0, await _repository.CountDuePlaylistWatchMissingTracksAsync());
+        Assert.Equal(1, await _repository.CountOutstandingPlaylistWatchMissingTrackRowsAsync());
+        Assert.Equal("unmapped", Assert.Single(await _repository.GetPlaylistWatchMissingTracksAsync("spotify", "unmapped-second")).Status);
+
+        const string identityJson = """{"Title":"Stranded","Artist":"Artist","DeezerId":"5150"}""";
+        Assert.Equal(1, await _repository.MarkPlaylistWatchMissingTrackIdentityAsync(
+            "spotify", "unmapped-second", "stranded-song", identityJson, DateTimeOffset.UtcNow, "resolved"));
+
+        Assert.Equal(1, await _repository.CountDuePlaylistWatchMissingTracksAsync());
+        Assert.Equal("missing", Assert.Single(await _repository.GetPlaylistWatchMissingTracksAsync("spotify", "unmapped-first")).Status);
     }
 
     [Fact]
@@ -1230,6 +1445,11 @@ INSERT INTO temp_local_track_identity_input VALUES (0),(1),(2);", connection))
             "artwork-list",
             "plex",
             "revision-a"));
+        var plexArtworkState = Assert.Single(
+            await _repository.GetPlaylistWatchArtworkTargetStatesAsync("spotify", "artwork-list"),
+            state => state.TargetService == "plex");
+        Assert.Equal("applied", plexArtworkState.Status);
+        Assert.Equal("revision-a", plexArtworkState.AppliedRevision);
         Assert.False(await _repository.IsPlaylistWatchArtworkRevisionAppliedAsync(
             "spotify",
             "artwork-list",
@@ -3535,17 +3755,19 @@ WHERE id=@id;";
     private static PlaylistWatchMissingTrackUpsert MissingTrack(
         string trackId,
         int position,
-        string? releaseIdentity = null)
+        string? releaseIdentity = null,
+        string? isrc = null,
+        string? deezerId = null)
         => new(
             trackId,
-            Isrc: null,
+            Isrc: isrc,
             SourcePosition: position,
             Title: trackId,
             Artist: "Artist",
             Album: "Album",
             DurationMs: 180000,
             CoverUrl: null,
-            DeezerId: null,
+            DeezerId: deezerId,
             MappingStatus: "mapped",
             SnapshotId: "snapshot",
             CandidateRevision: "candidate",

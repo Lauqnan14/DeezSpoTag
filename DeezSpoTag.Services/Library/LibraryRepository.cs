@@ -9946,13 +9946,23 @@ LEFT JOIN (
     ON state_breakdown.source = pw.source
    AND state_breakdown.source_id = pw.source_id
 LEFT JOIN (
-    SELECT source,
-           source_id,
-           COUNT(DISTINCT track_source_id) AS missing_count
-    FROM playlist_watch_missing_track
-    WHERE lower(status) IN ('missing', 'failed')
-      AND (retry_after_utc IS NULL OR datetime(retry_after_utc) <= datetime('now'))
-    GROUP BY source, source_id
+    SELECT member_source AS source,
+           member_source_id AS source_id,
+           COUNT(DISTINCT missing_id) AS missing_count
+    FROM (
+        SELECT mm.source AS member_source, mm.source_id AS member_source_id, mm.missing_id AS missing_id
+        FROM playlist_watch_missing_membership mm
+        JOIN playlist_watch_missing_track missing ON missing.id = mm.missing_id
+        WHERE lower(missing.status) IN ('missing', 'failed')
+          AND (missing.retry_after_utc IS NULL OR datetime(missing.retry_after_utc) <= datetime('now'))
+        UNION ALL
+        SELECT missing.source, missing.source_id, missing.id
+        FROM playlist_watch_missing_track missing
+        WHERE lower(missing.status) IN ('missing', 'failed')
+          AND (missing.retry_after_utc IS NULL OR datetime(missing.retry_after_utc) <= datetime('now'))
+          AND NOT EXISTS (SELECT 1 FROM playlist_watch_missing_membership any_mm WHERE any_mm.missing_id = missing.id)
+    )
+    GROUP BY member_source, member_source_id
 ) missing_summary
     ON missing_summary.source = pw.source
    AND missing_summary.source_id = pw.source_id
@@ -10450,6 +10460,42 @@ WHERE source=@source AND source_id=@sourceId;", connection);
             reader.IsDBNull(11) ? null : ParseDateTimeOffsetInvariant(reader.GetString(11)));
     }
 
+    public async Task<IReadOnlyList<PlaylistWatchArtworkTargetStateDto>> GetPlaylistWatchArtworkTargetStatesAsync(
+        string source,
+        string sourceId,
+        CancellationToken cancellationToken = default)
+    {
+        if (!TryNormalizePlaylistWatchKey(source, sourceId, out var normalizedSource, out var normalizedSourceId))
+        {
+            return [];
+        }
+
+        await using var connection = await OpenConnectionAsync(cancellationToken);
+        await using var command = new SqliteCommand(@"
+SELECT source,source_id,target_service,applied_revision,status,last_error,last_attempt_utc,updated_at
+FROM playlist_watch_artwork_target_state
+WHERE source=@source AND source_id=@sourceId
+ORDER BY target_service;", connection);
+        command.Parameters.AddWithValue(SourceField, normalizedSource);
+        command.Parameters.AddWithValue(SourceIdField, normalizedSourceId);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        var states = new List<PlaylistWatchArtworkTargetStateDto>();
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            states.Add(new PlaylistWatchArtworkTargetStateDto(
+                reader.GetString(0),
+                reader.GetString(1),
+                reader.GetString(2),
+                reader.IsDBNull(3) ? null : reader.GetString(3),
+                reader.GetString(4),
+                reader.IsDBNull(5) ? null : reader.GetString(5),
+                reader.IsDBNull(6) ? null : ParseDateTimeOffsetInvariant(reader.GetString(6)),
+                ParseDateTimeOffsetInvariant(reader.GetString(7))));
+        }
+
+        return states;
+    }
+
     public async Task UpsertPlaylistWatchArtworkStateAsync(
         PlaylistWatchArtworkStateDto state,
         CancellationToken cancellationToken = default)
@@ -10821,9 +10867,9 @@ WHERE preference.source=@source AND preference.source_id=@sourceId
         // playlist; the same track on an enabled playlist wins.
         if (previousDestinationFolderId is not > 0 && input.DestinationFolderId is > 0)
         {
+            await RemoveMissingMembershipsForPlaylistAsync(
+                connection, transaction, normalizedSource, normalizedSourceId, null, cancellationToken);
             await using var clearStaleCommand = new SqliteCommand(@"
-DELETE FROM playlist_watch_missing_track
-WHERE source=@source AND source_id=@sourceId;
 DELETE FROM playlist_track_candidate_cache
 WHERE source=@source AND source_id=@sourceId;", connection, transaction);
             clearStaleCommand.Parameters.AddWithValue(SourceField, normalizedSource);
@@ -13256,10 +13302,16 @@ SELECT pwt.source,
          ORDER BY af.id
          LIMIT 1) AS file_path
 FROM playlist_watch_track pwt
+LEFT JOIN playlist_watch_missing_membership mwt_mm
+  ON mwt_mm.source = pwt.source
+ AND mwt_mm.source_id = pwt.source_id
+ AND mwt_mm.track_source_id = pwt.track_source_id
 LEFT JOIN playlist_watch_missing_track mwt
-  ON mwt.source = pwt.source
- AND mwt.source_id = pwt.source_id
- AND mwt.track_source_id = pwt.track_source_id
+  ON mwt.id = mwt_mm.missing_id
+  OR (mwt_mm.missing_id IS NULL
+      AND mwt.source = pwt.source
+      AND mwt.source_id = pwt.source_id
+      AND mwt.track_source_id = pwt.track_source_id)
 JOIN track ON track.id = pwt.local_track_id
 WHERE lower(COALESCE(pwt.identity_status, '')) = 'review'
 ORDER BY pwt.updated_at, pwt.source, pwt.source_id, pwt.track_source_id;";
@@ -14172,6 +14224,544 @@ ON CONFLICT(source, source_id, track_source_id) DO UPDATE SET
         await transaction.CommitAsync(cancellationToken);
     }
 
+    /// <summary>
+    /// Resolves a playlist-side member tuple to its shared missing record: membership
+    /// link first (the record may be owned by another playlist), then a direct row match
+    /// for legacy rows that have no memberships yet.
+    /// </summary>
+    private static async Task<long?> ResolveCanonicalMissingIdAsync(
+        SqliteConnection connection,
+        SqliteTransaction? transaction,
+        string normalizedSource,
+        string normalizedSourceId,
+        string trackSourceId,
+        CancellationToken cancellationToken)
+    {
+        await using (var membershipCommand = new SqliteCommand(@"
+SELECT missing_id
+FROM playlist_watch_missing_membership
+WHERE source=@source AND source_id=@sourceId AND track_source_id=@trackSourceId
+LIMIT 1;", connection, transaction))
+        {
+            membershipCommand.Parameters.AddWithValue(SourceField, normalizedSource);
+            membershipCommand.Parameters.AddWithValue(SourceIdField, normalizedSourceId);
+            membershipCommand.Parameters.AddWithValue("trackSourceId", trackSourceId);
+            var memberId = await membershipCommand.ExecuteScalarAsync(cancellationToken);
+            if (memberId is long resolvedMemberId)
+            {
+                return resolvedMemberId;
+            }
+        }
+
+        await using var directCommand = new SqliteCommand(@"
+SELECT id
+FROM playlist_watch_missing_track
+WHERE source=@source AND source_id=@sourceId AND track_source_id=@trackSourceId
+LIMIT 1;", connection, transaction);
+        directCommand.Parameters.AddWithValue(SourceField, normalizedSource);
+        directCommand.Parameters.AddWithValue(SourceIdField, normalizedSourceId);
+        directCommand.Parameters.AddWithValue("trackSourceId", trackSourceId);
+        var directId = await directCommand.ExecuteScalarAsync(cancellationToken);
+        return directId is long resolvedDirectId ? resolvedDirectId : null;
+    }
+
+    /// <summary>
+    /// Mirrors a shared missing record's status onto every member playlist's track row so
+    /// each playlist's tracklist shows the same state. 'unmapped' and 'review' are skipped:
+    /// presentation derives those from the missing row / identity status instead.
+    /// </summary>
+    private static async Task PropagateMissingStatusToMemberTracksAsync(
+        SqliteConnection connection,
+        SqliteTransaction? transaction,
+        long missingId,
+        string trackStatus,
+        string? lastError,
+        DateTimeOffset? retryAfterUtc,
+        CancellationToken cancellationToken)
+    {
+        var normalizedStatus = (trackStatus ?? string.Empty).Trim().ToLowerInvariant();
+        if (normalizedStatus is "unmapped" or "review" or "")
+        {
+            return;
+        }
+
+        var nowText = DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture);
+        await using var command = new SqliteCommand(@"
+UPDATE playlist_watch_track
+SET status = CASE
+        WHEN local_track_id IS NOT NULL
+             AND lower(COALESCE(identity_status, '')) <> 'review'
+             AND lower(@status) <> 'review'
+          THEN 'completed'
+        ELSE @status
+    END,
+    unavailable_reason = CASE WHEN @status = 'unavailable' THEN @lastError ELSE NULL END,
+    unavailable_since_utc = CASE WHEN @status = 'unavailable' THEN COALESCE(unavailable_since_utc, @nowText) ELSE NULL END,
+    unavailable_last_checked_utc = CASE WHEN @status = 'unavailable' THEN @nowText ELSE NULL END,
+    unavailable_next_retry_utc = CASE WHEN @status = 'unavailable' THEN @retryAfterUtc ELSE NULL END,
+    unavailable_settings_fingerprint = CASE
+        WHEN @status <> 'unavailable' THEN NULL
+        ELSE COALESCE(
+            (SELECT t2.unavailable_settings_fingerprint
+             FROM playlist_watch_track t2
+             JOIN playlist_watch_missing_membership mm2
+               ON mm2.missing_id = @missingId
+              AND mm2.source = t2.source
+              AND mm2.source_id = t2.source_id
+              AND mm2.track_source_id = t2.track_source_id
+             WHERE t2.unavailable_settings_fingerprint IS NOT NULL
+             LIMIT 1),
+            unavailable_settings_fingerprint)
+    END,
+    updated_at = strftime('%Y-%m-%d %H:%M:%f', 'now'),
+    version = version + 1
+WHERE EXISTS (
+    SELECT 1
+    FROM playlist_watch_missing_membership mm
+    WHERE mm.missing_id = @missingId
+      AND mm.source = playlist_watch_track.source
+      AND mm.source_id = playlist_watch_track.source_id
+      AND mm.track_source_id = playlist_watch_track.track_source_id
+);", connection, transaction);
+        command.Parameters.AddWithValue("missingId", missingId);
+        command.Parameters.AddWithValue("status", normalizedStatus);
+        command.Parameters.AddWithValue("lastError", (object?)lastError ?? DBNull.Value);
+        command.Parameters.AddWithValue("retryAfterUtc", retryAfterUtc.HasValue ? retryAfterUtc.Value.ToString("O", CultureInfo.InvariantCulture) : DBNull.Value);
+        command.Parameters.AddWithValue("nowText", nowText);
+        await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    /// <summary>
+    /// Copies a verified local-file match from the verifying playlist's track row to every
+    /// member playlist's track row when a shared missing record resolves.
+    /// </summary>
+    private static async Task PropagateResolvedToMemberTracksAsync(
+        SqliteConnection connection,
+        SqliteTransaction? transaction,
+        long missingId,
+        string verifiedSource,
+        string verifiedSourceId,
+        string verifiedTrackSourceId,
+        CancellationToken cancellationToken)
+    {
+        long? localTrackId = null;
+        string? identityReason = null;
+        await using (var read = new SqliteCommand(@"
+SELECT local_track_id, identity_reason
+FROM playlist_watch_track
+WHERE source=@source AND source_id=@sourceId AND track_source_id=@trackSourceId
+LIMIT 1;", connection, transaction))
+        {
+            read.Parameters.AddWithValue(SourceField, verifiedSource);
+            read.Parameters.AddWithValue(SourceIdField, verifiedSourceId);
+            read.Parameters.AddWithValue("trackSourceId", verifiedTrackSourceId);
+            await using var reader = await read.ExecuteReaderAsync(cancellationToken);
+            if (await reader.ReadAsync(cancellationToken))
+            {
+                localTrackId = reader.IsDBNull(0) ? null : reader.GetInt64(0);
+                identityReason = reader.IsDBNull(1) ? null : reader.GetString(1);
+            }
+        }
+
+        await using var command = new SqliteCommand(@"
+UPDATE playlist_watch_track
+SET status = 'completed',
+    local_track_id = COALESCE(local_track_id, @localTrackId),
+    identity_status = CASE WHEN @localTrackId IS NOT NULL THEN 'identity_verified' ELSE identity_status END,
+    identity_reason = CASE
+        WHEN @localTrackId IS NOT NULL AND COALESCE(identity_reason, '') = '' THEN @identityReason
+        ELSE identity_reason
+    END,
+    verified_at_utc = COALESCE(verified_at_utc, CURRENT_TIMESTAMP),
+    updated_at = strftime('%Y-%m-%d %H:%M:%f', 'now'),
+    version = version + 1
+WHERE EXISTS (
+    SELECT 1
+    FROM playlist_watch_missing_membership mm
+    WHERE mm.missing_id = @missingId
+      AND mm.source = playlist_watch_track.source
+      AND mm.source_id = playlist_watch_track.source_id
+      AND mm.track_source_id = playlist_watch_track.track_source_id
+);", connection, transaction);
+        command.Parameters.AddWithValue("missingId", missingId);
+        command.Parameters.AddWithValue("localTrackId", (object?)localTrackId ?? DBNull.Value);
+        command.Parameters.AddWithValue("identityReason", (object?)identityReason ?? DBNull.Value);
+        await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    /// <summary>
+    /// Keeps a shared missing record's owner tuple valid: when the owner playlist's
+    /// membership is gone, the highest-priority remaining member becomes the owner;
+    /// when no memberships remain, the shared row is deleted.
+    /// </summary>
+    private static async Task EnsureCanonicalMissingOwnerAsync(
+        SqliteConnection connection,
+        SqliteTransaction? transaction,
+        long missingId,
+        CancellationToken cancellationToken)
+    {
+        string? ownerSource = null;
+        string? ownerSourceId = null;
+        string? ownerTrackSourceId = null;
+        await using (var read = new SqliteCommand(
+                         "SELECT source, source_id, track_source_id FROM playlist_watch_missing_track WHERE id=@missingId;",
+                         connection, transaction))
+        {
+            read.Parameters.AddWithValue("missingId", missingId);
+            await using var reader = await read.ExecuteReaderAsync(cancellationToken);
+            if (!await reader.ReadAsync(cancellationToken))
+            {
+                return;
+            }
+
+            ownerSource = reader.GetString(0);
+            ownerSourceId = reader.GetString(1);
+            ownerTrackSourceId = reader.GetString(2);
+        }
+
+        (string Source, string SourceId, string TrackSourceId, int? SourcePosition)? best = null;
+        await using (var readMembers = new SqliteCommand(@"
+SELECT mm.source, mm.source_id, mm.track_source_id, mm.source_position
+FROM playlist_watch_missing_membership mm
+LEFT JOIN playlist_watchlist p
+  ON p.source = mm.source AND p.source_id = mm.source_id
+WHERE mm.missing_id = @missingId
+ORDER BY CASE WHEN p.sync_priority IS NULL OR p.sync_priority <= 0 THEN 1 ELSE 0 END,
+         p.sync_priority,
+         p.created_at DESC,
+         CASE WHEN mm.source_position IS NULL THEN 1 ELSE 0 END,
+         mm.source_position,
+         mm.created_at ASC
+LIMIT 1;", connection, transaction))
+        {
+            readMembers.Parameters.AddWithValue("missingId", missingId);
+            await using var reader = await readMembers.ExecuteReaderAsync(cancellationToken);
+            if (await reader.ReadAsync(cancellationToken))
+            {
+                best = (
+                    reader.GetString(0),
+                    reader.GetString(1),
+                    reader.GetString(2),
+                    reader.IsDBNull(3) ? null : reader.GetInt32(3));
+            }
+        }
+
+        if (best is null)
+        {
+            await using var delete = new SqliteCommand(
+                "DELETE FROM playlist_watch_missing_track WHERE id=@missingId;", connection, transaction);
+            delete.Parameters.AddWithValue("missingId", missingId);
+            await delete.ExecuteNonQueryAsync(cancellationToken);
+            return;
+        }
+
+        if (string.Equals(best.Value.Source, ownerSource, StringComparison.Ordinal)
+            && string.Equals(best.Value.SourceId, ownerSourceId, StringComparison.Ordinal)
+            && string.Equals(best.Value.TrackSourceId, ownerTrackSourceId, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        await using var promote = new SqliteCommand(@"
+UPDATE playlist_watch_missing_track
+SET source=@source, source_id=@sourceId, track_source_id=@trackSourceId, source_position=@sourcePosition
+WHERE id=@missingId;", connection, transaction);
+        promote.Parameters.AddWithValue(SourceField, best.Value.Source);
+        promote.Parameters.AddWithValue(SourceIdField, best.Value.SourceId);
+        promote.Parameters.AddWithValue("trackSourceId", best.Value.TrackSourceId);
+        promote.Parameters.AddWithValue("sourcePosition", (object?)best.Value.SourcePosition ?? DBNull.Value);
+        promote.Parameters.AddWithValue("missingId", missingId);
+        await promote.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    /// <summary>
+    /// Removes missing-record memberships for one playlist (optionally only those whose
+    /// track is not in <paramref name="keepTrackSourceIds"/>), then repairs every affected
+    /// shared record's owner (promotion, or deletion when its last membership went away).
+    /// </summary>
+    private static async Task RemoveMissingMembershipsForPlaylistAsync(
+        SqliteConnection connection,
+        SqliteTransaction? transaction,
+        string normalizedSource,
+        string normalizedSourceId,
+        IReadOnlyCollection<string>? keepTrackSourceIds,
+        CancellationToken cancellationToken)
+    {
+        var keepList = keepTrackSourceIds?
+            .Where(static value => !string.IsNullOrWhiteSpace(value))
+            .Select(static value => value.Trim())
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        var affectedIds = new List<long>();
+        await using (var readAffected = new SqliteCommand(@"
+SELECT DISTINCT missing_id
+FROM playlist_watch_missing_membership
+WHERE source=@source AND source_id=@sourceId;", connection, transaction))
+        {
+            readAffected.Parameters.AddWithValue(SourceField, normalizedSource);
+            readAffected.Parameters.AddWithValue(SourceIdField, normalizedSourceId);
+            await using var reader = await readAffected.ExecuteReaderAsync(cancellationToken);
+            while (await reader.ReadAsync(cancellationToken))
+            {
+                affectedIds.Add(reader.GetInt64(0));
+            }
+        }
+
+        if (affectedIds.Count == 0)
+        {
+            return;
+        }
+
+        var deleteSql = @"
+DELETE FROM playlist_watch_missing_membership
+WHERE source=@source AND source_id=@sourceId";
+        if (keepList is { Count: > 0 })
+        {
+            deleteSql += " AND track_source_id NOT IN ("
+                + string.Join(", ", keepList.Select(static (_, index) => "@keepMissing" + index)) + ")";
+        }
+
+        await using (var deleteMemberships = new SqliteCommand(deleteSql + ";", connection, transaction))
+        {
+            deleteMemberships.Parameters.AddWithValue(SourceField, normalizedSource);
+            deleteMemberships.Parameters.AddWithValue(SourceIdField, normalizedSourceId);
+            if (keepList != null)
+            {
+                for (var index = 0; index < keepList.Count; index++)
+                {
+                    deleteMemberships.Parameters.AddWithValue("keepMissing" + index, keepList[index]);
+                }
+            }
+
+            await deleteMemberships.ExecuteNonQueryAsync(cancellationToken);
+        }
+
+        foreach (var missingId in affectedIds)
+        {
+            await EnsureCanonicalMissingOwnerAsync(connection, transaction, missingId, cancellationToken);
+        }
+
+        // Legacy direct rows owned by this playlist that never gained memberships clear
+        // with the playlist; shared rows owned here keep living under their remaining
+        // members (promoted above) and are not deleted.
+        await using var deleteDirectRows = new SqliteCommand(@"
+DELETE FROM playlist_watch_missing_track
+WHERE source=@source AND source_id=@sourceId
+  AND NOT EXISTS (
+      SELECT 1 FROM playlist_watch_missing_membership any_mm
+      WHERE any_mm.missing_id = playlist_watch_missing_track.id);", connection, transaction);
+        deleteDirectRows.Parameters.AddWithValue(SourceField, normalizedSource);
+        deleteDirectRows.Parameters.AddWithValue(SourceIdField, normalizedSourceId);
+        await deleteDirectRows.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    /// <summary>
+    /// Merges one shared missing record into another after identity resolution proves they
+    /// are the same recording: memberships move to the survivor, status merges by the same
+    /// precedence as the startup collapse, and the loser row is deleted. Claims are keyed
+    /// by member playlist tuples and are unaffected.
+    /// </summary>
+    private static async Task<long> MergeCanonicalMissingRowsAsync(
+        SqliteConnection connection,
+        SqliteTransaction? transaction,
+        long survivorId,
+        long loserId,
+        long? preferredIdentityRowId,
+        CancellationToken cancellationToken)
+    {
+        async Task<PlaylistWatchMissingTrackDto?> ReadRowAsync(long missingId)
+        {
+            await using var read = new SqliteCommand(@"
+SELECT id, source, source_id, track_source_id, isrc, source_position, title, artist, album,
+       duration_ms, cover_url, deezer_id, mapping_status, status, snapshot_id,
+       candidate_revision, provider_readiness_revision, queue_uuid, updated_at,
+       identity_resolution_json, identity_resolved_at_utc, retry_after_utc, last_error,
+       release_identity, canonical_key
+FROM playlist_watch_missing_track
+WHERE id=@missingId;", connection, transaction);
+            read.Parameters.AddWithValue("missingId", missingId);
+            await using var reader = await read.ExecuteReaderAsync(cancellationToken);
+            if (!await reader.ReadAsync(cancellationToken))
+            {
+                return null;
+            }
+
+            string? GetText(int ordinal) => reader.IsDBNull(ordinal) ? null : reader.GetString(ordinal);
+            return new PlaylistWatchMissingTrackDto(
+                reader.GetInt64(0), GetText(1) ?? string.Empty, GetText(2) ?? string.Empty,
+                GetText(3) ?? string.Empty, GetText(4),
+                reader.IsDBNull(5) ? null : reader.GetInt32(5),
+                GetText(6), GetText(7), GetText(8),
+                reader.IsDBNull(9) ? null : reader.GetInt32(9),
+                GetText(10), GetText(11), GetText(12),
+                GetText(13) ?? "missing", GetText(14), GetText(15), GetText(16), GetText(17),
+                ParseDateTimeOffsetInvariant(GetText(18) ?? string.Empty),
+                GetText(19),
+                GetText(20) is { } resolvedAt ? ParseUtcDateTimeOffsetInvariant(resolvedAt) : null,
+                GetText(21) is { } retryAfter ? ParseUtcDateTimeOffsetInvariant(retryAfter) : null,
+                GetText(22),
+                GetText(23));
+        }
+
+        var survivor = await ReadRowAsync(survivorId);
+        var loser = await ReadRowAsync(loserId);
+        if (survivor is null || loser is null)
+        {
+            return survivorId;
+        }
+
+        var winner = LibraryDbService.PlaylistWatchMissingStatusPrecedence(loser.Status)
+            < LibraryDbService.PlaylistWatchMissingStatusPrecedence(survivor.Status)
+            ? loser
+            : survivor;
+        var mergedStatus = winner.Status.Trim().ToLowerInvariant();
+        var preferredRow = preferredIdentityRowId == loser.Id ? loser : survivor;
+        var otherRow = preferredRow.Id == loser.Id ? survivor : loser;
+        var identityRow = LibraryDbService.PlaylistWatchMissingIdentityJsonHasCatalogId(preferredRow.IdentityResolutionJson)
+            ? preferredRow
+            : LibraryDbService.PlaylistWatchMissingIdentityJsonHasCatalogId(otherRow.IdentityResolutionJson)
+                ? otherRow
+                : preferredRow;
+        string? mergedQueueUuid = null;
+        if (mergedStatus is "queued" or "failed")
+        {
+            mergedQueueUuid = new[] { survivor.QueueUuid, loser.QueueUuid }
+                .FirstOrDefault(static value => !string.IsNullOrWhiteSpace(value));
+        }
+
+        await using (var update = new SqliteCommand(@"
+UPDATE playlist_watch_missing_track
+SET status=@status,
+    queue_uuid=@queueUuid,
+    last_error=@lastError,
+    retry_after_utc=@retryAfterUtc,
+    mapping_status=@mappingStatus,
+    identity_resolution_json=@identityResolutionJson,
+    identity_resolved_at_utc=@identityResolvedAtUtc,
+    release_identity=@releaseIdentity,
+    isrc=@isrc,
+    deezer_id=@deezerId,
+    updated_at=CURRENT_TIMESTAMP
+WHERE id=@missingId;", connection, transaction))
+        {
+            update.Parameters.AddWithValue("status", mergedStatus);
+            update.Parameters.AddWithValue("queueUuid", (object?)mergedQueueUuid ?? DBNull.Value);
+            update.Parameters.AddWithValue("lastError", (object?)winner.LastError ?? DBNull.Value);
+            update.Parameters.AddWithValue("retryAfterUtc", winner.RetryAfterUtc.HasValue ? winner.RetryAfterUtc.Value.ToString("O", CultureInfo.InvariantCulture) : DBNull.Value);
+            update.Parameters.AddWithValue("mappingStatus", (object?)(mergedStatus == "unmapped" ? "unmapped" : winner.MappingStatus ?? survivor.MappingStatus) ?? DBNull.Value);
+            update.Parameters.AddWithValue("identityResolutionJson", (object?)identityRow.IdentityResolutionJson ?? DBNull.Value);
+            update.Parameters.AddWithValue("identityResolvedAtUtc", identityRow.IdentityResolvedAtUtc.HasValue ? identityRow.IdentityResolvedAtUtc.Value.ToString("O", CultureInfo.InvariantCulture) : DBNull.Value);
+            update.Parameters.AddWithValue("releaseIdentity", (object?)(survivor.ReleaseIdentity ?? loser.ReleaseIdentity) ?? DBNull.Value);
+            update.Parameters.AddWithValue("isrc", (object?)(survivor.Isrc ?? loser.Isrc) ?? DBNull.Value);
+            update.Parameters.AddWithValue("deezerId", (object?)(survivor.DeezerId ?? loser.DeezerId) ?? DBNull.Value);
+            update.Parameters.AddWithValue("missingId", survivorId);
+            await update.ExecuteNonQueryAsync(cancellationToken);
+        }
+
+        // Read-then-relink instead of INSERT...SELECT: the member tuple is unique across
+        // the table, so copying while the loser still owns the tuple would conflict and
+        // silently move nothing. Free the loser's tuples first, then insert under the
+        // survivor (INSERT OR IGNORE then only dedupes tuples the survivor already has).
+        var loserMemberships = new List<(string Source, string SourceId, string TrackSourceId, int? SourcePosition)>();
+        await using (var readMemberships = new SqliteCommand(@"
+SELECT source, source_id, track_source_id, source_position
+FROM playlist_watch_missing_membership
+WHERE missing_id=@loserId;", connection, transaction))
+        {
+            readMemberships.Parameters.AddWithValue("loserId", loserId);
+            await using var membershipReader = await readMemberships.ExecuteReaderAsync(cancellationToken);
+            while (await membershipReader.ReadAsync(cancellationToken))
+            {
+                loserMemberships.Add((
+                    membershipReader.GetString(0),
+                    membershipReader.GetString(1),
+                    membershipReader.GetString(2),
+                    membershipReader.IsDBNull(3) ? null : membershipReader.GetInt32(3)));
+            }
+        }
+
+        await using (var deleteMemberships = new SqliteCommand(
+                         "DELETE FROM playlist_watch_missing_membership WHERE missing_id=@loserId;",
+                         connection, transaction))
+        {
+            deleteMemberships.Parameters.AddWithValue("loserId", loserId);
+            await deleteMemberships.ExecuteNonQueryAsync(cancellationToken);
+        }
+
+        foreach (var membership in loserMemberships)
+        {
+            await using var insertMembership = new SqliteCommand(@"
+INSERT OR IGNORE INTO playlist_watch_missing_membership (missing_id, source, source_id, track_source_id, source_position)
+VALUES (@survivorId, @source, @sourceId, @trackSourceId, @sourcePosition);", connection, transaction);
+            insertMembership.Parameters.AddWithValue("survivorId", survivorId);
+            insertMembership.Parameters.AddWithValue(SourceField, membership.Source);
+            insertMembership.Parameters.AddWithValue(SourceIdField, membership.SourceId);
+            insertMembership.Parameters.AddWithValue("trackSourceId", membership.TrackSourceId);
+            insertMembership.Parameters.AddWithValue("sourcePosition", (object?)membership.SourcePosition ?? DBNull.Value);
+            await insertMembership.ExecuteNonQueryAsync(cancellationToken);
+        }
+
+        await using (var deleteLoser = new SqliteCommand(
+                         "DELETE FROM playlist_watch_missing_track WHERE id=@missingId;", connection, transaction))
+        {
+            deleteLoser.Parameters.AddWithValue("missingId", loserId);
+            await deleteLoser.ExecuteNonQueryAsync(cancellationToken);
+        }
+
+        return survivorId;
+    }
+
+    public async Task<IReadOnlyList<PlaylistWatchMissingMembershipDto>> GetPlaylistWatchMissingMembershipsAsync(
+        long missingId,
+        CancellationToken cancellationToken = default)
+    {
+        await using var connection = await OpenConnectionAsync(cancellationToken);
+        var memberships = new List<PlaylistWatchMissingMembershipDto>();
+        await using (var command = new SqliteCommand(@"
+SELECT missing_id, source, source_id, track_source_id, source_position
+FROM playlist_watch_missing_membership
+WHERE missing_id=@missingId
+ORDER BY created_at, source, source_id;", connection))
+        {
+            command.Parameters.AddWithValue("missingId", missingId);
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+            while (await reader.ReadAsync(cancellationToken))
+            {
+                memberships.Add(new PlaylistWatchMissingMembershipDto(
+                    reader.GetInt64(0),
+                    reader.GetString(1),
+                    reader.GetString(2),
+                    reader.GetString(3),
+                    reader.IsDBNull(4) ? null : reader.GetInt32(4)));
+            }
+        }
+
+        if (memberships.Count > 0)
+        {
+            return memberships;
+        }
+
+        // Legacy row without memberships: its own tuple is the only member.
+        await using var ownerCommand = new SqliteCommand(@"
+SELECT source, source_id, track_source_id, source_position
+FROM playlist_watch_missing_track
+WHERE id=@missingId;", connection);
+        ownerCommand.Parameters.AddWithValue("missingId", missingId);
+        await using var ownerReader = await ownerCommand.ExecuteReaderAsync(cancellationToken);
+        if (await ownerReader.ReadAsync(cancellationToken))
+        {
+            memberships.Add(new PlaylistWatchMissingMembershipDto(
+                missingId,
+                ownerReader.GetString(0),
+                ownerReader.GetString(1),
+                ownerReader.GetString(2),
+                ownerReader.IsDBNull(3) ? null : ownerReader.GetInt32(3)));
+        }
+
+        return memberships;
+    }
+
     public async Task UpsertPlaylistWatchMissingTracksAsync(
         string source,
         string sourceId,
@@ -14185,33 +14775,116 @@ ON CONFLICT(source, source_id, track_source_id) DO UPDATE SET
 
         await using var connection = await OpenConnectionAsync(cancellationToken);
         await using var transaction = (SqliteTransaction)await connection.BeginTransactionAsync(cancellationToken);
-        const string upsertSql = @"
+        // One shared missing record per recording: a track already present (by membership
+        // or by canonical key) from another playlist links into that record instead of
+        // inserting a duplicate row. The record's own tuple stays with its owner playlist;
+        // per-playlist position lives on the membership row.
+        foreach (var track in tracks.Where(static item => !string.IsNullOrWhiteSpace(item.TrackSourceId)))
+        {
+            var trackSourceId = track.TrackSourceId.Trim();
+            var canonicalKey = LibraryDbService.BuildPlaylistWatchMissingCanonicalKeyFromRow(
+                normalizedSource, trackSourceId, track.Isrc, track.DeezerId, null);
+            var memberMissingId = await ResolveCanonicalMissingIdAsync(
+                connection, transaction, normalizedSource, normalizedSourceId, trackSourceId, cancellationToken);
+            long? keyMissingId = null;
+            await using (var keyCommand = new SqliteCommand(
+                             "SELECT id FROM playlist_watch_missing_track WHERE canonical_key=@canonicalKey LIMIT 1;",
+                             connection, transaction))
+            {
+                keyCommand.Parameters.AddWithValue("canonicalKey", canonicalKey);
+                keyMissingId = await keyCommand.ExecuteScalarAsync(cancellationToken) as long?;
+            }
+
+            var missingId = memberMissingId ?? keyMissingId ?? 0;
+            if (memberMissingId.HasValue && keyMissingId.HasValue && memberMissingId.Value != keyMissingId.Value)
+            {
+                missingId = await MergeCanonicalMissingRowsAsync(
+                    connection, transaction, keyMissingId.Value, memberMissingId.Value,
+                    memberMissingId, cancellationToken);
+            }
+
+            if (missingId == 0)
+            {
+                await using var insertCommand = new SqliteCommand(@"
 INSERT INTO playlist_watch_missing_track (
     source, source_id, track_source_id, isrc, source_position, title, artist, album,
     duration_ms, cover_url, deezer_id, mapping_status, status, snapshot_id,
     candidate_revision, provider_readiness_revision, queue_uuid, last_error,
-    retry_after_utc, release_identity, updated_at)
+    retry_after_utc, release_identity, canonical_key, updated_at)
 VALUES (
     @source, @sourceId, @trackSourceId, @isrc, @sourcePosition, @title, @artist, @album,
     @durationMs, @coverUrl, @deezerId, @mappingStatus, 'missing', @snapshotId,
-    @candidateRevision, @providerReadinessRevision, NULL, NULL, NULL, @releaseIdentity, CURRENT_TIMESTAMP)
-ON CONFLICT(source, source_id, track_source_id) DO UPDATE SET
-    isrc=COALESCE(excluded.isrc, playlist_watch_missing_track.isrc),
-    source_position=COALESCE(excluded.source_position, playlist_watch_missing_track.source_position),
-    title=COALESCE(excluded.title, playlist_watch_missing_track.title),
-    artist=COALESCE(excluded.artist, playlist_watch_missing_track.artist),
-    album=COALESCE(excluded.album, playlist_watch_missing_track.album),
-    duration_ms=COALESCE(excluded.duration_ms, playlist_watch_missing_track.duration_ms),
-    cover_url=COALESCE(excluded.cover_url, playlist_watch_missing_track.cover_url),
-    deezer_id=COALESCE(excluded.deezer_id, playlist_watch_missing_track.deezer_id),
-    mapping_status=CASE WHEN playlist_watch_missing_track.identity_resolved_at_utc IS NOT NULL THEN playlist_watch_missing_track.mapping_status ELSE COALESCE(excluded.mapping_status, playlist_watch_missing_track.mapping_status) END,
-    snapshot_id=COALESCE(excluded.snapshot_id, playlist_watch_missing_track.snapshot_id),
-    candidate_revision=COALESCE(excluded.candidate_revision, playlist_watch_missing_track.candidate_revision),
-    provider_readiness_revision=COALESCE(excluded.provider_readiness_revision, playlist_watch_missing_track.provider_readiness_revision),
-    release_identity=COALESCE(excluded.release_identity, playlist_watch_missing_track.release_identity),
+    @candidateRevision, @providerReadinessRevision, NULL, NULL, NULL, @releaseIdentity, @canonicalKey, CURRENT_TIMESTAMP);
+SELECT last_insert_rowid();", connection, transaction);
+                insertCommand.Parameters.AddWithValue(SourceField, normalizedSource);
+                insertCommand.Parameters.AddWithValue(SourceIdField, normalizedSourceId);
+                AddCoreTrackParameters(insertCommand, trackSourceId, track.Isrc, track.SourcePosition,
+                    track.Title, track.Artist, track.Album, track.DurationMs, track.CoverUrl);
+                insertCommand.Parameters.AddWithValue("deezerId", (object?)track.DeezerId ?? DBNull.Value);
+                insertCommand.Parameters.AddWithValue("mappingStatus", (object?)track.MappingStatus ?? DBNull.Value);
+                insertCommand.Parameters.AddWithValue("snapshotId", (object?)track.SnapshotId ?? DBNull.Value);
+                insertCommand.Parameters.AddWithValue("candidateRevision", (object?)track.CandidateRevision ?? DBNull.Value);
+                insertCommand.Parameters.AddWithValue("providerReadinessRevision", (object?)track.ProviderReadinessRevision ?? DBNull.Value);
+                insertCommand.Parameters.AddWithValue("releaseIdentity", string.IsNullOrWhiteSpace(track.ReleaseIdentity) ? DBNull.Value : track.ReleaseIdentity.Trim());
+                insertCommand.Parameters.AddWithValue("canonicalKey", canonicalKey);
+                missingId = await insertCommand.ExecuteScalarAsync(cancellationToken) as long? ?? 0;
+            }
+            else
+            {
+                // Keep both ID sets: merge the incoming track's IDs with the stored row's
+                // ISRC/Deezer columns, previous identity resolution, and existing canonical
+                // key, and never let a weaker incoming key (e.g. Deezer-only) replace a
+                // stronger stored one (e.g. ISRC). A stronger merged key still upgrades.
+                string? existingIsrc = null;
+                string? existingDeezerId = null;
+                string? existingIdentityJson = null;
+                string? existingCanonicalKey = null;
+                await using (var readExisting = new SqliteCommand(
+                                 "SELECT isrc, deezer_id, identity_resolution_json, canonical_key FROM playlist_watch_missing_track WHERE id=@missingId;",
+                                 connection, transaction))
+                {
+                    readExisting.Parameters.AddWithValue("missingId", missingId);
+                    await using var existingReader = await readExisting.ExecuteReaderAsync(cancellationToken);
+                    if (await existingReader.ReadAsync(cancellationToken))
+                    {
+                        existingIsrc = existingReader.IsDBNull(0) ? null : existingReader.GetString(0);
+                        existingDeezerId = existingReader.IsDBNull(1) ? null : existingReader.GetString(1);
+                        existingIdentityJson = existingReader.IsDBNull(2) ? null : existingReader.GetString(2);
+                        existingCanonicalKey = existingReader.IsDBNull(3) ? null : existingReader.GetString(3);
+                    }
+                }
+
+                var mergedCanonicalKey = LibraryDbService.BuildPlaylistWatchMissingCanonicalKeyMerged(
+                    normalizedSource, trackSourceId,
+                    track.Isrc, track.DeezerId, identityResolutionJson: null,
+                    fallbackIsrc: existingIsrc, fallbackDeezerId: existingDeezerId,
+                    fallbackIdentityResolutionJson: existingIdentityJson,
+                    fallbackCanonicalKey: existingCanonicalKey);
+                var updateCanonicalKey = LibraryDbService.ChooseStrongerPlaylistWatchMissingCanonicalKey(
+                    existingCanonicalKey, mergedCanonicalKey);
+
+                await using var updateCommand = new SqliteCommand(@"
+UPDATE playlist_watch_missing_track
+SET isrc=COALESCE(@isrc, isrc),
+    title=COALESCE(@title, title),
+    artist=COALESCE(@artist, artist),
+    album=COALESCE(@album, album),
+    duration_ms=COALESCE(@durationMs, duration_ms),
+    cover_url=COALESCE(@coverUrl, cover_url),
+    deezer_id=COALESCE(@deezerId, deezer_id),
+    mapping_status=CASE WHEN identity_resolved_at_utc IS NOT NULL THEN mapping_status ELSE COALESCE(@mappingStatus, mapping_status) END,
+    snapshot_id=COALESCE(@snapshotId, snapshot_id),
+    candidate_revision=COALESCE(@candidateRevision, candidate_revision),
+    provider_readiness_revision=COALESCE(@providerReadinessRevision, provider_readiness_revision),
+    release_identity=COALESCE(@releaseIdentity, release_identity),
+    canonical_key=CASE
+        WHEN canonical_key IS NULL OR canonical_key LIKE 'src:%' THEN @canonicalKey
+        WHEN @upgradeCanonicalKey AND @canonicalKey NOT LIKE 'src:%' THEN @canonicalKey
+        ELSE canonical_key
+    END,
     status=CASE
-        WHEN lower(playlist_watch_missing_track.status) IN ('queued', 'blocked', 'unmapped') THEN playlist_watch_missing_track.status
-        WHEN lower(playlist_watch_missing_track.status) = 'unavailable' AND EXISTS (
+        WHEN lower(COALESCE(status, '')) IN ('queued', 'blocked', 'unmapped') THEN status
+        WHEN lower(COALESCE(status, '')) = 'unavailable' AND EXISTS (
             SELECT 1 FROM playlist_watch_track track
             WHERE track.source=playlist_watch_missing_track.source
               AND track.source_id=playlist_watch_missing_track.source_id
@@ -14220,38 +14893,63 @@ ON CONFLICT(source, source_id, track_source_id) DO UPDATE SET
         ELSE 'missing'
     END,
     queue_uuid=CASE
-        WHEN lower(playlist_watch_missing_track.status) = 'queued' THEN playlist_watch_missing_track.queue_uuid
+        WHEN lower(COALESCE(status, '')) = 'queued' THEN queue_uuid
         ELSE NULL
     END,
     last_error=CASE
-        WHEN lower(playlist_watch_missing_track.status) = 'unmapped' THEN playlist_watch_missing_track.last_error
+        WHEN lower(COALESCE(status, '')) = 'unmapped' THEN last_error
         ELSE NULL
     END,
     retry_after_utc=CASE
-        WHEN lower(playlist_watch_missing_track.status) = 'unmapped' THEN playlist_watch_missing_track.retry_after_utc
-        WHEN lower(playlist_watch_missing_track.status) = 'unavailable' AND EXISTS (
+        WHEN lower(COALESCE(status, '')) = 'unmapped' THEN retry_after_utc
+        WHEN lower(COALESCE(status, '')) = 'unavailable' AND EXISTS (
             SELECT 1 FROM playlist_watch_track track
             WHERE track.source=playlist_watch_missing_track.source
               AND track.source_id=playlist_watch_missing_track.source_id
               AND track.track_source_id=playlist_watch_missing_track.track_source_id
-              AND lower(track.status)='unavailable') THEN playlist_watch_missing_track.retry_after_utc
+              AND lower(track.status)='unavailable') THEN retry_after_utc
         ELSE NULL
     END,
-    updated_at=CURRENT_TIMESTAMP;";
-        foreach (var track in tracks.Where(static item => !string.IsNullOrWhiteSpace(item.TrackSourceId)))
-        {
-            await using var command = new SqliteCommand(upsertSql, connection, transaction);
-            command.Parameters.AddWithValue(SourceField, normalizedSource);
-            command.Parameters.AddWithValue(SourceIdField, normalizedSourceId);
-            AddCoreTrackParameters(command, track.TrackSourceId.Trim(), track.Isrc, track.SourcePosition,
-                track.Title, track.Artist, track.Album, track.DurationMs, track.CoverUrl);
-            command.Parameters.AddWithValue("deezerId", (object?)track.DeezerId ?? DBNull.Value);
-            command.Parameters.AddWithValue("mappingStatus", (object?)track.MappingStatus ?? DBNull.Value);
-            command.Parameters.AddWithValue("snapshotId", (object?)track.SnapshotId ?? DBNull.Value);
-            command.Parameters.AddWithValue("candidateRevision", (object?)track.CandidateRevision ?? DBNull.Value);
-            command.Parameters.AddWithValue("providerReadinessRevision", (object?)track.ProviderReadinessRevision ?? DBNull.Value);
-            command.Parameters.AddWithValue("releaseIdentity", string.IsNullOrWhiteSpace(track.ReleaseIdentity) ? DBNull.Value : track.ReleaseIdentity.Trim());
-            await command.ExecuteNonQueryAsync(cancellationToken);
+    updated_at=CURRENT_TIMESTAMP
+WHERE id=@missingId;", connection, transaction);
+                AddCoreTrackParameters(updateCommand, trackSourceId, track.Isrc, track.SourcePosition,
+                    track.Title, track.Artist, track.Album, track.DurationMs, track.CoverUrl);
+                updateCommand.Parameters.AddWithValue("deezerId", (object?)track.DeezerId ?? DBNull.Value);
+                updateCommand.Parameters.AddWithValue("mappingStatus", (object?)track.MappingStatus ?? DBNull.Value);
+                updateCommand.Parameters.AddWithValue("snapshotId", (object?)track.SnapshotId ?? DBNull.Value);
+                updateCommand.Parameters.AddWithValue("candidateRevision", (object?)track.CandidateRevision ?? DBNull.Value);
+                updateCommand.Parameters.AddWithValue("providerReadinessRevision", (object?)track.ProviderReadinessRevision ?? DBNull.Value);
+                updateCommand.Parameters.AddWithValue("releaseIdentity", string.IsNullOrWhiteSpace(track.ReleaseIdentity) ? DBNull.Value : track.ReleaseIdentity.Trim());
+                updateCommand.Parameters.AddWithValue("canonicalKey", updateCanonicalKey);
+                updateCommand.Parameters.AddWithValue("upgradeCanonicalKey",
+                    !string.Equals(updateCanonicalKey, existingCanonicalKey, StringComparison.OrdinalIgnoreCase) ? 1 : 0);
+                updateCommand.Parameters.AddWithValue("missingId", missingId);
+                await updateCommand.ExecuteNonQueryAsync(cancellationToken);
+            }
+
+            if (missingId == 0)
+            {
+                continue;
+            }
+
+            await using (var membershipCommand = new SqliteCommand(@"
+INSERT INTO playlist_watch_missing_membership (missing_id, source, source_id, track_source_id, source_position)
+VALUES (@missingId, @source, @sourceId, @trackSourceId, @memberPosition)
+ON CONFLICT(missing_id, source, source_id, track_source_id) DO UPDATE SET
+    source_position=excluded.source_position,
+    updated_at=CURRENT_TIMESTAMP;", connection, transaction))
+            {
+                membershipCommand.Parameters.AddWithValue("missingId", missingId);
+                membershipCommand.Parameters.AddWithValue(SourceField, normalizedSource);
+                membershipCommand.Parameters.AddWithValue(SourceIdField, normalizedSourceId);
+                membershipCommand.Parameters.AddWithValue("trackSourceId", trackSourceId);
+                membershipCommand.Parameters.AddWithValue("memberPosition", (object?)track.SourcePosition ?? DBNull.Value);
+                await membershipCommand.ExecuteNonQueryAsync(cancellationToken);
+            }
+
+            // Ownership follows playlist priority: a higher-priority playlist linking the
+            // same recording becomes the owner so admission uses its destination/rules.
+            await EnsureCanonicalMissingOwnerAsync(connection, transaction, missingId, cancellationToken);
         }
 
         var keepMissingIds = tracks
@@ -14259,28 +14957,21 @@ ON CONFLICT(source, source_id, track_source_id) DO UPDATE SET
             .Select(static item => item.TrackSourceId.Trim())
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToList();
+        var resolveCandidates = new List<(long MissingId, string Source, string SourceId, string TrackSourceId)>();
         var resolveLocalSql = @"
-UPDATE playlist_watch_missing_track
-SET status='resolved',
-    queue_uuid=NULL,
-    last_error=NULL,
-    retry_after_utc=NULL,
-    updated_at=CURRENT_TIMESTAMP
-WHERE source=@source
-  AND source_id=@sourceId
-  AND lower(COALESCE(status, '')) <> 'queued'
-  AND EXISTS (
-      SELECT 1
-      FROM playlist_watch_track track
-      WHERE track.source=playlist_watch_missing_track.source
-        AND track.source_id=playlist_watch_missing_track.source_id
-        AND track.track_source_id=playlist_watch_missing_track.track_source_id
-        AND track.local_track_id IS NOT NULL
-        AND lower(COALESCE(track.identity_status, '')) <> 'review'
-  )";
+SELECT DISTINCT mm.missing_id, mm.source, mm.source_id, mm.track_source_id
+FROM playlist_watch_missing_membership mm
+JOIN playlist_watch_missing_track missing ON missing.id = mm.missing_id
+JOIN playlist_watch_track track
+  ON track.source = mm.source AND track.source_id = mm.source_id AND track.track_source_id = mm.track_source_id
+WHERE mm.source=@source
+  AND mm.source_id=@sourceId
+  AND lower(COALESCE(missing.status, '')) <> 'queued'
+  AND track.local_track_id IS NOT NULL
+  AND lower(COALESCE(track.identity_status, '')) <> 'review'";
         if (keepMissingIds.Count > 0)
         {
-            resolveLocalSql += " AND track_source_id NOT IN ("
+            resolveLocalSql += " AND mm.track_source_id NOT IN ("
                 + string.Join(", ", keepMissingIds.Select(static (_, index) => "@keepMissing" + index))
                 + ")";
         }
@@ -14294,7 +14985,75 @@ WHERE source=@source
                 resolveLocalCommand.Parameters.AddWithValue("keepMissing" + index, keepMissingIds[index]);
             }
 
-            await resolveLocalCommand.ExecuteNonQueryAsync(cancellationToken);
+            await using var resolveReader = await resolveLocalCommand.ExecuteReaderAsync(cancellationToken);
+            while (await resolveReader.ReadAsync(cancellationToken))
+            {
+                resolveCandidates.Add((
+                    resolveReader.GetInt64(0),
+                    resolveReader.GetString(1),
+                    resolveReader.GetString(2),
+                    resolveReader.GetString(3)));
+            }
+        }
+
+        // Legacy direct rows that have no memberships yet resolve by their own tuple.
+        var resolveDirectSql = @"
+SELECT missing.id, missing.source, missing.source_id, missing.track_source_id
+FROM playlist_watch_missing_track missing
+JOIN playlist_watch_track track
+  ON track.source = missing.source AND track.source_id = missing.source_id AND track.track_source_id = missing.track_source_id
+WHERE missing.source=@source
+  AND missing.source_id=@sourceId
+  AND lower(COALESCE(missing.status, '')) <> 'queued'
+  AND track.local_track_id IS NOT NULL
+  AND lower(COALESCE(track.identity_status, '')) <> 'review'
+  AND NOT EXISTS (SELECT 1 FROM playlist_watch_missing_membership any_mm WHERE any_mm.missing_id = missing.id)";
+        if (keepMissingIds.Count > 0)
+        {
+            resolveDirectSql += " AND missing.track_source_id NOT IN ("
+                + string.Join(", ", keepMissingIds.Select(static (_, index) => "@keepMissing" + index))
+                + ")";
+        }
+
+        await using (var resolveDirectCommand = new SqliteCommand(resolveDirectSql, connection, transaction))
+        {
+            resolveDirectCommand.Parameters.AddWithValue(SourceField, normalizedSource);
+            resolveDirectCommand.Parameters.AddWithValue(SourceIdField, normalizedSourceId);
+            for (var index = 0; index < keepMissingIds.Count; index++)
+            {
+                resolveDirectCommand.Parameters.AddWithValue("keepMissing" + index, keepMissingIds[index]);
+            }
+
+            await using var resolveDirectReader = await resolveDirectCommand.ExecuteReaderAsync(cancellationToken);
+            while (await resolveDirectReader.ReadAsync(cancellationToken))
+            {
+                resolveCandidates.Add((
+                    resolveDirectReader.GetInt64(0),
+                    resolveDirectReader.GetString(1),
+                    resolveDirectReader.GetString(2),
+                    resolveDirectReader.GetString(3)));
+            }
+        }
+
+        foreach (var candidate in resolveCandidates.DistinctBy(static item => item.MissingId))
+        {
+            await using var resolveCommand = new SqliteCommand(@"
+UPDATE playlist_watch_missing_track
+SET status='resolved',
+    queue_uuid=NULL,
+    last_error=NULL,
+    retry_after_utc=NULL,
+    updated_at=CURRENT_TIMESTAMP
+WHERE id=@missingId
+  AND lower(COALESCE(status, '')) <> 'queued';", connection, transaction);
+            resolveCommand.Parameters.AddWithValue("missingId", candidate.MissingId);
+            if (await resolveCommand.ExecuteNonQueryAsync(cancellationToken) > 0)
+            {
+                await PropagateResolvedToMemberTracksAsync(
+                    connection, transaction, candidate.MissingId,
+                    candidate.Source, candidate.SourceId, candidate.TrackSourceId,
+                    cancellationToken);
+            }
         }
 
         const string markReviewSql = @"
@@ -14304,16 +15063,27 @@ SET status='review',
     last_error=NULL,
     retry_after_utc=NULL,
     updated_at=CURRENT_TIMESTAMP
-WHERE source=@source
-  AND source_id=@sourceId
-  AND EXISTS (
-      SELECT 1
-      FROM playlist_watch_track track
-      WHERE track.source=playlist_watch_missing_track.source
-        AND track.source_id=playlist_watch_missing_track.source_id
-        AND track.track_source_id=playlist_watch_missing_track.track_source_id
-        AND lower(COALESCE(track.identity_status, '')) = 'review'
-  );";
+WHERE id IN (
+      SELECT mm.missing_id
+      FROM playlist_watch_missing_membership mm
+      JOIN playlist_watch_track track
+        ON track.source = mm.source AND track.source_id = mm.source_id AND track.track_source_id = mm.track_source_id
+      WHERE mm.source=@source
+        AND mm.source_id=@sourceId
+        AND lower(COALESCE(track.identity_status, '')) = 'review')
+   OR (source=@source
+       AND source_id=@sourceId
+       AND NOT EXISTS (
+           SELECT 1 FROM playlist_watch_missing_membership any_mm
+           WHERE any_mm.missing_id = playlist_watch_missing_track.id)
+       AND EXISTS (
+           SELECT 1
+           FROM playlist_watch_track track
+           WHERE track.source=playlist_watch_missing_track.source
+             AND track.source_id=playlist_watch_missing_track.source_id
+             AND track.track_source_id=playlist_watch_missing_track.track_source_id
+             AND lower(COALESCE(track.identity_status, '')) = 'review'
+       ));";
         await using (var markReviewCommand = new SqliteCommand(markReviewSql, connection, transaction))
         {
             markReviewCommand.Parameters.AddWithValue(SourceField, normalizedSource);
@@ -14411,15 +15181,21 @@ ORDER BY CASE WHEN playlist.sync_priority IS NULL OR playlist.sync_priority <= 0
 
         await using var connection = await OpenConnectionAsync(cancellationToken);
         await using var command = new SqliteCommand(@"
-SELECT missing.id, missing.source, missing.source_id, missing.track_source_id, missing.isrc,
-       missing.source_position, missing.title, missing.artist, missing.album, missing.duration_ms,
+SELECT missing.id,
+       COALESCE(mm.source, missing.source), COALESCE(mm.source_id, missing.source_id),
+       COALESCE(mm.track_source_id, missing.track_source_id), missing.isrc,
+       COALESCE(mm.source_position, missing.source_position), missing.title, missing.artist, missing.album, missing.duration_ms,
        missing.cover_url, missing.deezer_id, missing.mapping_status, missing.status,
        missing.snapshot_id, missing.candidate_revision, missing.provider_readiness_revision,
        missing.queue_uuid, missing.updated_at, missing.identity_resolution_json, missing.identity_resolved_at_utc, missing.retry_after_utc, missing.last_error, missing.release_identity
 FROM playlist_watch_missing_track missing
-WHERE missing.source=@source AND missing.source_id=@sourceId
-ORDER BY CASE WHEN missing.source_position IS NULL THEN 1 ELSE 0 END,
-         missing.source_position, missing.id;", connection);
+LEFT JOIN playlist_watch_missing_membership mm
+  ON mm.missing_id = missing.id AND mm.source=@source AND mm.source_id=@sourceId
+WHERE mm.missing_id IS NOT NULL
+   OR (missing.source=@source AND missing.source_id=@sourceId
+       AND NOT EXISTS (SELECT 1 FROM playlist_watch_missing_membership any_mm WHERE any_mm.missing_id = missing.id))
+ORDER BY CASE WHEN COALESCE(mm.source_position, missing.source_position) IS NULL THEN 1 ELSE 0 END,
+         COALESCE(mm.source_position, missing.source_position), missing.id;", connection);
         command.Parameters.AddWithValue(SourceField, normalizedSource);
         command.Parameters.AddWithValue(SourceIdField, normalizedSourceId);
         var rows = new List<PlaylistWatchMissingTrackDto>();
@@ -14457,7 +15233,37 @@ ORDER BY CASE WHEN missing.source_position IS NULL THEN 1 ELSE 0 END,
         }
 
         await using var connection = await OpenConnectionAsync(cancellationToken);
-        await using var command = new SqliteCommand(@"
+        await using var transaction = (SqliteTransaction)await connection.BeginTransactionAsync(cancellationToken);
+        var missingId = await ResolveCanonicalMissingIdAsync(
+            connection, transaction, normalizedSource, normalizedSourceId, trackSourceId.Trim(), cancellationToken);
+        if (missingId is null)
+        {
+            await transaction.RollbackAsync(cancellationToken);
+            return 0;
+        }
+
+        // Capture the IDs the row already knows before the resolution below replaces its
+        // identity JSON, so re-keying keeps both the existing ISRC/Deezer IDs and the new
+        // resolution's IDs instead of downgrading an ISRC key to a Deezer-only key.
+        string? existingIsrc = null;
+        string? existingDeezerId = null;
+        string? existingIdentityJson = null;
+        await using (var readExisting = new SqliteCommand(
+                         "SELECT isrc, deezer_id, identity_resolution_json FROM playlist_watch_missing_track WHERE id=@missingId;",
+                         connection, transaction))
+        {
+            readExisting.Parameters.AddWithValue("missingId", missingId.Value);
+            await using var existingReader = await readExisting.ExecuteReaderAsync(cancellationToken);
+            if (await existingReader.ReadAsync(cancellationToken))
+            {
+                existingIsrc = existingReader.IsDBNull(0) ? null : existingReader.GetString(0);
+                existingDeezerId = existingReader.IsDBNull(1) ? null : existingReader.GetString(1);
+                existingIdentityJson = existingReader.IsDBNull(2) ? null : existingReader.GetString(2);
+            }
+        }
+
+        int updated;
+        await using (var command = new SqliteCommand(@"
 UPDATE playlist_watch_missing_track
 SET identity_resolution_json=@identityResolutionJson,
     identity_resolved_at_utc=@identityResolvedAtUtc,
@@ -14476,15 +15282,74 @@ SET identity_resolution_json=@identityResolutionJson,
         ELSE retry_after_utc
     END,
     updated_at=CURRENT_TIMESTAMP
-WHERE source=@source AND source_id=@sourceId AND track_source_id=@trackSourceId;", connection);
-        command.Parameters.AddWithValue(SourceField, normalizedSource);
-        command.Parameters.AddWithValue(SourceIdField, normalizedSourceId);
-        command.Parameters.AddWithValue("trackSourceId", trackSourceId.Trim());
-        command.Parameters.AddWithValue("identityResolutionJson", identityResolutionJson);
-        command.Parameters.AddWithValue("identityResolvedAtUtc", resolvedAtUtc.ToString("O", CultureInfo.InvariantCulture));
-        command.Parameters.AddWithValue("releaseIdentity", string.IsNullOrWhiteSpace(releaseIdentity) ? DBNull.Value : releaseIdentity.Trim());
-        command.Parameters.AddWithValue("mappingStatus", (object?)mappingStatus ?? DBNull.Value);
-        return await command.ExecuteNonQueryAsync(cancellationToken);
+WHERE id=@missingId;", connection, transaction))
+        {
+            command.Parameters.AddWithValue("missingId", missingId.Value);
+            command.Parameters.AddWithValue("identityResolutionJson", identityResolutionJson);
+            command.Parameters.AddWithValue("identityResolvedAtUtc", resolvedAtUtc.ToString("O", CultureInfo.InvariantCulture));
+            command.Parameters.AddWithValue("releaseIdentity", string.IsNullOrWhiteSpace(releaseIdentity) ? DBNull.Value : releaseIdentity.Trim());
+            command.Parameters.AddWithValue("mappingStatus", (object?)mappingStatus ?? DBNull.Value);
+            updated = await command.ExecuteNonQueryAsync(cancellationToken);
+        }
+
+        if (updated > 0)
+        {
+            // The stored resolution may supply a strong recording identity the row did not
+            // have at insert time. Re-key the shared record; on collision with another
+            // shared record, merge so the song remains a single missing entry.
+            var canonicalKey = LibraryDbService.BuildPlaylistWatchMissingCanonicalKeyMerged(
+                normalizedSource, trackSourceId.Trim(),
+                isrc: null, deezerId: null, identityResolutionJson,
+                fallbackIsrc: existingIsrc, fallbackDeezerId: existingDeezerId,
+                fallbackIdentityResolutionJson: existingIdentityJson,
+                fallbackCanonicalKey: null);
+            string? currentKey = null;
+            await using (var readKey = new SqliteCommand(
+                             "SELECT canonical_key FROM playlist_watch_missing_track WHERE id=@missingId;",
+                             connection, transaction))
+            {
+                readKey.Parameters.AddWithValue("missingId", missingId.Value);
+                currentKey = await readKey.ExecuteScalarAsync(cancellationToken) as string;
+            }
+
+            // Never downgrade: an existing ISRC/stronger key beats a weaker merged candidate.
+            canonicalKey = LibraryDbService.ChooseStrongerPlaylistWatchMissingCanonicalKey(currentKey, canonicalKey);
+
+            if (!string.Equals(currentKey, canonicalKey, StringComparison.OrdinalIgnoreCase)
+                && (!canonicalKey.StartsWith("src:", StringComparison.OrdinalIgnoreCase)
+                    || currentKey is null
+                    || currentKey.StartsWith("src:", StringComparison.OrdinalIgnoreCase)))
+            {
+                long? collidingId = null;
+                await using (var readCollision = new SqliteCommand(
+                                 "SELECT id FROM playlist_watch_missing_track WHERE canonical_key=@canonicalKey AND id<>@missingId LIMIT 1;",
+                                 connection, transaction))
+                {
+                    readCollision.Parameters.AddWithValue("canonicalKey", canonicalKey);
+                    readCollision.Parameters.AddWithValue("missingId", missingId.Value);
+                    collidingId = await readCollision.ExecuteScalarAsync(cancellationToken) as long?;
+                }
+
+                if (collidingId.HasValue)
+                {
+                    await MergeCanonicalMissingRowsAsync(
+                        connection, transaction, collidingId.Value, missingId.Value,
+                        missingId, cancellationToken);
+                }
+                else
+                {
+                    await using var rekey = new SqliteCommand(
+                        "UPDATE playlist_watch_missing_track SET canonical_key=@canonicalKey WHERE id=@missingId;",
+                        connection, transaction);
+                    rekey.Parameters.AddWithValue("canonicalKey", canonicalKey);
+                    rekey.Parameters.AddWithValue("missingId", missingId.Value);
+                    await rekey.ExecuteNonQueryAsync(cancellationToken);
+                }
+            }
+        }
+
+        await transaction.CommitAsync(cancellationToken);
+        return updated;
     }
 
     /// <summary>
@@ -14513,6 +15378,15 @@ WHERE source=@source AND source_id=@sourceId AND track_source_id=@trackSourceId;
         }
 
         await using var connection = await OpenConnectionAsync(cancellationToken);
+        await using var transaction = (SqliteTransaction)await connection.BeginTransactionAsync(cancellationToken);
+        var missingId = await ResolveCanonicalMissingIdAsync(
+            connection, transaction, normalizedSource, normalizedSourceId, trackSourceId.Trim(), cancellationToken);
+        if (missingId is null)
+        {
+            await transaction.RollbackAsync(cancellationToken);
+            return 0;
+        }
+
         await using var command = new SqliteCommand(@"
 UPDATE playlist_watch_missing_track
 SET status='unmapped',
@@ -14523,16 +15397,16 @@ SET status='unmapped',
     last_error=@reason,
     retry_after_utc=@retryAfterUtc,
     updated_at=CURRENT_TIMESTAMP
-WHERE source=@source AND source_id=@sourceId AND track_source_id=@trackSourceId
-  AND lower(COALESCE(status, '')) NOT IN ('queued', 'blocked', 'resolved');", connection);
-        command.Parameters.AddWithValue(SourceField, normalizedSource);
-        command.Parameters.AddWithValue(SourceIdField, normalizedSourceId);
-        command.Parameters.AddWithValue("trackSourceId", trackSourceId.Trim());
+WHERE id=@missingId
+  AND lower(COALESCE(status, '')) NOT IN ('queued', 'blocked', 'resolved');", connection, transaction);
+        command.Parameters.AddWithValue("missingId", missingId.Value);
         command.Parameters.AddWithValue("identityResolutionJson", (object?)identityResolutionJson ?? DBNull.Value);
         command.Parameters.AddWithValue("identityResolvedAtUtc", resolvedAtUtc.HasValue ? resolvedAtUtc.Value.ToString("O", CultureInfo.InvariantCulture) : DBNull.Value);
         command.Parameters.AddWithValue("reason", reason.Trim());
         command.Parameters.AddWithValue("retryAfterUtc", retryAfterUtc.ToString("O", CultureInfo.InvariantCulture));
-        return await command.ExecuteNonQueryAsync(cancellationToken);
+        var updated = await command.ExecuteNonQueryAsync(cancellationToken);
+        await transaction.CommitAsync(cancellationToken);
+        return updated;
     }
 
     // Missing rows of a playlist whose preference exists but selects no destination
@@ -14636,25 +15510,61 @@ GROUP BY lower(status);", connection))
         CancellationToken cancellationToken = default)
     {
         await using var connection = await OpenConnectionAsync(cancellationToken);
-        const string sql = @"
+        await using var transaction = (SqliteTransaction)await connection.BeginTransactionAsync(cancellationToken);
+        var affectedIds = new List<long>();
+        await using (var readIds = new SqliteCommand(@"
+SELECT missing.id
+FROM playlist_watch_missing_track missing
+WHERE lower(COALESCE(missing.status, '')) = 'queued'
+  AND NOT EXISTS (
+      SELECT 1
+      FROM playlist_watch_download_claim claim
+      LEFT JOIN playlist_watch_missing_membership mm
+        ON mm.missing_id = missing.id
+       AND mm.source = claim.source
+       AND mm.source_id = claim.source_id
+       AND mm.track_source_id = claim.track_source_id
+      WHERE (mm.missing_id IS NOT NULL
+             OR (claim.source=missing.source
+                 AND claim.source_id=missing.source_id
+                 AND claim.track_source_id=missing.track_source_id))
+        AND claim.queue_uuid=missing.queue_uuid
+        AND lower(COALESCE(claim.status, ''))='pending'
+  );", connection, transaction))
+        await using (var reader = await readIds.ExecuteReaderAsync(cancellationToken))
+        {
+            while (await reader.ReadAsync(cancellationToken))
+            {
+                affectedIds.Add(reader.GetInt64(0));
+            }
+        }
+
+        if (affectedIds.Count == 0)
+        {
+            await transaction.RollbackAsync(cancellationToken);
+            return 0;
+        }
+
+        var updated = 0;
+        foreach (var affectedId in affectedIds)
+        {
+            await using var command = new SqliteCommand(@"
 UPDATE playlist_watch_missing_track
 SET status='missing',
     queue_uuid=NULL,
     last_error=NULL,
     retry_after_utc=NULL,
     updated_at=CURRENT_TIMESTAMP
-WHERE lower(COALESCE(status, '')) = 'queued'
-  AND NOT EXISTS (
-      SELECT 1
-      FROM playlist_watch_download_claim claim
-      WHERE claim.source=playlist_watch_missing_track.source
-        AND claim.source_id=playlist_watch_missing_track.source_id
-        AND claim.track_source_id=playlist_watch_missing_track.track_source_id
-        AND claim.queue_uuid=playlist_watch_missing_track.queue_uuid
-        AND lower(COALESCE(claim.status, ''))='pending'
-  );";
-        await using var command = new SqliteCommand(sql, connection);
-        return await command.ExecuteNonQueryAsync(cancellationToken);
+WHERE id=@missingId
+  AND lower(COALESCE(status, '')) = 'queued';", connection, transaction);
+            command.Parameters.AddWithValue("missingId", affectedId);
+            updated += await command.ExecuteNonQueryAsync(cancellationToken);
+            await PropagateMissingStatusToMemberTracksAsync(
+                connection, transaction, affectedId, "missing", null, null, cancellationToken);
+        }
+
+        await transaction.CommitAsync(cancellationToken);
+        return updated;
     }
 
     /// <summary>
@@ -14678,6 +15588,28 @@ WHERE lower(COALESCE(status, '')) = 'queued'
         }
 
         await using var connection = await OpenConnectionAsync(cancellationToken);
+        await using var transaction = (SqliteTransaction)await connection.BeginTransactionAsync(cancellationToken);
+        var affectedIds = new List<long>();
+        await using (var readIds = new SqliteCommand(@"
+SELECT id
+FROM playlist_watch_missing_track
+WHERE lower(COALESCE(status, '')) = 'queued'
+  AND lower(trim(queue_uuid)) IN (SELECT lower(value) FROM json_each(@uuidsJson));", connection, transaction))
+        {
+            readIds.Parameters.AddWithValue("uuidsJson", System.Text.Json.JsonSerializer.Serialize(requested));
+            await using var reader = await readIds.ExecuteReaderAsync(cancellationToken);
+            while (await reader.ReadAsync(cancellationToken))
+            {
+                affectedIds.Add(reader.GetInt64(0));
+            }
+        }
+
+        if (affectedIds.Count == 0)
+        {
+            await transaction.RollbackAsync(cancellationToken);
+            return 0;
+        }
+
         await using var command = new SqliteCommand(@"
 UPDATE playlist_watch_missing_track
 SET status='missing',
@@ -14686,10 +15618,18 @@ SET status='missing',
     retry_after_utc=NULL,
     updated_at=CURRENT_TIMESTAMP
 WHERE lower(COALESCE(status, '')) = 'queued'
-  AND lower(trim(queue_uuid)) IN (SELECT lower(value) FROM json_each(@uuidsJson));", connection);
+  AND lower(trim(queue_uuid)) IN (SELECT lower(value) FROM json_each(@uuidsJson));", connection, transaction);
         command.Parameters.AddWithValue("reason", (object?)reason ?? DBNull.Value);
         command.Parameters.AddWithValue("uuidsJson", System.Text.Json.JsonSerializer.Serialize(requested));
-        return await command.ExecuteNonQueryAsync(cancellationToken);
+        var updated = await command.ExecuteNonQueryAsync(cancellationToken);
+        foreach (var affectedId in affectedIds)
+        {
+            await PropagateMissingStatusToMemberTracksAsync(
+                connection, transaction, affectedId, "missing", reason, null, cancellationToken);
+        }
+
+        await transaction.CommitAsync(cancellationToken);
+        return updated;
     }
 
     public async Task<bool> HasOutstandingPlaylistWatchOperationalWorkAsync(
@@ -14705,9 +15645,13 @@ WHERE lower(COALESCE(status, '')) = 'queued'
         await using var connection = await OpenConnectionAsync(cancellationToken);
         await using var command = new SqliteCommand(@"
 SELECT EXISTS (
-    SELECT 1 FROM playlist_watch_missing_track
-    WHERE source=@source AND source_id=@sourceId
-      AND lower(COALESCE(status, 'missing')) NOT IN ('resolved', 'unmapped')
+    SELECT 1 FROM playlist_watch_missing_track missing
+    LEFT JOIN playlist_watch_missing_membership mm
+      ON mm.missing_id = missing.id AND mm.source=@source AND mm.source_id=@sourceId
+    WHERE (mm.missing_id IS NOT NULL
+           OR (missing.source=@source AND missing.source_id=@sourceId
+               AND NOT EXISTS (SELECT 1 FROM playlist_watch_missing_membership any_mm WHERE any_mm.missing_id = missing.id)))
+      AND lower(COALESCE(missing.status, 'missing')) NOT IN ('resolved', 'unmapped')
     UNION ALL
     SELECT 1 FROM playlist_watch_download_claim
     WHERE source=@source AND source_id=@sourceId
@@ -14802,14 +15746,26 @@ ORDER BY CASE WHEN playlist.sync_priority IS NULL OR playlist.sync_priority <= 0
     {
         var source = row.Source;
         var sourceId = row.TrackSourceId;
-        if (!string.IsNullOrWhiteSpace(row.DeezerId))
+        var deezerId = row.DeezerId;
+        var isrc = row.Isrc;
+        if (string.IsNullOrWhiteSpace(deezerId) || string.IsNullOrWhiteSpace(isrc))
+        {
+            // The stored identity resolution carries the strong ids even when the row's
+            // own columns are empty (e.g. YouTube-sourced rows); the library match must
+            // use them or shared records resolve only at enqueue time.
+            var identity = LibraryDbService.ParsePlaylistWatchMissingIdentityIds(row.IdentityResolutionJson);
+            deezerId = string.IsNullOrWhiteSpace(deezerId) ? identity.DeezerId : deezerId;
+            isrc = string.IsNullOrWhiteSpace(isrc) ? identity.Isrc : isrc;
+        }
+
+        if (!string.IsNullOrWhiteSpace(deezerId))
         {
             source = DeezerSource;
-            sourceId = row.DeezerId;
+            sourceId = deezerId;
         }
 
         return new LibraryExistenceInput(
-            row.Isrc,
+            isrc,
             row.Title,
             row.Artist,
             row.DurationMs,
@@ -14833,6 +15789,15 @@ ORDER BY CASE WHEN playlist.sync_priority IS NULL OR playlist.sync_priority <= 0
         }
 
         await using var connection = await OpenConnectionAsync(cancellationToken);
+        await using var transaction = (SqliteTransaction)await connection.BeginTransactionAsync(cancellationToken);
+        var missingId = await ResolveCanonicalMissingIdAsync(
+            connection, transaction, normalizedSource, normalizedSourceId, trackSourceId.Trim(), cancellationToken);
+        if (missingId is null)
+        {
+            await transaction.RollbackAsync(cancellationToken);
+            return 0;
+        }
+
         const string sql = @"
 UPDATE playlist_watch_missing_track
 SET status='queued',
@@ -14840,13 +15805,19 @@ SET status='queued',
     last_error=NULL,
     retry_after_utc=NULL,
     updated_at=CURRENT_TIMESTAMP
-WHERE source=@source AND source_id=@sourceId AND track_source_id=@trackSourceId;";
-        await using var command = new SqliteCommand(sql, connection);
-        command.Parameters.AddWithValue(SourceField, normalizedSource);
-        command.Parameters.AddWithValue(SourceIdField, normalizedSourceId);
-        command.Parameters.AddWithValue("trackSourceId", trackSourceId.Trim());
+WHERE id=@missingId;";
+        await using var command = new SqliteCommand(sql, connection, transaction);
+        command.Parameters.AddWithValue("missingId", missingId.Value);
         command.Parameters.AddWithValue("queueUuid", queueUuid.Trim());
-        return await command.ExecuteNonQueryAsync(cancellationToken);
+        var updated = await command.ExecuteNonQueryAsync(cancellationToken);
+        if (updated > 0)
+        {
+            await PropagateMissingStatusToMemberTracksAsync(
+                connection, transaction, missingId.Value, "queued", null, null, cancellationToken);
+        }
+
+        await transaction.CommitAsync(cancellationToken);
+        return updated;
     }
 
     public async Task<int> ResolvePlaylistWatchMissingTrackAsync(
@@ -14870,6 +15841,13 @@ WHERE source=@source AND source_id=@sourceId AND track_source_id=@trackSourceId;
         SqliteConnection connection, SqliteTransaction? transaction, string normalizedSource, string normalizedSourceId,
         string trackSourceId, CancellationToken cancellationToken, bool skipUnchanged)
     {
+        var missingId = await ResolveCanonicalMissingIdAsync(
+            connection, transaction, normalizedSource, normalizedSourceId, trackSourceId.Trim(), cancellationToken);
+        if (missingId is null)
+        {
+            return 0;
+        }
+
         var sql = @"
 UPDATE playlist_watch_missing_track
 SET status='resolved',
@@ -14877,16 +15855,28 @@ SET status='resolved',
     last_error=NULL,
     retry_after_utc=NULL,
     updated_at=CURRENT_TIMESTAMP
-WHERE source=@source AND source_id=@sourceId AND track_source_id=@trackSourceId;";
+WHERE id=@missingId;";
         if (skipUnchanged)
         {
             sql = sql.TrimEnd(';') + " AND (status IS NOT 'resolved' OR queue_uuid IS NOT NULL OR last_error IS NOT NULL OR retry_after_utc IS NOT NULL);";
         }
-        await using var command = new SqliteCommand(sql, connection, transaction);
-        command.Parameters.AddWithValue(SourceField, normalizedSource);
-        command.Parameters.AddWithValue(SourceIdField, normalizedSourceId);
-        command.Parameters.AddWithValue("trackSourceId", trackSourceId.Trim());
-        return await command.ExecuteNonQueryAsync(cancellationToken);
+
+        int updated;
+        await using (var command = new SqliteCommand(sql, connection, transaction))
+        {
+            command.Parameters.AddWithValue("missingId", missingId.Value);
+            updated = await command.ExecuteNonQueryAsync(cancellationToken);
+        }
+
+        if (updated > 0)
+        {
+            await PropagateResolvedToMemberTracksAsync(
+                connection, transaction, missingId.Value,
+                normalizedSource, normalizedSourceId, trackSourceId.Trim(),
+                cancellationToken);
+        }
+
+        return updated;
     }
 
     public async Task<int> MarkPlaylistWatchMissingTrackStatusAsync(
@@ -14906,21 +15896,38 @@ WHERE source=@source AND source_id=@sourceId AND track_source_id=@trackSourceId;
         }
 
         await using var connection = await OpenConnectionAsync(cancellationToken);
+        await using var transaction = (SqliteTransaction)await connection.BeginTransactionAsync(cancellationToken);
+        var missingId = await ResolveCanonicalMissingIdAsync(
+            connection, transaction, normalizedSource, normalizedSourceId, trackSourceId.Trim(), cancellationToken);
+        if (missingId is null)
+        {
+            await transaction.RollbackAsync(cancellationToken);
+            return 0;
+        }
+
         const string sql = @"
 UPDATE playlist_watch_missing_track
 SET status=@status,
     last_error=@lastError,
     retry_after_utc=@retryAfterUtc,
     updated_at=CURRENT_TIMESTAMP
-WHERE source=@source AND source_id=@sourceId AND track_source_id=@trackSourceId;";
-        await using var command = new SqliteCommand(sql, connection);
-        command.Parameters.AddWithValue(SourceField, normalizedSource);
-        command.Parameters.AddWithValue(SourceIdField, normalizedSourceId);
-        command.Parameters.AddWithValue("trackSourceId", trackSourceId.Trim());
+WHERE id=@missingId;";
+        await using var command = new SqliteCommand(sql, connection, transaction);
+        command.Parameters.AddWithValue("missingId", missingId.Value);
         command.Parameters.AddWithValue("status", status.Trim().ToLowerInvariant());
         command.Parameters.AddWithValue("lastError", (object?)lastError ?? DBNull.Value);
         command.Parameters.AddWithValue("retryAfterUtc", retryAfterUtc.HasValue ? retryAfterUtc.Value.ToString("O") : DBNull.Value);
-        return await command.ExecuteNonQueryAsync(cancellationToken);
+        var updated = await command.ExecuteNonQueryAsync(cancellationToken);
+        if (updated > 0)
+        {
+            await PropagateMissingStatusToMemberTracksAsync(
+                connection, transaction, missingId.Value,
+                status.Trim().ToLowerInvariant(), lastError, retryAfterUtc,
+                cancellationToken);
+        }
+
+        await transaction.CommitAsync(cancellationToken);
+        return updated;
     }
 
     public async Task<int> MarkPlaylistWatchMissingTracksByQueueStatusAsync(
@@ -14936,6 +15943,26 @@ WHERE source=@source AND source_id=@sourceId AND track_source_id=@trackSourceId;
         }
 
         await using var connection = await OpenConnectionAsync(cancellationToken);
+        await using var transaction = (SqliteTransaction)await connection.BeginTransactionAsync(cancellationToken);
+        var affectedIds = new List<long>();
+        await using (var readIds = new SqliteCommand(
+                         "SELECT id FROM playlist_watch_missing_track WHERE queue_uuid=@queueUuid;",
+                         connection, transaction))
+        {
+            readIds.Parameters.AddWithValue("queueUuid", queueUuid.Trim());
+            await using var reader = await readIds.ExecuteReaderAsync(cancellationToken);
+            while (await reader.ReadAsync(cancellationToken))
+            {
+                affectedIds.Add(reader.GetInt64(0));
+            }
+        }
+
+        if (affectedIds.Count == 0)
+        {
+            await transaction.RollbackAsync(cancellationToken);
+            return 0;
+        }
+
         const string sql = @"
 UPDATE playlist_watch_missing_track
 SET status=@status,
@@ -14943,12 +15970,22 @@ SET status=@status,
     retry_after_utc=@retryAfterUtc,
     updated_at=CURRENT_TIMESTAMP
 WHERE queue_uuid=@queueUuid;";
-        await using var command = new SqliteCommand(sql, connection);
+        await using var command = new SqliteCommand(sql, connection, transaction);
         command.Parameters.AddWithValue("queueUuid", queueUuid.Trim());
         command.Parameters.AddWithValue("status", status.Trim().ToLowerInvariant());
         command.Parameters.AddWithValue("lastError", (object?)lastError ?? DBNull.Value);
         command.Parameters.AddWithValue("retryAfterUtc", retryAfterUtc.HasValue ? retryAfterUtc.Value.ToString("O") : DBNull.Value);
-        return await command.ExecuteNonQueryAsync(cancellationToken);
+        var updated = await command.ExecuteNonQueryAsync(cancellationToken);
+        foreach (var affectedId in affectedIds)
+        {
+            await PropagateMissingStatusToMemberTracksAsync(
+                connection, transaction, affectedId,
+                status.Trim().ToLowerInvariant(), lastError, retryAfterUtc,
+                cancellationToken);
+        }
+
+        await transaction.CommitAsync(cancellationToken);
+        return updated;
     }
 
     /// <summary>
@@ -15062,9 +16099,15 @@ WHERE local_track_id IS NULL
   AND EXISTS (
       SELECT 1
       FROM playlist_watch_missing_track missing
-      WHERE missing.source=playlist_watch_track.source
-        AND missing.source_id=playlist_watch_track.source_id
-        AND missing.track_source_id=playlist_watch_track.track_source_id
+      LEFT JOIN playlist_watch_missing_membership mm
+        ON mm.missing_id = missing.id
+       AND mm.source = playlist_watch_track.source
+       AND mm.source_id = playlist_watch_track.source_id
+       AND mm.track_source_id = playlist_watch_track.track_source_id
+      WHERE (mm.missing_id IS NOT NULL
+             OR (missing.source=playlist_watch_track.source
+                 AND missing.source_id=playlist_watch_track.source_id
+                 AND missing.track_source_id=playlist_watch_track.track_source_id))
         AND lower(trim(COALESCE(missing.queue_uuid, ''))) IN (SELECT lower(value) FROM json_each(@uuidsJson))
         AND lower(COALESCE(missing.status, '')) IN ('failed', 'queued')
   )
@@ -15095,9 +16138,15 @@ WHERE lower(trim(COALESCE(queue_uuid, ''))) IN (SELECT lower(value) FROM json_ea
   AND NOT EXISTS (
       SELECT 1
       FROM playlist_watch_track track
-      WHERE track.source=playlist_watch_missing_track.source
-        AND track.source_id=playlist_watch_missing_track.source_id
-        AND track.track_source_id=playlist_watch_missing_track.track_source_id
+      LEFT JOIN playlist_watch_missing_membership mm
+        ON mm.missing_id = playlist_watch_missing_track.id
+       AND mm.source = track.source
+       AND mm.source_id = track.source_id
+       AND mm.track_source_id = track.track_source_id
+      WHERE (mm.missing_id IS NOT NULL
+             OR (track.source=playlist_watch_missing_track.source
+                 AND track.source_id=playlist_watch_missing_track.source_id
+                 AND track.track_source_id=playlist_watch_missing_track.track_source_id))
         AND track.local_track_id IS NOT NULL
   );", connection, transaction))
         {
@@ -15194,13 +16243,8 @@ WHERE source = @source AND source_id = @sourceId;";
             deleteAllMembershipCommand.Parameters.AddWithValue(SourceField, normalizedSource);
             deleteAllMembershipCommand.Parameters.AddWithValue(SourceIdField, normalizedSourceId);
             await deleteAllMembershipCommand.ExecuteNonQueryAsync(cancellationToken);
-            const string deleteAllMissingSql = @"
-DELETE FROM playlist_watch_missing_track
-WHERE source = @source AND source_id = @sourceId;";
-            await using var deleteAllMissingCommand = new SqliteCommand(deleteAllMissingSql, connection, transaction);
-            deleteAllMissingCommand.Parameters.AddWithValue(SourceField, normalizedSource);
-            deleteAllMissingCommand.Parameters.AddWithValue(SourceIdField, normalizedSourceId);
-            await deleteAllMissingCommand.ExecuteNonQueryAsync(cancellationToken);
+            await RemoveMissingMembershipsForPlaylistAsync(
+                connection, transaction, normalizedSource, normalizedSourceId, null, cancellationToken);
             const string deleteAllJobsSql = @"
 DELETE FROM watchlist_sync_job
 WHERE source = @source AND playlist_id = @sourceId;";
@@ -15286,18 +16330,8 @@ WHERE source = @source
         deleteStaleMembershipCommand.Parameters.AddWithValue(SourceIdField, normalizedSourceId);
         await deleteStaleMembershipCommand.ExecuteNonQueryAsync(cancellationToken);
 
-        const string deleteStaleMissingSql = @"
-DELETE FROM playlist_watch_missing_track
-WHERE source = @source
-  AND source_id = @sourceId
-  AND NOT EXISTS (
-      SELECT 1 FROM temp_current_playlist_watch_track current_track
-      WHERE current_track.track_source_id = playlist_watch_missing_track.track_source_id
-  );";
-        await using var deleteStaleMissingCommand = new SqliteCommand(deleteStaleMissingSql, connection, transaction);
-        deleteStaleMissingCommand.Parameters.AddWithValue(SourceField, normalizedSource);
-        deleteStaleMissingCommand.Parameters.AddWithValue(SourceIdField, normalizedSourceId);
-        await deleteStaleMissingCommand.ExecuteNonQueryAsync(cancellationToken);
+        await RemoveMissingMembershipsForPlaylistAsync(
+            connection, transaction, normalizedSource, normalizedSourceId, currentTrackSourceIds, cancellationToken);
 
         const string deleteStaleJobsSql = @"
 DELETE FROM watchlist_sync_job
@@ -18993,9 +20027,13 @@ VALUES (@runId, @source, @sourceId, @trackSourceId, @title, @artist, @category, 
                 if (existingCategories.Count == 0 && !sameCategoryRecorded)
                 {
                     await using var missingCommand = new SqliteCommand(@"
-SELECT COUNT(*)
-FROM playlist_watch_missing_track
-WHERE source = @source AND source_id = @sourceId AND track_source_id = @trackSourceId;",
+SELECT COUNT(DISTINCT missing.id)
+FROM playlist_watch_missing_track missing
+LEFT JOIN playlist_watch_missing_membership mm
+  ON mm.missing_id = missing.id AND mm.source = @source AND mm.source_id = @sourceId AND mm.track_source_id = @trackSourceId
+WHERE mm.missing_id IS NOT NULL
+   OR (missing.source = @source AND missing.source_id = @sourceId AND missing.track_source_id = @trackSourceId
+       AND NOT EXISTS (SELECT 1 FROM playlist_watch_missing_membership any_mm WHERE any_mm.missing_id = missing.id));",
                         connection, transaction);
                     missingCommand.Parameters.AddWithValue(SourceField, source!);
                     missingCommand.Parameters.AddWithValue(SourceIdField, sourceId!);
@@ -19218,8 +20256,16 @@ WHERE run_id = @runId
 SELECT
   (SELECT COUNT(*) FROM playlist_watch_track WHERE source = @source AND source_id = @sourceId AND local_track_id IS NOT NULL AND local_track_id > 0),
   (SELECT COUNT(*) FROM playlist_watch_track WHERE source = @source AND source_id = @sourceId AND lower(COALESCE(status, '')) = 'queued'),
-  (SELECT COUNT(*) FROM playlist_watch_missing_track WHERE source = @source AND source_id = @sourceId AND lower(COALESCE(status, '')) = 'missing'),
-  (SELECT COUNT(*) FROM playlist_watch_missing_track WHERE source = @source AND source_id = @sourceId AND lower(COALESCE(status, '')) = 'unmapped');",
+  (SELECT COUNT(DISTINCT missing.id) FROM playlist_watch_missing_track missing
+   LEFT JOIN playlist_watch_missing_membership mm ON mm.missing_id = missing.id AND mm.source = @source AND mm.source_id = @sourceId
+   WHERE lower(COALESCE(missing.status, '')) = 'missing'
+     AND (mm.missing_id IS NOT NULL OR (missing.source = @source AND missing.source_id = @sourceId
+          AND NOT EXISTS (SELECT 1 FROM playlist_watch_missing_membership any_mm WHERE any_mm.missing_id = missing.id)))),
+  (SELECT COUNT(DISTINCT missing.id) FROM playlist_watch_missing_track missing
+   LEFT JOIN playlist_watch_missing_membership mm ON mm.missing_id = missing.id AND mm.source = @source AND mm.source_id = @sourceId
+   WHERE lower(COALESCE(missing.status, '')) = 'unmapped'
+     AND (mm.missing_id IS NOT NULL OR (missing.source = @source AND missing.source_id = @sourceId
+          AND NOT EXISTS (SELECT 1 FROM playlist_watch_missing_membership any_mm WHERE any_mm.missing_id = missing.id))));",
             connection))
         {
             countCommand.Parameters.AddWithValue(SourceField, normalizedSource);

@@ -935,19 +935,22 @@ public sealed class SpotifyMetadataService
             : $"https://open.spotify.com/track/{trackId}";
     }
 
-    public async Task<SpotifyUrlMetadata?> FetchPlaylistMetadataAsync(string playlistId, CancellationToken cancellationToken)
+    public async Task<SpotifyUrlMetadata?> FetchPlaylistMetadataAsync(
+        string playlistId,
+        CancellationToken cancellationToken,
+        bool forceRefresh = false)
     {
         if (string.IsNullOrWhiteSpace(playlistId))
         {
             return null;
         }
 
-        if (TryGetPlaylistMetadataFromCache(playlistId, out var cached))
+        if (!forceRefresh && TryGetPlaylistMetadataFromCache(playlistId, out var cached))
         {
             return cached with { TrackList = new List<SpotifyTrackSummary>() };
         }
 
-        if (TryGetPlaylistFromCache(playlistId, out var cachedPlaylist))
+        if (!forceRefresh && TryGetPlaylistFromCache(playlistId, out var cachedPlaylist))
         {
             var cachedMetadata = cachedPlaylist with { TrackList = new List<SpotifyTrackSummary>() };
             if (!HasTrustedPlaylistMetadata(cachedMetadata))
@@ -962,7 +965,9 @@ public sealed class SpotifyMetadataService
         }
 
 
-        var persisted = await _metadataCacheRepository.TryGetAsync("spotify-playlist-metadata", playlistId, cancellationToken);
+        var persisted = forceRefresh
+            ? null
+            : await _metadataCacheRepository.TryGetAsync("spotify-playlist-metadata", playlistId, cancellationToken);
         if (persisted is not null && DateTimeOffset.UtcNow - persisted.FetchedUtc <= PlaylistCacheTtl)
         {
             try
@@ -1008,7 +1013,8 @@ public sealed class SpotifyMetadataService
         int limit,
         string trackSource,
         bool hydrate,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool forceRefresh = false)
     {
         if (string.IsNullOrWhiteSpace(playlistId))
         {
@@ -1021,21 +1027,23 @@ public sealed class SpotifyMetadataService
 
         if (string.Equals(normalizedSource, LibrespotSource, StringComparison.OrdinalIgnoreCase))
         {
-            var metadata = await FetchPlaylistMetadataAsync(playlistId, cancellationToken);
+            var metadata = await FetchPlaylistMetadataAsync(playlistId, cancellationToken, forceRefresh);
             return await BuildLibrespotPlaylistPageAsync(
                 metadata,
                 playlistId,
                 boundedOffset,
                 boundedLimit,
                 hydrate,
-                cancellationToken);
+                cancellationToken,
+                forceRefresh);
         }
 
         return await FetchPathfinderPlaylistPageAsync(
             playlistId,
             boundedOffset,
             boundedLimit,
-            cancellationToken);
+            cancellationToken,
+            forceRefresh);
     }
 
     private static TimeSpan ResolvePlaylistPageCacheTtl(int offset)
@@ -1045,17 +1053,21 @@ public sealed class SpotifyMetadataService
         string playlistId,
         int offset,
         int limit,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool forceRefresh = false)
     {
         var cacheKey = $"{playlistId}:{offset}:{limit}";
         var pageCacheTtl = ResolvePlaylistPageCacheTtl(offset);
-        if (PlaylistPageCache.TryGetValue(cacheKey, out var cached)
+        if (!forceRefresh
+            && PlaylistPageCache.TryGetValue(cacheKey, out var cached)
             && DateTimeOffset.UtcNow - cached.Stamp <= pageCacheTtl)
         {
             return cached.Page;
         }
 
-        var persisted = await _metadataCacheRepository.TryGetAsync("spotify-playlist-page", cacheKey, cancellationToken);
+        var persisted = forceRefresh
+            ? null
+            : await _metadataCacheRepository.TryGetAsync("spotify-playlist-page", cacheKey, cancellationToken);
         if (persisted is not null && DateTimeOffset.UtcNow - persisted.FetchedUtc <= pageCacheTtl)
         {
             try
@@ -1074,14 +1086,18 @@ public sealed class SpotifyMetadataService
         }
 
         PlaylistPageCache.TryRemove(cacheKey, out _);
-        var request = PlaylistPageRequests.GetOrAdd(
-            cacheKey,
-            _ => new Lazy<Task<SpotifyPlaylistPage>>(
-                () => FetchPathfinderPlaylistPageCoreAsync(playlistId, offset, limit, CancellationToken.None),
-                LazyThreadSafetyMode.ExecutionAndPublication));
+        var request = forceRefresh
+            ? null
+            : PlaylistPageRequests.GetOrAdd(
+                cacheKey,
+                _ => new Lazy<Task<SpotifyPlaylistPage>>(
+                    () => FetchPathfinderPlaylistPageCoreAsync(playlistId, offset, limit, CancellationToken.None),
+                    LazyThreadSafetyMode.ExecutionAndPublication));
         try
         {
-            var page = await request.Value.WaitAsync(cancellationToken);
+            var page = request is null
+                ? await FetchPathfinderPlaylistPageCoreAsync(playlistId, offset, limit, cancellationToken)
+                : await request.Value.WaitAsync(cancellationToken);
             if (page.IsComplete)
             {
                 await InvalidatePlaylistPagesWhenSnapshotChangesAsync(playlistId, offset, page.SnapshotId, cancellationToken);
@@ -1098,7 +1114,7 @@ public sealed class SpotifyMetadataService
         }
         finally
         {
-            if (request.IsValueCreated && request.Value.IsCompleted)
+            if (request is { IsValueCreated: true } && request.Value.IsCompleted)
             {
                 PlaylistPageRequests.TryRemove(cacheKey, out _);
             }
@@ -1191,9 +1207,10 @@ public sealed class SpotifyMetadataService
         int boundedOffset,
         int boundedLimit,
         bool hydrate,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool forceRefresh = false)
     {
-        var trackIds = await GetLibrespotPlaylistTrackIdsAsync(playlistId, cancellationToken);
+        var trackIds = await GetLibrespotPlaylistTrackIdsAsync(playlistId, cancellationToken, forceRefresh);
         if (trackIds.Count == 0)
         {
             return SpotifyPlaylistPage.Failed(boundedOffset, "spotify_librespot_playlist_unavailable");
@@ -1488,15 +1505,18 @@ public sealed class SpotifyMetadataService
 
     private async Task<List<string>> GetLibrespotPlaylistTrackIdsAsync(
         string playlistId,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool forceRefresh = false)
     {
         var cacheKey = $"librespot:{playlistId}";
-        if (TryGetTrackCache(cacheKey, out var cachedTracks))
+        if (!forceRefresh && TryGetTrackCache(cacheKey, out var cachedTracks))
         {
             return cachedTracks.Select(track => track.Id).ToList();
         }
 
-        var persisted = await _metadataCacheRepository.TryGetAsync("spotify-playlist", playlistId, cancellationToken);
+        var persisted = forceRefresh
+            ? null
+            : await _metadataCacheRepository.TryGetAsync("spotify-playlist", playlistId, cancellationToken);
         if (persisted is not null && DateTimeOffset.UtcNow - persisted.FetchedUtc <= PlaylistTrackCacheTtl)
         {
             var persistedPlaylist = ParseLibrespotPlaylistPayload(playlistId, persisted.PayloadJson);

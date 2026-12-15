@@ -1596,11 +1596,16 @@ ORDER BY service;";
         await _repository.UpsertPlaylistWatchMissingTracksAsync("spotify", "playlist-a", [missing]);
         await _repository.UpsertPlaylistWatchMissingTracksAsync("spotify", "playlist-b", [missing]);
 
-        Assert.Equal(2, (await _repository.GetDuePlaylistWatchMissingTracksInPriorityOrderAsync()).Count);
+        // Shared missing record: the same song in two playlists is ONE due entry.
+        var sharedBefore = (await _repository.GetDuePlaylistWatchMissingTracksInPriorityOrderAsync());
+        var sharedRow = Assert.Single(sharedBefore);
+        Assert.Equal(2, (await _repository.GetPlaylistWatchMissingMembershipsAsync(sharedRow.Id)).Count);
 
         var resolved = await _repository.ReconcilePlaylistWatchMissingTracksWithLibraryAsync();
 
-        Assert.Equal(2, resolved);
+        // One shared record resolves once, and the verified local match propagates to
+        // both playlists' track rows below.
+        Assert.Equal(1, resolved);
         Assert.Empty(await _repository.GetDuePlaylistWatchMissingTracksInPriorityOrderAsync());
         foreach (var playlistId in new[] { "playlist-a", "playlist-b" })
         {

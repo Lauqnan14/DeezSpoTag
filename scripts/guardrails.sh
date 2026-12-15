@@ -118,7 +118,11 @@ if [[ "$MODE" == "changed" ]]; then
     # Keep the existing feature mappings below as well.
     case "$file" in
       DeezSpoTag.Web/Services/WatchlistEngine.cs)
-        add_tests_matching '^PlaylistSyncTargetAggregationTest$' ;;
+        add_tests_matching '^(PlaylistSyncTargetAggregation|PlaylistPlatformSnapshot|WatchlistQueueAdmissionService|WatchlistQueueCoordinationGuardrail|WatchlistRunCoordinatorHardening|WatchlistSettingsBehavior|WatchlistDurabilityRepository|MonitoredPlaylistPresentationGuardrail)Test$' ;;
+      DeezSpoTag.Web/Services/SpotifyMetadataService.cs)
+        add_tests_matching '^(SpotifyPlaylistPagingGuardrail|TidalSpotifyResolutionGuardrail)Test$' ;;
+      DeezSpoTag.Services/Library/LibraryRepository.cs|DeezSpoTag.Services/Library/Models.cs)
+        add_tests_matching '^(WatchlistDurabilityRepository|WatchlistApiContract)Test$' ;;
     esac
     # Non-DJ gap-closure candidates: map each changed path to the behavioral
     # suites that exercise its real callers, never a class-name smoke match.
@@ -366,7 +370,7 @@ if [[ "$MODE" == "changed" ]]; then
       DeezSpoTag.Web/Views/Search/Index.cshtml)
         add_tests_matching '^(YouTubeBrowseTest|AppleTracklistNativePlaybackGuardrailTest)$' ;;
       DeezSpoTag.Web/Views/Tracklist/Index.cshtml)
-        add_tests_matching '^(YouTubeBrowseTest|AppleTracklistNativePlaybackGuardrailTest|SpotifyIncrementalPlaybackGuardrailTest|MediaSessionGuardrailTest)$' ;;
+        add_tests_matching '^(YouTubeBrowseTest|AppleTracklistNativePlaybackGuardrailTest|SpotifyIncrementalPlaybackGuardrailTest|MediaSessionGuardrailTest|TracklistCoverProxyGuardrailTest)$' ;;
       DeezSpoTag.Integrations/Plex/PlexApiClient.cs)
         add_tests_matching '^(Plex|PlaylistSyncReadiness|NavidromeIdentityReconciliation|LibraryScanTriggerGuardrail)' ;;
       DeezSpoTag.Integrations/Jellyfin/JellyfinApiClient.cs)
@@ -404,9 +408,9 @@ if [[ "$MODE" == "changed" ]]; then
       DeezSpoTag.Web/Services/Audiomack/AudiomackTaxonomy.cs)
         add_tests_matching '^(AudiomackPlatform|AutoTagMoodLeakage|VibeAudiomackPayload|VibeAudiomackMatching|AudiomackArtistLocation|ArtistMetadataAliasLookup)Test$' ;;
       DeezSpoTag.Web/wwwroot/css/settings.css)
-        add_tests_matching '^(AssetUrlGuardrail|PublishingWorkflowGuardrail)Test$' ;;
+        add_tests_matching '^(AssetUrlGuardrail|PublishingWorkflowGuardrail|SettingsTouchTargetsBrowser)Test$' ;;
       DeezSpoTag.Web/wwwroot/css/site.css)
-        add_tests_matching '^(AssetUrlGuardrail|PwaInstallSupportGuardrail)Test$' ;;
+        add_tests_matching '^(AssetUrlGuardrail|PwaInstallSupportGuardrail|SettingsTouchTargetsBrowser)Test$' ;;
       DeezSpoTag.Web/wwwroot/js/library-track-analysis-page.js)
         add_tests_matching '^(TrackAnalysisBackgroundServiceGuardrail|TrackAnalysisRepositoryOrdering|AssetUrlGuardrail)Test$' ;;
       scripts/genre/clean_association_research.py|scripts/genre/clean_findings.py)

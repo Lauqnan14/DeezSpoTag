@@ -1633,6 +1633,7 @@ let monitorStatusRequestSeq = 0;
 let monitorMutationInFlight = false;
 let monitoredPlaylistTrackStatuses = new Map();
 let monitoredPlaylistTracklistActive = false;
+let monitoredPlaylistActiveImageUrl = null;
 const monitoredPlaylistTrackStatusRefreshIntervalMs = 5000;
 let monitoredPlaylistTrackStatusRefreshTimer = null;
 let monitoredPlaylistTrackStatusRefreshInFlight = false;
@@ -2649,6 +2650,7 @@ async function loadManualUnavailableTracklist() {
 async function preloadMonitoredPlaylistTrackStatuses() {
     stopMonitoredPlaylistTrackStatusRefresh();
     monitoredPlaylistTracklistActive = false;
+    monitoredPlaylistActiveImageUrl = null;
     monitoredPlaylistTrackStatuses = new Map();
     const source = normalizeWatchlistSource(requestSource || tracklistSource, tracklistType);
     const sourceId = getWatchlistSourceId();
@@ -2663,6 +2665,7 @@ async function preloadMonitoredPlaylistTrackStatuses() {
         }
 
         monitoredPlaylistTracklistActive = true;
+        monitoredPlaylistActiveImageUrl = String(status?.imageUrl || '').trim() || null;
         monitoredPlaylistTrackStatuses = await fetchMonitoredPlaylistTrackStatuses(source, sourceId);
     } catch (error) {
         console.warn('Failed to preload monitored playlist track statuses.', error);
@@ -2722,7 +2725,21 @@ async function refreshMonitoredPlaylistTrackStatuses() {
     try {
         const source = normalizeWatchlistSource(requestSource || tracklistSource, tracklistType);
         const sourceId = getWatchlistSourceId();
-        monitoredPlaylistTrackStatuses = await fetchMonitoredPlaylistTrackStatuses(source, sourceId);
+        const [statusResult, statuses] = await Promise.allSettled([
+            fetchJson(`/api/library/playlists/${encodeURIComponent(source)}/${encodeURIComponent(sourceId)}`),
+            fetchMonitoredPlaylistTrackStatuses(source, sourceId)
+        ]);
+        if (statusResult.status === 'fulfilled' && statusResult.value?.watching === true) {
+            const nextImageUrl = String(statusResult.value?.imageUrl || '').trim() || null;
+            if (nextImageUrl && nextImageUrl !== monitoredPlaylistActiveImageUrl) {
+                monitoredPlaylistActiveImageUrl = nextImageUrl;
+                applyTracklistArtworkSelection(nextImageUrl);
+            }
+        }
+        if (statuses.status === 'rejected') {
+            throw statuses.reason;
+        }
+        monitoredPlaylistTrackStatuses = statuses.value;
         updateRenderedMonitoredPlaylistTrackStatuses();
     } catch (error) {
         console.warn('Failed to refresh monitored playlist track statuses.', error);
@@ -3761,11 +3778,15 @@ function renderTracklist(data, options = {}) {
     const monitorSource = (requestSource || tracklistSource || 'deezer').toLowerCase();
     const watchSource = normalizeWatchlistSource(monitorSource, tracklistType);
     const isLocalSource = isLocalTracklistSource(monitorSource);
+    const effectiveCoverImage = (monitoredPlaylistTracklistActive
+        && isMonitoredPlaylistTracklistEligible(watchSource, getWatchlistSourceId())
+        && monitoredPlaylistActiveImageUrl)
+        || coverImage;
     currentTracklistMeta = {
         source: watchSource,
         sourceId: getWatchlistSourceId(),
         name: title,
-        imageUrl: coverImage || null,
+        imageUrl: effectiveCoverImage || null,
         description: description || null,
         trackCount: trackCount || null,
         sourceUrl: tracklistSource === 'apple'
@@ -3791,9 +3812,9 @@ function renderTracklist(data, options = {}) {
     const downloadLabel = typeLabel;
     const trackCountLabel = isPodcastShow ? 'episodes' : 'tracks';
     const backgroundImage = tracklistDiscoverHero
-        || (((tracklistType === 'playlist' || tracklistType === 'trending') && coverImage)
-            ? resolveTracklistBackgroundUrl(coverImage)
-            : coverImage);
+        || (((tracklistType === 'playlist' || tracklistType === 'trending') && effectiveCoverImage)
+            ? resolveTracklistBackgroundUrl(effectiveCoverImage)
+            : effectiveCoverImage);
     
     // Update the download button text
     document.getElementById('download-all-text').textContent = isPodcastShow
@@ -3839,7 +3860,7 @@ function renderTracklist(data, options = {}) {
             <div class="tracklist-header" style="background-image: url('${backgroundImage}')">
                 <div class="tracklist-header-content">
                     <div class="tracklist-cover">
-                        ${coverImage ? `<img src="${proxySpotifyCoverUrl(coverImage)}" alt="">` : typeIcon}
+                        ${effectiveCoverImage ? `<img src="${proxySpotifyCoverUrl(effectiveCoverImage)}" alt="">` : typeIcon}
                     </div>
                     <div class="tracklist-info">
                         <h1 class="page-header__title">${escapeHtml(title)}</h1>

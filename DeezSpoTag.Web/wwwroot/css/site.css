@@ -81,7 +81,10 @@ body {
     flex: 0 0 auto;
 }
 
-.switch input {
+/* The attribute selector outranks the generic ≤768px checkbox sizing
+   below (equal specificity there would shrink this input to a 22px corner
+   of the pill and leave the rest of the track untappable). */
+.switch input[type="checkbox"] {
     position: absolute;
     inset: 0;
     margin: 0;

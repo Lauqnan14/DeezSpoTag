@@ -1440,7 +1440,8 @@ public sealed class BoomplayMetadataService
 
     public async Task<BoomplayPlaylistMetadata?> GetPlaylistAsync(
         string playlistId,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool bypassCache = false)
     {
         if (string.IsNullOrWhiteSpace(playlistId))
         {
@@ -1449,7 +1450,8 @@ public sealed class BoomplayMetadataService
 
         var session = await GetBoomplaySessionAsync();
         var cacheKey = BuildPlaylistCacheKey(playlistId, session);
-        if (_playlistCache.TryGetValue(cacheKey, out BoomplayPlaylistMetadata? cached)
+        if (!bypassCache
+            && _playlistCache.TryGetValue(cacheKey, out BoomplayPlaylistMetadata? cached)
             && cached != null)
         {
             return cached;
@@ -1868,13 +1870,15 @@ public sealed class BoomplayMetadataService
 
     public async Task<BoomplayPlaylistMetadata?> GetTrendingSongsAsync(
         bool includeTracks,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool bypassCache = false)
     {
         return await GetCollectionByUrlAsync(
             collectionId: "trending-songs",
             url: $"{BoomplayBaseUrl}/trending-songs",
             includeTracks,
-            cancellationToken);
+            cancellationToken,
+            bypassCache);
     }
 
     public async Task<IReadOnlyList<BoomplayRecommendationSection>> GetPlaylistRecommendationsAsync(
@@ -1920,7 +1924,8 @@ public sealed class BoomplayMetadataService
         string collectionId,
         string url,
         bool includeTracks,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool bypassCache = false)
     {
         if (string.IsNullOrWhiteSpace(collectionId))
         {
@@ -1929,7 +1934,8 @@ public sealed class BoomplayMetadataService
 
         var session = await GetBoomplaySessionAsync();
         var cacheKey = BuildPlaylistCacheKey(collectionId, session);
-        if (_playlistCache.TryGetValue(cacheKey, out BoomplayPlaylistMetadata? cached)
+        if (!bypassCache
+            && _playlistCache.TryGetValue(cacheKey, out BoomplayPlaylistMetadata? cached)
             && cached != null
             && (!includeTracks || cached.Tracks.Count > 0 || cached.TrackIds.Count == 0))
         {
