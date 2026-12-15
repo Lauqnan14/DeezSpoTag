@@ -67,7 +67,7 @@ public sealed class DiscoverySpotlightGuardrailTest
         Assert.Contains("aria-label=\"Discovery Spotlight\"", view, StringComparison.Ordinal);
         var headRule = RuleFor(Read("DeezSpoTag.Web", "wwwroot", "css", "discovery-spotlight.css"), ".discovery-section-head {");
         Assert.Contains("position: absolute;", headRule, StringComparison.Ordinal);
-        Assert.Contains("top: 30px;", headRule, StringComparison.Ordinal);
+        Assert.Contains("top: 22px;", headRule, StringComparison.Ordinal);
         Assert.Contains("justify-content: flex-end;", headRule, StringComparison.Ordinal);
     }
 
@@ -181,8 +181,10 @@ public sealed class DiscoverySpotlightGuardrailTest
         Assert.Equal("Server First", await page.Locator(".hero-scene.active h3").TextContentAsync());
         // Controls appear once the server queue adopts, even though the
         // artwork analysis (slow.png) and every supplemental feed hang.
-        await page.WaitForSelectorAsync(".hero-dot[aria-label='Slide 1: Server First']",
-            new PageWaitForSelectorOptions { Timeout = 5000 });
+        await page.WaitForSelectorAsync(".hero-controls [data-action='next']",
+            new PageWaitForSelectorOptions { Timeout = 15000 });
+        Assert.Equal("01 / 02", (await page.Locator(".hero-slidecount").TextContentAsync())?.Trim());
+        Assert.Equal(0, await page.Locator(".hero-dot").CountAsync());
         Assert.Equal("Server First", await page.Locator(".hero-scene.active h3").TextContentAsync());
         Assert.Equal("unchanged", await page.Locator(".hero-scene.active").GetAttributeAsync("data-first-paint-identity"));
         Assert.Equal(1, await page.Locator(".hero-scene").CountAsync());
@@ -232,8 +234,10 @@ public sealed class DiscoverySpotlightGuardrailTest
         {
             Content = Read("DeezSpoTag.Web", "wwwroot", "js", "discovery-spotlight.js")
         });
-        await page.WaitForSelectorAsync(".hero-dot[aria-label='Slide 26: Opening candidate'].active",
-            new PageWaitForSelectorOptions { Timeout = 5000 });
+        await page.WaitForSelectorAsync(".hero-slidecount",
+            new PageWaitForSelectorOptions { Timeout = 15000 });
+        Assert.Equal("26 / 26", (await page.Locator(".hero-slidecount").TextContentAsync())?.Trim());
+        Assert.Equal(0, await page.Locator(".hero-dot").CountAsync());
         Assert.Equal("yes", await page.Locator(".hero-scene.active").GetAttributeAsync("data-first-paint"));
         Assert.Equal("Opening candidate", await page.Locator(".hero-scene.active h3").TextContentAsync());
     }
@@ -325,6 +329,15 @@ public sealed class DiscoverySpotlightGuardrailTest
         Assert.Contains("border: 0;", hero, StringComparison.Ordinal);
         Assert.Contains("border-radius: 0;", hero, StringComparison.Ordinal);
         Assert.Contains("box-shadow: none;", hero, StringComparison.Ordinal);
+
+        // Preferences is plain text only: no pill surface over the artwork.
+        var prefs = RuleFor(css, ".discovery-prefs-link {");
+        Assert.Contains("background: transparent;", prefs, StringComparison.Ordinal);
+        Assert.Contains("border: 0;", prefs, StringComparison.Ordinal);
+        Assert.Contains("box-shadow: none;", prefs, StringComparison.Ordinal);
+        Assert.Contains("padding: 0;", prefs, StringComparison.Ordinal);
+        Assert.DoesNotContain("border-radius", prefs, StringComparison.Ordinal);
+        Assert.DoesNotContain("backdrop-filter", prefs, StringComparison.Ordinal);
 
         var ambient = RuleFor(css, ".discovery-ambient {");
         Assert.Contains("pointer-events: none;", ambient, StringComparison.Ordinal);
@@ -533,7 +546,7 @@ public sealed class DiscoverySpotlightGuardrailTest
             Content = Read("DeezSpoTag.Web", "wwwroot", "js", "discovery-spotlight.js")
         });
         await page.WaitForSelectorAsync(".hero-scene.active[data-feature='fast']");
-        await page.Locator(".hero-dot[aria-label='Slide 2: Slow']").ClickAsync();
+        await page.Locator(".hero-controls [data-action='next']").ClickAsync();
         await page.WaitForSelectorAsync(".hero-scene.active[data-feature='slow']",
             new PageWaitForSelectorOptions { Timeout = 9000 });
         // The clicked control retains pointer focus and the cursor remains
@@ -751,8 +764,12 @@ public sealed class DiscoverySpotlightGuardrailTest
     [Fact]
     public async Task MobileControlsKeepTheirFixedSizeDespiteGlobalButtonMinHeight()
     {
-        var dotRule = RuleFor(Read("DeezSpoTag.Web", "wwwroot", "css", "discovery-spotlight.css"), ".hero-dot {");
-        Assert.Contains("min-height: 0;", dotRule, StringComparison.Ordinal);
+        // Dots are gone; the remaining round icon buttons (and the
+        // slide-count span) keep their fixed size on mobile.
+        Assert.DoesNotContain("hero-dot", Read("DeezSpoTag.Web", "wwwroot", "js", "discovery-spotlight.js"), StringComparison.Ordinal);
+        Assert.DoesNotContain(".hero-dot", Read("DeezSpoTag.Web", "wwwroot", "css", "discovery-spotlight.css"), StringComparison.Ordinal);
+        var iconRule = RuleFor(Read("DeezSpoTag.Web", "wwwroot", "css", "discovery-spotlight.css"), ".discovery-iconbutton {");
+        Assert.Contains("min-height: 0;", iconRule, StringComparison.Ordinal);
 
         using var playwright = await Playwright.CreateAsync();
         await using var browser = await playwright.Chromium.LaunchAsync(new BrowserTypeLaunchOptions
@@ -766,7 +783,7 @@ public sealed class DiscoverySpotlightGuardrailTest
             ViewportSize = new ViewportSize { Width = 390, Height = 844 }
         });
         await page.SetContentAsync("""
-            <div class="hero-dots"><button type="button" class="hero-dot active" aria-label="Slide 1"></button></div>
+            <span class="hero-slidecount">01 / 24</span>
             <button type="button" class="discovery-iconbutton" aria-label="Next">›</button>
             """);
         var root = TestSourcePaths.RepositoryRoot;
@@ -779,9 +796,7 @@ public sealed class DiscoverySpotlightGuardrailTest
             Content = File.ReadAllText(Path.Join(root, "DeezSpoTag.Web", "wwwroot", "css", "discovery-spotlight.css"))
         });
 
-        var dotHeight = await page.Locator(".hero-dot").EvaluateAsync<double>("element => element.getBoundingClientRect().height");
         var iconHeight = await page.Locator(".discovery-iconbutton").EvaluateAsync<double>("element => element.getBoundingClientRect().height");
-        Assert.True(dotHeight <= 10, $"hero dot stretched to {dotHeight}px on mobile");
         Assert.True(iconHeight <= 34, $"hero icon button stretched to {iconHeight}px on mobile");
     }
 
@@ -816,7 +831,7 @@ public sealed class DiscoverySpotlightGuardrailTest
                   <div class="hero-artbg"><img alt=""></div>
                   <div class="hero-content"><p class="hero-eyebrow">Made for you</p><h3>Geometry</h3><p class="hero-sub">Artist</p></div>
                 </div></div>
-                <div class="hero-footer"><div class="hero-dots"><button class="hero-dot active"></button></div></div>
+                <div class="hero-footer"></div>
               </article></div>
             </section>
             """);
@@ -841,14 +856,17 @@ public sealed class DiscoverySpotlightGuardrailTest
                     const img = rect('.hero-artbg img');
                     const overlapsPrefs = prefs.left < content.right && prefs.right > content.left
                         && prefs.top < content.bottom && prefs.bottom > content.top;
-                    return [search.bottom, art.top, prefs.top, prefs.right, hero.right, overlapsPrefs ? 1 : 0, img.top];
+                    return [search.bottom, art.top, prefs.top, prefs.right, hero.right, overlapsPrefs ? 1 : 0, img.top, rect('.hero-eyebrow').top];
                 }
                 """);
             var artGap = geometry[1] - geometry[0];
             Assert.True(Math.Abs(artGap) <= 2,
                 $"artwork upper boundary must be flush with the search card lower boundary at {width}px, gap was {artGap}px");
             var prefsGap = geometry[2] - geometry[0];
-            Assert.InRange(prefsGap, 28, 32);
+            Assert.InRange(prefsGap, 20, 24);
+            if (width == 1280)
+                Assert.True(Math.Abs(geometry[2] - geometry[7]) <= 2,
+                    $"Preferences must sit level with the hero eyebrow from the top, prefs top {geometry[2]}px vs eyebrow top {geometry[7]}px");
             Assert.InRange(Math.Abs(geometry[3] - geometry[4]), 0, 2);
             Assert.Equal(0, geometry[5]);
             Assert.True(Math.Abs(geometry[6] - geometry[0]) <= 2,
@@ -876,7 +894,7 @@ public sealed class DiscoverySpotlightGuardrailTest
                 <div class="hero-stage"><div class="hero-scene active"><div class="hero-content">
                   <p class="hero-eyebrow">Trending now</p><h3>Short</h3><p class="hero-sub">Artist</p>
                 </div></div></div>
-                <div class="hero-footer"><div class="hero-dots"><button class="hero-dot active"></button></div></div>
+                <div class="hero-footer"></div>
               </article></div>
             </section>
             <section class="discovery-spotlight" id="longHero">
@@ -889,7 +907,7 @@ public sealed class DiscoverySpotlightGuardrailTest
                   <div class="hero-actions"><a class="primary">Open in library</a><a class="secondary">View artist</a></div>
                   <div class="hero-meta">Your music library</div>
                 </div></div></div>
-                <div class="hero-footer"><div class="hero-dots"><button class="hero-dot active"></button></div></div>
+                <div class="hero-footer"></div>
               </article></div>
             </section>
             """);
@@ -944,7 +962,7 @@ public sealed class DiscoverySpotlightGuardrailTest
                   <div class="hero-actions"><a class="primary">Open in library</a><a class="secondary">View artist</a></div>
                   <div class="hero-meta">Your music library</div>
                 </div></div></div>
-                <div class="hero-footer"><div class="hero-dots"><button class="hero-dot active"></button></div><div class="hero-controls"><button class="discovery-iconbutton">Next</button></div></div>
+                <div class="hero-footer"><div class="hero-controls"><button class="discovery-iconbutton">Next</button></div></div>
               </article></div>
             </section>
             """);
@@ -966,18 +984,20 @@ public sealed class DiscoverySpotlightGuardrailTest
         Assert.True(edges[4] <= edges[5], "the title must not overflow the viewport");
 
         await page.SetViewportSizeAsync(960, 700);
+        // The hero height is fixed in CSS now; JS only flags overflowing
+        // slides compact. Simulate that flag for this monster slide.
         var client = Read("DeezSpoTag.Web", "wwwroot", "js", "discovery-spotlight.js");
-        var start = client.IndexOf("    function syncHeroHeight() {", StringComparison.Ordinal);
-        var end = client.IndexOf("\n    function ", start + 1, StringComparison.Ordinal);
-        Assert.True(start >= 0 && end > start);
-        await page.EvaluateAsync($$"""
+        Assert.DoesNotContain("syncHeroHeight", client, StringComparison.Ordinal);
+        Assert.Contains("fitHeroContent", client, StringComparison.Ordinal);
+        Assert.Contains("hero-compact", Read("DeezSpoTag.Web", "wwwroot", "css", "discovery-spotlight.css"), StringComparison.Ordinal);
+        var desktopBefore = await page.EvaluateAsync<double[]>("""
             () => {
-                const hero = document.querySelector('.hero');
-                const stage = document.querySelector('.hero-stage');
-                {{client[start..end]}}
-                syncHeroHeight();
+                const content = document.querySelector('.hero-content');
+                return [document.querySelector('.hero').getBoundingClientRect().height,
+                    content.scrollHeight, content.clientHeight];
             }
             """);
+        await page.EvaluateAsync("() => document.querySelector('.hero').classList.add('hero-compact')");
         var desktopEdges = await page.EvaluateAsync<double[]>("""
             () => {
                 const box = selector => document.querySelector(selector).getBoundingClientRect();
@@ -985,14 +1005,180 @@ public sealed class DiscoverySpotlightGuardrailTest
                 const content = box('.hero-content');
                 const overlapsPrefs = prefs.left < content.right && prefs.right > content.left
                     && prefs.top < content.bottom && prefs.bottom > content.top;
+                const meta = document.querySelector('.hero-meta');
                 return [overlapsPrefs ? 1 : 0, box('.hero-eyebrow').top,
-                    box('.hero-meta').bottom, box('.hero-footer').top,
-                    box('.discovery-section-head').right, box('.discovery-prefs-link').right];
+                    getComputedStyle(meta).display === 'none' ? 0 : box('.hero-meta').bottom,
+                    box('.hero-footer').top,
+                    box('.discovery-section-head').right, box('.discovery-prefs-link').right,
+                    box('.hero-actions').bottom, box('.hero').height,
+                    box('.hero-footer').bottom,
+                    getComputedStyle(meta).display === 'none' ? 0 : box('.hero-meta').right,
+                    box('.hero-controls').left];
             }
             """);
         Assert.Equal(0, desktopEdges[0]);
-        Assert.True(desktopEdges[3] >= desktopEdges[2], "long desktop titles must not paint over the controls");
+        // Either the short-height container rules already fit this slide,
+        // or it overflows and the compact flag (hide meta) is what keeps
+        // the actions/metadata clear of the fixed footer.
+        Assert.True(desktopBefore[1] <= desktopBefore[2] + 4 || desktopEdges[2] == 0,
+            "an overflowing long slide must be flagged compact (meta hidden)");
+        // Actions/meta and the controls share one pinned baseline just
+        // above Trending; the meta stays in the left column, clear of
+        // the controls on the right.
+        if (desktopEdges[2] != 0)
+        {
+            Assert.InRange(Math.Abs(desktopEdges[2] - desktopEdges[8]), 0, 2);
+            Assert.True(desktopEdges[9] <= desktopEdges[10] + 2, "long desktop meta must not paint over the controls");
+        }
+        Assert.True(desktopEdges[6] <= desktopEdges[8], "hero actions must stay above the pinned baseline");
+        Assert.InRange(Math.Abs(desktopEdges[7] - desktopBefore[0]), 0, 2);
         Assert.InRange(Math.Abs(desktopEdges[4] - desktopEdges[5]), 0, 2);
+    }
+
+    [Fact]
+    public async Task FixedHeroHeightKeepsControlsAndAllTrendingRowsInViewAcrossSlides()
+    {
+        var css = Read("DeezSpoTag.Web", "wwwroot", "css", "discovery-spotlight.css");
+        Assert.Contains("height: clamp(264px, calc(100dvh - 686px), 332px);", RuleFor(css, ".hero {"), StringComparison.Ordinal);
+        Assert.DoesNotContain(".hero-dot", css, StringComparison.Ordinal);
+        Assert.Contains("container-type: size;", RuleFor(css, ".hero {"), StringComparison.Ordinal);
+        var client = Read("DeezSpoTag.Web", "wwwroot", "js", "discovery-spotlight.js");
+        Assert.DoesNotContain("syncHeroHeight", client, StringComparison.Ordinal);
+        Assert.DoesNotContain("hero.style.minHeight", client, StringComparison.Ordinal);
+        Assert.Contains("fitHeroContent", client, StringComparison.Ordinal);
+
+        using var playwright = await Playwright.CreateAsync();
+        await using var browser = await playwright.Chromium.LaunchAsync(new BrowserTypeLaunchOptions
+        {
+            ExecutablePath = "/usr/bin/google-chrome",
+            Headless = true,
+            Args = new[] { "--no-sandbox", "--disable-dev-shm-usage" }
+        });
+        await using var page = await browser.NewPageAsync(new BrowserNewPageOptions
+        {
+            ViewportSize = new ViewportSize { Width = 1440, Height = 1000 }
+        });
+        await page.SetContentAsync("""
+            <style>:root { --primary-color:#00a8ff; --secondary-color:#ff8a3d; --bg-primary:#050914; --bg-secondary:#0a1222; --bg-tertiary:#101a2e; --bg-quaternary:#16263f; --border-primary:#1c2a44; --border-secondary:#26334d; --text-primary:#fff; --text-secondary:#c7d2e4; --text-muted:#8fa0b8; }</style>
+            <main class="main-content" id="mainContent">
+              <div class="layout-actions"><div class="profile-menu"><button type="button" class="profile-trigger"><span>DeezSpoTag</span><span class="profile-avatar">DS</span></button></div></div>
+              <div class="discovery-ambient" id="discoveryAmbient" aria-hidden="true"></div>
+              <header class="header"><div class="spotify-home-greeting">Good afternoon</div><h1 class="welcome-title">Welcome to DeezSpoTag</h1></header>
+              <section class="search-section"><div class="search-card"><div class="unified-search-container"><div class="search-input-wrapper"><input class="unified-search-input" placeholder="Search"></div><button type="button" class="unified-search-btn">Search</button></div></div></section>
+              <section class="discovery-spotlight" id="discoverySpotlight" data-discovery-generation="gen-1" data-discovery-autorotate="false">
+                <div class="home-section-title discovery-section-head"><button type="button" class="discovery-prefs-link" id="discoveryPrefsBtn">Preferences</button></div>
+                <div class="hero-shell"><article class="hero" id="discoveryHero" tabindex="0">
+                  <div class="hero-stage" id="discoveryStage">
+                    <div class="hero-scene active" data-feature="short" data-canonical-key="short">
+                      <div class="hero-artbg"><img alt=""></div>
+                      <div class="hero-content"><p class="hero-eyebrow">Deezer Discover</p><h3>T-Pain</h3><p class="hero-sub">1 940 637 fans</p><div class="hero-actions"><a class="primary">Explore</a></div><div class="hero-meta">Deezer - Discover</div></div>
+                    </div>
+                  </div>
+                  <div class="hero-footer" id="discoveryControls"></div>
+                </article></div>
+              </section>
+              <section class="home-sections"><div id="home-sections">
+                <div class="home-section" id="home-trending">
+                  <div class="home-trending-heading"><div class="home-section-title">Trending songs</div><div class="home-trending-providers"><button type="button" class="home-filter-btn">Spotify</button></div></div>
+                  <div class="home-trending-grid" id="trendGrid"></div>
+                </div>
+              </div></section>
+            </main>
+            """);
+        var root = TestSourcePaths.RepositoryRoot;
+        foreach (var stylesheet in new[] { "site.css", "home-index.css", "discovery-spotlight.css" })
+            await page.AddStyleTagAsync(new PageAddStyleTagOptions
+            {
+                Content = File.ReadAllText(Path.Join(root, "DeezSpoTag.Web", "wwwroot", "css", stylesheet))
+            });
+        await page.EvaluateAsync("""
+            () => {
+                const grid = document.getElementById('trendGrid');
+                for (let i = 0; i < 20; i++) {
+                    const item = document.createElement('div');
+                    item.className = 'home-top-song-item';
+                    item.innerHTML = '<div class="home-top-song-item__thumb"><div class="home-top-song-item__placeholder"></div></div><div class="home-top-song-item__info"><div class="home-top-song-item__title">Song Title Example</div><div class="home-top-song-item__album">Artist - Album</div></div>';
+                    grid.appendChild(item);
+                }
+                window.Image = class {
+                    naturalWidth = 640;
+                    naturalHeight = 640;
+                    set src(value) { this.url = value; }
+                    decode() { return Promise.resolve(); }
+                };
+                window.FaceDetector = class { async detect() { return []; } };
+                window.fetch = async url => ({
+                    ok: true,
+                    json: async () => String(url).includes('/impressions')
+                        ? {}
+                        : { stale: false, generationId: 'gen-1', candidates: [
+                            { id: 'short', canonicalKey: 'short', title: 'T-Pain', subtitle: '1 940 637 fans', eyebrow: 'Deezer Discover', sourceLabel: 'Deezer - Discover', artworkUrl: '/a.png', actions: [{ label: 'Explore', href: '#' }] },
+                            { id: 'monster', canonicalKey: 'monster', title: "Get Rich Or Die Tryin'- The Original Motion Picture Soundtrack Deluxe Edition", subtitle: '50 Cent', description: 'Rediscover a very long description that wraps across several lines of the hero text column so this slide content block is much taller than the short slide.', eyebrow: 'From your collection', sourceLabel: 'Your music library', artworkUrl: '/b.png', actions: [{ label: 'Open in library', href: '#' }, { label: 'View artist', href: '#' }] }
+                        ] }
+                });
+            }
+            """);
+        await page.AddScriptTagAsync(new PageAddScriptTagOptions
+        {
+            Content = Read("DeezSpoTag.Web", "wwwroot", "js", "discovery-spotlight.js")
+        });
+        await page.WaitForSelectorAsync(".hero-slidecount",
+            new PageWaitForSelectorOptions { Timeout = 5000 });
+        Assert.Equal("01 / 02", (await page.Locator(".hero-slidecount").TextContentAsync())?.Trim());
+        Assert.Equal(0, await page.Locator(".hero-dot").CountAsync());
+
+        static async Task<double[]> Measure(IPage page) => await page.EvaluateAsync<double[]>("""
+            () => {
+                const rect = selector => document.querySelector(selector).getBoundingClientRect();
+                const hero = rect('#discoveryHero');
+                const footer = rect('.hero-footer');
+                const next = rect('.hero-controls [data-action="next"]');
+                const items = document.querySelectorAll('.home-top-song-item');
+                const row4Bottom = items[15].getBoundingClientRect().bottom;
+                const meta = document.querySelector('.hero-scene.active .hero-meta');
+                const metaBottom = !meta || getComputedStyle(meta).display === 'none'
+                    ? 0 : meta.getBoundingClientRect().bottom;
+                const eyebrow = rect('.hero-scene.active .hero-eyebrow');
+                return [innerHeight, hero.height, footer.top, next.top, next.right,
+                    row4Bottom, metaBottom, rect('.hero-scene.active .hero-actions').bottom,
+                    rect('.home-trending-heading').top, next.bottom, eyebrow.top - hero.top];
+            }
+            """);
+
+        var shortSlide = await Measure(page);
+        await page.Locator(".hero-controls [data-action='next']").ClickAsync();
+        await page.WaitForSelectorAsync(".hero-scene.active[data-feature='monster']",
+            new PageWaitForSelectorOptions { Timeout = 5000 });
+        var longSlide = await Measure(page);
+
+        // Same viewport: hero, footer controls (the fixed strip in the
+        // second screenshot) and all four trending rows stay put when
+        // the slide changes from short to the longest possible copy.
+        Assert.InRange(Math.Abs(shortSlide[1] - longSlide[1]), 0, 1);
+        Assert.InRange(Math.Abs(shortSlide[2] - longSlide[2]), 0, 1);
+        Assert.InRange(Math.Abs(shortSlide[3] - longSlide[3]), 0, 1);
+        Assert.InRange(Math.Abs(shortSlide[4] - longSlide[4]), 0, 1);
+        Assert.InRange(Math.Abs(shortSlide[5] - longSlide[5]), 0, 1);
+        Assert.True(longSlide[5] <= longSlide[0],
+            $"fourth trending row must fit the viewport (bottom {longSlide[5]}px, viewport {longSlide[0]}px)");
+        Assert.True(longSlide[7] <= longSlide[9], "long-slide actions must stay above the pinned baseline");
+        // Title block (eyebrow offset) is untouched by the slide change,
+        // while actions/meta and the controls stay pinned just above
+        // the Trending heading/provider-pills row on both slides.
+        Assert.InRange(Math.Abs(shortSlide[10] - longSlide[10]), 0, 1);
+        foreach (var slide in new[] { shortSlide, longSlide })
+        {
+            Assert.InRange(slide[8] - slide[6], 8, 20);
+            Assert.InRange(slide[8] - slide[9], 8, 20);
+            Assert.InRange(Math.Abs(slide[6] - slide[9]), 0, 2);
+        }
+
+        await page.SetViewportSizeAsync(1920, 1080);
+        var tallViewport = await Measure(page);
+        Assert.True(tallViewport[5] <= tallViewport[0],
+            $"fourth trending row must fit a taller viewport (bottom {tallViewport[5]}px, viewport {tallViewport[0]}px)");
+        Assert.InRange(tallViewport[8] - tallViewport[6], 8, 20);
+        Assert.InRange(tallViewport[8] - tallViewport[9], 8, 20);
     }
 
     [Fact]

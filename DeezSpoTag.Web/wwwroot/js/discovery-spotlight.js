@@ -482,21 +482,19 @@
         }
     }
 
-    function syncHeroHeight() {
-        // Desktop scenes are absolutely positioned for crossfading. A long
-        // library title can exceed the baseline height and otherwise paint
-        // above the heading or over the controls.
-        if (matchMedia('(max-width: 640px)').matches) {
-            hero.style.minHeight = '';
-            return;
-        }
+    // Hero height is fixed in CSS (viewport-derived, reserving room for
+    // the four Trending rows) and slides clamp their copy to fit it, so
+    // rendering a slide never moves the footer controls or the sections
+    // below. This only flags the
+    // rare slide whose copy still overflows the fixed height; CSS then
+    // hides the source meta instead of the stage ever resizing.
+    function fitHeroContent() {
+        hero.classList.remove('hero-compact');
+        if (matchMedia('(max-width: 640px)').matches) return;
         const content = stage.querySelector('.hero-scene.active .hero-content');
-        if (!content) {
-            hero.style.minHeight = '';
-            return;
+        if (content && content.scrollHeight > content.clientHeight + 4) {
+            hero.classList.add('hero-compact');
         }
-        const baseline = innerWidth <= 900 ? 350 : innerWidth <= 1100 ? 365 : 395;
-        hero.style.minHeight = `${Math.max(baseline, content.scrollHeight + 28)}px`;
     }
 
     function actionAnchor(action, primary) {
@@ -514,10 +512,7 @@
             controls.innerHTML = '';
             return;
         }
-        const dots = queue.map((item, i) =>
-            `<button type="button" class="hero-dot ${i === index ? 'active' : ''}" data-slide="${i}" aria-label="Slide ${i + 1}: ${esc(item.title)}" ${i === index ? 'aria-current="true"' : ''}></button>`).join('');
         controls.innerHTML = `
-            <div class="hero-dots" aria-label="Select discovery">${dots}</div>
             <div class="hero-controls">
                 <span class="hero-slidecount">${String(index + 1).padStart(2, '0')} / ${String(queue.length).padStart(2, '0')}</span>
                 <button type="button" class="discovery-iconbutton" data-action="prev" aria-label="Previous discovery">${icon('left')}</button>
@@ -534,7 +529,6 @@
             stage.innerHTML = '<div class="discovery-empty">No eligible discoveries right now. Enable more categories in Preferences.</div>';
             ambient.replaceChildren();
             controls.innerHTML = '';
-            hero.style.minHeight = '';
             renderPending = false;
             return;
         }
@@ -586,7 +580,7 @@
             </div>
             ${visualUrls.length ? `<div class="hero-visual">${visualUrls.map(url => `<img src="${esc(url)}" alt="${esc(candidate.title)} artwork" onerror="this.style.display='none'">`).join('')}</div>` : ''}`;
         transitionLayer(stage, scene, immediate);
-        syncHeroHeight();
+        fitHeroContent();
         renderControls();
         recordImpression(candidate);
         elapsedMs = 0;
@@ -637,8 +631,8 @@
         const seq = ++transitionSeq;
         clientHeroAdopted = true;
         heroRendered = true;
+        fitHeroContent();
         renderControls();
-        syncHeroHeight();
         recordImpression(candidate);
         elapsedMs = 0;
         // Never remove/recreate the first scene. Enhance its own artwork
@@ -670,7 +664,8 @@
         return true;
     }
 
-    globalThis.addEventListener('resize', syncHeroHeight);
+    globalThis.addEventListener('resize', fitHeroContent);
+    if (document.fonts?.ready) void document.fonts.ready.then(fitHeroContent);
 
     function move(delta) {
         if (!queue.length) return;
@@ -880,13 +875,6 @@
         if (event.key === 'ArrowLeft') { event.preventDefault(); move(-1); }
     });
     controls.addEventListener('click', (event) => {
-        const dot = event.target.closest('[data-slide]');
-        if (dot) {
-            index = Number(dot.dataset.slide) % queue.length;
-            elapsedMs = 0;
-            void renderHero(false);
-            return;
-        }
         const button = event.target.closest('[data-action]');
         if (!button) return;
         if (button.dataset.action === 'prev') move(-1);

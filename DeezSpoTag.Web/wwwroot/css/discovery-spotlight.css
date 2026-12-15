@@ -40,16 +40,16 @@
 
 .discovery-spotlight {
     position: relative;
-    /* Leave room for the artwork to dissolve below the hero, before Trending. */
-    margin-bottom: 88px;
+    /* Room below the hero for the artwork to dissolve and for the
+       pinned actions/controls row to sit just above Trending. */
+    margin-bottom: 64px;
 }
 
-/* Preferences keeps the spot it occupied below the search card (30px under
-   it) while the artwork boundary moves up to just below the search card
-   and bleeds underneath the button. */
+/* Preferences aligns with the hero eyebrow: both sit 22px below the
+   hero top (the search card's lower boundary). */
 .discovery-section-head {
     position: absolute;
-    top: 30px;
+    top: 22px;
     right: 0;
     z-index: 6;
     margin: 0;
@@ -60,18 +60,16 @@
     display: inline-flex;
     align-items: center;
     gap: 6px;
-    /* The button now sits over the artwork bleed, so it carries a subtle
-       pill surface to stay legible on bright artwork. */
-    background: color-mix(in srgb, var(--bg-secondary) 58%, transparent);
-    border: 1px solid var(--border-secondary);
-    border-radius: 999px;
+    /* Plain text only: no pill surface, border or backdrop over the
+       artwork bleed. */
+    background: transparent;
+    border: 0;
+    box-shadow: none;
     color: var(--text-muted);
     font-size: 12px;
     font-weight: 500;
     cursor: pointer;
-    padding: 6px 11px;
-    backdrop-filter: blur(12px);
-    -webkit-backdrop-filter: blur(12px);
+    padding: 0;
 }
 
 .discovery-prefs-link svg {
@@ -97,7 +95,17 @@
 
 .hero {
     position: relative;
-    min-height: 395px;
+    /* Fixed height for every slide: sized from the viewport, never from
+       the artwork or copy, so rotation cannot push Trending songs down.
+       The 686px reserve is everything around the hero on desktop:
+       280px above it (main padding, layout actions, greeting/header and
+       search) + 64px spotlight margin + 48px Trending heading + 278px
+       for its four rows (4x62px + 3x10px gaps) + 16px safety. That
+       leaves the fourth trending row inside the viewport. */
+    height: clamp(264px, calc(100vh - 686px), 332px);
+    height: clamp(264px, calc(100dvh - 686px), 332px);
+    container-type: size;
+    container-name: hero;
     isolation: isolate;
     overflow: visible;
     background: none;
@@ -185,10 +193,23 @@
 }
 
 .hero-content {
-    padding: 64px 0 68px 0;
+    /* The column starts at the hero top (title block untouched) and
+       extends 64px below the hero — the spotlight margin — so the
+       bottom padding leaves the actions/meta pinned just above the
+       Trending heading. It clips instead of growing the hero. */
+    display: flex;
+    flex-direction: column;
+    height: calc(100% + 64px);
+    box-sizing: border-box;
+    overflow: hidden;
+    padding: 22px 0 12px 0;
     max-width: 52%;
     position: relative;
     z-index: 2;
+}
+
+.hero-content > * {
+    flex: 0 0 auto;
 }
 
 .hero-eyebrow {
@@ -197,15 +218,21 @@
     letter-spacing: .12em;
     text-transform: uppercase;
     color: var(--text-secondary);
-    margin: 0 0 10px;
+    margin: 0 0 6px;
 }
 
 .hero h3 {
-    font-size: clamp(34px, 4.1vw, 67px);
-    line-height: 1.02;
+    font-size: clamp(28px, 3.2vw, 48px);
+    line-height: 1.04;
     letter-spacing: -.04em;
-    margin: 0 0 15px;
+    margin: 0 0 8px;
     text-wrap: balance;
+    /* Long release titles ellipsize at two lines instead of resizing
+       the hero. */
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
     font-weight: 700;
     color: var(--text-primary);
     text-shadow: 0 2px 22px rgba(6, 9, 18, .27);
@@ -216,10 +243,22 @@
     color: var(--text-primary);
     font-size: 15px;
     font-weight: 600;
-    margin: 0 0 8px;
+    margin: 0 0 4px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
 }
 
 .hero-desc {
+    /* The description is the only flexible text: it absorbs any height
+       shortage (see the container queries below) rather than pushing
+       the actions, meta or controls. */
+    flex: 0 1 auto;
+    min-height: 0;
+    overflow: hidden;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
     font-size: 13px;
     line-height: 1.65;
     color: color-mix(in srgb, var(--text-primary) 72%, var(--text-muted));
@@ -227,12 +266,40 @@
     max-width: 440px;
 }
 
+/* Short windows get a shorter hero: the description drops to one line
+   and the title steps down, so even the longest slides keep their
+   pinned actions and source meta just above Trending. Selectors are
+   boosted so these rules win over the width breakpoints below. */
+@container hero (max-height: 300px) {
+    .hero .hero-content .hero-desc {
+        -webkit-line-clamp: 1;
+    }
+
+    .hero .hero-content h3 {
+        font-size: clamp(26px, 3vw, 42px);
+    }
+
+    .hero .hero-content .hero-actions {
+        margin-top: auto;
+    }
+}
+
+/* Safety net for the rare slide that still overflows the fixed height
+   at the minimum clamp: discovery-spotlight.js marks the hero compact
+   (meta hides) instead of ever resizing it. */
+.hero.hero-compact .hero-content .hero-meta {
+    display: none;
+}
+
 .hero-actions {
     display: flex;
     align-items: center;
     gap: 10px;
     flex-wrap: wrap;
-    margin-top: 25px;
+    /* Pinned to the bottom of the extended column: the actions/meta
+       sit just above Trending regardless of title/description length,
+       while the title block above stays put. */
+    margin-top: auto;
 }
 
 .hero-actions .primary {
@@ -341,7 +408,12 @@
     gap: 6px;
     font-size: 11px;
     color: var(--text-muted);
-    margin-top: 13px;
+    margin-top: 8px;
+}
+
+/* With no actions row, the meta itself pins to the bottom. */
+.hero-content:not(:has(> .hero-actions)) > .hero-meta {
+    margin-top: auto;
 }
 
 .hero-meta::before {
@@ -354,42 +426,23 @@
 }
 
 .hero-footer {
+    /* Controls sit in the spotlight margin, their bottom aligned with
+       the pinned actions/meta row, just above the Trending provider
+       pills. Fixed offset from the hero bottom: slide changes (and
+       the removed dots) can never move them. */
     position: absolute;
-    bottom: 8px;
+    bottom: -52px;
     left: 0;
     right: 0;
     display: flex;
     align-items: center;
-    justify-content: space-between;
+    justify-content: flex-end;
     gap: 14px;
     z-index: 3;
 }
 
-.hero-dots {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    flex-wrap: wrap;
-    max-width: 60%;
-}
-
-/* site.css forces min-height:44px on all buttons below 768px; the dots
-   and round icon buttons keep their intended fixed size on mobile. */
-.hero-dot {
-    width: 8px;
-    height: 8px;
-    min-height: 0;
-    align-self: center;
-    padding: 0;
-    border-radius: 100%;
-    border: none;
-    background: color-mix(in srgb, var(--text-primary) 28%, transparent);
-    cursor: pointer;
-}
-
-.hero-dot.active {
-    background: var(--primary-color);
-}
+/* site.css forces min-height:44px on all buttons below 768px; the
+   round icon buttons keep their intended fixed size on mobile. */
 
 .hero-controls {
     display: flex;
@@ -570,12 +623,8 @@ html[data-theme="amoled-inverse"] .hero h3 {
 }
 
 @media (max-width: 1100px) {
-    .hero {
-        min-height: 365px;
-    }
-
     .hero h3 {
-        font-size: clamp(32px, 4.5vw, 56px);
+        font-size: clamp(28px, 3.6vw, 44px);
     }
 
     .hero-scene.collage .hero-visual {
@@ -596,16 +645,14 @@ html[data-theme="amoled-inverse"] .hero h3 {
 }
 
 @media (max-width: 900px) {
-    .hero {
-        min-height: 350px;
-    }
-
+    /* Hero height stays viewport-derived (see .hero); only the type
+       and artwork widths step down at this width. */
     .hero-scene.collage .hero-visual {
         width: 58%;
     }
 
     .hero h3 {
-        font-size: clamp(30px, 4.8vw, 48px);
+        font-size: clamp(28px, 4vw, 40px);
     }
 
     .hero-content {
@@ -627,7 +674,11 @@ html[data-theme="amoled-inverse"] .hero h3 {
     }
 
     .hero {
+        /* Mobile keeps its content-driven height: the fixed desktop
+           height and size container do not apply. */
+        height: auto;
         min-height: 0;
+        container-type: normal;
     }
 
     .hero-stage {
@@ -647,22 +698,31 @@ html[data-theme="amoled-inverse"] .hero h3 {
     }
 
     .hero-content {
+        display: block;
+        height: auto;
+        overflow: visible;
         padding: 0 0 14px;
         max-width: 100%;
         width: 100%;
     }
 
     .hero h3 {
+        display: block;
+        -webkit-line-clamp: none;
         font-size: clamp(34px, 9vw, 46px);
         max-width: 100%;
         margin-bottom: 10px;
     }
 
     .hero-sub {
+        white-space: normal;
         font-size: 13px;
     }
 
     .hero-desc {
+        display: block;
+        -webkit-line-clamp: none;
+        overflow: visible;
         font-size: 12px;
         max-width: 100%;
     }
