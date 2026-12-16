@@ -19,6 +19,7 @@ using Xunit;
 
 namespace DeezSpoTag.Tests;
 
+[Collection("Settings Config Isolation")]
 public sealed class DeezerPublicDownloadServiceTest
 {
     private const int ChunkSize = 2048;
@@ -76,19 +77,22 @@ public sealed class DeezerPublicDownloadServiceTest
     [Fact]
     public void ClassifyProviderFailure_ProviderUnavailable_HonoursAdvertisedRetryAfter()
     {
+        // Restored classification: only a native advertised retry instant attached to the
+        // failure becomes a deferral; the contract's retry_after_seconds alone does not
+        // synthesise one (that synthetic cooldown was removed with the restoration).
         const string contractBody = """{"error":"Provider temporarily unavailable","code":"PROVIDER_UNAVAILABLE","origin":"provider","retryable":true,"retry_mode":"same_operation","retry_after_seconds":10}""";
+        var now = DateTimeOffset.UtcNow;
         var failure = new HttpRequestException(
             $"Deezer download API failed with HTTP 503: {contractBody}",
             null,
             HttpStatusCode.ServiceUnavailable);
         DeezSpoTag.Services.Download.Fallback.FallbackFailureClassifier.AttachProviderErrorContract(failure, contractBody);
+        DeezSpoTag.Services.Download.Fallback.FallbackFailureClassifier.AttachProviderRetryAfterUtc(failure, now.AddSeconds(10));
 
-        var now = DateTimeOffset.UtcNow;
         var decision = ZarzSignedSessionContract.ClassifyProviderFailure(failure, now);
 
         Assert.Equal("provider_unavailable", decision.HealthCategory);
-        Assert.NotNull(decision.RetryAtUtc);
-        Assert.InRange(decision.RetryAtUtc!.Value, now.AddSeconds(9), now.AddSeconds(11));
+        Assert.Equal(now.AddSeconds(10), decision.RetryAtUtc);
     }
 
     [Theory]
@@ -154,7 +158,7 @@ public sealed class DeezerPublicDownloadServiceTest
     }
 
     [Fact]
-    public async Task ResolveDownloadAsync_CoolingDownWithoutDeadline_StillDefersWithTransientCooldown()
+    public async Task ResolveDownloadAsync_CoolingDownWithoutDeadline_DoesNotSynthesiseDeferral()
     {
         var root = Path.Combine(Path.GetTempPath(), "dst-dzr-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(root);
@@ -164,17 +168,15 @@ public sealed class DeezerPublicDownloadServiceTest
             using var provider = new ServiceCollection().BuildServiceProvider();
             var handler = new RoutingHandler();
             // Registry reports a cooldown but carries no deadline (snapshot/re-read race):
-            // aligned with Amazon/Qobuz, the deferral falls back to the bounded transient
-            // cooldown instead of being dropped and consuming queue retry budget.
+            // restored behaviour attaches no deferral — only an actual persisted deadline
+            // becomes one (aligned with Amazon/Qobuz); nothing is synthesised here.
             var service = await CreateServiceAsync(handler, provider, registry: new FakeRegistry(forceCoolingDown: true));
 
-            var before = DateTimeOffset.UtcNow;
             var failure = await Assert.ThrowsAsync<InvalidOperationException>(
                 () => service.ResolveDownloadAsync("12345", CancellationToken.None));
             Assert.Contains("cooling down", failure.Message);
-            var deferredUntil = FallbackFailureClassifier.GetDeferredUntilUtc(failure);
-            Assert.NotNull(deferredUntil);
-            Assert.InRange(deferredUntil!.Value, before.AddSeconds(50), DateTimeOffset.UtcNow.AddSeconds(70));
+            Assert.Null(FallbackFailureClassifier.GetDeferredUntilUtc(failure));
+            Assert.Null(FallbackFailureClassifier.GetRetryAfterUtc(failure));
             Assert.Empty(handler.Requests);
         }
         finally

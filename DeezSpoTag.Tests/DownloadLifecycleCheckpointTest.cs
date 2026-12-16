@@ -398,7 +398,8 @@ public sealed class DownloadLifecycleCheckpointTest : IDisposable
         Assert.Contains("Audio downloaded; waiting to retry required album artwork.", postDownload, StringComparison.Ordinal);
         Assert.Contains("Audio downloaded; tag writing will be retried.", postDownload, StringComparison.Ordinal);
         Assert.Contains("Audio downloaded; embedded artwork verification will be retried.", postDownload, StringComparison.Ordinal);
-        Assert.Contains("retry_waiting", checkpoint, StringComparison.Ordinal);
+        Assert.Contains("ScheduleRetryAsync(context.QueueUuid", checkpoint, StringComparison.Ordinal);
+        Assert.Contains("\"failed\"", checkpoint, StringComparison.Ordinal);
         Assert.DoesNotContain("File.Delete", checkpoint, StringComparison.Ordinal);
         Assert.DoesNotContain("TryDelete", checkpoint, StringComparison.Ordinal);
     }
