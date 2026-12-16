@@ -55,6 +55,14 @@ public sealed class AutoTagTrack : AutoTagTrackIdentityBase
     public string? Key { get; set; }
     public string? Version { get; set; }
     public string? Mood { get; set; }
+
+    /// <summary>
+    /// The provider's mood labels, one entry per label, in provider order.
+    /// The flattened <see cref="Mood"/> string is display text; matching a mood
+    /// against other fields must use these whole labels, because a label may
+    /// itself contain a separator character.
+    /// </summary>
+    public IReadOnlyList<string> MoodValues { get; set; } = [];
     public string? Activity { get; set; }
     public bool? Explicit { get; set; }
     public DateTime? PublishDate { get; set; }

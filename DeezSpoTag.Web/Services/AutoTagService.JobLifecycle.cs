@@ -30,12 +30,56 @@ public partial class AutoTagService
         return !_activeJobIds.IsEmpty;
     }
 
+    private bool IsResumableExistingJob(AutoTagJob job)
+    {
+        var status = job.Status?.Trim();
+        if (string.Equals(status, AutoTagLiterals.PausedStatus, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(status, AutoTagLiterals.InterruptedStatus, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(status, AutoTagLiterals.FailedStatus, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        return string.Equals(status, AutoTagLiterals.RunningStatus, StringComparison.OrdinalIgnoreCase)
+            && !_activeJobIds.ContainsKey(job.Id);
+    }
+
     public async Task<AutoTagJob?> StartJob(
         string path,
         string configJson,
         StartJobOptions? options = null)
     {
         options ??= new StartJobOptions();
+        var requestedJobId = string.IsNullOrWhiteSpace(options.JobId) ? null : options.JobId.Trim();
+        if (requestedJobId != null)
+        {
+            // Idempotent admission: a retry with the same intended job id finds
+            // the already-admitted job instead of starting a duplicate. A
+            // resumable (interrupted/paused/failed/stale-running) record with
+            // the same id is instead re-admitted below under that id.
+            var existingJob = GetJob(requestedJobId);
+            if (existingJob != null && !IsResumableExistingJob(existingJob))
+            {
+                // Idempotent admission returns the existing job, but never
+                // silently pretends it covers different work: when both the
+                // admitted job's stored targets and this request's targets
+                // are known and the request is not covered, log the mismatch
+                // (callers that need exact ownership must verify, as the
+                // Review return does) and still return the existing job
+                // without launching a duplicate.
+                if (TryParseConfigTargetFiles(configJson, out var requestedTargets)
+                    && TryParseConfigTargetFiles(existingJob.ResumeConfigJson, out var admittedTargets)
+                    && !requestedTargets.IsSubsetOf(admittedTargets))
+                {
+                    _logger.LogWarning(
+                        "StartJob with existing job id {JobId}: its admitted targets do not cover the requested targets; returning the existing job without launching a duplicate.",
+                        requestedJobId);
+                }
+
+                return existingJob;
+            }
+        }
+
         var normalizedPath = NormalizePathForJob(path);
         var normalizedTrigger = NormalizeRunTrigger(options.Trigger);
         var normalizedRunIntent = NormalizeRunIntent(options.RunIntent);
@@ -77,7 +121,7 @@ public partial class AutoTagService
             resumeSeed.Checkpoint.UpdatedAt = DateTimeOffset.UtcNow;
             AppendLog(resumeSourceJob, "resume compatibility: rewound legacy combined enhancement checkpoint because Folder Uniformity had no recorded execution evidence.");
         }
-        var resumedJobId = resumeSeed?.ResumeJobId ?? Guid.NewGuid().ToString("N");
+        var resumedJobId = requestedJobId ?? resumeSeed?.ResumeJobId ?? Guid.NewGuid().ToString("N");
         var resumedStartedAt = resumeSeed?.StartedAt ?? DateTimeOffset.UtcNow;
 
         var blockedByTriggerPolicy = TryCreateBlockedJobForTriggerPolicy(
@@ -174,9 +218,122 @@ public partial class AutoTagService
             HydrateResumeJob(job, resumeSourceJob);
         }
 
-        _jobs[job.Id] = job;
-        _activeJobIds.TryAdd(job.Id, 0);
-        SaveJob(job);
+        if (requestedJobId != null)
+        {
+            // Persist enough of the config to recover this exact job if the
+            // process stops after admission but before runtime preparation.
+            // A caller-supplied id is a durability contract: without a stored
+            // config the admitted job could not be restarted exactly, so the
+            // admission fails instead of starting an unrecoverable job.
+            if (string.IsNullOrWhiteSpace(job.ResumeConfigJson))
+            {
+                try
+                {
+                    job.ResumeConfigJson = RedactSensitiveConfigJson(SanitizeConfigJson(configJson));
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    _logger.LogDebug(ex, "Could not capture resume config for job {JobId} at admission.", job.Id);
+                }
+            }
+
+            if (string.IsNullOrWhiteSpace(job.ResumeConfigJson))
+            {
+                job.Status = AutoTagLiterals.FailedStatus;
+                job.Error = "The enrichment job's configuration could not be captured for durable recovery; the request was not admitted.";
+                return job;
+            }
+
+            // Durable-first admission: claim the id, persist the job, and only
+            // then expose it in _jobs/_activeJobIds. Concurrent callers with
+            // the same id wait for the winner's outcome and receive the
+            // admitted job; nobody observes or launches a duplicate of a job
+            // that was never saved.
+            AutoTagJob? durableExisting = null;
+            var claimedAdmission = false;
+            while (!claimedAdmission && durableExisting == null)
+            {
+                if (_jobs.TryGetValue(job.Id, out var alreadyAdmitted)
+                    && !IsResumableExistingJob(alreadyAdmitted))
+                {
+                    durableExisting = alreadyAdmitted;
+                    break;
+                }
+
+                if (_admissionClaims.TryAdd(job.Id, 0))
+                {
+                    claimedAdmission = true;
+                    break;
+                }
+
+                for (var wait = 0; wait < 500 && _admissionClaims.ContainsKey(job.Id); wait++)
+                {
+                    if (_jobs.TryGetValue(job.Id, out var admitted)
+                        && !IsResumableExistingJob(admitted))
+                    {
+                        durableExisting = admitted;
+                        break;
+                    }
+
+                    await Task.Delay(10).ConfigureAwait(false);
+                }
+            }
+
+            if (durableExisting != null)
+            {
+                return durableExisting;
+            }
+
+            try
+            {
+                if (!SaveJob(job))
+                {
+                    // Durable admission is required for a caller-supplied job
+                    // id: never start a job whose existence could be lost on
+                    // restart, and never expose it in memory either.
+                    job.Status = AutoTagLiterals.FailedStatus;
+                    job.Error = "The enrichment job could not be durably recorded; the request was not admitted.";
+                    return job;
+                }
+
+                while (true)
+                {
+                    if (_jobs.TryAdd(job.Id, job))
+                    {
+                        break;
+                    }
+
+                    var current = _jobs.TryGetValue(job.Id, out var winner) ? winner : null;
+                    if (current == null)
+                    {
+                        continue;
+                    }
+
+                    if (!IsResumableExistingJob(current))
+                    {
+                        return current;
+                    }
+
+                    if (_jobs.TryUpdate(job.Id, job, current))
+                    {
+                        break;
+                    }
+                }
+
+                _activeJobIds.TryAdd(job.Id, 0);
+            }
+            finally
+            {
+                _admissionClaims.TryRemove(job.Id, out _);
+            }
+        }
+        else
+        {
+            _jobs[job.Id] = job;
+            _activeJobIds.TryAdd(job.Id, 0);
+            SaveJob(job);
+        }
+
         TrySaveLastJobId(job.Id);
         AppendActivityLog(job.Id, $"autotag started: {normalizedPath}");
         if (resumeSeed != null)
@@ -241,6 +398,41 @@ public partial class AutoTagService
         }
 
         return null;
+    }
+
+    /// <summary>
+    /// The normalized targetFiles of a config, when it carries a non-empty
+    /// list. Used to verify that a job admitted under a caller-supplied id
+    /// targets the work a retry intends.
+    /// </summary>
+    private static bool TryParseConfigTargetFiles(string? configJson, out HashSet<string> targets)
+    {
+        targets = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (string.IsNullOrWhiteSpace(configJson))
+        {
+            return false;
+        }
+
+        try
+        {
+            if (!TryParseAutoTagConfig(configJson, out var root))
+            {
+                return false;
+            }
+
+            foreach (var value in ReadStringList(root, AutoTagLiterals.TargetFilesKey))
+            {
+                targets.Add(NormalizePathForJob(value));
+            }
+
+            return targets.Count > 0;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _ = ex;
+            targets.Clear();
+            return false;
+        }
     }
 
     private static string? ParseManualReleasePreference(string? configJson)

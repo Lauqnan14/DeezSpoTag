@@ -86,11 +86,12 @@ DeezSpoTag automates music workflows end-to-end:
 
 ## Public Download APIs and Mornye
 
-DeezSpoTag provides access to three public download APIs originally made available through [Mornye](https://github.com/mornyeapp/Mornye). These APIs are available from the login tabs for:
+DeezSpoTag provides access to four public download APIs originally made available through [Mornye](https://github.com/mornyeapp/Mornye). These APIs are available from the login tabs for:
 
 - Amazon Music
 - Qobuz
 - Tidal
+- Deezer
 
 The public APIs may occasionally require manual verification before downloads can continue. Please consider supporting Mornye and its contributors to help keep projects and services like these freely available to the public.
 
@@ -131,7 +132,7 @@ Use the `Login` page to configure platform credentials.
 
 ### Apple Music (Active subscription is a must)
 
-- `Wrapper Login`:
+- `Apple ID Login`:
   - Apple email and password are required.
   - 2FA code is required only when prompted.
 - `Token Settings`:
@@ -253,14 +254,11 @@ set the matching values in `.env`.
 ```bash
 sudo mkdir -p \
   /path/to/deezspotag/data \
-  /path/to/deezspotag/apple-wrapper/data \
-  /path/to/deezspotag/apple-wrapper/session \
   /path/to/downloads \
   /path/to/review \
   /path/to/library
 
 sudo chown -R <PUID>:<PGID> /path/to/deezspotag/data
-sudo chown -R <PUID>:<PGID> /path/to/deezspotag/apple-wrapper
 sudo chmod -R u+rwX,g+rwX /path/to/deezspotag
 ```
 
@@ -290,9 +288,6 @@ If your host uses Compose v1, replace `docker compose` with `docker-compose`.
 
 - `DEEZSPOTAG_DATA_PATH` - app database, settings, logs, and persistent state
 - `DEEZSPOTAG_DATA_PROTECTION_KEYS_DIR` (for multi-instance deployments, this must point to the same shared directory in every app instance)
-- `APPLE_WRAPPER_DATA_PATH` - shared Apple wrapper control files
-- `APPLE_WRAPPER_SESSION_PATH` - Apple wrapper login/session cache
-- `DEEZSPOTAG_APPLE_WRAPPER_CONTROL_MODE` (`shared` recommended)
 - `DOWNLOADS_PATH` - completed downloads
 - `REVIEW_PATH` - review folder for files flagged by Shazam due to conflicting information.
 - `LIBRARY_PATH` - existing media library root

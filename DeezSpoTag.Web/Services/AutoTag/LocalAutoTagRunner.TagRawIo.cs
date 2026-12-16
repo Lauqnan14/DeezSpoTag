@@ -245,9 +245,9 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
             },
             SupportedTag.Mood => format switch
             {
-                "id3" => "TMOO",
-                VorbisFormat => "MOOD",
-                _ => "MOOD"
+                "id3" => ResolveMoodTagName(config, ".mp3"),
+                VorbisFormat => ResolveMoodTagName(config, FlacExtension),
+                _ => ResolveMoodTagName(config, ".mp4")
             },
             SupportedTag.Lyricist => format == "id3" ? "TEXT" : LyricistRawTag,
             SupportedTag.Publisher => PublisherRawTag,
@@ -326,6 +326,13 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
         List<string> values,
         ref bool force)
     {
+        if (tag == SupportedTag.Mood)
+        {
+            // Mood labels are whole values: genre sanitization must never
+            // split, fold or blocklist them. Ordering is owned by WriteMoodTag.
+            return values.Count > 0 ? values : null;
+        }
+
         if (tag == SupportedTag.Genre
             || tag == SupportedTag.Style
             || IsGenreOrStyleRawTag(rawName))
@@ -336,7 +343,27 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
                     context.SplitCompositeGenres, context.GenreIsAtomic, context.GenreSpellingConventions);
             }
             if (context.PlatformId != "genre-intelligence")
-                values = PreserveGenreOrderWhenSetEqual(values, context.File.Tag?.Genres);
+            {
+                // Genre compares against the stored genres; Style now compares
+                // against its own stored tokens (same helper, same casing
+                // adoption) instead of the unrelated Genre list.
+                IEnumerable<string?> existingForOrder;
+                if (tag == SupportedTag.Style)
+                {
+                    existingForOrder = NormalizeStyleValues(
+                        ReadStoredStyleTokens(context.File, context.Extension, rawName, context.GenreIsAtomic ?? (static _ => false)),
+                        context.Separator,
+                        context.GenreAliasMap,
+                        context.GenreBlockList,
+                        context.SplitCompositeGenres,
+                        context.GenreIsAtomic, context.GenreSpellingConventions);
+                }
+                else
+                {
+                    existingForOrder = context.File.Tag?.Genres;
+                }
+                values = PreserveGenreOrderWhenSetEqual(values, existingForOrder);
+            }
             return values.Count > 0 ? values : null;
         }
 

@@ -379,6 +379,20 @@ public sealed class AutoTagTagDiff
     public AutoTagTagSnapshot? After { get; set; }
     public Dictionary<string, string> RetainedSources { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     public List<AutoTagPlatformDiffSnapshot> PlatformDiffs { get; set; } = new();
+    public List<AutoTagDiffRow> Rows { get; set; } = new();
+    public List<AutoTagDiffRow> StageRows { get; set; } = new();
+    public string? StagePlatform { get; set; }
+    public bool StageAvailable { get; set; }
+}
+
+public sealed class AutoTagDiffRow
+{
+    public string Label { get; set; } = string.Empty;
+    public string Before { get; set; } = "--";
+    public string After { get; set; } = "--";
+    public string? RetainedSource { get; set; }
+    public string? BeforeDetail { get; set; }
+    public string? AfterDetail { get; set; }
 }
 
 public sealed class AutoTagPlatformDiffSnapshot
@@ -394,6 +408,14 @@ public partial class AutoTagService
 {    private readonly record struct EnrichmentBuildContext(string RunIntent, string JobId);
 
     private readonly ConcurrentDictionary<string, AutoTagJob> _jobs = new();
+
+    /// <summary>
+    /// In-flight durable admissions for caller-supplied job ids: the first
+    /// caller claims the id, saves the job, and only then exposes it in
+    /// <see cref="_jobs"/>. Concurrent callers wait for the outcome instead of
+    /// observing (or duplicating) an unsaved job.
+    /// </summary>
+    private readonly ConcurrentDictionary<string, byte> _admissionClaims = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, byte> _activeJobIds = new();
     private readonly ConcurrentDictionary<string, string> _activeJobStages = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, string> _lastActivityLines = new();

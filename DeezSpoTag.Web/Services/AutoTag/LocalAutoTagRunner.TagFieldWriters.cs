@@ -437,14 +437,161 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
             WriteCreditRoleTag(tagWriteContext, context, role);
     }
 
+    /// <summary>The independent Style merge switch, resolved for configs that
+    /// bypass normalization: an absent value inherits the Genre switch, exactly
+    /// as normalization resolves it for saved profiles.</summary>
+    private static bool MergeStylesEnabled(AutoTagRunnerConfig config)
+        => config.MergeStyles ?? config.MergeGenres;
+
+    /// <summary>The Mood merge switch; absent means replacement, matching the
+    /// behaviour Mood had before its own switch existed.</summary>
+    private static bool MergeMoodsEnabled(AutoTagRunnerConfig config)
+        => config.MergeMoods ?? false;
+
+    /// <summary>The provider's mood labels as whole labels. Structured
+    /// MoodValues win; the flattened Mood string is used whole (never
+    /// re-split), because a label may itself contain a separator.</summary>
+    private static List<string> ResolveSourceMoodLabels(AutoTagTrack track)
+    {
+        var labels = (track.MoodValues ?? [])
+            .Select(value => value?.Trim() ?? string.Empty)
+            .Where(value => value.Length > 0)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        if (labels.Count > 0)
+        {
+            return labels;
+        }
+
+        return string.IsNullOrWhiteSpace(track.Mood) ? [] : [track.Mood.Trim()];
+    }
+
+    /// <summary>Stored mood labels read as whole labels from one raw field.
+    /// Values are split only on the container separator the writers use (and
+    /// the canonical ", " mood join); a stored value equal to a known label is
+    /// never split. Ambiguous legacy text therefore survives as stored rather
+    /// than being guessed into fragments.</summary>
+    internal static List<string> ReadStoredMoodLabels(
+        TagLib.File file, string extension, string rawName, string? separator,
+        IEnumerable<string>? knownLabels)
+    {
+        var known = knownLabels is null
+            ? null
+            : knownLabels
+                .Select(value => value?.Trim() ?? string.Empty)
+                .Where(value => value.Length > 0)
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var result = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var raw in ReadRawTagValues(file, extension, rawName))
+        {
+            foreach (var piece in (raw ?? string.Empty).Split('\0', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            {
+                var trimmed = piece.Trim();
+                if (trimmed.Length == 0)
+                {
+                    continue;
+                }
+
+                if (known is not null && known.Contains(trimmed))
+                {
+                    Add(trimmed);
+                    continue;
+                }
+
+                foreach (var part in SplitMoodValue(trimmed, separator))
+                {
+                    Add(part);
+                }
+            }
+        }
+
+        return result;
+
+        void Add(string value)
+        {
+            var label = value.Trim();
+            if (label.Length > 0 && seen.Add(label))
+            {
+                result.Add(label);
+            }
+        }
+    }
+
+    private static IEnumerable<string> SplitMoodValue(string value, string? separator)
+    {
+        var parts = new List<string> { value };
+        foreach (var delimiter in MoodDelimiters(separator))
+        {
+            var next = new List<string>();
+            foreach (var part in parts)
+            {
+                next.AddRange(part.Split(delimiter, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries));
+            }
+
+            parts = next;
+        }
+
+        return parts;
+    }
+
+    private static IEnumerable<string> MoodDelimiters(string? separator)
+    {
+        var delimiters = new List<string>();
+        foreach (var candidate in new[] { separator, ", ", ";" })
+        {
+            if (!string.IsNullOrWhiteSpace(candidate) && !delimiters.Contains(candidate, StringComparer.Ordinal))
+            {
+                delimiters.Add(candidate!);
+            }
+        }
+
+        return delimiters;
+    }
+
+    /// <summary>Stored values keep their order and casing; distinct incoming
+    /// labels append in provider order — the same merge shape Genre uses.</summary>
+    private static List<string> MergeStoredFirst(IReadOnlyList<string> stored, IReadOnlyList<string> incoming)
+    {
+        var merged = new List<string>(stored);
+        var seen = new HashSet<string>(stored, StringComparer.OrdinalIgnoreCase);
+        merged.AddRange(incoming.Where(seen.Add));
+        return merged;
+    }
+
     private static void WriteMoodTag(TagWriteContext tagWriteContext, TagWriteExecutionContext context)
     {
-        if (!context.EnabledTags.Contains("mood") || string.IsNullOrWhiteSpace(context.SourceTrack.Mood))
+        if (!context.EnabledTags.Contains("mood"))
         {
             return;
         }
 
-        SetField(tagWriteContext, new TagFieldBinding("TMOO", "MOOD", "MOOD", SupportedTag.Mood), new List<string> { context.SourceTrack.Mood });
+        var incoming = (context.RoutedMoods ?? ResolveSourceMoodLabels(context.SourceTrack))
+            .Select(value => value?.Trim() ?? string.Empty)
+            .Where(value => value.Length > 0)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        if (incoming.Count == 0)
+        {
+            return;
+        }
+
+        var rawName = ResolveFieldRawName(SupportedTag.Mood, ResolveFormatName(context.Extension), context.Config);
+        var stored = ReadStoredMoodLabels(tagWriteContext.File, context.Extension, rawName, context.Separator, incoming);
+        var final = MergeMoodsEnabled(context.Config)
+            ? MergeStoredFirst(stored, incoming)
+            : incoming;
+
+        // Strict no-op, mirroring Genre: when the result is exactly what is
+        // already stored (same labels, same casing, any order) the field is
+        // not touched. SetRaw still applies the overwrite guard, so merging
+        // never grants permission to change a protected Mood field.
+        if (GenreWriteAddsNothing(final, stored))
+        {
+            return;
+        }
+
+        SetRaw(tagWriteContext, rawName, SupportedTag.Mood, [string.Join(", ", final)]);
     }
 
     private static void WriteActivityTag(TagWriteContext tagWriteContext, TagWriteExecutionContext context)
@@ -1098,6 +1245,37 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
         }
 
         return StyleUpperTag;
+    }
+
+    /// <summary>The physical Mood field for this container: the configured
+    /// custom tag only while the Mood custom-tag handling option is selected,
+    /// otherwise the standard TMOO/MOOD field. Eligibility probes, overwrite
+    /// guards, writers and read-back all resolve through this one helper.</summary>
+    internal static string ResolveMoodTagName(AutoTagRunnerConfig config, string extension)
+    {
+        var standard = extension.Equals(".mp3", StringComparison.OrdinalIgnoreCase) ? "TMOO" : "MOOD";
+        if (!string.Equals(config.StylesOptions, "moodCustomTag", StringComparison.OrdinalIgnoreCase)
+            || config.MoodCustomTag == null)
+        {
+            return standard;
+        }
+
+        if (extension.Equals(".mp3", StringComparison.OrdinalIgnoreCase))
+        {
+            return string.IsNullOrWhiteSpace(config.MoodCustomTag.Id3) ? standard : config.MoodCustomTag.Id3;
+        }
+
+        if (extension.Equals(FlacExtension, StringComparison.OrdinalIgnoreCase))
+        {
+            return string.IsNullOrWhiteSpace(config.MoodCustomTag.Vorbis) ? standard : config.MoodCustomTag.Vorbis;
+        }
+
+        if (IsMp4Family(extension))
+        {
+            return string.IsNullOrWhiteSpace(config.MoodCustomTag.Mp4) ? standard : config.MoodCustomTag.Mp4;
+        }
+
+        return standard;
     }
 
     private static string ResolveSeparatorForFormat(AutoTagRunnerConfig config, string extension)

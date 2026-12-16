@@ -103,8 +103,129 @@ public sealed class AutoTagConsistencyLifecycleTest
         Assert.Equal("finalization", displayed.TargetPlatform);
         Assert.True(displayed.IsFinalPlatformDiff);
         Assert.Equal(new[] { "Reconciled Artist" }, displayed.After!.Tags["ALBUMARTIST"]);
+        Assert.Contains(finalDiff.Rows, row => row.Label == "Album Artists" && row.After == "Reconciled Artist");
+        Assert.DoesNotContain(finalDiff.Rows, row => row.Label == "Tag: ALBUMARTIST");
+        // Reopening the persisted archive must produce the same logical rows and
+        // step comparison as the live job, with no recomputation drift.
+        var archivedDisplayed = (AutoTagTagDiff)typeof(AutoTagService)
+            .GetMethod("SelectRequestedPlatformDiff", BindingFlags.NonPublic | BindingFlags.Static)!
+            .Invoke(null, [persisted[path], lastProvider])!;
+        Assert.Equal(displayed.Rows.Select(row => (row.Label, row.Before, row.After, row.BeforeDetail, row.AfterDetail)),
+            archivedDisplayed.Rows.Select(row => (row.Label, row.Before, row.After, row.BeforeDetail, row.AfterDetail)));
+        Assert.Equal(displayed.StageAvailable, archivedDisplayed.StageAvailable);
+        Assert.Equal(displayed.StagePlatform, archivedDisplayed.StagePlatform);
+        Assert.Equal(displayed.StageRows.Select(row => (row.Label, row.Before, row.After, row.BeforeDetail, row.AfterDetail)),
+            archivedDisplayed.StageRows.Select(row => (row.Label, row.Before, row.After, row.BeforeDetail, row.AfterDetail)));
         Assert.Equal(originalBefore, JsonSerializer.Serialize(finalDiff.Before));
         Assert.Equal(platformHistory, JsonSerializer.Serialize(finalDiff.PlatformDiffs.Where(step => step.Platform != "finalization")));
+    }
+
+    [Fact]
+    public async Task ArchivedDiff_StyleMoodMoveStep_MatchesLiveThroughPublicLookup()
+    {
+        using var scope = new TempDataScope();
+        using var harness = await Harness.CreateAsync(scope.Root, scope.Root, gatedRunner: true);
+        var path = CreateAudio(Path.Combine(scope.Root, "Library", "_incoming"), "track.flac");
+        SeedTags(path);
+        using (var seed = TagLib.File.Create(path))
+        {
+            var xiph = (TagLib.Ogg.XiphComment)seed.GetTag(TagLib.TagTypes.Xiph, true);
+            xiph.SetField("STYLE", ["Amapiano", "Happy"]);
+            xiph.RemoveField("MOOD");
+            seed.Save();
+        }
+
+        var completion = new TaskCompletionSource<AutoTagJob>(TaskCreationOptions.RunContinuationsAsynchronously);
+        harness.Service.JobCompleted += job => completion.TrySetResult(job);
+        var started = Assert.IsType<AutoTagJob>(await harness.Service.StartJob(scope.Root,
+            BuildConfig(path, includeFolderUniformity: false), InPlaceOptions()));
+        await harness.RunnerGate!.Ready.Task.WaitAsync(JobTimeout);
+
+        // Capture a real provider step: before snapshot with the leak, then the
+        // physical Style -> Mood correction, then the after snapshot. The gated
+        // runner has already finished its inner run, so restore the leaked
+        // state first — the capture reads whatever is on disk right now.
+        using (var leaked = TagLib.File.Create(path))
+        {
+            var xiph = (TagLib.Ogg.XiphComment)leaked.GetTag(TagLib.TagTypes.Xiph, true);
+            xiph.SetField("STYLE", ["Amapiano", "Happy"]);
+            xiph.RemoveField("MOOD");
+            leaked.Save();
+        }
+
+        var capture = typeof(AutoTagService)
+            .GetMethod("TryCaptureTagDiff", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        capture.Invoke(harness.Service,
+        [
+            started,
+            new TaggingStatusWrap
+            {
+                Platform = "audiomack",
+                Status = new TaggingStatus { Path = path, Status = "tagging" }
+            }
+        ]);
+        using (var corrected = TagLib.File.Create(path))
+        {
+            var xiph = (TagLib.Ogg.XiphComment)corrected.GetTag(TagLib.TagTypes.Xiph, true);
+            xiph.SetField("STYLE", ["Amapiano"]);
+            xiph.SetField("MOOD", ["Happy"]);
+            corrected.Save();
+        }
+        capture.Invoke(harness.Service,
+        [
+            started,
+            new TaggingStatusWrap
+            {
+                Platform = "audiomack",
+                Status = new TaggingStatus { Path = path, Status = "tagged" }
+            }
+        ]);
+        harness.RunnerGate.Release();
+        var finished = await completion.Task.WaitAsync(JobTimeout);
+        Assert.Equal("completed", finished.Status);
+
+        // The archived tag-diffs.json alone (checkpoints deleted, no live-job
+        // lookup) must still carry the Style/Mood step.
+        var checkpointDirectory = (string)typeof(AutoTagService)
+            .GetMethod("GetRunTagDiffCheckpointDirectory", BindingFlags.NonPublic | BindingFlags.Instance)!
+            .Invoke(harness.Service, [finished.Id])!;
+        if (Directory.Exists(checkpointDirectory))
+        {
+            Directory.Delete(checkpointDirectory, recursive: true);
+        }
+
+        var archivedOnly = (Dictionary<string, AutoTagTagDiff>)typeof(AutoTagService)
+            .GetMethod("ReadRunTagDiffs", BindingFlags.NonPublic | BindingFlags.Instance)!
+            .Invoke(harness.Service, [finished.Id])!;
+        Assert.True(archivedOnly.TryGetValue(path, out var archivedDiff), "tag-diffs.json must contain the run diff");
+        Assert.Contains(archivedDiff!.PlatformDiffs, step =>
+            string.Equals(step.Platform, "audiomack", StringComparison.OrdinalIgnoreCase)
+            && step.Before is not null && step.After is not null);
+
+        var live = Assert.IsType<AutoTagTagDiff>(harness.Service.GetTagDiff(finished.Id, path, "audiomack"));
+        Assert.True(live.StageAvailable);
+        var liveStyle = Assert.Single(live.StageRows, row => row.Label == "Style");
+        Assert.Contains("Happy", liveStyle.Before);
+        Assert.Equal("Amapiano", liveStyle.After);
+        var liveMood = Assert.Single(live.StageRows, row => row.Label == "Mood");
+        Assert.Equal("Happy", liveMood.After);
+
+        // A genuinely fresh service has no in-memory job or diff for this run:
+        // the result must come from the persisted job and its tag-diff archive.
+        using var reopened = await Harness.CreateAsync(scope.Root, libraryRoot: scope.Root, reuseData: true);
+        var archived = Assert.IsType<AutoTagTagDiff>(reopened.Service.GetTagDiff(finished.Id, path, "audiomack"));
+        static IEnumerable<(string, string, string, string?, string?, string?)> Project(IEnumerable<AutoTagDiffRow> rows)
+            => rows.Select(row => (row.Label, row.Before, row.After, row.BeforeDetail, row.AfterDetail, row.RetainedSource));
+        Assert.Equal(Project(live.Rows), Project(archived.Rows));
+        Assert.Equal(live.StageAvailable, archived.StageAvailable);
+        Assert.Equal(live.StagePlatform, archived.StagePlatform);
+        Assert.Equal(Project(live.StageRows), Project(archived.StageRows));
+        Assert.Contains(archived.StageRows, row => row.Label == "Style" && row.After == "Amapiano");
+        Assert.Contains(archived.StageRows, row => row.Label == "Mood" && row.After == "Happy");
+
+        var liveFinal = Assert.IsType<AutoTagTagDiff>(harness.Service.GetTagDiff(finished.Id, path));
+        var archivedFinal = Assert.IsType<AutoTagTagDiff>(reopened.Service.GetTagDiff(finished.Id, path));
+        Assert.Equal(Project(liveFinal.Rows), Project(archivedFinal.Rows));
     }
 
     [Theory]

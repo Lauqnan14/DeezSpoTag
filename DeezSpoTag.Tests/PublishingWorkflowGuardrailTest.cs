@@ -47,6 +47,23 @@ public sealed class PublishingWorkflowGuardrailTest
     }
 
     [Fact]
+    public void Readme_DescribesFourMornyePublicApisAndNoAppleWrapper()
+    {
+        // The catalog exposes four Mornye/Zarz public APIs (amazon, qobuz, tidal, deezer),
+        // and Apple sign-in runs in-process: there is no external Apple wrapper component
+        // or APPLE_WRAPPER_* configuration to document.
+        var readme = File.ReadAllText(Path.Join(ResolveSrcRoot(), "README.md"));
+        Assert.Contains("four public download APIs", readme, StringComparison.Ordinal);
+        Assert.Contains("- Deezer", readme, StringComparison.Ordinal);
+        Assert.DoesNotContain("three public download APIs", readme, StringComparison.Ordinal);
+        Assert.DoesNotContain("`Wrapper Login`", readme, StringComparison.Ordinal);
+        Assert.DoesNotContain("APPLE_WRAPPER_DATA_PATH", readme, StringComparison.Ordinal);
+        Assert.DoesNotContain("APPLE_WRAPPER_SESSION_PATH", readme, StringComparison.Ordinal);
+        Assert.DoesNotContain("DEEZSPOTAG_APPLE_WRAPPER_CONTROL_MODE", readme, StringComparison.Ordinal);
+        Assert.DoesNotContain("apple-wrapper", readme, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void VibeWorkerSmoke_UsesAudioLongEnoughForMaestAndRetainsModelAssertions()
     {
         var smoke = File.ReadAllText(Path.Join(ResolveSrcRoot(), "scripts", "docker-parity-smoke.sh"));

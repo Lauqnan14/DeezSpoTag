@@ -411,6 +411,12 @@
     color: var(--text-secondary);
 }
 
+.autotag-diff-section-title {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text-primary);
+}
+
 .autotag-diff-table-wrap {
     border: 1px solid var(--border-secondary);
     border-radius: 10px;

@@ -538,6 +538,50 @@ public sealed class AutoTagReviewRoutingTest : IDisposable
     }
 
     [Fact]
+    public void FlaggedLibraryFileOutsideDownloadRoot_KeepsHierarchyAndMovesSidecars()
+    {
+        // Library layout as on disk (Artist/Album under a library root that is
+        // not the download location): the flagged track travels with its lyrics
+        // sidecar, the album cover is copied for Review, and the unflagged track
+        // plus the originals stay exactly where they are.
+        var libraryAlbum = Path.Join(_root, "library", "Alt Artist", "Alt Album");
+        var source = Path.Join(libraryAlbum, "song.flac");
+        Directory.CreateDirectory(libraryAlbum);
+        File.WriteAllText(source, "audio");
+        File.WriteAllText(Path.Join(libraryAlbum, "song.lrc"), "lyrics");
+        File.WriteAllText(Path.Join(libraryAlbum, "cover.jpg"), "cover");
+        File.WriteAllText(Path.Join(libraryAlbum, "other.flac"), "other audio");
+        var status = new TaggingStatusWrap { Platform = "shazam", Status = new TaggingStatus
+        {
+            Status = "review", Path = source, Message = "Identity conflict.",
+            SourceTitle = "Queued song", SourceArtist = "Alt Artist"
+        }};
+
+        Route(new AutoTagJob { RunIntent = "download_enrichment" }, status);
+
+        var destination = Path.Join(_root, "review", "Alt Artist", "Alt Album", "song.flac");
+        Assert.Equal(destination, status.Status.ReviewDestinationPath);
+        Assert.False(File.Exists(source));
+        Assert.True(File.Exists(destination));
+        Assert.True(File.Exists(Path.Join(_root, "review", "Alt Artist", "Alt Album", "song.lrc")),
+            "the existing lyrics sidecar moves with the flagged audio");
+        Assert.True(File.Exists(Path.Join(_root, "review", "Alt Artist", "Alt Album", "cover.jpg")),
+            "shared album artwork is copied into Review");
+        Assert.True(File.Exists(Path.Join(libraryAlbum, "cover.jpg")),
+            "the original cover stays with the unflagged track");
+        Assert.True(File.Exists(Path.Join(libraryAlbum, "other.flac")),
+            "unflagged tracks in the album are left intact");
+
+        Assert.False(string.IsNullOrWhiteSpace(status.Status.ReviewItemId));
+        var persisted = _reviewStore.GetById(status.Status.ReviewItemId!);
+        Assert.NotNull(persisted);
+        Assert.Equal(DeezSpoTag.Web.Services.Review.ReviewStore.StatusPending, persisted!.Status);
+        Assert.Equal(destination, persisted.ReviewPath);
+        Assert.False(string.IsNullOrWhiteSpace(persisted.MovePlanJson),
+            "the bundle move is recorded on the row before it runs");
+    }
+
+    [Fact]
     public void UnconfiguredReviewFolderPausesWithoutLeavingAnUnroutedReviewAsSuccess()
     {
         var settings = _settings.LoadSettings(); settings.ReviewFolderPath = ""; _settings.SaveSettings(settings);
@@ -560,6 +604,340 @@ public sealed class AutoTagReviewRoutingTest : IDisposable
 
     private void Route(AutoTagJob job, TaggingStatusWrap status) => typeof(AutoTagService)
         .GetMethod("RouteReviewFileIfNeeded", BindingFlags.NonPublic | BindingFlags.Instance)!.Invoke(_service, new object[] { job, status });
+
+    public void Dispose() { _scope.Dispose(); Directory.Delete(_root, recursive: true); }
+}
+
+
+/// <summary>
+/// Bundle routing through the AutoTag entry point with a real library root:
+/// the flagged file is the artist's only album, so the whole artist folder —
+/// artwork included — moves into Review.
+/// </summary>
+[Collection("Settings Config Isolation")]
+public sealed class AutoTagReviewBundleRoutingTest : IDisposable
+{
+    private readonly string _root = Path.Join(Path.GetTempPath(), "review-bundle-" + Guid.NewGuid().ToString("N"));
+    private readonly TestConfigRootScope _scope;
+    private readonly DeezSpoTag.Services.Settings.DeezSpoTagSettingsService _settings;
+    private readonly AutoTagService _service;
+    private readonly DeezSpoTag.Web.Services.Review.ReviewStore _reviewStore;
+    private readonly Microsoft.Extensions.Configuration.IConfiguration _configuration;
+    private readonly DeezSpoTag.Services.Library.LibraryRepository _libraryRepository;
+    private readonly DeezSpoTag.Services.Download.Queue.DownloadQueueRepository _queueRepository;
+
+    public AutoTagReviewBundleRoutingTest()
+    {
+        _scope = new TestConfigRootScope(_root);
+        _settings = new(Microsoft.Extensions.Logging.Abstractions.NullLogger<DeezSpoTag.Services.Settings.DeezSpoTagSettingsService>.Instance);
+        var settings = _settings.LoadSettings();
+        settings.DownloadLocation = Path.Join(_root, "staging");
+        settings.ReviewFolderPath = Path.Join(_root, "review");
+        _settings.SaveSettings(settings);
+        _reviewStore = new DeezSpoTag.Web.Services.Review.ReviewStore(
+            Path.Join(_root, "review-store", "review.db"),
+            Microsoft.Extensions.Logging.Abstractions.NullLogger<DeezSpoTag.Web.Services.Review.ReviewStore>.Instance);
+        var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["ConnectionStrings:Library"] = $"Data Source={Path.Join(_root, "library.db")}",
+            ["ConnectionStrings:Queue"] = $"Data Source={Path.Join(_root, "queue.db")}",
+            ["DataDirectory"] = _root
+        }).Build();
+        _configuration = configuration;
+        new DeezSpoTag.Services.Library.LibraryDbService(
+            configuration,
+            Microsoft.Extensions.Logging.Abstractions.NullLogger<DeezSpoTag.Services.Library.LibraryDbService>.Instance)
+            .EnsureSchemaAsync().GetAwaiter().GetResult();
+        var libraryRepository = new DeezSpoTag.Services.Library.LibraryRepository(
+            configuration,
+            Microsoft.Extensions.Logging.Abstractions.NullLogger<DeezSpoTag.Services.Library.LibraryRepository>.Instance);
+        _libraryRepository = libraryRepository;
+        _queueRepository = new DeezSpoTag.Services.Download.Queue.DownloadQueueRepository(
+            configuration,
+            Microsoft.Extensions.Logging.Abstractions.NullLogger<DeezSpoTag.Services.Download.Queue.DownloadQueueRepository>.Instance);
+        libraryRepository.AddFolderAsync(new DeezSpoTag.Services.Library.LibraryRepository.FolderUpsertInput(
+            Path.Join(_root, "library"),
+            "Library",
+            Enabled: true,
+            LibraryName: null,
+            DesiredQuality: "podcast",
+            ConvertEnabled: false,
+            ConvertFormat: null,
+            ConvertBitrate: null)).GetAwaiter().GetResult();
+        _service = (AutoTagService)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(AutoTagService));
+        SetField("_settingsService", _settings);
+        SetField("_logger", Microsoft.Extensions.Logging.Abstractions.NullLogger<AutoTagService>.Instance);
+        SetField("_lastJobFullSaveUtc", new System.Collections.Concurrent.ConcurrentDictionary<string, DateTimeOffset>());
+        SetField("_jobsDir", _root);
+        SetField("_reviewStore", _reviewStore);
+        SetField("_libraryRepository", libraryRepository);
+    }
+
+    private void SetField(string name, object value) => SetField(_service, name, value);
+
+    private static void SetField(AutoTagService service, string name, object value) => typeof(AutoTagService)
+        .GetField(name, BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(service, value);
+
+    private AutoTagService CreateRestartableService(string jobsDir)
+    {
+        var service = (AutoTagService)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(AutoTagService));
+        SetField(service, "_settingsService", _settings);
+        SetField(service, "_logger", Microsoft.Extensions.Logging.Abstractions.NullLogger<AutoTagService>.Instance);
+        SetField(service, "_libraryRepository", _libraryRepository);
+        SetField(service, "_queueRepository", _queueRepository);
+        SetField(service, "_reviewStore", _reviewStore);
+        SetField(service, "_notifications", new DeezSpoTag.Services.Download.Shared.Models.NullNotificationSink());
+        SetField(service, "_jobs", new System.Collections.Concurrent.ConcurrentDictionary<string, AutoTagJob>());
+        SetField(service, "_admissionClaims", new System.Collections.Concurrent.ConcurrentDictionary<string, byte>(StringComparer.OrdinalIgnoreCase));
+        SetField(service, "_activeJobIds", new System.Collections.Concurrent.ConcurrentDictionary<string, byte>());
+        SetField(service, "_activeJobStages", new System.Collections.Concurrent.ConcurrentDictionary<string, string>(StringComparer.OrdinalIgnoreCase));
+        SetField(service, "_lastActivityLines", new System.Collections.Concurrent.ConcurrentDictionary<string, string>());
+        SetField(service, "_stuckRecoveryJobs", new System.Collections.Concurrent.ConcurrentDictionary<string, byte>(StringComparer.OrdinalIgnoreCase));
+        SetField(service, "_jobCancellationSources", new System.Collections.Concurrent.ConcurrentDictionary<string, System.Threading.CancellationTokenSource>(StringComparer.OrdinalIgnoreCase));
+        SetField(service, "_lastRunIndexUpdateUtc", new System.Collections.Concurrent.ConcurrentDictionary<string, DateTimeOffset>(StringComparer.OrdinalIgnoreCase));
+        SetField(service, "_lastJobFullSaveUtc", new System.Collections.Concurrent.ConcurrentDictionary<string, DateTimeOffset>(StringComparer.OrdinalIgnoreCase));
+        SetField(service, "_archivedLogLineCounts", new System.Collections.Concurrent.ConcurrentDictionary<string, int>(StringComparer.OrdinalIgnoreCase));
+        SetField(service, "_archivedStatusEntryCounts", new System.Collections.Concurrent.ConcurrentDictionary<string, int>(StringComparer.OrdinalIgnoreCase));
+        SetField(service, "_archiveLocks", new System.Collections.Concurrent.ConcurrentDictionary<string, object>(StringComparer.OrdinalIgnoreCase));
+        SetField(service, "_archivedRunSummariesCacheLock", new object());
+        SetField(service, "_runIndexLock", new object());
+        SetField(service, "_jobsDir", jobsDir);
+        SetField(service, "_historyDir", Path.Join(_root, "history"));
+        SetField(service, "_workersHistoryDir", Path.Join(_root, "workers-history"));
+        SetField(service, "_runtimeConfigDir", Path.Join(_root, "runtime"));
+        SetField(service, "_lastConfigPath", Path.Join(_root, "last-config.json"));
+        SetField(service, "_lastJobPath", Path.Join(_root, "last-job.json"));
+        SetField(service, "_runIndexPath", Path.Join(_root, "run-index.json"));
+        SetField(service, "_jsonOptions", new JsonSerializerOptions
+        {
+            PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+            WriteIndented = true,
+            PropertyNameCaseInsensitive = true
+        });
+        SetField(service, "_jsonCompactOptions", new JsonSerializerOptions
+        {
+            PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+            WriteIndented = false,
+            PropertyNameCaseInsensitive = true
+        });
+        return service;
+    }
+
+    private void Route(AutoTagJob job, TaggingStatusWrap status) => typeof(AutoTagService)
+        .GetMethod("RouteReviewFileIfNeeded", BindingFlags.NonPublic | BindingFlags.Instance)!.Invoke(_service, new object[] { job, status });
+
+    [Fact]
+    public void FlaggedOnlyAlbumOfArtist_MovesWholeArtistFolderWithArtwork()
+    {
+        var artistDir = Path.Join(_root, "library", "AltB Artist");
+        var albumDir = Path.Join(artistDir, "AltB Album");
+        var source = Path.Join(albumDir, "song.flac");
+        Directory.CreateDirectory(albumDir);
+        File.WriteAllText(source, "audio");
+        File.WriteAllText(Path.Join(albumDir, "song.lrc"), "lyrics");
+        File.WriteAllText(Path.Join(albumDir, "cover.jpg"), "album cover");
+        File.WriteAllText(Path.Join(artistDir, "folder.jpg"), "artist artwork");
+
+        var status = new TaggingStatusWrap { Platform = "shazam", Status = new TaggingStatus
+        {
+            Status = "review", Path = source, Message = "Identity conflict.",
+            SourceTitle = "Queued song", SourceArtist = "AltB Artist"
+        }};
+
+        Route(new AutoTagJob { RunIntent = "download_enrichment" }, status);
+
+        var destination = Path.Join(_root, "review", "AltB Artist", "AltB Album", "song.flac");
+        Assert.Equal(destination, status.Status.ReviewDestinationPath);
+        Assert.True(File.Exists(destination));
+        Assert.True(File.Exists(Path.Join(_root, "review", "AltB Artist", "AltB Album", "song.lrc")));
+        Assert.True(File.Exists(Path.Join(_root, "review", "AltB Artist", "AltB Album", "cover.jpg")));
+        Assert.True(File.Exists(Path.Join(_root, "review", "AltB Artist", "folder.jpg")),
+            "artist artwork moves with the artist's only album");
+        Assert.False(Directory.Exists(artistDir), "the whole artist folder moved");
+        Assert.Equal(DeezSpoTag.Web.Services.Review.ReviewStore.StatusPending,
+            _reviewStore.GetById(status.Status.ReviewItemId!)!.Status);
+    }
+
+    [Fact]
+    public void StartJob_ResumablePersistedJob_RestartsUnderSameIdFromStoredConfig()
+    {
+        var jobsDir = Path.Join(_root, "restart-jobs");
+        Directory.CreateDirectory(jobsDir);
+        var stagingDir = Path.Join(_root, "staging");
+        Directory.CreateDirectory(stagingDir);
+        var audio = Path.Join(stagingDir, "song.flac");
+        File.WriteAllText(audio, "audio");
+        var configJson = JsonSerializer.Serialize(new Dictionary<string, object>
+        {
+            ["targetFiles"] = new[] { audio },
+            ["includeSubfolders"] = true
+        });
+        const string jobId = "revret-restart-probe";
+        var persisted = new AutoTagJob
+        {
+            Id = jobId,
+            Status = AutoTagLiterals.InterruptedStatus,
+            RootPath = stagingDir,
+            Trigger = AutoTagLiterals.ManualTrigger,
+            RunIntent = AutoTagLiterals.RunIntentDownloadEnrichment,
+            ProfileId = "profile-1",
+            ResumeConfigJson = configJson,
+            StartedAt = DateTimeOffset.UtcNow.AddMinutes(-30),
+            LastActivityAt = DateTimeOffset.UtcNow.AddMinutes(-30)
+        };
+        var jsonOptions = new JsonSerializerOptions
+        {
+            PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+            WriteIndented = true,
+            PropertyNameCaseInsensitive = true
+        };
+        var persistedPath = Path.Join(jobsDir, jobId + ".json");
+        File.WriteAllText(persistedPath, JsonSerializer.Serialize(persisted, jsonOptions));
+
+        // A fresh service instance (simulated restart) re-admits the persisted
+        // interrupted job under the same id instead of returning it unlaunched.
+        var service = CreateRestartableService(jobsDir);
+        var job = service.StartJob(
+            stagingDir,
+            configJson,
+            new AutoTagService.StartJobOptions(
+                ProfileId: "profile-1",
+                RunIntent: AutoTagLiterals.RunIntentDownloadEnrichment,
+                JobId: jobId)).GetAwaiter().GetResult();
+
+        Assert.NotNull(job);
+        Assert.Equal(jobId, job!.Id);
+        var persistedJson = File.ReadAllText(persistedPath);
+        Assert.Contains("resumeConfigJson", persistedJson, StringComparison.Ordinal);
+        Assert.Contains(jobId, persistedJson, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void ResumeJobAsync_PersistedCheckpointlessJob_RestartsUnderSameIdFromStoredConfig()
+    {
+        var jobsDir = Path.Join(_root, "resume-jobs");
+        Directory.CreateDirectory(jobsDir);
+        var stagingDir = Path.Join(_root, "resume-staging");
+        Directory.CreateDirectory(stagingDir);
+        var audio = Path.Join(stagingDir, "song.flac");
+        File.WriteAllText(audio, "audio");
+        var configJson = JsonSerializer.Serialize(new Dictionary<string, object>
+        {
+            ["targetFiles"] = new[] { audio },
+            ["includeSubfolders"] = true
+        });
+        const string jobId = "revret-resume-probe";
+        var persisted = new AutoTagJob
+        {
+            Id = jobId,
+            Status = AutoTagLiterals.InterruptedStatus,
+            RootPath = stagingDir,
+            Trigger = AutoTagLiterals.ManualTrigger,
+            RunIntent = AutoTagLiterals.RunIntentManualEnrichment,
+            ProfileId = "profile-1",
+            ResumeConfigJson = configJson,
+            StartedAt = DateTimeOffset.UtcNow.AddMinutes(-30),
+            LastActivityAt = DateTimeOffset.UtcNow.AddMinutes(-30)
+        };
+        var jsonOptions = new JsonSerializerOptions
+        {
+            PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+            WriteIndented = true,
+            PropertyNameCaseInsensitive = true
+        };
+        var persistedPath = Path.Join(jobsDir, jobId + ".json");
+        File.WriteAllText(persistedPath, JsonSerializer.Serialize(persisted, jsonOptions));
+
+        // The full restart path: a fresh service resumes the persisted,
+        // checkpoint-less job under its own id from the stored config.
+        var service = CreateRestartableService(jobsDir);
+        var outcome = service.ResumeJobAsync(jobId).GetAwaiter().GetResult();
+
+        Assert.NotNull(outcome);
+        Assert.True(outcome!.Success, outcome.Error);
+        Assert.Equal(jobId, outcome.ResumedJobId);
+        var persistedJson = File.ReadAllText(persistedPath);
+        Assert.Contains("resumeConfigJson", persistedJson, StringComparison.Ordinal);
+        Assert.Contains(jobId, persistedJson, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void StartJob_CallerSuppliedId_SaveFailure_ReturnsFailedAndExposesNothing()
+    {
+        // The jobs directory is a regular file, so durable admission cannot save.
+        var jobsFile = Path.Join(_root, "jobs-file");
+        File.WriteAllText(jobsFile, "not a directory");
+        var stagingDir = Path.Join(_root, "unsavable-staging");
+        Directory.CreateDirectory(stagingDir);
+        var audio = Path.Join(stagingDir, "song.flac");
+        File.WriteAllText(audio, "audio");
+        var configJson = JsonSerializer.Serialize(new Dictionary<string, object>
+        {
+            ["targetFiles"] = new[] { audio },
+            ["includeSubfolders"] = true
+        });
+
+        var service = CreateRestartableService(jobsFile);
+        var job = service.StartJob(
+            stagingDir,
+            configJson,
+            new AutoTagService.StartJobOptions(
+                ProfileId: "profile-1",
+                RunIntent: AutoTagLiterals.RunIntentManualEnrichment,
+                JobId: "revret-unsavable")).GetAwaiter().GetResult();
+
+        Assert.NotNull(job);
+        Assert.Equal(AutoTagLiterals.FailedStatus, job!.Status);
+        Assert.True(service.GetJob("revret-unsavable") is null,
+            "a job that could not be durably saved is never exposed in memory");
+    }
+
+    [Fact]
+    public void StartJob_ExistingLiveJobWithDifferentTargets_ReturnsExistingWithoutDuplicate()
+    {
+        var jobsDir = Path.Join(_root, "live-jobs");
+        Directory.CreateDirectory(jobsDir);
+        var stagingDir = Path.Join(_root, "live-staging");
+        Directory.CreateDirectory(stagingDir);
+        var audioA = Path.Join(stagingDir, "a.flac");
+        var audioB = Path.Join(stagingDir, "b.flac");
+        File.WriteAllText(audioA, "a");
+        File.WriteAllText(audioB, "b");
+
+        var service = CreateRestartableService(jobsDir);
+        var jobs = (System.Collections.Concurrent.ConcurrentDictionary<string, AutoTagJob>)typeof(AutoTagService)
+            .GetField("_jobs", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(service)!;
+        var active = (System.Collections.Concurrent.ConcurrentDictionary<string, byte>)typeof(AutoTagService)
+            .GetField("_activeJobIds", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(service)!;
+        var existing = new AutoTagJob
+        {
+            Id = "revret-live",
+            Status = AutoTagLiterals.RunningStatus,
+            RootPath = stagingDir,
+            ResumeConfigJson = JsonSerializer.Serialize(new Dictionary<string, object>
+            {
+                ["targetFiles"] = new[] { audioA }
+            })
+        };
+        jobs[existing.Id] = existing;
+        active[existing.Id] = 0;
+
+        var configB = JsonSerializer.Serialize(new Dictionary<string, object>
+        {
+            ["targetFiles"] = new[] { audioB },
+            ["includeSubfolders"] = true
+        });
+        var returned = service.StartJob(
+            stagingDir,
+            configB,
+            new AutoTagService.StartJobOptions(
+                ProfileId: "profile-1",
+                RunIntent: AutoTagLiterals.RunIntentManualEnrichment,
+                JobId: "revret-live")).GetAwaiter().GetResult();
+
+        Assert.Same(existing, returned);
+        Assert.Single(jobs);
+    }
 
     public void Dispose() { _scope.Dispose(); Directory.Delete(_root, recursive: true); }
 }

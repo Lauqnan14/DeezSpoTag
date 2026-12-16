@@ -81,11 +81,15 @@ internal static class GenreSemanticTagIo
         }
 
         // Mood lives in TMOO on ID3 and MOOD elsewhere. An MP3 may also carry
-        // a TXXX MOOD from older writers, so both spellings are read and the
-        // per-field de-duplication in ReadObservations collapses repeats.
+        // a TXXX MOOD from older writers, so all three spellings are read and
+        // the per-field de-duplication in ReadObservations collapses repeats.
+        // The TXXX copy must be read by its description: ReadRawTagValues only
+        // sees four-character text frames, and dropping it here would lose the
+        // value when the writer later removes the frame.
         var moodValues = extension.Equals(".mp3", StringComparison.OrdinalIgnoreCase)
             ? LocalAutoTagRunner.ReadRawTagValues(file, extension, "TMOO")
                 .Concat(LocalAutoTagRunner.ReadRawTagValues(file, extension, "MOOD"))
+                .Concat(ReadLegacyId3UserFrame(file, "MOOD"))
             : LocalAutoTagRunner.ReadRawTagValues(file, extension, "MOOD");
         observations.AddRange(ReadObservations(
             PersonalGenreTaxonKind.Mood, "MOOD", moodValues,
@@ -103,6 +107,24 @@ internal static class GenreSemanticTagIo
             extension, normalizationEnabled, atomic, keepDuplicateValues));
 
         return new GenreSemanticSnapshot(observations, DateTimeOffset.UtcNow);
+    }
+
+    /// <summary>
+    /// Reads the values of an ID3v2 TXXX frame by its description. Legacy
+    /// writers stored MOOD this way; the canonical reader must see the same
+    /// evidence the writer is about to remove.
+    /// </summary>
+    private static IEnumerable<string> ReadLegacyId3UserFrame(TagLib.File file, string description)
+    {
+        if (file.GetTag(TagLib.TagTypes.Id3v2, false) is not TagLib.Id3v2.Tag id3)
+        {
+            return [];
+        }
+
+        return id3.GetFrames<TagLib.Id3v2.UserTextInformationFrame>("TXXX")
+            .Where(frame => string.Equals(frame.Description, description, StringComparison.OrdinalIgnoreCase))
+            .SelectMany(frame => frame.Text ?? Array.Empty<string>())
+            .Where(value => !string.IsNullOrWhiteSpace(value));
     }
 
     private static List<GenreTagObservation> ReadObservations(

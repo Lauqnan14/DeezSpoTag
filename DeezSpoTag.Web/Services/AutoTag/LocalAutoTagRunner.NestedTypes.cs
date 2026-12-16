@@ -278,7 +278,22 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
         public required (bool HasAny, bool HasLrc, bool HasTtml, bool HasTxt, string TxtPath) SidecarState { get; init; }
         public required bool ShouldSkipEmbeddedLyrics { get; init; }
         public HashSet<SupportedTag> AttemptedTags { get; } = new();
+
+        /// <summary>
+        /// Set when this Audiomack write is eligible to separate leaked mood
+        /// labels from Style. Style is preserved in the first save; the labels
+        /// are removed in a second save only after each label is read back as
+        /// a whole label from the saved Mood field.
+        /// </summary>
+        public AudiomackMoodStyleMove? PendingMoodStyleMove { get; set; }
+
+        /// <summary>Mood labels after handling routing, computed once by the
+        /// genre/style writer and consumed by the single Mood writer.</summary>
+        public List<string>? RoutedMoods { get; set; }
     }
+
+    internal sealed record AudiomackMoodStyleMove(
+        HashSet<string> MoodLabels);
 
     internal sealed record TagFileWriteResult(HashSet<SupportedTag> AttemptedTags);
 
@@ -796,6 +811,13 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
         public AutoTagSeparators? Separators { get; set; }
         public bool Overwrite { get; set; } = false;
         public bool MergeGenres { get; set; } = true;
+        /// <summary>Null when a saved profile predates the independent Style
+        /// switch; normalization resolves it from <see cref="MergeGenres"/> so
+        /// existing profiles keep their previous Style behaviour.</summary>
+        public bool? MergeStyles { get; set; }
+        /// <summary>Null when absent; normalization defaults it to false so
+        /// existing profiles keep the previous Mood replacement behaviour.</summary>
+        public bool? MergeMoods { get; set; }
         public bool Camelot { get; set; }
         public bool ShortTitle { get; set; }
         public double Strictness { get; set; } = 0.7;
@@ -816,6 +838,7 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
         public string? TitleRegex { get; set; }
         public JsonObject? Custom { get; set; }
         public AutoTagStylesCustomTag? StylesCustomTag { get; set; }
+        public AutoTagMoodCustomTag? MoodCustomTag { get; set; }
         public string? Id3CommLang { get; set; }
         public bool CapitalizeGenres { get; set; }
         public string? TracknameTemplate { get; set; }
@@ -919,6 +942,13 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
     }
 
     internal sealed class AutoTagStylesCustomTag
+    {
+        public string? Id3 { get; set; }
+        public string? Vorbis { get; set; }
+        public string? Mp4 { get; set; }
+    }
+
+    internal sealed class AutoTagMoodCustomTag
     {
         public string? Id3 { get; set; }
         public string? Vorbis { get; set; }

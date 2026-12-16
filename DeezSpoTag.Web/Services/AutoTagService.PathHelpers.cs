@@ -470,53 +470,92 @@ public partial class AutoTagService
                 $"A file was marked for review, but the source file no longer exists: {statusValue.Path}");
         }
 
-        var destinationPath = ResolveReviewDestinationPath(sourcePath, reviewRoot, settings.DownloadLocation);
-        Directory.CreateDirectory(Path.GetDirectoryName(destinationPath)!);
-
-        // Persist the review record before moving the audio. The row starts in the
-        // routing state and is reconciled by the Review tab if the process stops
-        // between the write and the move, so a crash cannot strand the flag. New
-        // flags are database-backed only; .review.txt is import-only legacy now.
-        ReviewStore.ReviewItem? persistedItem = null;
-        if (_reviewStore != null)
+        // One shared route into Review: the routing service persists the row and
+        // its recorded bundle plan (audio + sidecars + artwork, decided from the
+        // source folder's actual contents) before moving anything, then marks it
+        // pending. New flags are database-backed only; .review.txt is import-only
+        // legacy now. The destination path is only known once routing reserves it.
+        var item = BuildReviewItem(job, statusValue, sourcePath, sourcePath);
+        ReviewStore.ReviewItem? routed;
+        try
         {
-            var item = BuildReviewItem(job, statusValue, sourcePath, destinationPath);
-            try
-            {
-                persistedItem = _reviewStore.UpsertFlagged(item);
-            }
-            catch (Exception ex) when (ex is not OperationCanceledException)
-            {
-                PauseForMissingReviewFolder(
-                    job,
-                    $"A file was marked for review, but its review record could not be persisted: {ex.Message}");
-            }
+            routed = ReviewRouting.RouteFlaggedFile(
+                _reviewStore,
+                item,
+                reviewRoot,
+                settings.DownloadLocation,
+                _logger,
+                TryResolveReviewSourceRoots());
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            // Routing persists before it moves, so a persistence failure here has
+            // not touched the file; pause rather than report an unrouted review
+            // as success.
+            PauseForMissingReviewFolder(
+                job,
+                $"A file was marked for review, but its review record could not be persisted: {ex.Message}");
+            return;
         }
 
-        File.Move(sourcePath, destinationPath);
-
-        if (_reviewStore != null && persistedItem != null)
+        if (routed == null)
         {
-            try
-            {
-                _reviewStore.MarkPending(persistedItem.Id);
-            }
-            catch (Exception ex) when (ex is not OperationCanceledException)
-            {
-                // The audio is already in the review folder and the row exists in the
-                // routing state, so review-tab reconciliation will complete the flag.
-                _logger.LogWarning(ex, "Review record {ReviewItemId} could not be marked pending after routing.", persistedItem.Id);
-            }
+            PauseForMissingReviewFolder(
+                job,
+                $"A file was marked for review, but the source file no longer exists: {statusValue.Path}");
+            return;
         }
 
+        var destinationPath = routed.ReviewPath;
         statusValue.ReviewDestinationPath = destinationPath;
-        statusValue.ReviewItemId = persistedItem?.Id;
+        statusValue.ReviewItemId = _reviewStore == null ? null : routed.Id;
         statusValue.ReviewReportPath = null;
         var destinationName = Path.GetFileName(destinationPath);
+        var fullyRouted = string.Equals(routed.Status, ReviewStore.StatusPending, StringComparison.OrdinalIgnoreCase);
         statusValue.Message = string.IsNullOrWhiteSpace(statusValue.Message)
-            ? $"Moved to review folder: {destinationName}"
-            : $"{statusValue.Message}; moved to review folder";
-        AppendLog(job, $"review folder: moved file marked for review to {destinationPath}");
+            ? fullyRouted
+                ? $"Moved to review folder: {destinationName}"
+                : $"Review routing incomplete for {destinationName}; review reconciliation will finish the move"
+            : fullyRouted
+                ? $"{statusValue.Message}; moved to review folder"
+                : $"{statusValue.Message}; review routing incomplete, reconciliation will finish the move";
+        AppendLog(job, fullyRouted
+            ? $"review folder: moved file marked for review to {destinationPath}"
+            : $"review folder: routing incomplete for {destinationPath}; reconciliation will finish the move");
+    }
+
+    /// <summary>
+    /// Best-effort library folder roots for review routing, so a flagged file in
+    /// a library folder keeps its Artist/Album hierarchy in Review even when it
+    /// is not under the download location. The status callback is synchronous
+    /// (runner thread), hence the guarded synchronous folder read mirroring the
+    /// async resolution elsewhere; any failure falls back to the download root
+    /// plus hierarchy inference in the routing service.
+    /// </summary>
+    private IReadOnlyList<string> TryResolveReviewSourceRoots()
+    {
+        try
+        {
+            IReadOnlyList<FolderDto>? folders = null;
+            if (_libraryRepository is { IsConfigured: true })
+            {
+                folders = _libraryRepository.GetFoldersAsync().GetAwaiter().GetResult();
+            }
+            else if (_activityLog is not null)
+            {
+                folders = _activityLog.GetFolders();
+            }
+
+            return folders
+                ?.Where(folder => folder.Enabled && !string.IsNullOrWhiteSpace(folder.RootPath))
+                .Select(folder => folder.RootPath)
+                .ToList() ?? [];
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger?.LogDebug(ex, "Could not resolve library folders for review routing; falling back to the download root and folder hierarchy.");
+            return [];
+        }
     }
 
     private static ReviewStore.ReviewItem BuildReviewItem(

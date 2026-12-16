@@ -44,6 +44,8 @@
         threads: 16,
         strictness: 0.7,
         mergeGenres: true,
+        mergeStyles: true,
+        mergeMoods: false,
         camelot: false,
         parseFilename: false,
         shortTitle: false,
@@ -54,6 +56,7 @@
         multipleMatches: "Default",
         stylesOptions: "default",
         stylesCustomTag: { id3: "STYLE", vorbis: "STYLE", mp4: "STYLE" },
+        moodCustomTag: { id3: "MOOD", vorbis: "MOOD", mp4: "MOOD" },
         trackNumberLeadingZeroes: 0,
         enableShazam: true,
         forceShazam: false,
@@ -3143,6 +3146,8 @@
         setChecked("autotag-edition-conflict-review", state.config.editionConflictReview);
         setChecked("autotag-short-title", state.config.shortTitle);
         setChecked("autotag-merge-genres", state.config.mergeGenres);
+        setChecked("autotag-merge-styles", state.config.mergeStyles ?? state.config.mergeGenres);
+        setChecked("autotag-merge-moods", state.config.mergeMoods ?? false);
         setChecked("autotag-camelot", state.config.camelot);
         if (el("autotag-multiplatform")) {
             setChecked("autotag-multiplatform", state.config.multiplatform);
@@ -3186,6 +3191,9 @@
         setValue("autotag-styles-id3", state.config.stylesCustomTag.id3);
         setValue("autotag-styles-vorbis", state.config.stylesCustomTag.vorbis);
         setValue("autotag-styles-mp4", state.config.stylesCustomTag.mp4);
+        setValue("autotag-mood-id3", state.config.moodCustomTag?.id3 || "MOOD");
+        setValue("autotag-mood-vorbis", state.config.moodCustomTag?.vorbis || "MOOD");
+        setValue("autotag-mood-mp4", state.config.moodCustomTag?.mp4 || "MOOD");
         if (!Number.isFinite(state.config.moveSuccessLibraryFolderId)) {
             state.config.moveSuccessLibraryFolderId = null;
         }
@@ -3729,9 +3737,25 @@
         }
     }
 
+    function resolveProfileMergeDefaults(merged, savedConfig) {
+        // Inheritance must be resolved from the SAVED profile before defaults
+        // are considered: a profile saved before the independent Style switch
+        // existed carries no mergeStyles, and cloning DEFAULT_CONFIG first
+        // would silently turn its Style merge on even when the saved Genre
+        // merge was off.
+        if (savedConfig?.mergeStyles === undefined) {
+            merged.mergeStyles = savedConfig?.mergeGenres ?? true;
+        }
+        if (savedConfig?.mergeMoods === undefined) {
+            merged.mergeMoods = false;
+        }
+        return merged;
+    }
+
     function applyProfileConfig(config) {
         const merged = structuredClone(DEFAULT_CONFIG);
         Object.assign(merged, config || {});
+        resolveProfileMergeDefaults(merged, config || {});
         // Preserve configured custom values; shared option defaults fill unset preferences.
         merged.custom = structuredClone(config?.custom || {});
         migrateLegacyOrganizerConfig(merged);
@@ -3794,6 +3818,15 @@
         }
         if (!config.stylesCustomTag) {
             config.stylesCustomTag = structuredClone(DEFAULT_CONFIG.stylesCustomTag);
+        }
+        if (config.mergeStyles === undefined) {
+            config.mergeStyles = config.mergeGenres ?? true;
+        }
+        if (config.mergeMoods === undefined) {
+            config.mergeMoods = false;
+        }
+        if (!config.moodCustomTag) {
+            config.moodCustomTag = structuredClone(DEFAULT_CONFIG.moodCustomTag);
         }
         if (!config.custom) {
             config.custom = {};
@@ -4222,6 +4255,8 @@
         );
         state.config.saveArtwork = saveArtworkEnabled;
         state.config.mergeGenres = getChecked("autotag-merge-genres", state.config.mergeGenres);
+        state.config.mergeStyles = getChecked("autotag-merge-styles", state.config.mergeStyles ?? state.config.mergeGenres);
+        state.config.mergeMoods = getChecked("autotag-merge-moods", state.config.mergeMoods ?? false);
         state.config.camelot = getChecked("autotag-camelot", state.config.camelot);
         state.config.skipTagged = el("autotag-skip-tagged")
             ? getChecked("autotag-skip-tagged", state.config.skipTagged)
@@ -4281,6 +4316,11 @@
             id3: getValue("autotag-styles-id3", state.config.stylesCustomTag?.id3 || "STYLE") || "STYLE",
             vorbis: getValue("autotag-styles-vorbis", state.config.stylesCustomTag?.vorbis || "STYLE") || "STYLE",
             mp4: getValue("autotag-styles-mp4", state.config.stylesCustomTag?.mp4 || "STYLE") || "STYLE"
+        };
+        state.config.moodCustomTag = {
+            id3: getValue("autotag-mood-id3", state.config.moodCustomTag?.id3 || "MOOD") || "MOOD",
+            vorbis: getValue("autotag-mood-vorbis", state.config.moodCustomTag?.vorbis || "MOOD") || "MOOD",
+            mp4: getValue("autotag-mood-mp4", state.config.moodCustomTag?.mp4 || "MOOD") || "MOOD"
         };
         state.config.conflictResolution = getChecked(
             "conflictShazamGate",
@@ -5779,9 +5819,13 @@
         }
 
         const stylesGroup = el("autotag-styles-custom-group");
+        const moodGroup = el("autotag-mood-custom-group");
         const stylesSelect = el("autotag-styles-options");
         if (stylesGroup && stylesSelect) {
             stylesGroup.style.display = stylesSelect.value === "customTag" ? "block" : "none";
+        }
+        if (moodGroup && stylesSelect) {
+            moodGroup.style.display = stylesSelect.value === "moodCustomTag" ? "block" : "none";
         }
 
         syncFallbackSourceControls();

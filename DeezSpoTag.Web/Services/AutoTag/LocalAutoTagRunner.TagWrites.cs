@@ -644,6 +644,10 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
     /// a fixture through the same encoder a real run uses. A second parser in the
     /// test would drift from the real one and hide encoding bugs.
     /// </summary>
+    /// <summary>Test-only hook invoked after the Audiomack first save and
+    /// before the confirming Mood read-back/second save. Null in production.</summary>
+    internal static Action<string>? MoodStyleMoveAfterFirstSaveForTest;
+
     internal static void SetSemanticRawTagForTest(string path, string rawName, string[] values)
     {
         var config = new AutoTagRunnerConfig();
@@ -815,7 +819,7 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
             if (context.Extension.Equals(".mp3", StringComparison.OrdinalIgnoreCase))
             {
                 RemoveRawTagValues(context, "TMOO");
-                RemoveRawTagValues(context, "MOOD");
+                RemoveLegacyId3MoodFrames(context);
             }
             else
             {
@@ -825,7 +829,34 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
             return;
         }
 
+        if (context.Extension.Equals(".mp3", StringComparison.OrdinalIgnoreCase))
+        {
+            // A legacy TXXX MOOD would otherwise survive beside the new TMOO
+            // value and be read back as a duplicate mood.
+            RemoveLegacyId3MoodFrames(context);
+        }
+
         SetField(context, new TagFieldBinding("TMOO", "MOOD", "MOOD", SupportedTag.Mood), values);
+    }
+
+    /// <summary>
+    /// Removes legacy MP3 mood frames stored as TXXX with description MOOD.
+    /// Scoped to the Mood field: a custom TXXX with any other description,
+    /// including TMOO, is never touched by the mood writers.
+    /// </summary>
+    private static void RemoveLegacyId3MoodFrames(TagWriteContext context)
+    {
+        if (context.File.GetTag(TagTypes.Id3v2, false) is not TagLib.Id3v2.Tag id3)
+        {
+            return;
+        }
+
+        foreach (var frame in id3.GetFrames<TagLib.Id3v2.UserTextInformationFrame>("TXXX")
+                     .Where(frame => string.Equals(frame.Description, "MOOD", StringComparison.OrdinalIgnoreCase))
+                     .ToList())
+        {
+            id3.RemoveFrame(frame);
+        }
     }
 
     private static void WriteOrClearRaw(
@@ -1156,6 +1187,7 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
         CancellationToken token)
     {
         var context = BuildTagWriteExecutionContext(request);
+        context.PendingMoodStyleMove = ResolveAudiomackMoodStyleMove(context);
         var chapterSnapshot = AtlTagHelper.CaptureChapters(context.FilePath, context.Extension, _logger);
 
         using var file = TagLib.File.Create(context.FilePath);
@@ -1200,6 +1232,15 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
         }
 
         AtlTagHelper.RestoreChapters(context.FilePath, chapterSnapshot, _logger);
+        if (context.PendingMoodStyleMove is not null)
+        {
+            // Test seam (same pattern as SetSemanticRawTagForTest): lets a
+            // regression test inject a failure after the first save, before
+            // the confirming second save, without a production hookup.
+            MoodStyleMoveAfterFirstSaveForTest?.Invoke(context.FilePath);
+        }
+
+        CompleteAudiomackMoodStyleMove(context);
 
         var sidecarWriteResult = await WriteLyricsSidecarsAsync(context, token);
         CleanupUpgradedTxtSidecar(context, sidecarWriteResult);
@@ -1324,7 +1365,11 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
             context.GenreBlockList,
             context.SplitCompositeGenres,
             context.GenreIsAtomic, context.GenreSpellingConventions);
-        (genres, styles) = ApplyStylesOptions(genres, styles, context.Config.StylesOptions);
+        var moods = ResolveSourceMoodLabels(context.SourceTrack);
+        (genres, styles, moods) = ApplyHandlingOptions(genres, styles, moods, context.Config.StylesOptions);
+        // Computed once here; the single Mood writer consumes exactly this
+        // routed list, so no later pass can recompute a different one.
+        context.RoutedMoods = moods;
 
         if (context.EnabledTags.Contains(GenreTag) && context.EffectiveTagSettings.Genre && genres.Count > 0)
         {
@@ -1369,21 +1414,28 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
         }
 
         var styleTagName = ResolveStylesTagName(context.Config, context.Extension);
+        var storedStyles = NormalizeStyleValues(
+            ReadStoredStyleTokens(file, context.Extension, styleTagName, context.GenreIsAtomic),
+            context.Separator,
+            context.GenreAliasMap,
+            context.GenreBlockList,
+            context.SplitCompositeGenres,
+            context.GenreIsAtomic, context.GenreSpellingConventions);
+        var mergeStyles = MergeStylesEnabled(context.Config);
+        // An Audiomack Mood/Style move is pending confirmation: the candidate
+        // labels must survive this first save even when Style would otherwise
+        // be replaced by the incoming list, so stored values are preserved
+        // here and only confirmed labels are removed after Mood read-back.
+        var preserveForMoodMove = context.PendingMoodStyleMove is not null;
         var styleValues = styles;
-        var incomingStyles = context.Config.MergeGenres && context.Config.CapitalizeGenres
+        var incomingStyles = (mergeStyles || preserveForMoodMove) && context.Config.CapitalizeGenres
             ? styles.ToHashSet(StringComparer.OrdinalIgnoreCase) : null;
-        if (context.Config.MergeGenres)
+        if (mergeStyles || preserveForMoodMove)
         {
-            var existingStyles = NormalizeStyleValues(
-                ReadStoredStyleTokens(file, context.Extension, styleTagName, context.GenreIsAtomic),
-                context.Separator,
-                context.GenreAliasMap,
-                context.GenreBlockList,
-                context.SplitCompositeGenres,
-                context.GenreIsAtomic, context.GenreSpellingConventions);
-            var existingStyleSet = new HashSet<string>(existingStyles, StringComparer.OrdinalIgnoreCase);
-            existingStyles.AddRange(styleValues.Where(existingStyleSet.Add));
-            styleValues = existingStyles;
+            var mergedStyles = new List<string>(storedStyles);
+            var existingStyleSet = new HashSet<string>(storedStyles, StringComparer.OrdinalIgnoreCase);
+            mergedStyles.AddRange(styleValues.Where(existingStyleSet.Add));
+            styleValues = mergedStyles;
         }
 
         if (context.Config.CapitalizeGenres)
@@ -1394,8 +1446,164 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
         var rawName = context.Config.StylesOptions.Equals("customTag", StringComparison.OrdinalIgnoreCase)
             ? styleTagName
             : ResolveFieldRawName(SupportedTag.Style, ResolveFormatName(context.Extension), context.Config);
-        SetRaw(preparedWriteContext, rawName, SupportedTag.Style, styleValues);
+        // Strict no-op, mirroring Genre: an unchanged Style field (same
+        // values, same casing, any order) is not rewritten.
+        if (!GenreWriteAddsNothing(styleValues, storedStyles))
+        {
+            SetRaw(preparedWriteContext, rawName, SupportedTag.Style, styleValues);
+        }
     }
+
+    /// <summary>
+    /// Resolves the Audiomack Mood/Style separation candidate for this write.
+    /// A candidate exists only when Mood is being written with whole labels and
+    /// the configured Style field is allowed to be overwritten by the existing
+    /// field rules. Nothing is removed here: the first save keeps Style intact
+    /// and writes Mood; the labels are removed later only after the saved Mood
+    /// tag is confirmed on disk (see CompleteAudiomackMoodStyleMove).
+    /// </summary>
+    private static AudiomackMoodStyleMove? ResolveAudiomackMoodStyleMove(TagWriteExecutionContext context)
+    {
+        if (!string.Equals(context.PlatformId, "audiomack", StringComparison.OrdinalIgnoreCase)
+            || !context.EnabledTags.Contains(StyleTag)
+            || !context.EnabledTags.Contains(MoodTag)
+            || string.IsNullOrWhiteSpace(context.SourceTrack.Mood)
+            || !ShouldOverwriteTag(context.Config, SupportedTag.Style))
+        {
+            return null;
+        }
+
+        // Explicit handling routing wins: only options that keep Mood in the
+        // Mood field and never copy other lists into Style may separate a
+        // leaked mood label from Style. A routing that deliberately places
+        // labels in Style (or drops Style entirely) is left exactly as chosen.
+        var option = (context.Config.StylesOptions ?? string.Empty).ToLowerInvariant();
+        if (option is not ("default" or "onlystyles" or "customtag" or "onlymoods" or "moodcustomtag"))
+        {
+            return null;
+        }
+
+        var labels = context.SourceTrack.MoodValues
+            .Select(value => value?.Trim() ?? string.Empty)
+            .Where(value => value.Length > 0)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        return labels.Count == 0
+            ? null
+            : new AudiomackMoodStyleMove(labels);
+    }
+
+    /// <summary>
+    /// Second step of the Audiomack Mood/Style separation. The first save has
+    /// already persisted Mood while preserving Style. The file is reopened and
+    /// Mood must read back with the expected value; only then are the matching
+    /// whole labels removed from Style in a separate save. If Mood is not
+    /// confirmed (disabled earlier, a different value retained, or read-back
+    /// failed), Style is left exactly as it is. A failure of the Style save
+    /// propagates to the caller's existing write-failure reporting.
+    /// </summary>
+    private void CompleteAudiomackMoodStyleMove(TagWriteExecutionContext context)
+    {
+        var move = context.PendingMoodStyleMove;
+        if (move is null)
+        {
+            return;
+        }
+
+        context.PendingMoodStyleMove = null;
+        if (!ShouldOverwriteTag(context.Config, SupportedTag.Style))
+        {
+            return;
+        }
+
+        var format = ResolveFormatName(context.Extension);
+        var moodRawName = ResolveFieldRawName(SupportedTag.Mood, format, context.Config);
+        // Confirmation is per whole label against the actual saved Mood
+        // destination (including a custom Mood field), so a merged Mood field
+        // confirms exactly the labels it contains — and an unconfirmed label
+        // (retained different value, ambiguous legacy text, failed read-back)
+        // never authorizes removal from Style.
+        var confirmedLabels = ReadConfirmedMoodLabels(
+            context.FilePath, context.Extension, moodRawName, context.Separator, move.MoodLabels);
+        if (confirmedLabels.Count == 0)
+        {
+            _logger.LogWarning(
+                "AutoTag mood write could not be confirmed for {File}; leaving Style and Mood as saved.",
+                SanitizeLogValue(context.FilePath));
+            return;
+        }
+
+        var styleTagName = ResolveStylesTagName(context.Config, context.Extension);
+        var styleRawName = context.Config.StylesOptions.Equals("customTag", StringComparison.OrdinalIgnoreCase)
+            ? styleTagName
+            : ResolveFieldRawName(SupportedTag.Style, format, context.Config);
+        using var file = TagLib.File.Create(context.FilePath);
+        var storedStyles = NormalizeStyleValues(
+            ReadStoredStyleTokens(file, context.Extension, styleTagName, context.GenreIsAtomic),
+            context.Separator,
+            context.GenreAliasMap,
+            context.GenreBlockList,
+            context.SplitCompositeGenres,
+            context.GenreIsAtomic, context.GenreSpellingConventions);
+        var remainingStyles = RemoveConfirmedMoodLabels(storedStyles, confirmedLabels);
+        if (remainingStyles.Count == storedStyles.Count)
+        {
+            return;
+        }
+
+        var cleanupContext = new TagWriteContext(
+            file,
+            context.Extension,
+            context.Config,
+            context.Separator,
+            context.PlatformId,
+            context.EffectiveTagSettings.UseNullSeparator,
+            context.GenreAliasMap,
+            context.GenreBlockList,
+            context.SplitCompositeGenres,
+            context.AttemptedTags,
+            context.GenreIsAtomic,
+            context.GenreSpellingConventions);
+        if (remainingStyles.Count == 0)
+        {
+            RemoveRawTagValues(cleanupContext, styleRawName);
+        }
+        else
+        {
+            WriteRawTagValues(cleanupContext, styleRawName, remainingStyles);
+        }
+
+        file.Save();
+    }
+
+    /// <summary>Reads the saved Mood field back and returns the candidate
+    /// labels confirmed as whole labels. Any read failure confirms nothing,
+    /// so Style is left untouched.</summary>
+    internal static HashSet<string> ReadConfirmedMoodLabels(
+        string filePath, string extension, string moodRawName, string? separator,
+        HashSet<string> candidateLabels)
+    {
+        try
+        {
+            using var saved = TagLib.File.Create(filePath);
+            var stored = ReadStoredMoodLabels(saved, extension, moodRawName, separator, candidateLabels);
+            return candidateLabels
+                .Where(label => stored.Contains(label, StringComparer.OrdinalIgnoreCase))
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException
+            && (DeezSpoTag.Core.Diagnostics.ExpectedExceptionPolicy.IsRecoverable(ex)
+                || ex is TagLib.CorruptFileException or TagLib.UnsupportedFormatException))
+        {
+            return new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        }
+    }
+
+    private static List<string> RemoveConfirmedMoodLabels(
+        List<string> values,
+        HashSet<string> moodLabels)
+        => values
+            .Where(value => !moodLabels.Contains(value.Trim()))
+            .ToList();
 
     private static IEnumerable<string> ReadStoredStyleTokens(
         TagLib.File file, string extension, string styleTagName, Func<string, bool> isAtomic)
@@ -1426,12 +1634,22 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
                 : CapitalizeGenre(value);
         }), blockList);
 
-    private static (List<string> Genres, List<string> Styles) ApplyStylesOptions(
+    /// <summary>
+    /// The handling routing transform, computed once from the provider lists.
+    /// Default keeps Genre, Style and Mood in their own fields. The original
+    /// eight Genre/Style options behave exactly as before (Mood untouched);
+    /// the Mood options mirror the same patterns. Routing only transforms the
+    /// incoming lists — each destination's selection, overwrite and merge
+    /// settings still decide what is actually saved, and a cleared list means
+    /// "write nothing", never "clear the stored field".
+    /// </summary>
+    private static (List<string> Genres, List<string> Styles, List<string> Moods) ApplyHandlingOptions(
         List<string> genres,
         List<string> styles,
+        List<string> moods,
         string stylesOption)
     {
-        switch (stylesOption.ToLowerInvariant())
+        switch ((stylesOption ?? string.Empty).ToLowerInvariant())
         {
             case "onlygenres":
                 styles = new List<string>();
@@ -1453,9 +1671,33 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
             case "genrestostyle":
                 styles = genres.ToList();
                 break;
+            case "onlymoods":
+                genres = new List<string>();
+                styles = new List<string>();
+                break;
+            case "mergemoodtogenres":
+                var moodGenreSet = new HashSet<string>(genres, StringComparer.OrdinalIgnoreCase);
+                genres.AddRange(moods.Where(moodGenreSet.Add));
+                break;
+            case "mergemoodtostyles":
+                var moodStyleSet = new HashSet<string>(styles, StringComparer.OrdinalIgnoreCase);
+                styles.AddRange(moods.Where(moodStyleSet.Add));
+                break;
+            case "moodtogenre":
+                genres = moods.ToList();
+                break;
+            case "moodtostyle":
+                styles = moods.ToList();
+                break;
+            case "genretomood":
+                moods = genres.ToList();
+                break;
+            case "styletomood":
+                moods = styles.ToList();
+                break;
         }
 
-        return (genres, styles);
+        return (genres, styles, moods);
     }
 
     private static void ApplyReleaseAndMetadataTagWrites(
@@ -1576,53 +1818,13 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
         Func<string, bool> isAtomic)
     {
         var writes = new List<CustomTagWrite>();
-        var styleTagName = ResolveStylesTagName(config, extension);
         var format = ResolveFormatName(extension);
 
-        if (track.Styles.Count > 0)
-        {
-            var separator = ResolveSeparatorForFormat(config, extension);
-            var styleValues = NormalizeStyleValues(
-                track.Styles,
-                separator,
-                genreAliasMap,
-                genreBlockList,
-                splitCompositeGenres,
-                isAtomic);
-            var incomingStyles = config.MergeGenres && config.CapitalizeGenres
-                ? styleValues.ToHashSet(StringComparer.OrdinalIgnoreCase) : null;
-            if (config.MergeGenres)
-            {
-                var existing = NormalizeStyleValues(
-                    ReadStoredStyleTokens(file, extension, styleTagName, isAtomic),
-                    separator,
-                    genreAliasMap,
-                    genreBlockList,
-                    splitCompositeGenres,
-                    isAtomic);
-                var existingStyleSet = new HashSet<string>(existing, StringComparer.OrdinalIgnoreCase);
-                existing.AddRange(styleValues.Where(existingStyleSet.Add));
-                styleValues = existing;
-            }
-
-            if (config.CapitalizeGenres)
-            {
-                styleValues = CapitalizeWithExplicitSpellings(styleValues, genreAliasMap, genreBlockList, incomingStyles);
-            }
-
-            var styleRaw = config.StylesOptions.Equals("customTag", StringComparison.OrdinalIgnoreCase)
-                ? styleTagName
-                : ResolveFieldRawName(SupportedTag.Style, format, config);
-
-            writes.Add(new CustomTagWrite(StyleTag, SupportedTag.Style, styleRaw, styleValues));
-        }
-
-        AddSingleValueCustomTagWrite(
-            writes,
-            "mood",
-            SupportedTag.Mood,
-            ResolveFieldRawName(SupportedTag.Mood, format, config),
-            track.Mood);
+        // Style and Mood are owned solely by the main provider writer (which
+        // applies handling routing, per-field merge settings and, for
+        // Audiomack, the confirmed Mood/Style separation). This pass must
+        // never recompute or rewrite them, or it would undo that one
+        // authoritative result. Every other custom tag below is unchanged.
         AddSingleValueCustomTagWrite(
             writes,
             "key",

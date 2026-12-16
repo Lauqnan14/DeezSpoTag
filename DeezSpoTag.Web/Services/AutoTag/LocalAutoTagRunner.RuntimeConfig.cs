@@ -246,6 +246,8 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
             },
             Overwrite = raw.Overwrite,
             MergeGenres = raw.MergeGenres,
+            MergeStyles = raw.MergeStyles ?? raw.MergeGenres,
+            MergeMoods = raw.MergeMoods ?? false,
             Camelot = raw.Camelot,
             ShortTitle = raw.ShortTitle,
             Strictness = raw.Strictness,
@@ -272,6 +274,14 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
                     Id3 = raw.StylesCustomTag.Id3,
                     Vorbis = raw.StylesCustomTag.Vorbis,
                     Mp4 = raw.StylesCustomTag.Mp4
+                },
+            MoodCustomTag = raw.MoodCustomTag == null
+                ? null
+                : new AutoTagMoodCustomTag
+                {
+                    Id3 = raw.MoodCustomTag.Id3,
+                    Vorbis = raw.MoodCustomTag.Vorbis,
+                    Mp4 = raw.MoodCustomTag.Mp4
                 },
             Id3CommLang = raw.Id3CommLang,
             CapitalizeGenres = raw.CapitalizeGenres,

@@ -2154,7 +2154,7 @@
 
                     <div class="download-section">
                         <div class="download-section-title">Formatting</div>
-                        <div class="download-grid download-grid-2">
+                        <div class="download-grid download-grid-2 technical-checkbox-grid">
                             <div class="form-group">
                                 <label for="dateFormat">Date Format</label>
                                 <select id="dateFormat">
@@ -2172,12 +2172,20 @@
                                     <option value="2">Move to title</option>
                                 </select>
                             </div>
+                            <div class="checkbox-group" style="align-self: end;">
+                                <input type="checkbox" id="autotag-camelot" />
+                                <label for="autotag-camelot">Use Camelot key notation</label>
+                            </div>
+                            <div class="form-group">
+                                <label for="autotag-title-regex">Title cleanup regex</label>
+                                <input type="text" id="autotag-title-regex" placeholder="e.g. \s*\(.*?\)\s*$" />
+                            </div>
                         </div>
                     </div>
 
                     <div class="download-section">
                         <div class="download-section-title">Options</div>
-                        <div class="download-grid download-grid-3 technical-checkbox-grid">
+                        <div class="download-grid download-grid-2 technical-checkbox-grid">
                             <div class="checkbox-group">
                                 <input type="checkbox" id="removeAlbumVersion" />
                                 <label for="removeAlbumVersion">Remove Album Version</label>
@@ -2204,14 +2212,6 @@
                         </div>
                         <p class="helper mb-0 mt-3">Runtime routing and formatting only. Genre taxonomy and spelling rules are managed in Genre Intelligence.</p>
                     </div>
-
-                    <div class="download-section">
-                        <div class="download-section-title">Cleanup</div>
-                        <div class="form-group">
-                            <label for="autotag-title-regex">Title cleanup regex</label>
-                            <input type="text" id="autotag-title-regex" placeholder="e.g. \s*\(.*?\)\s*$" />
-                        </div>
-                    </div>
                 </div>
             </div>
 
@@ -2228,16 +2228,29 @@
                         <div class="form-group">
                             <label for="autotag-styles-options">Style/Genre handling</label>
                             <select id="autotag-styles-options">
-                                <option value="default">Default (all)</option>
-                                <option value="onlyGenres">Only genres</option>
-                                <option value="onlyStyles">Only styles</option>
-                                <option value="mergeToGenres">Merge to Genre</option>
-                                <option value="mergeToStyles">Merge to Style</option>
-                                <option value="stylesToGenre">Write Style to Genre</option>
-                                <option value="genresToStyle">Write Genre to Style</option>
-                                <option value="customTag">Write Style to Custom tag</option>
+                                <optgroup label="Genre / Style">
+                                    <option value="default">Default (all)</option>
+                                    <option value="onlyGenres">Only genres</option>
+                                    <option value="onlyStyles">Only styles</option>
+                                    <option value="mergeToGenres">Merge to Genre</option>
+                                    <option value="mergeToStyles">Merge to Style</option>
+                                    <option value="stylesToGenre">Write Style to Genre</option>
+                                    <option value="genresToStyle">Write Genre to Style</option>
+                                    <option value="customTag">Write Style to Custom tag</option>
+                                </optgroup>
+                                <optgroup label="Mood">
+                                    <option value="onlyMoods">Only moods</option>
+                                    <option value="mergeMoodToGenres">Merge Mood to Genre</option>
+                                    <option value="mergeMoodToStyles">Merge Mood to Style</option>
+                                    <option value="moodToGenre">Write Mood to Genre</option>
+                                    <option value="moodToStyle">Write Mood to Style</option>
+                                    <option value="genreToMood">Write Genre to Mood</option>
+                                    <option value="styleToMood">Write Style to Mood</option>
+                                    <option value="moodCustomTag">Write Mood to Custom tag</option>
+                                </optgroup>
                             </select>
                         </div>
+                        <p class="helper mb-0 mt-3">Default (all): Genre in Genre, Style in Style, Mood in Mood — each still subject to Tag Overwrite Settings and the Merge settings below.</p>
 
                         <div class="form-group" id="autotag-styles-custom-group" style="display: none;">
                             <div class="form-label">Custom tag (style)</div>
@@ -2247,25 +2260,35 @@
                                 <input type="text" id="autotag-styles-mp4" placeholder="MP4" />
                             </div>
                         </div>
+
+                        <div class="form-group" id="autotag-mood-custom-group" style="display: none;">
+                            <div class="form-label">Custom tag (mood)</div>
+                            <div class="download-grid download-grid-3">
+                                <input type="text" id="autotag-mood-id3" placeholder="ID3" />
+                                <input type="text" id="autotag-mood-vorbis" placeholder="Vorbis" />
+                                <input type="text" id="autotag-mood-mp4" placeholder="MP4" />
+                            </div>
+                        </div>
                         <p class="helper mb-0 mt-3">Runtime routing and formatting only. Genre taxonomy and spelling rules are managed in Genre Intelligence.</p>
                     </div>
 
                     <div class="download-section">
                         <div class="download-section-title">Options</div>
-                        <div class="download-grid download-grid-2 technical-checkbox-grid">
+                        <div class="download-grid download-grid-3 technical-checkbox-grid">
                             <div class="checkbox-group">
                                 <input type="checkbox" id="autotag-merge-genres" />
-                                <label
-                                    for="autotag-merge-genres"
-                                    title="Merge genres/styles applies only when Genre overwrite is enabled in Tag Overwrite Settings.">
-                                    Merge genres/styles instead of overwrite
-                                </label>
+                                <label for="autotag-merge-genres">Merge genres instead of overwrite</label>
                             </div>
                             <div class="checkbox-group">
-                                <input type="checkbox" id="autotag-camelot" />
-                                <label for="autotag-camelot">Use Camelot key notation</label>
+                                <input type="checkbox" id="autotag-merge-styles" />
+                                <label for="autotag-merge-styles">Merge styles instead of overwrite</label>
+                            </div>
+                            <div class="checkbox-group">
+                                <input type="checkbox" id="autotag-merge-moods" />
+                                <label for="autotag-merge-moods">Merge moods instead of overwrite</label>
                             </div>
                         </div>
+                        <p class="helper mb-0 mt-3">Merge applies only when overwrite is enabled for that field in Tag Overwrite Settings.</p>
                     </div>
                 </div>
             </div>

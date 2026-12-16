@@ -240,4 +240,25 @@ public sealed class AudiomackHomeCategoriesGuardrailTest
         Assert.DoesNotContain("audiomack", eligibility, StringComparison.OrdinalIgnoreCase);
         Assert.Contains("normalizedType === 'playlist'", eligibility, StringComparison.Ordinal);
     }
+
+    [Fact]
+    public void Tracklist_HomeTrendingCarriesMarketIntoMonitorEnrolment()
+    {
+        var view = Read("DeezSpoTag.Web", "Views", "Tracklist", "Index.cshtml");
+
+        // The browse-trending payload market (Apple storefront / Audiomack country)
+        // must reach the rendered tracklist so enrolment persists it per provider.
+        var load = Slice(view, "async function loadBrowseTrendingTracklist()", "async function hydrateBrowseTrackMetadata");
+        Assert.Contains("storefront: payload.storefront", load, StringComparison.Ordinal);
+        Assert.Contains("country: payload.country", load, StringComparison.Ordinal);
+
+        var meta = Slice(view, "currentTracklistMeta = {", "const isPlaylistLike");
+        Assert.Contains("data.tracklist?.storefront || data.storefront", meta, StringComparison.Ordinal);
+        Assert.Contains("data.country || data.storefront", meta, StringComparison.Ordinal);
+
+        // An already-monitored Audiomack row enrolled before its market was persisted
+        // gets the country filled in by the same storefront repost Apple uses.
+        var monitor = Slice(view, "async function updateMonitorButtonState()", "\nfunction setIgnoreVisibility");
+        Assert.Contains("currentTracklistMeta.source === 'audiomack'", monitor, StringComparison.Ordinal);
+    }
 }

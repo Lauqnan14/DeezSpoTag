@@ -109,7 +109,13 @@ public partial class AutoTagService
     {
         if (string.IsNullOrWhiteSpace(requestedPlatform))
         {
-            return CloneDiff(stored);
+            var clone = CloneDiff(stored);
+            var completedForClone = (stored.PlatformDiffs ?? new List<AutoTagPlatformDiffSnapshot>())
+                .Where(step => step.After != null)
+                .ToList();
+            var stageStep = completedForClone.LastOrDefault();
+            PopulateDiffRows(clone, stageStep, completedForClone);
+            return clone;
         }
 
         var completed = (stored.PlatformDiffs ?? new List<AutoTagPlatformDiffSnapshot>())
@@ -127,18 +133,29 @@ public partial class AutoTagService
             final.TargetPlatform = "finalization";
             final.BasePlatform = "original";
             final.IsFinalPlatformDiff = final.After is not null;
+            var lastProviderIndex = completed.LastIndexOf(lastProvider);
+            PopulateDiffRows(
+                final,
+                lastProvider,
+                completed.Take(lastProviderIndex + 1).ToList());
             return final;
         }
         if (completed.Count == 0)
         {
-            return CloneDiff(stored);
+            var clone = CloneDiff(stored);
+            PopulateDiffRows(clone, null, completed);
+            clone.StagePlatform = requestedPlatform;
+            return clone;
         }
 
         var targetIndex = completed.FindLastIndex(step =>
             string.Equals(step.Platform, requestedPlatform, StringComparison.OrdinalIgnoreCase));
         if (targetIndex < 0)
         {
-            return CloneDiff(stored);
+            var clone = CloneDiff(stored);
+            PopulateDiffRows(clone, null, completed);
+            clone.StagePlatform = requestedPlatform;
+            return clone;
         }
 
         var target = completed[targetIndex];
@@ -171,6 +188,7 @@ public partial class AutoTagService
                 selected.PlatformDiffs);
         }
 
+        PopulateDiffRows(selected, target, cumulativeSteps);
         return selected;
     }
 
@@ -190,7 +208,11 @@ public partial class AutoTagService
                 : new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase),
             PlatformDiffs = (source.PlatformDiffs ?? new List<AutoTagPlatformDiffSnapshot>())
                 .Select(ClonePlatformDiff)
-                .ToList()
+                .ToList(),
+            Rows = CloneDiffRows(source.Rows),
+            StageRows = CloneDiffRows(source.StageRows),
+            StagePlatform = source.StagePlatform,
+            StageAvailable = source.StageAvailable
         };
     }
 

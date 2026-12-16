@@ -62,11 +62,12 @@ public sealed class GenreIntelligenceAutoTagTest
                 .Invoke(null, [track, config, "test", suffix, file,
                      normalization.AliasMap, normalization.BlockList, false,
                      (Func<string, bool>)IsAtomic])!;
-            var styleWrite = customWrites.Cast<object>().Single(item =>
+            // Style has one authoritative writer (the main provider writer
+            // exercised below); the later custom-tag pass must not recompute
+            // or rewrite it.
+            Assert.DoesNotContain(customWrites.Cast<object>(), item =>
                 (string)item.GetType().GetProperty("TagKey")!.GetValue(item)! == "style");
-            Assert.Equal("PERSONAL_STYLE", styleWrite.GetType().GetProperty("RawTagName")!.GetValue(styleWrite));
-            var values = (List<string>)styleWrite.GetType().GetProperty("Values")!.GetValue(styleWrite)!;
-            Assert.Equal(new[] { "my private style", expectedStyle, "r&b/swing" }, values);
+            var values = new List<string> { "my private style", expectedStyle, "r&b/swing" };
 
             var execution = (LocalAutoTagRunner.TagWriteExecutionContext)Activator.CreateInstance(typeof(LocalAutoTagRunner.TagWriteExecutionContext))!;
             void Set(string name, object value) => execution.GetType().GetProperty(name)!.SetValue(execution, value);
@@ -2948,8 +2949,160 @@ public sealed class GenreIntelligenceAutoTagTest
         var firstNote = view.IndexOf(note, StringComparison.Ordinal);
         var secondNote = view.IndexOf(note, firstNote + note.Length, StringComparison.Ordinal);
         Assert.True(capitalize >= 0 && capitalize < firstNote && firstNote - capitalize < 500);
-        Assert.True(styleHeading >= 0 && styleHeading < secondNote && secondNote - styleHeading < 2500);
+        var overwriteHeading = view.IndexOf("<!-- Tag Overwrite Settings -->", StringComparison.Ordinal);
+        Assert.True(styleHeading >= 0 && styleHeading < secondNote && secondNote < overwriteHeading,
+            "The Style/Genre Handling note must stay inside that card, before Tag Overwrite Settings.");
         Assert.Contains("id=\"autotag-styles-options\"", view, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void CamelotKeyNotationLivesInFormattingNotStyleGenreHandling()
+    {
+        var view = File.ReadAllText(Path.Combine(ResolveRoot(), "DeezSpoTag.Web/Views/AutoTag/Index.cshtml"));
+
+        // One Camelot control, bound by its long-standing id so saved profiles
+        // keep working: it now sits in Text Processing -> Formatting (after
+        // Featured To Title) rather than beside the merge settings.
+        Assert.Equal(1, view.Split(["id=\"autotag-camelot\""], StringSplitOptions.None).Length - 1);
+        var featured = view.IndexOf("id=\"featuredToTitle\"", StringComparison.Ordinal);
+        var camelot = view.IndexOf("id=\"autotag-camelot\"", StringComparison.Ordinal);
+        var styleHeading = view.IndexOf("<!-- Style/Genre Handling -->", StringComparison.Ordinal);
+        Assert.True(featured >= 0 && camelot > featured && camelot < styleHeading,
+            "Camelot key notation must stay in Formatting, before the Style/Genre Handling card.");
+    }
+
+    [Fact]
+    public void MoodHandlingAndMergeControlsExistInTechnicalUi()
+    {
+        var root = ResolveRoot();
+        var view = File.ReadAllText(Path.Combine(root, "DeezSpoTag.Web/Views/AutoTag/Index.cshtml"));
+        var script = File.ReadAllText(Path.Combine(root, "DeezSpoTag.Web/wwwroot/js/autotag.js"));
+
+        // Mood sits beside Genre/Style in the same handling dropdown, following
+        // the same routing patterns, with its own conditional custom-tag group.
+        Assert.Contains("<optgroup label=\"Mood\">", view, StringComparison.Ordinal);
+        Assert.Contains("value=\"onlyMoods\"", view, StringComparison.Ordinal);
+        Assert.Contains("value=\"moodCustomTag\"", view, StringComparison.Ordinal);
+        Assert.Equal(1, view.Split(["id=\"autotag-mood-custom-group\""], StringSplitOptions.None).Length - 1);
+        Assert.Equal(1, view.Split(["id=\"autotag-mood-id3\""], StringSplitOptions.None).Length - 1);
+
+        // Independent merge controls replace the combined genres/styles switch.
+        Assert.Equal(1, view.Split(["id=\"autotag-merge-styles\""], StringSplitOptions.None).Length - 1);
+        Assert.Equal(1, view.Split(["id=\"autotag-merge-moods\""], StringSplitOptions.None).Length - 1);
+        Assert.DoesNotContain("Merge genres/styles instead of overwrite", view, StringComparison.Ordinal);
+        Assert.Contains("getChecked(\"autotag-merge-styles\"", script, StringComparison.Ordinal);
+        Assert.Contains("getChecked(\"autotag-merge-moods\"", script, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void NormalizeConfig_MergeSettingsInheritGenreAndPreserveExplicitValues()
+    {
+        var type = typeof(LocalAutoTagRunner).GetNestedType("AutoTagRunnerConfig", BindingFlags.NonPublic)!;
+        var normalize = typeof(LocalAutoTagRunner).GetMethod("NormalizeConfig", BindingFlags.NonPublic | BindingFlags.Static)!;
+        object Normalized(string json)
+            => normalize.Invoke(null, [JsonSerializer.Deserialize(json, type)])!;
+
+        // A pre-switch profile: Style inherits the saved Genre merge value in
+        // both directions, and Mood merge stays off (today's behaviour).
+        var genreOff = Normalized("{\"MergeGenres\":false}");
+        Assert.False((bool)type.GetProperty("MergeGenres")!.GetValue(genreOff)!);
+        Assert.False((bool)type.GetProperty("MergeStyles")!.GetValue(genreOff)!);
+        Assert.False((bool)type.GetProperty("MergeMoods")!.GetValue(genreOff)!);
+
+        var genreOn = Normalized("{\"MergeGenres\":true}");
+        Assert.True((bool)type.GetProperty("MergeStyles")!.GetValue(genreOn)!);
+        Assert.False((bool)type.GetProperty("MergeMoods")!.GetValue(genreOn)!);
+
+        // Explicit values always win, including explicit false.
+        var explicitValues = Normalized(
+            "{\"MergeGenres\":true,\"MergeStyles\":false,\"MergeMoods\":true," +
+            "\"MoodCustomTag\":{\"Id3\":\"MY_MOOD\",\"Vorbis\":\"MY_MOOD\",\"Mp4\":\"MY_MOOD\"}}");
+        Assert.False((bool)type.GetProperty("MergeStyles")!.GetValue(explicitValues)!);
+        Assert.True((bool)type.GetProperty("MergeMoods")!.GetValue(explicitValues)!);
+        var moodCustom = type.GetProperty("MoodCustomTag")!.GetValue(explicitValues)!;
+        Assert.Equal("MY_MOOD", (string?)moodCustom.GetType().GetProperty("Id3")!.GetValue(moodCustom));
+        Assert.Equal("MY_MOOD", (string?)moodCustom.GetType().GetProperty("Vorbis")!.GetValue(moodCustom));
+        Assert.Equal("MY_MOOD", (string?)moodCustom.GetType().GetProperty("Mp4")!.GetValue(moodCustom));
+
+        var explicitStyleOn = Normalized("{\"MergeGenres\":false,\"MergeStyles\":true,\"MergeMoods\":false}");
+        Assert.True((bool)type.GetProperty("MergeStyles")!.GetValue(explicitStyleOn)!);
+        Assert.False((bool)type.GetProperty("MergeMoods")!.GetValue(explicitStyleOn)!);
+
+        // Nothing saved at all: Genre keeps its long-standing true default.
+        var empty = Normalized("{}");
+        Assert.True((bool)type.GetProperty("MergeGenres")!.GetValue(empty)!);
+        Assert.True((bool)type.GetProperty("MergeStyles")!.GetValue(empty)!);
+        Assert.False((bool)type.GetProperty("MergeMoods")!.GetValue(empty)!);
+        Assert.Null(type.GetProperty("MoodCustomTag")!.GetValue(empty));
+    }
+
+    [Fact]
+    public void StageAllowedKeys_RetainIndependentMergeSettingsAndMoodCustomTag()
+    {
+        var serviceType = typeof(AutoTagService);
+        var build = serviceType.GetMethod("BuildStageAllowedKeys", BindingFlags.NonPublic | BindingFlags.Static)!;
+        var keys = (HashSet<string>)build.Invoke(null, [false, false, false, false])!;
+        Assert.Contains("mergeGenres", keys);
+        Assert.Contains("mergeStyles", keys);
+        Assert.Contains("mergeMoods", keys);
+        Assert.Contains("moodCustomTag", keys);
+        Assert.Contains("stylesCustomTag", keys);
+        Assert.Contains("stylesOptions", keys);
+    }
+
+    [Fact]
+    public void ProfileLoad_ResolvesStyleMergeInheritanceFromTheSavedProfile()
+    {
+        // Exercises the actual resolver applyProfileConfig now calls, with the
+        // saved profile as the inheritance source (not the cloned defaults).
+        var script = """
+            const fs = require('fs'), vm = require('vm'), assert = require('assert');
+            const source = fs.readFileSync(process.argv[1], 'utf8');
+            const match = source.match(/function resolveProfileMergeDefaults\(merged, savedConfig\) \{[\s\S]*?\n    \}/);
+            assert(match, 'resolveProfileMergeDefaults was not found');
+            const sandbox = {console};
+            vm.runInNewContext(match[0], sandbox);
+            const resolve = sandbox.resolveProfileMergeDefaults || this.resolveProfileMergeDefaults;
+            function loadedDefaults() { return {mergeGenres: true, mergeStyles: true, mergeMoods: false}; }
+
+            // Old profile, Genre merge off, no Style key: Style must stay off.
+            let merged = loadedDefaults();
+            Object.assign(merged, {mergeGenres: false});
+            resolve(merged, {mergeGenres: false});
+            assert.equal(merged.mergeStyles, false);
+            assert.equal(merged.mergeMoods, false);
+
+            // Old profile, Genre merge on: Style inherits on.
+            merged = loadedDefaults();
+            Object.assign(merged, {mergeGenres: true});
+            resolve(merged, {mergeGenres: true});
+            assert.equal(merged.mergeStyles, true);
+
+            // Explicit independent values survive untouched.
+            merged = loadedDefaults();
+            Object.assign(merged, {mergeGenres: false, mergeStyles: true, mergeMoods: true});
+            resolve(merged, {mergeGenres: false, mergeStyles: true, mergeMoods: true});
+            assert.equal(merged.mergeStyles, true);
+            assert.equal(merged.mergeMoods, true);
+
+            merged = loadedDefaults();
+            Object.assign(merged, {mergeGenres: true, mergeStyles: false, mergeMoods: false});
+            resolve(merged, {mergeGenres: true, mergeStyles: false, mergeMoods: false});
+            assert.equal(merged.mergeStyles, false);
+            assert.equal(merged.mergeMoods, false);
+
+            // No saved config at all: defaults win.
+            merged = loadedDefaults();
+            resolve(merged, {});
+            assert.equal(merged.mergeStyles, true);
+            assert.equal(merged.mergeMoods, false);
+            """;
+        var start = new ProcessStartInfo("node") { RedirectStandardError = true, RedirectStandardOutput = true };
+        start.ArgumentList.Add("-e"); start.ArgumentList.Add(script);
+        start.ArgumentList.Add(Path.Combine(ResolveRoot(), "DeezSpoTag.Web/wwwroot/js/autotag.js"));
+        using var process = Process.Start(start)!;
+        var error = process.StandardError.ReadToEnd(); process.WaitForExit();
+        Assert.True(process.ExitCode == 0, error);
     }
 
     [Fact]

@@ -337,11 +337,6 @@ public partial class AutoTagService
             return new ResumeJobOutcome(false, $"Job is '{status}' and cannot be resumed. Only paused, interrupted, or failed jobs can resume.", null);
         }
 
-        if (job.ResumeCheckpoint == null)
-        {
-            return new ResumeJobOutcome(false, "Job has no resume checkpoint; start a new run over the same scope instead.", null);
-        }
-
         if (string.IsNullOrWhiteSpace(job.RootPath))
         {
             return new ResumeJobOutcome(false, "Job root path is missing; resume is not possible.", null);
@@ -369,7 +364,9 @@ public partial class AutoTagService
 
         if (string.IsNullOrWhiteSpace(configJson))
         {
-            return new ResumeJobOutcome(false, "No stored config is available for this run; start a new run over the same scope instead.", null);
+            return new ResumeJobOutcome(false, job.ResumeCheckpoint == null
+                ? "Job has no resume checkpoint or stored config; start a new run over the same scope instead."
+                : "No stored config is available for this run; start a new run over the same scope instead.", null);
         }
 
         if (HasRunningJobs())
@@ -377,17 +374,39 @@ public partial class AutoTagService
             return new ResumeJobOutcome(false, "Another AutoTag job is running; resume is unavailable until it settles.", null);
         }
 
-        var resumed = await StartJob(
-            job.RootPath!,
-            configJson,
-            new StartJobOptions(
+        // Checkpoint-less admitted jobs (for example a durable Review return that
+        // stopped before its first stage) restart under their own id from the
+        // stored config; checkpointed jobs keep the successor-job resume path
+        // seeded explicitly from the named source job.
+        StartJobOptions resumeOptions;
+        if (job.ResumeCheckpoint == null)
+        {
+            resumeOptions = new StartJobOptions(
                 Trigger: AutoTagLiterals.RecoveryTrigger,
                 ProfileId: job.ProfileId,
                 ProfileName: job.ProfileName,
                 RunIntent: job.RunIntent,
                 EnhancementFeature: job.EnhancementFeature,
                 SelectedEnhancementFeatures: job.SelectedEnhancementFeatures,
-                ResumeFromJobId: job.Id));
+                DestinationFolderId: job.DestinationFolderId,
+                ManualReleasePreference: job.ManualReleasePreference,
+                JobId: job.Id);
+        }
+        else
+        {
+            resumeOptions = new StartJobOptions(
+                Trigger: AutoTagLiterals.RecoveryTrigger,
+                ProfileId: job.ProfileId,
+                ProfileName: job.ProfileName,
+                RunIntent: job.RunIntent,
+                EnhancementFeature: job.EnhancementFeature,
+                SelectedEnhancementFeatures: job.SelectedEnhancementFeatures,
+                DestinationFolderId: job.DestinationFolderId,
+                ManualReleasePreference: job.ManualReleasePreference,
+                ResumeFromJobId: job.Id);
+        }
+
+        var resumed = await StartJob(job.RootPath!, configJson, resumeOptions);
         if (resumed == null)
         {
             return new ResumeJobOutcome(false, "Resume was blocked (downloads are active or another run holds the scope).", null);
@@ -418,7 +437,7 @@ public partial class AutoTagService
         {
             job.Status = AutoTagLiterals.ResumedStatus;
             job.Error = $"Resumed by successor job {resumed.Id}.";
-            AppendLog(job, $"resume: successor job {resumed.Id} started from checkpoint {job.ResumeCheckpoint.StageName}.");
+            AppendLog(job, $"resume: successor job {resumed.Id} started from checkpoint {job.ResumeCheckpoint?.StageName ?? "initial"}.");
             AppendActivityLog(job.Id, $"autotag resumed by successor job {resumed.Id}");
             SaveJob(job);
         }
@@ -667,7 +686,8 @@ public partial class AutoTagService
 
     private async Task TryAutoResumeRecoveredJobAsync(AutoTagJob job, CancellationToken cancellationToken)
     {
-        if (job.ResumeCheckpoint == null)
+        var hasCheckpoint = job.ResumeCheckpoint != null;
+        if (!hasCheckpoint && string.IsNullOrWhiteSpace(job.ResumeConfigJson))
         {
             AppendLog(job, "stuck watchdog: auto-resume skipped because no resume checkpoint is available.");
             return;
@@ -679,23 +699,29 @@ public partial class AutoTagService
             return;
         }
 
-        var runtimeConfigPath = TryFindRuntimeConfigPath(job.Id, "base");
-        if (string.IsNullOrWhiteSpace(runtimeConfigPath) || !File.Exists(runtimeConfigPath))
-        {
-            AppendLog(job, "stuck watchdog: auto-resume skipped because the runtime config was not found.");
-            return;
-        }
-
         try
         {
-            var configJson = await File.ReadAllTextAsync(runtimeConfigPath, cancellationToken);
+            string? configJson = null;
+            var runtimeConfigPath = TryFindRuntimeConfigPath(job.Id, "base");
+            if (!string.IsNullOrWhiteSpace(runtimeConfigPath) && File.Exists(runtimeConfigPath))
+            {
+                configJson = await File.ReadAllTextAsync(runtimeConfigPath, cancellationToken);
+            }
+
+            if (string.IsNullOrWhiteSpace(configJson) && !string.IsNullOrWhiteSpace(job.ResumeConfigJson))
+            {
+                configJson = job.ResumeConfigJson;
+            }
+
             if (string.IsNullOrWhiteSpace(configJson))
             {
-                AppendLog(job, "stuck watchdog: auto-resume skipped because the runtime config is empty.");
+                AppendLog(job, "stuck watchdog: auto-resume skipped because no stored config is available for this run.");
                 return;
             }
 
-            AppendLog(job, "stuck watchdog: auto-resume starting from preserved checkpoint.");
+            AppendLog(job, hasCheckpoint
+                ? "stuck watchdog: auto-resume starting from preserved checkpoint."
+                : "stuck watchdog: auto-resume restarting the durably admitted job from its stored config.");
             var resumed = await StartJob(
                 job.RootPath!,
                 configJson,
@@ -703,7 +729,8 @@ public partial class AutoTagService
                     Trigger: job.Trigger,
                     ProfileId: job.ProfileId,
                     ProfileName: job.ProfileName,
-                    RunIntent: job.RunIntent));
+                    RunIntent: job.RunIntent,
+                    JobId: hasCheckpoint ? null : job.Id));
             if (resumed == null)
             {
                 AppendLog(job, "stuck watchdog: auto-resume skipped because downloads are active.");

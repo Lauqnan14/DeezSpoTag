@@ -645,6 +645,9 @@ public sealed class AudiomackMatcher
             Genres = genres.ToList(),
             Styles = styles.ToList(),
             Mood = moods.Count == 0 ? null : string.Join(", ", moods),
+            // Keep the provider's own mood labels for exact whole-label matching
+            // elsewhere; the joined Mood string must not be re-split for that.
+            MoodValues = moods,
             Label = string.IsNullOrWhiteSpace(song.Label) ? null : song.Label.Trim(),
             Isrc = string.IsNullOrWhiteSpace(song.Isrc) ? null : song.Isrc.Trim(),
             Barcode = string.IsNullOrWhiteSpace(song.Upc) ? null : song.Upc.Trim(),

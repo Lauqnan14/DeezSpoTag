@@ -2340,47 +2340,32 @@
         return rows;
     }
 
-    function buildDiffContent(diff) {
-        const container = document.createElement("div");
-        container.className = "autotag-diff-panel";
+    function getServerDiffRows(diff) {
+        if (Array.isArray(diff?.rows)) {
+            return diff.rows;
+        }
+        return buildDiffRows(diff?.before, diff?.after, diff);
+    }
 
-        if (diff?.path) {
-            const pathEl = document.createElement("div");
-            pathEl.className = "autotag-diff-path";
-            pathEl.textContent = diff.path;
-            container.appendChild(pathEl);
-        }
+    function formatDiffCell(value, detail) {
+        const text = value ?? "--";
+        return detail ? `${text} (${detail})` : text;
+    }
 
-        if (diff?.targetPlatform) {
-            const summaryEl = document.createElement("div");
-            summaryEl.className = "autotag-diff-empty";
-            summaryEl.textContent = diff?.isFinalPlatformDiff
-                ? `Final cumulative comparison: ${diff?.basePlatform || "original"} -> ${diff.targetPlatform}.`
-                : `Cumulative comparison: ${diff?.basePlatform || "original"} -> ${diff.targetPlatform}.`;
-            container.appendChild(summaryEl);
-        }
-
-        const notes = [];
-        if (!diff?.before) {
-            notes.push("Before snapshot not captured.");
-        }
-        if (!diff?.after) {
-            notes.push("After snapshot not captured.");
-        }
-        if (notes.length) {
-            const noteEl = document.createElement("div");
-            noteEl.className = "autotag-diff-empty";
-            noteEl.textContent = notes.join(" ");
-            container.appendChild(noteEl);
+    function appendDiffSection(container, heading, rows, emptyText) {
+        if (heading) {
+            const headingEl = document.createElement("div");
+            headingEl.className = "autotag-diff-section-title";
+            headingEl.textContent = heading;
+            container.appendChild(headingEl);
         }
 
-        const rows = buildDiffRows(diff?.before, diff?.after, diff);
         if (!rows.length) {
             const empty = document.createElement("div");
             empty.className = "autotag-diff-empty";
-            empty.textContent = "No tag changes captured for this track.";
+            empty.textContent = emptyText;
             container.appendChild(empty);
-            return container;
+            return;
         }
 
         const showRetainedColumn = rows.some((row) => !!row.retainedSource);
@@ -2404,8 +2389,8 @@
             const tdBefore = document.createElement("td");
             const tdAfter = document.createElement("td");
             tdLabel.textContent = row.label;
-            tdBefore.textContent = row.before;
-            tdAfter.textContent = row.after;
+            tdBefore.textContent = formatDiffCell(row.before, row.beforeDetail);
+            tdAfter.textContent = formatDiffCell(row.after, row.afterDetail);
             tr.appendChild(tdLabel);
             tr.appendChild(tdBefore);
             tr.appendChild(tdAfter);
@@ -2422,6 +2407,68 @@
         tableWrap.appendChild(table);
         container.appendChild(tableWrap);
         enableDiffColumnResizing(table);
+    }
+
+    function buildDiffContent(diff) {
+        const container = document.createElement("div");
+        container.className = "autotag-diff-panel";
+
+        if (diff?.path) {
+            const pathEl = document.createElement("div");
+            pathEl.className = "autotag-diff-path";
+            pathEl.textContent = diff.path;
+            container.appendChild(pathEl);
+        }
+
+        if (diff?.targetPlatform) {
+            const summaryEl = document.createElement("div");
+            summaryEl.className = "autotag-diff-empty";
+            summaryEl.textContent = diff?.isFinalPlatformDiff
+                ? `Final cumulative comparison: ${diff?.basePlatform || "original"} -> ${diff.targetPlatform}.`
+                : `Cumulative comparison: ${diff?.basePlatform || "original"} -> ${diff.targetPlatform}.`;
+            container.appendChild(summaryEl);
+        }
+
+        const notes = [];
+        const hasBefore = !!diff?.before;
+        const hasAfter = !!diff?.after;
+        if (!hasBefore) {
+            notes.push("Before snapshot not captured.");
+        }
+        if (!hasAfter) {
+            notes.push("After snapshot not captured.");
+        }
+        if (notes.length) {
+            const noteEl = document.createElement("div");
+            noteEl.className = "autotag-diff-empty";
+            noteEl.textContent = notes.join(" ");
+            container.appendChild(noteEl);
+        }
+
+        if (!hasBefore || !hasAfter) {
+            // A comparison needs both snapshots; a lone snapshot is never
+            // rendered as additions or removals.
+            appendDiffSection(
+                container,
+                null,
+                [],
+                "Comparison unavailable: both before and after snapshots are required.");
+        } else {
+            appendDiffSection(
+                container,
+                null,
+                getServerDiffRows(diff),
+                "No tag changes captured for this track.");
+        }
+
+        if (diff?.stagePlatform || diff?.stageAvailable) {
+            const stageRows = Array.isArray(diff.stageRows) ? diff.stageRows : [];
+            appendDiffSection(
+                container,
+                `This step: ${diff.stagePlatform || diff.targetPlatform || "previous"}`,
+                diff.stageAvailable ? stageRows : [],
+                diff.stageAvailable ? "No changes in this step." : "This step snapshot unavailable.");
+        }
 
         return container;
     }
