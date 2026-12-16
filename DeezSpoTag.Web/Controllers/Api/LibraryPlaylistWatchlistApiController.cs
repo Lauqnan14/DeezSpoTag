@@ -89,6 +89,12 @@ public partial class WatchlistApiController : ControllerBase
 {
     private const string GlobalRoutingTemplateSource = "global";
     private const string GlobalRoutingTemplateSourceId = "__playlist_routing_rules_template__";
+
+    /// <summary>The Tracklist page's shared home-trending sentinel, resolved per provider at check time.</summary>
+    private const string HomeTrendingSourceId = "home-trending-songs";
+
+    private static bool IsHomeTrendingSourceId(string? sourceId)
+        => string.Equals(sourceId?.Trim(), HomeTrendingSourceId, StringComparison.OrdinalIgnoreCase);
     private const string PlaylistWatchType = "playlist";
     private const string PlaylistWatchlistEntryNotFoundMessage = "Playlist watchlist entry not found.";
     private readonly LibraryRepository _repository;
@@ -799,22 +805,38 @@ public partial class WatchlistApiController : ControllerBase
                 return BadRequest("Apple playlist storefront is required.");
             }
 
-            if (string.IsNullOrWhiteSpace(sourceUrl))
+            if (IsHomeTrendingSourceId(normalizedSourceId))
+            {
+                // Virtual trending feed: there is no underlying Apple playlist URL to persist.
+                sourceUrl = null;
+            }
+            else if (string.IsNullOrWhiteSpace(sourceUrl))
             {
                 sourceUrl = $"https://music.apple.com/{sourceStorefront}/playlist/{Uri.EscapeDataString(normalizedSourceId)}";
             }
         }
         else if (normalizedSource == "ytmusic")
         {
-            try
+            if (IsHomeTrendingSourceId(normalizedSourceId))
             {
-                normalizedSourceId = DeezSpoTag.Integrations.YouTube.YouTubeMusicSearchClient.NormalizeCollectionId(normalizedSourceId, "playlist");
-                var expectedUrl = "https://music.youtube.com/playlist?list=" + normalizedSourceId[2..];
-                if (sourceUrl is not null && sourceUrl != expectedUrl) return BadRequest("YouTube Music playlist URL does not match its ID.");
-                sourceUrl = expectedUrl;
+                // Virtual trending feed: the watchlist adapter resolves the market's
+                // Trending 20 playlist at check time, so persist the sentinel as-is
+                // instead of forcing it through collection-id normalization.
+                sourceUrl = null;
                 sourceStorefront = null;
             }
-            catch (ArgumentException ex) { return BadRequest(ex.Message); }
+            else
+            {
+                try
+                {
+                    normalizedSourceId = DeezSpoTag.Integrations.YouTube.YouTubeMusicSearchClient.NormalizeCollectionId(normalizedSourceId, "playlist");
+                    var expectedUrl = "https://music.youtube.com/playlist?list=" + normalizedSourceId[2..];
+                    if (sourceUrl is not null && sourceUrl != expectedUrl) return BadRequest("YouTube Music playlist URL does not match its ID.");
+                    sourceUrl = expectedUrl;
+                    sourceStorefront = null;
+                }
+                catch (ArgumentException ex) { return BadRequest(ex.Message); }
+            }
         }
         else if (string.Equals(normalizedSource, AudiomackApiClient.SourceName, StringComparison.OrdinalIgnoreCase))
         {
@@ -846,7 +868,12 @@ public partial class WatchlistApiController : ControllerBase
                 sourceUrl = null;
             }
 
-            sourceStorefront = null;
+            // For the virtual home-trending feed, persist the chart market the user was
+            // shown (the browser-derived country); the watchlist chart read falls back
+            // to the configured country when it is absent.
+            sourceStorefront = IsHomeTrendingSourceId(normalizedSourceId)
+                ? AudiomackMarketResolver.NormalizeConfiguredCountry(request.SourceStorefront)
+                : null;
         }
         else if (!string.Equals(normalizedSource, "boomplay", StringComparison.OrdinalIgnoreCase))
         {

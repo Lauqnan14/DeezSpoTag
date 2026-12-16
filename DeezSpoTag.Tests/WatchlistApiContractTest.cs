@@ -555,6 +555,64 @@ public sealed class WatchlistApiContractTest : IAsyncLifetime
     }
 
     [Fact]
+    public async Task HomeTrendingWatchlist_AddsEachProviderIndependently()
+    {
+        var controller = CreatePlaylistWatchlistController();
+        const string sentinel = "home-trending-songs";
+
+        // Apple still requires its market, but the sentinel itself is accepted and
+        // persists no synthesized playlist URL.
+        Assert.IsType<BadRequestObjectResult>(await controller.Add(
+            new WatchlistApiController.PlaylistWatchlistRequest(
+                Source: "apple", SourceId: sentinel, Name: "Trending songs",
+                ImageUrl: null, Description: null, TrackCount: 2), CancellationToken.None));
+        var appleResult = await controller.Add(
+            new WatchlistApiController.PlaylistWatchlistRequest(
+                Source: "apple", SourceId: sentinel, Name: "Trending songs",
+                ImageUrl: null, Description: null, TrackCount: 2,
+                SourceStorefront: "ke"), CancellationToken.None);
+        var appleOk = Assert.IsType<OkObjectResult>(appleResult);
+        using (var doc = JsonDocument.Parse(JsonSerializer.Serialize(appleOk.Value)))
+        {
+            Assert.Equal("ke", GetStringProperty(doc.RootElement, "sourceStorefront"));
+            Assert.Null(GetStringProperty(doc.RootElement, "sourceUrl"));
+        }
+
+        // Audiomack persists the shown chart market (normalized) for the sentinel.
+        var audiomackResult = await controller.Add(
+            new WatchlistApiController.PlaylistWatchlistRequest(
+                Source: "audiomack", SourceId: sentinel, Name: "Trending songs",
+                ImageUrl: null, Description: null, TrackCount: 2,
+                SourceStorefront: "ke"), CancellationToken.None);
+        var audiomackOk = Assert.IsType<OkObjectResult>(audiomackResult);
+        using (var doc = JsonDocument.Parse(JsonSerializer.Serialize(audiomackOk.Value)))
+        {
+            Assert.Equal("KE", GetStringProperty(doc.RootElement, "sourceStorefront"));
+            Assert.Null(GetStringProperty(doc.RootElement, "sourceUrl"));
+        }
+
+        // YouTube Music and Spotify accept the sentinel as-is.
+        Assert.IsType<OkObjectResult>(await controller.Add(
+            new WatchlistApiController.PlaylistWatchlistRequest(
+                Source: "ytmusic", SourceId: sentinel, Name: "Trending songs",
+                ImageUrl: null, Description: null, TrackCount: 2), CancellationToken.None));
+        Assert.IsType<OkObjectResult>(await controller.Add(
+            new WatchlistApiController.PlaylistWatchlistRequest(
+                Source: "spotify", SourceId: sentinel, Name: "Trending songs",
+                ImageUrl: null, Description: null, TrackCount: 2), CancellationToken.None));
+
+        // All four providers coexist independently under the same sentinel id.
+        var all = Assert.IsType<OkObjectResult>(await controller.GetAll(CancellationToken.None));
+        using var allDoc = JsonDocument.Parse(JsonSerializer.Serialize(all.Value));
+        var items = allDoc.RootElement.EnumerateArray().ToList();
+        Assert.Equal(4, items.Count);
+        Assert.Equal(
+            new[] { "apple", "audiomack", "spotify", "ytmusic" },
+            items.Select(item => GetStringProperty(item, "source")).OrderBy(source => source, StringComparer.Ordinal).ToArray());
+        Assert.All(items, item => Assert.Equal(sentinel, GetStringProperty(item, "sourceId")));
+    }
+
+    [Fact]
     public async Task BoomplayPlaylistWatchlist_PersistsPublicUrlWithResolvedNumericId()
     {
         const string publicUrl = "https://www.boomplay.com/playlists/EQFGpOEkQenBdQefk4jpozq2";

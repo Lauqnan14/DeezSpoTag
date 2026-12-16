@@ -314,7 +314,16 @@ internal sealed class WatchlistEngine : IWatchlistTrackCandidateSource
     private const string SpotifyLabel = "Spotify";
     private const string DeezerLabel = "Deezer";
     private const string SpotifyHomeTrendingSourceId = "home-trending-songs";
+
+    /// <summary>
+    /// The home-trending sentinel is shared by every provider tab on the Tracklist page
+    /// (Spotify, Apple, YouTube Music, Audiomack). Each provider's watchlist adapter resolves
+    /// it against its own trending feed, and the (source, source_id) watchlist key keeps the
+    /// four feeds monitored independently.
+    /// </summary>
+    private const string HomeTrendingSourceId = SpotifyHomeTrendingSourceId;
     private const string SpotifyTrendingSongsSectionUri = "spotify:section:0JQ5DB5E8N831KzFzsBBQ2";
+    private const int AudiomackHomeTrendingLimit = 20;
     private const int SpotifyVirtualPlaylistCandidateLimit = 1000;
     private const int MaximumProviderPlaylistPages = 10000;
     private static readonly string[] JsonStringObjectPropertyNames = ["standard", "short", "text"];
@@ -2683,6 +2692,15 @@ internal sealed class WatchlistEngine : IWatchlistTrackCandidateSource
         string sourceId,
         CancellationToken cancellationToken)
     {
+        if (string.Equals(source, AudiomackSource, StringComparison.OrdinalIgnoreCase)
+            && IsHomeTrendingSourceId(sourceId))
+        {
+            // The home-trending sentinel is a chart feed, not a playlist object; refresh its
+            // metadata from the chart head instead of a playlist fetch by id.
+            var headMetadata = await GetAudiomackSnapshotHeadAsync(sourceId, cancellationToken);
+            return BuildLivePlaylistSnapshot(Array.Empty<PlaylistTrackCandidate>(), headMetadata);
+        }
+
         if (string.Equals(source, AudiomackSource, StringComparison.OrdinalIgnoreCase) && _audiomackClient is not null)
         {
             // Metadata-only refresh mirrors Boomplay: the collection details already carry
@@ -4477,6 +4495,15 @@ internal sealed class WatchlistEngine : IWatchlistTrackCandidateSource
         string sourceId,
         CancellationToken cancellationToken)
     {
+        if (IsSpotifyHomeTrendingSourceId(sourceId))
+        {
+            // Virtual browse feed, not a playlist object: the playlist metadata endpoint
+            // cannot answer for it, but snapshot expansion reads the trending section
+            // directly (TryGetSpotifyVirtualPlaylistSnapshotAsync). Report usable feed
+            // metadata so head discovery classifies it for expansion instead of failing it.
+            return new LivePlaylistSnapshotMetadata(Name: "Trending songs", OwnerName: SpotifyLabel);
+        }
+
         var metadata = await _spotifyMetadataService.FetchPlaylistMetadataAsync(sourceId, cancellationToken);
         if (metadata == null)
         {
@@ -4533,6 +4560,11 @@ internal sealed class WatchlistEngine : IWatchlistTrackCandidateSource
             return new LivePlaylistSnapshotMetadata();
         }
 
+        if (IsHomeTrendingSourceId(sourceId))
+        {
+            return await GetAppleHomeTrendingHeadAsync(cancellationToken);
+        }
+
         var storefront = await GetPersistedAppleStorefrontAsync(sourceId, cancellationToken);
         if (string.IsNullOrWhiteSpace(storefront))
         {
@@ -4578,6 +4610,128 @@ internal sealed class WatchlistEngine : IWatchlistTrackCandidateSource
             ImageUrl: EmptyToNull(ResolveAppleArtworkUrl(attributes)),
             TrackCount: trackCount,
             CanClearImageUrl: true);
+    }
+
+    private async Task<LivePlaylistSnapshotMetadata> GetAppleHomeTrendingHeadAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            var (storefront, items) = await LoadAppleHomeTrendingItemsAsync(refresh: false, cancellationToken);
+            return new LivePlaylistSnapshotMetadata(
+                SnapshotId: BuildAppleHomeTrendingSnapshotId(storefront, items),
+                Name: "Trending songs",
+                ImageUrl: EmptyToNull(items[0].CoverUrl),
+                TrackCount: items.Count,
+                IsComplete: true,
+                CanClearImageUrl: true,
+                OwnerName: "Apple Music");
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+        {
+            _logger.LogWarning(ex, "Apple home trending head fetch failed.");
+            return new LivePlaylistSnapshotMetadata(IsComplete: false, FailureCode: "apple_home_trending_unavailable");
+        }
+    }
+
+    private async Task<string> ResolveAppleHomeTrendingStorefrontAsync(CancellationToken cancellationToken)
+    {
+        var persisted = await GetPersistedAppleStorefrontAsync(HomeTrendingSourceId, cancellationToken);
+        if (!string.IsNullOrWhiteSpace(persisted))
+        {
+            return persisted;
+        }
+
+        var settings = _settingsService.LoadSettings();
+        return await _appleCatalogService.ResolveBrowseStorefrontAsync(
+            settings.AppleMusic?.Storefront,
+            settings.DeezerCountry,
+            settings.AppleMusic?.MediaUserToken,
+            cancellationToken);
+    }
+
+    private async Task<(string Storefront, IReadOnlyList<AppleHomeTrendingItem> Items)> LoadAppleHomeTrendingItemsAsync(
+        bool refresh,
+        CancellationToken cancellationToken)
+    {
+        var storefront = await ResolveAppleHomeTrendingStorefrontAsync(cancellationToken);
+        try
+        {
+            return (storefront, await LoadAppleHomeTrendingItemsForStorefrontAsync(storefront, refresh, cancellationToken));
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+        {
+            if (storefront.Equals("us", StringComparison.OrdinalIgnoreCase))
+            {
+                throw;
+            }
+
+            // Mirror the browse surface: an unusable market feed falls back to US
+            // rather than failing the monitored row outright.
+            _logger.LogWarning(ex, "Apple home trending feed unavailable for storefront {Storefront}; falling back to US.", storefront);
+            return ("us", await LoadAppleHomeTrendingItemsForStorefrontAsync("us", refresh, cancellationToken));
+        }
+    }
+
+    private async Task<IReadOnlyList<AppleHomeTrendingItem>> LoadAppleHomeTrendingItemsForStorefrontAsync(
+        string storefront,
+        bool refresh,
+        CancellationToken cancellationToken)
+    {
+        using var document = await _appleCatalogService.GetBrowsePageAsync(
+            "new",
+            storefront,
+            "en-US",
+            cancellationToken,
+            refresh,
+            static candidate =>
+            {
+                try
+                {
+                    return AppleCatalogJsonHelper.MapBrowseSections(candidate.RootElement, categoriesOnly: false)
+                        .Any(section => string.Equals(section?["role"]?.GetValue<string>(), "trending", StringComparison.Ordinal)
+                            && (section["items"] as System.Text.Json.Nodes.JsonArray)?.Count > 0);
+                }
+                catch (JsonException)
+                {
+                    return false;
+                }
+            });
+
+        var sections = AppleCatalogJsonHelper.MapBrowseSections(document.RootElement, categoriesOnly: false);
+        var section = sections
+            .OfType<System.Text.Json.Nodes.JsonObject>()
+            .FirstOrDefault(candidate => string.Equals(candidate["role"]?.GetValue<string>(), "trending", StringComparison.Ordinal));
+        var items = section?["items"] as System.Text.Json.Nodes.JsonArray;
+        if (items is null)
+        {
+            throw new JsonException("Apple Music trending section is unavailable.");
+        }
+
+        var mapped = items
+            .OfType<System.Text.Json.Nodes.JsonObject>()
+            .Select(item => new AppleHomeTrendingItem(
+                item["appleId"]?.GetValue<string>() ?? item["id"]?.GetValue<string>() ?? string.Empty,
+                item["title"]?.GetValue<string>() ?? string.Empty,
+                item["artist"]?.GetValue<string>() ?? item["subtitle"]?.GetValue<string>() ?? string.Empty,
+                item["albumName"]?.GetValue<string>() ?? string.Empty,
+                EmptyToNull(item["coverUrl"]?.GetValue<string>()),
+                EmptyToNull(item["appleUrl"]?.GetValue<string>()),
+                item["durationSeconds"]?.GetValue<int?>() ?? 0))
+            .Where(item => !string.IsNullOrWhiteSpace(item.Id))
+            .ToList();
+        if (mapped.Count == 0)
+        {
+            throw new JsonException("Apple Music trending section is unavailable.");
+        }
+
+        return mapped;
+    }
+
+    private static string BuildAppleHomeTrendingSnapshotId(string storefront, IReadOnlyList<AppleHomeTrendingItem> items)
+    {
+        var joinedTrackIds = string.Join('|', items.Select(static item => item.Id.Trim()));
+        var payload = $"apple|{HomeTrendingSourceId}|{storefront}|{items.Count}|{joinedTrackIds}";
+        return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(payload)));
     }
 
     private async Task<LivePlaylistSnapshotMetadata> GetBoomplaySnapshotHeadAsync(
@@ -5213,29 +5367,124 @@ internal sealed class WatchlistEngine : IWatchlistTrackCandidateSource
                 CanClearImageUrl: true));
     }
 
+    private async Task<ApplePlaylistWatchData> GetAppleHomeTrendingWatchDataAsync(
+        int maxCandidates,
+        CancellationToken cancellationToken)
+    {
+        var (storefront, items) = await LoadAppleHomeTrendingItemsAsync(refresh: true, cancellationToken);
+        var tracks = new List<WatchIntentTrack>();
+        var position = 0;
+        foreach (var item in items.Take(maxCandidates))
+        {
+            position++;
+            var watchTrack = await BuildAppleHomeTrendingWatchTrackAsync(item, storefront, position, cancellationToken);
+            if (watchTrack is not null)
+            {
+                tracks.Add(watchTrack);
+            }
+        }
+
+        return new ApplePlaylistWatchData(
+            "Trending songs",
+            null,
+            EmptyToNull(items[0].CoverUrl),
+            items.Count,
+            tracks,
+            IsComplete: true);
+    }
+
+    private async Task<WatchIntentTrack?> BuildAppleHomeTrendingWatchTrackAsync(
+        AppleHomeTrendingItem item,
+        string storefront,
+        int sourcePosition,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            var settings = _settingsService.LoadSettings();
+            using var doc = await _appleCatalogService.GetSongAsync(
+                item.Id,
+                storefront,
+                "en-US",
+                cancellationToken,
+                settings.AppleMusic?.MediaUserToken);
+            if (AppleCatalogJsonHelper.TryGetDataArray(doc.RootElement, out var dataArr)
+                && dataArr.GetArrayLength() > 0)
+            {
+                var hydrated = BuildApplePlaylistWatchTrack(dataArr[0], storefront, item.CoverUrl, sourcePosition);
+                if (hydrated is not null
+                    && string.Equals(hydrated.TrackId, item.Id, StringComparison.Ordinal))
+                {
+                    return hydrated;
+                }
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+        {
+            _logger.LogDebug(ex, "Apple home trending song hydration failed; using browse metadata.");
+        }
+
+        // Browse-item fallback: the chart section itself carries the song identity.
+        var intent = new DownloadIntent
+        {
+            SourceService = AppleSource,
+            SourceUrl = !string.IsNullOrWhiteSpace(item.Url)
+                ? item.Url
+                : $"https://music.apple.com/{storefront}/song/{item.Id}?i={item.Id}",
+            AppleId = item.Id,
+            Title = item.Title,
+            Artist = item.Artist,
+            Album = item.AlbumName,
+            AlbumArtist = item.Artist,
+            Cover = item.CoverUrl ?? string.Empty,
+            DurationMs = item.DurationSeconds > 0 ? item.DurationSeconds * 1000 : 0
+        };
+        return new WatchIntentTrack(item.Id, null, intent, sourcePosition, null);
+    }
+
     private async Task<LivePlaylistSnapshot> GetAppleSnapshotAsync(
         string sourceId,
         int maxCandidates,
         CancellationToken cancellationToken)
     {
-        var storefront = await GetPersistedAppleStorefrontAsync(sourceId, cancellationToken);
-        if (string.IsNullOrWhiteSpace(storefront))
+        ApplePlaylistWatchData? playlistData;
+        if (IsHomeTrendingSourceId(sourceId))
         {
-            return BuildLivePlaylistSnapshot(
-                Array.Empty<PlaylistTrackCandidate>(),
-                new LivePlaylistSnapshotMetadata(
-                    IsComplete: false,
-                    FailureCode: "apple_storefront_not_persisted"));
+            try
+            {
+                playlistData = await GetAppleHomeTrendingWatchDataAsync(maxCandidates, cancellationToken);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+            {
+                _logger.LogWarning(ex, "Apple home trending snapshot fetch failed.");
+                return BuildLivePlaylistSnapshot(
+                    Array.Empty<PlaylistTrackCandidate>(),
+                    new LivePlaylistSnapshotMetadata(
+                        IsComplete: false,
+                        FailureCode: "apple_home_trending_unavailable"));
+            }
         }
-
-        var playlistData = await GetApplePlaylistWatchDataAsync(sourceId, storefront, maxCandidates, cancellationToken);
-        if (playlistData is null)
+        else
         {
-            return BuildLivePlaylistSnapshot(
-                Array.Empty<PlaylistTrackCandidate>(),
-                new LivePlaylistSnapshotMetadata(
-                    IsComplete: false,
-                    FailureCode: "apple_playlist_unavailable"));
+            var storefront = await GetPersistedAppleStorefrontAsync(sourceId, cancellationToken);
+            if (string.IsNullOrWhiteSpace(storefront))
+            {
+                return BuildLivePlaylistSnapshot(
+                    Array.Empty<PlaylistTrackCandidate>(),
+                    new LivePlaylistSnapshotMetadata(
+                        IsComplete: false,
+                        FailureCode: "apple_storefront_not_persisted"));
+            }
+
+            playlistData = await GetApplePlaylistWatchDataAsync(sourceId, storefront, maxCandidates, cancellationToken);
+            if (playlistData is null)
+            {
+                return BuildLivePlaylistSnapshot(
+                    Array.Empty<PlaylistTrackCandidate>(),
+                    new LivePlaylistSnapshotMetadata(
+                        IsComplete: false,
+                        FailureCode: "apple_playlist_unavailable"));
+            }
         }
 
         var candidates = MapWatchIntentTrackCandidates(playlistData.Tracks);
@@ -5278,6 +5527,11 @@ internal sealed class WatchlistEngine : IWatchlistTrackCandidateSource
     private async Task<LivePlaylistSnapshotMetadata> GetAudiomackSnapshotHeadAsync(
         string sourceId, CancellationToken cancellationToken)
     {
+        if (IsHomeTrendingSourceId(sourceId))
+        {
+            return await GetAudiomackHomeTrendingHeadAsync(cancellationToken);
+        }
+
         AudiomackCollectionDetails? playlist;
         try
         {
@@ -5298,9 +5552,108 @@ internal sealed class WatchlistEngine : IWatchlistTrackCandidateSource
             FailureCode: playlist is null ? "audiomack_playlist_unavailable" : null);
     }
 
+    private async Task<LivePlaylistSnapshotMetadata> GetAudiomackHomeTrendingHeadAsync(CancellationToken cancellationToken)
+    {
+        var chart = await FetchAudiomackHomeTrendingSongsAsync(cancellationToken);
+        if (chart is null || chart.Value.Songs.Count == 0)
+        {
+            return new LivePlaylistSnapshotMetadata(IsComplete: false, FailureCode: "audiomack_home_trending_unavailable");
+        }
+
+        var (countryCode, songs) = chart.Value;
+        return new LivePlaylistSnapshotMetadata(
+            SnapshotId: BuildAudiomackHomeTrendingSnapshotId(countryCode, songs),
+            Name: "Trending songs",
+            ImageUrl: EmptyToNull(songs[0].ArtworkUrl),
+            TrackCount: songs.Count,
+            IsComplete: true,
+            CanClearImageUrl: true,
+            OwnerName: "Audiomack");
+    }
+
+    private async Task<(string CountryCode, IReadOnlyList<AudiomackSongCandidate> Songs)?> FetchAudiomackHomeTrendingSongsAsync(
+        CancellationToken cancellationToken)
+    {
+        if (_audiomackClient is null)
+        {
+            return null;
+        }
+
+        var countryCode = await ResolveAudiomackHomeTrendingCountryAsync(cancellationToken);
+        try
+        {
+            var songs = await _audiomackClient.GetChartSongsAsync(null, countryCode, AudiomackHomeTrendingLimit, cancellationToken);
+            return (countryCode, songs);
+        }
+        catch (HttpRequestException)
+        {
+            return null;
+        }
+    }
+
+    private async Task<string> ResolveAudiomackHomeTrendingCountryAsync(CancellationToken cancellationToken)
+    {
+        var entry = await WatchlistPerformanceMeasurement.TimeAsync("ledger_read", () => _libraryRepository.GetPlaylistWatchlistEntryAsync(
+            AudiomackSource,
+            HomeTrendingSourceId,
+            cancellationToken));
+        var persisted = AudiomackMarketResolver.NormalizeConfiguredCountry(entry?.SourceStorefront);
+        return persisted ?? AudiomackMarketResolver.Resolve(null, _settingsService.LoadSettings().DeezerCountry).CountryCode;
+    }
+
+    private static string BuildAudiomackHomeTrendingSnapshotId(
+        string countryCode,
+        IReadOnlyList<AudiomackSongCandidate> songs)
+    {
+        var joinedTrackIds = string.Join('|', songs
+            .Where(static track => !string.IsNullOrWhiteSpace(track.Id))
+            .Select(static track => track.Id!.Trim()));
+        var payload = $"{HomeTrendingSourceId}|{countryCode}|{songs.Count}|{joinedTrackIds}";
+        return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(payload)));
+    }
+
+    private async Task<LivePlaylistSnapshot> GetAudiomackHomeTrendingSnapshotAsync(
+        int maxCandidates,
+        CancellationToken cancellationToken)
+    {
+        if (_audiomackIdentityResolver is null)
+        {
+            return BuildLivePlaylistSnapshot(Array.Empty<PlaylistTrackCandidate>(),
+                new LivePlaylistSnapshotMetadata(IsComplete: false, FailureCode: "audiomack_home_trending_unavailable"));
+        }
+
+        var chart = await FetchAudiomackHomeTrendingSongsAsync(cancellationToken);
+        if (chart is null || chart.Value.Songs.Count == 0)
+        {
+            return BuildLivePlaylistSnapshot(Array.Empty<PlaylistTrackCandidate>(),
+                new LivePlaylistSnapshotMetadata(IsComplete: false, FailureCode: "audiomack_home_trending_unavailable"));
+        }
+
+        var (countryCode, songs) = chart.Value;
+        // A malformed or missing provider identity cannot authoritatively remove earlier members.
+        if (songs.Any(static track => string.IsNullOrWhiteSpace(track.Id)))
+        {
+            return BuildLivePlaylistSnapshot(Array.Empty<PlaylistTrackCandidate>(),
+                new LivePlaylistSnapshotMetadata(IsComplete: false, FailureCode: "audiomack_home_trending_incomplete"));
+        }
+
+        var candidates = await MapAudiomackTracksToCandidatesAsync(songs.Take(maxCandidates).ToArray(), cancellationToken);
+        return BuildPlaylistSnapshot(candidates, songs.Count,
+            new LivePlaylistSnapshotMetadata(
+                SnapshotId: BuildAudiomackHomeTrendingSnapshotId(countryCode, songs),
+                Name: "Trending songs", ImageUrl: EmptyToNull(songs[0].ArtworkUrl), OwnerName: "Audiomack",
+                CanClearImageUrl: true, IsComplete: songs.Count <= maxCandidates),
+            SourceItemsObserved: songs.Count);
+    }
+
     private async Task<LivePlaylistSnapshot> GetAudiomackSnapshotAsync(
         string sourceId, int maxCandidates, CancellationToken cancellationToken)
     {
+        if (IsHomeTrendingSourceId(sourceId))
+        {
+            return await GetAudiomackHomeTrendingSnapshotAsync(maxCandidates, cancellationToken);
+        }
+
         AudiomackCollectionDetails? playlist;
         try
         {
@@ -5326,7 +5679,20 @@ internal sealed class WatchlistEngine : IWatchlistTrackCandidateSource
                 new LivePlaylistSnapshotMetadata(IsComplete: false, FailureCode: "audiomack_playlist_incomplete"));
         }
 
-        var selected = tracks.Take(maxCandidates).ToArray();
+        var candidates = await MapAudiomackTracksToCandidatesAsync(tracks.Take(maxCandidates).ToArray(), cancellationToken);
+
+        return BuildPlaylistSnapshot(candidates, tracks.Count,
+            new LivePlaylistSnapshotMetadata(
+                SnapshotId: BuildAudiomackSnapshotId(playlist),
+                Name: playlist.Title, ImageUrl: playlist.Image, OwnerName: playlist.ArtistName,
+                CanClearImageUrl: true, IsComplete: tracks.Count <= maxCandidates),
+            SourceItemsObserved: tracks.Count);
+    }
+
+    private async Task<IReadOnlyList<PlaylistTrackCandidate>> MapAudiomackTracksToCandidatesAsync(
+        IReadOnlyList<AudiomackSongCandidate> selected,
+        CancellationToken cancellationToken)
+    {
         using var mappingLimit = new SemaphoreSlim(4);
         var candidates = await Task.WhenAll(selected.Select(async (track, index) =>
         {
@@ -5397,12 +5763,7 @@ internal sealed class WatchlistEngine : IWatchlistTrackCandidateSource
             }
         }
 
-        return BuildPlaylistSnapshot(candidates, tracks.Count,
-            new LivePlaylistSnapshotMetadata(
-                SnapshotId: BuildAudiomackSnapshotId(playlist),
-                Name: playlist.Title, ImageUrl: playlist.Image, OwnerName: playlist.ArtistName,
-                CanClearImageUrl: true, IsComplete: tracks.Count <= maxCandidates),
-            SourceItemsObserved: tracks.Count);
+        return candidates;
     }
 
     /// <summary>
@@ -5783,12 +6144,57 @@ internal sealed class WatchlistEngine : IWatchlistTrackCandidateSource
             ReleaseIdentity: BuildReleaseIdentity("tidal", album.ValueKind == JsonValueKind.Object ? GetJsonString(album, "id") : null)));
     }
 
+    private async Task<string?> ResolveYouTubeHomeTrendingPlaylistIdAsync(string country, string language, CancellationToken cancellationToken)
+    {
+        if (_youtubeMusicClient is null)
+        {
+            return null;
+        }
+
+        try
+        {
+            using var charts = await _youtubeMusicClient.BrowseAsync("FEmusic_charts", country, language, null, cancellationToken);
+            var sections = DeezSpoTag.Integrations.YouTube.YouTubeMusicSearchClient.MapBrowseSections(charts.RootElement);
+            var browseId = sections
+                .SelectMany(section => (section?["items"] as System.Text.Json.Nodes.JsonArray)?.OfType<System.Text.Json.Nodes.JsonObject>() ?? [])
+                .FirstOrDefault(item => item["title"]?.GetValue<string>()?.StartsWith("Trending 20", StringComparison.OrdinalIgnoreCase) == true)
+                ?["browseId"]?.GetValue<string>();
+            if (string.IsNullOrWhiteSpace(browseId))
+            {
+                return null;
+            }
+
+            return DeezSpoTag.Integrations.YouTube.YouTubeMusicSearchClient.NormalizeCollectionId(browseId, "playlist");
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+        {
+            _logger.LogWarning(ex, "YouTube Music home trending chart resolution failed.");
+            return null;
+        }
+    }
+
     private async Task<LivePlaylistSnapshot> GetYouTubeMusicSnapshotAsync(string sourceId, int maxCandidates, CancellationToken cancellationToken)
     {
         var settings = _settingsService.LoadSettings();
         var country = (string.IsNullOrWhiteSpace(settings.YouTubeMusicCountry) ? settings.DeezerCountry : settings.YouTubeMusicCountry).Trim().ToUpperInvariant();
+        var language = settings.DeezerLanguage.Trim();
+        var effectiveSourceId = sourceId;
+        if (IsHomeTrendingSourceId(sourceId))
+        {
+            // The sentinel stands for the market's Trending 20 playlist; resolve it at
+            // check time and then treat the row exactly like that normal playlist.
+            var resolved = await ResolveYouTubeHomeTrendingPlaylistIdAsync(country, language, cancellationToken);
+            if (resolved is null)
+            {
+                return BuildLivePlaylistSnapshot(Array.Empty<PlaylistTrackCandidate>(), new LivePlaylistSnapshotMetadata(
+                    IsComplete: false, FailureCode: "ytmusic_home_trending_unavailable"));
+            }
+
+            effectiveSourceId = resolved;
+        }
+
         var collection = await (_youtubeMusicClient ?? throw new InvalidOperationException("YouTube Music client unavailable."))
-            .GetCollectionAsync(sourceId, "playlist", country, settings.DeezerLanguage.Trim(), cancellationToken);
+            .GetCollectionAsync(effectiveSourceId, "playlist", country, language, cancellationToken);
         var rows = collection["tracks"]!.AsArray();
         var candidates = new List<PlaylistTrackCandidate>();
         var seen = new HashSet<string>(StringComparer.Ordinal);
@@ -8564,6 +8970,9 @@ private async Task<ApplePlaylistWatchData?> GetApplePlaylistWatchDataAsync(
                    StringComparison.OrdinalIgnoreCase);
     }
 
+    private static bool IsHomeTrendingSourceId(string? sourceId)
+        => IsSpotifyHomeTrendingSourceId(sourceId);
+
     private static string? GetJsonString(JsonElement element, string propertyName)
     {
         if (!element.TryGetProperty(propertyName, out var value))
@@ -8733,6 +9142,15 @@ private async Task<ApplePlaylistWatchData?> GetApplePlaylistWatchDataAsync(
     }
 
     private readonly record struct TidalPlaylistItemsPage(JsonElement Items, int Total, int? FailureHttpStatusCode = null, DateTimeOffset? RetryAfterUtc = null);
+
+    private sealed record AppleHomeTrendingItem(
+        string Id,
+        string Title,
+        string Artist,
+        string AlbumName,
+        string? CoverUrl,
+        string? Url,
+        int DurationSeconds);
 
     private sealed record ApplePlaylistWatchData(
         string Name,

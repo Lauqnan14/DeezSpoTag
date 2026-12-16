@@ -6,8 +6,10 @@ using System.Reflection;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
+using System.Text.Json.Nodes;
 using System.Threading;
 using System.Threading.Tasks;
+using DeezSpoTag.Services.Apple;
 using DeezSpoTag.Services.Download;
 using DeezSpoTag.Services.Download.Identity;
 using DeezSpoTag.Services.Download.Queue;
@@ -19,9 +21,11 @@ using DeezSpoTag.Web.Services;
 using DeezSpoTag.Web.Services.Audiomack;
 using DeezSpoTag.Integrations;
 using DeezSpoTag.Integrations.Plex;
+using DeezSpoTag.Integrations.YouTube;
 using DeezSpoTag.Integrations.Tidal;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.FileProviders;
@@ -143,6 +147,237 @@ public sealed class WatchlistRunCoordinatorHardeningTest : IAsyncLifetime
             .Single(playlist => playlist.Source == "audiomack");
         Assert.Equal("30682744", added.SourceId);
         Assert.Equal("https://audiomack.com/michael/playlist/gengetone-gold", added.SourceUrl);
+    }
+
+    [Fact]
+    public async Task AudiomackHomeTrending_ReconcilesChartSongsForPersistedMarket()
+    {
+        const string id = "home-trending-songs";
+        var playlist = await _repository.AddPlaylistWatchlistAsync("audiomack", id,
+            new PlaylistWatchlistMetadataInput("Trending songs", null, null, 2, SourceStorefront: "KE"));
+        await ConfigurePlaylistDestinationAsync("audiomack", id);
+        string? chartQuery = null;
+        _snapshotHttp.Response = request =>
+        {
+            var path = request.RequestUri?.AbsolutePath ?? string.Empty;
+            if (path.Contains("chart/songs/weekly", StringComparison.Ordinal))
+            {
+                chartQuery = request.RequestUri?.Query;
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""
+                        {"results":[
+                          {"id":201,"title":"Chart One","artist":"Artist","album":"Debut","isrc":"USAAA2600201","duration":180,"url_slug":"one","image":"https://i.audiomack.com/one.webp","uploader":{"name":"Artist","url_slug":"artist"}},
+                          {"id":202,"title":"Chart Two","artist":"Artist","isrc":"USAAA2600202","duration":190,"url_slug":"two","image":"https://i.audiomack.com/two.webp","uploader":{"name":"Artist","url_slug":"artist"}}
+                        ],"total_count":2}
+                        """)
+                };
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("""
+                    {"results":{"id":30682744,"type":"playlist","title":"Gengetone Gold","image":"https://i.audiomack.com/gold.webp","tracks":[]}}
+                    """)
+            };
+        };
+
+        var engine = _provider.GetRequiredService<WatchlistEngine>();
+        var head = await engine.FetchPlaylistHeadAsync("audiomack", id, CancellationToken.None);
+        Assert.Equal("Trending songs", head.Name);
+        Assert.Equal(2, head.TrackCount);
+        Assert.False(string.IsNullOrWhiteSpace(head.SnapshotId));
+        Assert.Null(head.FailureCode);
+        Assert.Contains("KE", chartQuery);
+
+        var prepared = await engine.PreparePlaylistSnapshotAsync(playlist!, head, CancellationToken.None);
+        Assert.True(prepared.IsComplete);
+        Assert.Equal(new[] { "201", "202" }, prepared.Candidates.Select(track => track.TrackSourceId));
+        Assert.Equal(new[] { "900101", "900102" }, prepared.Candidates.Select(track => track.DeezerId));
+
+        var result = await engine.ReconcilePlaylistAsync(playlist!, CancellationToken.None, preparedSnapshot: prepared);
+        Assert.NotEqual("source_failure", (await _repository.GetPlaylistWatchStateAsync("audiomack", id))?.LastRunStatus);
+        Assert.Equal(2, (await _repository.GetPlaylistWatchMissingTracksAsync("audiomack", id)).Count);
+        Assert.NotNull(await _repository.GetPlaylistTrackCandidateCacheAsync("audiomack", id));
+    }
+
+    [Fact]
+    public async Task AppleHomeTrending_HeadAndPreparedUseTrendingSection()
+    {
+        const string id = "home-trending-songs";
+        var playlist = await _repository.AddPlaylistWatchlistAsync("apple", id,
+            new PlaylistWatchlistMetadataInput("Trending songs", null, null, 2, SourceStorefront: "ke"));
+        await ConfigurePlaylistDestinationAsync("apple", id);
+        _snapshotHttp.Response = request =>
+        {
+            var path = request.RequestUri?.AbsolutePath ?? string.Empty;
+            if (path.Contains("/songs/", StringComparison.Ordinal))
+            {
+                var songId = path[(path.LastIndexOf('/') + 1)..];
+                var songJson = """
+                    {"data":[{"id":"SONGID","type":"songs","attributes":{"name":"Song SONGID","artistName":"Artist","albumName":"Album SONGID","isrc":"USXXXSONGID","durationInMillis":180000,"url":"https://music.apple.com/ke/song/test/SONGID","releaseDate":"2026-01-01","genreNames":["Hip-Hop"],"artwork":{"url":"https://is1-ssl.mzstatic.com/image/thumb/Music/SONGID/{w}x{h}bb.jpg","width":600,"height":600}},"relationships":{"albums":{"data":[{"id":"albumSONGID","type":"albums"}]}}}]}
+                    """.Replace("SONGID", songId);
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(songJson)
+                };
+            }
+
+            if (path.Contains("/new", StringComparison.Ordinal))
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""
+                        <html><script id="serialized-server-data">{"data":[{"data":{"sections":[{"itemKind":"trackLockup","header":{"item":{"titleLink":{"title":"Trending Songs"}}},"items":[{"title":"Song 123","artistName":"Artist","albumName":"Album 123","durationInMillis":180000,"contentDescriptor":{"kind":"song","url":"https://music.apple.com/ke/song/test/123","identifiers":{"storeAdamID":"123"}},"artwork":{"url":"https://is1-ssl.mzstatic.com/image/thumb/Music/123/600x600bb.jpg","width":600,"height":600}},{"title":"Song 456","artistName":"Artist","albumName":"Album 456","durationInMillis":180000,"contentDescriptor":{"kind":"song","url":"https://music.apple.com/ke/song/test/456","identifiers":{"storeAdamID":"456"}},"artwork":{"url":"https://is1-ssl.mzstatic.com/image/thumb/Music/456/600x600bb.jpg","width":600,"height":600}}]}]}}]}</script></html>
+                        """)
+                };
+            }
+
+            if (path.Contains("/browse", StringComparison.Ordinal) || path.Contains("/home", StringComparison.Ordinal))
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("<html>\"eyJhbGciOiJIUzI1NiJ9.eyJ1c2VyIjoic2NyYXBlZC0xIn0.c2lnbmF0dXJlMQ\"</html>")
+                };
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        };
+
+        var engine = _provider.GetRequiredService<WatchlistEngine>();
+        var head = await engine.FetchPlaylistHeadAsync("apple", id, CancellationToken.None);
+        Assert.Equal("Trending songs", head.Name);
+        Assert.Equal(2, head.TrackCount);
+        Assert.False(string.IsNullOrWhiteSpace(head.SnapshotId));
+        Assert.Null(head.FailureCode);
+
+        var prepared = await engine.PreparePlaylistSnapshotAsync(playlist!, head, CancellationToken.None);
+        Assert.True(prepared.IsComplete);
+        Assert.Equal(new[] { "123", "456" }, prepared.Candidates.Select(track => track.TrackSourceId));
+        Assert.Equal(new[] { "Album 123", "Album 456" }, prepared.Candidates.Select(track => track.Album));
+        Assert.Equal(new[] { "USXXX123", "USXXX456" }, prepared.Candidates.Select(track => track.Isrc));
+
+        var result = await engine.ReconcilePlaylistAsync(playlist!, CancellationToken.None, preparedSnapshot: prepared);
+        Assert.NotEqual("source_failure", (await _repository.GetPlaylistWatchStateAsync("apple", id))?.LastRunStatus);
+        Assert.Equal(2, (await _repository.GetPlaylistWatchMissingTracksAsync("apple", id)).Count);
+        Assert.NotNull(await _repository.GetPlaylistTrackCandidateCacheAsync("apple", id));
+    }
+
+    [Fact]
+    public async Task YouTubeHomeTrending_HeadAndPreparedResolveTrendingPlaylist()
+    {
+        const string id = "home-trending-songs";
+        var settings = _settingsService.LoadSettings();
+        settings.YouTubeMusicCountry = "KE";
+        settings.DeezerLanguage = "en";
+        _settingsService.SaveSettings(settings);
+        var playlist = await _repository.AddPlaylistWatchlistAsync("ytmusic", id,
+            new PlaylistWatchlistMetadataInput("Trending songs", null, null, 2));
+        await ConfigurePlaylistDestinationAsync("ytmusic", id);
+        var chartKey = Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes("explore_charts_country_menu_123KE "));
+        _snapshotHttp.Response = request =>
+        {
+            var body = request.Content?.ReadAsStringAsync().GetAwaiter().GetResult() ?? string.Empty;
+            if (body.Contains("FEmusic_charts", StringComparison.Ordinal))
+            {
+                var chartsJson = """
+                    {"contents":{"sectionListRenderer":{"contents":[{"musicCarouselShelfRenderer":{"header":{"musicCarouselShelfBasicHeaderRenderer":{"title":{"runs":[{"text":"Charts"}]}}},"contents":[{"musicTwoRowItemRenderer":{"title":{"runs":[{"text":"Trending 20 Kenya"}]},"navigationEndpoint":{"browseEndpoint":{"browseId":"VL1234567890abc"}},"thumbnailRenderer":{"musicThumbnailRenderer":{"thumbnail":{"thumbnails":[{"url":"https://images.test/large"}]}}}}}]}}]}},"menu":{"musicMultiSelectMenuItemRenderer":{"title":{"runs":[{"text":"Kenya"}]},"formItemEntityKey":"CHARTKEY"}}}
+                    """.Replace("CHARTKEY", chartKey);
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(chartsJson) };
+            }
+
+            if (body.Contains("VL1234567890abc", StringComparison.Ordinal))
+            {
+                JsonObject Row(string videoId, string title) => new()
+                {
+                    ["musicResponsiveListItemRenderer"] = new JsonObject
+                    {
+                        ["playlistItemData"] = new JsonObject { ["videoId"] = videoId },
+                        ["fixedColumns"] = new JsonArray(new JsonObject
+                        {
+                            ["musicResponsiveListItemFixedColumnRenderer"] = new JsonObject
+                            {
+                                ["text"] = new JsonObject { ["runs"] = new JsonArray(new JsonObject { ["text"] = "3:21" }) }
+                            }
+                        }),
+                        ["flexColumns"] = new JsonArray(
+                            new JsonObject
+                            {
+                                ["musicResponsiveListItemFlexColumnRenderer"] = new JsonObject
+                                {
+                                    ["text"] = new JsonObject { ["runs"] = new JsonArray(new JsonObject { ["text"] = title }) }
+                                }
+                            },
+                            new JsonObject
+                            {
+                                ["musicResponsiveListItemFlexColumnRenderer"] = new JsonObject
+                                {
+                                    ["text"] = new JsonObject
+                                    {
+                                        ["runs"] = new JsonArray(new JsonObject
+                                        {
+                                            ["text"] = "Artist",
+                                            ["navigationEndpoint"] = new JsonObject
+                                            {
+                                                ["browseEndpoint"] = new JsonObject { ["browseId"] = "UCartist" }
+                                            }
+                                        })
+                                    }
+                                }
+                            })
+                    }
+                };
+                var collection = new JsonObject
+                {
+                    ["header"] = new JsonObject
+                    {
+                        ["musicResponsiveHeaderRenderer"] = new JsonObject
+                        {
+                            ["title"] = new JsonObject { ["runs"] = new JsonArray(new JsonObject { ["text"] = "Trending 20 Kenya" }) },
+                            ["thumbnails"] = new JsonArray(new JsonObject { ["url"] = "https://images.test/cover" })
+                        }
+                    },
+                    ["contents"] = new JsonObject
+                    {
+                        ["musicPlaylistShelfRenderer"] = new JsonObject
+                        {
+                            ["contents"] = new JsonArray(Row("abcdefghijk", "Song One"), Row("lmnopqrstuv", "Song Two"))
+                        }
+                    }
+                };
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(collection.ToJsonString())
+                };
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        };
+
+        var engine = _provider.GetRequiredService<WatchlistEngine>();
+        var head = await engine.FetchPlaylistHeadAsync("ytmusic", id, CancellationToken.None);
+        Assert.Equal("Trending 20 Kenya", head.Name);
+        Assert.Equal(2, head.TrackCount);
+        Assert.Null(head.FailureCode);
+
+        var prepared = await engine.PreparePlaylistSnapshotAsync(playlist!, head, CancellationToken.None);
+        Assert.Equal(new[] { "abcdefghijk", "lmnopqrstuv" }, prepared.Candidates.Select(track => track.TrackSourceId));
+        Assert.All(prepared.Candidates, candidate =>
+            Assert.NotNull(WatchlistEngine.BuildWatchDownloadIntentFromCandidate("ytmusic", candidate)));
+
+        var result = await engine.ReconcilePlaylistAsync(playlist!, CancellationToken.None, preparedSnapshot: prepared);
+        Assert.NotEqual("source_failure", (await _repository.GetPlaylistWatchStateAsync("ytmusic", id))?.LastRunStatus);
+        Assert.Equal(2, (await _repository.GetPlaylistWatchMissingTracksAsync("ytmusic", id)).Count);
+        Assert.NotNull(await _repository.GetPlaylistTrackCandidateCacheAsync("ytmusic", id));
+    }
+
+    [Fact]
+    public async Task SpotifyHomeTrending_HeadReturnsUsableFeedMetadata()
+    {
+        var engine = _provider.GetRequiredService<WatchlistEngine>();
+        var head = await engine.FetchPlaylistHeadAsync("spotify", "home-trending-songs", CancellationToken.None);
+        Assert.Equal("Trending songs", head.Name);
+        Assert.Null(head.FailureCode);
     }
 
     [Fact]
@@ -1373,9 +1608,14 @@ public sealed class WatchlistRunCoordinatorHardeningTest : IAsyncLifetime
                 SpotifyArtistService = null!,
                 DeezerClient = null!,
                 DeezerGatewayService = null!,
-                AppleCatalogService = null!,
+                AppleCatalogService = new AppleMusicCatalogService(
+                    _snapshotHttp,
+                    _settingsService,
+                    NullLogger<AppleMusicCatalogService>.Instance,
+                    new MemoryCache(new MemoryCacheOptions())),
                 BoomplayMetadataService = null!,
                 BoomplayWatchlistMappingService = null!,
+                YouTubeMusicClient = new YouTubeMusicSearchClient(_snapshotHttp.CreateDynamicClient()),
                 AudiomackClient = new AudiomackApiClient(_snapshotHttp,
                     new AudiomackWebCredentialsProvider(_snapshotHttp, NullLogger<AudiomackWebCredentialsProvider>.Instance),
                     NullLogger<AudiomackApiClient>.Instance),
@@ -4236,6 +4476,28 @@ VALUES ('spotify', 'paused-list', 'plex', 'snap-paused', 'applied', NULL, 'parti
         public Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>>? AsyncResponse { get; set; }
         public HttpClient CreateClient(string name) => AsyncResponse is not null ? new(new AsyncSnapshotHandler(AsyncResponse))
             : Response is null ? new() : new(new SnapshotHandler(Response));
+
+        /// <summary>For long-lived clients captured once at construction: handlers read the current stub delegates at send time.</summary>
+        public HttpClient CreateDynamicClient() => new(new DynamicSnapshotHandler(this));
+
+        private sealed class DynamicSnapshotHandler(StubHttpClientFactory factory) : HttpMessageHandler
+        {
+            protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+            {
+                if (factory.AsyncResponse is not null)
+                {
+                    return factory.AsyncResponse(request, cancellationToken);
+                }
+
+                if (factory.Response is not null)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    return Task.FromResult(factory.Response(request));
+                }
+
+                throw new InvalidOperationException("No stub snapshot response configured.");
+            }
+        }
         private sealed class AsyncSnapshotHandler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> response) : HttpMessageHandler
         {
             protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)

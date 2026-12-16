@@ -424,7 +424,40 @@ public sealed class WatchlistFinalizationService
                 : candidate?.DeezerId ?? effectiveIdentity.DeezerTrackId
         };
 
-        ReviewRouting.RouteFlaggedFile(_reviewStore, item, reviewRoot, settings.DownloadLocation, _logger);
+        ReviewRouting.RouteFlaggedFile(
+            _reviewStore,
+            item,
+            reviewRoot,
+            settings.DownloadLocation,
+            _logger,
+            TryResolveReviewSourceRoots());
+    }
+
+    /// <summary>
+    /// Best-effort library folder roots for review routing, so a finalized file
+    /// keeps its Artist/Album hierarchy (and artwork/sidecar bundle) in Review.
+    /// This routing helper is synchronous, hence the guarded synchronous folder
+    /// read; any failure falls back to the download root plus hierarchy
+    /// inference in the routing service.
+    /// </summary>
+    private IReadOnlyList<string> TryResolveReviewSourceRoots()
+    {
+        try
+        {
+            if (_libraryRepository is { IsConfigured: true })
+            {
+                return _libraryRepository.GetFoldersAsync().GetAwaiter().GetResult()
+                    .Where(folder => folder.Enabled && !string.IsNullOrWhiteSpace(folder.RootPath))
+                    .Select(folder => folder.RootPath)
+                    .ToList();
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogDebug(ex, "Could not resolve library folders for watchlist review routing; falling back to the download root and folder hierarchy.");
+        }
+
+        return [];
     }
 
     private static FinalizedTrackIdentity BuildFinalizedTrackIdentity(LocalTrackIdentityDto identity)
