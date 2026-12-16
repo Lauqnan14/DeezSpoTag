@@ -998,8 +998,20 @@ globalThis.DeezSpoTag = {
         connection.on('deezerConnectionStateChanged', () => {
             this.loadConnectedPlatforms({ force: true, reason: 'deezer-state-event' });
         });
-        connection.on('publicDownloadSessionStateChanged', () => {
-            this.loadConnectedPlatforms({ force: true, reason: 'public-download-session-event' });
+        connection.on('publicDownloadSessionStateChanged', (payload) => {
+            this.loadConnectedPlatforms({
+                force: true,
+                checkPublicApis: true,
+                forcePublicApiCheck: true,
+                reason: 'public-download-session-event'
+            });
+            // The open login panel listens for the same transition so its session line and
+            // badges reflect a definitive rejection or a silent recovery without a reload.
+            if (typeof globalThis.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+                globalThis.dispatchEvent(new CustomEvent('deezspotag:public-download-session-changed', {
+                    detail: payload || {}
+                }));
+            }
         });
 
         connection.onreconnected(() => {
@@ -1985,8 +1997,9 @@ globalThis.DeezSpoTag = {
             credentials: 'same-origin',
             headers: { Accept: 'application/json' }
         };
-        const publicApiCheckDue = options?.checkPublicApis === true
-            && (!cached?.publicApiCheckedAt
+        const publicApiCheckDue = (options?.checkPublicApis === true || options?.forcePublicApiCheck === true)
+            && (options?.forcePublicApiCheck === true
+                || !cached?.publicApiCheckedAt
                 || (Date.now() - cached.publicApiCheckedAt) >= this.connectedPlatformsRefreshIntervalMs);
         const statusResponsesPromise = this.fetchConnectedPlatformResponses(fetchOptions, {
             checkPublicApis: publicApiCheckDue
@@ -2045,6 +2058,9 @@ globalThis.DeezSpoTag = {
             }
             if (options?.checkPublicApis === true) {
                 this.connectedPlatformsRefreshPending.checkPublicApis = true;
+            }
+            if (options?.forcePublicApiCheck === true) {
+                this.connectedPlatformsRefreshPending.forcePublicApiCheck = true;
             }
             return;
         }

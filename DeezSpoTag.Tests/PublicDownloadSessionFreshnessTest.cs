@@ -305,6 +305,76 @@ public sealed class PublicDownloadSessionFreshnessTest
     }
 
     [Fact]
+    public void SessionTransitionDuringRead_QueuesExactlyOneTrailingRefresh()
+    {
+        var root = new DirectoryInfo(AppContext.BaseDirectory);
+        while (root is not null && !File.Exists(Path.Join(root.FullName, "DeezSpoTag.Web", "Views", "Login", "Index.cshtml")))
+            root = root.Parent;
+        Assert.NotNull(root);
+
+        const string script = """
+        const fs=require('node:fs'),vm=require('node:vm'),assert=require('node:assert/strict');
+        const source=fs.readFileSync(process.argv[1]+'/DeezSpoTag.Web/Views/Login/Index.cshtml','utf8');
+        const slice=(start,end)=>{
+          const a=source.indexOf(start),b=source.indexOf(end,a);
+          assert.ok(a>=0&&b>a,'missing JS marker '+start);
+          return source.slice(a,b);
+        };
+        let now=1_800_000,resolvers=[],verified=false,calls=0;
+        const timers=new Map();let id=0;
+        const RealDate=Date,Clock=class extends RealDate{static now(){return now;}};
+        const status={textContent:'',dataset:{}};
+        const pane={hidden:false},editor={hidden:false,closest:()=>pane};
+        const elements={'qobuzPublicDownloadSessionStatus':status,'qobuzProviderEditor':editor};
+        const ctx=vm.createContext({console,Date:Clock,
+          clearTimeout:key=>timers.delete(key),
+          document:{getElementById:key=>elements[key]||null,addEventListener:()=>{},hidden:false},
+          window:{setTimeout:(fn,delay)=>{const key=++id;timers.set(key,{fn,delay});return key},
+                  clearTimeout:key=>timers.delete(key),addEventListener:()=>{}},
+          setTimeout:(fn,delay)=>{const key=++id;timers.set(key,{fn,delay});return key},
+          fetch:()=>{calls++;return new Promise(resolve=>resolvers.push(()=>resolve({
+            ok:true,json:async()=>({authenticated:verified,status:verified?'verified':'expired',
+              expiresAtUtc:new RealDate(now+3600000).toISOString(),checkedAtUtc:new RealDate(now).toISOString()})})))},
+          getApiErrorMessage:async()=> 'status failed',
+          updatePublicDownloadSessionValidity:()=>{},
+          setProviderPanelExpanded:()=>{}});
+        vm.runInContext(
+          slice('const PUBLIC_API_PROVIDER_CONFIG =','const publicApiProviderStates')+
+          slice('const publicApiProviderStates','function isTabPreferenceEnabled')+
+          slice('function getPublicApiProviderState(','function normalizePublicApiProviderSummary')+
+          slice('async function loadPublicDownloadSession(','function updatePublicDownloadSessionValidity')+
+          slice('const PUBLIC_SESSION_REFRESH_MS','// The verification itself'),ctx);
+        (async()=>{
+          const state=vm.runInContext('getPublicApiProviderState("qobuz")',ctx);
+          state.sessionVisible=true;
+          const first=ctx.refreshPublicDownloadSession('qobuz','open');
+          assert.equal(calls,1,'first read starts one fetch');
+          // A distinct server-side transition arrives while that read is still in flight.
+          now+=2000;verified=true;
+          ctx.requestPublicSessionRefresh('qobuz','open');
+          assert.equal(calls,1,'the in-flight read must not be duplicated immediately');
+          resolvers[0]();
+          await first;
+          await new Promise(resolve=>setImmediate(resolve));
+          assert.equal(calls,2,'exactly one trailing read must follow the settled read');
+          resolvers[1]();
+          if(state.sessionPromise) await state.sessionPromise;
+          await new Promise(resolve=>setImmediate(resolve));
+          assert.equal(calls,2,'no further read is queued after the trailing read');
+          assert.match(status.textContent,/verified/i,'the panel converges on the recovered state');
+        })().catch(error=>{console.error(error);process.exitCode=1});
+        """;
+        var startInfo = new ProcessStartInfo("node") { RedirectStandardError = true };
+        startInfo.ArgumentList.Add("-e");
+        startInfo.ArgumentList.Add(script);
+        startInfo.ArgumentList.Add(root!.FullName);
+        using var process = Process.Start(startInfo)!;
+        var error = process.StandardError.ReadToEnd();
+        process.WaitForExit();
+        Assert.True(process.ExitCode == 0, error);
+    }
+
+    [Fact]
     public void DeezerProviderToggle_CanTurnOnAndOff_WhilePendingMutationIsLocked()
     {
         var root = new DirectoryInfo(AppContext.BaseDirectory);

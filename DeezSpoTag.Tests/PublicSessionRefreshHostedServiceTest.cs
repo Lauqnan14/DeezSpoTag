@@ -124,6 +124,32 @@ public sealed class PublicSessionRefreshHostedServiceTest : IDisposable
         Assert.Equal(1, deezer.RefreshCalls);
     }
 
+    [Fact]
+    public async Task RefreshAll_TransientFailureIsLoggedWithoutThrowingAndRetriedNextTick()
+    {
+        // A transport failure during keep-alive is uncertainty, not a verdict: the tick is
+        // abandoned with a visible warning and the next tick retries the same provider.
+        var amazon = new StubAmazon { Failure = new HttpRequestException("bootstrap unavailable") };
+        var qobuz = new StubQobuz();
+        var deezer = new StubDeezer();
+        var logger = new CapturingLogger<PublicSessionRefreshHostedService>();
+        var service = CreateService(amazon, qobuz, deezer, logger);
+
+        await service.RefreshAllAsync(CancellationToken.None);
+
+        Assert.Contains(logger.Messages, message =>
+            message.Level == Microsoft.Extensions.Logging.LogLevel.Warning
+            && message.Text.Contains("amazon", StringComparison.OrdinalIgnoreCase)
+            && message.Text.Contains("failed", StringComparison.OrdinalIgnoreCase));
+        Assert.Equal(1, amazon.RefreshCalls);
+        Assert.Equal(1, qobuz.RefreshCalls);
+
+        amazon.Failure = null;
+        await service.RefreshAllAsync(CancellationToken.None);
+
+        Assert.Equal(2, amazon.RefreshCalls);
+    }
+
     private sealed class CapturingLogger<T> : Microsoft.Extensions.Logging.ILogger<T>
     {
         public List<(Microsoft.Extensions.Logging.LogLevel Level, string Text)> Messages { get; } = new();
