@@ -3171,6 +3171,63 @@ WHERE lower(status) = lower(@status)
         return total;
     }
 
+    /// <summary>
+    /// Really clears one status: staging cleanup runs first (for terminal failure
+    /// statuses), then every row in the status is deleted outright — including rows
+    /// whose destination move has not verified yet. Bulk Clear must not merely hide
+    /// such rows behind <c>activities_cleared_at</c> while keeping them in the table.
+    /// </summary>
+    public async Task<int> DeleteStatusForClearAsync(string status, CancellationToken cancellationToken = default)
+    {
+        await EnsureSchemaAsync(cancellationToken);
+        await using var connection = await OpenConnectionAsync(cancellationToken);
+        await CleanupTerminalRowsByStatusAsync(connection, status, cancellationToken);
+        const string sql = @"DELETE FROM download_task WHERE lower(status) = lower(@status);";
+        await using var command = new SqliteCommand(sql, connection);
+        command.Parameters.AddWithValue("status", status);
+        var deleted = await command.ExecuteNonQueryAsync(cancellationToken);
+        await CleanupOrphanSidecarDirectoriesAsync(connection, cancellationToken);
+        return deleted;
+    }
+
+    public async Task<int> DeleteStatusesForClearAsync(
+        IReadOnlyCollection<string> statuses,
+        CancellationToken cancellationToken = default)
+    {
+        if (statuses.Count == 0)
+        {
+            return 0;
+        }
+
+        var total = 0;
+        foreach (var status in statuses)
+        {
+            total += await DeleteStatusForClearAsync(status, cancellationToken);
+        }
+
+        return total;
+    }
+
+    /// <summary>
+    /// Really clears every terminal row (ClearAll): staging cleanup for terminal
+    /// failures runs first, then all non-active rows are deleted outright, including
+    /// destination rows whose move has not verified yet. Active rows are preserved.
+    /// </summary>
+    public async Task<int> DeleteAllTerminalAsync(CancellationToken cancellationToken = default)
+    {
+        await EnsureSchemaAsync(cancellationToken);
+        await using var connection = await OpenConnectionAsync(cancellationToken);
+        await CleanupAllTerminalFailureRowsAsync(connection, cancellationToken);
+        const string activeStatuses = "'resolving', 'queued', 'inqueue', 'running', 'downloading', 'paused', 'retrying'";
+        const string sql = @"
+DELETE FROM download_task
+WHERE lower(status) NOT IN (" + activeStatuses + @");";
+        await using var command = new SqliteCommand(sql, connection);
+        var deleted = await command.ExecuteNonQueryAsync(cancellationToken);
+        await CleanupOrphanSidecarDirectoriesAsync(connection, cancellationToken);
+        return deleted;
+    }
+
     public async Task<int> DeleteByUuidAsync(string queueUuid, CancellationToken cancellationToken = default)
     {
         await EnsureSchemaAsync(cancellationToken);

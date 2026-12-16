@@ -409,26 +409,28 @@ public class DeezSpoTagApp : DeezSpoTag.Services.Download.Deezer.IDeezerQueueCon
         var payload = QueuePreResolutionPayload.ParseOrEmpty(item.PayloadJson ?? string.Empty);
         var generation = QueueSourceSettingsSnapshot.ReadRetryGeneration(payload);
         var outcomes = FallbackFailureClassifier.CurrentGenerationAttempts(ReadRecoveryHistory(payload), generation).ToList();
-        var failure = new AggregateException(item.Error ?? string.Empty,
-            outcomes.Where(attempt => attempt is not null)
-                .Select(attempt =>
+        var children = outcomes.Where(attempt => attempt is not null)
+            .Select(attempt =>
+            {
+                Exception child = FallbackFailureClassifier.IsTemporaryProviderClass(attempt.ErrorClass)
+                    ? new HttpRequestException($"{attempt.ErrorClass}: {attempt.Detail}")
+                    : new InvalidOperationException($"{attempt.ErrorClass}: {attempt.Detail}");
+                var retryAfterUtc = FallbackFailureClassifier.GetAttemptRetryAfterUtc(attempt);
+                if (FallbackFailureClassifier.IsAttemptDeferredBeforeRequest(attempt))
                 {
-                    Exception child = FallbackFailureClassifier.IsTemporaryProviderClass(attempt.ErrorClass)
-                        ? new HttpRequestException($"{attempt.ErrorClass}: {attempt.Detail}")
-                        : new InvalidOperationException($"{attempt.ErrorClass}: {attempt.Detail}");
-                    var retryAfterUtc = FallbackFailureClassifier.GetAttemptRetryAfterUtc(attempt);
-                    if (FallbackFailureClassifier.IsAttemptDeferredBeforeRequest(attempt))
-                    {
-                        FallbackFailureClassifier.AttachProviderDeferral(child, retryAfterUtc);
-                    }
-                    else
-                    {
-                        FallbackFailureClassifier.AttachProviderRetryAfterUtc(child, retryAfterUtc);
-                    }
+                    FallbackFailureClassifier.AttachProviderDeferral(child, retryAfterUtc);
+                }
+                else
+                {
+                    FallbackFailureClassifier.AttachProviderRetryAfterUtc(child, retryAfterUtc);
+                }
 
-                    return child;
-                })
-                .Prepend(new InvalidOperationException(item.Error ?? string.Empty)));
+                return child;
+            })
+            .ToList();
+        var lead = new InvalidOperationException(item.Error ?? string.Empty);
+        var failure = new AggregateException(item.Error ?? string.Empty,
+            new[] { lead }.Concat(children));
         var retryAfter = FallbackFailureClassifier.GetLatestRetryAfterUtc(outcomes, null);
         if (retryAfter.HasValue)
         {

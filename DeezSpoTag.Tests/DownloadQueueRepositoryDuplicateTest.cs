@@ -1109,6 +1109,54 @@ WHERE queue_uuid = @queueUuid;";
     }
 
     [Fact]
+    public async Task DeleteStatusesForClearAsync_DeletesPendingMoveCompletedRowOutright()
+    {
+        await using var context = await CreateContextAsync();
+        await context.QueueRepository.EnqueueAsync(
+            CreateQueueItem("completed-really-clear", "Artist", "Pending Move", 44),
+            CancellationToken.None);
+        await context.QueueRepository.UpdateStatusAsync(
+            "completed-really-clear",
+            "completed",
+            downloaded: 1,
+            progress: 100,
+            cancellationToken: CancellationToken.None);
+
+        // Bulk clear really clears: a destination row whose move has not verified is
+        // deleted outright, not merely hidden behind activities_cleared_at.
+        var deleted = await context.QueueRepository.DeleteStatusesForClearAsync(
+            ["completed"], CancellationToken.None);
+
+        Assert.Equal(1, deleted);
+        Assert.Null(await context.QueueRepository.GetByUuidAsync("completed-really-clear", CancellationToken.None));
+        Assert.DoesNotContain(
+            await context.QueueRepository.GetActivitiesTasksAsync(terminalItemLimit: 10, CancellationToken.None),
+            item => item.QueueUuid == "completed-really-clear");
+    }
+
+    [Fact]
+    public async Task DeleteAllTerminalAsync_DeletesPendingMoveTerminalRowsAndPreservesActive()
+    {
+        await using var context = await CreateContextAsync();
+        await context.QueueRepository.EnqueueAsync(
+            CreateQueueItem("completed-pending-terminal", "Artist", "Pending", 44) with { Status = "completed" },
+            CancellationToken.None);
+        await context.QueueRepository.EnqueueAsync(
+            CreateQueueItem("failed-with-destination-terminal", "Artist", "Failed", 55) with { Status = "failed" },
+            CancellationToken.None);
+        await context.QueueRepository.EnqueueAsync(
+            CreateQueueItem("queued-active-preserved", "Artist", "Active", 66) with { Status = "queued" },
+            CancellationToken.None);
+
+        var deleted = await context.QueueRepository.DeleteAllTerminalAsync(CancellationToken.None);
+
+        Assert.Equal(2, deleted);
+        Assert.Null(await context.QueueRepository.GetByUuidAsync("completed-pending-terminal", CancellationToken.None));
+        Assert.Null(await context.QueueRepository.GetByUuidAsync("failed-with-destination-terminal", CancellationToken.None));
+        Assert.NotNull(await context.QueueRepository.GetByUuidAsync("queued-active-preserved", CancellationToken.None));
+    }
+
+    [Fact]
     public async Task RequeueAsync_RestoresActivitiesVisibilityForClearedRow()
     {
         await using var context = await CreateContextAsync();
