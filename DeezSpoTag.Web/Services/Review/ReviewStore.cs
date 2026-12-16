@@ -25,6 +25,14 @@ public sealed class ReviewStore
     public const string StatusReturned = "returned";
     public const string StatusDisregarded = "disregarded";
 
+    /// <summary>
+    /// Terminal-unresolved: the row could not be completed safely (for example
+    /// it lost its destination claim in the reservation migration). It is
+    /// never executed, returned, edited, or disregarded automatically; its
+    /// recorded plan is kept for manual inspection.
+    /// </summary>
+    public const string StatusUnresolved = "unresolved";
+
     private const string ReviewFolderName = "review";
     private const string DatabaseFileName = "review.db";
     private const string DeleteFolderName = "delete";
@@ -103,6 +111,20 @@ public sealed class ReviewStore
         public string? ReturnJobId { get; set; }
         public string? StagingPath { get; set; }
         public string? DisregardPath { get; set; }
+
+        /// <summary>
+        /// Serialized <see cref="ReviewRouting.ReviewMovePlan"/> captured before the
+        /// audio bundle starts moving, so an interrupted routing can be completed
+        /// (or safely resumed) from the exact recorded file list. Null on rows
+        /// flagged before bundle routing existed; those reconcile audio-only.
+        /// </summary>
+        public string? MovePlanJson { get; set; }
+
+        /// <summary>Persisted staging plan for Return to enrichment, recorded before files move.</summary>
+        public string? ReturnPlanJson { get; set; }
+
+        /// <summary>Persisted delete-folder plan for Disregard, recorded before files move.</summary>
+        public string? DisregardPlanJson { get; set; }
 
         public IReadOnlyList<string> FlaggedFields
         {
@@ -216,56 +238,429 @@ public sealed class ReviewStore
         {
             using var connection = OpenConnection();
             EnsureInitialized(connection);
+            return UpsertFlaggedCore(connection, item, transaction: null);
+        }
+    }
 
-            var existingId = QueryOpenIdForReviewPath(connection, item.ReviewPath);
-            if (!string.IsNullOrWhiteSpace(existingId))
+    private ReviewItem UpsertFlaggedCore(SqliteConnection connection, ReviewItem item, SqliteTransaction? transaction)
+    {
+        item.ReviewPath = Path.GetFullPath(item.ReviewPath);
+        item.FlaggedFieldsJson = JsonSerializer.Serialize(ComputeFlaggedFields(item));
+        var now = _clock.GetUtcNow();
+        if (item.CreatedAt == default) item.CreatedAt = now;
+        item.UpdatedAt = now;
+
+        var existingId = QueryOpenIdForReviewPath(connection, item.ReviewPath, transaction);
+        if (!string.IsNullOrWhiteSpace(existingId))
+        {
+            // A replayed status may carry a thinner snapshot than the first flag
+            // (e.g. no source/candidate fields). Merge from the open row so a
+            // replay can never erase the queued snapshot, destination, or profile
+            // captured originally, and keep the original row's status/creation.
+            var existing = ReadById(connection, existingId, transaction);
+            if (existing != null)
             {
-                // A replayed status may carry a thinner snapshot than the first flag
-                // (e.g. no source/candidate fields). Merge from the open row so a
-                // replay can never erase the queued snapshot, destination, or profile
-                // captured originally, and keep the original row's status/creation.
-                var existing = ReadById(connection, existingId);
-                if (existing != null)
+                item.Id = existingId;
+                item.Status = existing.Status;
+                item.CreatedAt = existing.CreatedAt;
+                item.JobId ??= existing.JobId;
+                item.RunIntent ??= existing.RunIntent;
+                item.Reason ??= existing.Reason;
+                item.OriginalPath ??= existing.OriginalPath;
+                item.DestinationFolderId ??= existing.DestinationFolderId;
+                item.ProfileId ??= existing.ProfileId;
+                item.ProfileName ??= existing.ProfileName;
+                item.ManualReleasePreference ??= existing.ManualReleasePreference;
+                item.SourceTitle ??= existing.SourceTitle;
+                item.SourceArtist ??= existing.SourceArtist;
+                item.SourceAlbum ??= existing.SourceAlbum;
+                item.SourceIsrc ??= existing.SourceIsrc;
+                item.SourceDurationSeconds ??= existing.SourceDurationSeconds;
+                item.CandidateTitle ??= existing.CandidateTitle;
+                item.CandidateArtist ??= existing.CandidateArtist;
+                item.CandidateAlbum ??= existing.CandidateAlbum;
+                item.CandidateIsrc ??= existing.CandidateIsrc;
+                item.CandidateDurationSeconds ??= existing.CandidateDurationSeconds;
+                item.QueuedDeezerTrackId ??= existing.QueuedDeezerTrackId;
+                item.QueuedPreviewUrl ??= existing.QueuedPreviewUrl;
+                item.LegacyReportPath ??= existing.LegacyReportPath;
+                item.MovePlanJson ??= existing.MovePlanJson;
+                item.FlaggedFieldsJson = JsonSerializer.Serialize(ComputeFlaggedFields(item));
+                item.UpdatedAt = now;
+            }
+
+            UpdateRow(connection, item, existingId, transaction);
+            return ReadById(connection, existingId, transaction) ?? item;
+        }
+
+        if (string.IsNullOrWhiteSpace(item.Id))
+        {
+            item.Id = Guid.NewGuid().ToString("N");
+        }
+
+        InsertRow(connection, item, transaction);
+        return item;
+    }
+
+    public sealed record ReviewRouteReservationResult(ReviewItem? Item, IReadOnlyList<string> Conflicts)
+    {
+        public bool Reserved => Item != null;
+
+        /// <summary>
+        /// The already-routing row for the same original source path, when a
+        /// concurrent flag for that source won the reservation transaction.
+        /// The caller must return this row instead of reserving again.
+        /// </summary>
+        public ReviewItem? ReplayItem { get; init; }
+    }
+
+    /// <summary>
+    /// Saves the review row with its recorded move plan and claims every
+    /// destination in the same SQLite transaction. A destination is
+    /// unavailable when another open row already claims it or a file exists
+    /// there; the caller then re-plans with a new suffix for the whole group.
+    /// </summary>
+    public ReviewRouteReservationResult TrySaveReviewRoute(
+        ReviewItem item,
+        ReviewRouting.ReviewMovePlan plan)
+    {
+        ArgumentNullException.ThrowIfNull(item);
+        ArgumentNullException.ThrowIfNull(plan);
+        if (string.IsNullOrWhiteSpace(item.ReviewPath))
+        {
+            throw new ArgumentException("A review item requires a review path.", nameof(item));
+        }
+
+        lock (_gate)
+        {
+            using var connection = OpenConnection();
+            EnsureInitialized(connection);
+            using var transaction = connection.BeginTransaction(System.Data.IsolationLevel.Serializable, deferred: false);
+
+            // Stale claims (rows that are no longer open) never block anything.
+            using (var prune = connection.CreateCommand())
+            {
+                prune.Transaction = transaction;
+                prune.CommandText = """
+                    DELETE FROM review_move_reservations
+                    WHERE item_id NOT IN (
+                        SELECT id FROM review_items WHERE status IN (@pending, @routing)
+                    );
+                    """;
+                prune.Parameters.AddWithValue("@pending", StatusPending);
+                prune.Parameters.AddWithValue("@routing", StatusRouting);
+                prune.ExecuteNonQuery();
+            }
+
+            // Same-source replay, decided inside the write transaction: when
+            // another row for this exact original path is already routing with
+            // a recorded plan, that row owns the file. Two concurrent flags
+            // for one source can therefore never reserve two destinations.
+            if (!string.IsNullOrWhiteSpace(item.OriginalPath))
+            {
+                string sourceFull;
+                try
                 {
-                    item.Id = existingId;
-                    item.Status = existing.Status;
-                    item.CreatedAt = existing.CreatedAt;
-                    item.JobId ??= existing.JobId;
-                    item.RunIntent ??= existing.RunIntent;
-                    item.Reason ??= existing.Reason;
-                    item.OriginalPath ??= existing.OriginalPath;
-                    item.DestinationFolderId ??= existing.DestinationFolderId;
-                    item.ProfileId ??= existing.ProfileId;
-                    item.ProfileName ??= existing.ProfileName;
-                    item.ManualReleasePreference ??= existing.ManualReleasePreference;
-                    item.SourceTitle ??= existing.SourceTitle;
-                    item.SourceArtist ??= existing.SourceArtist;
-                    item.SourceAlbum ??= existing.SourceAlbum;
-                    item.SourceIsrc ??= existing.SourceIsrc;
-                    item.SourceDurationSeconds ??= existing.SourceDurationSeconds;
-                    item.CandidateTitle ??= existing.CandidateTitle;
-                    item.CandidateArtist ??= existing.CandidateArtist;
-                    item.CandidateAlbum ??= existing.CandidateAlbum;
-                    item.CandidateIsrc ??= existing.CandidateIsrc;
-                    item.CandidateDurationSeconds ??= existing.CandidateDurationSeconds;
-                    item.QueuedDeezerTrackId ??= existing.QueuedDeezerTrackId;
-                    item.QueuedPreviewUrl ??= existing.QueuedPreviewUrl;
-                    item.LegacyReportPath ??= existing.LegacyReportPath;
-                    item.FlaggedFieldsJson = JsonSerializer.Serialize(ComputeFlaggedFields(item));
-                    item.UpdatedAt = now;
+                    sourceFull = Path.GetFullPath(item.OriginalPath);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    sourceFull = item.OriginalPath;
                 }
 
-                UpdateRow(connection, item, existingId);
-                return ReadById(connection, existingId) ?? item;
+                using var replayCheck = connection.CreateCommand();
+                replayCheck.Transaction = transaction;
+                replayCheck.CommandText = """
+                    SELECT * FROM review_items
+                    WHERE status = @routing
+                      AND move_plan_json IS NOT NULL
+                      AND lower(original_path) = lower(@path)
+                      AND id <> @id
+                    ORDER BY created_utc DESC
+                    LIMIT 1;
+                    """;
+                replayCheck.Parameters.AddWithValue("@routing", StatusRouting);
+                replayCheck.Parameters.AddWithValue("@path", sourceFull);
+                replayCheck.Parameters.AddWithValue("@id", item.Id ?? string.Empty);
+                using var replayReader = replayCheck.ExecuteReader();
+                if (replayReader.Read())
+                {
+                    var replayItem = ReadItem(replayReader);
+                    // Roll back the prune by disposing the transaction unset.
+                    return new ReviewRouteReservationResult(null, []) { ReplayItem = replayItem };
+                }
             }
 
-            if (string.IsNullOrWhiteSpace(item.Id))
+            var conflicts = new List<string>();
+            var normalizedDestinations = new List<string>();
+            foreach (var operation in plan.Operations)
             {
-                item.Id = Guid.NewGuid().ToString("N");
+                var destination = Path.GetFullPath(operation.DestinationPath);
+                normalizedDestinations.Add(destination);
+                using var check = connection.CreateCommand();
+                check.Transaction = transaction;
+                check.CommandText = """
+                    SELECT item_id FROM review_move_reservations
+                    WHERE destination_path = @path LIMIT 1;
+                    """;
+                check.Parameters.AddWithValue("@path", destination);
+                var claimedBy = check.ExecuteScalar() as string;
+                if (!string.IsNullOrWhiteSpace(claimedBy)
+                    && !string.Equals(claimedBy, item.Id, StringComparison.OrdinalIgnoreCase))
+                {
+                    conflicts.Add(destination);
+                    continue;
+                }
+
+                if (File.Exists(destination))
+                {
+                    conflicts.Add(destination);
+                }
             }
 
-            InsertRow(connection, item);
-            return item;
+            if (conflicts.Count > 0)
+            {
+                return new ReviewRouteReservationResult(null, conflicts);
+            }
+
+            item.MovePlanJson = ReviewRouting.SerializeMovePlan(plan);
+            var persisted = UpsertFlaggedCore(connection, item, transaction);
+
+            using (var clear = connection.CreateCommand())
+            {
+                clear.Transaction = transaction;
+                clear.CommandText = "DELETE FROM review_move_reservations WHERE item_id = @id;";
+                clear.Parameters.AddWithValue("@id", persisted.Id);
+                clear.ExecuteNonQuery();
+            }
+
+            try
+            {
+                foreach (var operation in plan.Operations)
+                {
+                    using var claim = connection.CreateCommand();
+                    claim.Transaction = transaction;
+                    claim.CommandText = """
+                        INSERT INTO review_move_reservations (destination_path, item_id)
+                        VALUES (@path, @id);
+                        """;
+                    claim.Parameters.AddWithValue("@path", Path.GetFullPath(operation.DestinationPath));
+                    claim.Parameters.AddWithValue("@id", persisted.Id);
+                    claim.ExecuteNonQuery();
+                }
+
+                transaction.Commit();
+            }
+            catch (SqliteException ex) when (ex.SqliteErrorCode is 5 or 6 or 19)
+            {
+                // Lost a destination claim to a concurrent worker (or the
+                // database was briefly busy): report the destinations as
+                // conflicting so the caller re-plans the whole group.
+                _logger.LogDebug(ex, "Review destination reservation conflicted for {ItemId}; re-planning.", persisted.Id);
+                return new ReviewRouteReservationResult(null, normalizedDestinations);
+            }
+
+            return new ReviewRouteReservationResult(persisted, []);
+        }
+    }
+
+    /// <summary>
+    /// True when no other open row claims any destination of the recorded
+    /// plan. Plans recorded before reservations existed have no claims at all
+    /// and remain executable; a plan whose destinations are claimed by
+    /// another row — or only partly by this row — must never be executed.
+    /// </summary>
+    public bool HasExclusiveClaimForPlan(string itemId, ReviewRouting.ReviewMovePlan plan)
+    {
+        ArgumentNullException.ThrowIfNull(plan);
+        var destinations = plan.Operations
+            .Select(operation => Path.GetFullPath(operation.DestinationPath))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        if (destinations.Count == 0)
+        {
+            return true;
+        }
+
+        lock (_gate)
+        {
+            using var connection = OpenConnection();
+            EnsureInitialized(connection);
+            using var command = connection.CreateCommand();
+            command.CommandText = "SELECT destination_path, item_id FROM review_move_reservations"
+                + " WHERE destination_path IN ("
+                + string.Join(", ", destinations.Select((_, index) => $"@p{index}"))
+                + ");";
+            for (var i = 0; i < destinations.Count; i++)
+            {
+                command.Parameters.AddWithValue($"@p{i}", destinations[i]);
+            }
+
+            var ownerByDestination = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            using var reader = command.ExecuteReader();
+            while (reader.Read())
+            {
+                ownerByDestination[reader.GetString(0)] = reader.GetString(1);
+            }
+
+            if (ownerByDestination.Count == 0)
+            {
+                return true;
+            }
+
+            return ownerByDestination.Count == destinations.Count
+                && ownerByDestination.Values.All(owner =>
+                    string.Equals(owner, itemId, StringComparison.OrdinalIgnoreCase));
+        }
+    }
+
+    /// <summary>
+    /// Atomically claims the Return intent for every item of one group: all
+    /// items must still be pending and must not already belong to a different
+    /// in-progress return. The stable job id doubles as group membership.
+    /// </summary>
+    public bool TryClaimReturnGroup(IEnumerable<string> itemIds, string jobId, out string? error, string? replaceableJobId = null)
+    {
+        error = null;
+        var ids = itemIds
+            .Where(id => !string.IsNullOrWhiteSpace(id))
+            .Select(id => id.Trim())
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        if (ids.Count == 0 || string.IsNullOrWhiteSpace(jobId))
+        {
+            error = "A return group requires items and a job id.";
+            return false;
+        }
+
+        lock (_gate)
+        {
+            using var connection = OpenConnection();
+            EnsureInitialized(connection);
+            using var transaction = connection.BeginTransaction(System.Data.IsolationLevel.Serializable, deferred: false);
+            foreach (var id in ids)
+            {
+                using var select = connection.CreateCommand();
+                select.Transaction = transaction;
+                select.CommandText = "SELECT status, return_job_id, disregard_plan_json FROM review_items WHERE id = @id LIMIT 1;";
+                select.Parameters.AddWithValue("@id", id);
+                using var reader = select.ExecuteReader();
+                if (!reader.Read())
+                {
+                    error = "Review item was not found.";
+                    return false;
+                }
+
+                var status = reader.IsDBNull(0) ? string.Empty : reader.GetString(0);
+                var returnJobId = reader.IsDBNull(1) ? null : reader.GetString(1);
+                var disregardPlanJson = reader.IsDBNull(2) ? null : reader.GetString(2);
+                if (!string.Equals(status, StatusPending, StringComparison.OrdinalIgnoreCase))
+                {
+                    error = "Only pending review items can be returned to enrichment.";
+                    return false;
+                }
+
+                if (!string.IsNullOrWhiteSpace(disregardPlanJson))
+                {
+                    error = "This file is involved in being disregarded; finish that action first.";
+                    return false;
+                }
+
+                if (!string.IsNullOrWhiteSpace(returnJobId)
+                    && !string.Equals(returnJobId, jobId, StringComparison.Ordinal)
+                    && !string.Equals(returnJobId, replaceableJobId, StringComparison.Ordinal))
+                {
+                    error = "Another return is already in progress for this file.";
+                    return false;
+                }
+            }
+
+            var now = Format(_clock.GetUtcNow());
+            foreach (var id in ids)
+            {
+                using var update = connection.CreateCommand();
+                update.Transaction = transaction;
+                update.CommandText = """
+                    UPDATE review_items
+                    SET return_job_id = @job, updated_utc = @now
+                    WHERE id = @id;
+                    """;
+                update.Parameters.AddWithValue("@job", jobId);
+                update.Parameters.AddWithValue("@now", now);
+                update.Parameters.AddWithValue("@id", id);
+                update.ExecuteNonQuery();
+            }
+
+            transaction.Commit();
+            return true;
+        }
+    }
+
+    /// <summary>Releases the return intent recorded for a group (used when admission fails or rolls back).</summary>
+    public void ClearReturnGroupIntent(IEnumerable<string> itemIds, string? onlyJobId = null)
+    {
+        lock (_gate)
+        {
+            using var connection = OpenConnection();
+            EnsureInitialized(connection);
+            using var transaction = connection.BeginTransaction(System.Data.IsolationLevel.Serializable, deferred: false);
+            var now = Format(_clock.GetUtcNow());
+            foreach (var id in itemIds.Where(id => !string.IsNullOrWhiteSpace(id)).Select(id => id.Trim()).Distinct(StringComparer.OrdinalIgnoreCase))
+            {
+                using var update = connection.CreateCommand();
+                update.Transaction = transaction;
+                update.CommandText = """
+                    UPDATE review_items
+                    SET return_job_id = NULL, updated_utc = @now
+                    WHERE id = @id AND (@job IS NULL OR return_job_id = @job);
+                    """;
+                update.Parameters.AddWithValue("@job", (object?)onlyJobId ?? DBNull.Value);
+                update.Parameters.AddWithValue("@now", now);
+                update.Parameters.AddWithValue("@id", id);
+                update.ExecuteNonQuery();
+            }
+
+            transaction.Commit();
+        }
+    }
+
+    /// <summary>
+    /// An in-flight (routing) row already recorded for the same original source
+    /// path, used to replay a flag against its saved move plan instead of
+    /// re-planning against files that already moved. Pending rows deliberately
+    /// do not qualify: a new file at the same source path is a new flag.
+    /// </summary>
+    public ReviewItem? FindOpenPlanByOriginalPath(string originalPath)
+    {
+        if (string.IsNullOrWhiteSpace(originalPath)) return null;
+        string normalized;
+        try
+        {
+            normalized = Path.GetFullPath(originalPath);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            return null;
+        }
+
+        lock (_gate)
+        {
+            using var connection = OpenConnection();
+            EnsureInitialized(connection);
+            using var command = connection.CreateCommand();
+            command.CommandText = """
+                SELECT * FROM review_items
+                WHERE status = @routing
+                  AND move_plan_json IS NOT NULL
+                  AND lower(original_path) = lower(@path)
+                ORDER BY created_utc DESC
+                LIMIT 1;
+                """;
+            command.Parameters.AddWithValue("@pending", StatusPending);
+            command.Parameters.AddWithValue("@routing", StatusRouting);
+            command.Parameters.AddWithValue("@path", normalized);
+            using var reader = command.ExecuteReader();
+            return reader.Read() ? ReadItem(reader) : null;
         }
     }
 
@@ -512,21 +907,28 @@ public sealed class ReviewStore
         {
             using var connection = OpenConnection();
             EnsureInitialized(connection);
-            using var command = connection.CreateCommand();
-            command.CommandText = """
-                UPDATE review_items
-                SET status = @returned,
-                    return_job_id = @jobId,
-                    staging_path = @staging,
-                    updated_utc = @now
-                WHERE id = @id;
-                """;
-            command.Parameters.AddWithValue("@returned", StatusReturned);
-            command.Parameters.AddWithValue("@jobId", (object?)returnJobId ?? DBNull.Value);
-            command.Parameters.AddWithValue("@staging", (object?)stagingPath ?? DBNull.Value);
-            command.Parameters.AddWithValue("@now", Format(_clock.GetUtcNow()));
-            command.Parameters.AddWithValue("@id", id.Trim());
-            command.ExecuteNonQuery();
+            using var transaction = connection.BeginTransaction();
+            using (var command = connection.CreateCommand())
+            {
+                command.Transaction = transaction;
+                command.CommandText = """
+                    UPDATE review_items
+                    SET status = @returned,
+                        return_job_id = @jobId,
+                        staging_path = @staging,
+                        updated_utc = @now
+                    WHERE id = @id;
+                    """;
+                command.Parameters.AddWithValue("@returned", StatusReturned);
+                command.Parameters.AddWithValue("@jobId", (object?)returnJobId ?? DBNull.Value);
+                command.Parameters.AddWithValue("@staging", (object?)stagingPath ?? DBNull.Value);
+                command.Parameters.AddWithValue("@now", Format(_clock.GetUtcNow()));
+                command.Parameters.AddWithValue("@id", id.Trim());
+                command.ExecuteNonQuery();
+            }
+
+            ReleaseMoveReservations(connection, transaction, id.Trim());
+            transaction.Commit();
         }
     }
 
@@ -538,16 +940,135 @@ public sealed class ReviewStore
         {
             using var connection = OpenConnection();
             EnsureInitialized(connection);
+            using var transaction = connection.BeginTransaction();
+            using (var command = connection.CreateCommand())
+            {
+                command.Transaction = transaction;
+                command.CommandText = """
+                    UPDATE review_items
+                    SET status = @disregarded,
+                        disregard_path = @path,
+                        disregard_plan_json = NULL,
+                        updated_utc = @now
+                    WHERE id = @id;
+                    """;
+                command.Parameters.AddWithValue("@disregarded", StatusDisregarded);
+                command.Parameters.AddWithValue("@path", (object?)disregardPath ?? DBNull.Value);
+                command.Parameters.AddWithValue("@now", Format(_clock.GetUtcNow()));
+                command.Parameters.AddWithValue("@id", id.Trim());
+                command.ExecuteNonQuery();
+            }
+
+            ReleaseMoveReservations(connection, transaction, id.Trim());
+            transaction.Commit();
+        }
+    }
+
+    private static void ReleaseMoveReservations(SqliteConnection connection, SqliteTransaction transaction, string itemId)
+    {
+        using var delete = connection.CreateCommand();
+        delete.Transaction = transaction;
+        delete.CommandText = "DELETE FROM review_move_reservations WHERE item_id = @id;";
+        delete.Parameters.AddWithValue("@id", itemId);
+        delete.ExecuteNonQuery();
+    }
+
+    /// <summary>Persists the return staging plan (and staging path) before files move.</summary>
+    public void SetReturnPlan(string id, string? returnPlanJson, string? stagingPath)
+    {
+        if (string.IsNullOrWhiteSpace(id)) return;
+        lock (_gate)
+        {
+            using var connection = OpenConnection();
+            EnsureInitialized(connection);
             using var command = connection.CreateCommand();
             command.CommandText = """
                 UPDATE review_items
-                SET status = @disregarded,
-                    disregard_path = @path,
+                SET return_plan_json = @plan,
+                    staging_path = @staging,
                     updated_utc = @now
                 WHERE id = @id;
                 """;
-            command.Parameters.AddWithValue("@disregarded", StatusDisregarded);
-            command.Parameters.AddWithValue("@path", (object?)disregardPath ?? DBNull.Value);
+            command.Parameters.AddWithValue("@plan", (object?)returnPlanJson ?? DBNull.Value);
+            command.Parameters.AddWithValue("@staging", (object?)stagingPath ?? DBNull.Value);
+            command.Parameters.AddWithValue("@now", Format(_clock.GetUtcNow()));
+            command.Parameters.AddWithValue("@id", id.Trim());
+            command.ExecuteNonQuery();
+        }
+    }
+
+    /// <summary>Records the enrichment job id a return is about to admit, before admission.</summary>
+    public void SetReturnJobIntent(string id, string? jobId)
+    {
+        if (string.IsNullOrWhiteSpace(id)) return;
+        lock (_gate)
+        {
+            using var connection = OpenConnection();
+            EnsureInitialized(connection);
+            using var command = connection.CreateCommand();
+            command.CommandText = """
+                UPDATE review_items
+                SET return_job_id = @jobId,
+                    updated_utc = @now
+                WHERE id = @id;
+                """;
+            command.Parameters.AddWithValue("@jobId", (object?)jobId ?? DBNull.Value);
+            command.Parameters.AddWithValue("@now", Format(_clock.GetUtcNow()));
+            command.Parameters.AddWithValue("@id", id.Trim());
+            command.ExecuteNonQuery();
+        }
+    }
+
+    /// <summary>
+    /// Atomically claims a pending row for Disregard by recording its plan:
+    /// only a pending row with no return intent, no return plan, and no
+    /// different disregard plan already recorded can be claimed. A competing
+    /// Return claim (or a competing Disregard) therefore loses cleanly
+    /// instead of producing a row with two half-applied actions.
+    /// Returns false when the claim was not taken; nothing was written.
+    /// </summary>
+    public bool TrySetDisregardPlan(string id, string planJson)
+    {
+        if (string.IsNullOrWhiteSpace(id) || string.IsNullOrWhiteSpace(planJson)) return false;
+        lock (_gate)
+        {
+            using var connection = OpenConnection();
+            EnsureInitialized(connection);
+            using var command = connection.CreateCommand();
+            command.CommandText = """
+                UPDATE review_items
+                SET disregard_plan_json = @plan,
+                    updated_utc = @now
+                WHERE id = @id
+                  AND status = @pending
+                  AND return_job_id IS NULL
+                  AND return_plan_json IS NULL
+                  AND (disregard_plan_json IS NULL OR disregard_plan_json = @plan);
+                """;
+            command.Parameters.AddWithValue("@plan", planJson);
+            command.Parameters.AddWithValue("@now", Format(_clock.GetUtcNow()));
+            command.Parameters.AddWithValue("@id", id.Trim());
+            command.Parameters.AddWithValue("@pending", StatusPending);
+            return command.ExecuteNonQuery() == 1;
+        }
+    }
+
+    /// <summary>Persists the disregard plan before files move into the delete folder.</summary>
+    public void SetDisregardPlan(string id, string? planJson)
+    {
+        if (string.IsNullOrWhiteSpace(id)) return;
+        lock (_gate)
+        {
+            using var connection = OpenConnection();
+            EnsureInitialized(connection);
+            using var command = connection.CreateCommand();
+            command.CommandText = """
+                UPDATE review_items
+                SET disregard_plan_json = @plan,
+                    updated_utc = @now
+                WHERE id = @id;
+                """;
+            command.Parameters.AddWithValue("@plan", (object?)planJson ?? DBNull.Value);
             command.Parameters.AddWithValue("@now", Format(_clock.GetUtcNow()));
             command.Parameters.AddWithValue("@id", id.Trim());
             command.ExecuteNonQuery();
@@ -580,13 +1101,46 @@ public sealed class ReviewStore
                         continue;
                     }
 
-                    if (File.Exists(item.ReviewPath))
+                    if (!string.IsNullOrWhiteSpace(item.MovePlanJson))
+                    {
+                        // Bundle routing: finish exactly the recorded move/copy list.
+                        // Already-moved files read as done; anything still missing
+                        // keeps the row in routing state instead of stranding sidecars.
+                        // A plan whose destinations are claimed by another row is
+                        // never executed; a plan that already completed before a
+                        // crash (marker gone) settles via PlanCompleted.
+                        var recordedPlan = ReviewRouting.DeserializeMovePlan(item.MovePlanJson);
+                        if (recordedPlan != null && !HasExclusiveClaimForPlan(item.Id, recordedPlan))
+                        {
+                            _logger.LogWarning(
+                                "Review routing reconciliation for {ReviewItemId} is blocked: its planned destinations are claimed by another row; leaving every file untouched.",
+                                item.Id);
+                        }
+                        else if (recordedPlan != null
+                                 && (ReviewRouting.ExecuteMovePlan(recordedPlan, _logger)
+                                     || ReviewRouting.PlanCompleted(recordedPlan, _logger)))
+                        {
+                            ReviewRouting.ClearPublicationMarkers(recordedPlan, _logger);
+                            if (MarkPending(item.Id))
+                            {
+                                changed++;
+                            }
+                        }
+                        else if (recordedPlan == null
+                                 && ReviewRouting.ExecuteMovePlan(item, _logger)
+                                 && MarkPending(item.Id))
+                        {
+                            changed++;
+                        }
+                    }
+                    else if (File.Exists(item.ReviewPath))
                     {
                         if (MarkPending(item.Id)) changed++;
                     }
                     else if (!string.IsNullOrWhiteSpace(item.OriginalPath) && File.Exists(item.OriginalPath))
                     {
                         var destination = ReviewFileOperations.MoveFile(item.OriginalPath, item.ReviewPath);
+                        ReviewFileOperations.MoveTrackSidecars(item.OriginalPath, destination);
                         if (!string.Equals(destination, item.ReviewPath, StringComparison.OrdinalIgnoreCase))
                         {
                             UpdateReviewPath(item.Id, destination);
@@ -595,12 +1149,20 @@ public sealed class ReviewStore
                         if (MarkPending(item.Id)) changed++;
                     }
                 }
-                else if (!string.IsNullOrWhiteSpace(item.StagingPath)
+                else if (string.IsNullOrWhiteSpace(item.ReturnPlanJson)
+                         && string.IsNullOrWhiteSpace(item.ReturnJobId)
+                         && !string.IsNullOrWhiteSpace(item.StagingPath)
                          && item.UpdatedAt <= cutoff
                          && File.Exists(item.StagingPath)
                          && !File.Exists(item.ReviewPath))
                 {
+                    // Legacy staging rows without a durable Return plan keep the
+                    // old rollback behaviour. Rows with a recorded Return plan
+                    // are owned by Return recovery: before admission they resume
+                    // or roll back through that plan, and after admission their
+                    // files are never pulled out from under the job.
                     var destination = ReviewFileOperations.MoveFile(item.StagingPath, item.ReviewPath);
+                    ReviewFileOperations.MoveTrackSidecars(item.StagingPath, destination);
                     if (!string.Equals(destination, item.ReviewPath, StringComparison.OrdinalIgnoreCase))
                     {
                         UpdateReviewPath(item.Id, destination);
@@ -713,6 +1275,69 @@ public sealed class ReviewStore
         // Import rows are brand new by construction (HasAnyRowForReviewPath was false);
         // reuse the normal path so flagged-field computation lives in exactly one place.
         UpsertFlagged(item);
+    }
+
+    /// <summary>
+    /// Destinations already reserved by other routing rows' recorded move
+    /// plans, so a new flag cannot plan onto a destination another in-flight
+    /// bundle is about to fill. Rows whose original path matches
+    /// <paramref name="excludeOriginalPath"/> are skipped: a replayed flag for
+    /// the same source must not reserve against itself.
+    /// </summary>
+    public IReadOnlyList<string> GetRoutingReservedDestinations(string? excludeOriginalPath)
+    {
+        var reserved = new List<string>();
+        lock (_gate)
+        {
+            using var connection = OpenConnection();
+            EnsureInitialized(connection);
+            using var command = connection.CreateCommand();
+            command.CommandText = """
+                SELECT i.original_path, r.destination_path
+                FROM review_move_reservations r
+                JOIN review_items i ON i.id = r.item_id
+                WHERE i.status IN (@pending, @routing);
+                """;
+            command.Parameters.AddWithValue("@pending", StatusPending);
+            command.Parameters.AddWithValue("@routing", StatusRouting);
+            using var reader = command.ExecuteReader();
+            var rows = new List<(string? OriginalPath, string DestinationPath)>();
+            while (reader.Read())
+            {
+                rows.Add((reader.IsDBNull(0) ? null : reader.GetString(0), reader.GetString(1)));
+            }
+
+            string? excludeFull = null;
+            try
+            {
+                excludeFull = string.IsNullOrWhiteSpace(excludeOriginalPath) ? null : Path.GetFullPath(excludeOriginalPath);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                excludeFull = excludeOriginalPath;
+            }
+
+            foreach (var (originalPath, destinationPath) in rows)
+            {
+                if (excludeFull != null && !string.IsNullOrWhiteSpace(originalPath))
+                {
+                    try
+                    {
+                        if (string.Equals(Path.GetFullPath(originalPath), excludeFull, StringComparison.OrdinalIgnoreCase))
+                        {
+                            continue;
+                        }
+                    }
+                    catch (Exception ex) when (ex is not OperationCanceledException)
+                    {
+                    }
+                }
+
+                reserved.Add(destinationPath);
+            }
+        }
+
+        return reserved;
     }
 
     private bool HasAnyRowForReviewPath(string reviewPath)
@@ -877,10 +1502,18 @@ public sealed class ReviewStore
                     legacy_report_path TEXT,
                     return_job_id TEXT,
                     staging_path TEXT,
-                    disregard_path TEXT
+                    disregard_path TEXT,
+                    move_plan_json TEXT,
+                    return_plan_json TEXT,
+                    disregard_plan_json TEXT
+                );
+                CREATE TABLE IF NOT EXISTS review_move_reservations (
+                    destination_path TEXT NOT NULL PRIMARY KEY,
+                    item_id TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS ix_review_items_status ON review_items(status, created_utc);
                 CREATE INDEX IF NOT EXISTS ix_review_items_path ON review_items(review_path);
+                CREATE INDEX IF NOT EXISTS ix_review_move_reservations_item ON review_move_reservations(item_id);
                 """;
             command.ExecuteNonQuery();
         }
@@ -898,7 +1531,7 @@ public sealed class ReviewStore
             }
         }
 
-        foreach (var column in new[] { "queued_deezer_track_id", "queued_preview_url" })
+        foreach (var column in new[] { "queued_deezer_track_id", "queued_preview_url", "move_plan_json", "return_plan_json", "disregard_plan_json" })
         {
             if (!existingColumns.Contains(column))
             {
@@ -908,12 +1541,138 @@ public sealed class ReviewStore
             }
         }
 
+        MigrateMoveReservationPrimaryKey(connection);
+
         _initialized = true;
     }
 
-    private static string? QueryOpenIdForReviewPath(SqliteConnection connection, string reviewPath)
+    /// <summary>
+    /// Older databases keyed claims by (destination_path, item_id), which let
+    /// two rows own the same destination. Rebuild the table with uniqueness on
+    /// destination_path alone; when historic rows conflict, the earliest row
+    /// keeps the claim and the others are logged and left unresolved in their
+    /// routing state (their files are never touched).
+    /// </summary>
+    private void MigrateMoveReservationPrimaryKey(SqliteConnection connection)
+    {
+        int CountPrimaryKeyColumns(SqliteTransaction? tx)
+        {
+            var columns = 0;
+            using var pragma = connection.CreateCommand();
+            pragma.Transaction = tx;
+            pragma.CommandText = "PRAGMA table_info(review_move_reservations);";
+            using var reader = pragma.ExecuteReader();
+            while (reader.Read())
+            {
+                if (reader.GetInt32(5) > 0)
+                {
+                    columns++;
+                }
+            }
+
+            return columns;
+        }
+
+        if (CountPrimaryKeyColumns(null) <= 1)
+        {
+            return;
+        }
+
+        using var transaction = connection.BeginTransaction(System.Data.IsolationLevel.Serializable, deferred: false);
+        if (CountPrimaryKeyColumns(transaction) <= 1)
+        {
+            // Another store instance migrated first.
+            return;
+        }
+        using (var rename = connection.CreateCommand())
+        {
+            rename.Transaction = transaction;
+            rename.CommandText = """
+                ALTER TABLE review_move_reservations RENAME TO review_move_reservations_legacy;
+                CREATE TABLE review_move_reservations (
+                    destination_path TEXT NOT NULL PRIMARY KEY,
+                    item_id TEXT NOT NULL
+                );
+                """;
+            rename.ExecuteNonQuery();
+        }
+
+        var rows = new List<(string Destination, string ItemId)>();
+        using (var select = connection.CreateCommand())
+        {
+            select.Transaction = transaction;
+            select.CommandText = """
+                SELECT r.destination_path, r.item_id
+                FROM review_move_reservations_legacy r
+                LEFT JOIN review_items i ON i.id = r.item_id
+                ORDER BY COALESCE(i.created_utc, ''), r.item_id;
+                """;
+            using var reader = select.ExecuteReader();
+            while (reader.Read())
+            {
+                rows.Add((reader.GetString(0), reader.GetString(1)));
+            }
+        }
+
+        var claimed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var loserIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var (destination, itemId) in rows)
+        {
+            if (!claimed.Add(destination))
+            {
+                loserIds.Add(itemId);
+                _logger.LogWarning(
+                    "Review reservation migration: destination {DestinationPath} was claimed by multiple rows; item {ItemId} stays unresolved in its recorded state.",
+                    destination,
+                    itemId);
+                continue;
+            }
+
+            using var insert = connection.CreateCommand();
+            insert.Transaction = transaction;
+            insert.CommandText = """
+                INSERT INTO review_move_reservations (destination_path, item_id)
+                VALUES (@path, @id);
+                """;
+            insert.Parameters.AddWithValue("@path", destination);
+            insert.Parameters.AddWithValue("@id", itemId);
+            insert.ExecuteNonQuery();
+        }
+
+        using (var drop = connection.CreateCommand())
+        {
+            drop.Transaction = transaction;
+            drop.CommandText = "DROP TABLE review_move_reservations_legacy;";
+            drop.ExecuteNonQuery();
+        }
+
+        // Losing rows must never be executed against destinations another row
+        // now owns: park them as unresolved (plan kept for inspection) so
+        // reconciliation, Return, Disregard, and Save all leave them alone.
+        foreach (var loserId in loserIds)
+        {
+            using var park = connection.CreateCommand();
+            park.Transaction = transaction;
+            park.CommandText = """
+                UPDATE review_items
+                SET status = @unresolved, updated_utc = @now
+                WHERE id = @id AND status IN (@pending, @routing);
+                """;
+            park.Parameters.AddWithValue("@unresolved", StatusUnresolved);
+            park.Parameters.AddWithValue("@now", Format(_clock.GetUtcNow()));
+            park.Parameters.AddWithValue("@id", loserId);
+            park.Parameters.AddWithValue("@pending", StatusPending);
+            park.Parameters.AddWithValue("@routing", StatusRouting);
+            park.ExecuteNonQuery();
+        }
+
+        transaction.Commit();
+    }
+
+    private static string? QueryOpenIdForReviewPath(SqliteConnection connection, string reviewPath, SqliteTransaction? transaction = null)
     {
         using var command = connection.CreateCommand();
+        command.Transaction = transaction;
         command.CommandText = """
             SELECT id FROM review_items
             WHERE review_path = @path AND status IN (@pending, @routing)
@@ -926,9 +1685,10 @@ public sealed class ReviewStore
         return command.ExecuteScalar() as string;
     }
 
-    private static void InsertRow(SqliteConnection connection, ReviewItem item)
+    private static void InsertRow(SqliteConnection connection, ReviewItem item, SqliteTransaction? transaction = null)
     {
         using var command = connection.CreateCommand();
+        command.Transaction = transaction;
         command.CommandText = """
             INSERT INTO review_items (
                 id, status, created_utc, updated_utc, job_id, run_intent, reason,
@@ -937,7 +1697,8 @@ public sealed class ReviewStore
                 source_duration_seconds, candidate_title, candidate_artist, candidate_album,
                 candidate_isrc, candidate_duration_seconds, queued_deezer_track_id, queued_preview_url,
                 flagged_fields_json, legacy_report_path,
-                return_job_id, staging_path, disregard_path)
+                return_job_id, staging_path, disregard_path, move_plan_json,
+                return_plan_json, disregard_plan_json)
             VALUES (
                 @id, @status, @created, @updated, @jobId, @runIntent, @reason,
                 @originalPath, @reviewPath, @destinationFolderId, @profileId, @profileName,
@@ -945,15 +1706,17 @@ public sealed class ReviewStore
                 @sourceDurationSeconds, @candidateTitle, @candidateArtist, @candidateAlbum,
                 @candidateIsrc, @candidateDurationSeconds, @queuedDeezerTrackId, @queuedPreviewUrl,
                 @flaggedFieldsJson, @legacyReportPath,
-                @returnJobId, @stagingPath, @disregardPath);
+                @returnJobId, @stagingPath, @disregardPath, @movePlanJson,
+                @returnPlanJson, @disregardPlanJson);
             """;
         BindItem(command, item);
         command.ExecuteNonQuery();
     }
 
-    private static void UpdateRow(SqliteConnection connection, ReviewItem item, string existingId)
+    private static void UpdateRow(SqliteConnection connection, ReviewItem item, string existingId, SqliteTransaction? transaction = null)
     {
         using var command = connection.CreateCommand();
+        command.Transaction = transaction;
         command.CommandText = """
             UPDATE review_items SET
                 status = @status,
@@ -979,7 +1742,10 @@ public sealed class ReviewStore
                 queued_deezer_track_id = COALESCE(@queuedDeezerTrackId, queued_deezer_track_id),
                 queued_preview_url = COALESCE(@queuedPreviewUrl, queued_preview_url),
                 flagged_fields_json = @flaggedFieldsJson,
-                legacy_report_path = COALESCE(@legacyReportPath, legacy_report_path)
+                legacy_report_path = COALESCE(@legacyReportPath, legacy_report_path),
+                move_plan_json = COALESCE(@movePlanJson, move_plan_json),
+                return_plan_json = COALESCE(@returnPlanJson, return_plan_json),
+                disregard_plan_json = COALESCE(@disregardPlanJson, disregard_plan_json)
             WHERE id = @id;
             """;
         item.Id = existingId;
@@ -1019,11 +1785,15 @@ public sealed class ReviewStore
         command.Parameters.AddWithValue("@returnJobId", (object?)item.ReturnJobId ?? DBNull.Value);
         command.Parameters.AddWithValue("@stagingPath", (object?)item.StagingPath ?? DBNull.Value);
         command.Parameters.AddWithValue("@disregardPath", (object?)item.DisregardPath ?? DBNull.Value);
+        command.Parameters.AddWithValue("@movePlanJson", (object?)item.MovePlanJson ?? DBNull.Value);
+        command.Parameters.AddWithValue("@returnPlanJson", (object?)item.ReturnPlanJson ?? DBNull.Value);
+        command.Parameters.AddWithValue("@disregardPlanJson", (object?)item.DisregardPlanJson ?? DBNull.Value);
     }
 
-    private static ReviewItem? ReadById(SqliteConnection connection, string id)
+    private static ReviewItem? ReadById(SqliteConnection connection, string id, SqliteTransaction? transaction = null)
     {
         using var command = connection.CreateCommand();
+        command.Transaction = transaction;
         command.CommandText = "SELECT * FROM review_items WHERE id = @id LIMIT 1;";
         command.Parameters.AddWithValue("@id", id);
         using var reader = command.ExecuteReader();
@@ -1063,7 +1833,10 @@ public sealed class ReviewStore
             LegacyReportPath = GetString(reader, "legacy_report_path"),
             ReturnJobId = GetString(reader, "return_job_id"),
             StagingPath = GetString(reader, "staging_path"),
-            DisregardPath = GetString(reader, "disregard_path")
+            DisregardPath = GetString(reader, "disregard_path"),
+            MovePlanJson = GetString(reader, "move_plan_json"),
+            ReturnPlanJson = GetString(reader, "return_plan_json"),
+            DisregardPlanJson = GetString(reader, "disregard_plan_json")
         };
     }
 
@@ -1177,5 +1950,199 @@ public static class ReviewFileOperations
         }
 
         return MoveFile(sourceFull, destination);
+    }
+
+    /// <summary>
+    /// Extensions treated as owned by a single audio file when they share its stem
+    /// (or its full file name) in the same directory: synced/plain lyrics, TTML,
+    /// cue/log sheets, and same-stem images. Shared directory artwork such as
+    /// <c>cover.jpg</c> never matches because its stem differs from the track's.
+    /// </summary>
+    private static readonly HashSet<string> TrackSidecarExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".lrc", ".ttml", ".txt", ".cue", ".log",
+        ".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif",
+        ".srt", ".vtt", ".ass"
+    };
+
+    /// <summary>
+    /// True when <paramref name="candidatePath"/> sits beside
+    /// <paramref name="audioPath"/> and is unambiguously owned by that audio
+    /// file. A full-filename sidecar (<c>song.flac.lrc</c>) always names its
+    /// audio; a stem-only sidecar (<c>song.lrc</c>) is owned only when no
+    /// other audio in the directory shares that stem (otherwise it stays put).
+    /// Linked sidecars are never treated as owned.
+    /// </summary>
+    public static bool IsTrackSidecar(string candidatePath, string audioPath)
+    {
+        if (string.IsNullOrWhiteSpace(candidatePath) || string.IsNullOrWhiteSpace(audioPath))
+        {
+            return false;
+        }
+
+        string candidateFull;
+        string audioFull;
+        try
+        {
+            candidateFull = Path.GetFullPath(candidatePath);
+            audioFull = Path.GetFullPath(audioPath);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            return false;
+        }
+
+        var candidateDir = Path.GetDirectoryName(candidateFull) ?? string.Empty;
+        var audioDir = Path.GetDirectoryName(audioFull) ?? string.Empty;
+        if (!string.Equals(candidateDir, audioDir, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        var extension = Path.GetExtension(candidateFull);
+        if (ReviewStore.AudioExtensions.Contains(extension) || !TrackSidecarExtensions.Contains(extension))
+        {
+            return false;
+        }
+
+        try
+        {
+            if ((File.GetAttributes(candidateFull) & FileAttributes.ReparsePoint) != 0)
+            {
+                return false;
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            return false;
+        }
+
+        var candidateName = Path.GetFileName(candidateFull);
+        var audioName = Path.GetFileName(audioFull);
+        if (candidateName.StartsWith(audioName + ".", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        var audioStem = Path.GetFileNameWithoutExtension(audioFull);
+        if (!string.Equals(
+                Path.GetFileNameWithoutExtension(candidateFull),
+                audioStem,
+                StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        // Stem-only sidecar: ambiguous when another audio file shares the stem.
+        try
+        {
+            if (Directory.Exists(audioDir))
+            {
+                foreach (var file in Directory.EnumerateFiles(audioDir))
+                {
+                    if (!ReviewStore.AudioExtensions.Contains(Path.GetExtension(file)))
+                    {
+                        continue;
+                    }
+
+                    var otherFull = Path.GetFullPath(file);
+                    if (string.Equals(otherFull, audioFull, StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+
+                    if (string.Equals(
+                            Path.GetFileNameWithoutExtension(otherFull),
+                            audioStem,
+                            StringComparison.OrdinalIgnoreCase))
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            return false;
+        }
+
+        return true;
+    }
+
+    /// <summary>Existing sidecar files owned by the audio file at <paramref name="audioPath"/>, ordered by name.</summary>
+    public static IReadOnlyList<string> EnumerateTrackSidecars(string audioPath)
+    {
+        if (string.IsNullOrWhiteSpace(audioPath))
+        {
+            return [];
+        }
+
+        string? directory;
+        try
+        {
+            directory = Path.GetDirectoryName(Path.GetFullPath(audioPath));
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            return [];
+        }
+
+        if (string.IsNullOrWhiteSpace(directory) || !Directory.Exists(directory))
+        {
+            return [];
+        }
+
+        try
+        {
+            return Directory.EnumerateFiles(directory)
+                .Where(path => IsTrackSidecar(path, audioPath))
+                .OrderBy(path => path, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            return [];
+        }
+    }
+
+    /// <summary>
+    /// The part of a sidecar's file name that follows the audio identity:
+    /// <c>suffixed</c> rewriting is handled by callers via
+    /// <c>destStem + remainder</c> (e.g. <c>song (1).lrc</c>).
+    /// </summary>
+    public static string GetSidecarRemainder(string sidecarPath, string audioFileName)
+    {
+        var name = Path.GetFileName(sidecarPath);
+        if (!string.IsNullOrWhiteSpace(audioFileName)
+            && name.StartsWith(audioFileName + ".", StringComparison.OrdinalIgnoreCase))
+        {
+            return name[audioFileName.Length..];
+        }
+
+        return Path.GetExtension(name);
+    }
+
+    /// <summary>
+    /// Moves every sidecar owned by <paramref name="sourceAudioPath"/> next to
+    /// <paramref name="destinationAudioPath"/>, following its final stem so the
+    /// pair stays matched even when the audio needed a collision suffix. The
+    /// source audio file itself does not need to still exist at its old path.
+    /// Returns the actual sidecar destinations.
+    /// </summary>
+    public static IReadOnlyList<string> MoveTrackSidecars(string sourceAudioPath, string destinationAudioPath)
+    {
+        var moved = new List<string>();
+        var destinationDir = Path.GetDirectoryName(Path.GetFullPath(destinationAudioPath)) ?? string.Empty;
+        var destinationStem = Path.GetFileNameWithoutExtension(destinationAudioPath);
+        var sourceAudioName = Path.GetFileName(sourceAudioPath);
+
+        foreach (var sidecar in EnumerateTrackSidecars(sourceAudioPath))
+        {
+            var remainder = GetSidecarRemainder(sidecar, sourceAudioName);
+            var destination = Path.Join(destinationDir, destinationStem + remainder);
+            moved.Add(MoveFile(sidecar, destination));
+        }
+
+        return moved;
     }
 }

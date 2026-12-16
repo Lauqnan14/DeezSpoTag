@@ -97,6 +97,8 @@ public sealed class ReviewApiController : ControllerBase
             _logger.LogWarning(ex, "Review routing reconciliation failed.");
         }
 
+        RecoverReturnAdmissions();
+
         try
         {
             _store.ImportLegacy(
@@ -145,6 +147,17 @@ public sealed class ReviewApiController : ControllerBase
             return resolved.Error;
         }
 
+        if (!string.IsNullOrWhiteSpace(resolved.Item!.ReturnPlanJson)
+            || !string.IsNullOrWhiteSpace(resolved.Item.ReturnJobId))
+        {
+            return Conflict(new { error = "This file is involved in a return to enrichment; finish or roll that back before editing it." });
+        }
+
+        if (!string.IsNullOrWhiteSpace(resolved.Item.DisregardPlanJson))
+        {
+            return Conflict(new { error = "This file is involved in being disregarded; finish that action first." });
+        }
+
         try
         {
             ApplyEdits(resolved.Item!, reviewRoot, request?.Title, request?.Artist, request?.Album, request?.Isrc);
@@ -169,10 +182,26 @@ public sealed class ReviewApiController : ControllerBase
             return rootError;
         }
 
-        var resolved = ResolvePendingItem(id, reviewRoot, requireFile: true);
+        var resolved = ResolvePendingItem(id, reviewRoot, requireFile: false);
         if (resolved.Error != null)
         {
             return resolved.Error;
+        }
+
+        if (string.Equals(resolved.Item!.Status, ReviewStore.StatusRouting, StringComparison.OrdinalIgnoreCase))
+        {
+            return Conflict(new { error = "This file is still being moved into the review folder. Wait for routing to finish, then try again." });
+        }
+
+        if (!System.IO.File.Exists(resolved.Item.ReviewPath)
+            && string.IsNullOrWhiteSpace(resolved.Item.ReturnPlanJson))
+        {
+            return NotFound(new { error = "The flagged file is missing from the review folder." });
+        }
+
+        if (!string.IsNullOrWhiteSpace(resolved.Item.DisregardPlanJson))
+        {
+            return Conflict(new { error = "This file is involved in being disregarded; finish that action first." });
         }
 
         var plan = new ReturnPlan(
@@ -335,12 +364,12 @@ public sealed class ReviewApiController : ControllerBase
 
     /// <summary>
     /// Applies edits, stages every file of one destination/profile group, and starts
-    /// a single enrichment job whose targetFiles are the whole group. Failures are
-    /// isolated per item (one locked/unreadable file no longer fails its whole
-    /// group); group-level failures roll the staged files back to the review
-    /// folder. Rows stay pending until the job is actually running. A 200 status
-    /// means the job started — possibly with per-item errors for files that were
-    /// skipped.
+    /// a single enrichment job whose targetFiles are exactly the whole group.
+    /// Admission is all-or-nothing: any staging failure rolls the whole group
+    /// back to the review folder and admits nothing, so the stable job id
+    /// (which hashes the exact group) can never name a subset job. Rows stay
+    /// pending until the job is actually running and verifiably targets the
+    /// staged files.
     /// </summary>
     private async Task<(AutoTagJob? Job, IReadOnlyList<(string Id, string Error)> Errors, int ErrorStatusCode)> StageAndStartGroupAsync(
         IReadOnlyList<ValidatedReturnItem> group,
@@ -358,122 +387,277 @@ public sealed class ReviewApiController : ControllerBase
         var selectedProfile = first.SelectedProfile;
         var releasePreference = first.ReleasePreference;
         var staged = new List<(string ItemId, string StagingPath)>();
+        var groupItemIds = group.Select(entry => entry.Plan.Item.Id).ToList();
+        var plannedJobId = BuildReturnJobId(groupItemIds, destinationFolderId, selectedProfile.Id, releasePreference);
+
+        // Recovery before claiming: if every item already carries the same
+        // admitted job intent, that job verifiably targets this group's staged
+        // files, and the job is running/completed (or interrupted by a restart
+        // with its exact stored targets), finish the return records against
+        // it instead of claiming a new group. This also covers a subset retry
+        // after some siblings were already marked returned: the intent job's
+        // targets are a superset covering the remaining items.
+        var persistedItems = groupItemIds.Select(id => _store.GetById(id)).ToList();
+        var admittedJobIds = persistedItems
+            .Where(item => item is not null && !string.IsNullOrWhiteSpace(item.ReturnJobId))
+            .Select(item => item!.ReturnJobId!)
+            .Distinct(StringComparer.Ordinal)
+            .ToList();
+        if (admittedJobIds.Count == 1
+            && persistedItems.All(item => item is not null
+                && string.Equals(item.ReturnJobId, admittedJobIds[0], StringComparison.Ordinal)
+                && !string.IsNullOrWhiteSpace(item.ReturnPlanJson))
+            && _autoTagService is not null
+            && _autoTagService.GetJob(admittedJobIds[0]) is { } admittedExistingJob)
+        {
+            var expectedTargets = persistedItems.Select(item => GetStagingAudioPath(item!)).ToList();
+            if (expectedTargets.All(path => !string.IsNullOrWhiteSpace(path))
+                && JobOwnsTargets(admittedExistingJob, expectedTargets!, admittedJobIds[0]))
+            {
+                foreach (var persistedItem in persistedItems)
+                {
+                    _store.MarkReturned(persistedItem!.Id, admittedExistingJob.Id, persistedItem.StagingPath);
+                }
+
+                return (admittedExistingJob, Array.Empty<(string Id, string Error)>(), StatusCodes.Status200OK);
+            }
+        }
+
+        // A previous intent whose job is gone or terminally failed (never
+        // running/completed/interrupted/paused) may be replaced by this
+        // claim; anything else keeps the claim exclusive to its owner.
+        string? replaceableJobId = null;
+        if (admittedJobIds.Count == 1
+            && !string.Equals(admittedJobIds[0], plannedJobId, StringComparison.Ordinal))
+        {
+            var previousJob = _autoTagService?.GetJob(admittedJobIds[0]);
+            if (previousJob == null
+                || string.Equals(previousJob.Status, AutoTagLiterals.FailedStatus, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(previousJob.Status, AutoTagLiterals.BlockedStatus, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(previousJob.Status, AutoTagLiterals.SkippedStatus, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(previousJob.Status, AutoTagLiterals.CanceledStatus, StringComparison.OrdinalIgnoreCase))
+            {
+                replaceableJobId = admittedJobIds[0];
+            }
+        }
+
+        // Claim the whole group (membership + stable job id) atomically before
+        // staging or admission; a competing return or a non-pending row is
+        // rejected here and nothing moves.
+        if (!_store.TryClaimReturnGroup(groupItemIds, plannedJobId, out var claimError, replaceableJobId))
+        {
+            return (null, new[] { (string.Empty, claimError ?? "The return could not be claimed.") }, StatusCodes.Status409Conflict);
+        }
+
+        void ClearClaim()
+        {
+            try
+            {
+                _store.ClearReturnGroupIntent(groupItemIds, plannedJobId);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                _logger.LogWarning(ex, "Could not release the return intent {JobId}.", plannedJobId);
+            }
+        }
 
         void RollbackAll()
         {
-            foreach (var (itemId, stagingPath) in staged)
+            foreach (var (itemId, _) in staged)
             {
-                RollbackStagingMove(itemId, stagingPath, reviewRoot);
+                RollbackStagedItem(itemId);
             }
         }
 
         var itemErrors = new List<(string Id, string Error)>();
         var firstItemErrorStatus = StatusCodes.Status200OK;
+        // Admission is all-or-nothing for the claimed group: the stable job id
+        // hashes exactly these items, so a job must never be admitted for a
+        // subset under the full group's id. Any staging failure rolls the
+        // whole group back and admits nothing; every item stays pending for a
+        // later retry (with its recorded staging plan where rollback could
+        // not complete).
+        var groupFailed = false;
         foreach (var validated in group)
         {
-            var item = validated.Plan.Item;
-            try
+            var item = _store.GetById(validated.Plan.Item.Id) ?? validated.Plan.Item;
+
+            var stagingPlan = ReviewRouting.DeserializeMovePlan(item.ReturnPlanJson);
+            if (stagingPlan == null)
             {
-                ApplyEdits(
-                    item,
-                    reviewRoot,
-                    validated.Plan.Title,
-                    validated.Plan.Artist,
-                    validated.Plan.Album,
-                    validated.Plan.Isrc);
-            }
-            catch (Exception ex) when (ex is not OperationCanceledException)
-            {
-                itemErrors.Add((item.Id, ex.Message));
-                if (firstItemErrorStatus == StatusCodes.Status200OK)
+                try
                 {
-                    firstItemErrorStatus = StatusCodes.Status400BadRequest;
+                    ApplyEdits(
+                        item,
+                        reviewRoot,
+                        validated.Plan.Title,
+                        validated.Plan.Artist,
+                        validated.Plan.Album,
+                        validated.Plan.Isrc);
                 }
-                continue;
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    itemErrors.Add((item.Id, ex.Message));
+                    if (firstItemErrorStatus == StatusCodes.Status200OK)
+                    {
+                        firstItemErrorStatus = StatusCodes.Status400BadRequest;
+                    }
+                    groupFailed = true;
+                    break;
+                }
             }
 
-            var stagingPath = Path.GetFullPath(Path.Join(
-                stagingRoot,
-                "review-return",
-                item.Id,
-                Path.GetFileName(item.ReviewPath)));
+            string? stagingPath = null;
             try
             {
-                stagingPath = MoveFileWithRetry(item.ReviewPath, stagingPath);
-                staged.Add((item.Id, stagingPath));
+                if (stagingPlan == null)
+                {
+                    var stagingDirectory = Path.GetFullPath(Path.Join(stagingRoot, "review-return", item.Id));
+                    stagingPlan = ReviewRouting.BuildTrackRelocationPlan(item.ReviewPath, stagingDirectory, logger: _logger);
+                    var audioOperation = stagingPlan.Operations.FirstOrDefault(operation => operation.Kind == "audio");
+                    if (audioOperation == null)
+                    {
+                        throw new InvalidOperationException("No staging plan could be recorded for the flagged audio.");
+                    }
+
+                    stagingPath = audioOperation.DestinationPath;
+                    _store.SetReturnPlan(item.Id, ReviewRouting.SerializeMovePlan(stagingPlan), stagingPath);
+                }
+                else
+                {
+                    stagingPath = stagingPlan.Operations
+                        .FirstOrDefault(operation => operation.Kind == "audio")?.DestinationPath;
+                }
+
+                // Track-owned sidecars travel with the audio into staging so the
+                // return enrichment can carry them to the destination folder;
+                // shared folder artwork stays in Review. Staging is planned,
+                // verified, and recorded before any file moves; a failure rolls
+                // the item back and clears the plan so a split bundle never
+                // reaches enrichment.
+                var stagedOk = stagingPlan.Operations.Count > 0
+                    && (ReviewRouting.ExecuteMovePlan(stagingPlan, _logger)
+                        || ReviewRouting.PlanCompleted(stagingPlan, _logger));
+                if (stagedOk)
+                {
+                    ReviewRouting.ClearPublicationMarkers(stagingPlan, _logger);
+                }
+
+                if (!stagedOk)
+                {
+                    RollbackStagedItem(item.Id);
+                    itemErrors.Add((item.Id, "The flagged file could not be fully staged for enrichment (the audio and its sidecars must travel together)."));
+                    if (firstItemErrorStatus == StatusCodes.Status200OK)
+                    {
+                        firstItemErrorStatus = StatusCodes.Status500InternalServerError;
+                    }
+                    groupFailed = true;
+                    break;
+                }
+
+                staged.Add((item.Id, stagingPath!));
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
-                itemErrors.Add((item.Id, $"A flagged file could not be staged for enrichment: {ex.Message}"));
+                RollbackStagedItem(item.Id);
+                itemErrors.Add((item.Id, $"The flagged file could not be fully staged for enrichment (the audio and its sidecars must travel together): {ex.Message}"));
                 if (firstItemErrorStatus == StatusCodes.Status200OK)
                 {
                     firstItemErrorStatus = StatusCodes.Status500InternalServerError;
                 }
+                groupFailed = true;
+                break;
             }
         }
 
-        if (staged.Count == 0)
+        if (groupFailed || staged.Count != group.Count)
         {
-            return (null, itemErrors, firstItemErrorStatus == StatusCodes.Status200OK
+            // Roll the whole group back: no subset is admitted under this
+            // group's job id, and no staged file is stranded outside Review.
+            RollbackAll();
+            ClearClaim();
+            var failureMessage = itemErrors.Count > 0
+                ? itemErrors[0].Error
+                : "The return group could not be fully staged for enrichment.";
+            return (null, WithGroupError(itemErrors, staged, failureMessage), firstItemErrorStatus == StatusCodes.Status200OK
                 ? StatusCodes.Status400BadRequest
                 : firstItemErrorStatus);
         }
 
-        JsonObject configNode;
-        try
+        // Exact-config reuse: when this planned job was already admitted
+        // before a crash and its stored config verifiably targets exactly the
+        // staged files, restart it from that stored config instead of
+        // rebuilding settings from current configuration. A fresh admission
+        // builds its config from the validated destination/profile below.
+        string configJson;
+        var existingJobForConfig = _autoTagService?.GetJob(plannedJobId);
+        var stagedPaths = staged.Select(entry => entry.StagingPath).ToList();
+        if (existingJobForConfig != null
+            && !string.IsNullOrWhiteSpace(existingJobForConfig.ResumeConfigJson)
+            && JobTargetsCover(existingJobForConfig, stagedPaths, out var existingVerifiable)
+            && existingVerifiable)
         {
-            foreach (var (itemId, stagingPath) in staged)
+            configJson = existingJobForConfig.ResumeConfigJson!;
+        }
+        else
+        {
+            JsonObject configNode;
+            try
             {
-                _store.SetStagingPath(itemId, stagingPath);
-            }
+                var profileConfigJson = _autoTagConfigBuilder.BuildConfigJson(selectedProfile);
+                if (string.IsNullOrWhiteSpace(profileConfigJson)
+                    || JsonNode.Parse(profileConfigJson) is not JsonObject parsedConfig)
+                {
+                    RollbackAll();
+                    ClearClaim();
+                    return (null, WithGroupError(itemErrors, staged, "The destination folder's AutoTag profile has no usable configuration."), StatusCodes.Status400BadRequest);
+                }
 
-            var profileConfigJson = _autoTagConfigBuilder.BuildConfigJson(selectedProfile);
-            if (string.IsNullOrWhiteSpace(profileConfigJson)
-                || JsonNode.Parse(profileConfigJson) is not JsonObject parsedConfig)
+                configNode = parsedConfig;
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
             {
+                // The audio is already staged; roll it back so it is never stranded
+                // outside the review folder with the row still pointing at review.
                 RollbackAll();
-                return (null, WithGroupError(itemErrors, staged, "The destination folder's AutoTag profile has no usable configuration."), StatusCodes.Status400BadRequest);
+                ClearClaim();
+                return (null, WithGroupError(itemErrors, staged, $"Enrichment could not be prepared: {ex.Message}"), StatusCodes.Status500InternalServerError);
             }
 
-            configNode = parsedConfig;
-        }
-        catch (Exception ex) when (ex is not OperationCanceledException)
-        {
-            // The audio is already staged; roll it back so it is never stranded
-            // outside the review folder with the row still pointing at review.
-            RollbackAll();
-            return (null, WithGroupError(itemErrors, staged, $"Enrichment could not be prepared: {ex.Message}"), StatusCodes.Status500InternalServerError);
+            configNode.Remove("playlistPath");
+            configNode.Remove("isPlaylist");
+            configNode.Remove("moveFailed");
+            configNode.Remove("moveFailedPath");
+            configNode["path"] = stagingRoot;
+            configNode["moveSuccess"] = true;
+            configNode["moveSuccessPath"] = destinationRoot;
+            configNode["includeSubfolders"] = true;
+            configNode["materializeToTemplatePath"] = true;
+            configNode["organizeSidecarsIntoTemplateFolders"] = true;
+            configNode[AutoTagLiterals.ManualReleasePreferenceKey] = releasePreference;
+            configNode[AutoTagLiterals.ManualDestinationFolderIdKey] = destinationFolderId;
+            configNode[AutoTagLiterals.DestinationFolderIdKey] = destinationFolderId;
+            configNode[AutoTagLiterals.DestinationFolderScopesKey] = new JsonArray(new JsonObject
+            {
+                ["id"] = destinationFolderId,
+                ["rootPath"] = destinationRoot
+            });
+            configNode[AutoTagLiterals.ManualForceFingerprintKey] = true;
+            configNode[AutoTagLiterals.LibraryWideEnhancementBatchSizeKey] = 0;
+            configNode[AutoTagLiterals.TargetFilesKey] = new JsonArray(
+                staged.Select(entry => (JsonNode)JsonValue.Create(entry.StagingPath)).ToArray());
+            configJson = SerializeConfig(configNode);
         }
 
-        configNode.Remove("playlistPath");
-        configNode.Remove("isPlaylist");
-        configNode.Remove("moveFailed");
-        configNode.Remove("moveFailedPath");
-        configNode["path"] = stagingRoot;
-        configNode["moveSuccess"] = true;
-        configNode["moveSuccessPath"] = destinationRoot;
-        configNode["includeSubfolders"] = true;
-        configNode["materializeToTemplatePath"] = true;
-        configNode["organizeSidecarsIntoTemplateFolders"] = true;
-        configNode[AutoTagLiterals.ManualReleasePreferenceKey] = releasePreference;
-        configNode[AutoTagLiterals.ManualDestinationFolderIdKey] = destinationFolderId;
-        configNode[AutoTagLiterals.DestinationFolderIdKey] = destinationFolderId;
-        configNode[AutoTagLiterals.DestinationFolderScopesKey] = new JsonArray(new JsonObject
-        {
-            ["id"] = destinationFolderId,
-            ["rootPath"] = destinationRoot
-        });
-        configNode[AutoTagLiterals.ManualForceFingerprintKey] = true;
-        configNode[AutoTagLiterals.LibraryWideEnhancementBatchSizeKey] = 0;
-        configNode[AutoTagLiterals.TargetFilesKey] = new JsonArray(
-            staged.Select(entry => (JsonNode)JsonValue.Create(entry.StagingPath)).ToArray());
-
+        // Group membership + stable job id were claimed atomically before staging;
+        // admission uses that same id so retries find the admitted job instead of
+        // starting a duplicate.
         AutoTagJob? job;
         try
         {
             job = await _autoTagService.StartJob(
                 stagingRoot,
-                SerializeConfig(configNode),
+                configJson,
                 new AutoTagService.StartJobOptions(
                     ProfileId: selectedProfile.Id,
                     ProfileName: selectedProfile.Name,
@@ -481,11 +665,13 @@ public sealed class ReviewApiController : ControllerBase
                     FolderStructureOverride: selectedProfile.FolderStructure,
                     EnhancementFeature: AutoTagLiterals.EnhancementFeatureManualEnrichment,
                     DestinationFolderId: destinationFolderId,
-                    ManualReleasePreference: releasePreference)).ConfigureAwait(false);
+                    ManualReleasePreference: releasePreference,
+                    JobId: plannedJobId)).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             RollbackAll();
+            ClearClaim();
             return (null, WithGroupError(itemErrors, staged, $"Enrichment did not start: {ex.Message}"), StatusCodes.Status500InternalServerError);
         }
 
@@ -496,7 +682,22 @@ public sealed class ReviewApiController : ControllerBase
         {
             var error = job?.Error ?? "Enrichment did not start (downloads became active).";
             RollbackAll();
+            ClearClaim();
             return (job, WithGroupError(itemErrors, staged, error), StatusCodes.Status409Conflict);
+        }
+
+        if (!JobOwnsTargets(job!, stagedPaths, plannedJobId))
+        {
+            // StartJob returned a job that does not target these staged files
+            // (for example a pre-existing job admitted for other work under a
+            // colliding id). It may be running against other files, so neither
+            // roll the staged files back out from under it nor mark anything
+            // returned: leave the claim and staging plans for recovery.
+            _logger.LogWarning(
+                "Review return job {JobId} does not target the staged files of group {PlannedJobId}; nothing was marked returned.",
+                job!.Id,
+                plannedJobId);
+            return (job, WithGroupError(itemErrors, staged, $"Enrichment job {job!.Id} does not target the staged files; nothing was marked returned."), StatusCodes.Status409Conflict);
         }
 
         foreach (var (itemId, stagingPath) in staged)
@@ -517,6 +718,117 @@ public sealed class ReviewApiController : ControllerBase
         return (job, itemErrors, StatusCodes.Status200OK);
     }
 
+    /// <summary>
+    /// A previously admitted job that genuinely owns the staged files: still
+    /// running, or already completed. Failed jobs are restarted under the
+    /// same id by the Return action instead of being marked returned;
+    /// interrupted jobs count only when their stored config verifiably
+    /// targets the staged files (see <see cref="JobOwnsTargets"/>).
+    /// </summary>
+    private static bool IsAdmittedReturnJob(AutoTagJob job)
+        => string.Equals(job.Status, AutoTagLiterals.RunningStatus, StringComparison.OrdinalIgnoreCase)
+           || string.Equals(job.Status, AutoTagLiterals.CompletedStatus, StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// The admitted job's exact target files from its stored resume config.
+    /// False (not verifiable) when no config was stored or it carries no
+    /// target list — jobs admitted under this code always store one.
+    /// </summary>
+    private static bool TryParseJobTargetFiles(AutoTagJob job, out HashSet<string> targets)
+    {
+        targets = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (string.IsNullOrWhiteSpace(job.ResumeConfigJson))
+        {
+            return false;
+        }
+
+        try
+        {
+            if (JsonNode.Parse(job.ResumeConfigJson) is not JsonObject root
+                || root[AutoTagLiterals.TargetFilesKey] is not JsonArray array)
+            {
+                return false;
+            }
+
+            foreach (var node in array)
+            {
+                var value = node?.GetValue<string>();
+                if (!string.IsNullOrWhiteSpace(value))
+                {
+                    targets.Add(Path.GetFullPath(value.Trim()));
+                }
+            }
+
+            return targets.Count > 0;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            targets.Clear();
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// True when the job's stored targets verifiably cover every expected
+    /// staged file. <paramref name="verifiable"/> is false when the job
+    /// carries no stored target list to check against.
+    /// </summary>
+    private static bool JobTargetsCover(AutoTagJob job, IReadOnlyCollection<string> expectedTargets, out bool verifiable)
+    {
+        verifiable = TryParseJobTargetFiles(job, out var targets);
+        if (!verifiable)
+        {
+            return false;
+        }
+
+        return expectedTargets.All(path => targets.Contains(Path.GetFullPath(path)));
+    }
+
+    /// <summary>
+    /// True when <paramref name="job"/> is the durably admitted owner of the
+    /// expected staged files: its id matches the recorded intent and either
+    /// its stored targets verifiably cover the files (running, completed, or
+    /// interrupted-by-restart), or — for legacy jobs admitted before stored
+    /// targets existed — it is running/completed under that exact intent.
+    /// </summary>
+    private static bool JobOwnsTargets(AutoTagJob job, IReadOnlyCollection<string> expectedTargets, string expectedJobId)
+    {
+        if (!string.Equals(job.Id, expectedJobId, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        if (JobTargetsCover(job, expectedTargets, out var verifiable))
+        {
+            return IsAdmittedReturnJob(job)
+                || string.Equals(job.Status, AutoTagLiterals.InterruptedStatus, StringComparison.OrdinalIgnoreCase);
+        }
+
+        return !verifiable && IsAdmittedReturnJob(job);
+    }
+
+    /// <summary>The staged audio path recorded by an item's return plan (or its staging path).</summary>
+    private static string? GetStagingAudioPath(ReviewStore.ReviewItem item)
+    {
+        var plan = ReviewRouting.DeserializeMovePlan(item.ReturnPlanJson);
+        var audio = plan?.Operations.FirstOrDefault(operation => operation.Kind == "audio")?.DestinationPath;
+        return !string.IsNullOrWhiteSpace(audio) ? audio : item.StagingPath;
+    }
+
+    private static string BuildReturnJobId(
+        IEnumerable<string> itemIds,
+        long destinationFolderId,
+        string? profileId,
+        string? releasePreference)
+    {
+        var joined = string.Join("|", itemIds.OrderBy(id => id, StringComparer.OrdinalIgnoreCase))
+            + "|" + destinationFolderId
+            + "|" + (profileId ?? string.Empty)
+            + "|" + (releasePreference ?? string.Empty);
+        var hash = System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(joined));
+        return "revret-" + Convert.ToHexString(hash)[..24].ToLowerInvariant();
+    }
+
     private static List<(string Id, string Error)> WithGroupError(
         List<(string Id, string Error)> itemErrors,
         List<(string ItemId, string StagingPath)> staged,
@@ -534,21 +846,6 @@ public sealed class ReviewApiController : ControllerBase
     private static bool IsFileSharingViolation(IOException ex)
         => ex.HResult == -2147024864
            || ex.Message.Contains("being used by another process", StringComparison.OrdinalIgnoreCase);
-
-    private static string MoveFileWithRetry(string sourcePath, string destinationPath)
-    {
-        for (var attempt = 1; ; attempt++)
-        {
-            try
-            {
-                return ReviewFileOperations.MoveFile(sourcePath, destinationPath);
-            }
-            catch (IOException ex) when (attempt < 3 && IsFileSharingViolation(ex))
-            {
-                Thread.Sleep(250 * attempt);
-            }
-        }
-    }
 
     public sealed class ReviewReturnBatchItemRequest
     {
@@ -697,6 +994,21 @@ public sealed class ReviewApiController : ControllerBase
             return "This file has already been returned to enrichment.";
         }
 
+        if (string.Equals(item.Status, ReviewStore.StatusRouting, StringComparison.OrdinalIgnoreCase))
+        {
+            return "This file is still being moved into the review folder. Wait for routing to finish, then try again.";
+        }
+
+        if (!string.IsNullOrWhiteSpace(item.DisregardPlanJson))
+        {
+            return "This file is involved in being disregarded; finish that action first.";
+        }
+
+        if (!string.Equals(item.Status, ReviewStore.StatusPending, StringComparison.OrdinalIgnoreCase))
+        {
+            return "This file is not in a state that can be returned to enrichment.";
+        }
+
         if (string.IsNullOrWhiteSpace(item.ReviewPath)
             || !ReviewFileOperations.IsPathUnderRoot(item.ReviewPath, reviewRoot))
         {
@@ -708,7 +1020,8 @@ public sealed class ReviewApiController : ControllerBase
             return "This file is in the review delete folder.";
         }
 
-        if (!System.IO.File.Exists(item.ReviewPath))
+        if (!System.IO.File.Exists(item.ReviewPath)
+            && string.IsNullOrWhiteSpace(item.ReturnPlanJson))
         {
             return "The flagged file is missing from the review folder.";
         }
@@ -740,38 +1053,110 @@ public sealed class ReviewApiController : ControllerBase
             return Conflict(new { error = "This file has already been returned to enrichment." });
         }
 
+        if (string.Equals(item.Status, ReviewStore.StatusRouting, StringComparison.OrdinalIgnoreCase))
+        {
+            return Conflict(new { error = "This file is still being moved into the review folder. Wait for routing to finish, then try again." });
+        }
+
+        if (!string.IsNullOrWhiteSpace(item.ReturnPlanJson)
+            || !string.IsNullOrWhiteSpace(item.ReturnJobId))
+        {
+            return Conflict(new { error = "This file is involved in a return to enrichment; finish or roll that back before disregarding it." });
+        }
+
+        if (!string.Equals(item.Status, ReviewStore.StatusPending, StringComparison.OrdinalIgnoreCase))
+        {
+            return Conflict(new { error = "This file is not in a state that can be disregarded." });
+        }
+
+        if (string.IsNullOrWhiteSpace(item.ReviewPath)
+            || !ReviewFileOperations.IsPathUnderRoot(item.ReviewPath, reviewRoot))
+        {
+            return BadRequest(new { error = "The flagged file is outside the configured review folder." });
+        }
+
         try
         {
-            string? deletePath = null;
-            if (System.IO.File.Exists(item.ReviewPath))
+            var reviewRootFull = Path.GetFullPath(reviewRoot);
+            var deleteRoot = Path.GetFullPath(Path.Join(reviewRootFull, ReviewFileOperations.DeleteFolderName));
+            var plan = ReviewRouting.DeserializeMovePlan(item.DisregardPlanJson);
+            string? audioDeletePath = null;
+
+            if (plan == null)
             {
-                if (!ReviewFileOperations.IsPathUnderRoot(item.ReviewPath, reviewRoot))
+                if (!System.IO.File.Exists(item.ReviewPath))
                 {
-                    return BadRequest(new { error = "The flagged file is outside the configured review folder." });
-                }
-
-                if (ReviewFileOperations.IsInDeleteFolder(item.ReviewPath, reviewRoot))
-                {
-                    deletePath = item.ReviewPath;
-                }
-                else
-                {
-                    deletePath = ReviewFileOperations.MoveToDisregardFolder(item.ReviewPath, reviewRoot);
-
-                    // Keep a legacy report paired with its audio: it moves along so a
-                    // future import can never attach stale details to a new file.
-                    var reportPath = Path.ChangeExtension(item.ReviewPath, ".review.txt");
-                    if (System.IO.File.Exists(reportPath))
+                    // No recorded destination and the audio is gone: never guess a
+                    // delete-folder match by filename. Leave remaining files alone.
+                    return Conflict(new
                     {
-                        var deleteReportPath = Path.ChangeExtension(deletePath, ".review.txt");
-                        ReviewFileOperations.MoveFile(reportPath, deleteReportPath);
-                    }
+                        error = "The flagged audio is missing from the review folder and has no recorded disregard destination. Nothing was moved; resolve the file manually."
+                    });
+                }
+
+                var relative = Path.GetRelativePath(reviewRootFull, Path.GetFullPath(item.ReviewPath));
+                var destinationDirectory = Path.GetFullPath(Path.Join(deleteRoot, Path.GetDirectoryName(relative) ?? string.Empty));
+                if (!ReviewFileOperations.IsPathUnderRoot(destinationDirectory, deleteRoot))
+                {
+                    destinationDirectory = deleteRoot;
+                }
+
+                plan = ReviewRouting.BuildTrackRelocationPlan(item.ReviewPath, destinationDirectory, logger: _logger, includeLegacyReport: true);
+                var audioOperation = plan.Operations.FirstOrDefault(operation => operation.Kind == "audio");
+                if (audioOperation == null)
+                {
+                    return StatusCode(StatusCodes.Status500InternalServerError, new
+                    {
+                        error = "No disregard plan could be recorded for the flagged audio."
+                    });
+                }
+
+                audioDeletePath = audioOperation.DestinationPath;
+
+                // Atomic claim: a competing Return (or Disregard) that claimed
+                // the row while this plan was being built wins; nothing moves.
+                if (!_store.TrySetDisregardPlan(item.Id, ReviewRouting.SerializeMovePlan(plan)))
+                {
+                    return Conflict(new
+                    {
+                        error = "This file is already involved in a return to enrichment or another disregard; finish that action first."
+                    });
+                }
+            }
+            else
+            {
+                // Exact recorded destination: retries never re-derive names from
+                // whatever happens to be in the delete folder.
+                audioDeletePath = plan.Operations
+                    .FirstOrDefault(operation => operation.Kind == "audio")?.DestinationPath;
+                if (audioDeletePath == null)
+                {
+                    return Conflict(new
+                    {
+                        error = "The recorded disregard plan has no audio destination. Nothing was moved; resolve the file manually."
+                    });
                 }
             }
 
-            // Move only. Nothing is deleted here; the user empties the delete folder
-            // manually in their file manager.
-            _store.MarkDisregarded(item.Id, deletePath ?? item.ReviewPath);
+            if (plan.Operations.Count > 0)
+            {
+                // Move only. Nothing is deleted here; the user empties the delete
+                // folder manually in their file manager. Every move is staged,
+                // verified, and published without overwrite; a failure keeps the
+                // recorded plan and the row pending so a retry resumes it.
+                if (!ReviewRouting.ExecuteMovePlan(plan, _logger)
+                    && !ReviewRouting.PlanCompleted(plan, _logger))
+                {
+                    return StatusCode(StatusCodes.Status500InternalServerError, new
+                    {
+                        error = "The flagged audio and its sidecars could not all be moved to the delete folder. The recorded plan is kept; resolve the problem and try again."
+                    });
+                }
+
+                ReviewRouting.ClearPublicationMarkers(plan, _logger);
+            }
+
+            _store.MarkDisregarded(item.Id, audioDeletePath);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -779,6 +1164,61 @@ public sealed class ReviewApiController : ControllerBase
         }
 
         return Ok(new { id = item.Id, status = ReviewStore.StatusDisregarded });
+    }
+
+    /// <summary>
+    /// Finishes Return records whose enrichment job was already durably admitted
+    /// before a crash (the row is still pending with a recorded return intent and
+    /// the job exists). Files stay exactly where the admitted job expects them;
+    /// rows without an admitted job are left for the Return action to resume.
+    /// </summary>
+    private void RecoverReturnAdmissions()
+    {
+        if (_autoTagService == null)
+        {
+            return;
+        }
+
+        try
+        {
+            // Group by the recorded intent: a job admitted for a whole group
+            // recovers every still-pending sibling whose staged file its
+            // stored targets verifiably cover (including after a restart,
+            // where the job loads as interrupted with its targets intact).
+            var groups = _store.ListPending()
+                .Where(item => !string.IsNullOrWhiteSpace(item.ReturnJobId)
+                    && !string.IsNullOrWhiteSpace(item.ReturnPlanJson))
+                .GroupBy(item => item.ReturnJobId!, StringComparer.Ordinal);
+            foreach (var group in groups)
+            {
+                var admitted = _autoTagService.GetJob(group.Key);
+                if (admitted == null)
+                {
+                    continue;
+                }
+
+                var items = group.ToList();
+                var expectedTargets = items.Select(GetStagingAudioPath).ToList();
+                if (expectedTargets.Any(path => string.IsNullOrWhiteSpace(path))
+                    || !JobOwnsTargets(admitted, expectedTargets!, group.Key))
+                {
+                    continue;
+                }
+
+                foreach (var pending in items)
+                {
+                    _store.MarkReturned(pending.Id, admitted.Id, pending.StagingPath);
+                    _logger.LogInformation(
+                        "Review item {ItemId} recovered as returned to already-admitted enrichment job {JobId}.",
+                        pending.Id,
+                        admitted.Id);
+                }
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogWarning(ex, "Recovering admitted review returns failed.");
+        }
     }
 
     [HttpGet("items/{id}/audio")]
@@ -935,6 +1375,12 @@ public sealed class ReviewApiController : ControllerBase
         if (string.Equals(item.Status, ReviewStore.StatusReturned, StringComparison.OrdinalIgnoreCase))
         {
             return new ResolvedItem(null, Conflict(new { error = "This file has already been returned to enrichment." }));
+        }
+
+        if (!string.Equals(item.Status, ReviewStore.StatusPending, StringComparison.OrdinalIgnoreCase)
+            && !string.Equals(item.Status, ReviewStore.StatusRouting, StringComparison.OrdinalIgnoreCase))
+        {
+            return new ResolvedItem(null, Conflict(new { error = "This file is not in a state that can be operated on." }));
         }
 
         if (string.IsNullOrWhiteSpace(item.ReviewPath)
@@ -1256,27 +1702,47 @@ public sealed class ReviewApiController : ControllerBase
         }
     }
 
-    private void RollbackStagingMove(string itemId, string stagingPath, string reviewRoot)
+    private bool RollbackStagedItem(string itemId)
     {
         try
         {
-            var item = _store.GetById(itemId);
-            if (item == null || !System.IO.File.Exists(stagingPath))
+            var persisted = _store.GetById(itemId);
+            var plan = persisted == null ? null : ReviewRouting.DeserializeMovePlan(persisted.ReturnPlanJson);
+            if (persisted == null)
             {
-                return;
+                return true;
             }
 
-            var destination = ReviewFileOperations.MoveFile(stagingPath, item.ReviewPath);
-            if (!string.Equals(destination, item.ReviewPath, StringComparison.OrdinalIgnoreCase))
+            if (plan == null)
             {
-                _store.UpdateReviewPath(itemId, destination);
+                _store.SetReturnPlan(itemId, null, null);
+                _store.SetReturnJobIntent(itemId, null);
+                return true;
             }
 
-            _store.SetStagingPath(itemId, null);
+            var restored = ReviewRouting.TryRollbackPlan(plan, _logger);
+            if (restored)
+            {
+                _store.SetReturnPlan(itemId, null, null);
+                _store.SetReturnJobIntent(itemId, null);
+            }
+            else
+            {
+                // Keep the recorded staging plan for a later resume, but
+                // release the return intent so the item can be retried in any
+                // grouping instead of being pinned to a job that never starts.
+                _store.SetReturnJobIntent(itemId, null);
+                _logger.LogWarning(
+                    "Rollback of staged files for review item {ItemId} did not complete; the recorded staging plan stays for retry.",
+                    itemId);
+            }
+
+            return restored;
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            _logger.LogWarning(ex, "Rolling a review file back from staging failed; reconciliation will retry it.");
+            _logger.LogWarning(ex, "Rolling a review file back from staging failed; the recorded plan remains for retry.");
+            return false;
         }
     }
 
@@ -1431,6 +1897,20 @@ public sealed class ReviewApiController : ControllerBase
             }
 
             var settings = _settingsService.LoadSettings();
+            IReadOnlyList<string?> sourceRoots = [];
+            try
+            {
+                var folders = await _libraryRepository.GetFoldersAsync(cancellationToken).ConfigureAwait(false);
+                sourceRoots = folders
+                    .Where(folder => !string.IsNullOrWhiteSpace(folder.RootPath))
+                    .Select(folder => (string?)folder.RootPath)
+                    .ToList();
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                _logger.LogDebug(ex, "Could not resolve library folders for watchlist review backfill routing.");
+            }
+
             var pendingByOriginalPath = _store.ListPending()
                 .Where(item => !string.IsNullOrWhiteSpace(item.OriginalPath))
                 .GroupBy(item => Path.GetFullPath(item.OriginalPath!), StringComparer.OrdinalIgnoreCase)
@@ -1567,7 +2047,7 @@ public sealed class ReviewApiController : ControllerBase
                         : cachedCandidate?.DeezerId ?? queueDeezerTrackId ?? row.LocalDeezerId
                 };
 
-                ReviewRouting.RouteFlaggedFile(_store, item, reviewRoot, settings.DownloadLocation, _logger);
+                ReviewRouting.RouteFlaggedFile(_store, item, reviewRoot, settings.DownloadLocation, _logger, sourceRoots);
             }
         }
         catch (OperationCanceledException)

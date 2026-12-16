@@ -195,11 +195,16 @@ public sealed class ReviewTabJsTest
         // transition-gated shown.bs.tab event firing.
         Assert.Contains("if (!shownHandled) {\n                    refreshByTarget(targetSelector);", view);
 
-        // Return staging isolates failures per item (one locked file must not
-        // fail its whole group) and retries transient sharing violations.
+        // Return staging is all-or-nothing for the claimed group (a subset is
+        // never admitted under the full group's job id), records the staging
+        // plan before moving files, and recovers an already-admitted job only
+        // when its stored targets verifiably cover the staged files.
         var controller = ReadReviewController();
         Assert.Contains("itemErrors.Add((item.Id, ex.Message))", controller);
-        Assert.Contains("MoveFileWithRetry(item.ReviewPath, stagingPath)", controller);
+        Assert.Contains("ReviewRouting.BuildTrackRelocationPlan(item.ReviewPath, stagingDirectory", controller);
+        Assert.Contains("_store.SetReturnPlan(item.Id, ReviewRouting.SerializeMovePlan(stagingPlan), stagingPath)", controller);
+        Assert.Contains("JobOwnsTargets(admittedExistingJob", controller);
+        Assert.Contains("_store.TrySetDisregardPlan(item.Id", controller);
         Assert.Contains("IsFileSharingViolation(ex)", controller);
         Assert.Contains("GetCachedPlaylistTrackCandidatesAsync(row.Source, row.SourceId", controller);
         Assert.Contains("GetPlaylistTrackCandidatesAsync(row.Source, row.SourceId", controller);
