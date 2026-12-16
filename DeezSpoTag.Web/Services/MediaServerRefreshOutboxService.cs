@@ -57,7 +57,8 @@ public sealed class MediaServerRefreshOutboxService : BackgroundService
         long destinationFolderId,
         string targetService,
         IReadOnlyCollection<string> changedFilePaths,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string origin = "download")
     {
         if (!_repository.IsConfigured
             || destinationFolderId <= 0
@@ -92,6 +93,7 @@ public sealed class MediaServerRefreshOutboxService : BackgroundService
             targetService,
             audioPaths,
             trackIds,
+            origin: origin,
             cancellationToken: cancellationToken);
         if (_wakeSignal.CurrentCount == 0)
         {
@@ -99,7 +101,7 @@ public sealed class MediaServerRefreshOutboxService : BackgroundService
         }
     }
 
-    public async Task<(int Pending, int Processing, int Retry)> GetStatusAsync(
+    public async Task<(int Pending, int Processing, int Retry, int Failed, IReadOnlyList<string> Services)> GetStatusAsync(
         CancellationToken cancellationToken = default)
         => await _repository.GetMediaServerRefreshOutboxCountsAsync(cancellationToken);
 
@@ -232,7 +234,7 @@ public sealed class MediaServerRefreshOutboxService : BackgroundService
                     continue;
                 }
 
-                await EnqueueTargetAsync(folder.Id, service, paths, cancellationToken);
+                await EnqueueTargetAsync(folder.Id, service, paths, cancellationToken, origin: "reconciliation");
             }
         }
     }
@@ -284,7 +286,8 @@ public sealed class MediaServerRefreshOutboxService : BackgroundService
                     folder.Key,
                     targetService,
                     folder.Select(static file => file.FilePath).ToList(),
-                    cancellationToken);
+                    cancellationToken,
+                    origin: "reconciliation");
             }
         }
     }

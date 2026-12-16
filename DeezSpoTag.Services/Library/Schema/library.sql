@@ -881,6 +881,7 @@ CREATE TABLE IF NOT EXISTS media_server_refresh_outbox (
     scan_submitted_utc TEXT,
     submitted_scan_scopes_json TEXT NOT NULL DEFAULT '[]',
     submitted_scope_paths_json TEXT NOT NULL DEFAULT '{}',
+    origin TEXT NOT NULL DEFAULT 'download',
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     UNIQUE (destination_folder_id, target_service)

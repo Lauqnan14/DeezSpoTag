@@ -259,6 +259,63 @@ public sealed class RecommendationVarietyTest
     // ---------------------------------------------------------------- P4: weekly mapped-first visibility
 
     [Fact]
+    public void FourteenDayRotationExhaustsFreshSupplyBeforeRepeating()
+    {
+        // 60 artists/albums supply 20 tracks per day for exactly three days fresh; from day 4
+        // the retention window forces repeats and the reasons must state the actual repeats.
+        var pool = Enumerable.Range(1, 60).Select(n => Track(n.ToString(), (100 + n).ToString(), "Artist " + n,
+            (200 + n).ToString(), "Album " + n)).ToList();
+        var day = new DateOnly(2026, 12, 1);
+        var history = new List<(DateOnly Day, IReadOnlyList<RecommendationTrackDto> Selection)>();
+        var repeatsByDay = new List<(DateOnly Day, int TrackRepeats, int ArtistRepeats, List<string> Reasons)>();
+        for (var offset = 0; offset < 14; offset++)
+        {
+            var currentDay = day.AddDays(offset);
+            var trackIds = new HashSet<string>(StringComparer.Ordinal);
+            var albumKeys = new HashSet<string>(StringComparer.Ordinal);
+            var artistKeys = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var (exposedDay, selection) in history)
+            {
+                if ((currentDay.ToDateTime(TimeOnly.MinValue) - exposedDay.ToDateTime(TimeOnly.MinValue)).Days > 14) continue;
+                foreach (var track in selection)
+                {
+                    trackIds.Add(track.Id);
+                    albumKeys.Add("album:" + track.Album.Id);
+                    artistKeys.Add("artist:" + track.Artist.Id);
+                }
+            }
+            var recency = trackIds.Count == 0 ? null : new LibraryRecommendationService.DailyRecencyContext(trackIds, albumKeys, artistKeys);
+            var reasons = new List<string>();
+            var selected = LibraryRecommendationService.BuildSavedDailySelection(
+                pool, new Dictionary<string, int> { ["deezer"] = 20 }, 20, currentDay, null, null,
+                recency: recency, artistCap: 1, albumCap: 1, fallbackReasons: reasons);
+            var artistRepeats = selected.GroupBy(t => t.Artist.Id).Count(group => group.Count() > 1);
+            var albumRepeats = selected.GroupBy(t => t.Album.Id).Count(group => group.Count() > 1);
+            repeatsByDay.Add((currentDay, artistRepeats, albumRepeats, reasons));
+            history.Add((currentDay, selected));
+
+            // One song per artist/album always holds here: 60 unique albums/artists cover 20 slots.
+            Assert.Equal(0, artistRepeats);
+            Assert.Equal(0, albumRepeats);
+            Assert.Equal(20, selected.Count);
+        }
+
+        // Days 1–3 are fully fresh; from day 4 the 14-day window forces recent reuse and the
+        // diagnostics must say exactly that (not a blanket artist/album fallback).
+        Assert.Equal(0, repeatsByDay[0].Reasons.Count);
+        Assert.Equal(0, repeatsByDay[1].Reasons.Count);
+        Assert.Equal(0, repeatsByDay[2].Reasons.Count);
+        Assert.All(repeatsByDay.Skip(3), entry =>
+            Assert.Contains("recent_exposure_fallback", entry.Reasons));
+        // No artist/album fallback reason may appear while one-per-artist stays satisfied.
+        Assert.All(repeatsByDay, entry =>
+        {
+            Assert.DoesNotContain("artist_repeat_fallback", entry.Reasons);
+            Assert.DoesNotContain("album_repeat_fallback", entry.Reasons);
+        });
+    }
+
+    [Fact]
     public void WeeklyVisibleOrderPrefersMappedTracksAndPreservesRelativeOrder()
     {
         var unmapped1 = Track("1", "100", "A", "200", "B");

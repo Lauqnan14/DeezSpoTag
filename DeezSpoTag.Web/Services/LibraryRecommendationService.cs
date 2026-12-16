@@ -922,14 +922,46 @@ public sealed class LibraryRecommendationService
             p => Math.Max(0, p.Value - selected.Count(t => t.RecommendationOrigin == p.Key)));
         var exhausted = pool.Diagnostics?.ExhaustedSources?.Where(p => p.Value && (shortages?.GetValueOrDefault(p.Key) ?? 0) > 0).Select(p => p.Key).ToList() ?? [];
         var refreshFailed = state?.Status == "failed" && finalized;
-        var status = complete && finalized ? (refreshFailed ? "refresh_failed" : "ready") : published ? "refilling"
+        // A published shortfall reports its persisted refill state honestly instead of hiding
+        // behind a generic "refilling": queued behind the worker, actively running, failed with
+        // the next attempt scheduled, failed and due for an immediate retry, or terminally
+        // failed with no supply left to refill from.
+        string? shortfallStatus = null;
+        if (published && !complete && pool.DailyAllocations is not null)
+        {
+            var nowUtc = _timeProvider.GetUtcNow();
+            shortfallStatus = state?.Status switch
+            {
+                "pending" => "queued",
+                "running" => ShouldQueueWeeklyGeneration(state, nowUtc) ? "retry_scheduled" : "running",
+                "failed" => ShouldQueueWeeklyGeneration(state, nowUtc) ? "failed" : "retry_scheduled",
+                _ => "unavailable"
+            };
+            if (state?.Status == "failed"
+                && state.ReasonCode is "no_seed_tracks" or "daily_seeds_exhausted"
+                && pool.ReasonCodes?.Contains(state.ReasonCode, StringComparer.Ordinal) == true)
+            {
+                // No supply can fill the slot today: terminal, and the tracklist stops polling.
+                shortfallStatus = "replacement_failed";
+            }
+        }
+        var status = complete && finalized ? (refreshFailed ? "refresh_failed" : "ready")
+            : published ? shortfallStatus ?? "refilling"
             : state?.Status == "failed" ? "failed" : exhausted.Count > 0 ? "unavailable" : "generating";
         var progress = pool.DailyAllocations is null ? "" : string.Join(", ", pool.DailyAllocations.Where(p => p.Value > 0)
             .Select(p => $"{p.Key}: {p.Value - shortages![p.Key]}/{p.Value}"));
         var reserves = Math.Max(0, (pool.ReserveTracks?.Count ?? 0) + pool.Tracks.Count - selected.Count);
         var message = !finalized && complete ? "Today's full selection has been collected and is being finalized. " + progress
             : !complete
-            ? (published ? "Replacement selection is incomplete. " : "Today's selection is being prepared and will be published as soon as it is complete; no partial playlist is shown. ")
+            ? (published ? shortfallStatus switch
+                {
+                    "queued" => "A replacement is queued and will be fetched shortly. ",
+                    "running" => "A replacement is being fetched now. ",
+                    "retry_scheduled" => "The replacement attempt failed and is scheduled to retry. ",
+                    "failed" => "The replacement attempt failed and will be retried. ",
+                    "replacement_failed" => "The replacement cannot be completed today: no eligible songs are left. The remaining selection is shown. ",
+                    _ => "Replacement selection is incomplete. "
+                } : "Today's selection is being prepared and will be published as soon as it is complete; no partial playlist is shown. ")
                 + BuildDailyShortfallMessage(shortages ?? new Dictionary<string,int>()) + " " + progress + ". "
                 + (exhausted.Count > 0 ? "Eligible starting songs exhausted for " + string.Join(", ", exhausted) + ". " : "")
                 + $"{reserves} replacement suggestions available."
@@ -1035,7 +1067,9 @@ public sealed class LibraryRecommendationService
     private const int ShazamBackgroundBatchSize = 120;
     private const int RecommendationExposureRetentionDays = 14;
     private const int MaximumConfiguredDailyTracks = 100;
-    private static readonly TimeSpan RecommendationGenerationLease = TimeSpan.FromMinutes(30);
+    // Single source of truth: the repository validates claims against the same lease, so a
+    // superseded attempt is recognized identically on both sides.
+    internal static readonly TimeSpan RecommendationGenerationLease = LibraryRepository.RecommendationGenerationLease;
     private static readonly TimeSpan TrackMixRequestTimeout = TimeSpan.FromSeconds(8);
 
     private readonly LibraryRepository _repository;
@@ -1049,6 +1083,9 @@ public sealed class LibraryRecommendationService
     private readonly ILogger<LibraryRecommendationService> _logger;
     private readonly CancellationToken _backgroundCancellationToken;
     private readonly ConcurrentDictionary<string, RecommendationDetailDto> _dailyPoolCache = new(StringComparer.Ordinal);
+    // Serializes manual daily rejections so two concurrent clicks compute replacements from the
+    // same frozen snapshot one after another instead of overwriting each other's exclusion.
+    private readonly SemaphoreSlim _dailyRejectionLock = new(1, 1);
     private readonly ConcurrentDictionary<string, byte> _backgroundScans = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, RecommendationTrackDto> _deezerRecommendationMetadataCache = new(StringComparer.Ordinal);
 
@@ -1107,7 +1144,12 @@ public sealed class LibraryRecommendationService
         string Status = "ready",
         IReadOnlyList<string>? ReasonCodes = null,
         string? SeedScopeKey = null,
-        IReadOnlyList<RecommendationTrackDto>? ReserveTracks = null);
+        IReadOnlyList<RecommendationTrackDto>? ReserveTracks = null)
+    {
+        // The attempt whose build produced this pool. Progress writes carry it so a stale
+        // worker's checkpoint can never overwrite a newer manual rejection's frozen selection.
+        public string? AttemptId { get; init; }
+    }
     private sealed record RecommendationExposureHistoryDto(
         IReadOnlyList<RecommendationExposureEntryDto> Entries);
     /// <summary>
@@ -2192,11 +2234,12 @@ public sealed class LibraryRecommendationService
         if (!forceReset && prepared && await HasValidPreparedDailySnapshotAsync(scope, dayLocal, cancellationToken)) return true;
         if (!forceReset && !ShouldQueueWeeklyGeneration(prior, _timeProvider.GetUtcNow())) return false;
         var runningExpiresBeforeUtc = _timeProvider.GetUtcNow() - RecommendationGenerationLease;
-        if (!await _repository.TryStartRecommendationGenerationAsync(
+        var attemptId = await _repository.TryStartRecommendationGenerationAttemptAsync(
                 stateKey,
                 reasonCode,
                 runningExpiresBeforeUtc,
-                cancellationToken))
+                cancellationToken);
+        if (attemptId is null)
         {
             return false;
         }
@@ -2224,7 +2267,10 @@ public sealed class LibraryRecommendationService
             else
             {
                 _dailyPoolCache[cacheKey] = existingPool;
-                await _repository.CompleteRecommendationGenerationAsync(stateKey, cancellationToken);
+                // This claim may already have been superseded (a restart or a newer manual
+                // replacement); completing only on the matching attempt keeps that newer
+                // request pending instead of silently clearing it.
+                await _repository.CompleteRecommendationGenerationAttemptAsync(stateKey, attemptId, cancellationToken);
                 return true;
             }
         }
@@ -2238,7 +2284,7 @@ public sealed class LibraryRecommendationService
 
             cancellationToken = dailyWork?.Token ?? callerToken;
             var dailyPool = await BuildDailyPoolAsync(scope, dayLocal, stationImageUrl, cancellationToken,
-                resetProgress: forceReset && !preserveProgress, prepared: prepared);
+                resetProgress: forceReset && !preserveProgress, prepared: prepared, attemptId: attemptId);
             cancellationToken.ThrowIfCancellationRequested();
             var operationDayNow = DateOnly.FromDateTime(_timeProvider.GetLocalNow().DateTime);
             var dateDrifted = prepared
@@ -2250,21 +2296,27 @@ public sealed class LibraryRecommendationService
                 return false;
             if (dailyPool.Detail is null)
             {
-                await FailRecommendationGenerationAsync(stateKey, dailyPool.ReasonCodes, cancellationToken);
+                if (dailyPool.ReasonCodes.Contains("superseded_by_newer_rejection", StringComparer.Ordinal))
+                {
+                    // A newer manual rejection took the slot; do not mark anything failed.
+                    return false;
+                }
+                await FailGenerationAttemptAsync(stateKey, attemptId, dailyPool.ReasonCodes, cancellationToken);
                 return false;
             }
 
             if (dailyPool.Detail.Status != "ready")
             {
                 _dailyPoolCache[cacheKey] = dailyPool.Detail;
-                await FailRecommendationGenerationAsync(stateKey, dailyPool.ReasonCodes, callerToken);
+                await FailGenerationAttemptAsync(stateKey, attemptId, dailyPool.ReasonCodes, callerToken);
                 return false;
             }
-            var persistResult = await PersistDailyPoolAsync(scope, dayLocal, dailyPool.Detail, cancellationToken, historical, prepared);
+            var persistResult = await PersistDailyPoolAsync(scope, dayLocal, dailyPool.Detail, cancellationToken, historical, prepared, attemptId);
             if (!persistResult.Success)
             {
-                await FailRecommendationGenerationAsync(
+                await FailGenerationAttemptAsync(
                     stateKey,
+                    attemptId,
                     [persistResult.ReasonCode ?? PersistFailedReason],
                     cancellationToken);
                 return false;
@@ -2284,16 +2336,17 @@ public sealed class LibraryRecommendationService
         catch (OperationCanceledException) when (callerToken.IsCancellationRequested) { throw; }
         catch (OperationCanceledException) when (dayEnded?.IsCancellationRequested == true)
         {
-            await _repository.FailRecommendationGenerationAsync(stateKey,"daily_cutoff_reached",
-                "Automatic daily work paused at its calendar deadline; saved progress will resume when eligible.",CancellationToken.None);
+            await _repository.FailRecommendationGenerationAttemptAsync(stateKey,"daily_cutoff_reached",
+                "Automatic daily work paused at its calendar deadline; saved progress will resume when eligible.", attemptId, CancellationToken.None);
             return false;
         }
         catch (OperationCanceledException ex)
         {
-            await _repository.FailRecommendationGenerationAsync(
+            await _repository.FailRecommendationGenerationAttemptAsync(
                 stateKey,
                 BackgroundGenerationFailedReason,
                 ex.Message,
+                attemptId,
                 CancellationToken.None);
             _logger.LogWarning(
                 ex,
@@ -2303,10 +2356,11 @@ public sealed class LibraryRecommendationService
         }
         catch (Exception ex) when (DeezSpoTag.Core.Diagnostics.ExpectedExceptionPolicy.IsRecoverable(ex))
         {
-            await _repository.FailRecommendationGenerationAsync(
+            await _repository.FailRecommendationGenerationAttemptAsync(
                 stateKey,
                 BackgroundGenerationFailedReason,
                 ex.Message,
+                attemptId,
                 CancellationToken.None);
             _logger.LogWarning(
                 ex,
@@ -2314,6 +2368,28 @@ public sealed class LibraryRecommendationService
                 scope.ScopeKey);
             return false;
         }
+    }
+
+    /// <summary>
+    ///     Fails one generation attempt only when that attempt still holds the claim. A
+    ///     superseded attempt (a newer manual replacement claimed the slot meanwhile) must not
+    ///     mark the newer attempt failed or clear the newer request.
+    /// </summary>
+    private async Task FailGenerationAttemptAsync(
+        RecommendationGenerationStateKey stateKey,
+        string attemptId,
+        IReadOnlyList<string> reasonCodes,
+        CancellationToken cancellationToken)
+    {
+        var reasons = reasonCodes.Count > 0
+            ? reasonCodes
+            : [EmptyPoolReason];
+        await _repository.FailRecommendationGenerationAttemptAsync(
+            stateKey,
+            reasons[0],
+            string.Join(", ", reasons),
+            attemptId,
+            cancellationToken);
     }
 
     private async Task FailRecommendationGenerationAsync(
@@ -2529,50 +2605,70 @@ public sealed class LibraryRecommendationService
             return null;
         }
 
-        await _repository.AddRecommendationRejectionAsync(
-            new RecommendationRejectionUpsertInput(
-                scope.LibraryId,
-                scope.FolderId,
-                scope.StationId,
-                normalizedTrackSourceId,
-                input.Isrc,
-                input.Title,
-                input.Artist),
-            cancellationToken);
+        var rejection = new RecommendationRejectionUpsertInput(
+            scope.LibraryId,
+            scope.FolderId,
+            scope.StationId,
+            normalizedTrackSourceId,
+            input.Isrc,
+            input.Title,
+            input.Artist);
         var day = DateOnly.FromDateTime(_timeProvider.GetLocalNow().DateTime);
-        var pool = await TryLoadPersistedDailyPoolAsync(scope, day, null, cancellationToken);
-        if (pool?.DailyAllocations is not null && (pool.Diagnostics?.InitialSelectionPublished ?? pool.Status == "ready"))
+
+        // Serialize manual rejections: a concurrent second click must compute its replacement
+        // from the snapshot the first click committed, never from the same stale pool.
+        await _dailyRejectionLock.WaitAsync(cancellationToken);
+        try
         {
-            var excluded = await _repository.GetRecommendationRejectedTrackIdsAsync(scope.LibraryId, scope.FolderId, scope.StationId, cancellationToken);
-            excluded.UnionWith(await _repository.GetPlaylistWatchIgnoredTrackIdsAsync(RecommendationSource, scope.StationId, cancellationToken));
-            // The frozen selection plus its private reserves are the replacement supply.
-            var supply = pool.ReserveTracks is { Count: > 0 } ? pool.Tracks.Concat(pool.ReserveTracks).ToList() : pool.Tracks;
-            var recency = await LoadRecentRecommendationExposureAsync(scope, day, cancellationToken);
-            var replacement = BuildSavedDailySelection(supply, pool.DailyAllocations, pool.DailyTrackCount ?? MaxDailyRecommendations, day, excluded, pool.Diagnostics?.PublishedTrackIds,
-                recency: recency, artistCap: 1, albumCap: 1);
-            var complete = HasCompleteDailyAllocation(replacement, pool.DailyAllocations);
-            // A manual rejection deliberately alters the day's frozen selection. Freeze the
-            // recomputed order immediately so the rejected track never reappears in a later read.
-            await SaveFrozenDailyPublicationAsync(scope, day, replacement, supply, excluded, pool, complete, cancellationToken);
-            var generationKey = BuildGenerationStateKey(scope, day);
-            if (complete)
+            var pool = await TryLoadPersistedDailyPoolAsync(scope, day, null, cancellationToken);
+            if (pool?.DailyAllocations is not null && (pool.Diagnostics?.InitialSelectionPublished ?? pool.Status == "ready"))
             {
-                // A reserve filled the slot. Clear only a stale deferred-refill request; never
-                // complete a generation that another worker has actually started.
-                var state = await _repository.GetRecommendationGenerationStateAsync(
-                    scope.LibraryId, scope.FolderId, scope.StationId, day, cancellationToken);
-                if (state?.Status == "pending" && state.ReasonCode == GenerationReasonManualReplacement)
-                {
-                    await _repository.CompleteRecommendationGenerationAsync(generationKey, cancellationToken);
-                }
+                var excluded = await _repository.GetRecommendationRejectedTrackIdsAsync(scope.LibraryId, scope.FolderId, scope.StationId, cancellationToken);
+                excluded.Add(normalizedTrackSourceId);
+                excluded.UnionWith(await _repository.GetPlaylistWatchIgnoredTrackIdsAsync(RecommendationSource, scope.StationId, cancellationToken));
+                // The frozen selection plus its private reserves are the replacement supply.
+                var supply = pool.ReserveTracks is { Count: > 0 } ? pool.Tracks.Concat(pool.ReserveTracks).ToList() : pool.Tracks;
+                var recency = await LoadRecentRecommendationExposureAsync(scope, day, cancellationToken);
+                var replacement = BuildSavedDailySelection(supply, pool.DailyAllocations, pool.DailyTrackCount ?? MaxDailyRecommendations, day, excluded, pool.Diagnostics?.PublishedTrackIds,
+                    recency: recency, artistCap: 1, albumCap: 1);
+                var complete = HasCompleteDailyAllocation(replacement, pool.DailyAllocations);
+                // A manual rejection deliberately alters the day's frozen selection. Freeze the
+                // recomputed order immediately so the rejected track never reappears in a later read.
+                var poolJson = BuildFrozenDailyPublicationPayload(scope.ScopeKey, replacement, supply, excluded, pool, complete);
+                var (exposureSnapshotId, exposureJson) = await BuildRecommendationExposureHistorySnapshotAsync(
+                    scope, day, replacement, cancellationToken);
+                // One transaction commits the rejection, the frozen remainder, its exposure
+                // history and the refill request, so the response below is only sent once the
+                // change is durable. A reserve-filled slot clears a stale deferred request; a
+                // shortfall queues one for the hosted worker — the HTTP request never waits
+                // for providers either way.
+                await _repository.ApplyDailyRecommendationRejectionAsync(
+                    new DailyRecommendationRejectionApplyInput(
+                        Rejection: rejection,
+                        GenerationKey: BuildGenerationStateKey(scope, day),
+                        PoolSource: DailyPoolCacheSource,
+                        DatedSourceId: scope.ScopeKey + $":day:{day:yyyyMMdd}",
+                        AliasSourceId: scope.ScopeKey,
+                        SnapshotId: BuildDailyPoolSnapshotId(day),
+                        PoolJson: poolJson,
+                        ExposureSource: ExposureHistoryCacheSource,
+                        ExposureSourceId: scope.ScopeKey,
+                        ExposureSnapshotId: exposureSnapshotId,
+                        ExposureJson: exposureJson,
+                        QueueReplacement: !complete && pool.Diagnostics?.SeedCount != 0,
+                        ClearStalePendingReplacement: complete,
+                        ReplacementReasonCode: GenerationReasonManualReplacement),
+                    cancellationToken);
             }
-            else if (pool.Diagnostics?.SeedCount != 0)
+            else
             {
-                // Return as soon as the surviving published playlist is frozen. The hosted worker
-                // claims this persisted request later; the HTTP request never waits for providers.
-                await _repository.RequestRecommendationGenerationAsync(
-                    generationKey, GenerationReasonManualReplacement, forceReset: true, cancellationToken);
+                await _repository.AddRecommendationRejectionAsync(rejection, cancellationToken);
             }
+            _dailyPoolCache.TryRemove(BuildDailyCacheKey(scope.ScopeKey, day), out _);
+        }
+        finally
+        {
+            _dailyRejectionLock.Release();
         }
         return await GetRecommendationsAsync(scope.LibraryId, scope.StationId, scope.FolderId,
             limit <= 0 ? 0 : Math.Clamp(limit, 1, MaximumConfiguredDailyTracks), cancellationToken);
@@ -2607,6 +2703,14 @@ public sealed class LibraryRecommendationService
             var isManualReplacement = string.Equals(state.ReasonCode, GenerationReasonManualReplacement, StringComparison.Ordinal);
             var isFailedShortfall = string.Equals(state.Status, "failed", StringComparison.OrdinalIgnoreCase);
             if (!isManualReplacement && !isFailedShortfall)
+            {
+                continue;
+            }
+            // Terminal shortfalls (no supply at all) are never retried: no seed work can ever
+            // change the outcome today, so the request stops and the playlist reports failure.
+            var isTerminalShortfall = isFailedShortfall
+                && state.ReasonCode is "no_seed_tracks" or "daily_seeds_exhausted";
+            if (isTerminalShortfall)
             {
                 continue;
             }
@@ -2675,12 +2779,14 @@ public sealed class LibraryRecommendationService
 
     /// <summary>
     ///     Manual-only rewrite of an already published daily selection (user rebuild, reject or
-    ///     replacement). Automatic runs never use this pathway.
+    ///     replacement). Automatic runs never use this pathway. Builds the frozen payload only;
+    ///     the caller commits it together with the rejection, exposure history and refill state.
     /// </summary>
-    private async Task SaveFrozenDailyPublicationAsync(
-        RecommendationScope scope, DateOnly day, IReadOnlyList<RecommendationTrackDto> selection,
+    private static string BuildFrozenDailyPublicationPayload(
+        string scopeKey,
+        IReadOnlyList<RecommendationTrackDto> selection,
         IReadOnlyList<RecommendationTrackDto> supply, IReadOnlySet<string> excluded,
-        RecommendationDetailDto pool, bool complete, CancellationToken cancellationToken)
+        RecommendationDetailDto pool, bool complete)
     {
         var allocations = pool.DailyAllocations!;
         var missing = allocations.ToDictionary(p => p.Key,
@@ -2701,27 +2807,14 @@ public sealed class LibraryRecommendationService
             && !excluded.Contains(NormalizeId(track.Id)) && !selectedIds.Contains(NormalizeId(track.Id))).ToList();
         var payload = new PersistedDailyPoolDto(pool.GeneratedAtUtc, selection, pool.Station.ImageUrl,
             pool.DailyTrackCount, allocations, pool.DailyAiFilterMode, diagnostics, complete ? "ready" : "partial",
-            pool.ReasonCodes, SeedScopeKey: scope.ScopeKey, ReserveTracks: reserves);
-        var json = JsonSerializer.Serialize(payload);
-        try
-        {
-            await _repository.UpsertPlaylistTrackCandidateCacheAsync(DailyPoolCacheSource,
-                scope.ScopeKey + $":day:{day:yyyyMMdd}", BuildDailyPoolSnapshotId(day), json, 0, null, null, true, cancellationToken);
-            await _repository.UpsertPlaylistTrackCandidateCacheAsync(DailyPoolCacheSource,
-                scope.ScopeKey, BuildDailyPoolSnapshotId(day), json, 0, null, null, true, cancellationToken);
-            await PersistRecommendationExposureHistoryAsync(scope, day, selection, cancellationToken);
-        }
-        catch (Exception ex) when (DeezSpoTag.Core.Diagnostics.ExpectedExceptionPolicy.IsRecoverable(ex))
-        {
-            _logger.LogWarning(ex, "Manual daily replacement could not be frozen for {ScopeKey}.", scope.ScopeKey);
-        }
-        _dailyPoolCache.TryRemove(BuildDailyCacheKey(scope.ScopeKey, day), out _);
+            pool.ReasonCodes, SeedScopeKey: scopeKey, ReserveTracks: reserves);
+        return JsonSerializer.Serialize(payload);
     }
 
     private async Task<RecommendationBuildResult> BuildDailyPoolAsync(
         RecommendationScope scope, DateOnly dayUtc, string? stationImageUrl,
         CancellationToken cancellationToken, DailyRecommendationSettings? configuration = null, bool resetProgress = false,
-        bool prepared = false)
+        bool prepared = false, string? attemptId = null)
     {
         var saved = resetProgress ? null : await TryLoadPersistedDailyPoolAsync(scope, dayUtc, stationImageUrl, cancellationToken);
         if (prepared && saved is not null
@@ -2814,7 +2907,9 @@ public sealed class LibraryRecommendationService
         async Task Checkpoint(IReadOnlyList<RecommendationTrackDto> pool)
         {
             var detail=MakeDetail(pool,false);
-            await SaveDailyDraftAsync(scope,dayUtc,detail,CancellationToken.None);
+            // A superseded attempt (a newer manual rejection took the slot) must stop writing
+            // progress and stop fetching: its pool is already obsolete.
+            if (!await SaveDailyDraftAsync(scope,dayUtc,detail,CancellationToken.None,attemptId)) throw new RecommendationAttemptSupersedException();
             _dailyPoolCache[BuildDailyCacheKey(scope.ScopeKey,dayUtc)]=detail;
         }
         var candidates=await CollectDailySeedBatchesAsync(seeds,allocations,dayUtc,initial,processed,blocked,
@@ -2861,19 +2956,40 @@ public sealed class LibraryRecommendationService
         var result=MakeDetail(candidates,true);
         // Exposure belongs to the published snapshot, not the draft or private preparation.
         // Publication and manual replacement record it only after their writes succeed.
-        await SaveDailyDraftAsync(scope,dayUtc,result with { Status=published ? result.Status : "draft",
-            Diagnostics=result.Diagnostics! with {InitialSelectionPublished=published}},CancellationToken.None);
+        if (!await SaveDailyDraftAsync(scope,dayUtc,result with { Status=published ? result.Status : "draft",
+            Diagnostics=result.Diagnostics! with {InitialSelectionPublished=published}},CancellationToken.None,attemptId))
+        {
+            // This attempt no longer holds the claim: fail it so the persisted state reflects
+            // the newer request instead of this obsolete build.
+            await FailGenerationAttemptAsync(BuildGenerationStateKey(scope, dayUtc), attemptId!,
+                ["superseded_by_newer_rejection"], CancellationToken.None);
+            return new(null, ["superseded_by_newer_rejection"]);
+        }
         return new(result,result.ReasonCodes ?? []);
     }
 
-    private async Task SaveDailyDraftAsync(RecommendationScope scope,DateOnly day,RecommendationDetailDto detail,CancellationToken token)
+    /// <summary>
+    ///     Thrown when a generation attempt discovers mid-build that a newer manual rejection
+    ///     has superseded its claim. Handled as an expected stop: the newer request owns the slot.
+    /// </summary>
+    internal sealed class RecommendationAttemptSupersedException : InvalidOperationException
+    {
+        public RecommendationAttemptSupersedException()
+            : base("The generation attempt was superseded by a newer manual replacement.")
+        {
+        }
+    }
+
+    private async Task<bool> SaveDailyDraftAsync(RecommendationScope scope,DateOnly day,RecommendationDetailDto detail,CancellationToken token,string? attemptId=null)
     {
         if (detail.Station.Id != scope.StationId || detail.SeedScopeKey != scope.ScopeKey)
             throw new InvalidOperationException("Daily recommendation seed scope does not match the progress scope.");
         var payload=new PersistedDailyPoolDto(detail.GeneratedAtUtc,detail.Tracks,detail.Station.ImageUrl,
-            detail.DailyTrackCount,detail.DailyAllocations,detail.DailyAiFilterMode,detail.Diagnostics,detail.Status,detail.ReasonCodes, SeedScopeKey: scope.ScopeKey);
-        await _repository.UpsertPlaylistTrackCandidateCacheAsync(DailyPoolCacheSource,scope.ScopeKey+$":day:{day:yyyyMMdd}",
-            BuildDailyPoolSnapshotId(day),JsonSerializer.Serialize(payload),0,null,null,true,token);
+            detail.DailyTrackCount,detail.DailyAllocations,detail.DailyAiFilterMode,detail.Diagnostics,detail.Status,detail.ReasonCodes, SeedScopeKey: scope.ScopeKey) { AttemptId = attemptId };
+        // Attempt-guarded: a superseded attempt (a newer manual rejection took the slot) writes
+        // nothing, so its stale progress can never overwrite the rejection's frozen selection.
+        return await _repository.UpsertDailyRecommendationProgressDraftAsync(BuildGenerationStateKey(scope,day),
+            scope.ScopeKey+$":day:{day:yyyyMMdd}",BuildDailyPoolSnapshotId(day),JsonSerializer.Serialize(payload),attemptId,_timeProvider.GetUtcNow(),token);
     }
 
     internal static async Task<List<RecommendationTrackDto>> CollectDailySeedBatchesAsync(
@@ -2886,7 +3002,11 @@ public sealed class LibraryRecommendationService
         var reserveQuotas = allocations.Where(p => p.Value > 0)
             .ToDictionary(p => p.Key, p => p.Value * RecommendationPoolMultiplier);
         var target = reserveQuotas.Values.Sum();
-        var pool = BuildSavedDailySelection(MergeDailyRecommendationProvenance(initial), reserveQuotas, Math.Max(1,target), day, null, null, DailyRecommendationsPerSeed * RecommendationPoolMultiplier);
+        // Already-published tracks carried in from the saved pool are preferredIds at every
+        // re-selection, so a refill keeps its survivors in their slots instead of letting them
+        // wash out of the candidate pool as fetched batches accumulate.
+        var initialIds = initial.Select(track => track.Id).ToList();
+        var pool = BuildSavedDailySelection(MergeDailyRecommendationProvenance(initial), reserveQuotas, Math.Max(1,target), day, null, initialIds, DailyRecommendationsPerSeed * RecommendationPoolMultiplier);
         var advanced = true;
         while (advanced && !HasCompleteDailyAllocation(pool, reserveQuotas))
         {
@@ -2899,7 +3019,7 @@ public sealed class LibraryRecommendationService
                 var batch = seeds.Where(seed => !seen.Contains(seed.TrackId)).Take(GetDailySeedProbeLimit(seeds.Count)).ToArray();
                 if (batch.Length == 0) continue;
                 var fetched = await fetch(pair.Key, batch, pair.Value, cancellationToken);
-                pool = BuildSavedDailySelection(MergeDailyRecommendationProvenance(pool.Concat(fetched)), reserveQuotas, target, day, null, null, DailyRecommendationsPerSeed * RecommendationPoolMultiplier);
+                pool = BuildSavedDailySelection(MergeDailyRecommendationProvenance(pool.Concat(fetched)), reserveQuotas, target, day, null, initialIds, DailyRecommendationsPerSeed * RecommendationPoolMultiplier);
                 if (!blocked.Contains(pair.Key)) { seen.UnionWith(batch.Select(seed => seed.TrackId)); advanced = true; }
                 await checkpoint(pool);
             }
@@ -3143,8 +3263,18 @@ public sealed class LibraryRecommendationService
         {
             var rejectedBySelectionCap = new HashSet<string>(StringComparer.Ordinal);
             var candidates = quotas.Where(p => p.Value > 0).ToDictionary(p => p.Key,
-                p => BuildDiversifiedTrackSelection(OrderDeterministically(eligibleTracks.Where(t => t.RecommendationOrigin == p.Key || (t.Provenance?.Any(x => x.Provider == p.Key) ?? false)).ToList(), day, p.Key),
-                    MaximumConfiguredDailyTracks * RecommendationPoolMultiplier, day).OrderByDescending(t => preferred.Contains(t.Id)).ToList(), StringComparer.Ordinal);
+                p =>
+                {
+                    var sourceTracks = eligibleTracks.Where(t => t.RecommendationOrigin == p.Key || (t.Provenance?.Any(x => x.Provider == p.Key) ?? false)).ToList();
+                    var diversified = BuildDiversifiedTrackSelection(OrderDeterministically(sourceTracks, day, p.Key),
+                        MaximumConfiguredDailyTracks * RecommendationPoolMultiplier, day);
+                    // Preferred (already published) tracks must survive the diversified cap:
+                    // the cap drops whole artist lanes by hash order, which would otherwise
+                    // wash survivors out of a refill pool before they can be re-selected.
+                    var diversifiedIds = diversified.Select(t => t.Id).ToHashSet(StringComparer.Ordinal);
+                    var missingPreferred = sourceTracks.Where(t => preferred.Contains(t.Id) && !diversifiedIds.Contains(t.Id)).ToList();
+                    return diversified.Concat(missingPreferred).OrderByDescending(t => preferred.Contains(t.Id)).ToList();
+                }, StringComparer.Ordinal);
             // A provider with many songs from one seed has less usable supply than one
             // with the same number of songs spread across several seeds.
             var sourceCapacity = candidates.ToDictionary(pair => pair.Key, pair =>
@@ -3210,7 +3340,6 @@ public sealed class LibraryRecommendationService
             freshEligible = eligible.Where(t => !IsRecentlyExposed(t, recency)).ToList();
             recentEligible = eligible.Where(t => IsRecentlyExposed(t, recency)).ToList();
         }
-        var selected = SelectCore(freshEligible, artistCap, albumCap);
         void ReportOnce(string code)
         {
             if (fallbackReasons is { } reasons && !reasons.Contains(code, StringComparer.Ordinal)) reasons.Add(code);
@@ -3236,20 +3365,52 @@ public sealed class LibraryRecommendationService
         // Exhaust fresh candidates at every diversity level before admitting recent exposure.
         // Otherwise a recent recording wins over a fresh second song by the same artist.
         // A fallback is reported only when the resulting selection actually contains that repeat.
-        for (var allowance = Math.Max(artistCap, albumCap) == int.MaxValue ? int.MaxValue : Math.Max(artistCap, albumCap) + 1;
-             allowance <= totalSlots && !HasCompleteDailyAllocation(selected, quotas);
-             allowance++)
+        // Relaxation doubles the allowance each round (cap, cap+1, cap+3, cap+7, …) and falls
+        // back to the last incomplete-but-widest selection, so a 10,000-candidate pool costs a
+        // handful of passes instead of one per slot.
+        var freshSelected = SelectCore(freshEligible, artistCap, albumCap);
+        var lastSelected = freshSelected;
+        var lastAllowance = Math.Max(artistCap, albumCap);
+        for (var allowance = lastAllowance == int.MaxValue ? int.MaxValue : lastAllowance + 1;
+             allowance <= totalSlots && !HasCompleteDailyAllocation(freshSelected, quotas);
+             allowance += Math.Max(1, allowance - lastAllowance))
         {
-            selected = SelectCore(freshEligible, allowance, allowance);
-            ReportObservedFallbacks(selected, includeRecent: false);
+            freshSelected = SelectCore(freshEligible, allowance, allowance);
+            ReportObservedFallbacks(freshSelected, includeRecent: false);
+            if (!HasCompleteDailyAllocation(freshSelected, quotas))
+            {
+                lastSelected = freshSelected;
+                lastAllowance = allowance;
+            }
         }
+        if (!HasCompleteDailyAllocation(freshSelected, quotas))
+        {
+            // Widening never filled the quotas with fresh candidates: keep the widest
+            // fresh selection rather than the narrowest one from the last pass.
+            freshSelected = lastSelected;
+            ReportObservedFallbacks(freshSelected, includeRecent: false);
+        }
+        var selected = freshSelected;
         if (!HasCompleteDailyAllocation(selected, quotas) && recentEligible.Count > 0)
         {
-            for (var allowance = Math.Max(artistCap, albumCap);
+            lastSelected = selected;
+            var recentBase = Math.Max(artistCap, albumCap);
+            lastAllowance = recentBase;
+            for (var allowance = recentBase;
                  allowance <= totalSlots && !HasCompleteDailyAllocation(selected, quotas);
-                 allowance++)
+                 allowance += Math.Max(1, allowance - lastAllowance))
             {
                 selected = SelectCore(eligible, allowance, allowance);
+                ReportObservedFallbacks(selected, includeRecent: true);
+                if (!HasCompleteDailyAllocation(selected, quotas))
+                {
+                    lastSelected = selected;
+                    lastAllowance = allowance;
+                }
+            }
+            if (!HasCompleteDailyAllocation(selected, quotas))
+            {
+                selected = lastSelected;
                 ReportObservedFallbacks(selected, includeRecent: true);
             }
         }
@@ -4190,7 +4351,8 @@ public sealed class LibraryRecommendationService
         RecommendationDetailDto detail,
         CancellationToken cancellationToken,
         bool allowHistorical = false,
-        bool prepared = false)
+        bool prepared = false,
+        string? attemptId = null)
     {
         if (detail.Station.Id != scope.StationId || detail.SeedScopeKey != scope.ScopeKey)
             return PersistDailyPoolResult.Failed("recommendation_seed_scope_mismatch");
@@ -4223,10 +4385,13 @@ public sealed class LibraryRecommendationService
                     .Where(track => !string.IsNullOrWhiteSpace(track.Id))
                     .Select((track, index) => track with { TrackPosition = index + 1 })
                     .ToList(),
-                detail.Station.ImageUrl, detail.DailyTrackCount, detail.DailyAllocations, detail.DailyAiFilterMode, detail.Diagnostics, detail.Status, detail.ReasonCodes, SeedScopeKey: scope.ScopeKey);
+                detail.Station.ImageUrl, detail.DailyTrackCount, detail.DailyAllocations, detail.DailyAiFilterMode, detail.Diagnostics, detail.Status, detail.ReasonCodes, SeedScopeKey: scope.ScopeKey)
+            { AttemptId = attemptId };
 
+            // Publication itself verifies the claim: a superseded attempt (a newer manual
+            // rejection took the slot) publishes nothing and the caller fails this attempt.
             var published = await _repository.PublishRecommendationSnapshotAsync(BuildGenerationStateKey(scope, dayUtc),
-                DailyPoolCacheSource, scope.ScopeKey, BuildDailyPoolSnapshotId(dayUtc), JsonSerializer.Serialize(payload), cancellationToken);
+                DailyPoolCacheSource, scope.ScopeKey, BuildDailyPoolSnapshotId(dayUtc), JsonSerializer.Serialize(payload), cancellationToken, attemptId);
             if (!published) return PersistDailyPoolResult.Failed(PersistFailedReason);
             if (detail.DailyAllocations is not null)
             {
@@ -4235,7 +4400,7 @@ public sealed class LibraryRecommendationService
                     artistCap: 1, albumCap: 1);
                 await PersistRecommendationExposureHistoryAsync(scope, dayUtc, selected, cancellationToken);
             }
-            try { await SaveDailyDraftAsync(scope,dayUtc,detail,CancellationToken.None); }
+            try { await SaveDailyDraftAsync(scope,dayUtc,detail,CancellationToken.None,attemptId); }
             catch (Exception ex) when (DeezSpoTag.Core.Diagnostics.ExpectedExceptionPolicy.IsRecoverable(ex))
             { _logger.LogWarning(ex,"Daily publication succeeded but its progress cache could not be updated for {ScopeKey}.",scope.ScopeKey); }
             return PersistDailyPoolResult.Ok;
@@ -4394,7 +4559,12 @@ public sealed class LibraryRecommendationService
         }
     }
 
-    private async Task PersistRecommendationExposureHistoryAsync(
+    /// <summary>
+    ///     Merges one day's published tracks into the exposure history and returns the snapshot to
+    ///     store. Pure apart from reading the current history, so callers can commit the result
+    ///     inside their own transaction (the manual-rejection path) or persist it directly.
+    /// </summary>
+    private async Task<(string SnapshotId, string Json)> BuildRecommendationExposureHistorySnapshotAsync(
         RecommendationScope scope,
         DateOnly dayUtc,
         IEnumerable<RecommendationTrackDto> visibleTracks,
@@ -4422,13 +4592,26 @@ public sealed class LibraryRecommendationService
             .Select(pair => new RecommendationExposureEntryDto(
                 pair.Id, dayKey, GetAlbumDiversityKey(pair.Track), GetArtistDiversityKey(pair.Track))));
 
+        return ($"{ExposureHistorySnapshotVersion}:{dayKey}",
+            JsonSerializer.Serialize(new RecommendationExposureHistoryDto(entries)));
+    }
+
+    private async Task PersistRecommendationExposureHistoryAsync(
+        RecommendationScope scope,
+        DateOnly dayUtc,
+        IEnumerable<RecommendationTrackDto> visibleTracks,
+        CancellationToken cancellationToken)
+    {
+        var (snapshotId, json) = await BuildRecommendationExposureHistorySnapshotAsync(
+            scope, dayUtc, visibleTracks, cancellationToken);
+
         try
         {
             await _repository.UpsertPlaylistTrackCandidateCacheAsync(
                 ExposureHistoryCacheSource,
                 scope.ScopeKey,
-                $"{ExposureHistorySnapshotVersion}:{dayKey}",
-                JsonSerializer.Serialize(new RecommendationExposureHistoryDto(entries)),
+                snapshotId,
+                json,
                 schemaVersion: 0,
                 identityRevision: null,
                 providerReadinessRevision: null,

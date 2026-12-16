@@ -20,6 +20,14 @@ namespace DeezSpoTag.Tests;
 [Collection("Settings Config Isolation")]
 public sealed class RecommendationCacheServingTest : IAsyncLifetime
 {
+    public RecommendationCacheServingTest(Xunit.Abstractions.ITestOutputHelper? output = null) => Output = output ?? new DiscardingOutput();
+    private Xunit.Abstractions.ITestOutputHelper Output { get; }
+
+    private sealed class DiscardingOutput : Xunit.Abstractions.ITestOutputHelper
+    {
+        public void WriteLine(string message) { }
+        public void WriteLine(string format, params object[] args) { }
+    }
     [Fact]
     public async Task InterruptedDailyRefillRetainsThePublishedSlotMapForRestart()
     {
@@ -38,7 +46,7 @@ public sealed class RecommendationCacheServingTest : IAsyncLifetime
         var flags = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static;
         var scope = typeof(LibraryRecommendationService).GetMethod("BuildScope", flags)!.Invoke(null, new object[] { Folder.LibraryId!.Value, Folder });
         var build = typeof(LibraryRecommendationService).GetMethod("BuildDailyPoolAsync", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
-        await (Task)build.Invoke(Service(clock), new object?[] { scope, day, null, System.Threading.CancellationToken.None, null, false, false })!;
+        await (Task)build.Invoke(Service(clock), new object?[] { scope, day, null, System.Threading.CancellationToken.None, null, false, false, null })!;
         var saved = await Repository.GetPlaylistTrackCandidateCacheAsync("recommendations-daily-pool", id + $":day:{day:yyyyMMdd}");
         using var document = JsonDocument.Parse(saved!.CandidatesJson);
         Assert.Equal(published, document.RootElement.GetProperty("Diagnostics").GetProperty("PublishedTrackIds").EnumerateArray().Select(value => value.GetString()));
@@ -375,7 +383,7 @@ public sealed class RecommendationCacheServingTest : IAsyncLifetime
         var rejected = (await service.RejectRecommendationTrackAsync(new(Folder.LibraryId!.Value, Folder.Id, id, "1", null, "Song 1", "Artist 1")))!;
         Assert.Equal(59, rejected.Tracks.Count); // No reserves: the surviving published tracks stay visible.
         Assert.DoesNotContain(rejected.Tracks, track => track.Id == "1");
-        Assert.Equal("refilling", rejected.Status);
+        Assert.Equal("queued", rejected.Status);
         var deferred = (await Repository.GetRecommendationGenerationStateAsync(key.LibraryId, key.FolderId, id, key.TargetDay))!;
         Assert.Equal("pending", deferred.Status);
         Assert.Equal("manual-replacement", deferred.ReasonCode);
@@ -716,7 +724,13 @@ public sealed class RecommendationCacheServingTest : IAsyncLifetime
         public Task<LibraryRepository.LocalTrackIdentityResult> ResolveAsync(LibraryRepository.LibraryExistenceInput input,
             LibraryRepository.LocalTrackIdentityResult initial,System.Threading.CancellationToken token)=>Task.FromResult(initial);
     }
-    private sealed class DailyHttpState {public int MixRequests;}
+    private sealed class DailyHttpState
+    {
+        public int MixRequests;
+        public bool FailMix;
+        public TaskCompletionSource? MixGate;
+        public readonly TaskCompletionSource MixEntered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    }
     private sealed class DailyHandler(DailyHttpState state) : System.Net.Http.HttpMessageHandler
     {
         protected override async Task<System.Net.Http.HttpResponseMessage> SendAsync(System.Net.Http.HttpRequestMessage request,System.Threading.CancellationToken token)
@@ -733,6 +747,9 @@ public sealed class RecommendationCacheServingTest : IAsyncLifetime
             if(request.RequestUri!.Query.Contains("song.getContextualTrackMix",StringComparison.Ordinal))
             {
                 var batch=++state.MixRequests;
+                state.MixEntered.TrySetResult();
+                if (state.FailMix) throw new System.Net.Http.HttpRequestException("provider unavailable");
+                if (state.MixGate is not null) await state.MixGate.Task.WaitAsync(token);
                 rows=batch<=32 ? [] : Enumerable.Range(1,10).Select(n=>DailyRow(batch*100+n)).ToArray();
             }
             else
@@ -777,7 +794,7 @@ public sealed class RecommendationCacheServingTest : IAsyncLifetime
         var detail=new RecommendationDetailDto(new(id,"Music","","daily","Music",1),
             [new("1","Expired",180,"",1,new("a","Artist"),new("b","Album",""))],DateTimeOffset.UtcNow, SeedScopeKey: id);
         var task=(Task)type.GetMethod("PersistDailyPoolAsync",System.Reflection.BindingFlags.Instance|System.Reflection.BindingFlags.NonPublic)!
-            .Invoke(service,[scope,day,detail,System.Threading.CancellationToken.None,false,false])!;
+            .Invoke(service,[scope,day,detail,System.Threading.CancellationToken.None,false,false,null])!;
         await task;
         var result=task.GetType().GetProperty("Result")!.GetValue(task)!;
         Assert.False((bool)result.GetType().GetProperty("Success")!.GetValue(result)!);
@@ -908,9 +925,9 @@ public sealed class RecommendationCacheServingTest : IAsyncLifetime
     }
 
     [Theory]
-    [InlineData(12, "refilling")]
-    [InlineData(20, "refilling")]
-    [InlineData(23, "refilling")]
+    [InlineData(12, "queued")]
+    [InlineData(20, "queued")]
+    [InlineData(23, "queued")]
     public async Task PublishedDailyShortfallKeepsSurvivingSongsVisibleAndPreservesSavedAiPolicy(int hour, string expectedStatus)
     {
         var clock = new ArtworkClock(hour);
@@ -936,6 +953,543 @@ public sealed class RecommendationCacheServingTest : IAsyncLifetime
         var deferred = (await Repository.GetRecommendationGenerationStateAsync(key.LibraryId, key.FolderId, id, day))!;
         Assert.Equal("pending", deferred.Status);
         Assert.Equal("manual-replacement", deferred.ReasonCode);
+    }
+
+    private async Task SetGenerationStateAsync(string stationId, string status, string? startedAtUtc, string updatedAtUtc, string? reasonCode = "manual-replacement")
+    {
+        await using var connection = new Microsoft.Data.Sqlite.SqliteConnection("Data Source=" + DatabasePath);
+        await connection.OpenAsync();
+        await using var command = connection.CreateCommand();
+        command.CommandText = """
+            UPDATE recommendation_generation_state
+            SET status=@status, reason_code=@reason, started_at_utc=@started, updated_at_utc=@updated
+            WHERE station_id=@station;
+            """;
+        command.Parameters.AddWithValue("status", status);
+        command.Parameters.AddWithValue("reason", (object?)reasonCode ?? DBNull.Value);
+        command.Parameters.AddWithValue("started", (object?)startedAtUtc ?? DBNull.Value);
+        command.Parameters.AddWithValue("updated", updatedAtUtc);
+        command.Parameters.AddWithValue("station", stationId);
+        Assert.Equal(1, await command.ExecuteNonQueryAsync());
+    }
+
+    [Fact]
+    public async Task PublishedShortfallStatusFollowsPersistedRefillStateAndKeepsSongsVisible()
+    {
+        var clock = new ArtworkClock(12); // Fixed at 2026-10-09T12:00:00Z.
+        var day = DateOnly.FromDateTime(clock.GetLocalNow().DateTime);
+        var id = $"daily-rotation:l{Folder.LibraryId}:f{Folder.Id}";
+        var quotas = new Dictionary<string, int> { ["deezer"] = 20 };
+        var rows = Enumerable.Range(1, 20).Select(n => new RecommendationTrackDto(n.ToString(), "Track " + n, 180, "", n,
+            new("a" + n, "Artist " + n), new("b" + n, "Album " + n, ""), RecommendationOrigin: "deezer")).ToArray();
+        var diagnostics = new DailyRecommendationDiagnosticsDto(80, new Dictionary<string, int>(), new Dictionary<string, int>(),
+            new Dictionary<string, int>(), new Dictionary<string, string>(), new Dictionary<string, int> { ["deezer"] = 0 }, 20, 0);
+        var key = new RecommendationGenerationStateKey(Folder.LibraryId!.Value, Folder.Id, id, day);
+        Assert.True(await Repository.TryStartRecommendationGenerationAsync(key, "test"));
+        Assert.True(await Repository.PublishRecommendationSnapshotAsync(key, "recommendations-daily-pool", id,
+            $"v1:{day:yyyyMMdd}", JsonSerializer.Serialize(new { SeedScopeKey = id, GeneratedAtUtc = clock.GetUtcNow(), Tracks = rows, TrackCount = 20,
+                Allocations = quotas, AiFilterMode = DailyRecommendationAiFilterMode.Allow, Diagnostics = diagnostics })));
+        var service = Service(clock);
+        var rejected = (await service.RejectRecommendationTrackAsync(new(key.LibraryId, Folder.Id, id, "1", null, "Track 1", "Artist 1")))!;
+        Assert.Equal("queued", rejected.Status);
+
+        async Task AssertStatusAsync(string expected)
+        {
+            var current = (await service.GetRecommendationsAsync(key.LibraryId, id))!;
+            Assert.Equal(expected, current.Status);
+            Assert.Equal(19, current.Tracks.Count);
+            Assert.DoesNotContain(current.Tracks, track => track.Id == "1");
+        }
+
+        await SetGenerationStateAsync(id, "running", "2026-10-09T11:55:00Z", "2026-10-09T11:55:00Z");
+        await AssertStatusAsync("running");
+        await SetGenerationStateAsync(id, "running", "2026-10-09T11:29:00Z", "2026-10-09T11:29:00Z");
+        await AssertStatusAsync("retry_scheduled");
+        await SetGenerationStateAsync(id, "failed", null, "2026-10-09T11:55:00Z");
+        await AssertStatusAsync("retry_scheduled");
+        await SetGenerationStateAsync(id, "failed", null, "2026-10-09T11:40:00Z");
+        await AssertStatusAsync("failed");
+        var failedRead = (await service.GetRecommendationsAsync(key.LibraryId, id))!;
+        Assert.Contains("failed", failedRead.Message!, StringComparison.OrdinalIgnoreCase);
+        await SetGenerationStateAsync(id, "completed", null, "2026-10-09T11:55:00Z", reasonCode: null);
+        await AssertStatusAsync("unavailable");
+    }
+
+    [Fact]
+    public async Task TerminalShortfallStopsRetryingAndReportsReplacementFailed()
+    {
+        var clock = new ArtworkClock(12);
+        var day = DateOnly.FromDateTime(clock.GetLocalNow().DateTime);
+        var id = $"daily-rotation:l{Folder.LibraryId}:f{Folder.Id}";
+        var quotas = new Dictionary<string, int> { ["deezer"] = 20 };
+        var rows = Enumerable.Range(1, 20).Select(n => new RecommendationTrackDto(n.ToString(), "Track " + n, 180, "", n,
+            new("a" + n, "Artist " + n), new("b" + n, "Album " + n, ""), RecommendationOrigin: "deezer")).ToArray();
+        var diagnostics = new DailyRecommendationDiagnosticsDto(80, new Dictionary<string, int>(), new Dictionary<string, int>(),
+            new Dictionary<string, int>(), new Dictionary<string, string>(), new Dictionary<string, int> { ["deezer"] = 0 }, 20, 0,
+            InitialSelectionPublished: true, PublishedTrackIds: rows.Select(track => track.Id).ToArray());
+        var payload = JsonSerializer.Serialize(new { SeedScopeKey = id, GeneratedAtUtc = clock.GetUtcNow(), Tracks = rows,
+            TrackCount = 20, Allocations = quotas, AiFilterMode = DailyRecommendationAiFilterMode.Allow, Diagnostics = diagnostics,
+            ReasonCodes = new[] { "daily_seeds_exhausted" } });
+        var key = new RecommendationGenerationStateKey(Folder.LibraryId!.Value, Folder.Id, id, day);
+        Assert.True(await Repository.TryStartRecommendationGenerationAsync(key, "test"));
+        Assert.True(await Repository.PublishRecommendationSnapshotAsync(key, DailyPoolSource, id, $"v1:{day:yyyyMMdd}", payload));
+        var service = Service(clock);
+        var rejected = (await service.RejectRecommendationTrackAsync(new(key.LibraryId, Folder.Id, id, "1", null, "Track 1", "Artist 1")))!;
+        Assert.Equal("queued", rejected.Status);
+        Assert.Equal(19, rejected.Tracks.Count);
+
+        // The deferred refill fails terminally (supply exhausted) and the pool carries the
+        // matching reason: the state becomes terminal and the read stops offering retries.
+        await SetGenerationStateAsync(id, "failed", null, "2026-10-09T11:55:00Z", reasonCode: "daily_seeds_exhausted");
+        var current = (await service.GetRecommendationsAsync(key.LibraryId, id))!;
+        Assert.Equal("replacement_failed", current.Status);
+        Assert.Equal(19, current.Tracks.Count);
+        Assert.DoesNotContain(current.Tracks, track => track.Id == "1");
+        Assert.Contains("no eligible songs", current.Message!, StringComparison.OrdinalIgnoreCase);
+        // The worker must not pick the terminal request up again.
+        Assert.False(await service.HasDueManualDailyReplacementAsync(CancellationToken.None));
+        Assert.Equal(0, await service.ProcessDueManualDailyReplacementsAsync(CancellationToken.None));
+        var stable = (await service.GetRecommendationsAsync(key.LibraryId, id))!;
+        Assert.Equal("replacement_failed", stable.Status);
+        Assert.Equal(19, stable.Tracks.Count);
+    }
+
+    [Fact]
+    public async Task ManualRejectionCommitIsAtomicAndRetryableWhenTheWriteFails()
+    {
+        var clock = new ArtworkClock(12);
+        var (payload, key) = await PublishFrozenSelectionAsync(clock);
+        var id = key.StationId;
+        await using (var connection = new Microsoft.Data.Sqlite.SqliteConnection("Data Source=" + DatabasePath))
+        {
+            await connection.OpenAsync();
+            await using var trigger = connection.CreateCommand();
+            trigger.CommandText = """
+                CREATE TRIGGER fail_rejection_commit
+                BEFORE INSERT ON playlist_track_candidate_cache
+                WHEN NEW.source = 'recommendations-exposure-history'
+                BEGIN SELECT RAISE(ABORT, 'injected commit failure'); END;
+                """;
+            await trigger.ExecuteNonQueryAsync();
+        }
+        try
+        {
+            await Assert.ThrowsAnyAsync<Exception>(() => Service(clock).RejectRecommendationTrackAsync(
+                new(Folder.LibraryId!.Value, Folder.Id, id, "1", null, "Song 1", "Artist 1")));
+        }
+        finally
+        {
+            await using var connection = new Microsoft.Data.Sqlite.SqliteConnection("Data Source=" + DatabasePath);
+            await connection.OpenAsync();
+            await using var drop = connection.CreateCommand();
+            drop.CommandText = "DROP TRIGGER IF EXISTS fail_rejection_commit;";
+            await drop.ExecuteNonQueryAsync();
+        }
+
+        // Nothing landed: no rejection row, the frozen pool is byte-identical, no refill queued.
+        Assert.DoesNotContain("1", await Repository.GetRecommendationRejectedTrackIdsAsync(Folder.LibraryId!.Value, Folder.Id, id));
+        Assert.Equal(payload, (await Repository.GetPlaylistTrackCandidateCacheAsync(DailyPoolSource, id))!.CandidatesJson);
+        Assert.Equal("completed", (await Repository.GetRecommendationGenerationStateAsync(key.LibraryId, key.FolderId, id, key.TargetDay))!.Status);
+
+        // The same request is safe to retry once the failure clears.
+        var rejected = (await Service(clock).RejectRecommendationTrackAsync(
+            new(Folder.LibraryId!.Value, Folder.Id, id, "1", null, "Song 1", "Artist 1")))!;
+        Assert.Equal(59, rejected.Tracks.Count);
+        Assert.DoesNotContain(rejected.Tracks, track => track.Id == "1");
+        Assert.Contains("1", await Repository.GetRecommendationRejectedTrackIdsAsync(Folder.LibraryId!.Value, Folder.Id, id));
+    }
+
+    [Fact]
+    public async Task ConcurrentManualRejectionsBothStayRejected()
+    {
+        var clock = new ArtworkClock(12);
+        var day = DateOnly.FromDateTime(clock.GetLocalNow().DateTime);
+        var id = $"daily-rotation:l{Folder.LibraryId}:f{Folder.Id}";
+        var rows = Enumerable.Range(1, 90).Select(n => new RecommendationTrackDto(n.ToString(), "Song " + n, 180, "", n,
+            new("a" + n, "Artist " + n), new("b" + n, "Album " + n, ""), RecommendationOrigin: "deezer")).ToArray();
+        var diagnostics = new DailyRecommendationDiagnosticsDto(90, new Dictionary<string, int>(), new Dictionary<string, int>(),
+            new Dictionary<string, int>(), new Dictionary<string, string>(), new Dictionary<string, int>(), 60, 30,
+            InitialSelectionPublished: true, PublishedTrackIds: rows.Take(60).Select(track => track.Id).ToArray());
+        var payload = JsonSerializer.Serialize(new { SeedScopeKey = id, GeneratedAtUtc = clock.GetUtcNow(), Tracks = rows,
+            TrackCount = 60, Allocations = new Dictionary<string, int> { ["deezer"] = 60 }, Status = "ready",
+            AiFilterMode = DailyRecommendationAiFilterMode.Allow, Diagnostics = diagnostics });
+        var key = new RecommendationGenerationStateKey(Folder.LibraryId!.Value, Folder.Id, id, day);
+        Assert.True(await Repository.TryStartRecommendationGenerationAsync(key, "test"));
+        Assert.True(await Repository.PublishRecommendationSnapshotAsync(key, DailyPoolSource, id, $"v1:{day:yyyyMMdd}", payload));
+
+        var service = Service(clock);
+        var results = await Task.WhenAll(
+            service.RejectRecommendationTrackAsync(new(Folder.LibraryId!.Value, Folder.Id, id, "7", null, "Song 7", "Artist 7")),
+            service.RejectRecommendationTrackAsync(new(Folder.LibraryId.Value, Folder.Id, id, "42", null, "Song 42", "Artist 42")));
+        Assert.All(results, result => Assert.Equal(60, result!.Tracks.Count));
+        var final = (await service.GetRecommendationsAsync(Folder.LibraryId.Value, id))!;
+        Assert.Equal(60, final.Tracks.Count);
+        Assert.DoesNotContain(final.Tracks, track => track.Id is "7" or "42");
+        var rejectedIds = await Repository.GetRecommendationRejectedTrackIdsAsync(Folder.LibraryId.Value, Folder.Id, id);
+        Assert.Contains("7", rejectedIds);
+        Assert.Contains("42", rejectedIds);
+    }
+
+    private sealed record DeezerRefillHarness(
+        DeezSpoTagSettingsService Settings,
+        DeezSpoTag.Integrations.Deezer.DeezerSessionManager Session,
+        DeezSpoTag.Integrations.Deezer.DeezerGatewayService Gateway,
+        DeezSpoTag.Integrations.Deezer.DeezerClient Client,
+        DeezSpoTag.Services.Download.DownloadDedupeService Dedupe,
+        DailyHttpState HttpState) : IDisposable
+    {
+        public void Dispose()
+        {
+            Client.Dispose();
+            Gateway.Dispose();
+            Session.Dispose();
+        }
+    }
+
+    private async Task<DeezerRefillHarness> BuildDeezerRefillHarnessAsync(int trackCount)
+    {
+        var settings = new DeezSpoTagSettingsService(NullLogger<DeezSpoTagSettingsService>.Instance);
+        var value = settings.LoadSettings();
+        value.DailyRecommendations = new() { TrackCount = trackCount, ShazamEnabled = false, ShazamTrackCount = 0,
+            DeezerEnabled = true, DeezerTrackCount = trackCount, SpotifyEnabled = false, SpotifyTrackCount = 0,
+            TidalEnabled = false, TidalTrackCount = 0 };
+        settings.SaveSettings(value);
+        await using (var connection = new Microsoft.Data.Sqlite.SqliteConnection("Data Source=" + DatabasePath))
+        {
+            await connection.OpenAsync();
+            await using var command = connection.CreateCommand();
+            command.CommandText = """
+                WITH RECURSIVE numbers(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM numbers WHERE n<80)
+                INSERT INTO artist(id,name) SELECT n,'Local artist '||n FROM numbers;
+                INSERT INTO album(id,artist_id,title) SELECT id,id,'Owned album' FROM artist;
+                INSERT INTO track(id,album_id,title,deezer_id,duration_ms) SELECT id,id,'Owned song '||id,CAST(id AS TEXT),180000 FROM artist;
+                INSERT INTO audio_file(id,path,folder_id) SELECT id,'/fixture/'||id||'.flac',@folder FROM artist;
+                INSERT INTO track_local(track_id,audio_file_id) SELECT id,id FROM artist;
+                """;
+            command.Parameters.AddWithValue("folder", Folder.Id);
+            await command.ExecuteNonQueryAsync();
+        }
+        var httpState = new DailyHttpState();
+        var session = new DeezSpoTag.Integrations.Deezer.DeezerSessionManager(
+            NullLogger<DeezSpoTag.Integrations.Deezer.DeezerSessionManager>.Instance, () => value, () => new DailyHandler(httpState)) { ApiToken = "test" };
+        var gateway = new DeezSpoTag.Integrations.Deezer.DeezerGatewayService(NullLogger<DeezSpoTag.Integrations.Deezer.DeezerGatewayService>.Instance);
+        gateway.SetSessionManager(session);
+        var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+            { ["ConnectionStrings:Queue"] = "Data Source=" + Path.Combine(_root, "queue.db") }).Build();
+        var queue = new DeezSpoTag.Services.Download.Queue.DownloadQueueRepository(config, NullLogger<DeezSpoTag.Services.Download.Queue.DownloadQueueRepository>.Instance);
+        typeof(DeezSpoTag.Services.Download.Queue.DownloadQueueRepository).GetField("_connectionString",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+            .SetValue(queue, "Data Source=" + Path.Combine(_root, "queue.db"));
+        var dedupe = new DeezSpoTag.Services.Download.DownloadDedupeService(queue, Repository,
+            NullLogger<DeezSpoTag.Services.Download.DownloadDedupeService>.Instance, new DailyAmbiguityResolver());
+        var client = new DeezSpoTag.Integrations.Deezer.DeezerClient(NullLogger<DeezSpoTag.Integrations.Deezer.DeezerClient>.Instance, session);
+        return new DeezerRefillHarness(settings, session, gateway, client, dedupe, httpState);
+    }
+
+    private LibraryRecommendationService BuildHarnessService(DeezerRefillHarness harness, LibraryRepository repository, TimeProvider clock,
+        Microsoft.Extensions.Logging.ILogger<LibraryRecommendationService>? logger = null)
+        => new(new LibraryRecommendationService.LibraryRecommendationCollaborators
+            { Repository = repository, Settings = harness.Settings, DeezerClient = harness.Client, DeezerGatewayService = harness.Gateway, DedupeService = harness.Dedupe },
+            new EnvironmentFixture(), logger ?? NullLogger<LibraryRecommendationService>.Instance, timeProvider: clock);
+
+    private sealed class CapturingLogger : Microsoft.Extensions.Logging.ILogger<LibraryRecommendationService>
+    {
+        public List<string> Lines { get; } = new();
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(Microsoft.Extensions.Logging.LogLevel logLevel) => true;
+        public void Log<TState>(Microsoft.Extensions.Logging.LogLevel logLevel, Microsoft.Extensions.Logging.EventId eventId, TState state,
+            Exception? exception, Func<TState, Exception?, string> formatter)
+            => Lines.Add($"{logLevel}: {formatter(state, exception)}");
+    }
+
+    private async Task<string> PublishDeezerOnlyPoolAsync(DateOnly day, int count)
+    {
+        var id = $"daily-rotation:l{Folder.LibraryId}:f{Folder.Id}";
+        // Published ids are not local seeds (real recommendations are songs outside the library),
+        // and metadata mirrors the fake gateway's DailyRow shape so revalidation passes.
+        var rows = Enumerable.Range(1, count).Select(n =>
+        {
+            var idNumber = 9000 + n;
+            return new RecommendationTrackDto(idNumber.ToString(), "New song " + idNumber, 180, "US000" + idNumber.ToString("D7"), idNumber,
+                new(idNumber.ToString(), "New artist " + idNumber), new(idNumber.ToString(), "New album " + idNumber, ""), RecommendationOrigin: "deezer");
+        }).ToArray();
+        var diagnostics = new DailyRecommendationDiagnosticsDto(80, new Dictionary<string, int>(), new Dictionary<string, int>(),
+            new Dictionary<string, int>(), new Dictionary<string, string>(), new Dictionary<string, int>(), count, 0,
+            InitialSelectionPublished: true, PublishedTrackIds: rows.Select(track => track.Id).ToArray());
+        var payload = JsonSerializer.Serialize(new { SeedScopeKey = id, GeneratedAtUtc = DateTimeOffset.UtcNow, Tracks = rows,
+            TrackCount = count, Allocations = new Dictionary<string, int> { ["deezer"] = count }, Status = "ready",
+            AiFilterMode = DailyRecommendationAiFilterMode.Allow, Diagnostics = diagnostics });
+        var key = new RecommendationGenerationStateKey(Folder.LibraryId!.Value, Folder.Id, id, day);
+        Assert.True(await Repository.TryStartRecommendationGenerationAsync(key, "test"));
+        Assert.True(await Repository.PublishRecommendationSnapshotAsync(key, DailyPoolSource, id, $"v1:{day:yyyyMMdd}", payload));
+        return id;
+    }
+
+    [Fact]
+    public async Task DeferredRefillKeepsSurvivorsVisibleWhileProviderIsBlockedAndCompletesAfterRestart()
+    {
+        using var configScope = new TestConfigRootScope(_root);
+        var harness = await BuildDeezerRefillHarnessAsync(trackCount: 20);
+        using var _ = harness;
+        var clock = new FrozenClock(new DateTimeOffset(2026, 10, 9, 12, 0, 0, TimeSpan.Zero));
+        var day = DateOnly.FromDateTime(clock.GetLocalNow().DateTime);
+        var id = await PublishDeezerOnlyPoolAsync(day, count: 20);
+        var rejectingService = BuildHarnessService(harness, Repository, clock);
+
+        var stopwatch = System.Diagnostics.Stopwatch.StartNew();
+        var rejected = (await rejectingService.RejectRecommendationTrackAsync(
+            new(Folder.LibraryId!.Value, Folder.Id, id, "9001", null, "New song 9001", "New artist 9001")))!;
+        stopwatch.Stop();
+        Assert.Equal(19, rejected.Tracks.Count);
+        Assert.Equal("queued", rejected.Status);
+        Assert.Equal(0, harness.HttpState.MixRequests);
+        Assert.True(stopwatch.Elapsed < TimeSpan.FromSeconds(30),
+            $"Rejection waited {stopwatch.Elapsed} even though the provider was never called.");
+
+        // Restart: a brand-new repository and service over the same database claim the request.
+        var restartedConfig = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+            { ["ConnectionStrings:Library"] = "Data Source=" + DatabasePath }).Build();
+        var restartedRepository = new LibraryRepository(restartedConfig, NullLogger<LibraryRepository>.Instance);
+        var restartedService = BuildHarnessService(harness, restartedRepository, clock);
+        harness.HttpState.MixGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var processing = restartedService.ProcessDueManualDailyReplacementsAsync(CancellationToken.None);
+        await harness.HttpState.MixEntered.Task.WaitAsync(TimeSpan.FromSeconds(60));
+        Assert.False(processing.IsCompleted, "The refill should still be waiting on the blocked provider.");
+
+        var whileBlocked = (await restartedService.GetRecommendationsAsync(Folder.LibraryId.Value, id))!;
+        Assert.Equal(19, whileBlocked.Tracks.Count);
+        Assert.DoesNotContain(whileBlocked.Tracks, track => track.Id == "9001");
+        Assert.Equal("running", whileBlocked.Status);
+
+        harness.HttpState.MixGate.TrySetResult();
+        Assert.Equal(1, await processing.WaitAsync(TimeSpan.FromMinutes(3)));
+        var completed = (await restartedService.GetRecommendationsAsync(Folder.LibraryId.Value, id))!;
+        Assert.Equal("ready", completed.Status);
+        Assert.Equal(20, completed.Tracks.Count);
+        Assert.DoesNotContain(completed.Tracks, track => track.Id == "9001");
+        // Survivors keep their published relative order; the replacement fills the vacant slot.
+        var survivorOrder = completed.Tracks.Select(track => track.Id).Where(trackId => rejected.Tracks.Any(survivor => survivor.Id == trackId)).ToArray();
+        Assert.Equal(rejected.Tracks.Select(track => track.Id).ToArray(), survivorOrder);
+        Assert.Equal("completed", (await restartedRepository.GetRecommendationGenerationStateAsync(
+            Folder.LibraryId!.Value, Folder.Id, id, day))!.Status);
+    }
+
+    [Fact]
+    public async Task DeferredRefillRetriesAfterProviderFailureAndStopsAtMidnight()
+    {
+        using var configScope = new TestConfigRootScope(_root);
+        var harness = await BuildDeezerRefillHarnessAsync(trackCount: 20);
+        using var _ = harness;
+        var clock = new FrozenClock(new DateTimeOffset(2026, 10, 9, 12, 0, 0, TimeSpan.Zero));
+        var day = DateOnly.FromDateTime(clock.GetLocalNow().DateTime);
+        var id = await PublishDeezerOnlyPoolAsync(day, count: 20);
+        var service = BuildHarnessService(harness, Repository, clock);
+        await service.RejectRecommendationTrackAsync(new(Folder.LibraryId!.Value, Folder.Id, id, "9001", null, "New song 9001", "New artist 9001"));
+
+        // Provider outage: the background attempt fails, the survivors stay visible, and the
+        // state is due for retry once the retry delay has elapsed.
+        harness.HttpState.FailMix = true;
+        Assert.Equal(1, await service.ProcessDueManualDailyReplacementsAsync(CancellationToken.None).WaitAsync(TimeSpan.FromMinutes(3)));
+        var failedState = (await Repository.GetRecommendationGenerationStateAsync(Folder.LibraryId!.Value, Folder.Id, id, day))!;
+        Assert.Equal("failed", failedState.Status);
+        await SetGenerationStateAsync(id, "failed", null, "2026-10-09T11:40:00Z");
+        var failedRead = (await service.GetRecommendationsAsync(Folder.LibraryId.Value, id))!;
+        Assert.Equal("failed", failedRead.Status);
+        Assert.Equal(19, failedRead.Tracks.Count);
+        Assert.DoesNotContain(failedRead.Tracks, track => track.Id == "9001");
+
+        // Provider healed: the due retry refills the slot.
+        harness.HttpState.FailMix = false;
+        Assert.Equal(1, await service.ProcessDueManualDailyReplacementsAsync(CancellationToken.None).WaitAsync(TimeSpan.FromMinutes(3)));
+        var healed = (await service.GetRecommendationsAsync(Folder.LibraryId.Value, id))!;
+        Assert.Equal("ready", healed.Status);
+        Assert.Equal(20, healed.Tracks.Count);
+        Assert.DoesNotContain(healed.Tracks, track => track.Id == "9001");
+
+        // Midnight: a refill queued for yesterday is never processed into today's playlist.
+        var lateClock = new FrozenClock(new DateTimeOffset(2026, 10, 10, 23, 50, 0, TimeSpan.Zero));
+        var lateDay = DateOnly.FromDateTime(lateClock.GetLocalNow().DateTime);
+        var lateId = await PublishDeezerOnlyPoolAsync(lateDay, count: 20);
+        var lateService = BuildHarnessService(harness, Repository, lateClock);
+        await lateService.RejectRecommendationTrackAsync(new(Folder.LibraryId!.Value, Folder.Id, lateId, "9001", null, "New song 9001", "New artist 9001"));
+        var afterMidnight = BuildHarnessService(harness, Repository,
+            new FrozenClock(new DateTimeOffset(2026, 10, 11, 0, 10, 0, TimeSpan.Zero)));
+        Assert.Equal(0, await afterMidnight.ProcessDueManualDailyReplacementsAsync(CancellationToken.None));
+        Assert.Equal("pending", (await Repository.GetRecommendationGenerationStateAsync(
+            Folder.LibraryId!.Value, Folder.Id, lateId, lateDay))!.Status);
+        Assert.Null(await Repository.GetPlaylistTrackCandidateCacheAsync(DailyPoolSource, lateId + ":day:20261011"));
+    }
+
+    [Fact]
+    public async Task StaleRefillCannotResurrectAConcurrentlyRejectedSong()
+    {
+        using var configScope = new TestConfigRootScope(_root);
+        var harness = await BuildDeezerRefillHarnessAsync(trackCount: 20);
+        using var _ = harness;
+        var clock = new FrozenClock(new DateTimeOffset(2026, 10, 9, 12, 0, 0, TimeSpan.Zero));
+        var day = DateOnly.FromDateTime(clock.GetLocalNow().DateTime);
+        var id = await PublishDeezerOnlyPoolAsync(day, count: 20);
+        var refillingService = BuildHarnessService(harness, Repository, clock);
+        await refillingService.RejectRecommendationTrackAsync(new(Folder.LibraryId!.Value, Folder.Id, id, "9001", null, "New song 9001", "New artist 9001"));
+
+        // The worker claims the refill and blocks inside the provider call.
+        harness.HttpState.MixGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var processing = refillingService.ProcessDueManualDailyReplacementsAsync(CancellationToken.None);
+        await harness.HttpState.MixEntered.Task.WaitAsync(TimeSpan.FromSeconds(60));
+
+        // While that attempt runs, the user rejects a second song. The rejection wins.
+        var rejectingService = BuildHarnessService(harness, Repository, clock);
+        var rejected = (await rejectingService.RejectRecommendationTrackAsync(
+            new(Folder.LibraryId!.Value, Folder.Id, id, "9002", null, "New song 9002", "New artist 9002")))!;
+        Assert.Equal(18, rejected.Tracks.Count);
+        Assert.DoesNotContain(rejected.Tracks, track => track.Id is "9001" or "9002");
+
+        // The blocked attempt is now stale: release the provider and let it finish. Its result
+        // must not overwrite the newer rejection or resurrect either rejected song.
+        harness.HttpState.MixGate.TrySetResult();
+        var result = await processing.WaitAsync(TimeSpan.FromMinutes(3));
+        Assert.Equal(1, result);
+        var state = (await Repository.GetRecommendationGenerationStateAsync(Folder.LibraryId!.Value, Folder.Id, id, day))!;
+        Assert.Equal("pending", state.Status);
+        Assert.Equal("manual-replacement", state.ReasonCode);
+
+        // A fresh service instance (as after a restart) sees the newest frozen playlist.
+        var freshRepository = new LibraryRepository(new ConfigurationBuilder().AddInMemoryCollection(
+                new Dictionary<string, string?> { ["ConnectionStrings:Library"] = "Data Source=" + DatabasePath }).Build(),
+            NullLogger<LibraryRepository>.Instance);
+        var freshService = BuildHarnessService(harness, freshRepository, clock);
+        var served = (await freshService.GetRecommendationsAsync(Folder.LibraryId.Value, id))!;
+        Assert.Equal(18, served.Tracks.Count);
+        Assert.DoesNotContain(served.Tracks, track => track.Id is "9001" or "9002");
+        var survivorIds = served.Tracks.Select(track => track.Id).ToArray();
+        Assert.Equal(rejected.Tracks.Select(track => track.Id).ToArray(), survivorIds);
+
+        // The superseded refill's own completion must have written nothing that resurrects a
+        // rejected song in the persisted dated pool.
+        var stored = await Repository.GetPlaylistTrackCandidateCacheAsync(DailyPoolSource, id + $":day:{day:yyyyMMdd}");
+        Assert.NotNull(stored);
+        using var document = JsonDocument.Parse(stored.CandidatesJson);
+        Assert.DoesNotContain(document.RootElement.GetProperty("Tracks").EnumerateArray(),
+            track => track.GetProperty("Id").GetString() is "9001" or "9002");
+    }
+
+    [Fact]
+    public async Task TenThousandTrackFolderSelectionStaysBoundedAndSecondFolderContributesNoSeeds()
+    {
+        using var configScope = new TestConfigRootScope(_root);
+        // A 10,000-track local library in this folder and a second folder in the same library.
+        await using (var connection = new Microsoft.Data.Sqlite.SqliteConnection("Data Source=" + DatabasePath))
+        {
+            await connection.OpenAsync();
+            var statements = new[]
+            {
+                """
+                WITH RECURSIVE numbers(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM numbers WHERE n<10000)
+                INSERT INTO artist(id,name) SELECT 200000+n,'Bulk artist '||n FROM numbers;
+                """,
+                """
+                WITH RECURSIVE numbers(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM numbers WHERE n<10000)
+                INSERT INTO album(id,artist_id,title) SELECT 200000+n,200000+n,'Bulk album '||n FROM numbers;
+                """,
+                """
+                WITH RECURSIVE numbers(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM numbers WHERE n<10000)
+                INSERT INTO track(id,album_id,title,deezer_id,duration_ms) SELECT 200000+n,200000+n,'Bulk song '||n,CAST(200000+n AS TEXT),180000 FROM numbers;
+                """,
+                """
+                WITH RECURSIVE numbers(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM numbers WHERE n<10000)
+                INSERT INTO audio_file(id,path,folder_id) SELECT 200000+n,'/fixture/bulk/'||n||'.flac',@folder FROM numbers;
+                """,
+                """
+                WITH RECURSIVE numbers(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM numbers WHERE n<10000)
+                INSERT INTO track_local(track_id,audio_file_id) SELECT 200000+n,200000+n FROM numbers;
+                """,
+            };
+            foreach (var statement in statements)
+            {
+                await using var command = connection.CreateCommand();
+                command.CommandText = statement;
+                command.Parameters.AddWithValue("folder", Folder.Id);
+                await command.ExecuteNonQueryAsync();
+            }
+        }
+        var second = await Repository.AddFolderAsync(new LibraryRepository.FolderUpsertInput(
+            RootPath: _root + "-second", DisplayName: "Second", Enabled: true, LibraryName: "Music", DesiredQuality: "flac",
+            ConvertEnabled: false, ConvertFormat: null, ConvertBitrate: null, AutoTagProfileId: "test-profile"));
+        Assert.Equal(Folder.LibraryId, second.LibraryId);
+        var secondSeeds = await Repository.GetRecommendationSeedTracksForLibraryScopeAsync(Folder.LibraryId!.Value, second.Id);
+        Assert.Empty(secondSeeds);
+
+        var seedStopwatch = System.Diagnostics.Stopwatch.StartNew();
+        var seeds = await Repository.GetRecommendationSeedTracksForLibraryScopeAsync(Folder.LibraryId.Value, Folder.Id);
+        seedStopwatch.Stop();
+        Assert.True(seeds.Count >= 10_000, $"Expected at least 10,000 seeds, got {seeds.Count}.");
+        Assert.Equal(seeds.Count, seeds.Select(seed => seed.TrackId).Distinct().Count());
+        Output.WriteLine($"Seed query at {seeds.Count} seeds: {seedStopwatch.Elapsed.TotalMilliseconds:F0} ms.");
+
+        // Selection stage: diversify 10,000 candidates into the 20-slot visible playlist.
+        var candidates = seeds.Select(seed => new RecommendationTrackDto(seed.DeezerTrackId ?? seed.TrackId.ToString(), seed.Title, 180, seed.Isrc ?? "", 0,
+            new(seed.TrackId.ToString(), seed.Artist), new(seed.TrackId.ToString(), seed.Album, ""), RecommendationOrigin: "deezer")).ToList();
+        var selectionStopwatch = System.Diagnostics.Stopwatch.StartNew();
+        var selection = LibraryRecommendationService.BuildSavedDailySelection(candidates,
+            new Dictionary<string, int> { ["deezer"] = 20 }, 20, new DateOnly(2026, 10, 9), null, null, artistCap: 1, albumCap: 1);
+        selectionStopwatch.Stop();
+        Assert.Equal(20, selection.Count);
+        Assert.Equal(20, selection.Select(track => track.Artist.Id).Distinct().Count());
+        Output.WriteLine($"Selection over {candidates.Count} candidates: {selectionStopwatch.Elapsed.TotalMilliseconds:F0} ms.");
+        Assert.True(seedStopwatch.Elapsed < TimeSpan.FromSeconds(15), $"Seed query took {seedStopwatch.Elapsed}.");
+        Assert.True(selectionStopwatch.Elapsed < TimeSpan.FromSeconds(10), $"Selection took {selectionStopwatch.Elapsed}.");
+    }
+
+    [Fact]
+    public async Task InterruptedActiveRefillRecoversAfterRestartAndLateAttemptCannotPublish()
+    {
+        using var configScope = new TestConfigRootScope(_root);
+        var harness = await BuildDeezerRefillHarnessAsync(trackCount: 20);
+        using var _ = harness;
+        var clock = new FrozenClock(new DateTimeOffset(2026, 10, 9, 12, 0, 0, TimeSpan.Zero));
+        var day = DateOnly.FromDateTime(clock.GetLocalNow().DateTime);
+        var id = await PublishDeezerOnlyPoolAsync(day, count: 20);
+        var firstService = BuildHarnessService(harness, Repository, clock);
+        await firstService.RejectRecommendationTrackAsync(new(Folder.LibraryId!.Value, Folder.Id, id, "9001", null, "New song 9001", "New artist 9001"));
+
+        // Attempt one claims the refill and blocks inside the provider call; the process is
+        // then "lost" (the task is abandoned, as on shutdown) while the claim is still fresh.
+        harness.HttpState.MixGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var lostAttempt = firstService.ProcessDueManualDailyReplacementsAsync(CancellationToken.None);
+        await harness.HttpState.MixEntered.Task.WaitAsync(TimeSpan.FromSeconds(60));
+
+        // The lost attempt's claim is aged out (as a 30-minute lease expiry would be), then a
+        // restarted service instance claims the same persisted request.
+        await using (var connection = new Microsoft.Data.Sqlite.SqliteConnection("Data Source=" + DatabasePath))
+        {
+            await connection.OpenAsync();
+            await using var command = connection.CreateCommand();
+            command.CommandText = "UPDATE recommendation_generation_state SET started_at_utc='1990-01-01T00:00:00Z' WHERE station_id=@station";
+            command.Parameters.AddWithValue("station", id);
+            Assert.Equal(1, await command.ExecuteNonQueryAsync());
+        }
+        var restartedService = BuildHarnessService(harness, Repository, clock);
+        var recovered = restartedService.ProcessDueManualDailyReplacementsAsync(CancellationToken.None);
+        await harness.HttpState.MixEntered.Task.WaitAsync(TimeSpan.FromSeconds(60));
+
+        // Release the provider for the restarted attempt; it completes and publishes.
+        harness.HttpState.MixGate.TrySetResult();
+        Assert.Equal(1, await recovered.WaitAsync(TimeSpan.FromMinutes(3)));
+        var healed = (await restartedService.GetRecommendationsAsync(Folder.LibraryId.Value, id))!;
+        Assert.Equal("ready", healed.Status);
+        Assert.Equal(20, healed.Tracks.Count);
+        Assert.DoesNotContain(healed.Tracks, track => track.Id == "9001");
+
+        // The abandoned attempt's blocked provider call now returns. Its late result must not
+        // republish or mark anything failed: the newer attempt already completed the day.
+        var afterLost = (await restartedService.GetRecommendationsAsync(Folder.LibraryId.Value, id))!;
+        Assert.Equal("ready", afterLost.Status);
+        Assert.Equal(20, afterLost.Tracks.Count);
+        Assert.DoesNotContain(afterLost.Tracks, track => track.Id == "9001");
+        try { await lostAttempt; } catch (LibraryRecommendationService.RecommendationAttemptSupersedException) { }
+        var final = (await restartedService.GetRecommendationsAsync(Folder.LibraryId.Value, id))!;
+        Assert.Equal(20, final.Tracks.Count);
+        Assert.Equal(healed.Tracks.Select(track => track.Id), final.Tracks.Select(track => track.Id));
     }
 
     [Fact]

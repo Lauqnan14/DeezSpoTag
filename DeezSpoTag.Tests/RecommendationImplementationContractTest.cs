@@ -74,10 +74,21 @@ public sealed class RecommendationImplementationContractTest
             "public async Task<RecommendationDetailDto?> RejectRecommendationTrackAsync",
             "private async Task<List<(RecommendationScope Scope");
 
-        Assert.Contains("RequestRecommendationGenerationAsync", method, StringComparison.Ordinal);
+        // The refill request is committed atomically with the rejection in the repository;
+        // the HTTP-facing service never runs provider generation itself.
+        Assert.Contains("ApplyDailyRecommendationRejectionAsync", method, StringComparison.Ordinal);
+        Assert.Contains("QueueReplacement:", method, StringComparison.Ordinal);
         Assert.Contains("GenerationReasonManualReplacement", method, StringComparison.Ordinal);
         Assert.DoesNotContain("await RunDailyRecommendationGenerationAsync", method, StringComparison.Ordinal);
         Assert.DoesNotContain("GetOrderedRecommendationSeedsAsync", method, StringComparison.Ordinal);
+        var repository = File.ReadAllText(Path.Join(
+            FindRepoRoot(), "DeezSpoTag.Services", "Library", "LibraryRepository.cs"));
+        var apply = ExtractBetween(repository,
+            "public async Task ApplyDailyRecommendationRejectionAsync",
+            "public async Task<HashSet<string>> GetRecommendationRejectedTrackIdsAsync");
+        Assert.Contains("BeginTransactionAsync", apply, StringComparison.Ordinal);
+        Assert.Contains("CommitAsync", apply, StringComparison.Ordinal);
+        Assert.DoesNotContain("catch", apply, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -120,8 +131,9 @@ public sealed class RecommendationImplementationContractTest
 
         Assert.Contains("RequestRecommendationGenerationAsync", source, StringComparison.Ordinal);
         Assert.Contains("TryStartRecommendationGenerationAsync", source, StringComparison.Ordinal);
-        Assert.Contains("CompleteRecommendationGenerationAsync", source, StringComparison.Ordinal);
-        Assert.Contains("FailRecommendationGenerationAsync", source, StringComparison.Ordinal);
+        Assert.Contains("TryStartRecommendationGenerationAttemptAsync", source, StringComparison.Ordinal);
+        Assert.Contains("CompleteRecommendationGenerationAttemptAsync", source, StringComparison.Ordinal);
+        Assert.Contains("FailRecommendationGenerationAttemptAsync", source, StringComparison.Ordinal);
         Assert.DoesNotContain("_backgroundDailyPoolBuilds", source, StringComparison.Ordinal);
         Assert.DoesNotContain("_dailyPoolBuildFailures", source, StringComparison.Ordinal);
         Assert.DoesNotContain("TryEnterDailyPoolBuild", source, StringComparison.Ordinal);

@@ -2481,7 +2481,7 @@ async function loadBrowseTrendingTracklist() {
         };
     });
     await loadIgnoredTracks();
-    renderTracklist({ title: 'Trending songs', creator: { name: tracklistSource === 'apple' ? 'Apple Music' : tracklistSource === 'audiomack' ? 'Audiomack' : 'YouTube Music' }, cover_big: tracks[0]?.album.cover_big || '', tracks, nb_tracks: tracks.length }, { allowEmptyTracks: true });
+    renderTracklist({ title: 'Trending songs', creator: { name: tracklistSource === 'apple' ? 'Apple Music' : tracklistSource === 'audiomack' ? 'Audiomack' : 'YouTube Music' }, cover_big: tracks[0]?.album.cover_big || '', tracks, nb_tracks: tracks.length, storefront: payload.storefront || null, country: payload.country || null }, { allowEmptyTracks: true });
     if (tracklistSource !== 'audiomack') {
         await hydrateBrowseTrackMetadata(tracks, section.items || [], payload.storefront);
     }
@@ -3217,7 +3217,8 @@ async function loadRecommendationsTracklist() {
     const status = String(payload.status || payload.station?.status || '').trim().toLowerCase();
     const message = payload.message || payload.station?.message || '';
     const pausedUntilMidnight = status === 'waiting' && /midnight/i.test(message);
-    const refreshing = ['generating','waiting','refreshing','refresh_failed','failed','refilling'].includes(status);
+    const refreshing = ['generating','waiting','refreshing','refresh_failed','failed','refilling','queued','running','retry_scheduled'].includes(status);
+    // 'replacement_failed' is deliberately excluded: it is terminal, so polling stops.
     renderTracklist(mapped,{ allowEmptyTracks: refreshing || payload.tracks.length === 0 });
     if (payload.tracks.length === 0) setTracksEmptyMessage(message || "Today's recommendations are not yet available.");
     const notice = document.getElementById('tracklist-notice');
@@ -3793,7 +3794,8 @@ function renderTracklist(data, options = {}) {
             ? (data.tracklist?.source_url || tracklistAppleUrl || null)
             : tracklistSource === 'ytmusic' ? (data.source_url || data.tracklist?.source_url || null) : null,
         sourceStorefront: tracklistSource === 'apple'
-            ? (data.tracklist?.storefront || null)
+            ? (data.tracklist?.storefront || data.storefront || null)
+            : tracklistSource === 'audiomack' ? (data.country || data.storefront || null)
             : null
     };
     
@@ -5382,7 +5384,7 @@ async function updateMonitorButtonState() {
             return;
         }
         if (status?.watching) {
-            if (currentTracklistMeta.source === 'apple'
+            if ((currentTracklistMeta.source === 'apple' || currentTracklistMeta.source === 'audiomack')
                 && currentTracklistMeta.sourceStorefront
                 && String(status.sourceStorefront || '').toLowerCase() !== String(currentTracklistMeta.sourceStorefront).toLowerCase()) {
                 await fetchJson('/api/library/playlists', {
@@ -7284,6 +7286,11 @@ function bindRecommendationRejectButtons() {
 
                 if (payload?.station && Array.isArray(payload.tracks)) {
                     renderTracklist(mapRecommendationsTracklist(payload));
+                    // A queued/running replacement is published by the background worker later;
+                    // keep polling through the existing reload path so it appears without a
+                    // manual refresh. A ready payload needs no follow-up.
+                    const status = String(payload.status || payload.station?.status || '').trim().toLowerCase();
+                    if (status && status !== 'ready') scheduleRecommendationsReload();
                     return;
                 }
 

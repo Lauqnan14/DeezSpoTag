@@ -15,6 +15,7 @@ using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging.Abstractions;
 using Xunit;
+using Xunit.Abstractions;
 
 namespace DeezSpoTag.Tests;
 
@@ -44,6 +45,9 @@ public sealed class LibraryRepositoryCoverageTest : IAsyncLifetime
     private string _dbPath = string.Empty;
     private IConfiguration _configuration = default!;
     private LibraryRepository _repository = default!;
+    private readonly ITestOutputHelper _output;
+
+    public LibraryRepositoryCoverageTest(ITestOutputHelper output) => _output = output;
 
     [Theory]
     [InlineData(false, false)]
@@ -147,11 +151,8 @@ public sealed class LibraryRepositoryCoverageTest : IAsyncLifetime
     [Fact]
     public async Task RecommendationPublication_RequiresClaimAndKeepsNewerDailyPointer()
     {
-        var publish = typeof(LibraryRepository).GetMethod("PublishRecommendationSnapshotAsync");
-        Assert.NotNull(publish);
         async Task<bool> Save(RecommendationGenerationStateKey key, string payload)
-            => await (Task<bool>)publish.Invoke(_repository,
-                [key, "recommendations-daily-pool", "daily-rotation:l1:f1", $"v1:{key.TargetDay:yyyyMMdd}", payload, System.Threading.CancellationToken.None])!;
+            => await _repository.PublishRecommendationSnapshotAsync(key, "recommendations-daily-pool", "daily-rotation:l1:f1", $"v1:{key.TargetDay:yyyyMMdd}", payload);
         var monday = new RecommendationGenerationStateKey(1, 1, "daily-rotation:l1:f1", new DateOnly(2026, 10, 5));
         var tuesday = monday with { TargetDay = monday.TargetDay.AddDays(1) };
         Assert.False(await Save(monday, "{\"day\":\"Monday\"}"));
@@ -173,12 +174,9 @@ public sealed class LibraryRepositoryCoverageTest : IAsyncLifetime
     [Fact]
     public async Task RecommendationPublication_InvalidPayloadRollsBackClaimAndCache()
     {
-        var publish = typeof(LibraryRepository).GetMethod("PublishRecommendationSnapshotAsync");
-        Assert.NotNull(publish);
         var key = new RecommendationGenerationStateKey(1, 1, "weekly-rotation:l1:f1:weekly-missing-favourites", new DateOnly(2026, 10, 5));
         Assert.True(await _repository.TryStartRecommendationGenerationAsync(key, "test"));
-        Assert.False(await (Task<bool>)publish.Invoke(_repository,
-            [key, "recommendations-weekly-pool", key.StationId, "v1:20261005", "invalid json", System.Threading.CancellationToken.None])!);
+        Assert.False(await _repository.PublishRecommendationSnapshotAsync(key, "recommendations-weekly-pool", key.StationId, "v1:20261005", "invalid json"));
         Assert.Equal("running", (await _repository.GetRecommendationGenerationStateAsync(1, 1, key.StationId, key.TargetDay))!.Status);
         Assert.Null(await _repository.GetPlaylistTrackCandidateCacheAsync("recommendations-weekly-pool", key.StationId));
     }
@@ -377,6 +375,119 @@ public sealed class LibraryRepositoryCoverageTest : IAsyncLifetime
     }
 
     [Fact]
+    public async Task SupersededGenerationAttemptCannotPublishFailOrCheckpoint()
+    {
+        var day = new DateOnly(2026, 9, 28);
+        var id = $"daily-rotation:l7:f9";
+        var key = new RecommendationGenerationStateKey(7, 9, id, day);
+
+        // Attempt A claims the slot.
+        var attemptA = await _repository.TryStartRecommendationGenerationAttemptAsync(key, "manual-replacement");
+        Assert.NotNull(attemptA);
+        // A fresh claim cannot take the slot while A's lease is unexpired.
+        Assert.Null(await _repository.TryStartRecommendationGenerationAttemptAsync(
+            key, "manual-replacement", DateTimeOffset.UtcNow - LibraryRepository.RecommendationGenerationLease));
+
+        // Simulate lease expiry by ageing A's claim stamp, then a takeover attempt claims it.
+        await using (var connection = new SqliteConnection($"Data Source={_dbPath}"))
+        {
+            await connection.OpenAsync();
+            await using var command = connection.CreateCommand();
+            command.CommandText = "UPDATE recommendation_generation_state SET started_at_utc='1990-01-01T00:00:00Z' WHERE station_id=@station AND target_day=@day";
+            command.Parameters.AddWithValue("station", id);
+            command.Parameters.AddWithValue("day", day.ToString("yyyy-MM-dd"));
+            Assert.Equal(1, await command.ExecuteNonQueryAsync());
+        }
+        var attemptB = await _repository.TryStartRecommendationGenerationAttemptAsync(
+            key, "manual-replacement", DateTimeOffset.UtcNow - LibraryRepository.RecommendationGenerationLease);
+        Assert.NotNull(attemptB);
+        Assert.NotEqual(attemptA, attemptB);
+
+        // Attempt A's publication is refused and the state stays with B.
+        Assert.False(await _repository.PublishRecommendationSnapshotAsync(key, "recommendations-daily-pool", id,
+            $"v1:{day:yyyyMMdd}",
+            """{"SeedScopeKey":"daily-rotation:l7:f9","Tracks":[],"Allocations":{"deezer":1}}""",
+            attemptId: attemptA));
+        Assert.Equal("running", (await _repository.GetRecommendationGenerationStateAsync(7, 9, id, day))!.Status);
+
+        // Attempt A's failure is refused too.
+        Assert.Null(await _repository.FailRecommendationGenerationAttemptAsync(key, "provider_unavailable", "boom", attemptA));
+        Assert.Equal("running", (await _repository.GetRecommendationGenerationStateAsync(7, 9, id, day))!.Status);
+
+        // Attempt A's progress checkpoint writes nothing.
+        Assert.False(await _repository.UpsertDailyRecommendationProgressDraftAsync(key,
+            id + $":day:{day:yyyyMMdd}", $"v1:{day:yyyyMMdd}", """{"SeedScopeKey":"daily-rotation:l7:f9","Tracks":[]}""",
+            attemptA, DateTimeOffset.UtcNow));
+
+        // Attempt B's writes go through.
+        Assert.True(await _repository.UpsertDailyRecommendationProgressDraftAsync(key,
+            id + $":day:{day:yyyyMMdd}", $"v1:{day:yyyyMMdd}", """{"SeedScopeKey":"daily-rotation:l7:f9","Tracks":[]}""",
+            attemptB, DateTimeOffset.UtcNow));
+        var saved = await _repository.GetPlaylistTrackCandidateCacheAsync("recommendations-daily-pool", id + $":day:{day:yyyyMMdd}");
+        Assert.NotNull(saved);
+
+        // Only B's completion clears the running claim.
+        var completed = await _repository.CompleteRecommendationGenerationAttemptAsync(key, attemptB);
+        Assert.Equal(attemptB, completed);
+        var stateAfterB = (await _repository.GetRecommendationGenerationStateAsync(7, 9, id, day))!;
+        Assert.Equal("completed", stateAfterB.Status);
+        // A late completion from A after B finished must not resurrect anything.
+        var lateA = await _repository.CompleteRecommendationGenerationAttemptAsync(key, attemptA);
+        Assert.Null(lateA);
+        Assert.Equal("completed", (await _repository.GetRecommendationGenerationStateAsync(7, 9, id, day))!.Status);
+    }
+
+    [Fact]
+    public async Task DailyRejectionSupersedesRunningRefillAndBlocksItsWrites()
+    {
+        var day = new DateOnly(2026, 12, 16);
+        var id = $"daily-rotation:l7:f9";
+        var key = new RecommendationGenerationStateKey(7, 9, id, day);
+        var attempt = await _repository.TryStartRecommendationGenerationAttemptAsync(key, "manual-replacement");
+        Assert.NotNull(attempt);
+
+        // A rejection commits atomically: its pending refill request resets started_at_utc, so
+        // the running attempt no longer matches the current claim.
+        var rejection = new DailyRecommendationRejectionApplyInput(
+            Rejection: new RecommendationRejectionUpsertInput(7, 9, id, "424242", null, "Unwanted", "Artist"),
+            GenerationKey: key,
+            PoolSource: "recommendations-daily-pool",
+            DatedSourceId: id + $":day:{day:yyyyMMdd}",
+            AliasSourceId: id,
+            SnapshotId: $"v1:{day:yyyyMMdd}",
+            PoolJson: """{"SeedScopeKey":"daily-rotation:l7:f9","Tracks":[],"Allocations":{"deezer":20},"Status":"partial"}""",
+            ExposureSource: "recommendations-exposure-history",
+            ExposureSourceId: id,
+            ExposureSnapshotId: "v1:2026-12-16",
+            ExposureJson: """{"Entries":[]}""",
+            QueueReplacement: true,
+            ClearStalePendingReplacement: false,
+            ReplacementReasonCode: "manual-replacement");
+        await _repository.ApplyDailyRecommendationRejectionAsync(rejection);
+        var stateAfterRejection = (await _repository.GetRecommendationGenerationStateAsync(7, 9, id, day))!;
+        Assert.Equal("pending", stateAfterRejection.Status);
+        Assert.Equal("manual-replacement", stateAfterRejection.ReasonCode);
+
+        // The old attempt's writes are refused by the attempt-id claim check.
+        Assert.False(await _repository.UpsertDailyRecommendationProgressDraftAsync(key,
+            id + $":day:{day:yyyyMMdd}", $"v1:{day:yyyyMMdd}", """{"SeedScopeKey":"daily-rotation:l7:f9","Tracks":[],"Status":"ready"}""",
+            attempt, DateTimeOffset.UtcNow));
+        Assert.False(await _repository.PublishRecommendationSnapshotAsync(key, "recommendations-daily-pool", id,
+            $"v1:{day:yyyyMMdd}",
+            """{"SeedScopeKey":"daily-rotation:l7:f9","Tracks":[],"Allocations":{"deezer":20}}""",
+            attemptId: attempt));
+        Assert.Null(await _repository.FailRecommendationGenerationAttemptAsync(key, "provider_unavailable", "late failure", attempt));
+
+        // The rejection's frozen payload and pending refill state are untouched.
+        var pool = await _repository.GetPlaylistTrackCandidateCacheAsync("recommendations-daily-pool", id + $":day:{day:yyyyMMdd}");
+        Assert.NotNull(pool);
+        Assert.Equal(rejection.PoolJson, pool.CandidatesJson);
+        var finalState = (await _repository.GetRecommendationGenerationStateAsync(7, 9, id, day))!;
+        Assert.Equal("pending", finalState.Status);
+        Assert.Equal("manual-replacement", finalState.ReasonCode);
+    }
+
+    [Fact]
     public async Task RecommendationSeedsUseTheFoldersTrackCreditsInsteadOfCompilationMetadata()
     {
         var seeded = await SeedLibraryAsync(("Canonical title", "12345", "sp", "ap"));
@@ -443,6 +554,7 @@ public sealed class LibraryRepositoryCoverageTest : IAsyncLifetime
         var stopwatch = System.Diagnostics.Stopwatch.StartNew();
         var seeds = await _repository.GetRecommendationSeedTracksForLibraryScopeAsync(seeded.LibraryId, seeded.Folder.Id);
         stopwatch.Stop();
+        _output.WriteLine($"Seed query alone loaded {seeds.Count} tracks in {stopwatch.Elapsed.TotalMilliseconds:F0} ms.");
         Assert.Equal(10_000, seeds.Count);
         Assert.Equal(10_000, seeds.Select(seed => seed.TrackId).Distinct().Count());
         Assert.True(stopwatch.Elapsed < TimeSpan.FromSeconds(15),
@@ -840,6 +952,32 @@ ORDER BY service;";
         Assert.Equal(0, status.Pending);
         Assert.Equal(0, status.Processing);
         Assert.Equal(1, status.Retry);
+    }
+
+    [Fact]
+    public async Task MediaServerRefreshOutboxCounts_BannerCountsCoverDownloadJobsOnlyWithExpiredLeasesPendingAndFailuresSurfaced()
+    {
+        await _repository.EnqueueMediaServerRefreshAsync(61, "navidrome", ["/music/dl.flac"], [1], TimeSpan.Zero);
+        await _repository.EnqueueMediaServerRefreshAsync(
+            62, "jellyfin", ["/music/recon.flac"], [2], TimeSpan.Zero, origin: "reconciliation");
+        await _repository.EnqueueMediaServerRefreshAsync(63, "plex", ["/music/failed.flac"], [3], TimeSpan.Zero);
+
+        // Zero-length lease: claimed rows are already expired when counted, so the
+        // navidrome job must read as pending (awaiting reclaim), never as running.
+        var claimed = await _repository.ClaimDueMediaServerRefreshesAsync(
+            10,
+            TimeSpan.Zero,
+            "banner-worker");
+        var plex = Assert.Single(claimed, row => row.TargetService == "plex");
+        Assert.True(await _repository.FailMediaServerRefreshAsync(
+            plex.Id, "banner-worker", "Plex unavailable"));
+
+        var status = await _repository.GetMediaServerRefreshOutboxCountsAsync();
+        Assert.Equal(1, status.Pending);
+        Assert.Equal(0, status.Processing);
+        Assert.Equal(0, status.Retry);
+        Assert.Equal(1, status.Failed);
+        Assert.Equal(["navidrome"], status.Services);
     }
 
     [Theory]

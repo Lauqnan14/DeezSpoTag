@@ -177,6 +177,27 @@ public sealed record RecommendationGenerationStateKey(
     string StationId,
     DateOnly TargetDay);
 
+/// <summary>
+///     One atomic daily-rejection commit: the rejection row, the dated and alias pool snapshots,
+///     the exposure-history snapshot and the deferred-refill generation state either all land or
+///     none of them do, so a failed write can never resurrect a rejected song or lose the refill request.
+/// </summary>
+public sealed record DailyRecommendationRejectionApplyInput(
+    RecommendationRejectionUpsertInput Rejection,
+    RecommendationGenerationStateKey GenerationKey,
+    string PoolSource,
+    string DatedSourceId,
+    string AliasSourceId,
+    string SnapshotId,
+    string PoolJson,
+    string ExposureSource,
+    string ExposureSourceId,
+    string ExposureSnapshotId,
+    string ExposureJson,
+    bool QueueReplacement,
+    bool ClearStalePendingReplacement,
+    string ReplacementReasonCode);
+
 public sealed record ManualUnavailableTrackDto(
     long Id,
     string QueueUuid,

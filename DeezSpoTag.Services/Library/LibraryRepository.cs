@@ -12533,6 +12533,228 @@ ON CONFLICT(station_id, track_source_id) DO UPDATE SET
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
+    /// <summary>
+    ///     Applies one manual daily rejection as a single transaction: rejection row, dated and
+    ///     alias pool snapshots, exposure history and the deferred-refill generation state. Any
+    ///     failure rolls the whole commit back and propagates, so the caller only reports success
+    ///     once the change is durable and a retry is safe.
+    /// </summary>
+    public async Task ApplyDailyRecommendationRejectionAsync(
+        DailyRecommendationRejectionApplyInput input,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(input);
+        var normalizedTrackSourceId = NormalizeRecommendationTrackSourceId(input.Rejection.TrackSourceId);
+        if (input.Rejection.LibraryId <= 0
+            || string.IsNullOrWhiteSpace(input.Rejection.StationId)
+            || string.IsNullOrWhiteSpace(normalizedTrackSourceId)
+            || !IsValidRecommendationGenerationKey(input.GenerationKey)
+            || input.Rejection.LibraryId != input.GenerationKey.LibraryId
+            || input.Rejection.FolderId != input.GenerationKey.FolderId
+            || !string.Equals(input.Rejection.StationId.Trim(), input.GenerationKey.StationId, StringComparison.Ordinal))
+        {
+            throw new ArgumentException("A daily rejection must carry the canonical generation scope it applies to.", nameof(input));
+        }
+
+        var cacheRows = new[]
+        {
+            (Source: input.PoolSource, SourceId: input.DatedSourceId),
+            (Source: input.PoolSource, SourceId: input.AliasSourceId),
+            (Source: input.ExposureSource, SourceId: input.ExposureSourceId)
+        };
+        var normalizedRows = new List<(string Source, string SourceId)>(cacheRows.Length);
+        foreach (var (source, sourceId) in cacheRows)
+        {
+            if (!TryNormalizePlaylistWatchKey(source, sourceId, out var normalizedSource, out var normalizedSourceId))
+            {
+                throw new ArgumentException("A playlist cache row key is invalid.", nameof(input));
+            }
+            normalizedRows.Add((normalizedSource, normalizedSourceId));
+        }
+
+        await using var connection = await OpenConnectionAsync(cancellationToken);
+        await using var transaction = (SqliteTransaction)await connection.BeginTransactionAsync(cancellationToken);
+        var now = DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture);
+
+        // 1. The rejection itself (same upsert as AddRecommendationRejectionAsync).
+        await using (var rejection = new SqliteCommand(@"
+INSERT INTO recommendation_rejection (
+    library_id, folder_id, station_id, track_source_id, isrc, title, artist, rejected_at_utc)
+VALUES (@libraryId, @folderId, @stationId, @trackSourceId, @isrc, @title, @artist, @rejectedAtUtc)
+ON CONFLICT(station_id, track_source_id) DO UPDATE SET
+    library_id = excluded.library_id,
+    folder_id = excluded.folder_id,
+    isrc = COALESCE(excluded.isrc, recommendation_rejection.isrc),
+    title = COALESCE(excluded.title, recommendation_rejection.title),
+    artist = COALESCE(excluded.artist, recommendation_rejection.artist),
+    rejected_at_utc = excluded.rejected_at_utc;", connection, transaction))
+        {
+            rejection.Parameters.AddWithValue(LibraryIdField, input.Rejection.LibraryId);
+            rejection.Parameters.AddWithValue(FolderIdParameter, (object?)input.Rejection.FolderId ?? DBNull.Value);
+            rejection.Parameters.AddWithValue("stationId", input.Rejection.StationId.Trim());
+            rejection.Parameters.AddWithValue("trackSourceId", normalizedTrackSourceId);
+            rejection.Parameters.AddWithValue("isrc", string.IsNullOrWhiteSpace(input.Rejection.Isrc) ? DBNull.Value : input.Rejection.Isrc.Trim());
+            rejection.Parameters.AddWithValue("title", string.IsNullOrWhiteSpace(input.Rejection.Title) ? DBNull.Value : input.Rejection.Title.Trim());
+            rejection.Parameters.AddWithValue(ArtistParameter, string.IsNullOrWhiteSpace(input.Rejection.Artist) ? DBNull.Value : input.Rejection.Artist.Trim());
+            rejection.Parameters.AddWithValue("rejectedAtUtc", now);
+            await rejection.ExecuteNonQueryAsync(cancellationToken);
+        }
+
+        // 2. Pool snapshots (dated + alias) and the exposure-history snapshot.
+        var payloads = new[]
+        {
+            (Row: normalizedRows[0], SnapshotId: input.SnapshotId, Json: input.PoolJson),
+            (Row: normalizedRows[1], SnapshotId: input.SnapshotId, Json: input.PoolJson),
+            (Row: normalizedRows[2], SnapshotId: input.ExposureSnapshotId, Json: input.ExposureJson)
+        };
+        foreach (var (row, snapshotId, json) in payloads)
+        {
+            await using var save = new SqliteCommand(@"
+INSERT INTO playlist_track_candidate_cache (
+    source, source_id, snapshot_id, candidates_json, schema_version,
+    identity_revision, provider_readiness_revision, is_complete, source_items_observed)
+VALUES (@source, @sourceId, @snapshotId, @candidatesJson, 0, NULL, NULL, 1, NULL)
+ON CONFLICT(source, source_id) DO UPDATE SET
+    snapshot_id = excluded.snapshot_id,
+    candidates_json = excluded.candidates_json,
+    schema_version = excluded.schema_version,
+    identity_revision = excluded.identity_revision,
+    provider_readiness_revision = excluded.provider_readiness_revision,
+    is_complete = excluded.is_complete,
+    source_items_observed = excluded.source_items_observed,
+    updated_at = CURRENT_TIMESTAMP;", connection, transaction);
+            save.Parameters.AddWithValue(SourceField, row.Source);
+            save.Parameters.AddWithValue(SourceIdField, row.SourceId);
+            save.Parameters.AddWithValue("snapshotId", (object?)snapshotId ?? DBNull.Value);
+            save.Parameters.AddWithValue("candidatesJson", json);
+            await save.ExecuteNonQueryAsync(cancellationToken);
+
+            // Same reactivation UpsertPlaylistTrackCandidateCacheAsync performs for a complete row.
+            await using var reactivate = new SqliteCommand(@"
+UPDATE watchlist_sync_job
+SET status='pending', lease_owner=NULL, lease_until_utc=NULL,
+    next_attempt_utc=(datetime('now') || '+00:00'), last_error=NULL, updated_at=CURRENT_TIMESTAMP
+WHERE source=@source AND playlist_id=@sourceId
+  AND lower(track_id)='playlist' AND lower(status)='waiting_snapshot';", connection, transaction);
+            reactivate.Parameters.AddWithValue(SourceField, row.Source);
+            reactivate.Parameters.AddWithValue(SourceIdField, row.SourceId);
+            await reactivate.ExecuteNonQueryAsync(cancellationToken);
+        }
+
+        // 3. Deferred-refill generation state.
+        if (input.QueueReplacement)
+        {
+            await using var queue = new SqliteCommand(@"
+INSERT INTO recommendation_generation_state (
+    library_id, folder_id, station_id, target_day, status, reason_code,
+    started_at_utc, completed_at_utc, last_error, attempt_count, updated_at_utc)
+VALUES (@libraryId, @folderId, @stationId, @targetDay, 'pending', @reasonCode, NULL, NULL, NULL, 0, @updatedAtUtc)
+ON CONFLICT(library_id, folder_id, target_day, station_id) DO UPDATE SET
+    station_id = excluded.station_id,
+    status = 'pending',
+    reason_code = excluded.reason_code,
+    started_at_utc = NULL,
+    completed_at_utc = NULL,
+    last_error = NULL,
+    attempt_count = 0,
+    updated_at_utc = excluded.updated_at_utc;", connection, transaction);
+            AddRecommendationGenerationKeyParameters(queue, input.GenerationKey);
+            queue.Parameters.AddWithValue("reasonCode", NormalizeRecommendationGenerationText(input.ReplacementReasonCode) ?? "requested");
+            queue.Parameters.AddWithValue("updatedAtUtc", now);
+            await queue.ExecuteNonQueryAsync(cancellationToken);
+        }
+        else if (input.ClearStalePendingReplacement)
+        {
+            // A reserve filled the slot: clear only a stale deferred request, never a running one.
+            await using var clear = new SqliteCommand(@"
+UPDATE recommendation_generation_state
+SET status = 'completed', completed_at_utc = @now, updated_at_utc = @now,
+    reason_code = NULL, last_error = NULL
+WHERE library_id = @libraryId AND folder_id = @folderId AND target_day = @targetDay
+  AND station_id = @stationId AND status = 'pending' AND reason_code = @reasonCode;", connection, transaction);
+            AddRecommendationGenerationKeyParameters(clear, input.GenerationKey);
+            clear.Parameters.AddWithValue("reasonCode", NormalizeRecommendationGenerationText(input.ReplacementReasonCode));
+            clear.Parameters.AddWithValue("now", now);
+            await clear.ExecuteNonQueryAsync(cancellationToken);
+        }
+
+        await transaction.CommitAsync(cancellationToken);
+    }
+
+    /// <summary>
+    ///     Writes a daily-pool progress draft only while the sender's attempt still holds the
+    ///     generation claim ('running', unexpired, matching attempt id). A stale worker whose
+    ///     lease expired, or whose attempt was superseded by a newer manual rejection, writes
+    ///     nothing — a rejection committed while the old attempt ran must never be overwritten
+    ///     by a later checkpoint from that attempt.
+    /// </summary>
+    public async Task<bool> UpsertDailyRecommendationProgressDraftAsync(
+        RecommendationGenerationStateKey key,
+        string sourceId,
+        string snapshotId,
+        string candidatesJson,
+        string? attemptId,
+        DateTimeOffset nowUtc,
+        CancellationToken cancellationToken = default)
+    {
+        if (!IsValidRecommendationGenerationKey(key) || string.IsNullOrWhiteSpace(sourceId))
+        {
+            return false;
+        }
+        if (!TryNormalizePlaylistWatchKey(DailyRecommendationPoolSource, sourceId, out var normalizedSource, out var normalizedSourceId))
+        {
+            return false;
+        }
+
+        await using var connection = await OpenConnectionAsync(cancellationToken);
+        await using var transaction = (SqliteTransaction)await connection.BeginTransactionAsync(cancellationToken);
+        var claim = new SqliteCommand(@"
+SELECT CASE WHEN status = 'running'
+            AND COALESCE(started_at_utc, updated_at_utc, '') >= @runningExpiresBeforeUtc
+            AND (@attemptId IS NULL OR started_at_utc = @attemptId)
+           THEN 1 ELSE 0 END AS holdsClaim
+FROM recommendation_generation_state
+WHERE library_id = @libraryId AND folder_id = @folderId
+  AND station_id = @stationId AND target_day = @targetDay;", connection, transaction);
+        AddRecommendationGenerationKeyParameters(claim, key);
+        claim.Parameters.AddWithValue("runningExpiresBeforeUtc",
+            nowUtc.Subtract(RecommendationGenerationLease).ToString("O", CultureInfo.InvariantCulture));
+        claim.Parameters.AddWithValue("attemptId", (object?)attemptId ?? DBNull.Value);
+        var heldClaim = await claim.ExecuteScalarAsync(cancellationToken);
+        var holdsClaim = heldClaim is null
+            || (int.TryParse(heldClaim.ToString(), out var claimValue) && claimValue == 1);
+        // No state row: nothing can be superseded, the draft write is safe. A row exists only
+        // when its holder is the live, unexpired, matching claim.
+        if (!holdsClaim)
+        {
+            await transaction.RollbackAsync(cancellationToken);
+            return false;
+        }
+
+        await using var save = new SqliteCommand(@"
+INSERT INTO playlist_track_candidate_cache(source,source_id,snapshot_id,candidates_json,is_complete)
+VALUES(@source,@sourceId,@snapshot,@json,1)
+ON CONFLICT(source,source_id) DO UPDATE SET
+ snapshot_id=excluded.snapshot_id, candidates_json=excluded.candidates_json,
+ is_complete=1, updated_at=CURRENT_TIMESTAMP
+WHERE COALESCE(playlist_track_candidate_cache.snapshot_id,'')<=excluded.snapshot_id;", connection, transaction);
+        save.Parameters.AddWithValue("source", normalizedSource);
+        save.Parameters.AddWithValue("sourceId", normalizedSourceId);
+        save.Parameters.AddWithValue("snapshot", snapshotId);
+        save.Parameters.AddWithValue("json", candidatesJson);
+        await save.ExecuteNonQueryAsync(cancellationToken);
+        await transaction.CommitAsync(cancellationToken);
+        return true;
+    }
+
+    public const string DailyRecommendationPoolSource = "recommendations-daily-pool";
+
+    /// <summary>
+    ///     Generation-claim lease, shared with the recommendation service so both agree on when a
+    ///     claim has expired and a superseded attempt can no longer write.
+    /// </summary>
+    public static readonly TimeSpan RecommendationGenerationLease = TimeSpan.FromMinutes(30);
+
     public async Task<HashSet<string>> GetRecommendationRejectedTrackIdsAsync(
         long libraryId,
         long? folderId,
@@ -12634,7 +12856,8 @@ LIMIT 1;";
 
     public async Task<bool> PublishRecommendationSnapshotAsync(
         RecommendationGenerationStateKey key, string source, string sourceId,
-        string snapshotId, string candidatesJson, CancellationToken cancellationToken = default)
+        string snapshotId, string candidatesJson, CancellationToken cancellationToken = default,
+        string? attemptId = null)
     {
         var daily = source == "recommendations-daily-pool";
         if (!IsValidRecommendationGenerationKey(key)
@@ -12646,14 +12869,22 @@ LIMIT 1;";
 
         await using var connection = await OpenConnectionAsync(cancellationToken);
         await using var transaction = (SqliteTransaction)await connection.BeginTransactionAsync(cancellationToken);
+        var now = DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture);
         await using var complete = new SqliteCommand(@"
 UPDATE recommendation_generation_state
 SET status='completed', completed_at_utc=@now, updated_at_utc=@now,
     reason_code=NULL, last_error=NULL
 WHERE library_id=@libraryId AND folder_id=@folderId AND target_day=@targetDay
-  AND station_id=@stationId AND status='running';", connection, transaction);
+  AND station_id=@stationId AND status='running'"
+            + (string.IsNullOrWhiteSpace(attemptId) ? ";" : " AND started_at_utc=@attemptId;"), connection, transaction);
         AddRecommendationGenerationKeyParameters(complete, key);
-        complete.Parameters.AddWithValue("now", DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture));
+        complete.Parameters.AddWithValue("now", now);
+        if (!string.IsNullOrWhiteSpace(attemptId))
+        {
+            complete.Parameters.AddWithValue("attemptId", attemptId);
+        }
+        // A superseded attempt (a newer manual rejection claimed the slot) publishes nothing:
+        // its stale selection must not overwrite the rejection's frozen playlist.
         if (await complete.ExecuteNonQueryAsync(cancellationToken) != 1) return false;
 
         async Task SaveAsync(string id, bool newestOnly)
@@ -12761,6 +12992,22 @@ LIMIT 1;", connection, transaction);
             // Already published: a repeated activation must not rewrite the frozen selection.
             await transaction.CommitAsync(cancellationToken);
             return true;
+        }
+
+        // A published playlist that is missing quota (a manual rejection's shortfall) must never
+        // be replaced by a midnight activation of an unrelated prepared snapshot.
+        var shortfalls = new SqliteCommand(@"
+SELECT candidates_json->'Diagnostics'->'MissingSourceCounts' FROM playlist_track_candidate_cache
+WHERE source=@source AND source_id=@sourceId LIMIT 1;", connection, transaction);
+        shortfalls.Parameters.AddWithValue("source", "recommendations-daily-pool");
+        shortfalls.Parameters.AddWithValue("sourceId", sourceId);
+        var shortfallJson = await shortfalls.ExecuteScalarAsync(cancellationToken) as string;
+        if (!string.IsNullOrWhiteSpace(shortfallJson)
+            && JsonSerializer.Deserialize<Dictionary<string, int>>(shortfallJson) is { } missing
+            && missing.Values.Any(value => value > 0))
+        {
+            await transaction.RollbackAsync(cancellationToken);
+            return false;
         }
 
         var prepared = new SqliteCommand(@"
@@ -12928,6 +13175,60 @@ ON CONFLICT(library_id, folder_id, target_day, station_id) DO UPDATE SET
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
+    /// <summary>
+    ///     Claims a generation attempt and returns its attempt id — the claim's started-at stamp.
+    ///     Progress writes and completion carry this id, so a superseded attempt (a newer manual
+    ///     rejection claimed the slot, or a restart took over the lease) can never publish its
+    ///     stale result. Returns null when the slot could not be claimed.
+    /// </summary>
+    public async Task<string?> TryStartRecommendationGenerationAttemptAsync(
+        RecommendationGenerationStateKey key,
+        string reasonCode,
+        DateTimeOffset? runningExpiresBeforeUtc = null,
+        CancellationToken cancellationToken = default)
+    {
+        if (!IsValidRecommendationGenerationKey(key))
+        {
+            return null;
+        }
+
+        await RequestRecommendationGenerationAsync(key, reasonCode, forceReset: false, cancellationToken);
+
+        await using var connection = await OpenConnectionAsync(cancellationToken);
+        const string sql = @"
+UPDATE recommendation_generation_state
+SET status = 'running',
+    reason_code = @reasonCode,
+    started_at_utc = @startedAtUtc,
+    completed_at_utc = NULL,
+    last_error = NULL,
+    attempt_count = attempt_count + 1,
+    updated_at_utc = @startedAtUtc
+WHERE library_id = @libraryId
+  AND folder_id = @folderId
+  AND target_day = @targetDay
+  AND station_id = @stationId
+  AND (
+      status IN ('pending', 'failed')
+      OR (
+          status = 'running'
+          AND @runningExpiresBeforeUtc IS NOT NULL
+          AND COALESCE(started_at_utc, updated_at_utc, '') < @runningExpiresBeforeUtc
+      )
+  )
+RETURNING started_at_utc;";
+        await using var command = new SqliteCommand(sql, connection);
+        AddRecommendationGenerationKeyParameters(command, key);
+        command.Parameters.AddWithValue("reasonCode", NormalizeRecommendationGenerationText(reasonCode) ?? "running");
+        command.Parameters.AddWithValue("startedAtUtc", DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture));
+        command.Parameters.AddWithValue(
+            "runningExpiresBeforeUtc",
+            runningExpiresBeforeUtc.HasValue
+                ? runningExpiresBeforeUtc.Value.ToString("O", CultureInfo.InvariantCulture)
+                : DBNull.Value);
+        return await command.ExecuteScalarAsync(cancellationToken) is string attemptId ? attemptId : null;
+    }
+
     public async Task<bool> TryStartRecommendationGenerationAsync(
         RecommendationGenerationStateKey key,
         string reasonCode,
@@ -12973,6 +13274,112 @@ WHERE library_id = @libraryId
                 ? runningExpiresBeforeUtc.Value.ToString("O", CultureInfo.InvariantCulture)
                 : DBNull.Value);
         return await command.ExecuteNonQueryAsync(cancellationToken) > 0;
+    }
+
+    /// <summary>
+    ///     Marks a generation attempt finished and returns the attempt id whose claim matched, or
+    ///     null when the attempt no longer holds the claim. A stale attempt's completion writes
+    ///     nothing: a newer manual rejection must keep its frozen selection and pending refill.
+    /// </summary>
+    public async Task<string?> CompleteRecommendationGenerationAttemptAsync(
+        RecommendationGenerationStateKey key,
+        string? attemptId,
+        CancellationToken cancellationToken = default)
+    {
+        if (!IsValidRecommendationGenerationKey(key))
+        {
+            return null;
+        }
+
+        await using var connection = await OpenConnectionAsync(cancellationToken);
+        var sql = string.IsNullOrWhiteSpace(attemptId) ? @"
+UPDATE recommendation_generation_state
+SET status = 'completed',
+    reason_code = NULL,
+    completed_at_utc = @completedAtUtc,
+    last_error = NULL,
+    updated_at_utc = @completedAtUtc
+WHERE library_id = @libraryId
+  AND folder_id = @folderId
+  AND target_day = @targetDay
+  AND station_id = @stationId
+RETURNING started_at_utc;" : @"
+UPDATE recommendation_generation_state
+SET status = 'completed',
+    reason_code = NULL,
+    completed_at_utc = @completedAtUtc,
+    last_error = NULL,
+    updated_at_utc = @completedAtUtc
+WHERE library_id = @libraryId
+  AND folder_id = @folderId
+  AND target_day = @targetDay
+  AND station_id = @stationId
+  AND started_at_utc = @attemptId
+RETURNING started_at_utc;";
+        await using var command = new SqliteCommand(sql, connection);
+        AddRecommendationGenerationKeyParameters(command, key);
+        var completedAtUtc = DateTimeOffset.UtcNow;
+        command.Parameters.AddWithValue("completedAtUtc", completedAtUtc.ToString("O", CultureInfo.InvariantCulture));
+        if (!string.IsNullOrWhiteSpace(attemptId))
+        {
+            command.Parameters.AddWithValue("attemptId", attemptId);
+        }
+        return await command.ExecuteScalarAsync(cancellationToken) is string claimed ? claimed : null;
+    }
+
+    /// <summary>
+    ///     Marks a generation attempt failed and returns the attempt id whose claim matched, or
+    ///     null when the attempt no longer holds the claim. A stale attempt's failure writes
+    ///     nothing: it must not mark a newer attempt failed or clear the newer request.
+    /// </summary>
+    public async Task<string?> FailRecommendationGenerationAttemptAsync(
+        RecommendationGenerationStateKey key,
+        string reasonCode,
+        string? error,
+        string? attemptId,
+        CancellationToken cancellationToken = default)
+    {
+        if (!IsValidRecommendationGenerationKey(key))
+        {
+            return null;
+        }
+
+        await using var connection = await OpenConnectionAsync(cancellationToken);
+        var sql = string.IsNullOrWhiteSpace(attemptId) ? @"
+UPDATE recommendation_generation_state
+SET status = 'failed',
+    reason_code = @reasonCode,
+    completed_at_utc = @completedAtUtc,
+    last_error = @lastError,
+    updated_at_utc = @completedAtUtc
+WHERE library_id = @libraryId
+  AND folder_id = @folderId
+  AND target_day = @targetDay
+  AND station_id = @stationId
+RETURNING started_at_utc;" : @"
+UPDATE recommendation_generation_state
+SET status = 'failed',
+    reason_code = @reasonCode,
+    completed_at_utc = @completedAtUtc,
+    last_error = @lastError,
+    updated_at_utc = @completedAtUtc
+WHERE library_id = @libraryId
+  AND folder_id = @folderId
+  AND target_day = @targetDay
+  AND station_id = @stationId
+  AND started_at_utc = @attemptId
+RETURNING started_at_utc;";
+        await using var command = new SqliteCommand(sql, connection);
+        AddRecommendationGenerationKeyParameters(command, key);
+        command.Parameters.AddWithValue("reasonCode", NormalizeRecommendationGenerationText(reasonCode) ?? "failed");
+        var completedAtUtc = DateTimeOffset.UtcNow;
+        command.Parameters.AddWithValue("completedAtUtc", completedAtUtc.ToString("O", CultureInfo.InvariantCulture));
+        command.Parameters.AddWithValue("lastError", (object?)NormalizeRecommendationGenerationText(error) ?? DBNull.Value);
+        if (!string.IsNullOrWhiteSpace(attemptId))
+        {
+            command.Parameters.AddWithValue("attemptId", attemptId);
+        }
+        return await command.ExecuteScalarAsync(cancellationToken) is string claimed ? claimed : null;
     }
 
     public async Task CompleteRecommendationGenerationAsync(
@@ -17782,9 +18189,13 @@ WHERE lower(status)='completed' AND datetime(updated_at) < datetime(@cutoffUtc);
         IReadOnlyCollection<string> changedFilePaths,
         IReadOnlyCollection<long> requestedTrackIds,
         TimeSpan? coalescingDelay = null,
+        string origin = "download",
         CancellationToken cancellationToken = default)
     {
         var service = targetService?.Trim().ToLowerInvariant();
+        var normalizedOrigin = string.Equals(origin?.Trim(), "reconciliation", StringComparison.OrdinalIgnoreCase)
+            ? "reconciliation"
+            : "download";
         var paths = changedFilePaths
             .Where(static path => !string.IsNullOrWhiteSpace(path))
             .Select(static path => path.Trim())
@@ -17878,9 +18289,10 @@ WHERE destination_folder_id=@destinationFolderId AND target_service=@targetServi
 
         await using var command = new SqliteCommand(@"
 INSERT INTO media_server_refresh_outbox
-    (destination_folder_id,target_service,changed_file_paths_json,requested_track_ids_json,status,attempt_count,next_attempt_utc,deadline_utc,scan_submitted_utc)
-VALUES (@destinationFolderId,@targetService,@paths,@trackIds,@status,@attemptCount,@nextAttemptUtc,@deadlineUtc,@scanSubmittedUtc)
+    (destination_folder_id,target_service,changed_file_paths_json,requested_track_ids_json,status,attempt_count,next_attempt_utc,deadline_utc,scan_submitted_utc,origin)
+VALUES (@destinationFolderId,@targetService,@paths,@trackIds,@status,@attemptCount,@nextAttemptUtc,@deadlineUtc,@scanSubmittedUtc,@origin)
 ON CONFLICT(destination_folder_id,target_service) DO UPDATE SET
+    origin=CASE WHEN @restartJob THEN excluded.origin WHEN excluded.origin='download' OR media_server_refresh_outbox.origin='download' THEN 'download' ELSE 'reconciliation' END,
     changed_file_paths_json=excluded.changed_file_paths_json,
     requested_track_ids_json=excluded.requested_track_ids_json,
     status=excluded.status,
@@ -17903,6 +18315,7 @@ ON CONFLICT(destination_folder_id,target_service) DO UPDATE SET
         command.Parameters.AddWithValue("nextAttemptUtc", nextAttemptUtc.ToString("O"));
         command.Parameters.AddWithValue("deadlineUtc", deadlineUtc.ToString("O"));
         command.Parameters.AddWithValue("scanSubmittedUtc", (object?)scanSubmittedUtc?.ToString("O") ?? DBNull.Value);
+        command.Parameters.AddWithValue("origin", normalizedOrigin);
         command.Parameters.AddWithValue("restartJob", restartJob);
         await command.ExecuteNonQueryAsync(cancellationToken);
         await transaction.CommitAsync(cancellationToken);
@@ -18226,25 +18639,59 @@ FROM media_server_refresh_outbox;", connection);
         return rows;
     }
 
-    public async Task<(int Pending, int Processing, int Retry)> GetMediaServerRefreshOutboxCountsAsync(
+    /// <summary>
+    /// Download-tab refresh counts. Only download-originated jobs count (idle
+    /// identity reconciliation runs silently in the background), a processing row
+    /// whose lease has expired counts as pending rather than running, and failed
+    /// jobs are reported instead of silently vanishing from the banner.
+    /// </summary>
+    public async Task<(int Pending, int Processing, int Retry, int Failed, IReadOnlyList<string> Services)> GetMediaServerRefreshOutboxCountsAsync(
         CancellationToken cancellationToken = default)
     {
         await using var connection = await OpenConnectionAsync(cancellationToken);
         await using var command = new SqliteCommand(@"
 SELECT
-    SUM(CASE WHEN lower(status)='pending' THEN 1 ELSE 0 END),
-    SUM(CASE WHEN lower(status)='processing' THEN 1 ELSE 0 END),
-    SUM(CASE WHEN lower(status)='retry' THEN 1 ELSE 0 END)
-FROM media_server_refresh_outbox;", connection);
+    SUM(CASE WHEN lower(status)='pending'
+               OR (lower(status)='processing' AND (lease_until_utc IS NULL OR datetime(lease_until_utc) <= datetime('now')))
+             THEN 1 ELSE 0 END),
+    SUM(CASE WHEN lower(status)='processing' AND lease_until_utc IS NOT NULL AND datetime(lease_until_utc) > datetime('now') THEN 1 ELSE 0 END),
+    SUM(CASE WHEN lower(status)='retry' THEN 1 ELSE 0 END),
+    SUM(CASE WHEN lower(status)='failed' THEN 1 ELSE 0 END)
+FROM media_server_refresh_outbox
+WHERE COALESCE(origin, 'download') = 'download';", connection);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         if (!await reader.ReadAsync(cancellationToken))
         {
-            return (0, 0, 0);
+            return (0, 0, 0, 0, []);
         }
-        return (
-            reader.IsDBNull(0) ? 0 : reader.GetInt32(0),
-            reader.IsDBNull(1) ? 0 : reader.GetInt32(1),
-            reader.IsDBNull(2) ? 0 : reader.GetInt32(2));
+
+        var pending = reader.IsDBNull(0) ? 0 : reader.GetInt32(0);
+        var processing = reader.IsDBNull(1) ? 0 : reader.GetInt32(1);
+        var retry = reader.IsDBNull(2) ? 0 : reader.GetInt32(2);
+        var failed = reader.IsDBNull(3) ? 0 : reader.GetInt32(3);
+        await reader.DisposeAsync();
+
+        var services = new List<string>();
+        await using var serviceCommand = new SqliteCommand(@"
+SELECT DISTINCT target_service
+FROM media_server_refresh_outbox
+WHERE COALESCE(origin, 'download') = 'download'
+  AND lower(status) IN ('pending', 'processing', 'retry')
+ORDER BY target_service;", connection);
+        await using var serviceReader = await serviceCommand.ExecuteReaderAsync(cancellationToken);
+        while (await serviceReader.ReadAsync(cancellationToken))
+        {
+            if (!serviceReader.IsDBNull(0))
+            {
+                var service = serviceReader.GetString(0).Trim();
+                if (service.Length > 0)
+                {
+                    services.Add(service);
+                }
+            }
+        }
+
+        return (pending, processing, retry, failed, services);
     }
 
     public async Task<bool> HasPendingMediaServerRefreshAsync(
