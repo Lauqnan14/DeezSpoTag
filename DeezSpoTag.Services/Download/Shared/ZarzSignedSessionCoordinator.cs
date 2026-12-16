@@ -114,6 +114,7 @@ public sealed class ZarzSignedSessionCoordinator
                         record.SessionSecret = string.Empty;
                         record.ExpiresAt = null;
                         record.BlockedGeneration = null;
+                        record.BlockedReason = null;
                         record.VerificationUrl = null;
                         record.ChallengeCreatedAtUtc = null;
                         record.ScopeFingerprint = fingerprint;
@@ -136,6 +137,7 @@ public sealed class ZarzSignedSessionCoordinator
                     record.SessionSecret = string.Empty;
                     record.ExpiresAt = null;
                     record.BlockedGeneration = null;
+                    record.BlockedReason = null;
                     record.VerificationUrl = null;
                     record.ChallengeCreatedAtUtc = null;
                     record.ScopeFingerprint = fingerprint;
@@ -228,6 +230,36 @@ public sealed class ZarzSignedSessionCoordinator
         {
             return (await LoadNoLockAsync(normalized, cancellationToken))?.IsUsableAt(Now) == true
                 && !IsScopeMismatch(normalized);
+        }
+        finally
+        {
+            gate.Release();
+        }
+    }
+
+    /// <summary>
+    /// True only when the currently saved credentials were issued or renewed by the gateway and
+    /// persisted (durable confirmation stamp), as opposed to merely present locally. This is
+    /// what explicit verification and post-recovery queue release require.
+    /// </summary>
+    public async Task<bool> HasGatewayConfirmedSessionAsync(string provider, CancellationToken cancellationToken)
+        => await GetLastGatewayConfirmedAtUtcAsync(provider, cancellationToken) is not null;
+
+    /// <summary>The durable gateway-confirmation instant for the currently saved session, if any.</summary>
+    public async Task<DateTimeOffset?> GetLastGatewayConfirmedAtUtcAsync(string provider, CancellationToken cancellationToken)
+    {
+        var normalized = NormalizeProvider(provider);
+        var gate = GetGate(normalized);
+        await gate.WaitAsync(cancellationToken);
+        try
+        {
+            var session = await LoadNoLockAsync(normalized, cancellationToken);
+            return session is not null
+                && session.IsUsableAt(Now)
+                && session.GatewayConfirmedAtUtc is not null
+                && !IsScopeMismatch(normalized, session)
+                ? session.GatewayConfirmedAtUtc
+                : null;
         }
         finally
         {
@@ -413,6 +445,8 @@ public sealed class ZarzSignedSessionCoordinator
                 refreshed.InvalidationVersion = fence;
                 refreshed.ScopeFingerprint = scope;
                 refreshed.BlockedGeneration = null;
+                refreshed.BlockedReason = null;
+                refreshed.GatewayConfirmedAtUtc = Now;
                 refreshed.VerificationUrl = null;
                 refreshed.ChallengeCreatedAtUtc = null;
                 await SaveAndPublishNoLockAsync(provider, latest ?? observed, refreshed, CancellationToken.None);
@@ -723,6 +757,7 @@ public sealed class ZarzSignedSessionCoordinator
             if (alreadyCompleted && current.IsUsableAt(Now))
             {
                 current.BlockedGeneration = null;
+                current.BlockedReason = null;
                 current.VerificationUrl = null;
                 current.ChallengeCreatedAtUtc = null;
                 await SaveAndPublishNoLockAsync(normalized, current, current, cancellationToken);
@@ -807,16 +842,24 @@ public sealed class ZarzSignedSessionCoordinator
                     : exchanged.InstallId;
                 exchanged.Generation = Math.Max(previousRecord.Generation + 1, exchanged.Generation);
                 exchanged.BlockedGeneration = null;
+                exchanged.BlockedReason = null;
+                exchanged.GatewayConfirmedAtUtc = Now;
                 exchanged.VerificationUrl = null;
                 exchanged.ChallengeCreatedAtUtc = null;
                 exchanged.CompletedGrantHash = grantHash;
                 exchanged.ScopeFingerprint = scope;
-                exchanged.InvalidationVersion = fence;
-                await SaveAndPublishNoLockAsync(provider, previousRecord, exchanged, CancellationToken.None);
+                long publishFence;
                 lock (state.Sync)
                 {
+                    // A completed verification exchange supersedes every in-flight operation
+                    // started before it: their fence no longer matches, so a slower refresh or
+                    // bootstrap response cannot overwrite the freshly verified credentials.
+                    state.InvalidationVersion++;
+                    publishFence = state.InvalidationVersion;
                     state.CompletedGrantHash = grantHash;
                 }
+                exchanged.InvalidationVersion = publishFence;
+                await SaveAndPublishNoLockAsync(provider, previousRecord, exchanged, CancellationToken.None);
                 completion.TrySetResult();
             }
             finally
@@ -846,7 +889,8 @@ public sealed class ZarzSignedSessionCoordinator
         ZarzSignedSession requestSession,
         HttpStatusCode statusCode,
         string responseBody,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? stage = null)
     {
         var contract = ParseContract(responseBody);
         var disposition = Classify(statusCode, contract);
@@ -868,11 +912,15 @@ public sealed class ZarzSignedSessionCoordinator
                 return ZarzResponseDisposition.RetryWithCurrentSession;
             }
 
-            // RequestAuthenticationInvalid used to return here with the session left
-            // untouched: it stayed "usable"/"verified" locally while the gateway kept
-            // rejecting its signature. Block this generation instead (the else branch
-            // below) so status/readiness stop claiming verified and the next dispatch
-            // re-bootstraps fresh credentials.
+            // Restored published behaviour (v0.1.30.1-pre): a request-authentication
+            // rejection leaves the saved generation untouched. Status/readiness keep
+            // reporting it as-is and the next dispatch retries the same credentials (or a
+            // concurrent replacement). Only SessionInvalid / VerificationRequired mutate
+            // the stored session below.
+            if (disposition == ZarzResponseDisposition.RequestAuthenticationInvalid)
+            {
+                return disposition;
+            }
 
             var state = GetState(normalized);
             lock (state.Sync)
@@ -888,14 +936,31 @@ public sealed class ZarzSignedSessionCoordinator
                 current.SessionSecret = string.Empty;
                 current.ExpiresAt = null;
                 current.BlockedGeneration = null;
+                current.BlockedReason = null;
+                current.GatewayConfirmedAtUtc = null;
                 current.VerificationUrl = null;
                 current.ChallengeCreatedAtUtc = null;
             }
             else
             {
                 current.BlockedGeneration = current.Generation;
+                current.BlockedReason = ZarzSignedSessionContract.BlockedReasonVerification;
             }
             current.InvalidationVersion = state.InvalidationVersion;
+
+            // Visible, sanitized, and once per definitive rejection: this is the record of
+            // which session generation the gateway rejected and why. No response body, ticket,
+            // secret or grant is ever included.
+            _logger.LogWarning(
+                "{Provider} signed-session {Stage} request was rejected by the gateway "
+                    + "(HTTP {StatusCode}, code={Code}, action={Action}); session generation {Generation} invalidated ({Disposition}).",
+                LogSanitizer.OneLine(normalized),
+                string.IsNullOrWhiteSpace(stage) ? "request" : stage,
+                (int)statusCode,
+                contract.Code,
+                string.IsNullOrWhiteSpace(contract.Action) ? "none" : contract.Action,
+                current.Generation,
+                disposition);
 
             await SaveAndPublishNoLockAsync(normalized, previous, current, cancellationToken);
             return disposition;
@@ -1065,6 +1130,12 @@ public sealed class ZarzSignedSessionCoordinator
         if (replacement.HasCredentials && !replacement.IsExpiredAt(Now))
         {
             replacement.BlockedGeneration = null;
+            replacement.BlockedReason = null;
+            replacement.GatewayConfirmedAtUtc = Now;
+        }
+        else
+        {
+            replacement.GatewayConfirmedAtUtc = null;
         }
         return replacement;
     }
@@ -1154,6 +1225,22 @@ public sealed class ZarzSignedSession
 
     [JsonPropertyName("blocked_generation")]
     public long? BlockedGeneration { get; set; }
+
+    /// <summary>
+    /// Why the current generation was blocked: the gateway demanded a fresh interactive
+    /// verification ("verification") or rejected the request authentication ("request_auth").
+    /// Diagnostic only: recovery paths re-bootstrap regardless of the recorded reason.
+    /// </summary>
+    [JsonPropertyName("blocked_reason")]
+    public string? BlockedReason { get; set; }
+
+    /// <summary>
+    /// When the saved credentials were last issued or renewed by the gateway and persisted.
+    /// Durable across restart so a recovery that completed just before a stop still converges.
+    /// Null for legacy records and cleared when the credentials are invalidated.
+    /// </summary>
+    [JsonPropertyName("gateway_confirmed_at_utc")]
+    public DateTimeOffset? GatewayConfirmedAtUtc { get; set; }
 
     [JsonPropertyName("verification_url")]
     public string? VerificationUrl { get; set; }
@@ -1258,11 +1345,11 @@ public static class ZarzSignedSessionContract
     public static readonly TimeSpan RefreshSkew = TimeSpan.FromHours(1);
     public static readonly TimeSpan MaxRetryAfter = TimeSpan.FromMinutes(5);
 
-    // One bounded probe interval for provider-wide transient/timeout failures. Without an
-    // advertised instant these branches recorded no cooldown at all, so every subsequent
-    // queued item immediately re-issued the same failing requests and burned the provider's
-    // rate limit instead of routing around it for one interval.
-    public static readonly TimeSpan TransientProviderCooldown = TimeSpan.FromSeconds(60);
+    /// <summary>The stored generation was blocked because the gateway demanded interactive verification.</summary>
+    public const string BlockedReasonVerification = "verification";
+
+    /// <summary>The stored generation was blocked because the gateway rejected its request authentication.</summary>
+    public const string BlockedReasonRequestAuth = "request_auth";
 
     /// <summary>Recover a provider operation without consuming a new ticket unless instructed.</summary>
     public static Task<HttpResponseMessage> SendTicketedDownloadAsync(
@@ -1595,13 +1682,7 @@ public static class ZarzSignedSessionContract
 
         if (status == 503 && contract is { Code: "PROVIDER_UNAVAILABLE", Origin: "provider" })
         {
-            // The gateway advertises retry_after_seconds in the contract body; descriptor
-            // failures attach the contract but no native retry instant, so synthesise one
-            // here (as the rate-limited branch does) or the registry records no cooldown
-            // and every subsequent item hammers the unavailable provider immediately.
-            var seconds = contract.RetryAfterSeconds > 0 ? contract.RetryAfterSeconds : 1;
-            return new("provider_unavailable", "provider_unavailable",
-                retryAt ?? utcNow.AddSeconds(seconds), false);
+            return new("provider_unavailable", "provider_unavailable", retryAt, false);
         }
 
         if (IsTerminalRecordingEvidence(status, contract, message))
@@ -1612,12 +1693,10 @@ public static class ZarzSignedSessionContract
         if (exception is TimeoutException or TaskCanceledException
             || message.Contains("timed out", StringComparison.OrdinalIgnoreCase))
         {
-            return new("timeout", "timeout",
-                retryAt ?? utcNow.Add(TransientProviderCooldown), false);
+            return new("timeout", "timeout", retryAt, false);
         }
 
-        return new("transient", "transient",
-            retryAt ?? utcNow.Add(TransientProviderCooldown), false);
+        return new("transient", "transient", retryAt, false);
     }
 
     private static bool IsTerminalRecordingEvidence(
@@ -1637,15 +1716,12 @@ public static class ZarzSignedSessionContract
         {
             return true;
         }
-        // A bare 404 is recording absence only when the provider explicitly attributed it
-        // (origin provider/catalog). A contract-less gateway body such as
-        // {"error":"Upstream request failed"} parses to an empty origin and is an upstream
-        // outage, not per-track evidence: treating it as terminal suppressed the provider
-        // failure record entirely, so no cooldown ever engaged and every item hammered the
-        // same failing upstream.
+        // A contract-less 404 (no attached contract, or a bare body such as
+        // {"error":"Upstream request failed"}) carries no retry/origin evidence against
+        // the provider: it is recording evidence for this identity, not a provider outage.
         return status == 404
-            && contract?.RetryMode is "none" or ""
-            && contract.Origin is "provider" or "catalog";
+            && (contract?.RetryMode ?? string.Empty) is "none" or ""
+            && (contract?.Origin ?? string.Empty) is "provider" or "catalog" or "";
     }
 
     public static int? ReadRetryAfterSeconds(HttpResponseMessage? response, string? responseBody)

@@ -7,6 +7,7 @@ using System.Net;
 using System.Net.Http;
 using System.Reflection;
 using System.Runtime.CompilerServices;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Threading;
@@ -96,7 +97,7 @@ public sealed class ZarzPublicApiEnhancedDownloadTest
                 tidalPayload.TidalId = tidalTrackId;
             }
             var json = JsonSerializer.Serialize(payload);
-            var waiting = await SeedRowAsync(queue, provider, id, "retry_waiting", json);
+            var waiting = await SeedRowAsync(queue, provider, id, "failed", json);
             await using (var db = new SqliteConnection($"Data Source={Path.Join(root, "library.db")}"))
             {
                 await db.OpenAsync();
@@ -260,7 +261,7 @@ public sealed class ZarzPublicApiEnhancedDownloadTest
             secondBase.DestinationFolderId = 2;
             secondBase.Title = "EnhancedAcquiredAfterRestart";
             var secondJson = JsonSerializer.Serialize(secondPayload);
-            await SeedRowAsync(reopened, provider, secondId, "retry_waiting", secondJson);
+            await SeedRowAsync(reopened, provider, secondId, "failed", secondJson);
             await using (var secondDb = new SqliteConnection($"Data Source={Path.Join(root, "library.db")}"))
             {
                 await secondDb.OpenAsync();
@@ -793,6 +794,244 @@ public sealed class ZarzPublicApiEnhancedDownloadTest
         }
     };
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ThreeItemBatch_RecoversThroughRealQueueAndSignedClient(bool interactive)
+    {
+        if (OperatingSystem.IsWindows()) return;
+        var root = Path.Join(Path.GetTempPath(), "zarz-batch-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        using var configScope = new TestConfigRootScope(root);
+        try
+        {
+            var fixture = Path.Join(root, "fixture.flac");
+            await GenerateFlacAsync(fixture);
+            var mediaBytes = await IOFile.ReadAllBytesAsync(fixture);
+
+            var settings = new DeezSpoTagSettingsService(NullLogger<DeezSpoTagSettingsService>.Instance);
+            var current = settings.LoadSettings();
+            current.VerificationRetryInitialSweepCompleted = true;
+            current.MaxRetries = 3;
+            current.DownloadLocation = root;
+            settings.SaveSettings(current);
+
+            var config = new ConfigurationBuilder()
+                .AddInMemoryCollection(new Dictionary<string, string?>
+                {
+                    ["ConnectionStrings:Queue"] = $"Data Source={Path.Join(root, "queue.db")}",
+                    ["DataDirectory"] = root
+                })
+                .Build();
+            var queue = new DownloadQueueRepository(config, NullLogger<DownloadQueueRepository>.Instance);
+
+            var blockedAt = DateTimeOffset.UtcNow.AddMinutes(-10);
+            var ids = new[] { "batch-qobuz-1", "batch-qobuz-2", "batch-qobuz-3" };
+            foreach (var id in ids)
+            {
+                var payload = (QobuzQueueItem)BuildPayload("qobuz", id, "12345");
+                payload.QobuzId = (12345 + Array.IndexOf(ids, id)).ToString(System.Globalization.CultureInfo.InvariantCulture);
+                payload.Isrc = $"USAAA123456{Array.IndexOf(ids, id)}";
+                payload.Title = "Batch " + id;
+                payload.Artist = "Batch Artist " + id;
+                payload.FallbackHistory =
+                [
+                    new("step-0", "failed", FallbackFailureClassifier.ProviderVerificationRequired,
+                        "verification required", Generation: 1,
+                        FailureStage: FallbackFailureClassifier.AcquisitionStage)
+                ];
+                if (id == ids[0])
+                {
+                    // An available fallback step stays configured (the recovered provider
+                    // serves the file, so the fallback is not consumed).
+                    payload.FallbackPlan =
+                    [
+                        new("step-0", "qobuz", "6", [], "qobuz_id"),
+                        new("step-1", "tidal", "LOSSLESS", [], "isrc")
+                    ];
+                }
+                await SeedRowAsync(queue, "qobuz", id, "failed", JsonSerializer.Serialize(payload));
+            }
+            await SeedRowAsync(queue, "tidal", "batch-tidal", "failed",
+                JsonSerializer.Serialize(BuildPayload("tidal", "batch-tidal", "999")));
+            await SeedRowAsync(queue, "qobuz", "batch-canceled", "canceled", "{}");
+            await SeedRowAsync(queue, "qobuz", "batch-completed", "completed", "{}");
+
+            var sessionDir = Path.Join(root, "qobuz");
+            Directory.CreateDirectory(sessionDir);
+            var sessionPath = Path.Join(sessionDir, "zarz-signed-session.json");
+            if (interactive)
+            {
+                var fingerprint = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(
+                    string.Join('\n', "qobuz", "zarz-v2", "https://api.zarz.moe/v2", "qobuz-web@1.2.21", "extension"))))
+                    .ToLowerInvariant();
+                IOFile.WriteAllText(sessionPath, JsonSerializer.Serialize(new ZarzSignedSession
+                {
+                    InstallId = "fixture-install", SessionId = "fixture-session", SessionSecret = "fixture-secret",
+                    ExpiresAt = DateTimeOffset.UtcNow.AddHours(2), Generation = 1,
+                    BlockedGeneration = 1, BlockedReason = ZarzSignedSessionContract.BlockedReasonVerification,
+                    ScopeFingerprint = fingerprint
+                }));
+            }
+            else
+            {
+                IOFile.WriteAllText(sessionPath, JsonSerializer.Serialize(new ZarzSignedSession
+                {
+                    InstallId = "fixture-install", SessionId = "fixture-session", SessionSecret = "fixture-secret",
+                    ExpiresAt = DateTimeOffset.UtcNow.AddMinutes(-1)
+                }));
+            }
+
+            var coordinator = new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance);
+            var handler = new BatchGatewayHandler(mediaBytes, bootstrapReturnsChallenge: interactive);
+            var service = new QobuzDownloadService(
+                NullLogger<QobuzDownloadService>.Instance,
+                Options.Create(new QobuzApiConfig()),
+                new FixtureQobuzCredentials(), coordinator, new FixtureQobuzRegistry());
+            using var apiClient = new HttpClient(handler);
+            using var downloadClient = new HttpClient(handler);
+            typeof(QobuzDownloadService).GetField("_apiClient", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .SetValue(service, apiClient);
+            typeof(QobuzDownloadService).GetField("_downloadClient", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .SetValue(service, downloadClient);
+
+            var verification = new VerificationRetryService(queue,
+                new PublicApiSessionVerificationStore(settings), settings,
+                new NullActivityLogWriter(), NullLogger<VerificationRetryService>.Instance);
+            async Task<bool> Release(string uuid, DateTimeOffset epoch, IReadOnlyCollection<string> _, CancellationToken token)
+            {
+                var observed = await queue.GetByUuidAsync(uuid, token);
+                return observed is not null
+                    && await queue.TryRequeueVerifiedRetryAsync(observed, null, null, 3, epoch, token);
+            }
+
+            if (interactive)
+            {
+                var blocked = await Assert.ThrowsAsync<InvalidOperationException>(
+                    () => service.DownloadByUrlAsync(BuildBatchRequest(ids[0], root), CancellationToken.None));
+                Assert.Contains("verification is required", blocked.Message, StringComparison.OrdinalIgnoreCase);
+                Assert.Equal(1, handler.TotalRequests);
+
+                var verificationUrl = await service.BeginPublicDownloadVerificationAsync(CancellationToken.None);
+                Assert.False(string.IsNullOrWhiteSpace(verificationUrl));
+                Assert.Equal(2, handler.Bootstraps);
+                await service.CompletePublicDownloadVerificationAsync("fixture-grant", CancellationToken.None);
+                Assert.Equal(1, handler.Exchanges);
+            }
+
+            var releasedCount = await verification.OnSessionVerifiedAsync("qobuz", Release);
+            var statusLine = string.Empty;
+            foreach (var statusId in new[] { ids[0], ids[1], ids[2], "batch-tidal", "batch-canceled", "batch-completed" })
+            {
+                statusLine += $"{statusId}={(await queue.GetByUuidAsync(statusId))?.Status};";
+            }
+            Assert.True(releasedCount == 3, $"released={releasedCount}; {statusLine}");
+            foreach (var id in ids)
+            {
+                var row = (await queue.GetByUuidAsync(id))!;
+                Assert.Equal("queued", row.Status);
+                var output = await service.DownloadByUrlAsync(BuildBatchRequest(id, root), CancellationToken.None);
+                Assert.True(IOFile.Exists(output), $"Missing downloaded file for {id}");
+                Assert.True(await queue.UpdateStatusAsync(id, "completed", cancellationToken: CancellationToken.None));
+            }
+
+            Assert.Equal(interactive ? 2 : 1, handler.Bootstraps);
+            if (interactive) Assert.Equal(1, handler.Exchanges);
+            Assert.Equal(3, handler.Tickets);
+            Assert.Equal(3, handler.Descriptors);
+            Assert.Equal(3, handler.Media);
+            Assert.All(handler.TicketSessions, session => Assert.Equal("session-reissued", session));
+            Assert.All(handler.DescriptorSessions, session => Assert.Equal("session-reissued", session));
+            Assert.All(handler.DescriptorTickets, ticket => Assert.Equal("ticket-batch", ticket));
+            Assert.Equal("failed", (await queue.GetByUuidAsync("batch-tidal"))!.Status);
+            Assert.Equal("canceled", (await queue.GetByUuidAsync("batch-canceled"))!.Status);
+            Assert.Equal("completed", (await queue.GetByUuidAsync("batch-completed"))!.Status);
+            Assert.Contains("tidal", (await queue.GetByUuidAsync(ids[0]))!.PayloadJson!, StringComparison.Ordinal);
+        }
+        finally
+        {
+            SqliteConnection.ClearAllPools();
+            try { Directory.Delete(root, recursive: true); } catch (IOException) { }
+        }
+    }
+
+    private static QobuzDownloadRequest BuildBatchRequest(string id, string root)
+        => new()
+        {
+            OutputDir = Path.Join(root, "batch"),
+            TrackUrl = "https://open.qobuz.com/track/12345",
+            Quality = "6",
+            QobuzId = "12345",
+            TrackName = "Batch " + id,
+            ArtistName = "Batch Artist " + id,
+            AlbumName = "Batch Album",
+            AlbumArtist = "Batch Artist " + id,
+            Isrc = "USAAA1234567"
+        };
+
+    private sealed class BatchGatewayHandler(byte[] media, bool bootstrapReturnsChallenge) : HttpMessageHandler
+    {
+        public int Bootstraps;
+        public int Exchanges;
+        public int Tickets;
+        public int Descriptors;
+        public int Media;
+        public List<string> TicketSessions { get; } = new();
+        public List<string> DescriptorSessions { get; } = new();
+        public List<string> DescriptorTickets { get; } = new();
+        public int TotalRequests => Bootstraps + Exchanges + Tickets + Descriptors + Media;
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            if (request.RequestUri.Host == "audio.invalid")
+            {
+                Media++;
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new ByteArrayContent(media)
+                });
+            }
+            if (path.EndsWith("/bootstrap", StringComparison.Ordinal))
+            {
+                Bootstraps++;
+                return Task.FromResult(Json(
+                    bootstrapReturnsChallenge
+                        ? """{"auth_url":"https://auth.example.test/challenge"}"""
+                        : ReissuedSessionJson()));
+            }
+            if (path.EndsWith("/session/exchange", StringComparison.Ordinal))
+            {
+                Exchanges++;
+                return Task.FromResult(Json(ReissuedSessionJson()));
+            }
+            if (path.EndsWith("/tickets", StringComparison.Ordinal))
+            {
+                Tickets++;
+                TicketSessions.Add(Header(request, "X-Zarz-Session"));
+                return Task.FromResult(Json("""{"ticket":"ticket-batch"}"""));
+            }
+            if (path.EndsWith("/dl/qbz", StringComparison.Ordinal))
+            {
+                Descriptors++;
+                DescriptorSessions.Add(Header(request, "X-Zarz-Session"));
+                DescriptorTickets.Add(Header(request, "X-Zarz-Ticket"));
+                return Task.FromResult(Json(
+                    """{"url":"https://audio.invalid/track.flac","bit_depth":24,"sampling_rate":48000,"quality_label":"6"}"""));
+            }
+            throw new InvalidOperationException($"Unexpected synthetic request: {request.RequestUri}");
+        }
+
+        private static string Header(HttpRequestMessage request, string name)
+            => request.Headers.TryGetValues(name, out var values) ? string.Join(",", values) : string.Empty;
+
+        private static string ReissuedSessionJson()
+            => $$"""{"session_id":"session-reissued","session_secret":"secret-reissued","expires_at":"{{DateTimeOffset.UtcNow.AddHours(5):O}}"}""";
+
+        private static HttpResponseMessage Json(string body)
+            => new(HttpStatusCode.OK) { Content = new StringContent(body, Encoding.UTF8, "application/json") };
+    }
+
     private static async Task<DownloadQueueItem> SeedRowAsync(
         DownloadQueueRepository queue, string engine, string uuid, string status, string payload,
         bool unverified = true)
@@ -951,6 +1190,19 @@ public sealed class ZarzPublicApiEnhancedDownloadTest
     private static async Task<ZarzSignedSessionCoordinator> SeededSessionsAsync(string provider)
     {
         var coordinator = new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance);
+        var options = provider switch
+        {
+            "amazon" => new ZarzSessionClientOptions(
+                "amazon", "Amazon", "amzn@2.3.12", "https://api.zarz.moe/v2/", "/dl/amazeamazeamaze", "amazeamazeamaze",
+                ZarzSignedSessionContract.BuildBootstrapQuery, ZarzSignedSessionContract.ResolveVerificationUrl,
+                ZarzSignedSessionContract.ExchangeGrantAsync, ZarzSignedSessionContract.RefreshPath),
+            "qobuz" => new ZarzSessionClientOptions(
+                "qobuz", "Qobuz", "qobuz-web@1.2.21", "https://api.zarz.moe/v2/", "/dl/qbz", "qbz",
+                ZarzSignedSessionContract.BuildBootstrapQuery, ZarzSignedSessionContract.ResolveVerificationUrl,
+                ZarzSignedSessionContract.ExchangeGrantAsync, ZarzSignedSessionContract.RefreshPath),
+            _ => throw new ArgumentOutOfRangeException(nameof(provider), provider, "Unsupported seeded provider.")
+        };
+        await coordinator.RegisterScopeAsync(options, CancellationToken.None);
         await coordinator.EnsureSessionAsync(provider, (_, _) => Task.FromResult(
             new ZarzSessionBootstrapResult(new ZarzSignedSession
             {

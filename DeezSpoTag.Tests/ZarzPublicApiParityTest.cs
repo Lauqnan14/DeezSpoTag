@@ -17,6 +17,9 @@ using DeezSpoTag.Services.Download.Shared;
 using DeezSpoTag.Services.Download.Tidal;
 using DeezSpoTag.Integrations.Deezer;
 using DeezSpoTag.Integrations.Qobuz;
+using DeezSpoTag.Web.Services;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using Xunit;
 
@@ -866,6 +869,555 @@ public sealed class ZarzPublicApiParityTest : IDisposable
         Assert.True(response.IsSuccessStatusCode);
         Assert.Equal(1, handler.Requests.Count(r => r.Path.EndsWith("/session/refresh", StringComparison.Ordinal)));
         Assert.Equal(1, handler.Requests.Count(r => r.Path.EndsWith("/dl/test", StringComparison.Ordinal)));
+    }
+
+    [Fact]
+    public async Task DueRefreshRejectedAtGateway_SurfacesVerificationRequired_AndNextDispatchBootstraps()
+    {
+        // A definitive rejection during a due renewal surfaces from that dispatch; the next
+        // dispatch bootstraps fresh credentials and proceeds under the replacement session.
+        var refreshCalls = 0;
+        var bootstrapCalls = 0;
+        var handler = new RecordingHandler(request =>
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            if (path.EndsWith("/session/refresh", StringComparison.Ordinal))
+            {
+                refreshCalls++;
+                return new HttpResponseMessage(HttpStatusCode.Unauthorized)
+                {
+                    Content = new StringContent("""{"origin":"gateway","code":"SESSION_INVALID","action":"bootstrap_session"}""")
+                };
+            }
+            if (path.EndsWith("/bootstrap", StringComparison.Ordinal))
+            {
+                bootstrapCalls++;
+                return SessionJson($$"""{"session_id":"session-reissued","session_secret":"secret-reissued","expires_at":"{{ExpiryIn(TimeSpan.FromHours(5))}}"}""");
+            }
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""{}""") };
+        });
+        var client = ClientFor("deezer", handler);
+        Seed("deezer", new ZarzSignedSession
+        {
+            InstallId = "install-fixture", SessionId = SessionId, SessionSecret = Secret,
+            ExpiresAt = DateTimeOffset.UtcNow.AddMinutes(30)
+        });
+
+        var failure = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            client.SendSignedRequestAsync(
+                HttpMethod.Post, "/dl/test", Encoding.UTF8.GetBytes("{}"), null, CancellationToken.None));
+        Assert.Contains("verification is required", failure.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(1, refreshCalls);
+        Assert.Equal(0, bootstrapCalls);
+
+        using var response = await client.SendSignedRequestAsync(
+            HttpMethod.Post, "/dl/test", Encoding.UTF8.GetBytes("{}"), null, CancellationToken.None);
+
+        Assert.True(response.IsSuccessStatusCode);
+        Assert.Equal(1, bootstrapCalls);
+        var download = handler.Requests.Last(request =>
+            request.Path.EndsWith("/dl/test", StringComparison.Ordinal));
+        Assert.Equal("session-reissued", download.Headers["X-Zarz-Session"]);
+    }
+
+    [Fact]
+    public async Task ReplacedSession_ResendsTheSameTicketUnderTheReplacementSession()
+    {
+        // Restored ticket handling: a definitive session rejection retries the signed request
+        // under the replacement session without an extra ticket-issuance cycle.
+        var bootstrapCalls = 0;
+        var ticketCalls = 0;
+        var downloadCalls = 0;
+        var downloadHeaders = new List<IReadOnlyDictionary<string, string>>();
+        var handler = new RecordingHandler(request =>
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            if (path.EndsWith("/tickets", StringComparison.Ordinal))
+            {
+                ticketCalls++;
+                return SessionJson($$"""{"ticket_id":"ticket-{{ticketCalls}}"}""");
+            }
+            if (path.EndsWith("/bootstrap", StringComparison.Ordinal))
+            {
+                bootstrapCalls++;
+                return SessionJson($$"""{"session_id":"session-reissued","session_secret":"secret-reissued","expires_at":"{{ExpiryIn(TimeSpan.FromHours(5))}}"}""");
+            }
+            if (path.EndsWith("/session/refresh", StringComparison.Ordinal))
+            {
+                return new HttpResponseMessage(HttpStatusCode.Unauthorized)
+                {
+                    Content = new StringContent("""{"origin":"gateway","code":"SESSION_INVALID","action":"bootstrap_session"}""")
+                };
+            }
+            downloadCalls++;
+            downloadHeaders.Add(request.Headers.ToDictionary(
+                pair => pair.Key,
+                pair => string.Join(",", pair.Value),
+                StringComparer.OrdinalIgnoreCase));
+            return downloadCalls == 1
+                ? new HttpResponseMessage(HttpStatusCode.Unauthorized)
+                {
+                    Content = new StringContent("""{"origin":"gateway","code":"SESSION_INVALID","action":"bootstrap_session"}""")
+                }
+                : new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""{}""") };
+        });
+        var client = ClientFor("deezer", handler);
+        Seed("deezer", new ZarzSignedSession
+        {
+            InstallId = "install-fixture", SessionId = SessionId, SessionSecret = Secret,
+            ExpiresAt = DateTimeOffset.UtcNow.AddHours(2)
+        });
+
+        using var response = await ZarzSignedSessionContract.SendTicketedDownloadAsync(
+            token => client.RequestTicketAsync("https://www.deezer.com/track/12345", token),
+            (ticket, token) => client.SendSignedRequestAsync(
+                HttpMethod.Post, "/dl/dzr", Encoding.UTF8.GetBytes("""{"id":"12345"}"""),
+                new Dictionary<string, string> { ["X-Zarz-Ticket"] = ticket }, token),
+            CancellationToken.None);
+
+        Assert.True(response.IsSuccessStatusCode);
+        Assert.Equal(1, bootstrapCalls);
+        Assert.Equal(1, ticketCalls);
+        Assert.Equal(2, downloadHeaders.Count);
+        Assert.Equal("ticket-1", downloadHeaders[0]["X-Zarz-Ticket"]);
+        Assert.Equal(SessionId, downloadHeaders[0]["X-Zarz-Session"]);
+        Assert.Equal("ticket-1", downloadHeaders[1]["X-Zarz-Ticket"]);
+        Assert.Equal("session-reissued", downloadHeaders[1]["X-Zarz-Session"]);
+        var stored = ReadSession("deezer");
+        Assert.NotNull(stored);
+        Assert.Equal("session-reissued", stored!.SessionId);
+        Assert.True(stored.HasCredentials && stored.IsUsableAt(DateTimeOffset.UtcNow));
+    }
+
+    [Fact]
+    public async Task BeginVerification_WithUsableStoredSession_ReturnsNullWithoutGatewayProbe()
+    {
+        // Restored BeginVerification: a usable stored session is already authenticated, so
+        // verification returns null without contacting the gateway. Renewal happens lazily
+        // on the next signed dispatch when the refresh skew is entered.
+        var bootstrapCalls = 0;
+        var newExpiry = ExpiryIn(TimeSpan.FromHours(5));
+        var handler = new RecordingHandler(request =>
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            if (path.EndsWith("/session/refresh", StringComparison.Ordinal))
+            {
+                return SessionJson($$"""{"session_id":"session-rotated","session_secret":"secret-rotated","expires_at":"{{newExpiry}}"}""");
+            }
+            if (path.EndsWith("/tickets", StringComparison.Ordinal))
+            {
+                return SessionJson("""{"ticket_id":"ticket-after-verify"}""");
+            }
+            bootstrapCalls++;
+            return SessionJson("""{"error":"unexpected bootstrap"}""");
+        });
+        var client = ClientFor("deezer", handler);
+        Seed("deezer", new ZarzSignedSession
+        {
+            InstallId = "install-fixture", SessionId = SessionId, SessionSecret = Secret,
+            ExpiresAt = DateTimeOffset.UtcNow.AddMinutes(30)
+        });
+
+        var verificationUrl = await client.BeginVerificationAsync(CancellationToken.None);
+
+        Assert.Null(verificationUrl);
+        Assert.Equal(0, bootstrapCalls);
+        Assert.Empty(handler.Requests);
+        var stored = ReadSession("deezer");
+        Assert.NotNull(stored);
+        Assert.Equal(SessionId, stored!.SessionId);
+        Assert.Equal(Secret, stored.SessionSecret);
+        Assert.Null(stored.GatewayConfirmedAtUtc);
+
+        // The next signed dispatch enters the refresh skew, rotates the credentials, and
+        // issues its ticket under the rotated session.
+        var reopened = ClientFor("deezer", handler);
+        var ticket = await reopened.RequestTicketAsync("https://www.deezer.com/track/12345", CancellationToken.None);
+        Assert.Equal("ticket-after-verify", ticket);
+        var ticketRequest = handler.Requests.Last(request =>
+            request.Path.EndsWith("/tickets", StringComparison.Ordinal));
+        Assert.Equal("session-rotated", ticketRequest.Headers["X-Zarz-Session"]);
+    }
+
+    [Fact]
+    public async Task BeginVerification_UsableStoredSession_DoesNotProbeGateway()
+    {
+        // With a usable stored session there is no renewal to fail: BeginVerification does
+        // not contact the gateway at all, so a transient refresh answer cannot surface.
+        var bootstrapCalls = 0;
+        var handler = new RecordingHandler(request =>
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            if (path.EndsWith("/session/refresh", StringComparison.Ordinal))
+            {
+                return new HttpResponseMessage(HttpStatusCode.ServiceUnavailable)
+                {
+                    Content = new StringContent("""{"error":"temporarily busy"}""")
+                };
+            }
+            bootstrapCalls++;
+            return SessionJson("""{"auth_url":"https://auth.example.test/challenge"}""");
+        });
+        var client = ClientFor("deezer", handler);
+        Seed("deezer", new ZarzSignedSession
+        {
+            InstallId = "install-fixture", SessionId = SessionId, SessionSecret = Secret,
+            ExpiresAt = DateTimeOffset.UtcNow.AddMinutes(30)
+        });
+
+        var verificationUrl = await client.BeginVerificationAsync(CancellationToken.None);
+
+        Assert.Null(verificationUrl);
+        Assert.Equal(0, bootstrapCalls);
+        Assert.Empty(handler.Requests);
+        var stored = ReadSession("deezer");
+        Assert.NotNull(stored);
+        Assert.Equal(SessionId, stored!.SessionId);
+        Assert.True(stored.HasCredentials && stored.IsUsableAt(DateTimeOffset.UtcNow));
+        Assert.Null(stored.GatewayConfirmedAtUtc);
+    }
+
+    [Fact]
+    public async Task BeginVerification_ExpiredStoredSession_MintsChallengeWithoutRefreshProbe()
+    {
+        var bootstrapCalls = 0;
+        var handler = new RecordingHandler(request =>
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            if (path.EndsWith("/session/refresh", StringComparison.Ordinal))
+            {
+                return new HttpResponseMessage(HttpStatusCode.Unauthorized)
+                {
+                    Content = new StringContent("""{"origin":"gateway","code":"SESSION_INVALID","action":"bootstrap_session"}""")
+                };
+            }
+            bootstrapCalls++;
+            return SessionJson("""{"auth_url":"https://auth.example.test/challenge"}""");
+        });
+        var client = ClientFor("deezer", handler);
+        Seed("deezer", new ZarzSignedSession
+        {
+            InstallId = "install-fixture", SessionId = SessionId, SessionSecret = Secret,
+            ExpiresAt = DateTimeOffset.UtcNow.AddMinutes(-1)
+        });
+
+        var verificationUrl = await client.BeginVerificationAsync(CancellationToken.None);
+
+        Assert.NotNull(verificationUrl);
+        Assert.Equal(1, bootstrapCalls);
+        Assert.Single(handler.Requests);
+        Assert.Contains("/bootstrap", handler.Requests[0].Path, StringComparison.Ordinal);
+        var stored = ReadSession("deezer");
+        Assert.NotNull(stored);
+        Assert.False(stored!.HasCredentials);
+    }
+
+    [Fact]
+    public async Task BeginVerification_WithoutAStoredSessionGoesStraightToBootstrap()
+    {
+        var refreshCalls = 0;
+        var handler = new RecordingHandler(request =>
+        {
+            if (request.RequestUri!.AbsolutePath.EndsWith("/session/refresh", StringComparison.Ordinal))
+            {
+                refreshCalls++;
+                return SessionJson("""{"error":"unexpected refresh"}""");
+            }
+            return SessionJson("""{"auth_url":"https://auth.example.test/challenge"}""");
+        });
+        var client = ClientFor("deezer", handler);
+
+        var verificationUrl = await client.BeginVerificationAsync(CancellationToken.None);
+
+        Assert.NotNull(verificationUrl);
+        Assert.Equal(0, refreshCalls);
+    }
+
+    [Fact]
+    public async Task TicketIssuedUnderReplacedSession_IsDispatchedWithoutReissueUnderTheReplacement()
+    {
+        // Restored ticket handling: a ticket minted under session A is dispatched as-is when
+        // the stored session is replaced before dispatch; no extra ticket cycle is forced.
+        var ticketCalls = 0;
+        var downloadHeaders = new List<IReadOnlyDictionary<string, string>>();
+        var handler = new RecordingHandler(request =>
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            if (path.EndsWith("/tickets", StringComparison.Ordinal))
+            {
+                ticketCalls++;
+                return SessionJson($$"""{"ticket_id":"ticket-{{ticketCalls}}"}""");
+            }
+            downloadHeaders.Add(request.Headers.ToDictionary(
+                pair => pair.Key,
+                pair => string.Join(",", pair.Value),
+                StringComparer.OrdinalIgnoreCase));
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""{}""") };
+        });
+        var client = ClientFor("deezer", handler);
+        Seed("deezer", new ZarzSignedSession
+        {
+            InstallId = "install-fixture", SessionId = SessionId, SessionSecret = Secret,
+            ExpiresAt = DateTimeOffset.UtcNow.AddHours(2)
+        });
+        var staleTicket = await client.RequestTicketAsync("https://www.deezer.com/track/12345", CancellationToken.None);
+
+        // Concurrent recovery replaces the stored credentials before the download dispatch.
+        // Same session id, rotated secret: generation identity is the credential pair.
+        Seed("deezer", new ZarzSignedSession
+        {
+            InstallId = "install-fixture", SessionId = SessionId, SessionSecret = "secret-reissued",
+            ExpiresAt = DateTimeOffset.UtcNow.AddHours(2)
+        });
+
+        var firstIssue = true;
+        Task<string> IssueTicket(CancellationToken token)
+        {
+            if (firstIssue)
+            {
+                firstIssue = false;
+                return Task.FromResult(staleTicket);
+            }
+            return client.RequestTicketAsync("https://www.deezer.com/track/12345", token);
+        }
+
+        using var response = await ZarzSignedSessionContract.SendTicketedDownloadAsync(
+            IssueTicket,
+            (ticket, token) => client.SendSignedRequestAsync(
+                HttpMethod.Post, "/dl/dzr", Encoding.UTF8.GetBytes("""{"id":"12345"}"""),
+                new Dictionary<string, string> { ["X-Zarz-Ticket"] = ticket }, token),
+            CancellationToken.None);
+
+        Assert.True(response.IsSuccessStatusCode);
+        Assert.Equal("ticket-1", staleTicket);
+        var download = Assert.Single(downloadHeaders);
+        Assert.Equal("ticket-1", download["X-Zarz-Ticket"]);
+        Assert.Equal(SessionId, download["X-Zarz-Session"]);
+    }
+
+    [Fact]
+    public async Task ExpiredSession_BatchOfThree_RecoversOnceAndNeverUsesTheExpiredCredentials()
+    {
+        var bootstrapCalls = 0;
+        var ticketSessions = new List<string>();
+        var downloadSessions = new List<string>();
+        var handler = new RecordingHandler(request =>
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            if (path.EndsWith("/tickets", StringComparison.Ordinal))
+            {
+                ticketSessions.Add(request.Headers.TryGetValues("X-Zarz-Session", out var ticketSession) ? string.Join(",", ticketSession) : string.Empty);
+                return SessionJson("""{"ticket_id":"ticket-batch"}""");
+            }
+            if (path.EndsWith("/bootstrap", StringComparison.Ordinal))
+            {
+                bootstrapCalls++;
+                return SessionJson($$"""{"session_id":"session-reissued","session_secret":"secret-reissued","expires_at":"{{ExpiryIn(TimeSpan.FromHours(5))}}"}""");
+            }
+            downloadSessions.Add(request.Headers.TryGetValues("X-Zarz-Session", out var downloadSession) ? string.Join(",", downloadSession) : string.Empty);
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""{}""") };
+        });
+        var client = ClientFor("deezer", handler);
+        Seed("deezer", new ZarzSignedSession
+        {
+            InstallId = "install-fixture", SessionId = SessionId, SessionSecret = Secret,
+            ExpiresAt = DateTimeOffset.UtcNow.AddMinutes(-1)
+        });
+
+        for (var item = 0; item < 3; item++)
+        {
+            using var response = await ZarzSignedSessionContract.SendTicketedDownloadAsync(
+                token => client.RequestTicketAsync("https://www.deezer.com/track/12345", token),
+                (ticket, token) => client.SendSignedRequestAsync(
+                    HttpMethod.Post, "/dl/dzr", Encoding.UTF8.GetBytes("""{"id":"12345"}"""),
+                    new Dictionary<string, string> { ["X-Zarz-Ticket"] = ticket }, token),
+                CancellationToken.None);
+            Assert.True(response.IsSuccessStatusCode);
+        }
+
+        Assert.Equal(1, bootstrapCalls);
+        Assert.Equal(3, ticketSessions.Count);
+        Assert.All(ticketSessions, session => Assert.Equal("session-reissued", session));
+        Assert.Equal(3, downloadSessions.Count);
+        Assert.All(downloadSessions, session => Assert.Equal("session-reissued", session));
+    }
+
+    [Fact]
+    public async Task VerificationBlockedGeneration_ReBootstrapsOnAutomaticDispatchAfterReopen()
+    {
+        Seed("deezer", new ZarzSignedSession
+        {
+            InstallId = "install-fixture", SessionId = SessionId, SessionSecret = Secret,
+            ExpiresAt = DateTimeOffset.UtcNow.AddHours(2),
+            Generation = 3,
+            BlockedGeneration = 3,
+            BlockedReason = ZarzSignedSessionContract.BlockedReasonVerification
+        });
+        var bootstrapCalls = 0;
+        var handler = new RecordingHandler(request =>
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            if (path.EndsWith("/bootstrap", StringComparison.Ordinal))
+            {
+                bootstrapCalls++;
+                return SessionJson($$"""{"session_id":"session-reissued","session_secret":"secret-reissued","expires_at":"{{ExpiryIn(TimeSpan.FromHours(5))}}"}""");
+            }
+            if (path.EndsWith("/tickets", StringComparison.Ordinal))
+            {
+                return SessionJson("""{"ticket_id":"ticket-after-bootstrap"}""");
+            }
+            return SessionJson("""{"error":"unexpected request"}""");
+        });
+        var client = ClientFor("deezer", handler);
+
+        var ticket = await client.RequestTicketAsync("https://www.deezer.com/track/12345", CancellationToken.None);
+
+        Assert.Equal("ticket-after-bootstrap", ticket);
+        Assert.Equal(1, bootstrapCalls);
+        var stored = ReadSession("deezer");
+        Assert.NotNull(stored);
+        Assert.Equal("session-reissued", stored!.SessionId);
+        Assert.Null(stored.BlockedGeneration);
+        Assert.Null(stored.BlockedReason);
+
+        // Reopening with a fresh coordinator reuses the re-bootstrapped session without
+        // another bootstrap.
+        var reopened = ClientFor("deezer", handler);
+        Assert.True(await reopened.HasUsableSessionAsync(CancellationToken.None));
+        Assert.Equal("ticket-after-bootstrap",
+            await reopened.RequestTicketAsync("https://www.deezer.com/track/12345", CancellationToken.None));
+        Assert.Equal(1, bootstrapCalls);
+    }
+
+    [Fact]
+    public async Task NoncanonicalAuthError_DoesNotInvalidateTheUsableSession()
+    {
+        var handler = new RecordingHandler(_ => new HttpResponseMessage(HttpStatusCode.Unauthorized)
+        {
+            Content = new StringContent("""{"error":"nope"}""")
+        });
+        var client = ClientFor("deezer", handler);
+        Seed("deezer", new ZarzSignedSession
+        {
+            InstallId = "install-fixture", SessionId = SessionId, SessionSecret = Secret,
+            ExpiresAt = DateTimeOffset.UtcNow.AddHours(2)
+        });
+
+        using var response = await client.SendSignedRequestAsync(
+            HttpMethod.Post, "/dl/dzr", Encoding.UTF8.GetBytes("{}"), null, CancellationToken.None);
+
+        Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
+        Assert.Single(handler.Requests);
+        var stored = ReadSession("deezer");
+        Assert.NotNull(stored);
+        Assert.True(stored!.HasCredentials && stored.IsUsableAt(DateTimeOffset.UtcNow));
+        Assert.Null(stored.BlockedGeneration);
+    }
+
+    [Fact]
+    public async Task VerifyAllFinalRelease_DoesNotRepeatGatewayOperationAndRequiresConfirmation()
+    {
+        // The aggregate final release (after each provider was verified one click at a
+        // time) must not repeat a gateway operation for the slug, and must only report
+        // authenticated for a provider whose saved session carries a gateway confirmation.
+        var coordinator = new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance);
+        await using var services = new ServiceCollection()
+            .AddSingleton(coordinator)
+            .BuildServiceProvider();
+        var beginCalls = 0;
+        Task<string?> Begin(CancellationToken _, string? __)
+        {
+            beginCalls++;
+            return Task.FromResult<string?>("https://should-not-be-called.example.test");
+        }
+
+        Seed("qobuz", new ZarzSignedSession
+        {
+            InstallId = "install-fixture", SessionId = SessionId, SessionSecret = Secret,
+            ExpiresAt = DateTimeOffset.UtcNow.AddHours(2),
+            GatewayConfirmedAtUtc = DateTimeOffset.UtcNow.AddMinutes(-1)
+        });
+        var confirmed = await PublicApiVerificationStart.StartAsync(
+            "qobuz", Begin, services, "https://app.example.test",
+            CancellationToken.None, deferRetry: false, verifiedProviders: "qobuz");
+        var confirmedJson = JsonDocument.Parse(JsonSerializer.Serialize(
+            Assert.IsType<OkObjectResult>(confirmed).Value,
+            new JsonSerializerOptions(JsonSerializerDefaults.Web)));
+        Assert.True(confirmedJson.RootElement.GetProperty("authenticated").GetBoolean());
+        Assert.Equal(0, beginCalls);
+
+        Seed("tidal", new ZarzSignedSession
+        {
+            InstallId = "install-fixture", SessionId = SessionId, SessionSecret = Secret,
+            ExpiresAt = DateTimeOffset.UtcNow.AddHours(2)
+        });
+        var unconfirmed = await PublicApiVerificationStart.StartAsync(
+            "tidal", Begin, services, "https://app.example.test",
+            CancellationToken.None, deferRetry: false, verifiedProviders: "tidal");
+        var unconfirmedJson = JsonDocument.Parse(JsonSerializer.Serialize(
+            Assert.IsType<OkObjectResult>(unconfirmed).Value,
+            new JsonSerializerOptions(JsonSerializerDefaults.Web)));
+        Assert.False(unconfirmedJson.RootElement.GetProperty("authenticated").GetBoolean());
+        Assert.Equal(0, beginCalls);
+    }
+
+    [Fact]
+    public async Task RefreshSessionIfDue_VerificationBlockedGeneration_RecoversThroughBootstrap()
+    {
+        // Restored recovery: a verification-blocked generation is not sticky for the
+        // keep-alive; it re-bootstraps fresh credentials like any other blocked generation.
+        Seed("deezer", new ZarzSignedSession
+        {
+            InstallId = "install-fixture", SessionId = SessionId, SessionSecret = Secret,
+            ExpiresAt = DateTimeOffset.UtcNow.AddHours(-1),
+            Generation = 3,
+            BlockedGeneration = 3,
+            BlockedReason = ZarzSignedSessionContract.BlockedReasonVerification
+        });
+        var handler = new RecordingHandler(request =>
+            request.RequestUri!.AbsolutePath.EndsWith("/bootstrap", StringComparison.Ordinal)
+                ? SessionJson($$"""{"session_id":"session-reissued","session_secret":"secret-reissued","expires_at":"{{ExpiryIn(TimeSpan.FromHours(5))}}"}""")
+                : SessionJson("""{"error":"unexpected request"}"""));
+        var client = ClientFor("deezer", handler);
+
+        var usable = await client.RefreshSessionIfDueAsync(CancellationToken.None);
+
+        Assert.True(usable);
+        Assert.Single(handler.Requests);
+        var stored = ReadSession("deezer");
+        Assert.NotNull(stored);
+        Assert.Equal("session-reissued", stored!.SessionId);
+        Assert.Null(stored.BlockedGeneration);
+        Assert.Null(stored.BlockedReason);
+    }
+
+    [Fact]
+    public async Task RefreshSessionIfDue_RequestAuthBlock_RecoversThroughBootstrap()
+    {
+        // A request-authentication rejection is repaired by fresh credentials, not by user
+        // interaction: the keep-alive re-bootstraps and clears the block.
+        Seed("deezer", new ZarzSignedSession
+        {
+            InstallId = "install-fixture", SessionId = SessionId, SessionSecret = Secret,
+            ExpiresAt = DateTimeOffset.UtcNow.AddHours(-1),
+            Generation = 3,
+            BlockedGeneration = 3,
+            BlockedReason = ZarzSignedSessionContract.BlockedReasonRequestAuth
+        });
+        var handler = new RecordingHandler(request =>
+            request.RequestUri!.AbsolutePath.EndsWith("/bootstrap", StringComparison.Ordinal)
+                ? SessionJson($$"""{"session_id":"session-reissued","session_secret":"secret-reissued","expires_at":"{{ExpiryIn(TimeSpan.FromHours(5))}}"}""")
+                : SessionJson("""{"error":"unexpected request"}"""));
+        var client = ClientFor("deezer", handler);
+
+        var usable = await client.RefreshSessionIfDueAsync(CancellationToken.None);
+
+        Assert.True(usable);
+        var stored = ReadSession("deezer");
+        Assert.NotNull(stored);
+        Assert.Equal("session-reissued", stored!.SessionId);
+        Assert.Null(stored.BlockedGeneration);
+        Assert.Null(stored.BlockedReason);
     }
 
     private static async Task<HttpResponseMessage> InvokeTicketLoopAsync(

@@ -139,10 +139,6 @@ public sealed class DeezerPublicDownloadService : IDeezerPublicDownloadService
                 if (await _publicProviderRegistry.IsCoolingDownAsync(provider.Id, cancellationToken))
                 {
                     var cooldown = new InvalidOperationException("Deezer public download provider is cooling down until its advertised retry time.");
-                    // Same fallback as Amazon/Qobuz: a registry that reports cooling down
-                    // but carries no future deadline (snapshot/re-read race) still defers
-                    // to the bounded transient cooldown instead of losing the deferral
-                    // marker and consuming queue retry budget for a local-only stop.
                     var now = DateTimeOffset.UtcNow;
                     DateTimeOffset? retryAt = provider.CooldownUntil is { } candidateUntil && candidateUntil > now
                         ? candidateUntil
@@ -155,9 +151,10 @@ public sealed class DeezerPublicDownloadService : IDeezerPublicDownloadService
                             ? currentUntil
                             : null;
                     }
-                    FallbackFailureClassifier.AttachProviderDeferral(
-                        cooldown,
-                        retryAt ?? now.Add(ZarzSignedSessionContract.TransientProviderCooldown));
+                    if (retryAt is { } until)
+                    {
+                        FallbackFailureClassifier.AttachProviderDeferral(cooldown, until);
+                    }
                     lastFailure ??= cooldown;
                     continue;
                 }

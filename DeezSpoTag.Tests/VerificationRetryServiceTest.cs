@@ -744,6 +744,107 @@ public sealed class VerificationRetryServiceTest : IDisposable
             reader.IsDBNull(3) ? null : reader.GetString(3));
     }
 
+    private static string DatedVerificationPayload(string engine, DateTimeOffset blockedAt, int generation = 1)
+        => JsonSerializer.Serialize(new
+        {
+            FallbackPlan = new[]
+            {
+                new { StepId = "step-0", Engine = engine, Quality = "LOSSLESS", RequiredInputs = Array.Empty<string>(), ResolutionStrategy = "isrc" }
+            },
+            FallbackHistory = new[]
+            {
+                new
+                {
+                    StepId = "step-0",
+                    Status = "failed",
+                    ErrorClass = FallbackFailureClassifier.ProviderVerificationRequired,
+                    Detail = "verification required",
+                    Generation = generation,
+                    FailureStage = FallbackFailureClassifier.AcquisitionStage,
+                    RecordedAtUtc = blockedAt.ToString("O")
+                }
+            },
+            RetryGeneration = generation
+        });
+
+    private async Task SetRowTimesAsync(string uuid, DateTimeOffset createdAt, DateTimeOffset updatedAt, string dbName = "verify.db")
+    {
+        await using var db = new SqliteConnection($"Data Source={Path.Join(_tempRoot, dbName)}");
+        await db.OpenAsync();
+        await using var command = db.CreateCommand();
+        command.CommandText = "UPDATE download_task SET created_at = $created, last_queued_at_utc = $created, updated_at = $updated WHERE queue_uuid = $uuid";
+        command.Parameters.AddWithValue("$created", createdAt.ToString("O"));
+        command.Parameters.AddWithValue("$updated", updatedAt.ToString("O"));
+        command.Parameters.AddWithValue("$uuid", uuid);
+        await command.ExecuteNonQueryAsync();
+    }
+
+    [Fact]
+    public async Task VerificationRelease_IgnoresDatedEvidenceAndConsumesEachEpochOnce()
+    {
+        using var scope = new TestConfigRootScope(Path.Join(_tempRoot, "dated-block"));
+        var settings = new DeezSpoTagSettingsService(NullLogger<DeezSpoTagSettingsService>.Instance);
+        var current = settings.LoadSettings();
+        current.VerificationRetryInitialSweepCompleted = true;
+        settings.SaveSettings(current);
+        var repository = CreateRepository("verify.db");
+        var blockedAt = DateTimeOffset.UtcNow.AddMinutes(-10);
+        await SeedVerificationRowAsync(repository, "dated-block", DatedVerificationPayload("qobuz", blockedAt),
+            status: "failed", count: 0);
+        await SetRowTimesAsync("dated-block", blockedAt.AddHours(-1), blockedAt);
+        var store = new PublicApiSessionVerificationStore(settings);
+        var service = new VerificationRetryService(repository, store, settings,
+            new NullActivityLogWriter(), NullLogger<VerificationRetryService>.Instance);
+
+        // The restored release path does not compare the attempt's dated evidence with the
+        // verification epoch: a recorded epoch for the row's provider releases it once.
+        store.RecordVerified("qobuz", blockedAt.AddMinutes(-1));
+        Assert.Equal(1, await service.RecoverPendingAsync(GuardedRelease(repository, 3)));
+        Assert.Equal("queued", (await repository.GetByUuidAsync("dated-block"))!.Status);
+        Assert.Equal(0, await service.RecoverPendingAsync(GuardedRelease(repository, 3)));
+
+        // A re-blocked row waits for a fresh verification epoch; reopening does not replay
+        // the consumed epoch.
+        var epoch = store.GetLastVerifiedAtUtc("qobuz")!.Value;
+        var blockedAgainAt = epoch.AddSeconds(1);
+        await repository.UpdatePayloadAsync("dated-block", DatedVerificationPayload("qobuz", blockedAgainAt));
+        await repository.UpdateStatusAsync("dated-block", "failed", "blocked again", cancellationToken: CancellationToken.None);
+        var reopenedRepository = CreateRepository("verify.db");
+        var reopened = new VerificationRetryService(reopenedRepository, store, settings,
+            new NullActivityLogWriter(), NullLogger<VerificationRetryService>.Instance);
+        Assert.Equal(0, await reopened.RecoverPendingAsync(GuardedRelease(reopenedRepository, 3)));
+        Assert.Equal("failed", (await reopenedRepository.GetByUuidAsync("dated-block"))!.Status);
+
+        Assert.Equal(1, await reopened.OnSessionVerifiedAsync("qobuz", GuardedRelease(reopenedRepository, 3)));
+        Assert.Equal("queued", (await reopenedRepository.GetByUuidAsync("dated-block"))!.Status);
+    }
+
+    [Fact]
+    public async Task VerificationCompletedBeforeFailedRowWrite_StillReleasesOnceTheWriteLands()
+    {
+        using var scope = new TestConfigRootScope(Path.Join(_tempRoot, "dated-race"));
+        var settings = new DeezSpoTagSettingsService(NullLogger<DeezSpoTagSettingsService>.Instance);
+        var current = settings.LoadSettings();
+        current.VerificationRetryInitialSweepCompleted = true;
+        settings.SaveSettings(current);
+        var repository = CreateRepository("verify.db");
+        var blockedAt = DateTimeOffset.UtcNow.AddMinutes(-10);
+        await SeedVerificationRowAsync(repository, "dated-race", DatedVerificationPayload("qobuz", blockedAt),
+            status: "running", count: 0);
+        await SetRowTimesAsync("dated-race", blockedAt.AddHours(-1), blockedAt);
+        var store = new PublicApiSessionVerificationStore(settings);
+        var service = new VerificationRetryService(repository, store, settings,
+            new NullActivityLogWriter(), NullLogger<VerificationRetryService>.Instance);
+
+        // Verification completes after the rejection but before the failed-row write lands.
+        store.RecordVerified("qobuz", blockedAt.AddMinutes(1));
+        await repository.UpdateStatusAsync("dated-race", "failed", "verification required", cancellationToken: CancellationToken.None);
+
+        Assert.Equal(1, await service.RecoverPendingAsync(GuardedRelease(repository, 3)));
+        Assert.Equal("queued", (await repository.GetByUuidAsync("dated-race"))!.Status);
+        Assert.Equal(0, await service.RecoverPendingAsync(GuardedRelease(repository, 3)));
+    }
+
     [Fact]
     public async Task OnSessionVerified_ReleasesFailedRowOnceAndConsumesEpoch()
     {

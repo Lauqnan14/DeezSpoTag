@@ -249,14 +249,15 @@ public sealed class AmazonDownloadService : IAmazonDownloadService
         var cooldownUntil = provider.CooldownUntil is { } candidateUntil && candidateUntil > DateTimeOffset.UtcNow
             ? candidateUntil
             : (DateTimeOffset?)null;
-        if (cooldownUntil is null
-            && await _publicProviderRegistry.IsCoolingDownAsync(providerId, state.CancellationToken).ConfigureAwait(false))
+        var isCoolingDown = cooldownUntil is not null
+            || await _publicProviderRegistry.IsCoolingDownAsync(providerId, state.CancellationToken).ConfigureAwait(false);
+        if (cooldownUntil is null && isCoolingDown)
         {
             var current = (await _publicProviderRegistry.GetProvidersAsync(state.CancellationToken).ConfigureAwait(false))
                 .FirstOrDefault(candidate => string.Equals(candidate.Id, providerId, StringComparison.OrdinalIgnoreCase));
             cooldownUntil = current?.CooldownUntil is { } currentUntil && currentUntil > DateTimeOffset.UtcNow
                 ? currentUntil
-                : DateTimeOffset.UtcNow.Add(ZarzSignedSessionContract.TransientProviderCooldown);
+                : null;
         }
 
         if (cooldownUntil is { } until)
@@ -265,6 +266,14 @@ public sealed class AmazonDownloadService : IAmazonDownloadService
                 "Amazon provider is cooling down until its advertised retry time.");
             FallbackFailureClassifier.AttachProviderDeferral(failure, until);
             return new AmazonProviderDownloadResult(false, string.Empty, failure, state.Asin);
+        }
+
+        if (isCoolingDown)
+        {
+            return new AmazonProviderDownloadResult(
+                false, string.Empty,
+                new InvalidOperationException("Amazon provider is cooling down until its advertised retry time."),
+                state.Asin);
         }
 
         try
@@ -409,14 +418,11 @@ public sealed class AmazonDownloadService : IAmazonDownloadService
         var media = DeserializeZarzMedia(body);
         if (string.IsNullOrWhiteSpace(media?.Audio?.Url))
         {
-            var failure = new InvalidOperationException("Amazon download URL not available.");
-            FallbackFailureClassifier.AttachProviderRetryAfterUtc(
-                failure, DateTimeOffset.UtcNow.Add(ZarzSignedSessionContract.TransientProviderCooldown));
             await _publicProviderRegistry.RecordFailureAsync(
-                    providerId, EmptyResponseFailureCategory, stopwatch.ElapsedMilliseconds,
-                    DateTimeOffset.UtcNow.Add(ZarzSignedSessionContract.TransientProviderCooldown), state.CancellationToken)
+                    providerId, EmptyResponseFailureCategory, stopwatch.ElapsedMilliseconds, state.CancellationToken)
                 .ConfigureAwait(false);
-            return new AmazonProviderDownloadResult(false, string.Empty, failure, state.Asin);
+            return new AmazonProviderDownloadResult(
+                false, string.Empty, new InvalidOperationException("Amazon download URL not available."), state.Asin);
         }
 
         await _publicProviderRegistry.RecordSuccessAsync(providerId, stopwatch.ElapsedMilliseconds, state.CancellationToken)
@@ -473,6 +479,13 @@ public sealed class AmazonDownloadService : IAmazonDownloadService
             var decision = ZarzSignedSessionContract.ClassifyProviderFailure(failure, DateTimeOffset.UtcNow);
             retryAtUtc = decision.RetryAtUtc;
             FallbackFailureClassifier.AttachProviderRetryAfterUtc(failure, retryAtUtc);
+            if (decision.HealthCategory is null)
+            {
+                // Recording/authentication evidence (e.g. a bare 404 for a saved ASIN or
+                // REQUEST_AUTH_INVALID) must not mutate provider health or create a
+                // cooldown, matching the Qobuz/Deezer health helpers.
+                return;
+            }
         }
 
         await _publicProviderRegistry.RecordFailureAsync(

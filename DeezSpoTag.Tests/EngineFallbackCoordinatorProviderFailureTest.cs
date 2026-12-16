@@ -475,6 +475,69 @@ public sealed class EngineFallbackCoordinatorProviderFailureTest : IDisposable
     }
 
     [Fact]
+    public async Task FinalStatus_VerificationBlocked_UsesOrdinaryBoundedRetry()
+    {
+        // The restored queue handoff treats a verification-blocked generation like any other
+        // provider failure: one bounded retry is consumed and the row returns to queued.
+        var settings = _settings.LoadSettings(); settings.MaxRetries = 3; _settings.SaveSettings(settings);
+        var payload = BuildPayload();
+        await EnqueueAsync(payload);
+        using var services = new ServiceCollection().BuildServiceProvider();
+        var listener = new DeezSpoTagListener();
+        var retry = new DownloadRetryScheduler(_repository, _settings, new NullActivityLogWriter(), listener,
+            NullLogger<DownloadRetryScheduler>.Instance, new DownloadCancellationRegistry());
+        var context = new EngineAudioPostDownloadHelper.FailureHandlingContext<QobuzQueueItem>(
+            _repository, new NullActivityLogWriter(), listener, retry, services,
+            (_, _, _, _) => Task.FromResult(false), p => p.ToQueuePayload(), "qobuz", NullLogger.Instance);
+
+        await EngineAudioPostDownloadHelper.HandleFailureAsync(
+            new InvalidOperationException("Qobuz public download verification is required."), payload.Id, payload,
+            context, CancellationToken.None);
+
+        var failed = (await _repository.GetByUuidAsync(payload.Id))!;
+        Assert.Equal("queued", failed.Status);
+        Assert.Equal(1, failed.RetryAttemptCount);
+        Assert.Null(failed.RetryNextAtUtc);
+        // The typed evidence lives on the in-memory payload the failure recorder mutated;
+        // the durable release path re-derives it from the persisted attempt history.
+        Assert.Contains(payload.FallbackHistory, attempt =>
+            attempt.ErrorClass == FallbackFailureClassifier.ProviderVerificationRequired);
+    }
+
+    [Fact]
+    public async Task FinalStatus_MixedVerificationBlockAndRealFailure_KeepsTheBoundedRetry()
+    {
+        // One blocked provider beside one real failure is a real failed attempt: the mixed
+        // generation keeps the normal bounded retry, exactly like the deferral rule.
+        var settings = _settings.LoadSettings(); settings.MaxRetries = 3; _settings.SaveSettings(settings);
+        var payload = BuildPayload();
+        payload.FallbackHistory =
+        [
+            new("step-0", "failed", "provider_verification_required", "qobuz verification required", Generation: 1),
+            new("step-1", "failed", "provider_transient", "amazon dropped the stream", Generation: 1)
+        ];
+        payload.RetryGeneration = 1;
+        await EnqueueAsync(payload);
+        using var services = new ServiceCollection().BuildServiceProvider();
+        var listener = new DeezSpoTagListener();
+        var retry = new DownloadRetryScheduler(_repository, _settings, new NullActivityLogWriter(), listener,
+            NullLogger<DownloadRetryScheduler>.Instance, new DownloadCancellationRegistry());
+        var context = new EngineAudioPostDownloadHelper.FailureHandlingContext<QobuzQueueItem>(
+            _repository, new NullActivityLogWriter(), listener, retry, services,
+            (_, _, _, _) => Task.FromResult(false), p => p.ToQueuePayload(), "qobuz", NullLogger.Instance);
+
+        await EngineAudioPostDownloadHelper.HandleFailureAsync(
+            new AggregateException(
+                new InvalidOperationException("Qobuz public download verification is required."),
+                new HttpRequestException("Amazon Music request failed with HTTP 503: transient")),
+            payload.Id, payload, context, CancellationToken.None);
+
+        var requeued = (await _repository.GetByUuidAsync(payload.Id))!;
+        Assert.Equal("queued", requeued.Status);
+        Assert.True(await retry.HasPendingRetriesAsync());
+    }
+
+    [Fact]
     public void ExhaustionMessage_UnresolvedSearchIsNotDescribedAsHavingNoCopy()
     {
         // "unresolved" is a failed peer search, not a confirmed catalogue absence; the

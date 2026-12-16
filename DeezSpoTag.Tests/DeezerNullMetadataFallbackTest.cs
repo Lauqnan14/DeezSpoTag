@@ -66,6 +66,10 @@ public sealed class DeezerNullMetadataFallbackTest
         var (item, payload) = await harness.ReadItemAsync();
         Assert.Equal(reason, item.Error);
         Assert.Equal(FallbackFailureClassifier.ProviderVerificationRequired, Assert.Single(payload.FallbackHistory).ErrorClass);
+        // The restored queue handoff uses the ordinary bounded retry: the row returns to
+        // queued with one attempt consumed and its typed evidence preserved.
+        Assert.Equal("queued", item.Status);
+        Assert.Equal(1, item.RetryAttemptCount);
     }
 
     [Fact]
@@ -87,7 +91,7 @@ public sealed class DeezerNullMetadataFallbackTest
         Assert.Equal(1, harness.Public.ResolveCalls);
         Assert.Equal(0, harness.Public.AcquireCalls);
         var (item, payload) = await harness.ReadItemAsync();
-        Assert.Equal("retry_waiting", item.Status);
+        Assert.Equal("queued", item.Status);
         Assert.True(item.RetryNextAtUtc >= retryAt.AddMilliseconds(-1));
         var attempt = Assert.Single(payload.FallbackHistory);
         Assert.Equal("step-0", attempt.StepId);
@@ -113,7 +117,7 @@ public sealed class DeezerNullMetadataFallbackTest
         Assert.Equal(1, harness.Public.ResolveCalls);
         Assert.Equal(0, harness.Public.AcquireCalls);
         var (item, payload) = await harness.ReadItemAsync();
-        Assert.Equal("retry_waiting", item.Status);
+        Assert.Equal("queued", item.Status);
         Assert.True(item.RetryNextAtUtc >= retryAt.AddMilliseconds(-1));
         // No authenticated request was dispatched (no saved ARL to attempt), so the
         // local cooldown stop is a no-cost deferral: budget untouched.
@@ -178,7 +182,7 @@ public sealed class DeezerNullMetadataFallbackTest
         await harness.ProcessAsync();
 
         var (item, payload) = await harness.ReadItemAsync();
-        Assert.Equal("retry_waiting", item.Status);
+        Assert.Equal("queued", item.Status);
         Assert.Equal("deezer", item.Engine);
         Assert.Equal(0, payload.AutoIndex);
         Assert.True(payload.AudioAcquired);

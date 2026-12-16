@@ -310,7 +310,7 @@ public sealed class TidalStereoQualitySeparationTest
             var preparedPayload = verificationPayload;
             await SeedQueueRowAsync(queue, "combined-paused", "paused", "{}");
             await SeedQueueRowAsync(queue, "combined-canceled", "canceled", "{}");
-            await SeedQueueRowAsync(queue, waitingId, "retry_waiting", verificationPayload);
+            await SeedQueueRowAsync(queue, waitingId, "failed", verificationPayload);
             await using (var db = new SqliteConnection($"Data Source={queueDb}"))
             {
                 await db.OpenAsync();

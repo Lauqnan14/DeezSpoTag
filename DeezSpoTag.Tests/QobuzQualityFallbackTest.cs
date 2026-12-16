@@ -96,8 +96,12 @@ public sealed class QobuzQualityFallbackTest
     }
 
     [Fact]
-    public void ContractLessUpstream404_IsTransientWithCooldown_NotTerminalAbsence()
+    public void ContractLessUpstream404_IsRecordingEvidenceWithoutHealthOrCooldown()
     {
+        // A bare upstream 404 (with or without an attached codeless contract) is recording
+        // evidence for this identity: no provider-health mutation and no synthetic cooldown.
+        // Fallback-level classification of the returned failure stays transient; that is a
+        // separate classifier and is asserted in AmazonAcquisitionRootCauseTest.
         var now = DateTimeOffset.Parse("2026-12-03T04:00:00Z");
         var failure = new HttpRequestException(
             "Amazon download API failed with HTTP 404: {\"error\":\"Upstream request failed\"}",
@@ -107,13 +111,22 @@ public sealed class QobuzQualityFallbackTest
 
         var decision = ZarzSignedSessionContract.ClassifyProviderFailure(failure, now);
 
-        Assert.Equal("transient", decision.FailureClass);
-        Assert.Equal("transient", decision.HealthCategory);
-        Assert.Equal(now.Add(ZarzSignedSessionContract.TransientProviderCooldown), decision.RetryAtUtc);
+        Assert.Equal("track_unavailable", decision.FailureClass);
+        Assert.Null(decision.HealthCategory);
+        Assert.Null(decision.RetryAtUtc);
+
+        var unattached = new HttpRequestException(
+            "Amazon download API failed with HTTP 404: {\"error\":\"Upstream request failed\"}",
+            null, HttpStatusCode.NotFound);
+        var unattachedDecision = ZarzSignedSessionContract.ClassifyProviderFailure(unattached, now);
+
+        Assert.Equal("track_unavailable", unattachedDecision.FailureClass);
+        Assert.Null(unattachedDecision.HealthCategory);
+        Assert.Null(unattachedDecision.RetryAtUtc);
     }
 
     [Fact]
-    public void TimeoutFailure_CarriesProviderCooldown()
+    public void TimeoutFailure_HasNoSyntheticProviderCooldown()
     {
         var now = DateTimeOffset.Parse("2026-12-03T04:00:00Z");
         var decision = ZarzSignedSessionContract.ClassifyProviderFailure(
@@ -121,7 +134,7 @@ public sealed class QobuzQualityFallbackTest
 
         Assert.Equal("timeout", decision.FailureClass);
         Assert.Equal("timeout", decision.HealthCategory);
-        Assert.Equal(now.Add(ZarzSignedSessionContract.TransientProviderCooldown), decision.RetryAtUtc);
+        Assert.Null(decision.RetryAtUtc);
     }
 
     [Fact]

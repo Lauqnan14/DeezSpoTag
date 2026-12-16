@@ -292,6 +292,9 @@ public sealed class ZarzSessionClient
         await EnsureScopeAsync(options, cancellationToken);
         var sessionRetried = false;
         var authRetried = false;
+        var stage = path == options.TicketPath
+            ? "ticket"
+            : path == options.RefreshPath ? "refresh" : "download";
         for (var providerRetry = 0; ; providerRetry++)
         {
             var session = await _sessions.EnsureSessionAsync(
@@ -299,6 +302,7 @@ public sealed class ZarzSessionClient
                 (current, token) => BootstrapSessionAsync(current, publicAppBaseUrl: null, token, options),
                 allowSessionRefresh ? (current, token) => RefreshSessionAsync(current, token, options) : null,
                 cancellationToken);
+            var credentialKey = CredentialKey(session);
             var uri = BuildUri(options, path);
             var timestamp = DateTimeOffset.UtcNow;
             var nonce = Convert.ToHexString(RandomNumberGenerator.GetBytes(12)).ToLowerInvariant();
@@ -345,7 +349,7 @@ public sealed class ZarzSessionClient
             }
 
             var disposition = await _sessions.ProcessResponseAsync(
-                options.Source, session, response.StatusCode, responseBody, cancellationToken);
+                options.Source, session, response.StatusCode, responseBody, cancellationToken, stage);
             if (allowSessionRetry
                 && !sessionRetried
                 && disposition is (ZarzResponseDisposition.SessionInvalid or ZarzResponseDisposition.RetryWithCurrentSession))
@@ -358,7 +362,7 @@ public sealed class ZarzSessionClient
             {
                 var latest = await _sessions.ReadSessionAsync(options.Source, cancellationToken);
                 if (latest?.IsUsableAt(DateTimeOffset.UtcNow) == true
-                    && !string.Equals(latest.SessionId, session.SessionId, StringComparison.Ordinal))
+                    && !string.Equals(CredentialKey(latest), credentialKey, StringComparison.Ordinal))
                 {
                     response.Dispose();
                     authRetried = true;
@@ -512,7 +516,6 @@ public sealed class ZarzSessionClient
         {
             return false;
         }
-
         try
         {
             var session = await _sessions.EnsureSessionAsync(
@@ -563,6 +566,15 @@ public sealed class ZarzSessionClient
             ExpiresAt = refreshedExpiry
         };
     }
+
+    /// <summary>
+    /// Identity of one issued credential generation (session id plus secret fingerprint). A
+    /// gateway rotation that keeps the session id but changes the secret is a different
+    /// generation for the request-auth retry comparison.
+    /// </summary>
+    private static string CredentialKey(ZarzSignedSession session)
+        => Convert.ToHexString(SHA256.HashData(
+            Encoding.UTF8.GetBytes($"{session.SessionId}\n{session.SessionSecret}"))).ToLowerInvariant();
 
     private static string Base64UrlNoPadding(byte[] value)
         => Convert.ToBase64String(value).TrimEnd('=').Replace('+', '-').Replace('/', '_');

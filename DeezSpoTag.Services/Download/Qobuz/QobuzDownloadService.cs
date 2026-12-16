@@ -547,8 +547,8 @@ public sealed class QobuzDownloadService : IQobuzDownloadService
     /// <summary>
     /// Builds the local-cooldown failure for a provider that was filtered out before any request.
     /// The candidate snapshot carries the persisted deadline; if it is missing or stale, the
-    /// authoritative registry record is re-read so the exception always carries the structured
-    /// deferral instant the queue scheduler waits for.
+    /// authoritative registry record is re-read. Only an actual persisted deadline becomes a
+    /// structured deferral; no deadline is synthesized here.
     /// </summary>
     private async Task<InvalidOperationException> CreateCooldownFailureAsync(
         ProviderCandidate provider,
@@ -569,9 +569,10 @@ public sealed class QobuzDownloadService : IQobuzDownloadService
             }
         }
 
-        FallbackFailureClassifier.AttachProviderDeferral(
-            failure,
-            cooldownUntil ?? DateTimeOffset.UtcNow.Add(ZarzSignedSessionContract.TransientProviderCooldown));
+        if (cooldownUntil is { } until)
+        {
+            FallbackFailureClassifier.AttachProviderDeferral(failure, until);
+        }
         return failure;
     }
 

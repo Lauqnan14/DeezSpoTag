@@ -7,6 +7,7 @@ using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using DeezSpoTag.Services.Download.Shared;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Xunit;
 
@@ -91,11 +92,11 @@ public sealed class ZarzSignedSessionCoordinatorTest : IDisposable
 
     [Theory]
     [MemberData(nameof(Providers))]
-    public async Task RequestAuthenticationInvalid_BlocksSessionSoStatusStopsClaimingVerified(string provider)
+    public async Task RequestAuthenticationInvalid_LeavesSavedSessionUntouched(string provider)
     {
-        // Regression: REQUEST_AUTH_INVALID used to return with the session untouched, so
-        // GetStatusAsync/PeekUsable kept reporting a verified, usable session while the
-        // gateway rejected every signed request. The generation must block instead.
+        // Published behaviour (v0.1.30.1-pre): REQUEST_AUTH_INVALID returns its disposition
+        // without mutating the saved generation — credentials, expiry and block state are
+        // exactly as seeded, and status/readiness keep reporting the session usable.
         Seed(provider, UsableSession(_clock.UtcNow.AddHours(2)));
         var coordinator = NewCoordinator();
         await coordinator.RegisterScopeAsync(Options(provider), CancellationToken.None);
@@ -109,12 +110,151 @@ public sealed class ZarzSignedSessionCoordinatorTest : IDisposable
 
         Assert.Equal(ZarzResponseDisposition.RequestAuthenticationInvalid, disposition);
         var persisted = ReadSession(provider)!;
-        Assert.True(persisted.IsBlocked);
-        Assert.False(persisted.IsUsableAt(_clock.UtcNow));
-        Assert.False(await coordinator.PeekUsableSessionAsync(provider, CancellationToken.None));
+        Assert.Equal(requestSession.SessionId, persisted.SessionId);
+        Assert.Equal(requestSession.SessionSecret, persisted.SessionSecret);
+        Assert.Equal(requestSession.ExpiresAt, persisted.ExpiresAt);
+        Assert.False(persisted.IsBlocked);
+        Assert.Null(persisted.BlockedGeneration);
+        Assert.Null(persisted.BlockedReason);
+        Assert.True(await coordinator.PeekUsableSessionAsync(provider, CancellationToken.None));
         var status = await coordinator.GetStatusAsync(provider, CancellationToken.None);
-        Assert.False(status.Authenticated);
-        Assert.Equal("verification_required", status.Status);
+        Assert.True(status.Authenticated);
+        Assert.Equal("verified", status.Status);
+    }
+
+    [Theory]
+    [MemberData(nameof(Providers))]
+    public async Task CanonicalRejections_PersistWhyTheGenerationIsBlocked(string provider)
+    {
+        Seed(provider, UsableSession(_clock.UtcNow.AddHours(2)));
+        var coordinator = NewCoordinator();
+        await coordinator.RegisterScopeAsync(Options(provider), CancellationToken.None);
+        var requestSession = ReadSession(provider)!;
+
+        var disposition = await coordinator.ProcessResponseAsync(
+            provider, requestSession, HttpStatusCode.PreconditionRequired,
+            """{"origin":"gateway","code":"VERIFY_REQUIRED","action":"verify"}""",
+            CancellationToken.None);
+
+        Assert.Equal(ZarzResponseDisposition.VerificationRequired, disposition);
+        var blocked = ReadSession(provider)!;
+        Assert.True(blocked.IsBlocked);
+        Assert.Equal(ZarzSignedSessionContract.BlockedReasonVerification, blocked.BlockedReason);
+
+        // A late request-auth rejection must not weaken or replace the verification block:
+        // the published path returns before any session mutation.
+        disposition = await coordinator.ProcessResponseAsync(
+            provider, ReadSession(provider)!, HttpStatusCode.Forbidden,
+            """{"origin":"gateway","code":"REQUEST_AUTH_INVALID","action":""}""",
+            CancellationToken.None, "download");
+
+        Assert.Equal(ZarzResponseDisposition.RequestAuthenticationInvalid, disposition);
+        var blockedAgain = ReadSession(provider)!;
+        Assert.True(blockedAgain.IsBlocked);
+        Assert.Equal(ZarzSignedSessionContract.BlockedReasonVerification, blockedAgain.BlockedReason);
+
+        // On an unblocked generation a request-auth rejection likewise leaves the saved
+        // credentials and block state untouched.
+        Seed(provider, UsableSession(_clock.UtcNow.AddHours(2)));
+        var unblockedId = ReadSession(provider)!.SessionId;
+        disposition = await coordinator.ProcessResponseAsync(
+            provider, ReadSession(provider)!, HttpStatusCode.Forbidden,
+            """{"origin":"gateway","code":"REQUEST_AUTH_INVALID","action":""}""",
+            CancellationToken.None, "download");
+
+        Assert.Equal(ZarzResponseDisposition.RequestAuthenticationInvalid, disposition);
+        var untouched = ReadSession(provider)!;
+        Assert.True(untouched.HasCredentials);
+        Assert.Equal(unblockedId, untouched.SessionId);
+        Assert.False(untouched.IsBlocked);
+        Assert.Null(untouched.BlockedGeneration);
+        Assert.Null(untouched.BlockedReason);
+    }
+
+    [Theory]
+    [MemberData(nameof(Providers))]
+    public async Task LateSessionInvalid_ClearsBlockedGeneration(string provider)
+    {
+        var blocked = UsableSession(_clock.UtcNow.AddHours(-1));
+        blocked.Generation = 4;
+        blocked.BlockedGeneration = 4;
+        blocked.BlockedReason = ZarzSignedSessionContract.BlockedReasonVerification;
+        Seed(provider, blocked);
+        var coordinator = NewCoordinator();
+        await coordinator.RegisterScopeAsync(Options(provider), CancellationToken.None);
+
+        var disposition = await coordinator.ProcessResponseAsync(
+            provider, ReadSession(provider)!, HttpStatusCode.Unauthorized,
+            """{"origin":"gateway","code":"SESSION_INVALID","action":"bootstrap_session"}""",
+            CancellationToken.None, "ticket");
+
+        Assert.Equal(ZarzResponseDisposition.SessionInvalid, disposition);
+        var persisted = ReadSession(provider)!;
+        Assert.False(persisted.HasCredentials);
+        Assert.Null(persisted.BlockedGeneration);
+        Assert.Null(persisted.BlockedReason);
+
+        // A recoverable (request-auth) block is likewise cleared by a definitive invalidation,
+        // so automatic bootstrap can recover it without user interaction.
+        var recoverable = UsableSession(_clock.UtcNow.AddHours(-1));
+        recoverable.Generation = 5;
+        recoverable.BlockedGeneration = 5;
+        recoverable.BlockedReason = ZarzSignedSessionContract.BlockedReasonRequestAuth;
+        Seed(provider, recoverable);
+
+        disposition = await coordinator.ProcessResponseAsync(
+            provider, ReadSession(provider)!, HttpStatusCode.Unauthorized,
+            """{"origin":"gateway","code":"SESSION_INVALID","action":"bootstrap_session"}""",
+            CancellationToken.None, "ticket");
+
+        Assert.Equal(ZarzResponseDisposition.SessionInvalid, disposition);
+        var cleared = ReadSession(provider)!;
+        Assert.False(cleared.HasCredentials);
+        Assert.Null(cleared.BlockedGeneration);
+        Assert.Null(cleared.BlockedReason);
+    }
+
+    [Fact]
+    public async Task RejectionLog_IsSanitizedAndNamesStageStatusAndContract()
+    {
+        // The invalidation record is the diagnostic of record for "why did my session stop
+        // being verified": it names provider, stage, status and structured code without ever
+        // carrying a secret, ticket or response body.
+        Seed("amazon", UsableSession(_clock.UtcNow.AddHours(2)));
+        var logger = new CapturingLogger();
+        var coordinator = new ZarzSignedSessionCoordinator(logger, _clock);
+        await coordinator.RegisterScopeAsync(Options("amazon"), CancellationToken.None);
+
+        await coordinator.ProcessResponseAsync(
+            "amazon", ReadSession("amazon")!, HttpStatusCode.Unauthorized,
+            """{"origin":"gateway","code":"SESSION_INVALID","action":"bootstrap_session","detail":"leak-me"}""",
+            CancellationToken.None, "ticket");
+
+        var entry = Assert.Single(logger.Messages);
+        Assert.Contains("amazon", entry, StringComparison.Ordinal);
+        Assert.Contains("ticket", entry, StringComparison.Ordinal);
+        Assert.Contains("401", entry, StringComparison.Ordinal);
+        Assert.Contains("SESSION_INVALID", entry, StringComparison.Ordinal);
+        Assert.Contains("bootstrap_session", entry, StringComparison.Ordinal);
+        Assert.DoesNotContain("secret-fixture", entry, StringComparison.Ordinal);
+        Assert.DoesNotContain("leak-me", entry, StringComparison.Ordinal);
+    }
+
+    private sealed class CapturingLogger : ILogger<ZarzSignedSessionCoordinator>
+    {
+        public List<string> Messages { get; } = new();
+
+        IDisposable ILogger.BeginScope<TState>(TState state) => null!;
+
+        bool ILogger.IsEnabled(LogLevel logLevel) => true;
+
+        void ILogger.Log<TState>(
+            LogLevel logLevel,
+            EventId eventId,
+            TState state,
+            Exception? exception,
+            Func<TState, Exception?, string> formatter)
+            => Messages.Add(formatter(state, exception));
     }
 
     [Theory]

@@ -39,7 +39,7 @@ public sealed class AmazonAcquisitionRootCauseTest
         try
         {
             var audio = await CreateFlacFixtureAsync(root);
-            var (service, handler) = BuildService(root);
+            var (service, handler, registry) = BuildService(root);
 
             handler.FailDownload = false;
             var goodPath = await service.DownloadAsync(Request("HD_FLAC", Path.Join(root, "control")), false, null, null, CancellationToken.None);
@@ -91,7 +91,10 @@ public sealed class AmazonAcquisitionRootCauseTest
             Assert.Equal("flac", codecMethod.Invoke(null, ["ULTRA_HD_FLAC"]));
             Assert.Equal("flac", codecMethod.Invoke(null, ["HD_FLAC"]));
             Assert.Equal(FallbackFailureClassifier.ProviderTransient, FallbackFailureClassifier.Classify(failure));
-            Assert.NotNull(FallbackFailureClassifier.GetRetryAfterUtc(failure));
+            Assert.Null(FallbackFailureClassifier.GetRetryAfterUtc(failure));
+            // The bare 404 is recording evidence for this ASIN: no provider-health failure
+            // was recorded for either the control or the failing run.
+            Assert.Equal(0, registry.FailureCalls);
             Assert.False(FallbackFailureClassifier.IsConclusiveAbsenceClass(failure.StatusCode == HttpStatusCode.NotFound
                 ? FallbackFailureClassifier.ProviderTransient : null));
         }
@@ -109,7 +112,7 @@ public sealed class AmazonAcquisitionRootCauseTest
         try
         {
             await CreateFlacFixtureAsync(root);
-            var (service, handler) = BuildService(root);
+            var (service, handler, registry) = BuildService(root);
             handler.RecoverAfterFirst404 = true;
             var resolver = new CanonicalResolver();
             typeof(AmazonDownloadService).GetField("_catalogResolver", BindingFlags.Instance | BindingFlags.NonPublic)!
@@ -141,7 +144,7 @@ public sealed class AmazonAcquisitionRootCauseTest
         try
         {
             await CreateFlacFixtureAsync(root);
-            var (service, handler) = BuildService(root);
+            var (service, handler, registry) = BuildService(root);
             handler.RecoverAfterFirst404 = true;
             var resolver = new CanonicalResolver();
             typeof(AmazonDownloadService).GetField("_catalogResolver", BindingFlags.Instance | BindingFlags.NonPublic)!
@@ -154,6 +157,7 @@ public sealed class AmazonAcquisitionRootCauseTest
 
             Assert.Equal(HttpStatusCode.NotFound, failure.StatusCode);
             Assert.Equal(0, resolver.Calls);
+            Assert.Equal(0, registry.FailureCalls);
             var downloads = handler.Requests
                 .Where(request => request.Path.EndsWith("/amazeamazeamaze", StringComparison.Ordinal)).ToList();
             Assert.Single(downloads);
@@ -173,7 +177,7 @@ public sealed class AmazonAcquisitionRootCauseTest
         try
         {
             await CreateFlacFixtureAsync(root);
-            var (service, handler) = BuildService(root);
+            var (service, handler, registry) = BuildService(root);
             var request = Request("HD_FLAC", Path.Join(root, "saved-wins"));
             request.ServiceUrl = "https://music.amazon.com/tracks/B0ZZZZZZZZ";
 
@@ -199,7 +203,7 @@ public sealed class AmazonAcquisitionRootCauseTest
         Directory.CreateDirectory(root);
         try
         {
-            var (service, handler) = BuildService(root);
+            var (service, handler, registry) = BuildService(root);
             handler.MalformedDownloadBody = true;
             var failure = await Assert.ThrowsAnyAsync<Exception>(() =>
                 service.DownloadAsync(Request("HD_FLAC", root), false, null, null, CancellationToken.None));
@@ -225,7 +229,7 @@ public sealed class AmazonAcquisitionRootCauseTest
         try
         {
             var retryAt = DateTimeOffset.UtcNow.AddMinutes(4);
-            var (service, handler) = BuildService(root, new Registry { CooldownUntil = retryAt });
+            var (service, handler, registry) = BuildService(root, new Registry { CooldownUntil = retryAt });
 
             var failure = await Assert.ThrowsAsync<InvalidOperationException>(() =>
                 service.DownloadAsync(Request("HD_FLAC", root), false, null, null, CancellationToken.None));
@@ -271,7 +275,7 @@ public sealed class AmazonAcquisitionRootCauseTest
         OutputDir = Path.Join(root, "downloads"), FilenameFormat = "{artist} - {title}"
     };
 
-    private static (AmazonDownloadService Service, RecordingHandler Handler) BuildService(string root, Registry? registry = null)
+    private static (AmazonDownloadService Service, RecordingHandler Handler, Registry Registry) BuildService(string root, Registry? registry = null)
     {
         var sessions = new ZarzSignedSessionCoordinator(NullLogger<ZarzSignedSessionCoordinator>.Instance);
         sessions.RegisterScopeAsync(
@@ -285,11 +289,12 @@ public sealed class AmazonAcquisitionRootCauseTest
                 }, null)), CancellationToken.None).GetAwaiter().GetResult();
         var handler = new RecordingHandler(root);
         var client = new HttpClient(handler);
+        var effectiveRegistry = registry ?? new Registry();
         var service = new AmazonDownloadService(
-            NullLogger<AmazonDownloadService>.Instance, registry ?? new Registry(), sessions);
+            NullLogger<AmazonDownloadService>.Instance, effectiveRegistry, sessions);
         typeof(AmazonDownloadService).GetField("_client", BindingFlags.Instance | BindingFlags.NonPublic)!
             .SetValue(service, client);
-        return (service, handler);
+        return (service, handler, effectiveRegistry);
     }
 
     private static async Task<byte[]> CreateFlacFixtureAsync(string root)
@@ -411,6 +416,7 @@ public sealed class AmazonAcquisitionRootCauseTest
     private sealed class Registry : DeezSpoTag.Integrations.Amazon.IAmazonPublicProviderRegistry
     {
         public DateTimeOffset? CooldownUntil { get; init; }
+        public int FailureCalls;
 
         public Task<IReadOnlyList<DeezSpoTag.Integrations.Amazon.AmazonPublicProvider>> GetProvidersAsync(CancellationToken ct)
             => Task.FromResult<IReadOnlyList<DeezSpoTag.Integrations.Amazon.AmazonPublicProvider>>(
@@ -421,6 +427,10 @@ public sealed class AmazonAcquisitionRootCauseTest
         public Task<IReadOnlyList<DeezSpoTag.Integrations.Amazon.AmazonPublicProvider>> CheckEnabledProvidersAsync(CancellationToken ct) => GetProvidersAsync(ct);
         public Task<DeezSpoTag.Integrations.Amazon.AmazonPublicProvider?> SetEnabledAsync(string id, bool enabled, CancellationToken ct) => throw new NotSupportedException();
         public Task RecordSuccessAsync(string id, long ms, CancellationToken ct) => Task.CompletedTask;
-        public Task RecordFailureAsync(string id, string category, long ms, CancellationToken ct) => Task.CompletedTask;
+        public Task RecordFailureAsync(string id, string category, long ms, CancellationToken ct)
+        {
+            FailureCalls++;
+            return Task.CompletedTask;
+        }
     }
 }

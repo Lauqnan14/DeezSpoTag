@@ -52,7 +52,7 @@ public static class PublicApiVerificationRetry
                 var verified = new List<string>();
                 foreach (var provider in providers)
                     if (DeezSpoTag.Services.Download.PublicApiSessionVerificationStore.TryNormalizeSlug(provider, out var normalized)
-                        && await sessions.PeekUsableSessionAsync(normalized, cancellationToken)) verified.Add(normalized);
+                        && await sessions.HasGatewayConfirmedSessionAsync(normalized, cancellationToken)) verified.Add(normalized);
                 IReadOnlyList<string>? usable = null;
                 outcome = await service.OnSessionsVerifiedDetailedAsync(verified, async (uuid, verifiedAt, verifiedProviders, token) =>
                 {
@@ -143,14 +143,41 @@ public static class PublicApiVerificationRetry
         if (service is null)
             return new VerificationRetryService.RecoveryOutcome(0, true);
         IReadOnlyList<string>? usable = null;
-        return await service.RecoverPendingDetailedAsync(async (uuid, verifiedAt, verifiedProviders, token) =>
+        async Task<bool> ReleaseWithReadiness(
+            string uuid, DateTimeOffset verifiedAt, IReadOnlyCollection<string> verifiedProviders, CancellationToken token)
         {
-            var readiness = scope.ServiceProvider.GetService<WatchlistPublicApiReadinessService>()
+            var readiness = scope.ServiceProvider.GetRequiredService<WatchlistPublicApiReadinessService>()
                 ?? throw new InvalidOperationException(
                     "Watchlist public API readiness service is unavailable; verification recovery remains pending.");
             usable ??= await readiness.GetUsablePublicSourcesAsync(token);
             return await ReleaseAsync(scope.ServiceProvider, uuid, verifiedAt, verifiedProviders, usable, token);
-        }, cancellationToken);
+        }
+
+        var released = 0;
+        var failed = false;
+        // Converge after a stop between saving a replacement session and processing its
+        // recovery notification: the durable gateway-confirmation stamp on the saved session
+        // is replayed through the same epoch recording explicit verification uses. The
+        // guarded requeue transition makes a repeat sweep converge on exactly one release.
+        var sessions = scope.ServiceProvider.GetService<ZarzSignedSessionCoordinator>();
+        var store = scope.ServiceProvider.GetService<DeezSpoTag.Services.Download.PublicApiSessionVerificationStore>();
+        if (sessions is not null && store is not null)
+        {
+            foreach (var slug in DeezSpoTag.Services.Download.PublicApiSessionVerificationStore.PublicApiSlugs)
+            {
+                var confirmedAt = await sessions.GetLastGatewayConfirmedAtUtcAsync(slug, cancellationToken);
+                var epoch = store.GetLastVerifiedAtUtc(slug);
+                if (confirmedAt is { } at && (epoch is null || at > epoch.Value))
+                {
+                    var outcome = await service.OnSessionsVerifiedDetailedAsync(new[] { slug }, ReleaseWithReadiness, cancellationToken);
+                    released += outcome.Released;
+                    failed |= outcome.Failed;
+                }
+            }
+        }
+
+        var pending = await service.RecoverPendingDetailedAsync(ReleaseWithReadiness, cancellationToken);
+        return new VerificationRetryService.RecoveryOutcome(released + pending.Released, failed || pending.Failed);
     }
 
     private static async Task<bool> ReleaseAsync(IServiceProvider scopedProvider, string queueUuid,
