@@ -229,7 +229,9 @@ public class ActivitiesController : Controller
                 {
                     pending = refreshStatus.Pending,
                     running = refreshStatus.Processing,
-                    retryWaiting = refreshStatus.Retry
+                    retryWaiting = refreshStatus.Retry,
+                    failed = refreshStatus.Failed,
+                    services = refreshStatus.Services
                 }
             });
         }
@@ -400,10 +402,10 @@ public class ActivitiesController : Controller
                     && item.Status is not null
                     && statusSet.Contains(item.Status.Trim()))
                 .ToList();
-            var hidden = await _queueRepository.MarkActivitiesClearedByStatusesAsync(
-                statuses,
-                HttpContext.RequestAborted);
-            var deleted = await _queueRepository.DeleteClearableByStatusesAsync(
+            // Bulk clear really clears: matching rows are deleted outright (after
+            // staging cleanup inside the repository), never merely hidden behind
+            // activities_cleared_at while remaining in the table.
+            var deleted = await _queueRepository.DeleteStatusesForClearAsync(
                 statuses,
                 HttpContext.RequestAborted);
             if (deleted > 0 && beforeTasks.Count > 0)
@@ -421,7 +423,7 @@ public class ActivitiesController : Controller
                     abandonPendingWatchlistClaims ? [] : removedUuids,
                     HttpContext.RequestAborted);
             }
-            if (hidden > 0 || deleted > 0)
+            if (deleted > 0)
             {
                 _deezspotagListener.SendRemovedFinishedDownloads();
             }
@@ -433,13 +435,9 @@ public class ActivitiesController : Controller
             return Json(new
             {
                 success = true,
-                message = deleted > 0
-                    ? successMessage
-                    : hidden > 0
-                        ? $"{hidden} download(s) are hidden until their destination move completes; use Clear to remove them."
-                        : emptyMessage,
+                message = deleted > 0 ? successMessage : emptyMessage,
                 deleted,
-                hidden
+                hidden = 0
             });
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
@@ -695,8 +693,9 @@ public class ActivitiesController : Controller
         {
             var tasks = await _queueRepository.GetTasksAsync(cancellationToken: HttpContext.RequestAborted);
             var (canceled, cancelFailed) = await CancelActivityItemsAsync(tasks, "ClearAll");
-            var hidden = await _queueRepository.MarkTerminalActivitiesClearedAsync(HttpContext.RequestAborted);
-            var deleted = await _queueRepository.DeleteClearableAllAsync(HttpContext.RequestAborted);
+            // Really clear: every terminal row is deleted outright after staging
+            // cleanup, never merely hidden behind activities_cleared_at.
+            var deleted = await _queueRepository.DeleteAllTerminalAsync(HttpContext.RequestAborted);
             if (deleted > 0)
             {
                 var remainingUuids = (await _queueRepository.GetTasksAsync(cancellationToken: HttpContext.RequestAborted))
@@ -717,7 +716,7 @@ public class ActivitiesController : Controller
                     HttpContext.RequestAborted);
             }
 
-            if (hidden > 0 || deleted > 0 || canceled > 0)
+            if (deleted > 0 || canceled > 0)
             {
                 _deezspotagListener.SendRemovedAllDownloads(null);
             }
@@ -725,23 +724,17 @@ public class ActivitiesController : Controller
             if (_logger.IsEnabled(LogLevel.Information))
             {
                 _logger.LogInformation(
-                    "Cleared all downloads from queue (removed={Deleted}, hidden={Hidden}, canceled={Canceled}, cancelFailed={CancelFailed})",
+                    "Cleared all downloads from queue (removed={Deleted}, canceled={Canceled}, cancelFailed={CancelFailed})",
                     deleted,
-                    hidden,
                     canceled,
                     cancelFailed);
             }
 
-            var changed = hidden > 0 || deleted > 0 || canceled > 0;
+            var changed = deleted > 0 || canceled > 0;
             var message = changed ? "All downloads cleared" : "Queue is already empty";
             if (cancelFailed > 0)
             {
                 message = $"Cleared queue entries and canceled {canceled} active download(s). {cancelFailed} active item(s) could not be canceled.";
-            }
-            else if (hidden > 0)
-            {
-                message = $"Cleared {deleted} download(s) and canceled {canceled} active download(s). "
-                    + $"{hidden} completed download(s) are hidden until their destination move completes.";
             }
 
             return Json(new
@@ -749,7 +742,7 @@ public class ActivitiesController : Controller
                 success = true,
                 message,
                 deleted,
-                hidden,
+                hidden = 0,
                 canceled,
                 cancelFailed
             });

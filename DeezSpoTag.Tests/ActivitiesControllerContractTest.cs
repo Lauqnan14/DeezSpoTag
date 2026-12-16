@@ -384,6 +384,11 @@ public sealed class ActivitiesControllerContractTest
             rt('applyQueueRealtimeUpdate({uuid:"u1",progress:5,progressGeneration:2})');
             assert.equal(context.tasks[0].progress, 10, 'same-attempt progress never goes backwards');
 
+            // Granular tracker progress is unversioned, but while the row is running it
+            // belongs to the current attempt — on a retry exactly as on a first attempt.
+            rt('applyQueueRealtimeUpdate({uuid:"u1",progress:40})');
+            assert.equal(context.tasks[0].progress, 40, 'unversioned granular progress applies while running');
+
             // At 95% with audio acquired the bar is finalizing, not downloading.
             rt('applyQueueRealtimeUpdate({uuid:"u1",progress:95,progressGeneration:2,audioAcquired:true})');
             out = render();
@@ -2066,6 +2071,44 @@ public sealed class ActivitiesControllerContractTest
         Assert.True(clearEnd > clearStart);
         var clearWatchlist = source[clearStart..clearEnd];
         Assert.Contains("RecoverInvalidPendingWatchClaimsAsync", clearWatchlist, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void BulkClear_ReallyDeletesRowsInsteadOfHidingThem()
+    {
+        var source = File.ReadAllText(Path.Combine(
+            AppContext.BaseDirectory,
+            "../../../../DeezSpoTag.Web/Controllers/ActivitiesController.cs"));
+
+        var clearByStatuses = ExtractMethodSource(source, "ClearByStatusesAsync");
+        Assert.Contains("DeleteStatusesForClearAsync", clearByStatuses, StringComparison.Ordinal);
+        Assert.DoesNotContain("MarkActivitiesClearedByStatusesAsync", clearByStatuses, StringComparison.Ordinal);
+        Assert.DoesNotContain("DeleteClearableByStatusesAsync", clearByStatuses, StringComparison.Ordinal);
+        Assert.DoesNotContain("hidden until", clearByStatuses, StringComparison.Ordinal);
+
+        var clearAll = ExtractMethodSource(source, "ClearAll");
+        Assert.Contains("DeleteAllTerminalAsync", clearAll, StringComparison.Ordinal);
+        Assert.DoesNotContain("MarkTerminalActivitiesClearedAsync", clearAll, StringComparison.Ordinal);
+        Assert.DoesNotContain("DeleteClearableAllAsync", clearAll, StringComparison.Ordinal);
+        Assert.DoesNotContain("hidden until", clearAll, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void RefreshBanner_ShowsAllDownloadCountsWithServicesAndFailures()
+    {
+        var controllerSource = File.ReadAllText(Path.Combine(
+            AppContext.BaseDirectory,
+            "../../../../DeezSpoTag.Web/Controllers/ActivitiesController.cs"));
+        Assert.Contains("failed = refreshStatus.Failed", controllerSource, StringComparison.Ordinal);
+        Assert.Contains("services = refreshStatus.Services", controllerSource, StringComparison.Ordinal);
+
+        var viewSource = File.ReadAllText(Path.Combine(
+            AppContext.BaseDirectory,
+            "../../../../DeezSpoTag.Web/Views/Activities/Index.cshtml"));
+        Assert.Contains("refreshStatus.failed", viewSource, StringComparison.Ordinal);
+        Assert.Contains("waiting to retry", viewSource, StringComparison.Ordinal);
+        Assert.Contains("services.join", viewSource, StringComparison.Ordinal);
+        Assert.DoesNotContain("Target library refresh running", viewSource, StringComparison.Ordinal);
     }
 
     [Fact]

@@ -7508,12 +7508,24 @@ async function loadQueueFromServer(options) {
             const pending = Number(refreshStatus.pending || 0);
             const running = Number(refreshStatus.running || 0);
             const retryWaiting = Number(refreshStatus.retryWaiting || 0);
-            refreshStatusElement.hidden = pending + running + retryWaiting === 0;
-            refreshStatusElement.textContent = running > 0
-                ? `Target library refresh running (${running})`
-                : retryWaiting > 0
-                    ? `Target library refresh waiting to retry (${retryWaiting})`
-                    : `Target library refresh pending (${pending})`;
+            const failed = Number(refreshStatus.failed || 0);
+            refreshStatusElement.hidden = pending + running + retryWaiting + failed === 0;
+            if (!refreshStatusElement.hidden) {
+                const parts = [];
+                if (running > 0) parts.push(`${running} running`);
+                if (pending > 0) parts.push(`${pending} pending`);
+                if (retryWaiting > 0) parts.push(`${retryWaiting} waiting to retry`);
+                if (failed > 0) parts.push(`${failed} failed`);
+                const services = Array.isArray(refreshStatus.services)
+                    ? refreshStatus.services
+                        .map(service => String(service || '').trim())
+                        .filter(Boolean)
+                        .map(service => service.charAt(0).toUpperCase() + service.slice(1))
+                    : [];
+                refreshStatusElement.textContent = services.length > 0
+                    ? `Target library refresh (${services.join(', ')}): ${parts.join(' · ')}`
+                    : `Target library refresh: ${parts.join(' · ')}`;
+            }
         }
 
         const queue = payload.data?.queue || {};
@@ -8478,7 +8490,14 @@ function applyQueueRealtimeUpdate(payload) {
     }
     const generationAdvanced = incomingGeneration !== null
         && (currentGeneration === null || incomingGeneration > currentGeneration);
-    const progressFromUnversionedEvent = incomingGeneration === null && currentGeneration !== null;
+    // Granular per-file progress from the running processor's tracker is unversioned.
+    // While the row is running those events belong to the current attempt by
+    // construction (a retry only starts after the previous processor finished), so
+    // they apply exactly like versioned helper progress — on retries too, where the
+    // row already carries a generation from the previous attempt. Unversioned
+    // events in any other state (queued between attempts, terminal) stay ignored.
+    const progressFromUnversionedEvent = incomingGeneration === null && currentGeneration !== null
+        && mapStatus(task.status) !== 'running';
     const previousStatus = task.status;
     let taskChanged = false;
 
