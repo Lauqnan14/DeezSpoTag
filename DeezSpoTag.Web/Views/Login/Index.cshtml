@@ -1761,6 +1761,9 @@ const publicApiProviderStates = new Map(
         sessionLastRequestedAtMs: 0,
         sessionExpiresAtMs: null,
         sessionTimer: null,
+        sessionRefreshPending: false,
+        sessionRefreshPendingAtMs: 0,
+        sessionEventTimer: null,
         sessionVisible: false
     }])
 );
@@ -4172,11 +4175,18 @@ function schedulePublicSessionRefresh(platformId) {
 async function refreshPublicDownloadSession(platformId, reason = 'periodic') {
     const config = PUBLIC_API_PROVIDER_CONFIG[platformId];
     const state = getPublicApiProviderState(platformId);
-    if (state.sessionPromise) {
-        return state.sessionPromise;
-    }
     const explicit = reason === 'open' || reason === 'resume' || reason === 'grant'
         || reason === 'manual' || reason === 'expiry';
+    if (state.sessionPromise) {
+        // A transition arriving mid-read must not be dropped: queue exactly one trailing
+        // read so the panel converges on the latest server state when this read settles.
+        if (explicit) {
+            state.sessionRefreshPending = true;
+            state.sessionRefreshPendingAtMs = Date.now();
+        }
+        return state.sessionPromise;
+    }
+    const startedAtMs = Date.now();
     if (!explicit
         && state.sessionLoadState === 'loaded'
         && state.sessionLastCheckedAtMs > 0
@@ -4201,7 +4211,20 @@ async function refreshPublicDownloadSession(platformId, reason = 'periodic') {
         })
         .finally(() => {
             state.sessionPromise = null;
+            // Only a transition that arrived after this read started needs a trailing read;
+            // an older pending event was already superseded by this read's own fetch.
+            const trailing = state.sessionRefreshPending === true
+                && (state.sessionRefreshPendingAtMs || 0) > startedAtMs;
+            state.sessionRefreshPending = false;
+            state.sessionRefreshPendingAtMs = 0;
+            if (state.sessionEventTimer !== null && state.sessionEventTimer !== undefined) {
+                clearTimeout(state.sessionEventTimer);
+                state.sessionEventTimer = null;
+            }
             schedulePublicSessionRefresh(platformId);
+            if (trailing) {
+                void refreshPublicDownloadSession(platformId, reason);
+            }
         });
     return state.sessionPromise;
 }
@@ -4210,15 +4233,57 @@ async function refreshPublicDownloadSession(platformId, reason = 'periodic') {
 // fire for the same resume. Collapse those duplicate events into one bounded request.
 function requestPublicSessionRefresh(platformId, reason = 'event') {
     const state = getPublicApiProviderState(platformId);
+    const now = Date.now();
+    const elapsed = now - (state.sessionLastRequestedAtMs || 0);
+    const coalesced = state.sessionLastRequestedAtMs > 0 && elapsed < PUBLIC_SESSION_EVENT_COALESCE_MS;
     if (state.sessionPromise) {
+        // A duplicate event for the read already in flight coalesces into it; only a later,
+        // distinct transition queues the trailing read.
+        if (!coalesced) {
+            state.sessionRefreshPending = true;
+            state.sessionRefreshPendingAtMs = now;
+        }
         return state.sessionPromise;
     }
-    const now = Date.now();
-    if (now - state.sessionLastRequestedAtMs < PUBLIC_SESSION_EVENT_COALESCE_MS) {
+    if (coalesced) {
+        // Coalesce the burst, but never drop it: schedule one trailing read at the end of
+        // the window so a rejection followed quickly by a recovery still converges.
+        state.sessionRefreshPending = true;
+        state.sessionRefreshPendingAtMs = now;
+        if (state.sessionEventTimer === null || state.sessionEventTimer === undefined) {
+            const timerApi = typeof window !== 'undefined' && window.setTimeout ? window : globalThis;
+            state.sessionEventTimer = timerApi.setTimeout(() => {
+                state.sessionEventTimer = null;
+                if (state.sessionRefreshPending) {
+                    state.sessionRefreshPending = false;
+                    state.sessionRefreshPendingAtMs = 0;
+                    state.sessionLastRequestedAtMs = Date.now();
+                    void refreshPublicDownloadSession(platformId, reason);
+                }
+            }, Math.max(0, PUBLIC_SESSION_EVENT_COALESCE_MS - elapsed));
+        }
         return Promise.resolve();
     }
     state.sessionLastRequestedAtMs = now;
     return refreshPublicDownloadSession(platformId, reason);
+}
+
+// A session transitioning server-side (definitive rejection, silent recovery, or a completed
+// verification) arrives through the shared SignalR event. The login panel mirrors it into its
+// own session line using the existing bounded refresh: the payload names the provider, and the
+// request is coalesced so repeated transitions cannot spam the status endpoint.
+if (typeof globalThis.addEventListener === 'function') {
+    globalThis.addEventListener('deezspotag:public-download-session-changed', (event) => {
+        try {
+            const provider = String(event?.detail?.provider || '').trim().toLowerCase();
+            const platformId = provider === 'amazon' ? 'amazonmusic' : provider;
+            if (PUBLIC_API_PROVIDER_CONFIG[platformId]) {
+                void requestPublicSessionRefresh(platformId, 'open');
+            }
+        } catch (error) {
+            console.warn('Failed to refresh the public download session line', error);
+        }
+    });
 }
 
 async function ensurePublicDownloadSessionLoaded(platformId) {
@@ -4253,6 +4318,14 @@ function setPublicSessionPanelVisibility(platformId, visible) {
     if (!visible && state.sessionTimer !== null) {
         clearTimeout(state.sessionTimer);
         state.sessionTimer = null;
+    }
+    if (!visible) {
+        state.sessionRefreshPending = false;
+        state.sessionRefreshPendingAtMs = 0;
+        if (state.sessionEventTimer !== null && state.sessionEventTimer !== undefined) {
+            clearTimeout(state.sessionEventTimer);
+            state.sessionEventTimer = null;
+        }
     }
     if (visible) {
         void ensurePublicDownloadSessionLoaded(platformId);
