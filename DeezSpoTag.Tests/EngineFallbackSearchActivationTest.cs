@@ -102,5 +102,13 @@ public sealed class EngineFallbackSearchActivationTest : IDisposable
                 Artist = new ApiArtist { Name = artist },
                 Album = new ApiAlbum { Title = album ?? string.Empty }
             });
+
+        public Task<IReadOnlyList<ApiTrack>> ResolveTrackCandidatesByMetadataAsync(
+            string title,
+            string artist,
+            string? album,
+            int? durationMs,
+            CancellationToken cancellationToken)
+            => Task.FromResult<IReadOnlyList<ApiTrack>>([]);
     }
 }

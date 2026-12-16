@@ -83,9 +83,18 @@ public sealed class PublicSessionRefreshHostedService : BackgroundService
         try
         {
             var usable = await refresh();
-            _logger.LogDebug(
-                "Public session keep-alive for {Provider}: usable={Usable}.",
-                provider, usable);
+            if (usable)
+            {
+                _logger.LogDebug(
+                    "Public session keep-alive for {Provider}: usable={Usable}.",
+                    provider, usable);
+            }
+            else
+            {
+                _logger.LogWarning(
+                    "Public session keep-alive for {Provider}: session is not usable; interactive verification may be required.",
+                    provider);
+            }
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
         {

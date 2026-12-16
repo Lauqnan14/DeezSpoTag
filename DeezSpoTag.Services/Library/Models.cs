@@ -214,7 +214,8 @@ public sealed record ManualUnavailableTrackDto(
     DateTimeOffset FirstUnavailableAtUtc,
     DateTimeOffset NextRetryAtUtc,
     DateTimeOffset AddedAtUtc,
-    DateTimeOffset UpdatedAtUtc);
+    DateTimeOffset UpdatedAtUtc,
+    string? SettingsFingerprint = null);
 
 public sealed record ManualUnavailableTrackUpsertInput(
     string QueueUuid,
@@ -246,7 +247,8 @@ public sealed record ManualUnavailableTrackUpsertInput(
     string? ContentType,
     string? Reason,
     string? PayloadJson,
-    DateTimeOffset? NextRetryAtUtc = null);
+    DateTimeOffset? NextRetryAtUtc = null,
+    string? SettingsFingerprint = null);
 
 public sealed record ShazamTrackCacheDto(
     long TrackId,

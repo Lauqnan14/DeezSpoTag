@@ -47,6 +47,21 @@ public sealed class DeezSpoTagSettingsServiceProfileOverlayTest : IDisposable
     }
 
     [Fact]
+    public void LoadSettings_IgnoresLegacyRedownloadCooldownKey()
+    {
+        WriteSettingsConfig("{\"redownloadCooldownMinutes\":30}");
+
+        Assert.Equal(3, _settingsService.LoadSettings().MaxRetries);
+    }
+
+    private void WriteSettingsConfig(string json)
+    {
+        var configDir = Path.Join(_tempRoot, "deezspotag");
+        Directory.CreateDirectory(configDir);
+        File.WriteAllText(Path.Join(configDir, "config.json"), json);
+    }
+
+    [Fact]
     public void LoadSettings_OverlaysNormalizedProfileTypeOrder()
     {
         var profile = BuildDefaultProfile();

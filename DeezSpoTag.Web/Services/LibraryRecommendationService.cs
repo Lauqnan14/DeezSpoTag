@@ -314,22 +314,77 @@ public sealed class LibraryRecommendationService
             AssignFirstTrack(lane, new HashSet<string>(StringComparer.Ordinal));
             if (firstTracks.Count >= cap) break;
         }
-        var result = lanes.Where(l => firstTracks.ContainsKey(l.Key)).Select(l => firstTracks[l.Key]).ToList();
-        var seen = result.Select(TrackIdentity).ToHashSet(StringComparer.Ordinal);
+        // Approved design (P2): one track per actual artist in the weekly selection. Different
+        // seeds can surface the same artist; those tracks are deferred and only re-admitted with
+        // a relaxed two-per-artist cap when the lanes cannot otherwise fill the section.
+        var result = new List<RecommendationTrackDto>();
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        var artistCounts = new Dictionary<string, int>(StringComparer.Ordinal);
+        var deferredByArtist = new List<RecommendationTrackDto>();
+        bool TryAdmit(RecommendationTrackDto track, int artistMax, List<RecommendationTrackDto>? deferred)
+        {
+            var identity = TrackIdentity(track);
+            if (!seen.Add(identity)) return false;
+            var artistKey = GetArtistDiversityKey(track);
+            if (!string.IsNullOrWhiteSpace(artistKey) && artistCounts.GetValueOrDefault(artistKey) >= artistMax)
+            {
+                seen.Remove(identity);
+                deferred?.Add(track);
+                return false;
+            }
+            if (!string.IsNullOrWhiteSpace(artistKey)) artistCounts[artistKey] = artistCounts.GetValueOrDefault(artistKey) + 1;
+            result.Add(track);
+            return true;
+        }
+        foreach (var lane in lanes)
+        {
+            if (firstTracks.TryGetValue(lane.Key, out var firstTrack)) TryAdmit(firstTrack, 1, deferredByArtist);
+        }
         while (result.Count < cap && lanes.Any(l => l.Tracks.Count > 0))
         {
             foreach (var lane in lanes)
             {
                 while (lane.Tracks.TryDequeue(out var track))
                 {
-                    if (!seen.Add(TrackIdentity(track))) continue;
-                    result.Add(track);
-                    break;
+                    if (TryAdmit(track, 1, deferredByArtist)) break;
                 }
                 if (result.Count >= cap) break;
             }
         }
+        if (result.Count < cap)
+        {
+            // Relaxed supply: raise the per-artist allowance round by round (2, 3, ...) until the
+            // section is filled or the deferred candidates are exhausted, mirroring the lane
+            // rotation the section used before the artist constraint was added.
+            var artistMax = 2;
+            while (result.Count < cap && deferredByArtist.Count > 0)
+            {
+                var stillDeferred = new List<RecommendationTrackDto>();
+                foreach (var track in deferredByArtist)
+                {
+                    if (result.Count >= cap) break;
+                    TryAdmit(track, artistMax, stillDeferred);
+                }
+                deferredByArtist = stillDeferred;
+                artistMax++;
+            }
+        }
         return result.Select((track, index) => track with { TrackPosition = index + 1 }).ToList();
+    }
+
+    /// <summary>
+    ///     Approved design (P4): weekly visible slots belong to songs whose Deezer mapping is
+    ///     complete. This is a stable partition - mapped songs keep the stored order, then
+    ///     unmapped songs keep theirs - so an unmapped song only becomes visible when the mapped
+    ///     supply cannot fill the section.
+    /// </summary>
+    internal static List<RecommendationTrackDto> OrderWeeklyVisibleTracksByMapping(IEnumerable<RecommendationTrackDto> tracks)
+    {
+        var materialized = tracks.ToList();
+        return materialized.Where(track => !string.IsNullOrWhiteSpace(track.DeezerId))
+            .Concat(materialized.Where(track => string.IsNullOrWhiteSpace(track.DeezerId)))
+            .Select((track, index) => track with { TrackPosition = index + 1 })
+            .ToList();
     }
 
     /// <summary>
@@ -483,7 +538,12 @@ public sealed class LibraryRecommendationService
         var selected = SelectWeeklyArtistTracks(candidates, targetCount, weekStart, station.Id);
         if (selected.Count == 0 && failedArtists > 0)
             throw new InvalidOperationException("Spotify artist requests failed before any eligible weekly songs could be collected.", lastArtistFailure);
-        var reasons = failedArtists > 0 ? new[] { "weekly_artist_lookup_incomplete" } : Array.Empty<string>();
+        var reasons = new List<string>();
+        if (failedArtists > 0) reasons.Add("weekly_artist_lookup_incomplete");
+        if (selected.GroupBy(GetArtistDiversityKey).Any(group => !string.IsNullOrWhiteSpace(group.Key) && group.Count() > 1))
+        {
+            reasons.Add("artist_repeat_fallback");
+        }
         var message = failedArtists > 0 ? "Some Spotify artist lookups failed; showing the confirmed recommendations."
             : selected.Count == 0 ? "No eligible Pathfinder top tracks are missing from this library." : null;
         var status = selected.Count == 0 ? "empty" : "ready";
@@ -661,7 +721,9 @@ public sealed class LibraryRecommendationService
                     visible.Add(track with { TrackPosition = visible.Count + 1 });
                 }
             }
-            return visible;
+            // Approved design (P4): mapped songs take the visible slots first; unmapped songs
+            // stay in the list and only surface when the mapped supply runs short.
+            return OrderWeeklyVisibleTracksByMapping(visible);
         }
         var visible = await SelectMissingAsync(detail);
         var savedCount = detail.WeeklyTrackCount ?? 50;
@@ -710,8 +772,10 @@ public sealed class LibraryRecommendationService
         }
         var rejected = await _repository.GetRecommendationRejectedTrackIdsAsync(scope.LibraryId, scope.FolderId, scope.StationId, cancellationToken);
         var ignored = await _repository.GetPlaylistWatchIgnoredTrackIdsAsync(RecommendationSource, scope.StationId, cancellationToken);
-        var tracks = detail.Tracks.Concat(detail.ReserveTracks ?? [])
-            .Where(t => !rejected.Contains(WeeklyTrackKey(t)) && !ignored.Contains(WeeklyTrackKey(t)) && !ignored.Contains(t.Id))
+        // Approved design (P4): mapped songs take the visible slots first, preserving the stored
+        // order inside each group; unmapped songs only surface when the mapped supply runs short.
+        var tracks = OrderWeeklyVisibleTracksByMapping(detail.Tracks.Concat(detail.ReserveTracks ?? [])
+            .Where(t => !rejected.Contains(WeeklyTrackKey(t)) && !ignored.Contains(WeeklyTrackKey(t)) && !ignored.Contains(t.Id)))
             .DistinctBy(t => t.Id).Take(limit <= 0 ? detail.WeeklyTrackCount ?? 50 : Math.Min(Math.Clamp(limit, 1, 100), detail.WeeklyTrackCount ?? 50)).Select((t, i) => t with { TrackPosition = i + 1 }).ToList();
         var previous = saved!.SnapshotId != $"v1:{week:yyyyMMdd}";
         var statusSaved = previous ? (state?.Status == "failed" ? "refresh_failed" : "refreshing") : tracks.Count > 0 ? "ready" : "empty";
@@ -851,7 +915,9 @@ public sealed class LibraryRecommendationService
         var complete = pool.DailyAllocations is null || HasCompleteDailyAllocation(selected, pool.DailyAllocations);
         var published = pool.Diagnostics?.InitialSelectionPublished ?? pool.Status == "ready";
         var finalized = published || pool.Status == "ready";
-        var visible = !finalized || !complete ? new List<RecommendationTrackDto>() : selected.Take(viewLimit).ToList();
+        // Initial drafts remain private. Once a selection has been published, a deliberate
+        // rejection must not hide its surviving songs while a replacement is being fetched.
+        var visible = !finalized ? new List<RecommendationTrackDto>() : selected.Take(viewLimit).ToList();
         var shortages = pool.DailyAllocations?.ToDictionary(p => p.Key,
             p => Math.Max(0, p.Value - selected.Count(t => t.RecommendationOrigin == p.Key)));
         var exhausted = pool.Diagnostics?.ExhaustedSources?.Where(p => p.Value && (shortages?.GetValueOrDefault(p.Key) ?? 0) > 0).Select(p => p.Key).ToList() ?? [];
@@ -949,6 +1015,15 @@ public sealed class LibraryRecommendationService
     private const int RecommendationPoolMultiplier = 3;
     private const int RecommendationPoolLimit = MaximumConfiguredDailyTracks * RecommendationPoolMultiplier;
     private const int DailySeedProbeLimit = 32;
+    private const int MaximumDailySeedProbeLimit = 128;
+
+    /// <summary>
+    ///     Approved design (P5): the per-day seed probe scales with the library so a 10,000-song
+    ///     folder is not served from the same narrow 32-seed slice every day. The clamp keeps
+    ///     small folders at the historical 32 and bounds API work at 128 probes per batch.
+    /// </summary>
+    internal static int GetDailySeedProbeLimit(int librarySeedCount)
+        => Math.Clamp(librarySeedCount / 200, DailySeedProbeLimit, MaximumDailySeedProbeLimit);
     private const int DailyRecommendationsPerSeed = 3;
     private const int DeezerSearchLimit = 12;
     private const int MaxArtistOccurrences = 2;
@@ -1035,7 +1110,31 @@ public sealed class LibraryRecommendationService
         IReadOnlyList<RecommendationTrackDto>? ReserveTracks = null);
     private sealed record RecommendationExposureHistoryDto(
         IReadOnlyList<RecommendationExposureEntryDto> Entries);
-    private sealed record RecommendationExposureEntryDto(string TrackId, string Day);
+    /// <summary>
+    ///     One exposure entry per recommended recording per day. Album/artist keys are additive and
+    ///     nullable: entries written before the variety work deserialize with null keys, so album and
+    ///     artist suppression ramps up as new days accumulate instead of invalidating stored history.
+    /// </summary>
+    private sealed record RecommendationExposureEntryDto(string TrackId, string Day, string? AlbumKey = null, string? ArtistKey = null);
+    /// <summary>
+    ///     Recordings, albums and artists exposed within the retention window. Selection excludes
+    ///     these first and only falls back to them when fresh supply cannot fill the quotas.
+    /// </summary>
+    internal sealed record DailyRecencyContext(
+        IReadOnlySet<string> TrackIds,
+        IReadOnlySet<string> AlbumKeys,
+        IReadOnlySet<string> ArtistKeys);
+    internal enum RecommendationPlaybackEvidence
+    {
+        Unavailable = 0,
+        MediaIndicated = 1,
+        PlaybackContext = 2
+    }
+
+    internal sealed record HydratedRecommendationMetadata(RecommendationTrackDto Metadata, RecommendationPlaybackEvidence Evidence)
+    {
+        public bool Playable => Evidence != RecommendationPlaybackEvidence.Unavailable;
+    }
     private sealed record RecommendationBuildResult(RecommendationDetailDto? Detail, IReadOnlyList<string> ReasonCodes);
     private sealed record ShazamRecommendationBuildResult(List<RecommendationTrackDto> Tracks, string EmptyReasonCode, int ResolvedSeedCount = 0)
     {
@@ -1787,8 +1886,12 @@ public sealed class LibraryRecommendationService
         }
         var allocations = detail.DailyAllocations!;
         var savedCount = detail.DailyTrackCount ?? MaxDailyRecommendations;
+        // The prepared selection was built under the strict variety caps; freezing re-applies them
+        // with the current retention-window exposure so the frozen order stays consistent.
+        var recency = await LoadRecentRecommendationExposureAsync(scope, day, cancellationToken);
         var frozen = BuildSavedDailySelection(detail.Tracks, allocations, savedCount, day,
-            new HashSet<string>(StringComparer.OrdinalIgnoreCase), detail.Diagnostics?.PublishedTrackIds);
+            new HashSet<string>(StringComparer.OrdinalIgnoreCase), detail.Diagnostics?.PublishedTrackIds,
+            recency: recency, artistCap: 1, albumCap: 1);
         if (!HasCompleteDailyAllocation(frozen, allocations)) return false;
         var frozenIds = frozen.Select(track => track.Id).ToHashSet(StringComparer.Ordinal);
         // Reserves stay private: they only ever serve an explicit manual replacement, never a read.
@@ -1825,7 +1928,10 @@ public sealed class LibraryRecommendationService
         if (!activated) return false;
         _dailyPoolCache.TryRemove(BuildDailyCacheKey(scope.ScopeKey, today), out _);
         if (await TryLoadPersistedDailyPoolAsync(scope, today, null, cancellationToken) is { } published)
+        {
             _dailyPoolCache[BuildDailyCacheKey(scope.ScopeKey, today)] = published;
+            await PersistRecommendationExposureHistoryAsync(scope, today, published.Tracks, cancellationToken);
+        }
         if (_logger.IsEnabled(LogLevel.Information))
             _logger.LogInformation("Prepared daily selection published for scope {ScopeKey} ({DayLocal}).", scope.ScopeKey, today);
         return true;
@@ -2441,18 +2547,130 @@ public sealed class LibraryRecommendationService
             excluded.UnionWith(await _repository.GetPlaylistWatchIgnoredTrackIdsAsync(RecommendationSource, scope.StationId, cancellationToken));
             // The frozen selection plus its private reserves are the replacement supply.
             var supply = pool.ReserveTracks is { Count: > 0 } ? pool.Tracks.Concat(pool.ReserveTracks).ToList() : pool.Tracks;
-            var replacement = BuildSavedDailySelection(supply, pool.DailyAllocations, pool.DailyTrackCount ?? MaxDailyRecommendations, day, excluded, pool.Diagnostics?.PublishedTrackIds);
+            var recency = await LoadRecentRecommendationExposureAsync(scope, day, cancellationToken);
+            var replacement = BuildSavedDailySelection(supply, pool.DailyAllocations, pool.DailyTrackCount ?? MaxDailyRecommendations, day, excluded, pool.Diagnostics?.PublishedTrackIds,
+                recency: recency, artistCap: 1, albumCap: 1);
             var complete = HasCompleteDailyAllocation(replacement, pool.DailyAllocations);
             // A manual rejection deliberately alters the day's frozen selection. Freeze the
             // recomputed order immediately so the rejected track never reappears in a later read.
             await SaveFrozenDailyPublicationAsync(scope, day, replacement, supply, excluded, pool, complete, cancellationToken);
-            // A saved reserve is immediate. Only a real shortfall needs an explicit provider refill.
-            if (!complete && (await GetOrderedRecommendationSeedsAsync(scope, day, cancellationToken)).Count > 0)
-                await RunDailyRecommendationGenerationAsync(scope, day, pool.Station.ImageUrl,
-                    GenerationReasonManualReplacement, forceReset: true, cancellationToken, preserveProgress: true);
+            var generationKey = BuildGenerationStateKey(scope, day);
+            if (complete)
+            {
+                // A reserve filled the slot. Clear only a stale deferred-refill request; never
+                // complete a generation that another worker has actually started.
+                var state = await _repository.GetRecommendationGenerationStateAsync(
+                    scope.LibraryId, scope.FolderId, scope.StationId, day, cancellationToken);
+                if (state?.Status == "pending" && state.ReasonCode == GenerationReasonManualReplacement)
+                {
+                    await _repository.CompleteRecommendationGenerationAsync(generationKey, cancellationToken);
+                }
+            }
+            else if (pool.Diagnostics?.SeedCount != 0)
+            {
+                // Return as soon as the surviving published playlist is frozen. The hosted worker
+                // claims this persisted request later; the HTTP request never waits for providers.
+                await _repository.RequestRecommendationGenerationAsync(
+                    generationKey, GenerationReasonManualReplacement, forceReset: true, cancellationToken);
+            }
         }
         return await GetRecommendationsAsync(scope.LibraryId, scope.StationId, scope.FolderId,
             limit <= 0 ? 0 : Math.Clamp(limit, 1, MaximumConfiguredDailyTracks), cancellationToken);
+    }
+
+    private async Task<List<(RecommendationScope Scope, RecommendationDetailDto Pool, RecommendationGenerationStateDto State)>> GetDueManualDailyReplacementsAsync(
+        CancellationToken cancellationToken)
+    {
+        var due = new List<(RecommendationScope, RecommendationDetailDto, RecommendationGenerationStateDto)>();
+        if (_settings?.LoadSettings().DailyRecommendations.IsDisabled == true || !_repository.IsConfigured)
+        {
+            return due;
+        }
+
+        var today = DateOnly.FromDateTime(_timeProvider.GetLocalNow().DateTime);
+        foreach (var folder in await GetRecommendationEligibleFoldersAsync(cancellationToken))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (folder.LibraryId is not { } libraryId)
+            {
+                continue;
+            }
+
+            var scope = BuildScope(libraryId, folder);
+            var state = await _repository.GetRecommendationGenerationStateAsync(
+                scope.LibraryId, scope.FolderId, scope.StationId, today, cancellationToken);
+            if (state is null || !ShouldQueueWeeklyGeneration(state, _timeProvider.GetUtcNow()))
+            {
+                continue;
+            }
+
+            var isManualReplacement = string.Equals(state.ReasonCode, GenerationReasonManualReplacement, StringComparison.Ordinal);
+            var isFailedShortfall = string.Equals(state.Status, "failed", StringComparison.OrdinalIgnoreCase);
+            if (!isManualReplacement && !isFailedShortfall)
+            {
+                continue;
+            }
+
+            var pool = await TryLoadPersistedDailyPoolAsync(scope, today, null, cancellationToken);
+            if (pool?.DailyAllocations is null)
+            {
+                continue;
+            }
+
+            var published = pool.Diagnostics?.InitialSelectionPublished ?? pool.Status == "ready";
+            if (!published)
+            {
+                continue;
+            }
+
+            var publishedIds = pool.Diagnostics?.PublishedTrackIds;
+            var publishedTracks = publishedIds is { Count: > 0 } && publishedIds.Count == pool.Tracks.Count
+                ? pool.Tracks
+                : publishedIds is { Count: > 0 }
+                    ? pool.Tracks.Where(track => publishedIds.Contains(track.Id, StringComparer.Ordinal)).ToList()
+                    : pool.Tracks;
+            if (HasCompleteDailyAllocation(publishedTracks, pool.DailyAllocations))
+            {
+                continue;
+            }
+
+            due.Add((scope, pool, state));
+        }
+
+        return due;
+    }
+
+    public async Task<bool> HasDueManualDailyReplacementAsync(CancellationToken cancellationToken)
+        => (await GetDueManualDailyReplacementsAsync(cancellationToken)).Count > 0;
+
+    /// <summary>
+    ///     Processes deferred one-song refills inside the hosted heavy-work gate. A refill with no
+    ///     usable seeds fails in the background while the already published remainder stays visible.
+    /// </summary>
+    public async Task<int> ProcessDueManualDailyReplacementsAsync(CancellationToken cancellationToken)
+    {
+        var due = await GetDueManualDailyReplacementsAsync(cancellationToken);
+        var processed = 0;
+        foreach (var (scope, pool, state) in due)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var seeds = await _repository.GetRecommendationSeedTracksForLibraryScopeAsync(
+                scope.LibraryId, scope.FolderId, cancellationToken);
+            if (seeds.Count == 0)
+            {
+                await _repository.FailRecommendationGenerationAsync(
+                    BuildGenerationStateKey(scope, state.TargetDay), "no_seed_tracks",
+                    "No usable starting songs are available for the deferred replacement.", cancellationToken);
+                processed++;
+                continue;
+            }
+
+            await RunDailyRecommendationGenerationAsync(scope, state.TargetDay, pool.Station.ImageUrl,
+                GenerationReasonManualReplacement, forceReset: false, cancellationToken, preserveProgress: true);
+            processed++;
+        }
+
+        return processed;
     }
 
     /// <summary>
@@ -2491,6 +2709,7 @@ public sealed class LibraryRecommendationService
                 scope.ScopeKey + $":day:{day:yyyyMMdd}", BuildDailyPoolSnapshotId(day), json, 0, null, null, true, cancellationToken);
             await _repository.UpsertPlaylistTrackCandidateCacheAsync(DailyPoolCacheSource,
                 scope.ScopeKey, BuildDailyPoolSnapshotId(day), json, 0, null, null, true, cancellationToken);
+            await PersistRecommendationExposureHistoryAsync(scope, day, selection, cancellationToken);
         }
         catch (Exception ex) when (DeezSpoTag.Core.Diagnostics.ExpectedExceptionPolicy.IsRecoverable(ex))
         {
@@ -2524,6 +2743,9 @@ public sealed class LibraryRecommendationService
         excluded.UnionWith(await _repository.GetPlaylistWatchIgnoredTrackIdsAsync(RecommendationSource, scope.StationId, cancellationToken));
         var previousDiagnostics = saved?.Diagnostics;
         var published = previousDiagnostics?.InitialSelectionPublished ?? saved?.Status == "ready";
+        // Approved design: the retention-window exposure context is loaded once per build and
+        // drives both batch ordering and the strict published selection (P1).
+        var recency = await LoadRecentRecommendationExposureAsync(scope, dayUtc, cancellationToken);
         var rejectionCounts = new Dictionary<string,int>(previousDiagnostics?.Rejections ?? new Dictionary<string,int>());
         var providerFailures = new Dictionary<string,string>();
         var resolvedSeeds = new Dictionary<string,int>(previousDiagnostics?.ResolvedSeeds ?? new Dictionary<string,int>());
@@ -2547,10 +2769,12 @@ public sealed class LibraryRecommendationService
             Removed("ALREADY_IN_LIBRARY",before,rows.Count);before=rows.Count;
             rows=FilterDerivativeRecommendationCandidates(rows);
             Removed("INVALID_METADATA",before,rows.Count);before=rows.Count;
-            rows=await FilterRecommendationCandidatesThroughDeezerValidationAsync(rows,token);
-            Removed("NO_DEEZER_MATCH",before,rows.Count);
+            var unplayable=0;
+            rows=await FilterRecommendationCandidatesThroughDeezerValidationAsync(rows,token,()=>unplayable++);
+            Removed("NO_PLAYABLE_MEDIA",0,unplayable);
+            Removed("NO_DEEZER_MATCH",before-unplayable,rows.Count);
             rows = await FilterDailyRecommendationEligibilityAsync(rows, configuration.AiFilterMode, token);
-            return await PreferFreshRecommendationCandidatesAsync(scope,rows,dayUtc,token);
+            return PreferFreshRecommendationCandidatesAsync(rows, recency);
         }
         var initial = new List<RecommendationTrackDto>();
         if (saved is not null)
@@ -2558,12 +2782,17 @@ public sealed class LibraryRecommendationService
                 initial.AddRange(await Filter(saved.Tracks.Where(t => t.RecommendationOrigin==source.Key).ToList(),source.Key,cancellationToken));
         RecommendationDetailDto MakeDetail(IReadOnlyList<RecommendationTrackDto> pool,bool final)
         {
-            var selected=BuildSavedDailySelection(pool,allocations,configuration.TrackCount,dayUtc,excluded,previousDiagnostics?.PublishedTrackIds);
+            // Approved design: the published selection is artist- and album-unique (P2/P3) and
+            // excludes recently exposed recordings first (P1); shortfalls fall back once and
+            // surface the reason instead of silently repeating.
+            var varietyReasons = new List<string>();
+            var selected=BuildSavedDailySelection(pool,allocations,configuration.TrackCount,dayUtc,excluded,previousDiagnostics?.PublishedTrackIds,
+                recency:recency,artistCap:1,albumCap:1,fallbackReasons:varietyReasons);
             var complete=HasCompleteDailyAllocation(selected,allocations);
             var missing=allocations.ToDictionary(p=>p.Key,p=>Math.Max(0,p.Value-selected.Count(t=>t.RecommendationOrigin==p.Key)));
             var failures=providerFailures.Where(p=>missing.GetValueOrDefault(p.Key)>0).ToDictionary(p=>p.Key,p=>p.Value);
             var reasons=missing.Where(p=>p.Value>0).Select(p=>p.Key+"_allocation_incomplete")
-                .Concat(failures.Select(p=>p.Key+"_"+p.Value)).ToList();
+                .Concat(failures.Select(p=>p.Key+"_"+p.Value)).Concat(varietyReasons).ToList();
             if (seeds.Count==0) reasons.Add("no_seed_tracks");
             var exhausted=allocations.Where(p=>p.Value>0).ToDictionary(p=>p.Key,
                 p=>seeds.All(seed=>processed.GetValueOrDefault(p.Key)?.Contains(seed.TrackId)==true));
@@ -2630,9 +2859,8 @@ public sealed class LibraryRecommendationService
                 }
             },Checkpoint,cancellationToken);
         var result=MakeDetail(candidates,true);
-        if (result.Status=="ready")
-            await PersistRecommendationExposureHistoryAsync(scope,dayUtc,
-                BuildAllocatedDailySelection(candidates,allocations,configuration.TrackCount,dayUtc,excluded),cancellationToken);
+        // Exposure belongs to the published snapshot, not the draft or private preparation.
+        // Publication and manual replacement record it only after their writes succeed.
         await SaveDailyDraftAsync(scope,dayUtc,result with { Status=published ? result.Status : "draft",
             Diagnostics=result.Diagnostics! with {InitialSelectionPublished=published}},CancellationToken.None);
         return new(result,result.ReasonCodes ?? []);
@@ -2668,7 +2896,7 @@ public sealed class LibraryRecommendationService
                 cancellationToken.ThrowIfCancellationRequested();
                 if (blocked.Contains(pair.Key) || pool.Count(t => t.RecommendationOrigin == pair.Key) >= pair.Value) continue;
                 if (!processed.TryGetValue(pair.Key, out var seen)) processed[pair.Key] = seen = [];
-                var batch = seeds.Where(seed => !seen.Contains(seed.TrackId)).Take(DailySeedProbeLimit).ToArray();
+                var batch = seeds.Where(seed => !seen.Contains(seed.TrackId)).Take(GetDailySeedProbeLimit(seeds.Count)).ToArray();
                 if (batch.Length == 0) continue;
                 var fetched = await fetch(pair.Key, batch, pair.Value, cancellationToken);
                 pool = BuildSavedDailySelection(MergeDailyRecommendationProvenance(pool.Concat(fetched)), reserveQuotas, target, day, null, null, DailyRecommendationsPerSeed * RecommendationPoolMultiplier);
@@ -2782,7 +3010,9 @@ public sealed class LibraryRecommendationService
                             var eligible = await FilterRecommendationCandidatesThroughDedupeAsync(scope, [NormalizeRecommendationTrack(track)], cancellationToken);
                             if (eligible.Count == 0) reject("ALREADY_IN_LIBRARY");
                             eligible = FilterDerivativeRecommendationCandidates(eligible);
-                            eligible = await FilterRecommendationCandidatesThroughDeezerValidationAsync(eligible, cancellationToken);
+                            var unplayableCount = 0;
+                            eligible = await FilterRecommendationCandidatesThroughDeezerValidationAsync(eligible, cancellationToken, () => unplayableCount++);
+                            if (unplayableCount > 0) reject("NO_PLAYABLE_MEDIA");
                             eligible = await FilterDailyRecommendationEligibilityAsync(eligible, mode, cancellationToken);
                             track = eligible.FirstOrDefault();
                         }
@@ -2853,12 +3083,27 @@ public sealed class LibraryRecommendationService
 
     internal static List<RecommendationTrackDto> BuildAllocatedDailySelection(
         IReadOnlyList<RecommendationTrackDto> tracks, IReadOnlyDictionary<string, int> quotas, int limit, DateOnly day,
-        HashSet<string>? excluded = null)
-        => BuildSavedDailySelection(tracks, quotas, limit, day, excluded, null);
+        HashSet<string>? excluded = null, IReadOnlyList<string>? preferredIds = null,
+        DailyRecencyContext? recency = null, int artistCap = int.MaxValue, int albumCap = int.MaxValue,
+        List<string>? fallbackReasons = null)
+        => BuildSavedDailySelection(tracks, quotas, limit, day, excluded, preferredIds,
+            recency: recency, artistCap: artistCap, albumCap: albumCap, fallbackReasons: fallbackReasons);
 
+    /// <summary>
+    ///     Selects the daily/visible tracklist from a candidate pool. The optional variety
+    ///     constraints (approved design P1–P3) are strict at the published/visible selection:
+    ///     recordings exposed in the retention window are excluded first, and one track per
+    ///     artist/album is enforced with the same overload-removal and rerun machinery the
+    ///     per-seed limit already uses. Shortfalls escalate the allowances round by round and
+    ///     re-admit recent candidates, recording the fallback reason codes on
+    ///     <paramref name="fallbackReasons"/>. The defaults keep the raw pool build and existing
+    ///     callers unconstrained.
+    /// </summary>
     internal static List<RecommendationTrackDto> BuildSavedDailySelection(
         IReadOnlyList<RecommendationTrackDto> tracks, IReadOnlyDictionary<string, int> quotas, int limit, DateOnly day,
-        HashSet<string>? excluded, IReadOnlyList<string>? preferredIds, int maxTracksPerSeed = DailyRecommendationsPerSeed)
+        HashSet<string>? excluded, IReadOnlyList<string>? preferredIds, int maxTracksPerSeed = DailyRecommendationsPerSeed,
+        DailyRecencyContext? recency = null, int artistCap = int.MaxValue, int albumCap = int.MaxValue,
+        List<string>? fallbackReasons = null)
     {
         var preferred = preferredIds?.ToHashSet(StringComparer.Ordinal) ?? [];
         var merged = MergeDailyRecommendationProvenance(tracks).ToDictionary(t => NormalizeId(t.Id), StringComparer.Ordinal);
@@ -2893,51 +3138,122 @@ public sealed class LibraryRecommendationService
         var rejectedBySeedLimit = new HashSet<string>(StringComparer.Ordinal);
         static IEnumerable<long> Seeds(RecommendationTrackDto track)
             => (track.Provenance ?? []).Select(p => p.LocalSeedTrackId).Where(id => id > 0).Distinct();
-        var candidates = quotas.Where(p => p.Value > 0).ToDictionary(p => p.Key,
-            p => BuildDiversifiedTrackSelection(OrderDeterministically(eligible.Where(t => t.RecommendationOrigin == p.Key || (t.Provenance?.Any(x => x.Provider == p.Key) ?? false)).ToList(), day, p.Key),
-                MaximumConfiguredDailyTracks * RecommendationPoolMultiplier, day).OrderByDescending(t => preferred.Contains(t.Id)).ToList(), StringComparer.Ordinal);
-        // A provider with many songs from one seed has less usable supply than one
-        // with the same number of songs spread across several seeds.
-        var sourceCapacity = candidates.ToDictionary(pair => pair.Key, pair =>
-            pair.Value.SelectMany(Seeds).Distinct().Count() * maxTracksPerSeed
-                + pair.Value.Where(t => !Seeds(t).Any()).Select(t => Root("track:" + t.Id)).Distinct().Count(), StringComparer.Ordinal);
-        var slots = quotas.Where(p => p.Value > 0).SelectMany(p => Enumerable.Repeat(p.Key, p.Value)).ToList();
-        var owners = new Dictionary<string, int>(StringComparer.Ordinal);
-        var assigned = new Dictionary<int, RecommendationTrackDto>();
-        bool Assign(int slot, HashSet<string> visited)
+
+        List<RecommendationTrackDto> SelectCore(IReadOnlyList<RecommendationTrackDto> eligibleTracks, int capArtist, int capAlbum)
         {
-            foreach (var track in candidates[slots[slot]])
+            var rejectedBySelectionCap = new HashSet<string>(StringComparer.Ordinal);
+            var candidates = quotas.Where(p => p.Value > 0).ToDictionary(p => p.Key,
+                p => BuildDiversifiedTrackSelection(OrderDeterministically(eligibleTracks.Where(t => t.RecommendationOrigin == p.Key || (t.Provenance?.Any(x => x.Provider == p.Key) ?? false)).ToList(), day, p.Key),
+                    MaximumConfiguredDailyTracks * RecommendationPoolMultiplier, day).OrderByDescending(t => preferred.Contains(t.Id)).ToList(), StringComparer.Ordinal);
+            // A provider with many songs from one seed has less usable supply than one
+            // with the same number of songs spread across several seeds.
+            var sourceCapacity = candidates.ToDictionary(pair => pair.Key, pair =>
+                pair.Value.SelectMany(Seeds).Distinct().Count() * maxTracksPerSeed
+                    + pair.Value.Where(t => !Seeds(t).Any()).Select(t => Root("track:" + t.Id)).Distinct().Count(), StringComparer.Ordinal);
+            IEnumerable<RecommendationTrackDto> OverloadExtras(IEnumerable<RecommendationTrackDto> groupTracks, int keep)
+                => groupTracks
+                    .OrderBy(p => (double)sourceCapacity[p.RecommendationOrigin!] / quotas[p.RecommendationOrigin!])
+                    .ThenByDescending(t => preferred.Contains(t.Id))
+                    .ThenBy(t => t.Provenance is { Count: > 0 } ? t.Provenance.Min(x => x.ProviderRank) : int.MaxValue)
+                    .ThenBy(t => t.Id, StringComparer.Ordinal).Skip(keep);
+            var slots = quotas.Where(p => p.Value > 0).SelectMany(p => Enumerable.Repeat(p.Key, p.Value)).ToList();
+            var owners = new Dictionary<string, int>(StringComparer.Ordinal);
+            var assigned = new Dictionary<int, RecommendationTrackDto>();
+            bool Assign(int slot, HashSet<string> visited)
             {
-                var key = Root("track:" + track.Id);
-                if (rejectedBySeedLimit.Contains(key) || !visited.Add(key)) continue;
-                if (!owners.TryGetValue(key, out var prior) || Assign(prior, visited))
+                foreach (var track in candidates[slots[slot]])
                 {
-                    owners[key] = slot;
-                    assigned[slot] = track with { RecommendationOrigin = slots[slot] };
-                    return true;
+                    var key = Root("track:" + track.Id);
+                    if (rejectedBySeedLimit.Contains(key) || rejectedBySelectionCap.Contains(key) || !visited.Add(key)) continue;
+                    if (!owners.TryGetValue(key, out var prior) || Assign(prior, visited))
+                    {
+                        owners[key] = slot;
+                        assigned[slot] = track with { RecommendationOrigin = slots[slot] };
+                        return true;
+                    }
                 }
+                return false;
             }
-            return false;
+            while (true)
+            {
+                owners.Clear();
+                assigned.Clear();
+                for (var slot = 0; slot < slots.Count; slot++) Assign(slot, new(StringComparer.Ordinal));
+                var overloaded = assigned.Values.SelectMany(t => Seeds(t).Select(seed => (Seed: seed, Track: t)))
+                    .GroupBy(p => p.Seed).Where(group => group.Count() > maxTracksPerSeed).ToList();
+                var artistOverloads = assigned.Values.GroupBy(GetArtistDiversityKey)
+                    .Where(group => !string.IsNullOrWhiteSpace(group.Key) && group.Count() > capArtist).ToList();
+                var albumOverloads = assigned.Values.GroupBy(GetAlbumDiversityKey)
+                    .Where(group => !string.IsNullOrWhiteSpace(group.Key) && group.Count() > capAlbum).ToList();
+                if (overloaded.Count == 0 && artistOverloads.Count == 0 && albumOverloads.Count == 0) break;
+                // Remove excess recordings, then rerun the existing source-quota assignment so
+                // other seeds can fill the vacated places. Each pass removes at least one identity.
+                foreach (var group in overloaded)
+                    foreach (var item in OverloadExtras(group.Select(p => p.Track), maxTracksPerSeed))
+                        rejectedBySeedLimit.Add(Root("track:" + item.Id));
+                foreach (var group in artistOverloads)
+                    foreach (var item in OverloadExtras(group, capArtist))
+                        rejectedBySelectionCap.Add(Root("track:" + item.Id));
+                foreach (var group in albumOverloads)
+                    foreach (var item in OverloadExtras(group, capAlbum))
+                        rejectedBySelectionCap.Add(Root("track:" + item.Id));
+            }
+            return assigned.OrderBy(p => p.Key).Select(p => p.Value).ToList();
         }
-        while (true)
+
+        // Prefer one song per artist/album. Relax those caps against fresh candidates before
+        // allowing recently exposed recordings back in; the raw pool remains unconstrained.
+        var freshEligible = eligible;
+        var recentEligible = new List<RecommendationTrackDto>();
+        if (recency is not null)
         {
-            owners.Clear();
-            assigned.Clear();
-            for (var slot = 0; slot < slots.Count; slot++) Assign(slot, new(StringComparer.Ordinal));
-            var overloaded = assigned.Values.SelectMany(t => Seeds(t).Select(seed => (Seed: seed, Track: t)))
-                .GroupBy(p => p.Seed).Where(group => group.Count() > maxTracksPerSeed).ToList();
-            if (overloaded.Count == 0) break;
-            // Remove excess recordings, then rerun the existing source-quota assignment so
-            // other seeds can fill the vacated places. Each pass removes at least one identity.
-            foreach (var group in overloaded)
-                foreach (var item in group.OrderBy(p => (double)sourceCapacity[p.Track.RecommendationOrigin!] / quotas[p.Track.RecommendationOrigin!])
-                    .ThenByDescending(p => preferred.Contains(p.Track.Id))
-                    .ThenBy(p => p.Track.Provenance?.Min(x => x.ProviderRank) ?? int.MaxValue)
-                    .ThenBy(p => p.Track.Id, StringComparer.Ordinal).Skip(maxTracksPerSeed))
-                    rejectedBySeedLimit.Add(Root("track:" + item.Track.Id));
+            freshEligible = eligible.Where(t => !IsRecentlyExposed(t, recency)).ToList();
+            recentEligible = eligible.Where(t => IsRecentlyExposed(t, recency)).ToList();
+        }
+        var selected = SelectCore(freshEligible, artistCap, albumCap);
+        void ReportOnce(string code)
+        {
+            if (fallbackReasons is { } reasons && !reasons.Contains(code, StringComparer.Ordinal)) reasons.Add(code);
+        }
+
+        void ReportObservedFallbacks(IReadOnlyList<RecommendationTrackDto> selection, bool includeRecent)
+        {
+            if (selection.GroupBy(GetArtistDiversityKey).Any(group => !string.IsNullOrWhiteSpace(group.Key) && group.Count() > 1))
+            {
+                ReportOnce("artist_repeat_fallback");
+            }
+            if (selection.GroupBy(GetAlbumDiversityKey).Any(group => !string.IsNullOrWhiteSpace(group.Key) && group.Count() > 1))
+            {
+                ReportOnce("album_repeat_fallback");
+            }
+            if (includeRecent && recency is not null && selection.Any(track => IsRecentlyExposed(track, recency)))
+            {
+                ReportOnce("recent_exposure_fallback");
+            }
+        }
+
+        var totalSlots = Math.Max(1, quotas.Values.Sum());
+        // Exhaust fresh candidates at every diversity level before admitting recent exposure.
+        // Otherwise a recent recording wins over a fresh second song by the same artist.
+        // A fallback is reported only when the resulting selection actually contains that repeat.
+        for (var allowance = Math.Max(artistCap, albumCap) == int.MaxValue ? int.MaxValue : Math.Max(artistCap, albumCap) + 1;
+             allowance <= totalSlots && !HasCompleteDailyAllocation(selected, quotas);
+             allowance++)
+        {
+            selected = SelectCore(freshEligible, allowance, allowance);
+            ReportObservedFallbacks(selected, includeRecent: false);
+        }
+        if (!HasCompleteDailyAllocation(selected, quotas) && recentEligible.Count > 0)
+        {
+            for (var allowance = Math.Max(artistCap, albumCap);
+                 allowance <= totalSlots && !HasCompleteDailyAllocation(selected, quotas);
+                 allowance++)
+            {
+                selected = SelectCore(eligible, allowance, allowance);
+                ReportObservedFallbacks(selected, includeRecent: true);
+            }
         }
         // The assignment can move shared songs between sources to preserve all quotas.
-        var selected = assigned.OrderBy(p => p.Key).Select(p => p.Value).ToList();
         var currentSources = MergeRotating(selected.Where(t => t.RecommendationOrigin == "deezer").ToList(), selected.Where(t => t.RecommendationOrigin == "shazam").ToList(), MaximumConfiguredDailyTracks * RecommendationPoolMultiplier, day);
         var addedSources = MergeRotating(selected.Where(t => t.RecommendationOrigin == "spotify").ToList(), selected.Where(t => t.RecommendationOrigin == "tidal").ToList(), MaximumConfiguredDailyTracks * RecommendationPoolMultiplier, day);
         var ordered = MergeRotating(currentSources, addedSources, MaximumConfiguredDailyTracks * RecommendationPoolMultiplier, day);
@@ -2985,7 +3301,8 @@ public sealed class LibraryRecommendationService
         int cappedLimit,
         CancellationToken cancellationToken)
     {
-        var resolvedSeeds = await ResolveDeezerRecommendationSeedsAsync(orderedSeeds, cancellationToken);
+        var probeLimit = GetDailySeedProbeLimit(orderedSeeds.Count);
+        var resolvedSeeds = await ResolveDeezerRecommendationSeedsAsync(orderedSeeds, probeLimit, cancellationToken);
         if (resolvedSeeds.Count == 0)
         {
             return (new List<RecommendationTrackDto>(), 0, 0);
@@ -2996,7 +3313,7 @@ public sealed class LibraryRecommendationService
             .Where(id => !string.IsNullOrWhiteSpace(id))
             .ToHashSet(StringComparer.Ordinal);
         var accumulator = new RecommendationAccumulator(cappedLimit);
-        foreach (var seed in resolvedSeeds.Take(DailySeedProbeLimit))
+        foreach (var seed in resolvedSeeds.Take(probeLimit))
         {
             cancellationToken.ThrowIfCancellationRequested();
             try
@@ -3030,9 +3347,10 @@ public sealed class LibraryRecommendationService
 
     private async Task<List<ResolvedRecommendationSeed>> ResolveDeezerRecommendationSeedsAsync(
         IReadOnlyList<LibraryRecommendationSeedTrackDto> orderedSeeds,
+        int probeLimit,
         CancellationToken cancellationToken)
     {
-        var resolved = new List<ResolvedRecommendationSeed>(Math.Min(orderedSeeds.Count, DailySeedProbeLimit));
+        var resolved = new List<ResolvedRecommendationSeed>(Math.Min(orderedSeeds.Count, probeLimit));
         var seen = new HashSet<string>(StringComparer.Ordinal);
         foreach (var seed in orderedSeeds)
         {
@@ -3045,7 +3363,7 @@ public sealed class LibraryRecommendationService
             }
 
             resolved.Add(new ResolvedRecommendationSeed(seed, deezerId));
-            if (resolved.Count >= DailySeedProbeLimit)
+            if (resolved.Count >= probeLimit)
             {
                 break;
             }
@@ -3433,7 +3751,7 @@ public sealed class LibraryRecommendationService
                && GetDiversityCount(albumKey, albumCounts) < MaxAlbumOccurrences;
     }
 
-    private static string GetArtistDiversityKey(RecommendationTrackDto track)
+    internal static string GetArtistDiversityKey(RecommendationTrackDto track)
     {
         var artistId = NormalizeId(track.Artist.Id);
         if (!string.IsNullOrWhiteSpace(artistId))
@@ -3448,7 +3766,7 @@ public sealed class LibraryRecommendationService
             : string.Empty;
     }
 
-    private static string GetAlbumDiversityKey(RecommendationTrackDto track)
+    internal static string GetAlbumDiversityKey(RecommendationTrackDto track)
     {
         var albumId = NormalizeId(track.Album.Id);
         if (!string.IsNullOrWhiteSpace(albumId))
@@ -3567,9 +3885,82 @@ public sealed class LibraryRecommendationService
         return DeezerCandidateHeuristics.IsDerivativeCandidate(candidate);
     }
 
+    /// <summary>
+    ///     Classifies Deezer playback evidence without overstating it. <c>PlaybackContext</c> means
+    ///     the gateway payload carries the same prerequisites the stream controller uses to build a
+    ///     playable context (track token plus MD5 origin and media version). <c>MediaIndicated</c>
+    ///     means some playable-media signal is present but actual stream success still depends on
+    ///     the authenticated media lookup at playback time. <c>Unavailable</c> means no signal.
+    /// </summary>
+    internal static RecommendationPlaybackEvidence EvaluateRecommendationPlaybackEvidence(GwTrack? track)
+    {
+        if (track is null)
+        {
+            return RecommendationPlaybackEvidence.Unavailable;
+        }
+
+        var hasTrackToken = !string.IsNullOrWhiteSpace(track.TrackToken);
+        var hasMd5Origin = !string.IsNullOrWhiteSpace(track.Md5Origin) && track.Md5Origin != "0";
+        var hasMediaVersion = track.MediaVersion > 0;
+        if (hasTrackToken && hasMd5Origin && hasMediaVersion)
+        {
+            return RecommendationPlaybackEvidence.PlaybackContext;
+        }
+
+        var hasMediaSize = (track.FilesizeMp3128 ?? 0) > 0
+            || (track.FilesizeMp3320 ?? 0) > 0
+            || (track.FilesizeFlac ?? 0) > 0
+            || (track.FilesizeMp4Ra1 ?? 0) > 0
+            || (track.FilesizeMp4Ra2 ?? 0) > 0
+            || (track.FilesizeMp4Ra3 ?? 0) > 0;
+        return hasTrackToken || hasMd5Origin || hasMediaVersion || hasMediaSize
+            ? RecommendationPlaybackEvidence.MediaIndicated
+            : RecommendationPlaybackEvidence.Unavailable;
+    }
+
+    internal static bool EvaluateRecommendationPlayability(GwTrack? track)
+        => EvaluateRecommendationPlaybackEvidence(track) != RecommendationPlaybackEvidence.Unavailable;
+
+    private async Task<RecommendationPlaybackEvidence> ResolveRecommendationPlaybackEvidenceFallbackAsync(
+        string deezerId,
+        CancellationToken cancellationToken)
+    {
+        if (_deezerClient is null)
+        {
+            return RecommendationPlaybackEvidence.Unavailable;
+        }
+
+        try
+        {
+            var track = await _deezerClient.Gw.GetTrackWithFallbackAsync(deezerId).WaitAsync(cancellationToken);
+            return EvaluateRecommendationPlaybackEvidence(track);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (DeezerGatewayException ex)
+        {
+            if (_logger.IsEnabled(LogLevel.Debug))
+            {
+                _logger.LogDebug(ex, "Recommendation playback-context fallback found no Deezer track {DeezerTrackId}.", deezerId);
+            }
+            return RecommendationPlaybackEvidence.Unavailable;
+        }
+        catch (Exception ex) when (DeezSpoTag.Core.Diagnostics.ExpectedExceptionPolicy.IsRecoverable(ex))
+        {
+            if (_logger.IsEnabled(LogLevel.Debug))
+            {
+                _logger.LogDebug(ex, "Recommendation playback-context fallback unavailable for Deezer track {DeezerTrackId}.", deezerId);
+            }
+            return RecommendationPlaybackEvidence.Unavailable;
+        }
+    }
+
     private async Task<List<RecommendationTrackDto>> FilterRecommendationCandidatesThroughDeezerValidationAsync(
         List<RecommendationTrackDto> candidates,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Action? onUnplayable = null)
     {
         if (candidates.Count == 0)
         {
@@ -3587,8 +3978,17 @@ public sealed class LibraryRecommendationService
         {
             cancellationToken.ThrowIfCancellationRequested();
             var id = NormalizeId(candidate.Id);
-            if (string.IsNullOrWhiteSpace(id) || !hydrated.TryGetValue(id, out var metadata))
+            if (string.IsNullOrWhiteSpace(id) || !hydrated.TryGetValue(id, out var hydratedMetadata))
             {
+                continue;
+            }
+
+            var metadata = hydratedMetadata.Metadata;
+            if (!hydratedMetadata.Playable)
+            {
+                // Approved design (P4): candidates without playable Deezer media never reach a
+                // selection slot; the diagnostics category keeps the shortfall visible.
+                onUnplayable?.Invoke();
                 continue;
             }
 
@@ -3608,11 +4008,11 @@ public sealed class LibraryRecommendationService
         return accepted;
     }
 
-    private async Task<Dictionary<string, RecommendationTrackDto>> HydrateRecommendationCandidatesAsync(
+    private async Task<Dictionary<string, HydratedRecommendationMetadata>> HydrateRecommendationCandidatesAsync(
         IReadOnlyList<RecommendationTrackDto> candidates,
         CancellationToken cancellationToken)
     {
-        var hydrated = new Dictionary<string, RecommendationTrackDto>(StringComparer.Ordinal);
+        var hydrated = new Dictionary<string, HydratedRecommendationMetadata>(StringComparer.Ordinal);
         var ids = candidates
             .Select(track => NormalizeId(track.Id))
             .Where(id => !string.IsNullOrWhiteSpace(id))
@@ -3627,12 +4027,18 @@ public sealed class LibraryRecommendationService
             try
             {
                 var tracks = await _deezerGatewayService.GetTracksAsync(batch);
-                foreach (var metadata in tracks.Select(MapGatewayTrack))
+                foreach (var gatewayTrack in tracks)
                 {
+                    var metadata = MapGatewayTrack(gatewayTrack);
                     var id = NormalizeId(metadata.Id);
                     if (!string.IsNullOrWhiteSpace(id))
                     {
-                        hydrated[id] = metadata;
+                        var evidence = EvaluateRecommendationPlaybackEvidence(gatewayTrack);
+                        if (evidence == RecommendationPlaybackEvidence.Unavailable)
+                        {
+                            evidence = await ResolveRecommendationPlaybackEvidenceFallbackAsync(id, cancellationToken);
+                        }
+                        hydrated[id] = new HydratedRecommendationMetadata(metadata, evidence);
                     }
                 }
             }
@@ -3822,6 +4228,13 @@ public sealed class LibraryRecommendationService
             var published = await _repository.PublishRecommendationSnapshotAsync(BuildGenerationStateKey(scope, dayUtc),
                 DailyPoolCacheSource, scope.ScopeKey, BuildDailyPoolSnapshotId(dayUtc), JsonSerializer.Serialize(payload), cancellationToken);
             if (!published) return PersistDailyPoolResult.Failed(PersistFailedReason);
+            if (detail.DailyAllocations is not null)
+            {
+                var selected = BuildSavedDailySelection(detail.Tracks, detail.DailyAllocations,
+                    detail.DailyTrackCount ?? MaxDailyRecommendations, dayUtc, null, detail.Diagnostics?.PublishedTrackIds,
+                    artistCap: 1, albumCap: 1);
+                await PersistRecommendationExposureHistoryAsync(scope, dayUtc, selected, cancellationToken);
+            }
             try { await SaveDailyDraftAsync(scope,dayUtc,detail,CancellationToken.None); }
             catch (Exception ex) when (DeezSpoTag.Core.Diagnostics.ExpectedExceptionPolicy.IsRecoverable(ex))
             { _logger.LogWarning(ex,"Daily publication succeeded but its progress cache could not be updated for {ScopeKey}.",scope.ScopeKey); }
@@ -3855,21 +4268,17 @@ public sealed class LibraryRecommendationService
     private static string NormalizeDailyPoolSnapshotId(string? value)
         => string.IsNullOrWhiteSpace(value) ? string.Empty : value.Trim();
 
-    private async Task<List<RecommendationTrackDto>> PreferFreshRecommendationCandidatesAsync(
-        RecommendationScope scope,
+    /// <summary>
+    ///     Orders a fetched batch fresh-first: candidates with no exposure in the retention window
+    ///     come before candidates that were recently recommended (as a recording, via its album or
+    ///     via its artist). Callers pass a context loaded once per build instead of re-reading the
+    ///     history for every batch.
+    /// </summary>
+    private static List<RecommendationTrackDto> PreferFreshRecommendationCandidatesAsync(
         List<RecommendationTrackDto> candidates,
-        DateOnly dayUtc,
-        CancellationToken cancellationToken)
+        DailyRecencyContext? recency)
     {
-        if (candidates.Count <= MaxDailyRecommendations)
-        {
-            return candidates
-                .Select((track, index) => track with { TrackPosition = index + 1 })
-                .ToList();
-        }
-
-        var recentIds = await LoadRecentRecommendationExposureIdsAsync(scope, dayUtc, cancellationToken);
-        if (recentIds.Count == 0)
+        if (candidates.Count <= MaxDailyRecommendations || recency is null)
         {
             return candidates
                 .Select((track, index) => track with { TrackPosition = index + 1 })
@@ -3880,8 +4289,7 @@ public sealed class LibraryRecommendationService
         var recent = new List<RecommendationTrackDto>();
         foreach (var candidate in candidates)
         {
-            var id = NormalizeId(candidate.Id);
-            if (!string.IsNullOrWhiteSpace(id) && recentIds.Contains(id))
+            if (IsRecentlyExposed(candidate, recency))
             {
                 recent.Add(candidate);
             }
@@ -3898,25 +4306,59 @@ public sealed class LibraryRecommendationService
             .ToList();
     }
 
-    private async Task<HashSet<string>> LoadRecentRecommendationExposureIdsAsync(
+    internal static bool IsRecentlyExposed(RecommendationTrackDto track, DailyRecencyContext? recency)
+    {
+        if (recency is null)
+        {
+            return false;
+        }
+
+        var id = NormalizeId(track.Id);
+        if (!string.IsNullOrWhiteSpace(id) && recency.TrackIds.Contains(id))
+        {
+            return true;
+        }
+
+        var albumKey = GetAlbumDiversityKey(track);
+        if (!string.IsNullOrWhiteSpace(albumKey) && recency.AlbumKeys.Contains(albumKey))
+        {
+            return true;
+        }
+
+        var artistKey = GetArtistDiversityKey(track);
+        return !string.IsNullOrWhiteSpace(artistKey) && recency.ArtistKeys.Contains(artistKey);
+    }
+
+    private async Task<DailyRecencyContext?> LoadRecentRecommendationExposureAsync(
         RecommendationScope scope,
         DateOnly dayUtc,
         CancellationToken cancellationToken)
     {
         var history = await LoadRecommendationExposureHistoryAsync(scope, cancellationToken);
         var oldestAllowedDay = dayUtc.AddDays(-RecommendationExposureRetentionDays);
-        return history.Entries
-            .Select(entry => new
+        var trackIds = new HashSet<string>(StringComparer.Ordinal);
+        var albumKeys = new HashSet<string>(StringComparer.Ordinal);
+        var artistKeys = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var entry in history.Entries)
+        {
+            var day = TryParseExposureDay(entry.Day);
+            if (!day.HasValue || day.Value >= dayUtc || day.Value < oldestAllowedDay)
             {
-                TrackId = NormalizeId(entry.TrackId),
-                Day = TryParseExposureDay(entry.Day)
-            })
-            .Where(entry => !string.IsNullOrWhiteSpace(entry.TrackId)
-                            && entry.Day.HasValue
-                            && entry.Day.Value < dayUtc
-                            && entry.Day.Value >= oldestAllowedDay)
-            .Select(entry => entry.TrackId)
-            .ToHashSet(StringComparer.Ordinal);
+                continue;
+            }
+
+            var trackId = NormalizeId(entry.TrackId);
+            if (!string.IsNullOrWhiteSpace(trackId)) trackIds.Add(trackId);
+            if (!string.IsNullOrWhiteSpace(entry.AlbumKey)) albumKeys.Add(entry.AlbumKey);
+            if (!string.IsNullOrWhiteSpace(entry.ArtistKey)) artistKeys.Add(entry.ArtistKey);
+        }
+
+        if (trackIds.Count == 0 && albumKeys.Count == 0 && artistKeys.Count == 0)
+        {
+            return null;
+        }
+
+        return new DailyRecencyContext(trackIds, albumKeys, artistKeys);
     }
 
     private async Task<RecommendationExposureHistoryDto> LoadRecommendationExposureHistoryAsync(
@@ -3973,10 +4415,12 @@ public sealed class LibraryRecommendationService
             .ToList();
 
         entries.AddRange(visibleTracks
-            .Select(track => NormalizeId(track.Id))
-            .Where(id => !string.IsNullOrWhiteSpace(id))
-            .Distinct(StringComparer.Ordinal)
-            .Select(id => new RecommendationExposureEntryDto(id, dayKey)));
+            .Select(track => (Track: track, Id: NormalizeId(track.Id)))
+            .Where(pair => !string.IsNullOrWhiteSpace(pair.Id))
+            .GroupBy(pair => pair.Id, StringComparer.Ordinal)
+            .Select(group => group.First())
+            .Select(pair => new RecommendationExposureEntryDto(
+                pair.Id, dayKey, GetAlbumDiversityKey(pair.Track), GetArtistDiversityKey(pair.Track))));
 
         try
         {

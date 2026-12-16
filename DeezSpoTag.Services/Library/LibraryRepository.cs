@@ -26268,7 +26268,8 @@ SELECT id,
        first_unavailable_at_utc,
        COALESCE(next_retry_at_utc, datetime(added_at_utc, '+7 days')) AS next_retry_at_utc,
        added_at_utc,
-       updated_at_utc
+       updated_at_utc,
+       settings_fingerprint
 FROM manual_unavailable_track
 ORDER BY added_at_utc ASC, id ASC;";
         await using var command = new SqliteCommand(sql, connection);
@@ -26285,7 +26286,8 @@ ORDER BY added_at_utc ASC, id ASC;";
     public async Task<IReadOnlyList<ManualUnavailableTrackDto>> GetDueManualUnavailableTracksAsync(
         DateTimeOffset dueAtUtc,
         int limit,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        string? currentSettingsFingerprint = null)
     {
         if (!IsConfigured || limit <= 0)
         {
@@ -26327,14 +26329,20 @@ SELECT id,
        first_unavailable_at_utc,
        COALESCE(next_retry_at_utc, datetime(added_at_utc, '+7 days')) AS next_retry_at_utc,
        added_at_utc,
-       updated_at_utc
+       updated_at_utc,
+       settings_fingerprint
 FROM manual_unavailable_track
 WHERE COALESCE(next_retry_at_utc, datetime(added_at_utc, '+7 days')) <= @dueAtUtc
+   OR (
+       @currentSettingsFingerprint IS NOT NULL
+       AND (settings_fingerprint IS NULL OR settings_fingerprint <> @currentSettingsFingerprint)
+   )
 ORDER BY next_retry_at_utc ASC, id ASC
 LIMIT @limit;";
         await using var command = new SqliteCommand(sql, connection);
         command.Parameters.AddWithValue("dueAtUtc", dueAtUtc.UtcDateTime.ToString("O", CultureInfo.InvariantCulture));
         command.Parameters.AddWithValue("limit", limit);
+        command.Parameters.AddWithValue("currentSettingsFingerprint", (object?)currentSettingsFingerprint ?? DBNull.Value);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         var results = new List<ManualUnavailableTrackDto>();
         while (await reader.ReadAsync(cancellationToken))
@@ -26382,14 +26390,14 @@ INSERT INTO manual_unavailable_track (
     isrc, engine, source_service, source_url,
     deezer_track_id, spotify_track_id, apple_track_id, qobuz_track_id, tidal_track_id, amazon_track_id,
     destination_folder_id, expected_final_path, quality, content_type, reason, payload_json,
-    first_unavailable_at_utc, next_retry_at_utc, added_at_utc, updated_at_utc)
+    first_unavailable_at_utc, next_retry_at_utc, settings_fingerprint, added_at_utc, updated_at_utc)
 VALUES (
     @queueUuid, @title, @artist, @album, @albumArtist,
     @coverUrl, @durationMs, @trackNumber, @trackTotal, @discNumber, @discTotal, @releaseDate, @explicit,
     @isrc, @engine, @sourceService, @sourceUrl,
     @deezerTrackId, @spotifyTrackId, @appleTrackId, @qobuzTrackId, @tidalTrackId, @amazonTrackId,
     @destinationFolderId, @expectedFinalPath, @quality, @contentType, @reason, @payloadJson,
-    @now, @nextRetryAtUtc, @now, @now)
+    @now, @nextRetryAtUtc, @settingsFingerprint, @now, @now)
 ON CONFLICT(queue_uuid) DO UPDATE SET
     title = excluded.title,
     artist = excluded.artist,
@@ -26420,6 +26428,7 @@ ON CONFLICT(queue_uuid) DO UPDATE SET
     reason = excluded.reason,
     payload_json = excluded.payload_json,
     next_retry_at_utc = excluded.next_retry_at_utc,
+    settings_fingerprint = excluded.settings_fingerprint,
     updated_at_utc = excluded.updated_at_utc
 RETURNING id,
           queue_uuid,
@@ -26454,7 +26463,8 @@ RETURNING id,
           first_unavailable_at_utc,
           next_retry_at_utc,
           added_at_utc,
-          updated_at_utc;";
+          updated_at_utc,
+          settings_fingerprint;";
         await using var command = new SqliteCommand(sql, connection);
         command.Parameters.AddWithValue("queueUuid", input.QueueUuid.Trim());
         command.Parameters.AddWithValue("title", NormalizeRequiredText(input.Title, "Unknown Track"));
@@ -26488,6 +26498,7 @@ RETURNING id,
         command.Parameters.AddWithValue("payloadJson", ToDbText(input.PayloadJson));
         command.Parameters.AddWithValue("now", nowText);
         command.Parameters.AddWithValue("nextRetryAtUtc", nextRetryText);
+        command.Parameters.AddWithValue("settingsFingerprint", ToDbText(input.SettingsFingerprint));
 
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         return await reader.ReadAsync(cancellationToken)
@@ -26514,7 +26525,8 @@ RETURNING id,
         long id,
         DateTimeOffset nextRetryAtUtc,
         string? reason,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        string? settingsFingerprint = null)
     {
         if (!IsConfigured || id <= 0)
         {
@@ -26525,6 +26537,7 @@ RETURNING id,
         await using var command = new SqliteCommand(@"
 UPDATE manual_unavailable_track
 SET next_retry_at_utc = @nextRetryAtUtc,
+    settings_fingerprint = COALESCE(@settingsFingerprint, settings_fingerprint),
     reason = COALESCE(@reason, reason),
     updated_at_utc = @updatedAtUtc
 WHERE id = @id;", connection);
@@ -26532,6 +26545,7 @@ WHERE id = @id;", connection);
         command.Parameters.AddWithValue("nextRetryAtUtc", nextRetryAtUtc.UtcDateTime.ToString("O", CultureInfo.InvariantCulture));
         command.Parameters.AddWithValue("reason", ToDbText(reason));
         command.Parameters.AddWithValue("updatedAtUtc", DateTimeOffset.UtcNow.UtcDateTime.ToString("O", CultureInfo.InvariantCulture));
+        command.Parameters.AddWithValue("settingsFingerprint", ToDbText(settingsFingerprint));
         return await command.ExecuteNonQueryAsync(cancellationToken) > 0;
     }
 
@@ -26547,7 +26561,8 @@ WHERE id = @id;", connection);
         string newQueueUuid,
         DateTimeOffset nextRetryAtUtc,
         string? reason,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        string? settingsFingerprint = null)
     {
         if (!IsConfigured || id <= 0 || string.IsNullOrWhiteSpace(newQueueUuid))
         {
@@ -26559,6 +26574,7 @@ WHERE id = @id;", connection);
 UPDATE manual_unavailable_track
 SET queue_uuid = @newQueueUuid,
     next_retry_at_utc = @nextRetryAtUtc,
+    settings_fingerprint = COALESCE(@settingsFingerprint, settings_fingerprint),
     reason = COALESCE(@reason, reason),
     updated_at_utc = @updatedAtUtc
 WHERE id = @id
@@ -26572,6 +26588,7 @@ WHERE id = @id
         command.Parameters.AddWithValue("nextRetryAtUtc", nextRetryAtUtc.UtcDateTime.ToString("O", CultureInfo.InvariantCulture));
         command.Parameters.AddWithValue("reason", ToDbText(reason));
         command.Parameters.AddWithValue("updatedAtUtc", DateTimeOffset.UtcNow.UtcDateTime.ToString("O", CultureInfo.InvariantCulture));
+        command.Parameters.AddWithValue("settingsFingerprint", ToDbText(settingsFingerprint));
         return await command.ExecuteNonQueryAsync(cancellationToken) > 0;
     }
 
@@ -26617,6 +26634,7 @@ WHERE id = @id
         const int nextRetryAtUtc = 31;
         const int addedAtUtc = 32;
         const int updatedAtUtc = 33;
+        const int settingsFingerprint = 34;
 
         return new(
             reader.GetInt64(id),
@@ -26652,7 +26670,9 @@ WHERE id = @id
             ParseUtcDateTimeOffsetInvariant(reader.GetString(firstUnavailableAtUtc)),
             ParseUtcDateTimeOffsetInvariant(reader.GetString(nextRetryAtUtc)),
             ParseUtcDateTimeOffsetInvariant(reader.GetString(addedAtUtc)),
-            ParseUtcDateTimeOffsetInvariant(reader.GetString(updatedAtUtc)));
+            ParseUtcDateTimeOffsetInvariant(reader.GetString(updatedAtUtc)),
+            reader.FieldCount > settingsFingerprint
+                && !await reader.IsDBNullAsync(settingsFingerprint, cancellationToken) ? reader.GetString(settingsFingerprint) : null);
     }
 
     private static object ToDbDate(DateTimeOffset? value)

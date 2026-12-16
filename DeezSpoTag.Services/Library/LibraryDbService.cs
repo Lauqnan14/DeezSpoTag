@@ -1264,10 +1264,12 @@ CREATE TABLE IF NOT EXISTS manual_unavailable_track (
     payload_json TEXT,
     first_unavailable_at_utc TEXT NOT NULL,
     next_retry_at_utc TEXT NOT NULL,
+    settings_fingerprint TEXT,
     added_at_utc TEXT NOT NULL,
     updated_at_utc TEXT NOT NULL
 );", cancellationToken);
         await EnsureColumnAsync(connection, ManualUnavailableTrackTable, "next_retry_at_utc", TextType, cancellationToken);
+        await EnsureColumnAsync(connection, ManualUnavailableTrackTable, "settings_fingerprint", TextType, cancellationToken);
         await BackfillManualUnavailableRetryDeadlinesAsync(connection, cancellationToken);
         await EnsureColumnsAsync(
             connection,

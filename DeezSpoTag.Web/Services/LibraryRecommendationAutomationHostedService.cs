@@ -115,6 +115,14 @@ public sealed class LibraryRecommendationAutomationHostedService : BackgroundSer
         {
             try
             {
+                if (await _recommendationService.HasDueManualDailyReplacementAsync(stoppingToken))
+                {
+                    // Deferred one-song refills are provider work, so they use the same heavy gate
+                    // as preparation. The rejection request has already returned the surviving songs.
+                    await _workCoordinator.RunHeavyWorkAsync(token =>
+                        _recommendationService.ProcessDueManualDailyReplacementsAsync(token), stoppingToken);
+                    continue;
+                }
                 if (await _recommendationService.IsDailyPreparationDueAsync(_timeProvider.GetLocalNow(), stoppingToken))
                 {
                     // Heavy advance preparation; each folder's target date is chosen when the slot

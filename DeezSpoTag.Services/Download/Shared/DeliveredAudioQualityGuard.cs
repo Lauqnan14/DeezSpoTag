@@ -1,6 +1,8 @@
+using DeezSpoTag.Core.Utils;
 using DeezSpoTag.Services.Download.Fallback;
 using DeezSpoTag.Services.Download.Queue;
 using DeezSpoTag.Services.Download.Shared.Models;
+using DeezSpoTag.Services.Download.Shared.Utils;
 using DeezSpoTag.Services.Download.SoundCloud;
 using DeezSpoTag.Services.Download.Soulseek;
 
@@ -60,14 +62,43 @@ internal static class DeliveredAudioQualityGuard
     public static DeliveredAudioQualityResult Validate(EngineQueueItemBase payload, string filePath)
     {
         var requestedQuality = ResolveCurrentRequestedQuality(payload);
+
+        // Attempt first, judge the actual bytes: doubt at lookup time never keeps a file,
+        // and never discards a candidate before its real quality/identity is known.
+        var identity = ValidateEmbeddedIdentity(payload, filePath);
+        if (!identity.Success)
+        {
+            return DeliveredAudioQualityResult.Rejected(
+                requestedQuality, "Identity mismatch", identity.Message,
+                FallbackFailureClassifier.DeliveredIdentityMismatch);
+        }
+
+        var duration = AudioDurationGuard.ValidateAgainstPreview(filePath, payload.DurationSeconds);
+        if (!duration.Success)
+        {
+            return DeliveredAudioQualityResult.Rejected(
+                requestedQuality, "Duration mismatch", duration.Message,
+                FallbackFailureClassifier.DeliveredIdentityMismatch);
+        }
+
         var actual = ActualDownloadQualityLabel.Inspect(payload, filePath);
         if (actual == null)
         {
-            return DeliveredAudioQualityResult.Inconclusive(requestedQuality);
+            return RequiresConclusiveQuality(payload.Engine, requestedQuality)
+                ? DeliveredAudioQualityResult.Rejected(
+                    requestedQuality,
+                    "Quality unverified",
+                    $"Requested {FormatRequestedQuality(payload.Engine, requestedQuality)} but the downloaded file could not be inspected for verified quality.")
+                : DeliveredAudioQualityResult.Inconclusive(requestedQuality);
         }
 
         if (IsDeliveredQualityAccepted(payload.Engine, requestedQuality, actual))
         {
+            // Conclusive describes the quality evidence: hi-res tiers may demand verified
+            // quality, but missing embedded identity/duration facts alone never reject an
+            // otherwise verified file.
+            _ = identity;
+            _ = duration;
             return DeliveredAudioQualityResult.Accepted(requestedQuality, actual.Label);
         }
 
@@ -77,6 +108,90 @@ internal static class DeliveredAudioQualityGuard
             $"Requested {FormatRequestedQuality(payload.Engine, requestedQuality)} but the provider delivered {actual.Label}.");
     }
 
+    private static bool RequiresConclusiveQuality(string? engine, string? requestedQuality)
+    {
+        var normalized = (requestedQuality ?? string.Empty).Trim().ToUpperInvariant();
+        if (normalized is "ULTRA_HD_FLAC" or "27" or "HI_RES_LOSSLESS" or "7" or "HI_RES"
+            or "FLAC_HI_RES" or "FLAC_HI_RES_LOSSLESS")
+        {
+            return true;
+        }
+
+        // Engine-specific hi-res tiers keep their own positive-evidence rules in
+        // IsDeliveredQualityAccepted; an unreadable file cannot satisfy them either.
+        return IsTidalEngine(engine)
+            && TidalStereoQuality.Normalize(requestedQuality)
+                is TidalStereoQualityTier.HiRes or TidalStereoQualityTier.MaxHiRes;
+    }
+
+    private sealed record EmbeddedIdentityResult(bool Success, bool Conclusive, string Message);
+
+    /// <summary>
+    /// Compares embedded tags with the requested recording. A both-present ISRC
+    /// contradiction, or two title/artist contradictions, conclusively rejects. Missing,
+    /// unreadable, or single-field evidence stays inconclusive and never rejects by itself.
+    /// </summary>
+    private static EmbeddedIdentityResult ValidateEmbeddedIdentity(EngineQueueItemBase payload, string filePath)
+    {
+        try
+        {
+            using var tagFile = TagLib.File.Create(filePath);
+            var expectedIsrc = payload.Isrc?.Trim();
+            var actualIsrc = tagFile.Tag.ISRC?.Trim();
+            if (!string.IsNullOrWhiteSpace(expectedIsrc)
+                && !string.IsNullOrWhiteSpace(actualIsrc)
+                && !string.Equals(actualIsrc, expectedIsrc, StringComparison.OrdinalIgnoreCase))
+            {
+                return new EmbeddedIdentityResult(false, true,
+                    $"Delivered audio identity mismatch: ISRC (expected {expectedIsrc}, got {actualIsrc}).");
+            }
+
+            var mismatches = 0;
+            var compared = 0;
+            if (CountMismatch(payload.Title, tagFile.Tag.Title, TrackTitleMatcher.TitlesMatch, ref compared))
+            {
+                mismatches++;
+            }
+
+            var actualArtist = FirstNonEmpty(tagFile.Tag.FirstPerformer, tagFile.Tag.FirstAlbumArtist);
+            if (CountMismatch(payload.Artist, actualArtist, TrackTitleMatcher.ArtistsMatch, ref compared))
+            {
+                mismatches++;
+            }
+
+            if (!string.IsNullOrWhiteSpace(expectedIsrc) && !string.IsNullOrWhiteSpace(actualIsrc))
+            {
+                compared++;
+            }
+
+            return mismatches >= 2
+                ? new EmbeddedIdentityResult(false, true, "Delivered audio identity mismatch: embedded title and artist do not match the requested recording.")
+                : new EmbeddedIdentityResult(true, compared > 0 && mismatches == 0, string.Empty);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            return new EmbeddedIdentityResult(true, false, string.Empty);
+        }
+    }
+
+    private static bool CountMismatch(
+        string? expected,
+        string? actual,
+        Func<string?, string?, bool> matches,
+        ref int compared)
+    {
+        if (string.IsNullOrWhiteSpace(expected) || string.IsNullOrWhiteSpace(actual))
+        {
+            return false;
+        }
+
+        compared++;
+        return !matches(expected.Trim(), actual.Trim());
+    }
+
+    private static string? FirstNonEmpty(params string?[] values)
+        => values.FirstOrDefault(static value => !string.IsNullOrWhiteSpace(value))?.Trim();
+
     public static void RecordRejectedAttempt(
         EngineQueueItemBase payload,
         DeliveredAudioQualityResult result)
@@ -84,7 +199,7 @@ internal static class DeliveredAudioQualityGuard
         FallbackAttemptRecorder.RecordCurrent(new(
             payload,
             "rejected",
-            "quality_below_requested",
+            result.ErrorClass,
             result.Message));
     }
 
@@ -258,7 +373,8 @@ internal sealed record DeliveredAudioQualityResult(
     bool Conclusive,
     string RequestedQuality,
     string DeliveredQuality,
-    string Message)
+    string Message,
+    string ErrorClass = FallbackFailureClassifier.QualityBelowRequested)
 {
     public static DeliveredAudioQualityResult Accepted(string requested, string delivered)
         => new(true, true, requested, delivered, string.Empty);
@@ -266,8 +382,12 @@ internal sealed record DeliveredAudioQualityResult(
     public static DeliveredAudioQualityResult Inconclusive(string requested)
         => new(true, false, requested, "Quality unverified", string.Empty);
 
-    public static DeliveredAudioQualityResult Rejected(string requested, string delivered, string message)
-        => new(false, true, requested, delivered, message);
+    public static DeliveredAudioQualityResult Rejected(
+        string requested,
+        string delivered,
+        string message,
+        string errorClass = FallbackFailureClassifier.QualityBelowRequested)
+        => new(false, true, requested, delivered, message, errorClass);
 }
 
 internal sealed class DeliveredAudioQualityBelowPlanStepException : InvalidOperationException

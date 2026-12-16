@@ -190,7 +190,7 @@ public sealed class QobuzCooldownRecoveryTest : IDisposable
 
         var persisted = await _repository.GetByUuidAsync("finalization-checkpoint", CancellationToken.None)
             ?? throw new InvalidOperationException("Finalization retry row was not persisted.");
-        Assert.Equal("retry_waiting", persisted.Status);
+        Assert.Equal("queued", persisted.Status);
         Assert.Equal(1L, await ReadCountAsync("retry_attempt_count", "finalization-checkpoint"));
         var persistedPayload = System.Text.Json.JsonSerializer.Deserialize<QobuzQueueItem>(
             persisted.PayloadJson ?? throw new InvalidOperationException("Finalization retry payload was not persisted."))
@@ -206,13 +206,18 @@ public sealed class QobuzCooldownRecoveryTest : IDisposable
         Assert.Equal("step-0", attempt.StepId);
         Assert.Equal("provider_timeout", attempt.ErrorClass);
 
-        var notification = Assert.Single(notifications);
+        // The scheduler publishes the generic attempt-boundary event; this checkpoint adds the
+        // detailed finalization event. Exactly one of the latter must exist, versioned.
+        var notification = Assert.Single(notifications, entry => entry.EventName == "updateQueue"
+            && System.Text.Json.JsonSerializer.Serialize(entry.Data).Contains("\"finalizationStage\":\"artwork_prefetch\""));
         Assert.Equal("updateQueue", notification.EventName);
         using var eventData = System.Text.Json.JsonDocument.Parse(
             System.Text.Json.JsonSerializer.Serialize(notification.Data));
-        Assert.Equal("retry_waiting", eventData.RootElement.GetProperty("status").GetString());
+        Assert.Equal("queued", eventData.RootElement.GetProperty("status").GetString());
         Assert.Equal("artwork_prefetch", eventData.RootElement.GetProperty("finalizationStage").GetString());
         Assert.True(eventData.RootElement.GetProperty("audioAcquired").GetBoolean());
+        Assert.Equal(0d, eventData.RootElement.GetProperty("progress").GetDouble());
+        Assert.Equal(persisted.ProgressGeneration, eventData.RootElement.GetProperty("progressGeneration").GetInt64());
     }
 
     [Fact]
@@ -235,18 +240,20 @@ public sealed class QobuzCooldownRecoveryTest : IDisposable
         await InvokeRateLimitFailureAsync("cooldown-established", deferred);
 
         var row = (await _repository.GetByUuidAsync("cooldown-established", CancellationToken.None))!;
-        Assert.Equal("retry_waiting", row.Status);
+        Assert.Equal("queued", row.Status);
         Assert.Equal(0L, await ReadCountAsync("retry_attempt_count", "cooldown-established"));
         Assert.InRange((await ReadRetrySecondsAsync("cooldown-established")), 55.0, 61.0);
-        Assert.Empty(await _repository.GetDueRetryQueueUuidsAsync(CancellationToken.None));
-        Assert.False(await _repository.HasActiveDownloadsAsync(CancellationToken.None));
+        Assert.NotNull(await _repository.GetEarliestRetryDueUtcAsync(CancellationToken.None));
+        // A cooldown-waiting row stays in the QUEUED state, so the queue reports active
+        // download work while the cycle is not yet settled.
+        Assert.True(await _repository.HasActiveDownloadsAsync(CancellationToken.None));
 
         // Restart persistence: a fresh repository sees the same durable due date.
         var reopened = new DownloadQueueRepository(new ConfigurationBuilder().AddInMemoryCollection(
             new Dictionary<string, string?> { ["ConnectionStrings:Queue"] = $"Data Source={_queueDb}" }).Build(),
             NullLogger<DownloadQueueRepository>.Instance);
         var restored = (await reopened.GetByUuidAsync("cooldown-established", CancellationToken.None))!;
-        Assert.Equal("retry_waiting", restored.Status);
+        Assert.Equal("queued", restored.Status);
         Assert.InRange((await ReadRetrySecondsAsync("cooldown-established")), 55.0, 61.0);
     }
 
@@ -267,11 +274,11 @@ public sealed class QobuzCooldownRecoveryTest : IDisposable
 
         await InvokeRateLimitFailureAsync("actual-429", ex);
         Assert.Equal(1L, await ReadCountAsync("retry_attempt_count", "actual-429"));
-        Assert.Equal("retry_waiting", (await _repository.GetByUuidAsync("actual-429", CancellationToken.None))!.Status);
+        Assert.Equal("queued", (await _repository.GetByUuidAsync("actual-429", CancellationToken.None))!.Status);
 
         await InvokeRateLimitFailureAsync("actual-429", ex);
-        // The hard cap stops further scheduling; the row is no longer retry_waiting.
-        Assert.NotEqual("retry_waiting", (await _repository.GetByUuidAsync("actual-429", CancellationToken.None))!.Status);
+        // The hard cap stops further scheduling; the row fails terminally (final run over).
+        Assert.Equal("failed", (await _repository.GetByUuidAsync("actual-429", CancellationToken.None))!.Status);
         Assert.Equal(1L, await ReadCountAsync("retry_attempt_count", "actual-429"));
     }
 
@@ -281,19 +288,17 @@ public sealed class QobuzCooldownRecoveryTest : IDisposable
         await EnqueueAsync("extend-cooldown", status: "failed");
         await EnqueueAsync("other-engine", status: "queued", engine: "deezer");
 
-        Assert.True(await _repository.ScheduleRetryAsync(
-            new DownloadQueueRetryRequest("extend-cooldown", "qobuz", "real failure", 3,
-                MinimumDelay: TimeSpan.FromSeconds(20)), CancellationToken.None));
+        // Cooldown grows between deferrals: the due time extends. Each deferral re-enters
+        // fresh (pass budget restarts) and the item is not due yet.
+        Assert.True(await _scheduler.DeferRetryAsync("extend-cooldown", "first cooldown",
+            DateTimeOffset.UtcNow.AddSeconds(20), CancellationToken.None));
         var before = await ReadRetrySecondsAsync("extend-cooldown");
-
-        // Cooldown grows between scheduling and execution: the due time extends, the attempt
-        // budget is untouched, and the item is not due yet.
         Assert.True(await _scheduler.DeferRetryAsync("extend-cooldown", "longer cooldown",
             DateTimeOffset.UtcNow.AddSeconds(80), CancellationToken.None));
         var after = await ReadRetrySecondsAsync("extend-cooldown");
         Assert.True(after > before + 40, $"expected extension, before={before}, after={after}");
-        Assert.Equal(1L, await ReadCountAsync("retry_attempt_count", "extend-cooldown"));
-        Assert.Empty(await _repository.GetDueRetryQueueUuidsAsync(CancellationToken.None));
+        Assert.Equal(0L, await ReadCountAsync("retry_attempt_count", "extend-cooldown"));
+        Assert.NotNull(await _repository.GetEarliestRetryDueUtcAsync(CancellationToken.None));
 
         // A cooldown on qobuz does not block another eligible saved engine from progressing.
         var next = await _repository.DequeueNextAsync("deezer", newestFirst: false, CancellationToken.None);
@@ -321,58 +326,160 @@ public sealed class QobuzCooldownRecoveryTest : IDisposable
     }
 
     [Fact]
-    public async Task DueCountZeroCooldownHold_AtZeroCapResumesOnceWithoutConsumingAnAttempt()
+    public async Task SchedulerRetryTransitions_PublishVersionedZeroProgressEvents()
+    {
+        var settings = _settings.LoadSettings(); settings.MaxRetries = 3; _settings.SaveSettings(settings);
+        var events = new List<(string Name, object? Data)>();
+        var scheduler = new DownloadRetryScheduler(_repository, _settings, new NullActivityLogWriter(),
+            new DeezSpoTagListener((name, data) => events.Add((name, data))),
+            NullLogger<DownloadRetryScheduler>.Instance, _registry);
+
+        (string Status, double Progress, long Generation) ReadWaitingEvent(string uuid)
+        {
+            var match = Assert.Single(events, entry => entry.Name == "updateQueue"
+                && System.Text.Json.JsonSerializer.Serialize(entry.Data).Contains($"\"uuid\":\"{uuid}\""));
+            using var doc = System.Text.Json.JsonDocument.Parse(System.Text.Json.JsonSerializer.Serialize(match.Data));
+            var root = doc.RootElement;
+            return (root.GetProperty("status").GetString()!,
+                root.GetProperty("progress").GetDouble(),
+                root.GetProperty("progressGeneration").GetInt64());
+        }
+
+        await EnqueueAsync("evt-schedule", status: "running");
+        await _repository.UpdateProgressAsync("evt-schedule", 66, CancellationToken.None);
+        Assert.True(await scheduler.ScheduleRetryAsync("evt-schedule", "qobuz", "provider failed", CancellationToken.None));
+        var scheduled = ReadWaitingEvent("evt-schedule");
+        Assert.Equal("queued", scheduled.Status);
+        Assert.Equal(0d, scheduled.Progress);
+        Assert.Equal(1L, scheduled.Generation);
+        Assert.Equal(1L, (await _repository.GetByUuidAsync("evt-schedule", CancellationToken.None))!.ProgressGeneration);
+
+        await EnqueueAsync("evt-defer", status: "running");
+        await _repository.UpdateProgressAsync("evt-defer", 55, CancellationToken.None);
+        Assert.True(await scheduler.DeferRetryAsync("evt-defer", "provider cooldown",
+            DateTimeOffset.UtcNow.AddMinutes(3), CancellationToken.None));
+        var deferred = ReadWaitingEvent("evt-defer");
+        Assert.Equal("queued", deferred.Status);
+        Assert.Equal(0d, deferred.Progress);
+        Assert.Equal(1L, deferred.Generation);
+
+        // Extending the wait republishes a fresh re-entry generation; a rejected deferral publishes nothing.
+        events.Clear();
+        Assert.True(await scheduler.DeferRetryAsync("evt-defer", "longer cooldown",
+            DateTimeOffset.UtcNow.AddMinutes(9), CancellationToken.None));
+        Assert.Equal(2L, ReadWaitingEvent("evt-defer").Generation);
+
+        await EnqueueAsync("evt-paused", status: "running");
+        Assert.True(await _repository.UpdateStatusAsync("evt-paused", "paused", cancellationToken: CancellationToken.None));
+        events.Clear();
+        Assert.False(await scheduler.DeferRetryAsync("evt-paused", "late cooldown",
+            DateTimeOffset.UtcNow.AddMinutes(3), CancellationToken.None));
+        Assert.Empty(events);
+    }
+
+    [Fact]
+    public async Task DeferRetryAsync_ReentersFreshWhileScheduleRefusalFailsTerminally()
+    {
+        var settings = _settings.LoadSettings(); settings.MaxRetries = 2; _settings.SaveSettings(settings);
+        var events = new List<(string Name, object? Data)>();
+        var scheduler = new DownloadRetryScheduler(_repository, _settings, new NullActivityLogWriter(),
+            new DeezSpoTagListener((name, data) => events.Add((name, data))),
+            NullLogger<DownloadRetryScheduler>.Instance, _registry);
+
+        // An executed row at the cap still re-enters FRESH when a cooldown arrives: deferred
+        // retries are first-time queue entries, per the deferred-retries-are-fresh rule.
+        await EnqueueAsync("defer-exhausted", status: "running");
+        await _repository.SetRetryAttemptCountAsync("defer-exhausted", 2, CancellationToken.None);
+        Assert.True(await scheduler.DeferRetryAsync("defer-exhausted", "Deezer public download verification is required.",
+            DateTimeOffset.UtcNow.AddMinutes(5), CancellationToken.None));
+        var deferred = (await _repository.GetByUuidAsync("defer-exhausted", CancellationToken.None))!;
+        Assert.Equal("queued", deferred.Status);
+        Assert.Equal(0, deferred.RetryAttemptCount);
+        Assert.NotNull(deferred.RetryNextAtUtc);
+        var deferEvent = Assert.Single(events, entry => entry.Name == "updateQueue"
+            && System.Text.Json.JsonSerializer.Serialize(entry.Data).Contains("\"defer-exhausted\""));
+        using var deferDoc = System.Text.Json.JsonDocument.Parse(System.Text.Json.JsonSerializer.Serialize(deferEvent.Data));
+        Assert.Equal("queued", deferDoc.RootElement.GetProperty("status").GetString());
+
+        // The schedule path terminates at the cap: a real failure with the budget spent is
+        // the final run, and the row fails terminally instead of requeueing forever.
+        await EnqueueAsync("schedule-exhausted", status: "running");
+        await _repository.SetRetryAttemptCountAsync("schedule-exhausted", 2, CancellationToken.None);
+        events.Clear();
+        Assert.False(await scheduler.ScheduleRetryAsync("schedule-exhausted", "qobuz", "provider failed", CancellationToken.None));
+        var scheduleExhausted = (await _repository.GetByUuidAsync("schedule-exhausted", CancellationToken.None))!;
+        Assert.Equal("failed", scheduleExhausted.Status);
+        Assert.Equal(2, scheduleExhausted.RetryAttemptCount);
+        var scheduleFailedEvent = Assert.Single(events, entry => entry.Name == "updateQueue"
+            && System.Text.Json.JsonSerializer.Serialize(entry.Data).Contains("\"schedule-exhausted\""));
+        using var scheduleFailedDoc = System.Text.Json.JsonDocument.Parse(System.Text.Json.JsonSerializer.Serialize(scheduleFailedEvent.Data));
+        Assert.Equal("failed", scheduleFailedDoc.RootElement.GetProperty("status").GetString());
+
+        // A paused row at/over the cap is not deferral-eligible and must stay paused,
+        // never swept into a fresh re-entry or a terminal failure.
+        await EnqueueAsync("defer-exhausted-paused", status: "paused");
+        await _repository.SetRetryAttemptCountAsync("defer-exhausted-paused", 5, CancellationToken.None);
+        events.Clear();
+        Assert.False(await scheduler.DeferRetryAsync("defer-exhausted-paused", "late cooldown",
+            DateTimeOffset.UtcNow.AddMinutes(5), CancellationToken.None));
+        Assert.Equal("paused", (await _repository.GetByUuidAsync("defer-exhausted-paused", CancellationToken.None))!.Status);
+        Assert.Empty(events);
+    }
+
+    [Fact]
+    public async Task LegacyRetryWaitingRow_MigratesToQueuedWithStatePreserved()
     {
         var settings = _settings.LoadSettings(); settings.MaxRetries = 0; _settings.SaveSettings(settings);
-        await EnqueueAsync("zero-cap-cooldown", status: "retry_waiting");
+        await EnqueueAsync("legacy-waiting", status: "retry_waiting");
         await using (var db = new SqliteConnection($"Data Source={_queueDb}"))
         {
             await db.OpenAsync();
             await using var command = db.CreateCommand();
             command.CommandText = "UPDATE download_task SET retry_attempt_count = 0, retry_engine = NULL, "
                 + "retry_next_at = '2000-01-01T00:00:00Z' WHERE queue_uuid = $uuid";
-            command.Parameters.AddWithValue("$uuid", "zero-cap-cooldown");
+            command.Parameters.AddWithValue("$uuid", "legacy-waiting");
             await command.ExecuteNonQueryAsync();
         }
 
+        // The compatibility sweep converts rows persisted by the removed retry-waiting
+        // lifecycle: they return to the queued state with counter and eligibility preserved,
+        // so the upgrade strands nothing and grants no fresh budget.
         Assert.True(await _scheduler.RunRetrySweepAsync());
-        var row = (await _repository.GetByUuidAsync("zero-cap-cooldown", CancellationToken.None))!;
+        var row = (await _repository.GetByUuidAsync("legacy-waiting", CancellationToken.None))!;
         Assert.Equal("queued", row.Status);
-        Assert.Equal(0L, await ReadCountAsync("retry_attempt_count", "zero-cap-cooldown"));
-        Assert.Null(row.RetryNextAtUtc);
-        Assert.Empty(await _repository.GetDueRetryQueueUuidsAsync(CancellationToken.None));
+        Assert.Equal(0L, await ReadCountAsync("retry_attempt_count", "legacy-waiting"));
+        Assert.NotNull(row.RetryNextAtUtc);
+        Assert.False(await _scheduler.RunRetrySweepAsync());
     }
 
     [Fact]
-    public async Task ExtendingReservedRetry_AdmitsOnceWithoutIncrementingOrRescheduling()
+    public async Task DeferredRow_IsDequeuedOnceItsDeadlinePasses()
     {
         var settings = _settings.LoadSettings(); settings.MaxRetries = 3; _settings.SaveSettings(settings);
-        await EnqueueAsync("extend-admission", status: "retry_waiting");
-        Assert.True(await _repository.ScheduleRetryAsync(
-            new DownloadQueueRetryRequest("extend-admission", "qobuz", "real failure", 3,
-                MinimumDelay: TimeSpan.FromSeconds(20)), CancellationToken.None));
-        Assert.True(await _scheduler.DeferRetryAsync("extend-admission", "longer cooldown",
+        await EnqueueAsync("deferred-release", status: "failed");
+        Assert.True(await _scheduler.DeferRetryAsync("deferred-release", "cooldown",
             DateTimeOffset.UtcNow.AddSeconds(80), CancellationToken.None));
-        Assert.Equal(1L, await ReadCountAsync("retry_attempt_count", "extend-admission"));
+
+        // While the cooldown runs, the queued row is not dequeueable and keeps its fresh
+        // budget; once the deadline passes the worker dequeues it normally.
+        Assert.Null(await _repository.DequeueNextAnyAsync(newestFirst: false, CancellationToken.None));
+        Assert.Equal(0L, await ReadCountAsync("retry_attempt_count", "deferred-release"));
         await using (var db = new SqliteConnection($"Data Source={_queueDb}"))
         {
             await db.OpenAsync();
             await using var command = db.CreateCommand();
             command.CommandText = "UPDATE download_task SET retry_next_at = '2000-01-01T00:00:00Z' WHERE queue_uuid = $uuid";
-            command.Parameters.AddWithValue("$uuid", "extend-admission");
+            command.Parameters.AddWithValue("$uuid", "deferred-release");
             await command.ExecuteNonQueryAsync();
         }
 
-        Assert.True(await _scheduler.RunRetrySweepAsync());
-        var row = (await _repository.GetByUuidAsync("extend-admission", CancellationToken.None))!;
-        Assert.Equal("queued", row.Status);
-        Assert.Equal(1L, await ReadCountAsync("retry_attempt_count", "extend-admission"));
-        Assert.Null(row.RetryNextAtUtc);
-        Assert.Empty(await _repository.GetDueRetryQueueUuidsAsync(CancellationToken.None));
+        var due = (await _repository.DequeueNextAnyAsync(newestFirst: false, CancellationToken.None))!;
+        Assert.Equal("deferred-release", due.QueueUuid);
+        Assert.Equal(0L, await ReadCountAsync("retry_attempt_count", "deferred-release"));
     }
 
     [Fact]
-    public async Task DueRetrySweep_RefreshesPlanFromLiveSettings()
+    public async Task ScheduleRetryAsync_RefreshesPlanFromLiveSettings()
     {
         var settings = _settings.LoadSettings();
         settings.MaxRetries = 3;
@@ -405,7 +512,7 @@ public sealed class QobuzCooldownRecoveryTest : IDisposable
             SpotifyTrackId: null, SpotifyAlbumId: null, SpotifyArtistId: null,
             AppleTrackId: null, AppleAlbumId: null, AppleArtistId: null,
             DurationMs: null, DestinationFolderId: null, QualityRank: null, QueueOrder: null,
-            ContentType: "stereo", Status: "retry_waiting",
+            ContentType: "stereo", Status: "failed",
             PayloadJson: System.Text.Json.JsonSerializer.Serialize(payload),
             Progress: 0, Downloaded: 0, Failed: 0, Error: null,
             CreatedAt: DateTimeOffset.UtcNow, UpdatedAt: DateTimeOffset.UtcNow));
@@ -413,7 +520,7 @@ public sealed class QobuzCooldownRecoveryTest : IDisposable
         {
             await db.OpenAsync();
             await using var command = db.CreateCommand();
-            command.CommandText = "UPDATE download_task SET retry_attempt_count = 1, retry_next_at = '2000-01-01T00:00:00Z' WHERE queue_uuid = $uuid";
+            command.CommandText = "UPDATE download_task SET retry_attempt_count = 0 WHERE queue_uuid = $uuid";
             command.Parameters.AddWithValue("$uuid", "sweep-refresh");
             await command.ExecuteNonQueryAsync();
         }
@@ -436,7 +543,7 @@ public sealed class QobuzCooldownRecoveryTest : IDisposable
         live.DownloadEngineOrder = liveOrder;
         _settings.SaveSettings(live);
 
-        Assert.True(await _scheduler.RunRetrySweepAsync());
+        Assert.True(await _scheduler.ScheduleRetryAsync("sweep-refresh", "qobuz", "temporary failure", CancellationToken.None));
 
         var row = (await _repository.GetByUuidAsync("sweep-refresh", CancellationToken.None))!;
         Assert.Equal("queued", row.Status);

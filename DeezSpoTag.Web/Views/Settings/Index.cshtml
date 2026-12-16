@@ -1389,10 +1389,10 @@ html {
                     </div>
                     <div class="form-group">
                         <div class="checkbox-group">
-                            <div class="checkbox-item"><input type="checkbox" id="strictSpotifyDeezerMode">
-                            <label for="strictSpotifyDeezerMode">Strict Spotify->Deezer Mode</label></div>
+                            <div class="checkbox-item"><input type="checkbox" id="plexAutomaticLibraryScanEnabled">
+                            <label for="plexAutomaticLibraryScanEnabled">Enable automatic destination-scoped Plex library scans</label></div>
                         </div>
-                        <div class="warning-text">Enforces ISRC-only Spotify->Deezer matching for mapping and downloads. No Song.link or metadata fallback.</div>
+                        <div class="warning-text" data-tooltip-target="plexAutomaticLibraryScanEnabled">When off, moved files are still ingested locally and Plex track IDs already imported remain available; automatic Plex scan requests stop, including pending/replayed jobs.</div>
                     </div>
                     <div class="checkbox-group">
                         <div class="checkbox-item"><input type="checkbox" id="preferAlbumLayoutForPlaylists">
@@ -1829,11 +1829,6 @@ html {
                 Watchlist Settings
             </div>
             <div class="settings-content">
-	                <div class="checkbox-group">
-                            <div class="checkbox-item"><input type="checkbox" id="plexAutomaticLibraryScanEnabled">
-                            <label for="plexAutomaticLibraryScanEnabled">Enable automatic destination-scoped Plex library scans</label></div>
-                        </div>
-                        <div class="warning-text" data-tooltip-target="plexAutomaticLibraryScanEnabled">When off, moved files are still ingested locally and Plex track IDs already imported remain available; automatic Plex scan requests stop, including pending/replayed jobs.</div>
 	                <div class="switch-row">
 	                    <label class="switch-label" for="watchEnabled">Enable Watchlist</label>
 	                    <span class="switch">
@@ -2126,10 +2121,6 @@ html {
                     <div class="form-group">
                         <label for="retryDelayIncrease">Retry Delay Increase</label>
                         <input type="number" id="retryDelayIncrease" min="0" max="120" value="5">
-                    </div>
-                    <div class="form-group">
-                        <label for="redownloadCooldownMinutes">Redownload cooldown (minutes)</label>
-                        <input type="number" id="redownloadCooldownMinutes" min="0" max="10080" value="0">
                     </div>
                 </div>
 
@@ -5197,7 +5188,6 @@ function loadSettings(settings) {
     setMaxBitrateValue(settings.maxBitrate);
     setCheckboxValue('fallbackBitrate', settings.fallbackBitrate);
     setCheckboxValue('fallbackSearch', settings.fallbackSearch);
-    setCheckboxValue('strictSpotifyDeezerMode', settings.strictSpotifyDeezerMode ?? true);
     setCheckboxValue('autoMaxBitrate', settings.autoMaxBitrate);
     setCheckboxValue('logErrors', settings.logErrors);
     renderDownloadEngineOrder(loadedDownloadEngineOrder);
@@ -5213,7 +5203,6 @@ function loadSettings(settings) {
     setFieldValue('maxRetries', settings.maxRetries);
     setFieldValue('retryDelaySeconds', settings.retryDelaySeconds);
     setFieldValue('retryDelayIncrease', settings.retryDelayIncrease);
-    setFieldValue('redownloadCooldownMinutes', settings.redownloadCooldownMinutes ?? 0);
     setFieldValue('autoTagHistoryRetentionDays', settings.autoTagHistoryRetentionDays ?? 7);
     
     setFieldValue('embeddedArtworkSize', settings.embeddedArtworkSize);
@@ -5569,7 +5558,7 @@ function collectFormData() {
         playlistFilenameTemplate: baseSettings.playlistFilenameTemplate ?? "playlist",
         syncedLyrics: getChecked('syncedLyrics', baseSettings.syncedLyrics ?? false),
         saveLyrics: getChecked('saveLyrics', baseSettings.saveLyrics ?? false),
-        maxConcurrentDownloads: getNumber('maxConcurrentDownloads', baseSettings.maxConcurrentDownloads ?? 3),
+        maxConcurrentDownloads: getNumber('maxConcurrentDownloads', baseSettings.maxConcurrentDownloads ?? 1),
         realTime: getChecked('realTime', baseSettings.realTime ?? false),
         realTimeMultiplier: getNumber('realTimeMultiplier', baseSettings.realTimeMultiplier ?? 1),
         recursiveQuality: getChecked('recursiveQuality', baseSettings.recursiveQuality ?? false),
@@ -5586,7 +5575,6 @@ function collectFormData() {
         maxRetries: getNumber('maxRetries', 3),
         retryDelaySeconds: getNumber('retryDelaySeconds', 5),
         retryDelayIncrease: getNumber('retryDelayIncrease', 5),
-        redownloadCooldownMinutes: getNumber('redownloadCooldownMinutes', baseSettings.redownloadCooldownMinutes ?? 0),
         autoTagHistoryRetentionDays: getNumber('autoTagHistoryRetentionDays', baseSettings.autoTagHistoryRetentionDays ?? 7),
 
         embeddedArtworkSize: getNumber('embeddedArtworkSize', baseSettings.embeddedArtworkSize ?? 800),

@@ -42,7 +42,7 @@ public sealed class DownloadQueueRepositoryDuplicateTest
 
             await using var connection = new SqliteConnection($"Data Source={context.QueueDbPath}");
             await connection.OpenAsync();
-            foreach (var column in new[] { "retry_attempt_count", "retry_next_at", "retry_reason", "retry_engine" })
+            foreach (var column in new[] { "retry_attempt_count", "retry_next_at", "retry_reason", "retry_engine", "progress_generation" })
             {
                 await using var command = connection.CreateCommand();
                 command.CommandText = "SELECT COUNT(*) FROM pragma_table_info('download_task') WHERE name = $name";
@@ -581,7 +581,6 @@ public sealed class DownloadQueueRepositoryDuplicateTest
                 DestinationFolderId = 9,
                 ContentType = "stereo",
                 DeezerTrackId = "dz-track-missing",
-                RedownloadCooldownMinutes = 720
             },
             CancellationToken.None);
 
@@ -617,7 +616,6 @@ public sealed class DownloadQueueRepositoryDuplicateTest
                 DestinationFolderId = 9,
                 ContentType = "stereo",
                 DeezerTrackId = "dz-track-existing",
-                RedownloadCooldownMinutes = 720
             },
             CancellationToken.None);
 
@@ -685,7 +683,6 @@ public sealed class DownloadQueueRepositoryDuplicateTest
                 DestinationFolderId = 9,
                 ContentType = "stereo",
                 DeezerTrackId = "dz-track-final",
-                RedownloadCooldownMinutes = 720
             },
             CancellationToken.None);
 
@@ -696,7 +693,7 @@ public sealed class DownloadQueueRepositoryDuplicateTest
     [InlineData("failed")]
     [InlineData("unavailable")]
     [InlineData("canceled")]
-    public async Task ExistsDuplicateAsync_FailedRowStillBlocksWithinCooldown(string status)
+    public async Task ExistsDuplicateAsync_TerminalRowStillBlocksFreshEnqueue(string status)
     {
         await using var context = await CreateContextAsync();
         await context.QueueRepository.EnqueueAsync(
@@ -715,7 +712,6 @@ public sealed class DownloadQueueRepositoryDuplicateTest
                 DestinationFolderId = 9,
                 ContentType = "stereo",
                 DeezerTrackId = "dz-cooldown",
-                RedownloadCooldownMinutes = 720
             },
             CancellationToken.None);
 
@@ -726,7 +722,7 @@ public sealed class DownloadQueueRepositoryDuplicateTest
     [InlineData("failed")]
     [InlineData("unavailable")]
     [InlineData("canceled")]
-    public async Task ExistsDuplicateAsync_FailedRowStopsBlockingOnceCooldownElapses(string status)
+    public async Task ExistsDuplicateAsync_TerminalRowStillBlocksAfterAging(string status)
     {
         await using var context = await CreateContextAsync();
         var queueUuid = $"expired-{status}";
@@ -737,7 +733,8 @@ public sealed class DownloadQueueRepositoryDuplicateTest
             },
             skipDuplicateCheck: true,
             CancellationToken.None);
-        // Age the row past the cooldown window. updated_at is what the cooldown compares against.
+        // Queue dedupe has no time window: an aged terminal row still in the queue blocks a
+        // fresh enqueue (in-place retry is the requeue path for it).
         await BackdateRowAsync(context, queueUuid, minutesAgo: 60);
 
         var exists = await context.QueueRepository.ExistsDuplicateAsync(
@@ -748,15 +745,14 @@ public sealed class DownloadQueueRepositoryDuplicateTest
                 DestinationFolderId = 9,
                 ContentType = "stereo",
                 DeezerTrackId = "dz-expired",
-                RedownloadCooldownMinutes = 30
             },
             CancellationToken.None);
 
-        Assert.False(exists);
+        Assert.True(exists);
     }
 
     [Fact]
-    public async Task ExistsDuplicateAsync_ZeroCooldownNeverBlocksOnFailedRow()
+    public async Task ExistsDuplicateAsync_FailedRowBlocksWithoutCooldownSetting()
     {
         await using var context = await CreateContextAsync();
         await context.QueueRepository.EnqueueAsync(
@@ -775,15 +771,14 @@ public sealed class DownloadQueueRepositoryDuplicateTest
                 DestinationFolderId = 9,
                 ContentType = "stereo",
                 DeezerTrackId = "dz-zero",
-                RedownloadCooldownMinutes = 0
             },
             CancellationToken.None);
 
-        Assert.False(exists);
+        Assert.True(exists);
     }
 
     [Fact]
-    public async Task ExistsDuplicateAsync_ActiveRowBlocksRegardlessOfCooldown()
+    public async Task ExistsDuplicateAsync_ActiveRowBlocksRegardlessOfAge()
     {
         await using var context = await CreateContextAsync();
         await context.QueueRepository.EnqueueAsync(
@@ -803,7 +798,6 @@ public sealed class DownloadQueueRepositoryDuplicateTest
                 DestinationFolderId = 9,
                 ContentType = "stereo",
                 DeezerTrackId = "dz-active",
-                RedownloadCooldownMinutes = 0
             },
             CancellationToken.None);
 
@@ -811,7 +805,7 @@ public sealed class DownloadQueueRepositoryDuplicateTest
     }
 
     [Fact]
-    public async Task ExistsDuplicateAsync_CompletedRowBlocksRegardlessOfCooldown()
+    public async Task ExistsDuplicateAsync_CompletedRowBlocksRegardlessOfAge()
     {
         await using var context = await CreateContextAsync();
         await context.QueueRepository.EnqueueAsync(
@@ -831,7 +825,6 @@ public sealed class DownloadQueueRepositoryDuplicateTest
                 DestinationFolderId = 9,
                 ContentType = "stereo",
                 DeezerTrackId = "dz-done",
-                RedownloadCooldownMinutes = 0
             },
             CancellationToken.None);
 
@@ -1275,7 +1268,7 @@ WHERE queue_uuid = @queueUuid;";
     }
 
     [Fact]
-    public async Task ScheduleRetryAsync_PersistsDelayAndRemovesItemFromRunnableQueue()
+    public async Task ScheduleRetryAsync_RequeuesAsQueuedAndStaysRunnable()
     {
         await using var context = await CreateContextAsync();
         await context.QueueRepository.EnqueueAsync(
@@ -1290,25 +1283,26 @@ WHERE queue_uuid = @queueUuid;";
             CancellationToken.None);
 
         Assert.True(scheduled);
-        Assert.True(await context.QueueRepository.HasScheduledRetriesAsync(CancellationToken.None));
-        Assert.Equal(0, await context.QueueRepository.GetRunnableDownloadCountAsync(CancellationToken.None));
+        // There is no scheduled-retry state: the row is queued and runnable again, ordered
+        // by its pass counter behind files awaiting their first attempt.
+        Assert.Equal("queued", (await context.QueueRepository.GetByUuidAsync("durable-retry", CancellationToken.None))!.Status);
+        Assert.Equal(1, await context.QueueRepository.GetRunnableDownloadCountAsync(CancellationToken.None));
         var persisted = await context.QueueRepository.GetByUuidAsync("durable-retry", CancellationToken.None);
         Assert.NotNull(persisted);
-        Assert.Equal("retry_waiting", persisted!.Status);
-        Assert.Equal("temporary provider failure", persisted.Error);
+        Assert.Equal("temporary provider failure", persisted!.Error);
 
+        Assert.True(await context.QueueRepository.UpdateStatusAsync(
+            "durable-retry", "failed", "second execution failed", cancellationToken: CancellationToken.None));
         Assert.True(await context.QueueRepository.ScheduleRetryAsync(
             "durable-retry",
             "qobuz",
             "second temporary failure",
             maxAttempts: 2,
             CancellationToken.None));
-        Assert.False(await context.QueueRepository.ScheduleRetryAsync(
-            "durable-retry",
-            "qobuz",
-            "must be exhausted",
-            maxAttempts: 2,
-            CancellationToken.None));
+        // The row is queued (not failed) between attempts while budget remains.
+        var second = (await context.QueueRepository.GetByUuidAsync("durable-retry", CancellationToken.None))!;
+        Assert.Equal("queued", second.Status);
+        Assert.Equal(2, second.RetryAttemptCount);
     }
 
     [Fact]
@@ -1777,51 +1771,115 @@ WHERE queue_uuid = @queueUuid;";
     }
 
     [Fact]
-    public async Task ScheduleRetryAsync_UsesConfiguredDelayAndIncrementsPerRetry()
+    public async Task ScheduleRetryAsync_IncrementsThePassCounterUntilTheBudgetIsSpent()
     {
         await using var context = await CreateContextAsync();
         await context.QueueRepository.EnqueueAsync(
             CreateQueueItem("delay-test", "Artist", "Retry", null) with { Status = "failed" }, CancellationToken.None);
 
-        // RetryDelaySeconds=3, RetryDelayIncrease=5 => 3, 8, 13 seconds, then the cap stops it.
+        // A failed attempt returns straight to the queued state; the pass counter decides
+        // ordering and there is no per-retry timer. MaxRetries=3 allows three requeues.
         Assert.True(await context.QueueRepository.ScheduleRetryAsync(
             new DownloadQueueRetryRequest("delay-test", "qobuz", "first", 3,
                 RetryDelaySeconds: 3, RetryDelayIncrease: 5), CancellationToken.None));
-        Assert.InRange(await ReadRetrySecondsAsync(context, "delay-test"), 2.0, 4.5);
+        var first = (await context.QueueRepository.GetByUuidAsync("delay-test", CancellationToken.None))!;
+        Assert.Equal("queued", first.Status);
+        Assert.Equal(1, first.RetryAttemptCount);
+        Assert.Null(first.RetryNextAtUtc);
 
+        // Between passes the row executes and fails again, returning to the failed state
+        // before the next requeue — exactly the real lifecycle.
+        Assert.True(await context.QueueRepository.UpdateStatusAsync(
+            "delay-test", "failed", "second execution failed", cancellationToken: CancellationToken.None));
         Assert.True(await context.QueueRepository.ScheduleRetryAsync(
             new DownloadQueueRetryRequest("delay-test", "qobuz", "second", 3,
                 RetryDelaySeconds: 3, RetryDelayIncrease: 5), CancellationToken.None));
-        Assert.InRange(await ReadRetrySecondsAsync(context, "delay-test"), 7.0, 9.5);
+        Assert.Equal(2, (await context.QueueRepository.GetByUuidAsync("delay-test", CancellationToken.None))!.RetryAttemptCount);
 
+        Assert.True(await context.QueueRepository.UpdateStatusAsync(
+            "delay-test", "failed", "third execution failed", cancellationToken: CancellationToken.None));
         Assert.True(await context.QueueRepository.ScheduleRetryAsync(
             new DownloadQueueRetryRequest("delay-test", "qobuz", "third", 3,
                 RetryDelaySeconds: 3, RetryDelayIncrease: 5), CancellationToken.None));
-        Assert.InRange(await ReadRetrySecondsAsync(context, "delay-test"), 12.0, 15.0);
+        Assert.Equal(3, (await context.QueueRepository.GetByUuidAsync("delay-test", CancellationToken.None))!.RetryAttemptCount);
 
+        // The budget is spent: the final run is over and nothing requeues the row.
         Assert.False(await context.QueueRepository.ScheduleRetryAsync(
             new DownloadQueueRetryRequest("delay-test", "qobuz", "fourth", 3,
                 RetryDelaySeconds: 3, RetryDelayIncrease: 5), CancellationToken.None));
+        var spent = (await context.QueueRepository.GetByUuidAsync("delay-test", CancellationToken.None))!;
+        Assert.Equal(3, spent.RetryAttemptCount);
+        Assert.Equal("queued", spent.Status);
     }
 
     [Fact]
-    public async Task DeferRetryAsync_ExtendsDueTimeWithoutConsumingTheRetryBudget()
+    public async Task DeferRetryAsync_HoldsRowInQueueAndReentersFreshOnDue()
     {
         await using var context = await CreateContextAsync();
         await context.QueueRepository.EnqueueAsync(
             CreateQueueItem("defer-test", "Artist", "Retry", null) with { Status = "failed" }, CancellationToken.None);
+        Assert.True(await context.QueueRepository.ScheduleRetryAsync("defer-test", "qobuz", "real failure", 3, CancellationToken.None));
+        Assert.Equal(1L, await ReadRetryAttemptCountAsync(context, "defer-test"));
+        var orderBefore = (await context.QueueRepository.GetByUuidAsync("defer-test", CancellationToken.None))!.QueueOrder;
 
+        // A provider cooldown holds the row in the QUEUED state with a future eligibility
+        // instant, re-entering with a fresh pass budget while KEEPING its queued position:
+        // a retry never moves a file.
         var cooldownEnd = DateTimeOffset.UtcNow.AddSeconds(40);
         Assert.True(await context.QueueRepository.DeferRetryAsync(
-            "defer-test", "origin cooling down", cooldownEnd, CancellationToken.None));
-        Assert.Equal("retry_waiting", (await context.QueueRepository.GetByUuidAsync("defer-test", CancellationToken.None))!.Status);
+            "defer-test", "origin cooling down", cooldownEnd, 3, CancellationToken.None));
+        var deferred = (await context.QueueRepository.GetByUuidAsync("defer-test", CancellationToken.None))!;
+        Assert.Equal("queued", deferred.Status);
+        Assert.Equal(orderBefore, deferred.QueueOrder);
         Assert.InRange(await ReadRetrySecondsAsync(context, "defer-test"), 38.0, 41.0);
         Assert.Equal(0L, await ReadRetryAttemptCountAsync(context, "defer-test"));
 
-        // A real failure after the cooldown still consumes one attempt and obeys the hard cap.
-        Assert.True(await context.QueueRepository.ScheduleRetryAsync("defer-test", "qobuz", "real failure", 1, CancellationToken.None));
-        Assert.Equal(1L, await ReadRetryAttemptCountAsync(context, "defer-test"));
-        Assert.False(await context.QueueRepository.ScheduleRetryAsync("defer-test", "qobuz", "another", 1, CancellationToken.None));
+        // The gated row is not dequeueable until its cooldown expires.
+        Assert.Null(await context.QueueRepository.DequeueNextAnyAsync(newestFirst: false, CancellationToken.None));
+        Assert.NotNull(await context.QueueRepository.GetEarliestRetryDueUtcAsync(CancellationToken.None));
+
+        // Once due, the fresh entry is dequeued normally.
+        await BackdateRetryDeadlineAsync(context, "defer-test");
+        var due = (await context.QueueRepository.DequeueNextAnyAsync(newestFirst: false, CancellationToken.None))!;
+        Assert.Equal("defer-test", due.QueueUuid);
+    }
+
+    [Fact]
+    public async Task DeferRetryAsync_ReentersFreshLikeAFirstTimeEntry()
+    {
+        await using var context = await CreateContextAsync();
+        // A queued row waiting out a cooldown re-enters fresh even when its counter was spent
+        // earlier: the deferral is a brand-new first-time entry.
+        await context.QueueRepository.EnqueueAsync(
+            CreateQueueItem("defer-hold", "Artist", "Retry", null) with { Status = "queued" }, CancellationToken.None);
+        await context.QueueRepository.SetRetryAttemptCountAsync("defer-hold", 3, CancellationToken.None);
+        Assert.True(await context.QueueRepository.DeferRetryAsync(
+            "defer-hold", "origin cooling down", DateTimeOffset.UtcNow.AddSeconds(30), 0, CancellationToken.None));
+        Assert.Equal(0L, await ReadRetryAttemptCountAsync(context, "defer-hold"));
+
+        // A FAILED row also re-enters fresh when a cooldown arrives: deferred retries are
+        // first-time queue entries, not a fourth pass of the spent cycle.
+        await context.QueueRepository.EnqueueAsync(
+            CreateQueueItem("defer-cap", "Artist", "Retry Cap", null) with { Status = "failed" }, CancellationToken.None);
+        await context.QueueRepository.SetRetryAttemptCountAsync("defer-cap", 2, CancellationToken.None);
+        var capOrderBefore = (await context.QueueRepository.GetByUuidAsync("defer-cap", CancellationToken.None))!.QueueOrder;
+        Assert.True(await context.QueueRepository.DeferRetryAsync(
+            "defer-cap", "origin cooling down", DateTimeOffset.UtcNow.AddSeconds(30), 2, CancellationToken.None));
+        var deferred = (await context.QueueRepository.GetByUuidAsync("defer-cap", CancellationToken.None))!;
+        Assert.Equal("queued", deferred.Status);
+        Assert.Equal(0, deferred.RetryAttemptCount);
+        Assert.Equal(capOrderBefore, deferred.QueueOrder);
+        Assert.NotNull(deferred.RetryNextAtUtc);
+
+        // A live execution defers the same way.
+        await context.QueueRepository.EnqueueAsync(
+            CreateQueueItem("defer-live", "Artist", "Retry Live", null) with { Status = "running" }, CancellationToken.None);
+        Assert.True(await context.QueueRepository.DeferRetryAsync(
+            "defer-live", "origin cooling down", DateTimeOffset.UtcNow.AddSeconds(30), 2, CancellationToken.None));
+        var live = (await context.QueueRepository.GetByUuidAsync("defer-live", CancellationToken.None))!;
+        Assert.Equal("queued", live.Status);
+        Assert.Equal(0, live.RetryAttemptCount);
+        Assert.NotNull(live.RetryNextAtUtc);
     }
 
     [Fact]
@@ -1830,15 +1888,17 @@ WHERE queue_uuid = @queueUuid;";
         await using var context = await CreateContextAsync();
         await context.QueueRepository.EnqueueAsync(
             CreateQueueItem("defer-forward", "Artist", "Retry", null) with { Status = "failed" }, CancellationToken.None);
-        Assert.True(await context.QueueRepository.ScheduleRetryAsync(
-            new DownloadQueueRetryRequest("defer-forward", "qobuz", "real failure", 3,
-                MinimumDelay: TimeSpan.FromSeconds(40)), CancellationToken.None));
 
         Assert.True(await context.QueueRepository.DeferRetryAsync(
-            "defer-forward", "shorter cooldown", DateTimeOffset.UtcNow.AddSeconds(5), CancellationToken.None));
+            "defer-forward", "longer cooldown", DateTimeOffset.UtcNow.AddSeconds(60), 3, CancellationToken.None));
 
-        Assert.InRange(await ReadRetrySecondsAsync(context, "defer-forward"), 38.0, 41.0);
-        Assert.Equal(1L, await ReadRetryAttemptCountAsync(context, "defer-forward"));
+        // A shorter later cooldown never pulls the existing wait forward.
+        Assert.True(await context.QueueRepository.DeferRetryAsync(
+            "defer-forward", "shorter cooldown", DateTimeOffset.UtcNow.AddSeconds(5), 3, CancellationToken.None));
+
+        Assert.InRange(await ReadRetrySecondsAsync(context, "defer-forward"), 58.0, 61.0);
+        // Each deferral re-enters fresh: the pass budget restarts, not accumulates.
+        Assert.Equal(0L, await ReadRetryAttemptCountAsync(context, "defer-forward"));
     }
 
     [Theory]
@@ -1858,13 +1918,13 @@ WHERE queue_uuid = @queueUuid;";
             uuid, settledStatus, cancellationToken: CancellationToken.None));
 
         Assert.False(await context.QueueRepository.DeferRetryAsync(
-            uuid, "late provider cooldown", DateTimeOffset.UtcNow.AddSeconds(40), CancellationToken.None));
+            uuid, "late provider cooldown", DateTimeOffset.UtcNow.AddSeconds(40), 3, CancellationToken.None));
 
         var row = (await context.QueueRepository.GetByUuidAsync(uuid, CancellationToken.None))!;
         Assert.Equal(settledStatus, row.Status);
         Assert.False(await context.QueueRepository.HasScheduledRetriesAsync(CancellationToken.None));
         Assert.Equal(0L, await ReadRetryAttemptCountAsync(context, uuid));
-        Assert.Empty(await context.QueueRepository.GetDueRetryQueueUuidsAsync(CancellationToken.None));
+        Assert.Null(await context.QueueRepository.GetEarliestRetryDueUtcAsync(CancellationToken.None));
         Assert.Null(await context.QueueRepository.DequeueNextAnyAsync(newestFirst: false, CancellationToken.None));
     }
 
@@ -1880,7 +1940,7 @@ WHERE queue_uuid = @queueUuid;";
         // The scheduler call is refused; a refused deferral must not signal retry work or
         // change the durable retry state.
         Assert.False(await context.QueueRepository.DeferRetryAsync(
-            "defer-paused", "cooldown after pause", DateTimeOffset.UtcNow.AddSeconds(40), CancellationToken.None));
+            "defer-paused", "cooldown after pause", DateTimeOffset.UtcNow.AddSeconds(40), 3, CancellationToken.None));
 
         Assert.Equal("paused", (await context.QueueRepository.GetByUuidAsync("defer-paused", CancellationToken.None))!.Status);
         Assert.False(await context.QueueRepository.HasScheduledRetriesAsync(CancellationToken.None));
@@ -1910,16 +1970,151 @@ WHERE queue_uuid = @queueUuid;";
     }
 
     [Fact]
-    public async Task ScheduleRetryAsync_ProviderMinimumOnlyExtendsTheConfiguredDelay()
+    public async Task ScheduleMatrixLookupRetryAsync_NinthExecutionBecomesUnavailable()
+    {
+        await using var context = await CreateContextAsync();
+        await context.QueueRepository.EnqueueAsync(
+            CreateQueueItem("matrix-nine", "Artist", "Matrix", null) with { Status = "failed" },
+            CancellationToken.None);
+        var orderBefore = (await context.QueueRepository.GetByUuidAsync("matrix-nine", CancellationToken.None))!.QueueOrder;
+
+        for (var execution = 1; execution <= 8; execution++)
+        {
+            var result = await context.QueueRepository.ScheduleMatrixLookupRetryAsync(
+                "matrix-nine", "qobuz", "catalog lookup failed",
+                DateTimeOffset.UtcNow.AddHours(6), CancellationToken.None);
+            Assert.Equal(DownloadQueueRepository.MatrixLookupScheduleResult.Scheduled, result);
+            var scheduled = (await context.QueueRepository.GetByUuidAsync("matrix-nine", CancellationToken.None))!;
+            // A matrix recheck waits in the QUEUED state with a future eligibility instant,
+            // keeping its queued position.
+            Assert.Equal("queued", scheduled.Status);
+            Assert.Equal(execution, scheduled.MatrixLookupFailureCount);
+            Assert.NotNull(scheduled.RetryNextAtUtc);
+            Assert.Equal(0, scheduled.RetryAttemptCount);
+            Assert.Equal(orderBefore, scheduled.QueueOrder);
+        }
+
+        var ninth = await context.QueueRepository.ScheduleMatrixLookupRetryAsync(
+            "matrix-nine", "qobuz", "catalog lookup failed",
+            DateTimeOffset.UtcNow.AddHours(6), CancellationToken.None);
+        Assert.Equal(DownloadQueueRepository.MatrixLookupScheduleResult.ExhaustedUnavailable, ninth);
+        var exhausted = (await context.QueueRepository.GetByUuidAsync("matrix-nine", CancellationToken.None))!;
+        Assert.Equal("unavailable", exhausted.Status);
+        Assert.Equal(9, exhausted.MatrixLookupFailureCount);
+        Assert.Null(exhausted.RetryNextAtUtc);
+
+        Assert.Equal(DownloadQueueRepository.MatrixLookupScheduleResult.NotEligible,
+            await context.QueueRepository.ScheduleMatrixLookupRetryAsync(
+                "matrix-nine", "qobuz", "catalog lookup failed",
+                DateTimeOffset.UtcNow.AddHours(6), CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task ScheduleRetryAsync_OrdinaryRetryClearsMatrixStreak()
+    {
+        await using var context = await CreateContextAsync();
+        await context.QueueRepository.EnqueueAsync(
+            CreateQueueItem("matrix-then-fast", "Artist", "Matrix Then Fast", null) with { Status = "failed" },
+            CancellationToken.None);
+
+        Assert.Equal(
+            DownloadQueueRepository.MatrixLookupScheduleResult.Scheduled,
+            await context.QueueRepository.ScheduleMatrixLookupRetryAsync(
+                "matrix-then-fast", "qobuz", "catalog lookup failed",
+                DateTimeOffset.UtcNow.AddMinutes(-1), CancellationToken.None));
+        var matrixWait = (await context.QueueRepository.GetByUuidAsync("matrix-then-fast", CancellationToken.None))!;
+        Assert.Equal(1, matrixWait.MatrixLookupFailureCount);
+        Assert.Equal("matrix_lookup_failed", matrixWait.RetryReason);
+        Assert.Equal("queued", matrixWait.Status);
+
+        // The gated recheck is not dequeueable until due; after its deadline passes the worker
+        // dequeues the fresh entry and the recheck execution answers with an ordinary failure,
+        // so its fast retry ends the consecutive matrix streak.
+        await BackdateRetryDeadlineAsync(context, "matrix-then-fast");
+        var dequeued = (await context.QueueRepository.DequeueNextAnyAsync(newestFirst: false, CancellationToken.None))!;
+        Assert.Equal("matrix-then-fast", dequeued.QueueUuid);
+
+        Assert.True(await context.QueueRepository.ScheduleRetryAsync(
+            "matrix-then-fast", "qobuz", "download failed", 1, CancellationToken.None));
+        var ordinaryWait = (await context.QueueRepository.GetByUuidAsync("matrix-then-fast", CancellationToken.None))!;
+        Assert.Equal(1, ordinaryWait.RetryAttemptCount);
+        Assert.Equal("download failed", ordinaryWait.RetryReason);
+        Assert.Equal(0, ordinaryWait.MatrixLookupFailureCount);
+    }
+
+    [Fact]
+    public async Task TryRequeueVerifiedRetryAsync_ConsumesEachEpochOnceAndReentersFresh()
+    {
+        await using var context = await CreateContextAsync();
+        await context.QueueRepository.EnqueueAsync(
+            CreateQueueItem("verified-epoch", "Artist", "Verified", null) with { Status = "failed" },
+            CancellationToken.None);
+        var orderBefore = (await context.QueueRepository.GetByUuidAsync("verified-epoch", CancellationToken.None))!.QueueOrder;
+
+        var firstEpoch = DateTimeOffset.UtcNow;
+        var observed = (await context.QueueRepository.GetByUuidAsync("verified-epoch", CancellationToken.None))!;
+        Assert.True(await context.QueueRepository.TryRequeueVerifiedRetryAsync(
+            observed, null, null, 3, firstEpoch, CancellationToken.None));
+        var released = (await context.QueueRepository.GetByUuidAsync("verified-epoch", CancellationToken.None))!;
+        Assert.Equal("queued", released.Status);
+        // A verified release never moves the file: the queued position is preserved.
+        Assert.Equal(orderBefore, released.QueueOrder);
+        Assert.Equal(0, released.RetryAttemptCount);
+
+        // The epoch was consumed by the release: replaying it must not reopen the row.
+        Assert.False(await context.QueueRepository.TryRequeueVerifiedRetryAsync(
+            released, null, null, 3, firstEpoch, CancellationToken.None));
+
+        // A second failure with a later epoch is releasable once.
+        Assert.True(await context.QueueRepository.UpdateStatusAsync(
+            "verified-epoch", "failed", "failed again", cancellationToken: CancellationToken.None));
+        var secondObserved = (await context.QueueRepository.GetByUuidAsync("verified-epoch", CancellationToken.None))!;
+        var secondEpoch = DateTimeOffset.UtcNow.AddSeconds(1);
+        Assert.False(await context.QueueRepository.TryRequeueVerifiedRetryAsync(
+            secondObserved, null, null, 3, firstEpoch, CancellationToken.None));
+        Assert.True(await context.QueueRepository.TryRequeueVerifiedRetryAsync(
+            secondObserved, null, null, 3, secondEpoch, CancellationToken.None));
+        var secondRelease = (await context.QueueRepository.GetByUuidAsync("verified-epoch", CancellationToken.None))!;
+        Assert.Equal("queued", secondRelease.Status);
+        Assert.Equal(0, secondRelease.RetryAttemptCount);
+    }
+
+    private static async Task BackdateRetryDeadlineAsync(TestContext context, string queueUuid)
+    {
+        await using var db = new SqliteConnection($"Data Source={context.QueueDbPath}");
+        await db.OpenAsync();
+        await using var command = db.CreateCommand();
+        command.CommandText = "UPDATE download_task SET retry_next_at = '2000-01-01T00:00:00.000Z' WHERE queue_uuid = $uuid";
+        command.Parameters.AddWithValue("$uuid", queueUuid);
+        await command.ExecuteNonQueryAsync();
+    }
+
+    [Fact]
+    public async Task ScheduleRetryAsync_ConfiguredDelayCreatesNoGateButProviderMinimumDoes()
     {
         await using var context = await CreateContextAsync();
         await context.QueueRepository.EnqueueAsync(
             CreateQueueItem("min-delay", "Artist", "Retry", null) with { Status = "failed" }, CancellationToken.None);
 
+        // The configured retry delay settings are legacy: a requeued failure is eligible for
+        // the pass ordering without a timer. A provider-imposed minimum delay gates the row
+        // in the queued state until the window passes.
         Assert.True(await context.QueueRepository.ScheduleRetryAsync(
             new DownloadQueueRetryRequest("min-delay", "qobuz", "rate limited", 3,
-                MinimumDelay: TimeSpan.FromSeconds(30), RetryDelaySeconds: 3, RetryDelayIncrease: 5),
+                RetryDelaySeconds: 3, RetryDelayIncrease: 5),
             CancellationToken.None));
+        var requeued = (await context.QueueRepository.GetByUuidAsync("min-delay", CancellationToken.None))!;
+        Assert.Equal("queued", requeued.Status);
+        Assert.Null(requeued.RetryNextAtUtc);
+
+        await context.QueueRepository.UpdateStatusAsync("min-delay", "failed", "again", cancellationToken: CancellationToken.None);
+        Assert.True(await context.QueueRepository.ScheduleRetryAsync(
+            new DownloadQueueRetryRequest("min-delay", "qobuz", "rate limited", 3,
+                MinimumDelay: TimeSpan.FromSeconds(30)),
+            CancellationToken.None));
+        var gated = (await context.QueueRepository.GetByUuidAsync("min-delay", CancellationToken.None))!;
+        Assert.Equal("queued", gated.Status);
+        Assert.NotNull(gated.RetryNextAtUtc);
         Assert.InRange(await ReadRetrySecondsAsync(context, "min-delay"), 29.0, 31.5);
     }
 
@@ -1939,12 +2134,12 @@ WHERE queue_uuid = @queueUuid;";
         Assert.NotNull(direct);
         Assert.Equal(1, direct!.RetryAttemptCount);
         Assert.Equal("provider rate limited", direct.RetryReason);
-        Assert.NotNull(direct.RetryNextAtUtc);
+        Assert.Equal("queued", direct.Status);
 
         var activity = Assert.Single(await context.QueueRepository.GetActivitiesTasksAsync(10, CancellationToken.None));
         Assert.Equal(1, activity.RetryAttemptCount);
         Assert.Equal("provider rate limited", activity.RetryReason);
-        Assert.NotNull(activity.RetryNextAtUtc);
+        Assert.Equal("queued", activity.Status);
     }
 
     [Fact]
@@ -1958,6 +2153,198 @@ WHERE queue_uuid = @queueUuid;";
 
         Assert.False(await context.QueueRepository.ScheduleRetryAsync("cancelled-retry", "qobuz", "x", 3, CancellationToken.None));
         Assert.False(await context.QueueRepository.ScheduleRetryAsync("completed-retry", "qobuz", "x", 3, CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task ProgressGeneration_AdvancesAtAttemptBoundariesAndRejectsStaleWrites()
+    {
+        await using var context = await CreateContextAsync();
+        var uuid = "progress-generation";
+        await context.QueueRepository.EnqueueAsync(
+            CreateQueueItem(uuid, "Artist", "Track", null) with { Status = "running", Progress = 80, Downloaded = 1, Failed = 0 },
+            CancellationToken.None);
+
+        var observedEvents = new List<DownloadQueueRepository.QueueStateChangedEvent>();
+        void OnQueueStateChanged(DownloadQueueRepository.QueueStateChangedEvent change)
+        {
+            if (string.Equals(change.QueueUuid, uuid, StringComparison.Ordinal))
+            {
+                observedEvents.Add(change);
+            }
+        }
+
+        DownloadQueueRepository.QueueStateChanged += OnQueueStateChanged;
+        try
+        {
+            // Ending the attempt schedules the next one: progress resets and the generation advances.
+            Assert.True(await context.QueueRepository.ScheduleRetryAsync(
+                new DownloadQueueRetryRequest(uuid, "qobuz", "provider failed", 3,
+                    RetryDelaySeconds: 0, RetryDelayIncrease: 0),
+                CancellationToken.None));
+            var waiting = (await context.QueueRepository.GetByUuidAsync(uuid, CancellationToken.None))!;
+            Assert.Equal(1L, waiting.ProgressGeneration);
+            Assert.Equal(0d, waiting.Progress ?? -1);
+            Assert.Equal(0, waiting.Downloaded ?? -1);
+            var scheduledEvent = Assert.Single(observedEvents, e => e.Status == "queued");
+            Assert.Equal(1L, scheduledEvent.ProgressGeneration);
+            Assert.Equal(0d, scheduledEvent.Progress ?? -1);
+
+            // Deferring extends the wait and re-enters fresh: a new attempt boundary.
+            Assert.True(await context.QueueRepository.DeferRetryAsync(
+                uuid, "longer cooldown", DateTimeOffset.UtcNow.AddMinutes(5), 3, CancellationToken.None));
+            Assert.Equal(2L, (await context.QueueRepository.GetByUuidAsync(uuid, CancellationToken.None))!.ProgressGeneration);
+
+            // A late progress callback from the finished attempt cannot write into the row.
+            Assert.False(await context.QueueRepository.UpdateProgressForGenerationAsync(
+                uuid, 90, null, null, 0, CancellationToken.None));
+            Assert.Equal(0d, (await context.QueueRepository.GetByUuidAsync(uuid, CancellationToken.None))!.Progress ?? -1);
+
+            // Admitting the next attempt advances the generation again.
+            Assert.True(await context.QueueRepository.RequeueAsync(uuid, QueueRequeueOrigin.AutoRetry, CancellationToken.None));
+            var admitted = (await context.QueueRepository.GetByUuidAsync(uuid, CancellationToken.None))!;
+            Assert.Equal(3L, admitted.ProgressGeneration);
+            Assert.Equal("queued", admitted.Status);
+            Assert.Equal(0d, admitted.Progress ?? -1);
+
+            // The finished attempt's generation stays rejected; the current one writes.
+            Assert.False(await context.QueueRepository.UpdateProgressForGenerationAsync(
+                uuid, 90, null, null, 1, CancellationToken.None));
+            Assert.True(await context.QueueRepository.UpdateProgressForGenerationAsync(
+                uuid, 42.5, null, null, 3, CancellationToken.None));
+            Assert.Equal(42.5, (await context.QueueRepository.GetByUuidAsync(uuid, CancellationToken.None))!.Progress ?? -1);
+
+            // A cancelled row never accepts progress again, even at the current generation.
+            Assert.True(await context.QueueRepository.UpdateStatusAsync(uuid, "canceled", cancellationToken: CancellationToken.None));
+            Assert.False(await context.QueueRepository.UpdateProgressForGenerationAsync(
+                uuid, 10, null, null, 3, CancellationToken.None));
+        }
+        finally
+        {
+            DownloadQueueRepository.QueueStateChanged -= OnQueueStateChanged;
+        }
+    }
+
+    [Fact]
+    public async Task DeferRetryAsync_FromRunning_ResetsProgressAndAdvancesGenerationOnce()
+    {
+        await using var context = await CreateContextAsync();
+        var uuid = "defer-progress-reset";
+        await context.QueueRepository.EnqueueAsync(
+            CreateQueueItem(uuid, "Artist", "Track", null) with { Status = "running", Progress = 66, Downloaded = 1 },
+            CancellationToken.None);
+
+        Assert.True(await context.QueueRepository.DeferRetryAsync(
+            uuid, "provider cooldown", DateTimeOffset.UtcNow.AddMinutes(2), 3, CancellationToken.None));
+        var deferred = (await context.QueueRepository.GetByUuidAsync(uuid, CancellationToken.None))!;
+        Assert.Equal("queued", deferred.Status);
+        Assert.Equal(1L, deferred.ProgressGeneration);
+        Assert.Equal(0d, deferred.Progress ?? -1);
+        Assert.Equal(0, deferred.Downloaded ?? -1);
+        // The deferral re-enters fresh: the pass budget restarts.
+        Assert.Equal(0L, await ReadRetryAttemptCountAsync(context, uuid));
+
+        // A second deferral while queued extends the due time: another fresh re-entry with a
+        // new generation.
+        Assert.True(await context.QueueRepository.DeferRetryAsync(
+            uuid, "longer cooldown", DateTimeOffset.UtcNow.AddMinutes(10), 3, CancellationToken.None));
+        Assert.Equal(2L, (await context.QueueRepository.GetByUuidAsync(uuid, CancellationToken.None))!.ProgressGeneration);
+        Assert.Equal(0L, await ReadRetryAttemptCountAsync(context, uuid));
+    }
+
+    [Fact]
+    public async Task ResumePausedAndCanceledAsync_RequeuesPausedAndCanceledRowsOnly()
+    {
+        await using var context = await CreateContextAsync();
+
+        await context.QueueRepository.EnqueueAsync(
+            CreateQueueItem("resume-paused", "Artist", "Paused", null) with { Status = "paused", Progress = 40, Downloaded = 1, Error = "paused earlier" },
+            CancellationToken.None);
+        await context.QueueRepository.SetRetryAttemptCountAsync("resume-paused", 2, CancellationToken.None);
+
+        await context.QueueRepository.EnqueueAsync(
+            CreateQueueItem("resume-canceled", "Artist", "Canceled", null) with { Status = "running", Progress = 70, Downloaded = 1 },
+            CancellationToken.None);
+        await context.QueueRepository.SetRetryAttemptCountAsync("resume-canceled", 3, CancellationToken.None);
+        Assert.True(await context.QueueRepository.UpdateStatusAsync(
+            "resume-canceled", "canceled", "user canceled", cancellationToken: CancellationToken.None));
+
+        await context.QueueRepository.EnqueueAsync(
+            CreateQueueItem("resume-failed-control", "Artist", "Failed", null) with { Status = "failed", Progress = 55 },
+            CancellationToken.None);
+        await context.QueueRepository.EnqueueAsync(
+            CreateQueueItem("resume-waiting-control", "Artist", "Waiting", null) with { Status = "failed" },
+            CancellationToken.None);
+        Assert.True(await context.QueueRepository.ScheduleRetryAsync(
+            new DownloadQueueRetryRequest("resume-waiting-control", "qobuz", "cooldown", 3), CancellationToken.None));
+        await context.QueueRepository.EnqueueAsync(
+            CreateQueueItem("resume-completed-control", "Artist", "Completed", null) with { Status = "completed", Progress = 100 },
+            CancellationToken.None);
+
+        var resumed = await context.QueueRepository.ResumePausedAndCanceledAsync(CancellationToken.None);
+        Assert.Equal(2, resumed.Count);
+        Assert.Contains("resume-paused", resumed);
+        Assert.Contains("resume-canceled", resumed);
+
+        var paused = (await context.QueueRepository.GetByUuidAsync("resume-paused", CancellationToken.None))!;
+        Assert.Equal("queued", paused.Status);
+        Assert.Equal(0d, paused.Progress ?? -1);
+        Assert.Equal(0, paused.Downloaded ?? -1);
+        Assert.Equal(1L, paused.ProgressGeneration);
+        Assert.Equal(2, paused.RetryAttemptCount);
+        Assert.Null(paused.Error);
+
+        var canceled = (await context.QueueRepository.GetByUuidAsync("resume-canceled", CancellationToken.None))!;
+        Assert.Equal("queued", canceled.Status);
+        Assert.Equal(0d, canceled.Progress ?? -1);
+        Assert.Equal(1L, canceled.ProgressGeneration);
+        Assert.Equal(0, canceled.RetryAttemptCount);
+        Assert.Null(canceled.Error);
+        Assert.Null(canceled.RetryNextAtUtc);
+
+        var failed = (await context.QueueRepository.GetByUuidAsync("resume-failed-control", CancellationToken.None))!;
+        Assert.Equal("failed", failed.Status);
+        Assert.Equal(55d, failed.Progress ?? -1);
+
+        var waiting = (await context.QueueRepository.GetByUuidAsync("resume-waiting-control", CancellationToken.None))!;
+        // An ordinary requeue leaves the row QUEUED; resume touches only paused/canceled rows.
+        Assert.Equal("queued", waiting.Status);
+        Assert.Equal(1, waiting.RetryAttemptCount);
+
+        var completed = (await context.QueueRepository.GetByUuidAsync("resume-completed-control", CancellationToken.None))!;
+        Assert.Equal("completed", completed.Status);
+
+        Assert.Empty(await context.QueueRepository.ResumePausedAndCanceledAsync(CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task ProgressGenerationColumn_MigratesExistingRowsWithZeroGeneration()
+    {
+        await using var context = await CreateContextAsync();
+        await context.QueueRepository.EnqueueAsync(
+            CreateQueueItem("legacy-row", "Artist", "Legacy Track", null) with { Status = "running", Progress = 42 },
+            CancellationToken.None);
+
+        // Simulate a pre-migration database: the column is absent until a fresh repository
+        // instance runs schema ensure against the existing file.
+        await using (var db = new SqliteConnection($"Data Source={context.QueueDbPath}"))
+        {
+            await db.OpenAsync();
+            await using var command = db.CreateCommand();
+            command.CommandText = "ALTER TABLE download_task DROP COLUMN progress_generation";
+            await command.ExecuteNonQueryAsync();
+        }
+
+        var migratedRepository = new DownloadQueueRepository(
+            context.Configuration, NullLogger<DownloadQueueRepository>.Instance);
+        var row = (await migratedRepository.GetByUuidAsync("legacy-row", CancellationToken.None))!;
+        Assert.Equal(42d, row.Progress ?? -1);
+        Assert.Equal(0L, row.ProgressGeneration);
+
+        await using var check = new SqliteConnection($"Data Source={context.QueueDbPath}");
+        await check.OpenAsync();
+        await using var pragma = check.CreateCommand();
+        pragma.CommandText = "SELECT COUNT(*) FROM pragma_table_info('download_task') WHERE name = 'progress_generation'";
+        Assert.Equal(1L, await pragma.ExecuteScalarAsync());
     }
 
     private sealed class TestContext : IAsyncDisposable

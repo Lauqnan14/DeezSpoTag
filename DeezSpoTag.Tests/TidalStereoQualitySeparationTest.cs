@@ -659,12 +659,22 @@ public sealed class TidalStereoQualitySeparationTest
             }, "123456789"));
             var service = await CreateSignedDownloadServiceAsync(client,
                 new UnauthenticatedTidalAccessTokenProvider { SessionToken = "local-fixture" });
-            var method = typeof(TidalDownloadService).GetMethod("DownloadByUrlAsync", BindingFlags.Instance | BindingFlags.NonPublic)!;
-            var download = (Task<string>)method.Invoke(service, [new TidalDownloadRequest
-            { OutputDir = directory, TrackName = "Fixture", ArtistName = "Fixture", AlbumName = "Fixture", Quality = "LOSSLESS", DurationSeconds = 1 },
-                "https://listen.tidal.com/track/123456789", null, CancellationToken.None])!;
-            if (stillExpired) await Assert.ThrowsAsync<HttpRequestException>(async () => await download);
-            else Assert.Equal(await File.ReadAllBytesAsync(fixture), await File.ReadAllBytesAsync(await download));
+            var download = service.DownloadAsync(new TidalDownloadRequest
+            {
+                TidalId = "123456789", ServiceUrl = "https://listen.tidal.com/track/987654321",
+                OutputDir = directory, TrackName = "Fixture", ArtistName = "Fixture", AlbumName = "Fixture",
+                Quality = "LOSSLESS", DurationSeconds = 1
+            }, false, null, null, CancellationToken.None);
+            if (stillExpired)
+            {
+                var failure = await Assert.ThrowsAsync<InvalidOperationException>(async () => await download);
+                var forbidden = Assert.IsType<HttpRequestException>(failure.InnerException);
+                Assert.Equal(HttpStatusCode.Forbidden, forbidden.StatusCode);
+            }
+            else
+            {
+                Assert.Equal(await File.ReadAllBytesAsync(fixture), await File.ReadAllBytesAsync(await download));
+            }
             Assert.Equal(2, requests);
         }
         finally { Directory.Delete(directory, true); }
@@ -1272,7 +1282,8 @@ public sealed class TidalStereoQualitySeparationTest
 
         var result = await search.ResolveAsync(request, CancellationToken.None);
 
-        Assert.Null(result.ResolvedUrl);
+        Assert.Equal("https://listen.tidal.com/track/157768510", result.ResolvedUrl);
+        Assert.Equal(0, handler.TrackLookups);
         Assert.Equal(0, handler.Searches);
     }
 
@@ -1294,15 +1305,15 @@ public sealed class TidalStereoQualitySeparationTest
 
         var result = await search.ResolveAsync(request, CancellationToken.None);
 
-        // The saved ID was quality-checked (and rejected by the controlled 404);
-        // the differing source URL identity was never taken as the step result.
-        Assert.Null(result.ResolvedUrl);
+        Assert.Equal("https://listen.tidal.com/track/157768510", result.ResolvedUrl);
+        Assert.Equal(0, handler.TrackLookups);
         Assert.Equal(0, handler.Searches);
     }
 
     private sealed class StaleTrackHandler(HttpStatusCode status) : HttpMessageHandler
     {
         public int Searches { get; private set; }
+        public int TrackLookups { get; private set; }
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
         {
             token.ThrowIfCancellationRequested();
@@ -1312,7 +1323,10 @@ public sealed class TidalStereoQualitySeparationTest
             var lastSegment = path.TrimEnd('/').Split('/').Last();
             if (path.Contains("/tracks/", StringComparison.OrdinalIgnoreCase)
                 && long.TryParse(lastSegment, out _))
+            {
+                TrackLookups++;
                 return Task.FromResult(new HttpResponseMessage(status) { Content = new StringContent("{}") });
+            }
             Searches++;
             return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(
                 "{\"items\":[{\"id\":39565351,\"title\":\"Song\",\"isrc\":\"USGZ20930467\",\"duration\":178,\"artist\":{\"name\":\"Artist\"},\"album\":{\"title\":\"Album\"},\"audioQuality\":\"LOSSLESS\",\"audioModes\":[\"STEREO\"]}]}") });
@@ -1834,7 +1848,7 @@ public sealed class TidalStereoQualitySeparationTest
     }
 
     [Fact]
-    public void TidalDirectDownload_PerformsQualityAwareCatalogResolutionBeforeManifestAcquisition()
+    public void TidalUnmappedDownload_PerformsQualityAwareCatalogResolutionBeforeManifestAcquisition()
     {
         var source = File.ReadAllText(Path.Join(
             FindRepoRoot(),

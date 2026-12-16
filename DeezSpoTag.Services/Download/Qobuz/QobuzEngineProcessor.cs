@@ -187,7 +187,7 @@ public sealed class QobuzEngineProcessor : IQueueEngineProcessor
             payload,
             ResolveExpectedOutputPath(context),
             itemToken);
-        var progressReporter = CreateProgressReporter(next.QueueUuid, itemToken);
+        var progressReporter = CreateProgressReporter(next.QueueUuid, next.ProgressGeneration, itemToken);
         progressReporter = CreateAcquisitionProgressReporter(next.QueueUuid, payload, progressReporter, itemToken);
         _activityLog.Info($"Download start: {next.QueueUuid} engine={EngineName} quality={request.Quality}");
 
@@ -227,13 +227,21 @@ public sealed class QobuzEngineProcessor : IQueueEngineProcessor
             DownloadAcquisitionStages.ValidatingAudio,
             EngineName,
             itemToken);
-        await DeliveredAudioQualityGuard.EnsurePlanStepSatisfiedAsync(
-            payload,
-            outputPath,
-            next.QueueUuid,
-            _queueRepository,
-            _deezspotagListener,
-            itemToken);
+        try
+        {
+            await DeliveredAudioQualityGuard.EnsurePlanStepSatisfiedAsync(
+                payload,
+                outputPath,
+                next.QueueUuid,
+                _queueRepository,
+                _deezspotagListener,
+                itemToken);
+        }
+        catch (DeliveredAudioQualityBelowPlanStepException)
+        {
+            DownloadFileUtilities.TryDeleteFile(outputPath);
+            throw;
+        }
         await DownloadLifecycleCheckpoint.PersistAcquiredAsync(
             _queueRepository,
             next.QueueUuid,
@@ -394,6 +402,7 @@ public sealed class QobuzEngineProcessor : IQueueEngineProcessor
             next.QueueUuid,
             payload.Downloaded,
             payload.Failed,
+            next.ProgressGeneration,
             itemToken);
         return payload;
     }
@@ -492,12 +501,16 @@ public sealed class QobuzEngineProcessor : IQueueEngineProcessor
         return request;
     }
 
-    private Func<double, double, Task> CreateProgressReporter(string queueUuid, CancellationToken cancellationToken)
+    private Func<double, double, Task> CreateProgressReporter(
+        string queueUuid,
+        long progressGeneration,
+        CancellationToken cancellationToken)
     {
         return QueueHelperUtils.CreateProgressReporter(
             _queueRepository,
             _deezspotagListener,
             queueUuid,
+            progressGeneration,
             _logger,
             "Failed to report progress for {QueueUuid}",
             cancellationToken);
@@ -509,15 +522,23 @@ public sealed class QobuzEngineProcessor : IQueueEngineProcessor
         string? resolvedIsrc,
         CancellationToken cancellationToken)
     {
-        var trackId = TryParseQobuzTrackId(payload.QobuzId, out var qobuzId)
+        var trackId = TryParseQobuzTrackId(payload.ResolveAudioAcquisitionId(EngineName, payload.QobuzId), out var qobuzId)
             ? qobuzId
-            : ExtractQobuzTrackId(payload.SourceUrl) ?? ExtractQobuzTrackId(payload.Url);
+            : ExtractQobuzTrackId(payload.ResolveAudioAcquisitionUrl(EngineName, payload.SourceUrl))
+              ?? ExtractQobuzTrackId(payload.Url);
         if (!trackId.HasValue || trackId.Value <= 0)
         {
             return null;
         }
 
         var resolvedTrack = BuildResolvedUrlTrack(payload, trackId.Value, resolvedIsrc);
+        if (payload.HasFallbackSeedMappedAudioFor(EngineName))
+        {
+            // The mapped seed identity supplies audio only: the requested edition's
+            // saved QobuzId/SourceUrl are never overwritten by acquisition bookkeeping.
+            return resolvedTrack;
+        }
+
         payload.QobuzId = resolvedTrack.Track.Id.ToString();
         payload.QobuzResolutionSource = "central_resolver";
         payload.QobuzResolutionScore = resolvedTrack.Score;
@@ -565,6 +586,11 @@ public sealed class QobuzEngineProcessor : IQueueEngineProcessor
 
     private static QobuzSourceSelection ResolveQobuzSource(QobuzQueueItem payload)
     {
+        if (payload.HasFallbackSeedMappedAudioFor(EngineName))
+        {
+            return new QobuzSourceSelection(payload.FallbackSeedMappedUrl, true);
+        }
+
         if (HasQobuzTrackUrl(payload.SourceUrl))
         {
             return new QobuzSourceSelection(payload.SourceUrl ?? string.Empty, true);
@@ -653,13 +679,19 @@ public sealed class QobuzEngineProcessor : IQueueEngineProcessor
 
         if (resolution == null || string.IsNullOrWhiteSpace(providerQuality))
         {
+            // Unknown catalogue quality is doubt, not proof of absence: attempt the
+            // download at the requested quality and let the delivered-file guard judge
+            // the actual bytes. A conclusively lower catalogue ceiling still skips below.
             payload.QobuzCatalogQuality = string.Empty;
-            payload.QobuzQualityDecisionReason = "provider_quality_unknown";
+            payload.QobuzQualityDecisionReason = "provider_quality_unknown_attempt_delivered_guard";
             payload.QobuzMaximumBitDepth = 0;
             payload.QobuzMaximumSamplingRate = 0;
             await QueueHelperUtils.UpdatePayloadAsync(_queueRepository, queueUuid, payload, cancellationToken: cancellationToken);
-            return QobuzQualityDecisionResult.Skip(
-                $"Qobuz provider could not verify quality for current plan step {requestedQuality}; skipping download before audio transfer.");
+            _logger.LogInformation(
+                "Qobuz provider could not verify quality for current plan step {RequestedQuality} on {QueueUuid}; attempting download and validating delivered audio.",
+                requestedQuality,
+                queueUuid);
+            return QobuzQualityDecisionResult.Continue();
         }
 
         payload.QobuzMaximumBitDepth = resolution.BitDepth > 0
@@ -886,11 +918,13 @@ public sealed class QobuzEngineProcessor : IQueueEngineProcessor
         await EngineAudioPostDownloadHelper.UpdateWatchlistTrackStatusAsync(payload, CompletedStatus, _serviceProvider, cancellationToken, queueUuid);
         await _retryScheduler.ClearAsync(queueUuid, cancellationToken);
 
+        var completedItem = await _queueRepository.GetByUuidAsync(queueUuid, cancellationToken);
         _deezspotagListener.Send(UpdateQueueEvent, new
         {
             uuid = queueUuid,
             status = CompletedStatus,
             progress = 100,
+            progressGeneration = completedItem?.ProgressGeneration,
             downloaded = 1,
             failed = 0,
             engine = payload.Engine,

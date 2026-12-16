@@ -182,13 +182,21 @@ public sealed class AppleEngineProcessor : IQueueEngineProcessor
         var outputPath = result.OutputPath;
         if (!queueContext.VideoPayload)
         {
-            await DeliveredAudioQualityGuard.EnsurePlanStepSatisfiedAsync(
-                queueContext.Payload,
-                outputPath,
-                next.QueueUuid,
-                _queueRepository,
-                _deezspotagListener,
-                itemToken);
+            try
+            {
+                await DeliveredAudioQualityGuard.EnsurePlanStepSatisfiedAsync(
+                    queueContext.Payload,
+                    outputPath,
+                    next.QueueUuid,
+                    _queueRepository,
+                    _deezspotagListener,
+                    itemToken);
+            }
+            catch (DeliveredAudioQualityBelowPlanStepException)
+            {
+                DownloadFileUtilities.TryDeleteFile(outputPath);
+                throw;
+            }
             await DownloadLifecycleCheckpoint.PersistAcquiredAsync(
                 _queueRepository,
                 next.QueueUuid,
@@ -369,6 +377,7 @@ public sealed class AppleEngineProcessor : IQueueEngineProcessor
             next.QueueUuid,
             payload.Downloaded,
             payload.Failed,
+            next.ProgressGeneration,
             itemToken);
 
         var settings = _settingsService.LoadSettings();
@@ -423,6 +432,7 @@ public sealed class AppleEngineProcessor : IQueueEngineProcessor
             _queueRepository,
             _deezspotagListener,
             next.QueueUuid,
+            next.ProgressGeneration,
             queueContext.Payload,
             _logger,
             itemToken);

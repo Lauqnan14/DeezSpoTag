@@ -122,7 +122,7 @@ internal static class EngineDownloadControllerCommon
         public required ILogger Logger { get; init; }
         public required Func<DeezSpoTagSettings, IActionResult?> ValidateSettings { get; init; }
         public required Func<TTrack, DeezSpoTagSettings, CancellationToken, Task<TPayload?>> PreparePayloadAsync { get; init; }
-        public required Func<TPayload, int, CancellationToken, Task<EnqueueOutcome>> EnqueueAsync { get; init; }
+        public required Func<TPayload, CancellationToken, Task<EnqueueOutcome>> EnqueueAsync { get; init; }
         public required Action<TPayload> OnQueued { get; init; }
     }
 
@@ -480,7 +480,7 @@ internal static class EngineDownloadControllerCommon
         var result = await EnqueueBatchAsync(
             tracks,
             (track, ct) => context.PreparePayloadAsync(track, settings, ct),
-            (payload, ct) => context.EnqueueAsync(payload, settings.RedownloadCooldownMinutes, ct),
+            (payload, ct) => context.EnqueueAsync(payload, ct),
             context.OnQueued,
             cancellationToken);
 

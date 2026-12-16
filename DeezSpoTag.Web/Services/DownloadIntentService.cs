@@ -206,6 +206,7 @@ public sealed class DownloadIntentService
     private readonly TidalDownloadService _tidalDownloadService;
     private readonly AppleMusicCatalogService _appleCatalogService;
     private readonly AutoTag.ItunesMatcher _itunesMatcher;
+    private readonly DeezSpoTag.Services.Download.Fallback.EngineFallbackSearchService _fallbackSearchService;
     private readonly LibraryRepository _libraryRepository;
     private readonly SpotifyMetadataService _spotifyMetadataService;
     private readonly SpotifyPathfinderMetadataClient _spotifyPathfinderClient;
@@ -239,6 +240,7 @@ public sealed class DownloadIntentService
         _authenticatedDeezerService = serviceProvider.GetRequiredService<AuthenticatedDeezerService>();
         _tidalDownloadService = serviceProvider.GetRequiredService<TidalDownloadService>();
         _appleCatalogService = serviceProvider.GetRequiredService<AppleMusicCatalogService>();
+        _fallbackSearchService = serviceProvider.GetRequiredService<DeezSpoTag.Services.Download.Fallback.EngineFallbackSearchService>();
         _itunesMatcher = serviceProvider.GetRequiredService<AutoTag.ItunesMatcher>();
         _libraryRepository = serviceProvider.GetRequiredService<LibraryRepository>();
         _spotifyMetadataService = serviceProvider.GetRequiredService<SpotifyMetadataService>();
@@ -662,7 +664,7 @@ public sealed class DownloadIntentService
         // The matrix call applies its accepted candidates to the intent. If saved identities were
         // reused without candidate artwork, the existing catalogue-artwork lookup recovers the image
         // from a matched ID before the payload is built.
-        await ResolveTrackIdentityMatrixAsync(
+        var matrixResolution = await ResolveTrackIdentityMatrixAsync(
             intent,
             state.Settings,
             BuildIdentityTargetsForDownload(
@@ -671,6 +673,7 @@ public sealed class DownloadIntentService
                     .Select(step => step.Engine)
                     .Append(target.Engine)),
             cancellationToken);
+        var matrixOutcomes = BuildMatrixPlatformOutcomes(matrixResolution);
         await RecoverSavedIdentityDisplayArtworkAsync(intent, state.Settings, cancellationToken);
 
         var sourceUrl = ResolveSourceUrlFromIntentIdentity(intent, target.Engine)
@@ -702,14 +705,16 @@ public sealed class DownloadIntentService
                        item, intent, resolvedEngine, null, selectedQuality, fallbackInfo.AutoIndex, fallbackInfo.FallbackPlan, identityError,
                        qobuzId, tidalId, amazonId,
                        BuildResolvedQueueMetadata(intent),
-                       null);
+                       null,
+                       matrixOutcomes);
         }
 
         return CreateResolutionResult(
                    item, intent, resolvedEngine, sourceUrl, selectedQuality, fallbackInfo.AutoIndex, fallbackInfo.FallbackPlan, target.Resolution.Message,
                    qobuzId, tidalId, amazonId,
                    BuildResolvedQueueMetadata(intent),
-                   null);
+                   null,
+                   matrixOutcomes);
     }
 
     /// <summary>
@@ -778,11 +783,25 @@ public sealed class DownloadIntentService
 
         var resolutionHistory = new List<FallbackAttempt>();
         // Catalog identity is recording-level work, independent of the quality step.
-        // Share it only inside this queue attempt; the next retry must make a fresh request.
+        // The matrix runs at most once per payload (see the recorded outcomes below);
+        // this memo only shares that single pass inside one queue attempt.
         Task<TrackIdentityResolution?>? identityLookup = null;
         // A new attempt belongs to the CURRENT retry generation. Stamping 0 here made fresh
         // conclusive evidence invisible to the existing current-generation availability reducer.
         var currentGeneration = QueueSourceSettingsSnapshot.ReadRetryGeneration(payload);
+        // A previously matrix-mapped seed selection resumes here without searching
+        // again. A seed with no mapped candidates yet falls through to the ordinary
+        // walk below, so the original matrix always keeps priority in this invocation.
+        if (_settingsService.LoadSettings().FallbackSearch)
+        {
+            var resumedSeedSelection = TryResumeFallbackSeedMappedSelection(
+                item, intent, payload, fallbackPlan, settings, startIndex, currentGeneration);
+            if (resumedSeedSelection is not null)
+            {
+                return resumedSeedSelection;
+            }
+        }
+
         void RecordResolutionFailure(FallbackPlanStep step, string reason, string errorClass, Exception? failure = null)
         {
             var completedIdentity = identityLookup?.IsCompletedSuccessfully == true
@@ -844,6 +863,43 @@ public sealed class DownloadIntentService
             => identityLookup ??= ResolveTrackIdentityMatrixAsync(intent, settings,
                 BuildIdentityTargetsForDownload(settings, fallbackPlan.Select(step => step.Engine)), cancellationToken);
 
+        // The original matrix runs at most once for this payload: only when no matrix
+        // answer is recorded yet and no remaining enabled music step already carries
+        // an approved ID. Its typed outcomes travel on the result and are persisted,
+        // so retries and restarts walk the saved IDs only and never re-ask a catalog.
+        var persistedMatrixOutcomes = QueuePreResolutionPayload.ReadMatrixOutcomes(payload);
+        IReadOnlyList<MatrixPlatformOutcome>? capturedMatrixOutcomes = null;
+        Exception? matrixFailure = null;
+        MatrixPlatformOutcome? OutcomeFor(string engine)
+            => (capturedMatrixOutcomes ?? persistedMatrixOutcomes)
+                .FirstOrDefault(outcome => string.Equals(outcome.Platform, engine, StringComparison.OrdinalIgnoreCase));
+
+        if (persistedMatrixOutcomes.Count == 0 && IsMusicIntent(intent))
+        {
+            var remainingEnabled = fallbackPlan
+                .Skip(startIndex)
+                .Where(step => IsMatrixCatalogEngine(step.Engine)
+                               && DownloadSourceOrder.IsSourceQualityEnabled(settings, step.Engine, step.Quality))
+                .ToList();
+            var anyUsableId = remainingEnabled.Any(step =>
+                ResolveSourceUrlFromIntentIdentity(intent, step.Engine) is not null);
+            if (remainingEnabled.Count > 0 && !anyUsableId)
+            {
+                try
+                {
+                    var initialResolution = await ResolveIdentityOnceAsync();
+                    capturedMatrixOutcomes = BuildMatrixPlatformOutcomes(initialResolution);
+                    ApplyAcceptedCandidateIds(intent, initialResolution);
+                }
+                catch (Exception ex) when (!cancellationToken.IsCancellationRequested
+                                           && FallbackFailureClassifier.IsRecoverableProviderFailure(ex))
+                {
+                    matrixFailure = ex;
+                    _logger.LogWarning(ex, "Initial identity matrix for queued item {QueueUuid} failed; saved IDs alone decide this attempt.", item.QueueUuid);
+                }
+            }
+        }
+
         string? lastSkipReason = null;
         for (var index = startIndex; index < fallbackPlan.Count; index++)
         {
@@ -857,6 +913,52 @@ public sealed class DownloadIntentService
             {
                 lastSkipReason = "Engine or quality is disabled in the queue item's source settings.";
                 RecordResolutionFailure(step, lastSkipReason, "source_disabled");
+                continue;
+            }
+
+            // Audio dispatch is ID-only from here on: the matrix already decided which
+            // platforms have this recording. A step with an approved ID downloads it
+            // directly at the step's quality; a step without one is skipped with the
+            // recorded matrix outcome and never triggers another catalog lookup.
+            if (IsMatrixCatalogEngine(step.Engine) && IsMusicIntent(intent))
+            {
+                var directUrl = ResolveSourceUrlFromIntentIdentity(intent, step.Engine);
+                if (directUrl is not null)
+                {
+                    return CreateResolutionResult(
+                        item, intent, step.Engine, directUrl,
+                        step.Quality, index, fallbackPlan, null, intent.QobuzId, intent.TidalId, intent.AmazonId,
+                        fallbackHistory: resolutionHistory,
+                        matrixOutcomes: capturedMatrixOutcomes);
+                }
+
+                var outcome = OutcomeFor(step.Engine);
+                if (outcome is null && matrixFailure is not null)
+                {
+                    lastSkipReason = $"{step.Engine} matrix lookup failed: {matrixFailure.Message}";
+                    RecordResolutionFailure(step, lastSkipReason,
+                        FallbackFailureClassifier.Classify(matrixFailure), matrixFailure);
+                    continue;
+                }
+
+                var errorClass = QueuePreResolutionPayload.MatrixOutcomeErrorClass(outcome);
+                lastSkipReason = outcome?.Status switch
+                {
+                    MatrixPlatformOutcome.CompletedEmpty =>
+                        $"{step.Engine} matrix lookup completed without this recording.",
+                    MatrixPlatformOutcome.CompletedQualityUnavailable =>
+                        $"{step.Engine} matrix established this recording without the requested quality.",
+                    MatrixPlatformOutcome.Failed when outcome.LookupEvidence is not { Count: > 0 }
+                        && !string.IsNullOrWhiteSpace(outcome.Detail) =>
+                        // Legacy adapters carry no route evidence; keep the diagnosis
+                        // wording ("tidal provider timed out: tidal-timeout") the old
+                        // rejection path produced, beside the raw reason.
+                        $"{step.Engine} {LegacyFailurePhrase(outcome.FailureClass)}: {outcome.Detail}",
+                    MatrixPlatformOutcome.Failed when !string.IsNullOrWhiteSpace(outcome!.Detail) =>
+                        outcome.Detail!,
+                    _ => $"{step.Engine} has no matrix ID; skipping without a catalog search."
+                };
+                RecordResolutionFailure(step, lastSkipReason, errorClass);
                 continue;
             }
 
@@ -961,7 +1063,8 @@ public sealed class DownloadIntentService
                        item, intent, step.Engine, sourceUrl, step.Quality, index, fallbackPlan, null,
                        qobuzId, tidalId, amazonId,
                        BuildResolvedQueueMetadata(intent),
-                       resolutionHistory);
+                       resolutionHistory,
+                       matrixOutcomes: capturedMatrixOutcomes);
         }
 
         // One line on the item, same as everywhere else in the queue: the reason, and nothing the status beside
@@ -974,12 +1077,654 @@ public sealed class DownloadIntentService
             ? string.Join("; ", operationalFailures)
             : string.IsNullOrWhiteSpace(lastSkipReason) ? "No enabled source has this track." : lastSkipReason.Trim();
 
+        // The saved-plan matrix is exhausted. Fallback Search may now find one alternate
+        // seed and hand it to the existing matrix; it never chooses a download itself.
+        var seedOutcome = await TryResolveFallbackSeedAtExhaustionAsync(
+            item, intent, fallbackPlan, settings, payload, resolutionHistory, currentGeneration, preResolutionError, cancellationToken);
+        if (seedOutcome is not null)
+        {
+            return seedOutcome;
+        }
+
         return CreateResolutionResult(
                    item, intent, item.Engine, null, null, null, fallbackPlan, preResolutionError,
                    intent.QobuzId, intent.TidalId, intent.AmazonId,
                    null,
-                   resolutionHistory);
+                   resolutionHistory,
+                   matrixOutcomes: capturedMatrixOutcomes);
     }
+
+    /// <summary>
+    /// Resumes an already matrix-mapped Fallback Search selection for the payload's
+    /// current step. This runs no catalog search and no new matrix pass: the seed was
+    /// accepted and mapped in an earlier invocation, and only an untried candidate for
+    /// exactly this step may resume.
+    /// </summary>
+    private static QueuePreResolutionPayload.ResolutionResult? TryResumeFallbackSeedMappedSelection(
+        DownloadQueueItem item,
+        DownloadIntent intent,
+        JsonObject payload,
+        List<FallbackPlanStep> fallbackPlan,
+        DeezSpoTag.Core.Models.Settings.DeezSpoTagSettings settings,
+        int startIndex,
+        int currentGeneration)
+    {
+        var seed = ReadFallbackSeedIfCurrent(payload, currentGeneration);
+        if (seed is null
+            || startIndex < 0
+            || startIndex >= fallbackPlan.Count)
+        {
+            return null;
+        }
+
+        var candidates = QueuePreResolutionPayload.ReadFallbackSeedMappedCandidates(payload);
+        if (candidates.Count == 0)
+        {
+            return null;
+        }
+
+        var step = fallbackPlan[startIndex];
+        var candidate = candidates.FirstOrDefault(mapped =>
+            string.Equals(mapped.StepId, step.StepId, StringComparison.OrdinalIgnoreCase)
+            && string.Equals(mapped.Engine, step.Engine, StringComparison.OrdinalIgnoreCase));
+        var mappedStepId = QueuePreResolutionPayload.ReadFallbackSeedMappedStepId(payload);
+        if (candidate is null
+            || (!string.IsNullOrWhiteSpace(mappedStepId)
+                && !string.Equals(mappedStepId, candidate.StepId, StringComparison.OrdinalIgnoreCase))
+            || !DownloadSourceOrder.IsSourceQualityEnabled(settings, step.Engine, step.Quality))
+        {
+            return null;
+        }
+
+        var attempted = QueuePreResolutionPayload.ReadFallbackSeedAttemptedStepIds(payload).ToList();
+        return CreateFallbackSeedMappedResult(
+            item, intent, fallbackPlan, step, startIndex, candidate, seed,
+            QueuePreResolutionPayload.ReadFallbackSeedTriedKeys(payload),
+            candidates, attempted, history: null, generation: currentGeneration);
+    }
+
+    /// <summary>
+    /// Fallback Search at saved-plan exhaustion: only after the original matrix
+    /// conclusively cannot map the requested edition (any unanswered outcome waits for
+    /// the existing retry path), and only while the LIVE switch is on, find one
+    /// alternate-edition seed and hand it to the existing matrix. The mapped result is
+    /// returned as a separate acquisition selection; the requested edition's intent
+    /// IDs, source URL and metadata are never replaced by the alternate pass. A seed
+    /// that was accepted but maps to nothing is consumed for this generation and
+    /// persisted on the error result, so discovery never repeats for it.
+    /// </summary>
+    private async Task<QueuePreResolutionPayload.ResolutionResult?> TryResolveFallbackSeedAtExhaustionAsync(
+        DownloadQueueItem item,
+        DownloadIntent intent,
+        List<FallbackPlanStep> fallbackPlan,
+        DeezSpoTag.Core.Models.Settings.DeezSpoTagSettings settings,
+        JsonObject payload,
+        List<FallbackAttempt> resolutionHistory,
+        int currentGeneration,
+        string preResolutionError,
+        CancellationToken cancellationToken)
+    {
+        if (_fallbackSearchService is null || !_settingsService.LoadSettings().FallbackSearch)
+        {
+            return null;
+        }
+
+        var applicableSteps = fallbackPlan
+            .Select((step, index) => (step, index))
+            .Where(candidate => IsMatrixCatalogEngine(candidate.step.Engine)
+                                && DownloadSourceOrder.IsSourceQualityEnabled(settings, candidate.step.Engine, candidate.step.Quality))
+            .ToList();
+        if (applicableSteps.Count == 0)
+        {
+            return null;
+        }
+
+        var combinedHistory = ReadPayloadFallbackHistory(payload)
+            .Concat(resolutionHistory)
+            .ToList();
+        if (!FallbackFailureClassifier.IsPlanUnavailable(
+                fallbackPlan,
+                combinedHistory,
+                QueueSourceSettingsSnapshot.ReadFromPayload(payload),
+                currentGeneration))
+        {
+            return null;
+        }
+
+        var triedKeys = QueuePreResolutionPayload.ReadFallbackSeedTriedKeys(payload).ToList();
+        var attempted = QueuePreResolutionPayload.ReadFallbackSeedAttemptedStepIds(payload).ToList();
+        var seed = ReadFallbackSeedIfCurrent(payload, currentGeneration);
+        if (seed is null)
+        {
+            try
+            {
+                seed = await _fallbackSearchService.FindAlternateEditionSeedAsync(
+                    new DeezSpoTag.Services.Download.Fallback.FallbackSeedSearchRequest(
+                        Title: intent.Title,
+                        Artist: intent.Artist,
+                        Album: intent.Album,
+                        Isrc: intent.Isrc,
+                        DurationMs: intent.DurationMs > 0 ? intent.DurationMs : item.DurationMs,
+                        DeezerId: intent.DeezerId,
+                        AppleId: intent.AppleId,
+                        SpotifyId: intent.SpotifyId,
+                        Storefront: settings.AppleMusic?.Storefront,
+                        Language: EnglishUsLocale,
+                        MediaUserToken: settings.AppleMusic?.MediaUserToken,
+                        ExcludedDeezerIds: ExcludedSeedIdsFor(triedKeys, "deezer"),
+                        ExcludedAppleIds: ExcludedSeedIdsFor(triedKeys, "apple"),
+                        ExcludedSpotifyIds: ExcludedSeedIdsFor(triedKeys, "spotify")),
+                    cancellationToken);
+            }
+            catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+            {
+                return null;
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException
+                                       && FallbackFailureClassifier.IsRecoverableProviderFailure(ex))
+            {
+                _logger.LogDebug(ex, "Fallback seed search failed for {QueueUuid}.", item.QueueUuid);
+                return null;
+            }
+
+            if (seed is null || string.IsNullOrWhiteSpace(seed.Id) || string.IsNullOrWhiteSpace(seed.Url))
+            {
+                return null;
+            }
+
+            var seedKey = $"{seed.Catalog.Trim().ToLowerInvariant()}:{seed.Id.Trim()}";
+            if (!triedKeys.Contains(seedKey, StringComparer.OrdinalIgnoreCase))
+            {
+                triedKeys.Add(seedKey);
+            }
+        }
+
+        var candidates = QueuePreResolutionPayload.ReadFallbackSeedMappedCandidates(payload);
+        if (candidates.Count == 0)
+        {
+            candidates = await ResolveFallbackSeedMappedCandidatesAsync(
+                seed, intent, fallbackPlan, settings, cancellationToken);
+        }
+
+        var chosen = candidates.FirstOrDefault(candidate =>
+            !attempted.Contains(candidate.StepId, StringComparer.OrdinalIgnoreCase));
+        if (chosen is null)
+        {
+            return CreateFallbackSeedConsumedResult(
+                item, intent, fallbackPlan, preResolutionError, resolutionHistory,
+                seed, triedKeys, candidates, attempted, currentGeneration);
+        }
+
+        var chosenIndex = fallbackPlan.FindIndex(step =>
+            string.Equals(step.StepId, chosen.StepId, StringComparison.OrdinalIgnoreCase));
+        if (chosenIndex < 0)
+        {
+            return CreateFallbackSeedConsumedResult(
+                item, intent, fallbackPlan, preResolutionError, resolutionHistory,
+                seed, triedKeys, candidates, attempted, currentGeneration);
+        }
+
+        return CreateFallbackSeedMappedResult(
+            item, intent, fallbackPlan, fallbackPlan[chosenIndex], chosenIndex, chosen,
+            seed, triedKeys, candidates, attempted, resolutionHistory, currentGeneration);
+    }
+
+    /// <summary>
+    /// Runs the existing identity matrix once for one accepted alternate seed. The
+    /// request carries only the seed's own catalog identity; the requested edition's
+    /// saved provider IDs are never inherited, so they cannot short-circuit the pass
+    /// back to the original edition. Results keep saved-plan order.
+    /// </summary>
+    private async Task<IReadOnlyList<DeezSpoTag.Services.Download.Shared.FallbackSeedMappedCandidate>>
+        ResolveFallbackSeedMappedCandidatesAsync(
+            DeezSpoTag.Services.Download.Fallback.FallbackSeed seed,
+            DownloadIntent intent,
+            List<FallbackPlanStep> fallbackPlan,
+            DeezSpoTag.Core.Models.Settings.DeezSpoTagSettings settings,
+            CancellationToken cancellationToken)
+    {
+        if (_trackIdentityResolver is null)
+        {
+            return [];
+        }
+
+        var applicableSteps = fallbackPlan
+            .Select((step, index) => (step, index))
+            .Where(candidate => IsMatrixCatalogEngine(candidate.step.Engine)
+                                && DownloadSourceOrder.IsSourceQualityEnabled(settings, candidate.step.Engine, candidate.step.Quality))
+            .ToList();
+        if (applicableSteps.Count == 0)
+        {
+            return [];
+        }
+
+        var targets = applicableSteps
+            .Select(candidate => NormalizeEngineName(candidate.step.Engine))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+        var seedCatalog = seed.Catalog.Trim().ToLowerInvariant();
+        var request = new TrackIdentityResolutionRequest(
+            SourcePlatform: seedCatalog,
+            SourceUrl: seed.Url,
+            Title: string.IsNullOrWhiteSpace(seed.Title) ? intent.Title : seed.Title,
+            Artist: string.IsNullOrWhiteSpace(seed.Artist) ? intent.Artist : seed.Artist,
+            Album: seed.Album,
+            Isrc: !string.IsNullOrWhiteSpace(seed.Isrc) ? seed.Isrc : intent.Isrc,
+            DurationMs: seed.DurationMs ?? (intent.DurationMs > 0 ? intent.DurationMs : null),
+            SpotifyId: seedCatalog == "spotify" ? seed.Id : null,
+            DeezerId: seedCatalog == "deezer" ? seed.Id : null,
+            AppleId: seedCatalog == "apple" ? seed.Id : null,
+            QobuzId: null,
+            TidalId: null,
+            AmazonId: null,
+            TargetPlatforms: targets,
+            Storefront: settings.AppleMusic?.Storefront,
+            Language: EnglishUsLocale,
+            MediaUserToken: settings.AppleMusic?.MediaUserToken,
+            RequiredPlatforms: targets);
+
+        TrackIdentityResolution resolution;
+        try
+        {
+            resolution = await _trackIdentityResolver.ResolveAsync(request, cancellationToken);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            return [];
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException
+                                   && FallbackFailureClassifier.IsRecoverableProviderFailure(ex))
+        {
+            _logger.LogDebug(ex, "Fallback seed matrix pass failed for seed {Catalog}:{Id}.", seedCatalog, seed.Id);
+            return [];
+        }
+
+        if (resolution is null)
+        {
+            return [];
+        }
+
+        var candidates = new List<DeezSpoTag.Services.Download.Shared.FallbackSeedMappedCandidate>();
+        foreach (var (step, _) in applicableSteps)
+        {
+            var engine = NormalizeEngineName(step.Engine);
+            var accepted = resolution.Candidates.FirstOrDefault(candidate =>
+                candidate.Accepted
+                && !string.IsNullOrWhiteSpace(candidate.Id)
+                && string.Equals(candidate.Platform, engine, StringComparison.OrdinalIgnoreCase));
+            var resolutionId = engine switch
+            {
+                "deezer" => resolution.DeezerId,
+                "apple" => resolution.AppleId,
+                "qobuz" => resolution.QobuzId,
+                "tidal" => resolution.TidalId,
+                "amazon" => resolution.AmazonId,
+                _ => null
+            };
+            // The seed catalog's own identity arrives seeded rather than as a resolver
+            // candidate; seed discovery already validated that recording and edition.
+            var isSeedIdentity = string.Equals(engine, seedCatalog, StringComparison.OrdinalIgnoreCase)
+                                 && string.Equals(
+                                     NormalizeMappedEngineId(engine, resolutionId),
+                                     NormalizeMappedEngineId(engine, seed.Id),
+                                     StringComparison.OrdinalIgnoreCase);
+            var mappedId = NormalizeMappedEngineId(engine, accepted?.Id ?? (isSeedIdentity ? resolutionId : null));
+            if (string.IsNullOrWhiteSpace(mappedId)
+                || string.Equals(mappedId, NormalizeMappedEngineId(engine, OriginalIntentIdFor(intent, engine)), StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            var mappedUrl = accepted?.Url
+                            ?? ResolveSourceUrlFromIdentityResolution(resolution, engine)
+                            ?? BuildMappedEngineUrl(engine, mappedId);
+            if (string.IsNullOrWhiteSpace(mappedUrl))
+            {
+                continue;
+            }
+
+            if (string.Equals(engine, "tidal", StringComparison.OrdinalIgnoreCase))
+            {
+                var facts = new TidalTrackQualityFacts(
+                    resolution.TidalAudioQuality ?? string.Empty,
+                    resolution.TidalMediaTags ?? [],
+                    resolution.TidalAudioModes ?? []);
+                if (TidalDownloadService.HasKnownQualityFacts(facts)
+                    && !TidalDownloadService.QualityFactsCanSatisfy(facts, step.Quality))
+                {
+                    continue;
+                }
+            }
+
+            candidates.Add(new DeezSpoTag.Services.Download.Shared.FallbackSeedMappedCandidate(
+                engine, mappedId, mappedUrl, step.StepId, step.Quality));
+        }
+
+        return candidates;
+    }
+
+    private static QueuePreResolutionPayload.ResolutionResult CreateFallbackSeedMappedResult(
+        DownloadQueueItem item,
+        DownloadIntent intent,
+        List<FallbackPlanStep> fallbackPlan,
+        FallbackPlanStep step,
+        int index,
+        DeezSpoTag.Services.Download.Shared.FallbackSeedMappedCandidate candidate,
+        DeezSpoTag.Services.Download.Fallback.FallbackSeed seed,
+        IReadOnlyList<string> triedKeys,
+        IReadOnlyList<DeezSpoTag.Services.Download.Shared.FallbackSeedMappedCandidate> candidates,
+        IReadOnlyList<string> attemptedStepIds,
+        IReadOnlyList<FallbackAttempt>? history,
+        int generation)
+    {
+        var attempted = attemptedStepIds.ToList();
+        if (!attempted.Contains(candidate.StepId, StringComparer.OrdinalIgnoreCase))
+        {
+            attempted.Add(candidate.StepId);
+        }
+
+        // SourceUrl stays null on purpose: ApplyResolved must never write the alternate
+        // mapped URL over the requested edition's SourceUrl/ResolvedSourceUrl, and no
+        // original provider ID or metadata field is populated from the alternate pass.
+        return new QueuePreResolutionPayload.ResolutionResult(
+            Engine: step.Engine,
+            SourceUrl: null,
+            Quality: step.Quality,
+            AutoIndex: index,
+            FallbackPlan: fallbackPlan,
+            Error: null,
+            DestinationFolderId: intent.DestinationFolderId ?? item.DestinationFolderId,
+            ContentType: string.IsNullOrWhiteSpace(intent.ContentType) ? item.ContentType : intent.ContentType,
+            FallbackHistory: history,
+            FallbackSeedCatalog: seed.Catalog,
+            FallbackSeedId: seed.Id,
+            FallbackSeedUrl: seed.Url,
+            FallbackSeedTitle: seed.Title,
+            FallbackSeedArtist: seed.Artist,
+            FallbackSeedAlbum: seed.Album,
+            FallbackSeedIsrc: seed.Isrc,
+            FallbackSeedDurationMs: seed.DurationMs,
+            FallbackSeedGeneration: generation,
+            FallbackSeedTriedKeys: triedKeys,
+            FallbackSeedMappedCandidates: candidates,
+            FallbackSeedAttemptedStepIds: attempted,
+            FallbackSeedMappedEngine: candidate.Engine,
+            FallbackSeedMappedId: candidate.Id,
+            FallbackSeedMappedUrl: candidate.Url,
+            FallbackSeedMappedStepId: candidate.StepId);
+    }
+
+    private static QueuePreResolutionPayload.ResolutionResult CreateFallbackSeedConsumedResult(
+        DownloadQueueItem item,
+        DownloadIntent intent,
+        List<FallbackPlanStep> fallbackPlan,
+        string preResolutionError,
+        List<FallbackAttempt> resolutionHistory,
+        DeezSpoTag.Services.Download.Fallback.FallbackSeed seed,
+        IReadOnlyList<string> triedKeys,
+        IReadOnlyList<DeezSpoTag.Services.Download.Shared.FallbackSeedMappedCandidate> candidates,
+        IReadOnlyList<string> attemptedStepIds,
+        int generation)
+        => CreateResolutionResult(
+               item, intent, item.Engine, null, null, null, fallbackPlan, preResolutionError,
+               intent.QobuzId, intent.TidalId, intent.AmazonId,
+               null,
+               resolutionHistory) with
+        {
+            FallbackSeedCatalog = seed.Catalog,
+            FallbackSeedId = seed.Id,
+            FallbackSeedUrl = seed.Url,
+            FallbackSeedTitle = seed.Title,
+            FallbackSeedArtist = seed.Artist,
+            FallbackSeedAlbum = seed.Album,
+            FallbackSeedIsrc = seed.Isrc,
+            FallbackSeedDurationMs = seed.DurationMs,
+            FallbackSeedGeneration = generation,
+            FallbackSeedTriedKeys = triedKeys,
+            FallbackSeedMappedCandidates = candidates,
+            FallbackSeedAttemptedStepIds = attemptedStepIds
+        };
+
+    private static DeezSpoTag.Services.Download.Fallback.FallbackSeed? ReadFallbackSeedIfCurrent(
+        JsonObject payload,
+        int currentGeneration)
+    {
+        var catalog = QueuePreResolutionPayload.ReadFallbackSeedCatalog(payload);
+        var id = QueuePreResolutionPayload.ReadFallbackSeedId(payload);
+        var generation = QueuePreResolutionPayload.ReadFallbackSeedGeneration(payload);
+        if (string.IsNullOrWhiteSpace(catalog)
+            || string.IsNullOrWhiteSpace(id)
+            || generation != currentGeneration)
+        {
+            return null;
+        }
+
+        return new DeezSpoTag.Services.Download.Fallback.FallbackSeed(
+            catalog,
+            id,
+            QueuePreResolutionPayload.ReadFallbackSeedUrl(payload) ?? string.Empty,
+            QueuePreResolutionPayload.ReadFallbackSeedTitle(payload),
+            QueuePreResolutionPayload.ReadFallbackSeedArtist(payload),
+            QueuePreResolutionPayload.ReadFallbackSeedAlbum(payload),
+            QueuePreResolutionPayload.ReadFallbackSeedIsrc(payload),
+            QueuePreResolutionPayload.ReadFallbackSeedDurationMs(payload));
+    }
+
+    private static List<FallbackAttempt> ReadPayloadFallbackHistory(JsonObject payload)
+    {
+        try
+        {
+            return (payload["FallbackHistory"] ?? payload["fallbackHistory"])
+                ?.Deserialize<List<FallbackAttempt>>() ?? [];
+        }
+        catch (System.Text.Json.JsonException)
+        {
+            return [];
+        }
+    }
+
+    private static IReadOnlyList<string> ExcludedSeedIdsFor(IReadOnlyList<string> triedKeys, string catalog)
+    {
+        var prefix = catalog + ":";
+        return triedKeys
+            .Where(key => key.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+            .Select(key => key[prefix.Length..].Trim())
+            .Where(id => !string.IsNullOrWhiteSpace(id))
+            .ToList();
+    }
+
+    private static bool IsMatrixCatalogEngine(string? engine)
+        => NormalizeEngineName(engine) is "deezer" or "apple" or "qobuz" or "tidal" or "amazon";
+
+    private static string? OriginalIntentIdFor(DownloadIntent intent, string engine)
+        => NormalizeEngineName(engine) switch
+        {
+            "deezer" => intent.DeezerId,
+            "apple" => intent.AppleId,
+            "qobuz" => intent.QobuzId,
+            "tidal" => intent.TidalId,
+            "amazon" => intent.AmazonId,
+            _ => null
+        };
+
+    private static string? NormalizeMappedEngineId(string engine, string? id)
+        => NormalizeEngineName(engine) switch
+        {
+            "deezer" => NormalizeDeezerTrackId(id),
+            "amazon" => EngineLinkParser.NormalizeAmazonTrackId(id),
+            "tidal" => EngineLinkParser.NormalizeNumericTrackId(id),
+            _ => string.IsNullOrWhiteSpace(id) ? null : id.Trim()
+        };
+
+    private static string? BuildMappedEngineUrl(string engine, string id)
+        => NormalizeEngineName(engine) switch
+        {
+            "deezer" => $"https://www.deezer.com/track/{id}",
+            "apple" => $"https://music.apple.com/us/song/{id}?i={id}",
+            "qobuz" => $"https://play.qobuz.com/track/{id}",
+            "tidal" => $"https://tidal.com/browse/track/{id}",
+            "amazon" => $"https://music.amazon.com/tracks/{id}",
+            _ => null
+        };
+
+    /// <summary>
+    /// Reduces one matrix pass to its typed per-platform answers. A resolved ID is the
+    /// only positive audio answer; a completed empty/quality-unavailable lookup is a
+    /// conclusive negative for that platform's steps; anything else is failed/unknown
+    /// and never absence. Persisted with the queue item so no later dispatch re-asks.
+    /// </summary>
+    private static IReadOnlyList<MatrixPlatformOutcome> BuildMatrixPlatformOutcomes(TrackIdentityResolution? resolution)
+    {
+        string[] platforms = [SpotifyPlatform, DeezerPlatform, ApplePlatform, QobuzPlatform, TidalPlatform, AmazonPlatform];
+        if (resolution is null)
+        {
+            return platforms
+                .Select(platform => new MatrixPlatformOutcome(platform, MatrixPlatformOutcome.Unknown))
+                .ToList();
+        }
+
+        var outcomes = new List<MatrixPlatformOutcome>(platforms.Length);
+        foreach (var platform in platforms)
+        {
+            var resolutionId = platform switch
+            {
+                SpotifyPlatform => resolution.SpotifyId,
+                DeezerPlatform => NormalizeDeezerTrackId(resolution.DeezerId),
+                ApplePlatform => resolution.AppleId,
+                QobuzPlatform => resolution.QobuzId,
+                TidalPlatform => resolution.TidalId,
+                AmazonPlatform => EngineLinkParser.NormalizeAmazonTrackId(resolution.AmazonId),
+                _ => null
+            };
+            var candidates = resolution.Candidates
+                .Where(candidate => string.Equals(candidate.Platform, platform, StringComparison.OrdinalIgnoreCase))
+                .ToList();
+            if (!string.IsNullOrWhiteSpace(resolutionId)
+                || candidates.Any(candidate => candidate.Accepted && !string.IsNullOrWhiteSpace(candidate.Id)))
+            {
+                outcomes.Add(new MatrixPlatformOutcome(platform, MatrixPlatformOutcome.Resolved));
+                continue;
+            }
+
+            if (candidates.Any(candidate => candidate.LookupStatus == EngineLookupStatus.CompletedEmpty))
+            {
+                outcomes.Add(new MatrixPlatformOutcome(platform, MatrixPlatformOutcome.CompletedEmpty));
+                continue;
+            }
+
+            if (candidates.Any(candidate => candidate.LookupStatus == EngineLookupStatus.CompletedQualityUnavailable))
+            {
+                outcomes.Add(new MatrixPlatformOutcome(platform, MatrixPlatformOutcome.CompletedQualityUnavailable));
+                continue;
+            }
+
+            var failed = candidates.FirstOrDefault(candidate => !candidate.Accepted);
+            if (failed is not null)
+            {
+                var selected = FallbackFailureClassifier.SelectLookupFailure(failed.LookupEvidence);
+                var failureClass = selected?.FailureClass ?? failed.FailureClass;
+                if (string.IsNullOrWhiteSpace(failureClass))
+                {
+                    // Legacy adapters carry no typed class; keep the reason-wording
+                    // classification the old walk used instead of flattening to unknown.
+                    var detailText = FirstNonEmpty(failed.Reason, failed.Source) ?? string.Empty;
+                    failureClass = detailText.Contains("timeout", StringComparison.OrdinalIgnoreCase)
+                        ? FallbackFailureClassifier.ProviderTimeout
+                        : detailText.EndsWith("-error", StringComparison.OrdinalIgnoreCase)
+                            ? FallbackFailureClassifier.CatalogLookupFailed
+                            : FallbackFailureClassifier.IdentityUnresolved;
+                }
+                outcomes.Add(new MatrixPlatformOutcome(
+                    platform,
+                    MatrixPlatformOutcome.Failed,
+                    string.IsNullOrWhiteSpace(failureClass) ? FallbackFailureClassifier.IdentityUnresolved : failureClass,
+                    FirstNonEmpty(failed.Reason, failed.Source),
+                    failed.LookupEvidence));
+                continue;
+            }
+
+            outcomes.Add(new MatrixPlatformOutcome(platform, MatrixPlatformOutcome.Unknown));
+        }
+
+        return outcomes;
+    }
+
+    /// <summary>
+    /// Fills any still-empty intent ID from an accepted matrix candidate (or its URL).
+    /// Applied only after the single recorded matrix pass, so a platform the matrix
+    /// approved dispatches its ID while every other platform stays ID-less and skipped.
+    /// Never overwrites an ID the intent already carries.
+    /// </summary>
+    private static void ApplyAcceptedCandidateIds(DownloadIntent intent, TrackIdentityResolution? resolution)
+    {
+        if (resolution is null)
+        {
+            return;
+        }
+
+        foreach (var candidate in resolution.Candidates)
+        {
+            if (!candidate.Accepted || string.IsNullOrWhiteSpace(candidate.Id))
+            {
+                continue;
+            }
+
+            switch (NormalizeEngineName(candidate.Platform))
+            {
+                case DeezerPlatform when string.IsNullOrWhiteSpace(intent.DeezerId):
+                    intent.DeezerId = NormalizeDeezerTrackId(candidate.Id) ?? candidate.Id.Trim();
+                    break;
+                case ApplePlatform when string.IsNullOrWhiteSpace(intent.AppleId):
+                    intent.AppleId = candidate.Id.Trim();
+                    break;
+                case QobuzPlatform when string.IsNullOrWhiteSpace(intent.QobuzId):
+                    intent.QobuzId = EngineLinkParser.NormalizeNumericTrackId(candidate.Id) ?? string.Empty;
+                    break;
+                case TidalPlatform when string.IsNullOrWhiteSpace(intent.TidalId):
+                    intent.TidalId = EngineLinkParser.NormalizeNumericTrackId(candidate.Id) ?? string.Empty;
+                    break;
+                case AmazonPlatform when string.IsNullOrWhiteSpace(intent.AmazonId):
+                    intent.AmazonId = EngineLinkParser.NormalizeAmazonTrackId(candidate.Id) ?? string.Empty;
+                    break;
+                case SpotifyPlatform when string.IsNullOrWhiteSpace(intent.SpotifyId):
+                    intent.SpotifyId = candidate.Id.Trim();
+                    break;
+            }
+        }
+
+        if (string.IsNullOrWhiteSpace(intent.QobuzId)
+            && TryExtractQobuzTrackId(resolution.QobuzUrl) is { } qobuzId)
+        {
+            intent.QobuzId = qobuzId.ToString(CultureInfo.InvariantCulture);
+        }
+
+        if (string.IsNullOrWhiteSpace(intent.TidalId)
+            && TryExtractTidalTrackId(resolution.TidalUrl) is { } tidalId)
+        {
+            intent.TidalId = tidalId;
+        }
+
+        if (string.IsNullOrWhiteSpace(intent.DeezerId)
+            && TryExtractDeezerTrackId(resolution.DeezerUrl) is { } deezerId)
+        {
+            intent.DeezerId = deezerId;
+        }
+
+        if (string.IsNullOrWhiteSpace(intent.AmazonId)
+            && EngineLinkParser.TryExtractAmazonTrackId(resolution.AmazonUrl, RegexTimeout) is { } amazonId)
+        {
+            intent.AmazonId = amazonId;
+        }
+    }
+
+    private static string LegacyFailurePhrase(string? failureClass)
+        => failureClass switch
+        {
+            FallbackFailureClassifier.ProviderTimeout => "provider timed out",
+            FallbackFailureClassifier.AuthenticationRequired => "authentication required",
+            FallbackFailureClassifier.CatalogLookupFailed => "catalog lookup failed",
+            _ => "identity_unresolved"
+        };
 
     private static QueuePreResolutionPayload.ResolutionResult CreateResolutionResult(
         DownloadQueueItem item,
@@ -994,7 +1739,8 @@ public sealed class DownloadIntentService
         string? tidalId,
         string? amazonId,
         QueuePreResolutionPayload.ResolvedMetadata? metadata = null,
-        IReadOnlyList<FallbackAttempt>? fallbackHistory = null)
+        IReadOnlyList<FallbackAttempt>? fallbackHistory = null,
+        IReadOnlyList<MatrixPlatformOutcome>? matrixOutcomes = null)
         => new(
             engine,
             sourceUrl,
@@ -1025,7 +1771,8 @@ public sealed class DownloadIntentService
             DisplayCoverIdentityKey: intent.DisplayCoverIdentityKey,
             DisplayCoverCleared: intent.DisplayCoverInvalidatedByMatching,
             Metadata: metadata,
-            FallbackHistory: fallbackHistory);
+            FallbackHistory: fallbackHistory,
+            MatrixOutcomes: matrixOutcomes);
 
     internal static int ResolveSavedPlanStartIndex(
         DownloadQueueItem item,
@@ -8258,8 +9005,7 @@ public sealed class DownloadIntentService
             RequestedAudioVariant = context.Identity.RequestedAudioVariant,
             RequestedLocalQualityRank = context.LocalQualityUpgradeRequested ? context.RequestedLocalQualityRank : null,
             FinalOutputPath = finalOutputPath,
-            BlockRules = context.BlockRules,
-            RedownloadCooldownMinutes = context.Settings.RedownloadCooldownMinutes
+            BlockRules = context.BlockRules
         };
 
     private static void PopulateStandardQueuePayload(

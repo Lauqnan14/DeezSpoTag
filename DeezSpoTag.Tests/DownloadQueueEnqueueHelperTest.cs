@@ -41,7 +41,6 @@ public sealed class DownloadQueueEnqueueHelperTest
 
         var outcome = await DownloadQueueEnqueueHelper.EnqueueWithDedupAsync(
             payload,
-            redownloadCooldownMinutes: 720,
             context.QueueRepository,
             context.DedupeService,
             context.SettingsService,
@@ -67,7 +66,6 @@ public sealed class DownloadQueueEnqueueHelperTest
 
         var outcome = await DownloadQueueEnqueueHelper.EnqueueWithDedupAsync(
             payload,
-            redownloadCooldownMinutes: 720,
             context.QueueRepository,
             context.DedupeService,
             context.SettingsService,
@@ -313,6 +311,8 @@ public sealed class DownloadQueueEnqueueHelperTest
             CreateQueueItem(payload, "failed"), CancellationToken.None);
         for (var attempt = 0; attempt < 3; attempt++)
         {
+            // Each pass executes and fails again before the next requeue, exactly the real lifecycle.
+            Assert.True(await context.QueueRepository.UpdateStatusAsync(payload.Id, "failed", $"failure {attempt}"));
             Assert.True(await context.QueueRepository.ScheduleRetryAsync(payload.Id, "qobuz", $"failure {attempt}", 3));
         }
         await context.QueueRepository.UpdateStatusAsync(payload.Id, "failed", "retry cap exhausted");
@@ -549,19 +549,20 @@ public sealed class DownloadQueueEnqueueHelperTest
     }
 
     [Fact]
-    public async Task RetryDownloadAsync_VerificationEpoch_ReleasesWaitingRowOnceThenReopens()
+    public async Task RetryDownloadAsync_VerificationEpoch_ReleasesFailedRowOnceThenReopens()
     {
         await using var context = await CreateContextAsync();
         var (app, _) = CreateApp(context);
         var payload = CreateVerificationPayload("combined-waiting");
-        await context.QueueRepository.EnqueueAsync(CreateQueueItem(payload, "retry_waiting"), CancellationToken.None);
+        await context.QueueRepository.EnqueueAsync(CreateQueueItem(payload, "failed"), CancellationToken.None);
         await SetRetryColumnsAsync(context, payload.Id, 3, DateTimeOffset.UtcNow.AddHours(1));
         var epoch = DateTimeOffset.UtcNow;
 
         Assert.True(await app.RetryDownloadAsync(payload.Id, epoch, new[] { "qobuz" }, verificationRecovery: true));
         var released = (await context.QueueRepository.GetByUuidAsync(payload.Id))!;
         Assert.Equal("queued", released.Status);
-        Assert.Equal(3, released.RetryAttemptCount);
+        // The verified release is a fresh first-time entry: the pass budget restarts.
+        Assert.Equal(0, released.RetryAttemptCount);
         Assert.Equal("qobuz", released.Engine);
         Assert.Contains("qobuz", released.PayloadJson!, StringComparison.OrdinalIgnoreCase);
         var consumed = await ReadVerificationEpochAsync(context, payload.Id);
@@ -579,7 +580,7 @@ public sealed class DownloadQueueEnqueueHelperTest
     }
 
     [Fact]
-    public async Task RetryDownloadAsync_VerificationEpoch_KeepsOverBudgetCountAndPausedRowsUnchanged()
+    public async Task RetryDownloadAsync_VerificationEpoch_GrantsFreshEntryAndKeepsPausedRowsUnchanged()
     {
         await using var context = await CreateContextAsync();
         var (app, _) = CreateApp(context);
@@ -592,7 +593,8 @@ public sealed class DownloadQueueEnqueueHelperTest
         var epoch = DateTimeOffset.UtcNow;
 
         Assert.True(await app.RetryDownloadAsync(exhausted.Id, epoch, new[] { "qobuz" }, verificationRecovery: true));
-        Assert.Equal(1768, (await context.QueueRepository.GetByUuidAsync(exhausted.Id))!.RetryAttemptCount);
+        // Fresh first-time entry: the historical counter is not carried into the new cycle.
+        Assert.Equal(0, (await context.QueueRepository.GetByUuidAsync(exhausted.Id))!.RetryAttemptCount);
         Assert.False(await app.RetryDownloadAsync(paused.Id, epoch, new[] { "qobuz" }, verificationRecovery: true));
         Assert.Equal("paused", (await context.QueueRepository.GetByUuidAsync(paused.Id))!.Status);
         Assert.Null(await ReadVerificationEpochAsync(context, paused.Id));
@@ -1241,6 +1243,97 @@ public sealed class DownloadQueueEnqueueHelperTest
     }
 
     [Fact]
+    public async Task StartQueueAsync_ProcessesQueuedDownloadsOneAtATime()
+    {
+        await using var context = await CreateContextAsync();
+        var settings = context.SettingsService.LoadSettings();
+        settings.MaxConcurrentDownloads = 3;
+        context.SettingsService.SaveSettings(settings);
+
+        var processor = new BlockingRecordingProcessor(context.QueueRepository);
+        using var services = new ServiceCollection()
+            .AddSingleton<IQueueEngineProcessor>(processor)
+            .BuildServiceProvider();
+        var (app, _) = CreateApp(context, new AlwaysOpenExecutionGate(), serviceProviderOverride: services);
+
+        var payloads = new[]
+        {
+            CreateDeezerPayload("sequential-1", "Sequential One", "dz-seq-1"),
+            CreateDeezerPayload("sequential-2", "Sequential Two", "dz-seq-2"),
+            CreateDeezerPayload("sequential-3", "Sequential Three", "dz-seq-3")
+        };
+        foreach (var payload in payloads)
+        {
+            Assert.NotNull(await context.QueueRepository.EnqueueAsync(
+                CreateQueueItem(payload, "queued"), CancellationToken.None));
+        }
+
+        var running = app.StartQueueAsync();
+        await processor.FirstEntered.WaitAsync(TimeSpan.FromSeconds(5));
+
+        // Give any additional workers a chance to (incorrectly) enter a second download
+        // while the first is still blocked in the processor.
+        await Task.Delay(300);
+        Assert.Equal(1, processor.EnteredCount);
+        Assert.Equal(1, processor.MaxActive);
+
+        processor.ReleaseAll();
+        await running.WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.Equal(1, processor.MaxActive);
+        Assert.Equal(3, processor.CompletedCount);
+        foreach (var payload in payloads)
+        {
+            Assert.Equal("completed", (await context.QueueRepository.GetByUuidAsync(payload.Id))!.Status);
+        }
+    }
+
+    private sealed class BlockingRecordingProcessor(DownloadQueueRepository repository) : IQueueEngineProcessor
+    {
+        private readonly TaskCompletionSource _release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource _firstEntered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private int _active;
+        private int _maxActive;
+        private int _entered;
+        private int _completed;
+
+        public string Engine => "deezer";
+        public Task FirstEntered => _firstEntered.Task;
+        public int EnteredCount => Volatile.Read(ref _entered);
+        public int MaxActive => Volatile.Read(ref _maxActive);
+        public int CompletedCount => Volatile.Read(ref _completed);
+
+        public void ReleaseAll() => _release.TrySetResult();
+
+        public async Task ProcessQueueItemAsync(
+            DownloadQueueItem item,
+            IDeezerQueueContext context,
+            CancellationToken cancellationToken)
+        {
+            var active = Interlocked.Increment(ref _active);
+            int observed;
+            while ((observed = Volatile.Read(ref _maxActive)) < active
+                && Interlocked.CompareExchange(ref _maxActive, active, observed) != observed)
+            {
+            }
+
+            Interlocked.Increment(ref _entered);
+            _firstEntered.TrySetResult();
+            try
+            {
+                await _release.Task.WaitAsync(cancellationToken);
+                await repository.UpdateStatusAsync(
+                    item.QueueUuid, "completed", cancellationToken: cancellationToken);
+                Interlocked.Increment(ref _completed);
+            }
+            finally
+            {
+                Interlocked.Decrement(ref _active);
+            }
+        }
+    }
+
+    [Fact]
     public async Task EnqueueWithDedupAsync_DoesNotAutoRehydrateFailedDuplicate()
     {
         await using var context = await CreateContextAsync();
@@ -1275,7 +1368,6 @@ public sealed class DownloadQueueEnqueueHelperTest
 
         var outcome = await DownloadQueueEnqueueHelper.EnqueueWithDedupAsync(
             replacementPayload,
-            redownloadCooldownMinutes: 720,
             context.QueueRepository,
             context.DedupeService,
             context.SettingsService,
@@ -1319,7 +1411,6 @@ public sealed class DownloadQueueEnqueueHelperTest
 
         var outcome = await DownloadQueueEnqueueHelper.EnqueueWithDedupAsync(
             payload,
-            redownloadCooldownMinutes: 720,
             context.QueueRepository,
             context.DedupeService,
             context.SettingsService,
@@ -1348,7 +1439,6 @@ public sealed class DownloadQueueEnqueueHelperTest
         retryPayload.FilePath = payload.FilePath;
         var outcome = await DownloadQueueEnqueueHelper.EnqueueWithDedupAsync(
             retryPayload,
-            redownloadCooldownMinutes: 720,
             context.QueueRepository,
             context.DedupeService,
             context.SettingsService,
@@ -1372,7 +1462,6 @@ public sealed class DownloadQueueEnqueueHelperTest
 
         var outcome = await DownloadQueueEnqueueHelper.EnqueueWithDedupAsync(
             secondPayload,
-            redownloadCooldownMinutes: 720,
             context.QueueRepository,
             context.DedupeService,
             context.SettingsService,
@@ -1430,7 +1519,6 @@ public sealed class DownloadQueueEnqueueHelperTest
 
         var outcome = await DownloadQueueEnqueueHelper.EnqueueWithDedupAsync(
             conflictingPayload,
-            redownloadCooldownMinutes: 720,
             context.QueueRepository,
             context.DedupeService,
             context.SettingsService,
@@ -1453,7 +1541,6 @@ public sealed class DownloadQueueEnqueueHelperTest
 
         var outcome = await DownloadQueueEnqueueHelper.EnqueueWithDedupAsync(
             secondPayload,
-            redownloadCooldownMinutes: 720,
             context.QueueRepository,
             context.DedupeService,
             context.SettingsService,

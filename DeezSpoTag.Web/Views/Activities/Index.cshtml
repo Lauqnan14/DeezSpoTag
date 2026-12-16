@@ -1115,13 +1115,6 @@
     border: 1px solid var(--warning);
 }
 
-/* UNRESOLVED is a terminal outcome badge: same blue as the Enhanced lyrics badge. */
-.downloads-tab .badge-unresolved {
-    background: rgba(59, 130, 246, 0.2);
-    color: #60a5fa;
-    border: 1px solid #60a5fa;
-}
-
 .downloads-tab .badge-quality {
     background: rgba(183, 68, 255, 0.2);
     color: var(--accent-purple);
@@ -6744,23 +6737,36 @@ async function resumeQueue() {
 
     queueActionInFlight = true;
     updateQueueButtons();
+    // Flip paused and canceled rows locally before the POST settles, mirroring
+    // resumeTask: the toolbar must not look dead while the request is in flight.
+    const resumedTasks = tasks
+        .filter(task => mapStatus(task.status) === 'paused' || mapStatus(task.status) === 'canceled')
+        .map(task => ({ task, previousStatus: mapStatus(task.status) }));
+    resumedTasks.forEach(({ task }) => {
+        task.status = 'queued';
+        task.error = null;
+        syncQueueTaskActionFlags(task);
+    });
+    queueState = 'running';
+    scheduleRenderTasks();
     try {
         await ensureActionSuccess('/Activities/ResumeAll');
-        tasks.forEach(task => {
-            if (mapStatus(task.status) === 'paused') {
-                task.status = 'queued';
-                task.error = null;
-                syncQueueTaskActionFlags(task);
-            }
-        });
-        queueState = 'running';
-        scheduleRenderTasks();
         updateQueueButtons();
         if (window.DeezSpoTag?.showNotification) {
             window.DeezSpoTag.showNotification('Downloads Resumed', 'success');
         }
         await loadQueueFromServer({ force: true });
     } catch (error) {
+        resumedTasks.forEach(({ task, previousStatus }) => {
+            if (mapStatus(task.status) === 'queued') {
+                task.status = previousStatus;
+                syncQueueTaskActionFlags(task);
+            }
+        });
+        if (resumedTasks.length > 0) {
+            queueState = 'paused';
+        }
+        scheduleRenderTasks();
         console.error('Failed to resume downloads:', error);
         if (window.DeezSpoTag?.showNotification) {
             window.DeezSpoTag.showNotification(error?.message || 'Failed to resume downloads.', 'error');
@@ -6833,15 +6839,16 @@ async function clearAllTasks() {
     }
 }
 
-// Only these three exact server values are product outcomes. Everything else is a normal
-// lifecycle status and is never classified from message text in the browser.
+// Only these two exact server values are failure outcomes (completion is the lifecycle
+// status). Everything else is a normal lifecycle status and is never classified from
+// message text in the browser.
 function isQueueDisplayOutcome(value) {
-    return value === 'unavailable' || value === 'unresolved' || value === 'failed';
+    return value === 'unavailable' || value === 'failed';
 }
 
 // Outcome labels are terminal badges, exactly like COMPLETED: they may only replace the badge
 // once the row has finished its run. A row that is queued, running, paused, retrying or waiting
-// between attempts keeps its in-progress lifecycle badge, so UNRESOLVED never appears mid-trial.
+// between attempts keeps its in-progress lifecycle badge, so a failure outcome never appears mid-trial.
 function resolveQueueBadgeOutcome(statusForUi, displayOutcome) {
     if (!isQueueDisplayOutcome(displayOutcome)) {
         return null;
@@ -6861,7 +6868,6 @@ function getStatusIcon(status) {
         waiting: '⏱',
         paused: '⏸',
         unavailable: '!',
-        unresolved: '?',
         failed: '✕',
         canceled: '○'
     };
@@ -6935,7 +6941,6 @@ async function clearCanceledTasks() {
 	        waiting: 'badge-status',
 	        paused: 'badge-status',
 	        unavailable: 'badge-failed',
-	        unresolved: 'badge-unresolved',
 	        failed: 'badge-failed',
 	        canceled: 'badge-status'
 	    };
@@ -7039,13 +7044,21 @@ async function clearCanceledTasks() {
 	            : progressValue;
 	        queueProgressCache[taskId] = progressStart;
 	        const hasMeasuredProgress = progressValue > 0 || progressStart > 0;
+	        const isFinalizingProgress = statusForUi === 'running'
+	            && (task.audioAcquired === true
+	                || String(task.finalizationStage || '').trim() !== ''
+	                || progressValue >= 95);
+	        const progressLabel = isFinalizingProgress ? 'Finalizing...' : 'Downloading...';
 		        const progressHtml = statusForUi === 'running'
 		            ? (hasMeasuredProgress
-		                ? `<div class="progress-text"><span>Downloading...</span><span class="progress-value" data-progress-start="${progressStart}" data-progress-target="${progressValue}">${formatQueueProgressPercent(progressStart)}%</span></div>
+		                ? `<div class="progress-text"><span>${progressLabel}</span><span class="progress-value" data-progress-start="${progressStart}" data-progress-target="${progressValue}">${formatQueueProgressPercent(progressStart)}%</span></div>
 		                   <div class="progress-bar"><div class="progress-fill" style="width: ${progressStart}%" data-progress-start="${progressStart}" data-progress-target="${progressValue}"></div></div>`
-		                : `<div class="progress-text"><span>Downloading...</span><span class="progress-value">Working</span></div>
+		                : `<div class="progress-text"><span>${progressLabel}</span><span class="progress-value">Working</span></div>
 		                   <div class="progress-bar is-indeterminate"><div class="progress-fill"></div></div>`)
-		            : '';
+		            : statusForUi === 'retrying'
+		                ? `<div class="progress-text"><span>Waiting to retry</span><span class="progress-value">Waiting</span></div>
+		                   <div class="progress-bar is-indeterminate"><div class="progress-fill"></div></div>`
+		                : '';
 		        if (statusForUi !== 'running' && queueProgressTextAnimationByTask[taskId] != null) {
 		            cancelAnimationFrame(queueProgressTextAnimationByTask[taskId]);
 		            delete queueProgressTextAnimationByTask[taskId];
@@ -7227,8 +7240,16 @@ function clampQueueProgressPercent(value) {
     if (!Number.isFinite(numeric)) {
         return 0;
     }
-    const normalized = (numeric > 0 && numeric < 1) ? numeric * 100 : numeric;
-    return Math.max(0, Math.min(100, normalized));
+    // Producers send percentages (0-100), never fractions: 0.5 means 0.5%, not 50%.
+    return Math.max(0, Math.min(100, numeric));
+}
+
+function parseQueueProgressGeneration(value) {
+    if (value === undefined || value === null) {
+        return null;
+    }
+    const numeric = Number(value);
+    return Number.isFinite(numeric) ? Math.floor(numeric) : null;
 }
 
 function normalizeQueueProgressPercent(value) {
@@ -7289,6 +7310,10 @@ async function retryTask(taskId) {
         target.error = null;
         if (payload?.engine) {
             target.engine = payload.engine;
+        }
+        const retryGeneration = parseQueueProgressGeneration(payload?.progressGeneration);
+        if (retryGeneration !== null) {
+            target.progressGeneration = retryGeneration;
         }
         resetQueueProgressCache(taskId);
         resetQueueProgressCache(updatedId);
@@ -7395,14 +7420,23 @@ async function resumeTask(taskId) {
         return;
     }
 
+    const previousStatus = target.status;
+    const previousError = target.error;
+    // Reflect the resume locally at once (as retry does): the row must not sit on
+    // "Paused" behind a disabled button while the POST is in flight.
+    target.status = 'queued';
+    target.error = null;
+    syncQueueTaskActionFlags(target);
+    scheduleRenderTasks();
+
     try {
         await ensureJsonActionSuccess('/Activities/ResumeTask', { uuid: taskId });
-        target.status = 'queued';
-        target.error = null;
-        syncQueueTaskActionFlags(target);
-        scheduleRenderTasks();
         await loadQueueFromServer({ force: true });
     } catch (error) {
+        target.status = previousStatus || 'paused';
+        target.error = previousError || target.error || null;
+        syncQueueTaskActionFlags(target);
+        scheduleRenderTasks();
         console.error(`Failed to resume task ${taskId}:`, error);
         showDownloadActionError(error?.message, 'Failed to resume download.');
     } finally {
@@ -7589,6 +7623,7 @@ function mapQueueItem(item) {
         status: mappedStatus,
         rawStatus: item.rawStatus || item.RawStatus || item.status,
         progress: normalizeQueueProgressPercent(item.progress),
+        progressGeneration: parseQueueProgressGeneration(item.progressGeneration ?? item.ProgressGeneration) ?? undefined,
         downloaded: normalizeQueueCounter(item.downloaded || item.Downloaded),
         failed: normalizeQueueCounter(item.failed || item.Failed),
         engine: normalizeEngine(resolvedEngine || 'deezer'),
@@ -7740,12 +7775,29 @@ function mergeQueueTask(existing, incoming) {
         return incoming;
     }
 
-    const mergedProgress = resolveMergedQueueProgress(
-        existing.progress,
-        incoming.progress,
-        existing.status,
-        incoming.status);
-    const mergedStatus = resolveMergedQueueStatus(existing.status, incoming.status, mergedProgress);
+    const existingGeneration = parseQueueProgressGeneration(existing.progressGeneration);
+    const incomingGeneration = parseQueueProgressGeneration(incoming.progressGeneration);
+    if (existingGeneration !== null && incomingGeneration !== null && incomingGeneration < existingGeneration) {
+        // Stale snapshot: fetched before a realtime event advanced the attempt. Keeping the
+        // visible task prevents an older fetch from resurrecting the previous attempt.
+        return existing;
+    }
+    const generationAdvanced = incomingGeneration !== null
+        && (existingGeneration === null || incomingGeneration > existingGeneration);
+    if (generationAdvanced && typeof resetQueueProgressCache === 'function') {
+        resetQueueProgressCache(existing.taskId);
+    }
+
+    const mergedProgress = generationAdvanced
+        ? normalizeQueueProgressPercent(incoming.progress)
+        : resolveMergedQueueProgress(
+            existing.progress,
+            incoming.progress,
+            existing.status,
+            incoming.status);
+    const mergedStatus = generationAdvanced
+        ? mapStatus(incoming.status)
+        : resolveMergedQueueStatus(existing.status, incoming.status, mergedProgress);
 
     return {
         ...existing,
@@ -7759,6 +7811,9 @@ function mergeQueueTask(existing, incoming) {
             : existing.videoBadges,
         status: mergedStatus,
         progress: normalizeQueueProgressPercent(mergedProgress),
+        progressGeneration: incomingGeneration !== null
+            ? incomingGeneration
+            : (existingGeneration !== null ? existingGeneration : undefined),
         downloaded: normalizeQueueCounter(incoming.downloaded ?? existing.downloaded),
         failed: normalizeQueueCounter(incoming.failed ?? existing.failed),
         engine: incoming.engine || existing.engine,
@@ -8064,7 +8119,7 @@ function mapStatus(status) {
         skipped: 'complete',
 	        paused: 'paused',
 	        retrying: 'retrying',
-	        retry_waiting: 'retrying'
+	        retry_waiting: 'queued'
 	    };
 	    return map[normalized] || 'queued';
 	}
@@ -8413,18 +8468,40 @@ function applyQueueRealtimeUpdate(payload) {
     const nextProgress = rawNextProgress === null
         ? null
         : normalizeQueueProgressPercent(rawNextProgress);
+    const incomingGeneration = parseQueueProgressGeneration(update?.progressGeneration ?? update?.ProgressGeneration);
+    const currentGeneration = parseQueueProgressGeneration(task.progressGeneration);
+    if (incomingGeneration !== null && currentGeneration !== null && incomingGeneration < currentGeneration) {
+        // Late event from a previous attempt: neither its progress nor its lifecycle may
+        // override the attempt the row has since entered. Re-hydrate authoritative state.
+        scheduleQueueHydrationRefresh();
+        return;
+    }
+    const generationAdvanced = incomingGeneration !== null
+        && (currentGeneration === null || incomingGeneration > currentGeneration);
+    const progressFromUnversionedEvent = incomingGeneration === null && currentGeneration !== null;
+    const previousStatus = task.status;
     let taskChanged = false;
 
-    const mergedStatus = resolveMergedQueueStatus(task.status, status, task.progress);
+    const mergedStatus = generationAdvanced
+        ? mapStatus(status || previousStatus)
+        : resolveMergedQueueStatus(previousStatus, status, task.progress);
     if (status && task.status !== mergedStatus) {
         task.status = mergedStatus;
         taskChanged = true;
     }
-    if (status === 'queued' && nextProgress !== null && nextProgress <= 0) {
+    if (generationAdvanced) {
+        if (task.progressGeneration !== incomingGeneration) {
+            task.progressGeneration = incomingGeneration;
+            taskChanged = true;
+        }
         resetQueueProgressCache(taskId);
         clearTaskPrefetchStatus(taskId);
     }
-    if (!status && nextProgress !== null && nextProgress > 0 && task.status === 'queued') {
+    if (!generationAdvanced && status === 'queued' && nextProgress !== null && nextProgress <= 0) {
+        resetQueueProgressCache(taskId);
+        clearTaskPrefetchStatus(taskId);
+    }
+    if (!status && !progressFromUnversionedEvent && nextProgress !== null && nextProgress > 0 && task.status === 'queued') {
         task.status = 'running';
         taskChanged = true;
     }
@@ -8484,25 +8561,33 @@ function applyQueueRealtimeUpdate(payload) {
             taskChanged = true;
         }
     }
-    if (nextProgress !== null) {
+    if (generationAdvanced) {
+        const mergedProgress = status === 'complete'
+            ? 100
+            : normalizeQueueProgressPercent(nextProgress ?? 0);
+        if (task.progress !== mergedProgress) {
+            task.progress = mergedProgress;
+            taskChanged = true;
+        }
+    } else if (!progressFromUnversionedEvent && nextProgress !== null) {
         const mergedProgress = normalizeQueueProgressPercent(resolveMergedQueueProgress(
             task.progress,
             nextProgress,
-            task.status,
-            status || task.status));
+            previousStatus,
+            status || previousStatus));
         if (task.progress !== mergedProgress) {
             task.progress = mergedProgress;
             taskChanged = true;
         }
     }
-    if (update?.downloaded !== undefined || update?.Downloaded !== undefined) {
+    if (!progressFromUnversionedEvent && (update?.downloaded !== undefined || update?.Downloaded !== undefined)) {
         const nextDownloaded = normalizeQueueCounter(update?.downloaded ?? update?.Downloaded);
         if (task.downloaded !== nextDownloaded) {
             task.downloaded = nextDownloaded;
             taskChanged = true;
         }
     }
-    if (update?.failed !== undefined || update?.Failed !== undefined) {
+    if (!progressFromUnversionedEvent && (update?.failed !== undefined || update?.Failed !== undefined)) {
         const nextFailed = normalizeQueueCounter(update?.failed ?? update?.Failed);
         if (task.failed !== nextFailed) {
             task.failed = nextFailed;
@@ -8597,7 +8682,7 @@ function applyQueueRealtimeUpdate(payload) {
         task.progress = 100;
         taskChanged = true;
     }
-    if (nextProgress !== null && nextProgress >= 100) {
+    if (!progressFromUnversionedEvent && nextProgress !== null && nextProgress >= 100) {
         setTaskActivity(taskId, 'Finalizing items...');
     } else if ((status === 'running' || nextProgress !== null) && !hasActivePrefetchStatus(taskId)) {
         clearTaskActivity(taskId);

@@ -40,7 +40,15 @@ public sealed class AmazonEngineProcessor : QueueEngineProcessorBase
             null,
             _ => $"Download start: {item.QueueUuid} engine=amazon",
             payload => payload.Title,
-            static payload => payload.ToQueuePayload());
+            static payload => payload.ToQueuePayload(),
+            RejectAcquiredAudioAsync: static (payload, rejectedPath, cancellationToken) =>
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                // Only the file this execution just downloaded reaches the guard; a
+                // rejected acquisition must not linger as a wrong-quality library file.
+                DownloadFileUtilities.TryDeleteFile(rejectedPath);
+                return Task.CompletedTask;
+            });
 
     private static AmazonDownloadRequest BuildRequest(AmazonQueueItem payload, DeezSpoTagSettings settings)
     {

@@ -244,10 +244,11 @@ public sealed partial class DeezerEngineProcessor : IQueueEngineProcessor
             queueUuid,
             payload.Downloaded,
             payload.Failed,
+            nextItem.ProgressGeneration,
             cancellationToken);
 
         var completedSuccessfully = isEpisodePayload
-            ? await ProcessEpisodePayloadAsync(payload, settings, queueUuid, cancellationToken)
+            ? await ProcessEpisodePayloadAsync(payload, settings, queueUuid, nextItem.ProgressGeneration, cancellationToken)
             : await ProcessTrackPayloadAsync(
                 new TrackPayloadProcessingRequest(
                     nextItem,
@@ -528,6 +529,7 @@ public sealed partial class DeezerEngineProcessor : IQueueEngineProcessor
         DeezerQueueItem payload,
         DeezSpoTagSettings settings,
         string queueUuid,
+        long progressGeneration,
         CancellationToken cancellationToken)
     {
         var authenticated = await _authenticatedDeezerService.EnsureAuthenticatedAsync();
@@ -537,7 +539,7 @@ public sealed partial class DeezerEngineProcessor : IQueueEngineProcessor
             return false;
         }
 
-        return await ProcessEpisodeAsync(payload, settings, queueUuid, cancellationToken);
+        return await ProcessEpisodeAsync(payload, settings, queueUuid, progressGeneration, cancellationToken);
     }
 
     private sealed record TrackPayloadProcessingRequest(
@@ -684,13 +686,21 @@ public sealed partial class DeezerEngineProcessor : IQueueEngineProcessor
             if (!string.IsNullOrWhiteSpace(result.Path))
             {
                 await SyncEffectiveQualityAsync(request.QueueUuid, request.Payload, preparation.Track.Bitrate, cancellationToken);
-                await DeliveredAudioQualityGuard.EnsurePlanStepSatisfiedAsync(
-                    request.Payload,
-                    result.Path,
-                    request.QueueUuid,
-                    _queueRepository,
-                    _listener,
-                    cancellationToken);
+                try
+                {
+                    await DeliveredAudioQualityGuard.EnsurePlanStepSatisfiedAsync(
+                        request.Payload,
+                        result.Path,
+                        request.QueueUuid,
+                        _queueRepository,
+                        _listener,
+                        cancellationToken);
+                }
+                catch (DeliveredAudioQualityBelowPlanStepException)
+                {
+                    DownloadFileUtilities.TryDeleteFile(result.Path);
+                    throw;
+                }
             }
         }
         catch (Exception ex) when (ShouldAttemptPublicApiFallback(ex, request.Payload))
@@ -744,7 +754,7 @@ public sealed partial class DeezerEngineProcessor : IQueueEngineProcessor
         cancellationToken.ThrowIfCancellationRequested();
         var downloads = DeezerPublicDownloads;
         var payload = request.Payload;
-        var trackId = (payload.DeezerId ?? string.Empty).Trim();
+        var trackId = payload.ResolveAudioAcquisitionId(EngineName, payload.DeezerId).Trim();
         if (downloads is null || trackId.Length == 0
             || (payload.AudioAcquired && !string.IsNullOrWhiteSpace(payload.AcquiredAudioPath)))
         {
@@ -769,13 +779,21 @@ public sealed partial class DeezerEngineProcessor : IQueueEngineProcessor
         await downloads.AcquireToFileAsync(descriptor, outputPath, cancellationToken);
 
         await SyncEffectiveQualityAsync(request.QueueUuid, request.Payload, bitrateCode, cancellationToken);
-        await DeliveredAudioQualityGuard.EnsurePlanStepSatisfiedAsync(
-            request.Payload,
-            outputPath,
-            request.QueueUuid,
-            _queueRepository,
-            _listener,
-            cancellationToken);
+        try
+        {
+            await DeliveredAudioQualityGuard.EnsurePlanStepSatisfiedAsync(
+                request.Payload,
+                outputPath,
+                request.QueueUuid,
+                _queueRepository,
+                _listener,
+                cancellationToken);
+        }
+        catch (DeliveredAudioQualityBelowPlanStepException)
+        {
+            DownloadFileUtilities.TryDeleteFile(outputPath);
+            throw;
+        }
         await DownloadLifecycleCheckpoint.PersistAcquiredAsync(
             _queueRepository,
             request.QueueUuid,
@@ -862,13 +880,15 @@ public sealed partial class DeezerEngineProcessor : IQueueEngineProcessor
 
         try
         {
-            var apiTrack = await _deezerClient.GetTrack(request.Payload.DeezerId, cancellationToken);
+            var apiTrack = await _deezerClient.GetTrack(
+                request.Payload.ResolveAudioAcquisitionId(EngineName, request.Payload.DeezerId), cancellationToken);
             if (apiTrack is not null && !string.IsNullOrWhiteSpace(apiTrack.Id) && apiTrack.Id != "0")
             {
                 var track = new CoreTrack { Id = apiTrack.Id.ToString() };
                 track.ParseTrack(apiTrack);
                 ApplyTrackUrlsFromPayload(track, request.Payload);
-                if (ShouldPreferPayloadMetadata(request.ResolvedDownloadTagSource))
+                if (ShouldPreferPayloadMetadata(request.ResolvedDownloadTagSource)
+                    || request.Payload.HasFallbackSeedMappedAudioFor(EngineName))
                 {
                     ApplyPayloadMetadataOverrides(track, request.Payload);
                 }
@@ -891,7 +911,7 @@ public sealed partial class DeezerEngineProcessor : IQueueEngineProcessor
     {
         var track = new CoreTrack
         {
-            Id = (payload.DeezerId ?? string.Empty).Trim(),
+            Id = payload.ResolveAudioAcquisitionId(EngineName, payload.DeezerId).Trim(),
             Title = payload.Title ?? string.Empty,
             MainArtist = new CoreArtist
             {
@@ -959,7 +979,7 @@ public sealed partial class DeezerEngineProcessor : IQueueEngineProcessor
             Playlist: null,
             DownloadObject: preparation.DownloadObject,
             Settings: request.Settings,
-            Listener: new DownloadListenerAdapter(_listener),
+            Listener: new DownloadListenerAdapter(_listener, request.QueueItem.ProgressGeneration),
             AllowInEngineBitrateFallback: false,
             CancellationToken: cancellationToken,
             // The processor orchestrates route order (ARL first, public API second);
@@ -1126,6 +1146,7 @@ public sealed partial class DeezerEngineProcessor : IQueueEngineProcessor
             uuid = request.QueueUuid,
             status = CompletedStatus,
             progress = 100,
+            progressGeneration = request.QueueItem.ProgressGeneration,
             downloaded = 1,
             failed = 0,
             engine = request.Payload.Engine,
@@ -1195,12 +1216,16 @@ public sealed partial class DeezerEngineProcessor : IQueueEngineProcessor
 
     private async Task<CoreTrack?> BuildTrackAsync(DeezerQueueItem payload, string? downloadTagSource)
     {
-        if (string.IsNullOrWhiteSpace(payload.DeezerId))
+        // Fallback Search seed: the matrix-mapped alternate supplies audio while the requested
+        // edition keeps every tag, so acquisition resolves the mapped ID and the payload
+        // (requested edition) always overrides catalogue metadata for such rows.
+        var acquisitionId = payload.ResolveAudioAcquisitionId(EngineName, payload.DeezerId);
+        if (string.IsNullOrWhiteSpace(acquisitionId))
         {
             return null;
         }
 
-        var apiTrack = await _deezerClient.GetTrackAsync(payload.DeezerId);
+        var apiTrack = await _deezerClient.GetTrackAsync(acquisitionId);
         if (apiTrack == null || string.IsNullOrWhiteSpace(apiTrack.Id) || apiTrack.Id == "0")
         {
             // No usable account metadata (missing track, or a default ApiTrack from an
@@ -1216,7 +1241,7 @@ public sealed partial class DeezerEngineProcessor : IQueueEngineProcessor
         await track.ParseData(_deezerClient, track.Id, apiTrack, apiTrack.Album, null, true);
         ApplyTrackUrlsFromPayload(track, payload);
 
-        if (ShouldPreferPayloadMetadata(downloadTagSource))
+        if (ShouldPreferPayloadMetadata(downloadTagSource) || payload.HasFallbackSeedMappedAudioFor(EngineName))
         {
             ApplyPayloadMetadataOverrides(track, payload);
         }
@@ -1504,6 +1529,7 @@ public sealed partial class DeezerEngineProcessor : IQueueEngineProcessor
         DeezerQueueItem payload,
         DeezSpoTag.Core.Models.Settings.DeezSpoTagSettings settings,
         string queueUuid,
+        long progressGeneration,
         CancellationToken cancellationToken)
     {
         var episodeId = ResolveEpisodeId(payload);
@@ -1528,6 +1554,7 @@ public sealed partial class DeezerEngineProcessor : IQueueEngineProcessor
             destinationRoot,
             settings,
             queueUuid,
+            progressGeneration,
             cancellationToken);
         if (string.IsNullOrWhiteSpace(outputPath))
         {
@@ -1617,6 +1644,7 @@ public sealed partial class DeezerEngineProcessor : IQueueEngineProcessor
         string destinationRoot,
         DeezSpoTagSettings settings,
         string queueUuid,
+        long progressGeneration,
         CancellationToken cancellationToken)
     {
         var httpClientFactory = _serviceProvider.GetRequiredService<IHttpClientFactory>();
@@ -1642,6 +1670,7 @@ public sealed partial class DeezerEngineProcessor : IQueueEngineProcessor
             _queueRepository,
             _listener,
             queueUuid,
+            progressGeneration,
             _logger,
             "Failed to update Deezer progress for {QueueUuid}",
             cancellationToken);

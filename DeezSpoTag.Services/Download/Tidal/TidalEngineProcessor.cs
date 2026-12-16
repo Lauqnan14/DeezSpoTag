@@ -62,19 +62,29 @@ public sealed class TidalEngineProcessor : QueueEngineProcessorBase
                             progressReporter,
                             cancellationToken);
                         payload.TidalPublicProviderId = tidalRequest.ResolvedPublicProviderId;
-                        payload.TidalId = tidalRequest.TidalId;
+                        if (!payload.HasFallbackSeedMappedAudioFor(EngineName))
+                        {
+                            payload.TidalId = tidalRequest.TidalId;
+                        }
+
                         return downloadedPath;
                     }
                     catch (TidalExistingFinalDestinationException existing)
                         when (DownloadLifecycleCheckpoint.TryAdoptExistingAudioAtPath(payload, existing.FilePath))
                     {
-                        payload.TidalId = tidalRequest.TidalId;
+                        if (!payload.HasFallbackSeedMappedAudioFor(EngineName))
+                        {
+                            payload.TidalId = tidalRequest.TidalId;
+                        }
                         payload.TidalAcquisitionStage = "audio_recovered";
                         return existing.FilePath;
                     }
                     catch
                     {
-                        payload.TidalId = tidalRequest.TidalId;
+                        if (!payload.HasFallbackSeedMappedAudioFor(EngineName))
+                        {
+                            payload.TidalId = tidalRequest.TidalId;
+                        }
                         payload.TidalPublicProviderId = tidalRequest.ResolvedPublicProviderId;
                         payload.TidalAcquisitionStage = "audio_acquisition_failed";
                         throw;

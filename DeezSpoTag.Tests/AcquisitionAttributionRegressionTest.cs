@@ -35,8 +35,11 @@ public sealed class AcquisitionAttributionRegressionTest
 {
     private const string KnownAsin = "B09B93HVG2";
 
+    private static List<FallbackPlanStep> Plan(params string[] stepIds)
+        => stepIds.Select(stepId => new FallbackPlanStep(stepId, "amazon", "ULTRA_HD_FLAC", [], "direct_url")).ToList();
+
     [Fact]
-    public void ProviderTransientAcquisitionWithValidatedIdentityIsNotUnresolved()
+    public void ProviderTransientAcquisitionWithValidatedIdentityIsFailed()
     {
         var attempts = new List<FallbackAttempt>
         {
@@ -54,11 +57,12 @@ public sealed class AcquisitionAttributionRegressionTest
                 ValidatedIdentity: KnownAsin, HttpStatusCode: 404)
         };
 
-        Assert.False(FallbackFailureClassifier.IsUnresolvedDisplayOutcome(attempts, 36));
+        Assert.Equal(DownloadOutcome.Failed,
+            FallbackFailureClassifier.ResolveOutcome(Plan("step-0", "step-1", "step-2"), attempts, null, 36));
     }
 
     [Fact]
-    public void ProviderTransientCatalogLookupWithoutAcceptedIdentityStaysUnresolved()
+    public void ProviderTransientCatalogueLookupIsFailedUntilMatrixExhaustion()
     {
         var attempts = new List<FallbackAttempt>
         {
@@ -67,11 +71,45 @@ public sealed class AcquisitionAttributionRegressionTest
                 FailureStage: FallbackFailureClassifier.LookupStage, HttpStatusCode: 404)
         };
 
-        Assert.True(FallbackFailureClassifier.IsUnresolvedDisplayOutcome(attempts, 36));
-        // The same cause and status with an explicit lookup stage can never borrow identity
-        // from saved presentation-only ids.
-        Assert.True(FallbackFailureClassifier.IsUnresolvedDisplayOutcome(
-            attempts, 36, new Dictionary<string, string> { ["LyricsIdentityAmazonId"] = KnownAsin }));
+        // No fourth badge: an unanswered catalogue is Failed, and only the ninth matrix
+        // execution elevates it to Unavailable.
+        Assert.Equal(DownloadOutcome.Failed,
+            FallbackFailureClassifier.ResolveOutcome(Plan("step-0"), attempts, null, 36));
+        Assert.Equal(DownloadOutcome.Unavailable,
+            FallbackFailureClassifier.ResolveOutcome(Plan("step-0"), attempts, null, 36,
+                matrixLookupFailureCount: FallbackFailureClassifier.MatrixLookupMaxExecutions));
+    }
+
+    [Fact]
+    public void MatrixLookupFailure_OnlyWhenEveryEnabledStepCouldNotAnswer()
+    {
+        var plan = Plan("step-0", "step-1");
+        var catalogueDown = new List<FallbackAttempt>
+        {
+            new("step-0", "skipped", FallbackFailureClassifier.CatalogLookupFailed, "catalog lookup failed: 500", 36,
+                FailureStage: FallbackFailureClassifier.LookupStage),
+            new("step-1", "skipped", FallbackFailureClassifier.QualityBelowRequested, "only 16-bit", 36,
+                FailureStage: FallbackFailureClassifier.LookupStage)
+        };
+        Assert.True(FallbackFailureClassifier.IsMatrixLookupFailure(plan, catalogueDown, null, 36));
+
+        var acquisitionFailed = new List<FallbackAttempt>
+        {
+            new("step-0", "failed", FallbackFailureClassifier.ProviderTransient, "HTTP 404", 36,
+                FailureStage: FallbackFailureClassifier.AcquisitionStage, ValidatedIdentity: KnownAsin),
+            new("step-1", "skipped", FallbackFailureClassifier.QualityBelowRequested, "only 16-bit", 36,
+                FailureStage: FallbackFailureClassifier.LookupStage)
+        };
+        Assert.False(FallbackFailureClassifier.IsMatrixLookupFailure(plan, acquisitionFailed, null, 36));
+
+        var identityDoubt = new List<FallbackAttempt>
+        {
+            new("step-0", "skipped", FallbackFailureClassifier.IdentityUnresolved, "ambiguous candidate", 36,
+                FailureStage: FallbackFailureClassifier.LookupStage),
+            new("step-1", "skipped", FallbackFailureClassifier.QualityBelowRequested, "only 16-bit", 36,
+                FailureStage: FallbackFailureClassifier.LookupStage)
+        };
+        Assert.False(FallbackFailureClassifier.IsMatrixLookupFailure(plan, identityDoubt, null, 36));
     }
 
     [Fact]
@@ -85,11 +123,12 @@ public sealed class AcquisitionAttributionRegressionTest
                 FailureStage: FallbackFailureClassifier.LookupStage)
         };
 
-        Assert.True(FallbackFailureClassifier.IsUnresolvedDisplayOutcome(attempts, 36));
+        Assert.Equal(DownloadOutcome.Failed,
+            FallbackFailureClassifier.ResolveOutcome(Plan("step-0", "step-2"), attempts, null, 36));
     }
 
     [Fact]
-    public void UnansweredCurrentStepStillBlocksFailedAfterAcquisition()
+    public void UnansweredCurrentStepStillBlocksUnavailableAfterAcquisition()
     {
         var attempts = new List<FallbackAttempt>
         {
@@ -99,11 +138,12 @@ public sealed class AcquisitionAttributionRegressionTest
                 FailureStage: FallbackFailureClassifier.LookupStage)
         };
 
-        Assert.True(FallbackFailureClassifier.IsUnresolvedDisplayOutcome(attempts, 36));
+        Assert.Equal(DownloadOutcome.Failed,
+            FallbackFailureClassifier.ResolveOutcome(Plan("step-2", "step-3"), attempts, null, 36));
     }
 
     [Fact]
-    public void ActivitiesProjection_FatumaAcquisitionIsFailedAndCatalogueTransientIsUnresolved()
+    public void ActivitiesProjection_FatumaAcquisitionIsFailedAndCatalogueTransientIsFailed()
     {
         const string knownIdAcquisition = """
             {
@@ -131,10 +171,10 @@ public sealed class AcquisitionAttributionRegressionTest
         var catalogOnly = knownIdAcquisition
             .Replace("\"FailureStage\":\"acquisition\"", "\"FailureStage\":\"lookup\"")
             .Replace("\"ValidatedIdentity\":\"B09B93HVG2\",", string.Empty);
-        var unresolved = Assert.IsType<Dictionary<string, object>>(method.Invoke(
+        var catalogFailed = Assert.IsType<Dictionary<string, object>>(method.Invoke(
             null, [FailureItem("failed", "Amazon was temporarily unavailable.", catalogOnly),
                 new DeezSpoTagSettings(), null, null, null])!);
-        Assert.Equal("unresolved", unresolved["displayOutcome"]);
+        Assert.Equal("failed", catalogFailed["displayOutcome"]);
     }
 
     [Fact]

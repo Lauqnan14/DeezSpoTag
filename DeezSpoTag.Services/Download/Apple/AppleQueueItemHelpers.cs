@@ -55,6 +55,7 @@ internal static class AppleQueueItemHelpers
         DownloadQueueRepository queueRepository,
         IDeezSpoTagListener listener,
         string queueUuid,
+        long progressGeneration,
         AppleQueueItem payload,
         ILogger logger,
         CancellationToken cancellationToken)
@@ -70,16 +71,25 @@ internal static class AppleQueueItemHelpers
 
             try
             {
+                var applied = await queueRepository.UpdateProgressForGenerationAsync(
+                    queueUuid, snapshot.Progress, downloaded: null, failed: null, progressGeneration, cancellationToken);
+                if (!applied)
+                {
+                    // A newer attempt owns this row now; do not persist or broadcast the
+                    // previous attempt's progress (or its payload snapshot).
+                    return;
+                }
+
                 payload.Progress = snapshot.Progress;
                 payload.SegmentTotal = snapshot.SegmentTotal;
                 payload.SegmentProgress = snapshot.SegmentCompleted;
                 var json = JsonSerializer.Serialize(payload);
-                await queueRepository.UpdateProgressAsync(queueUuid, snapshot.Progress, cancellationToken);
                 await queueRepository.UpdatePayloadAsync(queueUuid, json, cancellationToken);
                 listener.Send("updateQueue", new
                 {
                     uuid = queueUuid,
                     progress = snapshot.Progress,
+                    progressGeneration,
                     segmentProgress = snapshot.SegmentCompleted,
                     segmentTotal = snapshot.SegmentTotal
                 });

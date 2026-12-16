@@ -74,6 +74,13 @@ public sealed class DownloadRetryScheduler
 
         var settings = _settingsService.LoadSettings();
         var maxRetries = Math.Max(0, settings.MaxRetries);
+        // The requeue is the release point: refresh the saved plan from live settings so the
+        // retried generation honours engines/qualities the user has since changed, exactly as
+        // the removed release sweep used to.
+        var row = await _queueRepository.GetByUuidAsync(queueUuid, cancellationToken);
+        var prepared = row is null
+            ? new RetryPlanPreparation(null, null)
+            : await PreparePersistedRetryPlanAsync(row, cancellationToken);
         var scheduled = await _queueRepository.ScheduleRetryAsync(
             new DownloadQueueRetryRequest(
                 queueUuid,
@@ -82,17 +89,31 @@ public sealed class DownloadRetryScheduler
                 maxRetries,
                 minimumDelay,
                 settings.RetryDelaySeconds,
-                settings.RetryDelayIncrease),
+                settings.RetryDelayIncrease,
+                prepared.PayloadJson,
+                prepared.Engine),
             cancellationToken);
         _lastKnownPending = scheduled || await _queueRepository.HasScheduledRetriesAsync(cancellationToken);
         if (scheduled)
         {
-            _activityLog.Warn($"Durable retry scheduled (engine={engine}): {queueUuid} {reason}");
+            _activityLog.Warn($"Retry requeued in the queued state (engine={engine}): {queueUuid} {reason}");
+            await PublishQueuedAsync(queueUuid, cancellationToken);
             _onRetryQueued?.Invoke();
         }
         else
         {
-            _activityLog.Warn($"Retry attempts exhausted (engine={engine} maxRetries={maxRetries}): {queueUuid} {reason}");
+            // A refusal means either the attempt budget is spent (final run over — the row
+            // fails terminally) or another caller just requeued the row (race loss — leave
+            // it queued). Only a genuinely spent budget terminates the row.
+            _activityLog.Warn($"Retry not requeued (engine={engine} maxRetries={maxRetries}): {queueUuid} {reason}");
+            var current = await _queueRepository.GetByUuidAsync(queueUuid, cancellationToken);
+            if (current is not null
+                && current.RetryAttemptCount >= maxRetries
+                && (current.Status ?? string.Empty).Trim().ToLowerInvariant() is "running" or "downloading" or "retrying" or "failed")
+            {
+                _activityLog.Warn($"Retry attempts exhausted after the final run (engine={engine} maxRetries={maxRetries}): {queueUuid} {reason}");
+                await MarkFinalFailureAsync(queueUuid, reason ?? "Retry attempts exhausted.", cancellationToken);
+            }
         }
 
         return scheduled;
@@ -111,76 +132,146 @@ public sealed class DownloadRetryScheduler
             return false;
         }
 
-        var deferred = await _queueRepository.DeferRetryAsync(queueUuid, reason, until, cancellationToken);
+        // A past instant cannot gate a row without spinning the worker; callers that reach
+        // here with a due instant fall through to the normal bounded retry path instead.
+        if (until <= DateTimeOffset.UtcNow)
+        {
+            _activityLog.Warn($"Cooldown deferral refused (instant already due): {queueUuid} {reason}");
+            return false;
+        }
+
+        var maxRetries = Math.Max(0, _settingsService.LoadSettings().MaxRetries);
+        // The deferral is the release point for its row: refresh the saved plan the same way
+        // the removed release sweep did, so the post-cooldown attempt honours current settings.
+        var row = await _queueRepository.GetByUuidAsync(queueUuid, cancellationToken);
+        var prepared = row is null
+            ? new RetryPlanPreparation(null, null)
+            : await PreparePersistedRetryPlanAsync(row, cancellationToken);
+        var deferred = await _queueRepository.DeferRetryAsync(
+            queueUuid, reason, until, maxRetries, cancellationToken, prepared.PayloadJson, prepared.Engine);
         _lastKnownPending = deferred || await _queueRepository.HasScheduledRetriesAsync(cancellationToken);
         if (deferred)
         {
-            _activityLog.Warn($"Durable retry deferred to provider cooldown: {queueUuid} {reason}");
+            _activityLog.Warn($"Cooldown deferral held in the queued state: {queueUuid} {reason}");
+            await PublishQueuedAsync(queueUuid, cancellationToken);
             _onRetryQueued?.Invoke();
+            return deferred;
         }
+
+        // The deferral was refused (typically an executed row whose budget is spent): leave the
+        // row in its current state. Its next failure becomes final instead of deferring again.
+        _activityLog.Warn($"Cooldown deferral refused (maxRetries={maxRetries}): {queueUuid} {reason}");
         return deferred;
     }
 
-    public async Task<bool> RunRetrySweepAsync(CancellationToken cancellationToken = default)
+    /// <summary>
+    /// Schedules the next catalogue/matrix recheck six hours after a lookup that could not
+    /// answer. This path has its own nine-execution budget and never enters fast retry or
+    /// the deferred-Failed cycle.
+    /// </summary>
+    public async Task<DownloadQueueRepository.MatrixLookupScheduleResult> ScheduleMatrixLookupRetryAsync(
+        string queueUuid,
+        string engine,
+        string reason,
+        CancellationToken cancellationToken = default)
     {
-        var due = await _queueRepository.GetDueRetryQueueUuidsAsync(cancellationToken);
-        var requeuedAny = false;
-        var settings = _settingsService.LoadSettings();
-        var maxRetries = Math.Max(0, settings.MaxRetries);
-        foreach (var queueUuid in due)
+        if (string.IsNullOrWhiteSpace(queueUuid)
+            || _cancellationRegistry.WasUserCanceled(queueUuid))
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            if (await IsManualSoulseekSelectionAsync(queueUuid, "soulseek", cancellationToken))
-            {
-                var item = await _queueRepository.GetByUuidAsync(queueUuid, cancellationToken);
-                await _queueRepository.ClearRetryScheduleAsync(queueUuid, resetAttempts: false, cancellationToken);
-                await _queueRepository.UpdateStatusAsync(
-                    queueUuid,
-                    "failed",
-                    item?.Error ?? "The selected Soulseek file failed.",
-                    cancellationToken: cancellationToken);
-                continue;
-            }
-            if (_cancellationRegistry.WasUserCanceled(queueUuid))
-            {
-                await _queueRepository.ClearRetryScheduleAsync(queueUuid, resetAttempts: true, cancellationToken);
-                continue;
-            }
+            return DownloadQueueRepository.MatrixLookupScheduleResult.NotEligible;
+        }
 
-            var observed = await _queueRepository.GetByUuidAsync(queueUuid, cancellationToken);
-            if (observed is null) continue;
+        if (await IsManualSoulseekSelectionAsync(queueUuid, engine, cancellationToken))
+        {
+            await _queueRepository.ClearRetryScheduleAsync(queueUuid, resetAttempts: false, cancellationToken);
+            return DownloadQueueRepository.MatrixLookupScheduleResult.NotEligible;
+        }
 
-            // Preparation is pure: a rejected sweep must not give a paused/cancelled row a new
-            // execution generation or overwrite its saved payload and engine.
-            var prepared = await PreparePersistedRetryPlanAsync(observed, cancellationToken);
-            var admission = await _queueRepository.TryRequeueScheduledRetryAsync(
-                observed, prepared.PayloadJson, prepared.Engine, maxRetries, cancellationToken);
-            if (admission == DownloadQueueRepository.RetryAdmissionResult.NotEligible)
-            {
-                continue;
-            }
+        var result = await _queueRepository.ScheduleMatrixLookupRetryAsync(
+            queueUuid,
+            string.IsNullOrWhiteSpace(engine) ? "unknown" : engine,
+            reason ?? string.Empty,
+            DateTimeOffset.UtcNow.Add(FallbackFailureClassifier.MatrixLookupRetryInterval),
+            cancellationToken);
+        _lastKnownPending = result == DownloadQueueRepository.MatrixLookupScheduleResult.Scheduled
+            || await _queueRepository.HasScheduledRetriesAsync(cancellationToken);
+        if (result == DownloadQueueRepository.MatrixLookupScheduleResult.Scheduled)
+        {
+            _activityLog.Warn($"Matrix lookup recheck scheduled (engine={engine}): {queueUuid} {reason}");
+            _onRetryQueued?.Invoke();
+        }
+        else if (result == DownloadQueueRepository.MatrixLookupScheduleResult.ExhaustedUnavailable)
+        {
+            _activityLog.Warn($"Matrix lookup exhausted after {FallbackFailureClassifier.MatrixLookupMaxExecutions} executions (engine={engine}): {queueUuid} {reason}");
+        }
 
-            if (admission == DownloadQueueRepository.RetryAdmissionResult.Exhausted)
-            {
-                _activityLog.Warn($"Durable retry budget exhausted (maxRetries={maxRetries}): {queueUuid}");
-                continue;
-            }
+        return result;
+    }
 
-            _activityLog.Info($"Durable retry queued after queue-drain gate: {queueUuid}");
+    /// <summary>
+    /// Terminal transition when the retry budget is spent: the row becomes FAILED and is not
+    /// released again by any automatic timer or verification cycle. Failed rows are retried
+    /// only through an explicit user action, a fresh first-time queue entry, or a relevant
+    /// verified-provider release owned by VerificationRetryService.
+    /// </summary>
+    private async Task MarkFinalFailureAsync(string queueUuid, string reason, CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(queueUuid))
+        {
+            return;
+        }
+
+        if (await _queueRepository.UpdateStatusUnlessTerminalAsync(queueUuid, "failed", reason, cancellationToken))
+        {
+            var row = await _queueRepository.GetByUuidAsync(queueUuid, cancellationToken);
             _listener.Send("updateQueue", new
             {
                 uuid = queueUuid,
-                status = "inQueue",
-                progress = 0,
-                downloaded = 0,
-                failed = 0,
-                error = default(string)
+                status = "failed",
+                progress = row?.Progress ?? 0,
+                progressGeneration = row?.ProgressGeneration,
+                error = reason
             });
-            requeuedAny = true;
+        }
+    }
+
+    /// <summary>
+    /// Broadcasts the persisted attempt boundary after a requeue: the row is QUEUED (never a
+    /// separate retry state), progress zeroed, and the generation the next attempt reports
+    /// under. Without this event an open Activities page keeps showing the old percentage.
+    /// </summary>
+    private async Task PublishQueuedAsync(string queueUuid, CancellationToken cancellationToken)
+    {
+        var item = await _queueRepository.GetByUuidAsync(queueUuid, cancellationToken);
+        _listener.Send("updateQueue", new
+        {
+            uuid = queueUuid,
+            status = "queued",
+            progress = 0,
+            progressGeneration = item?.ProgressGeneration,
+            downloaded = 0,
+            failed = 0,
+            error = default(string)
+        });
+    }
+
+    /// <summary>
+    /// Compatibility sweep: rows persisted by the removed retry-waiting lifecycle return to the
+    /// QUEUED state with their attempt counter and eligibility instant preserved. Ordinary
+    /// retries no longer wait here at all — a failed attempt requeues immediately and the
+    /// queue worker's pass ordering decides when it runs again.
+    /// </summary>
+    public async Task<bool> RunRetrySweepAsync(CancellationToken cancellationToken = default)
+    {
+        var migrated = await _queueRepository.MigrateLegacyRetryWaitingRowsAsync(cancellationToken);
+        if (migrated > 0)
+        {
+            _activityLog.Info($"Migrated {migrated} legacy retry-waiting row(s) back to the queued state.");
+            _onRetryQueued?.Invoke();
         }
 
         _lastKnownPending = await _queueRepository.HasScheduledRetriesAsync(cancellationToken);
-        return requeuedAny;
+        return migrated > 0;
     }
 
     private async Task<bool> IsManualSoulseekSelectionAsync(

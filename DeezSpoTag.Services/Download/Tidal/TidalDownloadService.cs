@@ -206,8 +206,16 @@ public sealed class TidalDownloadService
 
         try
         {
-            var retainedId = EngineLinkParser.NormalizeNumericTrackId(request.TidalId)
-                ?? EngineLinkParser.TryExtractTidalTrackId(tidalUrl);
+            var savedId = EngineLinkParser.NormalizeNumericTrackId(request.TidalId);
+            if (!IsTidalAtmosRequest(request) && long.TryParse(savedId, out var savedTrackId) && savedTrackId > 0)
+            {
+                // The matrix already approved this recording. The manifest and delivered audio
+                // establish its quality; a catalog lookup cannot veto the saved identity.
+                tidalUrl = BuildTidalTrackListenUrl(savedTrackId);
+                return await DownloadByUrlAsync(request, tidalUrl, progressCallback, cancellationToken);
+            }
+
+            var retainedId = savedId ?? EngineLinkParser.TryExtractTidalTrackId(tidalUrl);
             if (long.TryParse(retainedId, out var retainedTrackId) && retainedTrackId > 0
                 && await FindRetainedSourceAsync(request, retainedTrackId, cancellationToken) != null)
                 return await DownloadByUrlAsync(request, BuildTidalTrackListenUrl(retainedTrackId), progressCallback, cancellationToken);
@@ -2031,7 +2039,7 @@ public sealed class TidalDownloadService
         return builder.Uri.ToString();
     }
 
-    private static string BuildTidalTrackListenUrl(long trackId)
+    internal static string BuildTidalTrackListenUrl(long trackId)
     {
         return new UriBuilder(Uri.UriSchemeHttps, TidalListenHost)
         {

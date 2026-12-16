@@ -5,6 +5,8 @@ namespace DeezSpoTag.Services.Download.Tidal;
 
 public static class TidalRequestBuilder
 {
+    private const string EngineName = "tidal";
+
     public static TidalDownloadRequest BuildRequest(TidalQueueItem item, DeezSpoTagSettings settings)
     {
         var request = RequestBuilderCommon.CreateCommonRequest<TidalDownloadRequest>(item, settings);
@@ -23,6 +25,15 @@ public static class TidalRequestBuilder
         {
             request.ServiceUrl = string.Empty;
         }
+
+        // Fallback Search seed: the matrix-mapped identity supplies audio only; the
+        // common fields keep the requested edition's metadata for tagging.
+        if (item.HasFallbackSeedMappedAudioFor(EngineName))
+        {
+            request.TidalId = item.FallbackSeedMappedId;
+            request.ServiceUrl = item.FallbackSeedMappedUrl;
+        }
+
         return request;
     }
 }

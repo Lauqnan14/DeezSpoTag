@@ -52,12 +52,8 @@ public sealed class DownloadIntentQueuedPayloadResolver : IQueuedDownloadPayload
 
     private static string ResolveResolutionFailureStatus(JsonObject payload, string error)
     {
+        _ = error;
         var plan = DownloadExecutionPlan.Read(payload);
-        if (plan.Count == 0)
-        {
-            return FailedStatus;
-        }
-
         List<FallbackAttempt> history;
         try
         {
@@ -69,11 +65,9 @@ public sealed class DownloadIntentQueuedPayloadResolver : IQueuedDownloadPayload
             return FailedStatus;
         }
 
-        return FallbackFailureClassifier.IsPlanUnavailable(
+        return FallbackFailureClassifier.ResolveTerminalStatus(
             plan, history, QueueSourceSettingsSnapshot.ReadFromPayload(payload),
-            QueueSourceSettingsSnapshot.ReadRetryGeneration(payload))
-            ? UnavailableStatus
-            : FailedStatus;
+            QueueSourceSettingsSnapshot.ReadRetryGeneration(payload));
     }
 
     private static DownloadQueueItem BuildIdentityUpdateItem(

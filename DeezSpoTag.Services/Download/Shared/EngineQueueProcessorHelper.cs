@@ -204,6 +204,7 @@ internal static class EngineQueueProcessorHelper
             workContext.Deps.QueueRepository,
             workContext.Deps.Listener,
             next.QueueUuid,
+            next.ProgressGeneration,
             workContext.Deps.Logger,
             "Failed to report progress for {QueueUuid}",
             itemToken);
@@ -542,6 +543,7 @@ internal static class EngineQueueProcessorHelper
             uuid = workContext.Item.QueueUuid,
             status = CompletedStatus,
             progress = 100,
+            progressGeneration = workContext.Item.ProgressGeneration,
             downloaded = 1,
             failed = 0,
             engine = workContext.Payload.Engine,

@@ -1,8 +1,15 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Text.Json.Nodes;
+using DeezSpoTag.Core.Models.Settings;
+using DeezSpoTag.Services.Download.Amazon;
+using DeezSpoTag.Services.Download.Apple;
 using DeezSpoTag.Services.Download.Fallback;
+using DeezSpoTag.Services.Download.Qobuz;
 using DeezSpoTag.Services.Download.Queue;
+using DeezSpoTag.Services.Download.Shared;
+using DeezSpoTag.Services.Download.Tidal;
 using Xunit;
 
 namespace DeezSpoTag.Tests;
@@ -305,6 +312,196 @@ public sealed class QueuePreResolutionPayloadTest
         Assert.Equal(2, persisted.Count);
         Assert.Contains(persisted, attempt => attempt.Generation == 10);
         Assert.Contains(persisted, attempt => attempt.Generation == 11);
+    }
+
+    [Fact]
+    public void ApplyResolved_FallbackSeedMappedResult_NeverOverwritesRequestedEdition()
+    {
+        var candidate = new FallbackSeedMappedCandidate(
+            "qobuz", "888000", "https://play.qobuz.com/track/888000", "step-0", "27");
+        var payload = new JsonObject
+        {
+            ["SourceUrl"] = "https://open.spotify.com/track/original",
+            ["ResolvedSourceUrl"] = "https://open.spotify.com/track/original",
+            ["DeezerId"] = "456",
+            ["QobuzId"] = "111222",
+            ["Title"] = "Requested Title",
+            ["Album"] = "Requested Album",
+            ["AutoIndex"] = 0
+        };
+        var result = new QueuePreResolutionPayload.ResolutionResult(
+            Engine: "qobuz",
+            SourceUrl: null,
+            Quality: "27",
+            AutoIndex: 0,
+            FallbackPlan:
+            [
+                new FallbackPlanStep("step-0", "qobuz", "27", [], "isrc")
+            ],
+            Error: null,
+            FallbackSeedCatalog: "deezer",
+            FallbackSeedId: "777000",
+            FallbackSeedUrl: "https://www.deezer.com/track/777000",
+            FallbackSeedTitle: "Track",
+            FallbackSeedArtist: "Artist",
+            FallbackSeedAlbum: "The Album",
+            FallbackSeedGeneration: 0,
+            FallbackSeedTriedKeys: ["deezer:777000"],
+            FallbackSeedMappedCandidates: [candidate],
+            FallbackSeedAttemptedStepIds: ["step-0"],
+            FallbackSeedMappedEngine: "qobuz",
+            FallbackSeedMappedId: "888000",
+            FallbackSeedMappedUrl: "https://play.qobuz.com/track/888000",
+            FallbackSeedMappedStepId: "step-0");
+
+        QueuePreResolutionPayload.ApplyResolved(payload, result, DateTimeOffset.UtcNow);
+
+        Assert.Equal("https://open.spotify.com/track/original", payload["SourceUrl"]?.ToString());
+        Assert.Equal("https://open.spotify.com/track/original", payload["ResolvedSourceUrl"]?.ToString());
+        Assert.Equal("456", payload["DeezerId"]?.ToString());
+        Assert.Equal("111222", payload["QobuzId"]?.ToString());
+        Assert.Equal("Requested Title", payload["Title"]?.ToString());
+        Assert.Equal("Requested Album", payload["Album"]?.ToString());
+        Assert.Equal("deezer", QueuePreResolutionPayload.ReadFallbackSeedCatalog(payload));
+        Assert.Equal("777000", QueuePreResolutionPayload.ReadFallbackSeedId(payload));
+        Assert.Equal("888000", QueuePreResolutionPayload.ReadFallbackSeedMappedId(payload));
+        Assert.True(QueuePreResolutionPayload.HasUsableResolvedIdentity(payload, "qobuz"));
+        var candidates = QueuePreResolutionPayload.ReadFallbackSeedMappedCandidates(payload);
+        var persisted = Assert.Single(candidates);
+        Assert.Equal("888000", persisted.Id);
+        Assert.Equal("step-0", persisted.StepId);
+    }
+
+    [Fact]
+    public void ApplyResolved_OrdinaryResult_ClearsFallbackSeedState()
+    {
+        var payload = new JsonObject
+        {
+            ["FallbackSeedCatalog"] = "deezer",
+            ["FallbackSeedId"] = "777000",
+            ["FallbackSeedMappedEngine"] = "qobuz",
+            ["FallbackSeedMappedId"] = "888000"
+        };
+        var result = new QueuePreResolutionPayload.ResolutionResult(
+            "qobuz", "https://play.qobuz.com/track/999000", "27", 0, null, null);
+
+        QueuePreResolutionPayload.ApplyResolved(payload, result, DateTimeOffset.UtcNow);
+
+        Assert.Equal(string.Empty, payload["FallbackSeedCatalog"]?.ToString());
+        Assert.Equal(string.Empty, payload["FallbackSeedMappedId"]?.ToString());
+        Assert.Empty(QueuePreResolutionPayload.ReadFallbackSeedMappedCandidates(payload));
+    }
+
+    [Fact]
+    public void ApplyResolved_MatrixOutcomesRoundTripAndSurviveOrdinaryResults()
+    {
+        var payload = new JsonObject();
+        var result = new QueuePreResolutionPayload.ResolutionResult(
+            "tidal", "https://listen.tidal.com/track/557456519", "LOSSLESS", 0, null, null,
+            MatrixOutcomes:
+            [
+                new MatrixPlatformOutcome("qobuz", MatrixPlatformOutcome.CompletedEmpty),
+                new MatrixPlatformOutcome("tidal", MatrixPlatformOutcome.Resolved),
+                new MatrixPlatformOutcome("amazon", MatrixPlatformOutcome.Failed, "provider_timeout")
+            ]);
+
+        QueuePreResolutionPayload.ApplyResolved(payload, result, DateTimeOffset.UtcNow);
+
+        var outcomes = QueuePreResolutionPayload.ReadMatrixOutcomes(payload);
+        Assert.Equal(3, outcomes.Count);
+        Assert.Equal(MatrixPlatformOutcome.CompletedEmpty,
+            QueuePreResolutionPayload.ReadMatrixOutcome(payload, "qobuz")!.Status);
+        Assert.Equal(FallbackFailureClassifier.Unavailable,
+            QueuePreResolutionPayload.MatrixOutcomeErrorClass(
+                QueuePreResolutionPayload.ReadMatrixOutcome(payload, "qobuz")));
+        Assert.Equal(FallbackFailureClassifier.ProviderTimeout,
+            QueuePreResolutionPayload.MatrixOutcomeErrorClass(
+                QueuePreResolutionPayload.ReadMatrixOutcome(payload, "amazon")));
+        Assert.Equal(FallbackFailureClassifier.IdentityUnresolved,
+            QueuePreResolutionPayload.MatrixOutcomeErrorClass(null));
+
+        // A later ordinary result carries no outcomes and must not erase the record:
+        // retries keep deciding from the original matrix answers.
+        var ordinary = new QueuePreResolutionPayload.ResolutionResult(
+            "tidal", "https://listen.tidal.com/track/557456519", "LOSSLESS", 0, null, null);
+        QueuePreResolutionPayload.ApplyIdentityEvidence(payload, ordinary);
+        Assert.Equal(3, QueuePreResolutionPayload.ReadMatrixOutcomes(payload).Count);
+    }
+
+    [Fact]
+    public void RequestBuilders_MappedSeedSuppliesAudioIdentityAndKeepsRequestedMetadata()
+    {
+        var settings = new DeezSpoTagSettings();
+
+        var qobuz = new QobuzQueueItem
+        {
+            Title = "Requested Title", Artist = "Artist", Album = "Requested Album",
+            Quality = "27", QobuzId = "111222", SourceUrl = "https://open.spotify.com/track/original",
+            FallbackPlan = [new("step-0", "qobuz", "27", [], "isrc")], AutoIndex = 0
+        };
+        qobuz.SelectFallbackSeedMappedCandidate(new FallbackSeedMappedCandidate(
+            "qobuz", "888000", "https://play.qobuz.com/track/888000", "step-0", "27"));
+        var qobuzRequest = QobuzRequestBuilder.BuildRequest(qobuz, settings);
+        Assert.Equal("888000", qobuzRequest.QobuzId);
+        Assert.Equal("https://play.qobuz.com/track/888000", qobuzRequest.TrackUrl);
+        Assert.Equal("Requested Title", qobuzRequest.TrackName);
+        Assert.Equal("Requested Album", qobuzRequest.AlbumName);
+        Assert.Equal("111222", qobuz.QobuzId);
+
+        var tidal = new TidalQueueItem
+        {
+            Title = "Requested Title", Artist = "Artist", Album = "Requested Album",
+            Quality = "LOSSLESS", TidalId = "111", SourceUrl = "https://open.spotify.com/track/original",
+            FallbackPlan = [new("step-0", "tidal", "LOSSLESS", [], "isrc")], AutoIndex = 0
+        };
+        tidal.SelectFallbackSeedMappedCandidate(new FallbackSeedMappedCandidate(
+            "tidal", "999000", "https://tidal.com/browse/track/999000", "step-0", "LOSSLESS"));
+        var tidalRequest = TidalRequestBuilder.BuildRequest(tidal, settings);
+        Assert.Equal("999000", tidalRequest.TidalId);
+        Assert.Equal("https://tidal.com/browse/track/999000", tidalRequest.ServiceUrl);
+        Assert.Equal("Requested Album", tidalRequest.AlbumName);
+        Assert.Equal("111", tidal.TidalId);
+
+        var amazon = new AmazonQueueItem
+        {
+            Title = "Requested Title", Artist = "Artist", Album = "Requested Album",
+            Quality = "ULTRA_HD_FLAC", AmazonId = "B000ORIGINAL", SourceUrl = "https://open.spotify.com/track/original",
+            FallbackPlan = [new("step-0", "amazon", "ULTRA_HD_FLAC", [], "mapped_url")], AutoIndex = 0
+        };
+        amazon.SelectFallbackSeedMappedCandidate(new FallbackSeedMappedCandidate(
+            "amazon", "B000MAPPED1", "https://music.amazon.com/tracks/B000MAPPED1", "step-0", "ULTRA_HD_FLAC"));
+        var amazonRequest = AmazonRequestBuilder.BuildRequest(amazon, settings);
+        Assert.Equal("B000MAPPED1", amazonRequest.AmazonId);
+        Assert.Equal("https://music.amazon.com/tracks/B000MAPPED1", amazonRequest.ServiceUrl);
+        Assert.Equal("Requested Album", amazonRequest.AlbumName);
+        Assert.Equal("B000ORIGINAL", amazon.AmazonId);
+
+        var apple = new AppleQueueItem
+        {
+            Title = "Requested Title", Artist = "Artist", Album = "Requested Album",
+            Quality = "ALAC", AppleId = "111222333", SourceUrl = "https://open.spotify.com/track/original",
+            FallbackPlan = [new("step-0", "apple", "ALAC", [], "isrc")], AutoIndex = 0
+        };
+        apple.SelectFallbackSeedMappedCandidate(new FallbackSeedMappedCandidate(
+            "apple", "444555666", "https://music.apple.com/us/song/444555666?i=444555666", "step-0", "ALAC"));
+        var appleRequest = AppleRequestBuilder.BuildRequest(apple, settings);
+        Assert.Equal("444555666", appleRequest.AppleId);
+        Assert.Equal("https://music.apple.com/us/song/444555666?i=444555666", appleRequest.ServiceUrl);
+        Assert.Equal("Requested Album", appleRequest.AlbumName);
+        Assert.Equal("111222333", apple.AppleId);
+    }
+
+    [Fact]
+    public void DeezerProcessor_MappedSeedAcquiresMappedTrackButAppliesRequestedMetadata()
+    {
+        var root = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../../.."));
+        var source = File.ReadAllText(Path.Join(root, "DeezSpoTag.Services/Download/Deezer/DeezerEngineProcessor.cs"));
+        var buildTrack = source.IndexOf("private async Task<CoreTrack?> BuildTrackAsync", StringComparison.Ordinal);
+        Assert.True(buildTrack >= 0);
+        var segment = source[buildTrack..Math.Min(source.Length, buildTrack + 2200)];
+        Assert.Contains("ResolveAudioAcquisitionId(EngineName, payload.DeezerId)", segment, StringComparison.Ordinal);
+        Assert.Contains("HasFallbackSeedMappedAudioFor(EngineName)", segment, StringComparison.Ordinal);
+        Assert.Contains("ApplyPayloadMetadataOverrides(track, payload)", segment, StringComparison.Ordinal);
     }
 
 }

@@ -6,6 +6,8 @@ namespace DeezSpoTag.Services.Download.Apple;
 
 public static class AppleRequestBuilder
 {
+    private const string EngineName = "apple";
+
     public static AppleDownloadRequest BuildRequest(AppleQueueItem item, DeezSpoTagSettings settings, Func<double, double, Task>? progressCallback = null)
     {
         var preferredProfile = string.IsNullOrWhiteSpace(item.Quality)
@@ -41,6 +43,15 @@ public static class AppleRequestBuilder
         request.VideoCodecPreference = settings.Video.AppleMusicVideoCodecPreference;
         request.ProgressCallback = progressCallback;
         request.ServiceUrl = item.SourceUrl ?? string.Empty;
+        // Fallback Search seed: the matrix-mapped alternate identity supplies audio
+        // only. The common fields above already carry the requested edition's metadata
+        // and cover, so the tags keep the requested edition.
+        if (item.HasFallbackSeedMappedAudioFor(EngineName))
+        {
+            request.AppleId = item.FallbackSeedMappedId;
+            request.ServiceUrl = item.FallbackSeedMappedUrl;
+        }
+
         return request;
     }
 }

@@ -195,7 +195,7 @@ public sealed class DownloadOrchestrationPendingMutationTest : IDisposable
             DeezerTrackId: null, DeezerAlbumId: null, DeezerArtistId: null, SpotifyTrackId: null, SpotifyAlbumId: null,
             SpotifyArtistId: null, AppleTrackId: null, AppleAlbumId: null, AppleArtistId: null, DurationMs: null,
             DestinationFolderId: null, QualityRank: null, QueueOrder: null, ContentType: "stereo",
-            Status: "retry_waiting", PayloadJson: JsonSerializer.Serialize(new { AudioAcquired = false }),
+            Status: "queued", PayloadJson: JsonSerializer.Serialize(new { AudioAcquired = false }),
             Progress: 0, Downloaded: 0, Failed: 1, Error: "temporary provider failure",
             CreatedAt: DateTimeOffset.UtcNow, UpdatedAt: DateTimeOffset.UtcNow), CancellationToken.None);
         await using var db = new SqliteConnection($"Data Source={Path.Join(_tempRoot, "queue.db")}");
@@ -227,7 +227,7 @@ public sealed class DownloadOrchestrationPendingMutationTest : IDisposable
         Assert.False(await InvokeRetrySweepAsync());
 
         Assert.Equal(idle, GetOrchestrationField<DateTimeOffset?>(_orchestration, "_queueIdleSince"));
-        Assert.Equal("retry_waiting", (await _queueRepository.GetByUuidAsync("future-retry-idle", CancellationToken.None))!.Status);
+        Assert.Equal("queued", (await _queueRepository.GetByUuidAsync("future-retry-idle", CancellationToken.None))!.Status);
         await _queueRepository.UpdateStatusAsync("future-retry-idle", "failed", "retry exhausted");
         await _queueRepository.ClearRetryScheduleAsync("future-retry-idle", resetAttempts: false);
         Assert.False(await InvokeHasActiveDownloadWorkAsync());
@@ -244,7 +244,7 @@ public sealed class DownloadOrchestrationPendingMutationTest : IDisposable
         var pendingDelay = (TimeSpan)method.Invoke(_orchestration, null)!;
 
         Assert.InRange(pendingDelay, TimeSpan.Zero, TimeSpan.FromSeconds(15));
-        Assert.Equal("retry_waiting", (await _queueRepository.GetByUuidAsync("future-retry-wake"))!.Status);
+        Assert.Equal("queued", (await _queueRepository.GetByUuidAsync("future-retry-wake"))!.Status);
         await _queueRepository.ClearRetryScheduleAsync("future-retry-wake", resetAttempts: false);
         await _queueRepository.UpdateStatusAsync("future-retry-wake", "failed", "retry cleared");
         Assert.False(await InvokeRetrySweepAsync());
@@ -264,7 +264,7 @@ public sealed class DownloadOrchestrationPendingMutationTest : IDisposable
         Assert.False(await InvokeRetrySweepAsync());
 
         Assert.Equal(idle, GetOrchestrationField<DateTimeOffset?>(_orchestration, "_queueIdleSince"));
-        Assert.Equal("retry_waiting", (await _queueRepository.GetByUuidAsync("future-retry-enrichment"))!.Status);
+        Assert.Equal("queued", (await _queueRepository.GetByUuidAsync("future-retry-enrichment"))!.Status);
     }
 
     [Fact]
@@ -439,17 +439,16 @@ public sealed class DownloadOrchestrationPendingMutationTest : IDisposable
             file_path = Path.Join(_tempRoot, "Artist", "Pending.flac"),
             DestinationFolderId = 5
         }));
-        await SeedRowAsync("due-retry", "retry_waiting");
+        await SeedRowAsync("due-retry", "failed");
         Assert.True(await _queueRepository.ScheduleRetryAsync("due-retry", "qobuz", "temporary failure", 3));
-        await MakeDueAsync("due-retry", DateTimeOffset.UtcNow.AddMinutes(-1));
         SetOrchestrationField(_orchestration, "_pipelineRequested", true);
 
-        // The paused row is excluded; the scheduled retry is unfinished download work.
+        // The paused row is excluded; the requeued failure is unfinished download work.
         Assert.True(await InvokeHasActiveDownloadWorkAsync());
-        Assert.False(await InvokeHasActiveAcquisitionWorkAsync());
+        Assert.True(await InvokeHasActiveAcquisitionWorkAsync());
 
-        // Pending enrichment cannot defer a due download retry.
-        Assert.True(await InvokeRetrySweepAsync());
+        // Pending enrichment cannot start while a requeued failure waits for its next pass.
+        Assert.False(await InvokeRetrySweepAsync());
         Assert.Equal("queued", (await _queueRepository.GetByUuidAsync("due-retry"))!.Status);
         Assert.True(await InvokeHasActiveDownloadWorkAsync());
         Assert.False(await InvokeRetrySweepAsync(hasRunnableDownloads: true));
@@ -462,7 +461,49 @@ public sealed class DownloadOrchestrationPendingMutationTest : IDisposable
     }
 
     [Fact]
-    public async Task SeventeenOverdueRetriesAreReleasedBeforePendingEnrichment()
+    public async Task FailedAttemptRequeuesAsQueuedAndRunsAfterEveryUntriedFile()
+    {
+        // A file that failed its first attempt returns to the queued state immediately, but
+        // the worker's pass ordering (lowest attempt count first) must never let it overtake
+        // files still awaiting their first attempt.
+        await SeedRowAsync("failed-first", "failed");
+        Assert.True(await _queueRepository.ScheduleRetryAsync("failed-first", "qobuz", "temporary failure", 3));
+        var requeued = (await _queueRepository.GetByUuidAsync("failed-first"))!;
+        Assert.Equal("queued", requeued.Status);
+        Assert.Equal(1, requeued.RetryAttemptCount);
+        Assert.Null(requeued.RetryNextAtUtc);
+
+        await SeedRowAsync("untried-later", "queued");
+        await SeedRowAsync("untried-not-ready", "queued",
+            JsonSerializer.Serialize(new { AudioAcquired = false, ResolutionStatus = "resolving" }));
+
+        var first = (await _queueRepository.DequeueNextAnyAsync(newestFirst: false))!;
+        Assert.Equal("untried-later", first.QueueUuid);
+        await _queueRepository.UpdateStatusAsync("untried-later", "completed", cancellationToken: CancellationToken.None);
+
+        var second = (await _queueRepository.DequeueNextAnyAsync(newestFirst: false))!;
+        Assert.Equal("failed-first", second.QueueUuid);
+    }
+
+    [Fact]
+    public async Task FinalFailureAfterMaxRetriesStaysFailedWithoutAutomaticRelease()
+    {
+        await SeedRowAsync("final-run", "failed");
+        await _queueRepository.SetRetryAttemptCountAsync("final-run", 3, CancellationToken.None);
+
+        // MaxRetries=3 keeps the current semantics: the initial attempt plus three retries.
+        // With the counter spent, scheduling is refused and the row stays failed; no sweep,
+        // timer, or verification cycle re-releases it automatically.
+        Assert.False(await _queueRepository.ScheduleRetryAsync("final-run", "qobuz", "provider failed", 3));
+        var final = (await _queueRepository.GetByUuidAsync("final-run"))!;
+        Assert.Equal("failed", final.Status);
+        Assert.Equal(3, final.RetryAttemptCount);
+        Assert.False(await InvokeRetrySweepAsync());
+        Assert.Equal("failed", (await _queueRepository.GetByUuidAsync("final-run"))!.Status);
+    }
+
+    [Fact]
+    public async Task FailedAttemptRequeuesImmediatelyBeforeEnrichment()
     {
         var uuids = Enumerable.Range(0, 17)
             .Select(index => $"overdue-retry-{index}")
@@ -470,13 +511,13 @@ public sealed class DownloadOrchestrationPendingMutationTest : IDisposable
         foreach (var uuid in uuids)
         {
             await SeedRowAsync(uuid, "failed");
+            // Each failure returns to the queued state right away; no sweep releases it.
             Assert.True(await _queueRepository.ScheduleRetryAsync(uuid, "qobuz", "provider failed", 3));
-            await MakeDueAsync(uuid, DateTimeOffset.UtcNow.AddMinutes(-1));
         }
         SetOrchestrationField(_orchestration, "_pipelineRequested", true);
 
         Assert.True(await InvokeHasActiveDownloadWorkAsync());
-        Assert.True(await InvokeRetrySweepAsync());
+        Assert.False(await InvokeRetrySweepAsync());
         foreach (var uuid in uuids)
         {
             var item = (await _queueRepository.GetByUuidAsync(uuid))!;
@@ -506,16 +547,15 @@ public sealed class DownloadOrchestrationPendingMutationTest : IDisposable
     public async Task PausedRowDoesNotReleaseItsOwnDownload()
     {
         await SeedRowAsync("paused-own", "paused");
-        Assert.True(await _queueRepository.ScheduleRetryAsync("paused-own", "qobuz", "earlier failure", 3));
-        await MakeDueAsync("paused-own", DateTimeOffset.UtcNow.AddMinutes(-1));
-        await _queueRepository.UpdateStatusAsync("paused-own", "paused", cancellationToken: CancellationToken.None);
 
-        Assert.DoesNotContain("paused-own", await _queueRepository.GetDueRetryQueueUuidsAsync(CancellationToken.None));
+        // A paused row is never requeued automatically: pausing must survive any failure
+        // bookkeeping that races it, and the sweep never touches it either.
+        Assert.False(await _queueRepository.ScheduleRetryAsync("paused-own", "qobuz", "earlier failure", 3));
         Assert.False(await InvokeHasActiveDownloadWorkAsync());
         Assert.False(await InvokeRetrySweepAsync());
         var row = (await _queueRepository.GetByUuidAsync("paused-own"))!;
         Assert.Equal("paused", row.Status);
-        Assert.Equal(1, row.RetryAttemptCount);
+        Assert.Equal(0, row.RetryAttemptCount);
     }
 
     // ---- Task 5: combined recovery path with real SQLite and synthetic verification ----
@@ -585,7 +625,7 @@ public sealed class DownloadOrchestrationPendingMutationTest : IDisposable
     [Fact]
     public async Task PendingVerificationRecoveryProgressesWhileDownloadsAreRunnable()
     {
-        await SeedRowAsync("runnable-recovery", "retry_waiting", VerificationEvidencePayload());
+        await SeedRowAsync("runnable-recovery", "failed", VerificationEvidencePayload());
         await SetRetryColumnsAsync("runnable-recovery", 3, DateTimeOffset.UtcNow.AddHours(1));
         var (_, store) = CreateVerificationService();
         store.RecordVerified("qobuz", DateTimeOffset.UtcNow);
@@ -609,7 +649,7 @@ public sealed class DownloadOrchestrationPendingMutationTest : IDisposable
     {
         await SeedRowAsync("combined-paused", "paused");
         await SeedRowAsync("combined-canceled", "canceled");
-        await SeedRowAsync("combined-waiting", "retry_waiting", VerificationEvidencePayload());
+        await SeedRowAsync("combined-waiting", "failed", VerificationEvidencePayload());
         await SetRetryColumnsAsync("combined-waiting", 3, DateTimeOffset.UtcNow.AddHours(1));
         SetOrchestrationField(_orchestration, "_pipelineRequested", true);
 
@@ -622,7 +662,8 @@ public sealed class DownloadOrchestrationPendingMutationTest : IDisposable
         Assert.Equal(1, await service.OnSessionVerifiedAsync("qobuz", GuardedVerificationRelease(3)));
         var released = (await _queueRepository.GetByUuidAsync("combined-waiting"))!;
         Assert.Equal("queued", released.Status);
-        Assert.Equal(3, released.RetryAttemptCount);
+        // A verification release is a fresh first-time queue entry: the pass budget restarts.
+        Assert.Equal(0, released.RetryAttemptCount);
         Assert.False(string.IsNullOrWhiteSpace(await ReadEpochAsync("combined-waiting")));
 
         var pausedAfter = (await _queueRepository.GetByUuidAsync("combined-paused"))!;
@@ -653,12 +694,14 @@ public sealed class DownloadOrchestrationPendingMutationTest : IDisposable
     public async Task CombinedPath_AboveCapExhaustionThenOneVerificationRecovery()
     {
         var settings = _settingsService.LoadSettings(); settings.MaxRetries = 3; _settingsService.SaveSettings(settings);
-        await SeedRowAsync("combined-above-cap", "retry_waiting", VerificationEvidencePayload());
-        await SetRetryColumnsAsync("combined-above-cap", 1768, DateTimeOffset.UtcNow.AddMinutes(-1));
+        // An exhausted public row persists as failed with its historical counter; the sweep
+        // never touches failed rows, and only a relevant verified provider releases it.
+        await SeedRowAsync("combined-above-cap", "failed", VerificationEvidencePayload());
+        await SetRetryColumnsAsync("combined-above-cap", 1768, null);
         await SeedRowAsync("combined-finalization", "failed", FinalizationOnlyPayload());
         await SetRetryColumnsAsync("combined-finalization", 3, null);
 
-        await InvokeRetrySweepAsync();
+        Assert.False(await InvokeRetrySweepAsync());
         var exhausted = (await _queueRepository.GetByUuidAsync("combined-above-cap"))!;
         Assert.Equal("failed", exhausted.Status);
         Assert.Equal(1768, exhausted.RetryAttemptCount);
@@ -776,9 +819,9 @@ public sealed class DownloadOrchestrationPendingMutationTest : IDisposable
     public async Task VerificationRecovery_WithTwoVerifiedProviders_ReleasesOnlyTheirItems()
     {
         var (service, store) = CreateVerificationService();
-        await SeedProviderWaitingRowAsync("provider-amazon", "amazon");
-        await SeedProviderWaitingRowAsync("provider-tidal", "tidal");
-        await SeedProviderWaitingRowAsync("provider-qobuz", "qobuz");
+        await SeedProviderFailedRowAsync("provider-amazon", "amazon");
+        await SeedProviderFailedRowAsync("provider-tidal", "tidal");
+        await SeedProviderFailedRowAsync("provider-qobuz", "qobuz");
         foreach (var uuid in new[] { "provider-amazon", "provider-tidal", "provider-qobuz" })
         {
             await SetRetryColumnsAsync(uuid, 3, DateTimeOffset.UtcNow.AddHours(1));
@@ -795,14 +838,14 @@ public sealed class DownloadOrchestrationPendingMutationTest : IDisposable
         Assert.False(outcome.Failed);
         Assert.Equal("queued", (await _queueRepository.GetByUuidAsync("provider-amazon"))!.Status);
         Assert.Equal("queued", (await _queueRepository.GetByUuidAsync("provider-tidal"))!.Status);
-        Assert.Equal("retry_waiting", (await _queueRepository.GetByUuidAsync("provider-qobuz"))!.Status);
+        Assert.Equal("failed", (await _queueRepository.GetByUuidAsync("provider-qobuz"))!.Status);
     }
 
     [Fact]
     public async Task RecoverPending_WhenReadinessLoaderThrows_RemainsPendingAndReportsFailure()
     {
         var (service, store) = CreateVerificationService();
-        await SeedProviderWaitingRowAsync("loader-failure", "qobuz");
+        await SeedProviderFailedRowAsync("loader-failure", "qobuz");
         await SetRetryColumnsAsync("loader-failure", 3, DateTimeOffset.UtcNow.AddHours(1));
         await Task.Delay(10);
         store.RecordVerified("qobuz");
@@ -827,7 +870,7 @@ public sealed class DownloadOrchestrationPendingMutationTest : IDisposable
 
         Assert.Equal(0, outcome.Released);
         Assert.True(outcome.Failed);
-        Assert.Equal("retry_waiting", (await _queueRepository.GetByUuidAsync("loader-failure", CancellationToken.None))!.Status);
+        Assert.Equal("failed", (await _queueRepository.GetByUuidAsync("loader-failure", CancellationToken.None))!.Status);
     }
 
     private sealed class ThrowingQobuzRegistry : IQobuzPublicProviderRegistry
@@ -846,7 +889,7 @@ public sealed class DownloadOrchestrationPendingMutationTest : IDisposable
 
 
 
-    private async Task SeedProviderWaitingRowAsync(string uuid, string engine)
+    private async Task SeedProviderFailedRowAsync(string uuid, string engine)
     {
         var payload = JsonSerializer.Serialize(new
         {
@@ -866,7 +909,7 @@ public sealed class DownloadOrchestrationPendingMutationTest : IDisposable
             SpotifyTrackId: null, SpotifyAlbumId: null, SpotifyArtistId: null,
             AppleTrackId: null, AppleAlbumId: null, AppleArtistId: null, DurationMs: null,
             DestinationFolderId: null, QualityRank: null, QueueOrder: null, ContentType: "stereo",
-            Status: "retry_waiting", PayloadJson: payload,
+            Status: "failed", PayloadJson: payload,
             Progress: 0, Downloaded: 0, Failed: 1, Error: "verification required",
             CreatedAt: DateTimeOffset.UtcNow, UpdatedAt: DateTimeOffset.UtcNow), CancellationToken.None);
     }

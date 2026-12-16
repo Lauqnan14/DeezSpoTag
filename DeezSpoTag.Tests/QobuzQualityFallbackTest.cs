@@ -538,14 +538,14 @@ public sealed class QobuzQualityFallbackTest
     }
 
     [Fact]
-    public void ProviderUnknownPath_DoesNotContinueToAudioDownload()
+    public void ProviderUnknownPath_AttemptsDownloadAndValidatesDeliveredAudio()
     {
         var sourcePath = Path.GetFullPath(Path.Combine(
             AppContext.BaseDirectory,
             "../../../../DeezSpoTag.Services/Download/Qobuz/QobuzEngineProcessor.cs"));
         var source = File.ReadAllText(sourcePath);
         var unknownBranchStart = source.IndexOf(
-            "payload.QobuzQualityDecisionReason = \"provider_quality_unknown\";",
+            "payload.QobuzQualityDecisionReason = \"provider_quality_unknown_attempt_delivered_guard\";",
             StringComparison.Ordinal);
 
         Assert.True(unknownBranchStart >= 0);
@@ -556,8 +556,10 @@ public sealed class QobuzQualityFallbackTest
         Assert.True(unknownBranchEnd > unknownBranchStart);
         var unknownBranch = source[unknownBranchStart..unknownBranchEnd];
 
-        Assert.Contains("QobuzQualityDecisionResult.Skip", unknownBranch, StringComparison.Ordinal);
-        Assert.DoesNotContain("QobuzQualityDecisionResult.Continue", unknownBranch, StringComparison.Ordinal);
+        // Doubt at lookup time is not a reason to refuse the attempt: download at the
+        // requested quality and let DeliveredAudioQualityGuard judge the actual bytes.
+        Assert.Contains("QobuzQualityDecisionResult.Continue", unknownBranch, StringComparison.Ordinal);
+        Assert.DoesNotContain("QobuzQualityDecisionResult.Skip", unknownBranch, StringComparison.Ordinal);
     }
 
     [Fact]

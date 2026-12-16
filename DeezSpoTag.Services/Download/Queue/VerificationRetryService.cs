@@ -114,6 +114,26 @@ public sealed class VerificationRetryService
         return false;
     }
 
+    /// <summary>
+    /// The relevance rule for a failed row's verified-provider release: the saved route must
+    /// mention one of the verified providers, and a Deezer-engine row additionally needs typed
+    /// Zarz verification evidence (a pure personal Deezer/ARL failure is never released by a
+    /// public Deezer verification). Used for verification releases and revalidated on the
+    /// accepted snapshot at release time.
+    /// </summary>
+    internal static bool IsRelevantToVerifiedProviders(DownloadQueueItem item, IReadOnlyCollection<string> providers)
+    {
+        if (providers.Contains("deezer", StringComparer.OrdinalIgnoreCase)
+            && PublicApiSessionVerificationStore.TryNormalizeSlug(item.Engine, out var engineSlug)
+            && string.Equals(engineSlug, "deezer", StringComparison.Ordinal)
+            && !HasVerificationRequiredEvidence(item, providers))
+        {
+            return false;
+        }
+
+        return MentionsProvider(item, providers);
+    }
+
     public Task<int> OnSessionVerifiedAsync(string slug, Func<string, DateTimeOffset, IReadOnlyCollection<string>, CancellationToken, Task<bool>> releaseItemAsync,
         CancellationToken cancellationToken = default)
         => OnSessionsVerifiedAsync(new[] { slug }, releaseItemAsync, cancellationToken);
@@ -153,7 +173,9 @@ public sealed class VerificationRetryService
         {
             // No "latest verification across all providers" shortcut: each public provider has
             // its own epoch, and an item is eligible only for a provider actually in its saved
-            // plan. Verifying Amazon must not reopen a Tidal-only item.
+            // plan. Verifying Amazon must not reopen a Tidal-only item. Released rows re-enter
+            // with a fresh pass budget and keep their queued position, so pass ordering alone
+            // decides when they run.
             var released = 0;
             var releaseFailed = false;
             foreach (var provider in PublicApiSessionVerificationStore.PublicApiSlugs)
@@ -171,13 +193,17 @@ public sealed class VerificationRetryService
         finally { _releaseGate.Release(); }
     }
 
+    /// <summary>
+    /// Exhaust-the-queue gate removed with the retry-waiting lifecycle: verification-driven
+    /// releases re-enter with a fresh pass budget and keep their queued position, so pass
+    /// ordering alone decides when they run and no release gate is needed.
+    /// </summary>
     private async Task<RecoveryOutcome> ReleaseFailedAsync(DateTimeOffset verifiedAt, IReadOnlyCollection<string> relevantProviders,
         Func<string, DateTimeOffset, IReadOnlyCollection<string>, CancellationToken, Task<bool>> releaseItemAsync,
         bool initialSweep, CancellationToken cancellationToken)
     {
         var failedItems = await _queueRepository.GetFailedForVerificationRetryAsync(!initialSweep, verifiedAt, cancellationToken);
-        var waiting = await _queueRepository.GetWaitingForVerificationRetryAsync(verifiedAt, cancellationToken);
-        var candidates = failedItems.Concat(waiting).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        var candidates = failedItems.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
         var released = 0;
         var releaseFailed = false;
         foreach (var uuid in candidates)
@@ -207,13 +233,6 @@ public sealed class VerificationRetryService
         var item = await _queueRepository.GetByUuidAsync(uuid, cancellationToken);
         if (item is null || IsFinalizationOnlyFailure(item)) return false;
 
-        // Waiting rows always need current-generation typed evidence, including during the
-        // initial sweep: that sweep is legacy compatibility for FAILED rows only.
-        if (string.Equals(item.Status, "retry_waiting", StringComparison.OrdinalIgnoreCase))
-        {
-            return HasVerificationRequiredEvidence(item, relevantProviders);
-        }
-
         // Deezer rows are only released by a Deezer verification when the row carries
         // typed verification evidence from the Zarz route; pure ARL failures must not be
         // released by an unrelated public-API verification.
@@ -236,7 +255,7 @@ public sealed class VerificationRetryService
     /// needs explicit finalization recovery, not a verification budget from a provider that merely
     /// appears in its saved plan. This is typed payload evidence, not error-string matching.
     /// </summary>
-    private static bool IsFinalizationOnlyFailure(DownloadQueueItem item)
+    internal static bool IsFinalizationOnlyFailure(DownloadQueueItem item)
     {
         try
         {

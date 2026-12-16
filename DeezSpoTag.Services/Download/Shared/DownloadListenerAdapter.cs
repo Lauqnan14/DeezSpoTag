@@ -9,10 +9,12 @@ namespace DeezSpoTag.Services.Download.Shared;
 internal sealed class DownloadListenerAdapter : IDownloadListener
 {
     private readonly IDeezSpoTagListener? _deezspoTagListener;
+    private readonly long? _progressGeneration;
 
-    public DownloadListenerAdapter(IDeezSpoTagListener? deezspoTagListener)
+    public DownloadListenerAdapter(IDeezSpoTagListener? deezspoTagListener, long? progressGeneration = null)
     {
         _deezspoTagListener = deezspoTagListener;
+        _progressGeneration = progressGeneration;
     }
 
     public void OnProgressUpdate(DownloadObject downloadObject)
@@ -21,7 +23,8 @@ internal sealed class DownloadListenerAdapter : IDownloadListener
             "downloadProgress",
             downloadObject,
             ("progress", downloadObject.Progress),
-            ("progressNext", downloadObject.ProgressNext));
+            ("progressNext", downloadObject.ProgressNext),
+            ("progressGeneration", _progressGeneration));
     }
 
     public void OnDownloadStart(DownloadObject downloadObject)

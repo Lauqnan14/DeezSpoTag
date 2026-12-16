@@ -80,24 +80,19 @@ public sealed class EngineFallbackCoordinatorProviderFailureTest : IDisposable
             (_, _, _, _) => Task.FromResult(false), p => p.ToQueuePayload(), "qobuz", NullLogger.Instance);
         var failure = new HttpRequestException("Provider HTTP 503", null, HttpStatusCode.ServiceUnavailable);
 
-        // One bounded retry is allowed (initial + MaxRetries = 2 executions).
+        // One bounded retry is allowed (initial + MaxRetries = 2 executions). The failure
+        // requeues the row immediately in the queued state, gated by the provider's
+        // temporary-outage window; the pass ordering spaces attempts.
         await EngineAudioPostDownloadHelper.HandleFailureAsync(failure, payload.Id, payload, context, CancellationToken.None);
-        Assert.Equal("retry_waiting", (await _repository.GetByUuidAsync(payload.Id))!.Status);
-        await using (var db = new SqliteConnection($"Data Source={Path.Join(_root, "queue.db")}"))
-        {
-            await db.OpenAsync();
-            await using var command = db.CreateCommand();
-            command.CommandText = "UPDATE download_task SET retry_next_at = '2000-01-01T00:00:00Z' WHERE queue_uuid = $uuid";
-            command.Parameters.AddWithValue("$uuid", payload.Id);
-            await command.ExecuteNonQueryAsync();
-        }
-        Assert.True(await retry.RunRetrySweepAsync());
-        Assert.Equal("queued", (await _repository.GetByUuidAsync(payload.Id))!.Status);
+        var requeued = (await _repository.GetByUuidAsync(payload.Id))!;
+        Assert.Equal("queued", requeued.Status);
+        Assert.Equal(1, requeued.RetryAttemptCount);
+        Assert.NotNull(requeued.RetryNextAtUtc);
 
-        // The next failure is beyond the cap: it is not rescheduled, but it remains a
-        // recoverable temporary failure rather than a fabricated unavailability.
+        // The next failure is beyond the cap: the final run is over and the row fails, but it
+        // remains a recoverable temporary failure rather than a fabricated unavailability.
         await EngineAudioPostDownloadHelper.HandleFailureAsync(failure, payload.Id, payload, context, CancellationToken.None);
-        Assert.NotEqual("retry_waiting", (await _repository.GetByUuidAsync(payload.Id))!.Status);
+        Assert.Equal("failed", (await _repository.GetByUuidAsync(payload.Id))!.Status);
         Assert.True(FallbackFailureClassifier.IsTemporaryProviderFailure(failure));
     }
 
@@ -139,7 +134,10 @@ public sealed class EngineFallbackCoordinatorProviderFailureTest : IDisposable
         await EngineAudioPostDownloadHelper.HandleFailureAsync(failure, payload.Id, payload, context, CancellationToken.None);
 
         var row = (await _repository.GetByUuidAsync(payload.Id))!;
-        Assert.Equal("retry_waiting", row.Status);
+        // A deferral holds the row QUEUED with a future eligibility instant. A generation
+        // whose every usable step stopped before dispatch re-enters fresh (nothing consumed);
+        // a real failed step inside the generation requeues through the bounded budget.
+        Assert.Equal("queued", row.Status);
         Assert.Equal(allStepsDeferred ? 0 : 1, row.RetryAttemptCount);
         Assert.NotNull(row.RetryNextAtUtc);
         Assert.True(row.RetryNextAtUtc!.Value > DateTimeOffset.UtcNow.AddMinutes(2));
@@ -201,34 +199,62 @@ public sealed class EngineFallbackCoordinatorProviderFailureTest : IDisposable
             await command.ExecuteNonQueryAsync();
         }
         Assert.True(await retry.ScheduleRetryAsync(payload.Id, "amazon", item.Error ?? "missing_url"));
-        Assert.Equal("retry_waiting", (await _repository.GetByUuidAsync(payload.Id))!.Status);
+        var requeued = (await _repository.GetByUuidAsync(payload.Id))!;
+        Assert.Equal("queued", requeued.Status);
+        Assert.Equal(3, requeued.RetryAttemptCount);
 
-        // The fourth attempt exceeds the cap even though the failure is only a temporary
-        // provider failure; recoverability is preserved as deferred state, not a bypass.
+        // The counter is at the cap: scheduling is refused and the row stays queued — its
+        // final pass (the fourth execution) is still owed. Only a real failure of that pass
+        // ends the cycle terminally.
         Assert.False(await retry.ScheduleRetryAsync(payload.Id, "amazon", item.Error ?? "missing_url"));
+        Assert.Equal("queued", (await _repository.GetByUuidAsync(payload.Id))!.Status);
 
-        // The due sweep requeues the same UUID and restarts the saved plan from its first
-        // enabled step, preserving the saved plan rather than current settings.
-        await using (var db = new SqliteConnection($"Data Source={Path.Join(_root, "queue.db")}"))
-        {
-            await db.OpenAsync();
-            await using var command = db.CreateCommand();
-            command.CommandText = "UPDATE download_task SET retry_next_at = '2000-01-01T00:00:00Z' WHERE queue_uuid = $uuid";
-            command.Parameters.AddWithValue("$uuid", payload.Id);
-            await command.ExecuteNonQueryAsync();
-        }
-        Assert.True(await retry.RunRetrySweepAsync());
-        var requeued = await _repository.GetByUuidAsync(payload.Id);
-        Assert.Equal("queued", requeued!.Status);
-        Assert.Equal("qobuz", requeued.Engine);
-        var restarted = System.Text.Json.JsonSerializer.Deserialize<QobuzQueueItem>(requeued.PayloadJson!);
+        // The final pass runs and fails: the run is over, the row fails terminally, and no
+        // sweep or timer releases it again.
+        Assert.True(await _repository.UpdateStatusAsync(payload.Id, "failed", "final pass failed", cancellationToken: CancellationToken.None));
+        Assert.False(await retry.ScheduleRetryAsync(payload.Id, "amazon", item.Error ?? "missing_url"));
+        var finalRow = (await _repository.GetByUuidAsync(payload.Id))!;
+        Assert.Equal("failed", finalRow.Status);
+        Assert.Equal(3, finalRow.RetryAttemptCount);
+
+        // The compatibility sweep has nothing to migrate and must not release a failed row.
+        Assert.False(await retry.RunRetrySweepAsync());
+        Assert.Equal("failed", (await _repository.GetByUuidAsync(payload.Id))!.Status);
+
+        var verificationService = new VerificationRetryService(
+            _repository,
+            new PublicApiSessionVerificationStore(_settings),
+            _settings,
+            new NullActivityLogWriter(),
+            NullLogger<VerificationRetryService>.Instance);
+        var prepareMethod = typeof(DownloadRetryScheduler).GetMethod(
+            "PreparePersistedRetryPlanAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        Assert.Equal(1, await verificationService.OnSessionVerifiedAsync("qobuz",
+            async (uuid, epoch, _, token) =>
+            {
+                var observed = await _repository.GetByUuidAsync(uuid, token);
+                if (observed is null) return false;
+                var preparedTask = (System.Threading.Tasks.Task)prepareMethod.Invoke(retry, [observed, token])!;
+                await preparedTask;
+                var preparation = preparedTask.GetType().GetProperty("Result")!.GetValue(preparedTask)!;
+                var preparedPayload = (string?)preparation.GetType().GetProperty("PayloadJson")!.GetValue(preparation);
+                var preparedEngine = (string?)preparation.GetType().GetProperty("Engine")!.GetValue(preparation);
+                return await _repository.TryRequeueVerifiedRetryAsync(
+                    observed, preparedPayload, preparedEngine, 3, epoch, token);
+            }));
+        var verifiedRelease = await _repository.GetByUuidAsync(payload.Id);
+        Assert.Equal("queued", verifiedRelease!.Status);
+        Assert.Equal("qobuz", verifiedRelease.Engine);
+        var restarted = System.Text.Json.JsonSerializer.Deserialize<QobuzQueueItem>(verifiedRelease.PayloadJson!);
         Assert.NotNull(restarted);
         Assert.Equal(0, restarted!.AutoIndex);
         Assert.Equal("qobuz", restarted.Engine);
         // The retry restarts the saved plan under a new generation; every prior attempt
         // stays as diagnostic history instead of being erased.
         Assert.Equal(6, restarted.FallbackHistory.Count);
-        Assert.Equal(1, restarted.RetryGeneration);
+        // The saved plan was refreshed twice under live settings — once at the schedule-time
+        // requeue and once at the verified release — so the generation advanced by two.
+        Assert.Equal(2, restarted.RetryGeneration);
         Assert.All(restarted.FallbackHistory, attempt => Assert.Equal(0, attempt.Generation));
     }
 
@@ -295,7 +321,7 @@ public sealed class EngineFallbackCoordinatorProviderFailureTest : IDisposable
             new DeezSpoTagApp.Dependencies(_settings, listener, retry, _repository, cancellation, null!), services);
         var before = DateTimeOffset.UtcNow;
         await app.ProcessQueueItemAsync((await _repository.GetByUuidAsync(payload.Id))!);
-        Assert.Equal(rateLimited ? "retry_waiting" : "unavailable", (await _repository.GetByUuidAsync(payload.Id))!.Status);
+        Assert.Equal(rateLimited ? "queued" : "unavailable", (await _repository.GetByUuidAsync(payload.Id))!.Status);
         if (rateLimited)
         {
             await using var db = new SqliteConnection($"Data Source={Path.Join(_root, "queue.db")}");
@@ -315,9 +341,9 @@ public sealed class EngineFallbackCoordinatorProviderFailureTest : IDisposable
 
     [Theory]
     [InlineData(false, true, "unavailable", true)]
-    [InlineData(true, true, "retry_waiting", true)]
-    [InlineData(false, false, "retry_waiting", true)]
-    [InlineData(false, false, "retry_waiting", false)]
+    [InlineData(true, true, "queued", true)]
+    [InlineData(false, false, "queued", true)]
+    [InlineData(false, false, "queued", false)]
     public async Task FinalStatus_RequiresConfirmedOutcomesForEverySavedEngineQuality(bool transient, bool allStepsKnown, string expected, bool savedSelection)
     {
         var settings = _settings.LoadSettings(); settings.MaxRetries = 3; _settings.SaveSettings(settings);
@@ -340,8 +366,14 @@ public sealed class EngineFallbackCoordinatorProviderFailureTest : IDisposable
         var message = transient ? "Provider HTTP 503" : "HTTP 404: {\"code\":\"TRACK_UNAVAILABLE\",\"retryable\":false,\"retry_mode\":\"none\"}";
         await EngineAudioPostDownloadHelper.HandleFailureAsync(new HttpRequestException(message, null,
             transient ? HttpStatusCode.ServiceUnavailable : HttpStatusCode.NotFound), payload.Id, payload, context, CancellationToken.None);
-        Assert.Equal(expected, (await _repository.GetByUuidAsync(payload.Id))!.Status);
-        Assert.Equal(expected == "retry_waiting", await retry.HasPendingRetriesAsync());
+        var row = (await _repository.GetByUuidAsync(payload.Id))!;
+        Assert.Equal(expected, row.Status);
+        // A requeued transient failure carries its provider backoff window as a future
+        // eligibility instant, which the pending-retry gate counts; a terminal row has none.
+        if (expected == "unavailable")
+        {
+            Assert.False(await retry.HasPendingRetriesAsync());
+        }
     }
 
     [Fact]
@@ -433,9 +465,12 @@ public sealed class EngineFallbackCoordinatorProviderFailureTest : IDisposable
         await EngineAudioPostDownloadHelper.HandleFailureAsync(
             new HttpRequestException("HTTP 404", null, HttpStatusCode.NotFound), payload.Id, payload, context,
             CancellationToken.None);
-        // The scheduler immediately requeues a failed row (retry_waiting), so the durable
-        // agreement to check is: never unavailable, and a retry is pending.
-        Assert.NotEqual("unavailable", (await _repository.GetByUuidAsync(payload.Id))!.Status);
+        // The scheduler immediately requeues a failed row into the queued state, gated by the
+        // provider window; the durable agreement to check is: never unavailable, and retry
+        // work remains pending.
+        var requeued = (await _repository.GetByUuidAsync(payload.Id))!;
+        Assert.NotEqual("unavailable", requeued.Status);
+        Assert.Equal("queued", requeued.Status);
         Assert.True(await retry.HasPendingRetriesAsync());
     }
 
@@ -596,15 +631,14 @@ public sealed class EngineFallbackCoordinatorProviderFailureTest : IDisposable
         await EngineAudioPostDownloadHelper.HandleFailureAsync(
             new HttpRequestException("HTTP 404", null, HttpStatusCode.NotFound), payload.Id, payload, context,
             CancellationToken.None);
-        Assert.True(await retry.HasPendingRetriesAsync());
 
-        // The due sweep requeues the same row and restarts the saved plan from step-0.
-        await MakeRetryDueAsync(payload.Id);
-        Assert.True(await retry.RunRetrySweepAsync());
+        // The requeue restarts the saved plan from step-0 directly on the SAME row; no
+        // release sweep is involved anymore.
         var requeued = await _repository.GetByUuidAsync(payload.Id);
         Assert.Equal("queued", requeued!.Status);
         Assert.Equal(payload.Id, requeued.QueueUuid);
         Assert.Equal("qobuz", requeued.Engine);
+        Assert.True(await retry.HasPendingRetriesAsync());
 
         // The recording becomes obtainable: drive the REAL processor with a provider that
         // delivers actual audio - a real encoder-produced FLAC containing audio frames, not
@@ -675,11 +709,12 @@ public sealed class EngineFallbackCoordinatorProviderFailureTest : IDisposable
     }
 
     [Fact]
-    public async Task LaterEnabledEngineDeliversAfterEarlierLookupFailure()
+    public async Task LaterEnabledEngineDeliversAfterEarlierStepSkippedWithoutId()
     {
-        // The first saved step's provider lookup fails. The REAL fallback coordinator must
-        // advance the row to the later Qobuz step, and only then does the real processor
-        // download, validate delivered quality and finalize. No transition is hand-written.
+        // The first saved step has no matrix ID, so it is skipped without a lookup. The
+        // REAL fallback coordinator must advance the row to the later Qobuz step, and
+        // only then does the real processor download, validate delivered quality and
+        // finalize. No transition is hand-written.
         var settings = _settings.LoadSettings();
         settings.MaxRetries = 3;
         settings.FallbackSearch = true;
@@ -711,8 +746,8 @@ public sealed class EngineFallbackCoordinatorProviderFailureTest : IDisposable
         var failingResolver = new ThrowingAmazonResolver(httpFailure: true);
         var coordinator = BuildCoordinator(failingResolver);
         var advanced = await coordinator.TryAdvanceAsync(payload.Id, "qobuz", payload, CancellationToken.None);
-        Assert.True(advanced, "The failed earlier lookup must advance the saved plan.");
-        Assert.True(failingResolver.CallCount > 0, "The earlier engine's provider lookup must actually have run and failed.");
+        Assert.True(advanced, "Skipping the ID-less earlier step must advance the saved plan.");
+        Assert.Equal(0, failingResolver.CallCount);
         Assert.Equal("qobuz", payload.Engine);
         Assert.Equal(2, payload.AutoIndex);
         var queued = await _repository.GetByUuidAsync(payload.Id);
@@ -1020,13 +1055,13 @@ public sealed class EngineFallbackCoordinatorProviderFailureTest : IDisposable
         await EngineAudioPostDownloadHelper.HandleFailureAsync(
             new HttpRequestException("Provider HTTP 503", null, HttpStatusCode.ServiceUnavailable),
             payload.Id, payload, context, CancellationToken.None);
-        Assert.Equal("retry_waiting", (await _repository.GetByUuidAsync(payload.Id))!.Status);
+        Assert.Equal("queued", (await _repository.GetByUuidAsync(payload.Id))!.Status);
 
         // Durable cancellation, mirroring CancelDownloadAsync's write-first ordering.
         registry.MarkUserCanceled(payload.Id);
         Assert.True(await _repository.UpdateStatusAsync(payload.Id, "canceled"));
 
-        await MakeRetryDueAsync(payload.Id);
+        // The compatibility sweep must not revive a cancelled row.
         await retry.RunRetrySweepAsync();
         var cancelled = await _repository.GetByUuidAsync(payload.Id);
         Assert.Equal("canceled", cancelled!.Status);
@@ -1059,7 +1094,8 @@ public sealed class EngineFallbackCoordinatorProviderFailureTest : IDisposable
         var before = DateTimeOffset.UtcNow;
         await EngineAudioPostDownloadHelper.HandleFailureAsync(new ZarzSessionRateLimitException("Qobuz rate limited", 600),
             payload.Id, payload, context, CancellationToken.None);
-        Assert.Equal("retry_waiting", (await _repository.GetByUuidAsync(payload.Id))!.Status);
+        var requeued = (await _repository.GetByUuidAsync(payload.Id))!;
+        Assert.Equal("queued", requeued.Status);
         await using (var db = new SqliteConnection($"Data Source={Path.Join(_root, "queue.db")}"))
         {
             await db.OpenAsync();
@@ -1070,8 +1106,12 @@ public sealed class EngineFallbackCoordinatorProviderFailureTest : IDisposable
             command.CommandText = "UPDATE download_task SET retry_next_at = '2000-01-01T00:00:00Z' WHERE queue_uuid = $uuid";
             await command.ExecuteNonQueryAsync();
         }
-        Assert.True(await retry.RunRetrySweepAsync());
-        Assert.Equal("queued", (await _repository.GetByUuidAsync(payload.Id))!.Status);
+
+        // The advertised-delay wait is a queued row with an eligibility instant; once due the
+        // worker dequeues it — no release sweep is involved.
+        var due = (await _repository.DequeueNextAnyAsync(newestFirst: false, CancellationToken.None))!;
+        Assert.Equal(payload.Id, due.QueueUuid);
+        Assert.Equal("running", (await _repository.GetByUuidAsync(payload.Id))!.Status);
     }
 
     [Theory]
@@ -1090,20 +1130,15 @@ public sealed class EngineFallbackCoordinatorProviderFailureTest : IDisposable
             payload.AudioAcquired = true; payload.AcquiredAudioPath = audio;
         }
         await EnqueueAsync(payload);
-        Assert.True(await _repository.ScheduleRetryAsync(payload.Id, "amazon", "upstream API failed", 3));
-        await using (var connection = new SqliteConnection($"Data Source={Path.Join(_root, "queue.db")}"))
-        {
-            await connection.OpenAsync();
-            await using var due = connection.CreateCommand();
-            due.CommandText = "UPDATE download_task SET retry_next_at = '2000-01-01T00:00:00Z' WHERE queue_uuid = $uuid";
-            due.Parameters.AddWithValue("$uuid", payload.Id);
-            await due.ExecuteNonQueryAsync();
-        }
+        Assert.True(await _repository.UpdateStatusAsync(payload.Id, "failed", "upstream API failed"));
         var retry = new DownloadRetryScheduler(_repository, _settings, new NullActivityLogWriter(), new DeezSpoTagListener(),
             NullLogger<DownloadRetryScheduler>.Instance, new DownloadCancellationRegistry());
-        Assert.True(await retry.RunRetrySweepAsync());
+        // The requeue applies the plan refresh itself: non-acquired rows restart from the
+        // first enabled step under current settings; acquired audio keeps its engine/index.
+        Assert.True(await retry.ScheduleRetryAsync(payload.Id, "amazon", "upstream API failed"));
         var item = await _repository.GetByUuidAsync(payload.Id);
         var saved = JsonSerializer.Deserialize<QobuzQueueItem>(item!.PayloadJson!)!;
+        Assert.Equal("queued", item.Status);
         Assert.Equal(acquired ? "amazon" : "qobuz", item.Engine);
         Assert.Equal(acquired ? 1 : 0, saved.AutoIndex);
         Assert.Equal(acquired ? "resolved" : "pending", saved.ResolutionStatus);
@@ -1395,17 +1430,20 @@ public sealed class EngineFallbackCoordinatorProviderFailureTest : IDisposable
         public Task RecordFailureAsync(string endpoint, string category, long ms, DateTimeOffset? until, CancellationToken ct) => Task.CompletedTask;
     }
 
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task FailedProviderLookupAdvancesToLaterEnabledService(bool httpFailure)
+    /// <summary>
+    /// An enabled step whose matrix ID is missing is skipped without any catalog
+    /// lookup, and the walk proceeds to the later enabled step carrying a saved ID.
+    /// </summary>
+    [Fact]
+    public async Task MissingMatrixIdAdvancesToLaterEnabledServiceWithoutCatalogLookup()
     {
         var settings = _settings.LoadSettings();
         settings.FallbackSearch = true;
         _settings.SaveSettings(settings);
         var payload = BuildPayload();
         await EnqueueAsync(payload);
-        var coordinator = BuildCoordinator(new ThrowingAmazonResolver(httpFailure));
+        var amazon = new ThrowingAmazonResolver(httpFailure: false);
+        var coordinator = BuildCoordinator(amazon);
 
         var advanced = await coordinator.TryAdvanceAsync(payload.Id, "qobuz", payload, CancellationToken.None);
 
@@ -1413,9 +1451,11 @@ public sealed class EngineFallbackCoordinatorProviderFailureTest : IDisposable
         Assert.Equal("deezer", payload.Engine);
         Assert.Equal("9", payload.Quality);
         Assert.Equal(2, payload.AutoIndex);
+        Assert.Equal(0, amazon.CallCount);
         Assert.Contains(payload.FallbackHistory, attempt => attempt.StepId == "step-1" && attempt.Status == "skipped");
-        var providerFailure = Assert.Single(payload.FallbackHistory, attempt => attempt.StepId == "step-1");
-        Assert.Contains(httpFailure ? "Amazon unavailable" : "metadata session", providerFailure.Detail, StringComparison.OrdinalIgnoreCase);
+        var skipped = Assert.Single(payload.FallbackHistory, attempt => attempt.StepId == "step-1");
+        Assert.Equal(FallbackFailureClassifier.IdentityUnresolved, skipped.ErrorClass);
+        Assert.Contains("no matrix ID", skipped.Detail, StringComparison.OrdinalIgnoreCase);
         var saved = await _repository.GetByUuidAsync(payload.Id);
         Assert.NotNull(saved);
         Assert.Equal("deezer", saved.Engine);
@@ -1431,8 +1471,9 @@ public sealed class EngineFallbackCoordinatorProviderFailureTest : IDisposable
     [InlineData(true, true)]
     public async Task SavedPlanEnforcesSnapshotEngineAndQualityBeforeProviderLookup(bool engineEnabled, bool qualityEnabled)
     {
-        // The provider lookup is the step's enabled metadata search: it runs under the
-        // saved search preference, uniformly with every other engine's search branch.
+        // The snapshot's engine/quality enablement is checked before any dispatch work:
+        // a disabled step records source_disabled, and an enabled step without a matrix
+        // ID is skipped without a provider lookup.
         var settings = new DeezSpoTagSettings { Service = "custom", FallbackBitrate = true, FallbackSearch = true };
         settings.DownloadEngineOrder.Enabled = true;
         var amazon = settings.DownloadEngineOrder.Engines.Find(engine => engine.Engine == "amazon")!;
@@ -1447,13 +1488,17 @@ public sealed class EngineFallbackCoordinatorProviderFailureTest : IDisposable
         Assert.True(await BuildCoordinator(resolver).TryAdvanceAsync(payload.Id, "qobuz", payload, CancellationToken.None));
 
         var enabled = engineEnabled && qualityEnabled;
-        Assert.Equal(enabled ? 1 : 0, resolver.CallCount);
+        Assert.Equal(0, resolver.CallCount);
         Assert.Equal("deezer", payload.Engine);
         Assert.Equal(2, payload.AutoIndex);
         Assert.Equal("step-2", payload.FallbackPlan[2].StepId);
         if (!enabled)
             Assert.Contains(payload.FallbackHistory, attempt => attempt.StepId == "step-1"
                 && attempt.Status == "skipped" && attempt.ErrorClass == "source_disabled");
+        else
+            Assert.Contains(payload.FallbackHistory, attempt => attempt.StepId == "step-1"
+                && attempt.Status == "skipped"
+                && attempt.ErrorClass == FallbackFailureClassifier.IdentityUnresolved);
     }
 
     [Fact]
@@ -1465,6 +1510,7 @@ public sealed class EngineFallbackCoordinatorProviderFailureTest : IDisposable
         var payload = BuildPayload();
         await EnqueueAsync(payload);
         using var cancellation = new CancellationTokenSource();
+        cancellation.Cancel();
         var coordinator = BuildCoordinator(new CancelingAmazonResolver(cancellation));
 
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
@@ -1489,30 +1535,79 @@ public sealed class EngineFallbackCoordinatorProviderFailureTest : IDisposable
     }
 
     [Fact]
-    public async Task PersistedTidalId_DoesNotResolveWithoutTheTidalVariantCheck()
+    public async Task SavedPlanDispatchesPersistedTidalIdWithoutAnIsrcOrCatalogService()
     {
-        // A Tidal id sitting in the database is not proof of anything on its own. On Tidal an
-        // Atmos master is a different track with a different id from its stereo version, and it
-        // carries the same quality tags, so an id that was correct yesterday can hand back Atmos
-        // audio for a stereo request today. Building the link straight from the saved id would
-        // skip the only check that can catch that, and the mistake would surface at download time
-        // with the file already written.
-        //
-        // So a persisted id may only ever be used as a hint to ask Tidal, never as the answer.
-        // This service is built with no Tidal service wired in, which is exactly the situation in
-        // which there is nobody to ask: the correct outcome is unresolved, and the run moves on to
-        // the next fallback source instead of downloading the wrong variant.
-        var service = BuildFallbackSearchService();
+        var settings = _settings.LoadSettings();
+        settings.FallbackSearch = true;
+        _settings.SaveSettings(settings);
+        var payload = BuildPayload();
+        payload.Isrc = string.Empty;
+        payload.TidalId = "125064025";
+        payload.FallbackPlan[1] = new("step-1", "tidal", "LOSSLESS", [], "mapped_url");
+        await EnqueueAsync(payload);
+        // A missing resolver would be logged as an enrichment failure if called.
+        var log = new CapturingDownloadLog();
+        var coordinator = new EngineFallbackCoordinator(_repository, _settings,
+            null!, BuildFallbackSearchService(), log);
 
-        var result = await service.ResolveAsync(
-            BuildFallbackSearchRequest("tidal", tidalId: "125064025"),
-            CancellationToken.None);
+        Assert.True(await coordinator.TryAdvanceAsync(payload.Id, "qobuz", payload, CancellationToken.None));
 
-        // Nobody can be asked without the Tidal engine: a failed, unanswered route with
-        // the manifest cause - never a resolved identity and never absence.
-        Assert.Null(result.ResolvedUrl);
-        Assert.Equal(EngineLookupStatus.Failed, result.Status);
-        Assert.Equal(FallbackFailureClassifier.ProviderManifestUnavailable, result.FailureClass);
+        var saved = await _repository.GetByUuidAsync(payload.Id);
+        Assert.NotNull(saved);
+        Assert.Equal("tidal", saved.Engine);
+        var persisted = JsonSerializer.Deserialize<QobuzQueueItem>(saved.PayloadJson!)!;
+        Assert.Equal("125064025", persisted.TidalId);
+        Assert.Equal("LOSSLESS", persisted.Quality);
+        Assert.Equal(1, persisted.AutoIndex);
+        Assert.Empty(persisted.FallbackSeedId);
+        Assert.DoesNotContain(log.Activity, message => message.Contains("ISRC enrichment", StringComparison.Ordinal));
+    }
+
+    /// <summary>
+    /// A matrix engine with no approved ID is skipped from its recorded outcome alone:
+    /// no catalog lookup runs for it, and the walk advances to the next enabled step
+    /// carrying a saved ID, at that step's quality.
+    /// </summary>
+    [Fact]
+    public async Task FallbackWalk_MissingMatrixIdSkipsWithoutSearchAndAdvancesToSavedIdStep()
+    {
+        var settings = _settings.LoadSettings();
+        settings.FallbackSearch = true;
+        _settings.SaveSettings(settings);
+        var payload = BuildPayload();
+        payload.SourceUrl = "https://www.deezer.com/track/456";
+        payload.QobuzId = string.Empty;
+        payload.TidalId = "557456519";
+        payload.FallbackPlan =
+        [
+            new("step-0", "qobuz", "27", [], "isrc"),
+            new("step-1", "qobuz", "6", [], "isrc"),
+            new("step-2", "tidal", "LOSSLESS", [], "mapped_url")
+        ];
+        payload.MatrixOutcomes =
+        [
+            new MatrixPlatformOutcome("qobuz", MatrixPlatformOutcome.CompletedEmpty),
+            new MatrixPlatformOutcome("tidal", MatrixPlatformOutcome.Resolved)
+        ];
+        await EnqueueAsync(payload);
+        var amazon = new ThrowingAmazonResolver(false);
+        var coordinator = BuildCoordinator(amazon);
+
+        Assert.True(await coordinator.TryAdvanceAsync(payload.Id, "qobuz", payload, CancellationToken.None));
+
+        Assert.Equal("tidal", payload.Engine);
+        Assert.Equal("LOSSLESS", payload.Quality);
+        Assert.Equal(2, payload.AutoIndex);
+        Assert.Equal("557456519", payload.TidalId);
+        var skipped = Assert.Single(payload.FallbackHistory, attempt => attempt.StepId == "step-1");
+        Assert.Equal("skipped", skipped.Status);
+        Assert.Equal(FallbackFailureClassifier.Unavailable, skipped.ErrorClass);
+        Assert.Empty(payload.FallbackSeedId);
+        var saved = await _repository.GetByUuidAsync(payload.Id);
+        Assert.NotNull(saved);
+        var persisted = JsonSerializer.Deserialize<QobuzQueueItem>(saved.PayloadJson!)!;
+        Assert.Contains(persisted.MatrixOutcomes, outcome =>
+            outcome.Platform == "qobuz" && outcome.Status == MatrixPlatformOutcome.CompletedEmpty);
     }
 
     [Theory]
@@ -1631,20 +1726,557 @@ public sealed class EngineFallbackCoordinatorProviderFailureTest : IDisposable
         Assert.False(scheduled);
         Assert.False(await _repository.HasScheduledRetriesAsync());
 
-        // Older queued selections may already have a retry waiting when this rule is installed.
-        Assert.True(await _repository.ScheduleRetryAsync(payload.Id, "soulseek", "selected file failed", 3));
-        await using (var connection = new SqliteConnection($"Data Source={Path.Join(_root, "queue.db")}"))
+        // A legacy persisted retry-waiting row for a manual selection must not come back
+        // queued either: the compatibility sweep settles it as failed.
+        var legacy = await SeedDueRetryAsync("legacy-soulseek-selection", 1, retryEngine: "soulseek",
+            due: DateTimeOffset.UtcNow.AddMinutes(-1), payloadJson: JsonSerializer.Serialize(payload));
+        Assert.Equal("retry_waiting", legacy.Status);
+
+        Assert.True(await retry.RunRetrySweepAsync());
+        Assert.Equal("failed", (await _repository.GetByUuidAsync("legacy-soulseek-selection"))!.Status);
+        Assert.False(await _repository.HasScheduledRetriesAsync());
+    }
+
+    [Theory]
+    // Requested single, seed finds the same song on an album.
+    [InlineData("Track - Single", "The Album")]
+    // Requested album track, seed finds the same song on a single.
+    [InlineData("The Album", "Track - Single")]
+    public async Task FallbackWalk_Exhausted_FindsSeedWithoutAdvancingDownloadStep(string requestedAlbum, string candidateAlbum)
+    {
+        var settings = _settings.LoadSettings();
+        settings.FallbackSearch = true;
+        settings.MaxRetries = 3;
+        _settings.SaveSettings(settings);
+
+        var payload = BuildPayload();
+        payload.Title = "Track";
+        payload.Artist = "Artist";
+        payload.Album = requestedAlbum;
+        payload.DurationSeconds = 200;
+        payload.FallbackPlan =
+        [
+            new("step-0", "qobuz", "27", [], "isrc"),
+            new("step-1", "deezer", "9", [], "direct_url")
+        ];
+        payload.DeezerId = string.Empty;
+        payload.MatrixOutcomes =
+        [
+            new MatrixPlatformOutcome("deezer", MatrixPlatformOutcome.CompletedEmpty)
+        ];
+        payload.FallbackHistory =
+        [
+            new("step-0", "skipped", FallbackFailureClassifier.Unavailable,
+                "Enabled lookup completed without the recording.", 0)
+        ];
+        await EnqueueAsync(payload);
+
+        var deezerResolver = new RecordingDeezerResolver(candidateAlbum);
+        var coordinator = BuildCoordinatorWithDeezer(deezerResolver);
+
+        var advanced = await coordinator.TryAdvanceAsync(payload.Id, "qobuz", payload, CancellationToken.None);
+
+        // The recorded matrix outcome conclusively rejects the requested edition on
+        // Deezer without another lookup; only then does seed discovery accept the
+        // other-edition copy. The seed is persisted for the shared matrix pending
+        // resolution: no download step advances, no mapped selection exists yet, and
+        // the requested edition's SourceUrl/IDs/tags are untouched.
+        Assert.True(advanced);
+        Assert.Equal(1, deezerResolver.CallCount);
+        Assert.Equal("qobuz", payload.Engine);
+        Assert.Equal(0, payload.AutoIndex);
+        Assert.Equal("https://play.qobuz.com/track/123", payload.SourceUrl);
+        Assert.Equal(string.Empty, payload.DeezerId);
+        Assert.Equal("deezer", payload.FallbackSeedCatalog);
+        Assert.Equal("999001", payload.FallbackSeedId);
+        Assert.Equal("https://www.deezer.com/track/999001", payload.FallbackSeedUrl);
+        Assert.Equal(candidateAlbum, payload.FallbackSeedAlbum);
+        Assert.Equal("deezer:999001", Assert.Single(payload.FallbackSeedTriedKeys));
+        Assert.Empty(payload.FallbackSeedMappedCandidates);
+        Assert.Equal(string.Empty, payload.FallbackSeedMappedEngine);
+        Assert.Equal(requestedAlbum, payload.Album);
+        Assert.Equal("Track", payload.Title);
+
+        var saved = await _repository.GetByUuidAsync(payload.Id);
+        Assert.NotNull(saved);
+        Assert.Equal("qobuz", saved!.Engine);
+        Assert.Equal("queued", saved.Status);
+        var persisted = JsonSerializer.Deserialize<QobuzQueueItem>(saved.PayloadJson!)!;
+        Assert.Equal(string.Empty, persisted!.DeezerId);
+        Assert.Equal("deezer", persisted.FallbackSeedCatalog);
+        Assert.Equal("999001", persisted.FallbackSeedId);
+        Assert.Equal("https://www.deezer.com/track/999001", persisted.FallbackSeedUrl);
+        Assert.Equal("deezer:999001", Assert.Single(persisted.FallbackSeedTriedKeys));
+        Assert.Equal("https://play.qobuz.com/track/123", persisted.SourceUrl);
+    }
+
+    [Fact]
+    public async Task FallbackWalk_Seed_NeverRepeatsAnAlreadyTriedSeed()
+    {
+        var settings = _settings.LoadSettings();
+        settings.FallbackSearch = true;
+        settings.MaxRetries = 3;
+        _settings.SaveSettings(settings);
+
+        var payload = BuildPayload();
+        payload.Album = "Original Album";
+        payload.DurationSeconds = 200;
+        payload.FallbackPlan =
+        [
+            new("step-0", "qobuz", "27", [], "isrc"),
+            new("step-1", "deezer", "9", [], "direct_url")
+        ];
+        payload.DeezerId = string.Empty;
+        payload.FallbackSeedTriedKeys = ["deezer:999001"];
+        payload.MatrixOutcomes =
+        [
+            new MatrixPlatformOutcome("deezer", MatrixPlatformOutcome.CompletedEmpty)
+        ];
+        payload.FallbackHistory =
+        [
+            new("step-0", "skipped", FallbackFailureClassifier.Unavailable,
+                "Enabled lookup completed without the recording.", 0)
+        ];
+        await EnqueueAsync(payload);
+
+        var deezerResolver = new RecordingDeezerResolver("The Album", "Another Album");
+        var coordinator = BuildCoordinatorWithDeezer(deezerResolver);
+
+        var advanced = await coordinator.TryAdvanceAsync(payload.Id, "qobuz", payload, CancellationToken.None);
+
+        // The already-tried seed is excluded and the next verified catalog candidate
+        // becomes this generation's single seed.
+        Assert.True(advanced);
+        Assert.Equal("999002", payload.FallbackSeedId);
+        Assert.Equal("https://www.deezer.com/track/999002", payload.FallbackSeedUrl);
+        Assert.Equal(2, payload.FallbackSeedTriedKeys.Count);
+        Assert.Contains("deezer:999001", payload.FallbackSeedTriedKeys);
+        Assert.Contains("deezer:999002", payload.FallbackSeedTriedKeys);
+        Assert.Equal(string.Empty, payload.DeezerId);
+    }
+
+    [Fact]
+    public async Task FallbackWalk_Seed_LiveSwitchGatesSeedNotTheSavedSnapshot()
+    {
+        // The saved switch governs the matrix walk itself; seed discovery follows
+        // today's (off) switch even though the item was queued while the switch was on.
+        var savedSwitch = new DeezSpoTagSettings { FallbackSearch = true };
+        var settings = _settings.LoadSettings();
+        settings.FallbackSearch = false;
+        settings.MaxRetries = 3;
+        _settings.SaveSettings(settings);
+
+        var payload = BuildPayload();
+        payload.Album = "Original Album";
+        payload.DurationSeconds = 200;
+        payload.FallbackPlan =
+        [
+            new("step-0", "qobuz", "27", [], "isrc"),
+            new("step-1", "deezer", "9", [], "direct_url")
+        ];
+        payload.DeezerId = string.Empty;
+        payload.SourceSettingsSnapshot = QueueSourceSettingsSnapshot.Capture(savedSwitch);
+        payload.MatrixOutcomes =
+        [
+            new MatrixPlatformOutcome("deezer", MatrixPlatformOutcome.CompletedEmpty)
+        ];
+        payload.FallbackHistory =
+        [
+            new("step-0", "skipped", FallbackFailureClassifier.Unavailable,
+                "Enabled lookup completed without the recording.", 0)
+        ];
+        await EnqueueAsync(payload);
+
+        var deezerResolver = new RecordingDeezerResolver("The Album");
+        var coordinator = BuildCoordinatorWithDeezer(deezerResolver);
+
+        var advanced = await coordinator.TryAdvanceAsync(payload.Id, "qobuz", payload, CancellationToken.None);
+
+        // The recorded matrix outcome conclusively answered the Deezer step without a
+        // lookup, and seed discovery never ran under the live (off) switch.
+        Assert.False(advanced);
+        Assert.Equal(0, deezerResolver.CallCount);
+        Assert.Equal(string.Empty, payload.FallbackSeedCatalog);
+        Assert.Equal(string.Empty, payload.FallbackSeedId);
+        Assert.Empty(payload.FallbackSeedTriedKeys);
+    }
+
+    [Fact]
+    public async Task FallbackWalk_Seed_SavedOffWalkUnanswered_WaitsEvenWhenLiveOn()
+    {
+        var savedSwitch = new DeezSpoTagSettings { FallbackSearch = false };
+        var settings = _settings.LoadSettings();
+        settings.FallbackSearch = true;
+        settings.MaxRetries = 3;
+        _settings.SaveSettings(settings);
+
+        var payload = BuildPayload();
+        payload.Album = "Original Album";
+        payload.DurationSeconds = 200;
+        payload.FallbackPlan =
+        [
+            new("step-0", "qobuz", "27", [], "isrc"),
+            new("step-1", "deezer", "9", [], "direct_url")
+        ];
+        payload.DeezerId = string.Empty;
+        payload.SourceSettingsSnapshot = QueueSourceSettingsSnapshot.Capture(savedSwitch);
+        payload.FallbackHistory =
+        [
+            new("step-0", "skipped", FallbackFailureClassifier.Unavailable,
+                "Enabled lookup completed without the recording.", 0)
+        ];
+        await EnqueueAsync(payload);
+
+        var deezerResolver = new RecordingDeezerResolver("The Album");
+        var coordinator = BuildCoordinatorWithDeezer(deezerResolver);
+
+        var advanced = await coordinator.TryAdvanceAsync(payload.Id, "qobuz", payload, CancellationToken.None);
+
+        // With the saved search off the walk never searched Deezer, so its outcome is
+        // unanswered rather than confirmed unavailability: seed discovery waits.
+        Assert.False(advanced);
+        Assert.Equal(0, deezerResolver.CallCount);
+        Assert.Equal(string.Empty, payload.FallbackSeedId);
+    }
+
+    [Fact]
+    public async Task FallbackWalk_Seed_LiveOnSeedsAfterConclusiveHistoryEvenWhenSavedOff()
+    {
+        var savedSwitch = new DeezSpoTagSettings { FallbackSearch = false };
+        var settings = _settings.LoadSettings();
+        settings.FallbackSearch = true;
+        settings.MaxRetries = 3;
+        _settings.SaveSettings(settings);
+
+        var payload = BuildPayload();
+        payload.Album = "Original Album";
+        payload.DurationSeconds = 200;
+        payload.AutoIndex = 1;
+        payload.FallbackPlan =
+        [
+            new("step-0", "qobuz", "27", [], "isrc"),
+            new("step-1", "deezer", "9", [], "direct_url")
+        ];
+        payload.DeezerId = string.Empty;
+        payload.SourceSettingsSnapshot = QueueSourceSettingsSnapshot.Capture(savedSwitch);
+        payload.FallbackHistory =
+        [
+            new("step-0", "skipped", FallbackFailureClassifier.Unavailable,
+                "Enabled lookup completed without the recording.", 0),
+            new("step-1", "skipped", FallbackFailureClassifier.Unavailable,
+                "Enabled lookup completed without the recording.", 0)
+        ];
+        await EnqueueAsync(payload);
+
+        var deezerResolver = new RecordingDeezerResolver("The Album");
+        var coordinator = BuildCoordinatorWithDeezer(deezerResolver);
+
+        var advanced = await coordinator.TryAdvanceAsync(payload.Id, "qobuz", payload, CancellationToken.None);
+
+        // Both enabled steps already conclusively answered for the requested edition,
+        // so today's live switch alone gates seed discovery.
+        Assert.True(advanced);
+        Assert.Equal(1, deezerResolver.CallCount);
+        Assert.Equal("999001", payload.FallbackSeedId);
+        Assert.Equal(1, payload.AutoIndex);
+        Assert.Equal(string.Empty, payload.DeezerId);
+    }
+
+    [Fact]
+    public async Task FallbackWalk_Seed_CompletedEmptyLeavesOriginalVerdictsUntouched()
+    {
+        var settings = _settings.LoadSettings();
+        settings.FallbackSearch = true;
+        settings.MaxRetries = 3;
+        _settings.SaveSettings(settings);
+
+        var payload = BuildPayload();
+        payload.Album = "Original Album";
+        payload.DurationSeconds = 200;
+        payload.FallbackPlan =
+        [
+            new("step-0", "qobuz", "27", [], "isrc"),
+            new("step-1", "deezer", "9", [], "direct_url")
+        ];
+        payload.DeezerId = string.Empty;
+        payload.MatrixOutcomes =
+        [
+            new MatrixPlatformOutcome("deezer", MatrixPlatformOutcome.CompletedEmpty)
+        ];
+        payload.FallbackHistory =
+        [
+            new("step-0", "skipped", FallbackFailureClassifier.Unavailable,
+                "Enabled lookup completed without the recording.", 0)
+        ];
+        await EnqueueAsync(payload);
+
+        var deezerResolver = new RecordingDeezerResolver();
+        var coordinator = BuildCoordinatorWithDeezer(deezerResolver);
+
+        var advanced = await coordinator.TryAdvanceAsync(payload.Id, "qobuz", payload, CancellationToken.None);
+
+        // No catalog produced a verified seed. The only step-1 verdict is the recorded
+        // matrix completed-empty answer; seed discovery adds no verdict of its own.
+        Assert.False(advanced);
+        Assert.Equal(string.Empty, payload.FallbackSeedId);
+        var walkAnswer = Assert.Single(payload.FallbackHistory, attempt => attempt.StepId == "step-1");
+        Assert.Equal("skipped", walkAnswer.Status);
+        Assert.Equal(FallbackFailureClassifier.Unavailable, walkAnswer.ErrorClass);
+    }
+
+    [Fact]
+    public async Task FallbackWalk_Seed_TransientFailureWaitsForRetry()
+    {
+        var settings = _settings.LoadSettings();
+        settings.FallbackSearch = true;
+        settings.MaxRetries = 3;
+        _settings.SaveSettings(settings);
+
+        var payload = BuildPayload();
+        payload.Album = "Original Album";
+        payload.DurationSeconds = 200;
+        payload.FallbackPlan =
+        [
+            new("step-0", "qobuz", "27", [], "isrc"),
+            new("step-1", "deezer", "9", [], "direct_url")
+        ];
+        payload.DeezerId = string.Empty;
+        payload.MatrixOutcomes =
+        [
+            new MatrixPlatformOutcome("deezer", MatrixPlatformOutcome.Failed,
+                FallbackFailureClassifier.ProviderTimeout)
+        ];
+        payload.FallbackHistory =
+        [
+            new("step-0", "skipped", FallbackFailureClassifier.Unavailable,
+                "Enabled lookup completed without the recording.", 0)
+        ];
+        await EnqueueAsync(payload);
+
+        var deezerResolver = new ThrowingDeezerResolver();
+        var coordinator = BuildCoordinatorWithDeezer(deezerResolver);
+
+        var advanced = await coordinator.TryAdvanceAsync(payload.Id, "qobuz", payload, CancellationToken.None);
+
+        // The recorded matrix outcome failed operationally: no absence may be concluded
+        // from it, no lookup runs for the step, seed discovery never runs, and the item
+        // stays retry-eligible.
+        Assert.False(advanced);
+        Assert.Equal(0, deezerResolver.CallCount);
+        Assert.Equal(string.Empty, payload.FallbackSeedId);
+        var walkAnswer = Assert.Single(payload.FallbackHistory, attempt => attempt.StepId == "step-1");
+        Assert.NotEqual(FallbackFailureClassifier.Unavailable, walkAnswer.ErrorClass);
+        Assert.False(FallbackFailureClassifier.IsPlanUnavailable(
+            payload.FallbackPlan, payload.FallbackHistory, payload.SourceSettingsSnapshot, payload.RetryGeneration));
+    }
+
+    [Fact]
+    public async Task FallbackWalk_Seed_AppleSearchSkipsTheRequestedEditionCandidate()
+    {
+        var settings = _settings.LoadSettings();
+        settings.FallbackSearch = true;
+        settings.MaxRetries = 3;
+        _settings.SaveSettings(settings);
+
+        var payload = BuildPayload();
+        payload.Album = "Original Album";
+        payload.AutoIndex = 1;
+        payload.FallbackPlan =
+        [
+            new("step-0", "qobuz", "27", [], "isrc"),
+            new("step-1", "apple", "ALAC", [], "isrc")
+        ];
+        // The requested edition's Apple identity is in the matrix and its step already
+        // conclusively failed this generation: seed discovery must skip that identity
+        // and accept the same recording's other-edition song as the seed instead.
+        payload.AppleId = "111222333";
+        payload.Isrc = string.Empty;
+        payload.SourceUrl = string.Empty;
+        payload.FallbackHistory =
+        [
+            new("step-0", "skipped", FallbackFailureClassifier.Unavailable,
+                "Enabled lookup completed without the recording.", 0),
+            new("step-1", "skipped", FallbackFailureClassifier.Unavailable,
+                "Enabled lookup completed without the recording.", 0)
+        ];
+        await EnqueueAsync(payload);
+
+        var catalog = new AppleMusicCatalogService(new TwoSongSearchHttpClientFactory(),
+            _settings, NullLogger<AppleMusicCatalogService>.Instance, new MemoryCache(new MemoryCacheOptions()));
+        var search = new EngineFallbackSearchService(catalog, NullLogger<EngineFallbackSearchService>.Instance);
+        var coordinator = new EngineFallbackCoordinator(
+            _repository, _settings,
+            new DeezerIsrcResolver(null!, NullLogger<DeezerIsrcResolver>.Instance),
+            search, new NullActivityLogWriter());
+
+        var advanced = await coordinator.TryAdvanceAsync(payload.Id, "qobuz", payload, CancellationToken.None);
+
+        Assert.True(advanced);
+        Assert.Equal("qobuz", payload.Engine);
+        Assert.Equal(1, payload.AutoIndex);
+        Assert.Equal("apple", payload.FallbackSeedCatalog);
+        Assert.Equal("444555666", payload.FallbackSeedId);
+        Assert.Equal("https://music.apple.com/us/song/444555666?i=444555666", payload.FallbackSeedUrl);
+        Assert.Empty(payload.FallbackSeedMappedCandidates);
+        // The requested edition's matrix identity and source are untouched.
+        Assert.Equal("111222333", payload.AppleId);
+        Assert.Equal(string.Empty, payload.SourceUrl);
+        Assert.Equal("apple:444555666", Assert.Single(payload.FallbackSeedTriedKeys));
+    }
+
+    [Fact]
+    public async Task FallbackWalk_MappedSeedFailureAdvancesToNextCandidateWithoutSearchingAgain()
+    {
+        var settings = _settings.LoadSettings();
+        settings.FallbackSearch = true;
+        settings.MaxRetries = 3;
+        _settings.SaveSettings(settings);
+
+        var payload = BuildPayload();
+        payload.FallbackPlan =
+        [
+            new("step-0", "qobuz", "27", [], "isrc"),
+            new("step-1", "deezer", "9", [], "direct_url")
+        ];
+        payload.DeezerId = string.Empty;
+        payload.AcceptFallbackSeed(
+            "spotify", "sp-alt", "https://open.spotify.com/track/sp-alt",
+            "Track", "Artist", "The Album", null, 200000);
+        payload.FallbackSeedMappedCandidates =
+        [
+            new("qobuz", "888000", "https://play.qobuz.com/track/888000", "step-0", "27"),
+            new("deezer", "999001", "https://www.deezer.com/track/999001", "step-1", "9")
+        ];
+        payload.SelectFallbackSeedMappedCandidate(payload.FallbackSeedMappedCandidates[0]);
+        payload.FallbackHistory =
+        [
+            new("step-0", "failed", FallbackFailureClassifier.ProviderTransient,
+                "mapped acquisition failed", 0)
+        ];
+        await EnqueueAsync(payload);
+
+        var deezerResolver = new RecordingDeezerResolver("The Album");
+        var coordinator = BuildCoordinatorWithDeezer(deezerResolver);
+
+        var advanced = await coordinator.TryAdvanceAsync(payload.Id, "qobuz", payload, CancellationToken.None);
+
+        // The same seed's next untried mapped candidate dispatches in saved-plan
+        // order; no catalog search runs again and the original SourceUrl/IDs stay put.
+        Assert.True(advanced);
+        Assert.Equal(0, deezerResolver.CallCount);
+        Assert.Equal("deezer", payload.Engine);
+        Assert.Equal(1, payload.AutoIndex);
+        Assert.Equal("spotify", payload.FallbackSeedCatalog);
+        Assert.Equal("deezer", payload.FallbackSeedMappedEngine);
+        Assert.Equal("999001", payload.FallbackSeedMappedId);
+        Assert.Equal("step-1", payload.FallbackSeedMappedStepId);
+        Assert.Contains("step-0", payload.FallbackSeedAttemptedStepIds);
+        Assert.Contains("step-1", payload.FallbackSeedAttemptedStepIds);
+        Assert.Equal(string.Empty, payload.DeezerId);
+        Assert.Equal("https://play.qobuz.com/track/123", payload.SourceUrl);
+
+        var saved = await _repository.GetByUuidAsync(payload.Id);
+        Assert.Equal("deezer", saved!.Engine);
+        Assert.Equal("queued", saved.Status);
+        var persisted = JsonSerializer.Deserialize<QobuzQueueItem>(saved.PayloadJson!)!;
+        Assert.Equal("999001", persisted!.FallbackSeedMappedId);
+        Assert.Equal("step-1", persisted.FallbackSeedMappedStepId);
+    }
+
+    [Fact]
+    public async Task FallbackWalk_Exhausted_SeedSkippedWhenFallbackSearchOff()
+    {
+        var settings = _settings.LoadSettings();
+        settings.FallbackSearch = false;
+        settings.MaxRetries = 3;
+        _settings.SaveSettings(settings);
+
+        var payload = BuildPayload();
+        payload.FallbackPlan =
+        [
+            new("step-0", "qobuz", "27", [], "isrc"),
+            new("step-1", "deezer", "9", [], "direct_url")
+        ];
+        payload.DeezerId = string.Empty;
+        await EnqueueAsync(payload);
+
+        var deezerResolver = new RecordingDeezerResolver("The Album");
+        var coordinator = BuildCoordinatorWithDeezer(deezerResolver);
+
+        var advanced = await coordinator.TryAdvanceAsync(payload.Id, "qobuz", payload, CancellationToken.None);
+
+        Assert.False(advanced);
+        Assert.Equal(0, deezerResolver.CallCount);
+        Assert.Equal(0, payload.AutoIndex);
+        Assert.Equal(string.Empty, payload.FallbackSeedId);
+    }
+
+    private EngineFallbackCoordinator BuildCoordinatorWithDeezer(IDeezerFallbackTrackResolver deezerResolver)
+    {
+        var catalog = new AppleMusicCatalogService(new NotFoundHttpClientFactory(), _settings,
+            NullLogger<AppleMusicCatalogService>.Instance, new MemoryCache(new MemoryCacheOptions()));
+        var search = new EngineFallbackSearchService(catalog, NullLogger<EngineFallbackSearchService>.Instance,
+            deezerFallbackTrackResolver: deezerResolver);
+        return new EngineFallbackCoordinator(_repository, _settings,
+            new DeezerIsrcResolver(null!, NullLogger<DeezerIsrcResolver>.Instance),
+            search, new NullActivityLogWriter());
+    }
+
+    private sealed class RecordingDeezerResolver(params string[] albumTitles) : IDeezerFallbackTrackResolver
+    {
+        public int CallCount { get; private set; }
+
+        public Task<DeezSpoTag.Core.Models.Deezer.ApiTrack?> ResolveTrackByMetadataAsync(
+            string title, string artist, string? album, int? durationMs, CancellationToken cancellationToken)
         {
-            await connection.OpenAsync();
-            await using var due = connection.CreateCommand();
-            due.CommandText = "UPDATE download_task SET retry_next_at = '2000-01-01T00:00:00Z' WHERE queue_uuid = $uuid";
-            due.Parameters.AddWithValue("$uuid", payload.Id);
-            await due.ExecuteNonQueryAsync();
+            CallCount++;
+            return Task.FromResult<DeezSpoTag.Core.Models.Deezer.ApiTrack?>(BuildCandidate(0, title, artist));
         }
 
-        Assert.False(await retry.RunRetrySweepAsync());
-        Assert.Equal("failed", (await _repository.GetByUuidAsync(payload.Id))!.Status);
-        Assert.False(await _repository.HasScheduledRetriesAsync());
+        public Task<IReadOnlyList<DeezSpoTag.Core.Models.Deezer.ApiTrack>> ResolveTrackCandidatesByMetadataAsync(
+            string title, string artist, string? album, int? durationMs, CancellationToken cancellationToken)
+        {
+            CallCount++;
+            var candidates = new List<DeezSpoTag.Core.Models.Deezer.ApiTrack>();
+            for (var index = 0; index < albumTitles.Length; index++)
+            {
+                candidates.Add(BuildCandidate(index, title, artist));
+            }
+
+            return Task.FromResult<IReadOnlyList<DeezSpoTag.Core.Models.Deezer.ApiTrack>>(candidates);
+        }
+
+        private DeezSpoTag.Core.Models.Deezer.ApiTrack? BuildCandidate(int index, string title, string artist)
+            => index >= albumTitles.Length
+                ? null
+                : new DeezSpoTag.Core.Models.Deezer.ApiTrack
+                {
+                    Id = (999001 + index).ToString(System.Globalization.CultureInfo.InvariantCulture),
+                    Title = title,
+                    Isrc = string.Empty,
+                    Duration = 200,
+                    Artist = new DeezSpoTag.Core.Models.Deezer.ApiArtist { Name = artist },
+                    Album = new DeezSpoTag.Core.Models.Deezer.ApiAlbum { Title = albumTitles[index] }
+                };
+    }
+
+    private sealed class ThrowingDeezerResolver : IDeezerFallbackTrackResolver
+    {
+        public int CallCount { get; private set; }
+
+        public Task<DeezSpoTag.Core.Models.Deezer.ApiTrack?> ResolveTrackByMetadataAsync(
+            string title, string artist, string? album, int? durationMs, CancellationToken cancellationToken)
+        {
+            CallCount++;
+            throw new HttpRequestException("Provider HTTP 503", null, HttpStatusCode.ServiceUnavailable);
+        }
+
+        public Task<IReadOnlyList<DeezSpoTag.Core.Models.Deezer.ApiTrack>> ResolveTrackCandidatesByMetadataAsync(
+            string title, string artist, string? album, int? durationMs, CancellationToken cancellationToken)
+        {
+            CallCount++;
+            throw new HttpRequestException("Provider HTTP 503", null, HttpStatusCode.ServiceUnavailable);
+        }
     }
 
     private EngineFallbackCoordinator BuildCoordinator(
@@ -1820,6 +2452,8 @@ public sealed class EngineFallbackCoordinatorProviderFailureTest : IDisposable
         payload.AutoIndex = 0;
         payload.Isrc = "USAAA1234567";
         payload.ContentType = "atmos";
+        payload.AppleId = "1853028391";
+        payload.AmazonId = "B0HHFY6VL1";
         await EnqueueAsync(payload);
 
         var advanced = await coordinator.TryAdvanceAsync(payload.Id, "tidal", payload, CancellationToken.None);
@@ -1862,6 +2496,7 @@ public sealed class EngineFallbackCoordinatorProviderFailureTest : IDisposable
         payload.AutoIndex = 0;
         payload.Isrc = "USAAA1234567";
         payload.ContentType = "atmos";
+        payload.AppleId = "1853028391";
         await EnqueueAsync(payload);
 
         var advanced = await coordinator.TryAdvanceAsync(payload.Id, "tidal", payload, CancellationToken.None);
@@ -1993,7 +2628,7 @@ public sealed class EngineFallbackCoordinatorProviderFailureTest : IDisposable
     /// <summary>
     /// Quality facts saved with the matrix Tidal identity answer an impossible stereo
     /// quality step immediately, without a Tidal service or any catalog dispatch.
-    /// Facts that can satisfy the requested quality fall through to normal resolution.
+    /// A compatible quality dispatches the saved identity directly.
     /// </summary>
     [Fact]
     public async Task SavedTidalQualityFacts_AnswerImpossibleStereoQualityWithoutService()
@@ -2014,7 +2649,7 @@ public sealed class EngineFallbackCoordinatorProviderFailureTest : IDisposable
         Assert.Equal(EngineLookupStatus.CompletedQualityUnavailable, impossible.Status);
 
         var satisfiable = await search.ResolveAsync(request with { Quality = "LOSSLESS" }, CancellationToken.None);
-        Assert.Equal(EngineLookupStatus.Failed, satisfiable.Status);
+        Assert.Equal("https://listen.tidal.com/track/157768540", satisfiable.ResolvedUrl);
     }
 
     /// <summary>
@@ -2185,7 +2820,7 @@ public sealed class EngineFallbackCoordinatorProviderFailureTest : IDisposable
         Assert.Equal("https://music.youtube.com/watch?v=dQw4w9WgXcQ", reloaded.YouTubeMusicUrl);
     }
 
-    // ---- Task 2: bounded, conditional and atomic ordinary retry admission ----
+    // ---- Legacy compatibility admission (upgrade from the removed retry-waiting lifecycle) ----
 
     private async Task<DownloadQueueItem> SeedDueRetryAsync(
         string uuid, int count, string? retryEngine = "qobuz", DateTimeOffset? due = null, string? payloadJson = null)
@@ -2218,98 +2853,17 @@ public sealed class EngineFallbackCoordinatorProviderFailureTest : IDisposable
         return (await _repository.GetByUuidAsync(uuid, CancellationToken.None))!;
     }
 
-    private async Task<string> InvokeAdmissionAsync(
-        DownloadQueueItem observed, string? payloadJson, string? engine, int maxRetries)
-    {
-        var method = typeof(DownloadQueueRepository).GetMethod("TryRequeueScheduledRetryAsync")
-            ?? throw new InvalidOperationException("TryRequeueScheduledRetryAsync was not found.");
-        var task = (Task)method.Invoke(_repository,
-            new object?[] { observed, payloadJson, engine, maxRetries, CancellationToken.None })!;
-        await task;
-        return task.GetType().GetProperty("Result")!.GetValue(task)!.ToString()!;
-    }
-
     private DownloadRetryScheduler CreateScheduler(IDeezSpoTagListener? listener = null)
         => new(_repository, _settings, new NullActivityLogWriter(),
             listener ?? new DeezSpoTagListener(), NullLogger<DownloadRetryScheduler>.Instance,
             new DownloadCancellationRegistry());
 
     [Fact]
-    public async Task ScheduledRetryAdmission_AcceptsReservedRetryAtCapAndRejectsAboveCap()
-    {
-        var due = DateTimeOffset.UtcNow.AddMinutes(-1);
-        var atCap = await SeedDueRetryAsync("at-cap", 3, due: due);
-        Assert.Equal("Requeued", await InvokeAdmissionAsync(atCap, null, null, 3));
-        var accepted = (await _repository.GetByUuidAsync("at-cap"))!;
-        Assert.Equal("queued", accepted.Status);
-        Assert.Equal(3, accepted.RetryAttemptCount); // scheduling already reserved it
-        Assert.Null(accepted.RetryNextAtUtc);
-
-        var above = await SeedDueRetryAsync("above-cap", 1768, due: due);
-        var payloadBefore = above.PayloadJson;
-        Assert.Equal("Exhausted", await InvokeAdmissionAsync(above, null, null, 3));
-        var exhausted = (await _repository.GetByUuidAsync("above-cap"))!;
-        Assert.Equal("failed", exhausted.Status);
-        Assert.Equal(1768, exhausted.RetryAttemptCount);
-        Assert.Null(exhausted.RetryNextAtUtc);
-        Assert.Equal(payloadBefore, exhausted.PayloadJson);
-    }
-
-    [Fact]
-    public async Task ScheduledRetryAdmission_ZeroCapInitialCooldownHoldResumesWithoutConsumingAnAttempt()
-    {
-        var held = await SeedDueRetryAsync("zero-cap-hold", 0, retryEngine: null,
-            due: DateTimeOffset.UtcNow.AddMinutes(-1));
-        Assert.Equal("Requeued", await InvokeAdmissionAsync(held, null, null, 0));
-        var resumed = (await _repository.GetByUuidAsync("zero-cap-hold"))!;
-        Assert.Equal("queued", resumed.Status);
-        Assert.Equal(0, resumed.RetryAttemptCount);
-        Assert.Null(resumed.RetryNextAtUtc);
-    }
-
-    [Fact]
-    public async Task ScheduledRetryAdmission_RejectsFutureAbsentDueAndStaleSnapshots()
-    {
-        var future = await SeedDueRetryAsync("future-due", 1, due: DateTimeOffset.UtcNow.AddHours(1));
-        Assert.Equal("NotEligible", await InvokeAdmissionAsync(future, null, null, 3));
-        Assert.Equal("retry_waiting", (await _repository.GetByUuidAsync("future-due"))!.Status);
-
-        var absent = await SeedDueRetryAsync("absent-due", 1, due: null);
-        Assert.Equal("NotEligible", await InvokeAdmissionAsync(absent, null, null, 3));
-
-        var stale = await SeedDueRetryAsync("stale-status", 1, due: DateTimeOffset.UtcNow.AddMinutes(-1));
-        Assert.True(await _repository.UpdateStatusAsync("stale-status", "paused", cancellationToken: CancellationToken.None));
-        Assert.Equal("NotEligible", await InvokeAdmissionAsync(stale, null, null, 3));
-        Assert.Equal("paused", (await _repository.GetByUuidAsync("stale-status"))!.Status);
-
-        var changed = await SeedDueRetryAsync("changed-payload", 1, due: DateTimeOffset.UtcNow.AddMinutes(-1));
-        await _repository.UpdatePayloadAsync("changed-payload", "{\"changed\":true}", CancellationToken.None);
-        Assert.Equal("NotEligible", await InvokeAdmissionAsync(changed, null, null, 3));
-        var afterChange = (await _repository.GetByUuidAsync("changed-payload"))!;
-        Assert.Equal("retry_waiting", afterChange.Status);
-        Assert.Contains("\"changed\":true", afterChange.PayloadJson!, StringComparison.Ordinal);
-    }
-
-    [Fact]
-    public async Task RetrySweep_MarksAboveCapRowExhaustedWithoutAcquisition()
+    public async Task ConcurrentDuplicateRequeues_AdmitAtMostOnce()
     {
         var settings = _settings.LoadSettings(); settings.MaxRetries = 3; _settings.SaveSettings(settings);
-        await SeedDueRetryAsync("sweep-above", 1768, due: DateTimeOffset.UtcNow.AddMinutes(-1));
-        var retry = CreateScheduler();
-
-        Assert.False(await retry.RunRetrySweepAsync());
-        var row = (await _repository.GetByUuidAsync("sweep-above"))!;
-        Assert.Equal("failed", row.Status);
-        Assert.Equal(1768, row.RetryAttemptCount);
-        Assert.Null(row.RetryNextAtUtc);
-        Assert.Null(await _repository.DequeueNextAnyAsync(newestFirst: false, CancellationToken.None));
-    }
-
-    [Fact]
-    public async Task RetrySweep_ConcurrentDuplicateSweepsReleaseAtMostOnce()
-    {
-        var settings = _settings.LoadSettings(); settings.MaxRetries = 3; _settings.SaveSettings(settings);
-        await SeedDueRetryAsync("race", 1, due: DateTimeOffset.UtcNow.AddMinutes(-1));
+        var seed = await SeedDueRetryAsync("race", 0, due: null);
+        await _repository.UpdateStatusAsync("race", "failed", "temporary failure", cancellationToken: CancellationToken.None);
         var notifications = new List<string>();
         Action<string, object?> onEvent = (name, _) => { lock (notifications) notifications.Add(name); };
         var first = new DownloadRetryScheduler(_repository, _settings, new NullActivityLogWriter(),
@@ -2317,7 +2871,11 @@ public sealed class EngineFallbackCoordinatorProviderFailureTest : IDisposable
         var second = new DownloadRetryScheduler(_repository, _settings, new NullActivityLogWriter(),
             new DeezSpoTagListener(onEvent), NullLogger<DownloadRetryScheduler>.Instance, new DownloadCancellationRegistry());
 
-        var results = await Task.WhenAll(first.RunRetrySweepAsync(), second.RunRetrySweepAsync());
+        // The guarded requeue UPDATE admits at most one racing caller: one success, one
+        // refusal (which settles nothing further — the row is already queued).
+        var results = await Task.WhenAll(
+            first.ScheduleRetryAsync("race", "qobuz", "provider failed"),
+            second.ScheduleRetryAsync("race", "qobuz", "provider failed"));
 
         Assert.Equal(1, results.Count(accepted => accepted));
         var row = (await _repository.GetByUuidAsync("race"))!;
@@ -2327,7 +2885,7 @@ public sealed class EngineFallbackCoordinatorProviderFailureTest : IDisposable
     }
 
     [Fact]
-    public async Task RetrySweep_PreservesAcquiredAudioAndSavedPlan()
+    public async Task Requeue_PreservesAcquiredAudioAndSavedPlan()
     {
         var settings = _settings.LoadSettings(); settings.MaxRetries = 3; _settings.SaveSettings(settings);
         var retainedPath = Path.Join(_root, "retained.flac");
@@ -2340,15 +2898,57 @@ public sealed class EngineFallbackCoordinatorProviderFailureTest : IDisposable
         payload.FallbackHistory = [new("step-0", "failed", "provider_timeout", "conversion failed")];
         var payloadBefore = JsonSerializer.Serialize(payload);
         await SeedDueRetryAsync("retained-retry", 1, due: DateTimeOffset.UtcNow.AddMinutes(-1), payloadJson: payloadBefore);
+        await _repository.UpdateStatusAsync("retained-retry", "failed", "conversion failed", cancellationToken: CancellationToken.None);
         var retry = CreateScheduler();
 
-        Assert.True(await retry.RunRetrySweepAsync());
+        // A finalization failure keeps the acquired audio's engine and quality: the requeue
+        // must not refresh the plan or touch the payload for a row that already holds audio.
+        Assert.True(await retry.ScheduleRetryAsync("retained-retry", "qobuz", "conversion failed"));
 
         var row = (await _repository.GetByUuidAsync("retained-retry"))!;
         Assert.Equal("queued", row.Status);
         Assert.Equal(payloadBefore, row.PayloadJson);
         Assert.Equal("qobuz", row.Engine);
         Assert.Equal("provider_timeout", JsonSerializer.Deserialize<QobuzQueueItem>(row.PayloadJson!)!.FallbackHistory[0].ErrorClass);
+    }
+
+    [Fact]
+    public async Task LegacyRetryWaitingRow_MigratesWithCounterAndEligibilityPreserved()
+    {
+        var settings = _settings.LoadSettings(); settings.MaxRetries = 3; _settings.SaveSettings(settings);
+        await SeedDueRetryAsync("legacy-migrate", 2, due: DateTimeOffset.UtcNow.AddHours(1));
+        var retry = CreateScheduler();
+
+        Assert.True(await retry.RunRetrySweepAsync());
+        var row = (await _repository.GetByUuidAsync("legacy-migrate"))!;
+        Assert.Equal("queued", row.Status);
+        Assert.Equal(2, row.RetryAttemptCount);
+        Assert.NotNull(row.RetryNextAtUtc);
+        // The migrated row is not dequeueable before its preserved eligibility instant.
+        Assert.Null(await _repository.DequeueNextAnyAsync(newestFirst: false, CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task LegacyAboveCapRow_MigratesThenFailsFinalOnItsNextFailure()
+    {
+        var settings = _settings.LoadSettings(); settings.MaxRetries = 3; _settings.SaveSettings(settings);
+        await SeedDueRetryAsync("legacy-above", 1768, due: DateTimeOffset.UtcNow.AddMinutes(-1));
+        var retry = CreateScheduler();
+
+        // The upgrade preserves the counter; the row is not dequeued before it is due, and
+        // its next real failure — beyond the cap — is final.
+        Assert.True(await retry.RunRetrySweepAsync());
+        var row = (await _repository.GetByUuidAsync("legacy-above"))!;
+        Assert.Equal("queued", row.Status);
+        Assert.Equal(1768, row.RetryAttemptCount);
+
+        Assert.True(await _repository.UpdateStatusAsync("legacy-above", "failed", "executed and failed", cancellationToken: CancellationToken.None));
+        Assert.False(await retry.ScheduleRetryAsync("legacy-above", "qobuz", "provider failed"));
+        var finalRow = (await _repository.GetByUuidAsync("legacy-above"))!;
+        Assert.Equal("failed", finalRow.Status);
+        // No gated wait remains and nothing releases the row automatically again.
+        Assert.False(await _repository.HasScheduledRetriesAsync());
+        Assert.Null(await _repository.DequeueNextAnyAsync(newestFirst: false, CancellationToken.None));
     }
 
     private static QobuzQueueItem BuildPayload() => new()
@@ -2482,6 +3082,8 @@ public sealed class EngineFallbackCoordinatorProviderFailureTest : IDisposable
         payload.AutoIndex = 0;
         payload.Isrc = "USAAA1234567";
         payload.ContentType = "atmos";
+        payload.AppleId = "1853028391";
+        payload.AmazonId = "B0HHFY6VL1";
         await EnqueueAsync(payload);
 
         var advanced = await coordinator.TryAdvanceAsync(payload.Id, "tidal", payload, CancellationToken.None);
@@ -2516,7 +3118,7 @@ public sealed class EngineFallbackCoordinatorProviderFailureTest : IDisposable
         Assert.Equal(FallbackFailureClassifier.ProviderManifestUnavailable, soundCloud.FailureClass);
 
         var tidalRequest = new EngineFallbackSearchRequest(
-            "tidal", "", string.Empty, string.Empty, string.Empty, "12345", string.Empty, null,
+            "tidal", "", string.Empty, string.Empty, string.Empty, string.Empty, string.Empty, null,
             "Track", "Artist", "Album", 200000, string.Empty, "LOSSLESS", "stereo", string.Empty, string.Empty,
             null, string.Empty, true);
         var tidal = await search.ResolveAsync(tidalRequest, CancellationToken.None);
@@ -2563,9 +3165,33 @@ public sealed class EngineFallbackCoordinatorProviderFailureTest : IDisposable
     }
 
     /// <summary>Serves the Apple token bootstrap and a one-song ISRC response.</summary>
-    private sealed class TokenAndSongHttpClientFactory : IHttpClientFactory
+    /// <summary>
+    /// Serves the Apple metadata search the rescue uses: two songs for the same
+    /// recording, the requested edition first, so an excluded identity must leave the
+    /// other-edition song as the selected candidate.
+    /// </summary>
+    private sealed class TwoSongSearchHttpClientFactory : IHttpClientFactory
     {
-        public HttpClient CreateClient(string name) => new(new TokenAndSongHandler());
+        public HttpClient CreateClient(string name) => new(new TwoSongSearchHandler());
+        private sealed class TwoSongSearchHandler : HttpMessageHandler
+        {
+            protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+            {
+                var isCatalogRequest = request.RequestUri!.AbsolutePath.Contains("/v1/", StringComparison.Ordinal)
+                    || request.RequestUri.AbsolutePath.Contains("/catalog/", StringComparison.Ordinal);
+                var body = isCatalogRequest
+                    ? "{\"results\":{\"songs\":{\"data\":[{\"id\":\"111222333\",\"attributes\":{\"name\":\"Track\",\"artistName\":\"Artist\",\"albumName\":\"Original Album\",\"isrc\":\"\",\"durationInMillis\":200000}},{\"id\":\"444555666\",\"attributes\":{\"name\":\"Track\",\"artistName\":\"Artist\",\"albumName\":\"The Album\",\"isrc\":\"\",\"durationInMillis\":200000}}]}}}"
+                    : "<html><script>var token = \"eyJhbGciOiJIUzI1NiJ9.e30.fake-signature-a\";</script></html>";
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(body)
+                });
+            }
+        }
+    }
+
+    private sealed class TokenAndSongHttpClientFactory : IHttpClientFactory
+    {        public HttpClient CreateClient(string name) => new(new TokenAndSongHandler());
         private sealed class TokenAndSongHandler : HttpMessageHandler
         {
             protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)

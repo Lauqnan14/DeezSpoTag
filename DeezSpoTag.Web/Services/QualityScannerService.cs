@@ -638,8 +638,7 @@ public sealed class QualityScannerService
                 TrackTitle = track.Title,
                 DurationMs = track.DurationMs,
                 DestinationFolderId = track.DestinationFolderId,
-                ContentType = request.UpgradeContentType,
-                RedownloadCooldownMinutes = context.Options.CooldownMinutes
+                ContentType = request.UpgradeContentType
             },
             context.CancellationToken);
         if (!duplicateUpgrade)
@@ -1066,8 +1065,7 @@ public sealed class QualityScannerService
                 TrackTitle = track.Title,
                 DurationMs = track.DurationMs,
                 DestinationFolderId = atmosphereDestination,
-                ContentType = DownloadContentTypes.Atmos,
-                RedownloadCooldownMinutes = options.CooldownMinutes
+                ContentType = DownloadContentTypes.Atmos
             },
             cancellationToken);
         if (duplicateAtmos)

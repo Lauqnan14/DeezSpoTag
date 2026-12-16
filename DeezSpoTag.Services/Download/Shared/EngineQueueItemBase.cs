@@ -4,9 +4,19 @@ using DeezSpoTag.Core.Models;
 
 namespace DeezSpoTag.Services.Download.Shared;
 
+/// <summary>
+/// One download identity the existing matrix resolved from a Fallback Search seed,
+/// tied to the saved plan step it may dispatch. Ordered as the saved plan is ordered.
+/// </summary>
+public sealed record FallbackSeedMappedCandidate(
+    string Engine,
+    string Id,
+    string Url,
+    string StepId,
+    string? Quality);
+
 public abstract class EngineQueueItemBase : MusicKeyAudioFeaturesBase
-{
-    public string Id { get; set; } = "";
+{    public string Id { get; set; } = "";
     public string Engine { get; set; } = "";
     public string QueueOrigin { get; set; } = "";
     public string SourceService { get; set; } = "";
@@ -134,6 +144,13 @@ public abstract class EngineQueueItemBase : MusicKeyAudioFeaturesBase
     public List<DeezSpoTag.Services.Download.Fallback.FallbackAttempt> FallbackHistory { get; set; } = new();
 
     /// <summary>
+    /// Typed outcomes of the original identity matrix, one per platform. Later audio
+    /// dispatch reads only these answers (plus the approved IDs): a platform with no
+    /// approved ID is skipped without another catalog lookup.
+    /// </summary>
+    public List<MatrixPlatformOutcome> MatrixOutcomes { get; set; } = new();
+
+    /// <summary>
     /// The retry generation this payload is currently executing. Each automatic retry
     /// bumps it; fallback-attempt diagnostics of earlier generations are retained for
     /// diagnosis while the current walk records and decides from its own generation only.
@@ -146,6 +163,149 @@ public abstract class EngineQueueItemBase : MusicKeyAudioFeaturesBase
     public string ResolvedQuality { get; set; } = "";
     public int? ResolvedAutoIndex { get; set; }
     public string ResolutionError { get; set; } = "";
+
+    /// <summary>
+    /// Fallback Search seed state: the verified alternate-edition catalog entry found after
+    /// the original matrix conclusively could not map the requested edition. This is
+    /// metadata handed back to the existing matrix resolver; it is never a download
+    /// instruction, never written to the requested edition's SourceUrl/ResolvedSourceUrl,
+    /// and never overwrites the saved matrix IDs or tag fields.
+    /// </summary>
+    public string FallbackSeedCatalog { get; set; } = "";
+    public string FallbackSeedId { get; set; } = "";
+    public string FallbackSeedUrl { get; set; } = "";
+    public string FallbackSeedTitle { get; set; } = "";
+    public string FallbackSeedArtist { get; set; } = "";
+    public string FallbackSeedAlbum { get; set; } = "";
+    public string FallbackSeedIsrc { get; set; } = "";
+    public int? FallbackSeedDurationMs { get; set; }
+    public int? FallbackSeedGeneration { get; set; }
+
+    /// <summary>
+    /// Seed keys already consumed ("catalog:id"), persisted so a requeue, retry or restart
+    /// never searches for or dispatches the same alternate edition again.
+    /// </summary>
+    public List<string> FallbackSeedTriedKeys { get; set; } = new();
+
+    /// <summary>
+    /// Mapped candidates the matrix resolved from the seed, in saved-plan order. The seed
+    /// pass runs once; a failed mapped download advances to the next untried candidate
+    /// from this same list, never to a newly searched seed.
+    /// </summary>
+    public List<FallbackSeedMappedCandidate> FallbackSeedMappedCandidates { get; set; } = new();
+
+    /// <summary>Step IDs of mapped candidates already dispatched for this seed.</summary>
+    public List<string> FallbackSeedAttemptedStepIds { get; set; } = new();
+
+    /// <summary>The mapped candidate currently selected for acquisition.</summary>
+    public string FallbackSeedMappedEngine { get; set; } = "";
+    public string FallbackSeedMappedId { get; set; } = "";
+    public string FallbackSeedMappedUrl { get; set; } = "";
+    public string FallbackSeedMappedStepId { get; set; } = "";
+
+    /// <summary>Whether a seed was accepted for the retry generation this payload is executing.</summary>
+    public bool HasFallbackSeedForCurrentGeneration()
+        => !string.IsNullOrWhiteSpace(FallbackSeedCatalog)
+           && !string.IsNullOrWhiteSpace(FallbackSeedId)
+           && FallbackSeedGeneration == RetryGeneration;
+
+    /// <summary>
+    /// Whether the currently selected mapped candidate belongs to this engine's current
+    /// saved step. The mapped identity is consulted for acquisition only.
+    /// </summary>
+    public bool HasFallbackSeedMappedAudioFor(string engine)
+    {
+        if (string.IsNullOrWhiteSpace(FallbackSeedMappedId)
+            || string.IsNullOrWhiteSpace(FallbackSeedMappedUrl)
+            || string.IsNullOrWhiteSpace(FallbackSeedMappedStepId)
+            || string.IsNullOrWhiteSpace(FallbackSeedMappedEngine)
+            || !string.Equals(FallbackSeedMappedEngine, engine, StringComparison.OrdinalIgnoreCase)
+            || AutoIndex < 0
+            || AutoIndex >= FallbackPlan.Count)
+        {
+            return false;
+        }
+
+        var step = FallbackPlan[AutoIndex];
+        return string.Equals(step.StepId, FallbackSeedMappedStepId, StringComparison.OrdinalIgnoreCase)
+               && string.Equals(step.Engine, engine, StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// The ID used for AUDIO acquisition: the matrix-mapped seed identity when one is
+    /// selected for this engine's current step, otherwise the saved matrix ID.
+    /// </summary>
+    public string ResolveAudioAcquisitionId(string engine, string? matrixId)
+        => HasFallbackSeedMappedAudioFor(engine) ? FallbackSeedMappedId : (matrixId ?? string.Empty);
+
+    /// <summary>The acquisition URL, mirroring <see cref="ResolveAudioAcquisitionId"/>.</summary>
+    public string? ResolveAudioAcquisitionUrl(string engine, string? matrixUrl)
+        => HasFallbackSeedMappedAudioFor(engine) && !string.IsNullOrWhiteSpace(FallbackSeedMappedUrl)
+            ? FallbackSeedMappedUrl
+            : matrixUrl;
+
+    /// <summary>Clears only the currently selected mapped candidate; the seed itself is retained.</summary>
+    public void ClearFallbackSeedMappedSelection()
+    {
+        FallbackSeedMappedEngine = string.Empty;
+        FallbackSeedMappedId = string.Empty;
+        FallbackSeedMappedUrl = string.Empty;
+        FallbackSeedMappedStepId = string.Empty;
+    }
+
+    /// <summary>
+    /// Records a newly accepted seed for the current generation and clears any mapped
+    /// state from an earlier seed. Tried seed keys are retained across generations.
+    /// </summary>
+    public void AcceptFallbackSeed(
+        string catalog,
+        string id,
+        string url,
+        string? title,
+        string? artist,
+        string? album,
+        string? isrc,
+        int? durationMs)
+    {
+        FallbackSeedCatalog = catalog.Trim().ToLowerInvariant();
+        FallbackSeedId = id.Trim();
+        FallbackSeedUrl = url.Trim();
+        FallbackSeedTitle = title ?? string.Empty;
+        FallbackSeedArtist = artist ?? string.Empty;
+        FallbackSeedAlbum = album ?? string.Empty;
+        FallbackSeedIsrc = isrc ?? string.Empty;
+        FallbackSeedDurationMs = durationMs;
+        FallbackSeedGeneration = RetryGeneration;
+        FallbackSeedMappedCandidates = new();
+        FallbackSeedAttemptedStepIds = new();
+        ClearFallbackSeedMappedSelection();
+        var key = $"{FallbackSeedCatalog}:{FallbackSeedId}";
+        if (!FallbackSeedTriedKeys.Contains(key, StringComparer.OrdinalIgnoreCase))
+        {
+            FallbackSeedTriedKeys.Add(key);
+        }
+    }
+
+    /// <summary>Selects a mapped candidate for acquisition and records the dispatch attempt.</summary>
+    public void SelectFallbackSeedMappedCandidate(FallbackSeedMappedCandidate candidate)
+    {
+        FallbackSeedMappedEngine = candidate.Engine;
+        FallbackSeedMappedId = candidate.Id;
+        FallbackSeedMappedUrl = candidate.Url;
+        FallbackSeedMappedStepId = candidate.StepId;
+        if (!FallbackSeedAttemptedStepIds.Contains(candidate.StepId, StringComparer.OrdinalIgnoreCase))
+        {
+            FallbackSeedAttemptedStepIds.Add(candidate.StepId);
+        }
+    }
+
+    /// <summary>Undoes a mapped selection whose requeue was rejected.</summary>
+    public void UndoFallbackSeedMappedSelection(FallbackSeedMappedCandidate candidate)
+    {
+        ClearFallbackSeedMappedSelection();
+        FallbackSeedAttemptedStepIds.RemoveAll(stepId =>
+            string.Equals(stepId, candidate.StepId, StringComparison.OrdinalIgnoreCase));
+    }
     public bool AudioAcquired { get; set; }
     public string AcquiredAudioPath { get; set; } = "";
     public string AcquiredRequestedQuality { get; set; } = "";

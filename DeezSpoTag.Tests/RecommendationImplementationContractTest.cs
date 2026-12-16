@@ -66,6 +66,21 @@ public sealed class RecommendationImplementationContractTest
     }
 
     [Fact]
+    public void RejectRecommendation_DefersProviderRefillToPersistedGenerationState()
+    {
+        var source = ReadRecommendationServiceSource();
+        var method = ExtractBetween(
+            source,
+            "public async Task<RecommendationDetailDto?> RejectRecommendationTrackAsync",
+            "private async Task<List<(RecommendationScope Scope");
+
+        Assert.Contains("RequestRecommendationGenerationAsync", method, StringComparison.Ordinal);
+        Assert.Contains("GenerationReasonManualReplacement", method, StringComparison.Ordinal);
+        Assert.DoesNotContain("await RunDailyRecommendationGenerationAsync", method, StringComparison.Ordinal);
+        Assert.DoesNotContain("GetOrderedRecommendationSeedsAsync", method, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void FailedRecommendationRebuild_PreservesLastSavedDailyPool()
     {
         var source = ReadRecommendationServiceSource();
@@ -128,6 +143,8 @@ public sealed class RecommendationImplementationContractTest
         Assert.Contains("PublicationClockAsync", source, StringComparison.Ordinal);
         Assert.Contains("IsDailyPreparationDueAsync", source, StringComparison.Ordinal);
         Assert.Contains("PreparePendingDailyRecommendationsAsync", source, StringComparison.Ordinal);
+        Assert.Contains("HasDueManualDailyReplacementAsync", source, StringComparison.Ordinal);
+        Assert.Contains("ProcessDueManualDailyReplacementsAsync", source, StringComparison.Ordinal);
         Assert.DoesNotContain("RunRecommendationLoopsAsync", source, StringComparison.Ordinal);
         // Publication must never wait for the heavy work gate.
         var clock = ExtractBetween(source, "private async Task PublicationClockAsync", "private static TimeSpan GetReconciliationDelay");

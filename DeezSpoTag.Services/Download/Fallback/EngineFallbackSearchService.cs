@@ -1,4 +1,5 @@
 using System.Text.Json;
+using DeezSpoTag.Core.Utils;
 using DeezSpoTag.Services.Apple;
 using DeezSpoTag.Services.Download.SoundCloud;
 using DeezSpoTag.Services.Download.Soulseek;
@@ -46,7 +47,101 @@ public sealed record EngineFallbackSearchRequest(
     /// </summary>
     string? TidalAudioQuality = null,
     IReadOnlyList<string>? TidalMediaTags = null,
-    IReadOnlyList<string>? TidalAudioModes = null);
+    IReadOnlyList<string>? TidalAudioModes = null,
+    /// <summary>
+    /// Fallback Search rescue only: the caller has already established that the
+    /// requested edition is unavailable, so a metadata candidate from a different
+    /// edition (album vs single, either direction) may be accepted. Defaults off;
+    /// the ordinary walk and identity resolution keep the strict album check.
+    /// </summary>
+    bool AllowAlbumMismatch = false,
+    /// <summary>
+    /// Fallback Search rescue only: IDs the rescue must not select — the saved matrix
+    /// identity for this engine (the requested edition) plus alternate editions already
+    /// tried. The ordinary walk and strict identity resolution never set this.
+    /// </summary>
+    IReadOnlyList<string>? ExcludeIds = null);
+
+/// <summary>
+/// Shared exclusion rule for the Fallback Search rescue: the requested edition's saved
+/// matrix ID and every alternate edition already tried may not be selected again.
+/// </summary>
+public static class FallbackSearchRescueExclusion
+{
+    public static IReadOnlyList<string> Build(IReadOnlyList<string?> identityIds, IReadOnlyList<string> triedIds)
+    {
+        var excluded = new List<string>();
+        foreach (var id in identityIds)
+        {
+            if (!string.IsNullOrWhiteSpace(id))
+            {
+                excluded.Add(id.Trim());
+            }
+        }
+
+        foreach (var id in triedIds)
+        {
+            if (!string.IsNullOrWhiteSpace(id) && !excluded.Contains(id, StringComparer.OrdinalIgnoreCase))
+            {
+                excluded.Add(id.Trim());
+            }
+        }
+
+        return excluded;
+    }
+
+    public static bool Contains(IReadOnlyList<string>? excludeIds, string? candidateId)
+        => !string.IsNullOrWhiteSpace(candidateId)
+           && excludeIds is { Count: > 0 }
+           && excludeIds.Contains(candidateId.Trim(), StringComparer.OrdinalIgnoreCase);
+}
+
+/// <summary>
+/// One verified alternate-edition catalog entry accepted as a Fallback Search seed.
+/// The seed is metadata for the existing identity matrix; it is not a download choice.
+/// </summary>
+public sealed record FallbackSeed(
+    string Catalog,
+    string Id,
+    string Url,
+    string? Title,
+    string? Artist,
+    string? Album,
+    string? Isrc,
+    int? DurationMs);
+
+/// <summary>The requested-edition evidence a seed search must match, plus per-catalog exclusions.</summary>
+public sealed record FallbackSeedSearchRequest(
+    string Title,
+    string Artist,
+    string? Album,
+    string? Isrc,
+    int? DurationMs,
+    string? DeezerId = null,
+    string? AppleId = null,
+    string? SpotifyId = null,
+    string? Storefront = null,
+    string? Language = null,
+    string? MediaUserToken = null,
+    IReadOnlyList<string>? ExcludedDeezerIds = null,
+    IReadOnlyList<string>? ExcludedAppleIds = null,
+    IReadOnlyList<string>? ExcludedSpotifyIds = null);
+
+/// <summary>
+/// Spotify's catalog surface for Fallback Search seed discovery. Implemented by the Web
+/// host over its existing Pathfinder metadata client; the Services layer never depends
+/// on Web types. Implementations return raw candidates; seed validation happens centrally.
+/// </summary>
+public interface IFallbackSpotifySeedResolver
+{
+    Task<IReadOnlyList<FallbackSeed>> SearchTracksAsync(
+        string title,
+        string artist,
+        string? album,
+        string? isrc,
+        int? durationMs,
+        CancellationToken cancellationToken);
+}
 
 /// <summary>
 /// What a fallback-step lookup actually established. A resolved URL is an identity that
@@ -169,6 +264,18 @@ public interface IDeezerFallbackTrackResolver
         string? album,
         int? durationMs,
         CancellationToken cancellationToken);
+
+    /// <summary>
+    /// Every distinct catalogue candidate for this recording, ordered best-first, so the
+    /// Fallback Search rescue can skip excluded identities (the requested edition and
+    /// alternate editions already tried) and validate the remaining candidates in order.
+    /// </summary>
+    Task<IReadOnlyList<DeezSpoTag.Core.Models.Deezer.ApiTrack>> ResolveTrackCandidatesByMetadataAsync(
+        string title,
+        string artist,
+        string? album,
+        int? durationMs,
+        CancellationToken cancellationToken);
 }
 
 /// <summary>The production adapter over Deezer's existing native metadata search.</summary>
@@ -197,6 +304,99 @@ public sealed class DeezerFallbackTrackResolver(DeezSpoTag.Integrations.Deezer.D
         return track is not null && !string.IsNullOrWhiteSpace(track.Id) && track.Id != "0"
             ? track
             : null;
+    }
+
+    public async Task<IReadOnlyList<DeezSpoTag.Core.Models.Deezer.ApiTrack>> ResolveTrackCandidatesByMetadataAsync(
+        string title,
+        string artist,
+        string? album,
+        int? durationMs,
+        CancellationToken cancellationToken)
+    {
+        _ = durationMs;
+        // The same query family the native metadata search uses, over the public
+        // track-search surface, widening progressively like the native search does until a
+        // query yields candidates for the rescue to validate.
+        var queries = BuildRescueQueries(artist, title, album);
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        var candidates = new List<DeezSpoTag.Core.Models.Deezer.ApiTrack>();
+        foreach (var query in queries)
+        {
+            var result = await deezerApi.SearchTrackAsync(query, new DeezSpoTag.Core.Models.Deezer.ApiOptions { Limit = 25 })
+                .WaitAsync(cancellationToken);
+            foreach (var track in ConvertSearchResultTracks(result.Data))
+            {
+                if (string.IsNullOrWhiteSpace(track.Id) || track.Id == "0" || !seen.Add(track.Id))
+                {
+                    continue;
+                }
+
+                candidates.Add(track);
+            }
+
+            // Every query runs: a page whose rows all turn out to be the requested
+            // edition, an excluded alternate, or a different version must never end the
+            // search before the broader queries have been considered.
+        }
+
+        return candidates;
+    }
+
+    /// <summary>
+    /// Same conversion the native metadata search uses: each raw search row is
+    /// round-tripped through the shared <c>ApiTrack</c> model, dropping unusable rows.
+    /// </summary>
+    private static List<DeezSpoTag.Core.Models.Deezer.ApiTrack> ConvertSearchResultTracks(object[]? data)
+    {
+        var candidates = new List<DeezSpoTag.Core.Models.Deezer.ApiTrack>();
+        if (data is not { Length: > 0 })
+        {
+            return candidates;
+        }
+
+        foreach (var item in data)
+        {
+            DeezSpoTag.Core.Models.Deezer.ApiTrack? track;
+            try
+            {
+                track = Newtonsoft.Json.JsonConvert.DeserializeObject<DeezSpoTag.Core.Models.Deezer.ApiTrack>(
+                    Newtonsoft.Json.JsonConvert.SerializeObject(item));
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                continue;
+            }
+
+            if (track is null || string.IsNullOrWhiteSpace(track.Id) || track.Id == "0")
+            {
+                continue;
+            }
+
+            candidates.Add(track);
+        }
+
+        return candidates;
+    }
+
+    private static IEnumerable<string> BuildRescueQueries(string artist, string title, string? album)
+    {
+        var artistToken = artist.Trim();
+        var titleToken = title.Trim();
+        if (!string.IsNullOrWhiteSpace(album))
+        {
+            yield return $"artist:\"{artistToken}\" track:\"{titleToken}\" album:\"{album.Trim()}\"";
+        }
+
+        if (!string.IsNullOrWhiteSpace(artistToken) && !string.IsNullOrWhiteSpace(titleToken))
+        {
+            yield return $"artist:\"{artistToken}\" track:\"{titleToken}\"";
+            yield return $"{artistToken} {titleToken}";
+        }
+
+        if (!string.IsNullOrWhiteSpace(titleToken))
+        {
+            yield return titleToken;
+        }
     }
 }
 
@@ -235,6 +435,7 @@ public sealed class EngineFallbackSearchService
     private readonly IAppleAtmosCapabilityResolver? _appleAtmosCapabilityResolver;
     private readonly SoundCloudDownloadService? _soundCloudDownloadService;
     private readonly IDeezerFallbackTrackResolver? _deezerFallbackTrackResolver;
+    private readonly IFallbackSpotifySeedResolver? _spotifySeedResolver;
     private readonly ILogger<EngineFallbackSearchService> _logger;
 
     public EngineFallbackSearchService(
@@ -245,7 +446,8 @@ public sealed class EngineFallbackSearchService
         IAmazonFallbackTrackResolver? amazonFallbackTrackResolver = null,
         IAppleAtmosCapabilityResolver? appleAtmosCapabilityResolver = null,
         SoundCloudDownloadService? soundCloudDownloadService = null,
-        IDeezerFallbackTrackResolver? deezerFallbackTrackResolver = null)
+        IDeezerFallbackTrackResolver? deezerFallbackTrackResolver = null,
+        IFallbackSpotifySeedResolver? spotifySeedResolver = null)
     {
         _appleCatalogService = appleCatalogService;
         _logger = logger;
@@ -255,6 +457,7 @@ public sealed class EngineFallbackSearchService
         _appleAtmosCapabilityResolver = appleAtmosCapabilityResolver;
         _soundCloudDownloadService = soundCloudDownloadService;
         _deezerFallbackTrackResolver = deezerFallbackTrackResolver;
+        _spotifySeedResolver = spotifySeedResolver;
     }
 
     public async Task<EngineFallbackSearchResult> ResolveAsync(
@@ -265,14 +468,14 @@ public sealed class EngineFallbackSearchService
         if (!IsAtmosRequest(request)
             && !string.IsNullOrWhiteSpace(request.SourceUrl)
             && IsServiceUrlMatch(request.SourceUrl, request.Engine)
-            && !HasSavedIdentityForEngine(request))
+            && !HasSavedIdentity(request))
         {
             // Tidal still quality-checks and, if this ID is Atmos-only, looks up the
             // stereo counterpart when the Tidal engine actually downloads. Fallback
             // must not drop a known Tidal URL as "unresolved" during the 8s resolve window.
             // A saved matrix identity for this engine outranks the source URL: when one
             // is present the walk falls through to the engine step below, which builds
-            // its URL from the saved ID (Tidal quality-checks that saved ID there).
+            // its URL from the saved ID.
             return new EngineFallbackSearchResult(request.SourceUrl, "same-engine-url");
         }
 
@@ -322,12 +525,432 @@ public sealed class EngineFallbackSearchService
     }
 
     /// <summary>
+    /// Fallback Search seed discovery: search Deezer, then Apple Music, then Spotify for
+    /// the same recording on a different release. The first verified seed wins and the
+    /// search stops; nothing here chooses a download engine. A catalog that fails or
+    /// yields no verified seed falls through to the next catalog. Returns null when no
+    /// catalog produced a verified alternate edition.
+    /// </summary>
+    public async Task<FallbackSeed?> FindAlternateEditionSeedAsync(
+        FallbackSeedSearchRequest request,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        var source = new TrackMatchSource(
+            request.Isrc,
+            request.Title,
+            request.Artist,
+            request.Album,
+            request.DurationMs);
+
+        // Deezer first.
+        try
+        {
+            var deezerSeed = await FindDeezerSeedAsync(request, source, cancellationToken);
+            if (deezerSeed is not null)
+            {
+                return deezerSeed;
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex) when (DeezSpoTag.Core.Diagnostics.ExpectedExceptionPolicy.IsRecoverable(ex))
+        {
+            _logger.LogDebug(ex, "Fallback seed Deezer search failed; continuing to Apple Music.");
+        }
+
+        // Apple Music second.
+        try
+        {
+            var appleSeed = await FindAppleSeedAsync(request, source, cancellationToken);
+            if (appleSeed is not null)
+            {
+                return appleSeed;
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex) when (DeezSpoTag.Core.Diagnostics.ExpectedExceptionPolicy.IsRecoverable(ex))
+        {
+            _logger.LogDebug(ex, "Fallback seed Apple Music search failed; continuing to Spotify.");
+        }
+
+        // Spotify third.
+        try
+        {
+            return await FindSpotifySeedAsync(request, source, cancellationToken);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex) when (DeezSpoTag.Core.Diagnostics.ExpectedExceptionPolicy.IsRecoverable(ex))
+        {
+            _logger.LogDebug(ex, "Fallback seed Spotify search failed.");
+            return null;
+        }
+    }
+
+    private async Task<FallbackSeed?> FindDeezerSeedAsync(
+        FallbackSeedSearchRequest request,
+        TrackMatchSource source,
+        CancellationToken cancellationToken)
+    {
+        if (_deezerFallbackTrackResolver is null
+            || string.IsNullOrWhiteSpace(request.Title)
+            || string.IsNullOrWhiteSpace(request.Artist))
+        {
+            return null;
+        }
+
+        var excluded = BuildExcludedIds(request.DeezerId, request.ExcludedDeezerIds);
+        var candidates = await _deezerFallbackTrackResolver.ResolveTrackCandidatesByMetadataAsync(
+            request.Title.Trim(),
+            request.Artist.Trim(),
+            request.Album,
+            request.DurationMs,
+            cancellationToken);
+        foreach (var track in candidates)
+        {
+            if (track is null || string.IsNullOrWhiteSpace(track.Id) || track.Id == "0")
+            {
+                continue;
+            }
+
+            var seed = ValidateSeedCandidate(
+                new FallbackSeed(
+                    "deezer",
+                    track.Id.Trim(),
+                    $"https://www.deezer.com/track/{track.Id.Trim()}",
+                    track.Title,
+                    track.Artist?.Name,
+                    track.Album?.Title,
+                    string.IsNullOrWhiteSpace(track.Isrc) ? null : track.Isrc,
+                    track.Duration > 0 ? track.Duration * 1000 : null),
+                source,
+                excluded);
+            if (seed is not null)
+            {
+                return seed;
+            }
+        }
+
+        return null;
+    }
+
+    private async Task<FallbackSeed?> FindSpotifySeedAsync(
+        FallbackSeedSearchRequest request,
+        TrackMatchSource source,
+        CancellationToken cancellationToken)
+    {
+        if (_spotifySeedResolver is null
+            || string.IsNullOrWhiteSpace(request.Title)
+            || string.IsNullOrWhiteSpace(request.Artist))
+        {
+            return null;
+        }
+
+        var excluded = BuildExcludedIds(request.SpotifyId, request.ExcludedSpotifyIds);
+        var candidates = await _spotifySeedResolver.SearchTracksAsync(
+            request.Title.Trim(),
+            request.Artist.Trim(),
+            request.Album,
+            request.Isrc,
+            request.DurationMs,
+            cancellationToken);
+        foreach (var candidate in candidates)
+        {
+            var seed = ValidateSeedCandidate(candidate, source, excluded, "spotify");
+            if (seed is not null)
+            {
+                return seed;
+            }
+        }
+
+        return null;
+    }
+
+    private async Task<FallbackSeed?> FindAppleSeedAsync(
+        FallbackSeedSearchRequest request,
+        TrackMatchSource source,
+        CancellationToken cancellationToken)
+    {
+        if (_appleCatalogService is null
+            || string.IsNullOrWhiteSpace(request.Title)
+            || string.IsNullOrWhiteSpace(request.Artist))
+        {
+            return null;
+        }
+
+        var excluded = BuildExcludedIds(request.AppleId, request.ExcludedAppleIds);
+        var storefront = await ResolveStorefrontOrDefaultAsync(
+            request.Storefront,
+            request.MediaUserToken,
+            cancellationToken);
+        var language = string.IsNullOrWhiteSpace(request.Language) ? DefaultLanguage : request.Language.Trim();
+        var scoreRequest = new EngineFallbackSearchRequest(
+            Engine: AppleEngine,
+            SourceUrl: string.Empty,
+            SpotifyId: string.Empty,
+            AppleId: string.Empty,
+            QobuzId: string.Empty,
+            TidalId: string.Empty,
+            AmazonId: string.Empty,
+            Isrc: request.Isrc,
+            Title: request.Title,
+            Artist: request.Artist,
+            Album: request.Album,
+            DurationMs: request.DurationMs,
+            DeezerId: string.Empty,
+            Quality: "stereo",
+            ContentType: "stereo",
+            Storefront: storefront,
+            Language: language,
+            MediaUserToken: request.MediaUserToken,
+            UserCountry: string.Empty,
+            FallbackSearchEnabled: true,
+            AllowAlbumMismatch: true,
+            ExcludeIds: excluded);
+
+        FallbackSeed? best = null;
+        var bestScore = int.MinValue;
+        void Consider(JsonElement item, string itemStorefront)
+        {
+            if (TryCreateAppleSeed(item, itemStorefront, scoreRequest, source, excluded, out var seed, out var score)
+                && score > bestScore)
+            {
+                best = seed;
+                bestScore = score;
+            }
+        }
+
+        // Exact-ISRC catalog entries first: same recording identity, still subject to the
+        // different-release and version checks in TryCreateAppleSeed.
+        if (!string.IsNullOrWhiteSpace(request.Isrc))
+        {
+            foreach (var storefrontCandidate in BuildStorefrontCandidates(storefront))
+            {
+                foreach (var languageCandidate in BuildLanguageCandidates(language))
+                {
+                    try
+                    {
+                        using var doc = await _appleCatalogService.GetSongByIsrcAsync(
+                            request.Isrc,
+                            storefrontCandidate,
+                            languageCandidate,
+                            cancellationToken,
+                            request.MediaUserToken);
+                        foreach (var item in EnumerateAppleSongItems(doc.RootElement))
+                        {
+                            Consider(item, storefrontCandidate);
+                        }
+                    }
+                    catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                    {
+                        throw;
+                    }
+                    catch (Exception ex) when (DeezSpoTag.Core.Diagnostics.ExpectedExceptionPolicy.IsRecoverable(ex))
+                    {
+                        _logger.LogDebug(ex, "Fallback seed Apple ISRC lookup failed ({Storefront}/{Language}).", storefrontCandidate, languageCandidate);
+                    }
+                }
+            }
+        }
+
+        foreach (var term in BuildAppleSearchTerms(request.Title, request.Artist, request.Album))
+        {
+            try
+            {
+                using var doc = await _appleCatalogService.SearchAsync(
+                    term,
+                    limit: 25,
+                    storefront: storefront,
+                    language: language,
+                    cancellationToken,
+                    new AppleMusicCatalogService.AppleSearchOptions(
+                        TypesOverride: "songs",
+                        IncludeRelationshipsTracks: false));
+                foreach (var item in EnumerateAppleSongItems(doc.RootElement))
+                {
+                    Consider(item, storefront);
+                }
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex) when (DeezSpoTag.Core.Diagnostics.ExpectedExceptionPolicy.IsRecoverable(ex))
+            {
+                _logger.LogDebug(ex, "Fallback seed Apple search failed for {Term}.", term);
+            }
+        }
+
+        return bestScore >= 65 ? best : null;
+    }
+
+    private static IEnumerable<JsonElement> EnumerateAppleSongItems(JsonElement root)
+    {
+        if (root.TryGetProperty("data", out var data) && data.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var item in data.EnumerateArray())
+            {
+                yield return item;
+            }
+
+            yield break;
+        }
+
+        if (root.TryGetProperty("results", out var results)
+            && results.ValueKind == JsonValueKind.Object
+            && results.TryGetProperty("songs", out var songs)
+            && songs.ValueKind == JsonValueKind.Object
+            && songs.TryGetProperty("data", out var songData)
+            && songData.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var item in songData.EnumerateArray())
+            {
+                yield return item;
+            }
+        }
+    }
+
+    private static bool TryCreateAppleSeed(
+        JsonElement item,
+        string storefront,
+        EngineFallbackSearchRequest scoreRequest,
+        TrackMatchSource source,
+        IReadOnlyList<string> excluded,
+        out FallbackSeed? seed,
+        out int score)
+    {
+        seed = null;
+        score = 0;
+        var id = item.TryGetProperty("id", out var idProp) ? idProp.GetString() : null;
+        if (string.IsNullOrWhiteSpace(id)
+            || FallbackSearchRescueExclusion.Contains(excluded, id)
+            || !item.TryGetProperty("attributes", out var attrs)
+            || attrs.ValueKind != JsonValueKind.Object)
+        {
+            return false;
+        }
+
+        score = ScoreAppleCandidate(id, item, scoreRequest);
+        if (score < 65)
+        {
+            return false;
+        }
+
+        var candidateAlbum = TryReadString(attrs, "albumName");
+        if (!IsDifferentRelease(source.Album, candidateAlbum))
+        {
+            return false;
+        }
+
+        var duration = attrs.TryGetProperty("durationInMillis", out var durationProp)
+            && durationProp.TryGetInt32(out var parsedDuration) && parsedDuration > 0
+                ? parsedDuration
+                : (int?)null;
+        seed = new FallbackSeed(
+            "apple",
+            id.Trim(),
+            BuildAppleMediaUrl(id.Trim(), storefront),
+            TryReadString(attrs, "name"),
+            TryReadString(attrs, "artistName"),
+            candidateAlbum,
+            TryReadString(attrs, "isrc"),
+            duration);
+        return true;
+    }
+
+    private static FallbackSeed? ValidateSeedCandidate(
+        FallbackSeed candidate,
+        TrackMatchSource source,
+        IReadOnlyList<string> excluded,
+        string? catalogOverride = null)
+    {
+        if (candidate is null || string.IsNullOrWhiteSpace(candidate.Id))
+        {
+            return null;
+        }
+
+        var id = candidate.Id.Trim();
+        if (FallbackSearchRescueExclusion.Contains(excluded, id))
+        {
+            return null;
+        }
+
+        // The validator keeps every version-drift rejection (remix, instrumental, live,
+        // edits and adjusted versions); only the release/album check is relaxed here.
+        var validation = TrackCandidateValidator.Validate(
+            source,
+            new TrackMatchCandidate(
+                id,
+                candidate.Isrc,
+                candidate.Title,
+                candidate.Artist,
+                candidate.Album,
+                candidate.DurationMs),
+            new TrackCandidateValidationOptions(AllowAlbumMismatch: true));
+        if (!validation.Accepted || !IsDifferentRelease(source.Album, candidate.Album))
+        {
+            return null;
+        }
+
+        var catalog = (catalogOverride ?? candidate.Catalog ?? string.Empty).Trim().ToLowerInvariant();
+        var url = string.IsNullOrWhiteSpace(candidate.Url)
+            ? catalog switch
+            {
+                "deezer" => $"https://www.deezer.com/track/{id}",
+                "apple" => $"https://music.apple.com/us/song/{id}?i={id}",
+                "spotify" => $"https://open.spotify.com/track/{id}",
+                _ => string.Empty
+            }
+            : candidate.Url.Trim();
+        if (string.IsNullOrWhiteSpace(url))
+        {
+            return null;
+        }
+
+        return candidate with
+        {
+            Catalog = catalog,
+            Id = id,
+            Url = url,
+            Title = string.IsNullOrWhiteSpace(candidate.Title) ? source.Title : candidate.Title,
+            Artist = string.IsNullOrWhiteSpace(candidate.Artist) ? source.Artist : candidate.Artist,
+            Isrc = string.IsNullOrWhiteSpace(candidate.Isrc) ? source.Isrc : candidate.Isrc,
+            DurationMs = candidate.DurationMs ?? source.DurationMs
+        };
+    }
+
+    private static bool IsDifferentRelease(string? requestedAlbum, string? candidateAlbum)
+    {
+        // A verified different edition must name a different release when both editions
+        // are known. Unknown release names cannot prove sameness either.
+        if (string.IsNullOrWhiteSpace(requestedAlbum) || string.IsNullOrWhiteSpace(candidateAlbum))
+        {
+            return true;
+        }
+
+        return !TrackTitleMatcher.TitlesMatch(requestedAlbum, candidateAlbum);
+    }
+
+    private static IReadOnlyList<string> BuildExcludedIds(string? originalId, IReadOnlyList<string>? excluded)
+        => FallbackSearchRescueExclusion.Build(
+            string.IsNullOrWhiteSpace(originalId) ? [] : [originalId],
+            excluded ?? []);
+
+    /// <summary>
     /// Whether this request already carries a saved (matrix) identity for its engine.
     /// Such an identity is authoritative for audio dispatch: the same-engine source URL
     /// shortcut in <see cref="ResolveAsync"/> and every catalog-search branch must yield
     /// to the engine step that builds its URL from the saved ID.
     /// </summary>
-    private static bool HasSavedIdentityForEngine(EngineFallbackSearchRequest request)
+    internal static bool HasSavedIdentity(EngineFallbackSearchRequest request)
     {
         if (string.Equals(request.Engine, DeezerEngine, StringComparison.OrdinalIgnoreCase))
         {
@@ -526,18 +1149,16 @@ public sealed class EngineFallbackSearchService
         EngineFallbackSearchRequest request,
         CancellationToken cancellationToken)
     {
-        // A saved Tidal ID keeps its native identity/quality resolution even when the
-        // item's search preference is off; only the title/artist catalogue search honours it.
-        if (!string.Equals(request.Engine, TidalEngine, StringComparison.OrdinalIgnoreCase)
-            || (string.IsNullOrWhiteSpace(request.TidalId) && !request.FallbackSearchEnabled))
+        if (!string.Equals(request.Engine, TidalEngine, StringComparison.OrdinalIgnoreCase))
         {
             return null;
         }
 
+        var savedId = EngineLinkParser.NormalizeNumericTrackId(request.TidalId);
         // Matrix-captured quality facts answer an impossible stereo quality request
         // for the saved identity immediately: no dispatch, no catalog search, and no
         // other track is substituted. Atmos steps keep their variant resolution.
-        if (!IsAtmosRequest(request) && !string.IsNullOrWhiteSpace(request.TidalId))
+        if (!IsAtmosRequest(request) && long.TryParse(savedId, out var savedTrackId) && savedTrackId > 0)
         {
             var facts = new TidalTrackQualityFacts(
                 request.TidalAudioQuality ?? string.Empty,
@@ -547,12 +1168,17 @@ public sealed class EngineFallbackSearchService
                 && !TidalDownloadService.QualityFactsCanSatisfy(facts, request.Quality))
             {
                 return EngineFallbackSearchResult.CompletedLookupWithoutRequestedQuality(
-                    "tidal-metadata-search",
+                    "tidal-id",
                     "The saved Tidal identity's established quality cannot satisfy the requested quality.");
             }
+
+            return EngineFallbackSearchResult.ResolvedIdentity(
+                TidalDownloadService.BuildTidalTrackListenUrl(savedTrackId), "tidal-id");
         }
 
-        return await ResolveTidalUrlAsync(request, cancellationToken);
+        return !string.IsNullOrWhiteSpace(request.TidalId) || request.FallbackSearchEnabled
+            ? await ResolveTidalUrlAsync(request, cancellationToken)
+            : null;
     }
 
     /// <summary>
@@ -595,6 +1221,57 @@ public sealed class EngineFallbackSearchService
             return null;
         }
 
+        var source = new DeezSpoTag.Services.Matching.TrackMatchSource(
+            Isrc: request.Isrc,
+            Title: request.Title,
+            Artist: request.Artist,
+            Album: request.Album,
+            DurationMs: request.DurationMs);
+        static DeezSpoTag.Services.Matching.TrackMatchCandidate CandidateOf(DeezSpoTag.Core.Models.Deezer.ApiTrack track) => new(
+            ProviderId: track.Id,
+            Isrc: track.Isrc,
+            Title: track.Title,
+            Artist: track.Artist?.Name,
+            Album: track.Album?.Title,
+            DurationMs: track.Duration > 0 ? track.Duration * 1000 : null);
+
+        // Fallback Search rescue: with the rescue's album tolerance on, the tolerant
+        // search considers every catalogue candidate in order, skipping excluded
+        // identities (the requested edition's identity and alternate editions already
+        // tried), and accepts the first candidate that validates as this recording. The
+        // ordinary strict path keeps its single best-match search.
+        if (request.AllowAlbumMismatch)
+        {
+            var candidates = await _deezerFallbackTrackResolver.ResolveTrackCandidatesByMetadataAsync(
+                request.Title.Trim(),
+                request.Artist.Trim(),
+                request.Album,
+                request.DurationMs,
+                cancellationToken);
+            foreach (var candidateTrack in candidates)
+            {
+                if (candidateTrack is null
+                    || string.IsNullOrWhiteSpace(candidateTrack.Id)
+                    || candidateTrack.Id == "0"
+                    || FallbackSearchRescueExclusion.Contains(request.ExcludeIds, candidateTrack.Id))
+                {
+                    continue;
+                }
+
+                var rescueValidation = DeezSpoTag.Services.Matching.TrackCandidateValidator.Validate(
+                    source,
+                    CandidateOf(candidateTrack),
+                    new TrackCandidateValidationOptions(AllowAlbumMismatch: request.AllowAlbumMismatch));
+                if (rescueValidation.Accepted)
+                {
+                    return EngineFallbackSearchResult.ResolvedIdentity(
+                        $"https://www.deezer.com/track/{candidateTrack.Id}", DeezerMetadataSearchResolution);
+                }
+            }
+
+            return EngineFallbackSearchResult.CompletedLookupWithoutMatch(DeezerMetadataSearchResolution);
+        }
+
         var track = await _deezerFallbackTrackResolver.ResolveTrackByMetadataAsync(
             request.Title.Trim(),
             request.Artist.Trim(),
@@ -609,19 +1286,9 @@ public sealed class EngineFallbackSearchService
         // The search may only accept the recording it was asked for: the shared candidate
         // validator decides from identity, duration and album evidence, never a near miss.
         var validation = DeezSpoTag.Services.Matching.TrackCandidateValidator.Validate(
-            new DeezSpoTag.Services.Matching.TrackMatchSource(
-                Isrc: request.Isrc,
-                Title: request.Title,
-                Artist: request.Artist,
-                Album: request.Album,
-                DurationMs: request.DurationMs),
-            new DeezSpoTag.Services.Matching.TrackMatchCandidate(
-                ProviderId: track.Id,
-                Isrc: track.Isrc,
-                Title: track.Title,
-                Artist: track.Artist?.Name,
-                Album: track.Album?.Title,
-                DurationMs: track.Duration > 0 ? track.Duration * 1000 : null));
+            source,
+            CandidateOf(track),
+            new TrackCandidateValidationOptions(AllowAlbumMismatch: request.AllowAlbumMismatch));
 
         return validation.Accepted
             ? EngineFallbackSearchResult.ResolvedIdentity($"https://www.deezer.com/track/{track.Id}", DeezerMetadataSearchResolution)
@@ -901,6 +1568,13 @@ public sealed class EngineFallbackSearchService
             appleId = isrcOutcome.AppleId;
             storefront = isrcOutcome.Storefront;
             lookupFailure = isrcOutcome.Failure;
+            // Rescue: an ISRC-matched identity that was already tried (or that is the
+            // requested edition) does not end the lookup — the metadata search below may
+            // still find another edition of the same recording.
+            if (FallbackSearchRescueExclusion.Contains(request.ExcludeIds, appleId))
+            {
+                appleId = null;
+            }
         }
 
         if (string.IsNullOrWhiteSpace(appleId) && request.FallbackSearchEnabled)
@@ -1080,7 +1754,8 @@ public sealed class EngineFallbackSearchService
         foreach (var item in data.EnumerateArray())
         {
             var id = item.TryGetProperty("id", out var idProp) ? idProp.GetString() : null;
-            if (string.IsNullOrWhiteSpace(id))
+            if (string.IsNullOrWhiteSpace(id)
+                || FallbackSearchRescueExclusion.Contains(request.ExcludeIds, id))
             {
                 continue;
             }
@@ -1132,7 +1807,8 @@ public sealed class EngineFallbackSearchService
                 AllowMissingCandidateArtist: false,
                 RequireCandidateDurationWhenSourceHasDuration: true,
                 MaxIsrcDurationDifferenceMs: 20_000,
-                MaxMetadataDurationDifferenceMs: 8_000));
+                MaxMetadataDurationDifferenceMs: 8_000,
+                AllowAlbumMismatch: request.AllowAlbumMismatch));
         if (!validation.Accepted)
         {
             return 0;

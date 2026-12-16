@@ -545,12 +545,22 @@ public sealed class ZarzSessionClient
             throw new InvalidOperationException(BuildFailure($"{options.ProviderName} session refresh", response, body));
         }
         var refreshed = JsonSerializer.Deserialize<ZarzBootstrapResponse>(body, SerializerOptions);
+        // A refresh without a parseable expiry must not be saved as a successful renewal:
+        // falling back to the current (near-term) expiry would keep the session
+        // refresh-due forever and then let it lapse mid-batch. Fail the refresh instead;
+        // the coordinator keeps the still-usable session for this tick and retries.
+        var refreshedExpiry = ParseExpiry(refreshed?.ExpiresAt);
+        if (refreshedExpiry is null)
+        {
+            throw new InvalidOperationException($"{options.ProviderName} session refresh did not return an expiry.");
+        }
+
         return new ZarzSignedSession
         {
             InstallId = current.InstallId,
             SessionId = string.IsNullOrWhiteSpace(refreshed?.SessionId) ? current.SessionId : refreshed.SessionId,
             SessionSecret = string.IsNullOrWhiteSpace(refreshed?.SessionSecret) ? current.SessionSecret : refreshed.SessionSecret,
-            ExpiresAt = ParseExpiry(refreshed?.ExpiresAt) ?? current.ExpiresAt
+            ExpiresAt = refreshedExpiry
         };
     }
 

@@ -25,7 +25,14 @@ public sealed record TrackCandidateValidationOptions(
     bool RequireCandidateDurationWhenSourceHasDuration = false,
     bool AllowIsrcMismatch = false,
     int MaxIsrcDurationDifferenceMs = 20_000,
-    int MaxMetadataDurationDifferenceMs = 8_000);
+    int MaxMetadataDurationDifferenceMs = 8_000,
+    /// <summary>
+    /// Edition rescue only: when the caller is the Fallback Search backup and has
+    /// already established that the requested edition is unavailable, the same
+    /// recording under a different album/edition name may be accepted (in either
+    /// direction). Every other caller keeps the strict album check.
+    /// </summary>
+    bool AllowAlbumMismatch = false);
 
 public sealed record TrackCandidateValidationResult(
     bool Accepted,
@@ -153,7 +160,8 @@ public static class TrackCandidateValidator
             return durationResult;
         }
 
-        if (HasAlbum(source) && HasAlbum(candidate) && !TrackTitleMatcher.TitlesMatch(source.Album, candidate.Album))
+        if (!options.AllowAlbumMismatch
+            && HasAlbum(source) && HasAlbum(candidate) && !TrackTitleMatcher.TitlesMatch(source.Album, candidate.Album))
         {
             return Reject("album_mismatch");
         }

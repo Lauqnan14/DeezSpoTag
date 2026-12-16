@@ -1878,6 +1878,9 @@ app.MapHub<DeezSpoTag.Web.Hubs.SoulseekHub>("/hubs/soulseek");
         services.AddSingleton<DeezSpoTag.Services.Download.Fallback.IAmazonFallbackTrackResolver>(sp =>
             sp.GetRequiredService<DeezSpoTag.Web.Services.AmazonMusicMetadataService>());
         services.AddSingleton<DeezSpoTag.Web.Services.SpotifyPathfinderMetadataClient>();
+        services.AddSingleton<DeezSpoTag.Services.Download.Fallback.IFallbackSpotifySeedResolver>(sp =>
+            new DeezSpoTag.Web.Services.FallbackSpotifySeedResolver(
+                sp.GetRequiredService<DeezSpoTag.Web.Services.SpotifyPathfinderMetadataClient>()));
         services.AddSingleton<DeezSpoTag.Web.Services.SpotifyArtistServiceDependencies>(sp =>
             new DeezSpoTag.Web.Services.SpotifyArtistServiceDependencies(
                 sp.GetRequiredService<DeezSpoTag.Web.Services.SpotifyPathfinderMetadataClient>(),

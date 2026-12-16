@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Net.Http;
@@ -66,6 +67,10 @@ public sealed class DeezerFallbackBitrateParityTest
                 Album = new DeezSpoTag.Core.Models.Deezer.ApiAlbum { Title = "Album" }
             });
         }
+
+        public Task<IReadOnlyList<DeezSpoTag.Core.Models.Deezer.ApiTrack>> ResolveTrackCandidatesByMetadataAsync(
+            string title, string artist, string? album, int? durationMs, CancellationToken cancellationToken)
+            => Task.FromResult<IReadOnlyList<DeezSpoTag.Core.Models.Deezer.ApiTrack>>([]);
     }
 
     private sealed class FailingDeezerResolver : IDeezerFallbackTrackResolver
@@ -73,6 +78,10 @@ public sealed class DeezerFallbackBitrateParityTest
         public Task<DeezSpoTag.Core.Models.Deezer.ApiTrack?> ResolveTrackByMetadataAsync(
             string title, string artist, string? album, int? durationMs, CancellationToken cancellationToken)
             => throw new HttpRequestException("Deezer catalogue is unreachable");
+
+        public Task<IReadOnlyList<DeezSpoTag.Core.Models.Deezer.ApiTrack>> ResolveTrackCandidatesByMetadataAsync(
+            string title, string artist, string? album, int? durationMs, CancellationToken cancellationToken)
+            => Task.FromResult<IReadOnlyList<DeezSpoTag.Core.Models.Deezer.ApiTrack>>([]);
     }
 
     [Fact]

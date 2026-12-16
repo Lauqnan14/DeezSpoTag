@@ -8,6 +8,7 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
 using DeezSpoTag.Core.Security;
 using DeezSpoTag.Core.Utils;
+using DeezSpoTag.Services.Download.Soulseek;
 using DeezSpoTag.Services.Download.Utils;
 using DeezSpoTag.Services.Download.Fallback;
 using DeezSpoTag.Services.Download.Shared;
@@ -39,11 +40,17 @@ public sealed record DownloadQueueRetryRequest(
     int MaxAttempts,
     TimeSpan? MinimumDelay = null,
     int RetryDelaySeconds = 3,
-    int RetryDelayIncrease = 5);
+    int RetryDelayIncrease = 5,
+    string? PayloadJson = null,
+    string? PreparedEngine = null);
 
 public sealed class DownloadQueueRepository
 {
-    public sealed record QueueStateChangedEvent(string QueueUuid, string Status);
+    public sealed record QueueStateChangedEvent(
+        string QueueUuid,
+        string Status,
+        double? Progress = null,
+        long? ProgressGeneration = null);
     public static event Action<QueueStateChangedEvent>? QueueStateChanged;
 
     private static readonly SemaphoreSlim DequeueGate = new(1, 1);
@@ -88,6 +95,7 @@ public sealed class DownloadQueueRepository
     // a user pause must survive a cooldown notification that arrives after processing began.
     private const string DeferralEligibleStatusSqlCondition =
         "lower(status) IN ('failed', 'retry_waiting', 'queued', 'resolving', 'inqueue', 'running', 'downloading', 'retrying')";
+    private const string MatrixLookupRetryReason = "matrix_lookup_failed";
     private const string SqlEmptyString = "''";
     private const string ResolutionStatusSql = "lower(CASE WHEN json_valid(payload) THEN COALESCE(CAST(json_extract(payload, '$.ResolutionStatus') AS TEXT), CAST(json_extract(payload, '$.resolutionStatus') AS TEXT), '') ELSE " + SqlEmptyString + " END)";
     private const string QueuedItemReadyForDownloadSqlCondition =
@@ -100,6 +108,7 @@ public sealed class DownloadQueueRepository
 SET status = 'queued',
     error = NULL,
     progress = 0,
+    progress_generation = COALESCE(progress_generation, 0) + 1,
     downloaded = 0,
     failed = 0,
     -- The prepared state is applied by the same statement that flips the status, so a
@@ -179,9 +188,9 @@ SET status = 'queued',
             var queueOrder = item.QueueOrder ?? await GetNextQueueOrderAsync(connection, cancellationToken);
             const string sql = @"
 	INSERT OR IGNORE INTO " + DownloadTaskTable + @"
-	    (queue_uuid, engine, artist_name, track_title, isrc, deezer_track_id, deezer_album_id, deezer_artist_id, spotify_track_id, spotify_album_id, spotify_artist_id, apple_track_id, apple_album_id, apple_artist_id, qobuz_track_id, qobuz_album_id, qobuz_artist_id, tidal_track_id, tidal_album_id, tidal_artist_id, amazon_track_id, amazon_album_id, amazon_artist_id, duration_ms, destination_folder_id, quality_rank, queue_order, content_type, move_status, enrichment_status, status, payload, progress, downloaded, failed, error, public_api_unverified_when_queued, last_queued_at_utc, created_at, updated_at)
+	    (queue_uuid, engine, artist_name, track_title, isrc, deezer_track_id, deezer_album_id, deezer_artist_id, spotify_track_id, spotify_album_id, spotify_artist_id, apple_track_id, apple_album_id, apple_artist_id, qobuz_track_id, qobuz_album_id, qobuz_artist_id, tidal_track_id, tidal_album_id, tidal_artist_id, amazon_track_id, amazon_album_id, amazon_artist_id, duration_ms, destination_folder_id, quality_rank, queue_order, content_type, move_status, enrichment_status, status, payload, progress, downloaded, failed, error, public_api_unverified_when_queued, last_queued_at_utc, progress_generation, created_at, updated_at)
 	VALUES
-	    (@queueUuid, @engine, @artistName, @trackTitle, @isrc, @deezerTrackId, @deezerAlbumId, @deezerArtistId, @spotifyTrackId, @spotifyAlbumId, @spotifyArtistId, @appleTrackId, @appleAlbumId, @appleArtistId, @qobuzTrackId, @qobuzAlbumId, @qobuzArtistId, @tidalTrackId, @tidalAlbumId, @tidalArtistId, @amazonTrackId, @amazonAlbumId, @amazonArtistId, @durationMs, @destinationFolderId, @qualityRank, @queueOrder, @contentType, @moveStatus, @enrichmentStatus, @status, @payload, @progress, @downloaded, @failed, @error, @publicApiUnverifiedWhenQueued, @lastQueuedAtUtc, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP);
+	    (@queueUuid, @engine, @artistName, @trackTitle, @isrc, @deezerTrackId, @deezerAlbumId, @deezerArtistId, @spotifyTrackId, @spotifyAlbumId, @spotifyArtistId, @appleTrackId, @appleAlbumId, @appleArtistId, @qobuzTrackId, @qobuzAlbumId, @qobuzArtistId, @tidalTrackId, @tidalAlbumId, @tidalArtistId, @amazonTrackId, @amazonAlbumId, @amazonArtistId, @durationMs, @destinationFolderId, @qualityRank, @queueOrder, @contentType, @moveStatus, @enrichmentStatus, @status, @payload, @progress, @downloaded, @failed, @error, @publicApiUnverifiedWhenQueued, @lastQueuedAtUtc, @progressGeneration, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP);
 SELECT CASE
     WHEN changes() = 0 THEN NULL
 	    ELSE last_insert_rowid()
@@ -192,7 +201,7 @@ SELECT CASE
             var id = result is null or DBNull ? (long?)null : Convert.ToInt64(result);
             if (id.HasValue)
             {
-                PublishQueueStateChanged(item.QueueUuid, item.Status);
+                PublishQueueStateChanged(item.QueueUuid, item.Status, item.Progress, item.ProgressGeneration);
             }
 
             return id;
@@ -257,23 +266,29 @@ SELECT CASE
 WHERE queue_uuid = @queueUuid
   -- Re-checked in the mutation itself: a cancellation landing after the SELECT above
   -- must not be overwritten by a non-manual requeue.
-  AND (@originManual = 1 OR lower(status) NOT IN ('canceled', 'cancelled'));";
+  AND (@originManual = 1 OR lower(status) NOT IN ('canceled', 'cancelled'))
+RETURNING progress, progress_generation;";
         await using var command = new SqliteCommand(sql, connection);
         BindRequeueUpdate(command, queueUuid, queueOrder, origin == QueueRequeueOrigin.Manual, payloadJson, engine);
-        var affected = await command.ExecuteNonQueryAsync(cancellationToken);
-        if (affected > 0)
+        double? publishedProgress = null;
+        long? publishedGeneration = null;
+        bool affected;
+        await using (var reader = await command.ExecuteReaderAsync(cancellationToken))
         {
-            PublishQueueStateChanged(queueUuid, "queued");
+            affected = await reader.ReadAsync(cancellationToken);
+            if (affected)
+            {
+                publishedProgress = reader.IsDBNull(0) ? null : reader.GetDouble(0);
+                publishedGeneration = reader.IsDBNull(1) ? null : reader.GetInt64(1);
+            }
         }
 
-        return affected > 0;
-    }
+        if (affected)
+        {
+            PublishQueueStateChanged(queueUuid, "queued", publishedProgress, publishedGeneration);
+        }
 
-    public enum RetryAdmissionResult
-    {
-        Requeued = 0,
-        Exhausted = 1,
-        NotEligible = 2
+        return affected;
     }
 
     private static void BindRequeueUpdate(
@@ -289,133 +304,6 @@ WHERE queue_uuid = @queueUuid
         command.Parameters.AddWithValue("originManual", originManual ? 1 : 0);
         command.Parameters.AddWithValue("payloadJson", string.IsNullOrWhiteSpace(payloadJson) ? DBNull.Value : payloadJson);
         command.Parameters.AddWithValue("engine", string.IsNullOrWhiteSpace(engine) ? DBNull.Value : engine);
-    }
-
-    private const string RetrySnapshotGuardSql = @"
-  AND lower(status) = 'retry_waiting'
-  AND retry_next_at IS NOT NULL
-  AND datetime(retry_next_at) = datetime(@observedDue)
-  AND datetime(retry_next_at) <= datetime('now')
-  AND retry_attempt_count = @observedCount
-  AND COALESCE(payload, '') = COALESCE(@observedPayload, '')
-  AND COALESCE(engine, '') = COALESCE(@observedEngine, '')
-  AND datetime(updated_at) = datetime(@observedUpdatedAt)";
-
-    private static void BindRetrySnapshotGuard(
-        SqliteCommand command,
-        DownloadQueueItem observed,
-        DateTimeOffset observedUpdatedAt)
-    {
-        command.Parameters.AddWithValue("observedDue", FormatTimestampForStorage(observed.RetryNextAtUtc)!);
-        command.Parameters.AddWithValue("observedCount", observed.RetryAttemptCount);
-        command.Parameters.AddWithValue("observedPayload", string.IsNullOrWhiteSpace(observed.PayloadJson) ? DBNull.Value : observed.PayloadJson);
-        command.Parameters.AddWithValue("observedEngine", observed.Engine ?? string.Empty);
-        command.Parameters.AddWithValue("observedUpdatedAt", FormatTimestampForStorage(observedUpdatedAt)!);
-    }
-
-    /// <summary>
-    /// Atomically admits one already-selected due retry. The observed snapshot is rechecked
-    /// inside the mutation itself; competing sweeps/releases and user pause/cancel can therefore
-    /// accept at most one transition. The attempt counter is NOT incremented here: scheduling
-    /// already reserved it. A due count-zero hold with no reserved retry engine is the
-    /// unconsumed initial execution and stays runnable even with MaxRetries=0.
-    /// </summary>
-    public async Task<RetryAdmissionResult> TryRequeueScheduledRetryAsync(
-        DownloadQueueItem observed,
-        string? preparedPayloadJson,
-        string? preparedEngine,
-        int maxRetries,
-        CancellationToken cancellationToken = default)
-    {
-        if (observed is null
-            || string.IsNullOrWhiteSpace(observed.QueueUuid)
-            || !string.Equals(observed.Status, "retry_waiting", StringComparison.OrdinalIgnoreCase)
-            || observed.RetryNextAtUtc is null
-            || observed.RetryNextAtUtc > DateTimeOffset.UtcNow
-            || observed.UpdatedAt == default)
-        {
-            return RetryAdmissionResult.NotEligible;
-        }
-
-        await EnsureSchemaAsync(cancellationToken);
-        await using var connection = await OpenConnectionAsync(cancellationToken);
-        await using var transaction = (SqliteTransaction)await connection.BeginTransactionAsync(cancellationToken);
-        try
-        {
-            int currentCount;
-            string? currentRetryEngine;
-            string? currentStatus;
-            DateTimeOffset currentUpdatedAt;
-            await using (var read = new SqliteCommand(
-                @"SELECT status, retry_attempt_count, retry_engine, updated_at
-                  FROM download_task WHERE queue_uuid = @queueUuid LIMIT 1;", connection, transaction))
-            {
-                read.Parameters.AddWithValue("queueUuid", observed.QueueUuid);
-                await using var reader = await read.ExecuteReaderAsync(cancellationToken);
-                if (!await reader.ReadAsync(cancellationToken)) return RetryAdmissionResult.NotEligible;
-                currentStatus = GetNullableString(reader, 0);
-                currentCount = Math.Max(0, GetNullableInt32(reader, 1) ?? 0);
-                currentRetryEngine = GetNullableString(reader, 2);
-                currentUpdatedAt = ParseTimestampOrUtcNow(GetNullableString(reader, 3));
-            }
-
-            // Authoritative budget/deferral fields are re-read inside the transaction, never
-            // inferred from the observed copy or the wording of the retry reason.
-            if (!string.Equals(currentStatus, "retry_waiting", StringComparison.OrdinalIgnoreCase)
-                || currentCount != observed.RetryAttemptCount
-                || currentUpdatedAt != observed.UpdatedAt)
-            {
-                return RetryAdmissionResult.NotEligible;
-            }
-
-            var isInitialDeferred = currentCount == 0 && string.IsNullOrWhiteSpace(currentRetryEngine);
-            var cap = Math.Max(0, maxRetries);
-            if (!isInitialDeferred && currentCount > cap)
-            {
-                const string exhaustSql = UpdateDownloadTaskSqlPrefix + @"
-SET status = 'failed',
-    retry_next_at = NULL,
-    retry_reason = NULL,
-    retry_engine = NULL,
-    updated_at = CURRENT_TIMESTAMP
-WHERE queue_uuid = @queueUuid"
-    + RetrySnapshotGuardSql + @";";
-                await using var exhaust = new SqliteCommand(exhaustSql, connection, transaction);
-                exhaust.Parameters.AddWithValue("queueUuid", observed.QueueUuid);
-                BindRetrySnapshotGuard(exhaust, observed, observed.UpdatedAt);
-                var exhausted = await exhaust.ExecuteNonQueryAsync(cancellationToken);
-                if (exhausted == 0) return RetryAdmissionResult.NotEligible;
-                await transaction.CommitAsync(cancellationToken);
-                PublishQueueStateChanged(observed.QueueUuid, "failed");
-                return RetryAdmissionResult.Exhausted;
-            }
-
-            var queueOrder = await GetExistingQueueOrderAsync(connection, observed.QueueUuid, cancellationToken, transaction);
-            const string requeueSql = UpdateDownloadTaskSqlPrefix + RequeueUpdateSetClause
-                + @"
-WHERE queue_uuid = @queueUuid"
-                + RetrySnapshotGuardSql
-                + @" AND (@originManual = 0 OR lower(status) NOT IN ('canceled', 'cancelled'));";
-            await using var requeue = new SqliteCommand(requeueSql, connection, transaction);
-            BindRequeueUpdate(requeue, observed.QueueUuid, queueOrder, originManual: false, preparedPayloadJson, preparedEngine);
-            BindRetrySnapshotGuard(requeue, observed, observed.UpdatedAt);
-            var affected = await requeue.ExecuteNonQueryAsync(cancellationToken);
-            if (affected == 0)
-            {
-                await transaction.RollbackAsync(cancellationToken);
-                return RetryAdmissionResult.NotEligible;
-            }
-
-            await transaction.CommitAsync(cancellationToken);
-            PublishQueueStateChanged(observed.QueueUuid, "queued");
-            return RetryAdmissionResult.Requeued;
-        }
-        catch
-        {
-            try { await transaction.RollbackAsync(CancellationToken.None); }
-            catch { /* A failed rollback must not mask the original failure. */ }
-            throw;
-        }
     }
 
     private static bool IsCanceledStatus(string? status)
@@ -472,6 +360,50 @@ WHERE queue_uuid = @queueUuid;";
     public Task UpdateProgressAsync(string queueUuid, double progress, CancellationToken cancellationToken = default)
     {
         return UpdateProgressAsync(queueUuid, progress, downloaded: null, failed: null, cancellationToken);
+    }
+
+    /// <summary>
+    /// Attempt-scoped progress write: applies only when the row still carries the caller's
+    /// progress generation. A late callback from a previous attempt (or a cancelled row) is
+    /// rejected instead of resurrecting that attempt's percentage into the new one.
+    /// Returns whether the write applied.
+    /// </summary>
+    public async Task<bool> UpdateProgressForGenerationAsync(
+        string queueUuid,
+        double? progress,
+        int? downloaded,
+        int? failed,
+        long progressGeneration,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(queueUuid))
+        {
+            return false;
+        }
+
+        if (progress.HasValue)
+        {
+            progress = Math.Clamp(progress.Value, 0d, 100d);
+        }
+
+        await EnsureSchemaAsync(cancellationToken);
+        await using var connection = await OpenConnectionAsync(cancellationToken);
+        const string sql = @"
+UPDATE download_task
+SET progress = COALESCE(@progress, progress),
+    downloaded = COALESCE(@downloaded, downloaded),
+    failed = COALESCE(@failed, failed),
+    updated_at = CURRENT_TIMESTAMP
+WHERE queue_uuid = @queueUuid
+  AND COALESCE(progress_generation, 0) = @progressGeneration
+  AND lower(status) NOT IN ('canceled', 'cancelled');";
+        await using var command = new SqliteCommand(sql, connection);
+        command.Parameters.AddWithValue("queueUuid", queueUuid);
+        command.Parameters.AddWithValue("progress", progress ?? (object)DBNull.Value);
+        command.Parameters.AddWithValue("downloaded", downloaded ?? (object)DBNull.Value);
+        command.Parameters.AddWithValue(FailedParameterName, failed ?? (object)DBNull.Value);
+        command.Parameters.AddWithValue("progressGeneration", Math.Max(0L, progressGeneration));
+        return await command.ExecuteNonQueryAsync(cancellationToken) > 0;
     }
 
     /// <summary>
@@ -566,7 +498,7 @@ SELECT id, queue_uuid, engine, artist_name, track_title, isrc, deezer_track_id, 
        duration_ms, destination_folder_id, quality_rank, queue_order, content_type, move_status, enrichment_status,
        status, payload, progress, downloaded, failed, error, created_at, updated_at, final_destinations_json,
        qobuz_track_id, qobuz_album_id, qobuz_artist_id, tidal_track_id, tidal_album_id, tidal_artist_id, amazon_track_id, amazon_album_id, amazon_artist_id,
-        retry_attempt_count, retry_next_at, retry_reason
+        retry_attempt_count, retry_next_at, retry_reason, progress_generation, matrix_lookup_failure_count, deferred_retry_cycle_started_at_utc
 FROM download_task
 WHERE queue_uuid = @queueUuid
 LIMIT 1;";
@@ -691,7 +623,7 @@ SELECT id, queue_uuid, engine, artist_name, track_title, isrc, deezer_track_id, 
        spotify_track_id, spotify_album_id, spotify_artist_id, apple_track_id, apple_album_id, apple_artist_id,
        duration_ms, destination_folder_id, quality_rank, queue_order, content_type, move_status, enrichment_status,
        status, payload, progress, downloaded, failed, error, created_at, updated_at, final_destinations_json,
-       qobuz_track_id, qobuz_album_id, qobuz_artist_id, tidal_track_id, tidal_album_id, tidal_artist_id, amazon_track_id, amazon_album_id, amazon_artist_id
+       qobuz_track_id, qobuz_album_id, qobuz_artist_id, tidal_track_id, tidal_album_id, tidal_artist_id, amazon_track_id, amazon_album_id, amazon_artist_id, progress_generation, matrix_lookup_failure_count, deferred_retry_cycle_started_at_utc
 FROM download_task
 WHERE (@engine IS NULL OR engine = @engine)
 ORDER BY (queue_order IS NULL), queue_order ASC, created_at;";
@@ -723,7 +655,7 @@ SELECT id, queue_uuid, engine, artist_name, track_title, isrc, deezer_track_id, 
        spotify_track_id, spotify_album_id, spotify_artist_id, apple_track_id, apple_album_id, apple_artist_id,
        duration_ms, destination_folder_id, quality_rank, queue_order, content_type, move_status, enrichment_status,
        status, payload, progress, downloaded, failed, error, created_at, updated_at, final_destinations_json,
-       qobuz_track_id, qobuz_album_id, qobuz_artist_id, tidal_track_id, tidal_album_id, tidal_artist_id, amazon_track_id, amazon_album_id, amazon_artist_id
+       qobuz_track_id, qobuz_album_id, qobuz_artist_id, tidal_track_id, tidal_album_id, tidal_artist_id, amazon_track_id, amazon_album_id, amazon_artist_id, progress_generation, matrix_lookup_failure_count, deferred_retry_cycle_started_at_utc
 FROM download_task
 WHERE lower(status) IN ('failed', 'error') AND updated_at >= @since AND updated_at <= @until";
         await using var command = new SqliteCommand(sql, connection);
@@ -748,7 +680,7 @@ SELECT id, queue_uuid, engine, artist_name, track_title, isrc, deezer_track_id, 
        spotify_track_id, spotify_album_id, spotify_artist_id, apple_track_id, apple_album_id, apple_artist_id,
        duration_ms, destination_folder_id, quality_rank, queue_order, content_type, move_status, enrichment_status,
        status, payload, progress, downloaded, failed, error, created_at, updated_at, final_destinations_json,
-       qobuz_track_id, qobuz_album_id, qobuz_artist_id, tidal_track_id, tidal_album_id, tidal_artist_id, amazon_track_id, amazon_album_id, amazon_artist_id
+       qobuz_track_id, qobuz_album_id, qobuz_artist_id, tidal_track_id, tidal_album_id, tidal_artist_id, amazon_track_id, amazon_album_id, amazon_artist_id, progress_generation, matrix_lookup_failure_count, deferred_retry_cycle_started_at_utc
 FROM download_task
 WHERE lower(status) IN ('completed', 'complete', 'finished')
 ORDER BY updated_at ASC, id ASC;";
@@ -840,7 +772,7 @@ WHERE lower(status) IN ('resolving', 'queued', 'inqueue', 'running', 'downloadin
 	       spotify_track_id, spotify_album_id, spotify_artist_id, apple_track_id, apple_album_id, apple_artist_id,
 	       duration_ms, destination_folder_id, quality_rank, queue_order, content_type, move_status, enrichment_status,
 	       status, payload, progress, downloaded, failed, error, created_at, updated_at, final_destinations_json,
-	       qobuz_track_id, qobuz_album_id, qobuz_artist_id, tidal_track_id, tidal_album_id, tidal_artist_id, amazon_track_id, amazon_album_id, amazon_artist_id
+	       qobuz_track_id, qobuz_album_id, qobuz_artist_id, tidal_track_id, tidal_album_id, tidal_artist_id, amazon_track_id, amazon_album_id, amazon_artist_id, progress_generation, matrix_lookup_failure_count, deferred_retry_cycle_started_at_utc
 	FROM download_task
 	WHERE status = 'running'
   AND updated_at <= datetime('now', '-' || @ageSeconds || ' seconds')
@@ -901,109 +833,355 @@ WHERE status IN ('queued', 'resolving');";
     {
         await EnsureSchemaAsync(cancellationToken);
         await using var connection = await OpenConnectionAsync(cancellationToken);
-        // The first retry (retry_attempt_count = 0) is due after RetryDelaySeconds; each later
-        // retry adds RetryDelayIncrease. A provider-advertised Retry-After may only extend the
-        // delay, never shorten it. There is no separate provider-recovery bypass: the attempt
-        // budget is a hard cap for every queue execution.
+        // A failed attempt with budget remaining returns straight to the QUEUED state; there is
+        // no separate retry state. The queue worker orders dequeue by the attempt counter first
+        // (lowest pass first), so this row cannot overtake files still awaiting their first
+        // attempt. There is no per-retry timer: the pass itself spaces retries. Scheduling this
+        // ordinary retry also ends any consecutive matrix-lookup streak: the execution that
+        // produced it answered (or failed in acquisition), so it is not another unanswered
+        // catalogue execution. Only an executed attempt (or a caller-marked failure) may
+        // schedule, so a queued row awaiting its first execution can never double-book a pass.
         const string sql = @"
 UPDATE download_task
-SET status = 'retry_waiting',
+SET status = 'queued',
     progress = 0,
+    progress_generation = COALESCE(progress_generation, 0) + 1,
     downloaded = 0,
     failed = 0,
-    retry_next_at = strftime(
-        '%Y-%m-%dT%H:%M:%fZ',
-        'now',
-        '+' || MAX(
-            (@retryDelaySeconds + @retryDelayIncrease * retry_attempt_count),
-            @minimumDelaySeconds) || ' seconds'),
+    payload = COALESCE(@payloadJson, payload),
+    engine = COALESCE(@preparedEngine, engine),
+    retry_next_at = CASE
+        WHEN @minimumDelaySeconds > 0 THEN strftime(
+            '%Y-%m-%dT%H:%M:%fZ',
+            'now',
+            '+' || @minimumDelaySeconds || ' seconds')
+        ELSE NULL END,
     retry_attempt_count = retry_attempt_count + 1,
+    matrix_lookup_failure_count = 0,
     retry_reason = @reason,
     retry_engine = @engine,
     error = @reason,
     updated_at = CURRENT_TIMESTAMP
 WHERE queue_uuid = @queueUuid
   AND retry_attempt_count < @maxAttempts
-  AND lower(status) NOT IN ('completed', 'complete', 'canceled', 'cancelled');";
+  AND lower(status) IN ('running', 'downloading', 'retrying', 'failed')
+RETURNING progress, progress_generation;";
         await using var command = new SqliteCommand(sql, connection);
-        command.Parameters.AddWithValue("minimumDelaySeconds", Math.Max(0L, (long)Math.Ceiling(request.MinimumDelay?.TotalSeconds ?? 0)));
-        command.Parameters.AddWithValue("retryDelaySeconds", Math.Max(0, request.RetryDelaySeconds));
-        command.Parameters.AddWithValue("retryDelayIncrease", Math.Max(0, request.RetryDelayIncrease));
+        command.Parameters.AddWithValue("preparedEngine", string.IsNullOrWhiteSpace(request.PreparedEngine) ? DBNull.Value : request.PreparedEngine);
+        command.Parameters.AddWithValue("payloadJson", string.IsNullOrWhiteSpace(request.PayloadJson) ? DBNull.Value : request.PayloadJson);
         command.Parameters.AddWithValue("maxAttempts", Math.Max(0, request.MaxAttempts));
+        // A provider-imposed minimum delay gates the requeued row in the queued state; the
+        // ordinary pass ordering spaces retries when no provider window applies.
+        command.Parameters.AddWithValue("minimumDelaySeconds", Math.Max(0L, (long)Math.Ceiling(request.MinimumDelay?.TotalSeconds ?? 0)));
         command.Parameters.AddWithValue("reason", request.Reason ?? string.Empty);
         command.Parameters.AddWithValue("engine", request.Engine ?? string.Empty);
         command.Parameters.AddWithValue("queueUuid", request.QueueUuid);
-        var affected = await command.ExecuteNonQueryAsync(cancellationToken);
-        if (affected > 0)
+        double? publishedProgress = null;
+        long? publishedGeneration = null;
+        bool affected;
+        await using (var reader = await command.ExecuteReaderAsync(cancellationToken))
         {
-            PublishQueueStateChanged(request.QueueUuid, "retry_waiting");
+            affected = await reader.ReadAsync(cancellationToken);
+            if (affected)
+            {
+                publishedProgress = reader.IsDBNull(0) ? null : reader.GetDouble(0);
+                publishedGeneration = reader.IsDBNull(1) ? null : reader.GetInt64(1);
+            }
         }
-        return affected > 0;
+
+        if (affected)
+        {
+            PublishQueueStateChanged(request.QueueUuid, "queued", publishedProgress, publishedGeneration);
+        }
+        return affected;
     }
 
     /// <summary>
-    /// Extends a scheduled retry to a provider cooldown instant WITHOUT consuming a retry
-    /// attempt. Used only when the provider deferred before any HTTP request was dispatched.
+    /// Extends a scheduled retry to a provider cooldown instant. A deferral that follows an
+    /// actual execution (the row is executing, carries a reserved retry engine,
+    /// or already consumed attempts) consumes one retry attempt and is refused once the
+    /// attempt budget is spent — otherwise provider-side waits (e.g. session verification
+    /// that needs user action) would defer forever without ever failing. A deferral of a
+    /// never-executed hold (queued/resolving, no reserved attempt) stays budget-free.
     /// An already-later due time is preserved so a shorter cooldown cannot pull work forward.
     /// </summary>
     public async Task<bool> DeferRetryAsync(
-        string queueUuid, string reason, DateTimeOffset until, CancellationToken cancellationToken = default)
+        string queueUuid, string reason, DateTimeOffset until, int maxAttempts,
+        CancellationToken cancellationToken = default,
+        string? preparedPayloadJson = null, string? preparedEngine = null)
     {
         await EnsureSchemaAsync(cancellationToken);
         await using var connection = await OpenConnectionAsync(cancellationToken);
+        // A deferred retry is held in the QUEUED state with a future eligibility instant; there
+        // is no separate retry state. When the cooldown expires the row re-enters with a fresh
+        // pass budget — including for a row whose budget was already spent, per the
+        // deferred-retries-are-fresh rule — and it KEEPS its queued position: only the pass
+        // counter decides when it runs, never a position change. Settled rows
+        // (paused/canceled/completed/unavailable) are never eligible here.
         const string sql = @"
 UPDATE download_task
-SET status = 'retry_waiting',
+SET status = 'queued',
+    progress = 0,
+    progress_generation = COALESCE(progress_generation, 0) + 1,
+    downloaded = 0,
+    failed = 0,
+    payload = COALESCE(@preparedPayload, payload),
+    engine = COALESCE(@preparedEngine, engine),
+    retry_attempt_count = 0,
     retry_next_at = CASE
         WHEN retry_next_at IS NULL OR @until > retry_next_at THEN @until
         ELSE retry_next_at END,
+    deferred_retry_cycle_started_at_utc = NULL,
     retry_reason = @reason,
+    retry_engine = COALESCE(@preparedEngine, retry_engine),
     error = @reason,
     updated_at = CURRENT_TIMESTAMP
 WHERE queue_uuid = @queueUuid
-  AND " + DeferralEligibleStatusSqlCondition + ";";
+  AND " + DeferralEligibleStatusSqlCondition + @"
+RETURNING progress, progress_generation;";
         await using var command = new SqliteCommand(sql, connection);
         command.Parameters.AddWithValue("until",
             until.UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ss.fff'Z'", System.Globalization.CultureInfo.InvariantCulture));
         command.Parameters.AddWithValue("reason", reason ?? string.Empty);
         command.Parameters.AddWithValue("queueUuid", queueUuid);
-        var affected = await command.ExecuteNonQueryAsync(cancellationToken);
-        if (affected > 0)
+        command.Parameters.AddWithValue("maxAttempts", Math.Max(0, maxAttempts));
+        command.Parameters.AddWithValue("preparedPayload", string.IsNullOrWhiteSpace(preparedPayloadJson) ? DBNull.Value : preparedPayloadJson);
+        command.Parameters.AddWithValue("preparedEngine", string.IsNullOrWhiteSpace(preparedEngine) ? DBNull.Value : preparedEngine);
+        double? publishedProgress = null;
+        long? publishedGeneration = null;
+        bool affected;
+        await using (var reader = await command.ExecuteReaderAsync(cancellationToken))
         {
-            PublishQueueStateChanged(queueUuid, "retry_waiting");
+            affected = await reader.ReadAsync(cancellationToken);
+            if (affected)
+            {
+                publishedProgress = reader.IsDBNull(0) ? null : reader.GetDouble(0);
+                publishedGeneration = reader.IsDBNull(1) ? null : reader.GetInt64(1);
+            }
         }
-        return affected > 0;
+
+        if (affected)
+        {
+            PublishQueueStateChanged(queueUuid, "queued", publishedProgress, publishedGeneration);
+        }
+        return affected;
     }
 
+    public enum MatrixLookupScheduleResult
+    {
+        NotEligible,
+        Scheduled,
+        ExhaustedUnavailable
+    }
+
+    /// <summary>
+    /// Records one catalogue execution that failed before answering. Executions one
+    /// through eight wait for the next matrix recheck while staying QUEUED with a future
+    /// eligibility instant; the ninth execution (48 hours after the first failure) becomes
+    /// Unavailable instead. The fast retry budget is untouched: this is a separate
+    /// matrix-update schedule, and the recheck re-enters with a fresh budget while keeping
+    /// its queued position.
+    /// </summary>
+    public async Task<MatrixLookupScheduleResult> ScheduleMatrixLookupRetryAsync(
+        string queueUuid,
+        string engine,
+        string reason,
+        DateTimeOffset nextCheckAtUtc,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(queueUuid))
+        {
+            return MatrixLookupScheduleResult.NotEligible;
+        }
+
+        await EnsureSchemaAsync(cancellationToken);
+        await using var connection = await OpenConnectionAsync(cancellationToken);
+        const string sql = @"
+UPDATE download_task
+SET progress = 0,
+    downloaded = 0,
+    failed = 0,
+    progress_generation = COALESCE(progress_generation, 0) + 1,
+    matrix_lookup_failure_count = COALESCE(matrix_lookup_failure_count, 0) + 1,
+    status = CASE
+        WHEN COALESCE(matrix_lookup_failure_count, 0) + 1 >= @maxExecutions THEN 'unavailable'
+        ELSE 'queued' END,
+    retry_attempt_count = CASE
+        WHEN COALESCE(matrix_lookup_failure_count, 0) + 1 >= @maxExecutions THEN retry_attempt_count
+        ELSE 0 END,
+    retry_next_at = CASE
+        WHEN COALESCE(matrix_lookup_failure_count, 0) + 1 >= @maxExecutions THEN NULL
+        ELSE @nextCheckAt END,
+    deferred_retry_cycle_started_at_utc = NULL,
+    retry_reason = CASE
+        WHEN COALESCE(matrix_lookup_failure_count, 0) + 1 >= @maxExecutions THEN NULL
+        ELSE '" + MatrixLookupRetryReason + @"' END,
+    retry_engine = @engine,
+    error = @reason,
+    updated_at = CURRENT_TIMESTAMP
+WHERE queue_uuid = @queueUuid
+  AND COALESCE(matrix_lookup_failure_count, 0) < @maxExecutions
+  AND lower(status) NOT IN ('completed', 'complete', 'finished', 'canceled', 'cancelled', 'paused', 'unavailable')
+RETURNING status;";
+        await using var command = new SqliteCommand(sql, connection);
+        command.Parameters.AddWithValue("queueUuid", queueUuid);
+        command.Parameters.AddWithValue("engine", string.IsNullOrWhiteSpace(engine) ? "unknown" : engine);
+        command.Parameters.AddWithValue("reason", reason ?? string.Empty);
+        command.Parameters.AddWithValue("nextCheckAt", nextCheckAtUtc.UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ss.fff'Z'", CultureInfo.InvariantCulture));
+        command.Parameters.AddWithValue("maxExecutions", FallbackFailureClassifier.MatrixLookupMaxExecutions);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        if (!await reader.ReadAsync(cancellationToken))
+        {
+            return MatrixLookupScheduleResult.NotEligible;
+        }
+
+        var status = reader.GetString(0);
+        PublishQueueStateChanged(queueUuid, status);
+        return string.Equals(status, "unavailable", StringComparison.OrdinalIgnoreCase)
+            ? MatrixLookupScheduleResult.ExhaustedUnavailable
+            : MatrixLookupScheduleResult.Scheduled;
+    }
+
+    public async Task ClearMatrixLookupFailuresAsync(
+        string queueUuid,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(queueUuid))
+        {
+            return;
+        }
+
+        await EnsureSchemaAsync(cancellationToken);
+        await using var connection = await OpenConnectionAsync(cancellationToken);
+        await using var command = new SqliteCommand(
+            "UPDATE download_task SET matrix_lookup_failure_count = 0 WHERE queue_uuid = @queueUuid;",
+            connection);
+        command.Parameters.AddWithValue("queueUuid", queueUuid);
+        await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    /// <summary>
+    /// True while download work is intentionally not yet eligible for the worker: a row
+    /// waiting out a provider cooldown or matrix recheck (queued with a future retry_next_at),
+    /// or a legacy retry_waiting row that has not been migrated yet. Automatic retry release
+    /// no longer exists as a sweep for these rows; the queue worker wakes on their due time.
+    /// </summary>
     public async Task<bool> HasScheduledRetriesAsync(CancellationToken cancellationToken = default)
     {
         await EnsureSchemaAsync(cancellationToken);
         await using var connection = await OpenConnectionAsync(cancellationToken);
-        await using var command = new SqliteCommand(
-            "SELECT 1 FROM download_task WHERE status = 'retry_waiting' LIMIT 1;",
-            connection);
+        await using var command = new SqliteCommand(@"
+SELECT 1 FROM download_task
+WHERE lower(status) = 'retry_waiting'
+   OR (retry_next_at IS NOT NULL AND datetime(retry_next_at) > datetime('now')
+       AND lower(status) IN ('queued', 'resolving', 'inqueue', 'running', 'downloading', 'retrying'))
+LIMIT 1;", connection);
         return await command.ExecuteScalarAsync(cancellationToken) is not null;
     }
 
-    public async Task<IReadOnlyList<string>> GetDueRetryQueueUuidsAsync(CancellationToken cancellationToken = default)
+    /// <summary>
+    /// The earliest instant at which an eligibility-gated queued row (provider cooldown or
+    /// matrix recheck) becomes dequeueable, or null when no row is waiting on a future time.
+    /// The queue worker waits on this instead of exiting, so the retry releases itself.
+    /// </summary>
+    public async Task<DateTimeOffset?> GetEarliestRetryDueUtcAsync(CancellationToken cancellationToken = default)
     {
         await EnsureSchemaAsync(cancellationToken);
         await using var connection = await OpenConnectionAsync(cancellationToken);
-        const string sql = @"
-SELECT queue_uuid
+        await using var command = new SqliteCommand(@"
+SELECT MIN(retry_next_at)
 FROM download_task
-WHERE status = 'retry_waiting'
-  AND retry_next_at IS NOT NULL
-  AND datetime(retry_next_at) <= datetime('now')
-ORDER BY datetime(retry_next_at), id;";
-        var result = new List<string>();
-        await using var command = new SqliteCommand(sql, connection);
-        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-        while (await reader.ReadAsync(cancellationToken))
+WHERE retry_next_at IS NOT NULL
+  AND datetime(retry_next_at) > datetime('now')
+  AND lower(status) IN ('queued', 'retry_waiting', 'resolving', 'inqueue');", connection);
+        var result = await command.ExecuteScalarAsync(cancellationToken);
+        return result is string stored && DateTimeOffset.TryParse(
+            stored, System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.AssumeUniversal,
+            out var parsed)
+            ? parsed
+            : null;
+    }
+
+    /// <summary>
+    /// One-time compatibility conversion for rows persisted by the removed retry-waiting
+    /// lifecycle: they return to the queued state with their attempt counter and eligibility
+    /// instant preserved, so no row is stranded or granted a fresh budget by the upgrade.
+    /// New deferrals use the fresh-entry transition instead.
+    /// </summary>
+    public async Task<int> MigrateLegacyRetryWaitingRowsAsync(CancellationToken cancellationToken = default)
+    {
+        await EnsureSchemaAsync(cancellationToken);
+        await using var connection = await OpenConnectionAsync(cancellationToken);
+        var uuids = new List<string>();
+        var manualSoulseekUuids = new List<string>();
+        await using (var select = new SqliteCommand(
+            "SELECT queue_uuid, payload FROM download_task WHERE lower(status) = 'retry_waiting';", connection))
         {
-            result.Add(reader.GetString(0));
+            await using var reader = await select.ExecuteReaderAsync(cancellationToken);
+            while (await reader.ReadAsync(cancellationToken))
+            {
+                var uuid = GetNullableString(reader, 0);
+                if (string.IsNullOrWhiteSpace(uuid)) continue;
+                uuids.Add(uuid);
+                var payload = QueuePreResolutionPayload.ParseOrEmpty(GetNullableString(reader, 1));
+                if (SoulseekPinnedCandidatePolicy.IsManualSelection(payload))
+                {
+                    manualSoulseekUuids.Add(uuid);
+                }
+            }
         }
-        return result;
+
+        if (uuids.Count == 0)
+        {
+            return 0;
+        }
+
+        // A manually selected Soulseek peer must never come back queued automatically: the
+        // removed release sweep settled those rows as failed, and the migration preserves that.
+        var settled = manualSoulseekUuids.Count;
+        var excluded = string.Empty;
+        if (settled > 0)
+        {
+            excluded = " AND queue_uuid NOT IN ("
+                + string.Join(",", manualSoulseekUuids.Select((_, index) => $"@manual{index}")) + ")";
+            await using var settle = new SqliteCommand(@"
+UPDATE download_task
+SET status = 'failed',
+    retry_next_at = NULL,
+    deferred_retry_cycle_started_at_utc = NULL,
+    updated_at = CURRENT_TIMESTAMP
+WHERE lower(status) = 'retry_waiting'
+  AND queue_uuid IN (" + string.Join(",", manualSoulseekUuids.Select((_, index) => $"@manual{index}")) + ");", connection);
+            for (var index = 0; index < manualSoulseekUuids.Count; index++)
+            {
+                settle.Parameters.AddWithValue($"manual{index}", manualSoulseekUuids[index]);
+            }
+
+            await settle.ExecuteNonQueryAsync(cancellationToken);
+        }
+
+        await using var update = new SqliteCommand(@"
+UPDATE download_task
+SET status = 'queued',
+    progress_generation = COALESCE(progress_generation, 0) + 1,
+    deferred_retry_cycle_started_at_utc = NULL,
+    updated_at = CURRENT_TIMESTAMP
+WHERE lower(status) = 'retry_waiting'" + excluded + ";", connection);
+        if (settled > 0)
+        {
+            for (var index = 0; index < manualSoulseekUuids.Count; index++)
+            {
+                update.Parameters.AddWithValue($"manual{index}", manualSoulseekUuids[index]);
+            }
+        }
+
+        var migrated = await update.ExecuteNonQueryAsync(cancellationToken);
+        foreach (var uuid in uuids)
+        {
+            PublishQueueStateChanged(uuid, manualSoulseekUuids.Contains(uuid) ? "failed" : "queued");
+        }
+
+        return settled + migrated;
     }
 
     /// <summary>
@@ -1037,7 +1215,9 @@ UPDATE download_task
 SET retry_attempt_count = CASE WHEN @resetAttempts = 1 THEN 0 ELSE retry_attempt_count END,
     retry_next_at = NULL,
     retry_reason = NULL,
-    retry_engine = NULL
+    retry_engine = NULL,
+    deferred_retry_cycle_started_at_utc = NULL,
+    matrix_lookup_failure_count = CASE WHEN @resetAttempts = 1 THEN 0 ELSE matrix_lookup_failure_count END
 WHERE queue_uuid = @queueUuid;";
         await using var command = new SqliteCommand(sql, connection);
         command.Parameters.AddWithValue("resetAttempts", resetAttempts ? 1 : 0);
@@ -1092,6 +1272,28 @@ SELECT 1
 FROM download_task
 	WHERE lower(status) IN ('queued', 'resolving', 'preparing', 'prepared', 'inqueue', 'running', 'downloading', 'paused', 'retrying')
 	LIMIT 1;";
+        await using var command = new SqliteCommand(sql, connection);
+        var result = await command.ExecuteScalarAsync(cancellationToken);
+        return result is not null && result is not DBNull;
+    }
+
+    /// <summary>
+    /// True while any file is still awaiting or undergoing an attempt in the active
+    /// download queue: queued (including rows not yet ready to dequeue, e.g. still
+    /// resolving their identity), resolving, or processor-owned. Retry-waiting,
+    /// paused, terminal and held rows do not count. Automatic retry releases gate on
+    /// this so a failed file is only retried after the whole active queue has been
+    /// tried: the next untried file always takes over before any retry runs.
+    /// </summary>
+    public async Task<bool> HasQueuedOrInProgressDownloadsAsync(CancellationToken cancellationToken = default)
+    {
+        await EnsureSchemaAsync(cancellationToken);
+        await using var connection = await OpenConnectionAsync(cancellationToken);
+        const string sql = @"
+SELECT 1
+FROM download_task
+WHERE lower(status) IN ('queued', 'resolving', 'inqueue', 'running', 'downloading', 'retrying')
+LIMIT 1;";
         await using var command = new SqliteCommand(sql, connection);
         var result = await command.ExecuteScalarAsync(cancellationToken);
         return result is not null && result is not DBNull;
@@ -1403,12 +1605,15 @@ SET status = @status,
     progress = CASE
         WHEN @progress IS NOT NULL
             THEN @progress
-        WHEN lower(@status) IN ('queued', 'inqueue', 'retrying')
+        WHEN lower(@status) IN ('queued', 'inqueue', 'retrying', 'retry_waiting')
             THEN 0
         WHEN lower(@status) IN ('completed', 'complete')
             THEN 100
         ELSE progress
     END,
+    progress_generation = COALESCE(progress_generation, 0)
+        + CASE WHEN lower(@status) IN ('queued', 'inqueue', 'retrying', 'retry_waiting')
+            THEN 1 ELSE 0 END,
     move_status = CASE
         WHEN lower(@status) IN ('completed', 'complete')
              AND destination_folder_id IS NOT NULL
@@ -1437,7 +1642,8 @@ SET status = @status,
 WHERE queue_uuid = @queueUuid
   -- Durable cancellation: a cancelled row may only be touched by a cancelled target,
   -- so late failed/completed/progress callbacks cannot resurrect it.
-  AND (lower(status) NOT IN ('canceled', 'cancelled') OR lower(@status) IN ('canceled', 'cancelled'));";
+  AND (lower(status) NOT IN ('canceled', 'cancelled') OR lower(@status) IN ('canceled', 'cancelled'))
+RETURNING progress, progress_generation;";
         await using var command = new SqliteCommand(sql, connection);
         command.Parameters.AddWithValue("status", status);
         command.Parameters.AddWithValue("error", (object?)error ?? DBNull.Value);
@@ -1445,14 +1651,26 @@ WHERE queue_uuid = @queueUuid
         command.Parameters.AddWithValue(FailedParameterName, (object?)failed ?? DBNull.Value);
         command.Parameters.AddWithValue("progress", (object?)progress ?? DBNull.Value);
         command.Parameters.AddWithValue("queueUuid", queueUuid);
-        var updated = await command.ExecuteNonQueryAsync(cancellationToken);
-        if (updated > 0)
+        double? publishedProgress = null;
+        long? publishedGeneration = null;
+        bool updated;
+        await using (var reader = await command.ExecuteReaderAsync(cancellationToken))
         {
-            await TryCleanupStagingForTerminalStatusAsync(connection, queueUuid, status, cancellationToken);
-            PublishQueueStateChanged(queueUuid, status);
+            updated = await reader.ReadAsync(cancellationToken);
+            if (updated)
+            {
+                publishedProgress = reader.IsDBNull(0) ? null : reader.GetDouble(0);
+                publishedGeneration = reader.IsDBNull(1) ? null : reader.GetInt64(1);
+            }
         }
 
-        return updated > 0;
+        if (updated)
+        {
+            await TryCleanupStagingForTerminalStatusAsync(connection, queueUuid, status, cancellationToken);
+            PublishQueueStateChanged(queueUuid, status, publishedProgress, publishedGeneration);
+        }
+
+        return updated;
     }
 
     /// <summary>
@@ -1636,17 +1854,54 @@ WHERE lower(status) IN ('queued', 'inqueue', 'resolving', 'retrying', 'retry_wai
         PublishQueueStateChanged(string.Empty, "paused");
     }
 
-    public async Task ResumePausedAsync(CancellationToken cancellationToken = default)
+    /// <summary>
+    /// Global resume: every paused or canceled row becomes queued again under a new progress
+    /// generation. Canceled rows also regain a fresh retry budget (mirroring manual retry);
+    /// paused rows keep their existing attempt count. Returns the resumed queue uuids so the
+    /// caller can clear cancellation-registry marks before the processor registers the work.
+    /// </summary>
+    public async Task<IReadOnlyList<string>> ResumePausedAndCanceledAsync(CancellationToken cancellationToken = default)
     {
         await EnsureSchemaAsync(cancellationToken);
         await using var connection = await OpenConnectionAsync(cancellationToken);
         const string sql = @"
 UPDATE download_task
 SET status = 'queued',
+    progress = 0,
+    progress_generation = COALESCE(progress_generation, 0) + 1,
+    downloaded = 0,
+    failed = 0,
+    error = NULL,
+    retry_next_at = NULL,
+    retry_reason = NULL,
+    retry_engine = NULL,
+    retry_attempt_count = CASE
+        WHEN lower(status) IN ('canceled', 'cancelled') THEN 0
+        ELSE retry_attempt_count END,
+    deferred_retry_cycle_started_at_utc = NULL,
+    matrix_lookup_failure_count = CASE
+        WHEN lower(status) IN ('canceled', 'cancelled') THEN 0
+        ELSE matrix_lookup_failure_count END,
+    activities_cleared_at = NULL,
     updated_at = CURRENT_TIMESTAMP
-WHERE status = 'paused';";
-        await ExecuteNonQueryAsync(connection, sql, cancellationToken);
-        PublishQueueStateChanged(string.Empty, "queued");
+WHERE lower(status) IN ('paused', 'canceled', 'cancelled')
+RETURNING queue_uuid;";
+        await using var command = new SqliteCommand(sql, connection);
+        var resumed = new List<string>();
+        await using (var reader = await command.ExecuteReaderAsync(cancellationToken))
+        {
+            while (await reader.ReadAsync(cancellationToken))
+            {
+                resumed.Add(reader.GetString(0));
+            }
+        }
+
+        if (resumed.Count > 0)
+        {
+            PublishQueueStateChanged(string.Empty, "queued");
+        }
+
+        return resumed;
     }
 
     public async Task<int> RecoverInterruptedPreResolutionAsync(CancellationToken cancellationToken = default)
@@ -1656,6 +1911,8 @@ WHERE status = 'paused';";
         const string sql = @"
 UPDATE download_task
 SET status = 'queued',
+    progress = 0,
+    progress_generation = COALESCE(progress_generation, 0) + 1,
     payload = CASE
         WHEN json_valid(payload) THEN json_set(
             payload,
@@ -1680,7 +1937,11 @@ WHERE status = 'resolving'
         return affected;
     }
 
-    private void PublishQueueStateChanged(string queueUuid, string status)
+    private void PublishQueueStateChanged(
+        string queueUuid,
+        string status,
+        double? progress = null,
+        long? progressGeneration = null)
     {
         if (string.IsNullOrWhiteSpace(status))
         {
@@ -1696,7 +1957,7 @@ WHERE status = 'resolving'
 
         try
         {
-            handler(new QueueStateChangedEvent(queueUuid ?? string.Empty, status));
+            handler(new QueueStateChangedEvent(queueUuid ?? string.Empty, status, progress, progressGeneration));
         }
         catch (Exception ex) when (DeezSpoTag.Core.Diagnostics.ExpectedExceptionPolicy.IsRecoverable(ex))
         {
@@ -1782,7 +2043,7 @@ SELECT id, queue_uuid, engine, artist_name, track_title, isrc, deezer_track_id, 
        spotify_track_id, spotify_album_id, spotify_artist_id, apple_track_id, apple_album_id, apple_artist_id,
        duration_ms, destination_folder_id, quality_rank, queue_order, content_type, move_status, enrichment_status,
        status, payload, progress, downloaded, failed, error, created_at, updated_at, final_destinations_json,
-       qobuz_track_id, qobuz_album_id, qobuz_artist_id, tidal_track_id, tidal_album_id, tidal_artist_id, amazon_track_id, amazon_album_id, amazon_artist_id
+       qobuz_track_id, qobuz_album_id, qobuz_artist_id, tidal_track_id, tidal_album_id, tidal_artist_id, amazon_track_id, amazon_album_id, amazon_artist_id, progress_generation, matrix_lookup_failure_count, deferred_retry_cycle_started_at_utc
 FROM download_task
 WHERE lower(status) IN ('queued', 'resolving')
 ORDER BY (queue_order IS NULL), queue_order {direction}, created_at {direction}, id {direction}
@@ -1860,18 +2121,21 @@ WITH queue_head AS (
 	       spotify_track_id, spotify_album_id, spotify_artist_id, apple_track_id, apple_album_id, apple_artist_id,
 	       duration_ms, destination_folder_id, quality_rank, queue_order, content_type, move_status, enrichment_status,
 	       status, payload, progress, downloaded, failed, error, created_at, updated_at, final_destinations_json,
-	       qobuz_track_id, qobuz_album_id, qobuz_artist_id, tidal_track_id, tidal_album_id, tidal_artist_id, amazon_track_id, amazon_album_id, amazon_artist_id
+	       qobuz_track_id, qobuz_album_id, qobuz_artist_id, tidal_track_id, tidal_album_id, tidal_artist_id, amazon_track_id, amazon_album_id, amazon_artist_id, progress_generation, matrix_lookup_failure_count, deferred_retry_cycle_started_at_utc
 	FROM download_task
 	WHERE status = 'queued'
       AND {QueuedItemReadyForDownloadSqlCondition}
-ORDER BY (queue_order IS NULL), queue_order {queueOrderBy}, created_at {orderBy}, id {orderBy}
+      -- Rows waiting out a provider cooldown or matrix recheck stay queued with a future
+      -- eligibility instant; they are skipped until it is due.
+      AND (retry_next_at IS NULL OR datetime(retry_next_at) <= datetime('now'))
+ORDER BY (queue_order IS NULL), retry_attempt_count ASC, queue_order {queueOrderBy}, created_at {orderBy}, id {orderBy}
 LIMIT 1
 )
 SELECT id, queue_uuid, engine, artist_name, track_title, isrc, deezer_track_id, deezer_album_id, deezer_artist_id,
        spotify_track_id, spotify_album_id, spotify_artist_id, apple_track_id, apple_album_id, apple_artist_id,
        duration_ms, destination_folder_id, quality_rank, queue_order, content_type, move_status, enrichment_status,
        status, payload, progress, downloaded, failed, error, created_at, updated_at, final_destinations_json,
-       qobuz_track_id, qobuz_album_id, qobuz_artist_id, tidal_track_id, tidal_album_id, tidal_artist_id, amazon_track_id, amazon_album_id, amazon_artist_id
+       qobuz_track_id, qobuz_album_id, qobuz_artist_id, tidal_track_id, tidal_album_id, tidal_artist_id, amazon_track_id, amazon_album_id, amazon_artist_id, progress_generation, matrix_lookup_failure_count, deferred_retry_cycle_started_at_utc
 FROM queue_head
 WHERE 1 = 1
   {extraWhereClause};";
@@ -1885,7 +2149,7 @@ WHERE 1 = 1
 	duration_ms, destination_folder_id, quality_rank, queue_order, content_type, move_status, enrichment_status,
 	status, payload, progress, downloaded, failed, error, created_at, updated_at, final_destinations_json,
 	qobuz_track_id, qobuz_album_id, qobuz_artist_id, tidal_track_id, tidal_album_id, tidal_artist_id, amazon_track_id, amazon_album_id, amazon_artist_id,
-	retry_attempt_count, retry_next_at, retry_reason";
+	retry_attempt_count, retry_next_at, retry_reason, progress_generation, matrix_lookup_failure_count, deferred_retry_cycle_started_at_utc";
 
         return @"
 SELECT " + selectedColumns + @"
@@ -3145,7 +3409,7 @@ SELECT EXISTS(
 		       spotify_track_id, spotify_album_id, spotify_artist_id, apple_track_id, apple_album_id, apple_artist_id,
 		       duration_ms, destination_folder_id, quality_rank, queue_order, content_type, move_status, enrichment_status,
 		       status, payload, progress, downloaded, failed, error, created_at, updated_at, final_destinations_json,
-		       qobuz_track_id, qobuz_album_id, qobuz_artist_id, tidal_track_id, tidal_album_id, tidal_artist_id, amazon_track_id, amazon_album_id, amazon_artist_id
+		       qobuz_track_id, qobuz_album_id, qobuz_artist_id, tidal_track_id, tidal_album_id, tidal_artist_id, amazon_track_id, amazon_album_id, amazon_artist_id, progress_generation, matrix_lookup_failure_count, deferred_retry_cycle_started_at_utc
 	FROM download_task
 WHERE (
         (
@@ -3262,16 +3526,6 @@ WHERE (
             AND NULLIF(trim(COALESCE(content_type, '')), '') IS NULL
         )
     )
-    AND (
-        -- Only a terminally failed row is allowed to stop blocking a re-enqueue, and only
-        -- once the redownload cooldown has elapsed. Every other status (active work, and
-        -- rows that finished successfully) always blocks, so this fails safe on any status
-        -- the pipeline has not written yet.
-        lower(COALESCE(status, '')) NOT IN ('failed', 'unavailable', 'canceled', 'cancelled')
-        OR @cooldownMinutes IS NULL
-        OR datetime(COALESCE(updated_at, created_at, CURRENT_TIMESTAMP))
-            > datetime('now', '-' || @cooldownMinutes || ' minutes')
-    )
 ORDER BY
     CASE
         WHEN lower(status) IN ('queued', 'inqueue', 'running', 'downloading', 'paused', 'retrying') THEN 0
@@ -3294,7 +3548,6 @@ ORDER BY
         command.Parameters.AddWithValue("durationMs", (object?)request.DurationMs ?? DBNull.Value);
         command.Parameters.AddWithValue("destinationFolderId", (object?)request.DestinationFolderId ?? DBNull.Value);
         command.Parameters.AddWithValue("contentType", NormalizeId(request.ContentType) ?? (object)DBNull.Value);
-        command.Parameters.AddWithValue("cooldownMinutes", (object?)request.RedownloadCooldownMinutes ?? DBNull.Value);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
@@ -3420,7 +3673,7 @@ ORDER BY
 	       spotify_track_id, spotify_album_id, spotify_artist_id, apple_track_id, apple_album_id, apple_artist_id,
 	       duration_ms, destination_folder_id, quality_rank, queue_order, content_type, move_status, enrichment_status,
 	       status, payload, progress, downloaded, failed, error, created_at, updated_at, final_destinations_json,
-	       qobuz_track_id, qobuz_album_id, qobuz_artist_id, tidal_track_id, tidal_album_id, tidal_artist_id, amazon_track_id, amazon_album_id, amazon_artist_id
+	       qobuz_track_id, qobuz_album_id, qobuz_artist_id, tidal_track_id, tidal_album_id, tidal_artist_id, amazon_track_id, amazon_album_id, amazon_artist_id, progress_generation, matrix_lookup_failure_count, deferred_retry_cycle_started_at_utc
 	FROM download_task
 WHERE (
         lower(artist_name) = lower(@artistName)
@@ -3475,7 +3728,7 @@ LIMIT 1;";
 	       spotify_track_id, spotify_album_id, spotify_artist_id, apple_track_id, apple_album_id, apple_artist_id,
 	       duration_ms, destination_folder_id, quality_rank, queue_order, content_type, move_status, enrichment_status,
 	       status, payload, progress, downloaded, failed, error, created_at, updated_at, final_destinations_json,
-	       qobuz_track_id, qobuz_album_id, qobuz_artist_id, tidal_track_id, tidal_album_id, tidal_artist_id, amazon_track_id, amazon_album_id, amazon_artist_id
+	       qobuz_track_id, qobuz_album_id, qobuz_artist_id, tidal_track_id, tidal_album_id, tidal_artist_id, amazon_track_id, amazon_album_id, amazon_artist_id, progress_generation, matrix_lookup_failure_count, deferred_retry_cycle_started_at_utc
 	FROM download_task
 WHERE lower(engine) = lower(@engine)
   AND lower(artist_name) = lower(@artistName)
@@ -3526,7 +3779,7 @@ LIMIT 1;";
 	       spotify_track_id, spotify_album_id, spotify_artist_id, apple_track_id, apple_album_id, apple_artist_id,
 	       duration_ms, destination_folder_id, quality_rank, queue_order, content_type, move_status, enrichment_status,
 	       status, payload, progress, downloaded, failed, error, created_at, updated_at, final_destinations_json,
-	       qobuz_track_id, qobuz_album_id, qobuz_artist_id, tidal_track_id, tidal_album_id, tidal_artist_id, amazon_track_id, amazon_album_id, amazon_artist_id
+	       qobuz_track_id, qobuz_album_id, qobuz_artist_id, tidal_track_id, tidal_album_id, tidal_artist_id, amazon_track_id, amazon_album_id, amazon_artist_id, progress_generation, matrix_lookup_failure_count, deferred_retry_cycle_started_at_utc
 	FROM download_task
 WHERE lower(engine) = lower(@engine)
   AND lower(deezer_track_id) = lower(@deezerTrackId)
@@ -3604,6 +3857,7 @@ CREATE TABLE IF NOT EXISTS " + DownloadTaskTable + @" (
     staging_cleanup_at TEXT,
     activities_cleared_at TEXT,
     progress REAL,
+    progress_generation INTEGER NOT NULL DEFAULT 0,
     downloaded INTEGER,
     failed INTEGER,
     error TEXT,
@@ -3648,6 +3902,9 @@ CREATE TABLE IF NOT EXISTS " + DownloadTaskTable + @" (
         await EnsureColumnAsync(connection, DownloadTaskTable, "retry_next_at", "TEXT", cancellationToken);
         await EnsureColumnAsync(connection, DownloadTaskTable, "retry_reason", "TEXT", cancellationToken);
         await EnsureColumnAsync(connection, DownloadTaskTable, "retry_engine", "TEXT", cancellationToken);
+        await EnsureColumnAsync(connection, DownloadTaskTable, "matrix_lookup_failure_count", "INTEGER NOT NULL DEFAULT 0", cancellationToken);
+        await EnsureColumnAsync(connection, DownloadTaskTable, "deferred_retry_cycle_started_at_utc", "TEXT", cancellationToken);
+        await EnsureColumnAsync(connection, DownloadTaskTable, "progress_generation", "INTEGER NOT NULL DEFAULT 0", cancellationToken);
         await EnsureColumnAsync(connection, DownloadTaskTable, "public_api_unverified_when_queued", "INTEGER NOT NULL DEFAULT 0", cancellationToken);
         await EnsureColumnAsync(connection, DownloadTaskTable, "last_public_api_retry_verification_at_utc", "TEXT", cancellationToken);
         // Backfill existing public-dependent failures/active work, including rows inserted by
@@ -4309,6 +4566,7 @@ LIMIT 1;";
         command.Parameters.AddWithValue(
             "lastQueuedAtUtc",
             (object?)FormatTimestampForStorage(item.LastQueuedAtUtc ?? DateTimeOffset.UtcNow) ?? DBNull.Value);
+        command.Parameters.AddWithValue("progressGeneration", Math.Max(0L, item.ProgressGeneration));
     }
 
     private static void BindQueueIdentityParameters(SqliteCommand command, DownloadQueueItem item, string prefix)
@@ -4464,7 +4722,7 @@ WHERE queue_order IS NOT NULL;";
                 AmazonArtistId = GetNullableString(reader, 39)
             };
 
-        return reader.FieldCount < 43
+        var withRetry = reader.FieldCount < 43
             ? withIdentities
             : withIdentities with
             {
@@ -4472,6 +4730,32 @@ WHERE queue_order IS NOT NULL;";
                 RetryNextAtUtc = ParseTimestampOrNull(GetNullableString(reader, 41)),
                 RetryReason = GetNullableString(reader, 42)
             };
+
+        // progress_generation is followed by the matrix/deferred columns on newer SELECT
+        // shapes: index 43/44/45 on the 46-field shapes (retry fields at 40-42) and
+        // index 40/41/42 on the 43-field shapes. Older shapes stop at progress_generation.
+        var progressGeneration = reader.FieldCount >= 44
+            ? Math.Max(0L, GetNullableInt64(reader, 43) ?? 0L)
+            : reader.FieldCount >= 41
+                ? Math.Max(0L, GetNullableInt64(reader, 40) ?? 0L)
+                : 0L;
+        var withProgress = withRetry with { ProgressGeneration = progressGeneration };
+        if (reader.FieldCount >= 46)
+        {
+            return withProgress with
+            {
+                MatrixLookupFailureCount = Math.Max(0, GetNullableInt32(reader, 44) ?? 0),
+                DeferredRetryCycleStartedAtUtc = ParseTimestampOrNull(GetNullableString(reader, 45))
+            };
+        }
+
+        return reader.FieldCount == 43
+            ? withProgress with
+            {
+                MatrixLookupFailureCount = Math.Max(0, GetNullableInt32(reader, 41) ?? 0),
+                DeferredRetryCycleStartedAtUtc = ParseTimestampOrNull(GetNullableString(reader, 42))
+            }
+            : withProgress;
     }
 
     private static string? GetNullableString(SqliteDataReader reader, int ordinal)
@@ -4569,38 +4853,6 @@ WHERE queue_uuid = @queueUuid;";
         CancellationToken cancellationToken)
         => GetFailedForVerificationRetryAsync(requireUnverifiedFlag, verifiedAtUtc: null, cancellationToken);
 
-    /// <summary>
-    /// Waiting rows whose verification eligibility can be re-evaluated for a new epoch. Typed
-    /// evidence (current-generation ProviderVerificationRequired) is checked by the verification
-    /// service, not inferred from error prose here. Paused/cancelled/completed rows, later
-    /// enqueues and epochs already consumed for this queue row are excluded by the database.
-    /// </summary>
-    public async Task<IReadOnlyList<string>> GetWaitingForVerificationRetryAsync(
-        DateTimeOffset verifiedAtUtc,
-        CancellationToken cancellationToken = default)
-    {
-        await EnsureSchemaAsync(cancellationToken);
-        await using var connection = await OpenConnectionAsync(cancellationToken);
-        const string sql = @"
-SELECT queue_uuid
-FROM download_task
-WHERE lower(status) = 'retry_waiting'
-  AND public_api_unverified_when_queued = 1
-  AND COALESCE(last_public_api_retry_verification_at_utc, '') < @verifiedAt
-  AND julianday(COALESCE(last_queued_at_utc, created_at)) <= julianday(@verifiedAt)
-ORDER BY COALESCE(last_queued_at_utc, created_at), id;";
-        await using var command = new SqliteCommand(sql, connection);
-        command.Parameters.AddWithValue("verifiedAt", FormatTimestampForStorage(verifiedAtUtc)!);
-        var results = new List<string>();
-        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-        while (await reader.ReadAsync(cancellationToken))
-        {
-            var uuid = GetNullableString(reader, 0);
-            if (!string.IsNullOrWhiteSpace(uuid)) results.Add(uuid);
-        }
-        return results;
-    }
-
     private const string RetryArtifactClearAssignments = @",
     final_destinations_json = NULL,
     lyrics_status = NULL,
@@ -4611,9 +4863,9 @@ ORDER BY COALESCE(last_queued_at_utc, created_at), id;";
     /// <summary>
     /// Atomically accepts one verification-authorized retry. The verified epoch is consumed by
     /// the same conditional UPDATE that requeues the row, so a crash after the transition cannot
-    /// replay it. Waiting rows reuse their reserved counter; exhausted failed rows keep their
-    /// historical counter, raised only to the normal cap so a later failure cannot manufacture a
-    /// fresh automatic allowance.
+    /// replay it. The released row re-enters with a fresh pass budget and KEEPS its queued
+    /// position: the worker's pass ordering (lowest attempt count first) decides when it runs,
+    /// never a position change.
     /// </summary>
     public async Task<bool> TryRequeueVerifiedRetryAsync(
         DownloadQueueItem observed,
@@ -4626,8 +4878,7 @@ ORDER BY COALESCE(last_queued_at_utc, created_at), id;";
         if (observed is null
             || string.IsNullOrWhiteSpace(observed.QueueUuid)
             || observed.UpdatedAt == default
-            || !(string.Equals(observed.Status, "retry_waiting", StringComparison.OrdinalIgnoreCase)
-                 || string.Equals(observed.Status, "failed", StringComparison.OrdinalIgnoreCase)))
+            || !string.Equals(observed.Status, "failed", StringComparison.OrdinalIgnoreCase))
         {
             return false;
         }
@@ -4664,17 +4915,13 @@ ORDER BY COALESCE(last_queued_at_utc, created_at), id;";
             }
 
             var queueOrder = await GetExistingQueueOrderAsync(connection, observed.QueueUuid, cancellationToken, transaction);
-            var cap = Math.Max(0, maxRetries);
-            // Waiting rows keep their already-reserved attempt; exhausted failed rows are raised
-            // to (never above) the normal cap, preserving 1,768 rather than resetting to two.
-            var budgetCount = string.Equals(currentStatus, "retry_waiting", StringComparison.OrdinalIgnoreCase)
-                ? Math.Max(0, currentCount)
-                : Math.Max(currentCount, cap);
             const string sql = UpdateDownloadTaskSqlPrefix + RequeueUpdateSetClause + RetryArtifactClearAssignments + @",
-    retry_attempt_count = @budgetCount,
+    retry_attempt_count = 0,
+    matrix_lookup_failure_count = 0,
+    deferred_retry_cycle_started_at_utc = NULL,
     last_public_api_retry_verification_at_utc = @verifiedAt
 WHERE queue_uuid = @queueUuid
-  AND lower(status) = @observedStatus
+  AND lower(status) = 'failed'
   AND lower(status) NOT IN ('canceled', 'cancelled', 'completed', 'complete')
   AND COALESCE(last_public_api_retry_verification_at_utc, '') < @verifiedAt
   AND julianday(COALESCE(last_queued_at_utc, created_at)) <= julianday(@verifiedAt)
@@ -4684,7 +4931,6 @@ WHERE queue_uuid = @queueUuid
   AND datetime(updated_at) = datetime(@observedUpdatedAt);";
             await using var command = new SqliteCommand(sql, connection, transaction);
             BindRequeueUpdate(command, observed.QueueUuid, queueOrder, originManual: false, preparedPayloadJson, preparedEngine);
-            command.Parameters.AddWithValue("budgetCount", budgetCount);
             command.Parameters.AddWithValue("verifiedAt", FormatTimestampForStorage(verifiedEpochUtc)!);
             command.Parameters.AddWithValue("observedStatus", observed.Status.ToLowerInvariant());
             command.Parameters.AddWithValue("observedCount", observed.RetryAttemptCount);
@@ -4852,7 +5098,6 @@ LIMIT 1;";
 public sealed class DuplicateLookupRequest : DownloadIdentityLookupRequest
 {
     public string ArtistName { get; init; } = string.Empty;
-    public int? RedownloadCooldownMinutes { get; init; }
     public string? ArtistPrimaryName { get; init; }
 
     public static DuplicateLookupRequest FromQueueItem(DownloadQueueItem item)
@@ -5025,10 +5270,30 @@ public sealed record DownloadQueueItem(
     /// </summary>
     public DateTimeOffset? LastQueuedAtUtc { get; init; }
 
+    /// <summary>
+    /// Monotonic identity of the current execution attempt. Incremented whenever an attempt
+    /// ends (retry scheduled/deferred) or a new attempt is admitted (requeue/resume), so a
+    /// progress value can be matched to the attempt that produced it. Legacy rows report 0.
+    /// </summary>
+    public long ProgressGeneration { get; init; }
+
     /// <summary>Durable retry state used by the queue API; legacy rows report zero/null.</summary>
     public int RetryAttemptCount { get; init; }
     public DateTimeOffset? RetryNextAtUtc { get; init; }
     public string? RetryReason { get; init; }
+
+    /// <summary>
+    /// Consecutive catalogue/matrix executions that failed before answering. The initial
+    /// execution counts as one; eight six-hour rechecks make nine. Cleared when a matrix
+    /// execution finally answers.
+    /// </summary>
+    public int MatrixLookupFailureCount { get; init; }
+
+    /// <summary>
+    /// When the current deferred-Failed cycle began (fast-retry exhaustion). While set, the
+    /// row is persisted as failed with <see cref="RetryNextAtUtc"/> as its release deadline.
+    /// </summary>
+    public DateTimeOffset? DeferredRetryCycleStartedAtUtc { get; init; }
 
     public DownloadQueueItem(
         long Id,

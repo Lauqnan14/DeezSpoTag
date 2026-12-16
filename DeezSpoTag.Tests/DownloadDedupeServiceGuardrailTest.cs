@@ -37,26 +37,27 @@ public sealed class DownloadDedupeServiceGuardrailTest
     }
 
     [Fact]
-    public void RedownloadCooldown_ReachesTheDuplicateLookup()
+    public void FailedRetryDeferral_ReachesTheSchedulerNotTheDuplicateLookup()
     {
-        // The cooldown was inert because the value was dropped at every layer: the setting never
-        // reached the dedupe request, and the bound SQL parameter appeared nowhere in the query.
+        // The renamed setting is the deferred-Failed countdown after fast-retry exhaustion.
+        // Queue dedupe alone decides fresh-enqueue duplicates; no time window may reopen a
+        // row that is still in the queue.
         var settings = ReadSource("DeezSpoTag.Core", "Models", "Settings", "DeezSpoTagSettings.cs");
         var settingsService = ReadSource("DeezSpoTag.Services", "Settings", "DeezSpoTagSettingsService.cs");
+        var scheduler = ReadSource("DeezSpoTag.Services", "Download", "Queue", "DownloadRetryScheduler.cs");
         var dedupeService = ReadSource("DeezSpoTag.Services", "Download", "DownloadDedupeService.cs");
         var repository = ReadSource("DeezSpoTag.Services", "Download", "Queue", "DownloadQueueRepository.cs");
         var intentService = ReadSource("DeezSpoTag.Web", "Services", "DownloadIntentService.cs");
         var enqueueHelper = ReadSource("DeezSpoTag.Web", "Controllers", "Api", "DownloadQueueEnqueueHelper.cs");
 
-        Assert.Contains("public int RedownloadCooldownMinutes { get; set; }", settings, StringComparison.Ordinal);
-        Assert.Contains("nameof(settings.RedownloadCooldownMinutes)", settingsService, StringComparison.Ordinal);
-        Assert.Contains("public int? RedownloadCooldownMinutes { get; init; }", dedupeService, StringComparison.Ordinal);
-        Assert.Contains("RedownloadCooldownMinutes = redownloadCooldownMinutes", dedupeService, StringComparison.Ordinal);
-        Assert.Contains("RedownloadCooldownMinutes = request.RedownloadCooldownMinutes", dedupeService, StringComparison.Ordinal);
-        Assert.Contains("redownloadCooldownMinutes: redownloadCooldownMinutes", enqueueHelper, StringComparison.Ordinal);
-        Assert.Contains("RedownloadCooldownMinutes = context.Settings.RedownloadCooldownMinutes", intentService, StringComparison.Ordinal);
-        Assert.Contains("'failed', 'unavailable', 'canceled', 'cancelled'", repository, StringComparison.Ordinal);
-        Assert.Contains("'-' || @cooldownMinutes || ' minutes'", repository, StringComparison.Ordinal);
+        Assert.Contains("public int MaxRetries { get; set; } = 3;", settings, StringComparison.Ordinal);
+        Assert.Contains("Retry attempts exhausted after the final run", scheduler, StringComparison.Ordinal);
+        Assert.Contains("MarkFinalFailureAsync", scheduler, StringComparison.Ordinal);
+        Assert.DoesNotContain("FailedRetryDeferralMinutes", scheduler, StringComparison.Ordinal);
+        Assert.DoesNotContain("RedownloadCooldownMinutes", dedupeService, StringComparison.Ordinal);
+        Assert.DoesNotContain("RedownloadCooldownMinutes", intentService, StringComparison.Ordinal);
+        Assert.DoesNotContain("redownloadCooldownMinutes", enqueueHelper, StringComparison.Ordinal);
+        Assert.DoesNotContain("@cooldownMinutes", repository, StringComparison.Ordinal);
     }
 
     [Fact]

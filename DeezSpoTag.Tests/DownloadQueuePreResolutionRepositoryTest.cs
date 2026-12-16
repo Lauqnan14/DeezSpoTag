@@ -428,7 +428,7 @@ public sealed class DownloadQueuePreResolutionRepositoryTest
         var failedPayload = (Dictionary<string, object>)typeof(DeezSpoTag.Web.Controllers.ActivitiesController)
             .GetMethod("BuildQueuePayload", BindingFlags.Static | BindingFlags.NonPublic)!
             .Invoke(null, [failedReloaded, new DeezSpoTagSettings(), null, null, null])!;
-        Assert.Equal("unresolved", failedPayload["displayOutcome"]);
+        Assert.Equal("failed", failedPayload["displayOutcome"]);
     }
 
     /// <summary>

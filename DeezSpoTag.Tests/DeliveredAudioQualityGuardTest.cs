@@ -309,6 +309,63 @@ public sealed class DeliveredAudioQualityGuardTest : IDisposable
     }
 
     [Fact]
+    public void DeliveredIdentityMismatch_TwoEmbeddedMismatchesRejectTheAttempt()
+    {
+        var path = Path.Combine(_tempDirectory, "wrong-recording.wav");
+        WriteWave(path, bitsPerSample: 16);
+        using (var tagFile = TagLib.File.Create(path))
+        {
+            tagFile.Tag.Title = "Completely Different Title";
+            tagFile.Tag.Performers = ["Someone Else Entirely"];
+            tagFile.Save();
+        }
+
+        var payload = CreatePayload("6");
+        payload.Title = "Expected Title";
+        payload.Artist = "Expected Artist";
+        var result = Validate(payload, path);
+
+        Assert.False(ReadBool(result, "Success"));
+        Assert.Equal("Identity mismatch", ReadString(result, "DeliveredQuality"));
+        Assert.Equal("delivered_identity_mismatch", ReadString(result, "ErrorClass"));
+        Assert.True(File.Exists(path), "the shared guard records the rejection but never deletes (caller-owned staging)");
+    }
+
+    [Fact]
+    public void DeliveredIdentityMismatch_SingleEmbeddedMismatchIsKept()
+    {
+        var path = Path.Combine(_tempDirectory, "one-mismatch.wav");
+        WriteWave(path, bitsPerSample: 16);
+        using (var tagFile = TagLib.File.Create(path))
+        {
+            tagFile.Tag.Title = "Completely Different Title";
+            tagFile.Tag.Performers = ["Expected Artist"];
+            tagFile.Save();
+        }
+
+        var payload = CreatePayload("6");
+        payload.Title = "Expected Title";
+        payload.Artist = "Expected Artist";
+        var result = Validate(payload, path);
+
+        Assert.True(ReadBool(result, "Success"));
+    }
+
+    [Fact]
+    public void DeliveredDurationMismatch_RejectsAsIdentityMismatch()
+    {
+        var path = Path.Combine(_tempDirectory, "preview-length.wav");
+        WriteWave(path, bitsPerSample: 16);
+
+        var payload = CreatePayload("6");
+        payload.DurationSeconds = 180;
+        var result = Validate(payload, path);
+
+        Assert.False(ReadBool(result, "Success"));
+        Assert.Equal("delivered_identity_mismatch", ReadString(result, "ErrorClass"));
+    }
+
+    [Fact]
     public void QualityRejectedAudio_IsNotDeletedByGuard()
     {
         var sourcePath = Path.GetFullPath(Path.Combine(

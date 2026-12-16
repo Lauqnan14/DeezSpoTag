@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Net.Http;
 using System.Threading;
@@ -13,6 +14,7 @@ using DeezSpoTag.Services.Download.Shared;
 using DeezSpoTag.Services.Download.Tidal;
 using DeezSpoTag.Web.Services;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Xunit;
 
@@ -86,7 +88,7 @@ public sealed class PublicSessionRefreshHostedServiceTest : IDisposable
     }
 
     private PublicSessionRefreshHostedService CreateService(
-        StubAmazon amazon, StubQobuz qobuz, StubDeezer deezer)
+        StubAmazon amazon, StubQobuz qobuz, StubDeezer deezer, ILogger<PublicSessionRefreshHostedService>? logger = null)
     {
         var tidal = new TidalDownloadService(
             NullLogger<TidalDownloadService>.Instance, null!, null!,
@@ -98,7 +100,46 @@ public sealed class PublicSessionRefreshHostedServiceTest : IDisposable
         services.AddSingleton(tidal);
         var provider = services.BuildServiceProvider();
         return new PublicSessionRefreshHostedService(
-            provider, NullLogger<PublicSessionRefreshHostedService>.Instance);
+            provider, logger ?? NullLogger<PublicSessionRefreshHostedService>.Instance);
+    }
+
+    [Fact]
+    public async Task RefreshAll_UnusableSessionLogsWarningNotJustDebug()
+    {
+        // Regression: keep-alive failures were debug-only, so sessions could lapse while
+        // every status surface still claimed "verified" and nothing in the log said so.
+        var amazon = new StubAmazon();
+        var qobuz = new StubQobuz { RefreshResult = false };
+        var deezer = new StubDeezer();
+        var logger = new CapturingLogger<PublicSessionRefreshHostedService>();
+        var service = CreateService(amazon, qobuz, deezer, logger);
+
+        await service.RefreshAllAsync(CancellationToken.None);
+
+        Assert.Contains(logger.Messages, message =>
+            message.Level == Microsoft.Extensions.Logging.LogLevel.Warning
+            && message.Text.Contains("qobuz", StringComparison.OrdinalIgnoreCase)
+            && message.Text.Contains("not usable", StringComparison.OrdinalIgnoreCase));
+        Assert.Equal(1, amazon.RefreshCalls);
+        Assert.Equal(1, deezer.RefreshCalls);
+    }
+
+    private sealed class CapturingLogger<T> : Microsoft.Extensions.Logging.ILogger<T>
+    {
+        public List<(Microsoft.Extensions.Logging.LogLevel Level, string Text)> Messages { get; } = new();
+
+        public IDisposable? BeginScope<TState>(TState state)
+            where TState : notnull => null;
+
+        public bool IsEnabled(Microsoft.Extensions.Logging.LogLevel logLevel) => true;
+
+        public void Log<TState>(
+            Microsoft.Extensions.Logging.LogLevel logLevel,
+            Microsoft.Extensions.Logging.EventId eventId,
+            TState state,
+            Exception? exception,
+            Func<TState, Exception?, string> formatter)
+            => Messages.Add((logLevel, formatter(state, exception)));
     }
 
     private sealed class StubAmazon : IAmazonDownloadService
@@ -127,13 +168,14 @@ public sealed class PublicSessionRefreshHostedServiceTest : IDisposable
     private sealed class StubQobuz : IQobuzDownloadService
     {
         public int RefreshCalls { get; private set; }
+        public bool RefreshResult { get; set; } = true;
 
         public Task<bool> HasPublicDownloadSessionAsync(CancellationToken cancellationToken) => Task.FromResult(true);
         public Task<bool> PeekPublicDownloadSessionAsync(CancellationToken cancellationToken) => Task.FromResult(true);
         public Task<bool> RefreshPublicDownloadSessionIfDueAsync(CancellationToken cancellationToken)
         {
             RefreshCalls++;
-            return Task.FromResult(true);
+            return Task.FromResult(RefreshResult);
         }
         public Task<string?> BeginPublicDownloadVerificationAsync(CancellationToken cancellationToken, string? publicAppBaseUrl = null)
             => Task.FromResult<string?>(null);

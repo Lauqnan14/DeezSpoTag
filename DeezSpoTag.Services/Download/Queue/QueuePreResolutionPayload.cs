@@ -2,10 +2,31 @@ using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using DeezSpoTag.Services.Download.Fallback;
+using DeezSpoTag.Services.Download.Identity;
 using DeezSpoTag.Services.Download.Shared.Utils;
 using DeezSpoTag.Services.Utils;
 
 namespace DeezSpoTag.Services.Download.Queue;
+
+/// <summary>
+/// The original identity matrix's typed answer for one platform, persisted with the
+/// queue item so later audio dispatch never has to ask the catalog again: an approved
+/// ID downloads directly, a completed negative is conclusive for that step, and a
+/// failed or unknown answer stays non-conclusive (recoverable, never absence).
+/// </summary>
+public sealed record MatrixPlatformOutcome(
+    string Platform,
+    string Status,
+    string? FailureClass = null,
+    string? Detail = null,
+    IReadOnlyList<LookupRouteEvidence>? LookupEvidence = null)
+{
+    public const string Resolved = "resolved";
+    public const string CompletedEmpty = "completed_empty";
+    public const string CompletedQualityUnavailable = "completed_quality_unavailable";
+    public const string Failed = "failed";
+    public const string Unknown = "unknown";
+}
 
 public static class QueuePreResolutionPayload
 {
@@ -52,7 +73,27 @@ public static class QueuePreResolutionPayload
         string? DisplayCoverIdentityKey = null,
         bool DisplayCoverCleared = false,
         ResolvedMetadata? Metadata = null,
-        IReadOnlyList<FallbackAttempt>? FallbackHistory = null);
+        IReadOnlyList<FallbackAttempt>? FallbackHistory = null,
+        /// <summary>Fallback Search only: the accepted alternate-edition seed handed to the matrix.</summary>
+        string? FallbackSeedCatalog = null,
+        string? FallbackSeedId = null,
+        string? FallbackSeedUrl = null,
+        string? FallbackSeedTitle = null,
+        string? FallbackSeedArtist = null,
+        string? FallbackSeedAlbum = null,
+        string? FallbackSeedIsrc = null,
+        int? FallbackSeedDurationMs = null,
+        int? FallbackSeedGeneration = null,
+        IReadOnlyList<string>? FallbackSeedTriedKeys = null,
+        /// <summary>Fallback Search only: identities the shared matrix mapped from the seed, in saved-plan order.</summary>
+        IReadOnlyList<DeezSpoTag.Services.Download.Shared.FallbackSeedMappedCandidate>? FallbackSeedMappedCandidates = null,
+        IReadOnlyList<string>? FallbackSeedAttemptedStepIds = null,
+        string? FallbackSeedMappedEngine = null,
+        string? FallbackSeedMappedId = null,
+        string? FallbackSeedMappedUrl = null,
+        string? FallbackSeedMappedStepId = null,
+        /// <summary>Original-matrix outcomes for this recording; null leaves any persisted outcomes untouched.</summary>
+        IReadOnlyList<MatrixPlatformOutcome>? MatrixOutcomes = null);
 
     public sealed record ResolvedMetadata(
         string? Title = null,
@@ -108,6 +149,13 @@ public static class QueuePreResolutionPayload
 
     public static bool HasUsableResolvedIdentity(JsonObject payload, string engine)
     {
+        // A Fallback Search mapped selection is usable for its own engine even though the
+        // requested edition's saved IDs and SourceUrl are intentionally untouched.
+        if (HasFallbackSeedMappedSelection(payload, engine))
+        {
+            return true;
+        }
+
         var normalizedEngine = engine.ToLowerInvariant();
         if (normalizedEngine is not ("qobuz" or "tidal" or "amazon" or "deezer")) return true;
 
@@ -177,6 +225,151 @@ public static class QueuePreResolutionPayload
     public static string? ReadResolvedEngine(JsonObject payload)
         => ReadString(payload, "ResolvedEngine")
            ?? ReadString(payload, "resolvedEngine");
+
+    public static string? ReadFallbackSeedCatalog(JsonObject payload)
+        => ReadString(payload, "FallbackSeedCatalog")
+           ?? ReadString(payload, "fallbackSeedCatalog");
+
+    public static string? ReadFallbackSeedId(JsonObject payload)
+        => ReadString(payload, "FallbackSeedId")
+           ?? ReadString(payload, "fallbackSeedId");
+
+    public static string? ReadFallbackSeedUrl(JsonObject payload)
+        => ReadString(payload, "FallbackSeedUrl")
+           ?? ReadString(payload, "fallbackSeedUrl");
+
+    public static string? ReadFallbackSeedTitle(JsonObject payload)
+        => ReadString(payload, "FallbackSeedTitle")
+           ?? ReadString(payload, "fallbackSeedTitle");
+
+    public static string? ReadFallbackSeedArtist(JsonObject payload)
+        => ReadString(payload, "FallbackSeedArtist")
+           ?? ReadString(payload, "fallbackSeedArtist");
+
+    public static string? ReadFallbackSeedAlbum(JsonObject payload)
+        => ReadString(payload, "FallbackSeedAlbum")
+           ?? ReadString(payload, "fallbackSeedAlbum");
+
+    public static string? ReadFallbackSeedIsrc(JsonObject payload)
+        => ReadString(payload, "FallbackSeedIsrc")
+           ?? ReadString(payload, "fallbackSeedIsrc");
+
+    public static int? ReadFallbackSeedDurationMs(JsonObject payload)
+        => ReadInt(payload, "FallbackSeedDurationMs", "fallbackSeedDurationMs");
+
+    public static int? ReadFallbackSeedGeneration(JsonObject payload)
+        => ReadInt(payload, "FallbackSeedGeneration", "fallbackSeedGeneration");
+
+    public static IReadOnlyList<string> ReadFallbackSeedTriedKeys(JsonObject payload)
+        => ReadStringList(payload, "FallbackSeedTriedKeys", "fallbackSeedTriedKeys");
+
+    public static IReadOnlyList<string> ReadFallbackSeedAttemptedStepIds(JsonObject payload)
+        => ReadStringList(payload, "FallbackSeedAttemptedStepIds", "fallbackSeedAttemptedStepIds");
+
+    public static IReadOnlyList<DeezSpoTag.Services.Download.Shared.FallbackSeedMappedCandidate> ReadFallbackSeedMappedCandidates(JsonObject payload)
+    {
+        foreach (var key in new[] { "FallbackSeedMappedCandidates", "fallbackSeedMappedCandidates" })
+        {
+            if (payload[key] is JsonArray)
+            {
+                try
+                {
+                    return payload[key]!.Deserialize<List<DeezSpoTag.Services.Download.Shared.FallbackSeedMappedCandidate>>() ?? [];
+                }
+                catch (JsonException)
+                {
+                    return [];
+                }
+            }
+        }
+
+        return [];
+    }
+
+    public static string? ReadFallbackSeedMappedEngine(JsonObject payload)
+        => ReadString(payload, "FallbackSeedMappedEngine")
+           ?? ReadString(payload, "fallbackSeedMappedEngine");
+
+    public static string? ReadFallbackSeedMappedId(JsonObject payload)
+        => ReadString(payload, "FallbackSeedMappedId")
+           ?? ReadString(payload, "fallbackSeedMappedId");
+
+    public static string? ReadFallbackSeedMappedUrl(JsonObject payload)
+        => ReadString(payload, "FallbackSeedMappedUrl")
+           ?? ReadString(payload, "fallbackSeedMappedUrl");
+
+    public static string? ReadFallbackSeedMappedStepId(JsonObject payload)
+        => ReadString(payload, "FallbackSeedMappedStepId")
+           ?? ReadString(payload, "fallbackSeedMappedStepId");
+
+    public static bool HasFallbackSeedMappedSelection(JsonObject payload, string engine)
+    {
+        var mappedEngine = ReadFallbackSeedMappedEngine(payload);
+        var mappedId = ReadFallbackSeedMappedId(payload);
+        var mappedUrl = ReadFallbackSeedMappedUrl(payload);
+        var mappedStepId = ReadFallbackSeedMappedStepId(payload);
+        if (string.IsNullOrWhiteSpace(mappedEngine)
+            || string.IsNullOrWhiteSpace(mappedId)
+            || string.IsNullOrWhiteSpace(mappedUrl)
+            || string.IsNullOrWhiteSpace(mappedStepId)
+            || !string.Equals(mappedEngine, engine, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        var autoIndex = ReadInt(payload, "AutoIndex", "autoIndex");
+        if (autoIndex is null)
+        {
+            return true;
+        }
+
+        var candidates = ReadFallbackSeedMappedCandidates(payload);
+        return candidates.Any(candidate =>
+            string.Equals(candidate.StepId, mappedStepId, StringComparison.OrdinalIgnoreCase)
+            && string.Equals(candidate.Engine, mappedEngine, StringComparison.OrdinalIgnoreCase)
+            && string.Equals(candidate.Id, mappedId, StringComparison.OrdinalIgnoreCase)
+            && string.Equals(candidate.Url, mappedUrl, StringComparison.Ordinal));
+    }
+
+    public static IReadOnlyList<MatrixPlatformOutcome> ReadMatrixOutcomes(JsonObject payload)
+    {
+        foreach (var key in new[] { "MatrixOutcomes", "matrixOutcomes" })
+        {
+            if (payload[key] is JsonArray)
+            {
+                try
+                {
+                    return payload[key]!.Deserialize<List<MatrixPlatformOutcome>>() ?? [];
+                }
+                catch (JsonException)
+                {
+                    return [];
+                }
+            }
+        }
+
+        return [];
+    }
+
+    public static MatrixPlatformOutcome? ReadMatrixOutcome(JsonObject payload, string engine)
+        => ReadMatrixOutcomes(payload).FirstOrDefault(outcome =>
+            string.Equals(outcome.Platform, engine, StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>
+    /// The shared error class a skipped matrix step records from its persisted original
+    /// outcome. Only a completed negative (empty or quality-unavailable) is conclusive
+    /// absence for the step; failed and unknown answers stay non-conclusive.
+    /// </summary>
+    public static string MatrixOutcomeErrorClass(MatrixPlatformOutcome? outcome)
+        => outcome?.Status switch
+        {
+            MatrixPlatformOutcome.CompletedEmpty => FallbackFailureClassifier.Unavailable,
+            MatrixPlatformOutcome.CompletedQualityUnavailable => FallbackFailureClassifier.QualityBelowRequested,
+            MatrixPlatformOutcome.Failed => string.IsNullOrWhiteSpace(outcome.FailureClass)
+                ? FallbackFailureClassifier.IdentityUnresolved
+                : outcome.FailureClass,
+            _ => FallbackFailureClassifier.IdentityUnresolved
+        };
 
     public static bool IsResolved(JsonObject payload)
     {
@@ -253,6 +446,14 @@ public static class QueuePreResolutionPayload
         SetResolutionPairIfPresent(payload, "Album", "album", result.Album);
         SetResolutionPairIfPresent(payload, "CollectionName", "collectionName", result.Album);
         SetResolutionPairIfPresent(payload, "AlbumArtist", "albumArtist", result.AlbumArtist);
+        ApplyFallbackSeedState(payload, result);
+        if (result.MatrixOutcomes is { Count: > 0 })
+        {
+            var outcomes = JsonSerializer.SerializeToNode(result.MatrixOutcomes) ?? new JsonArray();
+            payload["MatrixOutcomes"] = outcomes.DeepClone();
+            payload["matrixOutcomes"] = outcomes.DeepClone();
+        }
+
         ApplyResolvedMetadata(payload, result.Metadata);
         if (result.DurationMs.HasValue && result.DurationMs.Value > 0)
         {
@@ -324,6 +525,11 @@ public static class QueuePreResolutionPayload
         }
         ApplyResolvedMetadata(payload, result.Metadata);
 
+        // Fallback Search state is written separately from the requested edition's
+        // identity. A mapped seed resolution carries state; every other successful
+        // resolution clears it so a stale alternate can never be dispatched later.
+        WriteFallbackSeedState(payload, result, clearWhenAbsent: true);
+
         if (result.DestinationFolderId.HasValue && result.DestinationFolderId.Value > 0)
         {
             SetResolutionPair(payload, "DestinationFolderId", "destinationFolderId", result.DestinationFolderId.Value);
@@ -369,6 +575,105 @@ public static class QueuePreResolutionPayload
         }
 
         return matchingIndexes[0];
+    }
+
+    private static void ApplyFallbackSeedState(JsonObject payload, ResolutionResult result)
+    {
+        // Identity evidence is shared by success and failure paths: a consumed seed (or
+        // its mapped candidates) survives even when this attempt ends in an error, while
+        // an ordinary result without seed state leaves any persisted seed untouched.
+        if (string.IsNullOrWhiteSpace(result.FallbackSeedCatalog)
+            && string.IsNullOrWhiteSpace(result.FallbackSeedId)
+            && result.FallbackSeedMappedCandidates is null
+            && string.IsNullOrWhiteSpace(result.FallbackSeedMappedEngine))
+        {
+            return;
+        }
+
+        WriteFallbackSeedState(payload, result, clearWhenAbsent: false);
+    }
+
+    private static void WriteFallbackSeedState(JsonObject payload, ResolutionResult result, bool clearWhenAbsent)
+    {
+        // Fields written by the earlier incorrect rescue integration are never read;
+        // drop them so stale payloads cannot resurrect an alternate selection.
+        payload.Remove("RescueAudioEngine");
+        payload.Remove("rescueAudioEngine");
+        payload.Remove("RescueAudioId");
+        payload.Remove("rescueAudioId");
+        payload.Remove("RescueAudioUrl");
+        payload.Remove("rescueAudioUrl");
+        payload.Remove("RescueTriedIds");
+        payload.Remove("rescueTriedIds");
+
+        string Value(string? value) => clearWhenAbsent ? (value?.Trim() ?? string.Empty) : value?.Trim() ?? string.Empty;
+        SetResolutionPair(payload, "FallbackSeedCatalog", "fallbackSeedCatalog", Value(result.FallbackSeedCatalog));
+        SetResolutionPair(payload, "FallbackSeedId", "fallbackSeedId", Value(result.FallbackSeedId));
+        SetResolutionPair(payload, "FallbackSeedUrl", "fallbackSeedUrl", Value(result.FallbackSeedUrl));
+        SetResolutionPair(payload, "FallbackSeedTitle", "fallbackSeedTitle", Value(result.FallbackSeedTitle));
+        SetResolutionPair(payload, "FallbackSeedArtist", "fallbackSeedArtist", Value(result.FallbackSeedArtist));
+        SetResolutionPair(payload, "FallbackSeedAlbum", "fallbackSeedAlbum", Value(result.FallbackSeedAlbum));
+        SetResolutionPair(payload, "FallbackSeedIsrc", "fallbackSeedIsrc", Value(result.FallbackSeedIsrc));
+        if (result.FallbackSeedDurationMs is > 0)
+        {
+            SetResolutionPair(payload, "FallbackSeedDurationMs", "fallbackSeedDurationMs", result.FallbackSeedDurationMs.Value);
+        }
+        else if (clearWhenAbsent)
+        {
+            payload["FallbackSeedDurationMs"] = null;
+            payload["fallbackSeedDurationMs"] = null;
+        }
+
+        if (result.FallbackSeedGeneration.HasValue)
+        {
+            SetResolutionPair(payload, "FallbackSeedGeneration", "fallbackSeedGeneration", result.FallbackSeedGeneration.Value);
+        }
+        else if (clearWhenAbsent)
+        {
+            payload["FallbackSeedGeneration"] = null;
+            payload["fallbackSeedGeneration"] = null;
+        }
+
+        SetResolutionPair(payload, "FallbackSeedMappedEngine", "fallbackSeedMappedEngine", Value(result.FallbackSeedMappedEngine));
+        SetResolutionPair(payload, "FallbackSeedMappedId", "fallbackSeedMappedId", Value(result.FallbackSeedMappedId));
+        SetResolutionPair(payload, "FallbackSeedMappedUrl", "fallbackSeedMappedUrl", Value(result.FallbackSeedMappedUrl));
+        SetResolutionPair(payload, "FallbackSeedMappedStepId", "fallbackSeedMappedStepId", Value(result.FallbackSeedMappedStepId));
+        WriteStringListPair(payload, "FallbackSeedTriedKeys", "fallbackSeedTriedKeys", result.FallbackSeedTriedKeys, clearWhenAbsent);
+        WriteStringListPair(payload, "FallbackSeedAttemptedStepIds", "fallbackSeedAttemptedStepIds", result.FallbackSeedAttemptedStepIds, clearWhenAbsent);
+        if (result.FallbackSeedMappedCandidates is not null)
+        {
+            var candidates = JsonSerializer.SerializeToNode(result.FallbackSeedMappedCandidates) ?? new JsonArray();
+            payload["FallbackSeedMappedCandidates"] = candidates.DeepClone();
+            payload["fallbackSeedMappedCandidates"] = candidates.DeepClone();
+        }
+        else if (clearWhenAbsent)
+        {
+            payload["FallbackSeedMappedCandidates"] = new JsonArray();
+            payload["fallbackSeedMappedCandidates"] = new JsonArray();
+        }
+    }
+
+    private static void WriteStringListPair(
+        JsonObject payload,
+        string pascalKey,
+        string camelKey,
+        IReadOnlyList<string>? values,
+        bool clearWhenAbsent)
+    {
+        if (values is null)
+        {
+            if (clearWhenAbsent)
+            {
+                payload[pascalKey] = new JsonArray();
+                payload[camelKey] = new JsonArray();
+            }
+
+            return;
+        }
+
+        var array = new JsonArray(values.Select(value => (JsonNode?)JsonValue.Create(value)).ToArray());
+        payload[pascalKey] = array.DeepClone();
+        payload[camelKey] = array.DeepClone();
     }
 
     private static void ApplyResolvedMetadata(JsonObject payload, ResolvedMetadata? metadata)
@@ -437,6 +742,45 @@ public static class QueuePreResolutionPayload
 
         var value = node.ToString();
         return string.IsNullOrWhiteSpace(value) ? null : value.Trim();
+    }
+
+    private static int? ReadInt(JsonObject payload, params string[] keys)
+    {
+        foreach (var key in keys)
+        {
+            if (payload[key] is JsonValue value && value.TryGetValue<int>(out var parsed))
+            {
+                return parsed;
+            }
+
+            var text = ReadString(payload, key);
+            if (text is not null && int.TryParse(text, out var parsedText))
+            {
+                return parsedText;
+            }
+        }
+
+        return null;
+    }
+
+    private static IReadOnlyList<string> ReadStringList(JsonObject payload, params string[] keys)
+    {
+        foreach (var key in keys)
+        {
+            if (payload[key] is JsonArray array)
+            {
+                try
+                {
+                    return array.Deserialize<List<string>>() ?? [];
+                }
+                catch (JsonException)
+                {
+                    return [];
+                }
+            }
+        }
+
+        return [];
     }
 
     private static DateTimeOffset? ReadDateTimeOffset(JsonObject payload, string key)

@@ -400,6 +400,56 @@ public sealed class LibraryRepositoryCoverageTest : IAsyncLifetime
     }
 
     [Fact]
+    public async Task RecommendationSeedsLoadTenThousandFolderTracks()
+    {
+        var seeded = await SeedLibraryAsync(("Seed song", "dz", "sp", "ap"));
+        await using (var connection = new SqliteConnection($"Data Source={_dbPath}"))
+        {
+            await connection.OpenAsync();
+            var statements = new[]
+            {
+                """
+                WITH RECURSIVE numbers(n) AS (VALUES(2) UNION ALL SELECT n+1 FROM numbers WHERE n<10000)
+                INSERT INTO artist(id,name) SELECT 100000+n,'Bulk artist '||n FROM numbers;
+                """,
+                """
+                WITH RECURSIVE numbers(n) AS (VALUES(2) UNION ALL SELECT n+1 FROM numbers WHERE n<10000)
+                INSERT INTO album(id,artist_id,title) SELECT 100000+n,100000+n,'Bulk album '||n FROM numbers;
+                """,
+                """
+                WITH RECURSIVE numbers(n) AS (VALUES(2) UNION ALL SELECT n+1 FROM numbers WHERE n<10000)
+                INSERT INTO track(id,album_id,title,deezer_id,duration_ms)
+                SELECT 100000+n,100000+n,'Bulk song '||n,CAST(100000+n AS TEXT),180000 FROM numbers;
+                """,
+                """
+                WITH RECURSIVE numbers(n) AS (VALUES(2) UNION ALL SELECT n+1 FROM numbers WHERE n<10000)
+                INSERT INTO audio_file(id,path,folder_id) SELECT 100000+n,'/fixture/bulk/'||n||'.flac',@folder FROM numbers;
+                """,
+                """
+                WITH RECURSIVE numbers(n) AS (VALUES(2) UNION ALL SELECT n+1 FROM numbers WHERE n<10000)
+                INSERT INTO track_local(track_id,audio_file_id) SELECT 100000+n,100000+n FROM numbers;
+                """,
+                "INSERT INTO track_source(track_id,source,source_id) SELECT id,'deezer',CAST(id AS TEXT) FROM track WHERE id>=100000;"
+            };
+            foreach (var statement in statements)
+            {
+                await using var command = connection.CreateCommand();
+                command.CommandText = statement;
+                command.Parameters.AddWithValue("folder", seeded.Folder.Id);
+                await command.ExecuteNonQueryAsync();
+            }
+        }
+
+        var stopwatch = System.Diagnostics.Stopwatch.StartNew();
+        var seeds = await _repository.GetRecommendationSeedTracksForLibraryScopeAsync(seeded.LibraryId, seeded.Folder.Id);
+        stopwatch.Stop();
+        Assert.Equal(10_000, seeds.Count);
+        Assert.Equal(10_000, seeds.Select(seed => seed.TrackId).Distinct().Count());
+        Assert.True(stopwatch.Elapsed < TimeSpan.FromSeconds(15),
+            $"Loading 10,000 recommendation seeds took {stopwatch.Elapsed}.");
+    }
+
+    [Fact]
     public async Task RecommendationArtistMembershipPreservesKnownBandNamesWithSeparators()
     {
         var seeded = await SeedLibraryAsync(("Song", "123", "sp", "ap"));

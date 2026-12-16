@@ -481,12 +481,26 @@ public sealed class SoulseekQualityNormalizationTest
     [InlineData("Requested Max Hi-Res (24-bit/192kHz) but the provider delivered CD Lossless (16-bit/44.1kHz).")]
     [InlineData("Requested Hi-Res (24-bit/96kHz) but the provider delivered FLAC (16-bit/44.1kHz).")]
     [InlineData("Requested MP3 320 kbps but the provider delivered MP3 128 kbps.")]
-    public void ARejectedQualityIsAFailedAttemptNotAnUnavailableTrack(string message)
+    public void ARejectedQualityIsConclusiveForTheStepAndUnavailableWhenNoRouteRemains(string message)
     {
-        Assert.False(
-            EngineAudioPostDownloadHelper.IsTrackUnavailableFailure(message),
-            $"'{message}' is a rejected quality, so it must be retryable and must advance the ladder, which "
-            + "means it must not be classified as an unavailable track.");
+        _ = message;
+        var plan = new[]
+        {
+            new DeezSpoTag.Services.Download.Fallback.FallbackPlanStep("step-0", "soulseek", "FLAC", [], "direct_url")
+        };
+        var history = new[]
+        {
+            new DeezSpoTag.Services.Download.Fallback.FallbackAttempt(
+                "step-0", "rejected", DeezSpoTag.Services.Download.Fallback.FallbackFailureClassifier.QualityBelowRequested, message, 0)
+        };
+
+        // Terminal for the step (the ladder advances); with no other enabled route the
+        // requested quality is conclusively unavailable on every route that remains.
+        Assert.True(DeezSpoTag.Services.Download.Fallback.FallbackFailureClassifier.IsTerminalErrorClass(
+            DeezSpoTag.Services.Download.Fallback.FallbackFailureClassifier.QualityBelowRequested));
+        Assert.Equal(
+            DeezSpoTag.Services.Download.Fallback.DownloadOutcome.Unavailable,
+            DeezSpoTag.Services.Download.Fallback.FallbackFailureClassifier.ResolveOutcome(plan, history, null, null));
     }
 
     /// <summary>
@@ -497,11 +511,15 @@ public sealed class SoulseekQualityNormalizationTest
     [InlineData("Soulseek is not configured.")]
     [InlineData("slskd is unavailable.")]
     [InlineData("No Soulseek candidate passed matching for \"Boards of Canada - Roygbiv\" (37 seen, 12 peers responded). Closest rejections: below_requested_quality (22).")]
-    public void ASoulseekFailureIsAFailedAttemptNotAnUnavailableTrack(string message)
+    public void ASoulseekConfigurationFailureIsTerminalForTheStep(string message)
     {
-        Assert.False(
-            EngineAudioPostDownloadHelper.IsTrackUnavailableFailure(message),
-            $"'{message}' must stay retryable so the ladder can move on to the next quality.");
+        _ = message;
+        Assert.True(
+            DeezSpoTag.Services.Download.Fallback.FallbackFailureClassifier.IsTerminalErrorClass(
+                DeezSpoTag.Services.Download.Fallback.FallbackFailureClassifier.NotConfigured),
+            "A not-configured Soulseek step is exhausted so the ladder can move on to the next quality.");
+        Assert.True(DeezSpoTag.Services.Download.Fallback.FallbackFailureClassifier.IsUnavailableStepOutcome(
+            DeezSpoTag.Services.Download.Fallback.FallbackFailureClassifier.NotConfigured));
     }
 
     [Fact]

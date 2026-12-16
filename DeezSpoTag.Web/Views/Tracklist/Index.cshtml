@@ -7263,6 +7263,11 @@ function bindRecommendationRejectButtons() {
             }
 
             button.disabled = true;
+            // Keep the other published songs visible while the server refills this one slot.
+            const row = button.closest('tr');
+            const parent = row?.parentNode;
+            const next = row?.nextSibling;
+            row?.remove();
             try {
                 const payload = await fetchJson('/api/library/recommendations/reject', {
                     method: 'POST',
@@ -7273,8 +7278,7 @@ function bindRecommendationRejectButtons() {
                         trackSourceId,
                         isrc: button.getAttribute('data-recommendation-track-isrc') || null,
                         title: button.getAttribute('data-recommendation-track-title') || null,
-                        artist: button.getAttribute('data-recommendation-track-artist') || null,
-                        limit: 50
+                        artist: button.getAttribute('data-recommendation-track-artist') || null
                     })
                 });
 
@@ -7283,11 +7287,9 @@ function bindRecommendationRejectButtons() {
                     return;
                 }
 
-                const row = button.closest('tr');
-                if (row) {
-                    row.remove();
-                }
+                // The row was already removed optimistically.
             } catch (error) {
+                if (parent && row && !row.isConnected) parent.insertBefore(row, next?.parentNode === parent ? next : null);
                 button.disabled = false;
                 DeezSpoTag.ui.alert(`Recommendation update failed: ${error.message}`, { title: 'Recommendations' });
             }

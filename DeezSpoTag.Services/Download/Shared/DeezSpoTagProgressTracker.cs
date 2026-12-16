@@ -213,6 +213,7 @@ public class DeezSpoTagProgressDownloadListener : DeezSpoTag.Core.Models.Downloa
         {
             uuid = _uuid,
             progress = _deezspotagDownloadObject.Progress,
+            progressGeneration = _deezspotagDownloadObject.ProgressGeneration,
             downloaded = _deezspotagDownloadObject.Downloaded,
             failed = _deezspotagDownloadObject.Failed
         });

@@ -356,8 +356,8 @@ public sealed class WatchlistQueueCoordinationGuardrailTest
         Assert.Contains("availability recheck scheduled", watchSource, StringComparison.Ordinal);
         Assert.DoesNotContain("skipped_unavailable_cooldown", watchSource, StringComparison.Ordinal);
         Assert.DoesNotContain("unavailable from enabled sources; retry scheduled", watchSource, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("IsTrackUnavailableFailure(failureMessage)", downloadSource, StringComparison.Ordinal);
-        Assert.Contains("terminalStatus = IsTrackUnavailableFailure(failureMessage)", downloadSource, StringComparison.Ordinal);
+        Assert.Contains("FallbackFailureClassifier.ResolveTerminalStatus(", downloadSource, StringComparison.Ordinal);
+        Assert.DoesNotContain("IsTrackUnavailableFailure", downloadSource, StringComparison.Ordinal);
         Assert.Contains("context.QueueRepository.UpdateStatusAsync(queueUuid, terminalStatus", downloadSource, StringComparison.Ordinal);
         Assert.Contains("MarkPlaylistWatchTrackUnavailableAsync(", downloadSource, StringComparison.Ordinal);
         Assert.Contains("DateTimeOffset.UtcNow.AddDays(WatchlistUnavailableRecheckDays)", downloadSource, StringComparison.Ordinal);
@@ -369,17 +369,27 @@ public sealed class WatchlistQueueCoordinationGuardrailTest
     }
 
     [Theory]
-    [InlineData("Qobuz track not found for ISRC or metadata.", true)]
-    [InlineData("Enabled fallback sources could not resolve this track after tidal failed.", true)]
-    [InlineData("Amazon download API failed with HTTP 404: Track not available", true)]
-    [InlineData("Tidal operation timed out or was canceled by an external provider.", false)]
-    [InlineData("No Tidal download provider is currently available.", false)]
-    [InlineData("Qobuz official credentials are missing.", false)]
-    public void TerminalTrackUnavailableFailure_OnlyClassifiesCatalogueMisses(string message, bool expected)
+    [InlineData("unavailable", DeezSpoTag.Services.Download.Fallback.DownloadOutcome.Unavailable)]
+    [InlineData("quality_below_requested", DeezSpoTag.Services.Download.Fallback.DownloadOutcome.Unavailable)]
+    [InlineData("provider_timeout", DeezSpoTag.Services.Download.Fallback.DownloadOutcome.Failed)]
+    [InlineData("provider_transient", DeezSpoTag.Services.Download.Fallback.DownloadOutcome.Failed)]
+    [InlineData("authentication_required", DeezSpoTag.Services.Download.Fallback.DownloadOutcome.Failed)]
+    public void TerminalOutcome_UsesSavedPlanEvidenceNotErrorProse(
+        string errorClass,
+        DeezSpoTag.Services.Download.Fallback.DownloadOutcome expected)
     {
-        Assert.Equal(
-            expected,
-            DeezSpoTag.Services.Download.Shared.EngineAudioPostDownloadHelper.IsTrackUnavailableFailure(message));
+        var plan = new[]
+        {
+            new DeezSpoTag.Services.Download.Fallback.FallbackPlanStep("step-0", "qobuz", "7", [], "direct_url")
+        };
+        var history = new[]
+        {
+            new DeezSpoTag.Services.Download.Fallback.FallbackAttempt(
+                "step-0", "failed", errorClass, "recorded evidence", 0)
+        };
+
+        Assert.Equal(expected,
+            DeezSpoTag.Services.Download.Fallback.FallbackFailureClassifier.ResolveOutcome(plan, history, null, null));
     }
 
     [Fact]
@@ -394,7 +404,7 @@ public sealed class WatchlistQueueCoordinationGuardrailTest
         // evidence rule); a timeout or mixed outcome stays failed and retry-eligible.
         Assert.Contains("private const string FailedStatus = \"failed\";", resolverSource, StringComparison.Ordinal);
         Assert.Contains("Status = ResolveResolutionFailureStatus(payload, error)", resolverSource, StringComparison.Ordinal);
-        Assert.Contains("EngineAudioPostDownloadHelper.IsTrackUnavailableFailure(resolution.Error)", appSource, StringComparison.Ordinal);
+        Assert.Contains("FallbackFailureClassifier.ResolveTerminalStatus(", appSource, StringComparison.Ordinal);
         Assert.Contains("terminalStatus", appSource, StringComparison.Ordinal);
         Assert.Contains("if (string.Equals(effectiveItem.Status, UnavailableStatus", appSource, StringComparison.Ordinal);
         Assert.Contains("IsMonitorableUnavailableActivityItem(item)", activitiesSource, StringComparison.Ordinal);
@@ -425,25 +435,30 @@ public sealed class WatchlistQueueCoordinationGuardrailTest
     }
 
     [Theory]
-    // A genuine catalogue miss stays terminal and monitorable.
-    [InlineData("Qobuz track not found for ISRC or metadata.", "failed", "unavailable")]
-    [InlineData("Enabled fallback sources could not resolve this track after tidal failed.", "failed", "unavailable")]
-    // A transient provider failure is retried instead of being recorded as a missing track.
-    [InlineData("Tidal operation timed out or was canceled by an external provider.", "failed", "failed")]
-    [InlineData("Amazon download API returned HTTP 429: Too Many Requests", "failed", "failed")]
-    [InlineData("Qobuz official credentials are missing.", "failed", "failed")]
+    // Conclusive saved-plan evidence stays terminal and monitorable.
+    [InlineData("unavailable", "unavailable")]
+    [InlineData("quality_below_requested", "unavailable")]
+    // Operational saved-plan evidence is retryable Failed, never a missing track.
+    [InlineData("provider_timeout", "failed")]
+    [InlineData("provider_rate_limited", "failed")]
+    [InlineData("authentication_required", "failed")]
     public void PreResolutionFailure_ClassifiesTransientErrorsAsRetryable(
-        string error,
-        string resolverStampedStatus,
+        string errorClass,
         string expectedPersistedStatus)
     {
-        // Mirrors the resolver stamp and the app's ternary over the same message.
-        var classified = DeezSpoTag.Services.Download.Shared.EngineAudioPostDownloadHelper
-            .IsTrackUnavailableFailure(error)
-            ? "unavailable"
-            : "failed";
+        var plan = new[]
+        {
+            new DeezSpoTag.Services.Download.Fallback.FallbackPlanStep("step-0", "qobuz", "7", [], "direct_url")
+        };
+        var history = new[]
+        {
+            new DeezSpoTag.Services.Download.Fallback.FallbackAttempt(
+                "step-0", "skipped", errorClass, "recorded evidence", 0,
+                FailureStage: DeezSpoTag.Services.Download.Fallback.FallbackFailureClassifier.LookupStage)
+        };
 
-        Assert.Equal("failed", resolverStampedStatus);
+        var classified = DeezSpoTag.Services.Download.Fallback.FallbackFailureClassifier.ResolveTerminalStatus(
+            plan, history, null, null);
         Assert.Equal(expectedPersistedStatus, classified);
     }
 

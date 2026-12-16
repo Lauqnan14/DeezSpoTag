@@ -169,6 +169,177 @@ public sealed class DownloadIntentFallbackParityTest
         }
     }
 
+    [Fact]
+    public async Task QueuedMatrixIdentityDispatchesWithoutMetadataRefreshOrSeedDiscovery()
+    {
+        var root = Path.Join(Path.GetTempPath(), "direct-saved-queue-" + Path.GetRandomFileName());
+        Directory.CreateDirectory(root);
+        try
+        {
+            using var scope = new TestConfigRootScope(root);
+            var settingsService = new DeezSpoTagSettingsService(NullLogger<DeezSpoTagSettingsService>.Instance);
+            var settings = settingsService.LoadSettings();
+            settings.FallbackSearch = true;
+            settingsService.SaveSettings(settings);
+            var matrix = new CountingFailingIdentityResolver();
+            var service = CreateService(matrix);
+            var item = CreateQueueItem() with
+            {
+                Engine = "tidal",
+                Isrc = null,
+                PayloadJson = """
+                    {
+                      "SourceUrl": "https://www.deezer.com/track/456",
+                      "TidalId": "557456519",
+                      "Album": "Requested Album",
+                      "Quality": "LOSSLESS",
+                      "FallbackPlan": [
+                        {"StepId":"step-0","Engine":"tidal","Quality":"LOSSLESS","RequiredInputs":[],"ResolutionStrategy":"mapped_url"}
+                      ]
+                    }
+                    """
+            };
+
+            var result = await service.ResolveQueuedPayloadAsync(item, CancellationToken.None);
+
+            Assert.Null(result.Error);
+            Assert.Equal("tidal", result.Engine);
+            Assert.Equal("557456519", result.TidalId);
+            Assert.Contains("/track/557456519", result.SourceUrl);
+            Assert.Equal("LOSSLESS", result.Quality);
+            Assert.Null(result.FallbackSeedId);
+            Assert.Equal(0, matrix.CallCount);
+            var payload = QueuePreResolutionPayload.ParseOrEmpty(item.PayloadJson);
+            QueuePreResolutionPayload.ApplyResolved(payload, result, DateTimeOffset.UtcNow);
+            Assert.Equal("Requested Album", payload["Album"]?.ToString());
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    /// <summary>
+    /// A missing Qobuz ID never triggers a Qobuz catalog lookup in the saved-plan walk:
+    /// the step is skipped from the matrix outcome alone and the walk proceeds to the
+    /// next enabled step carrying a saved ID, at that step's quality.
+    /// </summary>
+    [Fact]
+    public async Task SavedPlan_MissingQobuzIdSkipsToSavedTidalIdWithoutMatrixAttempt()
+    {
+        var root = Path.Join(Path.GetTempPath(), "skip-missing-qobuz-" + Path.GetRandomFileName());
+        Directory.CreateDirectory(root);
+        try
+        {
+            using var scope = new TestConfigRootScope(root);
+            var resolver = new CountingFailingIdentityResolver();
+            var service = CreateService(resolver);
+            var intent = CreateUnresolvedIntent();
+            intent.TidalId = "557456519";
+            intent.QobuzId = string.Empty;
+            var plan = new List<FallbackPlanStep>
+            {
+                new("step-0", "qobuz", "7", [], "isrc"),
+                new("step-1", "tidal", "LOSSLESS", [], "mapped_url")
+            };
+
+            var result = await (Task<QueuePreResolutionPayload.ResolutionResult>)GetSavedPlanMethod().Invoke(service,
+                [CreateQueueItem(), intent, new JsonObject { ["AutoIndex"] = 0 }, plan, CancellationToken.None])!;
+
+            Assert.Null(result.Error);
+            Assert.Equal("tidal", result.Engine);
+            Assert.Equal("LOSSLESS", result.Quality);
+            Assert.Equal(1, result.AutoIndex);
+            Assert.Equal("557456519", result.TidalId);
+            Assert.Equal(0, resolver.CallCount);
+            var skipped = Assert.Single(result.FallbackHistory!);
+            Assert.Equal("step-0", skipped.StepId);
+            Assert.Equal(FallbackFailureClassifier.IdentityUnresolved, skipped.ErrorClass);
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    /// <summary>
+    /// With no saved IDs at all, the original matrix runs exactly once for the payload:
+    /// its typed outcomes are recorded on the result (and persisted), missing platforms
+    /// skip without further lookups, and a later dispatch over the persisted payload
+    /// runs no matrix attempt at all.
+    /// </summary>
+    [Fact]
+    public async Task SavedPlan_InitialMatrixRunsOnceRecordsOutcomesThenDispatchesSavedIdsOnly()
+    {
+        var root = Path.Join(Path.GetTempPath(), "matrix-once-" + Path.GetRandomFileName());
+        Directory.CreateDirectory(root);
+        try
+        {
+            using var scope = new TestConfigRootScope(root);
+            var resolver = new TidalOnlyMatrixResolver();
+            var service = CreateService(resolver);
+            var plan = new List<FallbackPlanStep>
+            {
+                new("step-0", "qobuz", "7", [], "isrc"),
+                new("step-1", "tidal", "LOSSLESS", [], "mapped_url")
+            };
+            var payload = new JsonObject { ["AutoIndex"] = 0 };
+
+            var result = await (Task<QueuePreResolutionPayload.ResolutionResult>)GetSavedPlanMethod().Invoke(service,
+                [CreateQueueItem(), CreateUnresolvedIntent(), payload, plan, CancellationToken.None])!;
+
+            Assert.Null(result.Error);
+            Assert.Equal("tidal", result.Engine);
+            Assert.Equal(1, resolver.CallCount);
+            Assert.NotNull(result.MatrixOutcomes);
+            Assert.Equal(MatrixPlatformOutcome.CompletedEmpty,
+                result.MatrixOutcomes!.Single(outcome => outcome.Platform == "qobuz").Status);
+            Assert.Equal(MatrixPlatformOutcome.Resolved,
+                result.MatrixOutcomes.Single(outcome => outcome.Platform == "tidal").Status);
+            var skipped = Assert.Single(result.FallbackHistory!);
+            Assert.Equal("step-0", skipped.StepId);
+            Assert.Equal(FallbackFailureClassifier.Unavailable, skipped.ErrorClass);
+
+            QueuePreResolutionPayload.ApplyResolved(payload, result, DateTimeOffset.UtcNow);
+            var retryResolver = new CountingFailingIdentityResolver();
+            var retryService = CreateService(retryResolver);
+            var retryIntent = CreateUnresolvedIntent();
+            retryIntent.TidalId = "557456519";
+
+            var retry = await (Task<QueuePreResolutionPayload.ResolutionResult>)GetSavedPlanMethod().Invoke(retryService,
+                [CreateQueueItem(), retryIntent, payload, plan, CancellationToken.None])!;
+
+            Assert.Null(retry.Error);
+            Assert.Equal("tidal", retry.Engine);
+            Assert.Equal(0, retryResolver.CallCount);
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    private sealed class TidalOnlyMatrixResolver : ITrackIdentityResolver
+    {
+        public int CallCount { get; private set; }
+
+        public Task<TrackIdentityResolution> ResolveAsync(TrackIdentityResolutionRequest request, CancellationToken token)
+        {
+            CallCount++;
+            return Task.FromResult(TrackIdentityResolution.Empty(request) with
+            {
+                TidalId = "557456519",
+                Candidates =
+                [
+                    new PlatformIdentityCandidate("tidal", "557456519",
+                        "https://listen.tidal.com/track/557456519", "central", true, null),
+                    new PlatformIdentityCandidate("qobuz", null, null, "central", false, "qobuz-unresolved",
+                        LookupStatus: DeezSpoTag.Services.Download.Fallback.EngineLookupStatus.CompletedEmpty)
+                ]
+            });
+        }
+    }
+
     /// <summary>
     /// A saved (matrix) ID outranks a differing same-engine source URL when the intent
     /// identity is turned into a download URL; when both agree the verbatim source URL
@@ -287,11 +458,12 @@ public sealed class DownloadIntentFallbackParityTest
     }
 
     /// <summary>
-    /// YouTube preparation and the saved-plan resolution share one matrix attempt: the
-    /// memoized lookup is created once and reused by every quality step, direct or not.
+    /// A YouTube-origin saved-plan step that already carries its matrix ID dispatches
+    /// that ID directly: the saved-plan walk never re-runs the matrix (or any catalog
+    /// lookup) to start acquisition for a step the matrix already resolved.
     /// </summary>
     [Fact]
-    public async Task YouTubePreparationAndSavedPlanShareOneMatrixAttempt()
+    public async Task YouTubeSavedIdDispatchesDirectlyWithoutMatrixAttempt()
     {
         var root = Path.Join(Path.GetTempPath(), "one-matrix-attempt-" + Path.GetRandomFileName());
         Directory.CreateDirectory(root);
@@ -314,8 +486,9 @@ public sealed class DownloadIntentFallbackParityTest
                 [CreateQueueItem(), intent, new JsonObject { ["AutoIndex"] = 0 }, plan, CancellationToken.None])!;
 
             Assert.Null(result.Error);
-            // Every quality step of this attempt shared the one memoized matrix call.
-            Assert.Equal(1, resolver.CallCount);
+            Assert.Equal("deezer", result.Engine);
+            Assert.Equal("3466216111", result.DeezerId);
+            Assert.Equal(0, resolver.CallCount);
         }
         finally
         {
@@ -528,6 +701,522 @@ public sealed class DownloadIntentFallbackParityTest
         {
             Directory.Delete(root, recursive: true);
         }
+    }
+
+    /// <summary>
+    /// The original matrix conclusively cannot map the requested album edition, so
+    /// Fallback Search finds a Deezer single seed and hands it to the same matrix,
+    /// which maps it to Qobuz. The result carries the seed and mapped selection
+    /// separately; the requested edition's intent IDs and source URL are untouched.
+    /// </summary>
+    [Fact]
+    public async Task SavedPlan_Exhausted_SeedMapsThroughMatrixToAnotherEngine()
+    {
+        var root = Path.Join(Path.GetTempPath(), "seed-cross-provider-" + Path.GetRandomFileName());
+        Directory.CreateDirectory(root);
+        try
+        {
+            using var scope = new TestConfigRootScope(root);
+            var settingsService = new DeezSpoTagSettingsService(NullLogger<DeezSpoTagSettingsService>.Instance);
+            var saved = settingsService.LoadSettings();
+            saved.FallbackSearch = true;
+            settingsService.SaveSettings(saved);
+
+            var matrix = new ConclusiveThenSeedMatrixResolver(acceptQobuz: true, acceptDeezer: false);
+            var service = (DownloadIntentService)RuntimeHelpers.GetUninitializedObject(typeof(DownloadIntentService));
+            SetPrivateField(service, "_settingsService", settingsService);
+            SetPrivateField(service, "_trackIdentityResolver", matrix);
+            SetPrivateField(service, "_logger", NullLogger<DownloadIntentService>.Instance);
+            SetPrivateField(service, "_fallbackSearchService", BuildFallbackSearchService());
+
+            var item = CreateQueueItem();
+            var intent = new DownloadIntent
+            {
+                SourceService = "spotify", SpotifyId = "sp-1", SourceUrl = string.Empty,
+                Title = "Track", Artist = "Artist", Album = "Original Album", Isrc = string.Empty, DurationMs = 180000
+            };
+            var plan = new List<FallbackPlanStep>
+            {
+                new("step-0", "qobuz", "27", [], "isrc"),
+                new("step-1", "deezer", "9", [], "direct_url")
+            };
+            var method = GetSavedPlanMethod();
+
+            var result = await (Task<QueuePreResolutionPayload.ResolutionResult>)method.Invoke(service,
+                [item, intent, new JsonObject { ["AutoIndex"] = 0 }, plan, CancellationToken.None])!;
+
+            Assert.Null(result.Error);
+            Assert.Equal("qobuz", result.Engine);
+            Assert.Equal(0, result.AutoIndex);
+            Assert.Equal("27", result.Quality);
+            // The alternate pass never writes its URL into the requested edition's source.
+            Assert.Null(result.SourceUrl);
+            Assert.Equal("deezer", result.FallbackSeedCatalog);
+            Assert.Equal("777000", result.FallbackSeedId);
+            Assert.Equal("The Album", result.FallbackSeedAlbum);
+            Assert.Equal("qobuz", result.FallbackSeedMappedEngine);
+            Assert.Equal("888000", result.FallbackSeedMappedId);
+            Assert.Equal("https://play.qobuz.com/track/888000", result.FallbackSeedMappedUrl);
+            Assert.Equal("step-0", result.FallbackSeedMappedStepId);
+            Assert.Contains(result.FallbackSeedMappedCandidates!,
+                candidate => candidate.Engine == "deezer" && candidate.Id == "777000");
+            // The original intent was not mutated by the alternate matrix pass.
+            Assert.Equal(string.Empty, intent.DeezerId);
+            Assert.Equal(string.Empty, intent.QobuzId);
+            Assert.Equal(string.Empty, intent.SourceUrl);
+            // The alternate request carried only the seed identity, never the original IDs.
+            var seedRequest = matrix.Requests.Last();
+            Assert.Equal("777000", seedRequest.DeezerId);
+            Assert.Equal("The Album", seedRequest.Album);
+            Assert.Null(seedRequest.QobuzId);
+            Assert.Contains("qobuz", seedRequest.TargetPlatforms!);
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    /// <summary>
+    /// A persisted seed with mapped candidates resumes the mapped dispatch for the
+    /// payload's current step without searching catalogs or re-running the matrix.
+    /// </summary>
+    [Fact]
+    public async Task SavedPlan_PersistedSeedMappedSelection_ResumesWithoutSearch()
+    {
+        var root = Path.Join(Path.GetTempPath(), "seed-resume-" + Path.GetRandomFileName());
+        Directory.CreateDirectory(root);
+        try
+        {
+            using var scope = new TestConfigRootScope(root);
+            var settingsService = new DeezSpoTagSettingsService(NullLogger<DeezSpoTagSettingsService>.Instance);
+            var saved = settingsService.LoadSettings();
+            saved.FallbackSearch = true;
+            settingsService.SaveSettings(saved);
+
+            var service = (DownloadIntentService)RuntimeHelpers.GetUninitializedObject(typeof(DownloadIntentService));
+            SetPrivateField(service, "_settingsService", settingsService);
+            SetPrivateField(service, "_trackIdentityResolver", new CountingFailingIdentityResolver());
+            SetPrivateField(service, "_logger", NullLogger<DownloadIntentService>.Instance);
+            SetPrivateField(service, "_fallbackSearchService", BuildFallbackSearchService());
+
+            var item = CreateQueueItem();
+            var intent = new DownloadIntent
+            {
+                SourceService = "spotify", SpotifyId = "sp-1", SourceUrl = string.Empty,
+                Title = "Track", Artist = "Artist", Album = "Original Album", Isrc = string.Empty
+            };
+            var plan = new List<FallbackPlanStep> { new("step-0", "deezer", "9", [], "direct_url") };
+            var payload = new JsonObject
+            {
+                ["AutoIndex"] = 0,
+                ["RetryGeneration"] = 0,
+                ["FallbackSeedCatalog"] = "spotify",
+                ["FallbackSeedId"] = "sp-alt",
+                ["FallbackSeedUrl"] = "https://open.spotify.com/track/sp-alt",
+                ["FallbackSeedTitle"] = "Track",
+                ["FallbackSeedArtist"] = "Artist",
+                ["FallbackSeedAlbum"] = "The Album",
+                ["FallbackSeedGeneration"] = 0,
+                ["FallbackSeedTriedKeys"] = new JsonArray("spotify:sp-alt"),
+                ["FallbackSeedMappedCandidates"] = new JsonArray
+                {
+                    new JsonObject
+                    {
+                        ["Engine"] = "deezer",
+                        ["Id"] = "555000",
+                        ["Url"] = "https://www.deezer.com/track/555000",
+                        ["StepId"] = "step-0",
+                        ["Quality"] = "9"
+                    }
+                },
+                ["FallbackSeedAttemptedStepIds"] = new JsonArray("step-0"),
+                ["FallbackSeedMappedEngine"] = "deezer",
+                ["FallbackSeedMappedId"] = "555000",
+                ["FallbackSeedMappedUrl"] = "https://www.deezer.com/track/555000",
+                ["FallbackSeedMappedStepId"] = "step-0"
+            };
+            var method = GetSavedPlanMethod();
+
+            var result = await (Task<QueuePreResolutionPayload.ResolutionResult>)method.Invoke(service,
+                [item, intent, payload, plan, CancellationToken.None])!;
+
+            Assert.Null(result.Error);
+            Assert.Equal("deezer", result.Engine);
+            Assert.Equal(0, result.AutoIndex);
+            Assert.Null(result.SourceUrl);
+            Assert.Equal("spotify", result.FallbackSeedCatalog);
+            Assert.Equal("deezer", result.FallbackSeedMappedEngine);
+            Assert.Equal("555000", result.FallbackSeedMappedId);
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    /// <summary>
+    /// When the matrix itself delivers the requested edition, the ordinary resolution
+    /// wins and no seed selection is attached to the result.
+    /// </summary>
+    [Fact]
+    public async Task SavedPlan_MatrixResolutionWins_LeavesNoSeedSelection()
+    {
+        var root = Path.Join(Path.GetTempPath(), "seed-matrix-wins-" + Path.GetRandomFileName());
+        Directory.CreateDirectory(root);
+        try
+        {
+            using var scope = new TestConfigRootScope(root);
+            var service = (DownloadIntentService)RuntimeHelpers.GetUninitializedObject(typeof(DownloadIntentService));
+            SetPrivateField(service, "_settingsService", new DeezSpoTagSettingsService(NullLogger<DeezSpoTagSettingsService>.Instance));
+            SetPrivateField(service, "_trackIdentityResolver", new MatrixlessIdentityResolver());
+            SetPrivateField(service, "_logger", NullLogger<DownloadIntentService>.Instance);
+
+            var item = CreateQueueItem();
+            var intent = new DownloadIntent
+            {
+                SourceService = "spotify", SpotifyId = "sp-1", SourceUrl = string.Empty,
+                DeezerId = "456", Title = "Track", Artist = "Artist", Album = "Album", Isrc = string.Empty
+            };
+            var plan = new List<FallbackPlanStep> { new("step-0", "deezer", "9", [], "direct_url") };
+            var payload = new JsonObject
+            {
+                ["AutoIndex"] = 0,
+                ["RetryGeneration"] = 0,
+                ["FallbackSeedCatalog"] = "deezer",
+                ["FallbackSeedId"] = "555000",
+                ["FallbackSeedUrl"] = "https://www.deezer.com/track/555000",
+                ["FallbackSeedAlbum"] = "The Album",
+                ["FallbackSeedGeneration"] = 0
+            };
+            var method = GetSavedPlanMethod();
+
+            var result = await (Task<QueuePreResolutionPayload.ResolutionResult>)method.Invoke(service,
+                [item, intent, payload, plan, CancellationToken.None])!;
+
+            Assert.Null(result.Error);
+            Assert.Equal("https://www.deezer.com/track/456", result.SourceUrl);
+            Assert.Null(result.FallbackSeedCatalog);
+            Assert.Null(result.FallbackSeedMappedEngine);
+            Assert.Null(result.FallbackSeedMappedId);
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    /// <summary>
+    /// With the live Fallback Search switch on and every enabled step conclusively
+    /// unmapped, one seed is found and mapped by the matrix; with the switch off the
+    /// item fails on the original evidence without any seed search.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task SavedPlan_Exhausted_SeedFollowsTheLiveSwitch(bool liveSwitchOn)
+    {
+        var root = Path.Join(Path.GetTempPath(), "seed-exhaustion-" + Path.GetRandomFileName());
+        Directory.CreateDirectory(root);
+        try
+        {
+            using var scope = new TestConfigRootScope(root);
+            var settingsService = new DeezSpoTagSettingsService(NullLogger<DeezSpoTagSettingsService>.Instance);
+            var saved = settingsService.LoadSettings();
+            saved.FallbackSearch = liveSwitchOn;
+            settingsService.SaveSettings(saved);
+
+            var deezerResolver = new AlternateEditionDeezerResolver();
+            var search = new DeezSpoTag.Services.Download.Fallback.EngineFallbackSearchService(
+                BuildNeverUsedAppleCatalog(),
+                NullLogger<DeezSpoTag.Services.Download.Fallback.EngineFallbackSearchService>.Instance,
+                deezerFallbackTrackResolver: deezerResolver);
+            var service = (DownloadIntentService)RuntimeHelpers.GetUninitializedObject(typeof(DownloadIntentService));
+            SetPrivateField(service, "_settingsService", settingsService);
+            SetPrivateField(service, "_trackIdentityResolver",
+                new ConclusiveThenSeedMatrixResolver(acceptQobuz: false, acceptDeezer: true));
+            SetPrivateField(service, "_logger", NullLogger<DownloadIntentService>.Instance);
+            SetPrivateField(service, "_fallbackSearchService", search);
+
+            var item = CreateQueueItem();
+            var intent = new DownloadIntent
+            {
+                SourceService = "spotify", SpotifyId = "sp-1", SourceUrl = string.Empty,
+                Title = "Track", Artist = "Artist", Album = "Original Album", Isrc = string.Empty, DurationMs = 180000
+            };
+            var plan = new List<FallbackPlanStep> { new("step-0", "deezer", "9", [], "direct_url") };
+            var method = GetSavedPlanMethod();
+
+            var result = await (Task<QueuePreResolutionPayload.ResolutionResult>)method.Invoke(service,
+                [item, intent, new JsonObject { ["AutoIndex"] = 0 }, plan, CancellationToken.None])!;
+
+            if (liveSwitchOn)
+            {
+                Assert.Null(result.Error);
+                Assert.Equal("deezer", result.Engine);
+                Assert.Null(result.SourceUrl);
+                Assert.Equal("deezer", result.FallbackSeedCatalog);
+                Assert.Equal("777000", result.FallbackSeedId);
+                Assert.Equal("deezer", result.FallbackSeedMappedEngine);
+                Assert.Equal("777000", result.FallbackSeedMappedId);
+                Assert.Equal("https://www.deezer.com/track/777000", result.FallbackSeedMappedUrl);
+                Assert.Equal(1, deezerResolver.CandidateCallCount);
+            }
+            else
+            {
+                Assert.NotNull(result.Error);
+                Assert.Null(result.SourceUrl);
+                Assert.Null(result.FallbackSeedId);
+                Assert.Null(result.FallbackSeedMappedId);
+                Assert.Equal("step-0", Assert.Single(result.FallbackHistory!).StepId);
+                Assert.Equal(0, deezerResolver.CandidateCallCount);
+            }
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    /// <summary>
+    /// A seed the matrix cannot map to any enabled step is consumed for the generation:
+    /// the item fails on the original evidence, the seed fields persist on the result,
+    /// and no seed verdict is added to the requested edition's history.
+    /// </summary>
+    [Fact]
+    public async Task SavedPlan_Exhausted_SeedConsumedWhenMatrixMapsNothing()
+    {
+        var root = Path.Join(Path.GetTempPath(), "seed-consumed-" + Path.GetRandomFileName());
+        Directory.CreateDirectory(root);
+        try
+        {
+            using var scope = new TestConfigRootScope(root);
+            var settingsService = new DeezSpoTagSettingsService(NullLogger<DeezSpoTagSettingsService>.Instance);
+            var saved = settingsService.LoadSettings();
+            saved.FallbackSearch = true;
+            settingsService.SaveSettings(saved);
+
+            var service = (DownloadIntentService)RuntimeHelpers.GetUninitializedObject(typeof(DownloadIntentService));
+            SetPrivateField(service, "_settingsService", settingsService);
+            SetPrivateField(service, "_trackIdentityResolver",
+                new ConclusiveThenSeedMatrixResolver(acceptQobuz: false, acceptDeezer: false));
+            SetPrivateField(service, "_logger", NullLogger<DownloadIntentService>.Instance);
+            SetPrivateField(service, "_fallbackSearchService", BuildFallbackSearchService());
+
+            var item = CreateQueueItem();
+            var intent = new DownloadIntent
+            {
+                SourceService = "spotify", SpotifyId = "sp-1", SourceUrl = string.Empty,
+                Title = "Track", Artist = "Artist", Album = "Original Album", Isrc = string.Empty, DurationMs = 180000
+            };
+            // Only a Qobuz step is enabled for download: the Deezer seed must go through
+            // the matrix and find a Qobuz ID, and the fake matrix maps neither.
+            var plan = new List<FallbackPlanStep> { new("step-0", "qobuz", "27", [], "isrc") };
+            var method = GetSavedPlanMethod();
+
+            var result = await (Task<QueuePreResolutionPayload.ResolutionResult>)method.Invoke(service,
+                [item, intent, new JsonObject { ["AutoIndex"] = 0 }, plan, CancellationToken.None])!;
+
+            Assert.NotNull(result.Error);
+            Assert.Null(result.SourceUrl);
+            Assert.Equal("deezer", result.FallbackSeedCatalog);
+            Assert.Equal("777000", result.FallbackSeedId);
+            Assert.Null(result.FallbackSeedMappedId);
+            Assert.Empty(result.FallbackSeedMappedCandidates!);
+            var answers = result.FallbackHistory!;
+            var answer = Assert.Single(answers);
+            Assert.Equal("step-0", answer.StepId);
+            Assert.Equal(FallbackFailureClassifier.Unavailable, answer.ErrorClass);
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    /// <summary>
+    /// An unanswered original outcome waits for the existing retry path: no seed
+    /// search runs while any enabled step's outcome is not conclusive.
+    /// </summary>
+    [Fact]
+    public async Task SavedPlan_Exhausted_TransientOutcomesWaitForRetryWithoutSeedSearch()
+    {
+        var root = Path.Join(Path.GetTempPath(), "seed-wait-retry-" + Path.GetRandomFileName());
+        Directory.CreateDirectory(root);
+        try
+        {
+            using var scope = new TestConfigRootScope(root);
+            var settingsService = new DeezSpoTagSettingsService(NullLogger<DeezSpoTagSettingsService>.Instance);
+            var saved = settingsService.LoadSettings();
+            saved.FallbackSearch = true;
+            settingsService.SaveSettings(saved);
+
+            var deezerResolver = new AlternateEditionDeezerResolver();
+            var search = new DeezSpoTag.Services.Download.Fallback.EngineFallbackSearchService(
+                BuildNeverUsedAppleCatalog(),
+                NullLogger<DeezSpoTag.Services.Download.Fallback.EngineFallbackSearchService>.Instance,
+                deezerFallbackTrackResolver: deezerResolver);
+            var service = (DownloadIntentService)RuntimeHelpers.GetUninitializedObject(typeof(DownloadIntentService));
+            SetPrivateField(service, "_settingsService", settingsService);
+            SetPrivateField(service, "_trackIdentityResolver", new TransientMatrixResolver());
+            SetPrivateField(service, "_logger", NullLogger<DownloadIntentService>.Instance);
+            SetPrivateField(service, "_fallbackSearchService", search);
+
+            var item = CreateQueueItem();
+            var intent = new DownloadIntent
+            {
+                SourceService = "spotify", SpotifyId = "sp-1", SourceUrl = string.Empty,
+                Title = "Track", Artist = "Artist", Album = "Original Album", Isrc = string.Empty, DurationMs = 180000
+            };
+            var plan = new List<FallbackPlanStep> { new("step-0", "deezer", "9", [], "direct_url") };
+            var method = GetSavedPlanMethod();
+
+            var result = await (Task<QueuePreResolutionPayload.ResolutionResult>)method.Invoke(service,
+                [item, intent, new JsonObject { ["AutoIndex"] = 0 }, plan, CancellationToken.None])!;
+
+            Assert.NotNull(result.Error);
+            Assert.Null(result.FallbackSeedId);
+            Assert.Equal(0, deezerResolver.CandidateCallCount);
+            var answer = Assert.Single(result.FallbackHistory!);
+            Assert.Equal(FallbackFailureClassifier.ProviderTimeout, answer.ErrorClass);
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    private sealed class ConclusiveThenSeedMatrixResolver(bool acceptQobuz, bool acceptDeezer) : ITrackIdentityResolver
+    {
+        public List<TrackIdentityResolutionRequest> Requests { get; } = new();
+
+        public Task<TrackIdentityResolution> ResolveAsync(TrackIdentityResolutionRequest request, CancellationToken cancellationToken)
+        {
+            Requests.Add(request);
+            var isSeedPass = request.DeezerId == "777000" || request.Album == "The Album";
+            if (!isSeedPass)
+            {
+                return Task.FromResult(TrackIdentityResolution.Empty(request) with
+                {
+                    Candidates =
+                    [
+                        new PlatformIdentityCandidate("qobuz", null, null, "central", false, "qobuz-unresolved",
+                            LookupStatus: DeezSpoTag.Services.Download.Fallback.EngineLookupStatus.CompletedEmpty),
+                        new PlatformIdentityCandidate("deezer", null, null, "central", false, "deezer-unresolved",
+                            LookupStatus: DeezSpoTag.Services.Download.Fallback.EngineLookupStatus.CompletedEmpty)
+                    ]
+                });
+            }
+
+            var candidates = new List<PlatformIdentityCandidate>();
+            string? qobuzId = null;
+            string? qobuzUrl = null;
+            if (acceptQobuz)
+            {
+                qobuzId = "888000";
+                qobuzUrl = "https://play.qobuz.com/track/888000";
+                candidates.Add(new PlatformIdentityCandidate("qobuz", qobuzId, qobuzUrl, "central", true, null));
+            }
+            else
+            {
+                candidates.Add(new PlatformIdentityCandidate("qobuz", null, null, "central", false, "qobuz-unresolved",
+                    LookupStatus: DeezSpoTag.Services.Download.Fallback.EngineLookupStatus.CompletedEmpty));
+            }
+
+            if (acceptDeezer)
+            {
+                candidates.Add(new PlatformIdentityCandidate("deezer", "777000",
+                    "https://www.deezer.com/track/777000", "central", true, null));
+            }
+            else
+            {
+                candidates.Add(new PlatformIdentityCandidate("deezer", null, null, "central", false, "deezer-unresolved",
+                    LookupStatus: DeezSpoTag.Services.Download.Fallback.EngineLookupStatus.CompletedEmpty));
+            }
+
+            return Task.FromResult(TrackIdentityResolution.Empty(request) with
+            {
+                QobuzId = qobuzId,
+                QobuzUrl = qobuzUrl,
+                Candidates = candidates
+            });
+        }
+    }
+
+    private sealed class TransientMatrixResolver : ITrackIdentityResolver
+    {
+        public Task<TrackIdentityResolution> ResolveAsync(TrackIdentityResolutionRequest request, CancellationToken cancellationToken)
+            => Task.FromResult(TrackIdentityResolution.Empty(request) with
+            {
+                Candidates =
+                [
+                    new PlatformIdentityCandidate("deezer", null, null, "central", false, "deezer-timeout",
+                        FailureClass: FallbackFailureClassifier.ProviderTimeout,
+                        LookupEvidence:
+                        [
+                            new LookupRouteEvidence("deezer-native", true, false, false,
+                                FallbackFailureClassifier.ProviderTimeout)
+                        ])
+                ]
+            });
+    }
+
+    private static DeezSpoTag.Services.Download.Fallback.EngineFallbackSearchService BuildFallbackSearchService()
+        => new(
+            BuildNeverUsedAppleCatalog(),
+            NullLogger<DeezSpoTag.Services.Download.Fallback.EngineFallbackSearchService>.Instance,
+            deezerFallbackTrackResolver: new AlternateEditionDeezerResolver());
+
+    private static DeezSpoTag.Services.Apple.AppleMusicCatalogService BuildNeverUsedAppleCatalog()
+        => new(
+            new NeverUsedHttpClientFactory(),
+            new DeezSpoTagSettingsService(NullLogger<DeezSpoTagSettingsService>.Instance),
+            NullLogger<DeezSpoTag.Services.Apple.AppleMusicCatalogService>.Instance,
+            new Microsoft.Extensions.Caching.Memory.MemoryCache(new Microsoft.Extensions.Caching.Memory.MemoryCacheOptions()));
+
+    private sealed class NeverUsedHttpClientFactory : IHttpClientFactory
+    {
+        public HttpClient CreateClient(string name)
+            => throw new InvalidOperationException("The apple catalogue must not be contacted by the Deezer-only seed tests.");
+    }
+
+    /// <summary>One alternate-edition candidate for the same recording.</summary>
+    private sealed class AlternateEditionDeezerResolver : IDeezerFallbackTrackResolver
+    {
+        public int CandidateCallCount { get; private set; }
+
+        public Task<DeezSpoTag.Core.Models.Deezer.ApiTrack?> ResolveTrackByMetadataAsync(
+            string title, string artist, string? album, int? durationMs, CancellationToken cancellationToken)
+            => Task.FromResult<DeezSpoTag.Core.Models.Deezer.ApiTrack?>(null);
+
+        public Task<IReadOnlyList<DeezSpoTag.Core.Models.Deezer.ApiTrack>> ResolveTrackCandidatesByMetadataAsync(
+            string title, string artist, string? album, int? durationMs, CancellationToken cancellationToken)
+        {
+            CandidateCallCount++;
+            return Task.FromResult<IReadOnlyList<DeezSpoTag.Core.Models.Deezer.ApiTrack>>(
+            [
+                new DeezSpoTag.Core.Models.Deezer.ApiTrack
+                {
+                    Id = "777000",
+                    Title = title,
+                    Isrc = string.Empty,
+                    Duration = 180,
+                    Artist = new DeezSpoTag.Core.Models.Deezer.ApiArtist { Name = artist },
+                    Album = new DeezSpoTag.Core.Models.Deezer.ApiAlbum { Title = "The Album" }
+                }
+            ]);
+        }
+    }
+
+    private sealed class EmptyDeezerCandidatesResolver : IDeezerFallbackTrackResolver
+    {
+        public Task<DeezSpoTag.Core.Models.Deezer.ApiTrack?> ResolveTrackByMetadataAsync(
+            string title, string artist, string? album, int? durationMs, CancellationToken cancellationToken)
+            => Task.FromResult<DeezSpoTag.Core.Models.Deezer.ApiTrack?>(null);
+
+        public Task<IReadOnlyList<DeezSpoTag.Core.Models.Deezer.ApiTrack>> ResolveTrackCandidatesByMetadataAsync(
+            string title, string artist, string? album, int? durationMs, CancellationToken cancellationToken)
+            => Task.FromResult<IReadOnlyList<DeezSpoTag.Core.Models.Deezer.ApiTrack>>([]);
     }
 
     [Theory]
@@ -1012,6 +1701,12 @@ public sealed class DownloadIntentFallbackParityTest
     {
         public Task<TrackIdentityResolution> ResolveAsync(TrackIdentityResolutionRequest request, CancellationToken cancellationToken)
             => Task.FromCanceled<TrackIdentityResolution>(cancellationToken);
+    }
+
+    private sealed class MatrixlessIdentityResolver : ITrackIdentityResolver
+    {
+        public Task<TrackIdentityResolution> ResolveAsync(TrackIdentityResolutionRequest request, CancellationToken cancellationToken)
+            => Task.FromResult(TrackIdentityResolution.Empty(request));
     }
 
     private sealed class CountingFailingIdentityResolver : ITrackIdentityResolver

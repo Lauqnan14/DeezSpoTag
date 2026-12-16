@@ -109,6 +109,40 @@ public sealed class ManualUnavailableRetryLifecycleTest
     }
 
     [Fact]
+    public async Task SettingsFingerprintMismatch_IsDueImmediatelyAndScheduleStampsCurrentFingerprint()
+    {
+        await using var context = await CreateContextAsync();
+        var dto = await UpsertTrackAsync(context, "lifecycle-fingerprint");
+        var repository = context.LibraryRepository;
+
+        // A legacy record with no fingerprint is due once under any current fingerprint.
+        var legacyDue = await repository.GetDueManualUnavailableTracksAsync(
+            DateTimeOffset.UtcNow, 10, CancellationToken.None, "fp-a");
+        Assert.Contains(legacyDue, track => track.Id == dto.Id);
+
+        Assert.True(await repository.ScheduleManualUnavailableTrackRetryAsync(
+            dto.Id, DateTimeOffset.UtcNow.AddDays(7), "rescheduled", CancellationToken.None, "fp-a"));
+        Assert.DoesNotContain(
+            await repository.GetDueManualUnavailableTracksAsync(DateTimeOffset.UtcNow, 10, CancellationToken.None, "fp-a"),
+            track => track.Id == dto.Id);
+
+        // Changing enabled engines/qualities changes the fingerprint and reopens the
+        // per-file seven-day wait immediately.
+        var changedDue = await repository.GetDueManualUnavailableTracksAsync(
+            DateTimeOffset.UtcNow, 10, CancellationToken.None, "fp-b");
+        Assert.Contains(changedDue, track => track.Id == dto.Id);
+
+        Assert.True(await repository.ScheduleManualUnavailableTrackRetryAsync(
+            dto.Id, DateTimeOffset.UtcNow.AddDays(7), "rescheduled", CancellationToken.None, "fp-b"));
+        var record = await GetRecordAsync(context, dto.QueueUuid);
+        Assert.NotNull(record);
+        Assert.Equal("fp-b", record!.SettingsFingerprint);
+        Assert.DoesNotContain(
+            await repository.GetDueManualUnavailableTracksAsync(DateTimeOffset.UtcNow, 10, CancellationToken.None, "fp-b"),
+            track => track.Id == dto.Id);
+    }
+
+    [Fact]
     public async Task FreshEnqueueForMissingRow_RebindsMonitoringToTheNewQueueRow()
     {
         // The original queue row is gone and a fresh intent was enqueued as a NEW row. Keeping

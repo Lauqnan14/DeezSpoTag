@@ -3663,6 +3663,7 @@ public static partial class EngineAudioPostDownloadHelper
             queueItem.QueueUuid,
             payload.Downloaded,
             payload.Failed,
+            queueItem.ProgressGeneration,
             cancellationToken);
         return payload;
     }
@@ -3962,11 +3963,13 @@ public static partial class EngineAudioPostDownloadHelper
         // No post-download reconciliation/sync request: target sync is recorded by the
         // verified library link and stored server ids, never by a download finishing.
 
+        var completedItem = await context.QueueRepository.GetByUuidAsync(queueUuid, cancellationToken);
         context.Listener.Send(UpdateQueueEvent, new
         {
             uuid = queueUuid,
             status = "completed",
             progress = 100,
+            progressGeneration = completedItem?.ProgressGeneration,
             downloaded = 1,
             failed = 0,
             engine = payload.Engine,
@@ -4005,24 +4008,19 @@ public static partial class EngineAudioPostDownloadHelper
         ILogger logger)
         where TPayload : EngineQueueItemBase
     {
-        var terminalStatus = IsTrackUnavailableFailure(failureMessage)
-            ? UnavailableStatus
-            : FailedStatus;
-        if (payload is { FallbackPlan.Count: > 0 })
-        {
-            terminalStatus = FallbackFailureClassifier.IsPlanUnavailable(
-                payload.FallbackPlan, payload.FallbackHistory, payload.SourceSettingsSnapshot,
-                payload.RetryGeneration)
-                ? UnavailableStatus
-                : FailedStatus;
-        }
-        else if (terminalStatus == UnavailableStatus)
-        {
-            logger.LogWarning("Cannot confirm unavailability without saved engine/quality outcomes for {QueueUuid}.", queueUuid);
-            terminalStatus = FailedStatus;
-        }
-
-        return terminalStatus;
+        _ = queueUuid;
+        _ = failureMessage;
+        _ = logger;
+        // Error prose is not evidence. The classifier judges the saved plan steps that
+        // actually answered for this generation; anything less than conclusive absence on
+        // every enabled step is Failed and retry-eligible.
+        return payload is null
+            ? FailedStatus
+            : FallbackFailureClassifier.ResolveTerminalStatus(
+                payload.FallbackPlan,
+                payload.FallbackHistory,
+                payload.SourceSettingsSnapshot,
+                payload.RetryGeneration);
     }
 
     /// <summary>
@@ -4108,41 +4106,6 @@ public static partial class EngineAudioPostDownloadHelper
             _ => string.Empty
         };
         return string.IsNullOrWhiteSpace(value) ? null : value.Trim();
-    }
-
-    public static bool IsTrackUnavailableFailure(string? message)
-    {
-        if (string.IsNullOrWhiteSpace(message))
-        {
-            return false;
-        }
-
-        var normalized = message.Trim().ToLowerInvariant();
-        if (normalized.Contains("credentials", StringComparison.Ordinal)
-            || normalized.Contains("login required", StringComparison.Ordinal)
-            || normalized.Contains("unauthorized", StringComparison.Ordinal)
-            || normalized.Contains("forbidden", StringComparison.Ordinal)
-            || normalized.Contains("rate limit", StringComparison.Ordinal)
-            || normalized.Contains("too many requests", StringComparison.Ordinal)
-            || normalized.Contains("timed out", StringComparison.Ordinal)
-            || normalized.Contains("timeout", StringComparison.Ordinal)
-            || normalized.Contains("provider", StringComparison.Ordinal)
-                && normalized.Contains(UnavailableStatus, StringComparison.Ordinal))
-        {
-            return false;
-        }
-
-        return normalized.Contains("track not found", StringComparison.Ordinal)
-            || normalized.Contains("track not available", StringComparison.Ordinal)
-            || normalized.Contains("track unavailable", StringComparison.Ordinal)
-            || normalized.Contains("track id unavailable", StringComparison.Ordinal)
-            || normalized.Contains("identity unavailable", StringComparison.Ordinal)
-            || normalized.Contains("download url not available", StringComparison.Ordinal)
-            || normalized.Contains("download url unavailable", StringComparison.Ordinal)
-            || normalized.Contains("not available from enabled", StringComparison.Ordinal)
-            || normalized.Contains("not found for isrc or metadata", StringComparison.Ordinal)
-            || normalized.Contains("could not resolve this track", StringComparison.Ordinal)
-            || normalized.Contains("could not be resolved for this download", StringComparison.Ordinal);
     }
 
     private static PrefetchRequirements BuildPrefetchRequirements(PrefetchRequest request)

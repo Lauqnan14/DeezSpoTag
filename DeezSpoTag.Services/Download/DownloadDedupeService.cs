@@ -149,8 +149,7 @@ public sealed class DownloadDedupeService
         int? requestedLocalQualityRank = null,
         string? requestedAudioVariant = null,
         IReadOnlyList<PlaylistTrackBlockRule>? blockRules = null,
-        string? finalOutputPath = null,
-        int? redownloadCooldownMinutes = null)
+        string? finalOutputPath = null)
     {
         ArgumentNullException.ThrowIfNull(payload);
 
@@ -176,8 +175,7 @@ public sealed class DownloadDedupeService
             RequestedAudioVariant = requestedAudioVariant,
             RequestedLocalQualityRank = requestedLocalQualityRank,
             FinalOutputPath = finalOutputPath,
-            BlockRules = blockRules,
-            RedownloadCooldownMinutes = redownloadCooldownMinutes
+            BlockRules = blockRules
         };
     }
 
@@ -375,8 +373,7 @@ public sealed class DownloadDedupeService
             DurationMs = request.DurationMs,
             DestinationFolderId = request.DestinationFolderId,
             ContentType = request.ContentType,
-            ArtistPrimaryName = request.TrackPrimaryArtist,
-            RedownloadCooldownMinutes = request.RedownloadCooldownMinutes
+            ArtistPrimaryName = request.TrackPrimaryArtist
         };
 
     private static string? ResolvePrimarySource(DownloadDedupeRequest request)
@@ -600,7 +597,6 @@ public sealed class DownloadDedupeRequest : DownloadIdentityLookupRequest
     public int? RequestedLocalQualityRank { get; init; }
     public string? FinalOutputPath { get; init; }
     public IReadOnlyList<PlaylistTrackBlockRule>? BlockRules { get; init; }
-    public int? RedownloadCooldownMinutes { get; init; }
 }
 
 public sealed record DownloadDedupeDecision(

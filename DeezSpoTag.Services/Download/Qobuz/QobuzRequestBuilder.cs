@@ -5,6 +5,8 @@ namespace DeezSpoTag.Services.Download.Qobuz;
 
 public static class QobuzRequestBuilder
 {
+    private const string EngineName = "qobuz";
+
     public static QobuzDownloadRequest BuildRequest(QobuzQueueItem item, DeezSpoTagSettings settings)
     {
         var request = RequestBuilderCommon.CreateCommonRequest<QobuzDownloadRequest>(item, settings);
@@ -12,7 +14,15 @@ public static class QobuzRequestBuilder
             item.Quality,
             settings.QobuzQuality,
             "6");
-        if (string.IsNullOrWhiteSpace(request.TrackUrl) && !string.IsNullOrWhiteSpace(request.QobuzId))
+        // Fallback Search seed: the matrix-mapped identity supplies audio only; the
+        // common fields above keep the requested edition's metadata for tagging.
+        if (item.HasFallbackSeedMappedAudioFor(EngineName))
+        {
+            request.QobuzId = item.FallbackSeedMappedId;
+            request.ServiceUrl = item.FallbackSeedMappedUrl;
+            request.TrackUrl = item.FallbackSeedMappedUrl;
+        }
+        else if (string.IsNullOrWhiteSpace(request.TrackUrl) && !string.IsNullOrWhiteSpace(request.QobuzId))
         {
             request.TrackUrl = $"https://play.qobuz.com/track/{Uri.EscapeDataString(request.QobuzId)}";
         }

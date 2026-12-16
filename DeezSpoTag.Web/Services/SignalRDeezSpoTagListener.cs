@@ -75,11 +75,21 @@ public sealed class SignalRDeezSpoTagListener : IDeezSpoTagListener
                 return;
             }
 
-            await _queueRepository.UpdateProgressAsync(
+            // Only attempt-versioned events may persist progress/counters. An unversioned
+            // (legacy) event carries no proof it belongs to the row's current attempt, so
+            // persisting it could resurrect a previous attempt's percentage after a retry.
+            var progressGeneration = GetLong(payload, "progressGeneration");
+            if (progressGeneration == null)
+            {
+                return;
+            }
+
+            await _queueRepository.UpdateProgressForGenerationAsync(
                 uuid,
                 progress,
                 downloaded,
                 failed,
+                progressGeneration.Value,
                 CancellationToken.None);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
@@ -116,6 +126,26 @@ public sealed class SignalRDeezSpoTagListener : IDeezSpoTagListener
         }
 
         if (value.ValueKind == JsonValueKind.String && double.TryParse(value.GetString(), out var textNumber))
+        {
+            return textNumber;
+        }
+
+        return null;
+    }
+
+    private static long? GetLong(JsonElement element, string property)
+    {
+        if (!element.TryGetProperty(property, out var value))
+        {
+            return null;
+        }
+
+        if (value.ValueKind == JsonValueKind.Number && value.TryGetInt64(out var number))
+        {
+            return number;
+        }
+
+        if (value.ValueKind == JsonValueKind.String && long.TryParse(value.GetString(), out var textNumber))
         {
             return textNumber;
         }

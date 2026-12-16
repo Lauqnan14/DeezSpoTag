@@ -52,6 +52,13 @@ public abstract class DeezSpoTagDownloadObject
     [JsonPropertyName("progressNext")]
     public double ProgressNext { get; set; }
 
+    /// <summary>
+    /// Attempt identity stamped on progress events when the creating processor knows it.
+    /// Null (the legacy default) means the event is unversioned: queue consumers ignore its
+    /// progress for versioned rows instead of letting it override the current attempt.
+    /// </summary>
+    public long? ProgressGeneration { get; set; }
+
     [JsonPropertyName("errors")]
     public List<object> Errors { get; set; } = new();
 
@@ -78,7 +85,8 @@ public abstract class DeezSpoTagDownloadObject
         {
             uuid = UUID,
             title = Title,
-            progress = Progress
+            progress = Progress,
+            progressGeneration = ProgressGeneration
         });
     }
 

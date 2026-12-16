@@ -159,6 +159,8 @@ internal static class DownloadLifecycleCheckpoint
         }
 
         await context.Repository.UpdatePayloadAsync(context.QueueUuid, JsonSerializer.Serialize(context.Payload), cancellationToken);
+        // A finalization failure with budget remaining returns straight to the queued state;
+        // refusal (budget spent) marks the final failure instead.
         var scheduled = await context.RetryScheduler.ScheduleRetryAsync(context.QueueUuid, context.Engine, context.Failure.UserMessage, cancellationToken);
         if (!scheduled)
         {
@@ -168,10 +170,13 @@ internal static class DownloadLifecycleCheckpoint
                 context.Failure.UserMessage,
                 cancellationToken: cancellationToken);
         }
+        var current = await context.Repository.GetByUuidAsync(context.QueueUuid, cancellationToken);
         context.Listener.Send("updateQueue", new
         {
             uuid = context.QueueUuid,
-            status = scheduled ? "retry_waiting" : "failed",
+            status = scheduled ? "queued" : "failed",
+            progress = scheduled ? (double?)0 : null,
+            progressGeneration = current?.ProgressGeneration,
             error = context.Failure.UserMessage,
             audioAcquired = context.Payload.AudioAcquired,
             finalizationStage = context.Failure.Stage,

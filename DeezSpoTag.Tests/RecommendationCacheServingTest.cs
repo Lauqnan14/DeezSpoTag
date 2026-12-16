@@ -373,8 +373,12 @@ public sealed class RecommendationCacheServingTest : IAsyncLifetime
         Assert.Equal(payload, (await Repository.GetPlaylistTrackCandidateCacheAsync(DailyPoolSource, id))!.CandidatesJson);
         // An explicit manual rejection is the deliberate exception: it rewrites the frozen selection.
         var rejected = (await service.RejectRecommendationTrackAsync(new(Folder.LibraryId!.Value, Folder.Id, id, "1", null, "Song 1", "Artist 1")))!;
-        Assert.Empty(rejected.Tracks); // No reserves and no seeds: the shortfall stays honest.
+        Assert.Equal(59, rejected.Tracks.Count); // No reserves: the surviving published tracks stay visible.
+        Assert.DoesNotContain(rejected.Tracks, track => track.Id == "1");
         Assert.Equal("refilling", rejected.Status);
+        var deferred = (await Repository.GetRecommendationGenerationStateAsync(key.LibraryId, key.FolderId, id, key.TargetDay))!;
+        Assert.Equal("pending", deferred.Status);
+        Assert.Equal("manual-replacement", deferred.ReasonCode);
         var stored = (await Repository.GetPlaylistTrackCandidateCacheAsync(DailyPoolSource, id))!;
         Assert.NotEqual(payload, stored.CandidatesJson);
         using var document = System.Text.Json.JsonDocument.Parse(stored.CandidatesJson);
@@ -382,8 +386,18 @@ public sealed class RecommendationCacheServingTest : IAsyncLifetime
         Assert.DoesNotContain(document.RootElement.GetProperty("Tracks").EnumerateArray(),
             track => track.GetProperty("Id").GetString() == "1");
         var after = (await service.GetRecommendationsAsync(Folder.LibraryId.Value, id))!;
-        Assert.Empty(after.Tracks);
+        Assert.Equal(59, after.Tracks.Count);
+        Assert.DoesNotContain(after.Tracks, track => track.Id == "1");
         Assert.Equal(1, after.Diagnostics!.MissingSourceCounts["shazam"]);
+        // The background processor owns the provider refill. With no local seeds it fails the
+        // deferred request without blanking the surviving published songs.
+        Assert.Equal(1, await service.ProcessDueManualDailyReplacementsAsync(CancellationToken.None));
+        var failed = (await Repository.GetRecommendationGenerationStateAsync(key.LibraryId, key.FolderId, id, key.TargetDay))!;
+        Assert.Equal("failed", failed.Status);
+        Assert.Equal("no_seed_tracks", failed.ReasonCode);
+        var afterFailure = (await service.GetRecommendationsAsync(Folder.LibraryId.Value, id))!;
+        Assert.Equal(59, afterFailure.Tracks.Count);
+        Assert.DoesNotContain(afterFailure.Tracks, track => track.Id == "1");
     }
 
     [Fact]
@@ -639,6 +653,7 @@ public sealed class RecommendationCacheServingTest : IAsyncLifetime
             Assert.Equal(60, document.RootElement.GetProperty("Tracks").GetArrayLength());
         }
         Assert.True(httpState.MixRequests > 0, "Advance preparation must run the real provider path.");
+        Assert.Null(await Repository.GetPlaylistTrackCandidateCacheAsync("recommendations-exposure-history", id));
         // Preparation must not publish tomorrow: the public alias still serves today and the
         // tomorrow row, if present, is still a private draft.
         Assert.Equal($"v1:{day:yyyyMMdd}", (await Repository.GetPlaylistTrackCandidateCacheAsync(DailyPoolSource, id))!.SnapshotId);
@@ -673,6 +688,7 @@ public sealed class RecommendationCacheServingTest : IAsyncLifetime
         }
         Assert.True(httpState.MixRequests > requestsAfterFirstPass,
             "Repreparation must regenerate with the latest configuration instead of restaging stale progress.");
+        Assert.Null(await Repository.GetPlaylistTrackCandidateCacheAsync("recommendations-exposure-history", id));
         // 3) Midnight: activation publishes the staged selection without any provider access.
         var requestsBeforeActivation = httpState.MixRequests;
         var nightService = BuildService(new FrozenClock(new DateTimeOffset(2026, 10, 10, 0, 30, 0, TimeSpan.Zero)));
@@ -683,6 +699,16 @@ public sealed class RecommendationCacheServingTest : IAsyncLifetime
         Assert.Equal("ready", published.Status);
         Assert.Equal(30, published.Tracks.Count);
         Assert.Equal(30, published.Tracks.Count(track => track.RecommendationOrigin == "deezer"));
+        var exposure = (await Repository.GetPlaylistTrackCandidateCacheAsync("recommendations-exposure-history", id))!;
+        using var exposureDocument = JsonDocument.Parse(exposure.CandidatesJson);
+        var entries = exposureDocument.RootElement.GetProperty("Entries").EnumerateArray().ToArray();
+        Assert.Equal(30, entries.Length);
+        Assert.All(entries, entry =>
+        {
+            Assert.Equal(tomorrow.ToString("yyyy-MM-dd"), entry.GetProperty("Day").GetString());
+            Assert.False(string.IsNullOrWhiteSpace(entry.GetProperty("AlbumKey").GetString()));
+            Assert.False(string.IsNullOrWhiteSpace(entry.GetProperty("ArtistKey").GetString()));
+        });
     }
 
     private sealed class DailyAmbiguityResolver : ILocalTrackAmbiguityResolver
@@ -716,7 +742,7 @@ public sealed class RecommendationCacheServingTest : IAsyncLifetime
             }
             return new(System.Net.HttpStatusCode.OK){Content=new System.Net.Http.StringContent(JsonSerializer.Serialize(new {results=new {data=rows},error=new {}}),System.Text.Encoding.UTF8,"application/json")};
         }
-        private static object DailyRow(int id)=>new {SNG_ID=id,SNG_TITLE="New song "+id,DURATION=180,ART_ID=id,ART_NAME="New artist "+id,ALB_ID=id.ToString(),ALB_TITLE="New album "+id,ISRC="US000"+id.ToString("D7")};
+        private static object DailyRow(int id)=>new {SNG_ID=id,SNG_TITLE="New song "+id,DURATION=180,ART_ID=id,ART_NAME="New artist "+id,ALB_ID=id.ToString(),ALB_TITLE="New album "+id,ISRC="US000"+id.ToString("D7"),FILESIZE_MP3_128=1024,MEDIA_VERSION=1};
     }
 
     [Theory]
@@ -885,7 +911,7 @@ public sealed class RecommendationCacheServingTest : IAsyncLifetime
     [InlineData(12, "refilling")]
     [InlineData(20, "refilling")]
     [InlineData(23, "refilling")]
-    public async Task DailyShortfallStaysPrivateAndPreservesSavedAiPolicy(int hour, string expectedStatus)
+    public async Task PublishedDailyShortfallKeepsSurvivingSongsVisibleAndPreservesSavedAiPolicy(int hour, string expectedStatus)
     {
         var clock = new ArtworkClock(hour);
         var day = DateOnly.FromDateTime(clock.GetLocalNow().DateTime);
@@ -902,10 +928,14 @@ public sealed class RecommendationCacheServingTest : IAsyncLifetime
                 Allocations = quotas, AiFilterMode = DailyRecommendationAiFilterMode.Strict, Diagnostics = diagnostics })));
         var result = (await Service(clock).RejectRecommendationTrackAsync(new(key.LibraryId, Folder.Id, id, "1", null, "Track 1", "Artist 1")))!;
         Assert.Equal(expectedStatus, result.Status);
-        Assert.Empty(result.Tracks);
+        Assert.Equal(19, result.Tracks.Count);
+        Assert.DoesNotContain(result.Tracks, track => track.Id == "1");
         Assert.Equal(1, result.Diagnostics!.MissingSourceCounts["deezer"]);
-        Assert.Equal(0, result.Diagnostics.DestinationCount);
+        Assert.Equal(19, result.Diagnostics.DestinationCount);
         Assert.Equal(DailyRecommendationAiFilterMode.Strict, result.DailyAiFilterMode);
+        var deferred = (await Repository.GetRecommendationGenerationStateAsync(key.LibraryId, key.FolderId, id, day))!;
+        Assert.Equal("pending", deferred.Status);
+        Assert.Equal("manual-replacement", deferred.ReasonCode);
     }
 
     [Fact]

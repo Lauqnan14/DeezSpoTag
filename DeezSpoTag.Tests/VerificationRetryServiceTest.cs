@@ -745,24 +745,26 @@ public sealed class VerificationRetryServiceTest : IDisposable
     }
 
     [Fact]
-    public async Task OnSessionVerified_ReleasesWaitingRowOnceAndConsumesEpoch()
+    public async Task OnSessionVerified_ReleasesFailedRowOnceAndConsumesEpoch()
     {
-        using var scope = new TestConfigRootScope(Path.Join(_tempRoot, "waiting-release"));
+        using var scope = new TestConfigRootScope(Path.Join(_tempRoot, "failed-release"));
         var settings = new DeezSpoTagSettingsService(NullLogger<DeezSpoTagSettingsService>.Instance);
         var current = settings.LoadSettings();
         current.VerificationRetryInitialSweepCompleted = true;
         settings.SaveSettings(current);
         var repository = CreateRepository("verify.db");
-        await SeedVerificationRowAsync(repository, "waiting-release", VerificationPayload("qobuz", 1),
-            due: DateTimeOffset.UtcNow.AddHours(1));
+        await SeedVerificationRowAsync(repository, "failed-release", VerificationPayload("qobuz", 1),
+            status: "failed", due: DateTimeOffset.UtcNow.AddHours(1));
         var store = new PublicApiSessionVerificationStore(settings);
         var service = new VerificationRetryService(repository, store, settings,
             new NullActivityLogWriter(), NullLogger<VerificationRetryService>.Instance);
 
         Assert.Equal(1, await service.OnSessionVerifiedAsync("qobuz", GuardedRelease(repository, 3)));
-        var released = await ReadRetryStateAsync("waiting-release", "verify.db");
+        var released = await ReadRetryStateAsync("failed-release", "verify.db");
         Assert.Equal("queued", released.Status);
-        Assert.Equal(3L, released.Count); // the reserved attempt is reused, not reset
+        // A verified release is a fresh first-time entry: the pass budget restarts and the
+        // eligibility gate is cleared.
+        Assert.Equal(0L, released.Count);
         Assert.False(string.IsNullOrWhiteSpace(released.Epoch));
         Assert.Null(released.Due);
 
@@ -772,7 +774,7 @@ public sealed class VerificationRetryServiceTest : IDisposable
         var restarted = new VerificationRetryService(repository, store, settings,
             new NullActivityLogWriter(), NullLogger<VerificationRetryService>.Instance);
         Assert.Equal(0, await restarted.RecoverPendingAsync(GuardedRelease(repository, 3)));
-        Assert.Equal("queued", (await ReadRetryStateAsync("waiting-release", "verify.db")).Status);
+        Assert.Equal("queued", (await ReadRetryStateAsync("failed-release", "verify.db")).Status);
     }
 
     [Fact]
@@ -796,9 +798,9 @@ public sealed class VerificationRetryServiceTest : IDisposable
     }
 
     [Fact]
-    public async Task FutureDueWaitingRow_IsAdvancedOnlyByQualifyingVerification()
+    public async Task FutureDueQueuedRow_IsAdvancedByTheWorkerNotTheSweep()
     {
-        using var scope = new TestConfigRootScope(Path.Join(_tempRoot, "waiting-future"));
+        using var scope = new TestConfigRootScope(Path.Join(_tempRoot, "queued-future"));
         var settings = new DeezSpoTagSettingsService(NullLogger<DeezSpoTagSettingsService>.Instance);
         var current = settings.LoadSettings();
         current.VerificationRetryInitialSweepCompleted = true;
@@ -806,21 +808,25 @@ public sealed class VerificationRetryServiceTest : IDisposable
         settings.SaveSettings(current);
         var repository = CreateRepository("verify.db");
         await SeedVerificationRowAsync(repository, "future-wait", VerificationPayload("qobuz", 1),
-            due: DateTimeOffset.UtcNow.AddHours(1));
+            status: "queued", due: DateTimeOffset.UtcNow.AddHours(1));
         var retry = new DownloadRetryScheduler(repository, settings, new NullActivityLogWriter(),
             new DeezSpoTagListener(), NullLogger<DownloadRetryScheduler>.Instance, new DownloadCancellationRegistry());
 
+        // A cooldown-gated row stays queued with its due time; neither the compatibility
+        // sweep nor a verification releases it — only the worker's due wake does.
         Assert.False(await retry.RunRetrySweepAsync());
-        Assert.Equal("retry_waiting", (await repository.GetByUuidAsync("future-wait"))!.Status);
+        var row = (await repository.GetByUuidAsync("future-wait"))!;
+        Assert.Equal("queued", row.Status);
+        Assert.NotNull(row.RetryNextAtUtc);
 
         var service = new VerificationRetryService(repository, new PublicApiSessionVerificationStore(settings), settings,
             new NullActivityLogWriter(), NullLogger<VerificationRetryService>.Instance);
-        Assert.Equal(1, await service.OnSessionVerifiedAsync("qobuz", GuardedRelease(repository, 3)));
+        Assert.Equal(0, await service.OnSessionVerifiedAsync("qobuz", GuardedRelease(repository, 3)));
         Assert.Equal("queued", (await repository.GetByUuidAsync("future-wait"))!.Status);
     }
 
     [Fact]
-    public async Task ExhaustedFailedRow_VerificationKeepsHistoricalCountAndGrantsOneAttempt()
+    public async Task ExhaustedFailedRow_VerificationGrantsAFreshFirstTimeEntry()
     {
         using var scope = new TestConfigRootScope(Path.Join(_tempRoot, "exhausted-verification"));
         var settings = new DeezSpoTagSettingsService(NullLogger<DeezSpoTagSettingsService>.Instance);
@@ -837,9 +843,15 @@ public sealed class VerificationRetryServiceTest : IDisposable
         Assert.Equal(1, await service.OnSessionVerifiedAsync("qobuz", GuardedRelease(repository, 3)));
         var released = await ReadRetryStateAsync("exhausted", "verify.db");
         Assert.Equal("queued", released.Status);
-        Assert.Equal(1768L, released.Count);
-        // That authorized execution cannot manufacture a fresh ordinary allowance on failure.
-        Assert.False(await repository.ScheduleRetryAsync("exhausted", "qobuz", "failed again", 3));
+        // The verified release is a fresh first-time entry: the historical counter is not
+        // carried, and the fresh budget is a real budget — a later real failure requeues once more.
+        Assert.Equal(0L, released.Count);
+        Assert.True(await repository.UpdateStatusAsync(
+            "exhausted", "failed", "failed again", cancellationToken: CancellationToken.None));
+        Assert.True(await repository.ScheduleRetryAsync("exhausted", "qobuz", "failed again", 3));
+        Assert.Equal(1L, (await ReadRetryStateAsync("exhausted", "verify.db")).Count);
+
+        await repository.UpdateStatusAsync("exhausted", "completed", cancellationToken: CancellationToken.None);
 
         await SeedVerificationRowAsync(repository, "zero-cap", VerificationPayload("qobuz", 1),
             status: "failed", count: 0);
@@ -889,6 +901,126 @@ public sealed class VerificationRetryServiceTest : IDisposable
         Assert.Equal("queued", (await repository.GetByUuidAsync("legacy-failed"))!.Status);
         Assert.Equal("retry_waiting", (await repository.GetByUuidAsync("unproven-waiting"))!.Status);
         Assert.Null((await ReadRetryStateAsync("unproven-waiting", "verify.db")).Epoch);
+    }
+
+    [Fact]
+    public async Task FailedRowRelease_RequiresVerifiedProviderRelevantToTheSavedRoute()
+    {
+        using var scope = new TestConfigRootScope(Path.Join(_tempRoot, "failed-route-relevance"));
+        var settings = new DeezSpoTagSettingsService(NullLogger<DeezSpoTagSettingsService>.Instance);
+        var current = settings.LoadSettings();
+        current.VerificationRetryInitialSweepCompleted = true;
+        settings.SaveSettings(current);
+
+        var repository = CreateRepository();
+        await repository.EnqueueAsync(
+            CreateItem("failed-route") with
+            {
+                Status = "failed",
+                PublicApiUnverifiedWhenQueued = true,
+                PayloadJson = VerificationPayload("qobuz", 1)
+            },
+            CancellationToken.None);
+
+        var service = new VerificationRetryService(repository, new PublicApiSessionVerificationStore(settings), settings,
+            new NullActivityLogWriter(), NullLogger<VerificationRetryService>.Instance);
+        var released = new List<string>();
+
+        // A provider that the saved route never mentions must not release the row.
+        Assert.Equal(0, await service.OnSessionVerifiedAsync("amazon", (uuid, verifiedAt, providers, token) =>
+        {
+            released.Add(uuid);
+            return Task.FromResult(true);
+        }));
+        Assert.Empty(released);
+        Assert.Equal("failed", (await repository.GetByUuidAsync("failed-route"))!.Status);
+
+        // The verified provider named in the saved route releases it as a fresh first-time
+        // queue entry: queued with a restarted pass budget.
+        Assert.Equal(1, await service.OnSessionVerifiedAsync("qobuz", async (uuid, verifiedAt, providers, token) =>
+        {
+            released.Add(uuid);
+            return await GuardedRelease(repository, 3)(uuid, verifiedAt, providers, token);
+        }));
+        Assert.Equal(new[] { "failed-route" }, released.ToArray());
+        var requeued = (await repository.GetByUuidAsync("failed-route"))!;
+        Assert.Equal("queued", requeued.Status);
+        Assert.Equal(0, requeued.RetryAttemptCount);
+    }
+
+    [Fact]
+    public async Task VerificationRelease_ReentersFreshWhileKeepingItsQueuedPosition()
+    {
+        using var scope = new TestConfigRootScope(Path.Join(_tempRoot, "verification-fresh-entry"));
+        var settings = new DeezSpoTagSettingsService(NullLogger<DeezSpoTagSettingsService>.Instance);
+        var current = settings.LoadSettings();
+        current.VerificationRetryInitialSweepCompleted = true;
+        current.MaxRetries = 3;
+        settings.SaveSettings(current);
+        var repository = CreateRepository("verify-fresh-entry.db");
+        await SeedVerificationRowAsync(repository, "verified-failed", VerificationPayload("qobuz", 1),
+            status: "failed", due: DateTimeOffset.UtcNow.AddHours(1), dbName: "verify-fresh-entry.db");
+        await repository.EnqueueAsync(
+            CreateItem("untried-queued") with { Engine = "deezer", Status = "queued" },
+            CancellationToken.None);
+
+        var service = new VerificationRetryService(repository, new PublicApiSessionVerificationStore(settings), settings,
+            new NullActivityLogWriter(), NullLogger<VerificationRetryService>.Instance);
+
+        // No drain gate: the release happens immediately. The row re-enters with a fresh
+        // pass budget and KEEPS its queued position — a release never moves a file.
+        Assert.Equal(1, await service.OnSessionVerifiedAsync("qobuz", GuardedRelease(repository, 3)));
+        var released = (await repository.GetByUuidAsync("verified-failed"))!;
+        Assert.Equal("queued", released.Status);
+        Assert.Equal(0, released.RetryAttemptCount);
+        var untried = (await repository.GetByUuidAsync("untried-queued"))!;
+        Assert.Equal("queued", untried.Status);
+        Assert.True(released.QueueOrder < untried.QueueOrder);
+        var next = (await repository.DequeueNextAnyAsync(newestFirst: false))!;
+        Assert.Equal("verified-failed", next.QueueUuid);
+    }
+
+    [Fact]
+    public async Task AppRelease_RequeuesFailedRowAsFreshFirstTimeEntry()
+    {
+        using var scope = new TestConfigRootScope(Path.Join(_tempRoot, "app-route-relevance"));
+        var settings = new DeezSpoTagSettingsService(NullLogger<DeezSpoTagSettingsService>.Instance);
+        var repository = CreateRepository();
+        await repository.EnqueueAsync(
+            CreateItem("app-release") with
+            {
+                Status = "failed",
+                PublicApiUnverifiedWhenQueued = true,
+                PayloadJson = VerificationPayload("qobuz", 1)
+            },
+            CancellationToken.None);
+
+        var listener = new DeezSpoTagListener();
+        var registry = new DownloadCancellationRegistry();
+        var retryScheduler = new DownloadRetryScheduler(repository, settings, new NullActivityLogWriter(), listener,
+            NullLogger<DownloadRetryScheduler>.Instance, registry);
+        using var services = new ServiceCollection().BuildServiceProvider();
+        var app = new DeezSpoTagApp(
+            NullLogger<DeezSpoTagApp>.Instance,
+            new DeezSpoTagApp.Dependencies(settings, listener, retryScheduler, repository, registry, new ClosedExecutionGate()),
+            services);
+
+        // The app-side acceptance requeues the failed row as a fresh first-time entry; the
+        // provider-relevance decision is owned by VerificationRetryService (see
+        // FailedRowRelease_RequiresVerifiedProviderRelevantToTheSavedRoute).
+        Assert.True(await app.RetryDownloadAsync(
+            "app-release", DateTimeOffset.UtcNow, new[] { "qobuz" }, verificationRecovery: true));
+        var released = (await repository.GetByUuidAsync("app-release"))!;
+        Assert.Equal("queued", released.Status);
+        Assert.Equal(0, released.RetryAttemptCount);
+        Assert.Equal(0, released.MatrixLookupFailureCount);
+    }
+
+    private sealed class ClosedExecutionGate : IDownloadQueueExecutionGate
+    {
+        public Task<DownloadQueueExecutionDecision> EvaluateDownloadExecutionAsync(
+            CancellationToken cancellationToken = default)
+            => Task.FromResult(new DownloadQueueExecutionDecision(false, "closed", "test harness"));
     }
 
     private static DownloadQueueItem CreateItem(string queueUuid)

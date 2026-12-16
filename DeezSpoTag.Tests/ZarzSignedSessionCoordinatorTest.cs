@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Net;
+using System.Net.Http;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
@@ -86,6 +87,72 @@ public sealed class ZarzSignedSessionCoordinatorTest : IDisposable
         // Canonical SESSION_INVALID clears the credentials; the stale callback may not restore them.
         Assert.Equal(string.Empty, persisted.SessionId);
         Assert.Equal(string.Empty, persisted.SessionSecret);
+    }
+
+    [Theory]
+    [MemberData(nameof(Providers))]
+    public async Task RequestAuthenticationInvalid_BlocksSessionSoStatusStopsClaimingVerified(string provider)
+    {
+        // Regression: REQUEST_AUTH_INVALID used to return with the session untouched, so
+        // GetStatusAsync/PeekUsable kept reporting a verified, usable session while the
+        // gateway rejected every signed request. The generation must block instead.
+        Seed(provider, UsableSession(_clock.UtcNow.AddHours(2)));
+        var coordinator = NewCoordinator();
+        await coordinator.RegisterScopeAsync(Options(provider), CancellationToken.None);
+        var requestSession = ReadSession(provider)!;
+        Assert.True(requestSession.IsUsableAt(_clock.UtcNow));
+
+        var disposition = await coordinator.ProcessResponseAsync(
+            provider, requestSession, HttpStatusCode.Forbidden,
+            """{"origin":"gateway","code":"REQUEST_AUTH_INVALID","action":""}""",
+            CancellationToken.None);
+
+        Assert.Equal(ZarzResponseDisposition.RequestAuthenticationInvalid, disposition);
+        var persisted = ReadSession(provider)!;
+        Assert.True(persisted.IsBlocked);
+        Assert.False(persisted.IsUsableAt(_clock.UtcNow));
+        Assert.False(await coordinator.PeekUsableSessionAsync(provider, CancellationToken.None));
+        var status = await coordinator.GetStatusAsync(provider, CancellationToken.None);
+        Assert.False(status.Authenticated);
+        Assert.Equal("verification_required", status.Status);
+    }
+
+    [Theory]
+    [MemberData(nameof(Providers))]
+    public async Task RefreshResponseWithoutExpiry_IsRejectedInsteadOfKeepingStaleExpiry(string provider)
+    {
+        // A refresh that returns credentials without a parseable expiry must fail rather
+        // than be saved as a renewal carrying the old near-term expiry (which would stay
+        // refresh-due forever and then lapse mid-batch anyway).
+        Seed(provider, UsableSession(_clock.UtcNow.AddHours(2)));
+        var coordinator = NewCoordinator();
+        await coordinator.RegisterScopeAsync(Options(provider), CancellationToken.None);
+        var handler = new FixedJsonHandler("""{"session_id":"session-refreshed","session_secret":"secret-refreshed"}""");
+        var client = new ZarzSessionClient(
+            Options(provider),
+            () => new HttpClient(handler, disposeHandler: false),
+            coordinator);
+        var current = ReadSession(provider)!;
+
+        var ex = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            client.RefreshSessionAsync(current.Copy(), CancellationToken.None));
+
+        Assert.Contains("did not return an expiry", ex.Message, StringComparison.Ordinal);
+        Assert.Equal(1, handler.Calls);
+    }
+
+    private sealed class FixedJsonHandler(string body) : HttpMessageHandler
+    {
+        public int Calls { get; private set; }
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            Calls++;
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(body, System.Text.Encoding.UTF8, "application/json")
+            });
+        }
     }
 
     [Theory]

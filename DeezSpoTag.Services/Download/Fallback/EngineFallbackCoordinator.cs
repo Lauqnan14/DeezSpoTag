@@ -311,6 +311,7 @@ public sealed class EngineFallbackCoordinator
         object payloadForSerialization,
         CancellationToken cancellationToken)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         var settings = ResolveEffectiveSettings(request);
         var planSteps = BuildPlanSteps(request, payloadForSerialization);
         if (planSteps.Count == 0)
@@ -319,12 +320,21 @@ public sealed class EngineFallbackCoordinator
             return false;
         }
 
-        var resolvedIsrc = await ResolveIsrcForFallbackAsync(request, cancellationToken);
-        if (!string.IsNullOrWhiteSpace(resolvedIsrc))
+        // A mapped seed dispatch that just failed advances to the next untried mapped
+        // candidate from the same seed. The original walk already concluded before that
+        // seed was accepted, so it is not replayed and no new seed is searched.
+        if (payloadForSerialization is EngineQueueItemBase seedPayload)
         {
-            TrySetIsrc(payloadForSerialization, resolvedIsrc);
+            var mappedOutcome = await TryAdvanceToNextFallbackSeedMappedCandidateAsync(
+                request, mutators, seedPayload, planSteps, settings, cancellationToken);
+            if (mappedOutcome.HasValue)
+            {
+                return mappedOutcome.Value;
+            }
         }
 
+        var resolvedIsrc = request.Isrc;
+        var needsIsrcEnrichment = string.IsNullOrWhiteSpace(resolvedIsrc);
         var nextIndex = ResolveNextPlanIndex(planSteps, request);
         var userCountry = settings.DeezerCountry;
 
@@ -385,6 +395,61 @@ public sealed class EngineFallbackCoordinator
                 continue;
             }
 
+            // Matrix engines are ID-only here: the matrix already decided which
+            // platforms have this recording. A step without an approved ID (or an
+            // identity-bearing same-engine URL) is skipped with its recorded matrix
+            // outcome and never triggers a catalog lookup; later enabled steps with
+            // IDs still advance in saved order at their own quality.
+            if (IsMatrixCatalogEngine(step.Source)
+                && payloadForSerialization is EngineQueueItemBase queuePayload)
+            {
+                var stepRequest = BuildSearchRequest(stepContext.ResolutionRequest with
+                {
+                    Engine = step.Source,
+                    Quality = step.Quality ?? stepContext.ResolutionRequest.Quality
+                });
+                if (!EngineFallbackSearchService.HasSavedIdentity(stepRequest)
+                    && !HasDirectUrlIdentity(step.Source, stepRequest.SourceUrl))
+                {
+                    var outcome = queuePayload.MatrixOutcomes.FirstOrDefault(recorded =>
+                        string.Equals(recorded.Platform, step.Source, StringComparison.OrdinalIgnoreCase));
+                    var detail = outcome?.Status switch
+                    {
+                        MatrixPlatformOutcome.CompletedEmpty =>
+                            "matrix lookup completed without this recording.",
+                        MatrixPlatformOutcome.CompletedQualityUnavailable =>
+                            "matrix established this recording without the requested quality.",
+                        MatrixPlatformOutcome.Failed when !string.IsNullOrWhiteSpace(outcome!.Detail) =>
+                            outcome.Detail!,
+                        _ => "no matrix ID; skipping without a catalog search."
+                    };
+                    AddFallbackAttempt(
+                        stepContext.PayloadForSerialization,
+                        step,
+                        SkippedStatus,
+                        QueuePreResolutionPayload.MatrixOutcomeErrorClass(outcome),
+                        detail,
+                        outcome?.LookupEvidence);
+                    continue;
+                }
+            }
+
+            if (needsIsrcEnrichment && !EngineFallbackSearchService.HasSavedIdentity(
+                    BuildSearchRequest(stepContext.ResolutionRequest with { Engine = step.Source })))
+            {
+                needsIsrcEnrichment = false;
+                resolvedIsrc = await ResolveIsrcForFallbackAsync(request, cancellationToken);
+                if (!string.IsNullOrWhiteSpace(resolvedIsrc))
+                {
+                    TrySetIsrc(payloadForSerialization, resolvedIsrc);
+                    stepContext = stepContext with
+                    {
+                        ResolutionRequest = stepContext.ResolutionRequest with { Isrc = resolvedIsrc },
+                        ResolvedIsrc = resolvedIsrc
+                    };
+                }
+            }
+
             var advanced = await TryAdvanceToStepAsync(
                 request,
                 step,
@@ -398,11 +463,279 @@ public sealed class EngineFallbackCoordinator
             }
         }
 
+        // The saved-plan walk is exhausted. Fallback Search may now find one alternate
+        // seed for the shared matrix; it never chooses a download itself.
+        if (await TryDiscoverFallbackSeedAsync(
+                request, stepContext, planSteps, settings, cancellationToken))
+        {
+            return true;
+        }
+
         await PersistFallbackExhaustionAsync(
             request,
             payloadForSerialization,
             cancellationToken);
         return false;
+    }
+
+    /// <summary>
+    /// Fallback Search seed discovery, reached only after the saved-plan walk is
+    /// exhausted. The live switch must be on, the original walk must conclusively prove
+    /// the requested edition unavailable (any unanswered/transient outcome waits for the
+    /// existing retry path), and no seed may already have been consumed this generation.
+    /// A verified alternate edition is persisted as seed metadata and the item is
+    /// requeued pending; the shared identity matrix then resolves downloadable IDs from
+    /// that seed in its own pass. This method never chooses a download engine, never
+    /// writes the seed into SourceUrl, and never records seed outcomes as verdicts
+    /// about the requested edition.
+    /// </summary>
+    private async Task<bool> TryDiscoverFallbackSeedAsync(
+        FallbackAdvanceRequest request,
+        FallbackStepExecutionContext stepContext,
+        List<(string Source, string? Quality, string StepId)> planSteps,
+        DeezSpoTag.Core.Models.Settings.DeezSpoTagSettings effectiveSettings,
+        CancellationToken cancellationToken)
+    {
+        if (stepContext.PayloadForSerialization is not EngineQueueItemBase payload
+            || !_settingsService.LoadSettings().FallbackSearch
+            || payload.HasFallbackSeedForCurrentGeneration()
+            || !IsConfirmedUnavailable(planSteps, payload)
+            || !planSteps.Any(step =>
+                IsMatrixCatalogEngine(step.Source)
+                && DownloadSourceOrder.IsSourceQualityEnabled(effectiveSettings, step.Source, step.Quality)))
+        {
+            return false;
+        }
+
+        var baseRequest = stepContext.ResolutionRequest;
+        FallbackSeed? seed;
+        try
+        {
+            seed = await _fallbackSearchService.FindAlternateEditionSeedAsync(
+                new FallbackSeedSearchRequest(
+                    Title: baseRequest.Title,
+                    Artist: baseRequest.Artist,
+                    Album: baseRequest.Album,
+                    Isrc: baseRequest.Isrc,
+                    DurationMs: baseRequest.DurationMs,
+                    DeezerId: payload.DeezerId,
+                    AppleId: payload.AppleId,
+                    SpotifyId: payload.SpotifyId,
+                    Storefront: baseRequest.Storefront,
+                    Language: baseRequest.Language,
+                    MediaUserToken: baseRequest.MediaUserToken,
+                    ExcludedDeezerIds: ExcludedSeedIdsFor(payload, "deezer"),
+                    ExcludedAppleIds: ExcludedSeedIdsFor(payload, "apple"),
+                    ExcludedSpotifyIds: ExcludedSeedIdsFor(payload, "spotify")),
+                cancellationToken);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            _activityLog.Warn($"Fallback seed search timed out for {request.QueueUuid}; continuing to exhaustion.");
+            return false;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException
+                                   && DeezSpoTag.Services.Download.Fallback.FallbackFailureClassifier.IsRecoverableProviderFailure(ex))
+        {
+            _activityLog.Warn($"Fallback seed search failed for {request.QueueUuid}: {DeezSpoTag.Core.Security.LogSanitizer.OneLine(ex.Message)}; continuing to exhaustion.");
+            return false;
+        }
+
+        if (seed is null || string.IsNullOrWhiteSpace(seed.Id) || string.IsNullOrWhiteSpace(seed.Url))
+        {
+            return false;
+        }
+
+        var previousSeed = (
+            payload.FallbackSeedCatalog,
+            payload.FallbackSeedId,
+            payload.FallbackSeedUrl,
+            payload.FallbackSeedTitle,
+            payload.FallbackSeedArtist,
+            payload.FallbackSeedAlbum,
+            payload.FallbackSeedIsrc,
+            payload.FallbackSeedDurationMs,
+            payload.FallbackSeedGeneration,
+            payload.FallbackSeedMappedCandidates,
+            payload.FallbackSeedAttemptedStepIds,
+            payload.FallbackSeedTriedKeys.Count);
+        payload.AcceptFallbackSeed(
+            seed.Catalog,
+            seed.Id,
+            seed.Url,
+            seed.Title,
+            seed.Artist,
+            seed.Album,
+            seed.Isrc,
+            seed.DurationMs);
+        MarkCentralResolutionPending(payload);
+        var requeued = await PersistAdvancedFallbackStateAsync(
+            request.QueueUuid,
+            request.CurrentEngine,
+            payload,
+            cancellationToken);
+        if (!requeued)
+        {
+            payload.FallbackSeedCatalog = previousSeed.Item1;
+            payload.FallbackSeedId = previousSeed.Item2;
+            payload.FallbackSeedUrl = previousSeed.Item3;
+            payload.FallbackSeedTitle = previousSeed.Item4;
+            payload.FallbackSeedArtist = previousSeed.Item5;
+            payload.FallbackSeedAlbum = previousSeed.Item6;
+            payload.FallbackSeedIsrc = previousSeed.Item7;
+            payload.FallbackSeedDurationMs = previousSeed.Item8;
+            payload.FallbackSeedGeneration = previousSeed.Item9;
+            payload.FallbackSeedMappedCandidates = previousSeed.Item10;
+            payload.FallbackSeedAttemptedStepIds = previousSeed.Item11;
+            if (payload.FallbackSeedTriedKeys.Count > previousSeed.Item12)
+            {
+                payload.FallbackSeedTriedKeys.RemoveRange(
+                    previousSeed.Item12,
+                    payload.FallbackSeedTriedKeys.Count - previousSeed.Item12);
+            }
+
+            payload.ClearFallbackSeedMappedSelection();
+            _activityLog.Warn($"Fallback seed requeue blocked: {request.QueueUuid} seed={seed.Catalog}:{seed.Id}");
+            return false;
+        }
+
+        _activityLog.Info(
+            $"Fallback seed pending matrix resolution: {request.QueueUuid} seed={seed.Catalog}:{seed.Id}");
+        return true;
+    }
+
+    /// <summary>
+    /// Advances a failed mapped seed dispatch to the next untried mapped candidate from
+    /// the same seed, in saved-plan order. Returns null when the current step was not a
+    /// mapped seed dispatch, meaning the ordinary walk should run.
+    /// </summary>
+    private async Task<bool?> TryAdvanceToNextFallbackSeedMappedCandidateAsync(
+        FallbackAdvanceRequest request,
+        FallbackPayloadMutators mutators,
+        EngineQueueItemBase payload,
+        List<(string Source, string? Quality, string StepId)> planSteps,
+        DeezSpoTag.Core.Models.Settings.DeezSpoTagSettings effectiveSettings,
+        CancellationToken cancellationToken)
+    {
+        if (!payload.HasFallbackSeedForCurrentGeneration()
+            || payload.FallbackSeedMappedCandidates.Count == 0
+            || request.AutoIndex < 0
+            || request.AutoIndex >= planSteps.Count)
+        {
+            return null;
+        }
+
+        var currentStep = planSteps[request.AutoIndex];
+        var currentCandidate = payload.FallbackSeedMappedCandidates.FirstOrDefault(candidate =>
+            string.Equals(candidate.StepId, currentStep.StepId, StringComparison.OrdinalIgnoreCase));
+        if (currentCandidate is null
+            || !string.Equals(payload.FallbackSeedMappedStepId, currentStep.StepId, StringComparison.OrdinalIgnoreCase)
+            || !payload.FallbackSeedAttemptedStepIds.Contains(
+                currentStep.StepId, StringComparer.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+
+        if (!_settingsService.LoadSettings().FallbackSearch)
+        {
+            await PersistFallbackExhaustionAsync(request, payload, cancellationToken);
+            return false;
+        }
+
+        foreach (var (step, stepIndex) in planSteps.Select((step, index) => (step, index)))
+        {
+            if (payload.FallbackSeedAttemptedStepIds.Contains(step.StepId, StringComparer.OrdinalIgnoreCase)
+                || !DownloadSourceOrder.IsSourceQualityEnabled(effectiveSettings, step.Source, step.Quality))
+            {
+                continue;
+            }
+
+            var candidate = payload.FallbackSeedMappedCandidates.FirstOrDefault(mapped =>
+                string.Equals(mapped.StepId, step.StepId, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(mapped.Engine, step.Source, StringComparison.OrdinalIgnoreCase));
+            if (candidate is null)
+            {
+                continue;
+            }
+
+            payload.SelectFallbackSeedMappedCandidate(candidate);
+            mutators.ApplyStep((candidate.Engine, candidate.Quality, stepIndex));
+            MarkCentralResolutionPending(payload);
+            var requeued = await PersistAdvancedFallbackStateAsync(
+                request.QueueUuid,
+                candidate.Engine,
+                payload,
+                cancellationToken);
+            if (!requeued)
+            {
+                payload.UndoFallbackSeedMappedSelection(candidate);
+                _activityLog.Warn(
+                    $"Fallback seed mapped requeue blocked: {request.QueueUuid} -> {candidate.Engine} step={candidate.StepId}");
+                continue;
+            }
+
+            _activityLog.Info(
+                $"Fallback seed mapped advanced: {request.QueueUuid} -> {candidate.Engine} (auto_index={stepIndex}) mapped_id={candidate.Id}");
+            return true;
+        }
+
+        await PersistFallbackExhaustionAsync(request, payload, cancellationToken);
+        return false;
+    }
+
+    private static bool IsConfirmedUnavailable(
+        List<(string Source, string? Quality, string StepId)> planSteps,
+        EngineQueueItemBase payload)
+    {
+        var plan = planSteps
+            .Select(step => new FallbackPlanStep(
+                step.StepId,
+                step.Source,
+                step.Quality,
+                Array.Empty<string>(),
+                string.Empty))
+            .ToList();
+        return FallbackFailureClassifier.IsPlanUnavailable(
+            plan,
+            payload.FallbackHistory,
+            payload.SourceSettingsSnapshot,
+            payload.RetryGeneration);
+    }
+
+    private static bool IsMatrixCatalogEngine(string source)
+        => source.Trim().ToLowerInvariant() is "deezer" or "apple" or "qobuz" or "tidal" or "amazon";
+
+    /// <summary>
+    /// Whether the step's source URL itself carries that engine's track identity. Such
+    /// a URL is an approved identity (the resolver returns it verbatim, no search), so
+    /// the step may advance even when the matching ID field was never populated.
+    /// </summary>
+    private static bool HasDirectUrlIdentity(string source, string? sourceUrl)
+    {
+        if (string.IsNullOrWhiteSpace(sourceUrl))
+        {
+            return false;
+        }
+
+        return source.Trim().ToLowerInvariant() switch
+        {
+            DeezerEngine => EngineLinkParser.TryExtractDeezerTrackId(sourceUrl) is not null,
+            QobuzEngine => EngineLinkParser.TryExtractQobuzTrackId(sourceUrl) is not null,
+            TidalEngine => EngineLinkParser.TryExtractTidalTrackId(sourceUrl) is not null,
+            AmazonEngine => EngineLinkParser.TryExtractAmazonTrackId(sourceUrl, EngineLinkParser.RegexTimeout) is not null,
+            AppleEngine => sourceUrl.Contains("music.apple.com", StringComparison.OrdinalIgnoreCase),
+            _ => false
+        };
+    }
+
+    private static IReadOnlyList<string> ExcludedSeedIdsFor(EngineQueueItemBase payload, string catalog)
+    {
+        var prefix = catalog + ":";
+        return payload.FallbackSeedTriedKeys
+            .Where(key => key.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+            .Select(key => key[prefix.Length..].Trim())
+            .Where(id => !string.IsNullOrWhiteSpace(id))
+            .ToList();
     }
 
     private DeezSpoTag.Core.Models.Settings.DeezSpoTagSettings ResolveEffectiveSettings(FallbackAdvanceRequest request)
@@ -1152,36 +1485,35 @@ public sealed class EngineFallbackCoordinator
     {
         using var stepCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         stepCts.CancelAfter(ResolveFallbackStepTimeout(request.Engine));
-        var result = await _fallbackSearchService.ResolveAsync(
-            new EngineFallbackSearchRequest(
-                request.Engine,
-                request.SourceUrl,
-                request.SpotifyId,
-                request.AppleId,
-                request.QobuzId,
-                request.TidalId,
-                request.AmazonId,
-                request.Isrc,
-                request.Title,
-                request.Artist,
-                request.Album,
-                request.DurationMs,
-                request.DeezerId,
-                request.Quality,
-                request.ContentType,
-                request.Storefront,
-                request.Language,
-                request.MediaUserToken,
-                request.UserCountry,
-                request.FallbackSearchEnabled,
-                request.SoundCloudUrl,
-                request.TidalAudioQuality,
-                request.TidalMediaTags,
-                request.TidalAudioModes),
-            stepCts.Token,
-            qobuzDiscovery);
-        return result;
+        return await _fallbackSearchService.ResolveAsync(BuildSearchRequest(request), stepCts.Token, qobuzDiscovery);
     }
+
+    private static EngineFallbackSearchRequest BuildSearchRequest(SourceResolutionRequest request)
+        => new(
+            request.Engine,
+            request.SourceUrl,
+            request.SpotifyId,
+            request.AppleId,
+            request.QobuzId,
+            request.TidalId,
+            request.AmazonId,
+            request.Isrc,
+            request.Title,
+            request.Artist,
+            request.Album,
+            request.DurationMs,
+            request.DeezerId,
+            request.Quality,
+            request.ContentType,
+            request.Storefront,
+            request.Language,
+            request.MediaUserToken,
+            request.UserCountry,
+            request.FallbackSearchEnabled,
+            request.SoundCloudUrl,
+            request.TidalAudioQuality,
+            request.TidalMediaTags,
+            request.TidalAudioModes);
 
     /// <summary>
     ///     Reads the SoundCloud permalink an item carries, when it has one.

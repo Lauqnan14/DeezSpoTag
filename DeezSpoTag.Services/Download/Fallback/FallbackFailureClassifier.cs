@@ -7,6 +7,14 @@ using DeezSpoTag.Services.Download.Utils;
 
 namespace DeezSpoTag.Services.Download.Fallback;
 
+/// <summary>The only terminal download outcomes. Waiting/retrying/paused are lifecycle states.</summary>
+public enum DownloadOutcome
+{
+    Complete,
+    Failed,
+    Unavailable
+}
+
 public static class FallbackFailureClassifier
 {
     public const string CatalogLookupFailed = "catalog_lookup_failed";
@@ -30,6 +38,22 @@ public static class FallbackFailureClassifier
     public const string ProviderTransient = "provider_transient";
     public const string DownloadStreamFailed = "download_stream_failed";
     public const string DownloadFailed = "download_failed";
+    /// <summary>
+    /// The delivered file conclusively is not the requested recording (embedded ISRC/title/
+    /// artist or duration). Terminal for that plan step so the ladder advances, but never
+    /// proof that the recording is absent: the whole item stays Failed.
+    /// </summary>
+    public const string DeliveredIdentityMismatch = "delivered_identity_mismatch";
+    public const string SourceDisabled = "source_disabled";
+    public const string SoulseekLoginRequired = "soulseek_login_required";
+
+    /// <summary>
+    /// The initial catalogue/matrix execution plus eight six-hour rechecks. The ninth
+    /// unanswered execution is reached 48 hours after the first failure; only then does a
+    /// catalogue-search failure become Unavailable.
+    /// </summary>
+    public const int MatrixLookupMaxExecutions = 9;
+    public static TimeSpan MatrixLookupRetryInterval => TimeSpan.FromHours(6);
 
     private const string ZarzErrorContractKey = "ZarzErrorContract";
     private const string CatalogLookupFailedMessage = "catalog lookup failed";
@@ -181,65 +205,152 @@ public static class FallbackFailureClassifier
     }
 
     /// <summary>
-    /// Product-level meaning for a Failed row: an unanswered lookup is Unresolved, while a
-    /// validated recording whose AUDIO acquisition actually failed stays Failed. The stage is
-    /// taken from the recorded attempt contract, never guessed from a provider error class:
-    /// a generic 404 from a catalog lookup must remain Unresolved even when acquisition can
-    /// emit the same class. Internal enum values remain unchanged for the scheduler.
+    /// The one terminal product outcome for a download. Retrying and waiting rows are
+    /// lifecycle states, not outcomes; this resolver never invents a fourth badge.
     /// </summary>
-    public static bool IsUnresolvedDisplayOutcome(
-        IReadOnlyList<FallbackAttempt>? attempts,
+    public static DownloadOutcome ResolveOutcome(
+        IReadOnlyList<FallbackPlanStep>? plan,
+        IReadOnlyList<FallbackAttempt>? history,
+        QueueSourceSettingsSnapshot? snapshot,
         int? currentGeneration,
-        IReadOnlyDictionary<string, string>? acceptedAudioIdentities = null)
+        string? lifecycleStatus = null,
+        int matrixLookupFailureCount = 0)
     {
-        var current = CurrentGenerationAttempts(attempts ?? [], currentGeneration).ToList();
-        if (current.Count == 0)
+        if (IsCompleteLifecycleStatus(lifecycleStatus))
         {
-            // Legacy rows and rows whose current generation has not recorded an answer yet
-            // cannot prove an acquisition failure. Default to Unresolved, never to Failed
-            // or to an invented availability verdict.
-            return true;
+            return DownloadOutcome.Complete;
         }
 
-        static bool IsAcquisition(FallbackAttempt attempt)
-            => string.Equals(attempt.FailureStage, AcquisitionStage, StringComparison.OrdinalIgnoreCase)
-               // Legacy attempts have no stage. Keep their historical, conservative reading
-               // of the two explicit acquisition classes; provider_transient never qualifies.
-               || (string.IsNullOrWhiteSpace(attempt.FailureStage)
-                   && attempt.ErrorClass is DownloadFailed or DownloadStreamFailed);
-
-        static bool HasValidatedIdentity(FallbackAttempt attempt, IReadOnlyDictionary<string, string>? accepted)
-            => !string.IsNullOrWhiteSpace(attempt.ValidatedIdentity)
-               // Legacy attempts carry no identity field; only the caller's audio identity
-               // snapshot (never artwork/lyrics ids) can support the historical verdict.
-               || accepted?.Values.Any(value => !string.IsNullOrWhiteSpace(value)) == true;
-
-        // Failed is a known recording with a temporary ACQUISITION failure. Without a
-        // current-generation acquisition attempt backed by a validated audio identity there
-        // is no basis for that verdict: an operational catalogue error, a quality restriction
-        // or a legacy row stays Unresolved.
-        var hasAcquisitionEvidence = current.Any(attempt =>
-            IsAcquisition(attempt) && HasValidatedIdentity(attempt, acceptedAudioIdentities));
-        if (!hasAcquisitionEvidence)
+        if (matrixLookupFailureCount >= MatrixLookupMaxExecutions)
         {
-            return true;
+            return DownloadOutcome.Unavailable;
         }
 
-        // Unavailable is decided first by the whole-plan reducer. Even with a known-ID
-        // acquisition failure, any remaining unanswered lookup/identity/coverage step keeps
-        // the overall outcome Unresolved. Only when every current step has a conclusive
-        // answer may the acquisition failure be shown as Failed.
-        return current.Any(attempt =>
+        if (plan is null || plan.Count == 0 || history is null || !HasUsablePlanEvidence(plan, history))
         {
-            if (string.IsNullOrWhiteSpace(attempt.ErrorClass)) return true;
-            // The answered acquisition attempt is not a second, unanswered lookup step just
-            // because its upstream cause is a transient provider class.
-            if (IsAcquisition(attempt) && HasValidatedIdentity(attempt, acceptedAudioIdentities)) return false;
-            return attempt.ErrorClass is IdentityUnresolved
-                or Unresolved or ProviderQualityUnknown or CatalogLookupFailed
-                or ProviderTimeout or ProviderRateLimited or ProviderTransient
-                or ProviderManifestUnavailable or InternalParserFailure;
+            // Legacy rows have no saved evidence to re-judge; only a persisted unavailable
+            // lifecycle status can carry their outcome. New terminal writers do not pass a
+            // lifecycle status here, so unproven rows are Failed rather than Unavailable.
+            return string.Equals(lifecycleStatus?.Trim(), Unavailable, StringComparison.OrdinalIgnoreCase)
+                ? DownloadOutcome.Unavailable
+                : DownloadOutcome.Failed;
+        }
+
+        var enabledSteps = EnabledSavedPlanSteps(plan, snapshot);
+        if (enabledSteps.Count == 0)
+        {
+            // Filtering the saved plan by the user's enabled engines/qualities leaves no
+            // route that could supply the file.
+            return DownloadOutcome.Unavailable;
+        }
+
+        var currentAttempts = CurrentGenerationAttempts(history, currentGeneration).ToList();
+        var unavailable = enabledSteps.All(step =>
+        {
+            var outcome = currentAttempts.LastOrDefault(attempt =>
+                string.Equals(attempt.StepId, step.StepId, StringComparison.OrdinalIgnoreCase));
+            return outcome is not null
+                   && outcome.Status is "failed" or "skipped" or "rejected"
+                   && IsUnavailableStepOutcome(outcome.ErrorClass);
         });
+        return unavailable ? DownloadOutcome.Unavailable : DownloadOutcome.Failed;
+    }
+
+    /// <summary>Maps <see cref="ResolveOutcome"/> to the persisted queue status.</summary>
+    public static string ResolveTerminalStatus(
+        IReadOnlyList<FallbackPlanStep>? plan,
+        IReadOnlyList<FallbackAttempt>? history,
+        QueueSourceSettingsSnapshot? snapshot,
+        int? currentGeneration,
+        string? lifecycleStatus = null,
+        int matrixLookupFailureCount = 0)
+        => ResolveOutcome(plan, history, snapshot, currentGeneration, lifecycleStatus, matrixLookupFailureCount) switch
+        {
+            DownloadOutcome.Complete => "complete",
+            DownloadOutcome.Unavailable => Unavailable,
+            _ => "failed"
+        };
+
+    public static bool IsCompleteLifecycleStatus(string? lifecycleStatus)
+    {
+        var normalized = (lifecycleStatus ?? string.Empty).Trim().ToLowerInvariant();
+        return normalized is "complete" or "completed" or "finished";
+    }
+
+    /// <summary>
+    /// A step outcome that leaves no usable enabled route: a conclusive absence/quality
+    /// answer (including region/licence answers recorded as <see cref="Unavailable"/>), or a
+    /// route that cannot run under the saved selection. Authentication and verification are
+    /// deliberately excluded: they are Failed until the relevant session can be repaired.
+    /// </summary>
+    public static bool IsUnavailableStepOutcome(string? errorClass)
+        => IsConclusiveAbsenceClass(errorClass)
+           || errorClass is NotConfigured or Unsupported or SameEngineBlocked or SourceDisabled;
+
+    /// <summary>
+    /// True only for a lookup-stage catalogue failure: the catalogue request itself could
+    /// not answer, so no evidence was collected. Completed-empty, quality, identity-doubt,
+    /// and acquisition failures are not matrix-update failures.
+    /// </summary>
+    public static bool IsMatrixLookupFailureClass(string? errorClass)
+        => errorClass is CatalogLookupFailed or ProviderTimeout or ProviderRateLimited
+            or ProviderTransient or ProviderManifestUnavailable or InternalParserFailure
+            or AuthenticationRequired or ProviderVerificationRequired;
+
+    public static bool IsMatrixLookupFailure(
+        IReadOnlyList<FallbackPlanStep>? plan,
+        IReadOnlyList<FallbackAttempt>? history,
+        QueueSourceSettingsSnapshot? snapshot,
+        int? currentGeneration)
+    {
+        if (plan is null || plan.Count == 0 || history is null || history.Count == 0
+            || !HasUsablePlanEvidence(plan, history))
+        {
+            return false;
+        }
+
+        var enabledSteps = EnabledSavedPlanSteps(plan, snapshot);
+        if (enabledSteps.Count == 0)
+        {
+            return false;
+        }
+
+        var currentAttempts = CurrentGenerationAttempts(history, currentGeneration).ToList();
+        var anyMatrixFailure = false;
+        foreach (var step in enabledSteps)
+        {
+            var outcome = currentAttempts.LastOrDefault(attempt =>
+                string.Equals(attempt.StepId, step.StepId, StringComparison.OrdinalIgnoreCase));
+            if (outcome is null || outcome.Status is not ("failed" or "skipped" or "rejected"))
+            {
+                return false;
+            }
+
+            if (string.Equals(outcome.FailureStage, AcquisitionStage, StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            // Legacy resolution failures were recorded as skipped lookups; an unstaged
+            // failed/rejected attempt is not enough to prove the catalogue never answered.
+            if (!string.Equals(outcome.FailureStage, LookupStage, StringComparison.OrdinalIgnoreCase)
+                && !(string.IsNullOrWhiteSpace(outcome.FailureStage)
+                     && string.Equals(outcome.Status, "skipped", StringComparison.OrdinalIgnoreCase)))
+            {
+                return false;
+            }
+
+            if (IsMatrixLookupFailureClass(outcome.ErrorClass))
+            {
+                anyMatrixFailure = true;
+            }
+            else if (!IsUnavailableStepOutcome(outcome.ErrorClass))
+            {
+                return false;
+            }
+        }
+
+        return anyMatrixFailure;
     }
 
     /// <summary>Shared exception data key for a provider-supplied retry-after instant.</summary>
@@ -494,7 +605,7 @@ public static class FallbackFailureClassifier
                 continue;
             }
 
-            if (outcome.ErrorClass is "source_disabled" or SameEngineBlocked or Unsupported or NotConfigured)
+            if (outcome.ErrorClass is SourceDisabled or SameEngineBlocked or Unsupported or NotConfigured)
             {
                 continue;
             }
@@ -635,17 +746,6 @@ public static class FallbackFailureClassifier
         }
         return isQualityRestriction ? QualityBelowRequested : Unavailable;
     }
-
-    /// <summary>
-    /// A lookup that could not answer is not a failure of the saved selection. Only a
-    /// conclusive absence/quality answer may end the walk as unavailable; everything else
-    /// must keep the item retryable so a restored session or provider can still deliver it.
-    /// </summary>
-    public static bool IsLookupOnlyClass(string? errorClass)
-        => errorClass is CatalogLookupFailed or IdentityUnresolved or Unresolved
-            or ProviderQualityUnknown or InternalParserFailure or ProviderTimeout
-            or ProviderRateLimited or ProviderTransient or ProviderManifestUnavailable
-            or DownloadStreamFailed;
 
     /// <summary>
     /// The plan steps that were enabled in the item's saved selection. A null snapshot
@@ -1094,6 +1194,7 @@ public static class FallbackFailureClassifier
             ProviderQualityUnknown => false,
             CatalogQualityBelowRequested => true,
             QualityBelowRequested => true,
+            DeliveredIdentityMismatch => true,
             SameEngineBlocked => true,
             Unsupported => true,
             Unavailable => true,

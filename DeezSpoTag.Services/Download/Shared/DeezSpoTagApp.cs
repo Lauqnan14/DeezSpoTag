@@ -42,6 +42,12 @@ public class DeezSpoTagApp : DeezSpoTag.Services.Download.Deezer.IDeezerQueueCon
     private const string CompletedStatus = "completed";
     private const string DownloadedStatus = "downloaded";
     private const string UpdateQueueEvent = "updateQueue";
+    /// <summary>
+    /// Upper bound for one wait between dequeue cycles while queued rows are held by a
+    /// provider cooldown or matrix recheck. The wake signal shortens the wait whenever new
+    /// work arrives; the cap keeps a stop request observable within a minute.
+    /// </summary>
+    private static readonly TimeSpan QueueDeferredWaitCap = TimeSpan.FromSeconds(45);
     private readonly ILogger<DeezSpoTagApp> _logger;
     private readonly DeezSpoTag.Services.Settings.DeezSpoTagSettingsService _settingsService;
     private readonly IServiceProvider _serviceProvider;
@@ -145,17 +151,16 @@ public class DeezSpoTagApp : DeezSpoTag.Services.Download.Deezer.IDeezerQueueCon
 
         try
         {
-            Settings = _settingsService.LoadSettings();
-            var workerConcurrency = ResolveQueueWorkerConcurrency(Settings);
+            // Downloads intentionally run one file at a time. Parallel queue workers risk
+            // provider API rate limits and were not part of the sequential queue model:
+            // when a file fails, it returns straight to the queued state (pass ordering
+            // decides when it runs again) and the worker moves to the next queued file.
             if (_logger.IsEnabled(LogLevel.Information))
             {
-                _logger.LogInformation("Queue processing started with {WorkerConcurrency} worker(s).", workerConcurrency);
+                _logger.LogInformation("Queue processing started with 1 worker(s).");
             }
 
-            var workers = Enumerable.Range(0, workerConcurrency)
-                .Select(_ => RunQueueWorkerAsync())
-                .ToArray();
-            await Task.WhenAll(workers);
+            await RunQueueWorkerAsync();
 
             _logger.LogInformation("Queue processing completed.");
         }
@@ -204,7 +209,29 @@ public class DeezSpoTagApp : DeezSpoTag.Services.Download.Deezer.IDeezerQueueCon
                 CancellationToken.None);
             if (nextItem == null || string.IsNullOrWhiteSpace(nextItem.QueueUuid))
             {
-                return;
+                // Nothing is dequeueable right now, but queued rows may be waiting out a
+                // provider cooldown or matrix recheck. Wait (bounded) for the earliest
+                // eligibility instant instead of exiting, so the retry releases itself and
+                // pass ordering stays intact; a pulse from new work wakes the wait early.
+                var nextDue = await _queueRepository.GetEarliestRetryDueUtcAsync(CancellationToken.None);
+                if (nextDue is null)
+                {
+                    return;
+                }
+
+                var wait = nextDue.Value - DateTimeOffset.UtcNow + TimeSpan.FromSeconds(1);
+                if (wait > QueueDeferredWaitCap) wait = QueueDeferredWaitCap;
+                if (wait < TimeSpan.FromSeconds(1)) wait = TimeSpan.FromSeconds(1);
+                if (_wakeSignal is null)
+                {
+                    await Task.Delay(wait, CancellationToken.None);
+                }
+                else
+                {
+                    await _wakeSignal.WaitAsync(wait, CancellationToken.None);
+                }
+
+                continue;
             }
 
             try
@@ -243,11 +270,6 @@ public class DeezSpoTagApp : DeezSpoTag.Services.Download.Deezer.IDeezerQueueCon
 
     private async Task<bool> CanStartQueueItemAsync(CancellationToken cancellationToken)
         => (await _executionGate.EvaluateDownloadExecutionAsync(cancellationToken)).Allowed;
-
-    private static int ResolveQueueWorkerConcurrency(DeezSpoTagSettings settings)
-    {
-        return Math.Clamp(settings.MaxConcurrentDownloads, 1, 8);
-    }
 
     private async Task HandleUnhandledProcessorCancellationAsync(DownloadQueueItem item, OperationCanceledException ex)
     {
@@ -437,6 +459,19 @@ public class DeezSpoTagApp : DeezSpoTag.Services.Download.Deezer.IDeezerQueueCon
         var history = ReadRecoveryHistory(payload);
         var generation = QueueSourceSettingsSnapshot.ReadRetryGeneration(payload);
         var snapshot = QueueSourceSettingsSnapshot.ReadFromPayload(payload);
+        // A catalogue that could not answer at all is a matrix-update failure, not a fast
+        // download retry: it rechecks every six hours up to nine executions, then becomes
+        // Unavailable. Completed-empty/quality answers never enter this path.
+        if (FallbackFailureClassifier.IsMatrixLookupFailure(plan, history, snapshot, generation))
+        {
+            var matrixResult = await _retryScheduler.ScheduleMatrixLookupRetryAsync(
+                item.QueueUuid, item.Engine ?? UnknownEngine, reason, cancellationToken);
+            if (matrixResult != DownloadQueueRepository.MatrixLookupScheduleResult.NotEligible)
+            {
+                return;
+            }
+        }
+
         if (FallbackFailureClassifier.TryGetDeferredRetryUntil(
                 plan, history, snapshot, generation, DateTimeOffset.UtcNow, out var deferredUntilUtc))
         {
@@ -576,7 +611,9 @@ public class DeezSpoTagApp : DeezSpoTag.Services.Download.Deezer.IDeezerQueueCon
         var normalizedItem = item;
 
         if (string.Equals(resolutionStatus, QueuePreResolutionPayload.Resolved, StringComparison.OrdinalIgnoreCase)
-            && QueuePreResolutionPayload.HasUsableResolvedIdentity(payloadObj, item.Engine))
+            && QueuePreResolutionPayload.HasUsableResolvedIdentity(payloadObj, item.Engine)
+            && (QueuePreResolutionPayload.ReadFallbackSeedMappedEngine(payloadObj) is null
+                || _settingsService.LoadSettings().FallbackSearch))
         {
             return normalizedItem;
         }
@@ -599,24 +636,13 @@ public class DeezSpoTagApp : DeezSpoTag.Services.Download.Deezer.IDeezerQueueCon
         PublishQueueDisplayCover(resolution.Item);
         if (!string.IsNullOrWhiteSpace(resolution.Error))
         {
-            var terminalStatus = EngineAudioPostDownloadHelper.IsTrackUnavailableFailure(resolution.Error)
-                ? UnavailableStatus
-                : FailedStatus;
             var resolvedPayload = QueuePreResolutionPayload.ParseOrEmpty(resolution.Item.PayloadJson ?? string.Empty);
             var savedPlan = DownloadExecutionPlan.Read(resolvedPayload);
-            if (savedPlan.Count > 0)
-            {
-                var history = ReadRecoveryHistory(resolvedPayload);
-                terminalStatus = FallbackFailureClassifier.IsPlanUnavailable(
-                    savedPlan, history, QueueSourceSettingsSnapshot.ReadFromPayload(resolvedPayload),
-                    QueueSourceSettingsSnapshot.ReadRetryGeneration(resolvedPayload))
-                    ? UnavailableStatus : FailedStatus;
-            }
-            else if (terminalStatus == UnavailableStatus)
-            {
-                _logger.LogWarning("Cannot confirm unavailability without saved engine/quality outcomes for {QueueUuid}.", resolution.Item.QueueUuid);
-                terminalStatus = FailedStatus;
-            }
+            var history = ReadRecoveryHistory(resolvedPayload);
+            var terminalStatus = FallbackFailureClassifier.ResolveTerminalStatus(
+                savedPlan, history, QueueSourceSettingsSnapshot.ReadFromPayload(resolvedPayload),
+                QueueSourceSettingsSnapshot.ReadRetryGeneration(resolvedPayload),
+                matrixLookupFailureCount: normalizedItem.MatrixLookupFailureCount);
             await _queueRepository.UpdateStatusAsync(
                 resolution.Item.QueueUuid,
                 terminalStatus,
@@ -626,6 +652,12 @@ public class DeezSpoTagApp : DeezSpoTag.Services.Download.Deezer.IDeezerQueueCon
             // caller decides whether to schedule a retry by reading Status, so returning the
             // resolver's value here would pin transient failures terminal.
             return resolution.Item with { Status = terminalStatus, Error = resolution.Error };
+        }
+
+        if (normalizedItem.MatrixLookupFailureCount > 0)
+        {
+            await _queueRepository.ClearMatrixLookupFailuresAsync(
+                resolution.Item.QueueUuid, cancellationToken);
         }
 
         return resolution.Item with { Status = "running" };
@@ -770,8 +802,7 @@ public class DeezSpoTagApp : DeezSpoTag.Services.Download.Deezer.IDeezerQueueCon
             var queueItem = await _queueRepository.GetByUuidAsync(uuid, cancellationToken);
             if (queueItem is null
                 || _cancellationRegistry.WasUserCanceled(uuid)
-                || !(string.Equals(queueItem.Status, "retry_waiting", StringComparison.OrdinalIgnoreCase)
-                     || string.Equals(queueItem.Status, "failed", StringComparison.OrdinalIgnoreCase)))
+                || !string.Equals(queueItem.Status, "failed", StringComparison.OrdinalIgnoreCase))
             {
                 return false;
             }
@@ -779,14 +810,6 @@ public class DeezSpoTagApp : DeezSpoTag.Services.Download.Deezer.IDeezerQueueCon
             // Revalidate on the same snapshot the guarded mutation will use. The verification
             // service may have checked an earlier read; an intervening payload change must not
             // authorize a release merely because the uuid was selected.
-            if (string.Equals(queueItem.Status, "retry_waiting", StringComparison.OrdinalIgnoreCase)
-                && !VerificationRetryService.HasVerificationRequiredEvidence(queueItem, verifiedProviders))
-            {
-                _logger.LogInformation(
-                    "Verification retry rejected for {QueueUuid}: no current verification evidence on the accepted snapshot.",
-                    DeezSpoTag.Core.Security.LogSanitizer.OneLine(uuid));
-                return false;
-            }
 
             var safeUuid = DeezSpoTag.Core.Security.LogSanitizer.OneLine(uuid);
             if (string.IsNullOrWhiteSpace(queueItem.PayloadJson)) return false;
@@ -1078,15 +1101,17 @@ public class DeezSpoTagApp : DeezSpoTag.Services.Download.Deezer.IDeezerQueueCon
         var listener = Listener;
         if (listener is not null)
         {
-            Func<IServiceProvider, CancellationToken, Task> sendCompletion = (_, _) =>
+            Func<IServiceProvider, CancellationToken, Task> sendCompletion = async (_, sendToken) =>
             {
                 try
                 {
+                    var admitted = await _queueRepository.GetByUuidAsync(uuid, sendToken);
                     listener.Send(UpdateQueueEvent, new
                     {
                         uuid,
                         status = "inQueue",
                         progress = 0,
+                        progressGeneration = admitted?.ProgressGeneration,
                         downloaded = 0,
                         failed = 0,
                         error = default(string),
@@ -1098,8 +1123,6 @@ public class DeezSpoTagApp : DeezSpoTag.Services.Download.Deezer.IDeezerQueueCon
                 {
                     _logger.LogDebug(ex, "Retry completion notification failed for {QueueUuid}.", safeUuid);
                 }
-
-                return Task.CompletedTask;
             };
             if (scheduler is null || !scheduler.TryEnqueue(uuid, firstStepEngine, sendCompletion))
             {
@@ -1590,6 +1613,45 @@ public class DeezSpoTagApp : DeezSpoTag.Services.Download.Deezer.IDeezerQueueCon
             _startRequested = true;
         }
         await StartQueueAsync();
+    }
+
+    /// <summary>
+    /// Starts the queue processor (or records the start request) WITHOUT awaiting
+    /// processing. HTTP resume endpoints use this: EnsureQueueProcessorRunningAsync
+    /// awaits the workers' whole lifetime, which would hold the resume response
+    /// open until the resumed downloads drain.
+    /// </summary>
+    public void EnsureQueueProcessorRunningInBackground()
+    {
+        _ = StartQueueInBackgroundAsync();
+    }
+
+    private async Task StartQueueInBackgroundAsync()
+    {
+        try
+        {
+            await StartQueueAsync();
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogError(ex, "Queue processing failed.");
+        }
+    }
+
+    /// <summary>
+    /// Global resume used by the Activities toolbar: durably requeues paused and canceled
+    /// rows, clears their user-cancellation marks (otherwise registration would pre-cancel
+    /// the revived work), then starts the processor without awaiting its lifetime.
+    /// </summary>
+    public async Task ResumePausedAndCanceledAsync()
+    {
+        var resumed = await _queueRepository.ResumePausedAndCanceledAsync(CancellationToken.None);
+        foreach (var queueUuid in resumed)
+        {
+            _cancellationRegistry.ClearUserCanceled(queueUuid);
+        }
+
+        EnsureQueueProcessorRunningInBackground();
     }
 
     public Task<int> GetQueuedCountAsync()

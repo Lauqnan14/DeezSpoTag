@@ -176,6 +176,7 @@ internal static class QueueHelperUtils
         string queueUuid,
         int downloaded,
         int failed,
+        long progressGeneration,
         CancellationToken cancellationToken)
     {
         await queueRepository.UpdateStatusAsync(
@@ -192,6 +193,7 @@ internal static class QueueHelperUtils
             uuid = queueUuid,
             status = "running",
             progress = 0,
+            progressGeneration,
             downloaded,
             failed
         });
@@ -201,6 +203,7 @@ internal static class QueueHelperUtils
         DownloadQueueRepository queueRepository,
         IDeezSpoTagListener listener,
         string queueUuid,
+        long progressGeneration,
         ILogger logger,
         string logMessage,
         CancellationToken cancellationToken)
@@ -248,11 +251,20 @@ internal static class QueueHelperUtils
 
             try
             {
-                await queueRepository.UpdateProgressAsync(queueUuid, progressToSend, cancellationToken);
+                var applied = await queueRepository.UpdateProgressForGenerationAsync(
+                    queueUuid, progressToSend, downloaded: null, failed: null, progressGeneration, cancellationToken);
+                if (!applied)
+                {
+                    // A newer attempt owns this row now; a late callback from this attempt
+                    // must neither persist nor broadcast its percentage.
+                    return;
+                }
+
                 listener.Send("updateQueue", new
                 {
                     uuid = queueUuid,
                     progress = progressToSend,
+                    progressGeneration,
                     speedMbps = safeSpeedMbps
                 });
             }

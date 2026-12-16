@@ -1,10 +1,14 @@
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using DeezSpoTag.Core.Models.Settings;
 using DeezSpoTag.Core.Security;
 using DeezSpoTag.Services.Download.Queue;
 using DeezSpoTag.Services.Download.Shared;
 using DeezSpoTag.Services.Download.Shared.Models;
 using DeezSpoTag.Services.Library;
+using DeezSpoTag.Services.Settings;
 
 namespace DeezSpoTag.Web.Services;
 
@@ -16,6 +20,38 @@ public sealed class ManualUnavailableRetryService : BackgroundService
 
     private readonly IServiceScopeFactory _scopeFactory;
     private readonly ILogger<ManualUnavailableRetryService> _logger;
+    private string? _currentSettingsFingerprint;
+
+    /// <summary>
+    /// Fingerprint of only the settings that decide whether an unavailable file could now
+    /// be supplied: enabled engines, qualities, and fallback routing. Retry timing and
+    /// lyrics preferences deliberately do not reopen an unavailable verdict.
+    /// </summary>
+    public static string? BuildUnavailableSettingsFingerprint(DeezSpoTagSettings? settings)
+    {
+        if (settings is null)
+        {
+            return null;
+        }
+
+        var engineOrder = settings.DownloadEngineOrder is null
+            ? string.Empty
+            : JsonSerializer.Serialize(settings.DownloadEngineOrder);
+        var canonical = string.Join("|",
+            settings.Service?.Trim() ?? string.Empty,
+            settings.MaxBitrate.ToString(System.Globalization.CultureInfo.InvariantCulture),
+            settings.TidalQuality?.Trim() ?? string.Empty,
+            settings.QobuzQuality?.Trim() ?? string.Empty,
+            settings.AppleMusic?.PreferredAudioProfile?.Trim() ?? string.Empty,
+            settings.FallbackBitrate.ToString(),
+            settings.FallbackSearch.ToString(),
+            engineOrder,
+            settings.MultiQuality?.Enabled.ToString() ?? string.Empty,
+            settings.MultiQuality?.SecondaryEnabled.ToString() ?? string.Empty,
+            settings.MultiQuality?.AtmosEngine?.Trim() ?? string.Empty,
+            settings.MultiQuality?.AtmosFallbackEnabled.ToString() ?? string.Empty);
+        return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(canonical))).ToLowerInvariant();
+    }
 
     public ManualUnavailableRetryService(
         IServiceScopeFactory scopeFactory,
@@ -55,10 +91,13 @@ public sealed class ManualUnavailableRetryService : BackgroundService
             return;
         }
 
+        var settingsService = scope.ServiceProvider.GetService<DeezSpoTagSettingsService>();
+        _currentSettingsFingerprint = BuildUnavailableSettingsFingerprint(settingsService?.LoadSettings());
         var dueTracks = await repository.GetDueManualUnavailableTracksAsync(
             DateTimeOffset.UtcNow,
             BatchSize,
-            cancellationToken);
+            cancellationToken,
+            _currentSettingsFingerprint);
         if (dueTracks.Count == 0)
         {
             return;
@@ -72,6 +111,19 @@ public sealed class ManualUnavailableRetryService : BackgroundService
             await RetryTrackAsync(repository, intentService, app, track, cancellationToken);
         }
     }
+
+    private Task<bool> ScheduleTrackRetryAsync(
+        LibraryRepository repository,
+        long id,
+        DateTimeOffset nextRetryAtUtc,
+        string? reason,
+        CancellationToken cancellationToken = default)
+        => repository.ScheduleManualUnavailableTrackRetryAsync(
+            id,
+            nextRetryAtUtc,
+            reason,
+            cancellationToken,
+            _currentSettingsFingerprint);
 
     private async Task RetryTrackAsync(
         LibraryRepository repository,
@@ -101,7 +153,7 @@ public sealed class ManualUnavailableRetryService : BackgroundService
                 "Manual unavailable retry failed for {Title} by {Artist}.",
                 LogSanitizer.OneLine(track.Title),
                 LogSanitizer.OneLine(track.Artist));
-            await repository.ScheduleManualUnavailableTrackRetryAsync(
+            await ScheduleTrackRetryAsync(repository, 
                 track.Id,
                 DateTimeOffset.UtcNow.Add(RetryDelay),
                 ex.Message,
@@ -133,7 +185,8 @@ public sealed class ManualUnavailableRetryService : BackgroundService
                     newQueueUuid,
                     nextRetryAtUtc,
                     "Fresh queue row enqueued; the next re-check reviews the attempt outcome.",
-                    cancellationToken))
+                    cancellationToken,
+                    _currentSettingsFingerprint))
             {
                 _logger.LogInformation(
                     "Fresh enqueue for {Title} by {Artist} created {QueueUuid}; monitoring rebound to it.",
@@ -155,7 +208,7 @@ public sealed class ManualUnavailableRetryService : BackgroundService
         var reason = result.Queued.Count > 0
             ? "Fresh queue row enqueued; the next re-check reviews the attempt outcome."
             : FirstNonEmpty(result.Message, result.SkipReasons.FirstOrDefault(), "Track still unavailable from enabled sources.");
-        await repository.ScheduleManualUnavailableTrackRetryAsync(
+        await ScheduleTrackRetryAsync(repository, 
             track.Id,
             nextRetryAtUtc,
             reason,
@@ -219,7 +272,7 @@ public sealed class ManualUnavailableRetryService : BackgroundService
             {
                 // The row is live (queued/running): resetting it in place would discard the live
                 // attempt's progress and could double-process it. Wait for the outcome instead.
-                await repository.ScheduleManualUnavailableTrackRetryAsync(
+                await ScheduleTrackRetryAsync(repository, 
                     track.Id,
                     DateTimeOffset.UtcNow.Add(RetryDelay),
                     "Waiting for the active download to conclude before the next re-check.",
@@ -239,7 +292,7 @@ public sealed class ManualUnavailableRetryService : BackgroundService
                 // Keep the record scheduled: if this re-attempt fails again, the next re-check
                 // must still fire. The record retires only when a re-check reaches a terminal
                 // conclusion (obtained or cancelled), never immediately after queueing a retry.
-                await repository.ScheduleManualUnavailableTrackRetryAsync(
+                await ScheduleTrackRetryAsync(repository, 
                     track.Id,
                     DateTimeOffset.UtcNow.Add(RetryDelay),
                     "Requeued from the original queue row; the next re-check reviews the retry outcome.",
@@ -254,7 +307,7 @@ public sealed class ManualUnavailableRetryService : BackgroundService
             // The requeue was rejected (for example a cancel landed between the status read and
             // the requeue). The row still exists, so a fresh enqueue would be rejected as a queue
             // duplicate: reschedule and let the next re-check review the row again.
-            await repository.ScheduleManualUnavailableTrackRetryAsync(
+            await ScheduleTrackRetryAsync(repository, 
                 track.Id,
                 DateTimeOffset.UtcNow.Add(RetryDelay),
                 "Requeue was not accepted; the next re-check reviews the row again.",
@@ -272,7 +325,7 @@ public sealed class ManualUnavailableRetryService : BackgroundService
                 LogSanitizer.OneLine(track.Artist));
             try
             {
-                await repository.ScheduleManualUnavailableTrackRetryAsync(
+                await ScheduleTrackRetryAsync(repository, 
                     track.Id,
                     DateTimeOffset.UtcNow.Add(RetryDelay),
                     ex.Message,

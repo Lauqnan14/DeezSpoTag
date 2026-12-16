@@ -308,12 +308,14 @@ public sealed class FallbackFailureClassificationGuardrailTest
     }
 
     [Fact]
-    public void TidalFallback_DoesNotBlindlyTrustPersistedTidalId()
+    public void TidalFallback_UsesPersistedTidalIdAndKeepsQualityAndVariantGuards()
     {
         var fallbackSearch = ReadSource("DeezSpoTag.Services/Download/Fallback/EngineFallbackSearchService.cs");
         var tidal = ReadSource("DeezSpoTag.Services/Download/Tidal/TidalDownloadService.cs");
 
-        Assert.DoesNotContain("tidal-id", fallbackSearch, StringComparison.Ordinal);
+        Assert.Contains("TidalDownloadService.BuildTidalTrackListenUrl(savedTrackId)", fallbackSearch, StringComparison.Ordinal);
+        Assert.Contains("!TidalDownloadService.QualityFactsCanSatisfy(facts, request.Quality)", fallbackSearch, StringComparison.Ordinal);
+        Assert.Contains("EnsureTidalManifestMatchesRequestedQuality(manifest, quality", tidal, StringComparison.Ordinal);
         Assert.DoesNotContain("$\"https://tidal.com/browse/track/{tidalId}\"", fallbackSearch, StringComparison.Ordinal);
         Assert.Contains("ResolveTrackUrlForQualityAsync", fallbackSearch, StringComparison.Ordinal);
         Assert.Contains("TidalTrackCanSatisfyQuality", tidal, StringComparison.Ordinal);

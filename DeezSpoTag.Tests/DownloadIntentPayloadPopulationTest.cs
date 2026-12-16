@@ -944,6 +944,20 @@ public sealed class DownloadIntentPayloadPopulationTest
         Assert.False(DownloadSourceOrder.IsSourceQualityEnabled(effective, "qobuz", "27"));
     }
 
+    [Fact]
+    public void SnapshotApplyTo_SavedFallbackSearchCopyGovernsTheMatrixWalk()
+    {
+        // The saved-plan walk resolves under the snapshot taken at queue time: a saved
+        // Fallback Search copy overrides the live setting for the matrix walk,
+        // uniformly with every other saved source-selection field.
+        var capturedOn = QueueSourceSettingsSnapshot.Capture(new DeezSpoTagSettings { FallbackSearch = true });
+        Assert.True(capturedOn.FallbackSearch);
+        Assert.True(capturedOn.ApplyTo(new DeezSpoTagSettings { FallbackSearch = false }).FallbackSearch);
+
+        var capturedOff = QueueSourceSettingsSnapshot.Capture(new DeezSpoTagSettings { FallbackSearch = false });
+        Assert.False(capturedOff.ApplyTo(new DeezSpoTagSettings { FallbackSearch = true }).FallbackSearch);
+    }
+
     private static void SetIntentServiceField(DownloadIntentService service, string name, object value)
         => typeof(DownloadIntentService).GetField(name, BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(service, value);
 

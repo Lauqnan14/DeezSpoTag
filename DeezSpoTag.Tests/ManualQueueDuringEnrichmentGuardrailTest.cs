@@ -309,7 +309,7 @@ public sealed class ManualQueueDuringEnrichmentGuardrailTest
         Assert.Contains("_retryScheduler.HasPendingRetriesAsync", orchestrationSource, StringComparison.Ordinal);
         Assert.Contains("RunRetrySweepAsync", retrySchedulerSource, StringComparison.Ordinal);
         Assert.Contains("ScheduleRetryAsync", retrySchedulerSource, StringComparison.Ordinal);
-        Assert.Contains("GetDueRetryQueueUuidsAsync", retrySchedulerSource, StringComparison.Ordinal);
+        Assert.Contains("MigrateLegacyRetryWaitingRowsAsync", retrySchedulerSource, StringComparison.Ordinal);
         Assert.DoesNotContain("ConcurrentDictionary", retrySchedulerSource, StringComparison.Ordinal);
         Assert.DoesNotContain("ExecuteScheduledRetryAsync", retrySchedulerSource, StringComparison.Ordinal);
     }

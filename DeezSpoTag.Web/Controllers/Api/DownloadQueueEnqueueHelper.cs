@@ -19,16 +19,15 @@ internal static class DownloadQueueEnqueueHelper
     private const string DuplicateQueueMessage = "Skipped: matching track is already in queue.";
     private const string QueuedStatus = "queued";
 
-    public static Func<TPayload, int, CancellationToken, Task<EnqueueOutcome>> CreateDedupEnqueueDelegate<TPayload>(
+    public static Func<TPayload, CancellationToken, Task<EnqueueOutcome>> CreateDedupEnqueueDelegate<TPayload>(
         DownloadQueueRepository queueRepository,
         DownloadDedupeService dedupeService,
         DeezSpoTagSettingsService settingsService,
         IServiceProvider serviceProvider)
         where TPayload : EngineQueueItemBase
     {
-        return (payload, redownloadCooldownMinutes, cancellationToken) => EnqueueWithDedupAsync(
+        return (payload, cancellationToken) => EnqueueWithDedupAsync(
             payload,
-            redownloadCooldownMinutes,
             queueRepository,
             dedupeService,
             settingsService,
@@ -46,7 +45,6 @@ internal static class DownloadQueueEnqueueHelper
 
     public static async Task<EnqueueOutcome> EnqueueWithDedupAsync<TPayload>(
         TPayload payload,
-        int redownloadCooldownMinutes,
         DownloadQueueRepository queueRepository,
         DownloadDedupeService dedupeService,
         DeezSpoTagSettingsService settingsService,
@@ -67,8 +65,7 @@ internal static class DownloadQueueEnqueueHelper
                 payload,
                 durationMs,
                 requestedLocalQualityRank,
-                finalOutputPath: finalOutputPath,
-                redownloadCooldownMinutes: redownloadCooldownMinutes),
+                finalOutputPath: finalOutputPath),
             cancellationToken);
         if (!dedupeDecision.Allowed)
         {

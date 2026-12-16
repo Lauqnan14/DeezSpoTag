@@ -137,7 +137,11 @@ public class DeezSpoTagSettings
     public int ShazamCaptureSettingsVersion { get; set; }
 
     // Spotizerr-phoenix download behavior and retries
-    public int MaxConcurrentDownloads { get; set; } = 3;
+    /// <summary>
+    /// Legacy saved-config value only. The download queue intentionally processes one
+    /// file at a time to avoid provider API rate limits, regardless of this value.
+    /// </summary>
+    public int MaxConcurrentDownloads { get; set; } = 1;
     public bool RealTime { get; set; } = false;
     public int RealTimeMultiplier { get; set; } = 1;
     public bool RecursiveQuality { get; set; } = false;
@@ -145,7 +149,6 @@ public class DeezSpoTagSettings
     public int MaxRetries { get; set; } = 3;
     public int RetryDelaySeconds { get; set; } = 3;
     public int RetryDelayIncrease { get; set; } = 5;
-    public int RedownloadCooldownMinutes { get; set; } = 720;
     public int AutoTagHistoryRetentionDays { get; set; } = 7;
 
     // Spotizerr-phoenix conversion settings

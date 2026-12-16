@@ -391,7 +391,9 @@ public class DeezSpoTagSettingsService : ISettingsService
         try
         {
             var json = ReadSettingsJsonCached();
-            return JsonSerializer.Deserialize<DeezSpoTagSettings>(json, SettingsDeserializeOptions) ?? GetStaticDefaultSettings();
+            var settings = JsonSerializer.Deserialize<DeezSpoTagSettings>(json, SettingsDeserializeOptions)
+                ?? GetStaticDefaultSettings();
+            return settings;
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -978,13 +980,6 @@ public class DeezSpoTagSettingsService : ISettingsService
             () => settings.RetryDelayIncrease = defaultSettings.RetryDelayIncrease,
             fixes,
             nameof(settings.RetryDelayIncrease));
-
-        // 0 is a valid "no cooldown" value, so only the UI's documented upper bound is enforced.
-        ApplyFixIf(
-            settings.RedownloadCooldownMinutes is < 0 or > 10_080,
-            () => settings.RedownloadCooldownMinutes = defaultSettings.RedownloadCooldownMinutes,
-            fixes,
-            nameof(settings.RedownloadCooldownMinutes));
 
         ApplyFixIf(
             settings.AutoTagHistoryRetentionDays < 1 || settings.AutoTagHistoryRetentionDays > 365,

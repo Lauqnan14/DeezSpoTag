@@ -44,6 +44,26 @@ public sealed class TrackCandidateValidatorTest
         Assert.Equal("isrc", result.Reason);
     }
 
+    [Theory]
+    // Requested single, candidate from the album that contains the song.
+    [InlineData("Essence", "Made In Lagos (Deluxe)")]
+    // Requested album track, candidate from a single with a different name.
+    [InlineData("Made In Lagos", "Essence - Single")]
+    public void Validate_AlbumMismatch_RescueOptionAcceptsEitherDirection(string requestedAlbum, string candidateAlbum)
+    {
+        var source = new TrackMatchSource(null, "Essence", "Wizkid", requestedAlbum, 248000);
+        var candidate = new TrackMatchCandidate("deezer-1", null, "Essence", "Wizkid", candidateAlbum, 248500);
+
+        var rejected = TrackCandidateValidator.Validate(source, candidate);
+        Assert.False(rejected.Accepted);
+        Assert.Equal("album_mismatch", rejected.Reason);
+
+        var rescued = TrackCandidateValidator.Validate(
+            source, candidate,
+            new TrackCandidateValidationOptions(AllowAlbumMismatch: true));
+        Assert.True(rescued.Accepted);
+    }
+
     [Fact]
     public void Validate_RejectsNoIsrcCandidate_WhenDurationDiffers()
     {

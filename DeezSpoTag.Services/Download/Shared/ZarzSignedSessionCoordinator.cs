@@ -422,13 +422,12 @@ public sealed class ZarzSignedSessionCoordinator
 
             if (latest?.IsUsableAt(Now) == true && !latest.IsBlocked)
             {
-                if (_logger.IsEnabled(LogLevel.Debug))
-                {
-                    _logger.LogDebug(
-                        failure,
-                        "{Provider} signed-session refresh failed; continuing with the current usable session.",
-                        LogSanitizer.OneLine(provider));
-                }
+                // Visible, not debug-only: a silently failing refresh is how sessions
+                // lapse at expiry while every status surface still claims "verified".
+                _logger.LogWarning(
+                    failure,
+                    "{Provider} signed-session refresh failed; continuing with the current usable session until it expires.",
+                    LogSanitizer.OneLine(provider));
                 completion.TrySetResult(latest.Copy());
                 return;
             }
@@ -869,10 +868,11 @@ public sealed class ZarzSignedSessionCoordinator
                 return ZarzResponseDisposition.RetryWithCurrentSession;
             }
 
-            if (disposition == ZarzResponseDisposition.RequestAuthenticationInvalid)
-            {
-                return disposition;
-            }
+            // RequestAuthenticationInvalid used to return here with the session left
+            // untouched: it stayed "usable"/"verified" locally while the gateway kept
+            // rejecting its signature. Block this generation instead (the else branch
+            // below) so status/readiness stop claiming verified and the next dispatch
+            // re-bootstraps fresh credentials.
 
             var state = GetState(normalized);
             lock (state.Sync)

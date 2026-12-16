@@ -1024,7 +1024,8 @@ public sealed class DownloadOrchestrationService : BackgroundService, IDownloadQ
         CancellationToken cancellationToken)
     {
         // Verification recovery is serialized by its own release gate and no longer waits for
-        // worker startup, so it can progress while acquisition work is still running.
+        // worker startup. Released rows re-enter with a fresh pass budget and keep their queued
+        // position; pass ordering alone decides when they run.
         var recovery = await PublicApiVerificationRetry.RecoverPendingDetailedAsync(_serviceProvider, cancellationToken);
         if (recovery.Released > 0)
         {
@@ -1040,9 +1041,9 @@ public sealed class DownloadOrchestrationService : BackgroundService, IDownloadQ
         if (hasRunnableDownloads) return false;
         if (!await _retryScheduler.HasPendingRetriesAsync(cancellationToken)) return false;
 
-        // Due retries belong to the download cycle, regardless of pending enrichment.
-        // Future retries keep enrichment gated via HasActiveDownloadWorkAsync, while
-        // this sweep leaves their configured retry delay intact.
+        // The sweep is compatibility-only: it migrates rows persisted by the removed
+        // retry-waiting lifecycle back to the queued state. Ordinary retries requeue
+        // immediately on failure and the queue worker's pass ordering decides their turn.
 
         if (!await _pipelineLock.WaitAsync(0, cancellationToken))
         {
