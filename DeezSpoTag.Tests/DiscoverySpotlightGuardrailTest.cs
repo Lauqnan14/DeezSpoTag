@@ -351,7 +351,8 @@ public sealed class DiscoverySpotlightGuardrailTest
     {
         var css = Read("DeezSpoTag.Web", "wwwroot", "css", "discovery-spotlight.css");
         var js = Read("DeezSpoTag.Web", "wwwroot", "js", "discovery-spotlight.js");
-        Assert.Contains("object-position: var(--art-focus-x, 72%) var(--art-focus-y, 30%);", RuleFor(css, ".hero-artbg img {"), StringComparison.Ordinal);
+        Assert.Contains("object-position: var(--art-focus-x, 72%) var(--art-focus-y, 6%);", RuleFor(css, ".hero-artbg img {"), StringComparison.Ordinal);
+        Assert.Contains("applyFocalPoint", js, StringComparison.Ordinal);
         Assert.Contains("focalPointFor", js, StringComparison.Ordinal);
         Assert.Contains("FaceDetector", js, StringComparison.Ordinal);
         Assert.Contains("/js/vendor/pico.js", js, StringComparison.Ordinal);
@@ -373,9 +374,9 @@ public sealed class DiscoverySpotlightGuardrailTest
         Assert.Contains("(col + (size / 2)) / width", js, StringComparison.Ordinal);
         Assert.Contains("(row + (size / 2)) / height", js, StringComparison.Ordinal);
         Assert.Contains("detection[3] >= 3", js, StringComparison.Ordinal);
-        Assert.Contains("size * 0.35", js, StringComparison.Ordinal);
+        Assert.Contains("rowCounts.findIndex", js, StringComparison.Ordinal);
         Assert.Contains("g >= b", js, StringComparison.Ordinal);
-        Assert.Contains("(fy * 100) - 18", js, StringComparison.Ordinal);
+        Assert.DoesNotContain("(fy * 100) - 18", js, StringComparison.Ordinal);
         Assert.Contains("transparent 0%, rgba(0, 0, 0, .16) 28%, rgba(0, 0, 0, .65) 58%, #000 82%", RuleFor(css, ".hero-artbg img {"), StringComparison.Ordinal);
         Assert.Contains("transparent 0%, rgba(0, 0, 0, .16) 28%, rgba(0, 0, 0, .65) 58%, #000 82%", RuleFor(css, ".hero-scene.collage .hero-visual {"), StringComparison.Ordinal);
         Assert.DoesNotContain("ytmusic:videos", js, StringComparison.Ordinal);
@@ -1033,6 +1034,151 @@ public sealed class DiscoverySpotlightGuardrailTest
         Assert.True(desktopEdges[6] <= desktopEdges[8], "hero actions must stay above the pinned baseline");
         Assert.InRange(Math.Abs(desktopEdges[7] - desktopBefore[0]), 0, 2);
         Assert.InRange(Math.Abs(desktopEdges[4] - desktopEdges[5]), 0, 2);
+    }
+
+    [Fact]
+    public async Task SpaceAwareFocalPlacementKeepsDetectedFaceInFrameForAnyAspectRatio()
+    {
+        using var playwright = await Playwright.CreateAsync();
+        await using var browser = await playwright.Chromium.LaunchAsync(new BrowserTypeLaunchOptions
+        {
+            ExecutablePath = "/usr/bin/google-chrome",
+            Headless = true,
+            Args = new[] { "--no-sandbox", "--disable-dev-shm-usage" }
+        });
+        await using var page = await browser.NewPageAsync(new BrowserNewPageOptions
+        {
+            ViewportSize = new ViewportSize { Width = 1280, Height = 900 }
+        });
+        // Bleed box is 640x404 (57% capped, hero 332 + 72 bleed).
+        await page.SetContentAsync("""
+            <style>:root { --primary-color:#00a8ff; --secondary-color:#ff8a3d; --bg-primary:#050914; --bg-secondary:#0a1222; --border-secondary:#26334d; --text-primary:#fff; --text-secondary:#c7d2e4; --text-muted:#8fa0b8; }</style>
+            <section id="discoverySpotlight" data-discovery-generation="gen-1" data-discovery-autorotate="false">
+              <div id="discoveryAmbient"></div>
+              <article class="hero" id="discoveryHero" style="width:1180px;height:332px">
+                <div class="hero-stage" id="discoveryStage">
+                  <div class="hero-scene active" data-feature="portrait" data-canonical-key="portrait">
+                    <div class="hero-artbg"><img src="data:image/svg+xml;utf8,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20width%3D%222%22%20height%3D%222%22%3E%3Ctitle%3Eportrait%3C%2Ftitle%3E%3C%2Fsvg%3E" alt=""></div>
+                    <div class="hero-content"><h3>Portrait</h3></div>
+                  </div>
+                </div>
+                <div class="hero-footer" id="discoveryControls"></div>
+              </article>
+            </section>
+            """);
+        await page.AddStyleTagAsync(new PageAddStyleTagOptions
+        {
+            Content = File.ReadAllText(Path.Join(TestSourcePaths.RepositoryRoot, "DeezSpoTag.Web", "wwwroot", "css", "discovery-spotlight.css"))
+        });
+        await page.EvaluateAsync("""
+            () => {
+                window.Image = class {
+                    naturalWidth = 0;
+                    naturalHeight = 0;
+                    set src(value) {
+                        this.url = value;
+                        const portrait = String(value).includes('portrait');
+                        this.naturalWidth = portrait ? 500 : 1000;
+                        this.naturalHeight = portrait ? 750 : 1000;
+                    }
+                    decode() { return Promise.resolve(); }
+                };
+                window.FaceDetector = class {
+                    async detect(img) {
+                        const portrait = String(img.url).includes('portrait');
+                        return [{ boundingBox: portrait
+                            ? { x: 150, y: 60, width: 180, height: 180 }
+                            : { x: 400, y: 440, width: 120, height: 120 } }];
+                    }
+                };
+                const uri = name => 'data:image/svg+xml;utf8,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"><title>' + name + '</title></svg>');
+                window.fetch = async url => ({
+                    ok: true,
+                    json: async () => String(url).includes('/impressions')
+                        ? {}
+                        : { stale: false, generationId: 'gen-1', candidates: [
+                            { id: 'portrait', canonicalKey: 'portrait', title: 'Portrait', artworkUrl: uri('portrait'), actions: [] },
+                            { id: 'square', canonicalKey: 'square', title: 'Square', artworkUrl: uri('square'), actions: [] }
+                        ] }
+                });
+            }
+            """);
+        await page.AddScriptTagAsync(new PageAddScriptTagOptions
+        {
+            Content = Read("DeezSpoTag.Web", "wwwroot", "js", "discovery-spotlight.js")
+        });
+        await page.WaitForSelectorAsync(".hero-slidecount",
+            new PageWaitForSelectorOptions { Timeout = 15000 });
+        await page.WaitForFunctionAsync(
+            "() => !!document.querySelector('.hero-scene.active')?.style.getPropertyValue('--art-focus-y')",
+            null, new PageWaitForFunctionOptions { Timeout = 15000 });
+
+        static async Task<double[]> FocalPercents(IPage page) => await page.EvaluateAsync<double[]>("""
+            () => {
+                const scene = document.querySelector('.hero-scene.active');
+                return [parseFloat(scene.style.getPropertyValue('--art-focus-x')),
+                    parseFloat(scene.style.getPropertyValue('--art-focus-y'))];
+            }
+            """);
+
+        // Portrait 500x750, face centre fy=0.20: cover scale 1.28,
+        // scaled 640x960 into 640x404. Placing the face at 30% of the
+        // box height needs y=12.7% (the old fixed mapping gave ~2%,
+        // landing the face at 45% of the box; the 30% CSS default
+        // cropped a high face out entirely).
+        var portrait = await FocalPercents(page);
+        Assert.InRange(portrait[1], 11, 15);
+        Assert.InRange(portrait[0], 48, 52);
+
+        // From here, an active scene without focal variables is a
+        // visible crop jump waiting to happen (arrows must land on an
+        // already-placed slide).
+        await page.EvaluateAsync("""
+            () => {
+                window.__focalViolations = [];
+                const record = () => {
+                    const scene = document.querySelector('.hero-scene.active');
+                    if (scene && !scene.style.getPropertyValue('--art-focus-y'))
+                        window.__focalViolations.push(scene.dataset.feature);
+                };
+                new MutationObserver(record).observe(document.getElementById('discoveryStage'), { subtree: true, attributes: true, childList: true });
+            }
+            """);
+
+        // Square 1000x1000, face centre fy=0.50: scaled 640x640 into
+        // 640x404 needs y=84.2% to land the face at 30% of the box
+        // (the old mapping capped at 48% and left it near the bottom).
+        await page.Locator(".hero-controls [data-action='next']").ClickAsync();
+        await page.WaitForFunctionAsync(
+            "() => document.querySelector('.hero-scene.active')?.dataset.feature === 'square' && parseFloat(document.querySelector('.hero-scene.active').style.getPropertyValue('--art-focus-y') || 0) > 50",
+            null, new PageWaitForFunctionOptions { Timeout = 15000 });
+        var square = await FocalPercents(page);
+        Assert.InRange(square[1], 82, 87);
+
+        // Shrinking the hero (box 640x336) must recompute placement
+        // for the new space: y=(320-0.3*336)/(640-336)=72.1%.
+        await page.EvaluateAsync("""
+            () => {
+                document.getElementById('discoveryHero').style.height = '264px';
+                window.dispatchEvent(new Event('resize'));
+            }
+            """);
+        await page.WaitForFunctionAsync(
+            "() => parseFloat(document.querySelector('.hero-scene.active').style.getPropertyValue('--art-focus-y') || 100) < 80",
+            null, new PageWaitForFunctionOptions { Timeout = 15000 });
+        var resized = await FocalPercents(page);
+        Assert.InRange(resized[1], 70, 75);
+
+        // Back with the previous arrow: portrait must also arrive
+        // already placed, with no active-but-unpositioned moment.
+        await page.Locator(".hero-controls [data-action='prev']").ClickAsync();
+        await page.WaitForFunctionAsync(
+            "() => document.querySelector('.hero-scene.active')?.dataset.feature === 'portrait' && parseFloat(document.querySelector('.hero-scene.active').style.getPropertyValue('--art-focus-y') || 0) > 5",
+            null, new PageWaitForFunctionOptions { Timeout = 15000 });
+        var violations = await page.EvaluateAsync<string[]>("() => window.__focalViolations");
+        Assert.Empty(violations);
+        var backToPortrait = await FocalPercents(page);
+        Assert.InRange(backToPortrait[1], 11, 15);
     }
 
     [Fact]

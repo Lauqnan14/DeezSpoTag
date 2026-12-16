@@ -368,21 +368,56 @@
         return { fx: (col + (size / 2)) / width, fy: (row + (size / 2)) / height };
     }
 
+    // Space-aware focal placement: given the detected face centre as
+    // fractions of the source image, the source's natural size, and the
+    // actual bleed box, compute the object-position percentages that
+    // put the face at a target spot inside the box under object-fit:
+    // cover. Cover scales the image by max(boxW/imgW, boxH/imgH); the
+    // axis with overflow is displaced by p% of that overflow, so
+    // p = (faceScaled - target*box) / overflow (clamped to 0-100).
+    // Without a detected face the fallback shows the top of tall
+    // images (heads live there; a mid-frame default crops them out).
+    function applyFocalPoint(scene, focal) {
+        if (!scene || !focal?.width || !focal?.height) return;
+        scene._heroFocal = focal;
+        const artbg = scene.querySelector('.hero-artbg');
+        let boxW = artbg?.clientWidth || 0;
+        let boxH = artbg?.clientHeight || 0;
+        if ((!boxW || !boxH) && hero) {
+            // Detached scene (placed before it joins the stage so the
+            // first paint already has the final crop): derive the
+            // bleed box from the hero's fixed size and the CSS widths.
+            if (matchMedia('(max-width: 640px)').matches) {
+                boxW = hero.clientWidth;
+                boxH = 340;
+            } else {
+                boxW = Math.min(hero.clientWidth * (scene.classList.contains('cinema') ? 0.60 : 0.57), 640);
+                boxH = hero.clientHeight + 72;
+            }
+        }
+        if (!boxW || !boxH) return;
+        const scale = Math.max(boxW / focal.width, boxH / focal.height);
+        const scaledW = focal.width * scale;
+        const scaledH = focal.height * scale;
+        const place = (fraction, scaled, box, target, fallback) => {
+            const overflow = scaled - box;
+            if (fraction == null || overflow <= 1) return fallback;
+            return Math.min(100, Math.max(0, (((fraction * scaled) - (target * box)) / overflow) * 100));
+        };
+        const x = place(focal.fx, scaledW, boxW, 0.72, scaledW - boxW > 1 ? 72 : 50);
+        const y = place(focal.fy, scaledH, boxH, 0.30, scaledH - boxH > 1 ? 6 : 50);
+        scene.style.setProperty('--art-focus-x', `${x}%`);
+        scene.style.setProperty('--art-focus-y', `${y}%`);
+    }
+
     async function computeFocalPoint(candidate) {
         const url = candidate.backdropUrl || candidate.artworkUrl || '';
         if (!url) return null;
         const src = url.startsWith('/') ? url : (proxyPaletteUrl(url) || url);
         const img = await loadImage(src);
         if (!img || !img.naturalWidth) return null;
-
-        // Bias the crop upward so the detected face sits in the upper
-        // part of the hero rather than at its very top edge; a face near
-        // the top of the source image needs object-position-y near 0 or
-        // the crop inside the artwork box clips its eyes/forehead.
-        const toPercent = (fx, fy) => ({
-            x: Math.min(85, Math.max(18, (fx * 100) + 10)),
-            y: Math.min(48, Math.max(0, (fy * 100) - 18))
-        });
+        const size = { width: img.naturalWidth, height: img.naturalHeight };
+        const noFace = { fx: null, fy: null, ...size };
 
         // Native detection when the browser offers it.
         try {
@@ -392,9 +427,11 @@
                 if (usable.length) {
                     usable.sort((a, b) => (b.boundingBox.width * b.boundingBox.height) - (a.boundingBox.width * a.boundingBox.height));
                     const box = usable[0].boundingBox;
-                    return toPercent(
-                        (box.x + (box.width / 2)) / img.naturalWidth,
-                        (box.y + (box.height / 2)) / img.naturalHeight);
+                    return {
+                        fx: (box.x + (box.width / 2)) / img.naturalWidth,
+                        fy: (box.y + (box.height / 2)) / img.naturalHeight,
+                        ...size
+                    };
                 }
             }
         } catch {
@@ -403,36 +440,31 @@
 
         try {
             const picoFace = await detectFaceWithPico(img);
-            if (picoFace) return toPercent(picoFace.fx, picoFace.fy);
+            if (picoFace) return { ...picoFace, ...size };
         } catch {
             // Fall through to the pixel heuristic below.
         }
 
-        // Fallback: locate the dominant skin-tone cluster on a downscaled
-        // copy of the artwork (the same pixels already used for palette
-        // extraction). This is a heuristic, so it is only trusted when a
-        // clear cluster exists in the upper/input frame.
+        // Fallback: the uppermost substantial skin-tone band on a
+        // downscaled copy (hairline/forehead first). Averaging every
+        // skin pixel in the top frame lets hands/neck drag the point
+        // down and crop the face out; the warm-tone condition (g >= b)
+        // also stops pink/red background washes, which pass the plain
+        // Cb/Cr skin test, from counting as skin.
         try {
-            const size = 96;
+            const px = 96;
             const canvas = document.createElement('canvas');
-            canvas.width = size;
-            canvas.height = size;
+            canvas.width = px;
+            canvas.height = px;
             const ctx = canvas.getContext('2d', { willReadFrequently: true });
-            if (!ctx) return null;
-            ctx.drawImage(img, 0, 0, size, size);
-            const data = ctx.getImageData(0, 0, size, size).data;
-            let count = 0;
-            let sumX = 0;
-            let sumY = 0;
-            // Faces in artwork sit overwhelmingly in the upper frame;
-            // restricting to the top third keeps arms/hands/torso skin
-            // tones from dragging the focal point down and cropping the
-            // face out of the top of the bleed. The warm-tone condition
-            // (g >= b) also stops pink/red background washes, which pass
-            // the plain Cb/Cr skin test, from counting as skin.
-            for (let y = 0; y < size * 0.35; y++) {
-                for (let x = 0; x < size; x++) {
-                    const i = ((y * size) + x) * 4;
+            if (!ctx) return noFace;
+            ctx.drawImage(img, 0, 0, px, px);
+            const data = ctx.getImageData(0, 0, px, px).data;
+            const rowCounts = new Array(px).fill(0);
+            const rowSumX = new Array(px).fill(0);
+            for (let y = 0; y < px; y++) {
+                for (let x = 0; x < px; x++) {
+                    const i = ((y * px) + x) * 4;
                     const r = data[i];
                     const g = data[i + 1];
                     const b = data[i + 2];
@@ -443,17 +475,29 @@
                     const cr = 128 + (0.5 * r) - (0.419 * g) - (0.081 * b);
                     const isSkin = luminance > 55 && cb > 74 && cb < 142 && cr > 122 && cr < 188 && r > b && r >= g && g >= b;
                     if (!isSkin) continue;
-                    count++;
-                    sumX += x;
-                    sumY += y;
+                    rowCounts[y]++;
+                    rowSumX[y] += x;
                 }
             }
-            if (count < (size * size * 0.006)) return null;
-            const fx = sumX / (count * size);
-            const fy = sumY / (count * size);
-            return toPercent(fx, fy);
+            const bandStart = rowCounts.findIndex((count, row) => row < px * 0.6 && count >= px * 0.08);
+            if (bandStart < 0) return noFace;
+            let count = 0;
+            let sumX = 0;
+            let sumY = 0;
+            const bandEnd = Math.min(px, bandStart + Math.round(px * 0.23));
+            for (let row = bandStart; row < bandEnd; row++) {
+                count += rowCounts[row];
+                sumX += rowSumX[row];
+                sumY += row * rowCounts[row];
+            }
+            if (count < (px * px * 0.006)) return noFace;
+            return {
+                fx: sumX / (count * px),
+                fy: sumY / (count * px),
+                ...size
+            };
         } catch {
-            return null;
+            return noFace;
         }
     }
 
@@ -490,8 +534,12 @@
     // hides the source meta instead of the stage ever resizing.
     function fitHeroContent() {
         hero.classList.remove('hero-compact');
+        // Re-place the active artwork face for the current box size;
+        // the bleed box changes with viewport width/height.
+        const activeScene = stage.querySelector('.hero-scene.active');
+        applyFocalPoint(activeScene, activeScene?._heroFocal);
         if (matchMedia('(max-width: 640px)').matches) return;
-        const content = stage.querySelector('.hero-scene.active .hero-content');
+        const content = activeScene?.querySelector('.hero-content');
         if (content && content.scrollHeight > content.clientHeight + 4) {
             hero.classList.add('hero-compact');
         }
@@ -579,6 +627,18 @@
                 ${candidate.sourceLabel ? `<div class="hero-meta">${esc(candidate.sourceLabel)}</div>` : ''}
             </div>
             ${visualUrls.length ? `<div class="hero-visual">${visualUrls.map(url => `<img src="${esc(url)}" alt="${esc(candidate.title)} artwork" onerror="this.style.display='none'">`).join('')}</div>` : ''}`;
+        // Place the artwork before it becomes visible: wait briefly
+        // for the (usually preloaded) focal point so the incoming
+        // slide never paints at the CSS default crop and then jumps.
+        const focalValue = await Promise.race([
+            focalPromise,
+            new Promise(resolve => setTimeout(() => resolve(null), 350))
+        ]);
+        if (seq !== transitionSeq) {
+            renderPending = false;
+            return;
+        }
+        if (focalValue) applyFocalPoint(scene, focalValue);
         transitionLayer(stage, scene, immediate);
         fitHeroContent();
         renderControls();
@@ -586,23 +646,19 @@
         elapsedMs = 0;
         renderPending = false;
 
-        void Promise.allSettled([palettePromise, focalPromise]).then(([paletteResult, focalResult]) => {
+        void palettePromise.then(palette => {
             if (seq !== transitionSeq) return;
-            if (paletteResult.status === 'fulfilled') {
-                applyPalette(glow, paletteResult.value);
-                applyPalette(scene, paletteResult.value);
-            }
-            if (focalResult.status === 'fulfilled' && focalResult.value) {
-                scene.style.setProperty('--art-focus-x', `${focalResult.value.x}%`);
-                scene.style.setProperty('--art-focus-y', `${focalResult.value.y}%`);
-            }
-        });
+            applyPalette(glow, palette);
+            applyPalette(scene, palette);
+        }).catch(() => {});
+        // Late focal arrival (slower than the pre-activation wait):
+        // apply it whenever it lands; normally already placed above.
+        void focalPromise.then(focal => {
+            if (seq !== transitionSeq) return;
+            applyFocalPoint(scene, focal);
+        }).catch(() => {});
 
-        const next = queue[(index + 1) % queue.length];
-        if (next && queue.length > 1) {
-            void ensureReady(next);
-            preloadDisplayArtwork(next);
-        }
+        preloadNeighborSlides();
     }
 
     // Warm the browser cache for the *display* image URL of the next slide.
@@ -622,6 +678,19 @@
             displayPreloads.push(preloader);
         }
         while (displayPreloads.length > 12) displayPreloads.shift();
+    }
+
+    // Warm both neighbours (arrows only ever move one slide) so their
+    // focal placement and display artwork are ready before the user
+    // navigates — no crop jump or blank flash on arrival.
+    function preloadNeighborSlides() {
+        if (queue.length <= 1) return;
+        for (const offset of [-1, 1]) {
+            const neighbor = queue[(index + offset + queue.length) % queue.length];
+            void focalPointFor(neighbor);
+            void ensureReady(neighbor);
+            preloadDisplayArtwork(neighbor);
+        }
     }
 
     function adoptServerRenderedScene(candidate) {
@@ -652,15 +721,10 @@
             transitionLayer(ambient, glow, true);
         }).catch(() => {});
         void focalPointFor(candidate).then(focal => {
-            if (seq !== transitionSeq || !focal) return;
-            scene.style.setProperty('--art-focus-x', `${focal.x}%`);
-            scene.style.setProperty('--art-focus-y', `${focal.y}%`);
+            if (seq !== transitionSeq) return;
+            applyFocalPoint(scene, focal);
         }).catch(() => {});
-        const next = queue[(index + 1) % queue.length];
-        if (next && queue.length > 1) {
-            void ensureReady(next);
-            preloadDisplayArtwork(next);
-        }
+        preloadNeighborSlides();
         return true;
     }
 

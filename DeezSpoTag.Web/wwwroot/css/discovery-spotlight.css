@@ -171,7 +171,9 @@
     width: 100%;
     height: 100%;
     object-fit: cover;
-    object-position: var(--art-focus-x, 72%) var(--art-focus-y, 30%);
+    /* Pre-detection default: near the top, so a tall portrait never
+       crops its subject's head out before the focal point lands. */
+    object-position: var(--art-focus-x, 72%) var(--art-focus-y, 6%);
     -webkit-mask-image: linear-gradient(90deg, transparent 0%, rgba(0, 0, 0, .16) 28%, rgba(0, 0, 0, .65) 58%, #000 82%);
     mask-image: linear-gradient(90deg, transparent 0%, rgba(0, 0, 0, .16) 28%, rgba(0, 0, 0, .65) 58%, #000 82%);
 }
@@ -752,7 +754,7 @@ html[data-theme="amoled-inverse"] .hero h3 {
         top: 0;
         -webkit-mask-image: none;
         mask-image: none;
-        object-position: var(--art-focus-x, 50%) var(--art-focus-y, 30%);
+        object-position: var(--art-focus-x, 50%) var(--art-focus-y, 6%);
     }
 
     .hero-scene.cinema .hero-artbg img {
