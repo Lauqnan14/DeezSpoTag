@@ -1868,7 +1868,11 @@ app.MapHub<DeezSpoTag.Web.Hubs.SoulseekHub>("/hubs/soulseek");
         services.AddHostedService<DeezSpoTag.Web.Services.AppleBrowseRefreshHostedService>();
         services.AddHostedService<DeezSpoTag.Web.Services.YouTubeBrowseRefreshHostedService>();
         services.AddHostedService<DeezSpoTag.Web.Services.DiscoverySpotlight.DiscoverySpotlightRefreshHostedService>();
-        services.AddHostedService<DeezSpoTag.Web.Services.PublicSessionRefreshHostedService>();
+        // PublicSessionRefreshHostedService (background public-API session keep-alive) is
+        // deliberately not registered: silent renewal kept the local session file alive
+        // without proving gateway download entitlement, so the status surfaces claimed
+        // "verified" while the gateway still demanded manual verification at download
+        // time. The service class is retained for the renewal/representation redesign.
         services.AddSingleton<DeezSpoTag.Web.Services.SpotifyBlobService>();
         services.AddSingleton<
             DeezSpoTag.Services.Download.Utils.ISpotifyLyricsAuthProvider,

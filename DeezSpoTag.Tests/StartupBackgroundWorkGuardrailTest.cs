@@ -40,6 +40,23 @@ public sealed class StartupBackgroundWorkGuardrailTest
     }
 
     [Fact]
+    public void PublicSessionKeepAlive_IsNotStartedAutomatically()
+    {
+        // Background auto-renewal is disabled pending redesign: silent renewal kept the
+        // local session file alive without proving gateway download entitlement, so the
+        // status surfaces claimed "verified" while downloads still demanded manual
+        // verification. The refresh logic itself remains covered by
+        // PublicSessionRefreshHostedServiceTest; this guards the composition wiring.
+        var root = ResolveRepoRoot();
+        var programPath = Path.Join(root, "DeezSpoTag.Web", "Program.cs");
+        var source = File.ReadAllText(programPath);
+
+        Assert.DoesNotContain("AddHostedService<DeezSpoTag.Web.Services.PublicSessionRefreshHostedService>", source, StringComparison.Ordinal);
+        Assert.DoesNotContain("AddHostedService<PublicSessionRefreshHostedService>", source, StringComparison.Ordinal);
+        Assert.DoesNotContain("AddDeferredHostedService<DeezSpoTag.Web.Services.PublicSessionRefreshHostedService>", source, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void StartupLoginService_IsPostReadyBackgroundService()
     {
         var root = ResolveRepoRoot();

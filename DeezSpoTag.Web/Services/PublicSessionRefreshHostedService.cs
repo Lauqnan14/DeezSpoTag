@@ -8,6 +8,8 @@ namespace DeezSpoTag.Web.Services;
 
 /// <summary>
 /// Keeps verified Zarz public download sessions alive without user interaction.
+/// Not currently registered in application composition (see Program.cs); retained
+/// pending redesign of session renewal and status representation.
 ///
 /// The gateway grants each session a fixed multi-hour TTL and the shared signed-session
 /// coordinator only refreshes lazily, inside a signed request, once expiry enters the
