@@ -229,7 +229,7 @@ public sealed class PublicApiProviderRenderingGuardrailTest
         Assert.Contains("await this.applyPublicApiStatus(", site, StringComparison.Ordinal);
         Assert.Contains("publicApiStatus: ['qobuz', 'tidal', 'amazonmusic', 'deezer'].includes(id) ? 'unknown' : null", site, StringComparison.Ordinal);
         Assert.Contains("publicApiCheckedAt: Number(parsed.publicApiCheckedAt || 0) || null", site, StringComparison.Ordinal);
-        Assert.Contains("const publicApiCheckDue = options?.checkPublicApis === true", site, StringComparison.Ordinal);
+        Assert.Contains("const publicApiCheckDue = (options?.checkPublicApis === true || options?.forcePublicApiCheck === true)", site, StringComparison.Ordinal);
         Assert.DoesNotContain("refreshPublicApiSidebarStatus", site, StringComparison.Ordinal);
         Assert.DoesNotContain("tryAcquireConnectedPlatformsPollingLease", site, StringComparison.Ordinal);
         Assert.DoesNotContain("authData.qobuz?.publicApiStatus", site, StringComparison.Ordinal);
@@ -249,6 +249,42 @@ public sealed class PublicApiProviderRenderingGuardrailTest
         Assert.Contains("reason: 'public-provider-change'", sidebarRefresh, StringComparison.Ordinal);
         Assert.DoesNotContain("refreshPublicApiSidebarStatus", sidebarRefresh, StringComparison.Ordinal);
         Assert.Contains("connectedPlatformsRefreshOptions.checkPublicApis = true;", login, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void PublicDownloadSessionStateEvent_ReachesTheOpenLoginPanel()
+    {
+        // A definitive rejection or silent recovery is published on the shared SignalR
+        // event. The sidebar boundary reloads through site.js; the open login panel mirrors
+        // the same transition into its own session line through the existing bounded
+        // refresh, without reloading the page or minting gateway probes.
+        var site = ReadSource("DeezSpoTag.Web/wwwroot/js/site.js");
+        var login = ReadSource("DeezSpoTag.Web/Views/Login/Index.cshtml");
+
+        Assert.Contains("deezspotag:public-download-session-changed", site, StringComparison.Ordinal);
+        Assert.Matches(
+            @"(?s)connection\.on\('publicDownloadSessionStateChanged', \(payload\) => \{.*?CustomEvent\('deezspotag:public-download-session-changed'",
+            site);
+
+        var loginHandler = ExtractBetween(
+            login,
+            "// A session transitioning server-side",
+            "async function ensurePublicDownloadSessionLoaded");
+        Assert.Contains("requestPublicSessionRefresh(platformId, 'open')", loginHandler, StringComparison.Ordinal);
+        Assert.Contains("provider === 'amazon' ? 'amazonmusic' : provider", loginHandler, StringComparison.Ordinal);
+        // The handler must be inert where there is no DOM event target (for example the
+        // node-vm slices used by the session-freshness tests).
+        Assert.Contains("typeof globalThis.addEventListener === 'function'", loginHandler, StringComparison.Ordinal);
+
+        // The sidebar half of the same event forces a live public-API check, and a second
+        // transition arriving while a read is in flight is merged into the pending trailing
+        // read instead of being dropped by the ordinary cache interval.
+        Assert.Contains("forcePublicApiCheck: true", site, StringComparison.Ordinal);
+        Assert.Contains("options?.forcePublicApiCheck === true", site, StringComparison.Ordinal);
+        Assert.Contains(
+            "this.connectedPlatformsRefreshPending.forcePublicApiCheck = true;",
+            site,
+            StringComparison.Ordinal);
     }
 
     private static string ExtractBetween(string source, string startMarker, string endMarker)
