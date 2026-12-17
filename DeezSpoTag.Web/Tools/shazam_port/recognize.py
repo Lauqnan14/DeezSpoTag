@@ -8,8 +8,21 @@ import asyncio
 import json
 import sys
 import time
+import uuid
 from typing import Any, Dict, Optional
 from urllib.parse import parse_qs, urlsplit
+
+# shazamio 0.9.0 hardcodes the `iphone` device segment for recognition. The
+# project's own comparison (shazamio/ShazamIO pull request #258) measured
+# repeated HTTP 429 answers with that profile and none with Android, and the
+# fields read here do not depend on it; detailed track metadata is resolved
+# through discover.py, which keeps the iPhone lookup on purpose.
+TAG_REQUEST_URL = (
+    "https://amp.shazam.com/discovery/v5/{language}/{endpoint_country}/{device}/-/tag"
+    "/{uuid_1}/{uuid_2}?sync=true&webv3=true&sampling=true"
+    "&connected=&shazamapiversion=v3&sharehub=true&hubv5minorversion=v5.1&hidelb=true&video=v3"
+)
+TAG_REQUEST_DEVICE = "android"
 
 _stage = "startup"
 _stage_started = time.monotonic()
@@ -85,6 +98,35 @@ def summarize_response(response: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+class ShazamRateLimited(RuntimeError):
+    """Shazam answered HTTP 429; the host must cool down instead of retrying."""
+
+
+def tag_request_payload(signature: Any) -> Dict[str, Any]:
+    return {
+        "timezone": signature.timezone,
+        "signature": {"uri": signature.signature.uri, "samplems": signature.signature.samples},
+        "timestamp": signature.timestamp,
+        "context": {},
+        "geolocation": {},
+    }
+
+
+async def request_tag(shazam: Any, signature: Any) -> Dict[str, Any]:
+    return await shazam.http_client.request(
+        "POST",
+        TAG_REQUEST_URL.format(
+            language=shazam.language,
+            endpoint_country=shazam.endpoint_country,
+            device=TAG_REQUEST_DEVICE,
+            uuid_1=str(uuid.uuid4()).upper(),
+            uuid_2=str(uuid.uuid4()).upper(),
+        ),
+        headers=shazam.headers(),
+        json=tag_request_payload(signature),
+    )
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Recognize audio with shazamio_core")
     parser.add_argument("audio_path", help="Path to an audio file")
@@ -106,7 +148,7 @@ def parse_args() -> argparse.Namespace:
 async def recognize_async(args: argparse.Namespace) -> Dict[str, Any]:
     # Imports belong to startup, not the fingerprint or network request budget.
     from aiohttp_retry import ExponentialRetry
-    from shazamio import HTTPClient, SearchParams, Shazam
+    from shazamio import HTTPClient, RateLimited, SearchParams, Shazam
 
     signature_seconds = max(3, min(20, int(args.signature_seconds)))
     timeout_seconds = max(.01, float(args.timeout))
@@ -121,7 +163,9 @@ async def recognize_async(args: argparse.Namespace) -> Dict[str, Any]:
                 # budget can only ever end in a timeout, never in a result.
                 attempts=max_retries,
                 max_timeout=max(1, timeout_seconds // 2),
-                statuses={429, 500, 502, 503, 504},
+                # A 429 is an IP-level throttle: retrying inside one short-lived
+                # process only extends it. The host applies a shared cooldown.
+                statuses={500, 502, 503, 504},
             ),
         ),
         segment_duration_seconds=signature_seconds,
@@ -142,11 +186,13 @@ async def recognize_async(args: argparse.Namespace) -> Dict[str, Any]:
     mark_stage("request")
     try:
         response = await asyncio.wait_for(
-            shazam.send_recognize_request_v2(sig=signature),
+            request_tag(shazam, signature),
             timeout=timeout_seconds,
         )
     except asyncio.TimeoutError as ex:
         raise RuntimeError(f"Shazam request timeout after {timeout_seconds:g}s") from ex
+    except RateLimited as ex:
+        raise ShazamRateLimited(str(ex)) from ex
 
     mark_stage("complete")
 
@@ -172,7 +218,15 @@ def main() -> int:
         return 0
     except Exception as ex:  # pragma: no cover - CLI error surface
         _timings[_stage] = time.monotonic() - _stage_started
-        print(json.dumps({"ok": False, "error": f"Shazam {_stage} failed: {ex}", "stage": _stage, "timings": _timings}))
+        failure: Dict[str, Any] = {
+            "ok": False,
+            "error": f"Shazam {_stage} failed: {ex}",
+            "stage": _stage,
+            "timings": _timings,
+        }
+        if isinstance(ex, ShazamRateLimited):
+            failure["rateLimited"] = True
+        print(json.dumps(failure))
         return 1
 
 

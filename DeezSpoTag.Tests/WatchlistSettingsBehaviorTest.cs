@@ -750,7 +750,8 @@ public sealed class WatchlistSettingsBehaviorTest : IDisposable
         var organizerSource = File.ReadAllText(Path.Join(repoRoot, "DeezSpoTag.Web", "Services", "AutoTagLibraryOrganizer.cs"));
 
         Assert.Contains("if (!initial.IsAmbiguous", resolverSource, StringComparison.Ordinal);
-        Assert.Contains("_shazam.RecognizeAsync", resolverSource, StringComparison.Ordinal);
+        Assert.Contains("_shazam.RecognizeAttemptAsync", resolverSource, StringComparison.Ordinal);
+        Assert.Contains("attempt.Outcome is not (ShazamRecognitionOutcome.Matched or ShazamRecognitionOutcome.NoMatch)", resolverSource, StringComparison.Ordinal);
         Assert.Contains("SourceIdentityScore", resolverSource, StringComparison.Ordinal);
         Assert.Contains("ThenByDescending(static candidate => candidate.Candidate.QualityRank)", resolverSource, StringComparison.Ordinal);
         Assert.Contains("ThenByDescending(static candidate => candidate.ProfileTagScore)", resolverSource, StringComparison.Ordinal);

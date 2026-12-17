@@ -189,6 +189,27 @@ public sealed class ShazamLiveCaptureGuardrailTest
         Assert.Contains("startInfo.ArgumentList.Add(\"--max-retries\");", callerSource, StringComparison.Ordinal);
     }
 
+    [Fact]
+    public void RateLimitedRecognition_ReportsTooManyRequestsInsteadOfNoMatch()
+    {
+        var controllerType = typeof(ShazamRecognitionService).Assembly
+            .GetType("DeezSpoTag.Web.Controllers.Api.ShazamRecognitionApiController")!;
+        var controller = System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(controllerType);
+        var method = controllerType.GetMethod("BuildNoMatchResponse", BindingFlags.NonPublic | BindingFlags.Instance);
+        Assert.NotNull(method);
+        var attempt = new ShazamRecognitionAttempt
+        {
+            Outcome = ShazamRecognitionOutcome.RateLimited,
+            Error = "https://amp.shazam.com/tag rate limited the request"
+        };
+
+        var result = method!.Invoke(controller, [attempt, "capture", "1", "logo-1", "request-1"])!;
+
+        // A throttle is not a no-match: the client must see it and back off.
+        Assert.Equal(429, ReadProperty<int>(result, "StatusCode"));
+        Assert.Equal("rate_limited", ReadNested<string>(result, "Value", "reason"));
+    }
+
     private static object BuildLogoMatchPayload(Type controllerType)
     {
         var payloadType = controllerType.GetNestedType("ShazamLogoMatchPayload", BindingFlags.NonPublic)!;

@@ -415,6 +415,7 @@ public sealed class ShazamRecognitionReliabilityTest
     [InlineData("success", true, "complete")]
     [InlineData("fingerprint", false, "fingerprint")]
     [InlineData("request", false, "request")]
+    [InlineData("rate-limited", false, "request")]
     [InlineData("startup", false, "startup")]
     public async Task PythonRecognition_UsesSeparateStageDeadlinesAndReportsTimings(string scenario, bool ok, string stage)
     {
@@ -429,21 +430,34 @@ public sealed class ShazamRecognitionReliabilityTest
             retry.ExponentialRetry=lambda **kw:kw
             sys.modules['aiohttp_retry']=retry
             fake=types.ModuleType('shazamio')
+            class RateLimited(Exception): pass
+            fake.RateLimited=RateLimited
             fake.HTTPClient=lambda **kw:kw
             fake.SearchParams=lambda **kw:kw
             class Core:
                 async def recognize_path(self,value,options):
                     assert value=='audio.flac' and options['segment_duration_seconds']==12
                     if scenario=='fingerprint': await asyncio.sleep(1)
-                    return 'verified-signature'
+                    return types.SimpleNamespace(timezone='UTC',timestamp=1,
+                        signature=types.SimpleNamespace(uri='sig-uri',samples=1000))
+            class Client:
+                async def request(self,method,url,**kw):
+                    import re
+                    assert method=='POST'
+                    assert re.fullmatch(r'https://amp\.shazam\.com/discovery/v5/en-US/US/android/-/tag/[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}/[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}\?sync=true&webv3=true&sampling=true&connected=&shazamapiversion=v3&sharehub=true&hubv5minorversion=v5\.1&hidelb=true&video=v3', url), url
+                    assert kw['headers']=={'Accept-Language':'en-US'}
+                    assert kw['json']=={'timezone':'UTC','signature':{'uri':'sig-uri','samplems':1000},
+                        'timestamp':1,'context':{},'geolocation':{}}
+                    if scenario=='request': await asyncio.sleep(1)
+                    if scenario=='rate-limited': raise RateLimited(url+' rate limited the request')
+                    return {'matches':[{}],'track':{'key':'123','title':'Song','subtitle':'Artist','hub':{'options':[{'actions':[{'uri':'https://music.apple.com/us/album/song/99?i=42'}]}]}}}
             class Shazam:
                 def __init__(self,**kw):
                     assert kw['language']=='en-US' and kw['endpoint_country']=='US'
-                    self.core_recognizer=Core()
-                async def send_recognize_request_v2(self,sig):
-                    assert sig=='verified-signature'
-                    if scenario=='request': await asyncio.sleep(1)
-                    return {'matches':[{}],'track':{'key':'123','title':'Song','subtitle':'Artist','hub':{'options':[{'actions':[{'uri':'https://music.apple.com/us/album/song/99?i=42'}]}]}}}
+                    assert 429 not in kw['http_client']['retry_options']['statuses']
+                    self.language='en-US'; self.endpoint_country='US'
+                    self.core_recognizer=Core(); self.http_client=Client()
+                def headers(self): return {'Accept-Language':self.language}
             fake.Shazam=Shazam
             sys.modules['shazamio']=None if scenario=='startup' else fake
             spec=importlib.util.spec_from_file_location('recognize',sys.argv[1])
@@ -466,7 +480,12 @@ public sealed class ShazamRecognitionReliabilityTest
         Assert.Equal(stage, json.RootElement.GetProperty("stage").GetString());
         Assert.True(json.RootElement.GetProperty("timings").GetProperty("startup").GetDouble() >= 0);
         if (scenario != "startup") Assert.Contains("\"stage\": \"fingerprint\"", stderr);
-        if (scenario is "success" or "request") Assert.Contains("\"stage\": \"request\"", stderr);
+        if (scenario is "success" or "request" or "rate-limited") Assert.Contains("\"stage\": \"request\"", stderr);
+        if (scenario == "rate-limited")
+        {
+            Assert.True(json.RootElement.GetProperty("rateLimited").GetBoolean());
+            Assert.Contains("rate limited the request", json.RootElement.GetProperty("error").GetString());
+        }
         if (ok)
         {
             Assert.Equal("123", json.RootElement.GetProperty("summary").GetProperty("trackId").GetString());
@@ -532,6 +551,303 @@ public sealed class ShazamRecognitionReliabilityTest
 
         Assert.Equal("first failure", attempt.GetType().GetProperty("Error")!.GetValue(attempt));
         Assert.Equal("RecognizerError", attempt.GetType().GetProperty("Outcome")!.GetValue(attempt)!.ToString());
+    }
+
+    [Fact]
+    public async Task RateLimitedRecognitionStopsFurtherWindowsAndCoolsDownTheHost()
+    {
+        using var env = new EnvironmentFixture();
+        var script = Path.Join(env.ContentRootPath, "Tools", "shazam_port", "recognize.py");
+        Directory.CreateDirectory(Path.GetDirectoryName(script)!);
+        File.WriteAllText(script, """
+            import json,sys,pathlib
+            window=int(sys.argv[sys.argv.index('--signature-seconds')+1])
+            with open(pathlib.Path(sys.argv[1]).with_name('windows.txt'),'a') as f:f.write(str(window)+'\n')
+            print(json.dumps({'ok':False,'rateLimited':True,'error':'https://amp.shazam.com/tag rate limited the request'}))
+            sys.exit(1)
+            """);
+        using var service = CreateService(env);
+        ApplyProbe(service, true, false, null);
+        var audio = Path.Join(env.ContentRootPath, "audio.flac");
+        await File.WriteAllTextAsync(audio, "fixture");
+
+        // The real script exits 1 on a rate limit; the state must survive that path.
+        Assert.Equal(ShazamRecognitionOutcome.RateLimited,
+            (await service.RecognizeAttemptAsync(audio, CancellationToken.None)).Outcome);
+        Assert.Equal(new[] { "12" }, File.ReadAllLines(Path.Join(env.ContentRootPath, "windows.txt")));
+
+        // The cooldown is host-wide: the next file spawns no recognizer at all.
+        Assert.Equal(ShazamRecognitionOutcome.RateLimited,
+            (await service.RecognizeAttemptAsync(audio, CancellationToken.None)).Outcome);
+        Assert.Equal(new[] { "12" }, File.ReadAllLines(Path.Join(env.ContentRootPath, "windows.txt")));
+
+        // Once it expires the recognizer runs again.
+        typeof(ShazamRecognitionService).GetField("_rateLimitedUntilUtc", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .SetValue(service, DateTimeOffset.UtcNow.AddSeconds(-1));
+        Assert.Null(await service.RecognizeAsync(audio, CancellationToken.None));
+        Assert.Equal(new[] { "12", "12" }, File.ReadAllLines(Path.Join(env.ContentRootPath, "windows.txt")));
+    }
+
+    [Fact]
+    public async Task RateLimitPrintedBeforeProcessDeadlineStillStartsCooldown()
+    {
+        using var env = new EnvironmentFixture();
+        var script = Path.Join(env.ContentRootPath, "Tools", "shazam_port", "recognize.py");
+        Directory.CreateDirectory(Path.GetDirectoryName(script)!);
+        File.WriteAllText(script, """
+            import json,sys,time,pathlib
+            with open(pathlib.Path(sys.argv[1]).with_name('windows.txt'),'a') as f:f.write('run\n')
+            print(json.dumps({'shazamStage':'complete'}),file=sys.stderr,flush=True)
+            print(json.dumps({'ok':False,'rateLimited':True,'error':'rate limited the request'}),flush=True)
+            time.sleep(10)
+            """);
+        using var service = CreateService(env);
+        ApplyProbe(service, true, false, null);
+        var audio = Path.Join(env.ContentRootPath, "audio.flac");
+        await File.WriteAllTextAsync(audio, "fixture");
+
+        var attempt = await service.RecognizeAttemptAsync(audio, CancellationToken.None);
+        Assert.Equal(ShazamRecognitionOutcome.RateLimited, attempt.Outcome);
+        Assert.Equal(ShazamRecognitionOutcome.RateLimited,
+            (await service.RecognizeAttemptAsync(audio, CancellationToken.None)).Outcome);
+        Assert.Single(File.ReadAllLines(Path.Join(env.ContentRootPath, "windows.txt")));
+    }
+
+    [Fact]
+    public async Task RateLimitBeforeDeadlineDoesNotWaitForDescendantHoldingStdout()
+    {
+        using var env = new EnvironmentFixture();
+        var script = Path.Join(env.ContentRootPath, "Tools", "shazam_port", "recognize.py");
+        Directory.CreateDirectory(Path.GetDirectoryName(script)!);
+        File.WriteAllText(script, """
+            import json,sys,time,subprocess
+            print(json.dumps({'shazamStage':'complete'}),file=sys.stderr,flush=True)
+            print(json.dumps({'ok':False,'rateLimited':True,'error':'rate limited the request'}),flush=True)
+            print('trailing diagnostic',flush=True)
+            subprocess.Popen([sys.executable,'-c','import time;time.sleep(7)'],
+                stdin=subprocess.DEVNULL,stdout=sys.stdout,stderr=subprocess.DEVNULL,
+                start_new_session=True)
+            time.sleep(10)
+            """);
+        using var service = CreateService(env);
+        ApplyProbe(service, true, false, null);
+        var audio = Path.Join(env.ContentRootPath, "audio.flac");
+        await File.WriteAllTextAsync(audio, "fixture");
+        var clock = Stopwatch.StartNew();
+
+        var attempt = await service.RecognizeAttemptAsync(audio, CancellationToken.None)
+            .WaitAsync(TimeSpan.FromSeconds(6));
+
+        Assert.Equal(ShazamRecognitionOutcome.RateLimited, attempt.Outcome);
+        Assert.True(clock.Elapsed < TimeSpan.FromSeconds(6), $"recognition took {clock.Elapsed}");
+    }
+
+    [Fact]
+    public async Task RateLimitedSecondWindowKeepsTheFirstWindowMatch()
+    {
+        using var env = new EnvironmentFixture();
+        WriteSecondWindowRateLimitScript(env);
+        using var service = CreateService(env);
+        ApplyProbe(service, true, false, null);
+        var audio = Path.Join(env.ContentRootPath, "audio.flac");
+        await File.WriteAllTextAsync(audio, "fixture");
+
+        var result = await service.RecognizeAsync(audio, CancellationToken.None);
+
+        Assert.NotNull(result);
+        Assert.Equal("100", result!.TrackId);
+    }
+
+    [Fact]
+    public void RateLimitedSecondWindowKeepsTheFirstWindowMatchOnTheSyncPath()
+    {
+        using var env = new EnvironmentFixture();
+        WriteSecondWindowRateLimitScript(env);
+        using var service = CreateService(env);
+        ApplyProbe(service, true, false, null);
+        var audio = Path.Join(env.ContentRootPath, "audio.flac");
+        File.WriteAllText(audio, "fixture");
+
+        var result = service.RecognizeForSource(audio, _ => true, CancellationToken.None);
+
+        Assert.True(result.Matched);
+        Assert.Equal("100", result.Recognition!.TrackId);
+    }
+
+    [Fact]
+    public void IncompatibleFirstWindowThenThrottleIsNotAConfirmedNoMatch()
+    {
+        using var env = new EnvironmentFixture();
+        WriteSecondWindowRateLimitScript(env);
+        using var service = CreateService(env);
+        ApplyProbe(service, true, false, null);
+        var audio = Path.Join(env.ContentRootPath, "audio.flac");
+        File.WriteAllText(audio, "fixture");
+
+        var result = service.RecognizeForSource(audio, _ => false, CancellationToken.None);
+
+        Assert.Equal(ShazamRecognitionOutcome.RateLimited, result.Outcome);
+        Assert.False(result.HasIdentityConflict);
+        Assert.Null(result.Recognition);
+    }
+
+    [Fact]
+    public async Task QueuedRecognitionRechecksTheCooldownAfterTheGate()
+    {
+        using var env = new EnvironmentFixture();
+        var script = Path.Join(env.ContentRootPath, "Tools", "shazam_port", "recognize.py");
+        Directory.CreateDirectory(Path.GetDirectoryName(script)!);
+        File.WriteAllText(script, """
+            import json,sys,time,pathlib
+            with open(pathlib.Path(sys.argv[1]).with_name('windows.txt'),'a') as f:f.write('run\n')
+            time.sleep(.4)
+            print(json.dumps({'ok':False,'rateLimited':True,'error':'https://amp.shazam.com/tag rate limited the request'}))
+            print('trailing diagnostic')
+            sys.exit(1)
+            """);
+        using var service = CreateService(env);
+        ApplyProbe(service, true, false, null);
+        var audio = Path.Join(env.ContentRootPath, "audio.flac");
+        await File.WriteAllTextAsync(audio, "fixture");
+
+        var first = service.RecognizeAsync(audio, CancellationToken.None);
+        await Task.Delay(100);
+        var second = service.RecognizeAsync(audio, CancellationToken.None);
+        await Task.WhenAll(first, second);
+
+        // The second call was queued before the cooldown was set; it must not spawn.
+        Assert.Single(File.ReadAllLines(Path.Join(env.ContentRootPath, "windows.txt")));
+    }
+
+    private static void WriteSecondWindowRateLimitScript(EnvironmentFixture env)
+    {
+        var script = Path.Join(env.ContentRootPath, "Tools", "shazam_port", "recognize.py");
+        Directory.CreateDirectory(Path.GetDirectoryName(script)!);
+        File.WriteAllText(script, """
+            import json,sys
+            window=int(sys.argv[sys.argv.index('--signature-seconds')+1])
+            if window==12:
+                print(json.dumps({'ok':True,'matched':True,'summary':{'trackId':'100','title':'Song 100','artist':'Artist'}}))
+            else:
+                print(json.dumps({'ok':False,'rateLimited':True,'error':'https://amp.shazam.com/tag rate limited the request'}))
+                sys.exit(1)
+            """);
+    }
+
+    [Fact]
+    public void RateLimitedShazamSkipsEnrichmentWithoutPausingTheRun()
+    {
+        using var env = new EnvironmentFixture();
+        var script = Path.Join(env.ContentRootPath, "Tools", "shazam_port", "recognize.py");
+        Directory.CreateDirectory(Path.GetDirectoryName(script)!);
+        File.WriteAllText(script, """
+            import json,sys
+            print(json.dumps({'ok':False,'rateLimited':True,'error':'https://amp.shazam.com/tag rate limited the request'}))
+            sys.exit(1)
+            """);
+        using var service = CreateService(env);
+        ApplyProbe(service, true, false, null);
+        var file = Path.Join(env.ContentRootPath, "recording.flac");
+        File.WriteAllText(file, "fixture");
+        var runnerType = typeof(DeezSpoTag.Web.Services.AutoTag.LocalAutoTagRunner);
+        var runner = System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(runnerType);
+        runnerType.GetField("_shazamRecognitionService", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(runner, service);
+        runnerType.GetField("_logger", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(runner,
+            NullLogger<DeezSpoTag.Web.Services.AutoTag.LocalAutoTagRunner>.Instance);
+        var cache = new Dictionary<string, ShazamRecognitionInfo?>();
+        var context = Activator.CreateInstance(runnerType.GetNestedType("ShazamEnrichmentContext", BindingFlags.NonPublic)!,
+            file, new DeezSpoTag.Web.Services.AutoTag.AutoTagAudioInfo
+            {
+                Title = "Song", Artist = "Artist", Artists = ["Artist"],
+                HasEmbeddedTitle = true, HasEmbeddedArtist = true
+            },
+            new DeezSpoTag.Web.Services.AutoTag.LocalAutoTagRunner.AutoTagRunnerConfig { ForceShazam = true },
+            true, true, cache, (Action<string>)(_ => { }))!;
+        var result = runnerType.GetMethod("TryApplyShazam", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .Invoke(runner, [context, CancellationToken.None])!;
+
+        Assert.False((bool)result.GetType().GetProperty("UsedShazam")!.GetValue(result)!);
+        Assert.False((bool)result.GetType().GetProperty("IsFatal")!.GetValue(result)!);
+        Assert.Equal("Infrastructure", result.GetType().GetProperty("FailureKind")!.GetValue(result)!.ToString());
+        Assert.Empty(cache);
+    }
+
+    [Fact]
+    public void ExternalFingerprintPrepassReportsThrottleAsUnverifiedNotNoMatch()
+    {
+        using var env = new EnvironmentFixture();
+        var script = Path.Join(env.ContentRootPath, "Tools", "shazam_port", "recognize.py");
+        Directory.CreateDirectory(Path.GetDirectoryName(script)!);
+        File.WriteAllText(script, """
+            import json,sys
+            print(json.dumps({'ok':False,'rateLimited':True,'error':'rate limited the request'}))
+            sys.exit(1)
+            """);
+        using var service = CreateService(env);
+        ApplyProbe(service, true, false, null);
+        object?[] create = ["flac", null];
+        var file = (string)typeof(AutoTagCreditRoleFileRoundTripTest)
+            .GetMethod("NewTrack", BindingFlags.NonPublic | BindingFlags.Static)!.Invoke(null, create)!;
+        try
+        {
+            var runnerType = typeof(DeezSpoTag.Web.Services.AutoTag.LocalAutoTagRunner);
+            var runner = System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(runnerType);
+            runnerType.GetField("_shazamRecognitionService", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .SetValue(runner, service);
+            runnerType.GetField("_logger", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .SetValue(runner, NullLogger<DeezSpoTag.Web.Services.AutoTag.LocalAutoTagRunner>.Instance);
+            var plan = Activator.CreateInstance(runnerType.GetNestedType("AutoTagRunPlan", BindingFlags.NonPublic)!, true)!;
+            var planType = plan.GetType();
+            planType.GetProperty("Files")!.SetValue(plan, new List<string> { file });
+            planType.GetProperty("EffectivePlatforms")!.SetValue(plan, new List<string> { "itunes" });
+            planType.GetProperty("TargetPath")!.SetValue(plan, Path.GetDirectoryName(file)!);
+            planType.GetProperty("Config")!.SetValue(plan,
+                new DeezSpoTag.Web.Services.AutoTag.LocalAutoTagRunner.AutoTagRunnerConfig { ForceShazam = true });
+            planType.GetProperty("ShazamCache")!.SetValue(plan, new Dictionary<string, ShazamRecognitionInfo?>());
+            var statuses = new List<DeezSpoTag.Web.Services.TaggingStatusWrap>();
+
+            var continued = (bool)runnerType.GetMethod("TryApplyShazamAndPrepareExternalAudio",
+                BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(runner,
+                [plan, 0, (Action<DeezSpoTag.Web.Services.TaggingStatusWrap>)statuses.Add,
+                    (Action<string>)(_ => { }), CancellationToken.None])!;
+
+            Assert.True(continued);
+            Assert.Contains(statuses, status => status.Status?.Outcome == "fingerprint_unverified");
+            Assert.DoesNotContain(statuses, status => status.Status?.Outcome == "fingerprint_no_match");
+        }
+        finally
+        {
+            Directory.Delete((string)create[1]!, true);
+        }
+    }
+
+    [Fact]
+    public async Task RateLimitedMatcherDoesNotCacheAFalseNoMatch()
+    {
+        using var env = new EnvironmentFixture();
+        var script = Path.Join(env.ContentRootPath, "Tools", "shazam_port", "recognize.py");
+        Directory.CreateDirectory(Path.GetDirectoryName(script)!);
+        File.WriteAllText(script, """
+            import json,sys,pathlib
+            with open(pathlib.Path(sys.argv[1]).with_name('windows.txt'),'a') as f:f.write('run\n')
+            print(json.dumps({'ok':False,'rateLimited':True,'error':'rate limited the request'}))
+            sys.exit(1)
+            """);
+        using var service = CreateService(env);
+        ApplyProbe(service, true, false, null);
+        var file = Path.Join(env.ContentRootPath, "audio.flac");
+        await File.WriteAllTextAsync(file, "fixture");
+        var matcher = new DeezSpoTag.Web.Services.AutoTag.ShazamMatcher(service,
+            NullLogger<DeezSpoTag.Web.Services.AutoTag.ShazamMatcher>.Instance);
+        var cache = new Dictionary<string, ShazamRecognitionInfo?>();
+        var info = new DeezSpoTag.Web.Services.AutoTag.AutoTagAudioInfo { Title = "Song", Artist = "Artist" };
+
+        Assert.Null(await matcher.MatchAsync(file, info, new(), new(), cache, CancellationToken.None));
+        Assert.Empty(cache);
+        typeof(ShazamRecognitionService).GetField("_rateLimitedUntilUtc", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .SetValue(service, DateTimeOffset.UtcNow.AddSeconds(-1));
+        Assert.Null(await matcher.MatchAsync(file, info, new(), new(), cache, CancellationToken.None));
+        Assert.Equal(2, File.ReadAllLines(Path.Join(env.ContentRootPath, "windows.txt")).Length);
     }
 
     [Fact]

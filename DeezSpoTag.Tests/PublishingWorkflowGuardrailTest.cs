@@ -465,6 +465,7 @@ public sealed class PublishingWorkflowGuardrailTest
     [InlineData("DeezSpoTag.Core/Utils/TrackTitleMatcher.cs", new[] { "TrackTitleMatcherTest", "AutoTagTitleIdentityTest", "ShazamTrackIdentityTest", "PreTagAlbumOrganizationBoundaryTest" })]
     [InlineData("DeezSpoTag.Web/Services/AutoTag/LocalAutoTagRunner.PlatformMatching.cs", new[] { "ShazamRecognitionReliabilityTest", "AutoTagReviewRoutingTest", "AutoTagServiceEligibilityTest", "PreTagAlbumOrganizationBoundaryTest" })]
     [InlineData("DeezSpoTag.Web/Services/AutoTag/ShazamMatcher.cs", new[] { "EnhancementFingerprintRecoveryGuardrailTest", "ShazamTrackIdentityTest", "ShazamMatcherPrivateHelpersTest", "AutoTagConsistencyLifecycleTest" })]
+    [InlineData("DeezSpoTag.Web/Controllers/Api/ShazamApiController.cs", new[] { "ShazamLiveCaptureGuardrailTest", "ShazamRecognitionReliabilityTest" })]
     [InlineData("DeezSpoTag.Web/Services/AutoTag/LocalAutoTagRunner.Shazam.cs", new[] { "EnhancementFingerprintRecoveryGuardrailTest", "ShazamRecognitionReliabilityTest", "ShazamTrackIdentityTest", "AutoTagConsistencyLifecycleTest" })]
     [InlineData("DeezSpoTag.Web/Services/ShazamRecognitionService.cs", new[] { "ShazamRecognitionReliabilityTest", "ShazamTrackIdentityTest", "PreTagAlbumOrganizationBoundaryTest" })]
     [InlineData("DeezSpoTag.Services/Download/Shared/DeezSpoTagApp.cs", new[] { "DownloadQueueEnqueueHelperTest", "DownloadCancellationRegistryTest", "ManualUnavailableRetryLifecycleTest", "ActivitiesControllerContractTest" })]

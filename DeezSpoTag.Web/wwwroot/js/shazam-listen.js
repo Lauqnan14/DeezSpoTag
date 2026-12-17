@@ -922,24 +922,20 @@
         }
 
         if (!response.ok) {
-            persistLastFailure({
+            const diagnosticPayload = response.status === 429 || payload?.reason === 'rate_limited'
+                ? { reason: 'rate_limited' }
+                : payload;
+            const failure = {
                 phase,
                 attempt,
                 logoSessionId,
                 clientRequestId,
                 status: response.status,
                 statusText: response.statusText,
-                payload
-            });
-            console.warn('Shazam mic upload failed', {
-                phase,
-                attempt,
-                logoSessionId,
-                clientRequestId,
-                status: response.status,
-                statusText: response.statusText,
-                payload
-            });
+                payload: diagnosticPayload
+            };
+            persistLastFailure(failure);
+            console.warn('Shazam mic upload failed', failure);
         }
 
         return { response, payload };
@@ -950,7 +946,9 @@
         const detail = extractShazamApiError(payload);
         setState('error');
 
-        if (reason === 'recognizer_unavailable') {
+        if (reason === 'rate_limited' || status === 429) {
+            notify('Shazam is temporarily rate limited. Wait a minute before trying again.', 'warning');
+        } else if (reason === 'recognizer_unavailable') {
             notify(detail || 'Shazam recognizer is unavailable on the server.', 'error');
         } else if (reason === 'recognizer_error') {
             notify(detail || 'Shazam recognizer failed while processing this sample.', 'error');
@@ -1036,6 +1034,15 @@
 
         if (response.ok && payload?.matched) {
             return await completeLogoSession(sessionId, payload);
+        }
+
+        if (!response.ok && (response.status === 429 || payload?.reason === 'rate_limited')) {
+            // An early throttle applies to the host, not the audio sample. Do not
+            // waste the final attempt or ask for a cleaner capture.
+            activeLogoSession = null;
+            await releaseAudio();
+            notifyShazamApiFailure(payload, response.status);
+            return false;
         }
 
         if (options?.silentNoMatch) {

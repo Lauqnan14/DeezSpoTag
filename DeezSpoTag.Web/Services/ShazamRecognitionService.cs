@@ -24,6 +24,10 @@ public sealed class ShazamRecognitionService : IDisposable
     // deadlines; the overall ceiling also bounds stage transitions and shutdown.
     private const int RecognizerScriptTimeoutSeconds = 12;
     private const int RecognizerScriptMaxRetries = 3;
+    // Shazam throttles per source IP (about five requests a minute observed
+    // upstream), so a 429 is a host-wide condition shared by every recognition,
+    // live or batch. One cooldown keeps a single answer from becoming a burst.
+    private static readonly TimeSpan RateLimitCooldown = TimeSpan.FromMinutes(1);
     private const string ToolsDirectory = "Tools";
     private const string ShazamPortDirectory = "shazam_port";
     private static readonly string[] BashExecutableCandidates =
@@ -40,6 +44,8 @@ public sealed class ShazamRecognitionService : IDisposable
     private readonly ShazamDiscoveryService _discoveryService;
     private readonly ILogger<ShazamRecognitionService> _logger;
     private readonly SemaphoreSlim _recognizerGate = new(1, 1);
+    private readonly object _rateLimitSync = new();
+    private DateTimeOffset _rateLimitedUntilUtc = DateTimeOffset.MinValue;
     private readonly ConcurrentDictionary<int, Process> _activeRecognizerProcesses = new();
     private readonly SemaphoreSlim _runtimeProbeGate = new(1, 1);
     private volatile RecognizerRuntimeProbe? _runtimeProbe;
@@ -172,9 +178,14 @@ public sealed class ShazamRecognitionService : IDisposable
         string filePath,
         CancellationToken cancellationToken = default)
     {
-        var attempt = await RecognizeWithResilienceAsync(filePath, cancellationToken);
+        var attempt = await RecognizeAttemptAsync(filePath, cancellationToken);
         return attempt.Matched ? attempt.Recognition : null;
     }
+
+    public Task<ShazamRecognitionAttempt> RecognizeAttemptAsync(
+        string filePath,
+        CancellationToken cancellationToken = default)
+        => RecognizeWithResilienceAsync(filePath, cancellationToken);
 
     private async Task<ShazamRecognitionAttempt> RecognizeWithResilienceAsync(
         string filePath,
@@ -196,6 +207,17 @@ public sealed class ShazamRecognitionService : IDisposable
                 filePath,
                 signatureWindowSeconds,
                 cancellationToken);
+            if (attempt.Outcome == ShazamRecognitionOutcome.RateLimited)
+            {
+                // Stop spending windows on the throttle, but keep what already matched.
+                if (audioOnlyMatches.Count == 0)
+                {
+                    return attempt;
+                }
+
+                break;
+            }
+
             var earlyResult = RecordAudioOnlyAttempt(attempt, audioOnlyMatches, ref firstRecognizerFailure);
             if (earlyResult is not null)
             {
@@ -254,6 +276,7 @@ public sealed class ShazamRecognitionService : IDisposable
         var failure = portedExecution.State switch
         {
             PortedRecognizerState.Unavailable => new PortedFailureState(true, false, portedExecution.Error),
+            PortedRecognizerState.RateLimited => new PortedFailureState(false, false, portedExecution.Error, RateLimited: true),
             PortedRecognizerState.Error => new PortedFailureState(false, true, portedExecution.Error),
             _ => PortedFailureState.None
         };
@@ -276,12 +299,26 @@ public sealed class ShazamRecognitionService : IDisposable
         }
 
         ShazamRecognitionAttempt? firstRecognizerFailure = null;
+        ShazamRecognitionAttempt? rateLimitedAttempt = null;
         var audioOnlyMatches = new List<ShazamRecognitionAttempt>();
         foreach (var attempt in AudioOnlySignatureRetryWindowsSeconds.Select(signatureWindowSeconds => RecognizeWithDetails(
                      filePath,
                      signatureWindowSeconds: signatureWindowSeconds,
                      cancellationToken: cancellationToken)))
         {
+            if (attempt.Outcome == ShazamRecognitionOutcome.RateLimited)
+            {
+                // Stop spending windows on the throttle, but keep what already matched;
+                // the identity filtering below still runs on those matches.
+                if (audioOnlyMatches.Count == 0)
+                {
+                    return attempt;
+                }
+
+                rateLimitedAttempt = attempt;
+                break;
+            }
+
             var earlyResult = RecordAudioOnlyAttempt(attempt, audioOnlyMatches, ref firstRecognizerFailure);
             if (earlyResult is not null)
             {
@@ -294,6 +331,8 @@ public sealed class ShazamRecognitionService : IDisposable
             var compatible = audioOnlyMatches.Where(attempt => acceptsIdentity(attempt.Recognition!)).ToList();
             if (compatible.Count > 0)
                 return FinishAudioOnlySelection(compatible, firstRecognizerFailure);
+            if (rateLimitedAttempt is not null)
+                return rateLimitedAttempt;
             var corroborated = audioOnlyMatches.Count > 1
                 && audioOnlyMatches.Select(attempt => BuildFingerprintIdentity(attempt.Recognition!))
                     .Distinct(StringComparer.OrdinalIgnoreCase).Count() == 1
@@ -535,6 +574,11 @@ public sealed class ShazamRecognitionService : IDisposable
             return new PortedFailureState(true, false, portedExecution.Error);
         }
 
+        if (portedExecution.State == PortedRecognizerState.RateLimited)
+        {
+            return new PortedFailureState(false, false, portedExecution.Error, RateLimited: true);
+        }
+
         if (portedExecution.State == PortedRecognizerState.Error)
         {
             return new PortedFailureState(false, true, portedExecution.Error);
@@ -544,9 +588,9 @@ public sealed class ShazamRecognitionService : IDisposable
     }
 
     private static ShazamRecognitionAttempt BuildFailureAttempt(PortedFailureState state)
-        => BuildFailureAttempt(state.RecognizerUnavailable, state.RecognizerFailed, state.RecognizerError);
+        => BuildFailureAttempt(state.RecognizerUnavailable, state.RecognizerFailed, state.RecognizerError, state.RateLimited);
 
-    private static ShazamRecognitionAttempt BuildFailureAttempt(bool recognizerUnavailable, bool recognizerFailed, string? recognizerError)
+    private static ShazamRecognitionAttempt BuildFailureAttempt(bool recognizerUnavailable, bool recognizerFailed, string? recognizerError, bool rateLimited = false)
     {
         if (recognizerUnavailable)
         {
@@ -554,6 +598,15 @@ public sealed class ShazamRecognitionService : IDisposable
             {
                 Outcome = ShazamRecognitionOutcome.RecognizerUnavailable,
                 Error = FirstNonEmpty(recognizerError, "Shazam recognizer script is unavailable.")
+            };
+        }
+
+        if (rateLimited)
+        {
+            return new ShazamRecognitionAttempt
+            {
+                Outcome = ShazamRecognitionOutcome.RateLimited,
+                Error = FirstNonEmpty(recognizerError, "Shazam rate limited the request.")
             };
         }
 
@@ -572,7 +625,7 @@ public sealed class ShazamRecognitionService : IDisposable
         };
     }
 
-    private readonly record struct PortedFailureState(bool RecognizerUnavailable, bool RecognizerFailed, string? RecognizerError)
+    private readonly record struct PortedFailureState(bool RecognizerUnavailable, bool RecognizerFailed, string? RecognizerError, bool RateLimited = false)
     {
         public static PortedFailureState None => new(false, false, null);
     }
@@ -633,6 +686,11 @@ public sealed class ShazamRecognitionService : IDisposable
         int? signatureWindowSeconds,
         CancellationToken cancellationToken)
     {
+        if (TryBuildRateLimitedExecution() is { } rateLimited)
+        {
+            return rateLimited;
+        }
+
         var scriptPath = GetRecognizerScriptPath();
 
         // Only a probe that positively failed short-circuits. An absent probe means the
@@ -652,6 +710,13 @@ public sealed class ShazamRecognitionService : IDisposable
         await _recognizerGate.WaitAsync(cancellationToken);
         try
         {
+            // The gate queue can outlive the check above: a call that waited while
+            // another recognition tripped the limit must not spawn and extend it.
+            if (TryBuildRateLimitedExecution() is { } queuedRateLimited)
+            {
+                return queuedRateLimited;
+            }
+
             using var process = new Process { StartInfo = startInfo };
             if (!TryStartRecognizerProcess(process, pythonExecutable, out var startError))
             {
@@ -697,8 +762,34 @@ public sealed class ShazamRecognitionService : IDisposable
                     }
                     return errors.ToString();
                 }
-                var stdoutTask = process.StandardOutput.ReadToEndAsync(CancellationToken.None);
+                string? rateLimitedOutputLine = null;
+                async Task<string> ReadOutputAsync()
+                {
+                    var output = new System.Text.StringBuilder();
+                    while (await process.StandardOutput.ReadLineAsync() is { } line)
+                    {
+                        try
+                        {
+                            using var doc = JsonDocument.Parse(line);
+                            if (doc.RootElement.ValueKind == JsonValueKind.Object
+                                && doc.RootElement.TryGetProperty("rateLimited", out var limited)
+                                && limited.ValueKind == JsonValueKind.True)
+                                Volatile.Write(ref rateLimitedOutputLine, line);
+                        }
+                        catch (JsonException) { /* Non-protocol stdout is not evidence of a throttle. */ }
+                        if (output.Length < 1024 * 1024) output.AppendLine(line);
+                    }
+                    return output.ToString();
+                }
+                var stdoutTask = ReadOutputAsync();
                 var stderrTask = ReadDiagnosticsAsync();
+                // Pipe owners other than the direct child may survive termination; if
+                // either drain faults after cancellation, observe it without blocking.
+                _ = Task.WhenAll(stdoutTask, stderrTask).ContinueWith(
+                    static task => _ = task.Exception,
+                    CancellationToken.None,
+                    TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+                    TaskScheduler.Default);
                 try
                 {
                     await process.WaitForExitAsync(timeout.Token);
@@ -706,14 +797,30 @@ public sealed class ShazamRecognitionService : IDisposable
                 catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
                 {
                     var terminated = TryTerminateRecognizerProcess(process);
-                    if (terminated) await Task.WhenAll(stdoutTask, stderrTask);
-                    var stage = stages[Volatile.Read(ref stageIndex)];
-                    _logger.LogWarning("Shazam recognition timed out during {Stage} (stage budget {Seconds}s).", stage, budgets[stageIndex].TotalSeconds);
+                    // A descendant may still hold a redirected pipe open. Never wait
+                    // indefinitely for its drain after terminating the parent.
+                    if (terminated)
+                    {
+                        try { await Task.WhenAll(stdoutTask, stderrTask).WaitAsync(TimeSpan.FromSeconds(1)); }
+                        catch (TimeoutException)
+                        {
+                            _logger.LogDebug("Shazam recognizer output pipes remained open after process termination.");
+                        }
+                    }
+                    var outputAtTimeout = Volatile.Read(ref rateLimitedOutputLine);
+                    if (!string.IsNullOrWhiteSpace(outputAtTimeout))
+                    {
+                        var reported = ParsePortedRecognizerOutput(outputAtTimeout);
+                        if (reported.State == PortedRecognizerState.RateLimited) return reported;
+                    }
+                    var stageIndexAtTimeout = Volatile.Read(ref stageIndex);
+                    var stage = stages[stageIndexAtTimeout];
+                    _logger.LogWarning("Shazam recognition timed out during {Stage} (stage budget {Seconds}s).", stage, budgets[stageIndexAtTimeout].TotalSeconds);
                     return new PortedRecognizerExecution
                     {
                         State = PortedRecognizerState.Error,
                         Error = terminated
-                            ? $"Shazam recognizer timed out during {stage} (stage budget {budgets[stageIndex].TotalSeconds:0}s)."
+                            ? $"Shazam recognizer timed out during {stage} (stage budget {budgets[stageIndexAtTimeout].TotalSeconds:0}s)."
                             : $"Shazam recognizer timed out during {stage} and its process did not terminate."
                     };
                 }
@@ -723,14 +830,37 @@ public sealed class ShazamRecognitionService : IDisposable
                     throw;
                 }
 
-                var stdout = (await stdoutTask).Trim();
-                var stderr = (await stderrTask).Trim();
+                // A child that exits can leave descendants holding redirected pipes.
+                // Keep the normal result bounded just like the timeout cleanup.
+                try { await Task.WhenAll(stdoutTask, stderrTask).WaitAsync(TimeSpan.FromSeconds(2)); }
+                catch (TimeoutException)
+                {
+                    var partial = Volatile.Read(ref rateLimitedOutputLine);
+                    if (!string.IsNullOrWhiteSpace(partial))
+                    {
+                        var reported = ParsePortedRecognizerOutput(partial);
+                        if (reported.State == PortedRecognizerState.RateLimited) return reported;
+                    }
+                    return new PortedRecognizerExecution
+                    {
+                        State = PortedRecognizerState.Error,
+                        Error = "Shazam recognizer output did not finish after process exit."
+                    };
+                }
+                var stdout = stdoutTask.Result.Trim();
+                var stderr = stderrTask.Result.Trim();
                 if (process.ExitCode != 0)
                 {
+                    var rateLimitAtExit = Volatile.Read(ref rateLimitedOutputLine);
+                    if (!string.IsNullOrWhiteSpace(rateLimitAtExit))
+                    {
+                        var limited = ParsePortedRecognizerOutput(rateLimitAtExit);
+                        if (limited.State == PortedRecognizerState.RateLimited) return limited;
+                    }
                     if (!string.IsNullOrWhiteSpace(stdout))
                     {
                         var reported = ParsePortedRecognizerOutput(stdout);
-                        if (reported.State == PortedRecognizerState.Error) return reported;
+                        if (reported.State is PortedRecognizerState.Error or PortedRecognizerState.RateLimited) return reported;
                     }
                     if (_logger.IsEnabled(LogLevel.Debug))
                     {
@@ -767,6 +897,38 @@ public sealed class ShazamRecognitionService : IDisposable
         finally
         {
             _recognizerGate.Release();
+        }
+    }
+
+    private PortedRecognizerExecution? TryBuildRateLimitedExecution()
+    {
+        if (!TryGetRateLimitCooldown(out var remaining))
+        {
+            return null;
+        }
+
+        _logger.LogDebug("Shazam recognition skipped: host cooldown, {Seconds:0}s remaining.", remaining.TotalSeconds);
+        return new PortedRecognizerExecution
+        {
+            State = PortedRecognizerState.RateLimited,
+            Error = $"Shazam rate limited this host; cooling down for {Math.Ceiling(remaining.TotalSeconds):0}s."
+        };
+    }
+
+    private bool TryGetRateLimitCooldown(out TimeSpan remaining)
+    {
+        lock (_rateLimitSync)
+        {
+            remaining = _rateLimitedUntilUtc - DateTimeOffset.UtcNow;
+            return remaining > TimeSpan.Zero;
+        }
+    }
+
+    private void BeginRateLimitCooldown()
+    {
+        lock (_rateLimitSync)
+        {
+            _rateLimitedUntilUtc = DateTimeOffset.UtcNow + RateLimitCooldown;
         }
     }
 
@@ -1200,9 +1362,21 @@ public sealed class ShazamRecognitionService : IDisposable
         var error = root.TryGetProperty("error", out var errElement) && errElement.ValueKind == JsonValueKind.String
             ? errElement.GetString()
             : null;
+        var rateLimited = root.TryGetProperty("rateLimited", out var rateLimitedElement)
+            && rateLimitedElement.ValueKind == JsonValueKind.True;
         if (_logger.IsEnabled(LogLevel.Debug))
         {
-            _logger.LogDebug("Shazam ported recognizer did not return ok=true. error={Error}", error ?? "unknown");
+            _logger.LogDebug("Shazam ported recognizer did not return ok=true. rateLimited={RateLimited} error={Error}", rateLimited, error ?? "unknown");
+        }
+
+        if (rateLimited)
+        {
+            BeginRateLimitCooldown();
+            return new PortedRecognizerExecution
+            {
+                State = PortedRecognizerState.RateLimited,
+                Error = FirstNonEmpty(error, "Shazam rate limited the request.")
+            };
         }
 
         return new PortedRecognizerExecution
@@ -1690,6 +1864,7 @@ public sealed class ShazamRecognitionService : IDisposable
     {
         Recognized,
         NoMatch,
+        RateLimited,
         Error,
         Unavailable
     }
@@ -1717,7 +1892,8 @@ public enum ShazamRecognitionOutcome
     NoMatch,
     RecognizerError,
     RecognizerUnavailable,
-    InvalidInput
+    InvalidInput,
+    RateLimited
 }
 
 public sealed class ShazamRecognitionInfo

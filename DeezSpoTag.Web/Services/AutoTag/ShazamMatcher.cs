@@ -33,7 +33,8 @@ public sealed class ShazamMatcher
         ShazamMatchConfig config,
         IDictionary<string, ShazamRecognitionInfo?> cache,
         CancellationToken cancellationToken,
-        bool trustSourceIdentity = true)
+        bool trustSourceIdentity = true,
+        bool reportRateLimit = false)
     {
         if (!_recognitionService.IsAvailable)
         {
@@ -44,8 +45,16 @@ public sealed class ShazamMatcher
 
         if (!cache.TryGetValue(filePath, out var recognized))
         {
-            recognized = await _recognitionService.RecognizeAsync(filePath, cancellationToken);
-            cache[filePath] = recognized;
+            var attempt = await _recognitionService.RecognizeAttemptAsync(filePath, cancellationToken);
+            recognized = attempt.Recognition;
+            if (reportRateLimit && attempt.Outcome == ShazamRecognitionOutcome.RateLimited)
+            {
+                throw new InvalidOperationException("Shazam is temporarily rate limited; fingerprint not verified.");
+            }
+            if (attempt.Outcome is ShazamRecognitionOutcome.Matched or ShazamRecognitionOutcome.NoMatch)
+            {
+                cache[filePath] = recognized;
+            }
         }
 
         if (recognized == null || !recognized.HasCoreMetadata)

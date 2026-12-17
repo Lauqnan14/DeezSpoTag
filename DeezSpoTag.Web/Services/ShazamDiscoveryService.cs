@@ -84,6 +84,9 @@ public sealed partial class ShazamDiscoveryService
     private const int SongDetailsVersion = 1;
     private const int MaxSongDetailsBytes = 8 * 1024 * 1024;
     private readonly ConcurrentDictionary<string, Lazy<Task<ShazamTrackCard?>>> _detailRequests = new(StringComparer.Ordinal);
+    private readonly SemaphoreSlim _detailsRequestGate = new(1, 1);
+    private readonly object _detailsRateLimitSync = new();
+    private DateTimeOffset _detailsRateLimitedUntilUtc;
 
     public async Task<ShazamTrackCard?> GetSongDetailsAsync(ShazamTrackCard track,
         CancellationToken cancellationToken = default, bool refresh = false)
@@ -127,83 +130,107 @@ public sealed partial class ShazamDiscoveryService
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
         { _logger.LogDebug(ex, "Cannot read optional Shazam details cache"); }
+        token.ThrowIfCancellationRequested();
         if (!refresh && cached?.DetailsRetrievedAt > DateTimeOffset.UtcNow.AddDays(-7)) return cached;
         using var bounded = CancellationTokenSource.CreateLinkedTokenSource(token);
         bounded.CancelAfter(TimeSpan.FromSeconds(18));
         try
         {
-            for (var attempt = 0; attempt < 2; attempt++)
+            await _detailsRequestGate.WaitAsync(bounded.Token);
+            try
             {
-                var slug = string.Join("-", System.Text.RegularExpressions.Regex.Matches(expected.Title.ToLowerInvariant(), @"[\p{L}\p{N}]+",
-                        System.Text.RegularExpressions.RegexOptions.None, TimeSpan.FromMilliseconds(250))
-                    .Select(match => match.Value));
-                using var request = new HttpRequestMessage(HttpMethod.Get, $"https://www.shazam.com/song/{pageId}/{Uri.EscapeDataString(slug)}");
-                request.Headers.TryAddWithoutValidation("User-Agent", "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36");
-                request.Headers.TryAddWithoutValidation("Sec-CH-UA", "\"Not:A-Brand\";v=\"8\", \"Chromium\";v=\"156\", \"Google Chrome\";v=\"156\"");
-                request.Version = HttpVersion.Version20;
-                request.VersionPolicy = HttpVersionPolicy.RequestVersionExact;
-                request.Headers.TryAddWithoutValidation("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/jxl,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7");
-                request.Headers.TryAddWithoutValidation("Accept-Encoding", "gzip, deflate, br");
-                request.Headers.TryAddWithoutValidation("Accept-Language", Language);
-                using var response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, bounded.Token);
-                if (((int)response.StatusCode == 429 || (int)response.StatusCode >= 500) && attempt == 0)
+                token.ThrowIfCancellationRequested();
+                lock (_detailsRateLimitSync)
                 {
-                    await Task.Delay(TimeSpan.FromMilliseconds(400), bounded.Token);
-                    continue;
+                    token.ThrowIfCancellationRequested();
+                    if (DateTimeOffset.UtcNow < _detailsRateLimitedUntilUtc) return cached;
                 }
-                if (!response.IsSuccessStatusCode || response.Content.Headers.ContentLength > MaxSongDetailsBytes) return cached;
-                await using var rawStream = await response.Content.ReadAsStreamAsync(bounded.Token);
-                Stream stream = rawStream;
-                // Some injected HttpClients decompress automatically (and remove these headers),
-                // others do not. Bound the decoded document in either case.
-                foreach (var encoding in response.Content.Headers.ContentEncoding.Reverse())
+                for (var attempt = 0; attempt < 2; attempt++)
                 {
-                    stream = encoding.ToLowerInvariant() switch
+                    var slug = string.Join("-", System.Text.RegularExpressions.Regex.Matches(expected.Title.ToLowerInvariant(), @"[\p{L}\p{N}]+",
+                            System.Text.RegularExpressions.RegexOptions.None, TimeSpan.FromMilliseconds(250))
+                        .Select(match => match.Value));
+                    using var request = new HttpRequestMessage(HttpMethod.Get, $"https://www.shazam.com/song/{pageId}/{Uri.EscapeDataString(slug)}");
+                    request.Headers.TryAddWithoutValidation("User-Agent", "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36");
+                    request.Headers.TryAddWithoutValidation("Sec-CH-UA", "\"Not:A-Brand\";v=\"8\", \"Chromium\";v=\"156\", \"Google Chrome\";v=\"156\"");
+                    request.Version = HttpVersion.Version20;
+                    request.VersionPolicy = HttpVersionPolicy.RequestVersionExact;
+                    request.Headers.TryAddWithoutValidation("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/jxl,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7");
+                    request.Headers.TryAddWithoutValidation("Accept-Encoding", "gzip, deflate, br");
+                    request.Headers.TryAddWithoutValidation("Accept-Language", Language);
+                    using var response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, bounded.Token);
+                    if (response.StatusCode == HttpStatusCode.TooManyRequests)
                     {
-                        "gzip" => new System.IO.Compression.GZipStream(stream, System.IO.Compression.CompressionMode.Decompress),
-                        "deflate" => new System.IO.Compression.DeflateStream(stream, System.IO.Compression.CompressionMode.Decompress),
-                        "br" => new System.IO.Compression.BrotliStream(stream, System.IO.Compression.CompressionMode.Decompress),
-                        "identity" => stream,
-                        _ => throw new HttpRequestException("Unsupported Shazam document encoding")
-                    };
+                        lock (_detailsRateLimitSync)
+                        {
+                            _detailsRateLimitedUntilUtc = DateTimeOffset.UtcNow.AddMinutes(1);
+                        }
+                        _logger.LogWarning("Shazam song details rate limited; pausing optional detail requests.");
+                        return cached;
+                    }
+                    if ((int)response.StatusCode >= 500 && attempt == 0)
+                    {
+                        await Task.Delay(TimeSpan.FromMilliseconds(400), bounded.Token);
+                        continue;
+                    }
+                    if (!response.IsSuccessStatusCode || response.Content.Headers.ContentLength > MaxSongDetailsBytes) return cached;
+                    await using var rawStream = await response.Content.ReadAsStreamAsync(bounded.Token);
+                    Stream stream = rawStream;
+                    // Some injected HttpClients decompress automatically (and remove these headers),
+                    // others do not. Bound the decoded document in either case.
+                    foreach (var encoding in response.Content.Headers.ContentEncoding.Reverse())
+                    {
+                        stream = encoding.ToLowerInvariant() switch
+                        {
+                            "gzip" => new System.IO.Compression.GZipStream(stream, System.IO.Compression.CompressionMode.Decompress),
+                            "deflate" => new System.IO.Compression.DeflateStream(stream, System.IO.Compression.CompressionMode.Decompress),
+                            "br" => new System.IO.Compression.BrotliStream(stream, System.IO.Compression.CompressionMode.Decompress),
+                            "identity" => stream,
+                            _ => throw new HttpRequestException("Unsupported Shazam document encoding")
+                        };
+                    }
+                    await using var decodedStream = stream;
+                    using var body = new MemoryStream();
+                    var buffer = new byte[16384];
+                    int count;
+                    while ((count = await stream.ReadAsync(buffer, bounded.Token)) > 0)
+                    {
+                        if (body.Length + count > MaxSongDetailsBytes) return cached;
+                        body.Write(buffer, 0, count);
+                    }
+                    var accepted = ParseSongDetails(expected, Encoding.UTF8.GetString(body.ToArray()));
+                    if (accepted is null) return cached;
+                    if (cached?.SongDetails is { } previous && accepted.SongDetails is { } fresh)
+                    {
+                        fresh.Bpm ??= previous.Bpm;
+                        fresh.Melodicness ??= previous.Melodicness;
+                        fresh.Danceability ??= previous.Danceability;
+                        fresh.Energy ??= previous.Energy;
+                        fresh.Valence ??= previous.Valence;
+                        fresh.Acousticness ??= previous.Acousticness;
+                        foreach (var entry in previous.Other) fresh.Other.TryAdd(entry.Key, entry.Value);
+                        accepted = accepted with { AnalysisBpm = accepted.AnalysisBpm ?? cached.AnalysisBpm };
+                    }
+                    var temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+                    try
+                    {
+                        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+                        await File.WriteAllTextAsync(temporary, JsonSerializer.Serialize(accepted), bounded.Token);
+                        File.Move(temporary, path, overwrite: true);
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                    { _logger.LogDebug(ex, "Cannot save optional Shazam details cache"); }
+                    finally
+                    {
+                        try { if (File.Exists(temporary)) File.Delete(temporary); }
+                        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { _logger.LogDebug(ex, "Cannot remove optional Shazam details temporary file"); }
+                    }
+                    return accepted;
                 }
-                await using var decodedStream = stream;
-                using var body = new MemoryStream();
-                var buffer = new byte[16384];
-                int count;
-                while ((count = await stream.ReadAsync(buffer, bounded.Token)) > 0)
-                {
-                    if (body.Length + count > MaxSongDetailsBytes) return cached;
-                    body.Write(buffer, 0, count);
-                }
-                var accepted = ParseSongDetails(expected, Encoding.UTF8.GetString(body.ToArray()));
-                if (accepted is null) return cached;
-                if (cached?.SongDetails is { } previous && accepted.SongDetails is { } fresh)
-                {
-                    fresh.Bpm ??= previous.Bpm;
-                    fresh.Melodicness ??= previous.Melodicness;
-                    fresh.Danceability ??= previous.Danceability;
-                    fresh.Energy ??= previous.Energy;
-                    fresh.Valence ??= previous.Valence;
-                    fresh.Acousticness ??= previous.Acousticness;
-                    foreach (var entry in previous.Other) fresh.Other.TryAdd(entry.Key, entry.Value);
-                    accepted = accepted with { AnalysisBpm = accepted.AnalysisBpm ?? cached.AnalysisBpm };
-                }
-                var temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
-                try
-                {
-                    Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-                    await File.WriteAllTextAsync(temporary, JsonSerializer.Serialize(accepted), bounded.Token);
-                    File.Move(temporary, path, overwrite: true);
-                }
-                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-                { _logger.LogDebug(ex, "Cannot save optional Shazam details cache"); }
-                finally
-                {
-                    try { if (File.Exists(temporary)) File.Delete(temporary); }
-                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { _logger.LogDebug(ex, "Cannot remove optional Shazam details temporary file"); }
-                }
-                return accepted;
+            }
+            finally
+            {
+                _detailsRequestGate.Release();
             }
         }
         catch (OperationCanceledException) when (!token.IsCancellationRequested)

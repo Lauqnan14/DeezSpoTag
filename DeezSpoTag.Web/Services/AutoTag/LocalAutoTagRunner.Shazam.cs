@@ -65,8 +65,18 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
             if (!context.Plan.ShazamCache.TryGetValue(context.File, out var recognized))
             {
                 if (_shazamRecognitionService is null || !_shazamRecognitionService.IsAvailable) return null;
-                recognized = await _shazamRecognitionService.RecognizeAsync(context.File, bounded.Token);
-                context.Plan.ShazamCache[context.File] = recognized;
+                var attempt = await _shazamRecognitionService.RecognizeAttemptAsync(context.File, bounded.Token);
+                recognized = attempt.Recognition;
+                if (attempt.Outcome is ShazamRecognitionOutcome.Matched or ShazamRecognitionOutcome.NoMatch)
+                {
+                    context.Plan.ShazamCache[context.File] = recognized;
+                }
+                else
+                {
+                    // A transient failure is not a file-level negative result; another
+                    // provider or a later stage may retry after the host cooldown.
+                    context.Plan.SharedSongDetails.TryRemove(context.FileIndex, out _);
+                }
             }
             if (recognized?.SongDetails is { } existing) return existing;
             if (recognized is null || _shazamRecognitionService is null) return null;
@@ -192,7 +202,8 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
             shazamConfig,
             shazamCache,
             token,
-            trustSourceIdentity: identityIsTrusted);
+            trustSourceIdentity: identityIsTrusted,
+            reportRateLimit: true);
     }
 
     private async Task<AutoTagMatchResult?> TryMatchShazamByIdsAsync(
@@ -361,6 +372,18 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
         if (recognized == null)
         {
             var outcome = attempt?.Outcome ?? ShazamRecognitionOutcome.NoMatch;
+            if (outcome == ShazamRecognitionOutcome.RateLimited)
+            {
+                // Shazam throttles the host, not this file: keep the run going with the
+                // other providers and let the shared cooldown space out the next attempt.
+                cache.Remove(filePath);
+                logCallback("onetagger_autotag: shazam rate limited this host; skipping fingerprint and cooling down");
+                return new ShazamEnrichmentResult(
+                    false,
+                    attempt?.Error ?? "shazam rate limited",
+                    false,
+                    ShazamFailureKind.Infrastructure);
+            }
             if (outcome is ShazamRecognitionOutcome.RecognizerError or ShazamRecognitionOutcome.RecognizerUnavailable)
             {
                 cache.Remove(filePath); // Infrastructure failures must be retried, not cached as no-match.

@@ -2,9 +2,14 @@ using Microsoft.Extensions.DependencyInjection;
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
+using System.Reflection;
 using DeezSpoTag.Web.Services;
 using DeezSpoTag.Services.Library;
 using DeezSpoTag.Core.Models.Settings;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.Extensions.FileProviders;
+using Microsoft.Extensions.Logging.Abstractions;
 using Xunit;
 
 namespace DeezSpoTag.Tests;
@@ -37,6 +42,105 @@ public sealed class WatchlistIdentityResolverGuardrailTest
             Assert.Equal(0L, fields["quarantine_attempt_count"]);
         }
         finally { await fixture.DisposeAsync(); }
+    }
+
+    [Fact]
+    public async System.Threading.Tasks.Task AmbiguousIdentity_RateLimitDoesNotNegativeCacheAndRetriesAfterCooldown()
+    {
+        var fixture = new WatchlistRunCoordinatorHardeningTest();
+        await fixture.InitializeAsync();
+        try
+        {
+            var repository = fixture.MeasurementTestServices.GetRequiredService<LibraryRepository>();
+            var profile = fixture.MeasurementTestServices.GetRequiredService<AutoTagProfileResolutionService>();
+            var folder = Assert.Single(await repository.GetFoldersAsync());
+            var audioPaths = new[]
+            {
+                Path.Join(folder.RootPath, "first.flac"),
+                Path.Join(folder.RootPath, "second.flac")
+            };
+            Directory.CreateDirectory(folder.RootPath);
+            foreach (var path in audioPaths)
+                await File.WriteAllTextAsync(path, "fixture audio");
+
+            var scan = new LocalTrackScanDto(
+                "Fixture Artist", "Fixture Album", "Fixture Song", audioPaths[0],
+                "Fixture Song", "Fixture Artist", "Fixture Album", "Fixture Artist",
+                null, null, null, null, null, null, 180000, null, null, null,
+                null, null, null, null, null, null, null, null, null, null,
+                Array.Empty<string>(), Array.Empty<string>(), Array.Empty<string>(),
+                Array.Empty<string>(), Array.Empty<LocalTrackOtherTag>(),
+                1, 1, 180000, null, null, "flac", 1000, 48000, 24, 2, 4, "stereo",
+                null, null, null, null, null, null, null, null, null, null, null, null);
+            await repository.IngestLocalScanAsync(
+                await repository.GetFoldersAsync(),
+                [new LocalArtistScanDto("Fixture Artist", null)],
+                [new LocalAlbumScanDto("Fixture Artist", "Fixture Album", null, [folder.DisplayName], false)],
+                [scan, scan with { FilePath = audioPaths[1], Title = "Fixture Song (alternate)" }],
+                pruneMissingArtists: true);
+            var ids = new[]
+            {
+                (await repository.GetTrackIdForFilePathAsync(audioPaths[0]))!.Value,
+                (await repository.GetTrackIdForFilePathAsync(audioPaths[1]))!.Value
+            };
+            Assert.Equal(2, ids.Distinct().Count());
+            Assert.Equal(2, (await repository.GetLocalTrackResolutionCandidatesAsync(ids)).Count);
+            var initial = new LibraryRepository.LocalTrackIdentityResult(null, "ambiguous", "review", ids);
+            var input = new LibraryRepository.LibraryExistenceInput(null, "Fixture Song", "Fixture Artist", 180000);
+
+            var script = Path.Join(folder.RootPath, "Tools", "shazam_port", "recognize.py");
+            Directory.CreateDirectory(Path.GetDirectoryName(script)!);
+            await File.WriteAllTextAsync(script, """
+                import json,pathlib,sys
+                marker=pathlib.Path(__file__).with_name('attempts.txt')
+                with marker.open('a') as log: log.write('attempt\n')
+                if pathlib.Path(__file__).with_name('rate-limit').exists():
+                    print(json.dumps({'ok':False,'rateLimited':True,'error':'HTTP 429 from Shazam'}))
+                    sys.exit(1)
+                print(json.dumps({'ok':True,'matched':False}))
+                """);
+            var marker = Path.Join(Path.GetDirectoryName(script)!, "rate-limit");
+            await File.WriteAllTextAsync(marker, "");
+            using var shazam = new ShazamRecognitionService(
+                new ResolverWebHostEnvironment(folder.RootPath), null!, NullLogger<ShazamRecognitionService>.Instance);
+            var resolver = new WatchlistLocalIdentityResolver(
+                repository, shazam, profile, null!, NullLogger<WatchlistLocalIdentityResolver>.Instance);
+            var attempts = Path.Join(Path.GetDirectoryName(script)!, "attempts.txt");
+
+            await resolver.ResolveAsync(input, initial, System.Threading.CancellationToken.None);
+            Assert.Single(File.ReadAllLines(attempts));
+            Assert.All((await repository.GetShazamTrackCacheByTrackIdsAsync(ids)).Values,
+                entry => Assert.Equal("pending", entry.Status));
+
+            // While throttled, even the other candidate must not launch a subprocess or cache a miss.
+            await resolver.ResolveAsync(input, initial, System.Threading.CancellationToken.None);
+            Assert.Single(File.ReadAllLines(attempts));
+            Assert.All((await repository.GetShazamTrackCacheByTrackIdsAsync(ids)).Values,
+                entry => Assert.Equal("pending", entry.Status));
+
+            File.Delete(marker);
+            typeof(ShazamRecognitionService).GetField("_rateLimitedUntilUtc", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .SetValue(shazam, DateTimeOffset.UtcNow.AddSeconds(-1));
+            await resolver.ResolveAsync(input, initial, System.Threading.CancellationToken.None);
+            Assert.Equal(5, File.ReadAllLines(attempts).Length); // One 429, then two windows per file.
+            var cached = await repository.GetShazamTrackCacheByTrackIdsAsync(ids);
+            Assert.Equal(2, cached.Count);
+            Assert.All(cached.Values, entry => Assert.Equal("no_match", entry.Status));
+
+            await resolver.ResolveAsync(input, initial, System.Threading.CancellationToken.None);
+            Assert.Equal(5, File.ReadAllLines(attempts).Length); // Verified misses are negative cached.
+        }
+        finally { await fixture.DisposeAsync(); }
+    }
+
+    private sealed class ResolverWebHostEnvironment(string contentRootPath) : IWebHostEnvironment
+    {
+        public string ContentRootPath { get; set; } = contentRootPath;
+        public string WebRootPath { get; set; } = contentRootPath;
+        public string ApplicationName { get; set; } = "Tests";
+        public string EnvironmentName { get; set; } = "Development";
+        public IFileProvider ContentRootFileProvider { get; set; } = new NullFileProvider();
+        public IFileProvider WebRootFileProvider { get; set; } = new NullFileProvider();
     }
 
     [Fact]
@@ -81,7 +185,7 @@ public sealed class WatchlistIdentityResolverGuardrailTest
             "WatchlistLocalIdentityResolver.cs"));
 
         Assert.Contains("if (!initial.IsAmbiguous", source, StringComparison.Ordinal);
-        Assert.Contains("_shazam.RecognizeAsync", source, StringComparison.Ordinal);
+        Assert.Contains("_shazam.RecognizeAttemptAsync", source, StringComparison.Ordinal);
         Assert.Contains("GetShazamTrackCacheByTrackIdsAsync", source, StringComparison.Ordinal);
         Assert.Contains(".OrderByDescending(static candidate => candidate.SourceIdentityScore)", source, StringComparison.Ordinal);
         Assert.Contains(".ThenByDescending(static candidate => candidate.VariantScore)", source, StringComparison.Ordinal);

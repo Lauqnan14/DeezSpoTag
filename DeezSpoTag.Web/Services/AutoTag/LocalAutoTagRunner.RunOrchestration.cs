@@ -725,21 +725,27 @@ public sealed partial class LocalAutoTagRunner : IAutoTagRunner
             throw new AutoTagRunPausedException(recognition.Error ?? "Shazam is unavailable.");
         }
 
+        var fingerprintUnverified = recognition.FailureKind == ShazamFailureKind.Infrastructure;
         EmitExternalFingerprintStatus(
             plan,
             index,
             file,
-            recognition.UsedShazam ? "Audio fingerprint identified" : "No audio fingerprint match",
+            recognition.UsedShazam ? "Audio fingerprint identified"
+                : fingerprintUnverified ? "Audio fingerprint unavailable; match not verified"
+                : "No audio fingerprint match",
             recognition.UsedShazam,
             statusCallback,
-            recognition.UsedShazam ? "fingerprint_identified" : "fingerprint_no_match");
+            recognition.UsedShazam ? "fingerprint_identified"
+                : fingerprintUnverified ? "fingerprint_unverified" : "fingerprint_no_match");
         if (recognition.UsedShazam)
         {
             plan.ShazamIdentifiedFiles.Add(index);
         }
         else
         {
-            logCallback($"onetagger_autotag: fingerprint found no recording for {Path.GetFileName(file)}; provider matches still require recording verification");
+            logCallback(fingerprintUnverified
+                ? $"onetagger_autotag: fingerprint unavailable for {Path.GetFileName(file)}; provider matches still require recording verification"
+                : $"onetagger_autotag: fingerprint found no recording for {Path.GetFileName(file)}; provider matches still require recording verification");
         }
 
         if ((recognition.UsedShazam || recognition.FailureKind == ShazamFailureKind.IdentityConflict)

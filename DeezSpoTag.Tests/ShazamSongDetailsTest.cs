@@ -204,6 +204,51 @@ public sealed class ShazamSongDetailsTest
     }
 
     [Fact]
+    public async System.Threading.Tasks.Task ThrottledDetailsDoNotRetryAndSkipRequestsUntilCooldownExpires()
+    {
+        using var fixture = new DetailsFixture();
+        fixture.Handler.FirstRateLimited = true;
+        Assert.Null(await fixture.Service.GetSongDetailsAsync(SourceCard()));
+        Assert.Equal(1, fixture.Handler.Calls);
+        fixture.Handler.FirstRateLimited = false;
+        Assert.Null(await fixture.Service.GetSongDetailsAsync(SourceCard()));
+        Assert.Equal(1, fixture.Handler.Calls);
+        typeof(ShazamDiscoveryService).GetField("_detailsRateLimitedUntilUtc", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .SetValue(fixture.Service, DateTimeOffset.UtcNow.AddSeconds(-1));
+        Assert.NotNull(await fixture.Service.GetSongDetailsAsync(SourceCard()));
+        Assert.Equal(2, fixture.Handler.Calls);
+    }
+
+    [Fact]
+    public async System.Threading.Tasks.Task ConcurrentDetailRequestsOnDifferentTracksRespectThrottleAndCancellation()
+    {
+        using var fixture = new DetailsFixture();
+        fixture.Handler.FirstRateLimited = true;
+        fixture.Handler.Delay = 150;
+        var other = SourceCard() with
+        {
+            Id = "1544491234",
+            AppleMusicUrl = "https://music.apple.com/us/album/rolling-in-the-deep/1544491233?i=1544491234"
+        };
+        var first = fixture.Service.GetSongDetailsAsync(SourceCard());
+        var second = fixture.Service.GetSongDetailsAsync(other);
+        Assert.Null(await first);
+        Assert.Null(await second);
+        Assert.Equal(1, fixture.Handler.Calls);
+
+        typeof(ShazamDiscoveryService).GetField("_detailsRateLimitedUntilUtc", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .SetValue(fixture.Service, DateTimeOffset.UtcNow.AddSeconds(-1));
+        fixture.Handler.Delay = 150;
+        var third = fixture.Service.GetSongDetailsAsync(SourceCard());
+        using var cancelled = new System.Threading.CancellationTokenSource();
+        var waiting = fixture.Service.GetSongDetailsAsync(other, cancelled.Token);
+        cancelled.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => waiting);
+        Assert.NotNull(await third);
+        Assert.Equal(2, fixture.Handler.Calls);
+    }
+
+    [Fact]
     public async System.Threading.Tasks.Task MissingAssociationDoesNotGuessNumericNamespaces()
     {
         using var fixture = new DetailsFixture();
@@ -264,6 +309,7 @@ public sealed class ShazamSongDetailsTest
         public bool CorrectTransport;
         public string Body = SongPage();
         public bool FirstUnavailable;
+        public bool FirstRateLimited;
         public bool HasClientHint;
         public string Language = "";
         public List<string> Urls = [];
@@ -286,8 +332,10 @@ public sealed class ShazamSongDetailsTest
                 content = new System.Net.Http.ByteArrayContent(bytes.ToArray());
                 content.Headers.ContentEncoding.Add("gzip");
             }
-            return new System.Net.Http.HttpResponseMessage(FirstUnavailable && Calls == 1
-                ? System.Net.HttpStatusCode.ServiceUnavailable : System.Net.HttpStatusCode.OK) { Content = content };
+            return new System.Net.Http.HttpResponseMessage(FirstRateLimited && Calls == 1
+                ? System.Net.HttpStatusCode.TooManyRequests
+                : FirstUnavailable && Calls == 1
+                    ? System.Net.HttpStatusCode.ServiceUnavailable : System.Net.HttpStatusCode.OK) { Content = content };
         }
     }
 

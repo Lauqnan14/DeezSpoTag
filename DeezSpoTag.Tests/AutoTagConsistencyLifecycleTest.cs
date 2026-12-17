@@ -424,6 +424,80 @@ public sealed class AutoTagConsistencyLifecycleTest
         }
     }
 
+    [Fact]
+    public async Task DownloadEnrichment_ThrottledFingerprintKeepsProviderFlowAndReportsUnverified()
+    {
+        using var scope = new TempDataScope();
+        var previousPython = Environment.GetEnvironmentVariable("SHAZAM_PYTHON");
+        Environment.SetEnvironmentVariable("SHAZAM_PYTHON",
+            File.Exists("/usr/bin/python3") ? "/usr/bin/python3" : previousPython);
+        try
+        {
+            var environment = new TestEnvironment(scope.Root);
+            var script = Path.Combine(scope.Root, "Tools", "shazam_port", "recognize.py");
+            Directory.CreateDirectory(Path.GetDirectoryName(script)!);
+            File.WriteAllText(script, """
+                import json,sys,pathlib
+                with open(pathlib.Path(sys.argv[1]).with_name('recognitions.txt'),'a') as f:f.write('run\n')
+                print(json.dumps({'ok':False,'rateLimited':True,'error':'rate limited the request'}))
+                sys.exit(1)
+                """);
+            using var shazam = CreateAvailableShazamService(environment);
+            using var catalog = new HttpClient(new AcceptingItunesHandler("Song Number One", "Test Performer"));
+            using var harness = await Harness.CreateAsync(scope.Root, libraryRoot: scope.Root,
+                itunesMatcher: new ItunesMatcher(new ItunesClient(catalog, NullLogger<ItunesClient>.Instance)),
+                shazamRecognition: shazam);
+            var settings = harness.Provider.GetRequiredService<DeezSpoTagSettingsService>();
+            var current = settings.LoadSettings();
+            current.DownloadLocation = scope.Root;
+            current.SaveArtwork = false;
+            current.EmbedMaxQualityCover = false;
+            settings.SaveSettings(current);
+            await EnableShazamThroughProfile(harness);
+            var path = CreateAudio(Path.Combine(scope.Root, "Library", "_incoming"), "track.flac");
+            WriteShazamSourceTags(path, "isrc-only");
+            var config = JsonSerializer.Serialize(new
+            {
+                platforms = new[] { "shazam", "itunes" },
+                tags = new[] { "genre" },
+                targetFiles = new[] { path },
+                enableShazam = true,
+                parseFilename = false,
+                custom = new { shazam = new { id_first = false } },
+                enhancement = new { }
+            });
+            var job = await RunJobAsync(harness.Service, scope.Root, config,
+                new AutoTagService.StartJobOptions
+                {
+                    Trigger = "manual",
+                    RunIntent = "download_enrichment",
+                    SelectedEnhancementFeatures = ["tag-gap-fill"]
+                });
+
+            Assert.Equal("completed", job.Status, StringComparer.OrdinalIgnoreCase);
+            Assert.True(job.StatusHistory.Any(status =>
+                status.Status?.Platform == "shazam"
+                && status.Status?.Status?.Outcome == "provider_error"),
+                $"statuses=[{string.Join(" | ", job.StatusHistory.Select(status =>
+                    $"{status.Status?.Platform}:{status.Status?.Status?.Outcome}:{status.Status?.Status?.Status}:{status.Status?.Status?.Message}"))}] logs=[{string.Join(" | ", job.Logs)}]");
+            Assert.DoesNotContain(job.StatusHistory, status =>
+                status.Status?.Platform == "shazam" && status.Status?.Status?.Outcome == "not_in_catalog");
+            Assert.Contains(job.StatusHistory, status =>
+                status.Status?.Platform == "itunes" && status.Status?.Status?.Status == "tagged");
+            Assert.True(File.Exists(path));
+            var recognitionLogPath = Path.Combine(Path.GetDirectoryName(path)!, "recognitions.txt");
+            Assert.True(File.Exists(recognitionLogPath),
+                $"recognizer not invoked; statuses=[{string.Join(" | ", job.StatusHistory.Select(status =>
+                    $"{status.Status?.Platform}:{status.Status?.Status?.Outcome}:{status.Status?.Status?.Status}:{status.Status?.Status?.Message}"))}] logs=[{string.Join(" | ", job.Logs)}]");
+            Assert.Single(File.ReadAllLines(recognitionLogPath));
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("SHAZAM_PYTHON", previousPython);
+            SqliteConnection.ClearAllPools();
+        }
+    }
+
     private sealed class EmptyShazamDiscoveryHandler : HttpMessageHandler
     {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)

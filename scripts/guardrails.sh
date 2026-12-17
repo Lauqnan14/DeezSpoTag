@@ -334,7 +334,7 @@ if [[ "$MODE" == "changed" ]]; then
         add_tests_matching '^(AudiomackPlatform|AudiomackBrowse|AutoTagMoodLeakage|VibeAudiomackPayload|VibeAudiomackMatching|AudiomackArtistLocation|ArtistMetadataAliasLookup)Test$' ;;
       DeezSpoTag.Web/Services/PlatformSyncConnectionProvider.cs)
         add_tests_matching '^(PlaylistSyncReadiness|PlatformPlaylistSyncTarget|NavidromeApiClientPlaylist)Test$' ;;
-      DeezSpoTag.Web/Controllers/Api/ShazamDiscoveryApiController.cs|DeezSpoTag.Web/Services/Shazam*.cs|DeezSpoTag.Web/Tools/shazam_port/discover.py|DeezSpoTag.Web/Tools/shazam_port/recognize.py|DeezSpoTag.Web/wwwroot/js/shazam-listen.js|DeezSpoTag.Web/Tools/shazam_related/*|DeezSpoTag.Web/Views/Shazam/Results.cshtml)
+      DeezSpoTag.Web/Controllers/Api/ShazamApiController.cs|DeezSpoTag.Web/Controllers/Api/ShazamDiscoveryApiController.cs|DeezSpoTag.Web/Services/Shazam*.cs|DeezSpoTag.Web/Tools/shazam_port/discover.py|DeezSpoTag.Web/Tools/shazam_port/recognize.py|DeezSpoTag.Web/wwwroot/js/shazam-listen.js|DeezSpoTag.Web/Tools/shazam_related/*|DeezSpoTag.Web/Views/Shazam/Results.cshtml)
         add_tests_matching '^(Shazam|AutoTagSharedSongDetails|DailyRecommendationSettings|RecommendationCacheServing)' ;;
       DeezSpoTag.Web/Tools/spotify_librespot/deezspot-spotizerr-phoenix/deezspot_spotizerr_phoenix.egg-info/*)
         add_tests_matching '^(SpotifyCredentialsGenerationGuardrail|TidalSpotifyResolutionGuardrail)Test$' ;;

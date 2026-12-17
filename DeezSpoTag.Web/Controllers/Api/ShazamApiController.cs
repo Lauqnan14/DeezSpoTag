@@ -367,6 +367,18 @@ public sealed class ShazamRecognitionApiController : ControllerBase
                     reason = "recognizer_error",
                     error = attempt.Error ?? "Shazam recognizer failed."
                 }),
+            ShazamRecognitionOutcome.RateLimited => StatusCode(
+                StatusCodes.Status429TooManyRequests,
+                new
+                {
+                    matched = false,
+                    capturePhase,
+                    captureAttempt,
+                    logoSessionId,
+                    clientRequestId,
+                    reason = "rate_limited",
+                    error = attempt.Error ?? "Shazam rate limited the request."
+                }),
             ShazamRecognitionOutcome.InvalidInput => BadRequest(
                 new
                 {

@@ -675,7 +675,7 @@ public sealed class LocalAutoTagRunnerCoverageExpansionTest
     {
         var matcherSource = ReadSource("DeezSpoTag.Web", "Services", "AutoTag", "ShazamMatcher.cs");
 
-        Assert.Contains("await _recognitionService.RecognizeAsync(filePath, cancellationToken)", matcherSource, StringComparison.Ordinal);
+        Assert.Contains("await _recognitionService.RecognizeAttemptAsync(filePath, cancellationToken)", matcherSource, StringComparison.Ordinal);
         Assert.DoesNotContain("Task" + ".Run(", matcherSource, StringComparison.Ordinal);
     }
 

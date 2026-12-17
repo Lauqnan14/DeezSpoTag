@@ -55,9 +55,11 @@ public sealed class ResourceLifetimeRegressionTest
         var service = File.ReadAllText(Path.Join(repoRoot, "DeezSpoTag.Web", "Services", "ShazamRecognitionService.cs"));
         var script = File.ReadAllText(Path.Join(repoRoot, "DeezSpoTag.Web", "Tools", "shazam_port", "recognize.py"));
 
-        var readIndex = service.IndexOf("process.StandardOutput.ReadToEndAsync(CancellationToken.None)", StringComparison.Ordinal);
+        var readIndex = service.IndexOf("var stdoutTask = ReadOutputAsync();", StringComparison.Ordinal);
         var waitIndex = service.IndexOf("process.WaitForExitAsync(timeout.Token)", StringComparison.Ordinal);
         Assert.True(readIndex >= 0 && waitIndex > readIndex);
+        Assert.Contains("process.StandardOutput.ReadLineAsync()", service, StringComparison.Ordinal);
+        Assert.Contains("Task.WhenAll(stdoutTask, stderrTask).WaitAsync", service, StringComparison.Ordinal);
         Assert.Contains("process.Kill(entireProcessTree: true)", service, StringComparison.Ordinal);
         Assert.DoesNotContain("process.WaitForExit();", service, StringComparison.Ordinal);
         Assert.DoesNotContain("\"response\": response", script, StringComparison.Ordinal);

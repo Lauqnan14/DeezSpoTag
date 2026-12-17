@@ -265,7 +265,14 @@ public sealed class WatchlistLocalIdentityResolver : ILocalTrackAmbiguityResolve
         try
         {
             WatchlistPerformanceMeasurement.Current?.Increment("shazam_recognition_count");
-            var recognition = await _shazam.RecognizeAsync(candidate.FilePath, cancellationToken);
+            var attempt = await _shazam.RecognizeAttemptAsync(candidate.FilePath, cancellationToken);
+            var recognition = attempt.Recognition;
+            if (attempt.Outcome is not (ShazamRecognitionOutcome.Matched or ShazamRecognitionOutcome.NoMatch))
+            {
+                _logger.LogWarning("Shazam review resolution was not verified for local track {TrackId}: {Outcome}.",
+                    candidate.TrackId, attempt.Outcome);
+                return null;
+            }
             var evidence = recognition == null ? null : BuildEvidence(recognition);
             WatchlistPerformanceMeasurement.Current?.Increment("shazam_cache_write_count");
             await _repository.UpsertTrackShazamCacheAsync(

@@ -108,6 +108,57 @@ public sealed class AutoTagSharedSongDetailsTest
         Assert.Single(state.Cast<object>());
     }
 
+    [Fact]
+    public async Task ThrottledOptionalDetailsDoNotPoisonTheFileOrLazyCache()
+    {
+        var root = Path.Combine("/tmp/opencode", "shared-shazam-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        try
+        {
+            var script = Path.Combine(root, "Tools", "shazam_port", "recognize.py");
+            Directory.CreateDirectory(Path.GetDirectoryName(script)!);
+            File.WriteAllText(script, """
+                import json,sys,pathlib
+                with open(pathlib.Path(sys.argv[1]).with_name('attempts.txt'),'a') as f:f.write('run\n')
+                print(json.dumps({'ok':False,'rateLimited':True,'error':'rate limited the request'}))
+                sys.exit(1)
+                """);
+            var file = Path.Combine(root, "song.flac");
+            File.WriteAllText(file, "fixture");
+            using var service = new ShazamRecognitionService(new TestEnvironment { ContentRootPath = root, AppDataRoot = root }, null!,
+                NullLogger<ShazamRecognitionService>.Instance);
+            typeof(ShazamRecognitionService).GetMethod("RecordRuntimeProbeResult", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .Invoke(service, [true, false, null, DateTimeOffset.UtcNow]);
+            var runner = (LocalAutoTagRunner)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(LocalAutoTagRunner));
+            typeof(LocalAutoTagRunner).GetField("_shazamRecognitionService", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .SetValue(runner, service);
+            typeof(LocalAutoTagRunner).GetField("_logger", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .SetValue(runner, NullLogger<LocalAutoTagRunner>.Instance);
+            var plan = Activator.CreateInstance(typeof(LocalAutoTagRunner).GetNestedType("AutoTagRunPlan", BindingFlags.NonPublic)!, true)!;
+            var cache = new Dictionary<string, ShazamRecognitionInfo?>();
+            plan.GetType().GetProperty("ShazamCache")!.SetValue(plan, cache);
+            plan.GetType().GetProperty("Config")!.SetValue(plan,
+                new LocalAutoTagRunner.AutoTagRunnerConfig { Tags = ["melodicness"] });
+            var context = Activator.CreateInstance(typeof(LocalAutoTagRunner).GetNestedType("AutoTagFileRunContext", BindingFlags.NonPublic)!, true)!;
+            context.GetType().GetProperty("Plan")!.SetValue(context, plan);
+            context.GetType().GetProperty("File")!.SetValue(context, file);
+            context.GetType().GetProperty("FileIndex")!.SetValue(context, 0);
+            context.GetType().GetProperty("Token")!.SetValue(context, CancellationToken.None);
+            context.GetType().GetProperty("LogCallback")!.SetValue(context, (Action<string>)(_ => { }));
+
+            Assert.Null(await (Task<AutoTagTrack?>)Method("GetSharedSongDetailsAsync").Invoke(runner, [context])!);
+            Assert.Empty(cache);
+            typeof(ShazamRecognitionService).GetField("_rateLimitedUntilUtc", BindingFlags.Instance | BindingFlags.NonPublic)!
+                .SetValue(service, DateTimeOffset.UtcNow.AddSeconds(-1));
+            Assert.Null(await (Task<AutoTagTrack?>)Method("GetSharedSongDetailsAsync").Invoke(runner, [context])!);
+            Assert.Equal(2, File.ReadAllLines(Path.Combine(root, "attempts.txt")).Length);
+        }
+        finally
+        {
+            Directory.Delete(root, true);
+        }
+    }
+
 
     [Fact]
     public void ShazamAdvertisesOnlyTheNewCapabilitiesThatVerifiedDetailsCanSupply()
