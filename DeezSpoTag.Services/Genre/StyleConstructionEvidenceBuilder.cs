@@ -134,6 +134,7 @@ public static class StyleConstructionEvidenceBuilder
             PersonalGenreTaxonKind.Scene => resolution.Scenes,
             PersonalGenreTaxonKind.Context => resolution.Contexts,
             PersonalGenreTaxonKind.Language => resolution.Languages,
+            PersonalGenreTaxonKind.Mood => resolution.Moods,
             _ => []
         };
 }

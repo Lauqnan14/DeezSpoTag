@@ -22,6 +22,7 @@ public sealed class ProviderIdentityRunModeCoverageTest
     private static readonly string[] ContractOwnedFiles =
     [
         "AutoTagIdentityTags.cs",
+        "AutoTagService.DiffRows.cs",
         "LibraryAlbumMergeService.cs",
         "LocalAutoTagRunner.AlbumIdentity.cs",
         "LocalAutoTagRunner.OverwriteGuards.cs",
@@ -162,6 +163,14 @@ public sealed class ProviderIdentityRunModeCoverageTest
             var isServiceOrController = name.StartsWith("AutoTagService", StringComparison.Ordinal)
                 || file.Contains($"{Path.DirectorySeparatorChar}Controllers{Path.DirectorySeparatorChar}", StringComparison.Ordinal);
             if (!isServiceOrController)
+            {
+                continue;
+            }
+
+            // DiffRows only reads ResolveFamily aliases to render iTunes diff rows; it
+            // writes no provider identity (the ban below still applies to every other
+            // AutoTagService partial and controller).
+            if (name == "AutoTagService.DiffRows.cs")
             {
                 continue;
             }

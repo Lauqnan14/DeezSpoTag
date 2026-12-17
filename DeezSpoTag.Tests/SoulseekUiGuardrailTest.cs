@@ -2141,7 +2141,9 @@ public sealed class SoulseekUiGuardrailTest
         Assert.Contains("id=\"searchStickyShell\"", view, System.StringComparison.Ordinal);
         Assert.Contains(".search-sticky-shell {", view, System.StringComparison.Ordinal);
         Assert.Contains("position: sticky;", view, System.StringComparison.Ordinal);
-        Assert.Contains("top: var(--search-sticky-top, 68px);", view, System.StringComparison.Ordinal);
+        // The layout now uses window scrolling, so the shell pins at the top with no
+        // measured topbar offset (see the shell comment in the view).
+        Assert.Contains("top: 0;", view, System.StringComparison.Ordinal);
 
         // The shell closes after the tab strip, so the tabs are inside it.
         var shellStart = view.IndexOf("id=\"searchStickyShell\"", System.StringComparison.Ordinal);
@@ -2149,17 +2151,17 @@ public sealed class SoulseekUiGuardrailTest
         var shellEnd = view.IndexOf("/search-sticky-shell", System.StringComparison.Ordinal);
         Assert.True(shellStart > 0 && tabs > shellStart && shellEnd > tabs, "The source tabs must be inside the sticky shell.");
 
-        // The offset is measured, not guessed, and it follows the topbar as it changes.
+        // The shell height is measured and published on the shared ancestor, and it
+        // follows the shell as it changes.
         Assert.Contains("function initializeSearchStickyShell()", view, System.StringComparison.Ordinal);
-        Assert.Contains("'.main-content > .topbar'", view, System.StringComparison.Ordinal);
-        Assert.Contains("'--search-sticky-top'", view, System.StringComparison.Ordinal);
+        Assert.Contains("getElementById('mainContent')", view, System.StringComparison.Ordinal);
+        Assert.Contains("'--search-shell-height'", view, System.StringComparison.Ordinal);
         Assert.Contains("ResizeObserver", view, System.StringComparison.Ordinal);
+        Assert.Contains("mainContent.style.setProperty('--search-shell-height'", view, System.StringComparison.Ordinal);
 
-        // The app's main region is its own scroll container, and a sticky element inside one sticks to that
-        // container rather than to the window. The page therefore hands the scroll back to the window, which
-        // is the part that makes the shell stick at all - the AutoTag page's shell does the same.
-        Assert.Contains(".main-content.search-sticky-enabled {", view, System.StringComparison.Ordinal);
-        Assert.Contains("classList.add('search-sticky-enabled')", view, System.StringComparison.Ordinal);
+        // The layout uses window scrolling (no per-page overflow hand-off), which is
+        // what makes the sticky shell stick at all.
+        Assert.DoesNotContain("search-sticky-enabled", view, System.StringComparison.Ordinal);
 
         // The Soulseek panel is sticky as well, and it starts below the shell rather than under the tabs.
         Assert.Contains("var(--search-shell-height", view, System.StringComparison.Ordinal);
@@ -2182,7 +2184,7 @@ public sealed class SoulseekUiGuardrailTest
 
         Assert.Contains("class=\"results-section soulseek-layout soulseek-workspace\"", view, System.StringComparison.Ordinal);
         Assert.Contains(".soulseek-workspace {", view, System.StringComparison.Ordinal);
-        Assert.Contains("height: calc(100vh - var(--search-sticky-top", view, System.StringComparison.Ordinal);
+        Assert.Contains("height: calc(100vh - var(--search-shell-height, 120px) - 24px);", view, System.StringComparison.Ordinal);
         Assert.Contains("min-height: 0;", view, System.StringComparison.Ordinal);
 
         // Both columns scroll inside the bound, and the panel is a plain column within it.

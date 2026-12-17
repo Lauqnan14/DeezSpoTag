@@ -605,7 +605,7 @@ public sealed class YouTubeDownloadSongResolutionTest
             string.Empty, string.Empty, string.Empty, "Yamii", "Maandy", "Write", (int?)159000, "9", "stereo",
             new QueueSourceSettingsSnapshot(), new List<FallbackPlanStep>(), new object(),
             SongId, "https://music.youtube.com/watch?v=" + SongId, (int?)159000,
-            VideoId, VideoUrl)!;
+            VideoId, VideoUrl, string.Empty, null, null)!;
         var method = typeof(EngineFallbackCoordinator).GetMethod("BuildSourceResolutionRequest", BindingFlags.Static | BindingFlags.NonPublic)!;
         var sourceRequest = method.Invoke(null, [advance, new DeezSpoTagSettings(), string.Empty, null, null, new object()])!;
 

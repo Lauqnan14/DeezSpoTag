@@ -50,7 +50,7 @@ public sealed class SpotifyHomeFeedFrontendLoadingTest
           document:{getElementById:id=>id==='home-sections'?container:null,querySelector:()=>null},
           getBrowserTimeZone:()=>'UTC',
           fetch:async url=>{fetchCalls.push(String(url));throw Error('unexpected '+url)},
-          loadHomeCategories:async()=>{},loadAppleHomeSections:async()=>{},loadYouTubeHomeTrending:async()=>{},loadYouTubeHomeSections:async()=>{},
+          loadHomeCategories:async()=>{},loadAudiomackHome:async()=>{},loadAppleHomeSections:async()=>{},loadYouTubeHomeTrending:async()=>{},loadYouTubeHomeSections:async()=>{},
           fetchHomeSections:async()=>baseSections,
           renderHomeSectionsWithLazyImages:sections=>{fullRenders++;ctx.syncHomeTrendingPlaybackFromSession();container.innerHTML='<div data-render>'+sections.map(s=>String(s.title||'')+':'+(s.items||[]).map(i=>String(i.name||i.title||'')).join(',')).join('|')+'</div>';},
           refreshHomeCategories:()=>{categoryRenders++;},
@@ -336,7 +336,7 @@ public sealed class SpotifyHomeFeedRealPathLoadingTest
           document:{getElementById:id=>id==='home-sections'?container:null,querySelector:sel=>sel.includes('#home-categories')?categoryRow:null},
           getBrowserTimeZone:()=>'UTC',
           fetch:async()=>{throw Error('fetch not configured')},
-          loadHomeCategories:async()=>{},loadAppleHomeSections:async()=>{},loadYouTubeHomeTrending:async()=>{},loadYouTubeHomeSections:async()=>{},
+          loadHomeCategories:async()=>{},loadAudiomackHome:async()=>{},loadAppleHomeSections:async()=>{},loadYouTubeHomeTrending:async()=>{},loadYouTubeHomeSections:async()=>{},
           renderHomeSectionsWithLazyImages:sections=>{rendered.push(sections);ctx.syncHomeTrendingPlaybackFromSession();container.innerHTML='<div data-render>'+sections.map(s=>String(s.title||'')+':'+(s.items||[]).map(i=>String(i.name||i.title||'')).join(',')).join('|')+'</div>';},
           refreshHomeCategories:()=>{categoryRefreshes++;},
           renderHomeTrendingSectionContent:()=>'<div>placeholder</div>',
@@ -438,7 +438,7 @@ public sealed class SpotifyHomeFeedBaseIndependenceTest
           document:{getElementById:id=>id==='home-sections'?container:null,querySelector:sel=>mounted&&sel.includes('#home-categories')?categoryRow:null},
           getBrowserTimeZone:()=>'UTC',
           fetch:async()=>{throw Error('fetch not configured')},
-          loadHomeCategories:async()=>{},loadAppleHomeSections:async()=>{},loadYouTubeHomeTrending:async()=>{},loadYouTubeHomeSections:async()=>{},
+          loadHomeCategories:async()=>{},loadAudiomackHome:async()=>{},loadAppleHomeSections:async()=>{},loadYouTubeHomeTrending:async()=>{},loadYouTubeHomeSections:async()=>{},
           renderHomeSectionsWithLazyImages:sections=>{
             fullRenders++;mounted=true;ctx.syncHomeTrendingPlaybackFromSession();
             let html='<div data-render>'+sections.map(s=>String(s.title||'')+':'+(s.items||[]).map(i=>String(i.name||i.title||'')).join(',')).join('|')+'</div>';
