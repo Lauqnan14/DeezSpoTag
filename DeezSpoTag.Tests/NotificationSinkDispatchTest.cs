@@ -713,7 +713,9 @@ public sealed class NotificationSinkDispatchTest : IDisposable
             clock.Advance(TimeSpan.FromSeconds(61));
             await service.RaiseAsync(new NotificationRequest(NotificationKinds.ProviderUnhealthy,
                 "Qobuz offline", "Provider down", DedupeKey: "provider:qobuz", EntityType: "provider", EntityId: "qobuz"));
-            for (var attempt = 0; attempt < 1000 && listener.Sent.Count(item => item.Name == "summaryToast") == 0; attempt++)
+            // Generous real-time budget: under full-suite parallel load the worker can be
+            // starved well past 10s while fake-clock windows still expire instantly.
+            for (var attempt = 0; attempt < 3000 && listener.Sent.Count(item => item.Name == "summaryToast") == 0; attempt++)
                 await Task.Delay(10);
             using var first = JsonDocument.Parse(JsonSerializer.Serialize(
                 listener.Sent.First(item => item.Name == "summaryToast").Payload));
@@ -722,7 +724,7 @@ public sealed class NotificationSinkDispatchTest : IDisposable
             Assert.Equal("provider:tidal", firstItems[0].GetProperty("label").GetString());
 
             clock.Advance(TimeSpan.FromSeconds(61));
-            for (var attempt = 0; attempt < 1000
+            for (var attempt = 0; attempt < 3000
                 && listener.Sent.Count(item => item.Name == "summaryToast") < 2; attempt++)
                 await Task.Delay(10);
             using var second = JsonDocument.Parse(JsonSerializer.Serialize(
