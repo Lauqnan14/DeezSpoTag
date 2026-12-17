@@ -190,7 +190,7 @@ public sealed class QobuzResolutionGuardrailTest
     {
         var source = ReadSource("DeezSpoTag.Services/Download/Qobuz/QobuzEngineProcessor.cs");
 
-        Assert.Contains("TryParseQobuzTrackId(payload.QobuzId", source, StringComparison.Ordinal);
+        Assert.Contains("TryParseQobuzTrackId(payload.ResolveAudioAcquisitionId(EngineName, payload.QobuzId)", source, StringComparison.Ordinal);
         Assert.DoesNotContain("_qobuzTrackResolver", source, StringComparison.Ordinal);
     }
 
@@ -203,8 +203,9 @@ public sealed class QobuzResolutionGuardrailTest
         var amazon = ReadSource("DeezSpoTag.Services/Download/Amazon/AmazonEngineProcessor.cs");
         var apple = ReadSource("DeezSpoTag.Services/Download/Apple/AppleEngineProcessor.cs");
 
-        Assert.Contains("_deezerClient.GetTrackAsync(payload.DeezerId)", deezer, StringComparison.Ordinal);
-        Assert.Contains("TryParseQobuzTrackId(payload.QobuzId", qobuz, StringComparison.Ordinal);
+        Assert.Contains("payload.ResolveAudioAcquisitionId(EngineName, payload.DeezerId)", deezer, StringComparison.Ordinal);
+        Assert.Contains("_deezerClient.GetTrackAsync(acquisitionId)", deezer, StringComparison.Ordinal);
+        Assert.Contains("TryParseQobuzTrackId(payload.ResolveAudioAcquisitionId(EngineName, payload.QobuzId)", qobuz, StringComparison.Ordinal);
         Assert.Contains("NormalizeNumericTrackId(payload.TidalId)", tidal, StringComparison.Ordinal);
         Assert.Contains("NormalizeAmazonTrackId(payload.AmazonId)", amazon, StringComparison.Ordinal);
         Assert.Contains("AppleIdParser.Resolve(payload.AppleId, payload.SourceUrl)", apple, StringComparison.Ordinal);

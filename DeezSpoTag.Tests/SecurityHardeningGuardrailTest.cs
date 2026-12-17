@@ -188,6 +188,11 @@ public sealed class SecurityHardeningGuardrailTest
     ///         <item>PublicApiDefinitionCatalog.cs - singleton construction loads the small overrides file once at startup (sync-over-async); any failure is caught and falls back to the shipped defaults.</item>
     ///         <item>PublicSessionRefreshHostedServiceTest.cs - xUnit constructor gate serializing the DEEZSPOTAG_DATA_DIR override; constructors cannot await.</item>
     ///         <item>WatchlistFinalizationRecoveryTest.cs - deliberate synchronous gates: one test blocks an attempt forever to prove the deadline race still wins, another uses a bounded entered.Wait(timeout) to coordinate racing threads.</item>
+    ///         <item>AutoTagService.PathHelpers.cs and WatchlistFinalizationService.cs - synchronous extension points read the library folder list sync-over-async (GetFoldersAsync); the callers have no async path and the read is a small configuration read.</item>
+    ///         <item>AutoTagServiceEligibilityTest.cs - sync-over-async drives of async service APIs (schema ensure, resume) from synchronous test helpers, like the other test entries above.</item>
+    ///         <item>ReviewApiControllerActionTest.cs - blocks on controller stage tasks with GetAwaiter().GetResult() to observe staged-group behaviour, and runs actions via Task.Run so the test thread can coordinate staging.</item>
+    ///         <item>ReviewStoreTest.cs - competing store claims run via Task.Run and block on ManualResetEventSlim gates (gate.Wait) to prove concurrent claim behaviour.</item>
+    ///         <item>WatchlistRunCoordinatorHardeningTest.cs - sync-over-async request-body read inside the fake HTTP handler.</item>
     ///     </list>
     ///     A new entry should come with its reason here rather than being added silently, and anything
     ///     not listed must be made async.
@@ -196,6 +201,8 @@ public sealed class SecurityHardeningGuardrailTest
     private static readonly string[] BlockingWaitAllowlist =
     {
         "AmazonAcquisitionRootCauseTest.cs",
+        "AutoTagService.PathHelpers.cs",
+        "AutoTagServiceEligibilityTest.cs",
         "LibraryAlbumMergeTest.cs",
         "LibraryConfigStore.cs",
         "PublicApiDefinitionCatalog.cs",
@@ -203,11 +210,15 @@ public sealed class SecurityHardeningGuardrailTest
         "PublicApiVerificationStartTest.cs",
         "PublicSessionRefreshHostedServiceTest.cs",
         "QueueArtworkRetentionTest.cs",
+        "ReviewApiControllerActionTest.cs",
+        "ReviewStoreTest.cs",
         "ShazamRecognitionService.cs",
         "SoulseekConnectionService.cs",
         "SoulseekConnectionServiceTest.cs",
         "SpotifyHomeFeedMvcActivationTest.cs",
         "WatchlistFinalizationRecoveryTest.cs",
+        "WatchlistFinalizationService.cs",
+        "WatchlistRunCoordinatorHardeningTest.cs",
         "ZarzPublicApiParityTest.cs",
         "ZarzSignedSessionCoordinatorTest.cs"
     };
@@ -231,6 +242,9 @@ public sealed class SecurityHardeningGuardrailTest
     ///         while that lock is held. The test awaits the read with a timeout.
     ///         NotificationWebhookOutboxTest starts two competing delivery claims from separate
     ///         store instances and awaits both through Task.WhenAll to exercise concurrency.
+    ///         ReviewApiControllerActionTest.cs runs controller stage actions via Task.Run so the
+    ///         test thread can observe and release the staged work; ReviewStoreTest.cs starts
+    ///         competing store claims via Task.Run gated by ManualResetEventSlim waits.
     ///     </para>
     ///     <para>
     ///         DeezSpoTagApp.cs captures the watchlist row version during committed-retry admission
@@ -280,6 +294,8 @@ public sealed class SecurityHardeningGuardrailTest
         "NotificationWebhookOutboxTest.cs",
         "PlaylistPlatformSnapshotTest.cs",
         "RecommendationCacheServingTest.cs",
+        "ReviewApiControllerActionTest.cs",
+        "ReviewStoreTest.cs",
         "SoulseekApiController.cs",
         "SoulseekConnectionServiceTest.cs",
         "SoulseekRepositoryTest.cs",

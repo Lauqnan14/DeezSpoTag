@@ -279,8 +279,13 @@ public sealed class AutoTagResumeTriggerPolicyTest
         var service = PartialSourceReader.ReadTypeSource("DeezSpoTag.Web", "Services", "AutoTagService.cs");
         var runnerCalls = service.Split("_autoTagRunner.RunAsync(").Length - 1;
         Assert.Equal(1, runnerCalls);
-        Assert.DoesNotContain("ProviderIdentityField", service, StringComparison.Ordinal);
         Assert.DoesNotContain("WriteProviderIdentityAsync", service, StringComparison.Ordinal);
-        Assert.DoesNotContain("ResolveFamily(", service, StringComparison.Ordinal);
+        // The resume/run path itself resolves no provider identity — that stays with the
+        // runner/shared boundary. (AutoTagService.DiffRows.cs only reads ResolveFamily
+        // aliases to render iTunes diff rows; it never writes identity on a run.)
+        var resumePath = ReadSource("DeezSpoTag.Web", "Services", "AutoTagService.Resume.cs")
+            + ReadSource("DeezSpoTag.Web", "Services", "AutoTagService.JobLifecycle.cs");
+        Assert.DoesNotContain("ProviderIdentityField", resumePath, StringComparison.Ordinal);
+        Assert.DoesNotContain("ResolveFamily(", resumePath, StringComparison.Ordinal);
     }
 }

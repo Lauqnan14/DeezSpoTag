@@ -455,7 +455,7 @@ public sealed class AutoTagStatusRefreshGuardrailTest
 
         var source = PartialSourceReader.ReadTypeSourceFromFile(servicePath);
         Assert.DoesNotContain("isEnhancementResume", source, StringComparison.Ordinal);
-        Assert.Contains("var resumedJobId = resumeSeed?.ResumeJobId ?? Guid.NewGuid().ToString(\"N\");", source, StringComparison.Ordinal);
+        Assert.Contains("var resumedJobId = requestedJobId ?? resumeSeed?.ResumeJobId ?? Guid.NewGuid().ToString(\"N\");", source, StringComparison.Ordinal);
         Assert.Contains("ResumeFromJobId = null", source, StringComparison.Ordinal);
         Assert.Contains("ResolveResumeRootJob", source, StringComparison.Ordinal);
     }

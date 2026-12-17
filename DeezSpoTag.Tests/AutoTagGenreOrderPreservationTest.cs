@@ -86,9 +86,13 @@ public sealed class AutoTagGenreOrderPreservationTest
             "values = PreserveGenreOrderWhenSetEqual(values, context.File.Tag?.Genres);",
             runnerSource,
             StringComparison.Ordinal);
+        Assert.Contains(
+            "values = PreserveGenreOrderWhenSetEqual(values, existingForOrder);",
+            runnerSource,
+            StringComparison.Ordinal);
         Assert.Equal(
             2,
-            runnerSource.Split("PreserveGenreOrderWhenSetEqual(values, context.File.Tag?.Genres);").Length - 1);
+            runnerSource.Split("values = PreserveGenreOrderWhenSetEqual(values, ").Length - 1);
     }
 
     [Theory]

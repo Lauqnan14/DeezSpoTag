@@ -340,9 +340,9 @@ public sealed class DownloadEngineCancellationScenariosTest : IDisposable
         _registry.MarkTimedOut(uuid);
         await InvokeAppCancelAsync(app, uuid);
 
-        // The existing timeout recovery queues the item for retry; a stall must not read as
-        // a user cancellation or pause.
-        Assert.Equal("retry_waiting", await GetStatusAsync(uuid));
+        // The existing timeout recovery queues the item for retry (queued status with a
+        // scheduled retry recorded); a stall must not read as a user cancellation or pause.
+        Assert.Equal("queued", await GetStatusAsync(uuid));
         Assert.True(await _repo.HasScheduledRetriesAsync(CancellationToken.None));
     }
 
