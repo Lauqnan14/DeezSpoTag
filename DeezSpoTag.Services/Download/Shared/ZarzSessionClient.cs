@@ -352,8 +352,14 @@ public sealed class ZarzSessionClient
                 options.Source, session, response.StatusCode, responseBody, cancellationToken, stage);
             if (allowSessionRetry
                 && !sessionRetried
-                && disposition is (ZarzResponseDisposition.SessionInvalid or ZarzResponseDisposition.RetryWithCurrentSession))
+                && disposition is (ZarzResponseDisposition.SessionInvalid
+                    or ZarzResponseDisposition.VerificationRequired
+                    or ZarzResponseDisposition.RetryWithCurrentSession))
             {
+                // A gateway VERIFY_REQUIRED blocks this generation, but bootstrap can
+                // silently reissue a session for the same install. Let EnsureSessionAsync
+                // use the coordinator's single flight; a challenge still fails closed.
+                // Retry this signed operation only once, even if the replacement is rejected.
                 response.Dispose();
                 sessionRetried = true;
                 continue;

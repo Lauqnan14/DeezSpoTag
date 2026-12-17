@@ -726,20 +726,110 @@ public sealed class ZarzPublicApiParityTest : IDisposable
             ExpiresAt = DateTimeOffset.UtcNow.AddHours(2)
         });
 
-        if (status == HttpStatusCode.Unauthorized)
+        using var response = await client.SendSignedRequestAsync(
+            HttpMethod.Post, "/dl/test", Encoding.UTF8.GetBytes("{}"), null, CancellationToken.None);
+        Assert.True(response.IsSuccessStatusCode);
+        Assert.Equal(1, bootstrapCalls);
+        Assert.Equal(2, mediaCalls);
+        Assert.Equal("session-new", handler.Requests.Last().Headers["X-Zarz-Session"]);
+    }
+
+    [Theory]
+    [MemberData(nameof(Providers))]
+    public async Task VerificationRequiredDuringTicketBatch_ReissuesOnceAndUsesReplacementForFollowingFiles(string provider)
+    {
+        var ticketCalls = 0;
+        var bootstrapCalls = 0;
+        var handler = new RecordingHandler(request =>
         {
-            using var response = await client.SendSignedRequestAsync(
-                HttpMethod.Post, "/dl/test", Encoding.UTF8.GetBytes("{}"), null, CancellationToken.None);
-            Assert.True(response.IsSuccessStatusCode);
-            Assert.Equal(1, bootstrapCalls);
-        }
-        else
+            var path = request.RequestUri!.AbsolutePath;
+            if (path.EndsWith("/bootstrap", StringComparison.Ordinal))
+            {
+                bootstrapCalls++;
+                return SessionJson($$"""{"session_id":"session-reissued","session_secret":"secret-reissued","expires_at":"{{ExpiryIn(TimeSpan.FromHours(5))}}"}""");
+            }
+            ticketCalls++;
+            return ticketCalls == 2
+                ? new HttpResponseMessage(HttpStatusCode.PreconditionRequired)
+                {
+                    Content = new StringContent("""{"origin":"gateway","code":"VERIFY_REQUIRED","action":"verify"}""")
+                }
+                : SessionJson($$"""{"ticket_id":"ticket-{{ticketCalls}}"}""");
+        });
+        var client = ClientFor(provider, handler);
+        Seed(provider, new ZarzSignedSession
         {
-            await Assert.ThrowsAsync<InvalidOperationException>(async () => await client.SendSignedRequestAsync(
-                HttpMethod.Post, "/dl/test", Encoding.UTF8.GetBytes("{}"), null, CancellationToken.None));
-            Assert.Equal(0, bootstrapCalls);
+            InstallId = "install-fixture", SessionId = SessionId, SessionSecret = Secret,
+            ExpiresAt = DateTimeOffset.UtcNow.AddHours(2)
+        });
+
+        for (var item = 0; item < 3; item++)
+        {
+            Assert.StartsWith("ticket-", await client.RequestTicketAsync($"saved-id-{item}", CancellationToken.None));
         }
-        Assert.Equal(status == HttpStatusCode.Unauthorized ? 2 : 1, mediaCalls);
+
+        Assert.Equal(1, bootstrapCalls);
+        Assert.Equal(4, ticketCalls);
+        var tickets = handler.Requests.Where(r => r.Path.EndsWith("/tickets", StringComparison.Ordinal)).ToArray();
+        Assert.Equal(new[] { SessionId, SessionId, "session-reissued", "session-reissued" },
+            tickets.Select(r => r.Headers["X-Zarz-Session"]));
+        Assert.Equal("session-reissued", ReadSession(provider)!.SessionId);
+        Assert.Null(ReadSession(provider)!.BlockedGeneration);
+    }
+
+    [Theory]
+    [MemberData(nameof(Providers))]
+    public async Task VerificationRequiredBootstrapChallenge_StopsWithoutRetryAndRetainsChallenge(string provider)
+    {
+        var handler = new RecordingHandler(request =>
+            request.RequestUri!.AbsolutePath.EndsWith("/bootstrap", StringComparison.Ordinal)
+                ? SessionJson("""{"auth_url":"https://auth.example.test/challenge"}""")
+                : new HttpResponseMessage(HttpStatusCode.PreconditionRequired)
+                {
+                    Content = new StringContent("""{"origin":"gateway","code":"VERIFY_REQUIRED","action":"verify"}""")
+                });
+        var client = ClientFor(provider, handler);
+        Seed(provider, new ZarzSignedSession
+        {
+            InstallId = "install-fixture", SessionId = SessionId, SessionSecret = Secret,
+            ExpiresAt = DateTimeOffset.UtcNow.AddHours(2)
+        });
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            client.RequestTicketAsync("saved-id", CancellationToken.None));
+
+        Assert.Equal(2, handler.Requests.Count);
+        Assert.Equal(1, handler.Requests.Count(r => r.Path.EndsWith("/tickets", StringComparison.Ordinal)));
+        Assert.Equal(1, handler.Requests.Count(r => r.Path.EndsWith("/bootstrap", StringComparison.Ordinal)));
+        var stored = ReadSession(provider)!;
+        Assert.False(stored.IsUsableAt(DateTimeOffset.UtcNow));
+        Assert.NotNull(stored.VerificationUrl);
+    }
+
+    [Theory]
+    [MemberData(nameof(Providers))]
+    public async Task ReissuedSessionRejectedAgain_DoesNotBootstrapOrRetryIndefinitely(string provider)
+    {
+        var handler = new RecordingHandler(request =>
+            request.RequestUri!.AbsolutePath.EndsWith("/bootstrap", StringComparison.Ordinal)
+                ? SessionJson($$"""{"session_id":"session-reissued","session_secret":"secret-reissued","expires_at":"{{ExpiryIn(TimeSpan.FromHours(5))}}"}""")
+                : new HttpResponseMessage(HttpStatusCode.PreconditionRequired)
+                {
+                    Content = new StringContent("""{"origin":"gateway","code":"VERIFY_REQUIRED","action":"verify"}""")
+                });
+        var client = ClientFor(provider, handler);
+        Seed(provider, new ZarzSignedSession
+        {
+            InstallId = "install-fixture", SessionId = SessionId, SessionSecret = Secret,
+            ExpiresAt = DateTimeOffset.UtcNow.AddHours(2)
+        });
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            client.RequestTicketAsync("saved-id", CancellationToken.None));
+
+        Assert.Equal(1, handler.Requests.Count(r => r.Path.EndsWith("/bootstrap", StringComparison.Ordinal)));
+        Assert.Equal(2, handler.Requests.Count(r => r.Path.EndsWith("/tickets", StringComparison.Ordinal)));
+        Assert.False(ReadSession(provider)!.IsUsableAt(DateTimeOffset.UtcNow));
     }
 
     [Theory]
