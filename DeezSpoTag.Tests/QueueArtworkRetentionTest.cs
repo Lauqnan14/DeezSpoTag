@@ -99,7 +99,21 @@ public sealed class QueueArtworkRetentionTest : IDisposable
         var queued = Enqueue(DeezerPayload(string.Empty, string.Empty));
         Assert.NotNull(queued);
 
-        var service = CreateService(new AcceptedDeezerResolver("456", CatalogArt));
+        // Matrix replay walks saved IDs only (no fresh candidate artwork); the saved
+        // Spotify identity recovers catalogue artwork through the existing lookup.
+        var payloadWithSpotify = QueuePreResolutionPayload.ParseOrEmpty(queued!.PayloadJson);
+        payloadWithSpotify["SpotifyId"] = "spotify-saved-id";
+        queued = queued with { PayloadJson = payloadWithSpotify.ToJsonString() };
+        await _repository.UpdatePayloadAsync(queued.QueueUuid, queued.PayloadJson!);
+        var settingsService = new DeezSpoTagSettingsService(NullLogger<DeezSpoTagSettingsService>.Instance);
+        var settings = settingsService.LoadSettings();
+        settings.ArtworkFallbackEnabled = true;
+        settings.ArtworkFallbackOrder = "spotify";
+        settingsService.SaveSettings(settings);
+        var service = CreateService(new AcceptedDeezerResolver("456", CatalogArt), settingsService);
+        Set(service, "_serviceProvider", new ServiceCollection()
+            .AddSingleton<ISpotifyArtworkResolver>(new StubSpotifyArtworkResolver(CatalogArt))
+            .BuildServiceProvider());
         var resolver = new DownloadIntentQueuedPayloadResolver(service);
         var result = await resolver.ResolveAsync(queued!, System.Threading.CancellationToken.None);
         await _repository.UpdatePayloadAndEngineAsync(
@@ -116,7 +130,7 @@ public sealed class QueueArtworkRetentionTest : IDisposable
         // into the downloaded-file artwork field.
         var rebuilt = RebuildIntent(stored);
         Assert.Equal(CatalogArt, rebuilt.DisplayCoverUrl);
-        Assert.Equal("isrc:USYAMII12345|song:UJGZB2jS-6g|track:deezer:456",
+        Assert.Equal("isrc:USYAMII12345|song:UJGZB2jS-6g|track:spotify:spotify-saved-id",
             ReadProp(rebuilt, "DisplayCoverIdentityKey"));
         Assert.Equal(string.Empty, rebuilt.Cover);
     }
@@ -139,29 +153,31 @@ public sealed class QueueArtworkRetentionTest : IDisposable
     [Fact]
     public async System.Threading.Tasks.Task DifferentValidatedRecording_DoesNotReuseThePreviousImage()
     {
-        var queued = Enqueue(DeezerPayload(CatalogArt, "isrc:USYAMII12345|track:deezer:456"));
+        // Under the identity matrix the recording can only change during admission
+        // matching (queued replay walks saved IDs only), so drive the admission path:
+        // the validated candidate for a different recording replaces the previous image.
+        var intent = ValidatedIntent(CatalogArt, "isrc:USYAMII12345|track:deezer:456");
+        SetProp(intent, "DeezerId", "456");
         var service = CreateService(new AcceptedDeezerResolver("789", NewCatalogArt, isrc: "USOTHER12345"));
-        var resolver = new DownloadIntentQueuedPayloadResolver(service);
 
-        var result = await resolver.ResolveAsync(queued!, System.Threading.CancellationToken.None);
-        var payload = QueuePreResolutionPayload.ParseOrEmpty(result.Item.PayloadJson);
+        InvokePrepare(service, intent, deferRecordingMatch: false);
 
-        Assert.Equal(NewCatalogArt, payload["DisplayCoverUrl"]?.ToString());
-        Assert.DoesNotContain(CatalogArt, result.Item.PayloadJson ?? string.Empty, StringComparison.Ordinal);
+        Assert.Equal(NewCatalogArt, intent.DisplayCoverUrl);
     }
 
     [Fact]
     public async System.Threading.Tasks.Task DifferentValidatedRecordingWithoutArtwork_DropsTheStaleImage()
     {
-        var queued = Enqueue(DeezerPayload(CatalogArt, "isrc:USYAMII12345|track:deezer:456"));
+        // Admission matching (see DifferentValidatedRecording_DoesNotReuseThePreviousImage):
+        // a different validated recording with no artwork of its own drops the stale image.
+        var intent = ValidatedIntent(CatalogArt, "isrc:USYAMII12345|track:deezer:456");
+        SetProp(intent, "DeezerId", "456");
         var service = CreateService(new AcceptedDeezerResolver("789", coverUrl: null, isrc: "USOTHER12345"));
-        var resolver = new DownloadIntentQueuedPayloadResolver(service);
 
-        var result = await resolver.ResolveAsync(queued!, System.Threading.CancellationToken.None);
-        var payload = QueuePreResolutionPayload.ParseOrEmpty(result.Item.PayloadJson);
+        InvokePrepare(service, intent, deferRecordingMatch: false);
 
-        Assert.Equal(string.Empty, payload["DisplayCoverUrl"]?.ToString() ?? string.Empty);
-        Assert.Equal(string.Empty, payload["DisplayCoverIdentityKey"]?.ToString() ?? string.Empty);
+        Assert.Equal(string.Empty, intent.DisplayCoverUrl);
+        Assert.Equal(string.Empty, ReadProp(intent, "DisplayCoverIdentityKey"));
     }
 
     [Fact]

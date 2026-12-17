@@ -925,6 +925,10 @@ public sealed class DownloadIntentService
                 var directUrl = ResolveSourceUrlFromIntentIdentity(intent, step.Engine);
                 if (directUrl is not null)
                 {
+                    // Saved identities are reused without candidate artwork on matrix
+                    // replay; recover catalogue artwork from a matched ID here too, as
+                    // the admission path does.
+                    await RecoverSavedIdentityDisplayArtworkAsync(intent, settings, cancellationToken);
                     return CreateResolutionResult(
                         item, intent, step.Engine, directUrl,
                         step.Quality, index, fallbackPlan, null, intent.QobuzId, intent.TidalId, intent.AmazonId,
