@@ -2826,6 +2826,14 @@ public sealed class DownloadOrchestrationService : BackgroundService, IDownloadQ
             return;
         }
 
+        // Scheduled Shazam/AutoTag enhancement follows the same retry boundary as
+        // post-download enrichment and recent-download enhancement. In particular,
+        // a queued cooldown or a legacy retry-waiting row is unfinished download work.
+        if (await HasActiveDownloadWorkAsync(cancellationToken))
+        {
+            return;
+        }
+
         if (ShouldDeferEnhancementForDownloadStagingAudio(cancellationToken))
         {
             return;

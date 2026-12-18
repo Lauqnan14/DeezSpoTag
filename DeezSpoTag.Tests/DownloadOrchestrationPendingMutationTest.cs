@@ -297,6 +297,120 @@ public sealed class DownloadOrchestrationPendingMutationTest : IDisposable
             GetOrchestrationField<DownloadOrchestrationService.OrchestrationPhase>(_orchestration, "_phase"));
     }
 
+    [Fact]
+    public async Task ProcessorOwnershipKeepsFailedRowActiveUntilRetryIsPersisted()
+    {
+        await SeedRowAsync("retry-being-arranged", "failed");
+        var registry = new DownloadCancellationRegistry();
+        using var processor = new CancellationTokenSource();
+        registry.Register("retry-being-arranged", processor);
+        SetOrchestrationField(_orchestration, "_cancellationRegistry", registry);
+
+        Assert.True(await InvokeHasActiveDownloadWorkAsync());
+        Assert.True(await _queueRepository.ScheduleRetryAsync(
+            "retry-being-arranged", "qobuz", "temporary failure", 3));
+        registry.Remove("retry-being-arranged");
+        Assert.True(await InvokeHasActiveDownloadWorkAsync());
+
+        await _queueRepository.UpdateStatusAsync("retry-being-arranged", "failed", "retries exhausted");
+        Assert.False(await InvokeHasActiveDownloadWorkAsync());
+    }
+
+    [Theory]
+    [InlineData("queued")]
+    [InlineData("retry_waiting")]
+    public async Task DueScheduledEnhancementStartsOnlyAfterPendingRetryBecomesTerminal(string pendingStatus)
+    {
+        using var context = await CreateConnectedPipelineAsync();
+        var repository = context.Harness.Provider.GetRequiredService<LibraryRepository>();
+        Assert.NotNull(await repository.UpdateFolderAutoTagEnabledAsync(1, true));
+        var defaultsStore = context.Harness.Provider.GetRequiredService<AutoTagDefaultsStore>();
+        var defaults = await defaultsStore.LoadAsync();
+        await defaultsStore.SaveAsync(defaults with
+        {
+            LibrarySchedules = new Dictionary<string, string> { ["1"] = "1d" }
+        });
+        var schedulePath = (string)typeof(DownloadOrchestrationService)
+            .GetField("_enhancementSchedulePath", BindingFlags.Instance | BindingFlags.NonPublic)!
+            .GetValue(context.Orchestration)!;
+        await File.WriteAllTextAsync(schedulePath, JsonSerializer.Serialize(new
+        {
+            lastRunByFolderId = new Dictionary<string, DateTimeOffset>
+            {
+                ["1"] = DateTimeOffset.UtcNow.AddDays(-2)
+            }
+        }));
+        var profiles = context.Harness.Provider.GetRequiredService<TaggingProfileService>();
+        var savedProfiles = await profiles.LoadAsync();
+        savedProfiles.First(profile => profile.Id == "lifecycle-profile").AutoTag.Data["gapFillTags"] =
+            JsonSerializer.SerializeToElement(new[] { "genre" });
+        await profiles.SaveAsync(savedProfiles);
+
+        var settings = context.Harness.Provider.GetRequiredService<DeezSpoTagSettingsService>();
+        var retrySettings = settings.LoadSettings();
+        retrySettings.MaxRetries = 1;
+        settings.SaveSettings(retrySettings);
+        var scheduler = new DownloadRetryScheduler(
+            context.Queue, settings, new NullActivityLogWriter(), new DeezSpoTagListener(),
+            NullLogger<DownloadRetryScheduler>.Instance, new DownloadCancellationRegistry());
+        await context.Queue.UpdateStatusAsync(context.QueueUuid, "failed", "first attempt failed");
+        Assert.True(await scheduler.ScheduleRetryAsync(
+            context.QueueUuid, "qobuz", "temporary failure", TimeSpan.FromHours(1)));
+        if (pendingStatus == "retry_waiting")
+        {
+            await context.Queue.UpdateStatusAsync(context.QueueUuid, pendingStatus);
+        }
+        SetOrchestrationField(context.Orchestration, "_pipelineRequested", false);
+        var scheduled = typeof(DownloadOrchestrationService).GetMethod(
+            "RunScheduledEnhancementIfDueAsync", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        var targetsMethod = typeof(DownloadOrchestrationService).GetMethod(
+            "ResolveEnhancementTargetsAsync", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        var targetTask = (Task)targetsMethod.Invoke(context.Orchestration,
+            [DateTimeOffset.UtcNow, CancellationToken.None])!;
+        await targetTask;
+        var targets = ((System.Collections.IEnumerable)targetTask.GetType().GetProperty("Result")!.GetValue(targetTask)!)
+            .Cast<object>().ToArray();
+        var dueTarget = Assert.Single(targets);
+        Assert.True((bool)dueTarget.GetType().GetProperty("IsDue")!.GetValue(dueTarget)!);
+
+        try
+        {
+            SetOrchestrationField(context.Orchestration, "_enhancementResumeAwaitingPipelineCompletion", true);
+            await (Task)scheduled.Invoke(context.Orchestration, [CancellationToken.None])!;
+            Assert.Null(context.Harness.Service.TryGetLastJobId());
+            Assert.True(GetOrchestrationField<bool>(
+                context.Orchestration, "_enhancementResumeAwaitingPipelineCompletion"));
+            SetOrchestrationField(context.Orchestration, "_enhancementResumeAwaitingPipelineCompletion", false);
+
+            // Advance the cooldown, then let the queue claim the final execution.
+            if (pendingStatus == "retry_waiting")
+            {
+                await context.Queue.UpdateStatusAsync(context.QueueUuid, "queued");
+            }
+            await context.Queue.ClearRetryScheduleAsync(context.QueueUuid, resetAttempts: false);
+            var claimed = await context.Queue.DequeueNextAnyAsync(newestFirst: false);
+            Assert.Equal(context.QueueUuid, claimed?.QueueUuid);
+            await context.Queue.UpdateStatusAsync(context.QueueUuid, "failed", "final attempt failed");
+            Assert.False(await scheduler.ScheduleRetryAsync(
+                context.QueueUuid, "qobuz", "final attempt failed"));
+            var terminal = await context.Queue.GetByUuidAsync(context.QueueUuid);
+            Assert.Equal("failed", terminal?.Status);
+            var activeMethod = typeof(DownloadOrchestrationService).GetMethod(
+                "HasActiveDownloadWorkAsync", BindingFlags.Instance | BindingFlags.NonPublic)!;
+            Assert.False(await (Task<bool>)activeMethod.Invoke(
+                context.Orchestration, [CancellationToken.None])!);
+            await (Task)scheduled.Invoke(context.Orchestration, [CancellationToken.None])!;
+
+            var jobId = context.Harness.Service.TryGetLastJobId();
+            Assert.False(string.IsNullOrWhiteSpace(jobId));
+            Assert.Equal(AutoTagLiterals.ScheduleTrigger, context.Harness.Service.GetJob(jobId!)?.Trigger);
+        }
+        finally
+        {
+            context.Harness.RunnerGate?.Release();
+        }
+    }
+
 
     /// <summary>
     /// An automatic retry restarts the saved plan under a new execution generation while
