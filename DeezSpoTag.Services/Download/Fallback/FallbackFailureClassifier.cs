@@ -754,6 +754,14 @@ public static class FallbackFailureClassifier
     public static IReadOnlyList<FallbackPlanStep> EnabledSavedPlanSteps(
         IReadOnlyList<FallbackPlanStep> plan,
         QueueSourceSettingsSnapshot? snapshot)
+        => EnabledSavedPlanSteps(plan, snapshot, false, null, null);
+
+    public static IReadOnlyList<FallbackPlanStep> EnabledSavedPlanSteps(
+        IReadOnlyList<FallbackPlanStep> plan,
+        QueueSourceSettingsSnapshot? snapshot,
+        bool multiQualityAtmosSecondary,
+        string? contentType,
+        string? qualityBucket)
     {
         if (plan.Count == 0 || snapshot is null)
         {
@@ -761,7 +769,8 @@ public static class FallbackFailureClassifier
         }
 
         var settings = snapshot.ApplyTo(new DeezSpoTag.Core.Models.Settings.DeezSpoTagSettings());
-        return plan.Where(step => DownloadSourceOrder.IsSourceQualityEnabled(settings, step.Engine, step.Quality))
+        return plan.Where(step => DownloadSourceOrder.IsSavedStepEligible(
+                settings, step.Engine, step.Quality, multiQualityAtmosSecondary, contentType, qualityBucket))
             .ToList();
     }
 
@@ -794,13 +803,24 @@ public static class FallbackFailureClassifier
         IReadOnlyList<FallbackAttempt> history,
         QueueSourceSettingsSnapshot? snapshot,
         int? currentGeneration)
+        => IsPlanUnavailable(plan, history, snapshot, currentGeneration, false, null, null);
+
+    public static bool IsPlanUnavailable(
+        IReadOnlyList<FallbackPlanStep> plan,
+        IReadOnlyList<FallbackAttempt> history,
+        QueueSourceSettingsSnapshot? snapshot,
+        int? currentGeneration,
+        bool multiQualityAtmosSecondary,
+        string? contentType,
+        string? qualityBucket)
     {
         if (!HasUsablePlanEvidence(plan, history))
         {
             return false;
         }
 
-        var enabledSteps = EnabledSavedPlanSteps(plan, snapshot);
+        var enabledSteps = EnabledSavedPlanSteps(
+            plan, snapshot, multiQualityAtmosSecondary, contentType, qualityBucket);
         if (enabledSteps.Count == 0)
         {
             return false;

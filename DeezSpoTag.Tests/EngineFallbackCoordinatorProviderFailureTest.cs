@@ -1564,6 +1564,52 @@ public sealed class EngineFallbackCoordinatorProviderFailureTest : IDisposable
                 && attempt.ErrorClass == FallbackFailureClassifier.IdentityUnresolved);
     }
 
+    [Theory]
+    [InlineData(true, true, "tidal", true)]
+    [InlineData(false, true, "tidal", false)]
+    [InlineData(true, false, "tidal", false)]
+    [InlineData(true, true, "amazon", false)]
+    public async Task MultiQualityAtmosSecondary_CoordinatorOnlyAdvancesSelectedEnabledProvider(
+        bool provenance, bool engineEnabled, string stepEngine, bool expected)
+    {
+        var settings = _settings.LoadSettings();
+        settings.MultiQuality = new MultiQualityDownloadSettings
+        {
+            Enabled = true, SecondaryEnabled = true, AtmosEngine = "tidal", AtmosFallbackEnabled = false
+        };
+        settings.DownloadEngineOrder.Enabled = true;
+        foreach (var engine in settings.DownloadEngineOrder.Engines)
+        {
+            engine.Enabled = engineEnabled && engine.Engine == "tidal";
+            foreach (var quality in engine.Qualities)
+                quality.Enabled = quality.Quality != "DOLBY_ATMOS";
+        }
+        var payload = BuildPayload();
+        payload.ContentType = "atmos";
+        payload.QualityBucket = "atmos";
+        payload.MultiQualityAtmosSecondary = provenance;
+        payload.TidalId = "557456519";
+        payload.SourceSettingsSnapshot = QueueSourceSettingsSnapshot.Capture(settings);
+        payload.FallbackPlan =
+        [
+            new("step-0", "apple", "ATMOS", [], "isrc"),
+            new("step-1", stepEngine, "DOLBY_ATMOS", [], "mapped_url")
+        ];
+        await EnqueueAsync(payload);
+
+        var advanced = await BuildCoordinator(new ThrowingAmazonResolver(false))
+            .TryAdvanceAsync(payload.Id, "apple", payload, CancellationToken.None);
+        Assert.False(advanced);
+        if (expected)
+        {
+            Assert.Contains(payload.FallbackHistory, attempt =>
+                attempt.StepId == "step-1" && attempt.ErrorClass == "provider_manifest_unavailable");
+        }
+        else
+            Assert.Contains(payload.FallbackHistory, attempt =>
+                attempt.StepId == "step-1" && attempt.ErrorClass == "source_disabled");
+    }
+
     [Fact]
     public async Task CallerCancellationPropagates()
     {

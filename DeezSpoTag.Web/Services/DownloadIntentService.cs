@@ -115,7 +115,8 @@ public sealed class DownloadIntentService
         bool PreferIsrcOnly,
         IReadOnlyList<PlaylistTrackBlockRule>? BlockRules,
         string InitialStatus,
-        CancellationToken CancellationToken);
+        CancellationToken CancellationToken,
+        bool IsMultiQualitySecondary = false);
 
     private sealed record EnqueueItemContext(
         PayloadIdentity Identity,
@@ -763,6 +764,23 @@ public sealed class DownloadIntentService
         => string.Equals(candidate.MappingSource, "direct", StringComparison.OrdinalIgnoreCase)
             || candidate.MappingSource.EndsWith("-id", StringComparison.OrdinalIgnoreCase);
 
+    private static bool IsSavedStepEligible(
+        DeezSpoTagSettings settings, string engine, string? quality, JsonObject payload)
+    {
+        return DownloadSourceOrder.IsSavedStepEligible(
+            settings, engine, quality,
+            IsAtmosSecondaryPayload(payload),
+            ReadPayloadString(payload, "ContentType", "contentType"),
+            ReadPayloadString(payload, "QualityBucket", "qualityBucket"));
+    }
+
+    private static bool IsAtmosSecondaryPayload(JsonObject payload)
+    {
+        var marker = payload["multiQualityAtmosSecondary"] ?? payload["MultiQualityAtmosSecondary"];
+        return marker is JsonValue value && value.TryGetValue<bool>(out var secondary) && secondary
+            && QueueSourceSettingsSnapshot.ReadFromPayload(payload)?.HasValues == true;
+    }
+
     private async Task<QueuePreResolutionPayload.ResolutionResult> ResolveQueuedPayloadFromSavedPlanAsync(
         DownloadQueueItem item,
         DownloadIntent intent,
@@ -883,7 +901,7 @@ public sealed class DownloadIntentService
             var remainingEnabled = fallbackPlan
                 .Skip(startIndex)
                 .Where(step => IsMatrixCatalogEngine(step.Engine)
-                               && DownloadSourceOrder.IsSourceQualityEnabled(settings, step.Engine, step.Quality))
+                               && IsSavedStepEligible(settings, step.Engine, step.Quality, payload))
                 .ToList();
             var hasMissingEnabledIdentity = remainingEnabled.Any(step =>
                 ResolveSourceUrlFromIntentIdentity(intent, step.Engine) is null);
@@ -913,7 +931,7 @@ public sealed class DownloadIntentService
                 continue;
             }
 
-            if (!DownloadSourceOrder.IsSourceQualityEnabled(settings, step.Engine, step.Quality))
+            if (!IsSavedStepEligible(settings, step.Engine, step.Quality, payload))
             {
                 lastSkipReason = "Engine or quality is disabled in the queue item's source settings.";
                 RecordResolutionFailure(step, lastSkipReason, "source_disabled");
@@ -1139,7 +1157,7 @@ public sealed class DownloadIntentService
         if (candidate is null
             || (!string.IsNullOrWhiteSpace(mappedStepId)
                 && !string.Equals(mappedStepId, candidate.StepId, StringComparison.OrdinalIgnoreCase))
-            || !DownloadSourceOrder.IsSourceQualityEnabled(settings, step.Engine, step.Quality))
+            || !IsSavedStepEligible(settings, step.Engine, step.Quality, payload))
         {
             return null;
         }
@@ -1180,7 +1198,7 @@ public sealed class DownloadIntentService
         var applicableSteps = fallbackPlan
             .Select((step, index) => (step, index))
             .Where(candidate => IsMatrixCatalogEngine(candidate.step.Engine)
-                                && DownloadSourceOrder.IsSourceQualityEnabled(settings, candidate.step.Engine, candidate.step.Quality))
+                                && IsSavedStepEligible(settings, candidate.step.Engine, candidate.step.Quality, payload))
             .ToList();
         if (applicableSteps.Count == 0)
         {
@@ -1194,7 +1212,10 @@ public sealed class DownloadIntentService
                 fallbackPlan,
                 combinedHistory,
                 QueueSourceSettingsSnapshot.ReadFromPayload(payload),
-                currentGeneration))
+                currentGeneration,
+                IsAtmosSecondaryPayload(payload),
+                ReadPayloadString(payload, "ContentType", "contentType"),
+                ReadPayloadString(payload, "QualityBucket", "qualityBucket")))
         {
             return null;
         }
@@ -1251,7 +1272,7 @@ public sealed class DownloadIntentService
         if (candidates.Count == 0)
         {
             candidates = await ResolveFallbackSeedMappedCandidatesAsync(
-                seed, intent, fallbackPlan, settings, cancellationToken);
+                seed, intent, fallbackPlan, settings, payload, cancellationToken);
         }
 
         var chosen = candidates.FirstOrDefault(candidate =>
@@ -1287,9 +1308,10 @@ public sealed class DownloadIntentService
         ResolveFallbackSeedMappedCandidatesAsync(
             DeezSpoTag.Services.Download.Fallback.FallbackSeed seed,
             DownloadIntent intent,
-            List<FallbackPlanStep> fallbackPlan,
-            DeezSpoTag.Core.Models.Settings.DeezSpoTagSettings settings,
-            CancellationToken cancellationToken)
+        List<FallbackPlanStep> fallbackPlan,
+        DeezSpoTag.Core.Models.Settings.DeezSpoTagSettings settings,
+        JsonObject payload,
+        CancellationToken cancellationToken)
     {
         if (_trackIdentityResolver is null)
         {
@@ -1299,7 +1321,7 @@ public sealed class DownloadIntentService
         var applicableSteps = fallbackPlan
             .Select((step, index) => (step, index))
             .Where(candidate => IsMatrixCatalogEngine(candidate.step.Engine)
-                                && DownloadSourceOrder.IsSourceQualityEnabled(settings, candidate.step.Engine, candidate.step.Quality))
+                                && IsSavedStepEligible(settings, candidate.step.Engine, candidate.step.Quality, payload))
             .ToList();
         if (applicableSteps.Count == 0)
         {
@@ -7934,9 +7956,11 @@ public sealed class DownloadIntentService
         var preferredAtmosEngine = requestedEngine is ApplePlatform or TidalPlatform or AmazonPlatform
             ? requestedEngine
             : null;
-        var atmosSources = ResolveAtmosSources(
-            request.Settings,
-            preferredAtmosEngine);
+        var atmosSources = request.IsMultiQualitySecondary
+            ? DownloadSourceOrder.ResolveMultiQualitySecondaryAtmosSources(
+                request.Settings,
+                NormalizeAtmosEngine(request.Settings.MultiQuality?.AtmosEngine))
+            : ResolveAtmosSources(request.Settings, preferredAtmosEngine);
         foreach (var atmosSource in atmosSources)
         {
             var atmosEngine = DownloadSourceOrder.DecodeAutoSource(atmosSource).Source;
@@ -8014,9 +8038,10 @@ public sealed class DownloadIntentService
         payload.Id = Guid.NewGuid().ToString("N");
         payload.DestinationFolderId = secondaryDestinationFolderId;
         payload.QualityBucket = AtmosQuality;
-        var autoSources = ResolveAtmosSources(
-            request.Settings,
-            ApplePlatform);
+        payload.MultiQualityAtmosSecondary = request.IsMultiQualitySecondary;
+        var autoSources = request.IsMultiQualitySecondary
+            ? DownloadSourceOrder.ResolveMultiQualitySecondaryAtmosSources(request.Settings, NormalizeAtmosEngine(request.Settings.MultiQuality?.AtmosEngine))
+            : ResolveAtmosSources(request.Settings, ApplePlatform);
         var fallbackInfo = BuildEnqueueFallbackInfo(new EnqueueFallbackRequest(
             request.Intent,
             request.Settings,
@@ -8075,9 +8100,9 @@ public sealed class DownloadIntentService
             return false;
         }
 
-        var autoSources = ResolveAtmosSources(
-            request.Settings,
-            TidalPlatform);
+        var autoSources = request.IsMultiQualitySecondary
+            ? DownloadSourceOrder.ResolveMultiQualitySecondaryAtmosSources(request.Settings, NormalizeAtmosEngine(request.Settings.MultiQuality?.AtmosEngine))
+            : ResolveAtmosSources(request.Settings, TidalPlatform);
         var fallbackInfo = BuildEnqueueFallbackInfo(new EnqueueFallbackRequest(
             request.Intent,
             request.Settings,
@@ -8106,6 +8131,7 @@ public sealed class DownloadIntentService
         payload.TidalId = resolvedTidalAtmosId;
         payload.Id = Guid.NewGuid().ToString("N");
         payload.QualityBucket = AtmosQuality;
+        payload.MultiQualityAtmosSecondary = request.IsMultiQualitySecondary;
         ApplyIntentMetadata(payload, request.Intent);
         payload.TidalId = resolvedTidalAtmosId;
         if (resolvedAtmosTrack!.TrackNumber > 0)
@@ -8155,9 +8181,9 @@ public sealed class DownloadIntentService
         }
 
         var durationSeconds = request.Intent.DurationMs > 0 ? (int)Math.Round(request.Intent.DurationMs / 1000d) : 0;
-        var autoSources = ResolveAtmosSources(
-            request.Settings,
-            AmazonPlatform);
+        var autoSources = request.IsMultiQualitySecondary
+            ? DownloadSourceOrder.ResolveMultiQualitySecondaryAtmosSources(request.Settings, NormalizeAtmosEngine(request.Settings.MultiQuality?.AtmosEngine))
+            : ResolveAtmosSources(request.Settings, AmazonPlatform);
         var fallbackInfo = BuildEnqueueFallbackInfo(new EnqueueFallbackRequest(
             request.Intent,
             request.Settings,
@@ -8185,6 +8211,7 @@ public sealed class DownloadIntentService
         payload.AmazonId = amazonTrack.Id;
         payload.Id = Guid.NewGuid().ToString("N");
         payload.QualityBucket = AtmosQuality;
+        payload.MultiQualityAtmosSecondary = request.IsMultiQualitySecondary;
         ApplyIntentMetadata(payload, request.Intent);
         payload.AmazonId = amazonTrack.Id;
         if (amazonTrack.TrackNumber > 0)
@@ -9215,7 +9242,8 @@ public sealed class DownloadIntentService
                 PreferIsrcOnly: false,
                 blockRules,
                 InitialStatus: "queued",
-                cancellationToken));
+                cancellationToken,
+                IsMultiQualitySecondary: true));
     }
 
     private void NotifyQueueAdded(EngineQueueItemBase payload)

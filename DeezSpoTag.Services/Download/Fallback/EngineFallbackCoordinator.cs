@@ -373,7 +373,7 @@ public sealed class EngineFallbackCoordinator
                 continue;
             }
 
-            if (!DownloadSourceOrder.IsSourceQualityEnabled(settings, step.Source, step.Quality))
+            if (!IsSavedStepEligible(settings, step.Source, step.Quality, stepContext.PayloadForSerialization))
             {
                 AddFallbackAttempt(
                     stepContext.PayloadForSerialization,
@@ -502,7 +502,7 @@ public sealed class EngineFallbackCoordinator
             || !IsConfirmedUnavailable(planSteps, payload)
             || !planSteps.Any(step =>
                 IsMatrixCatalogEngine(step.Source)
-                && DownloadSourceOrder.IsSourceQualityEnabled(effectiveSettings, step.Source, step.Quality)))
+                && IsSavedStepEligible(effectiveSettings, step.Source, step.Quality, payload)))
         {
             return false;
         }
@@ -645,7 +645,7 @@ public sealed class EngineFallbackCoordinator
         foreach (var (step, stepIndex) in planSteps.Select((step, index) => (step, index)))
         {
             if (payload.FallbackSeedAttemptedStepIds.Contains(step.StepId, StringComparer.OrdinalIgnoreCase)
-                || !DownloadSourceOrder.IsSourceQualityEnabled(effectiveSettings, step.Source, step.Quality))
+                || !IsSavedStepEligible(effectiveSettings, step.Source, step.Quality, payload))
             {
                 continue;
             }
@@ -699,7 +699,19 @@ public sealed class EngineFallbackCoordinator
             plan,
             payload.FallbackHistory,
             payload.SourceSettingsSnapshot,
-            payload.RetryGeneration);
+            payload.RetryGeneration,
+            payload.MultiQualityAtmosSecondary, payload.ContentType, payload.QualityBucket);
+    }
+
+    private static bool IsSavedStepEligible(
+        DeezSpoTag.Core.Models.Settings.DeezSpoTagSettings settings,
+        string engine, string? quality, object? payload)
+    {
+        var item = payload as EngineQueueItemBase;
+        return DownloadSourceOrder.IsSavedStepEligible(
+            settings, engine, quality,
+            item?.MultiQualityAtmosSecondary == true && item.SourceSettingsSnapshot?.HasValues == true,
+            item?.ContentType, item?.QualityBucket);
     }
 
     private static bool IsMatrixCatalogEngine(string source)
@@ -1095,7 +1107,8 @@ public sealed class EngineFallbackCoordinator
     private static string BuildSavedPlanExhaustionMessage(EngineQueueItemBase payload)
     {
         var enabledSteps = FallbackFailureClassifier.EnabledSavedPlanSteps(
-            payload.FallbackPlan, payload.SourceSettingsSnapshot).ToList();
+            payload.FallbackPlan, payload.SourceSettingsSnapshot, payload.MultiQualityAtmosSecondary,
+            payload.ContentType, payload.QualityBucket).ToList();
         // One current-generation view serves every selection in this summary: the
         // per-step outcomes and the conclusive quality-versus-absence wording both
         // read it, so neither can be decided by insertion order or a stale
@@ -1155,7 +1168,8 @@ public sealed class EngineFallbackCoordinator
                 payload.FallbackPlan,
                 payload.FallbackHistory,
                 payload.SourceSettingsSnapshot,
-                payload.RetryGeneration))
+                payload.RetryGeneration,
+                payload.MultiQualityAtmosSecondary, payload.ContentType, payload.QualityBucket))
         {
             return string.Empty;
         }

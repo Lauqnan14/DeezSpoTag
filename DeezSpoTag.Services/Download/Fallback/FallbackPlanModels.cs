@@ -175,7 +175,18 @@ public static class DownloadExecutionPlan
 
         var service = settings.Service?.Trim().ToLowerInvariant();
         List<string> rebuiltSources;
-        if (atmos
+        var secondaryMarker = payload["MultiQualityAtmosSecondary"] ?? payload["multiQualityAtmosSecondary"];
+        var secondaryAtmos = atmos
+            && secondaryMarker is JsonValue marker
+            && marker.TryGetValue<bool>(out var marked) && marked
+            && string.Equals(ReadString(payload, "QualityBucket", "qualityBucket"), "atmos", StringComparison.OrdinalIgnoreCase)
+            && QueueSourceSettingsSnapshot.ReadFromPayload(payload)?.HasValues == true;
+        if (secondaryAtmos)
+        {
+            rebuiltSources = DownloadSourceOrder.ResolveMultiQualitySecondaryAtmosSources(
+                settings, settings.MultiQuality?.AtmosEngine);
+        }
+        else if (atmos
             || string.Equals(service, "auto", StringComparison.OrdinalIgnoreCase)
             || string.Equals(service, "custom", StringComparison.OrdinalIgnoreCase))
         {
@@ -199,6 +210,21 @@ public static class DownloadExecutionPlan
             DownloadSourceOrder.CollapseAutoSourcesByService(rebuiltSources));
         if (rebuiltPlan.Count == 0)
         {
+            if (secondaryAtmos)
+            {
+                // No selected provider remains enabled. Remove the executable old plan so
+                // both manual and scheduled retries stop instead of replaying stale permission.
+                payload["FallbackPlan"] = new JsonArray();
+                payload.Remove("fallbackPlan");
+                payload["SourceSettingsSnapshot"] = JsonSerializer.SerializeToNode(
+                    QueueSourceSettingsSnapshot.Capture(settings));
+                payload.Remove("sourceSettingsSnapshot");
+                payload["RetryGeneration"] = QueueSourceSettingsSnapshot.ReadRetryGeneration(payload) + 1;
+                payload.Remove("retryGeneration");
+                refreshed = true;
+                return rebuiltPlan;
+            }
+
             return savedPlan;
         }
 

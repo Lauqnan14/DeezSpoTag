@@ -289,6 +289,65 @@ public static class DownloadSourceOrder
             .ToList();
     }
 
+    /// <summary>
+    ///     The explicitly selected dual-quality secondary provider is independent of the stereo
+    ///     auto quality ladder. Other Atmos providers still require their configured quality.
+    /// </summary>
+    public static List<string> ResolveMultiQualitySecondaryAtmosSources(
+        DeezSpoTagSettings settings,
+        string? preferredEngine)
+    {
+        if (!string.Equals(NormalizeEngine(preferredEngine),
+                NormalizeEngine(settings.MultiQuality?.AtmosEngine), StringComparison.OrdinalIgnoreCase))
+            return new List<string>();
+
+        var sources = ResolveAtmosSources(settings, preferredEngine);
+        var selected = AtmosPriority.FirstOrDefault(profile =>
+            string.Equals(profile.Source, NormalizeEngine(preferredEngine), StringComparison.OrdinalIgnoreCase));
+        if (settings.MultiQuality?.Enabled != true
+            || settings.MultiQuality.SecondaryEnabled != true
+            || selected == null
+            || (settings.DownloadEngineOrder?.Enabled == true
+                && !NormalizeDownloadEngineOrderSettingsForExecution(settings.DownloadEngineOrder).Engines.Any(engine =>
+                    engine.Enabled && string.Equals(NormalizeEngine(engine.Engine), selected.Source, StringComparison.OrdinalIgnoreCase))))
+        {
+            return new List<string>();
+        }
+
+        var selectedSource = EncodeAutoSource(selected.Source, selected.Quality);
+        if (sources.Contains(selectedSource))
+            return sources;
+
+        return settings.MultiQuality.AtmosFallbackEnabled
+            ? new List<string> { selectedSource }.Concat(sources).ToList()
+            : new List<string> { selectedSource };
+    }
+
+    public static bool IsSavedStepEligible(
+        DeezSpoTagSettings settings,
+        string engine,
+        string? quality,
+        bool multiQualityAtmosSecondary,
+        string? contentType,
+        string? qualityBucket)
+    {
+        if (IsSourceQualityEnabled(settings, engine, quality))
+            return true;
+
+        return multiQualityAtmosSecondary
+            && string.Equals(contentType, "atmos", StringComparison.OrdinalIgnoreCase)
+            && string.Equals(qualityBucket, "atmos", StringComparison.OrdinalIgnoreCase)
+            && settings.MultiQuality?.Enabled == true
+            && settings.MultiQuality.SecondaryEnabled
+            && string.Equals(NormalizeEngine(engine), NormalizeEngine(settings.MultiQuality.AtmosEngine), StringComparison.OrdinalIgnoreCase)
+            && AtmosPriority.Any(profile =>
+                string.Equals(profile.Source, NormalizeEngine(engine), StringComparison.OrdinalIgnoreCase)
+                && string.Equals(profile.Quality, NormalizeQuality(engine, quality), StringComparison.OrdinalIgnoreCase))
+            && (settings.DownloadEngineOrder?.Enabled != true
+                || NormalizeDownloadEngineOrderSettingsForExecution(settings.DownloadEngineOrder).Engines.Any(item =>
+                    item.Enabled && string.Equals(NormalizeEngine(item.Engine), NormalizeEngine(engine), StringComparison.OrdinalIgnoreCase)));
+    }
+
     private static List<string> ApplyTargetQualityStart(List<string> sources, string targetQuality)
     {
         var startIndex = sources.FindIndex(source =>

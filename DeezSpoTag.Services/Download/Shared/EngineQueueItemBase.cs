@@ -137,6 +137,7 @@ public abstract class EngineQueueItemBase : MusicKeyAudioFeaturesBase
     public string ExpectedFinalOutputPath { get; set; } = "";
     public string Profile { get; set; } = "";
     public string QualityBucket { get; set; } = "";
+    public bool MultiQualityAtmosSecondary { get; set; }
     [JsonPropertyName("finalDestinations")]
     public Dictionary<string, string> FinalDestinations { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     public long? DestinationFolderId { get; set; }
@@ -340,6 +341,7 @@ public abstract class EngineQueueItemBase : MusicKeyAudioFeaturesBase
             ["fallbackHistory"] = FallbackHistory,
             ["retryGeneration"] = RetryGeneration,
             ["sourceSettingsSnapshot"] = SourceSettingsSnapshot,
+            ["multiQualityAtmosSecondary"] = MultiQualityAtmosSecondary,
             ["resolutionStatus"] = ResolutionStatus,
             ["resolvedAtUtc"] = ResolvedAtUtc,
             ["resolvedEngine"] = ResolvedEngine,

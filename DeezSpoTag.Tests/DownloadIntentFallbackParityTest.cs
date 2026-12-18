@@ -30,6 +30,63 @@ namespace DeezSpoTag.Tests;
 public sealed class DownloadIntentFallbackParityTest
 {
     [Fact]
+    public async Task SavedMultiQualitySecondary_ResolvesSelectedTidalAtmosWithoutEnablingStereoLadderQuality()
+    {
+        var root = Path.Join(Path.GetTempPath(), "secondary-atmos-" + Path.GetRandomFileName());
+        Directory.CreateDirectory(root);
+        try
+        {
+            using var scope = new TestConfigRootScope(root);
+            var service = CreateService(new CountingCrossPlatformMatrixResolver());
+            var settings = new DeezSpoTagSettings
+            {
+                MultiQuality = new MultiQualityDownloadSettings
+                {
+                    Enabled = true, SecondaryEnabled = true, AtmosEngine = "tidal",
+                    AtmosFallbackEnabled = false
+                },
+                DownloadEngineOrder = DownloadEngineOrderSettings.CreateDefault()
+            };
+            settings.DownloadEngineOrder.Enabled = true;
+            foreach (var engine in settings.DownloadEngineOrder.Engines)
+            {
+                engine.Enabled = engine.Engine == "tidal";
+                foreach (var quality in engine.Qualities)
+                    quality.Enabled = quality.Quality != "DOLBY_ATMOS";
+            }
+
+            var sources = DownloadSourceOrder.ResolveMultiQualitySecondaryAtmosSources(settings, "tidal");
+            Assert.Equal(["tidal|DOLBY_ATMOS"], sources);
+            var intent = CreateUnresolvedIntent();
+            intent.TidalId = "557456519";
+            var payload = new JsonObject
+            {
+                ["multiQualityAtmosSecondary"] = true,
+                ["contentType"] = "atmos",
+                ["qualityBucket"] = "atmos",
+                ["autoIndex"] = 0,
+                ["sourceSettingsSnapshot"] = System.Text.Json.JsonSerializer.SerializeToNode(QueueSourceSettingsSnapshot.Capture(settings))
+            };
+            var plan = new List<FallbackPlanStep> { new("atmos-0", "tidal", "DOLBY_ATMOS", [], "mapped_url") };
+
+            var result = await (Task<QueuePreResolutionPayload.ResolutionResult>)GetSavedPlanMethod().Invoke(service,
+                [CreateQueueItem() with { Engine = "tidal" }, intent, payload, plan, CancellationToken.None])!;
+            Assert.Null(result.Error);
+            Assert.Equal("tidal", result.Engine);
+            Assert.Equal("DOLBY_ATMOS", result.Quality);
+
+            payload["multiQualityAtmosSecondary"] = false;
+            var explicitAtmos = await (Task<QueuePreResolutionPayload.ResolutionResult>)GetSavedPlanMethod().Invoke(service,
+                [CreateQueueItem() with { Engine = "tidal" }, intent, payload, plan, CancellationToken.None])!;
+            Assert.Contains(explicitAtmos.FallbackHistory!, attempt => attempt.ErrorClass == "source_disabled");
+        }
+        finally
+        {
+            Directory.Delete(root, true);
+        }
+    }
+
+    [Fact]
     public async Task SavedPlanReusesRejectedMatrixAndEmptyLinksCannotEraseTheProviderTimeout()
     {
         var root = Path.Join(Path.GetTempPath(), "identity-rejection-" + Path.GetRandomFileName());

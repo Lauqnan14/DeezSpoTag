@@ -2185,6 +2185,57 @@ WHERE id = @id;";
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
+    /// <summary>
+    ///     Persists a retry plan that became empty. The compare-and-swap accepts only a retryable
+    ///     lifecycle row, and an executing row is settled as failed in the same statement: leaving
+    ///     it running would strand it with no executable plan. Paused, canceled and completed rows
+    ///     are never rewritten.
+    /// </summary>
+    public async Task<bool> TryUpdateBlockedRetryPayloadAsync(
+        DownloadQueueItem expected, string payloadJson, CancellationToken cancellationToken = default)
+    {
+        await EnsureSchemaAsync(cancellationToken);
+        await using var connection = await OpenConnectionAsync(cancellationToken);
+        await using var command = connection.CreateCommand();
+        command.CommandText = """
+            UPDATE download_task
+            SET payload = @payload,
+                status = CASE
+                    WHEN lower(status) IN ('running', 'downloading', 'retrying', 'resolving', 'inqueue', 'queued', 'retry_waiting')
+                        THEN 'failed'
+                    ELSE status
+                END,
+                retry_next_at = NULL,
+                retry_engine = NULL,
+                updated_at = CURRENT_TIMESTAMP
+            WHERE queue_uuid = @queueUuid
+              AND status = @status
+              AND payload = @expectedPayload
+              AND lower(status) IN ('failed', 'retry_waiting', 'queued', 'resolving', 'inqueue', 'running', 'downloading', 'retrying')
+            RETURNING status;
+            """;
+        command.Parameters.AddWithValue("payload", payloadJson);
+        command.Parameters.AddWithValue("queueUuid", expected.QueueUuid);
+        command.Parameters.AddWithValue("status", expected.Status);
+        command.Parameters.AddWithValue("expectedPayload", expected.PayloadJson ?? string.Empty);
+        string? publishedStatus = null;
+        await using (var reader = await command.ExecuteReaderAsync(cancellationToken))
+        {
+            if (await reader.ReadAsync(cancellationToken))
+            {
+                publishedStatus = reader.IsDBNull(0) ? null : reader.GetString(0);
+            }
+        }
+
+        if (publishedStatus is null)
+        {
+            return false;
+        }
+
+        PublishQueueStateChanged(expected.QueueUuid, publishedStatus);
+        return true;
+    }
+
     public async Task UpdatePayloadAsync(string queueUuid, string payloadJson, CancellationToken cancellationToken = default)
     {
         await EnsureSchemaAsync(cancellationToken);

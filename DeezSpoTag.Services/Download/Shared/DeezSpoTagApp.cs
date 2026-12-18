@@ -829,8 +829,19 @@ public class DeezSpoTagApp : DeezSpoTag.Services.Download.Deezer.IDeezerQueueCon
 
             var preserveAcquiredAudio = HasRecoverableAcquiredAudio(payloadObj);
             var plan = DownloadExecutionPlan.RefreshPersistedRetryPlan(
-                payloadObj, _settingsService.LoadSettings(), preserveAcquiredAudio, out _);
-            if (plan.Count == 0) return false;
+                payloadObj, _settingsService.LoadSettings(), preserveAcquiredAudio, out var refreshed);
+            if (plan.Count == 0)
+            {
+                if (refreshed
+                    && !await _queueRepository.TryUpdateBlockedRetryPayloadAsync(
+                        queueItem, payloadObj.ToJsonString(), cancellationToken))
+                {
+                    _logger.LogInformation(
+                        "Verification retry block not persisted for {QueueUuid}: row changed concurrently.",
+                        safeUuid);
+                }
+                return false;
+            }
             if (!preserveAcquiredAudio)
             {
                 payloadObj["AutoIndex"] = 0;
@@ -942,9 +953,17 @@ public class DeezSpoTagApp : DeezSpoTag.Services.Download.Deezer.IDeezerQueueCon
 
             var preserveAcquiredAudio = HasRecoverableAcquiredAudio(payloadObj);
             var plan = DownloadExecutionPlan.RefreshPersistedRetryPlan(
-                payloadObj, _settingsService.LoadSettings(), preserveAcquiredAudio, out _);
+                payloadObj, _settingsService.LoadSettings(), preserveAcquiredAudio, out var refreshed);
             if (plan.Count == 0)
             {
+                if (refreshed
+                    && !await _queueRepository.TryUpdateBlockedRetryPayloadAsync(
+                        queueItem, payloadObj.ToJsonString(), cancellationToken))
+                {
+                    _logger.LogInformation(
+                        "Manual retry block not persisted for {QueueUuid}: row changed concurrently.",
+                        safeUuid);
+                }
                 _logger.LogWarning("Manual retry blocked for {QueueUuid}: execution plan is missing.", safeUuid);
                 return false;
             }

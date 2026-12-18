@@ -81,6 +81,15 @@ public sealed class DownloadRetryScheduler
         var prepared = row is null
             ? new RetryPlanPreparation(null, null)
             : await PreparePersistedRetryPlanAsync(row, cancellationToken);
+        if (row is not null && prepared.BlockedPayloadJson is { } blockedPayload)
+        {
+            var blocked = await _queueRepository.TryUpdateBlockedRetryPayloadAsync(row, blockedPayload, cancellationToken);
+            _lastKnownPending = await _queueRepository.HasScheduledRetriesAsync(cancellationToken);
+            _activityLog.Warn(blocked
+                ? $"Retry blocked: no eligible source remains for {queueUuid}."
+                : $"Retry blocked update rejected by a concurrent queue change: {queueUuid}.");
+            return false;
+        }
         var scheduled = await _queueRepository.ScheduleRetryAsync(
             new DownloadQueueRetryRequest(
                 queueUuid,
@@ -147,6 +156,15 @@ public sealed class DownloadRetryScheduler
         var prepared = row is null
             ? new RetryPlanPreparation(null, null)
             : await PreparePersistedRetryPlanAsync(row, cancellationToken);
+        if (row is not null && prepared.BlockedPayloadJson is { } blockedPayload)
+        {
+            var blocked = await _queueRepository.TryUpdateBlockedRetryPayloadAsync(row, blockedPayload, cancellationToken);
+            _lastKnownPending = await _queueRepository.HasScheduledRetriesAsync(cancellationToken);
+            _activityLog.Warn(blocked
+                ? $"Cooldown deferral blocked: no eligible source remains for {queueUuid}."
+                : $"Cooldown deferral blocked update rejected by a concurrent queue change: {queueUuid}.");
+            return false;
+        }
         var deferred = await _queueRepository.DeferRetryAsync(
             queueUuid, reason, until, maxRetries, cancellationToken, prepared.PayloadJson, prepared.Engine);
         _lastKnownPending = deferred || await _queueRepository.HasScheduledRetriesAsync(cancellationToken);
@@ -290,7 +308,7 @@ public sealed class DownloadRetryScheduler
                 QueuePreResolutionPayload.ParseOrEmpty(item.PayloadJson));
     }
 
-    private sealed record RetryPlanPreparation(string? PayloadJson, string? Engine);
+    private sealed record RetryPlanPreparation(string? PayloadJson, string? Engine, string? BlockedPayloadJson = null);
 
     /// <summary>
     /// Computes the prepared payload/engine for an accepted retry without mutating the queue.
@@ -323,7 +341,10 @@ public sealed class DownloadRetryScheduler
 
         var plan = DownloadExecutionPlan.RefreshPersistedRetryPlan(
             payload, _settingsService.LoadSettings(), preserveAcquiredAudio: false, out var refreshed);
-        if (plan.Count == 0) return Task.FromResult(new RetryPlanPreparation(null, null));
+        if (plan.Count == 0)
+            return Task.FromResult(refreshed
+                ? new RetryPlanPreparation(null, null, payload.ToJsonString())
+                : new RetryPlanPreparation(null, null));
 
         // A temporary provider failure must not pin every later retry to the last
         // exhausted step. Restart the plan refreshed from current settings, so engines

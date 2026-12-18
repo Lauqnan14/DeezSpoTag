@@ -32,6 +32,135 @@ namespace DeezSpoTag.Tests;
 public sealed class DownloadQueueEnqueueHelperTest
 {
     [Fact]
+    public async Task DisabledLastSecondaryAtmosEngine_ManualRetryPersistsEmptyPlanWithoutRequeue()
+    {
+        await using var context = await CreateContextAsync();
+        var (app, _) = CreateApp(context);
+        var payload = CreateDisabledSecondaryAtmosPayload(context, "disabled-secondary-manual");
+        await context.QueueRepository.EnqueueAsync(CreateQueueItem(payload, "failed"), CancellationToken.None);
+
+        Assert.False(await app.RetryDownloadAsync(payload.Id));
+        var row = (await context.QueueRepository.GetByUuidAsync(payload.Id))!;
+        Assert.Equal("failed", row.Status);
+        var saved = System.Text.Json.Nodes.JsonNode.Parse(row.PayloadJson!)!.AsObject();
+        Assert.Empty(DownloadExecutionPlan.Read(saved));
+        Assert.Equal(2, QueueSourceSettingsSnapshot.ReadRetryGeneration(saved));
+        var snapshot = QueueSourceSettingsSnapshot.ReadFromPayload(saved)!;
+        Assert.False(snapshot.DownloadEngineOrder!.Engines.Single(engine => engine.Engine == "tidal").Enabled);
+    }
+
+    [Fact]
+    public async Task DisabledLastSecondaryAtmosEngine_ScheduledRetryPersistsEmptyPlanWithoutRequeue()
+    {
+        await using var context = await CreateContextAsync();
+        var payload = CreateDisabledSecondaryAtmosPayload(context, "disabled-secondary-scheduled");
+        await context.QueueRepository.EnqueueAsync(CreateQueueItem(payload, "running"), CancellationToken.None);
+        var scheduler = new DownloadRetryScheduler(context.QueueRepository, context.SettingsService,
+            new NullActivityLogWriter(), new DeezSpoTagListener(null),
+            NullLogger<DownloadRetryScheduler>.Instance, new DownloadCancellationRegistry());
+
+        Assert.False(await scheduler.ScheduleRetryAsync(payload.Id, "tidal", "temporary failure"));
+        var row = (await context.QueueRepository.GetByUuidAsync(payload.Id))!;
+        Assert.NotEqual("queued", row.Status);
+        var saved = System.Text.Json.Nodes.JsonNode.Parse(row.PayloadJson!)!.AsObject();
+        Assert.Empty(DownloadExecutionPlan.Read(saved));
+        Assert.Equal(2, QueueSourceSettingsSnapshot.ReadRetryGeneration(saved));
+        var snapshot = QueueSourceSettingsSnapshot.ReadFromPayload(saved)!;
+        Assert.False(snapshot.DownloadEngineOrder!.Engines.Single(engine => engine.Engine == "tidal").Enabled);
+    }
+
+    [Fact]
+    public async Task DisabledLastSecondaryAtmosEngine_DeferredRetryTerminatesExecutingRowWithoutSchedule()
+    {
+        await using var context = await CreateContextAsync();
+        var payload = CreateDisabledSecondaryAtmosPayload(context, "disabled-secondary-deferred");
+        await context.QueueRepository.EnqueueAsync(CreateQueueItem(payload, "downloading"), CancellationToken.None);
+        var scheduler = new DownloadRetryScheduler(context.QueueRepository, context.SettingsService,
+            new NullActivityLogWriter(), new DeezSpoTagListener(null),
+            NullLogger<DownloadRetryScheduler>.Instance, new DownloadCancellationRegistry());
+
+        Assert.False(await scheduler.DeferRetryAsync(payload.Id, "temporary", DateTimeOffset.UtcNow.AddMinutes(5)));
+        var row = (await context.QueueRepository.GetByUuidAsync(payload.Id))!;
+        Assert.Equal("failed", row.Status);
+        Assert.Null(row.RetryNextAtUtc);
+        var saved = System.Text.Json.Nodes.JsonNode.Parse(row.PayloadJson!)!.AsObject();
+        Assert.Empty(DownloadExecutionPlan.Read(saved));
+        Assert.Equal(2, QueueSourceSettingsSnapshot.ReadRetryGeneration(saved));
+    }
+
+    [Theory]
+    [InlineData("paused")]
+    [InlineData("canceled")]
+    public async Task BlockedRetry_RejectsPausedOrCanceledRowsWithoutChangingTheirPayload(string status)
+    {
+        await using var context = await CreateContextAsync();
+        var payload = CreateDisabledSecondaryAtmosPayload(context, "disabled-secondary-" + status);
+        await context.QueueRepository.EnqueueAsync(CreateQueueItem(payload, status), CancellationToken.None);
+        var (app, _) = CreateApp(context);
+        var before = (await context.QueueRepository.GetByUuidAsync(payload.Id))!;
+        var prepared = System.Text.Json.Nodes.JsonNode.Parse(before.PayloadJson!)!.AsObject();
+        DownloadExecutionPlan.RefreshPersistedRetryPlan(prepared, context.SettingsService.LoadSettings(),
+            preserveAcquiredAudio: false, out _);
+
+        Assert.False(await context.QueueRepository.TryUpdateBlockedRetryPayloadAsync(
+            before, prepared.ToJsonString()));
+        Assert.False(await app.RetryDownloadAsync(payload.Id, origin: QueueRequeueOrigin.Monitoring));
+        var after = (await context.QueueRepository.GetByUuidAsync(payload.Id))!;
+        Assert.Equal(status, after.Status);
+        Assert.Equal(before.PayloadJson, after.PayloadJson);
+    }
+
+    [Fact]
+    public async Task BlockedRetry_RejectsStalePayloadAndStatusCompareAndSwap()
+    {
+        await using var context = await CreateContextAsync();
+        var payload = CreateDisabledSecondaryAtmosPayload(context, "disabled-secondary-race");
+        await context.QueueRepository.EnqueueAsync(CreateQueueItem(payload, "running"), CancellationToken.None);
+        var before = (await context.QueueRepository.GetByUuidAsync(payload.Id))!;
+        var prepared = System.Text.Json.Nodes.JsonNode.Parse(before.PayloadJson!)!.AsObject();
+        DownloadExecutionPlan.RefreshPersistedRetryPlan(prepared, context.SettingsService.LoadSettings(),
+            preserveAcquiredAudio: false, out _);
+        await context.QueueRepository.UpdateStatusAsync(payload.Id, "paused");
+        Assert.False(await context.QueueRepository.TryUpdateBlockedRetryPayloadAsync(
+            before, prepared.ToJsonString()));
+        await context.QueueRepository.UpdateStatusAsync(payload.Id, "running");
+        await context.QueueRepository.UpdatePayloadAsync(payload.Id, "{\"newer\":true}");
+        var winner = (await context.QueueRepository.GetByUuidAsync(payload.Id))!;
+        Assert.False(await context.QueueRepository.TryUpdateBlockedRetryPayloadAsync(
+            before, prepared.ToJsonString()));
+        var after = (await context.QueueRepository.GetByUuidAsync(payload.Id))!;
+        Assert.Equal(winner.PayloadJson, after.PayloadJson);
+        Assert.Contains("\"newer\":true", after.PayloadJson, StringComparison.Ordinal);
+    }
+
+    private static QobuzQueueItem CreateDisabledSecondaryAtmosPayload(TestContext context, string uuid)
+    {
+        var old = context.SettingsService.LoadSettings();
+        old.MultiQuality = new MultiQualityDownloadSettings
+        {
+            Enabled = true, SecondaryEnabled = true, AtmosEngine = "tidal"
+        };
+        old.DownloadEngineOrder.Enabled = true;
+        foreach (var engine in old.DownloadEngineOrder.Engines)
+        {
+            engine.Enabled = engine.Engine == "tidal";
+            foreach (var quality in engine.Qualities)
+                quality.Enabled = quality.Quality != "DOLBY_ATMOS";
+        }
+        var payload = CreatePayload(uuid);
+        payload.Engine = "tidal";
+        payload.ContentType = "atmos";
+        payload.Quality = "DOLBY_ATMOS";
+        payload.QualityBucket = "atmos";
+        payload.MultiQualityAtmosSecondary = true;
+        payload.FallbackPlan = [new("step-0", "tidal", "DOLBY_ATMOS", [], "mapped_url")];
+        payload.SourceSettingsSnapshot = QueueSourceSettingsSnapshot.Capture(old);
+        payload.RetryGeneration = 1;
+        old.DownloadEngineOrder.Engines.Single(engine => engine.Engine == "tidal").Enabled = false;
+        context.SettingsService.SaveSettings(old);
+        return payload;
+    }
+    [Fact]
     public async Task EnqueueWithDedupAsync_ReturnsQueueDuplicate_WhenMatchingItemIsQueued()
     {
         await using var context = await CreateContextAsync();

@@ -16,6 +16,104 @@ namespace DeezSpoTag.Tests;
 public sealed class DownloadExecutionPlanTest
 {
     [Fact]
+    public void RetryRefresh_PreservesChosenSecondaryAtmosWhenOnlyStereoQualityIsEnabled()
+    {
+        var settings = new DeezSpoTagSettings
+        {
+            MultiQuality = new MultiQualityDownloadSettings
+            {
+                Enabled = true, SecondaryEnabled = true, AtmosEngine = "tidal",
+                AtmosFallbackEnabled = true
+            },
+            DownloadEngineOrder = DownloadEngineOrderSettings.CreateDefault()
+        };
+        settings.DownloadEngineOrder.Enabled = true;
+        foreach (var engine in settings.DownloadEngineOrder.Engines)
+        {
+            engine.Enabled = engine.Engine is "tidal" or "amazon";
+            foreach (var quality in engine.Qualities)
+                quality.Enabled = engine.Engine == "amazon"
+                    ? quality.Quality == "DOLBY_ATMOS"
+                    : quality.Quality != "DOLBY_ATMOS";
+        }
+        var payload = new JsonObject
+        {
+            ["multiQualityAtmosSecondary"] = true,
+            ["contentType"] = "atmos",
+            ["qualityBucket"] = "atmos",
+            ["quality"] = "DOLBY_ATMOS",
+            ["sourceSettingsSnapshot"] = JsonSerializer.SerializeToNode(QueueSourceSettingsSnapshot.Capture(settings)),
+            ["fallbackPlan"] = JsonSerializer.SerializeToNode(new List<FallbackPlanStep>
+            {
+                new("step-0", "tidal", "DOLBY_ATMOS", [], "mapped_url")
+            })
+        };
+
+        var plan = DownloadExecutionPlan.RefreshPersistedRetryPlan(
+            payload, settings, preserveAcquiredAudio: false, out _);
+
+        Assert.Equal("tidal", plan[0].Engine);
+        Assert.Equal("DOLBY_ATMOS", plan[0].Quality);
+        Assert.Equal("amazon", plan[1].Engine);
+        Assert.True(payload["multiQualityAtmosSecondary"]!.GetValue<bool>());
+    }
+
+    [Fact]
+    public void RetryRefresh_DisabledLastSecondaryAtmosEngineClearsOldPlanAndUpdatesSnapshot()
+    {
+        var previous = new DeezSpoTagSettings
+        {
+            MultiQuality = new MultiQualityDownloadSettings
+            {
+                Enabled = true, SecondaryEnabled = true, AtmosEngine = "tidal",
+                AtmosFallbackEnabled = false
+            },
+            DownloadEngineOrder = DownloadEngineOrderSettings.CreateDefault()
+        };
+        previous.DownloadEngineOrder.Enabled = true;
+        foreach (var engine in previous.DownloadEngineOrder.Engines)
+        {
+            engine.Enabled = engine.Engine == "tidal";
+            foreach (var quality in engine.Qualities)
+                quality.Enabled = quality.Quality != "DOLBY_ATMOS";
+        }
+        var current = new DeezSpoTagSettings
+        {
+            MultiQuality = new MultiQualityDownloadSettings
+            {
+                Enabled = true, SecondaryEnabled = true, AtmosEngine = "tidal",
+                AtmosFallbackEnabled = false
+            },
+            DownloadEngineOrder = DownloadEngineOrderSettings.CreateDefault()
+        };
+        current.DownloadEngineOrder.Enabled = true;
+        foreach (var engine in current.DownloadEngineOrder.Engines)
+            engine.Enabled = false;
+        var payload = new JsonObject
+        {
+            ["multiQualityAtmosSecondary"] = true,
+            ["contentType"] = "atmos",
+            ["qualityBucket"] = "atmos",
+            ["quality"] = "DOLBY_ATMOS",
+            ["retryGeneration"] = 2,
+            ["sourceSettingsSnapshot"] = JsonSerializer.SerializeToNode(QueueSourceSettingsSnapshot.Capture(previous)),
+            ["fallbackPlan"] = JsonSerializer.SerializeToNode(new List<FallbackPlanStep>
+            {
+                new("step-0", "tidal", "DOLBY_ATMOS", [], "mapped_url")
+            })
+        };
+
+        var plan = DownloadExecutionPlan.RefreshPersistedRetryPlan(
+            payload, current, preserveAcquiredAudio: false, out var refreshed);
+
+        Assert.True(refreshed);
+        Assert.Empty(plan);
+        Assert.Empty(DownloadExecutionPlan.Read(payload));
+        Assert.Equal(3, QueueSourceSettingsSnapshot.ReadRetryGeneration(payload));
+        var snapshot = QueueSourceSettingsSnapshot.ReadFromPayload(payload)!;
+        Assert.False(snapshot.DownloadEngineOrder!.Engines.Single(engine => engine.Engine == "tidal").Enabled);
+    }
+    [Fact]
     public void SingleEnginePlan_ContainsOnlySelectedEngineAndHonorsQualityFallbackToggle()
     {
         var settings = new DeezSpoTagSettings

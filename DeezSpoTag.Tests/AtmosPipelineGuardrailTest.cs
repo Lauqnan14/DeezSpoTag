@@ -1,5 +1,7 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Reflection;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -167,6 +169,156 @@ public sealed class AtmosPipelineGuardrailTest
             preferredEngine: "amazon");
 
         Assert.Equal(["amazon|DOLBY_ATMOS"], sources);
+    }
+
+    [Fact]
+    public void MultiQualitySecondary_UsesSelectedEnabledTidalDespiteStereoLadderAtmosQualityBeingOff()
+    {
+        var settings = new DeezSpoTagSettings
+        {
+            MultiQuality = new MultiQualityDownloadSettings
+            {
+                Enabled = true, SecondaryEnabled = true, AtmosEngine = "tidal",
+                AtmosFallbackEnabled = false
+            },
+            DownloadEngineOrder = DownloadEngineOrderSettings.CreateDefault()
+        };
+        settings.DownloadEngineOrder.Enabled = true;
+        foreach (var engine in settings.DownloadEngineOrder.Engines)
+        {
+            engine.Enabled = engine.Engine == "tidal";
+            foreach (var quality in engine.Qualities)
+                quality.Enabled = quality.Quality != "DOLBY_ATMOS";
+        }
+
+        Assert.Empty(DownloadSourceOrder.ResolveAtmosSources(settings, "tidal"));
+        Assert.Equal(
+            ["tidal|DOLBY_ATMOS"],
+            DownloadSourceOrder.ResolveMultiQualitySecondaryAtmosSources(settings, "tidal"));
+    }
+
+    [Fact]
+    public void MultiQualitySecondary_DoesNotReviveDisabledEngineOrDisabledFallbackProvider()
+    {
+        var settings = new DeezSpoTagSettings
+        {
+            MultiQuality = new MultiQualityDownloadSettings
+            {
+                Enabled = true, SecondaryEnabled = true, AtmosEngine = "tidal",
+                AtmosFallbackEnabled = true
+            },
+            DownloadEngineOrder = DownloadEngineOrderSettings.CreateDefault()
+        };
+        settings.DownloadEngineOrder.Enabled = true;
+        foreach (var engine in settings.DownloadEngineOrder.Engines)
+        {
+            engine.Enabled = engine.Engine == "tidal";
+            foreach (var quality in engine.Qualities)
+                quality.Enabled = quality.Quality != "DOLBY_ATMOS";
+        }
+
+        Assert.Equal(
+            ["tidal|DOLBY_ATMOS"],
+            DownloadSourceOrder.ResolveMultiQualitySecondaryAtmosSources(settings, "tidal"));
+        settings.DownloadEngineOrder.Engines.Find(engine => engine.Engine == "tidal")!.Enabled = false;
+        Assert.Empty(DownloadSourceOrder.ResolveMultiQualitySecondaryAtmosSources(settings, "tidal"));
+    }
+
+    [Fact]
+    public void MultiQualitySecondary_DisabledSelectionCannotLeakAnotherEnabledAtmosProvider()
+    {
+        var settings = new DeezSpoTagSettings
+        {
+            MultiQuality = new MultiQualityDownloadSettings
+            {
+                Enabled = true, SecondaryEnabled = true, AtmosEngine = "tidal",
+                AtmosFallbackEnabled = true
+            },
+            DownloadEngineOrder = DownloadEngineOrderSettings.CreateDefault()
+        };
+        settings.DownloadEngineOrder.Enabled = true;
+        foreach (var engine in settings.DownloadEngineOrder.Engines)
+        {
+            engine.Enabled = engine.Engine == "amazon";
+            foreach (var quality in engine.Qualities)
+                quality.Enabled = engine.Engine == "amazon" && quality.Quality == "DOLBY_ATMOS";
+        }
+
+        Assert.Empty(DownloadSourceOrder.ResolveMultiQualitySecondaryAtmosSources(settings, "tidal"));
+        settings.DownloadEngineOrder.Engines.Single(engine => engine.Engine == "tidal").Enabled = true;
+        Assert.Equal(["tidal|DOLBY_ATMOS", "amazon|DOLBY_ATMOS"],
+            DownloadSourceOrder.ResolveMultiQualitySecondaryAtmosSources(settings, "tidal"));
+        settings.MultiQuality.SecondaryEnabled = false;
+        Assert.Empty(DownloadSourceOrder.ResolveMultiQualitySecondaryAtmosSources(settings, "tidal"));
+    }
+
+    [Fact]
+    public void MultiQualitySecondary_SavedStepEligibilityRequiresProvenanceAndSelectedEngine()
+    {
+        var settings = new DeezSpoTagSettings
+        {
+            MultiQuality = new MultiQualityDownloadSettings
+            {
+                Enabled = true, SecondaryEnabled = true, AtmosEngine = "tidal", AtmosFallbackEnabled = false
+            },
+            DownloadEngineOrder = DownloadEngineOrderSettings.CreateDefault()
+        };
+        settings.DownloadEngineOrder.Enabled = true;
+        foreach (var engine in settings.DownloadEngineOrder.Engines)
+        {
+            engine.Enabled = engine.Engine == "tidal";
+            foreach (var quality in engine.Qualities)
+                quality.Enabled = quality.Quality != "DOLBY_ATMOS";
+        }
+
+        Assert.True(DownloadSourceOrder.IsSavedStepEligible(
+            settings, "tidal", "DOLBY_ATMOS", true, "atmos", "atmos"));
+        Assert.False(DownloadSourceOrder.IsSavedStepEligible(
+            settings, "tidal", "DOLBY_ATMOS", false, "atmos", "atmos"));
+        Assert.False(DownloadSourceOrder.IsSavedStepEligible(
+            settings, "tidal", "DOLBY_ATMOS", true, "stereo", "atmos"));
+        Assert.False(DownloadSourceOrder.IsSavedStepEligible(
+            settings, "amazon", "DOLBY_ATMOS", true, "atmos", "atmos"));
+        settings.DownloadEngineOrder.Engines.Find(engine => engine.Engine == "tidal")!.Enabled = false;
+        Assert.False(DownloadSourceOrder.IsSavedStepEligible(
+            settings, "tidal", "DOLBY_ATMOS", true, "atmos", "atmos"));
+    }
+
+    [Fact]
+    public void MultiQualitySecondary_OutcomeEvidenceIncludesSelectedDisabledQualityOnlyWithProvenance()
+    {
+        var settings = new DeezSpoTagSettings
+        {
+            MultiQuality = new MultiQualityDownloadSettings
+            {
+                Enabled = true, SecondaryEnabled = true, AtmosEngine = "tidal", AtmosFallbackEnabled = false
+            },
+            DownloadEngineOrder = DownloadEngineOrderSettings.CreateDefault()
+        };
+        settings.DownloadEngineOrder.Enabled = true;
+        foreach (var engine in settings.DownloadEngineOrder.Engines)
+        {
+            engine.Enabled = engine.Engine == "tidal";
+            foreach (var quality in engine.Qualities)
+                quality.Enabled = quality.Quality != "DOLBY_ATMOS";
+        }
+        var plan = new List<DeezSpoTag.Services.Download.Fallback.FallbackPlanStep>
+        {
+            new("step-0", "tidal", "DOLBY_ATMOS", [], "mapped_url")
+        };
+        var snapshot = QueueSourceSettingsSnapshot.Capture(settings);
+
+        Assert.Empty(DeezSpoTag.Services.Download.Fallback.FallbackFailureClassifier.EnabledSavedPlanSteps(plan, snapshot));
+        Assert.Equal(plan, DeezSpoTag.Services.Download.Fallback.FallbackFailureClassifier.EnabledSavedPlanSteps(
+            plan, snapshot, true, "atmos", "atmos"));
+        Assert.Empty(DeezSpoTag.Services.Download.Fallback.FallbackFailureClassifier.EnabledSavedPlanSteps(
+            plan, snapshot, false, "atmos", "atmos"));
+        var history = new List<DeezSpoTag.Services.Download.Fallback.FallbackAttempt>
+        {
+            new("step-0", "skipped", "unavailable", "confirmed absent")
+        };
+        Assert.True(DeezSpoTag.Services.Download.Fallback.FallbackFailureClassifier.IsPlanUnavailable(
+            plan, history, snapshot, 0, true, "atmos", "atmos"));
     }
 
     [Fact]
