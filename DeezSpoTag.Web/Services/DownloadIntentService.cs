@@ -4704,11 +4704,23 @@ public sealed class DownloadIntentService
             ?? string.Empty;
 
         // A pasted SoundCloud link arrives as the source URL. Both the id and the permalink are kept: the
-        // permalink is what the engine downloads, the id is what the queue records.
+        // permalink is what the engine downloads, the id is what the queue records. An already supplied
+        // permalink outranks the URL like every other platform identity above; overwriting it would make
+        // the engine download a different track than the one the row named.
         if (SoundCloudHydrationParser.IsSoundCloudTrackUrl(sourceUrl))
         {
-            intent.SoundCloudUrl = sourceUrl;
-            intent.SoundCloudId = SoundCloudHydrationParser.TryExtractTrackId(sourceUrl) ?? intent.SoundCloudId;
+            if (string.IsNullOrWhiteSpace(intent.SoundCloudUrl))
+            {
+                // Adopting a new permalink: an id that belonged to no permalink must not
+                // be paired with it. Canonical permalinks rarely expose an id, and the
+                // engine re-resolves from the permalink anyway.
+                intent.SoundCloudUrl = sourceUrl;
+                intent.SoundCloudId = SoundCloudHydrationParser.TryExtractTrackId(sourceUrl) ?? string.Empty;
+            }
+            else if (string.Equals(intent.SoundCloudUrl.Trim(), sourceUrl.Trim(), StringComparison.OrdinalIgnoreCase))
+            {
+                intent.SoundCloudId = SoundCloudHydrationParser.TryExtractTrackId(sourceUrl) ?? intent.SoundCloudId;
+            }
         }
     }
 
@@ -5118,22 +5130,25 @@ public sealed class DownloadIntentService
             return null;
         }
 
+        // Only a /track/<id> URL names a track. Album, playlist, episode and
+        // smarttracklist URLs also end in a numeric id; returning that as a Deezer
+        // track id would poison every saved identity and the post-download tagger.
+        // This mirrors the Qobuz and Tidal extractors, which require their segment.
         var parts = url.Split('/', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-        var last = parts.LastOrDefault();
-        if (string.IsNullOrWhiteSpace(last))
+        for (var index = 0; index < parts.Length - 1; index++)
         {
-            return null;
+            if (!string.Equals(parts[index], TrackType, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            var id = StripQueryAndFragment(parts[index + 1]);
+            return long.TryParse(id, out var numeric) && numeric > 0
+                ? numeric.ToString(CultureInfo.InvariantCulture)
+                : null;
         }
 
-        if (string.Equals(last, TrackType, StringComparison.OrdinalIgnoreCase) && parts.Length >= 2)
-        {
-            last = parts[^2];
-        }
-
-        var id = StripQueryAndFragment(last);
-        return long.TryParse(id, out var numeric) && numeric > 0
-            ? numeric.ToString(CultureInfo.InvariantCulture)
-            : null;
+        return null;
     }
 
     private static string? TryExtractDeezerEpisodeId(string? url)
@@ -7369,6 +7384,11 @@ public sealed class DownloadIntentService
         string? contentTypeOverride = null,
         long? destinationFolderIdOverride = null)
     {
+        // Fold every platform identity the source URL names into the intent before the
+        // payload is populated, so a bare Deezer URL admitted under a Qobuz-preferred
+        // engine still persists its Deezer ID seed for the queue resolver's matrix.
+        // (PopulateEngineIdentityFromSourceUrl only extracts the chosen engine's ID.)
+        ApplySourceUrlIdentity(intent);
         var contentType = string.IsNullOrWhiteSpace(contentTypeOverride)
             ? ResolveContentType(
                 intent.ContentType,
@@ -8785,8 +8805,7 @@ public sealed class DownloadIntentService
         }
 
         var context = BuildEnqueueItemContext(payload, blockRules, allowQualityUpgrade, requestedQualityRank, effectiveSettings);
-        var requireResolvedEngineIdentity = !IsPreResolutionPayload(payload);
-        var payloadFailure = TryValidateResolvedQueuePayload(payload, context, requireResolvedEngineIdentity);
+        var payloadFailure = TryValidateResolvedQueuePayload(payload, context);
         if (payloadFailure != null)
         {
             return payloadFailure;
@@ -8861,12 +8880,18 @@ public sealed class DownloadIntentService
 
     private static EnqueueItemDecision? TryValidateResolvedQueuePayload<TPayload>(
         TPayload payload,
-        EnqueueItemContext context,
-        bool requireResolvedEngineIdentity)
+        EnqueueItemContext context)
         where TPayload : class
     {
         var identity = context.Identity;
-        if (RequiresResolvedMusicMetadata(identity)
+        var isPreResolution = IsPreResolutionPayload(payload);
+        // A pre-resolution payload is admitted before the recording match runs, so it
+        // legitimately carries no title/artist yet: the queue resolver populates them
+        // (and the engine identity below) from the saved IDs/URL seeds before dispatch.
+        // Requiring metadata here rejects every URL-only admission (e.g. a Deezer
+        // smarttracklist's Download Selected, which sends bare track URLs).
+        if (!isPreResolution
+            && RequiresResolvedMusicMetadata(identity)
             && (string.IsNullOrWhiteSpace(identity.TrackTitle) || string.IsNullOrWhiteSpace(identity.TrackArtist)))
         {
             return EnqueueItemDecision.Fail(
@@ -8875,7 +8900,7 @@ public sealed class DownloadIntentService
         }
 
         var sourceUrl = TryGetPayloadString(payload, "SourceUrl");
-        if (requireResolvedEngineIdentity && !HasRequiredEngineIdentity(identity, sourceUrl))
+        if (!isPreResolution && !HasRequiredEngineIdentity(identity, sourceUrl))
         {
             return EnqueueItemDecision.Fail(
                 "unresolved_engine_identity",

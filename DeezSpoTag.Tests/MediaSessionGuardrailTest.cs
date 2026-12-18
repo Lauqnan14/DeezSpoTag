@@ -174,6 +174,53 @@ public sealed class MediaSessionGuardrailTest
     }
 
     [Fact]
+    public void TracklistDownloadSelected_CarriesRowMetadataForEverySourceIncludingDeezer()
+    {
+        var tracklist = ReadSource("Views", "Tracklist", "Index.cshtml");
+
+        // Download Selected must route through downloadTracks (which sends each row's
+        // title/artist/album/cover/ISRC/platform IDs), never the ID-only
+        // downloadSelectedTracks path that queued blank pending rows - and it must not
+        // regain a source-specific early return.
+        var start = tracklist.IndexOf("async function downloadSelected(", StringComparison.Ordinal);
+        var end = tracklist.IndexOf("async function downloadEpisodeTracks(", StringComparison.Ordinal);
+        Assert.True(start >= 0 && end > start, "downloadSelected/downloadEpisodeTracks not found in the tracklist view.");
+        var downloadSelected = tracklist[start..end];
+        Assert.Contains("await downloadTracks(selectedTracks, triggerButton);", downloadSelected, StringComparison.Ordinal);
+        Assert.DoesNotContain("downloadSelectedTracks(", downloadSelected, StringComparison.Ordinal);
+        Assert.DoesNotContain("tracklistSource", downloadSelected, StringComparison.Ordinal);
+
+        // Inside the request builder, Deezer rows keep their own id in the metadata
+        // they hand to the queue.
+        var requestsStart = tracklist.IndexOf("const requests = [];", start, StringComparison.Ordinal);
+        var requestsEnd = tracklist.IndexOf("if (requests.length === 0) {", requestsStart, StringComparison.Ordinal);
+        Assert.True(requestsStart > start && requestsEnd > requestsStart,
+            "Could not isolate the request-building block of downloadTracks.");
+        var requestsBlock = tracklist[requestsStart..requestsEnd];
+        Assert.Contains(
+            "normalizedSource === 'deezer' || normalizedSource === 'spotify' || normalizedSource === 'boomplay'",
+            requestsBlock,
+            StringComparison.Ordinal);
+        // "0" is a placeholder id, never a Deezer track URL.
+        Assert.Contains(@"/^[1-9]\d*$/.test(deezerId)", requestsBlock, StringComparison.Ordinal);
+
+        // Duplicate URLs are collapsed and dispatch is bounded-parallel, not sequential.
+        var dispatchEnd = tracklist.IndexOf(
+            "presentTracklistQueueResults(downloader, outcomes, queueContext);",
+            requestsEnd,
+            StringComparison.Ordinal);
+        Assert.True(dispatchEnd > requestsEnd, "Could not isolate the dispatch block of downloadTracks.");
+        var dispatchBlock = tracklist[requestsEnd..dispatchEnd];
+        Assert.Contains(
+            "const key = `${request.url}|${request.destinationFolderId ?? stereoDestinationFolderId ?? ''}`;",
+            dispatchBlock,
+            StringComparison.Ordinal);
+        Assert.Contains("await Promise.all(Array.from(", dispatchBlock, StringComparison.Ordinal);
+        Assert.Contains("Math.min(4, queueWork.length)", dispatchBlock, StringComparison.Ordinal);
+        Assert.DoesNotContain("for (const request of requests)", dispatchBlock, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void MediaSession_AsksForNotificationPermissionOnFirstPlayNotOnLoad()
     {
         var footer = ReadSource("Views", "Shared", "_CommonFooterScripts.cshtml");

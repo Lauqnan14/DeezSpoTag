@@ -7783,25 +7783,11 @@ async function downloadSelected(triggerButton) {
         return;
     }
 
-    if (tracklistSource !== 'deezer') {
-        await downloadTracks(selectedTracks, triggerButton);
-        return;
-    }
-
-    if (window.DeezSpoTagDownload) {
-        // Use the download engine for individual tracks
-        const trackIds = selectedTracks
-            .map(el => el.dataset.trackId)
-            .filter(id => id && id !== '0' && /^[0-9]+$/.test(id));
-        if (trackIds.length === 0) {
-            showTracklistToast('No Deezer tracks available to download.', 'warning');
-            return;
-        }
-        window.DeezSpoTagDownload.downloadSelectedTracks(trackIds);
-    } else {
-        // Fallback to direct API calls
-        await downloadTracks(selectedTracks, triggerButton);
-    }
+    // Every source, Deezer included, goes through downloadTracks so each queued item
+    // carries its row metadata (title/artist/album/cover/ISRC/duration and platform
+    // IDs). The ID-only downloadSelectedTracks path dropped all of it, leaving pending
+    // queue rows blank until (unless) the resolver hydrated them.
+    await downloadTracks(selectedTracks, triggerButton);
 }
 
 function getTracklistDownloadActionButton(triggerButton, fallbackButtonId) {
@@ -8091,7 +8077,8 @@ async function downloadTracks(trackElements, triggerButton) {
                 const sourceUrl = (trackElement.dataset.trackLink || '').trim();
                 const availabilityUrl = (trackElement.closest('tr')?.dataset.availabilityUrl || '').trim();
                 const deezerId = (trackElement.dataset.trackId || '').trim();
-                const deezerTrackUrl = /^\d+$/.test(deezerId) ? `https://www.deezer.com/track/${deezerId}` : '';
+                // "0" is a placeholder id, never a track: it must not become a URL.
+                const deezerTrackUrl = /^[1-9]\d*$/.test(deezerId) ? `https://www.deezer.com/track/${deezerId}` : '';
                 const resolvedSourceUrl = source === 'deezer'
                     ? (availabilityUrl || deezerTrackUrl || sourceUrl)
                     : (availabilityUrl || sourceUrl);
@@ -8173,9 +8160,10 @@ async function downloadTracks(trackElements, triggerButton) {
                     continue;
                 }
 
-                if (source === 'boomplay') {
+                if (source === 'boomplay' || source === 'audiomack') {
                     const deezerId = (trackElement.dataset.trackId || '').trim();
-                    if (/^\d+$/.test(deezerId)) {
+                    const sourceLabel = source === 'boomplay' ? 'Boomplay' : 'Audiomack';
+                    if (/^[1-9]\d*$/.test(deezerId)) {
                         const deezerTrackUrl = `https://www.deezer.com/track/${deezerId}`;
                         requests.push({
                             url: deezerTrackUrl,
@@ -8188,7 +8176,7 @@ async function downloadTracks(trackElements, triggerButton) {
                             }
                         });
                     } else {
-                        lastMessage = 'Some Boomplay tracks were skipped because they are not matched to Deezer yet.';
+                        lastMessage = `Some ${sourceLabel} tracks were skipped because they are not matched to Deezer yet.`;
                         outcomes.push({ skipped: 1, message: lastMessage });
                     }
                     continue;
@@ -8244,6 +8232,20 @@ async function downloadTracks(trackElements, triggerButton) {
                 return;
             }
 
+            // The removed ID-only bulk helper deduped identical URLs; keep that while
+            // every request still carries its row metadata for the queue item.
+            const seenRequests = new Set();
+            const uniqueRequests = requests.filter((request) => {
+                const key = `${request.url}|${request.destinationFolderId ?? stereoDestinationFolderId ?? ''}`;
+                if (seenRequests.has(key)) {
+                    return false;
+                }
+                seenRequests.add(key);
+                return true;
+            });
+            requests.length = 0;
+            requests.push(...uniqueRequests);
+
             requests.forEach((request) => {
                 const requestDestinationFolderId = request.destinationFolderId ?? stereoDestinationFolderId;
                 downloader.addPendingQueueItem({
@@ -8254,7 +8256,7 @@ async function downloadTracks(trackElements, triggerButton) {
                 });
             });
 
-            for (const request of requests) {
+            const dispatchRequest = async (request) => {
                 try {
                     const requestDestinationFolderId = request.destinationFolderId ?? stereoDestinationFolderId;
                     const result = await downloader.addToQueue(
@@ -8283,7 +8285,21 @@ async function downloadTracks(trackElements, triggerButton) {
                         lastMessage = error?.message || '';
                     }
                 }
-            }
+            };
+
+            // Same bounded parallelism (4) the removed bulk helper used, so a large
+            // selection is not dispatched one request at a time.
+            const queueWork = [...requests];
+            await Promise.all(Array.from(
+                { length: Math.max(1, Math.min(4, queueWork.length)) },
+                async () => {
+                    while (queueWork.length > 0) {
+                        const request = queueWork.shift();
+                        if (request) {
+                            await dispatchRequest(request);
+                        }
+                    }
+                }));
 
             presentTracklistQueueResults(downloader, outcomes, queueContext);
             return;
@@ -8520,7 +8536,7 @@ async function downloadTracks(trackElements, triggerButton) {
                 filtered = tracksPayload
                     .map(t => {
                         const deezerId = String(t.deezerId || '').trim();
-                        const sourceUrl = t.sourceUrl || (/^\d+$/.test(deezerId) ? `https://www.deezer.com/track/${deezerId}` : '');
+                        const sourceUrl = t.sourceUrl || (/^[1-9]\d*$/.test(deezerId) ? `https://www.deezer.com/track/${deezerId}` : '');
                         return buildExternalIntent(
                             t,
                             'deezer',
@@ -8528,6 +8544,17 @@ async function downloadTracks(trackElements, triggerButton) {
                             { deezerId: deezerId || '' });
                     })
                     .filter(t => t.sourceUrl);
+            } else if (downloadSource === 'audiomack') {
+                filtered = tracksPayload
+                    .filter(t => /^[1-9]\d*$/.test(String(t.deezerId || '').trim()))
+                    .map(t => {
+                        const deezerId = String(t.deezerId).trim();
+                        return buildExternalIntent(
+                            t,
+                            'deezer',
+                            `https://www.deezer.com/track/${deezerId}`,
+                            { deezerId: deezerId });
+                    });
             } else {
                 showTracklistToast('Download engine removed for this source.', 'error');
                 return;

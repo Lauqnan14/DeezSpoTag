@@ -48,6 +48,39 @@ public sealed class DownloadIntentPayloadPopulationTest
         Assert.Equal(payload.SourceUrl, restored.SourceUrl);
     }
 
+    [Fact]
+    public void QueuedResolutionIntent_PopulatesIdentityFromThePersistedSourceUrl()
+    {
+        // The queue row was created from a Deezer availability URL while the page was
+        // Qobuz, so the persisted payload carries the Deezer URL but not the Deezer id.
+        var queued = (DownloadQueueItem)RuntimeHelpers.GetUninitializedObject(typeof(DownloadQueueItem))
+            with
+            {
+                Engine = "deezer",
+                PayloadJson = """{"SourceUrl":"https://www.deezer.com/track/1263531492"}"""
+            };
+        var method = typeof(DownloadIntentService).GetMethod(
+            "BuildIntentForQueuedResolution", BindingFlags.Static | BindingFlags.NonPublic);
+        Assert.NotNull(method);
+
+        var intent = Assert.IsType<DownloadIntent>(method!.Invoke(null, [queued]));
+        Assert.Equal("1263531492", intent.DeezerId);
+    }
+
+    [Theory]
+    [InlineData("https://www.deezer.com/track/3947110141", "", "Deezer identity unavailable for this track.")]
+    [InlineData("https://www.deezer.com/track/3947110141", "3947110141", null)]
+    public void DeezerResolvedStepRequiresAnIdNotJustAMatchingUrl(
+        string sourceUrl, string deezerId, string? expectedError)
+    {
+        var method = typeof(DownloadIntentService).GetMethod(
+            "ValidateQueuedResolvedIdentity", BindingFlags.Static | BindingFlags.NonPublic);
+        Assert.NotNull(method);
+
+        var error = (string?)method!.Invoke(null, ["deezer", sourceUrl, deezerId, "", "", "", ""]);
+        Assert.Equal(expectedError, error);
+    }
+
     [Theory]
     [InlineData(0, "pending")]
     [InlineData(4, "resolved")]
@@ -781,6 +814,80 @@ public sealed class DownloadIntentPayloadPopulationTest
         Assert.Equal("unresolved_metadata", ReadDecisionProperty(decision!, "ReasonCode"));
     }
 
+    /// <summary>
+    /// Visible admission defers the recording match: a pending payload queued from a
+    /// bare Deezer URL carries no title/artist yet, and the queue resolver populates
+    /// them from the saved Deezer ID before dispatch. Admission must not reject it
+    /// as unresolved metadata (the smarttracklist Download Selected regression).
+    /// </summary>
+    [Fact]
+    public void TryValidateResolvedQueuePayload_AllowsPendingDeezerPayloadWithoutMetadata()
+    {
+        var payload = new DeezerQueueItem
+        {
+            DeezerId = "1263531492",
+            SourceUrl = "https://www.deezer.com/track/1263531492",
+            ContentType = "stereo",
+            ResolutionStatus = QueuePreResolutionPayload.Pending
+        };
+        var context = CreateEnqueueItemContext(
+            engine: "deezer",
+            contentType: "stereo",
+            title: string.Empty,
+            artist: string.Empty,
+            deezerTrackId: "1263531492");
+
+        var decision = InvokeTryValidateResolvedQueuePayload(payload, context);
+
+        Assert.Null(decision);
+    }
+
+    /// <summary>
+    /// A bare Deezer URL admitted under a non-Deezer preferred engine must still carry
+    /// its Deezer ID seed into the pending payload: the seed is what lets the queue
+    /// resolver hydrate metadata and run the cross-platform matrix. (Smarttracklist
+    /// Download Selected regression: payloads arrived with every platform ID empty.)
+    /// </summary>
+    [Fact]
+    public void BuildVisiblePreResolutionPayload_PersistsDeezerSeedFromSourceUrlUnderQobuzEngine()
+    {
+        var intent = new DownloadIntent
+        {
+            SourceService = "deezer",
+            SourceUrl = "https://www.deezer.com/track/3528777131"
+        };
+        var build = typeof(DownloadIntentService).GetMethod(
+            "BuildVisiblePreResolutionPayload", BindingFlags.NonPublic | BindingFlags.Static)!;
+
+        var payload = Assert.IsType<QobuzQueueItem>(
+            build.Invoke(null, [intent, new DeezSpoTagSettings(), "qobuz", "7", null, null]));
+
+        Assert.Equal("3528777131", payload.DeezerId);
+        Assert.Equal(QueuePreResolutionPayload.Pending, payload.ResolutionStatus);
+    }
+
+    /// <summary>
+    /// Folding the source URL's identity in must never replace an explicitly supplied
+    /// Deezer ID: an intent whose saved identity differs from its URL keeps the saved one.
+    /// </summary>
+    [Fact]
+    public void BuildVisiblePreResolutionPayload_ExplicitDeezerIdWinsOverSourceUrl()
+    {
+        var intent = new DownloadIntent
+        {
+            SourceService = "deezer",
+            SourceUrl = "https://www.deezer.com/track/222",
+            DeezerId = "111"
+        };
+        var build = typeof(DownloadIntentService).GetMethod(
+            "BuildVisiblePreResolutionPayload", BindingFlags.NonPublic | BindingFlags.Static)!;
+
+        var payload = Assert.IsType<QobuzQueueItem>(
+            build.Invoke(null, [intent, new DeezSpoTagSettings(), "qobuz", "7", null, null]));
+
+        Assert.Equal("111", payload.DeezerId);
+    }
+
     [Fact]
     public void TryValidateResolvedQueuePayload_RejectsDeezerPayloadWithoutDeezerIdentity()
     {
@@ -891,7 +998,7 @@ public sealed class DownloadIntentPayloadPopulationTest
         where TPayload : class
     {
         var method = TryValidateResolvedQueuePayloadMethod.MakeGenericMethod(typeof(TPayload));
-        return method.Invoke(null, new[] { payload, context, true });
+        return method.Invoke(null, [payload, context]);
     }
 
     private static string? ReadDecisionProperty(object decision, string propertyName)

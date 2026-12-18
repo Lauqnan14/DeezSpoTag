@@ -47,6 +47,107 @@ public sealed class DownloadIntentAppleIdResolutionTest
         Assert.Equal(expectedValue, property!.GetValue(intent));
     }
 
+    /// <summary>
+    /// An already supplied SoundCloud permalink outranks the source URL, like every
+    /// other platform identity: the engine downloads the permalink, so overwriting it
+    /// would download a different track than the one the row named.
+    /// </summary>
+    [Fact]
+    public void ApplySourceUrlIdentity_KeepsAnExistingSoundCloudPermalink()
+    {
+        var intent = new DownloadIntent
+        {
+            SourceUrl = "https://soundcloud.com/b/track-b",
+            SoundCloudUrl = "https://soundcloud.com/a/track-a"
+        };
+        var method = typeof(DownloadIntentService).GetMethod(
+            "ApplySourceUrlIdentity",
+            BindingFlags.NonPublic | BindingFlags.Static)!;
+
+        method.Invoke(null, [intent]);
+
+        Assert.Equal("https://soundcloud.com/a/track-a", intent.SoundCloudUrl);
+    }
+
+    /// <summary>
+    /// Adopting a new SoundCloud permalink must not keep an id that belonged to no
+    /// permalink; a canonical permalink usually exposes no id at all.
+    /// </summary>
+    [Fact]
+    public void ApplySourceUrlIdentity_AdoptingANewSoundCloudPermalinkClearsAStaleId()
+    {
+        var intent = new DownloadIntent
+        {
+            SourceUrl = "https://soundcloud.com/b/track-b",
+            SoundCloudId = "42"
+        };
+        var method = typeof(DownloadIntentService).GetMethod(
+            "ApplySourceUrlIdentity",
+            BindingFlags.NonPublic | BindingFlags.Static)!;
+
+        method.Invoke(null, [intent]);
+
+        Assert.Equal("https://soundcloud.com/b/track-b", intent.SoundCloudUrl);
+        Assert.Equal(string.Empty, intent.SoundCloudId);
+    }
+
+    /// <summary>
+    /// When the permalink is unchanged its saved id still belongs to it and survives
+    /// even though a canonical permalink exposes no id to re-extract.
+    /// </summary>
+    [Fact]
+    public void ApplySourceUrlIdentity_SameSoundCloudPermalinkKeepsItsId()
+    {
+        const string url = "https://soundcloud.com/a/track-a";
+        var intent = new DownloadIntent
+        {
+            SourceUrl = url,
+            SoundCloudUrl = url,
+            SoundCloudId = "42"
+        };
+        var method = typeof(DownloadIntentService).GetMethod(
+            "ApplySourceUrlIdentity",
+            BindingFlags.NonPublic | BindingFlags.Static)!;
+
+        method.Invoke(null, [intent]);
+
+        Assert.Equal(url, intent.SoundCloudUrl);
+        Assert.Equal("42", intent.SoundCloudId);
+    }
+
+    [Fact]
+    public void ApplyResolvedSourceUrl_FoldsTheMatrixSelectedUrlIdentityIntoTheIntent()
+    {
+        // The matrix chose this Deezer URL for a Qobuz-sourced row; the id must be present
+        // before validation, not one engine later.
+        var intent = new DownloadIntent { SourceService = "qobuz" };
+        var method = typeof(DownloadIntentService).GetMethod(
+            "ApplyResolvedSourceUrl",
+            BindingFlags.NonPublic | BindingFlags.Static);
+        Assert.NotNull(method);
+
+        method!.Invoke(null, [intent, "https://www.deezer.com/track/3947110141"]);
+
+        Assert.Equal("https://www.deezer.com/track/3947110141", intent.SourceUrl);
+        Assert.Equal("3947110141", intent.DeezerId);
+    }
+
+    [Fact]
+    public void ApplyResolvedSourceUrl_KeepsAYouTubeSourceUrl()
+    {
+        var youtubeUrl = "https://music.youtube.com/watch?v=dQw4w9WgXcQ";
+        var intent = new DownloadIntent { SourceUrl = youtubeUrl };
+        var method = typeof(DownloadIntentService).GetMethod(
+            "ApplyResolvedSourceUrl",
+            BindingFlags.NonPublic | BindingFlags.Static);
+        Assert.NotNull(method);
+
+        method!.Invoke(null, [intent, "https://www.deezer.com/track/3947110141"]);
+
+        Assert.Equal(youtubeUrl, intent.SourceUrl);
+        Assert.Equal(string.Empty, intent.DeezerId);
+    }
+
     [Fact]
     public async Task ResolveAppleIdViaItunesMatcherAsync_ResolvesAppleIdFromTrackMetadata()
     {

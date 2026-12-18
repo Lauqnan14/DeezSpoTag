@@ -65,6 +65,17 @@ public sealed class DownloadIntentDeezerIdGuardrailTest
         Assert.Equal("3135556", extracted);
     }
 
+    [Theory]
+    [InlineData("https://www.deezer.com/album/123")]
+    [InlineData("https://www.deezer.com/playlist/123")]
+    [InlineData("https://www.deezer.com/smarttracklist/3528777131")]
+    [InlineData("https://www.deezer.com/episode/123")]
+    public void TryExtractDeezerTrackId_RejectsCollectionAndEpisodeUrls(string url)
+    {
+        // Their trailing numeric id is a collection/episode id, never a track id.
+        Assert.Null(TryExtractDeezerTrackId(url));
+    }
+
     [Fact]
     public void ResolveDeezerTrackIdForEnqueue_UsesIntentSourceUrl_WhenResolvedSourceUrlIsMissing()
     {
