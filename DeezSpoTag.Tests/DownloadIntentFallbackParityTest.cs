@@ -220,19 +220,20 @@ public sealed class DownloadIntentFallbackParityTest
     }
 
     /// <summary>
-    /// A missing Qobuz ID never triggers a Qobuz catalog lookup in the saved-plan walk:
-    /// the step is skipped from the matrix outcome alone and the walk proceeds to the
-    /// next enabled step carrying a saved ID, at that step's quality.
+    /// A saved Tidal ID is a seed, not completion of the initial matrix: when no matrix
+    /// outcomes are recorded yet, the matrix still runs once for the missing Qobuz ID.
+    /// Its completed-empty Qobuz outcome skips that step and the walk proceeds to the
+    /// saved Tidal ID. Persisting those outcomes protects the retry from another pass.
     /// </summary>
     [Fact]
-    public async Task SavedPlan_MissingQobuzIdSkipsToSavedTidalIdWithoutMatrixAttempt()
+    public async Task SavedPlan_MissingQobuzIdRunsInitialMatrixThenSkipsToSavedTidalId()
     {
         var root = Path.Join(Path.GetTempPath(), "skip-missing-qobuz-" + Path.GetRandomFileName());
         Directory.CreateDirectory(root);
         try
         {
             using var scope = new TestConfigRootScope(root);
-            var resolver = new CountingFailingIdentityResolver();
+            var resolver = new TidalOnlyMatrixResolver();
             var service = CreateService(resolver);
             var intent = CreateUnresolvedIntent();
             intent.TidalId = "557456519";
@@ -242,19 +243,368 @@ public sealed class DownloadIntentFallbackParityTest
                 new("step-0", "qobuz", "7", [], "isrc"),
                 new("step-1", "tidal", "LOSSLESS", [], "mapped_url")
             };
+            var payload = new JsonObject { ["AutoIndex"] = 0 };
 
             var result = await (Task<QueuePreResolutionPayload.ResolutionResult>)GetSavedPlanMethod().Invoke(service,
-                [CreateQueueItem(), intent, new JsonObject { ["AutoIndex"] = 0 }, plan, CancellationToken.None])!;
+                [CreateQueueItem(), intent, payload, plan, CancellationToken.None])!;
 
             Assert.Null(result.Error);
             Assert.Equal("tidal", result.Engine);
             Assert.Equal("LOSSLESS", result.Quality);
             Assert.Equal(1, result.AutoIndex);
             Assert.Equal("557456519", result.TidalId);
+            Assert.Equal(1, resolver.CallCount);
+            Assert.NotNull(result.MatrixOutcomes);
+            Assert.Equal(MatrixPlatformOutcome.CompletedEmpty,
+                result.MatrixOutcomes!.Single(outcome => outcome.Platform == "qobuz").Status);
+            Assert.Equal(MatrixPlatformOutcome.Resolved,
+                result.MatrixOutcomes.Single(outcome => outcome.Platform == "tidal").Status);
+            var skipped = Assert.Single(result.FallbackHistory!);
+            Assert.Equal("step-0", skipped.StepId);
+            Assert.Equal(FallbackFailureClassifier.Unavailable, skipped.ErrorClass);
+
+            QueuePreResolutionPayload.ApplyResolved(payload, result, DateTimeOffset.UtcNow);
+            var retryResolver = new CountingFailingIdentityResolver();
+            var retryIntent = CreateUnresolvedIntent();
+            retryIntent.TidalId = result.TidalId;
+            var retry = await (Task<QueuePreResolutionPayload.ResolutionResult>)GetSavedPlanMethod().Invoke(
+                CreateService(retryResolver),
+                [CreateQueueItem(), retryIntent, payload, plan, CancellationToken.None])!;
+
+            Assert.Null(retry.Error);
+            Assert.Equal("tidal", retry.Engine);
+            Assert.Equal(0, retryResolver.CallCount);
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    /// <summary>
+    /// Both a source-platform ID and a Deezer ID can seed the initial matrix. Neither
+    /// seed suppresses resolution of the still-missing enabled platforms, and the first
+    /// configured step dispatches with its own newly resolved Qobuz ID and URL.
+    /// </summary>
+    [Fact]
+    public async Task SavedPlan_KnownSourceAndDeezerSeedsResolveMissingEnabledPlatforms()
+    {
+        var root = Path.Join(Path.GetTempPath(), "seeded-cross-platform-" + Path.GetRandomFileName());
+        Directory.CreateDirectory(root);
+        try
+        {
+            using var scope = new TestConfigRootScope(root);
+            var resolver = new CountingCrossPlatformMatrixResolver();
+            var service = CreateService(resolver);
+            var intent = CreateUnresolvedIntent();
+            intent.SourceService = "spotify";
+            intent.SourceUrl = "https://open.spotify.com/track/spotify-seed-1";
+            intent.SpotifyId = "spotify-seed-1";
+            intent.DeezerId = "1263531492";
+            intent.QobuzId = string.Empty;
+            intent.TidalId = string.Empty;
+            intent.AmazonId = string.Empty;
+            intent.DisplayCoverUrl = "https://example.invalid/cover.jpg";
+            var plan = new List<FallbackPlanStep>
+            {
+                new("step-0", "qobuz", "7", [], "isrc"),
+                new("step-1", "tidal", "HI_RES", [], "isrc"),
+                new("step-2", "amazon", "ULTRA_HD_FLAC", [], "mapped_url"),
+                new("step-3", "deezer", "9", [], "direct_url")
+            };
+            var payload = new JsonObject { ["AutoIndex"] = 0 };
+
+            var result = await (Task<QueuePreResolutionPayload.ResolutionResult>)GetSavedPlanMethod().Invoke(service,
+                [CreateQueueItem() with { Engine = "qobuz" }, intent, payload, plan, CancellationToken.None])!;
+
+            Assert.Null(result.Error);
+            Assert.Equal(1, resolver.CallCount);
+            var request = Assert.Single(resolver.Requests);
+            Assert.Equal("spotify-seed-1", request.SpotifyId);
+            Assert.Equal("1263531492", request.DeezerId);
+            Assert.True(string.IsNullOrWhiteSpace(request.QobuzId));
+            Assert.True(string.IsNullOrWhiteSpace(request.TidalId));
+            Assert.True(string.IsNullOrWhiteSpace(request.AmazonId));
+            Assert.Contains("qobuz", request.TargetPlatforms!);
+            Assert.Contains("tidal", request.TargetPlatforms!);
+            Assert.Contains("amazon", request.TargetPlatforms!);
+            Assert.Contains("deezer", request.TargetPlatforms!);
+
+            Assert.Equal("qobuz", result.Engine);
+            Assert.Equal("7", result.Quality);
+            Assert.Equal(0, result.AutoIndex);
+            Assert.Equal("74444082", result.QobuzId);
+            Assert.Equal("557456519", result.TidalId);
+            Assert.Equal("B0HHFY6VL1", result.AmazonId);
+            Assert.Equal("1263531492", result.DeezerId);
+            Assert.Contains("/track/74444082", result.SourceUrl!, StringComparison.Ordinal);
+            Assert.NotNull(result.MatrixOutcomes);
+            Assert.All(
+                new[] { "qobuz", "tidal", "amazon", "deezer" },
+                platform => Assert.Equal(
+                    MatrixPlatformOutcome.Resolved,
+                    result.MatrixOutcomes!.Single(outcome => outcome.Platform == platform).Status));
+
+            QueuePreResolutionPayload.ApplyResolved(payload, result, DateTimeOffset.UtcNow);
+            Assert.Equal("74444082", payload["QobuzId"]?.ToString());
+            Assert.Equal("557456519", payload["TidalId"]?.ToString());
+            Assert.Equal("B0HHFY6VL1", payload["AmazonId"]?.ToString());
+            Assert.NotEmpty(QueuePreResolutionPayload.ReadMatrixOutcomes(payload));
+
+            var retryResolver = new CountingFailingIdentityResolver();
+            var retryIntent = CreateUnresolvedIntent();
+            retryIntent.SpotifyId = result.SpotifyId;
+            retryIntent.DeezerId = result.DeezerId;
+            retryIntent.QobuzId = result.QobuzId;
+            retryIntent.TidalId = result.TidalId;
+            retryIntent.AmazonId = result.AmazonId;
+            var retry = await (Task<QueuePreResolutionPayload.ResolutionResult>)GetSavedPlanMethod().Invoke(
+                CreateService(retryResolver),
+                [CreateQueueItem() with { Engine = "qobuz" }, retryIntent, payload, plan, CancellationToken.None])!;
+
+            Assert.Null(retry.Error);
+            Assert.Equal("qobuz", retry.Engine);
+            Assert.Equal("7", retry.Quality);
+            Assert.Equal(0, retryResolver.CallCount);
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    /// <summary>
+    /// Regression for the failed live retry: a lone Deezer seed must start the initial
+    /// matrix rather than dispatch Deezer immediately. Completed-empty answers for the
+    /// earlier Qobuz and Amazon steps are recorded, then Tidal dispatches its own ID.
+    /// </summary>
+    [Fact]
+    public async Task SavedPlan_OnlyDeezerSeedStillResolvesMissingEnabledPlatforms()
+    {
+        var root = Path.Join(Path.GetTempPath(), "deezer-seed-cross-platform-" + Path.GetRandomFileName());
+        Directory.CreateDirectory(root);
+        try
+        {
+            using var scope = new TestConfigRootScope(root);
+            var resolver = new CountingCrossPlatformMatrixResolver(
+                acceptQobuz: false, acceptTidal: true, acceptAmazon: false);
+            var service = CreateService(resolver);
+            var intent = CreateUnresolvedIntent();
+            intent.SourceService = "deezer";
+            intent.SourceUrl = "https://www.deezer.com/track/1263531492";
+            intent.DeezerId = "1263531492";
+            intent.QobuzId = string.Empty;
+            intent.TidalId = string.Empty;
+            intent.AmazonId = string.Empty;
+            intent.DisplayCoverUrl = "https://example.invalid/cover.jpg";
+            var plan = new List<FallbackPlanStep>
+            {
+                new("step-0", "qobuz", "7", [], "isrc"),
+                new("step-1", "tidal", "HI_RES", [], "isrc"),
+                new("step-2", "amazon", "ULTRA_HD_FLAC", [], "mapped_url"),
+                new("step-3", "deezer", "9", [], "direct_url")
+            };
+            var payload = new JsonObject { ["AutoIndex"] = 0 };
+
+            var result = await (Task<QueuePreResolutionPayload.ResolutionResult>)GetSavedPlanMethod().Invoke(service,
+                [CreateQueueItem() with { Engine = "qobuz" }, intent, payload, plan, CancellationToken.None])!;
+
+            Assert.Null(result.Error);
+            Assert.Equal(1, resolver.CallCount);
+            var request = Assert.Single(resolver.Requests);
+            Assert.Equal("1263531492", request.DeezerId);
+            Assert.True(string.IsNullOrWhiteSpace(request.QobuzId));
+            Assert.True(string.IsNullOrWhiteSpace(request.TidalId));
+            Assert.True(string.IsNullOrWhiteSpace(request.AmazonId));
+
+            Assert.Equal("tidal", result.Engine);
+            Assert.Equal("HI_RES", result.Quality);
+            Assert.Equal(1, result.AutoIndex);
+            Assert.Equal("1263531492", result.DeezerId);
+            Assert.True(string.IsNullOrWhiteSpace(result.QobuzId));
+            Assert.Equal("557456519", result.TidalId);
+            Assert.True(string.IsNullOrWhiteSpace(result.AmazonId));
+            Assert.Contains("/track/557456519", result.SourceUrl!, StringComparison.Ordinal);
+            var skipped = Assert.Single(result.FallbackHistory!);
+            Assert.Equal("step-0", skipped.StepId);
+            Assert.Equal(FallbackFailureClassifier.Unavailable, skipped.ErrorClass);
+            Assert.NotNull(result.MatrixOutcomes);
+            Assert.Equal(MatrixPlatformOutcome.CompletedEmpty,
+                result.MatrixOutcomes!.Single(outcome => outcome.Platform == "qobuz").Status);
+            Assert.Equal(MatrixPlatformOutcome.Resolved,
+                result.MatrixOutcomes.Single(outcome => outcome.Platform == "tidal").Status);
+            Assert.Equal(MatrixPlatformOutcome.CompletedEmpty,
+                result.MatrixOutcomes.Single(outcome => outcome.Platform == "amazon").Status);
+            Assert.Equal(MatrixPlatformOutcome.Resolved,
+                result.MatrixOutcomes.Single(outcome => outcome.Platform == "deezer").Status);
+
+            QueuePreResolutionPayload.ApplyResolved(payload, result, DateTimeOffset.UtcNow);
+            Assert.Equal("557456519", payload["TidalId"]?.ToString());
+            Assert.NotEmpty(QueuePreResolutionPayload.ReadMatrixOutcomes(payload));
+
+            var retryResolver = new CountingFailingIdentityResolver();
+            var retryIntent = CreateUnresolvedIntent();
+            retryIntent.DeezerId = result.DeezerId;
+            retryIntent.TidalId = result.TidalId;
+            var retry = await (Task<QueuePreResolutionPayload.ResolutionResult>)GetSavedPlanMethod().Invoke(
+                CreateService(retryResolver),
+                [CreateQueueItem() with { Engine = "qobuz" }, retryIntent, payload, plan, CancellationToken.None])!;
+
+            Assert.Null(retry.Error);
+            Assert.Equal("tidal", retry.Engine);
+            Assert.Equal(0, retryResolver.CallCount);
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    /// <summary>
+    /// Pins the upfront-recording tradeoff: even when the first remaining step already
+    /// carries an ID, a missing later enabled step still triggers the single matrix
+    /// pass first, so its outcome is recorded on this attempt; dispatch then follows
+    /// the configured order starting at the known first step.
+    /// </summary>
+    [Fact]
+    public async Task SavedPlan_FirstStepAlreadyDispatchableStillRecordsMatrixForLaterMissingStep()
+    {
+        var root = Path.Join(Path.GetTempPath(), "matrix-before-dispatch-" + Path.GetRandomFileName());
+        Directory.CreateDirectory(root);
+        try
+        {
+            using var scope = new TestConfigRootScope(root);
+            var resolver = new CountingCrossPlatformMatrixResolver();
+            var service = CreateService(resolver);
+            var intent = CreateUnresolvedIntent();
+            intent.TidalId = "557456519";
+            intent.QobuzId = string.Empty;
+            var plan = new List<FallbackPlanStep>
+            {
+                new("step-0", "tidal", "LOSSLESS", [], "mapped_url"),
+                new("step-1", "qobuz", "7", [], "isrc")
+            };
+
+            var result = await (Task<QueuePreResolutionPayload.ResolutionResult>)GetSavedPlanMethod().Invoke(service,
+                [CreateQueueItem() with { Engine = "tidal" }, intent, new JsonObject { ["AutoIndex"] = 0 }, plan, CancellationToken.None])!;
+
+            Assert.Null(result.Error);
+            Assert.Equal("tidal", result.Engine);
+            Assert.Equal("LOSSLESS", result.Quality);
+            Assert.Equal(0, result.AutoIndex);
+            Assert.Equal(1, resolver.CallCount);
+            Assert.Equal("74444082", intent.QobuzId);
+            Assert.Equal("74444082", result.QobuzId);
+            Assert.NotNull(result.MatrixOutcomes);
+            Assert.Equal(MatrixPlatformOutcome.Resolved,
+                result.MatrixOutcomes!.Single(outcome => outcome.Platform == "qobuz").Status);
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    /// <summary>
+    /// When the initial matrix pass fails recoverably, a known later ID still dispatches,
+    /// no outcomes are recorded, and the next attempt legitimately re-runs the pass.
+    /// </summary>
+    [Fact]
+    public async Task SavedPlan_MissingStepMatrixFailureStillDispatchesKnownTidalAndRetriesPass()
+    {
+        var root = Path.Join(Path.GetTempPath(), "matrix-failure-dispatch-" + Path.GetRandomFileName());
+        Directory.CreateDirectory(root);
+        try
+        {
+            using var scope = new TestConfigRootScope(root);
+            var resolver = new CountingFailingIdentityResolver();
+            var service = CreateService(resolver);
+            var plan = new List<FallbackPlanStep>
+            {
+                new("step-0", "qobuz", "7", [], "isrc"),
+                new("step-1", "tidal", "LOSSLESS", [], "mapped_url")
+            };
+            var payload = new JsonObject { ["AutoIndex"] = 0 };
+
+            DownloadIntent KnownTidalIntent()
+            {
+                var known = CreateUnresolvedIntent();
+                known.TidalId = "557456519";
+                known.QobuzId = string.Empty;
+                return known;
+            }
+
+            var result = await (Task<QueuePreResolutionPayload.ResolutionResult>)GetSavedPlanMethod().Invoke(service,
+                [CreateQueueItem() with { Engine = "qobuz" }, KnownTidalIntent(), payload, plan, CancellationToken.None])!;
+
+            Assert.Null(result.Error);
+            Assert.Equal("tidal", result.Engine);
+            Assert.Equal("LOSSLESS", result.Quality);
+            Assert.Equal(1, result.AutoIndex);
+            Assert.Equal("557456519", result.TidalId);
+            Assert.Equal(1, resolver.CallCount);
+            Assert.Null(result.MatrixOutcomes);
+            var skipped = Assert.Single(result.FallbackHistory!);
+            Assert.Equal("step-0", skipped.StepId);
+            Assert.Contains("Provider unavailable", skipped.Detail);
+
+            var retry = await (Task<QueuePreResolutionPayload.ResolutionResult>)GetSavedPlanMethod().Invoke(service,
+                [CreateQueueItem() with { Engine = "qobuz" }, KnownTidalIntent(), payload, plan, CancellationToken.None])!;
+
+            Assert.Null(retry.Error);
+            Assert.Equal("tidal", retry.Engine);
+            Assert.Equal(2, resolver.CallCount);
+            Assert.Null(retry.MatrixOutcomes);
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    /// <summary>
+    /// A missing step that is disabled in the payload's source settings does not trigger
+    /// the initial matrix pass; it is recorded as source-disabled and the known Tidal
+    /// step dispatches without any catalog lookup.
+    /// </summary>
+    [Fact]
+    public async Task SavedPlan_DisabledMissingStepDoesNotTriggerMatrixPass()
+    {
+        var root = Path.Join(Path.GetTempPath(), "matrix-disabled-missing-" + Path.GetRandomFileName());
+        Directory.CreateDirectory(root);
+        try
+        {
+            using var scope = new TestConfigRootScope(root);
+            var resolver = new CountingCrossPlatformMatrixResolver();
+            var service = CreateService(resolver);
+            var intent = CreateUnresolvedIntent();
+            intent.TidalId = "557456519";
+            intent.QobuzId = string.Empty;
+            var settings = new DeezSpoTagSettings();
+            settings.DownloadEngineOrder!.Enabled = true;
+            settings.DownloadEngineOrder.Engines.Single(engine => engine.Engine == "qobuz").Enabled = false;
+            var payload = new JsonObject
+            {
+                ["AutoIndex"] = 0,
+                ["SourceSettingsSnapshot"] = System.Text.Json.JsonSerializer.SerializeToNode(QueueSourceSettingsSnapshot.Capture(settings))
+            };
+            var plan = new List<FallbackPlanStep>
+            {
+                new("step-0", "qobuz", "7", [], "isrc"),
+                new("step-1", "tidal", "LOSSLESS", [], "mapped_url")
+            };
+
+            var result = await (Task<QueuePreResolutionPayload.ResolutionResult>)GetSavedPlanMethod().Invoke(service,
+                [CreateQueueItem() with { Engine = "qobuz" }, intent, payload, plan, CancellationToken.None])!;
+
+            Assert.Null(result.Error);
+            Assert.Equal("tidal", result.Engine);
+            Assert.Equal("LOSSLESS", result.Quality);
+            Assert.Equal("557456519", result.TidalId);
             Assert.Equal(0, resolver.CallCount);
             var skipped = Assert.Single(result.FallbackHistory!);
             Assert.Equal("step-0", skipped.StepId);
-            Assert.Equal(FallbackFailureClassifier.IdentityUnresolved, skipped.ErrorClass);
+            Assert.Equal("source_disabled", skipped.ErrorClass);
         }
         finally
         {
@@ -335,6 +685,52 @@ public sealed class DownloadIntentFallbackParityTest
                         "https://listen.tidal.com/track/557456519", "central", true, null),
                     new PlatformIdentityCandidate("qobuz", null, null, "central", false, "qobuz-unresolved",
                         LookupStatus: DeezSpoTag.Services.Download.Fallback.EngineLookupStatus.CompletedEmpty)
+                ]
+            });
+        }
+    }
+
+    private sealed class CountingCrossPlatformMatrixResolver(
+        bool acceptQobuz = true,
+        bool acceptTidal = true,
+        bool acceptAmazon = true) : ITrackIdentityResolver
+    {
+        public int CallCount { get; private set; }
+        public List<TrackIdentityResolutionRequest> Requests { get; } = new();
+
+        public Task<TrackIdentityResolution> ResolveAsync(TrackIdentityResolutionRequest request, CancellationToken token)
+        {
+            CallCount++;
+            Requests.Add(request);
+
+            var qobuzId = acceptQobuz ? "74444082" : null;
+            var qobuzUrl = acceptQobuz ? "https://play.qobuz.com/track/74444082" : null;
+            var tidalId = acceptTidal ? "557456519" : null;
+            var tidalUrl = acceptTidal ? "https://listen.tidal.com/track/557456519" : null;
+            var amazonId = acceptAmazon ? "B0HHFY6VL1" : null;
+            var amazonUrl = acceptAmazon ? "https://music.amazon.com/tracks/B0HHFY6VL1" : null;
+
+            PlatformIdentityCandidate Candidate(
+                string platform, string? id, string? url, string unresolvedReason)
+                => id is not null
+                    ? new PlatformIdentityCandidate(platform, id, url, "central", true, null)
+                    : new PlatformIdentityCandidate(
+                        platform, null, null, "central", false, unresolvedReason,
+                        LookupStatus: DeezSpoTag.Services.Download.Fallback.EngineLookupStatus.CompletedEmpty);
+
+            return Task.FromResult(TrackIdentityResolution.Empty(request) with
+            {
+                QobuzId = qobuzId,
+                QobuzUrl = qobuzUrl,
+                TidalId = tidalId,
+                TidalUrl = tidalUrl,
+                AmazonId = amazonId,
+                AmazonUrl = amazonUrl,
+                Candidates =
+                [
+                    Candidate("qobuz", qobuzId, qobuzUrl, "qobuz-unresolved"),
+                    Candidate("tidal", tidalId, tidalUrl, "tidal-unresolved"),
+                    Candidate("amazon", amazonId, amazonUrl, "amazon-unresolved")
                 ]
             });
         }
@@ -1206,17 +1602,6 @@ public sealed class DownloadIntentFallbackParityTest
                 }
             ]);
         }
-    }
-
-    private sealed class EmptyDeezerCandidatesResolver : IDeezerFallbackTrackResolver
-    {
-        public Task<DeezSpoTag.Core.Models.Deezer.ApiTrack?> ResolveTrackByMetadataAsync(
-            string title, string artist, string? album, int? durationMs, CancellationToken cancellationToken)
-            => Task.FromResult<DeezSpoTag.Core.Models.Deezer.ApiTrack?>(null);
-
-        public Task<IReadOnlyList<DeezSpoTag.Core.Models.Deezer.ApiTrack>> ResolveTrackCandidatesByMetadataAsync(
-            string title, string artist, string? album, int? durationMs, CancellationToken cancellationToken)
-            => Task.FromResult<IReadOnlyList<DeezSpoTag.Core.Models.Deezer.ApiTrack>>([]);
     }
 
     [Theory]

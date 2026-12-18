@@ -609,7 +609,7 @@ public sealed class DownloadIntentService
         CancellationToken cancellationToken)
     {
         var payload = QueuePreResolutionPayload.ParseOrEmpty(item.PayloadJson);
-        var intent = BuildIntentFromQueueItem(item);
+        var intent = BuildIntentForQueuedResolution(item);
         if (string.Equals(item.Engine, TidalPlatform, StringComparison.OrdinalIgnoreCase)
             && string.Equals(item.ContentType, DownloadContentTypes.Atmos, StringComparison.OrdinalIgnoreCase))
         {
@@ -679,7 +679,7 @@ public sealed class DownloadIntentService
         var sourceUrl = ResolveSourceUrlFromIntentIdentity(intent, target.Engine)
             ?? target.Resolution.SourceUrl
             ?? intent.SourceUrl;
-        if (DeezSpoTag.Integrations.YouTube.YouTubeMusicSearchClient.GetVideoId(intent.SourceUrl) is null) intent.SourceUrl = sourceUrl ?? string.Empty;
+        ApplyResolvedSourceUrl(intent, sourceUrl);
         await PopulateIntentMetadataAsync(intent, state.Settings, resolvedDownloadTagSource: null, cancellationToken);
 
         var qobuzId = FirstNonEmpty(
@@ -864,9 +864,13 @@ public sealed class DownloadIntentService
                 BuildIdentityTargetsForDownload(settings, fallbackPlan.Select(step => step.Engine)), cancellationToken);
 
         // The original matrix runs at most once for this payload: only when no matrix
-        // answer is recorded yet and no remaining enabled music step already carries
-        // an approved ID. Its typed outcomes travel on the result and are persisted,
-        // so retries and restarts walk the saved IDs only and never re-ask a catalog.
+        // answer is recorded yet. IDs already on the intent are seeds for that pass,
+        // never a substitute for it - a known Deezer (or source-platform) ID must not
+        // suppress resolution of the other enabled platforms it can help identify.
+        // The pass is needed only while at least one remaining enabled music step has
+        // no identity URL of its own. Its typed outcomes travel on the result and are
+        // persisted, so retries and restarts walk the saved IDs only and never re-ask
+        // a catalog.
         var persistedMatrixOutcomes = QueuePreResolutionPayload.ReadMatrixOutcomes(payload);
         IReadOnlyList<MatrixPlatformOutcome>? capturedMatrixOutcomes = null;
         Exception? matrixFailure = null;
@@ -881,9 +885,9 @@ public sealed class DownloadIntentService
                 .Where(step => IsMatrixCatalogEngine(step.Engine)
                                && DownloadSourceOrder.IsSourceQualityEnabled(settings, step.Engine, step.Quality))
                 .ToList();
-            var anyUsableId = remainingEnabled.Any(step =>
-                ResolveSourceUrlFromIntentIdentity(intent, step.Engine) is not null);
-            if (remainingEnabled.Count > 0 && !anyUsableId)
+            var hasMissingEnabledIdentity = remainingEnabled.Any(step =>
+                ResolveSourceUrlFromIntentIdentity(intent, step.Engine) is null);
+            if (hasMissingEnabledIdentity)
             {
                 try
                 {
@@ -1027,7 +1031,7 @@ public sealed class DownloadIntentService
             var sourceUrl = ResolveSourceUrlFromIntentIdentity(intent, step.Engine)
                 ?? candidate.SourceUrl
                 ?? intent.SourceUrl;
-            if (DeezSpoTag.Integrations.YouTube.YouTubeMusicSearchClient.GetVideoId(intent.SourceUrl) is null) intent.SourceUrl = sourceUrl ?? string.Empty;
+            ApplyResolvedSourceUrl(intent, sourceUrl);
             try
             {
                 await PopulateIntentMetadataAsync(intent, settings, resolvedDownloadTagSource: null, cancellationToken);
@@ -1870,10 +1874,10 @@ public sealed class DownloadIntentService
         var url = sourceUrl ?? string.Empty;
         return normalizedEngine switch
         {
+            // The Deezer engine resolves metadata by id; a matching URL alone cannot run it.
             DeezerPlatform => !string.IsNullOrWhiteSpace(NormalizeDeezerTrackId(deezerId))
-                || IsServiceUrlMatch(url, DeezerPlatform)
-                    ? null
-                    : "Deezer identity unavailable for this track.",
+                ? null
+                : "Deezer identity unavailable for this track.",
             ApplePlatform => !string.IsNullOrWhiteSpace(appleId)
                 || IsServiceUrlMatch(url, ApplePlatform)
                     ? null
@@ -1945,6 +1949,19 @@ public sealed class DownloadIntentService
             Metadata: new QueuePreResolutionPayload.ResolvedMetadata(
                 TrackNumber: resolvedAtmosTrack.TrackNumber > 0 ? resolvedAtmosTrack.TrackNumber : intent.TrackNumber,
                 DiscNumber: resolvedAtmosTrack.DiscNumber > 0 ? resolvedAtmosTrack.DiscNumber : intent.DiscNumber));
+    }
+
+    /// <summary>
+    /// Reconstructs the intent for matrix resolution and folds in every platform identity
+    /// its queued source URL already names. A row queued from another provider's
+    /// availability URL must not reach the matrix with an empty id for the engine that
+    /// owns that URL.
+    /// </summary>
+    private static DownloadIntent BuildIntentForQueuedResolution(DownloadQueueItem item)
+    {
+        var intent = BuildIntentFromQueueItem(item);
+        ApplySourceUrlIdentity(intent);
+        return intent;
     }
 
     [ExcludeFromCodeCoverage]
@@ -4627,6 +4644,20 @@ public sealed class DownloadIntentService
 
         intent.Isrc = FirstNonEmpty(intent.Isrc, platformLinks.Isrc) ?? string.Empty;
         intent.SpotifyId = FirstNonEmpty(intent.SpotifyId, platformLinks.SpotifyId) ?? string.Empty;
+    }
+
+    /// <summary>
+    /// Adopts the source URL the matrix selected for this step and folds its platform
+    /// identities back into the intent before validation. The matrix decides the URL; this
+    /// only keeps the IDs derived from it in the same pass instead of one engine later.
+    /// </summary>
+    private static void ApplyResolvedSourceUrl(DownloadIntent intent, string? sourceUrl)
+    {
+        if (DeezSpoTag.Integrations.YouTube.YouTubeMusicSearchClient.GetVideoId(intent.SourceUrl) is null)
+        {
+            intent.SourceUrl = sourceUrl ?? string.Empty;
+        }
+        ApplySourceUrlIdentity(intent);
     }
 
     private static void ApplySourceUrlIdentity(DownloadIntent intent)
