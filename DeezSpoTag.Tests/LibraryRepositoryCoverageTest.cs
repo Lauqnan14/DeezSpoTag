@@ -977,7 +977,9 @@ ORDER BY service;";
         Assert.Equal(0, status.Processing);
         Assert.Equal(0, status.Retry);
         Assert.Equal(1, status.Failed);
-        Assert.Equal(["navidrome"], status.Services);
+        // The failed Plex job is part of the displayed totals, so the banner must name
+        // Plex too; a service must never vanish just because its only work failed.
+        Assert.Equal(["navidrome", "plex"], status.Services);
     }
 
     [Theory]

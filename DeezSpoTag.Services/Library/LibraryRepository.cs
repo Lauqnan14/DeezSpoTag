@@ -18676,7 +18676,9 @@ WHERE COALESCE(origin, 'download') = 'download';", connection);
 SELECT DISTINCT target_service
 FROM media_server_refresh_outbox
 WHERE COALESCE(origin, 'download') = 'download'
-  AND lower(status) IN ('pending', 'processing', 'retry')
+  -- Every status the banner counts must also be able to name its service,
+  -- otherwise a server whose only work failed disappears from the label.
+  AND lower(status) IN ('pending', 'processing', 'retry', 'failed')
 ORDER BY target_service;", connection);
         await using var serviceReader = await serviceCommand.ExecuteReaderAsync(cancellationToken);
         while (await serviceReader.ReadAsync(cancellationToken))
