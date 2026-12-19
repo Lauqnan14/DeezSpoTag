@@ -35,7 +35,7 @@ public sealed class AppleEngineProcessor : IQueueEngineProcessor
     private readonly IDeezSpoTagListener _deezspotagListener;
     private readonly DownloadRetryScheduler _retryScheduler;
     private readonly IAppleDownloadService _downloadService;
-    private readonly IAppleWrapperStatusProvider _wrapperStatusProvider;
+    private readonly IAppleAccountStatusProvider _appleAccountStatusProvider;
     private readonly AppleExternalToolRunner _toolRunner;
     private readonly IServiceProvider _serviceProvider;
     private readonly EngineFallbackCoordinator _fallbackCoordinator;
@@ -71,7 +71,7 @@ public sealed class AppleEngineProcessor : IQueueEngineProcessor
         _deezspotagListener = serviceProvider.GetRequiredService<IDeezSpoTagListener>();
         _retryScheduler = serviceProvider.GetRequiredService<DownloadRetryScheduler>();
         _downloadService = serviceProvider.GetRequiredService<IAppleDownloadService>();
-        _wrapperStatusProvider = serviceProvider.GetRequiredService<IAppleWrapperStatusProvider>();
+        _appleAccountStatusProvider = serviceProvider.GetRequiredService<IAppleAccountStatusProvider>();
         _toolRunner = serviceProvider.GetRequiredService<AppleExternalToolRunner>();
         _serviceProvider = serviceProvider;
         _fallbackCoordinator = serviceProvider.GetRequiredService<EngineFallbackCoordinator>();
@@ -538,8 +538,8 @@ public sealed class AppleEngineProcessor : IQueueEngineProcessor
             return true;
         }
 
-        var status = _wrapperStatusProvider.GetStatus();
-        if (status.WrapperReady || AppleNativeAccountSessionLoader.HasNativeSession())
+        var status = _appleAccountStatusProvider.GetStatus();
+        if (status.SessionReady || AppleNativeAccountSessionLoader.HasNativeSession())
         {
             return true;
         }

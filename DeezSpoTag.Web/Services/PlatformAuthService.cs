@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using DeezSpoTag.Services.Security;
 using DeezSpoTag.Services.Utils;
 using Microsoft.AspNetCore.DataProtection;
@@ -123,8 +124,8 @@ public class AppleMusicAuth
     public string? Email { get; set; }
     public string? MediaUserToken { get; set; }
     public string? AuthorizationToken { get; set; }
-    public bool WrapperReady { get; set; }
-    public DateTimeOffset? WrapperLoggedInAt { get; set; }
+    public bool SessionReady { get; set; }
+    public DateTimeOffset? SessionLoggedInAt { get; set; }
 }
 
 public class QobuzAuth
@@ -237,6 +238,7 @@ public sealed class BeatportAuth
 public class PlatformAuthService
 {
     private const string QobuzProtectionPurpose = "DeezSpoTag.PlatformAuth.Qobuz";
+    private const string AppleMusicProtectionPurpose = "DeezSpoTag.PlatformAuth.AppleMusic";
     private const string TidalProtectionPurpose = "DeezSpoTag.PlatformAuth.Tidal";
     private const string AmazonMusicProtectionPurpose = "DeezSpoTag.PlatformAuth.AmazonMusic";
     private const string SoulseekProtectionPurpose = "DeezSpoTag.PlatformAuth.Soulseek";
@@ -278,6 +280,7 @@ public class PlatformAuthService
     private readonly string _legacyAggregateFilePath;
     private readonly string[] _legacyAggregateFileCandidates;
     private readonly ProtectedCredentialFileStore _qobuzCredentialStore;
+    private readonly ProtectedCredentialFileStore _appleMusicCredentialStore;
     private readonly ProtectedCredentialFileStore _tidalCredentialStore;
     private readonly ProtectedCredentialFileStore _beatportCredentialStore;
     private readonly ProtectedCredentialFileStore _amazonMusicCredentialStore;
@@ -354,6 +357,9 @@ public class PlatformAuthService
         _qobuzCredentialStore = new ProtectedCredentialFileStore(
             dataProtectionProvider,
             QobuzProtectionPurpose);
+        _appleMusicCredentialStore = new ProtectedCredentialFileStore(
+            dataProtectionProvider,
+            AppleMusicProtectionPurpose);
         _tidalCredentialStore = new ProtectedCredentialFileStore(
             dataProtectionProvider,
             TidalProtectionPurpose);
@@ -442,7 +448,7 @@ public class PlatformAuthService
         await SavePlatformSectionNoLockAsync(JellyfinFileName, state.Jellyfin);
         await SaveNavidromeNoLockAsync(state.Navidrome);
         await SaveYTMusicNoLockAsync(state.YTMusic);
-        await SavePlatformSectionNoLockAsync(AppleMusicFileName, state.AppleMusic);
+        await SaveAppleMusicNoLockAsync(state.AppleMusic);
         await SaveQobuzNoLockAsync(state.Qobuz);
         await SaveTidalNoLockAsync(state.Tidal);
         await SaveBeatportNoLockAsync(state.Beatport);
@@ -468,7 +474,7 @@ public class PlatformAuthService
             Jellyfin = await LoadPlatformSectionNoLockAsync<JellyfinAuth>(JellyfinFileName),
             Navidrome = await LoadNavidromeNoLockAsync(),
             YTMusic = await LoadYTMusicNoLockAsync(),
-            AppleMusic = await LoadPlatformSectionNoLockAsync<AppleMusicAuth>(AppleMusicFileName),
+            AppleMusic = await LoadAppleMusicNoLockAsync(),
             Qobuz = await LoadQobuzNoLockAsync(),
             Tidal = await LoadTidalNoLockAsync(),
             Beatport = await LoadBeatportNoLockAsync(),
@@ -491,6 +497,95 @@ public class PlatformAuthService
         where T : class
     {
         return await LoadJsonFileNoLockAsync<T>(GetPlatformFilePath(fileName));
+    }
+
+    private async Task<AppleMusicAuth?> LoadAppleMusicNoLockAsync()
+    {
+        var path = GetPlatformFilePath(AppleMusicFileName);
+        if (!File.Exists(path))
+        {
+            return null;
+        }
+
+        try
+        {
+            var gate = CredentialFileLock.For(path);
+            await gate.WaitAsync();
+            try
+            {
+                var json = await _appleMusicCredentialStore.ReadTextAndMigrateAsync(path);
+                HardenCredentialFilePermissions(path, "Apple Music");
+                if (string.IsNullOrWhiteSpace(json))
+                {
+                    _logger.LogWarning("Apple Music auth section is empty at {Path}", path);
+                    return null;
+                }
+
+                return DeserializeAppleMusicAuth(json);
+            }
+            finally
+            {
+                gate.Release();
+            }
+        }
+        catch (JsonException ex)
+        {
+            MoveCorruptAuthFileNoLock(path, ex);
+            return null;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogWarning(ex, "Failed to load protected Apple Music auth section from {Path}", path);
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Reads the native session fields, accepting the legacy external-wrapper
+    /// key names once so existing credential files keep their signed-in state.
+    /// The next save rewrites only the native names.
+    /// </summary>
+    private AppleMusicAuth? DeserializeAppleMusicAuth(string json)
+    {
+        var node = JsonNode.Parse(json) as JsonObject;
+        if (node is not null)
+        {
+            if (node["sessionReady"] is null && node["wrapperReady"] is JsonNode legacyReady)
+            {
+                node.Remove("wrapperReady");
+                node["sessionReady"] = legacyReady.DeepClone();
+            }
+
+            if (node["sessionLoggedInAt"] is null && node["wrapperLoggedInAt"] is JsonNode legacyLoggedInAt)
+            {
+                node.Remove("wrapperLoggedInAt");
+                node["sessionLoggedInAt"] = legacyLoggedInAt.DeepClone();
+            }
+        }
+
+        return node?.Deserialize<AppleMusicAuth>(_jsonOptions);
+    }
+
+    private async Task SaveAppleMusicNoLockAsync(AppleMusicAuth? auth)
+    {
+        var path = GetPlatformFilePath(AppleMusicFileName);
+        if (auth is null)
+        {
+            TryDeletePlatformSectionNoLock(path);
+            return;
+        }
+
+        var gate = CredentialFileLock.For(path);
+        await gate.WaitAsync();
+        try
+        {
+            await _appleMusicCredentialStore.WriteTextAsync(path, JsonSerializer.Serialize(auth, _jsonOptions));
+            HardenCredentialFilePermissions(path, "Apple Music");
+        }
+        finally
+        {
+            gate.Release();
+        }
     }
 
     private async Task<QobuzAuth?> LoadQobuzNoLockAsync()
@@ -1133,7 +1228,7 @@ public class PlatformAuthService
             IsPlexConfigured(state.Plex),
             IsJellyfinConfigured(state.Jellyfin),
             IsNavidromeConfigured(state.Navidrome),
-            state.AppleMusic?.WrapperReady == true,
+            state.AppleMusic?.SessionReady == true,
             IsAmazonMusicConfigured(state.AmazonMusic),
             IsBoomplayConfigured(state.Boomplay));
     }

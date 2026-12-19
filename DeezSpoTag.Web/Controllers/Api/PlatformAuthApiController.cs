@@ -44,7 +44,7 @@ public sealed class PlatformAuthApiDependencies
     public YouTubeDataApiClient? YouTubeDataApiClient { get; init; }
     public required JellyfinApiClient JellyfinApiClient { get; init; }
     public required NavidromeApiClient NavidromeApiClient { get; init; }
-    public required AppleMusicWrapperService AppleWrapperService { get; init; }
+    public required AppleMusicAccountService AppleMusicAccountService { get; init; }
     public required QobuzAccountProfileService QobuzAccountProfileService { get; init; }
     public required IAmazonPublicProviderRegistry AmazonPublicProviderRegistry { get; init; }
     public required IQobuzPublicProviderRegistry QobuzPublicProviderRegistry { get; init; }
@@ -107,7 +107,7 @@ public class PlatformAuthApiController : ControllerBase
     private readonly YouTubeDataApiClient? _youtubeDataApiClient;
     private readonly JellyfinApiClient _jellyfinApiClient;
     private readonly NavidromeApiClient _navidromeApiClient;
-    private readonly AppleMusicWrapperService _appleWrapperService;
+    private readonly AppleMusicAccountService _appleMusicAccountService;
     private readonly QobuzAccountProfileService _qobuzAccountProfileService;
     private readonly IAmazonPublicProviderRegistry _amazonPublicProviderRegistry;
     private readonly IQobuzPublicProviderRegistry _qobuzPublicProviderRegistry;
@@ -133,7 +133,7 @@ public class PlatformAuthApiController : ControllerBase
         _youtubeDataApiClient = dependencies.YouTubeDataApiClient;
         _jellyfinApiClient = dependencies.JellyfinApiClient;
         _navidromeApiClient = dependencies.NavidromeApiClient;
-        _appleWrapperService = dependencies.AppleWrapperService;
+        _appleMusicAccountService = dependencies.AppleMusicAccountService;
         _qobuzAccountProfileService = dependencies.QobuzAccountProfileService;
         _amazonPublicProviderRegistry = dependencies.AmazonPublicProviderRegistry;
         _qobuzPublicProviderRegistry = dependencies.QobuzPublicProviderRegistry;
@@ -178,7 +178,7 @@ public class PlatformAuthApiController : ControllerBase
             jellyfin = state.Jellyfin is null ? null : new { state.Jellyfin.Url, state.Jellyfin.Username, state.Jellyfin.UserId, state.Jellyfin.ServerName, state.Jellyfin.Version, state.Jellyfin.AvatarUrl, apiKeySaved = !string.IsNullOrWhiteSpace(state.Jellyfin.ApiKey) },
             navidrome = ToPublicNavidrome(state.Navidrome),
             ytmusic = ToPublicYTMusic(state.YTMusic),
-            appleMusic = state.AppleMusic is null ? null : new { state.AppleMusic.Email, mediaUserTokenSaved = !string.IsNullOrWhiteSpace(state.AppleMusic.MediaUserToken), authorizationTokenSaved = !string.IsNullOrWhiteSpace(state.AppleMusic.AuthorizationToken), state.AppleMusic.WrapperReady, state.AppleMusic.WrapperLoggedInAt },
+            appleMusic = state.AppleMusic is null ? null : new { state.AppleMusic.Email, mediaUserTokenSaved = !string.IsNullOrWhiteSpace(state.AppleMusic.MediaUserToken), authorizationTokenSaved = !string.IsNullOrWhiteSpace(state.AppleMusic.AuthorizationToken), sessionReady = state.AppleMusic.SessionReady, loggedInAt = state.AppleMusic.SessionLoggedInAt },
             qobuz = ToPublicQobuz(state.Qobuz),
             tidal = ToPublicTidal(state.Tidal),
             amazonMusic = ToPublicAmazonMusic(state.AmazonMusic),
@@ -1973,12 +1973,12 @@ public class PlatformAuthApiController : ControllerBase
 
         if (normalizedPlatform == "applemusic")
         {
-            var wrapperLogout = await _appleWrapperService.LogoutExternalWrapperSessionAsync(cancellationToken);
-            if (!wrapperLogout.Success)
+            var appleLogout = await _appleMusicAccountService.LogoutAsync(cancellationToken);
+            if (!appleLogout.Success)
             {
-                var message = string.IsNullOrWhiteSpace(wrapperLogout.Error)
-                    ? "Apple Music logout failed. Wrapper session may still be active."
-                    : wrapperLogout.Error;
+                var message = string.IsNullOrWhiteSpace(appleLogout.Error)
+                    ? "Apple Music logout failed. The Apple Music session may still be active."
+                    : appleLogout.Error;
                 return StatusCode(500, message);
             }
         }

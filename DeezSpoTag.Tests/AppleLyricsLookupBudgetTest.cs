@@ -235,7 +235,7 @@ public sealed class AppleLyricsLookupBudgetTest
     [Fact]
     public async Task NativeDerivedTokenStillUsesTheCombinedAccountBudget()
     {
-        var directory = System.IO.Directory.CreateTempSubdirectory("apple-wrapper-budget-").FullName;
+        var directory = System.IO.Directory.CreateTempSubdirectory("apple-account-budget-").FullName;
         var previousDataDir = Environment.GetEnvironmentVariable("DEEZSPOTAG_DATA_DIR");
         var previousConfigDir = Environment.GetEnvironmentVariable("DEEZSPOTAG_CONFIG_DIR");
         try

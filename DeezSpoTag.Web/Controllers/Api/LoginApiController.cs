@@ -25,7 +25,7 @@ namespace DeezSpoTag.Web.Controllers.Api
         private readonly IConfiguration _configuration;
         private readonly DeezSpoTagSettingsService _settingsService;
         private readonly DeezerAuthUtils _authUtils;
-        private readonly AppleMusicWrapperService _appleWrapperService;
+        private readonly AppleMusicAccountService _appleMusicAccountService;
         private readonly DeezerLoginCoordinator _loginCoordinator;
 
         // Login status constants exactly like deezspotag
@@ -50,7 +50,7 @@ namespace DeezSpoTag.Web.Controllers.Api
             _configuration = services.Configuration;
             _settingsService = services.Settings;
             _authUtils = services.Auth;
-            _appleWrapperService = services.AppleWrapper;
+            _appleMusicAccountService = services.AppleMusicAccount;
             _loginCoordinator = services.DeezerLogin;
         }
 
@@ -468,14 +468,14 @@ namespace DeezSpoTag.Web.Controllers.Api
 
                 DeezerStreamApiController.ClearPlaybackContextCache();
 
-                // Also clear Apple wrapper session on manual logout so restart does not auto-restore Apple auth.
-                var appleLogoutResult = await _appleWrapperService.LogoutExternalWrapperSessionAsync(cancellationToken);
+                // Also clear the Apple Music session on manual logout so restart does not auto-restore Apple auth.
+                var appleLogoutResult = await _appleMusicAccountService.LogoutAsync(cancellationToken);
                 if (!appleLogoutResult.Success)
                 {
                     var message = string.IsNullOrWhiteSpace(appleLogoutResult.Error)
-                        ? "Apple Music wrapper logout failed."
+                        ? "Apple Music logout failed."
                         : appleLogoutResult.Error;
-                    _logger.LogWarning("Apple wrapper session clear failed during logout: {Error}", message);
+                    _logger.LogWarning("Apple Music session clear failed during logout: {Error}", message);
                     return StatusCode(500, new { logged_out = false, error = message });
                 }
 

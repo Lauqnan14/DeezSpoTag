@@ -720,8 +720,8 @@ public static class DownloadSourceOrder
 
         if (source == "apple")
         {
-            // Apple wrapper readiness is tracked separately (platform auth + wrapper service),
-            // so do not gate Apple behind a settings toggle here.
+            // Apple account readiness is tracked separately (platform auth + Apple account
+            // service), so do not gate Apple behind a settings toggle here.
             return true;
         }
 

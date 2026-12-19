@@ -263,7 +263,7 @@ public sealed class SecurityHardeningGuardrailTest
     ///     <para>
     ///         AppleDownloadService.cs awaits its Task.Run inline: the FairPlay sample decryptor is
     ///         synchronous CPU work, offloaded so the download flow does not block a thread, with the
-    ///         caller's cancellation token supplied. AppleMusicWrapperService.cs starts native sign-in
+    ///         caller's cancellation token supplied. AppleMusicAccountService.cs starts native sign-in
     ///         detached because the login (including any 2FA wait) must outlive the HTTP request; the
     ///         task is stored in a field, the caller waits only a short budget via Task.WhenAny, status
     ///         is polled from the snapshot, and StopAsync/Dispose cancel it. Its hosted-service bootstrap
@@ -286,7 +286,7 @@ public sealed class SecurityHardeningGuardrailTest
     private static readonly string[] DetachedWorkAllowlist =
     {
         "AppleDownloadService.cs",
-        "AppleMusicWrapperService.cs",
+        "AppleMusicAccountService.cs",
         "DeezSpoTagApp.cs",
         "DiscoverySpotlightService.cs",
         "LocalAutoTagRunner.TagWrites.cs",

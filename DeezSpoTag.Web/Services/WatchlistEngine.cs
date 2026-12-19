@@ -3431,8 +3431,8 @@ internal sealed class WatchlistEngine : IWatchlistTrackCandidateSource
             AppleSource => new
             {
                 configured = auth?.AppleMusic != null,
-                active = auth?.AppleMusic?.WrapperReady == true ? "ready" : "not_ready",
-                accountRevision = auth?.AppleMusic?.WrapperLoggedInAt?.ToString("O") ?? string.Empty
+                active = auth?.AppleMusic?.SessionReady == true ? "ready" : "not_ready",
+                accountRevision = auth?.AppleMusic?.SessionLoggedInAt?.ToString("O") ?? string.Empty
             },
             QobuzSource => new
             {

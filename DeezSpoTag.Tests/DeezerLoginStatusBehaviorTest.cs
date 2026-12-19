@@ -295,7 +295,7 @@ public sealed class DeezerLoginStatusBehaviorTest
             configuration,
             settings: null!,
             auth: null!,
-            appleWrapper: null!,
+            appleMusicAccount: null!,
             coordinator);
         var controller = new LoginApiController(
             NullLogger<LoginApiController>.Instance,

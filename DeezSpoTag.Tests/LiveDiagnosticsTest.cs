@@ -38,7 +38,7 @@ namespace DeezSpoTag.Tests;
 [Collection("DataRoot Environment")]
 public sealed class LiveDiagnosticsTest
 {
-    private const string AppleWrapperLiveFlag = "DEEZSPOTAG_LIVE_APPLE_WRAPPER_TESTS";
+    private const string AppleAccountLiveFlag = "DEEZSPOTAG_LIVE_APPLE_TESTS";
     private const string ShazamLiveFlag = "DEEZSPOTAG_LIVE_SHAZAM_TESTS";
     private const string FfmpegLiveFlag = "DEEZSPOTAG_LIVE_FFMPEG_TESTS";
     private const string LibraryScanLiveFlag = "DEEZSPOTAG_LIVE_LIBRARY_SCAN_TESTS";
@@ -76,9 +76,9 @@ public sealed class LiveDiagnosticsTest
     }
 
     [Fact]
-    public void AppleWrapperLiveTools_AreUsableWhenEnabled()
+    public void AppleAccountLiveTools_AreUsableWhenEnabled()
     {
-        if (!IsEnabled(AppleWrapperLiveFlag))
+        if (!IsEnabled(AppleAccountLiveFlag))
         {
             return;
         }

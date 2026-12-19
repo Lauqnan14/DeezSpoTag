@@ -7,74 +7,49 @@ namespace DeezSpoTag.Web.Services;
 
 /// <summary>
 /// Apple Music sign-in status snapshot consumed by the login UI and download
-/// readiness checks. The type name is retained for compatibility; sign-in now
-/// runs entirely in-process through the native account client.
+/// readiness checks. Sign-in runs entirely in-process through the native
+/// account client.
 /// </summary>
-public sealed record AppleMusicWrapperStatusSnapshot(
+public sealed record AppleMusicAccountStatusSnapshot(
     string Status,
     string Message,
     string? Email,
     bool NeedsTwoFactor,
-    bool WrapperReady)
+    bool SessionReady)
 {
-    public static AppleMusicWrapperStatusSnapshot Missing =>
+    public static AppleMusicAccountStatusSnapshot Missing =>
         new("missing", "Apple Music is not signed in. Enter your Apple ID credentials to login.", null, false, false);
 }
 
-public sealed record AppleMusicWrapperDiagnostics(
-    string? WrapperHost,
-    bool PortsOpen,
-    bool AcceptingLoginCommands,
-    bool SharedControlReady,
-    string? SharedControlDetails,
-    bool AccountInfoReachable,
-    bool HasDevToken,
-    bool HasMusicToken,
-    string? StorefrontId,
+public sealed record AppleMusicAccountDiagnostics(
+    string? Storefront,
+    bool HasApiToken,
+    bool HasMediaUserToken,
     string? Message);
 
-public sealed record AppleMusicWrapperHelperResult(
+public sealed record AppleMusicAccountActionResult(
     bool Success,
-    int ExitCode,
-    string? Output,
-    string? Error,
-    string? HelperPath);
-
-public sealed record AppleMusicWrapperHealthResult(
-    bool AcceptingLoginCommands,
-    string? Message,
-    string? Host,
-    bool PortsOpen,
-    bool AccountInfoReachable,
-    bool HasDevToken,
-    bool HasMusicToken,
-    string? StorefrontId,
-    bool SharedControlReady,
-    string? SharedControlDetails,
-    AppleMusicWrapperHelperResult HelperStatus);
+    string? Error);
 
 /// <summary>
-/// In-process native Apple Music sign-in service. Replaces the former
-/// external wrapper container: Apple ID login, 2FA, session persistence, and
-/// token acquisition run through the ported native account client while the
-/// public status/login/logout contracts stay unchanged for the existing UI.
+/// In-process native Apple Music sign-in service: Apple ID login, 2FA,
+/// session persistence and token acquisition run through the native account
+/// client.
 /// </summary>
-public sealed class AppleMusicWrapperService : IHostedService, IDisposable, IAppleWrapperStatusProvider
+public sealed class AppleMusicAccountService : IHostedService, IDisposable, IAppleAccountStatusProvider
 {
     private const string StatusStarting = "starting";
     private const string StatusWaiting = "waitingForTwoFactor";
     private const string StatusSuccess = "success";
     private const string StatusFailed = "failed";
 
-    private readonly IWebHostEnvironment _environment;
     private readonly PlatformAuthService _platformAuthService;
     private readonly DeezSpoTagSettingsService _settingsService;
     private readonly IHttpClientFactory _httpClientFactory;
-    private readonly ILogger<AppleMusicWrapperService> _logger;
+    private readonly ILogger<AppleMusicAccountService> _logger;
     private readonly object _sync = new();
-    private readonly List<string> _recentOutput = [];
 
-    private AppleMusicWrapperStatusSnapshot _status = AppleMusicWrapperStatusSnapshot.Missing;
+    private AppleMusicAccountStatusSnapshot _status = AppleMusicAccountStatusSnapshot.Missing;
     private string? _email;
     private bool _loginInProgress;
     private bool _awaitingTwoFactor;
@@ -82,14 +57,12 @@ public sealed class AppleMusicWrapperService : IHostedService, IDisposable, IApp
     private CancellationTokenSource? _loginCts;
     private Task? _loginTask;
 
-    public AppleMusicWrapperService(
-        IWebHostEnvironment environment,
+    public AppleMusicAccountService(
         PlatformAuthService platformAuthService,
         DeezSpoTagSettingsService settingsService,
         IHttpClientFactory httpClientFactory,
-        ILogger<AppleMusicWrapperService> logger)
+        ILogger<AppleMusicAccountService> logger)
     {
-        _environment = environment;
         _platformAuthService = platformAuthService;
         _settingsService = settingsService;
         _httpClientFactory = httpClientFactory;
@@ -148,7 +121,7 @@ public sealed class AppleMusicWrapperService : IHostedService, IDisposable, IApp
         }
     }
 
-    public AppleMusicWrapperStatusSnapshot GetStatus()
+    public AppleMusicAccountStatusSnapshot GetStatus()
     {
         lock (_sync)
         {
@@ -159,7 +132,7 @@ public sealed class AppleMusicWrapperService : IHostedService, IDisposable, IApp
 
             if (AppleNativeAccountSessionLoader.HasNativeSession())
             {
-                _status = new AppleMusicWrapperStatusSnapshot(
+                _status = new AppleMusicAccountStatusSnapshot(
                     StatusSuccess,
                     "Signed in to Apple Music.",
                     _email,
@@ -173,7 +146,7 @@ public sealed class AppleMusicWrapperService : IHostedService, IDisposable, IApp
                 return _status;
             }
 
-            return new AppleMusicWrapperStatusSnapshot(
+            return new AppleMusicAccountStatusSnapshot(
                 "missing",
                 "Apple Music is not signed in. Enter your Apple ID credentials to login.",
                 _email,
@@ -182,47 +155,33 @@ public sealed class AppleMusicWrapperService : IHostedService, IDisposable, IApp
         }
     }
 
-    public IReadOnlyList<string> GetRecentOutput()
-    {
-        lock (_sync)
-        {
-            return _recentOutput.ToList();
-        }
-    }
-
-    public AppleMusicWrapperDiagnostics? GetDiagnostics()
+    public AppleMusicAccountDiagnostics GetDiagnostics()
     {
         var session = AppleNativeAccountSessionLoader.TryLoadSession();
         var profile = AppleNativeAccountSessionLoader.TryLoadProfile();
         var ready = AppleNativeAccountSessionLoader.HasNativeSession();
-        return new AppleMusicWrapperDiagnostics(
-            null,
-            true,
-            true,
-            true,
-            "In-process native account client (no external wrapper).",
-            ready,
+        return new AppleMusicAccountDiagnostics(
+            profile?.Storefront,
             !string.IsNullOrWhiteSpace(session?.ApiToken),
             session is not null && session.MediaUserToken.Length >= 50,
-            profile?.Storefront,
             ready ? "Native Apple account session is available." : "Native Apple account is not signed in.");
     }
 
-    AppleWrapperStatusSnapshot IAppleWrapperStatusProvider.GetStatus()
+    AppleAccountStatusSnapshot IAppleAccountStatusProvider.GetStatus()
     {
         var status = GetStatus();
-        return new AppleWrapperStatusSnapshot(
+        return new AppleAccountStatusSnapshot(
             status.Status,
             status.Message,
             status.NeedsTwoFactor,
-            status.WrapperReady);
+            status.SessionReady);
     }
 
-    public async Task<AppleMusicWrapperStatusSnapshot> StartLoginAsync(string email, string password, CancellationToken cancellationToken)
+    public async Task<AppleMusicAccountStatusSnapshot> StartLoginAsync(string email, string password, CancellationToken cancellationToken)
     {
         if (string.IsNullOrWhiteSpace(email) || string.IsNullOrWhiteSpace(password))
         {
-            var failed = new AppleMusicWrapperStatusSnapshot(
+            var failed = new AppleMusicAccountStatusSnapshot(
                 StatusFailed, "Email and password are required.", email, false, false);
             lock (_sync)
             {
@@ -244,9 +203,8 @@ public sealed class AppleMusicWrapperService : IHostedService, IDisposable, IApp
             _email = email.Trim();
             _twoFactorTcs = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
             _loginCts = new CancellationTokenSource();
-            _status = new AppleMusicWrapperStatusSnapshot(
+            _status = new AppleMusicAccountStatusSnapshot(
                 StatusStarting, "Signing in with your Apple ID...", _email, false, false);
-            AddRecentLocked("Apple Music native sign-in started.");
             _loginTask = Task.Run(() => LoginCoreAsync(email.Trim(), password));
         }
 
@@ -307,7 +265,6 @@ public sealed class AppleMusicWrapperService : IHostedService, IDisposable, IApp
                     provisionToken);
                 provisioned.SaveProfile(devicePath);
                 storeClient.AdoptProfile(provisioned);
-                AddRecent("Provisioned native Apple device profile from sign-in challenge.");
                 return provisioned;
             });
 
@@ -321,7 +278,7 @@ public sealed class AppleMusicWrapperService : IHostedService, IDisposable, IApp
                     lock (_sync)
                     {
                         _awaitingTwoFactor = true;
-                        _status = new AppleMusicWrapperStatusSnapshot(
+                        _status = new AppleMusicAccountStatusSnapshot(
                             StatusWaiting,
                             "Enter the 2FA code sent to your trusted Apple device.",
                             _email,
@@ -335,7 +292,7 @@ public sealed class AppleMusicWrapperService : IHostedService, IDisposable, IApp
                     lock (_sync)
                     {
                         _awaitingTwoFactor = false;
-                        _status = new AppleMusicWrapperStatusSnapshot(
+                        _status = new AppleMusicAccountStatusSnapshot(
                             StatusStarting, "Verifying two-factor code...", _email, false, false);
                     }
 
@@ -370,12 +327,11 @@ public sealed class AppleMusicWrapperService : IHostedService, IDisposable, IApp
             lock (_sync)
             {
                 _email = email;
-                _status = new AppleMusicWrapperStatusSnapshot(
+                _status = new AppleMusicAccountStatusSnapshot(
                     StatusSuccess, "Signed in to Apple Music.", email, false, true);
             }
 
-            AddRecent("Apple Music native sign-in succeeded.");
-            await PersistAuthStateAsync(email, mediaToken, apiToken, wrapperReady: true, DateTimeOffset.UtcNow);
+            await PersistAuthStateAsync(email, mediaToken, apiToken, sessionReady: true, DateTimeOffset.UtcNow);
         }
         catch (OperationCanceledException)
         {
@@ -411,17 +367,16 @@ public sealed class AppleMusicWrapperService : IHostedService, IDisposable, IApp
                 return;
             }
 
-            _status = new AppleMusicWrapperStatusSnapshot(StatusFailed, message, email, false, false);
+            _status = new AppleMusicAccountStatusSnapshot(StatusFailed, message, email, false, false);
         }
 
-        AddRecent($"Apple Music sign-in failed: {message}");
     }
 
-    public Task<AppleMusicWrapperStatusSnapshot> SubmitTwoFactorAsync(string code, CancellationToken cancellationToken)
+    public Task<AppleMusicAccountStatusSnapshot> SubmitTwoFactorAsync(string code, CancellationToken cancellationToken)
     {
         if (string.IsNullOrWhiteSpace(code))
         {
-            return Task.FromResult(new AppleMusicWrapperStatusSnapshot(
+            return Task.FromResult(new AppleMusicAccountStatusSnapshot(
                 StatusFailed, "Verification code is required.", _email, true, false));
         }
 
@@ -432,7 +387,7 @@ public sealed class AppleMusicWrapperService : IHostedService, IDisposable, IApp
         }
         catch (ArgumentException ex)
         {
-            return Task.FromResult(new AppleMusicWrapperStatusSnapshot(
+            return Task.FromResult(new AppleMusicAccountStatusSnapshot(
                 StatusFailed, ex.Message, _email, true, false));
         }
 
@@ -444,7 +399,7 @@ public sealed class AppleMusicWrapperService : IHostedService, IDisposable, IApp
 
         if (tcs is null || tcs.Task.IsCompleted)
         {
-            return Task.FromResult(new AppleMusicWrapperStatusSnapshot(
+            return Task.FromResult(new AppleMusicAccountStatusSnapshot(
                 StatusFailed,
                 "No Apple sign-in is waiting for a verification code.",
                 _email,
@@ -453,13 +408,12 @@ public sealed class AppleMusicWrapperService : IHostedService, IDisposable, IApp
         }
 
         tcs.TrySetResult(clean);
-        AddRecent("Submitted Apple two-factor code.");
         return Task.FromResult(GetStatus());
     }
 
-    public async Task<AppleMusicWrapperHelperResult> LogoutExternalWrapperSessionAsync(CancellationToken cancellationToken)
+    public async Task<AppleMusicAccountActionResult> LogoutAsync(CancellationToken cancellationToken)
     {
-        var result = new AppleMusicWrapperHelperResult(true, 0, "Native Apple session cleared.", null, null);
+        var result = new AppleMusicAccountActionResult(true, null);
         CancelPendingLogin();
         try
         {
@@ -478,7 +432,7 @@ public sealed class AppleMusicWrapperService : IHostedService, IDisposable, IApp
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             _logger.LogWarning(ex, "Failed to clear native Apple Music session.");
-            result = new AppleMusicWrapperHelperResult(false, -1, null, ex.Message, null);
+            result = new AppleMusicAccountActionResult(false, ex.Message);
         }
 
         lock (_sync)
@@ -486,7 +440,7 @@ public sealed class AppleMusicWrapperService : IHostedService, IDisposable, IApp
             _loginInProgress = false;
             _awaitingTwoFactor = false;
             _email = null;
-            _status = new AppleMusicWrapperStatusSnapshot(
+            _status = new AppleMusicAccountStatusSnapshot(
                 result.Success ? "missing" : StatusFailed,
                 result.Success
                     ? "Apple Music session cleared. Enter your Apple ID credentials to login."
@@ -501,11 +455,11 @@ public sealed class AppleMusicWrapperService : IHostedService, IDisposable, IApp
             await _platformAuthService.UpdateAsync(state =>
             {
                 state.AppleMusic ??= new AppleMusicAuth();
-                state.AppleMusic.WrapperReady = false;
+                state.AppleMusic.SessionReady = false;
                 state.AppleMusic.Email = null;
                 state.AppleMusic.MediaUserToken = null;
                 state.AppleMusic.AuthorizationToken = null;
-                state.AppleMusic.WrapperLoggedInAt = null;
+                state.AppleMusic.SessionLoggedInAt = null;
                 return 0;
             });
         }
@@ -514,56 +468,11 @@ public sealed class AppleMusicWrapperService : IHostedService, IDisposable, IApp
             _logger.LogWarning(ex, "Failed to persist Apple Music logout state.");
         }
 
-        AddRecent("Apple Music native session cleared.");
         return result;
     }
 
-    public Task<AppleMusicWrapperHelperResult> GetExternalWrapperHelperStatusAsync(CancellationToken cancellationToken)
-    {
-        var ready = AppleNativeAccountSessionLoader.HasNativeSession();
-        return Task.FromResult(new AppleMusicWrapperHelperResult(
-            ready,
-            0,
-            ready
-                ? "Native Apple account client is ready (in-process)."
-                : "Native Apple account is not signed in.",
-            null,
-            null));
-    }
-
-    public Task<AppleMusicWrapperHelperResult> RunExternalWrapperHelperAsync(string[] args, CancellationToken cancellationToken)
-        => Task.FromResult(new AppleMusicWrapperHelperResult(
-            false,
-            -1,
-            null,
-            "The external Apple wrapper helper is no longer used; sign-in runs in-process.",
-            null));
-
-    public async Task<AppleMusicWrapperHealthResult> CheckExternalWrapperHealthAsync(CancellationToken cancellationToken)
-    {
-        var helper = await GetExternalWrapperHelperStatusAsync(cancellationToken);
-        var session = AppleNativeAccountSessionLoader.TryLoadSession();
-        var profile = AppleNativeAccountSessionLoader.TryLoadProfile();
-        var ready = AppleNativeAccountSessionLoader.HasNativeSession();
-        return new AppleMusicWrapperHealthResult(
-            true,
-            ready ? "Native Apple account client ready." : "Native Apple account is not signed in.",
-            null,
-            true,
-            ready,
-            !string.IsNullOrWhiteSpace(session?.ApiToken),
-            session is not null && session.MediaUserToken.Length >= 50,
-            profile?.Storefront,
-            true,
-            "In-process native account client (no external wrapper).",
-            helper);
-    }
-
-    /// <summary>External wrapper mode is retired; sign-in is in-process.</summary>
-    public static bool IsExternalModeEnabled() => false;
-
     private async Task PersistAuthStateAsync(
-        string email, string? mediaToken, string? apiToken, bool wrapperReady, DateTimeOffset? loggedInAt)
+        string email, string? mediaToken, string? apiToken, bool sessionReady, DateTimeOffset? loggedInAt)
     {
         try
         {
@@ -575,9 +484,9 @@ public sealed class AppleMusicWrapperService : IHostedService, IDisposable, IApp
                     state.AppleMusic.Email = email;
                 }
 
-                state.AppleMusic.WrapperReady = wrapperReady;
-                state.AppleMusic.WrapperLoggedInAt = loggedInAt;
-                if (wrapperReady)
+                state.AppleMusic.SessionReady = sessionReady;
+                state.AppleMusic.SessionLoggedInAt = loggedInAt;
+                if (sessionReady)
                 {
                     if (!string.IsNullOrWhiteSpace(mediaToken))
                     {
@@ -601,23 +510,6 @@ public sealed class AppleMusicWrapperService : IHostedService, IDisposable, IApp
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             _logger.LogWarning(ex, "Failed to persist Apple Music auth state.");
-        }
-    }
-
-    private void AddRecent(string message)
-    {
-        lock (_sync)
-        {
-            AddRecentLocked(message);
-        }
-    }
-
-    private void AddRecentLocked(string message)
-    {
-        _recentOutput.Add(SanitizeOneLine(message));
-        while (_recentOutput.Count > 50)
-        {
-            _recentOutput.RemoveAt(0);
         }
     }
 

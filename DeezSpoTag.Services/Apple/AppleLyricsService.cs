@@ -135,11 +135,11 @@ public sealed class AppleLyricsService
                     }
                     catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
                     {
-                        _logger.LogDebug("Apple wrapper account lookup exceeded the combined account budget.");
+                        _logger.LogDebug("Apple account lookup exceeded the combined account budget.");
                     }
                     catch (Exception ex) when (ex is not OperationCanceledException)
                     {
-                        _logger.LogDebug("Apple wrapper account storefront could not be checked.");
+                        _logger.LogDebug("Apple account storefront could not be checked.");
                     }
                     candidates = await FetchLyricsTtmlAsync(
                         appleId,

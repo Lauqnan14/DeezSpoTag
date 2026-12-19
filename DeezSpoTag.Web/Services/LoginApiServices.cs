@@ -9,13 +9,13 @@ public sealed class LoginApiServices
         IConfiguration configuration,
         DeezSpoTagSettingsService settings,
         DeezerAuthUtils auth,
-        AppleMusicWrapperService appleWrapper,
+        AppleMusicAccountService appleMusicAccount,
         DeezerLoginCoordinator deezerLogin)
     {
         Configuration = configuration;
         Settings = settings;
         Auth = auth;
-        AppleWrapper = appleWrapper;
+        AppleMusicAccount = appleMusicAccount;
         DeezerLogin = deezerLogin;
     }
 
@@ -25,7 +25,7 @@ public sealed class LoginApiServices
 
     public DeezerAuthUtils Auth { get; }
 
-    public AppleMusicWrapperService AppleWrapper { get; }
+    public AppleMusicAccountService AppleMusicAccount { get; }
 
     public DeezerLoginCoordinator DeezerLogin { get; }
 }

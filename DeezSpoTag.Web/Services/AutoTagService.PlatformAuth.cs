@@ -207,8 +207,8 @@ public partial class AutoTagService
             AutoTagLiterals.DiscogsPlatform => !string.IsNullOrWhiteSpace(state?.Discogs?.Token),
             AutoTagLiterals.LastFmPlatform => !string.IsNullOrWhiteSpace(state?.LastFm?.ApiKey),
             AutoTagLiterals.BpmSupremePlatform => HasBpmSupremeCredentials(state?.BpmSupreme),
-            AutoTagLiterals.AppleMusicPlatform => state?.AppleMusic?.WrapperReady == true,
-            AutoTagLiterals.ITunesPlatform => state?.AppleMusic?.WrapperReady == true,
+            AutoTagLiterals.AppleMusicPlatform => state?.AppleMusic?.SessionReady == true,
+            AutoTagLiterals.ITunesPlatform => state?.AppleMusic?.SessionReady == true,
             AutoTagLiterals.PlexPlatform => IsPlexAuthenticated(state?.Plex),
             AutoTagLiterals.JellyfinPlatform => IsJellyfinAuthenticated(state?.Jellyfin),
             _ => false

@@ -56,12 +56,6 @@ public partial class Program
     private const string ConfigDirEnv = "DEEZSPOTAG_CONFIG_DIR";
     private const string DataPathAliasEnv = "DEEZSPOTAG_DATA_PATH";
     private const string DataProtectionKeysEnv = "DEEZSPOTAG_DATA_PROTECTION_KEYS_DIR";
-    private const string WrapperModeEnv = "DEEZSPOTAG_APPLE_WRAPPER_MODE";
-    private const string WrapperControlModeEnv = "DEEZSPOTAG_APPLE_WRAPPER_CONTROL_MODE";
-    private const string WrapperSharedDataEnv = "DEEZSPOTAG_APPLE_WRAPPER_SHARED_DATA_DIR";
-    private const string WrapperSharedSessionEnv = "DEEZSPOTAG_APPLE_WRAPPER_SHARED_SESSION_DIR";
-    private const string WrapperDataAliasEnv = "APPLE_WRAPPER_DATA_PATH";
-    private const string WrapperSessionAliasEnv = "APPLE_WRAPPER_SESSION_PATH";
     private const string BrowserCacheResetCookieName = "deezspotag-browser-cache-reset-v1";
     private const string ContainerDataRoot = "/data";
     private static readonly string[] AdditionalCompressedMimeTypes =
@@ -142,9 +136,6 @@ public partial class Program
 
         ApplyPathAliasFallback(DataDirEnv, DataPathAliasEnv, envBaseDir);
         ApplyPathAliasFallback(ConfigDirEnv, DataPathAliasEnv, envBaseDir);
-        ApplyPathAliasFallback(WrapperSharedDataEnv, WrapperDataAliasEnv, envBaseDir);
-        ApplyPathAliasFallback(WrapperSharedSessionEnv, WrapperSessionAliasEnv, envBaseDir);
-
         RemapContainerOnlyDataPathsForHostRuntime(envBaseDir);
 
         var configuredKeysDir = Environment.GetEnvironmentVariable(DataProtectionKeysEnv);
@@ -154,19 +145,6 @@ public partial class Program
             Environment.SetEnvironmentVariable(DataProtectionKeysEnv, normalizedKeysDir);
         }
 
-        var hasWrapperSharedPaths =
-            !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable(WrapperSharedDataEnv)) ||
-            !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable(WrapperSharedSessionEnv));
-
-        if (hasWrapperSharedPaths && string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable(WrapperControlModeEnv)))
-        {
-            Environment.SetEnvironmentVariable(WrapperControlModeEnv, "shared");
-        }
-
-        if (hasWrapperSharedPaths && string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable(WrapperModeEnv)))
-        {
-            Environment.SetEnvironmentVariable(WrapperModeEnv, "external");
-        }
     }
 
     static string? FindNearestEnvFile()
@@ -378,7 +356,7 @@ public partial class Program
         }
 
         // Keep the host .NET app aligned with the canonical Workers runtime root.
-        // Legacy ../DeezSpoTag.Workers/Data causes shared-wrapper path drift locally.
+        // Legacy ../DeezSpoTag.Workers/Data causes shared-data path drift locally.
         if (AppDataPathResolver.IsLegacyWorkersDataDir(configuredConfigDir))
         {
             configuredConfigDir = null;
@@ -1507,13 +1485,13 @@ app.MapHub<DeezSpoTag.Web.Hubs.SoulseekHub>("/hubs/soulseek");
         services.AddSingleton<DeezSpoTag.Web.Services.DeezerLoginCoordinator>();
         services.AddTransient<DeezSpoTag.Web.Services.LoginApiServices>();
         services.AddScoped<DeezSpoTag.Services.Metadata.IMetadataResolver, DeezSpoTag.Web.Services.SpotifyMetadataResolver>();
-        services.AddSingleton<DeezSpoTag.Web.Services.AppleMusicWrapperService>();
-        AddDeferredHostedService<DeezSpoTag.Web.Services.AppleMusicWrapperService>(
+        services.AddSingleton<DeezSpoTag.Web.Services.AppleMusicAccountService>();
+        AddDeferredHostedService<DeezSpoTag.Web.Services.AppleMusicAccountService>(
             services,
             StartupWorkerCategory.Deferred,
-            "Apple wrapper lifecycle after HTTP readiness.");
-        services.AddSingleton<DeezSpoTag.Services.Download.Apple.IAppleWrapperStatusProvider>(
-            sp => sp.GetRequiredService<DeezSpoTag.Web.Services.AppleMusicWrapperService>());
+            "Apple Music account lifecycle after HTTP readiness.");
+        services.AddSingleton<DeezSpoTag.Services.Download.Apple.IAppleAccountStatusProvider>(
+            sp => sp.GetRequiredService<DeezSpoTag.Web.Services.AppleMusicAccountService>());
         services.AddSingleton<ILoginStorageService, LoginStorageService>();
         services.AddHostedService<DeezSpoTag.Web.Services.DeezerConnectionStateNotifier>();
         RegisterStartupWorker<StartupLoginService>(
@@ -1761,7 +1739,7 @@ app.MapHub<DeezSpoTag.Web.Hubs.SoulseekHub>("/hubs/soulseek");
                 YouTubeDataApiClient = sp.GetRequiredService<DeezSpoTag.Integrations.YouTube.YouTubeDataApiClient>(),
                 JellyfinApiClient = sp.GetRequiredService<DeezSpoTag.Integrations.Jellyfin.JellyfinApiClient>(),
                 NavidromeApiClient = sp.GetRequiredService<DeezSpoTag.Integrations.Navidrome.NavidromeApiClient>(),
-                AppleWrapperService = sp.GetRequiredService<DeezSpoTag.Web.Services.AppleMusicWrapperService>(),
+                AppleMusicAccountService = sp.GetRequiredService<DeezSpoTag.Web.Services.AppleMusicAccountService>(),
                 QobuzAccountProfileService = sp.GetRequiredService<DeezSpoTag.Web.Services.QobuzAccountProfileService>(),
                 AmazonPublicProviderRegistry = sp.GetRequiredService<DeezSpoTag.Integrations.Amazon.IAmazonPublicProviderRegistry>(),
                 QobuzPublicProviderRegistry = sp.GetRequiredService<DeezSpoTag.Integrations.Qobuz.IQobuzPublicProviderRegistry>(),

@@ -2230,7 +2230,7 @@ globalThis.DeezSpoTag = {
             deezerState,
             deezerState);
         this.applyConnectedFlagState(authData.spotifyConnected === true, connected, platformStates, 'spotify', 'librespot-blob', 'missing');
-        this.applyConnectedFlagState(authData.appleMusic?.wrapperReady === true, connected, platformStates, 'applemusic', 'wrapper', 'wrapper');
+        this.applyConnectedFlagState(authData.appleMusic?.sessionReady === true, connected, platformStates, 'applemusic', 'account', 'missing');
         this.applyConnectedFlagState(authData.qobuz?.connected === true, connected, platformStates, 'qobuz', 'official-api', 'offline');
         this.applyConnectedFlagState(authData.tidal?.connected === true, connected, platformStates, 'tidal', 'official-api', 'offline');
         this.applyConnectedFlagState(authData.amazonMusic?.connected === true, connected, platformStates, 'amazonmusic', 'session', 'offline');
@@ -2467,6 +2467,8 @@ globalThis.DeezSpoTag = {
 
         const notificationElement = document.createElement('div');
         notificationElement.className = `alert ${alertClass} alert-dismissible fade show position-fixed deezspot-notification`;
+        notificationElement.setAttribute('role', type === 'error' || type === 'warning' ? 'alert' : 'status');
+        notificationElement.setAttribute('aria-live', type === 'error' || type === 'warning' ? 'assertive' : 'polite');
         notificationElement.style.top = `${topPosition}px`;
         notificationElement.style.right = '20px';
         notificationElement.style.zIndex = '1060';

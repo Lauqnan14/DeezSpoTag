@@ -4144,10 +4144,10 @@
             return Boolean(auth.lastFm?.hasApiKey || auth.lastFm?.apiKey);
         }
         if (key === "applemusic") {
-            return Boolean(auth.appleMusic?.wrapperReady);
+            return Boolean(auth.appleMusic?.sessionReady);
         }
         if (key === "itunes") {
-            return Boolean(auth.appleMusic?.wrapperReady);
+            return Boolean(auth.appleMusic?.sessionReady);
         }
         if (key === "plex") {
             return Boolean(auth.plex?.url && auth.plex?.tokenSaved === true);

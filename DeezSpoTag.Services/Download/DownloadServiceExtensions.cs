@@ -61,7 +61,7 @@ public static class DownloadServiceExtensions
         services.TryAddSingleton<ITrackIdentityResolver, NullTrackIdentityResolver>();
         services.TryAddSingleton<ISpotifyArtworkResolver, NullSpotifyArtworkResolver>();
         services.AddSingleton<AppleMusicCatalogService>();
-        services.AddSingleton<Download.Apple.IAppleWrapperStatusProvider, Download.Apple.NullAppleWrapperStatusProvider>();
+        services.AddSingleton<Download.Apple.IAppleAccountStatusProvider, Download.Apple.NullAppleAccountStatusProvider>();
         services.AddSingleton<DeezerPipeService>();
 
         // Utility services

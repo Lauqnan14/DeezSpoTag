@@ -1,8 +1,10 @@
 using System;
 using System.IO;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using DeezSpoTag.Web.Services;
+using Microsoft.AspNetCore.DataProtection;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.Extensions.FileProviders;
 using Microsoft.Extensions.Hosting;
@@ -12,38 +14,37 @@ using Xunit;
 namespace DeezSpoTag.Tests;
 
 /// <summary>
-/// Native in-process Apple sign-in service behavior (replaces the former
-/// shared-file wrapper control contract): no external wrapper is required,
-/// status derives from the persisted native session, and logout clears it.
+/// Native in-process Apple sign-in service behavior: no external wrapper is
+/// required, status derives from the persisted native session, and logout
+/// clears it.
 /// </summary>
-public sealed class AppleMusicWrapperSharedControlTest : IDisposable
+[Collection("DataRoot Environment")]
+public sealed class AppleMusicAccountSessionTest : IDisposable
 {
     private readonly string _tempRoot = Path.Combine(Path.GetTempPath(), $"deezspotag-apple-native-test-{Guid.NewGuid():N}");
     private readonly string? _previousDataDir = Environment.GetEnvironmentVariable("DEEZSPOTAG_DATA_DIR");
     private readonly string? _previousConfigDir = Environment.GetEnvironmentVariable("DEEZSPOTAG_CONFIG_DIR");
 
-    public AppleMusicWrapperSharedControlTest()
+    public AppleMusicAccountSessionTest()
     {
         Directory.CreateDirectory(_tempRoot);
         Environment.SetEnvironmentVariable("DEEZSPOTAG_DATA_DIR", _tempRoot);
         Environment.SetEnvironmentVariable("DEEZSPOTAG_CONFIG_DIR", _tempRoot);
     }
 
-    private AppleMusicWrapperService CreateService() => new(
-        new TestWebHostEnvironment(),
+    private static AppleMusicAccountService CreateService() => new(
         platformAuthService: null!,
         settingsService: null!,
         httpClientFactory: null!,
-        NullLogger<AppleMusicWrapperService>.Instance);
+        NullLogger<AppleMusicAccountService>.Instance);
 
     [Fact]
-    public void Native_service_reports_missing_without_session_and_no_external_mode()
+    public void Native_service_reports_missing_without_session()
     {
         var service = CreateService();
         var status = service.GetStatus();
-        Assert.False(status.WrapperReady);
+        Assert.False(status.SessionReady);
         Assert.Equal("missing", status.Status);
-        Assert.False(AppleMusicWrapperService.IsExternalModeEnabled());
     }
 
     [Fact]
@@ -56,12 +57,12 @@ public sealed class AppleMusicWrapperSharedControlTest : IDisposable
         await File.WriteAllTextAsync(sessionPath, "{}");
 
         var service = CreateService();
-        Assert.True(service.GetStatus().WrapperReady);
+        Assert.True(service.GetStatus().SessionReady);
 
-        var result = await service.LogoutExternalWrapperSessionAsync(CancellationToken.None);
+        var result = await service.LogoutAsync(CancellationToken.None);
         Assert.True(result.Success);
         Assert.False(File.Exists(sessionPath));
-        Assert.False(service.GetStatus().WrapperReady);
+        Assert.False(service.GetStatus().SessionReady);
     }
 
     [Fact]
@@ -70,7 +71,34 @@ public sealed class AppleMusicWrapperSharedControlTest : IDisposable
         var service = CreateService();
         var status = await service.SubmitTwoFactorAsync("123456", CancellationToken.None);
         Assert.Equal("failed", status.Status);
-        Assert.False(status.WrapperReady);
+        Assert.False(status.SessionReady);
+    }
+
+    [Fact]
+    public async Task Legacy_wrapper_session_keys_load_as_native_session()
+    {
+        var authDirectory = Path.Join(_tempRoot, "autotag");
+        Directory.CreateDirectory(authDirectory);
+        var authPath = Path.Join(authDirectory, "applemusic.json");
+        await File.WriteAllTextAsync(authPath, JsonSerializer.Serialize(new
+        {
+            email = "listener@example.com",
+            wrapperReady = true,
+            wrapperLoggedInAt = DateTimeOffset.UtcNow
+        }));
+
+        var service = new PlatformAuthService(
+            new TestWebHostEnvironment(_tempRoot),
+            NullLogger<PlatformAuthService>.Instance,
+            DataProtectionProvider.Create(new DirectoryInfo(Path.Join(_tempRoot, "keys"))));
+
+        var loaded = await service.LoadAsync();
+        Assert.True(loaded.AppleMusic?.SessionReady);
+        Assert.NotNull(loaded.AppleMusic?.SessionLoggedInAt);
+
+        await service.SaveAsync(loaded);
+        var reloaded = await service.LoadAsync();
+        Assert.True(reloaded.AppleMusic?.SessionReady);
     }
 
     public void Dispose()
@@ -83,13 +111,13 @@ public sealed class AppleMusicWrapperSharedControlTest : IDisposable
         }
     }
 
-    private sealed class TestWebHostEnvironment : IWebHostEnvironment
+    private sealed class TestWebHostEnvironment(string contentRoot) : IWebHostEnvironment
     {
         public string ApplicationName { get; set; } = "DeezSpoTag.Tests";
         public IFileProvider WebRootFileProvider { get; set; } = new NullFileProvider();
-        public string WebRootPath { get; set; } = Directory.GetCurrentDirectory();
+        public string WebRootPath { get; set; } = contentRoot;
         public string EnvironmentName { get; set; } = Environments.Development;
-        public string ContentRootPath { get; set; } = Directory.GetCurrentDirectory();
+        public string ContentRootPath { get; set; } = contentRoot;
         public IFileProvider ContentRootFileProvider { get; set; } = new NullFileProvider();
     }
 }
