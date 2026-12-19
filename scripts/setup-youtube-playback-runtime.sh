@@ -40,7 +40,9 @@ manifest.overrides = {
   'follow-redirects': '1.16.3',
   'body-parser': '2.4.0',
   'ip-address': '10.7.7',
-  qs: '6.17.1'
+  qs: '6.17.1',
+  'basic-ftp': '6.2.4',
+  semver: '7.8.6'
 };
 fs.writeFileSync(path, JSON.stringify(manifest, null, 2) + '\n');
 JS

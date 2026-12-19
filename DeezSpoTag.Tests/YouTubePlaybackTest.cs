@@ -35,7 +35,7 @@ public sealed class YouTubePlaybackTest
         try
         {
             File.WriteAllText(Path.Join(directory, "package.json"),
-                """{"dependencies":{"express":"^5.2.1"},"overrides":{"basic-ftp":"6.2.1"}}""");
+                """{"dependencies":{"express":"^5.2.1"},"overrides":{"existing-pin":"9.9.9"}}""");
             var info = new System.Diagnostics.ProcessStartInfo("node")
             {
                 WorkingDirectory = directory, UseShellExecute = false,
@@ -58,7 +58,9 @@ public sealed class YouTubePlaybackTest
             Assert.Equal("6.17.1", overrides.GetProperty("qs").GetString());
             Assert.Equal("7.30.5", overrides.GetProperty("undici").GetString());
             Assert.Equal("1.16.3", overrides.GetProperty("follow-redirects").GetString());
-            Assert.Equal("6.2.1", overrides.GetProperty("basic-ftp").GetString());
+            Assert.Equal("6.2.4", overrides.GetProperty("basic-ftp").GetString());
+            Assert.Equal("7.8.6", overrides.GetProperty("semver").GetString());
+            Assert.Equal("9.9.9", overrides.GetProperty("existing-pin").GetString());
             Assert.Equal("^5.2.1", manifest.RootElement.GetProperty("dependencies").GetProperty("express").GetString());
         }
         finally { Directory.Delete(directory, true); }

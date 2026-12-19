@@ -24,7 +24,7 @@ RUN --mount=type=secret,id=sixlabors_license,required=true \
     SixLaborsLicenseFile=/run/secrets/sixlabors_license \
     dotnet publish DeezSpoTag.Web/DeezSpoTag.Web.csproj -p:ShazamHelperPrebuilt=true -c Release -o /app/publish --no-restore
 
-FROM docker:cli@sha256:f65e9c50deb9606383e317aabf6ea5336a5e81721ff038de7ec988b998a6336c AS docker-cli
+FROM docker:cli@sha256:cc8dfc3346c62e18fef4a763004e6a4a09edbe23c2796b5a531bc416fea27439 AS docker-cli
 
 
 FROM mcr.microsoft.com/dotnet/aspnet:${DOTNET_VERSION}@sha256:e4f02c02f087efd118ac2d279306df7ef2c686945dd9e42e53a5666564830cd7 AS youtube-proof-runtime
@@ -62,6 +62,7 @@ LABEL org.opencontainers.image.source="https://github.com/Lauqnan14/DeezSpoTag" 
 COPY scripts/mp4decrypt /usr/local/bin/mp4decrypt
 
 RUN apt-get update -o Acquire::Retries=5 \
+    && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y \
     && apt-get install -y --no-install-recommends \
        perl-base \
        tar \
