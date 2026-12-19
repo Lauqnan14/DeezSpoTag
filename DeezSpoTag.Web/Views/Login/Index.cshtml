@@ -338,10 +338,11 @@
         <div class="tab-pane" id="apple-music-login" role="tabpanel" hidden>
             <div class="settings-group">
                 <h3 class="settings-group__header">
-                    <i class="material-icons">music_note</i>Apple Music Login
+                    <i class="material-icons">music_note</i>Apple Music
                 </h3>
                 <div class="settings-group mt-6 hidden" id="appleMusicTokensSection">
-                    <h4 class="settings-group__header">Apple Music Tokens</h4>
+                    <h4 class="settings-group__header">Manual tokens (fallback)</h4>
+                    <p class="text-muted">Apple ID sign-in is preferred. Use these only when you already have tokens from music.apple.com.</p>
                     <form id="appleMusicTokensForm" class="space-y-5">
                         <label class="block mb-4">
                             <span class="block mb-2 apple-login-label-row">
@@ -355,7 +356,7 @@
                         <label class="block mb-4">
                             <span class="block mb-2 apple-login-label-row">
                                 <span>Media User Token (cookie: media-user-token)</span>
-                                <span class="apple-login-tooltip" title="Required for AAC LC downloads and Apple lyrics; not the same as the wrapper session." aria-label="Required for AAC LC downloads and Apple lyrics; not the same as the wrapper session.">
+                                <span class="apple-login-tooltip" title="Required for AAC LC downloads and Apple lyrics; separate from the Apple ID sign-in session." aria-label="Required for AAC LC downloads and Apple lyrics; separate from the Apple ID sign-in session.">
                                     <i class="fas fa-question-circle"></i>
                                 </span>
                             </span>
@@ -367,34 +368,29 @@
                 </div>
                 <div id="appleMusicLoginFormSection" class="hidden">
                     <p class="text-muted">
-                        Enter your Apple Music email and password.
+                        Sign in with the Apple ID that has your Apple Music subscription.
                     </p>
                     <form id="appleMusicLoginForm" class="space-y-5">
                         <label class="block mb-4">
-                            <span class="block mb-2">Email</span>
+                            <span class="block mb-2">Apple ID</span>
                             <input type="text" id="appleMusicEmail" placeholder="email@example.com" class="w-full" autocomplete="username" />
                         </label>
                         <label class="block mb-4">
                             <span class="block mb-2">Password</span>
                             <input type="password" id="appleMusicPassword" placeholder="Password" class="w-full" autocomplete="current-password" />
                         </label>
-                        <button class="btn btn-primary action-btn" type="button" id="appleMusicLoginBtn">Login</button>
-                        <div id="appleMusic2faSection">
+                        <button class="btn btn-primary action-btn" type="button" id="appleMusicLoginBtn">Sign in</button>
+                        <div id="appleMusic2faSection" class="hidden">
+                            <p class="text-muted">Apple sent a verification code to your trusted devices.</p>
                             <label class="block mb-4">
                                 <span class="block mb-2">Verification Code</span>
-                                <input type="text" id="appleMusic2fa" placeholder="123456" class="w-full" autocomplete="one-time-code" />
+                                <input type="text" id="appleMusic2fa" placeholder="123456" class="w-full" autocomplete="one-time-code" inputmode="numeric" />
                             </label>
-                            <button class="btn btn-primary action-btn" type="button" id="appleMusicSubmit2faBtn">Submit 2FA</button>
+                            <button class="btn btn-primary action-btn" type="button" id="appleMusicSubmit2faBtn">Verify</button>
                             <p class="text-muted mt-2" id="appleMusic2faHint"></p>
                         </div>
-                        <div class="mt-4 space-y-3">
-                            <button class="btn btn-primary action-btn" type="button" id="appleMusicWrapperHelperBtn">Check Wrapper Helper</button>
-                            <button class="btn btn-primary action-btn" type="button" id="appleMusicWrapperHealthBtn">Check Wrapper Health</button>
-                            <pre class="text-muted" id="appleMusicWrapperHelperOutput" style="white-space: pre-wrap;"></pre>
-                            <pre class="text-muted" id="appleMusicWrapperHealthOutput" style="white-space: pre-wrap;"></pre>
-                        </div>
-                        <p class="text-muted" id="appleMusicStatus"></p>
-                        <p class="text-muted" id="appleMusicLoginState"></p>
+                        <p class="text-muted" id="appleMusicStatus" aria-live="polite"></p>
+                        <p class="text-muted" id="appleMusicLoginState" aria-live="polite"></p>
                     </form>
                 </div>
                 @await Html.PartialAsync("~/Views/Shared/_PlatformLoginStatusCard.cshtml", new PlatformLoginStatusCardModel { ContainerId = "appleMusicLoggedInInfo", ImageId = "appleMusicLoggedInPicture", ImageAlt = "Apple Music", ButtonId = "appleMusicDisconnectBtn", NameId = "appleMusicLoggedInName", NameFallback = "Apple Music account", DetailId = "appleMusicLoggedInStatus" })
@@ -2112,8 +2108,18 @@ document.addEventListener('DOMContentLoaded', function() {
             await submitAppleMusic2fa();
         });
     }
-    bindAsyncClick('appleMusicWrapperHelperBtn', checkAppleMusicWrapperHelperStatus);
-    bindAsyncClick('appleMusicWrapperHealthBtn', checkAppleMusicWrapperHealth);
+    document.getElementById('appleMusicPassword')?.addEventListener('keydown', (event) => {
+        if (event.key === 'Enter') {
+            event.preventDefault();
+            void startAppleMusicLogin();
+        }
+    });
+    document.getElementById('appleMusic2fa')?.addEventListener('keydown', (event) => {
+        if (event.key === 'Enter') {
+            event.preventDefault();
+            void submitAppleMusic2fa();
+        }
+    });
     bindPlatformDisconnect('appleMusicDisconnectBtn', '/api/platform-auth/applemusic/disconnect', 'appleMusicStatus', function() {
         appleMusicLoginInProgress = false;
         appleMusicLoginRequestPending = false;
@@ -2437,6 +2443,7 @@ function setLoginTabsVisible(visible) {
     if (tabContent) {
         tabContent.hidden = !visible;
     }
+}
 @await Html.PartialAsync("_LoginPlatformIdentityScripts")
 function getLoginPlatformForTab(tabId) {
     return LOGIN_TAB_PLATFORM_MAP[tabId] || '';
@@ -2811,7 +2818,7 @@ async function loadPlatformAuthState() {
         if (data.appleMusic) {
             document.getElementById('appleMusicEmail').value = data.appleMusic.email || '';
             renderAppleMusicInfo(data.appleMusic);
-            const appleMusicConnected = Boolean(data.appleMusic.wrapperReady);
+            const appleMusicConnected = Boolean(data.appleMusic.sessionReady);
             setStatus('appleMusicStatus', appleMusicConnected);
             togglePlatformLoginState('appleMusic', appleMusicConnected);
             if (appleMusicConnected) {
@@ -2915,7 +2922,7 @@ async function ensureAppleMusicBootstrapLoaded() {
 
     const results = await Promise.allSettled([
         loadAppleMusicSettings(),
-        refreshAppleMusicWrapperStatus()
+        refreshAppleMusicStatus()
     ]);
     results.forEach((result) => {
         if (result.status === 'rejected') {
@@ -3333,8 +3340,6 @@ function clearSpotifyLoginInputs() {
 function clearAppleMusicLoginInputs() {
     resetFormById('appleMusicLoginForm');
     resetFormById('appleMusicTokensForm');
-    clearElementText('appleMusicWrapperHelperOutput');
-    clearElementText('appleMusicWrapperHealthOutput');
     clearElementText('appleMusicStatus');
     clearElementText('appleMusicLoginState');
     setAppleMusicTokensStatus('');
@@ -4686,14 +4691,11 @@ function setAppleMusic2faEnabled(enabled, hint) {
     const button = document.getElementById('appleMusicSubmit2faBtn');
     const hintEl = document.getElementById('appleMusic2faHint');
 
-    // Keep 2FA controls interactive at all times; backend status decides whether
-    // a submitted code is currently acceptable.
-    const canEnable = true;
     if (input) {
-        input.disabled = !canEnable;
+        input.disabled = !enabled;
     }
     if (button) {
-        button.disabled = !canEnable;
+        button.disabled = !enabled;
     }
     if (hintEl) {
         hintEl.textContent = hint || '';
@@ -4717,9 +4719,6 @@ function setAppleMusicConnectionText(text) {
 function setAppleMusicCredentialsEnabled(enabled) {
     const emailEl = document.getElementById('appleMusicEmail');
     const passwordEl = document.getElementById('appleMusicPassword');
-    if (appleMusicExternalMode) {
-        enabled = true;
-    }
     if (emailEl) {
         emailEl.disabled = !enabled;
     }
@@ -4731,11 +4730,7 @@ function setAppleMusicCredentialsEnabled(enabled) {
 function setAppleMusicLoginEnabled(enabled) {
     const button = document.getElementById('appleMusicLoginBtn');
     if (button) {
-        if (appleMusicExternalMode) {
-            button.disabled = !enabled;
-        } else {
-            button.disabled = !(enabled && appleMusicWrapperAvailable);
-        }
+        button.disabled = !enabled;
     }
 }
 
@@ -4750,8 +4745,6 @@ let appleMusicLoginInProgress = false;
 let appleMusic2faSubmitting = false;
 let appleMusicStatusPoll = null;
 let appleMusicPassiveStatusPoll = null;
-let appleMusicWrapperAvailable = true;
-let appleMusicExternalMode = false;
 let appleMusicLoginRequestPending = false;
 let appleMusicStatusRequestInFlight = false;
 let appleMusicLastSyncSignature = '';
@@ -4770,45 +4763,34 @@ async function fetchJsonWithTimeout(url, options, timeoutMs = 15000) {
     }
 }
 
-function applyAppleMusicWrapperAvailability(available) {
-    appleMusicWrapperAvailable = available;
-    const ids = [
-        'appleMusicEmail',
-        'appleMusicPassword',
-        'appleMusicLoginBtn'
-    ];
-    ids.forEach((id) => {
-        const el = document.getElementById(id);
-        if (el) {
-            if (appleMusicExternalMode && (id === 'appleMusicEmail' || id === 'appleMusicPassword' || id === 'appleMusicLoginBtn')) {
-                el.disabled = false;
-            } else {
-                el.disabled = !available;
-            }
+async function readAppleErrorMessage(response, fallback) {
+    try {
+        const text = await response.text();
+        if (!text) {
+            return fallback;
         }
-    });
-    setAppleMusic2faEnabled(true, document.getElementById('appleMusic2faHint')?.textContent || '');
+        try {
+            const payload = JSON.parse(text);
+            return payload?.message || payload?.error || text;
+        } catch {
+            return text;
+        }
+    } catch {
+        return fallback;
+    }
 }
 
 async function startAppleMusicLogin() {
     if (appleMusicLoginRequestPending || appleMusicLoginInProgress || appleMusic2faSubmitting) {
-        setAppleMusicLoginState('Login already in progress. Waiting for wrapper response.');
+        setAppleMusicLoginState('Sign-in already in progress.');
         beginAppleMusicStatusPolling();
-        void refreshAppleMusicWrapperStatus();
         return;
     }
 
-    if (!appleMusicWrapperAvailable && !appleMusicExternalMode) {
-        showToast('Wrapper is not ready. Start the Apple Music wrapper and try again.', 'warning');
-        return;
-    }
-    if (!appleMusicWrapperAvailable && appleMusicExternalMode) {
-        showToast('Wrapper is not ready yet. Login will queue and auto-start wrapper.', 'info');
-    }
     const email = document.getElementById('appleMusicEmail').value.trim();
     const password = document.getElementById('appleMusicPassword').value;
     if (!email || !password) {
-        showToast('Email and password are required', 'warning');
+        showToast('Apple ID and password are required', 'warning');
         return;
     }
 
@@ -4816,27 +4798,25 @@ async function startAppleMusicLogin() {
     appleMusic2faSubmitting = false;
     appleMusicLoginRequestPending = true;
     togglePlatformLoginState('appleMusic', false);
-    setAppleMusicLoginState('Logging in...');
+    setAppleMusicLoginState('Signing in...');
     setAppleMusicCredentialsEnabled(false);
     setAppleMusicLoginEnabled(false);
     showAppleMusic2fa(false);
     setAppleMusic2faEnabled(false, '');
     document.getElementById('appleMusic2fa').value = '';
     beginAppleMusicStatusPolling();
-    void refreshAppleMusicWrapperStatus();
 
     try {
-        const response = await fetchJsonWithTimeout('/api/apple-music/wrapper-ref/login', {
+        const response = await fetchJsonWithTimeout('/api/apple-music/account/login', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ email, password })
         }, 15000);
         if (!response.ok) {
-            const message = await response.text();
-            showToast(message || 'Apple Music login failed', 'error');
-            setAppleMusicLoginState(message || 'Login failed');
+            const message = await readAppleErrorMessage(response, 'Apple Music sign-in failed');
+            showToast(message, 'error');
+            setAppleMusicLoginState(message);
             appleMusicLoginInProgress = false;
-            appleMusic2faSubmitting = false;
             appleMusicLoginRequestPending = false;
             setAppleMusicCredentialsEnabled(true);
             setAppleMusicLoginEnabled(true);
@@ -4849,18 +4829,17 @@ async function startAppleMusicLogin() {
     } catch (error) {
         if (error?.name === 'AbortError') {
             appleMusicLoginRequestPending = false;
-            setAppleMusicLoginState('Login request is taking longer than expected. Waiting for wrapper response...');
-            showToast('Apple wrapper is taking longer than expected. Still checking status...', 'info');
+            setAppleMusicLoginState('Apple is still responding. Checking status...');
             beginAppleMusicStatusPolling();
-            void refreshAppleMusicWrapperStatus();
         } else {
-            console.error('Apple Music login error:', error);
-            showToast('Network error while starting Apple Music login', 'error');
+            console.error('Apple Music sign-in error:', error);
+            showToast('Network error while starting Apple Music sign-in', 'error');
             setAppleMusicLoginState('Network error');
             setAppleMusicCredentialsEnabled(true);
             setAppleMusicLoginEnabled(true);
             appleMusicLoginInProgress = false;
             appleMusicLoginRequestPending = false;
+            stopAppleMusicStatusPolling();
         }
     } finally {
         document.getElementById('appleMusicPassword').value = '';
@@ -4872,9 +4851,11 @@ async function submitAppleMusic2fa() {
         return;
     }
 
-    const code = document.getElementById('appleMusic2fa').value.trim();
-    if (!code) {
-        showToast('Enter the verification code', 'warning');
+    const input = document.getElementById('appleMusic2fa');
+    const code = (input?.value || '').replace(/\D/g, '').slice(0, 6);
+    if (!/^\d{6}$/.test(code)) {
+        showToast('Enter the six-digit verification code', 'warning');
+        setAppleMusic2faEnabled(true, 'Enter the six-digit code Apple sent.');
         return;
     }
 
@@ -4886,28 +4867,25 @@ async function submitAppleMusic2fa() {
     setAppleMusicLoginEnabled(false);
     setAppleMusicCredentialsEnabled(false);
     beginAppleMusicStatusPolling();
-    void refreshAppleMusicWrapperStatus();
 
     try {
-        const response = await fetchJsonWithTimeout('/api/apple-music/wrapper-ref/2fa', {
+        const response = await fetchJsonWithTimeout('/api/apple-music/account/2fa', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ code })
         }, 20000);
         if (!response.ok) {
-            const message = await response.text();
-            showToast(message || 'Verification failed', 'error');
-            setAppleMusicLoginState(message || 'Verification failed');
+            const message = await readAppleErrorMessage(response, 'Verification failed');
+            showToast(message, 'error');
+            setAppleMusicLoginState(message);
+            setAppleMusic2faEnabled(true, 'Enter the verification code from Apple.');
             return;
         }
-        const data = await response.json();
-        handleAppleMusicStatus(data);
+        handleAppleMusicStatus(await response.json());
     } catch (error) {
         if (error?.name === 'AbortError') {
-            setAppleMusicLoginState('2FA verification is taking longer than expected. Waiting for wrapper response...');
-            showToast('2FA verification is still in progress. Checking wrapper status...', 'info');
+            setAppleMusicLoginState('Verification is still in progress. Checking status...');
             beginAppleMusicStatusPolling();
-            void refreshAppleMusicWrapperStatus();
         } else {
             console.error('Apple Music 2FA error:', error);
             showToast('Network error while submitting code', 'error');
@@ -4917,12 +4895,11 @@ async function submitAppleMusic2fa() {
             setAppleMusicLoginEnabled(true);
         }
     } finally {
-        // Keep polling active, but allow users to retry/resubmit if wrapper remains in waiting state.
         appleMusic2faSubmitting = false;
     }
 }
 
-async function refreshAppleMusicWrapperStatus() {
+async function refreshAppleMusicStatus() {
     if (!appleMusicBootstrapRequested && !appleMusicLoginInProgress && !appleMusic2faSubmitting && !appleMusicLoginRequestPending) {
         return;
     }
@@ -4931,7 +4908,7 @@ async function refreshAppleMusicWrapperStatus() {
     }
     appleMusicStatusRequestInFlight = true;
     try {
-        const response = await fetch('/api/apple-music/wrapper-ref/status', {
+        const response = await fetch('/api/apple-music/account/status', {
             cache: 'no-store',
             credentials: 'same-origin',
             headers: { Accept: 'application/json' }
@@ -4948,89 +4925,6 @@ async function refreshAppleMusicWrapperStatus() {
     }
 }
 
-async function checkAppleMusicWrapperHelperStatus() {
-    const outputEl = document.getElementById('appleMusicWrapperHelperOutput');
-    if (outputEl) {
-        outputEl.textContent = 'Checking wrapper helper...';
-    }
-    try {
-        const response = await fetch('/api/apple-music/wrapper-ref/helper/status');
-        if (!response.ok) {
-            const message = await response.text();
-            if (outputEl) {
-                outputEl.textContent = message || 'Wrapper helper status failed.';
-            }
-            showToast(message || 'Wrapper helper status failed', 'error');
-            return;
-        }
-        const data = await response.json();
-        const lines = [];
-        if (data.helperPath) {
-            lines.push(`Helper: ${data.helperPath}`);
-        }
-        lines.push(`Exit code: ${data.exitCode}`);
-        if (data.output) {
-            lines.push(data.output.trim());
-        }
-        if (data.error) {
-            lines.push(`Error: ${data.error.trim()}`);
-        }
-        if (outputEl) {
-            outputEl.textContent = lines.filter(Boolean).join('\n');
-        }
-        showToast(data.success ? 'Wrapper helper responded.' : 'Wrapper helper returned an error.', data.success ? 'success' : 'error');
-        await refreshAppleMusicWrapperStatus();
-    } catch (error) {
-        console.error('Wrapper helper status error', error);
-        if (outputEl) {
-            outputEl.textContent = 'Wrapper helper status failed.';
-        }
-        showToast('Wrapper helper status failed', 'error');
-    }
-}
-
-async function checkAppleMusicWrapperHealth() {
-    const outputEl = document.getElementById('appleMusicWrapperHealthOutput');
-    if (outputEl) {
-        outputEl.textContent = 'Checking wrapper health...';
-    }
-    try {
-        const response = await fetch('/api/apple-music/wrapper-ref/helper/health');
-        if (!response.ok) {
-            const message = await response.text();
-            if (outputEl) {
-                outputEl.textContent = message || 'Wrapper health check failed.';
-            }
-            showToast(message || 'Wrapper health check failed', 'error');
-            return;
-        }
-        const data = await response.json();
-        const lines = [
-            data.message || 'Wrapper health check completed.',
-            `Accepting login commands: ${Boolean(data.acceptingLoginCommands)}`,
-            `Host: ${data.host || 'n/a'}`,
-            `Ports open: ${Boolean(data.portsOpen)}`,
-            `Account info reachable: ${Boolean(data.accountInfoReachable)}`,
-            `Tokens: dev=${Boolean(data.hasDevToken)} music=${Boolean(data.hasMusicToken)}`,
-            `Shared control ready: ${Boolean(data.sharedControlReady)}`
-        ];
-        if (data.sharedControlDetails) {
-            lines.push(`Shared control: ${data.sharedControlDetails}`);
-        }
-        if (outputEl) {
-            outputEl.textContent = lines.join('\n');
-        }
-        showToast(data.acceptingLoginCommands ? 'Wrapper is accepting login commands.' : 'Wrapper is not accepting login commands.', data.acceptingLoginCommands ? 'success' : 'error');
-        await refreshAppleMusicWrapperStatus();
-    } catch (error) {
-        console.error('Wrapper health check error', error);
-        if (outputEl) {
-            outputEl.textContent = 'Wrapper health check failed.';
-        }
-        showToast('Wrapper health check failed', 'error');
-    }
-}
-
 function beginAppleMusicStatusPolling() {
     if (appleMusicStatusPoll) {
         clearInterval(appleMusicStatusPoll);
@@ -5042,7 +4936,7 @@ function beginAppleMusicStatusPolling() {
             appleMusicStatusPoll = null;
             return;
         }
-        refreshAppleMusicWrapperStatus();
+        refreshAppleMusicStatus();
     }, 500);
 }
 
@@ -5058,7 +4952,7 @@ function beginAppleMusicPassiveStatusPolling() {
         return;
     }
     appleMusicPassiveStatusPoll = setInterval(() => {
-        refreshAppleMusicWrapperStatus();
+        refreshAppleMusicStatus();
     }, 5000);
 }
 
@@ -5116,98 +5010,43 @@ function queueConnectedPlatformsRefresh(options = {}) {
 
 function handleAppleMusicStatus(data) {
     if (!data) return;
-    const rawStatus = data.status ?? '';
-    const status = typeof rawStatus === 'string' ? rawStatus.toLowerCase() : String(rawStatus);
+    const status = String(data.status || '').toLowerCase();
     const message = data.message || '';
     const email = data.email || '';
-    const wrapperReady = Boolean(data.wrapperReady);
-    const diagnostics = data.diagnostics || null;
-    const diagnosticMessage = diagnostics?.message || '';
-    appleMusicExternalMode = Boolean(data.externalMode);
-    const wrapperAvailable = diagnostics
-        ? Boolean(diagnostics.acceptingLoginCommands ?? diagnostics.portsOpen)
-        : true;
-    applyAppleMusicWrapperAvailability(wrapperAvailable);
+    const storefront = data.storefront || '';
+    const signedIn = Boolean(data.signedIn);
     const needs2fa = Boolean(data.needsTwoFactor) || status === 'waitingfortwofactor';
-    const hasExplicitSuccess = status === 'success' || wrapperReady;
     const loginAttemptPending = appleMusicLoginRequestPending && appleMusicLoginInProgress;
-    const loginFlowActive = appleMusicLoginInProgress || appleMusic2faSubmitting || loginAttemptPending;
-    const inProgress = status === 'starting' || (status === 'waitingfortwofactor' && loginFlowActive) || loginAttemptPending || appleMusic2faSubmitting;
-    const twoFactorRequired = needs2fa;
-    const isAuthenticated = Boolean(wrapperReady) && !twoFactorRequired;
-    const isSuccess = (hasExplicitSuccess || wrapperReady) && !twoFactorRequired;
-    const backendWaitingFor2fa = twoFactorRequired && !isAuthenticated;
-    const waitingFor2fa = backendWaitingFor2fa;
-    const show2fa = backendWaitingFor2fa;
-    const syncSignature = `${status}|${wrapperReady ? '1' : '0'}|${needs2fa ? '1' : '0'}|${wrapperAvailable ? '1' : '0'}|${email || ''}`;
+    const inProgress = status === 'starting' || needs2fa || loginAttemptPending || appleMusic2faSubmitting;
+    const wasActiveLogin = appleMusicLoginInProgress || appleMusic2faSubmitting || loginAttemptPending;
+    const syncSignature = `${status}|${signedIn ? '1' : '0'}|${needs2fa ? '1' : '0'}|${email}`;
     if (syncSignature !== appleMusicLastSyncSignature) {
         appleMusicLastSyncSignature = syncSignature;
         queueConnectedPlatformsRefresh();
     }
-    if (needs2fa || appleMusicLoginInProgress || appleMusic2faSubmitting) {
-        togglePlatformLoginState('appleMusic', false);
-    }
 
     let effectiveMessage = message;
-    if (!wrapperAvailable) {
-        if (diagnosticMessage) {
-            effectiveMessage = diagnosticMessage;
-        } else if (appleMusicExternalMode && !appleMusicLoginInProgress && !appleMusic2faSubmitting) {
-            effectiveMessage = 'Wrapper will start on login. Enter your credentials to continue.';
-        } else {
-            effectiveMessage = 'Wrapper is not ready. Start the Apple Music wrapper to continue.';
-        }
-    } else if (waitingFor2fa) {
-        const normalizedMessage = message.toLowerCase();
-        const submittedHint = normalizedMessage.includes('verification code submitted')
-            ? 'Verification code submitted. Waiting for wrapper confirmation.'
-            : null;
-        effectiveMessage = submittedHint || 'Waiting for two-factor verification code.';
+    if (needs2fa) {
+        effectiveMessage = message || 'Enter the verification code Apple sent to your trusted devices.';
     } else if (loginAttemptPending) {
-        effectiveMessage = 'Submitting login request...';
-    } else if (isSuccess) {
-        effectiveMessage = 'Login successful.';
+        effectiveMessage = 'Submitting sign-in request...';
+    } else if (signedIn) {
+        effectiveMessage = 'Signed in to Apple Music.';
     } else if (status === 'failed') {
-        effectiveMessage = message || 'Login failed.';
+        effectiveMessage = message || 'Apple Music sign-in failed.';
     } else if (status === 'starting') {
-        effectiveMessage = 'Starting wrapper login...';
-    } else if (status === 'running') {
-        effectiveMessage = message || 'Wrapper is running. Enter your credentials to login.';
-    } else if (!isSuccess && diagnosticMessage) {
-        effectiveMessage = diagnosticMessage;
+        effectiveMessage = message || 'Signing in...';
+    } else if (status === 'missing') {
+        effectiveMessage = message || 'Not signed in.';
     }
-
     setAppleMusicLoginState(effectiveMessage);
-    if (loginAttemptPending) {
-        setAppleMusicConnectionText('In progress');
-    } else if (isAuthenticated) {
-        setAppleMusicConnectionText('Connected');
-    } else if (waitingFor2fa || appleMusicLoginInProgress) {
-        setAppleMusicConnectionText('In progress');
-    } else if (!wrapperAvailable && !appleMusicExternalMode) {
-        setAppleMusicConnectionText('Wrapper not ready');
-    } else {
-        setAppleMusicConnectionText('Not connected');
-    }
+    setAppleMusicConnectionText(
+        signedIn ? 'Signed in'
+            : needs2fa || inProgress ? 'In progress'
+                : status === 'failed' ? 'Sign-in failed'
+                    : 'Not signed in');
 
-    if (isSuccess && appleMusicLoginInProgress && !loginAttemptPending) {
-        // Only switch to logged-in state during active login, not on page load status check
-        appleMusicLoginInProgress = false;
-        appleMusic2faSubmitting = false;
-        appleMusicLoginRequestPending = false;
-        stopAppleMusicStatusPolling();
-        setAppleMusicCredentialsEnabled(true);
-        setAppleMusicLoginEnabled(true);
-        showAppleMusic2fa(false);
-        setAppleMusic2faEnabled(false, 'Login successful. 2FA not required for this session.');
-        setAppleMusicLoggedInStatus('Login successful.');
-        setStatus('appleMusicStatus', true);
-        renderAppleMusicInfo({ email: email, wrapperReady: true });
-        togglePlatformLoginState('appleMusic', true);
-        document.getElementById('appleMusic2fa').value = '';
-        showToast('Apple Music verified', 'success');
-        refreshConnectedPlatformsSidebar();
-    } else if (isAuthenticated && !appleMusicLoginInProgress && !appleMusic2faSubmitting && !loginAttemptPending) {
+    if (signedIn && !needs2fa) {
         appleMusicLoginInProgress = false;
         appleMusic2faSubmitting = false;
         appleMusicLoginRequestPending = false;
@@ -5216,28 +5055,28 @@ function handleAppleMusicStatus(data) {
         setAppleMusicLoginEnabled(true);
         showAppleMusic2fa(false);
         setAppleMusic2faEnabled(false, '');
-        setAppleMusicLoggedInStatus('Login successful.');
+        setAppleMusicLoggedInStatus(storefront ? `Signed in. Storefront ${storefront.toUpperCase()}.` : 'Signed in.');
         setStatus('appleMusicStatus', true);
-        renderAppleMusicInfo({ email: email, wrapperReady: true });
+        renderAppleMusicInfo({ email });
         togglePlatformLoginState('appleMusic', true);
-    } else if (show2fa) {
+        document.getElementById('appleMusic2fa').value = '';
+        if (wasActiveLogin) {
+            showToast('Apple Music signed in', 'success');
+            refreshConnectedPlatformsSidebar();
+        }
+    } else if (needs2fa) {
         appleMusicLoginInProgress = true;
         appleMusicLoginRequestPending = false;
         showAppleMusic2fa(true);
-        const normalizedMessage = (message || '').toLowerCase();
-        const submittedHint = normalizedMessage.includes('verification code submitted')
-            ? 'Verification code submitted. Waiting for wrapper confirmation.'
-            : null;
-        const hint = submittedHint || 'Enter the verification code from Apple.';
         setAppleMusicCredentialsEnabled(false);
         setAppleMusicLoginEnabled(false);
-        setAppleMusic2faEnabled(!appleMusic2faSubmitting, hint);
+        setAppleMusic2faEnabled(!appleMusic2faSubmitting, 'Enter the verification code from Apple.');
         setAppleMusicLoggedInStatus('');
     } else if (status === 'failed') {
         setStatus('appleMusicStatus', false);
         togglePlatformLoginState('appleMusic', false);
-        setAppleMusicLoggedInStatus(message || 'Login failed.');
-        if (message && appleMusicLoginInProgress) {
+        setAppleMusicLoggedInStatus(message || 'Sign-in failed.');
+        if (message && wasActiveLogin) {
             showToast(message, 'error');
         }
         appleMusicLoginInProgress = false;
@@ -5245,41 +5084,32 @@ function handleAppleMusicStatus(data) {
         appleMusicLoginRequestPending = false;
         setAppleMusicCredentialsEnabled(true);
         setAppleMusicLoginEnabled(true);
+        hideAppleMusic2fa();
+        setAppleMusic2faEnabled(false, '');
         stopAppleMusicStatusPolling();
-        refreshConnectedPlatformsSidebar();
-    } else if (status === 'stopped') {
-        setStatus('appleMusicStatus', false);
-        togglePlatformLoginState('appleMusic', false);
-        setAppleMusicLoginState(message || 'Timed out. Please click Login again.');
-        appleMusicLoginInProgress = false;
-        appleMusic2faSubmitting = false;
-        appleMusicLoginRequestPending = false;
-        setAppleMusicCredentialsEnabled(true);
-        setAppleMusicLoginEnabled(true);
-        stopAppleMusicStatusPolling();
-        refreshConnectedPlatformsSidebar();
+        if (wasActiveLogin) {
+            refreshConnectedPlatformsSidebar();
+        }
     } else if (status === 'missing') {
-        // Wrapper not running - show message but keep login form visible
-        setAppleMusicCredentialsEnabled(!appleMusicExternalMode ? false : true);
-        setAppleMusicLoginEnabled(!appleMusicExternalMode ? false : true);
+        // Signed out is the normal resting state, not a failed backend:
+        // keep the form usable so the user can sign in.
         if (!appleMusicLoginInProgress && !appleMusic2faSubmitting) {
             hideAppleMusic2fa();
+            setAppleMusic2faEnabled(false, '');
             appleMusicLoginRequestPending = false;
-        }
-    } else {
-        // In progress or running - update state but don't switch UI unless actively logging in
-        appleMusicLoginInProgress = inProgress && appleMusicLoginInProgress;
-        appleMusic2faSubmitting = false;
-        setAppleMusicCredentialsEnabled(!appleMusicLoginInProgress);
-        setAppleMusicLoginEnabled(!appleMusicLoginInProgress);
-        if (!appleMusicLoginInProgress) {
-            hideAppleMusic2fa();
-            setStatus('appleMusicStatus', false);
+            stopAppleMusicStatusPolling();
+            setAppleMusicCredentialsEnabled(true);
+            setAppleMusicLoginEnabled(true);
             togglePlatformLoginState('appleMusic', false);
+            setStatus('appleMusicStatus', false);
             setAppleMusicLoggedInStatus('');
         }
-        setAppleMusic2faEnabled(true, '');
-        if (!inProgress && !appleMusicLoginInProgress) {
+    } else {
+        // Signing in or verifying: lock the form until a terminal state arrives.
+        setAppleMusicCredentialsEnabled(!inProgress);
+        setAppleMusicLoginEnabled(!inProgress);
+        if (!inProgress) {
+            appleMusicLoginInProgress = false;
             appleMusicLoginRequestPending = false;
             stopAppleMusicStatusPolling();
         }
